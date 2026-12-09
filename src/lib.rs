@@ -9,3 +9,4 @@ pub mod orchestrator;
 pub mod probe;
 pub mod prompts;
 pub mod rag;
+pub mod tui;

@@ -421,8 +421,14 @@ impl<'a> ExecutorLoop<'a> {
                         AppealResolution::ProbeFixed {
                             updated_spec_code,
                             explanation,
+                            updated_check,
                         } => {
-                            apply_probe_fix(&mut self.probes, &appeal, updated_spec_code);
+                            apply_probe_fix(
+                                &mut self.probes,
+                                &appeal,
+                                updated_spec_code,
+                                updated_check.as_ref(),
+                            );
                             on_event(ExecutorEvent::AppealResolved {
                                 summary: format!("ProbeFixed: {explanation}"),
                             });
@@ -513,7 +519,12 @@ impl<'a> ExecutorLoop<'a> {
     }
 }
 
-fn apply_probe_fix(probes: &mut [ProbeSpec], appeal: &Appeal, updated_spec_code: &str) {
+fn apply_probe_fix(
+    probes: &mut [ProbeSpec],
+    appeal: &Appeal,
+    updated_spec_code: &str,
+    updated_check: Option<&serde_json::Value>,
+) {
     for probe in probes.iter_mut().filter(|p| p.name == appeal.probe_name) {
         for req in probe
             .requests
@@ -521,8 +532,11 @@ fn apply_probe_fix(probes: &mut [ProbeSpec], appeal: &Appeal, updated_spec_code:
             .filter(|r| r.id == appeal.request_id)
         {
             req.spec_code = updated_spec_code.to_string();
-            // Also switch deterministic exact/field mismatch if Specifier rewrote spec_code;
-            // callers/tests can inspect updated spec_code + bump resource_version.
+            if let Some(check_val) = updated_check
+                && let Ok(parsed_check) = serde_json::from_value(check_val.clone())
+            {
+                req.check = parsed_check;
+            }
         }
         probe.resource_version = format!("{}-fixed", probe.resource_version);
     }
@@ -546,6 +560,7 @@ mod tests {
             Ok(AppealResolution::ProbeFixed {
                 updated_spec_code: "assert output['count'] == 1".into(),
                 explanation: "Updated probe expectation to match added item".into(),
+                updated_check: None,
             })
         }
 

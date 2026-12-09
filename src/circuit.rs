@@ -30,6 +30,8 @@ pub enum AppealResolution {
     ProbeFixed {
         updated_spec_code: String,
         explanation: String,
+        #[serde(default)]
+        updated_check: Option<serde_json::Value>,
     },
     EscalateToUser {
         question: String,
@@ -243,6 +245,7 @@ mod tests {
             resolution: AppealResolution::ProbeFixed {
                 updated_spec_code: "assert count >= 1".into(),
                 explanation: "Fixed off-by-one assertion".into(),
+                updated_check: None,
             },
         };
 

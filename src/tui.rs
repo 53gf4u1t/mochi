@@ -1,0 +1,389 @@
+use crate::config::MochiConfig;
+use crate::executor::ExecutorEvent;
+use crate::ledger::{LivingLedger, RequirementStatus};
+use crate::llm::ResourceMeter;
+use anyhow::Result;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::{Frame, Terminal};
+use std::collections::BTreeMap;
+use std::io::{self, Stdout};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneFocus {
+    Chat,
+    Ledger,
+    Executor,
+}
+
+impl PaneFocus {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Chat => Self::Ledger,
+            Self::Ledger => Self::Executor,
+            Self::Executor => Self::Chat,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppState {
+    pub focus: PaneFocus,
+    pub chat_history: Vec<String>,
+    pub input: String,
+    pub ledger: LivingLedger,
+    pub probe_badges: BTreeMap<String, String>,
+    pub executor_feed: Vec<String>,
+    pub meter_line: String,
+    pub should_quit: bool,
+}
+
+impl AppState {
+    pub fn from_config(config: &MochiConfig) -> Self {
+        let ledger = LivingLedger::load(config.ledger_path()).unwrap_or_default();
+        let meter = ResourceMeter::new(config.max_executor_turns, 1_000_000);
+        let mut chat_history = vec![
+            "Mochi v1 ready. High-level Orchestrator chat (zero jargon).".to_string(),
+            format!(
+                "Models (:free): Orch={} | Exec={}",
+                config.orchestrator_model, config.executor_model
+            ),
+        ];
+        if !ledger.project_goal.is_empty() {
+            chat_history.push(format!("Loaded goal: {}", ledger.project_goal));
+        }
+        Self {
+            focus: PaneFocus::Chat,
+            chat_history,
+            input: String::new(),
+            ledger,
+            probe_badges: BTreeMap::new(),
+            executor_feed: vec![
+                "Waiting for Executor actions (run `mochi run --task ...` for headless runs)."
+                    .to_string(),
+            ],
+            meter_line: meter.format(),
+            should_quit: false,
+        }
+    }
+
+    pub fn push_executor_event(&mut self, event: &ExecutorEvent) {
+        let line = match event {
+            ExecutorEvent::TurnStarted { turn, meter } => {
+                self.meter_line = meter.clone();
+                format!("Turn {turn} started")
+            }
+            ExecutorEvent::BashExecuted {
+                command,
+                exit_code,
+                timed_out,
+            } => format!("bash `{command}` -> exit={exit_code:?} timed_out={timed_out}"),
+            ExecutorEvent::ProbeFinished {
+                probe_name,
+                passed,
+                cache_hits,
+            } => {
+                let badge = if *passed { "PASS" } else { "FAIL" };
+                self.probe_badges
+                    .insert(probe_name.clone(), badge.to_string());
+                format!("probe `{probe_name}` -> [{badge}] (cache_hits={cache_hits})")
+            }
+            ExecutorEvent::CircuitTripped {
+                probe_name,
+                request_id,
+                streak,
+            } => {
+                self.probe_badges
+                    .insert(probe_name.clone(), "APPEAL".to_string());
+                format!("circuit tripped on `{probe_name}/{request_id}` (streak={streak})")
+            }
+            ExecutorEvent::AppealResolved { summary } => format!("appeal: {summary}"),
+            ExecutorEvent::Compacted { count } => format!("context compacted (#{count})"),
+        };
+        self.executor_feed.push(line);
+        if self.executor_feed.len() > 200 {
+            let drain = self.executor_feed.len() - 200;
+            self.executor_feed.drain(..drain);
+        }
+    }
+
+    pub fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        if code == KeyCode::Esc
+            || (code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL))
+            || (code == KeyCode::Char('q') && self.focus != PaneFocus::Chat)
+        {
+            self.should_quit = true;
+            return;
+        }
+        match code {
+            KeyCode::Tab => self.focus = self.focus.next(),
+            KeyCode::Enter if self.focus == PaneFocus::Chat => {
+                let msg = self.input.trim().to_string();
+                if !msg.is_empty() {
+                    self.chat_history.push(format!("User: {msg}"));
+                    self.input.clear();
+                }
+            }
+            KeyCode::Backspace if self.focus == PaneFocus::Chat => {
+                self.input.pop();
+            }
+            KeyCode::Char(c) if self.focus == PaneFocus::Chat => {
+                self.input.push(c);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn render_ui(frame: &mut Frame<'_>, state: &AppState) {
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage(55),
+            Constraint::Min(7),
+            Constraint::Length(1),
+        ])
+        .split(frame.area());
+
+    let top = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(root[0]);
+
+    render_chat_pane(frame, top[0], state);
+    render_ledger_pane(frame, top[1], state);
+    render_executor_pane(frame, root[1], state);
+
+    let footer = Paragraph::new(Line::from(vec![
+        Span::styled(
+            format!(" {} ", state.meter_line),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" | Tab: focus | Enter: send | Esc/Ctrl+C: quit"),
+    ]));
+    frame.render_widget(footer, root[2]);
+}
+
+fn pane_border(focused: bool) -> Style {
+    if focused {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    }
+}
+
+fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(3)])
+        .split(area);
+
+    let items: Vec<ListItem<'_>> = state
+        .chat_history
+        .iter()
+        .map(|m| ListItem::new(Line::from(m.as_str())))
+        .collect();
+    let history = List::new(items).block(
+        Block::default()
+            .title(" 1. Orchestrator Chat ")
+            .borders(Borders::ALL)
+            .border_style(pane_border(state.focus == PaneFocus::Chat)),
+    );
+    frame.render_widget(history, chunks[0]);
+
+    let input = Paragraph::new(state.input.as_str())
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .title(" Message ")
+                .borders(Borders::ALL)
+                .border_style(pane_border(state.focus == PaneFocus::Chat)),
+        );
+    frame.render_widget(input, chunks[1]);
+}
+
+fn status_color(status: RequirementStatus) -> Color {
+    match status {
+        RequirementStatus::Pass => Color::Green,
+        RequirementStatus::Fail => Color::Red,
+        RequirementStatus::Appeal => Color::Yellow,
+        RequirementStatus::Escalated => Color::Magenta,
+        RequirementStatus::Pending => Color::Gray,
+    }
+}
+
+fn render_ledger_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let mut items = Vec::new();
+    if !state.ledger.project_goal.is_empty() {
+        items.push(ListItem::new(Line::from(Span::styled(
+            format!("Goal: {}", state.ledger.project_goal),
+            Style::default().add_modifier(Modifier::BOLD),
+        ))));
+    }
+    for req in &state.ledger.requirements {
+        items.push(ListItem::new(Line::from(vec![
+            Span::styled(
+                format!("[{}] ", req.status.badge()),
+                Style::default()
+                    .fg(status_color(req.status))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!("{}: {}", req.id, req.summary)),
+        ])));
+    }
+    for (probe, badge) in &state.probe_badges {
+        let color = match badge.as_str() {
+            "PASS" => Color::Green,
+            "FAIL" => Color::Red,
+            "APPEAL" => Color::Yellow,
+            _ => Color::Gray,
+        };
+        items.push(ListItem::new(Line::from(vec![
+            Span::styled(
+                format!("[{badge}] "),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!("Probe: {probe}")),
+        ])));
+    }
+    if items.is_empty() {
+        items.push(ListItem::new(Line::from("No requirements recorded yet.")));
+    }
+
+    let ledger = List::new(items).block(
+        Block::default()
+            .title(" 2. Living Spec Ledger & Probe Status ")
+            .borders(Borders::ALL)
+            .border_style(pane_border(state.focus == PaneFocus::Ledger)),
+    );
+    frame.render_widget(ledger, area);
+}
+
+fn render_executor_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let items: Vec<ListItem<'_>> = state
+        .executor_feed
+        .iter()
+        .map(|l| ListItem::new(Line::from(l.as_str())))
+        .collect();
+    let feed = List::new(items).block(
+        Block::default()
+            .title(" 3. Executor Feed ")
+            .borders(Borders::ALL)
+            .border_style(pane_border(state.focus == PaneFocus::Executor)),
+    );
+    frame.render_widget(feed, area);
+}
+
+struct TerminalGuard {
+    terminal: Terminal<CrosstermBackend<Stdout>>,
+}
+
+impl TerminalGuard {
+    fn init() -> Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        let backend = CrosstermBackend::new(stdout);
+        let terminal = Terminal::new(backend)?;
+        Ok(Self { terminal })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = self.terminal.show_cursor();
+    }
+}
+
+pub fn run_tui(config: MochiConfig) -> Result<()> {
+    let mut guard = TerminalGuard::init()?;
+    let mut state = AppState::from_config(&config);
+
+    while !state.should_quit {
+        guard.terminal.draw(|f| render_ui(f, &state))?;
+        if event::poll(Duration::from_millis(100))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            state.handle_key(key.code, key.modifiers);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::Requirement;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn tui_renders_three_panes_badges_and_resource_meter() -> Result<()> {
+        let mut state = AppState::from_config(&MochiConfig::for_workspace("."));
+        state.ledger.project_goal = "Minimal Habit Tracker".into();
+        state.ledger.upsert(Requirement {
+            id: "req-1".into(),
+            summary: "Daily check-off".into(),
+            rationale: "Core loop".into(),
+            context: "CLI".into(),
+            high_stake: true,
+            status: RequirementStatus::Pass,
+            probe_name: Some("habit_core".into()),
+        });
+        state.ledger.upsert(Requirement {
+            id: "req-2".into(),
+            summary: "Streak reset".into(),
+            rationale: "Edge case".into(),
+            context: "CLI".into(),
+            high_stake: false,
+            status: RequirementStatus::Appeal,
+            probe_name: None,
+        });
+        state.push_executor_event(&ExecutorEvent::TurnStarted {
+            turn: 2,
+            meter: "[Turn 2/20 | Context 1,024/1,000,000 (0.1%) | Cost $0.0000 | Time 0.4s]"
+                .into(),
+        });
+        state.push_executor_event(&ExecutorEvent::ProbeFinished {
+            probe_name: "habit_core".into(),
+            passed: false,
+            cache_hits: 1,
+        });
+
+        let backend = TestBackend::new(110, 28);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|f| render_ui(f, &state))?;
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+
+        assert!(rendered.contains("1. Orchestrator Chat"));
+        assert!(rendered.contains("2. Living Spec Ledger & Probe Status"));
+        assert!(rendered.contains("3. Executor Feed"));
+        assert!(rendered.contains("[PASS]"));
+        assert!(rendered.contains("[APPEAL]"));
+        assert!(rendered.contains("[FAIL]"));
+        assert!(rendered.contains("Cost $0.0000"));
+
+        state.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(state.focus, PaneFocus::Ledger);
+        state.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(state.should_quit);
+        Ok(())
+    }
+}

@@ -240,6 +240,8 @@ enum SpecifierVerdictJson {
     ProbeFixed {
         updated_spec_code: String,
         explanation: String,
+        #[serde(default)]
+        updated_check: Option<serde_json::Value>,
     },
     EscalateToUser {
         question: String,
@@ -283,9 +285,11 @@ impl SpecifierAdjudicator for Specifier {
             SpecifierVerdictJson::ProbeFixed {
                 updated_spec_code,
                 explanation,
+                updated_check,
             } => AppealResolution::ProbeFixed {
                 updated_spec_code,
                 explanation,
+                updated_check,
             },
             SpecifierVerdictJson::EscalateToUser {
                 question,

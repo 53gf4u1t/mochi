@@ -134,7 +134,7 @@ pub fn specifier_adjudicate_prompt(appeal: &Appeal, probe: &ProbeSpec) -> String
         "You are Mochi's Specifier adjudicating a 3-fail Circuit Breaker Appeal.\n\
          Decide whether the Probe itself is flawed (`probe_fixed`), the user requirement is contradictory/ambiguous (`escalate_to_user`), or the Probe is valid and the Executor must fix its code (`rejected_by_specifier`).\n\
          Reply ONLY with JSON:\n\
-         - {{\"resolution\": \"probe_fixed\", \"updated_spec_code\": string, \"explanation\": string}}\n\
+         - {{\"resolution\": \"probe_fixed\", \"updated_spec_code\": string, \"explanation\": string, \"updated_check\": optional check object}}\n\
          - {{\"resolution\": \"escalate_to_user\", \"question\": string, \"contradiction\": string}}\n\
          - {{\"resolution\": \"rejected_by_specifier\", \"guidance\": string}}\n\n\
          Probe: {}\nAppeal: {}",
