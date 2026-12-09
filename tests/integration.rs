@@ -22,7 +22,7 @@ impl Embedder for DeterministicEmbedder {
         4
     }
 
-    fn embed_batch(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         Ok(texts
             .iter()
             .map(|t| {
@@ -115,10 +115,10 @@ for line in sys.stdin:
 "#,
     )?;
 
-    let mut emb = DeterministicEmbedder;
+    let emb = DeterministicEmbedder;
     let mut store = RagStore::open(cfg.rag_db_path(), emb.dim())?;
     store.add_example(
-        &mut emb,
+        &emb,
         "Minimal linear habit layout",
         "PASS",
         "Crisp single-column layout",

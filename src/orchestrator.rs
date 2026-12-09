@@ -158,7 +158,7 @@ impl Orchestrator {
         answer: &str,
         rationale: &str,
         high_stake: bool,
-        rag: Option<(&mut RagStore, &mut dyn Embedder, &Path)>,
+        rag: Option<(&mut RagStore, &dyn Embedder, &Path)>,
     ) -> Result<()> {
         self.ledger.upsert(Requirement {
             id: req_id.to_string(),
@@ -376,7 +376,7 @@ mod tests {
                 .contains("ONLY a prediction, never ground truth")
         );
 
-        let mut emb = BasisEmbedder;
+        let emb = BasisEmbedder;
         let mut store = RagStore::open_in_memory(emb.dim())?;
         let jsonl = dir.path().join("clone_training.jsonl");
         orch.ingest_user_answer(
@@ -385,7 +385,7 @@ mod tests {
             "Minimal Linear-inspired web app",
             "Clean and crisp",
             true,
-            Some((&mut store, &mut emb, &jsonl)),
+            Some((&mut store, &emb, &jsonl)),
         )
         .await?;
 

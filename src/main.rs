@@ -10,7 +10,7 @@ use mochi::ledger::LivingLedger;
 use mochi::llm::{ChatMessage, LlmClient, OpenRouterClient};
 use mochi::orchestrator::Specifier;
 use mochi::probe::{CheckKind, ProbeRunner, ProbeSpec, SubjectiveEvaluator};
-use mochi::rag::{DEFAULT_EMBED_DIM, Embedder, FastEmbedder, RagStore};
+use mochi::rag::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, RagStore, default_model_cache_dir};
 use mochi::tui::run_tui;
 use std::fs;
 use std::path::PathBuf;
@@ -98,7 +98,7 @@ async fn run_probe_cmd(cfg: &MochiConfig, spec_path: &PathBuf) -> Result<()> {
         .any(|r| matches!(r.check, CheckKind::Subjective { .. }));
 
     let report = if needs_judge {
-        let embedder = FastEmbedder::try_new(cfg.workspace_dir.join(".fastembed_cache"))?;
+        let embedder = Qwen3Embedder::try_new(default_model_cache_dir(), DEFAULT_EMBED_DIM)?;
         let store = RagStore::open(cfg.rag_db_path(), embedder.dim())?;
         let persona = load_persona(&cfg.persona_path);
         let client = OptiqCloneClient::new(
@@ -120,7 +120,7 @@ async fn run_probe_cmd(cfg: &MochiConfig, spec_path: &PathBuf) -> Result<()> {
 }
 
 fn run_rag_cmd(cfg: &MochiConfig, action: RagCommands) -> Result<()> {
-    let mut embedder = FastEmbedder::try_new(cfg.workspace_dir.join(".fastembed_cache"))?;
+    let embedder = Qwen3Embedder::try_new(default_model_cache_dir(), DEFAULT_EMBED_DIM)?;
     let mut store = RagStore::open(cfg.rag_db_path(), DEFAULT_EMBED_DIM)?;
 
     match action {
@@ -130,7 +130,7 @@ fn run_rag_cmd(cfg: &MochiConfig, action: RagCommands) -> Result<()> {
             reasoning,
             source,
         } => {
-            let rowid = store.add_example(&mut embedder, &prompt, &verdict, &reasoning, &source)?;
+            let rowid = store.add_example(&embedder, &prompt, &verdict, &reasoning, &source)?;
             println!(
                 "Added RAG example #{} (total={}) -> {}",
                 rowid,
@@ -139,7 +139,7 @@ fn run_rag_cmd(cfg: &MochiConfig, action: RagCommands) -> Result<()> {
             );
         }
         RagCommands::Query { text, top_k } => {
-            let (confidence, hits) = store.confidence_score(&mut embedder, &text, top_k)?;
+            let (confidence, hits) = store.confidence_score(&embedder, &text, top_k)?;
             println!(
                 "Query: \"{text}\"\nConfidence: {confidence:.4} (threshold={:.2}, total_examples={})",
                 cfg.confidence_threshold,

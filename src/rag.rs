@@ -1,16 +1,23 @@
 use anyhow::{Context, Result, anyhow};
-use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
+use candle_core::Device;
+use fastembed::Qwen3TextEmbedding;
+use hf_hub::api::sync::ApiBuilder;
 use rusqlite::{Connection, ffi::sqlite3_auto_extension, params};
 use serde::{Deserialize, Serialize};
 use sqlite_vec::sqlite3_vec_init;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_EMBED_DIM: usize = 384;
+pub const DEFAULT_EMBED_DIM: usize = 256;
+pub const QWEN3_GGUF_REPO: &str = "Qwen/Qwen3-Embedding-0.6B-GGUF";
+pub const QWEN3_GGUF_FILE: &str = "Qwen3-Embedding-0.6B-Q8_0.gguf";
+pub const QWEN3_TOKENIZER_REPO: &str = "Qwen/Qwen3-Embedding-0.6B";
+const QUERY_INSTRUCT: &str =
+    "Given a user preference or taste rubric, retrieve previously verified user decisions on the same topic";
 const RELEVANT_NEIGHBOR_SIM: f32 = 0.55;
 static SQLITE_VEC_INIT: Once = Once::new();
 
@@ -19,6 +26,21 @@ pub fn register_sqlite_vec() {
         #[allow(clippy::missing_transmute_annotations)]
         sqlite3_auto_extension(Some(std::mem::transmute(sqlite3_vec_init as *const ())));
     });
+}
+
+/// Returns the shared local model cache directory (`$XDG_CACHE_HOME/mochi/models` or `$HOME/.cache/mochi/models`).
+pub fn default_model_cache_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("mochi").join("models");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".cache").join("mochi").join("models");
+    }
+    PathBuf::from(".mochi/models")
 }
 
 /// Zero-copy little-endian `f32` slice view for `sqlite-vec`.
@@ -37,49 +59,80 @@ pub fn f32_slice_as_bytes(vec: &[f32]) -> Cow<'_, [u8]> {
     }
 }
 
-pub trait Embedder: Send {
+pub trait Embedder: Send + Sync {
     fn dim(&self) -> usize;
-    fn embed_batch(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+    fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
 
-    fn embed_one(&mut self, text: &str) -> Result<Vec<f32>> {
-        let mut out = self.embed_batch(&[text.to_string()])?;
+    fn embed_document(&self, doc: &str) -> Result<Vec<f32>> {
+        let mut out = self.embed_batch(&[doc.to_string()])?;
         out.pop()
             .ok_or_else(|| anyhow!("embedder returned empty output"))
     }
-}
 
-pub struct FastEmbedder {
-    model: TextEmbedding,
-    dim: usize,
-}
-
-impl FastEmbedder {
-    pub fn try_new(cache_dir: impl AsRef<Path>) -> Result<Self> {
-        let cache_dir = cache_dir.as_ref().to_path_buf();
-        fs::create_dir_all(&cache_dir)?;
-        let opts = TextInitOptions::new(EmbeddingModel::BGESmallENV15)
-            .with_cache_dir(cache_dir)
-            .with_show_download_progress(false);
-        let model = TextEmbedding::try_new(opts).context("initialize fastembed BGESmallENV15")?;
-        Ok(Self {
-            model,
-            dim: DEFAULT_EMBED_DIM,
-        })
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        self.embed_document(query)
     }
 }
 
-impl Embedder for FastEmbedder {
+/// SOTA local embedder backed by quantized `Qwen3-Embedding-0.6B-Q8_0` with
+/// Matryoshka dimension truncation (256-dim default) and asymmetric query instructions.
+pub struct Qwen3Embedder {
+    model: Qwen3TextEmbedding,
+    dim: usize,
+}
+
+impl Qwen3Embedder {
+    pub fn try_new(cache_dir: impl AsRef<Path>, output_dim: usize) -> Result<Self> {
+        let cache_dir = cache_dir.as_ref().to_path_buf();
+        fs::create_dir_all(&cache_dir)?;
+        let api = ApiBuilder::new()
+            .with_cache_dir(cache_dir)
+            .with_progress(false)
+            .build()
+            .context("initialize hf-hub API client")?;
+
+        let gguf_path = api
+            .model(QWEN3_GGUF_REPO.to_string())
+            .get(QWEN3_GGUF_FILE)
+            .with_context(|| format!("fetch {QWEN3_GGUF_REPO}/{QWEN3_GGUF_FILE}"))?;
+        let tok_path = api
+            .model(QWEN3_TOKENIZER_REPO.to_string())
+            .get("tokenizer.json")
+            .with_context(|| format!("fetch {QWEN3_TOKENIZER_REPO}/tokenizer.json"))?;
+
+        let model = Qwen3TextEmbedding::from_gguf(&gguf_path, &tok_path, &Device::Cpu, 512)
+            .context("load Qwen3-Embedding-0.6B-Q8_0 GGUF")?
+            .with_output_dim(output_dim)
+            .with_context(|| format!("set Matryoshka output_dim={output_dim}"))?;
+
+        Ok(Self {
+            model,
+            dim: output_dim,
+        })
+    }
+
+    pub fn format_query_instruction(query: &str) -> String {
+        format!("Instruct: {QUERY_INSTRUCT}\nQuery:{query}")
+    }
+}
+
+impl Embedder for Qwen3Embedder {
     fn dim(&self) -> usize {
         self.dim
     }
 
-    fn embed_batch(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
         self.model
-            .embed(texts, None)
-            .context("fastembed embed_batch")
+            .embed(texts)
+            .context("Qwen3TextEmbedding embed_batch")
+    }
+
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        let formatted = Self::format_query_instruction(query);
+        self.embed_document(&formatted)
     }
 }
 
@@ -115,7 +168,7 @@ impl RagStore {
         let conn =
             Connection::open(path).with_context(|| format!("open rag db {}", path.display()))?;
         let store = Self { conn, dim };
-        store.init_schema()?;
+        store.init_schema(true)?;
         Ok(store)
     }
 
@@ -123,13 +176,21 @@ impl RagStore {
         register_sqlite_vec();
         let conn = Connection::open_in_memory()?;
         let store = Self { conn, dim };
-        store.init_schema()?;
+        store.init_schema(false)?;
         Ok(store)
     }
 
-    fn init_schema(&self) -> Result<()> {
+    fn init_schema(&self, persistent: bool) -> Result<()> {
+        let wal = if persistent {
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+        } else {
+            ""
+        };
         self.conn.execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS clone_examples (
+            "{wal}
+            PRAGMA temp_store=MEMORY;
+            PRAGMA cache_size=-2000;
+            CREATE TABLE IF NOT EXISTS clone_examples (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 prompt TEXT NOT NULL,
                 verdict TEXT NOT NULL,
@@ -147,13 +208,13 @@ impl RagStore {
 
     pub fn add_example(
         &mut self,
-        embedder: &mut dyn Embedder,
+        embedder: &dyn Embedder,
         prompt: &str,
         verdict: &str,
         reasoning: &str,
         source: &str,
     ) -> Result<i64> {
-        let vec = embedder.embed_one(prompt)?;
+        let vec = embedder.embed_document(prompt)?;
         if vec.len() != self.dim {
             return Err(anyhow!(
                 "embedding dim mismatch: expected {}, got {}",
@@ -183,7 +244,7 @@ impl RagStore {
 
     pub fn search(
         &self,
-        embedder: &mut dyn Embedder,
+        embedder: &dyn Embedder,
         query: &str,
         top_k: usize,
     ) -> Result<Vec<SimilarExample>> {
@@ -191,7 +252,7 @@ impl RagStore {
         if top_k == 0 || total == 0 {
             return Ok(Vec::new());
         }
-        let vec = embedder.embed_one(query)?;
+        let vec = embedder.embed_query(query)?;
         if vec.len() != self.dim {
             return Err(anyhow!(
                 "query embedding dim mismatch: expected {}, got {}",
@@ -241,11 +302,9 @@ impl RagStore {
     }
 
     /// Relevance-filtered, verdict-agreement-weighted RAG confidence in `[0.0, 1.0]`.
-    /// Unrelated distant neighbors do not penalize a single strong match, while conflicting
-    /// historical verdicts within the relevant neighborhood reduce confidence to force escalation.
     pub fn confidence_score(
         &self,
-        embedder: &mut dyn Embedder,
+        embedder: &dyn Embedder,
         query: &str,
         top_k: usize,
     ) -> Result<(f32, Vec<SimilarExample>)> {
@@ -307,7 +366,7 @@ pub(crate) mod tests {
             4
         }
 
-        fn embed_batch(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
             Ok(texts
                 .iter()
                 .map(|t| {
@@ -336,20 +395,20 @@ pub(crate) mod tests {
     fn sqlite_vec_cosine_similarity_and_persistence() -> Result<()> {
         let dir = tempdir()?;
         let db_path = dir.path().join("rag.db");
-        let mut emb = BasisEmbedder;
+        let emb = BasisEmbedder;
 
         {
             let mut store = RagStore::open(&db_path, emb.dim())?;
             assert_eq!(store.count()?, 0);
             store.add_example(
-                &mut emb,
+                &emb,
                 "Clean minimal linear-style color palette",
                 "PASS",
                 "Matches Linear restraint",
                 "seed",
             )?;
             store.add_example(
-                &mut emb,
+                &emb,
                 "Persist habits in sqlite database",
                 "PASS",
                 "Survives refresh",
@@ -359,13 +418,11 @@ pub(crate) mod tests {
         }
 
         let store = RagStore::open(&db_path, emb.dim())?;
-        // Single strong match must NOT be dragged down by unrelated database example in top_k=3.
-        let (high_conf, hits) =
-            store.confidence_score(&mut emb, "Minimal linear color theme", 3)?;
+        let (high_conf, hits) = store.confidence_score(&emb, "Minimal linear color theme", 3)?;
         assert!(high_conf >= 0.90, "expected >=0.90, got {high_conf}");
         assert_eq!(hits[0].example.verdict, "PASS");
 
-        let (low_conf, _) = store.confidence_score(&mut emb, "Rounded corner radius 6px", 3)?;
+        let (low_conf, _) = store.confidence_score(&emb, "Rounded corner radius 6px", 3)?;
         assert!(
             low_conf < 0.1,
             "expected <0.1 for orthogonal topic, got {low_conf}"
@@ -375,24 +432,24 @@ pub(crate) mod tests {
 
     #[test]
     fn conflicting_verdicts_lower_confidence_to_force_escalation() -> Result<()> {
-        let mut emb = BasisEmbedder;
+        let emb = BasisEmbedder;
         let mut store = RagStore::open_in_memory(emb.dim())?;
         store.add_example(
-            &mut emb,
+            &emb,
             "Require authentication login screen",
             "PASS",
             "Cloud sync needs login",
             "seed",
         )?;
         store.add_example(
-            &mut emb,
+            &emb,
             "Require authentication password screen",
             "FAIL",
             "Local-first mode rejects login",
             "escalation_verdict",
         )?;
 
-        let (conf, hits) = store.confidence_score(&mut emb, "Authentication login flow", 3)?;
+        let (conf, hits) = store.confidence_score(&emb, "Authentication login flow", 3)?;
         assert_eq!(hits.len(), 2);
         assert!(
             conf < 0.75,
@@ -402,35 +459,45 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "downloads/runs local ONNX BGESmallENV15 model (~33MB)"]
+    #[ignore = "downloads/runs local Qwen3-Embedding-0.6B-Q8_0 (256-dim MRL) into user model cache"]
     fn test_real_fastembed_sqlite_vec_semantic() -> Result<()> {
-        let dir = tempdir()?;
-        let mut emb = FastEmbedder::try_new(dir.path().join(".fastembed_cache"))?;
-        let mut store = RagStore::open_in_memory(emb.dim())?;
+        let t0 = std::time::Instant::now();
+        let emb = Qwen3Embedder::try_new(default_model_cache_dir(), DEFAULT_EMBED_DIM)?;
+        let load_ms = t0.elapsed().as_millis();
 
+        let mut store = RagStore::open_in_memory(emb.dim())?;
         store.add_example(
-            &mut emb,
+            &emb,
             "Clean minimal design akin to Linear, crisp and uncluttered layout",
             "PASS",
             "User explicitly prefers Linear-inspired minimalism",
             "seed",
         )?;
 
+        let q0 = std::time::Instant::now();
         let (near_score, _) = store.confidence_score(
-            &mut emb,
+            &emb,
             "Minimalist crisp UI inspired by Linear without visual clutter",
             1,
         )?;
+        let query_ms = q0.elapsed().as_millis();
+        let (subtle_diff, _) = store.confidence_score(&emb, "Rounded button corner radius 6px", 1)?;
         let (far_score, _) = store.confidence_score(
-            &mut emb,
+            &emb,
             "Kubernetes helm chart ingress TLS certificate rotation",
             1,
         )?;
 
-        println!("REAL_FASTEMBED_SCORES near={near_score:.4} far={far_score:.4}");
+        println!(
+            "REAL_QWEN3_MRL256_SCORES load_ms={load_ms} query_ms={query_ms} near={near_score:.4} subtle_diff={subtle_diff:.4} far={far_score:.4}"
+        );
         assert!(
-            near_score > far_score + 0.15,
-            "expected semantic paraphrase ({near_score}) >> unrelated ({far_score})"
+            near_score > subtle_diff + 0.10,
+            "expected paraphrase ({near_score}) > subtle UI detail ({subtle_diff})"
+        );
+        assert!(
+            near_score > far_score + 0.25,
+            "expected paraphrase ({near_score}) >> unrelated ({far_score})"
         );
         Ok(())
     }

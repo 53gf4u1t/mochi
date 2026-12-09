@@ -181,9 +181,8 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
         };
 
         let (confidence, nearest) = {
-            let mut inner = self.rag.lock().await;
-            let RagInner { store, embedder } = &mut *inner;
-            store.confidence_score(embedder, &query, 3)?
+            let inner = self.rag.lock().await;
+            inner.store.confidence_score(&inner.embedder, &query, 3)?
         };
 
         let few_shot = format_rag_few_shot(&nearest);
@@ -390,10 +389,10 @@ mod tests {
     #[tokio::test]
     async fn confidence_gate_routes_trusted_low_stake_and_escalations_with_feedback() -> Result<()> {
         let dir = tempdir()?;
-        let mut emb = BasisEmbedder;
+        let emb = BasisEmbedder;
         let mut store = RagStore::open_in_memory(emb.dim())?;
         store.add_example(
-            &mut emb,
+            &emb,
             "Linear minimal color palette",
             "PASS",
             "Crisp low-contrast surface",
