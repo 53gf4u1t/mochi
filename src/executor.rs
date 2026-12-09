@@ -1,5 +1,8 @@
 use crate::cache::SpecCache;
-use crate::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, ElaborationRequest, SpecifierAdjudicator};
+use crate::circuit::{
+    Appeal, AppealResolution, CircuitBreaker, CircuitState, ElaborationRequest,
+    SpecifierAdjudicator,
+};
 use crate::config::{MochiConfig, load_persona};
 use crate::llm::{ChatMessage, LlmClient, ResourceMeter, Role};
 use crate::probe::{ProbeReport, ProbeRunner, ProbeSpec, SubjectiveEvaluator};
@@ -11,21 +14,53 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 const BASH_HEAD_BYTES: usize = 4 * 1024;
 const BASH_TAIL_BYTES: usize = 8 * 1024;
+const SOFT_PRUNE_THRESHOLD: usize = 400;
+const MAX_BATCH_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BashToolResult {
     pub command: String,
-    pub timeout_sec: u64,
+    pub timeout_ms: u64,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub stdout: String,
     pub stderr: String,
     pub elapsed_ms: u128,
+}
+
+impl BashToolResult {
+    pub fn format_compact(&self) -> String {
+        let mut out = if self.timed_out {
+            format!("BASH TIMEOUT ({}ms)", self.elapsed_ms)
+        } else {
+            format!(
+                "BASH exit={} ({}ms)",
+                self.exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                self.elapsed_ms
+            )
+        };
+        let sout = self.stdout.trim_end();
+        let serr = self.stderr.trim_end();
+        if !sout.is_empty() {
+            out.push_str("\nOUT:\n");
+            out.push_str(sout);
+        }
+        if !serr.is_empty() {
+            out.push_str("\nERR:\n");
+            out.push_str(serr);
+        }
+        out
+    }
 }
 
 /// Truncates large command output safely on UTF-8 char boundaries while keeping head + tail.
@@ -52,14 +87,14 @@ pub fn truncate_head_tail(input: &str, head_bytes: usize, tail_bytes: usize) -> 
     )
 }
 
-/// Executes a raw Freehand bash command in `workspace` with model-chosen bounded timeout.
-pub async fn run_bash(
+/// Executes a raw Freehand bash command in `workspace` with millisecond-precision bounded timeout.
+pub async fn run_bash_ms(
     workspace: impl AsRef<Path>,
     command: &str,
-    timeout_sec: u64,
+    timeout_ms: u64,
     max_timeout_sec: u64,
 ) -> Result<BashToolResult> {
-    let clamped_timeout = timeout_sec.clamp(1, max_timeout_sec.max(1));
+    let clamped_ms = timeout_ms.clamp(50, max_timeout_sec.max(1).saturating_mul(1000));
     let started = Instant::now();
 
     let child = Command::new("bash")
@@ -73,17 +108,12 @@ pub async fn run_bash(
         .spawn()
         .with_context(|| format!("spawn bash command in {}", workspace.as_ref().display()))?;
 
-    match tokio::time::timeout(
-        Duration::from_secs(clamped_timeout),
-        child.wait_with_output(),
-    )
-    .await
-    {
+    match tokio::time::timeout(Duration::from_millis(clamped_ms), child.wait_with_output()).await {
         Ok(res) => {
             let output = res?;
             Ok(BashToolResult {
                 command: command.to_string(),
-                timeout_sec: clamped_timeout,
+                timeout_ms: clamped_ms,
                 exit_code: output.status.code(),
                 timed_out: false,
                 stdout: truncate_head_tail(
@@ -101,14 +131,36 @@ pub async fn run_bash(
         }
         Err(_) => Ok(BashToolResult {
             command: command.to_string(),
-            timeout_sec: clamped_timeout,
+            timeout_ms: clamped_ms,
             exit_code: None,
             timed_out: true,
             stdout: String::new(),
-            stderr: format!("command timed out after {clamped_timeout}s and was killed"),
+            stderr: format!("command timed out after {clamped_ms}ms and was killed"),
             elapsed_ms: started.elapsed().as_millis(),
         }),
     }
+}
+
+pub async fn run_bash(
+    workspace: impl AsRef<Path>,
+    command: &str,
+    timeout_sec: u64,
+    max_timeout_sec: u64,
+) -> Result<BashToolResult> {
+    run_bash_ms(
+        workspace,
+        command,
+        timeout_sec.saturating_mul(1000),
+        max_timeout_sec,
+    )
+    .await
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BashBatchCmd {
+    pub command: String,
+    #[serde(default = "default_cmd_timeout")]
+    pub timeout_sec: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -118,6 +170,9 @@ pub enum ExecutorAction {
         command: String,
         #[serde(default = "default_cmd_timeout")]
         timeout_sec: u64,
+    },
+    BashBatch {
+        commands: Vec<BashBatchCmd>,
     },
     RunProbes,
     SubmitAppeal {
@@ -147,6 +202,7 @@ pub struct Transcript {
     pub messages: Vec<ChatMessage>,
     path: Option<PathBuf>,
     pub compactions: usize,
+    pub soft_pruned: usize,
 }
 
 impl Transcript {
@@ -155,6 +211,7 @@ impl Transcript {
             messages: Vec::new(),
             path,
             compactions: 0,
+            soft_pruned: 0,
         };
         t.push(ChatMessage::system(system_prompt))?;
         Ok(t)
@@ -179,31 +236,82 @@ impl Transcript {
             .sum()
     }
 
-    /// Mandatory compaction: prunes older middle turns when context approaches limit,
-    /// preserving the system prompt and the most recent 4 turns.
+    /// Stage 1 smart pruning: continuously collapses noisy stale `BASH` observations older
+    /// than the most recent 4 messages so context stays tiny without waiting for compaction.
+    pub fn soft_prune_old_bash(&mut self) -> usize {
+        if self.messages.len() <= 6 {
+            return 0;
+        }
+        let cutoff = self.messages.len() - 4;
+        let mut count = 0;
+        for msg in &mut self.messages[2..cutoff] {
+            if msg.role == Role::User
+                && (msg.content.starts_with("BASH ") || msg.content.starts_with("BATCH "))
+                && msg.content.len() > SOFT_PRUNE_THRESHOLD
+            {
+                let first_line = msg.content.lines().next().unwrap_or("BASH");
+                let meter_line = msg
+                    .content
+                    .lines()
+                    .rfind(|l| l.starts_with("[Turn "))
+                    .unwrap_or("");
+                let bytes = msg.content.len();
+                msg.content = if meter_line.is_empty() {
+                    format!("[pruned {first_line}, {bytes}B]")
+                } else {
+                    format!("[pruned {first_line}, {bytes}B]\n{meter_line}")
+                };
+                count += 1;
+            }
+        }
+        self.soft_pruned += count;
+        count
+    }
+
+    /// Stage 2 priority-aware compaction: preserves System `[0]`, Goal `[1]`, the **latest**
+    /// Probe Report, Appeal/Elaboration rulings, and the last 4 turns while summarizing older noise.
     pub fn maybe_compact(&mut self, context_limit: usize, threshold_ratio: f32) -> bool {
+        self.soft_prune_old_bash();
         let limit = ((context_limit as f32) * threshold_ratio).max(1.0) as usize;
         if self.estimated_tokens() < limit || self.messages.len() <= 6 {
             return false;
         }
-        let system = self.messages[0].clone();
-        let keep_tail_start = self.messages.len().saturating_sub(4);
-        let middle = &self.messages[1..keep_tail_start];
-        let mut digest = String::from("[COMPACTED HISTORY]\n");
-        for m in middle {
-            let role = match m.role {
-                Role::System => "sys",
-                Role::User => "obs",
-                Role::Assistant => "act",
-            };
-            let snippet: String = m.content.chars().take(120).collect();
-            digest.push_str(&format!("- {role}: {snippet}\n"));
+
+        let tail_start = self.messages.len().saturating_sub(4);
+        let latest_probe_idx = self.messages[2..tail_start]
+            .iter()
+            .rposition(|m| m.role == Role::User && m.content.starts_with("Probe '"))
+            .map(|rel| rel + 2);
+
+        let mut kept = Vec::with_capacity(self.messages.len());
+        kept.push(self.messages[0].clone()); // System prompt
+        if self.messages.len() > 1 {
+            kept.push(self.messages[1].clone()); // Initial goal
         }
-        let tail = self.messages[keep_tail_start..].to_vec();
-        self.messages.clear();
-        self.messages.push(system);
-        self.messages.push(ChatMessage::user(digest));
-        self.messages.extend(tail);
+
+        let mut digest = String::from("[COMPACTED HISTORY]\n");
+        let mut important_middle = Vec::new();
+        for (idx, m) in self.messages.iter().enumerate().take(tail_start).skip(2) {
+            let is_latest_probe = Some(idx) == latest_probe_idx;
+            let is_ruling = m.role == Role::User
+                && (m.content.starts_with("Appeal ") || m.content.starts_with("Specifier "));
+            if is_latest_probe || is_ruling {
+                important_middle.push(m.clone());
+            } else {
+                let role = match m.role {
+                    Role::System => "sys",
+                    Role::User => "obs",
+                    Role::Assistant => "act",
+                };
+                let snippet: String = m.content.chars().take(100).collect();
+                digest.push_str(&format!("- {role}: {snippet}\n"));
+            }
+        }
+
+        kept.push(ChatMessage::user(digest));
+        kept.extend(important_middle);
+        kept.extend(self.messages[tail_start..].iter().cloned());
+        self.messages = kept;
         self.compactions += 1;
         true
     }
@@ -267,7 +375,7 @@ pub struct ExecutorLoop<'a> {
     llm: &'a dyn LlmClient,
     probes: Vec<ProbeSpec>,
     readonly_probe_paths: Vec<PathBuf>,
-    evaluator: Option<&'a dyn SubjectiveEvaluator>,
+    evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
     specifier: &'a dyn SpecifierAdjudicator,
     context_limit: usize,
     compaction_ratio: f32,
@@ -278,7 +386,7 @@ impl<'a> ExecutorLoop<'a> {
         config: &'a MochiConfig,
         llm: &'a dyn LlmClient,
         probes: Vec<ProbeSpec>,
-        evaluator: Option<&'a dyn SubjectiveEvaluator>,
+        evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
         specifier: &'a dyn SpecifierAdjudicator,
     ) -> Self {
         Self {
@@ -311,11 +419,11 @@ impl<'a> ExecutorLoop<'a> {
     ) -> Result<ExecutorOutcome> {
         self.config.validate()?;
         let persona = load_persona(&self.config.persona_path);
-        let contracts = serde_json::to_string_pretty(&self.probes)?;
+        // Minified JSON cuts probe contract prompt overhead significantly vs pretty-printing.
+        let contracts = serde_json::to_string(&self.probes)?;
         let sys_prompt = executor_system_prompt(&persona, &contracts);
 
-        let mut transcript =
-            Transcript::new(sys_prompt, Some(self.config.transcript_path()))?;
+        let mut transcript = Transcript::new(sys_prompt, Some(self.config.transcript_path()))?;
         let mut meter = ResourceMeter::new(self.config.max_executor_turns, self.context_limit);
         meter.context_tokens = transcript.estimated_tokens();
         transcript.push(ChatMessage::user(format!(
@@ -386,10 +494,11 @@ impl<'a> ExecutorLoop<'a> {
                         exit_code: res.exit_code,
                         timed_out: res.timed_out,
                     });
-                    format!(
-                        "BASH exit={:?} timed_out={} elapsed={}ms\nSTDOUT:\n{}\nSTDERR:\n{}",
-                        res.exit_code, res.timed_out, res.elapsed_ms, res.stdout, res.stderr
-                    )
+                    res.format_compact()
+                }
+                ExecutorAction::BashBatch { commands } => {
+                    self.run_bash_batch(&commands, &baseline_hashes, on_event)
+                        .await?
                 }
                 ExecutorAction::RunProbes => {
                     self.execute_probes_turn(&runner, &mut cb, on_event).await?
@@ -473,17 +582,60 @@ impl<'a> ExecutorLoop<'a> {
         })
     }
 
+    async fn run_bash_batch(
+        &self,
+        commands: &[BashBatchCmd],
+        baseline_hashes: &HashMap<PathBuf, String>,
+        on_event: &mut dyn FnMut(ExecutorEvent),
+    ) -> Result<String> {
+        let sem = Arc::new(Semaphore::new(MAX_BATCH_CONCURRENCY));
+        let mut set: JoinSet<(usize, Result<BashToolResult>)> = JoinSet::new();
+        for (idx, cmd) in commands.iter().take(MAX_BATCH_CONCURRENCY).enumerate() {
+            let ws = self.config.workspace_dir.clone();
+            let command = cmd.command.clone();
+            let timeout_sec = cmd.timeout_sec;
+            let max_t = self.config.max_timeout_sec;
+            let permit_sem = Arc::clone(&sem);
+            set.spawn(async move {
+                let _permit = permit_sem.acquire_owned().await.expect("semaphore open");
+                let res = run_bash(&ws, &command, timeout_sec, max_t).await;
+                (idx, res)
+            });
+        }
+
+        let mut ordered: Vec<Option<BashToolResult>> =
+            vec![None; commands.len().min(MAX_BATCH_CONCURRENCY)];
+        while let Some(joined) = set.join_next().await {
+            let (idx, res) = joined.context("bash_batch task panicked")?;
+            ordered[idx] = Some(res?);
+        }
+        verify_probe_hashes(baseline_hashes)?;
+
+        let mut out = format!("BATCH ({} cmds)", ordered.len());
+        for (idx, r) in ordered.into_iter().flatten().enumerate() {
+            on_event(ExecutorEvent::BashExecuted {
+                command: r.command.clone(),
+                exit_code: r.exit_code,
+                timed_out: r.timed_out,
+            });
+            out.push_str(&format!("\n#{idx} {}", r.format_compact()));
+        }
+        Ok(out)
+    }
+
     async fn execute_probes_turn(
         &self,
         runner: &ProbeRunner,
         cb: &mut CircuitBreaker,
         on_event: &mut dyn FnMut(ExecutorEvent),
     ) -> Result<String> {
+        let reports: Vec<ProbeReport> = runner
+            .run_many(&self.probes, self.evaluator.clone(), MAX_BATCH_CONCURRENCY)
+            .await?;
         let mut all_text = String::new();
         let mut tripped_msgs = Vec::new();
 
-        for spec in &self.probes {
-            let report: ProbeReport = runner.run(spec, self.evaluator).await?;
+        for report in reports {
             on_event(ExecutorEvent::ProbeFinished {
                 probe_name: report.probe_name.clone(),
                 passed: report.all_passed(),
@@ -493,9 +645,12 @@ impl<'a> ExecutorLoop<'a> {
 
             for outcome in &report.outcomes {
                 let passed = outcome.passed && !outcome.escalated && report.cleanup_ok;
-                if let CircuitState::Tripped { streak, history } =
-                    cb.record_outcome(&report.probe_name, &outcome.request_id, passed, &outcome.summary)
-                {
+                if let CircuitState::Tripped { streak, history } = cb.record_outcome(
+                    &report.probe_name,
+                    &outcome.request_id,
+                    passed,
+                    &outcome.summary,
+                ) {
                     on_event(ExecutorEvent::CircuitTripped {
                         probe_name: report.probe_name.clone(),
                         request_id: outcome.request_id.clone(),
@@ -573,37 +728,49 @@ mod tests {
 
     #[test]
     fn utf8_safe_head_tail_truncation() {
-        let s = "😀".repeat(40); // 160 bytes, 4-byte chars
+        let s = "😀".repeat(40);
         let truncated = truncate_head_tail(&s, 10, 10);
         assert!(truncated.contains("[truncated"));
         assert!(truncated.is_char_boundary(0));
     }
 
     #[tokio::test]
-    async fn run_bash_executes_and_enforces_timeout() -> Result<()> {
+    async fn run_bash_executes_and_enforces_subsecond_timeout() -> Result<()> {
         let dir = tempdir()?;
         let ok = run_bash(dir.path(), "echo hello_mochi", 5, 60).await?;
         assert!(!ok.timed_out);
         assert_eq!(ok.exit_code, Some(0));
         assert_eq!(ok.stdout.trim(), "hello_mochi");
 
-        let slow = run_bash(dir.path(), "sleep 5", 1, 60).await?;
+        let slow = run_bash_ms(dir.path(), "sleep 2", 150, 60).await?;
         assert!(slow.timed_out);
         assert!(slow.exit_code.is_none());
         Ok(())
     }
 
     #[test]
-    fn mandatory_compaction_shrinks_transcript_and_keeps_system_and_tail() -> Result<()> {
+    fn smart_two_stage_pruning_preserves_goal_latest_probe_and_rulings() -> Result<()> {
         let mut t = Transcript::new("SYSTEM_RULES", None)?;
-        for i in 0..10 {
-            t.push(ChatMessage::user(format!("turn-{i}: {}", "x".repeat(80))))?;
+        t.push(ChatMessage::user("Goal: Build habit CLI"))?;
+        t.push(ChatMessage::assistant("step1"))?;
+        t.push(ChatMessage::user(format!("BASH exit=0 (12ms)\nOUT:\n{}", "a".repeat(600))))?;
+        t.push(ChatMessage::user("Probe 'old' | all_passed=false\n  - [FAIL] r1: bad"))?;
+        t.push(ChatMessage::user("Appeal ACCEPTED (ProbeFixed): updated check"))?;
+        t.push(ChatMessage::user("Probe 'latest' | all_passed=true\n  - [PASS] r1: good"))?;
+        for i in 0..4 {
+            t.push(ChatMessage::user(format!("recent-{i}")))?;
         }
-        assert!(t.maybe_compact(200, 0.5));
-        assert_eq!(t.compactions, 1);
+
+        let before = t.estimated_tokens();
+        assert!(t.maybe_compact(120, 0.5));
+        let after = t.estimated_tokens();
+        assert!(after < before);
         assert_eq!(t.messages[0].content, "SYSTEM_RULES");
-        assert!(t.messages[1].content.contains("[COMPACTED HISTORY]"));
-        assert_eq!(t.messages.len(), 6); // system + digest + last 4
+        assert_eq!(t.messages[1].content, "Goal: Build habit CLI");
+        let joined: String = t.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("Probe 'latest'"));
+        assert!(joined.contains("Appeal ACCEPTED"));
+        assert!(!joined.contains(&"a".repeat(500)));
         Ok(())
     }
 
@@ -621,7 +788,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn executor_loop_runs_bash_recovers_json_and_handles_meter() -> Result<()> {
+    async fn executor_loop_supports_parallel_bash_batch_and_recovers_json() -> Result<()> {
         let dir = tempdir()?;
         let cfg = MochiConfig::for_workspace(dir.path());
         let adapter_script = r#"
@@ -643,6 +810,7 @@ for line in sys.stdin:
                 payload: Value::Null,
                 intermediate_cleanup: None,
                 timeout_sec: 5,
+                timeout_ms: None,
                 high_stake: false,
                 check: CheckKind::Deterministic {
                     rule: DeterministicRule::FieldEquals {
@@ -654,10 +822,10 @@ for line in sys.stdin:
         };
 
         let mock = MockLlmClient::new([
-            "not valid json oops", // tests self-healing parse retry
-            r#"{"action":"bash","command":"touch built.txt && echo ok","timeout_sec":5}"#,
+            "not valid json oops",
+            r#"{"action":"bash_batch","commands":[{"command":"touch a.txt","timeout_sec":5},{"command":"touch b.txt","timeout_sec":5}]}"#,
             r#"{"action":"run_probes"}"#,
-            r#"{"action":"done","summary":"Built deliverable and passed hello_probe"}"#,
+            r#"{"action":"done","summary":"Built deliverable via bash_batch and passed hello_probe"}"#,
         ]);
         let specifier = FixingSpecifier;
         let mut events = Vec::new();
@@ -667,10 +835,10 @@ for line in sys.stdin:
             .await?;
 
         assert!(matches!(outcome, ExecutorOutcome::Done { turns: 4, .. }));
-        assert!(dir.path().join("built.txt").exists());
+        assert!(dir.path().join("a.txt").exists());
+        assert!(dir.path().join("b.txt").exists());
         assert!(cfg.transcript_path().exists());
 
-        // Verify resource meter was injected into LLM prompts.
         let calls = mock.recorded_calls();
         assert!(calls[2].messages.last().unwrap().content.contains("[Turn "));
         assert!(

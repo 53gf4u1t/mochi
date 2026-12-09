@@ -1,4 +1,7 @@
-use crate::cache::{CacheEntry, CacheKeyInput, SpecCache, compute_hash, now_unix_secs};
+use crate::cache::{
+    CacheEntry, CacheKeyInput, SpecCache, canonicalize_json, compute_hash, normalize_spec_code,
+    now_unix_secs,
+};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -8,7 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 
 const STDERR_CAP_BYTES: usize = 8 * 1024;
 
@@ -53,8 +57,18 @@ pub struct ProbeRequest {
     #[serde(default = "default_probe_timeout")]
     pub timeout_sec: u64,
     #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
     pub high_stake: bool,
     pub check: CheckKind,
+}
+
+impl ProbeRequest {
+    fn effective_timeout_ms(&self) -> u64 {
+        self.timeout_ms
+            .unwrap_or_else(|| self.timeout_sec.saturating_mul(1000))
+            .max(50)
+    }
 }
 
 fn default_probe_timeout() -> u64 {
@@ -173,6 +187,7 @@ impl ProbeReport {
     }
 }
 
+#[derive(Clone)]
 pub struct ProbeRunner {
     cache: SpecCache,
 }
@@ -180,6 +195,44 @@ pub struct ProbeRunner {
 impl ProbeRunner {
     pub fn new(cache: SpecCache) -> Self {
         Self { cache }
+    }
+
+    /// Executes independent Probes concurrently (bounded by `max_concurrency`) and returns
+    /// reports in deterministic input order.
+    pub async fn run_many(
+        &self,
+        specs: &[ProbeSpec],
+        evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
+        max_concurrency: usize,
+    ) -> Result<Vec<ProbeReport>> {
+        if specs.len() <= 1 {
+            let mut out = Vec::with_capacity(specs.len());
+            for spec in specs {
+                out.push(self.run(spec, evaluator.as_deref()).await?);
+            }
+            return Ok(out);
+        }
+
+        let sem = Arc::new(Semaphore::new(max_concurrency.max(1)));
+        let mut set: JoinSet<(usize, Result<ProbeReport>)> = JoinSet::new();
+        for (idx, spec) in specs.iter().enumerate() {
+            let runner = self.clone();
+            let spec = spec.clone();
+            let eval = evaluator.clone();
+            let permit_sem = Arc::clone(&sem);
+            set.spawn(async move {
+                let _permit = permit_sem.acquire_owned().await.expect("semaphore open");
+                let res = runner.run(&spec, eval.as_deref()).await;
+                (idx, res)
+            });
+        }
+
+        let mut ordered: Vec<Option<ProbeReport>> = vec![None; specs.len()];
+        while let Some(joined) = set.join_next().await {
+            let (idx, res) = joined.context("probe task panicked")?;
+            ordered[idx] = Some(res?);
+        }
+        Ok(ordered.into_iter().flatten().collect())
     }
 
     pub async fn run(
@@ -239,10 +292,12 @@ impl ProbeRunner {
         let mut adapter_alive = true;
 
         for req in &spec.requests {
+            let timeout_ms = req.effective_timeout_ms();
             let outcome = match self
                 .execute_request(
                     &spec.resource_version,
                     req,
+                    timeout_ms,
                     &mut stdin,
                     &mut lines,
                     evaluator,
@@ -286,23 +341,19 @@ impl ProbeRunner {
                     scope: "intermediate",
                     payload: &cleanup.payload,
                 };
-                if let Err(err) = send_and_recv(
-                    &mut stdin,
-                    &mut lines,
-                    &cleanup_req,
-                    req.timeout_sec.max(1),
-                )
-                .await
-                .and_then(|(resp, _)| {
-                    if resp.ok {
-                        Ok(())
-                    } else {
-                        Err(anyhow!(
-                            "intermediate cleanup failed: {}",
-                            resp.error.unwrap_or_default()
-                        ))
-                    }
-                }) {
+                if let Err(err) = send_and_recv_ms(&mut stdin, &mut lines, &cleanup_req, timeout_ms)
+                    .await
+                    .and_then(|(resp, _)| {
+                        if resp.ok {
+                            Ok(())
+                        } else {
+                            Err(anyhow!(
+                                "intermediate cleanup failed: {}",
+                                resp.error.unwrap_or_default()
+                            ))
+                        }
+                    })
+                {
                     adapter_alive = false;
                     outcomes.push(RequestOutcome {
                         request_id: cleanup_id,
@@ -318,7 +369,6 @@ impl ProbeRunner {
             }
         }
 
-        // Always issue mandatory Adapter final cleanup if the process is still alive.
         let (cleanup_ok, cleanup_error) = if adapter_alive {
             let final_req = AdapterRequest {
                 op: "finalize",
@@ -327,7 +377,7 @@ impl ProbeRunner {
                 scope: "final",
                 payload: &Value::Null,
             };
-            match send_and_recv(&mut stdin, &mut lines, &final_req, 5).await {
+            match send_and_recv_ms(&mut stdin, &mut lines, &final_req, 5_000).await {
                 Ok((resp, _)) if resp.ok => (true, None),
                 Ok((resp, _)) => (
                     false,
@@ -354,7 +404,9 @@ impl ProbeRunner {
         };
 
         drop(stdin);
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        if adapter_alive {
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+        }
         let _ = child.kill().await;
         if let Some(t) = stderr_task {
             t.abort();
@@ -373,6 +425,7 @@ impl ProbeRunner {
         &self,
         resource_version: &str,
         req: &ProbeRequest,
+        timeout_ms: u64,
         stdin: &mut ChildStdin,
         lines: &mut Lines<BufReader<ChildStdout>>,
         evaluator: Option<&dyn SubjectiveEvaluator>,
@@ -384,19 +437,28 @@ impl ProbeRunner {
             scope: "request",
             payload: &req.payload,
         };
-        let (resp, stdin_line, stdout_line) =
-            send_and_recv_raw(stdin, lines, &wire, req.timeout_sec.max(1)).await?;
+        let (resp, _stdin_line, stdout_line) =
+            send_and_recv_raw(stdin, lines, &wire, timeout_ms).await?;
 
-        let meta = format!(
+        // Canonical semantic hash: independent of JSON key ordering, whitespace in spec_code, or wire ID.
+        let norm_code = normalize_spec_code(&req.spec_code);
+        let canon_stdin = format!("{}|{}", req.action, canonicalize_json(&req.payload));
+        let canon_stdout = format!(
+            "ok={}|out={}|err={}",
+            resp.ok,
+            canonicalize_json(&resp.output),
+            resp.error.as_deref().unwrap_or("")
+        );
+        let canon_meta = format!(
             "rv={};resp_meta={}",
             resource_version,
-            serde_json::to_string(&resp.metadata).unwrap_or_default()
+            canonicalize_json(&resp.metadata)
         );
         let key_hash = compute_hash(&CacheKeyInput {
-            probe_code: &req.spec_code,
-            stdin: &stdin_line,
-            stdout: &stdout_line,
-            metadata: &meta,
+            probe_code: &norm_code,
+            stdin: &canon_stdin,
+            stdout: &canon_stdout,
+            metadata: &canon_meta,
         });
 
         if let Some(hit) = self.cache.get(&key_hash)? {
@@ -446,7 +508,6 @@ impl ProbeRunner {
             }
         };
 
-        // Do not cache escalated verdicts until resolved by user input.
         if !escalated {
             self.cache.put(&CacheEntry {
                 key_hash,
@@ -473,13 +534,13 @@ async fn snapshot_stderr(buf: &Arc<Mutex<String>>) -> String {
     buf.lock().await.trim().to_string()
 }
 
-async fn send_and_recv(
+async fn send_and_recv_ms(
     stdin: &mut ChildStdin,
     lines: &mut Lines<BufReader<ChildStdout>>,
     req: &AdapterRequest<'_>,
-    timeout_sec: u64,
+    timeout_ms: u64,
 ) -> Result<(AdapterResponse, String)> {
-    let (resp, _, raw_out) = send_and_recv_raw(stdin, lines, req, timeout_sec).await?;
+    let (resp, _, raw_out) = send_and_recv_raw(stdin, lines, req, timeout_ms).await?;
     Ok((resp, raw_out))
 }
 
@@ -487,21 +548,22 @@ async fn send_and_recv_raw(
     stdin: &mut ChildStdin,
     lines: &mut Lines<BufReader<ChildStdout>>,
     req: &AdapterRequest<'_>,
-    timeout_sec: u64,
+    timeout_ms: u64,
 ) -> Result<(AdapterResponse, String, String)> {
     let mut stdin_line = serde_json::to_string(req)?;
     let write_payload = format!("{stdin_line}\n");
-    tokio::time::timeout(Duration::from_secs(timeout_sec), async {
+    let wait = Duration::from_millis(timeout_ms);
+    tokio::time::timeout(wait, async {
         stdin.write_all(write_payload.as_bytes()).await?;
         stdin.flush().await?;
         Ok::<(), anyhow::Error>(())
     })
     .await
-    .map_err(|_| anyhow!("stdin write timed out after {timeout_sec}s"))??;
+    .map_err(|_| anyhow!("stdin write timed out after {timeout_ms}ms"))??;
 
-    let raw_out = tokio::time::timeout(Duration::from_secs(timeout_sec), lines.next_line())
+    let raw_out = tokio::time::timeout(wait, lines.next_line())
         .await
-        .map_err(|_| anyhow!("adapter response timed out after {timeout_sec}s"))??
+        .map_err(|_| anyhow!("adapter response timed out after {timeout_ms}ms"))??
         .ok_or_else(|| anyhow!("adapter closed stdout unexpectedly"))?;
 
     let resp: AdapterResponse = serde_json::from_str(&raw_out)
@@ -582,10 +644,23 @@ mod tests {
         }
     }
 
+    fn base_req(id: &str, action: &str, rule: DeterministicRule) -> ProbeRequest {
+        ProbeRequest {
+            id: id.into(),
+            spec_code: "ok".into(),
+            action: action.into(),
+            payload: Value::Null,
+            intermediate_cleanup: None,
+            timeout_sec: 5,
+            timeout_ms: None,
+            high_stake: false,
+            check: CheckKind::Deterministic { rule },
+        }
+    }
+
     fn python_adapter_script(
         fail_finalize: bool,
         hang_on_hang_action: bool,
-        noisy_stderr: bool,
         wrong_id: bool,
         fail_cleanup: bool,
     ) -> String {
@@ -600,9 +675,6 @@ for line in sys.stdin:
     req = json.loads(line)
     op = req.get("op")
     action = req.get("action")
-    if {noisy}:
-        sys.stderr.write(("NOISY_STDERR_LINE_" * 5) + "\n")
-        sys.stderr.flush()
     if op == "finalize":
         ok = {finalize_ok}
         print(json.dumps({{"id": req["id"], "ok": ok, "output": {{"cleaned": ok}}, "error": None if ok else "cleanup error", "metadata": {{}}}}), flush=True)
@@ -617,25 +689,22 @@ for line in sys.stdin:
         tasks.append(req["payload"]["task"])
         print(json.dumps({{"id": rid, "ok": True, "output": {{"tasks": list(tasks)}}, "metadata": {{}}}}), flush=True)
     elif action == "hang" and {hang}:
-        time.sleep(5)
-    elif action == "fail_me":
-        print(json.dumps({{"id": rid, "ok": False, "output": {{}}, "error": "boom", "metadata": {{}}}}), flush=True)
+        time.sleep(2)
     else:
         print(json.dumps({{"id": rid, "ok": True, "output": {{"tasks": list(tasks)}}, "metadata": {{}}}}), flush=True)
 "#,
             finalize_ok = if fail_finalize { "False" } else { "True" },
             hang = if hang_on_hang_action { "True" } else { "False" },
-            noisy = if noisy_stderr { "True" } else { "False" },
             wrong_id = if wrong_id { "True" } else { "False" },
             fail_cleanup = if fail_cleanup { "True" } else { "False" },
         )
     }
 
     #[tokio::test]
-    async fn stateful_probe_intermediate_cleanup_and_cache_hits() -> Result<()> {
+    async fn stateful_probe_intermediate_cleanup_and_canonical_cache_hits() -> Result<()> {
         let dir = tempdir()?;
         let runner = ProbeRunner::new(SpecCache::open(dir.path().join(".spec_cache"))?);
-        let script = python_adapter_script(false, false, false, false, false);
+        let script = python_adapter_script(false, false, false, false);
         let judge = CountingJudge {
             calls: AtomicUsize::new(0),
             escalate: false,
@@ -647,45 +716,41 @@ for line in sys.stdin:
             resource_version: "v1".into(),
             requests: vec![
                 ProbeRequest {
-                    id: "r1".into(),
                     spec_code: "assert tasks == ['task_a']".into(),
-                    action: "add_task".into(),
                     payload: serde_json::json!({"task": "task_a"}),
-                    intermediate_cleanup: None,
-                    timeout_sec: 5,
-                    high_stake: false,
-                    check: CheckKind::Deterministic {
-                        rule: DeterministicRule::FieldEquals {
+                    ..base_req(
+                        "r1",
+                        "add_task",
+                        DeterministicRule::FieldEquals {
                             pointer: "/tasks".into(),
                             expected: serde_json::json!(["task_a"]),
                         },
-                    },
+                    )
                 },
                 ProbeRequest {
-                    id: "r2".into(),
                     spec_code: "assert tasks == ['task_a', 'task_b']".into(),
-                    action: "add_task".into(),
                     payload: serde_json::json!({"task": "task_b"}),
                     intermediate_cleanup: Some(CleanupCommand {
                         action: "reset".into(),
                         payload: Value::Null,
                     }),
-                    timeout_sec: 5,
-                    high_stake: false,
-                    check: CheckKind::Deterministic {
-                        rule: DeterministicRule::FieldEquals {
+                    ..base_req(
+                        "r2",
+                        "add_task",
+                        DeterministicRule::FieldEquals {
                             pointer: "/tasks".into(),
                             expected: serde_json::json!(["task_a", "task_b"]),
                         },
-                    },
+                    )
                 },
                 ProbeRequest {
                     id: "r3_after_reset".into(),
-                    spec_code: "subjective check after reset".into(),
+                    spec_code: "subjective   check\nafter reset".into(),
                     action: "add_task".into(),
                     payload: serde_json::json!({"task": "fresh"}),
                     intermediate_cleanup: None,
                     timeout_sec: 5,
+                    timeout_ms: None,
                     high_stake: false,
                     check: CheckKind::Subjective {
                         rubric: "Only fresh task remains".into(),
@@ -700,6 +765,9 @@ for line in sys.stdin:
         assert_eq!(r1.cache_hits, 0);
         assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
 
+        // Whitespace change + request ID rename STILL hits canonical cache!
+        spec.requests[2].id = "r3_renamed".into();
+        spec.requests[2].spec_code = "subjective check after reset".into();
         let r2 = runner.run(&spec, Some(&judge)).await?;
         assert!(r2.all_passed());
         assert_eq!(r2.cache_hits, 3);
@@ -714,6 +782,46 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn run_many_executes_probes_in_parallel_and_preserves_order() -> Result<()> {
+        let dir = tempdir()?;
+        let runner = ProbeRunner::new(SpecCache::open(dir.path().join(".spec_cache"))?);
+        let script = r#"
+import json, sys, time
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("op") == "finalize":
+        print(json.dumps({"id": req["id"], "ok": True, "output": {}, "metadata": {}}), flush=True)
+        break
+    time.sleep(0.18)
+    print(json.dumps({"id": req["id"], "ok": True, "output": {"tag": req["payload"]["tag"]}, "metadata": {}}), flush=True)
+"#;
+        let specs: Vec<ProbeSpec> = (0..3)
+            .map(|i| ProbeSpec {
+                name: format!("p{i}"),
+                adapter_cmd: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
+                resource_version: "v1".into(),
+                requests: vec![ProbeRequest {
+                    payload: serde_json::json!({"tag": i}),
+                    ..base_req("r1", "ping", DeterministicRule::OkOnly)
+                }],
+            })
+            .collect();
+
+        let t0 = std::time::Instant::now();
+        let reports = runner.run_many(&specs, None, 3).await?;
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[0].probe_name, "p0");
+        assert_eq!(reports[1].probe_name, "p1");
+        assert_eq!(reports[2].probe_name, "p2");
+        assert!(
+            elapsed_ms < 500,
+            "expected parallel <500ms, got {elapsed_ms}ms"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn noisy_stderr_adapter_does_not_deadlock() -> Result<()> {
         let dir = tempdir()?;
         let runner = ProbeRunner::new(SpecCache::open(dir.path().join(".spec_cache"))?);
@@ -721,7 +829,6 @@ for line in sys.stdin:
 import json, sys
 for line in sys.stdin:
     req = json.loads(line)
-    # Dump >100KB to stderr to overflow default 64KB OS pipe buffer if not drained.
     sys.stderr.write("X" * 102400 + "\n")
     sys.stderr.flush()
     print(json.dumps({"id": req["id"], "ok": True, "output": {}, "metadata": {}}), flush=True)
@@ -732,18 +839,7 @@ for line in sys.stdin:
             name: "noisy".into(),
             adapter_cmd: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
             resource_version: "v1".into(),
-            requests: vec![ProbeRequest {
-                id: "r1".into(),
-                spec_code: "ok".into(),
-                action: "ping".into(),
-                payload: Value::Null,
-                intermediate_cleanup: None,
-                timeout_sec: 5,
-                high_stake: false,
-                check: CheckKind::Deterministic {
-                    rule: DeterministicRule::OkOnly,
-                },
-            }],
+            requests: vec![base_req("r1", "ping", DeterministicRule::OkOnly)],
         };
         let report = runner.run(&spec, None).await?;
         assert!(report.all_passed());
@@ -761,20 +857,12 @@ for line in sys.stdin:
                 "python3".into(),
                 "-u".into(),
                 "-c".into(),
-                python_adapter_script(false, false, false, true, false),
+                python_adapter_script(false, false, true, false),
             ],
             resource_version: "v1".into(),
             requests: vec![ProbeRequest {
-                id: "r1".into(),
-                spec_code: "ok".into(),
-                action: "add_task".into(),
                 payload: serde_json::json!({"task": "a"}),
-                intermediate_cleanup: None,
-                timeout_sec: 5,
-                high_stake: false,
-                check: CheckKind::Deterministic {
-                    rule: DeterministicRule::OkOnly,
-                },
+                ..base_req("r1", "add_task", DeterministicRule::OkOnly)
             }],
         };
         let bad_id_report = runner.run(&bad_id_spec, None).await?;
@@ -787,23 +875,16 @@ for line in sys.stdin:
                 "python3".into(),
                 "-u".into(),
                 "-c".into(),
-                python_adapter_script(false, false, false, false, true),
+                python_adapter_script(false, false, false, true),
             ],
             resource_version: "v1".into(),
             requests: vec![ProbeRequest {
-                id: "r1".into(),
-                spec_code: "ok".into(),
-                action: "add_task".into(),
                 payload: serde_json::json!({"task": "a"}),
                 intermediate_cleanup: Some(CleanupCommand {
                     action: "reset".into(),
                     payload: Value::Null,
                 }),
-                timeout_sec: 5,
-                high_stake: false,
-                check: CheckKind::Deterministic {
-                    rule: DeterministicRule::OkOnly,
-                },
+                ..base_req("r1", "add_task", DeterministicRule::OkOnly)
             }],
         };
         let bad_cleanup_report = runner.run(&bad_cleanup_spec, None).await?;
@@ -832,7 +913,7 @@ for line in sys.stdin:
                 "python3".into(),
                 "-u".into(),
                 "-c".into(),
-                python_adapter_script(false, false, false, false, false),
+                python_adapter_script(false, false, false, false),
             ],
             resource_version: "v1".into(),
             requests: vec![ProbeRequest {
@@ -842,6 +923,7 @@ for line in sys.stdin:
                 payload: serde_json::json!({"task": "a"}),
                 intermediate_cleanup: None,
                 timeout_sec: 5,
+                timeout_ms: None,
                 high_stake: true,
                 check: CheckKind::Subjective {
                     rubric: "Unseen high-stake rule".into(),
@@ -870,20 +952,12 @@ for line in sys.stdin:
                 "python3".into(),
                 "-u".into(),
                 "-c".into(),
-                python_adapter_script(true, false, false, false, false),
+                python_adapter_script(true, false, false, false),
             ],
             resource_version: "v1".into(),
             requests: vec![ProbeRequest {
-                id: "r1".into(),
-                spec_code: "ok".into(),
-                action: "add_task".into(),
                 payload: serde_json::json!({"task": "a"}),
-                intermediate_cleanup: None,
-                timeout_sec: 5,
-                high_stake: false,
-                check: CheckKind::Deterministic {
-                    rule: DeterministicRule::OkOnly,
-                },
+                ..base_req("r1", "add_task", DeterministicRule::OkOnly)
             }],
         };
 
@@ -904,20 +978,12 @@ for line in sys.stdin:
                 "python3".into(),
                 "-u".into(),
                 "-c".into(),
-                python_adapter_script(false, true, false, false, false),
+                python_adapter_script(false, true, false, false),
             ],
             resource_version: "v1".into(),
             requests: vec![ProbeRequest {
-                id: "r_hang".into(),
-                spec_code: "hang".into(),
-                action: "hang".into(),
-                payload: Value::Null,
-                intermediate_cleanup: None,
-                timeout_sec: 1,
-                high_stake: false,
-                check: CheckKind::Deterministic {
-                    rule: DeterministicRule::OkOnly,
-                },
+                timeout_ms: Some(150),
+                ..base_req("r_hang", "hang", DeterministicRule::OkOnly)
             }],
         };
 

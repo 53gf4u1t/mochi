@@ -146,6 +146,7 @@ for line in sys.stdin:
                 payload: serde_json::json!({"name": "hydrate"}),
                 intermediate_cleanup: None,
                 timeout_sec: 5,
+                timeout_ms: None,
                 high_stake: false,
                 check: CheckKind::Deterministic {
                     rule: DeterministicRule::FieldEquals {
@@ -164,6 +165,7 @@ for line in sys.stdin:
                     payload: Value::Null,
                 }),
                 timeout_sec: 5,
+                timeout_ms: None,
                 high_stake: false,
                 check: CheckKind::Deterministic {
                     rule: DeterministicRule::FieldEquals {
@@ -179,6 +181,7 @@ for line in sys.stdin:
                 payload: serde_json::json!({"name": "walk"}),
                 intermediate_cleanup: None,
                 timeout_sec: 5,
+                timeout_ms: None,
                 high_stake: true,
                 check: CheckKind::Subjective {
                     rubric: "Minimal linear habit layout".into(),
@@ -281,6 +284,7 @@ async fn integration_executor_loop_three_fails_appeal_specifier_fix_and_pass() -
             payload: serde_json::json!({"name": "hydrate"}),
             intermediate_cleanup: None,
             timeout_sec: 5,
+            timeout_ms: None,
             high_stake: false,
             check: CheckKind::Deterministic {
                 rule: DeterministicRule::FieldEquals {

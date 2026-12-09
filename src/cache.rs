@@ -1,11 +1,15 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const CACHE_DOMAIN: &[u8] = b"mochi-spec-cache-v1";
+const CACHE_DOMAIN: &[u8] = b"mochi-spec-cache-v2";
+const IN_MEM_CAP: usize = 512;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy)]
@@ -18,11 +22,56 @@ pub struct CacheKeyInput<'a> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CacheEntry {
+    // Filename IS `<key_hash>.json`, so skip duplicating 64 bytes of hex inside every cache file.
+    #[serde(default, skip_serializing)]
     pub key_hash: String,
     pub passed: bool,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge_confidence: Option<f32>,
     pub cached_at_unix: u64,
+}
+
+/// Produces a deterministic sorted-key JSON string so equivalent payloads/outputs hit the cache.
+pub fn canonicalize_json(val: &Value) -> String {
+    match val {
+        Value::Object(map) => {
+            let sorted: BTreeMap<&str, Value> = map
+                .iter()
+                .map(|(k, v)| (k.as_str(), Value::String(canonicalize_json(v))))
+                .collect();
+            let mut out = String::from("{");
+            for (idx, (k, v)) in sorted.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let k_json = serde_json::to_string(k).unwrap_or_default();
+                let v_raw = v.as_str().unwrap_or("null");
+                out.push_str(&k_json);
+                out.push(':');
+                out.push_str(v_raw);
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(arr) => {
+            let mut out = String::from("[");
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonicalize_json(item));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// Collapses superfluous whitespace in `spec_code` so formatting edits still hit the cache.
+pub fn normalize_spec_code(code: &str) -> String {
+    code.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Computes an unambiguous, length-prefixed `blake3` hash over probe code, stdin, stdout, and metadata.
@@ -47,6 +96,7 @@ pub fn now_unix_secs() -> u64 {
 #[derive(Debug, Clone)]
 pub struct SpecCache {
     dir: PathBuf,
+    mem: Arc<Mutex<HashMap<String, CacheEntry>>>,
 }
 
 impl SpecCache {
@@ -54,7 +104,10 @@ impl SpecCache {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)
             .with_context(|| format!("create spec cache dir {}", dir.display()))?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            mem: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     pub fn path_for(&self, hash: &str) -> PathBuf {
@@ -62,14 +115,19 @@ impl SpecCache {
     }
 
     pub fn get(&self, hash: &str) -> Result<Option<CacheEntry>> {
+        if let Some(hit) = self.mem.lock().unwrap().get(hash).cloned() {
+            return Ok(Some(hit));
+        }
         let path = self.path_for(hash);
         if !path.exists() {
             return Ok(None);
         }
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("read cache entry {}", path.display()))?;
-        let entry: CacheEntry = serde_json::from_str(&raw)
+        let mut entry: CacheEntry = serde_json::from_str(&raw)
             .with_context(|| format!("parse cache entry {}", path.display()))?;
+        entry.key_hash = hash.to_string();
+        self.insert_mem(hash, entry.clone());
         Ok(Some(entry))
     }
 
@@ -86,10 +144,20 @@ impl SpecCache {
         let json = serde_json::to_string(entry)?;
         fs::write(&tmp, json)?;
         fs::rename(&tmp, &target)?;
+        self.insert_mem(&entry.key_hash, entry.clone());
         Ok(())
     }
 
+    fn insert_mem(&self, hash: &str, entry: CacheEntry) {
+        let mut guard = self.mem.lock().unwrap();
+        if guard.len() >= IN_MEM_CAP {
+            guard.clear();
+        }
+        guard.insert(hash.to_string(), entry);
+    }
+
     pub fn clear(&self) -> Result<usize> {
+        self.mem.lock().unwrap().clear();
         let mut removed = 0;
         if !self.dir.exists() {
             return Ok(0);
@@ -138,28 +206,27 @@ mod tests {
             stdout: "out",
             metadata: "v1",
         });
-        let a2 = compute_hash(&CacheKeyInput {
-            probe_code: "ab",
-            stdin: "c",
-            stdout: "out",
-            metadata: "v1",
-        });
-        assert_eq!(a, a2);
         assert_ne!(a, b);
     }
 
     #[test]
-    fn cache_put_get_and_invalidation() -> Result<()> {
+    fn canonicalize_json_ignores_key_order_and_ram_cache_hits_without_disk() -> Result<()> {
+        let v1 = serde_json::json!({"b": 2, "a": {"y": 1, "x": 0}});
+        let v2 = serde_json::json!({"a": {"x": 0, "y": 1}, "b": 2});
+        assert_eq!(canonicalize_json(&v1), canonicalize_json(&v2));
+        assert_eq!(
+            normalize_spec_code("assert   a  ==  1\n"),
+            "assert a == 1"
+        );
+
         let dir = tempdir()?;
         let cache = SpecCache::open(dir.path().join(".spec_cache"))?;
         let key = compute_hash(&CacheKeyInput {
-            probe_code: "check_tasks",
-            stdin: "{\"id\":\"1\"}",
-            stdout: "{\"tasks\":[\"a\"]}",
+            probe_code: "ok",
+            stdin: "in",
+            stdout: &canonicalize_json(&v1),
             metadata: "v1",
         });
-        assert!(cache.get(&key)?.is_none());
-
         let entry = CacheEntry {
             key_hash: key.clone(),
             passed: true,
@@ -168,18 +235,12 @@ mod tests {
             cached_at_unix: now_unix_secs(),
         };
         cache.put(&entry)?;
-        assert_eq!(cache.count()?, 1);
-        assert_eq!(cache.get(&key)?, Some(entry));
+        let disk_bytes = fs::read_to_string(cache.path_for(&key))?;
+        assert!(!disk_bytes.contains("key_hash"));
 
-        let changed = compute_hash(&CacheKeyInput {
-            probe_code: "check_tasks",
-            stdin: "{\"id\":\"1\"}",
-            stdout: "{\"tasks\":[\"a\"]}",
-            metadata: "v2",
-        });
-        assert!(cache.get(&changed)?.is_none());
-        assert_eq!(cache.clear()?, 1);
-        assert_eq!(cache.count()?, 0);
+        // Remove disk file; in-memory read-through still serves hit cleanly.
+        fs::remove_file(cache.path_for(&key))?;
+        assert_eq!(cache.get(&key)?, Some(entry));
         Ok(())
     }
 

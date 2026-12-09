@@ -1,4 +1,6 @@
-use crate::config::MochiConfig;
+use crate::config::{
+    DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, MochiConfig, UserSettings, mask_api_key,
+};
 use crate::executor::ExecutorEvent;
 use crate::ledger::{LivingLedger, RequirementStatus};
 use crate::llm::ResourceMeter;
@@ -12,10 +14,11 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::collections::BTreeMap;
 use std::io::{self, Stdout};
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +39,14 @@ impl PaneFocus {
 }
 
 #[derive(Debug, Clone)]
+pub struct SetupWizardState {
+    pub active: bool,
+    pub api_key_input: String,
+    pub status_msg: String,
+    pub config_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
 pub struct AppState {
     pub focus: PaneFocus,
     pub chat_history: Vec<String>,
@@ -44,19 +55,25 @@ pub struct AppState {
     pub probe_badges: BTreeMap<String, String>,
     pub executor_feed: Vec<String>,
     pub meter_line: String,
+    pub wizard: SetupWizardState,
     pub should_quit: bool,
 }
 
 impl AppState {
-    pub fn from_config(config: &MochiConfig) -> Self {
+    pub fn from_config(config: &MochiConfig, settings: &UserSettings, config_path: PathBuf) -> Self {
         let ledger = LivingLedger::load(config.ledger_path()).unwrap_or_default();
         let meter = ResourceMeter::new(config.max_executor_turns, 1_000_000);
+        let key_status = settings
+            .resolve_api_key()
+            .map(|k| format!("OpenRouter configured ({})", mask_api_key(&k)))
+            .unwrap_or_else(|| "No API key set — press F2 or run `mochi setup`".to_string());
         let mut chat_history = vec![
             "Mochi v1 ready. High-level Orchestrator chat (zero jargon).".to_string(),
             format!(
                 "Models (:free): Orch={} | Exec={}",
                 config.orchestrator_model, config.executor_model
             ),
+            key_status,
         ];
         if !ledger.project_goal.is_empty() {
             chat_history.push(format!("Loaded goal: {}", ledger.project_goal));
@@ -72,6 +89,12 @@ impl AppState {
                     .to_string(),
             ],
             meter_line: meter.format(),
+            wizard: SetupWizardState {
+                active: settings.resolve_api_key().is_none(),
+                api_key_input: String::new(),
+                status_msg: "Enter OpenRouter API key (or Esc for offline mode)".to_string(),
+                config_path,
+            },
             should_quit: false,
         }
     }
@@ -117,14 +140,20 @@ impl AppState {
     }
 
     pub fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        if code == KeyCode::Esc
-            || (code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL))
-            || (code == KeyCode::Char('q') && self.focus != PaneFocus::Chat)
-        {
+        if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return;
+        }
+        if self.wizard.active {
+            self.handle_wizard_key(code);
+            return;
+        }
+        if code == KeyCode::Esc || (code == KeyCode::Char('q') && self.focus != PaneFocus::Chat) {
             self.should_quit = true;
             return;
         }
         match code {
+            KeyCode::F(2) => self.wizard.active = true,
             KeyCode::Tab => self.focus = self.focus.next(),
             KeyCode::Enter if self.focus == PaneFocus::Chat => {
                 let msg = self.input.trim().to_string();
@@ -138,6 +167,45 @@ impl AppState {
             }
             KeyCode::Char(c) if self.focus == PaneFocus::Chat => {
                 self.input.push(c);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_wizard_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc => {
+                self.wizard.active = false;
+            }
+            KeyCode::Backspace => {
+                self.wizard.api_key_input.pop();
+            }
+            KeyCode::Char(c) => {
+                self.wizard.api_key_input.push(c);
+            }
+            KeyCode::Enter => {
+                let key = self.wizard.api_key_input.trim().to_string();
+                if key.is_empty() {
+                    self.wizard.status_msg =
+                        "Key cannot be empty (press Esc for offline mode)".into();
+                    return;
+                }
+                let mut settings =
+                    UserSettings::load_from(&self.wizard.config_path).unwrap_or_default();
+                settings.openrouter_api_key = Some(key.clone());
+                match settings.save_to(&self.wizard.config_path) {
+                    Ok(()) => {
+                        self.chat_history.push(format!(
+                            "Saved OpenRouter config ({}) with 0600 permissions.",
+                            mask_api_key(&key)
+                        ));
+                        self.wizard.api_key_input.clear();
+                        self.wizard.active = false;
+                    }
+                    Err(e) => {
+                        self.wizard.status_msg = format!("Save failed: {e}");
+                    }
+                }
             }
             _ => {}
         }
@@ -166,11 +234,66 @@ pub fn render_ui(frame: &mut Frame<'_>, state: &AppState) {
     let footer = Paragraph::new(Line::from(vec![
         Span::styled(
             format!(" {} ", state.meter_line),
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" | Tab: focus | Enter: send | Esc/Ctrl+C: quit"),
+        Span::raw(" | Tab: focus | F2: setup | Esc/Ctrl+C: quit"),
     ]));
     frame.render_widget(footer, root[2]);
+
+    if state.wizard.active {
+        render_setup_wizard(frame, &state.wizard);
+    }
+}
+
+fn render_setup_wizard(frame: &mut Frame<'_>, wizard: &SetupWizardState) {
+    let area = centered_rect(72, 48, frame.area());
+    frame.render_widget(Clear, area);
+    let masked: String = "*".repeat(wizard.api_key_input.len());
+    let text = vec![
+        Line::from(Span::styled(
+            "Provider: OpenRouter ($0.00 :free models enforced)",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(format!("Orch/Spec: {DEFAULT_ORCHESTRATOR_MODEL}")),
+        Line::from(format!("Executor:  {DEFAULT_EXECUTOR_MODEL}")),
+        Line::from(""),
+        Line::from(format!("API Key: {masked}_")),
+        Line::from(format!("Config:  {}", wizard.config_path.display())),
+        Line::from(""),
+        Line::from(Span::styled(
+            wizard.status_msg.as_str(),
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from("Enter: save (0600) | Esc: skip (offline mode)"),
+    ];
+    let modal = Paragraph::new(text).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .title(" Mochi Setup Wizard ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan)),
+    );
+    frame.render_widget(modal, area);
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1])[1]
 }
 
 fn pane_border(focused: bool) -> Style {
@@ -306,9 +429,9 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub fn run_tui(config: MochiConfig) -> Result<()> {
+pub fn run_tui(config: MochiConfig, settings: UserSettings, config_path: PathBuf) -> Result<()> {
     let mut guard = TerminalGuard::init()?;
-    let mut state = AppState::from_config(&config);
+    let mut state = AppState::from_config(&config, &settings, config_path);
 
     while !state.should_quit {
         guard.terminal.draw(|f| render_ui(f, &state))?;
@@ -327,10 +450,19 @@ mod tests {
     use super::*;
     use crate::ledger::Requirement;
     use ratatui::backend::TestBackend;
+    use tempfile::tempdir;
 
     #[test]
-    fn tui_renders_three_panes_badges_and_resource_meter() -> Result<()> {
-        let mut state = AppState::from_config(&MochiConfig::for_workspace("."));
+    fn tui_renders_three_panes_badges_and_setup_wizard() -> Result<()> {
+        let dir = tempdir()?;
+        let cfg_path = dir.path().join("config.json");
+        let settings = UserSettings {
+            openrouter_api_key: Some("sk-or-v1-test123456".into()),
+            ..UserSettings::default()
+        };
+        let mut state = AppState::from_config(&MochiConfig::for_workspace("."), &settings, cfg_path);
+        assert!(!state.wizard.active);
+
         state.ledger.project_goal = "Minimal Habit Tracker".into();
         state.ledger.upsert(Requirement {
             id: "req-1".into(),
@@ -380,6 +512,21 @@ mod tests {
         assert!(rendered.contains("[FAIL]"));
         assert!(rendered.contains("Cost $0.0000"));
 
+        // F2 opens setup wizard overlay cleanly.
+        state.handle_key(KeyCode::F(2), KeyModifiers::NONE);
+        assert!(state.wizard.active);
+        terminal.draw(|f| render_ui(f, &state))?;
+        let wiz_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(wiz_rendered.contains("Mochi Setup Wizard"));
+
+        state.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!state.wizard.active);
         state.handle_key(KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(state.focus, PaneFocus::Ledger);
         state.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);

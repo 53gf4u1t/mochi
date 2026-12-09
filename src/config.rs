@@ -1,3 +1,6 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -6,6 +9,7 @@ pub const DEFAULT_SPECIFIER_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:fre
 pub const DEFAULT_EXECUTOR_MODEL: &str = "meta/muse-ember-1.1:free";
 pub const DEFAULT_CLONE_URL: &str = "http://127.0.0.1:8000/v1/chat/completions";
 pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
+pub const DEFAULT_CONFIDENCE_THRESHOLD: f32 = 0.65;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -22,6 +26,165 @@ pub fn validate_free_model(model: &str) -> Result<(), ConfigError> {
         return Err(ConfigError::PaidModelBlocked(model.to_string()));
     }
     Ok(())
+}
+
+/// Masks an API key so only prefix and last 4 characters are visible.
+pub fn mask_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return "(unset)".to_string();
+    }
+    if trimmed.len() <= 12 {
+        return "****".to_string();
+    }
+    let prefix: String = trimmed.chars().take(8).collect();
+    let suffix: String = trimmed
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("{prefix}...{suffix}")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserSettings {
+    #[serde(default = "default_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub openrouter_api_key: Option<String>,
+    #[serde(default = "default_orch_model")]
+    pub orchestrator_model: String,
+    #[serde(default = "default_spec_model")]
+    pub specifier_model: String,
+    #[serde(default = "default_exec_model")]
+    pub executor_model: String,
+    #[serde(default = "default_clone_url")]
+    pub clone_url: String,
+    #[serde(default = "default_embed_dim")]
+    pub embed_dim: usize,
+    #[serde(default = "default_conf_threshold")]
+    pub confidence_threshold: f32,
+    #[serde(default = "default_cb_threshold")]
+    pub circuit_breaker_threshold: usize,
+}
+
+fn default_provider() -> String {
+    "openrouter".to_string()
+}
+fn default_orch_model() -> String {
+    DEFAULT_ORCHESTRATOR_MODEL.to_string()
+}
+fn default_spec_model() -> String {
+    DEFAULT_SPECIFIER_MODEL.to_string()
+}
+fn default_exec_model() -> String {
+    DEFAULT_EXECUTOR_MODEL.to_string()
+}
+fn default_clone_url() -> String {
+    DEFAULT_CLONE_URL.to_string()
+}
+fn default_embed_dim() -> usize {
+    256
+}
+fn default_conf_threshold() -> f32 {
+    DEFAULT_CONFIDENCE_THRESHOLD
+}
+fn default_cb_threshold() -> usize {
+    3
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            provider: default_provider(),
+            openrouter_api_key: None,
+            orchestrator_model: default_orch_model(),
+            specifier_model: default_spec_model(),
+            executor_model: default_exec_model(),
+            clone_url: default_clone_url(),
+            embed_dim: default_embed_dim(),
+            confidence_threshold: default_conf_threshold(),
+            circuit_breaker_threshold: default_cb_threshold(),
+        }
+    }
+}
+
+impl UserSettings {
+    pub fn config_file_path() -> PathBuf {
+        if let Ok(dir) = std::env::var("MOCHI_CONFIG_DIR")
+            && !dir.trim().is_empty()
+        {
+            return PathBuf::from(dir).join("config.json");
+        }
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("mochi").join("config.json");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home).join(".config").join("mochi").join("config.json");
+        }
+        PathBuf::from(".mochi").join("config.json")
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.provider != "openrouter" {
+            return Err(ConfigError::Invalid(format!(
+                "unsupported provider '{}' (only 'openrouter' is supported)",
+                self.provider
+            )));
+        }
+        validate_free_model(&self.orchestrator_model)?;
+        validate_free_model(&self.specifier_model)?;
+        validate_free_model(&self.executor_model)?;
+        Ok(())
+    }
+
+    pub fn load_from(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("read user config {}", path.display()))?;
+        let settings: Self = serde_json::from_str(&raw).context("parse user config JSON")?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.validate()?;
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn resolve_api_key(&self) -> Option<String> {
+        if let Some(k) = &self.openrouter_api_key
+            && !k.trim().is_empty()
+        {
+            return Some(k.trim().to_string());
+        }
+        std::env::var("OPENROUTER_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -54,11 +217,21 @@ impl MochiConfig {
             executor_model: DEFAULT_EXECUTOR_MODEL.to_string(),
             openrouter_url: DEFAULT_OPENROUTER_URL.to_string(),
             clone_url: DEFAULT_CLONE_URL.to_string(),
-            confidence_threshold: 0.75,
+            confidence_threshold: DEFAULT_CONFIDENCE_THRESHOLD,
             circuit_breaker_threshold: 3,
             max_timeout_sec: 300,
             max_executor_turns: 20,
         }
+    }
+
+    pub fn with_settings(mut self, settings: &UserSettings) -> Self {
+        self.orchestrator_model = settings.orchestrator_model.clone();
+        self.specifier_model = settings.specifier_model.clone();
+        self.executor_model = settings.executor_model.clone();
+        self.clone_url = settings.clone_url.clone();
+        self.confidence_threshold = settings.confidence_threshold;
+        self.circuit_breaker_threshold = settings.circuit_breaker_threshold;
+        self
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -106,6 +279,7 @@ pub fn load_persona(path: impl AsRef<Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn free_model_guardrail_blocks_paid_models() {
@@ -123,5 +297,31 @@ mod tests {
         assert!(cfg.validate().is_ok());
         cfg.executor_model = "openai/gpt-4o-mini".into();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn user_settings_save_load_0600_and_masking() -> Result<()> {
+        let dir = tempdir()?;
+        let cfg_path = dir.path().join("mochi/config.json");
+        let settings = UserSettings {
+            openrouter_api_key: Some("sk-or-v1-1234567890abcdef".into()),
+            ..UserSettings::default()
+        };
+        settings.save_to(&cfg_path)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cfg_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = UserSettings::load_from(&cfg_path)?;
+        assert_eq!(loaded.provider, "openrouter");
+        assert_eq!(
+            mask_api_key(loaded.openrouter_api_key.as_deref().unwrap()),
+            "sk-or-v1...cdef"
+        );
+        Ok(())
     }
 }

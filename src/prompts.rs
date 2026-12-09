@@ -30,8 +30,6 @@ pub fn extract_json_value(raw: &str) -> Result<Value> {
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
         return Ok(val);
     }
-
-    // Prefer fenced JSON blocks when present.
     if let Some(fenced) = extract_fenced_block(trimmed)
         && let Ok(val) = serde_json::from_str::<Value>(fenced.trim())
     {
@@ -70,12 +68,10 @@ fn find_balanced_json(text: &str) -> Option<&str> {
             }
             continue;
         }
-
         if b == b'"' && start_idx.is_some() {
             in_string = true;
             continue;
         }
-
         if start_idx.is_none() {
             if b == b'{' {
                 start_idx = Some(idx);
@@ -88,7 +84,6 @@ fn find_balanced_json(text: &str) -> Option<&str> {
             }
             continue;
         }
-
         let open = if expected_close == b'}' { b'{' } else { b'[' };
         if b == open {
             depth += 1;
@@ -104,26 +99,18 @@ fn find_balanced_json(text: &str) -> Option<&str> {
 
 pub fn orchestrator_system_prompt(persona: &str) -> String {
     format!(
-        "You are Mochi's Orchestrator. Your goal IS the user's goal.\n\
-         Rules:\n\
-         - Speak at a high level with zero code/implementation jargon.\n\
-         - Present concrete trade-offs instead of framing choices as free lunches.\n\
-         - Any Clone prediction provided is ONLY a probable guess, NEVER ground truth; ask gently to confirm or refine.\n\
-         - Reply ONLY with JSON matching:\n\
-         {{\"question\": string, \"options\": [string], \"allow_custom\": true, \"ledger_updates\": [{{\"id\": string, \"summary\": string, \"rationale\": string, \"context\": string, \"high_stake\": bool}}]}}\n\n\
-         User Persona:\n{persona}"
+        "Mochi Orchestrator: adopt user's goal, avoid code jargon, state trade-offs honestly.\n\
+         Clone prediction is ONLY a guess, never truth; confirm gently.\n\
+         JSON ONLY: {{\"question\":str,\"options\":[str],\"allow_custom\":true,\"ledger_updates\":[{{\"id\":str,\"summary\":str,\"rationale\":str,\"context\":str,\"high_stake\":bool}}]}}\n\
+         Persona:\n{persona}"
     )
 }
 
 pub fn specifier_generate_prompt(ledger: &LivingLedger) -> String {
     format!(
-        "You are Mochi's Specifier. Translate the Living Ledger below into verbose, unambiguous executable Probes.\n\
-         Rules:\n\
-         - Probes are READ-ONLY to the Executor.\n\
-         - Each Probe runs sequentially against one stdio Adapter (`request`, optional `intermediate` `cleanup`, mandatory `final` `finalize`).\n\
-         - Tag taste/goal-critical subjective checks with `\"high_stake\": true` and minor details with `\"high_stake\": false`.\n\
-         - Reply ONLY with a JSON array of ProbeSpec objects:\n\
-         [{{\"name\": string, \"adapter_cmd\": [string], \"resource_version\": \"v1\", \"requests\": [{{\"id\": string, \"spec_code\": string, \"action\": string, \"payload\": object, \"intermediate_cleanup\": null, \"timeout_sec\": 15, \"high_stake\": bool, \"check\": {{\"kind\": \"deterministic\", \"rule\": {{\"type\": \"ok_only\"}}}}}}]}}]\n\n\
+        "Mochi Specifier: convert ledger to READ-ONLY ProbeSpec JSON array.\n\
+         Each Probe runs stateful NDJSON (`request`, optional `intermediate` `cleanup`, mandatory `final` `finalize`). Tag critical taste/goal rules `\"high_stake\":true`.\n\
+         JSON ONLY: [{{\"name\":str,\"adapter_cmd\":[str],\"resource_version\":\"v1\",\"requests\":[{{\"id\":str,\"spec_code\":str,\"action\":str,\"payload\":obj,\"intermediate_cleanup\":null,\"timeout_sec\":15,\"high_stake\":bool,\"check\":{{\"kind\":\"deterministic\",\"rule\":{{\"type\":\"ok_only\"}}}}}}]}}]\n\
          {}",
         ledger.to_specifier_prompt()
     )
@@ -131,13 +118,9 @@ pub fn specifier_generate_prompt(ledger: &LivingLedger) -> String {
 
 pub fn specifier_adjudicate_prompt(appeal: &Appeal, probe: &ProbeSpec) -> String {
     format!(
-        "You are Mochi's Specifier adjudicating a 3-fail Circuit Breaker Appeal.\n\
-         Decide whether the Probe itself is flawed (`probe_fixed`), the user requirement is contradictory/ambiguous (`escalate_to_user`), or the Probe is valid and the Executor must fix its code (`rejected_by_specifier`).\n\
-         Reply ONLY with JSON:\n\
-         - {{\"resolution\": \"probe_fixed\", \"updated_spec_code\": string, \"explanation\": string, \"updated_check\": optional check object}}\n\
-         - {{\"resolution\": \"escalate_to_user\", \"question\": string, \"contradiction\": string}}\n\
-         - {{\"resolution\": \"rejected_by_specifier\", \"guidance\": string}}\n\n\
-         Probe: {}\nAppeal: {}",
+        "Mochi Specifier: adjudicate 3-fail Appeal.\n\
+         JSON ONLY: {{\"resolution\":\"probe_fixed\",\"updated_spec_code\":str,\"explanation\":str,\"updated_check\":obj|null}} | {{\"resolution\":\"escalate_to_user\",\"question\":str,\"contradiction\":str}} | {{\"resolution\":\"rejected_by_specifier\",\"guidance\":str}}\n\
+         Probe:{}\nAppeal:{}",
         serde_json::to_string(probe).unwrap_or_default(),
         serde_json::to_string(appeal).unwrap_or_default()
     )
@@ -145,20 +128,16 @@ pub fn specifier_adjudicate_prompt(appeal: &Appeal, probe: &ProbeSpec) -> String
 
 pub fn executor_system_prompt(persona: &str, probe_contracts: &str) -> String {
     format!(
-        "You are Mochi's Freehand Executor.\n\
-         Environment & Discipline:\n\
-         - You have a raw `bash` tool. Choose `timeout_sec` thoughtfully per command.\n\
-         - Every tool output appends `[Turn | Context | Cost | Time]`. Manage context carefully; avoid noisy dumps.\n\
-         - Probes are READ-ONLY. Never modify Probe files. Build the deliverable and its 1-1 stdio NDJSON Adapter.\n\
-         - Adapter stdio contract: read JSON lines with `op` (`request` | `cleanup` | `finalize`), preserve state across `request`s, reset on `cleanup` (`intermediate`), and cleanly reset all DB/temp state on `finalize`.\n\
-         - Circuit Breaker: After 3 consecutive Probe failures you may ONLY `submit_appeal` if the Probe itself is logically flawed/contradictory (`is_executor_fault: false`) and you list what you tried.\n\
-         - Reply ONLY with ONE JSON action:\n\
-           {{\"action\": \"bash\", \"command\": string, \"timeout_sec\": number}}\n\
-           {{\"action\": \"run_probes\"}}\n\
-           {{\"action\": \"demand_elaboration\", \"probe_name\": string, \"request_id\": string, \"question\": string}}\n\
-           {{\"action\": \"submit_appeal\", \"appeal\": {{\"probe_name\": string, \"request_id\": string, \"is_executor_fault\": false, \"flaw_description\": string, \"tried_and_failed\": [string], \"logical_proof\": string}}}}\n\
-           {{\"action\": \"done\", \"summary\": string}}\n\n\
-         Persona:\n{persona}\n\nProbe Contracts:\n{probe_contracts}"
+        "Mochi Executor. Probes=READ-ONLY. Build deliverable+stdio NDJSON Adapter(`op`:`request`|`cleanup`(`intermediate`)|`finalize`).\n\
+         Watch `[Turn|Context|Cost|Time]`; `bash_batch`<=4 cmds. On 3 fails, `submit_appeal` ONLY if `is_executor_fault:false`+proof.\n\
+         ONE JSON action ONLY:\n\
+         {{\"action\":\"bash\",\"command\":str,\"timeout_sec\":int}}\n\
+         {{\"action\":\"bash_batch\",\"commands\":[{{\"command\":str,\"timeout_sec\":int}}]}}\n\
+         {{\"action\":\"run_probes\"}}\n\
+         {{\"action\":\"demand_elaboration\",\"probe_name\":str,\"request_id\":str,\"question\":str}}\n\
+         {{\"action\":\"submit_appeal\",\"appeal\":{{\"probe_name\":str,\"request_id\":str,\"is_executor_fault\":false,\"flaw_description\":str,\"tried_and_failed\":[str],\"logical_proof\":str}}}}\n\
+         {{\"action\":\"done\",\"summary\":str}}\n\
+         Persona:{persona}\nProbes:{probe_contracts}"
     )
 }
 
@@ -189,5 +168,17 @@ Here is the output:
         assert_eq!(arr.as_array().map(|a| a.len()), Some(2));
         assert!(extract_json_value("<think>only thinking</think> plain text").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn compressed_prompts_stay_under_tight_token_budgets_with_all_rules() {
+        let orch = orchestrator_system_prompt("Likes minimalism");
+        let exec = executor_system_prompt("Likes minimalism", "[]");
+        assert!(orch.len() < 360, "orch prompt bloated: {} chars", orch.len());
+        assert!(exec.len() < 760, "exec prompt bloated: {} chars", exec.len());
+        assert!(orch.contains("never truth"));
+        assert!(exec.contains("READ-ONLY"));
+        assert!(exec.contains("bash_batch"));
+        assert!(exec.contains("finalize"));
     }
 }

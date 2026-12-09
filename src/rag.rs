@@ -18,7 +18,7 @@ pub const QWEN3_GGUF_FILE: &str = "Qwen3-Embedding-0.6B-Q8_0.gguf";
 pub const QWEN3_TOKENIZER_REPO: &str = "Qwen/Qwen3-Embedding-0.6B";
 const QUERY_INSTRUCT: &str =
     "Given a user preference or taste rubric, retrieve previously verified user decisions on the same topic";
-const RELEVANT_NEIGHBOR_SIM: f32 = 0.55;
+const RELEVANT_NEIGHBOR_SIM: f32 = 0.50;
 static SQLITE_VEC_INIT: Once = Once::new();
 
 pub fn register_sqlite_vec() {
