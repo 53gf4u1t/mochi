@@ -5,9 +5,13 @@
 clone/.venv/
 clone/uv.lock
 clone/__pycache__/
+__pycache__/
+*.pyc
 clone/outputs/
 .env
 *.db
 *.db-wal
 *.db-shm
+*.usearch
+*.usearch.*
 .DS_Store

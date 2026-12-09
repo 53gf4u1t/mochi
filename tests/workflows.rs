@@ -1,0 +1,163 @@
+mod common;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use common::{BasisEmbedder, write_habit_adapter};
+use mochi::cache::SpecCache;
+use mochi::circuit::{Appeal, AppealResolution, ElaborationRequest, ElaborationResponse, SpecifierAdjudicator};
+use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision};
+use mochi::config::MochiConfig;
+use mochi::embedder::Embedder;
+use mochi::executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome};
+use mochi::llm::MockLlmClient;
+use mochi::probe::{CheckKind, CleanupCommand, DeterministicRule, ProbeRequest, ProbeSpec};
+use mochi::probe_runner::ProbeRunner;
+use mochi::rag::RagStore;
+use serde_json::Value;
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tempfile::tempdir;
+
+struct CountingCloneBackend { calls: AtomicUsize }
+#[async_trait]
+impl CloneBackend for CountingCloneBackend {
+    async fn predict(&self, _system: &str, _user: &str) -> Result<String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(r#"{"passed":true,"reasoning":"matches user taste"}"#.into())
+    }
+}
+
+struct BugFixingSpecifier { appeals_seen: AtomicUsize }
+#[async_trait]
+impl SpecifierAdjudicator for BugFixingSpecifier {
+    async fn adjudicate(&self, appeal: &Appeal) -> Result<AppealResolution> {
+        self.appeals_seen.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(appeal.request_id, "check_after_add");
+        Ok(AppealResolution::ProbeFixed {
+            updated_spec_code: "assert len(tasks) == 1".into(),
+            explanation: "Adding 1 habit makes count == 1, not 0".into(),
+            updated_check: Some(serde_json::json!({
+                "kind": "deterministic", "rule": { "type": "field_equals", "pointer": "/count", "expected": 1 }
+            })),
+        })
+    }
+    async fn elaborate(&self, req: &ElaborationRequest) -> Result<ElaborationResponse> {
+        Ok(ElaborationResponse { clarification: format!("Clarified {}", req.request_id) })
+    }
+}
+
+#[tokio::test]
+async fn workflow_probe_state_cleanup_blake3_cache_and_rag_judge() -> Result<()> {
+    let dir = tempdir()?;
+    let cfg = MochiConfig::for_workspace(dir.path());
+    let adapter_path = dir.path().join("adapter.py");
+    write_habit_adapter(&adapter_path)?;
+
+    let emb = BasisEmbedder;
+    let mut store = RagStore::open(cfg.rag_db_path(), emb.dim())?;
+    store.add_example(&emb, "Minimal linear habit layout", "PASS", "Crisp single-column layout", "seed")?;
+    let judge = CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Likes minimalism", 0.75);
+    let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?);
+
+    let mut spec = ProbeSpec {
+        name: "habit_e2e".into(),
+        adapter_cmd: vec!["python3".into(), "-u".into(), adapter_path.display().to_string()],
+        resource_version: "v1".into(),
+        requests: vec![
+            ProbeRequest {
+                id: "s1".into(), spec_code: "add hydrate".into(), action: "add".into(),
+                payload: serde_json::json!({"name": "hydrate"}), intermediate_cleanup: None,
+                timeout_sec: 5, timeout_ms: None, high_stake: false,
+                check: CheckKind::Deterministic { rule: DeterministicRule::FieldEquals { pointer: "/items".into(), expected: serde_json::json!(["hydrate"]) } },
+            },
+            ProbeRequest {
+                id: "s2".into(), spec_code: "stateful read + cleanup".into(), action: "add".into(),
+                payload: serde_json::json!({"name": "read"}),
+                intermediate_cleanup: Some(CleanupCommand { action: "reset".into(), payload: Value::Null }),
+                timeout_sec: 5, timeout_ms: None, high_stake: false,
+                check: CheckKind::Deterministic { rule: DeterministicRule::FieldEquals { pointer: "/items".into(), expected: serde_json::json!(["hydrate", "read"]) } },
+            },
+            ProbeRequest {
+                id: "s3_judge".into(), spec_code: "post cleanup minimal layout".into(), action: "add".into(),
+                payload: serde_json::json!({"name": "walk"}), intermediate_cleanup: None,
+                timeout_sec: 5, timeout_ms: None, high_stake: true,
+                check: CheckKind::Subjective { rubric: "Minimal linear habit layout".into(), context: "only walk exists".into() },
+            },
+        ],
+    };
+
+    let r1 = runner.run(&spec, Some(&judge)).await?;
+    assert!(r1.all_passed() && r1.cache_hits == 0);
+    let r2 = runner.run(&spec, Some(&judge)).await?;
+    assert!(r2.all_passed() && r2.cache_hits == 3);
+    spec.resource_version = "v2".into();
+    let r3 = runner.run(&spec, Some(&judge)).await?;
+    assert!(r3.all_passed() && r3.cache_hits == 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn workflow_rag_escalation_feedback_and_contradiction() -> Result<()> {
+    let dir = tempdir()?;
+    let cfg = MochiConfig::for_workspace(dir.path());
+    let emb = BasisEmbedder;
+    let store = RagStore::open(cfg.rag_db_path(), emb.dim())?;
+    let judge = CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Local-first preference", 0.75);
+
+    assert!(matches!(judge.judge("Require user login auth screen", "", &Value::Null, true).await?, ConfidenceDecision::EscalateToUser { .. }));
+    judge.record_user_verdict("Require user login auth screen", "FAIL", "Zero login wall", cfg.training_jsonl_path()).await?;
+    assert!(matches!(judge.judge("Add login auth modal", "", &Value::Null, true).await?, ConfidenceDecision::TrustedVerdict { .. }));
+
+    judge.record_user_verdict("Add login auth screen for sync", "PASS", "Sync needs auth", cfg.training_jsonl_path()).await?;
+    assert!(matches!(judge.judge("User login auth gate", "", &Value::Null, true).await?, ConfidenceDecision::EscalateToUser { .. }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<()> {
+    let dir = tempdir()?;
+    let cfg = MochiConfig::for_workspace(dir.path());
+    let probe_file = dir.path().join("habit_probe.json");
+    let adapter_path = dir.path().join("adapter.py");
+
+    let probe = ProbeSpec {
+        name: "habit_buggy_probe".into(),
+        adapter_cmd: vec!["python3".into(), "-u".into(), adapter_path.display().to_string()],
+        resource_version: "v1".into(),
+        requests: vec![ProbeRequest {
+            id: "check_after_add".into(), spec_code: "assert count == 0".into(), action: "add".into(),
+            payload: serde_json::json!({"name": "hydrate"}), intermediate_cleanup: None,
+            timeout_sec: 5, timeout_ms: None, high_stake: false,
+            check: CheckKind::Deterministic { rule: DeterministicRule::FieldEquals { pointer: "/count".into(), expected: serde_json::json!(0) } },
+        }],
+    };
+    fs::write(&probe_file, serde_json::to_string_pretty(&probe)?)?;
+
+    let llm = MockLlmClient::new([
+        r#"{"action":"bash","command":"cat <<'EOF' > adapter.py\nimport json, sys\ncount = 0\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get('op') == 'finalize':\n        print(json.dumps({'id': req['id'], 'ok': True, 'output': {'reset': True}, 'metadata': {}}), flush=True)\n        break\n    if req.get('action') == 'add': count += 1\n    print(json.dumps({'id': req['id'], 'ok': True, 'output': {'count': count}, 'metadata': {}}), flush=True)\nEOF","timeout_sec":10}"#,
+        r#"{"action":"run_probes"}"#,
+        r#"{"action":"run_probes"}"#,
+        r#"{"action":"run_probes"}"#,
+        r#"{"action":"submit_appeal","appeal":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":true,"flaw_description":"my bug","tried_and_failed":["retry"],"logical_proof":"my code failed"}}"#,
+        r#"{"action":"submit_appeal","appeal":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":false,"flaw_description":"Probe expects count==0 after 1 add","tried_and_failed":["Verified add increments"],"logical_proof":"Adding 1 item implies count==1, contradicting count==0"}}"#,
+        r#"{"action":"run_probes"}"#,
+        // Self-prune transcript via shell before done!
+        r#"{"action":"bash","command":"python3 -c 'p=\".mochi/transcript.jsonl\"; lines=open(p).readlines(); open(p,\"w\").writelines(lines[:2]+lines[-2:])'","timeout_sec":5}"#,
+        r#"{"action":"done","summary":"Passed probes after appeal & self-prune"}"#,
+    ]);
+
+    let specifier = BugFixingSpecifier { appeals_seen: AtomicUsize::new(0) };
+    let mut events = Vec::new();
+    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe], None, &specifier).with_readonly_probe_paths(vec![probe_file]);
+    let outcome = exec.run("Build habit adapter", &mut |ev| events.push(ev)).await?;
+
+    assert!(matches!(outcome, ExecutorOutcome::Done { turns: 9, self_prunes: 1, .. }));
+    assert_eq!(specifier.appeals_seen.load(Ordering::SeqCst), 1);
+    assert!(events.iter().any(|e| matches!(e, ExecutorEvent::CircuitTripped { streak: 3, .. })));
+    assert!(events.iter().any(|e| matches!(e, ExecutorEvent::SelfPruned { .. })));
+    for call in llm.recorded_calls().iter().skip(1) {
+        let last_user = call.messages.last().unwrap().content.as_str();
+        assert!(last_user.contains("[Turn ") && last_user.contains("Cost $0.0000"));
+    }
+    Ok(())
+}

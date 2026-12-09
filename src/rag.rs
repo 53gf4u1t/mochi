@@ -1,563 +1,246 @@
+use crate::embedder::{Embedder, bytes_to_i8, i8_to_bytes, quantize_i8};
+pub use crate::rag_index::{CloneExample, RagStats, SimilarExample};
+use crate::rag_index::{
+    cos_distance_i8, fetch_vec_i8, index_options, open_mmap_base, parallel_add,
+    sanitize_fts5_query, search_pair,
+};
 use anyhow::{Context, Result, anyhow};
-use candle_core::Device;
-use fastembed::Qwen3TextEmbedding;
-use hf_hub::api::sync::ApiBuilder;
-use rusqlite::{Connection, ffi::sqlite3_auto_extension, params};
-use serde::{Deserialize, Serialize};
-use sqlite_vec::sqlite3_vec_init;
-use std::borrow::Cow;
-use std::collections::HashMap;
+use rusqlite::{Connection, params};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
 use std::time::{SystemTime, UNIX_EPOCH};
+use usearch::Index;
 
-pub const DEFAULT_EMBED_DIM: usize = 256;
-pub const QWEN3_GGUF_REPO: &str = "Qwen/Qwen3-Embedding-0.6B-GGUF";
-pub const QWEN3_GGUF_FILE: &str = "Qwen3-Embedding-0.6B-Q8_0.gguf";
-pub const QWEN3_TOKENIZER_REPO: &str = "Qwen/Qwen3-Embedding-0.6B";
-const QUERY_INSTRUCT: &str =
-    "Given a user preference or taste rubric, retrieve previously verified user decisions on the same topic";
+pub const AUTO_COMPACT_DELTA_THRESHOLD: usize = 2_000;
 const RELEVANT_NEIGHBOR_SIM: f32 = 0.50;
-static SQLITE_VEC_INIT: Once = Once::new();
-
-pub fn register_sqlite_vec() {
-    SQLITE_VEC_INIT.call_once(|| unsafe {
-        #[allow(clippy::missing_transmute_annotations)]
-        sqlite3_auto_extension(Some(std::mem::transmute(sqlite3_vec_init as *const ())));
-    });
-}
-
-/// Returns the shared local model cache directory (`$XDG_CACHE_HOME/mochi/models` or `$HOME/.cache/mochi/models`).
-pub fn default_model_cache_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("mochi").join("models");
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".cache").join("mochi").join("models");
-    }
-    PathBuf::from(".mochi/models")
-}
-
-/// Zero-copy little-endian `f32` slice view for `sqlite-vec`.
-pub fn f32_slice_as_bytes(vec: &[f32]) -> Cow<'_, [u8]> {
-    #[cfg(target_endian = "little")]
-    {
-        Cow::Borrowed(bytemuck::cast_slice(vec))
-    }
-    #[cfg(not(target_endian = "little"))]
-    {
-        let mut out = Vec::with_capacity(vec.len() * 4);
-        for v in vec {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Cow::Owned(out)
-    }
-}
-
-pub trait Embedder: Send + Sync {
-    fn dim(&self) -> usize;
-    fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
-
-    fn embed_document(&self, doc: &str) -> Result<Vec<f32>> {
-        let mut out = self.embed_batch(&[doc.to_string()])?;
-        out.pop()
-            .ok_or_else(|| anyhow!("embedder returned empty output"))
-    }
-
-    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
-        self.embed_document(query)
-    }
-}
-
-/// SOTA local embedder backed by quantized `Qwen3-Embedding-0.6B-Q8_0` with
-/// Matryoshka dimension truncation (256-dim default) and asymmetric query instructions.
-pub struct Qwen3Embedder {
-    model: Qwen3TextEmbedding,
-    dim: usize,
-}
-
-impl Qwen3Embedder {
-    pub fn try_new(cache_dir: impl AsRef<Path>, output_dim: usize) -> Result<Self> {
-        let cache_dir = cache_dir.as_ref().to_path_buf();
-        fs::create_dir_all(&cache_dir)?;
-        let api = ApiBuilder::new()
-            .with_cache_dir(cache_dir)
-            .with_progress(false)
-            .build()
-            .context("initialize hf-hub API client")?;
-
-        let gguf_path = api
-            .model(QWEN3_GGUF_REPO.to_string())
-            .get(QWEN3_GGUF_FILE)
-            .with_context(|| format!("fetch {QWEN3_GGUF_REPO}/{QWEN3_GGUF_FILE}"))?;
-        let tok_path = api
-            .model(QWEN3_TOKENIZER_REPO.to_string())
-            .get("tokenizer.json")
-            .with_context(|| format!("fetch {QWEN3_TOKENIZER_REPO}/tokenizer.json"))?;
-
-        let model = Qwen3TextEmbedding::from_gguf(&gguf_path, &tok_path, &Device::Cpu, 512)
-            .context("load Qwen3-Embedding-0.6B-Q8_0 GGUF")?
-            .with_output_dim(output_dim)
-            .with_context(|| format!("set Matryoshka output_dim={output_dim}"))?;
-
-        Ok(Self {
-            model,
-            dim: output_dim,
-        })
-    }
-
-    pub fn format_query_instruction(query: &str) -> String {
-        format!("Instruct: {QUERY_INSTRUCT}\nQuery:{query}")
-    }
-}
-
-impl Embedder for Qwen3Embedder {
-    fn dim(&self) -> usize {
-        self.dim
-    }
-
-    fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.model
-            .embed(texts)
-            .context("Qwen3TextEmbedding embed_batch")
-    }
-
-    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
-        let formatted = Self::format_query_instruction(query);
-        self.embed_document(&formatted)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CloneExample {
-    pub id: i64,
-    pub prompt: String,
-    pub verdict: String,
-    pub reasoning: String,
-    pub source: String,
-    pub created_at: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SimilarExample {
-    pub example: CloneExample,
-    pub cosine_distance: f32,
-    pub similarity: f32,
-}
+const RRF_K: f32 = 60.0;
+const RRF_TIE_BOOST: f32 = 12.0;
 
 pub struct RagStore {
     conn: Connection,
+    db_path: Option<PathBuf>,
+    index_path: Option<PathBuf>,
     dim: usize,
+    base_index: Option<Index>,
+    delta_index: Index,
 }
 
 impl RagStore {
     pub fn open(db_path: impl AsRef<Path>, dim: usize) -> Result<Self> {
-        register_sqlite_vec();
-        let path = db_path.as_ref();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        let db = db_path.as_ref();
+        Self::open_with_index_path(db, db.with_extension("usearch"), dim)
+    }
+    pub fn open_with_index_path(db_path: impl AsRef<Path>, index_path: impl AsRef<Path>, dim: usize) -> Result<Self> {
+        let (db, idx_path) = (db_path.as_ref().to_path_buf(), index_path.as_ref().to_path_buf());
+        if let Some(p) = db.parent() { fs::create_dir_all(p)?; }
+        if let Some(p) = idx_path.parent() { fs::create_dir_all(p)?; }
+        Self::from_conn(Connection::open(&db).with_context(|| format!("open SQLite {}", db.display()))?, Some(db), Some(idx_path), dim)
+    }
+    pub fn open_in_memory(dim: usize) -> Result<Self> { Self::from_conn(Connection::open_in_memory()?, None, None, dim) }
+
+    fn from_conn(conn: Connection, db_path: Option<PathBuf>, index_path: Option<PathBuf>, dim: usize) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA mmap_size=67108864;
+             CREATE TABLE IF NOT EXISTS clone_examples (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 project TEXT NOT NULL DEFAULT 'global', chat_id TEXT NOT NULL DEFAULT 'default',
+                 prompt TEXT NOT NULL, verdict TEXT NOT NULL, reasoning TEXT NOT NULL,
+                 source TEXT NOT NULL, created_at INTEGER NOT NULL, indexed INTEGER NOT NULL DEFAULT 0, vec_i8 BLOB
+             );
+             CREATE INDEX IF NOT EXISTS idx_clone_examples_indexed ON clone_examples(indexed);
+             CREATE INDEX IF NOT EXISTS idx_clone_examples_project ON clone_examples(project);
+             CREATE VIRTUAL TABLE IF NOT EXISTS clone_examples_fts USING fts5(
+                 prompt, reasoning, content='clone_examples', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+             );
+             CREATE TRIGGER IF NOT EXISTS clone_examples_ai AFTER INSERT ON clone_examples BEGIN
+                 INSERT INTO clone_examples_fts(rowid, prompt, reasoning) VALUES (new.id, new.prompt, new.reasoning);
+             END;",
+        )?;
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM clone_examples", [], |r| r.get(0))?;
+        let fts_n: i64 = conn.query_row("SELECT COUNT(*) FROM clone_examples_fts", [], |r| r.get(0)).unwrap_or(0);
+        if total > 0 && fts_n == 0 {
+            conn.execute("INSERT INTO clone_examples_fts(clone_examples_fts) VALUES('rebuild')", [])?;
         }
-        let conn =
-            Connection::open(path).with_context(|| format!("open rag db {}", path.display()))?;
-        let store = Self { conn, dim };
-        store.init_schema(true)?;
+        let base_index = open_mmap_base(index_path.as_deref(), dim)?;
+        let delta_index = Index::new(&index_options(dim)).map_err(|e| anyhow!("usearch delta init: {e}"))?;
+        let mut store = Self { conn, db_path, index_path, dim, base_index, delta_index };
+        store.reload_unindexed_delta()?;
         Ok(store)
     }
 
-    pub fn open_in_memory(dim: usize) -> Result<Self> {
-        register_sqlite_vec();
-        let conn = Connection::open_in_memory()?;
-        let store = Self { conn, dim };
-        store.init_schema(false)?;
-        Ok(store)
-    }
-
-    fn init_schema(&self, persistent: bool) -> Result<()> {
-        let wal = if persistent {
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
-        } else {
-            ""
-        };
-        self.conn.execute_batch(&format!(
-            "{wal}
-            PRAGMA temp_store=MEMORY;
-            PRAGMA cache_size=-2000;
-            CREATE TABLE IF NOT EXISTS clone_examples (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                prompt TEXT NOT NULL,
-                verdict TEXT NOT NULL,
-                reasoning TEXT NOT NULL,
-                source TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            );
-            CREATE VIRTUAL TABLE IF NOT EXISTS clone_examples_vec USING vec0(
-                embedding float[{dim}] distance_metric=cosine
-            );",
-            dim = self.dim
-        ))?;
-        Ok(())
-    }
-
-    pub fn add_example(
-        &mut self,
-        embedder: &dyn Embedder,
-        prompt: &str,
-        verdict: &str,
-        reasoning: &str,
-        source: &str,
-    ) -> Result<i64> {
-        let vec = embedder.embed_document(prompt)?;
-        if vec.len() != self.dim {
-            return Err(anyhow!(
-                "embedding dim mismatch: expected {}, got {}",
-                self.dim,
-                vec.len()
-            ));
+    fn reload_unindexed_delta(&mut self) -> Result<()> {
+        let mut items = Vec::new();
+        {
+            let mut stmt = self.conn.prepare("SELECT id, vec_i8 FROM clone_examples WHERE indexed = 0 AND vec_i8 IS NOT NULL ORDER BY id")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let (id, blob): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
+                if blob.len() == self.dim { items.push((id as u64, bytes_to_i8(&blob))); }
+            }
         }
-        let created_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        parallel_add(&self.delta_index, &items)
+    }
 
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO clone_examples (prompt, verdict, reasoning, source, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![prompt, verdict, reasoning, source, created_at],
+    pub fn add_example(&mut self, embedder: &dyn Embedder, prompt: &str, verdict: &str, reasoning: &str, source: &str) -> Result<i64> {
+        self.add_message(embedder, "global", "default", prompt, verdict, reasoning, source)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_message(&mut self, embedder: &dyn Embedder, project: &str, chat_id: &str, prompt: &str, verdict: &str, reasoning: &str, source: &str) -> Result<i64> {
+        if embedder.dim() != self.dim { return Err(anyhow!("embedder dim {} != store dim {}", embedder.dim(), self.dim)); }
+        let q = quantize_i8(&embedder.embed_document(&format!("{prompt}\n{reasoning}"))?);
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        self.conn.execute(
+            "INSERT INTO clone_examples (project, chat_id, prompt, verdict, reasoning, source, created_at, indexed, vec_i8) VALUES (?1,?2,?3,?4,?5,?6,?7,0,?8)",
+            params![project, chat_id, prompt, verdict, reasoning, source, ts, i8_to_bytes(&q)],
         )?;
-        let rowid = tx.last_insert_rowid();
-        let blob = f32_slice_as_bytes(&vec);
-        tx.execute(
-            "INSERT INTO clone_examples_vec (rowid, embedding) VALUES (?1, ?2)",
-            params![rowid, blob.as_ref()],
-        )?;
-        tx.commit()?;
+        let rowid = self.conn.last_insert_rowid();
+        if self.delta_index.size() >= self.delta_index.capacity() {
+            self.delta_index.reserve((self.delta_index.capacity() * 2).max(64)).map_err(|e| anyhow!("delta reserve: {e}"))?;
+        }
+        self.delta_index.add(rowid as u64, &q).map_err(|e| anyhow!("delta add: {e}"))?;
+        if self.index_path.is_some() && self.delta_index.size() >= AUTO_COMPACT_DELTA_THRESHOLD { self.compact_index()?; }
         Ok(rowid)
     }
 
-    pub fn search(
-        &self,
-        embedder: &dyn Embedder,
-        query: &str,
-        top_k: usize,
-    ) -> Result<Vec<SimilarExample>> {
-        let total = self.count()?;
-        if top_k == 0 || total == 0 {
-            return Ok(Vec::new());
-        }
-        let vec = embedder.embed_query(query)?;
-        if vec.len() != self.dim {
-            return Err(anyhow!(
-                "query embedding dim mismatch: expected {}, got {}",
-                self.dim,
-                vec.len()
-            ));
-        }
-        let blob = f32_slice_as_bytes(&vec);
-        let limit = top_k.min(total) as i64;
-
-        let mut stmt = self.conn.prepare(
-            "WITH knn AS (
-                SELECT rowid, distance
-                FROM clone_examples_vec
-                WHERE embedding MATCH ?1 AND k = ?2
-                ORDER BY distance
-            )
-            SELECT e.id, e.prompt, e.verdict, e.reasoning, e.source, e.created_at, knn.distance
-            FROM knn
-            JOIN clone_examples e ON e.id = knn.rowid
-            ORDER BY knn.distance",
-        )?;
-
-        let rows = stmt.query_map(params![blob.as_ref(), limit], |row| {
-            let distance: f64 = row.get(6)?;
-            let distance_f32 = distance as f32;
-            let similarity = (1.0 - distance_f32).clamp(0.0, 1.0);
-            Ok(SimilarExample {
-                example: CloneExample {
-                    id: row.get(0)?,
-                    prompt: row.get(1)?,
-                    verdict: row.get(2)?,
-                    reasoning: row.get(3)?,
-                    source: row.get(4)?,
-                    created_at: row.get::<_, i64>(5)? as u64,
-                },
-                cosine_distance: distance_f32,
-                similarity,
-            })
-        })?;
-
-        let mut hits = Vec::new();
-        for item in rows {
-            hits.push(item?);
-        }
-        Ok(hits)
-    }
-
-    /// Relevance-filtered, verdict-agreement-weighted RAG confidence in `[0.0, 1.0]`.
-    pub fn confidence_score(
-        &self,
-        embedder: &dyn Embedder,
-        query: &str,
-        top_k: usize,
-    ) -> Result<(f32, Vec<SimilarExample>)> {
-        let hits = self.search(embedder, query, top_k)?;
-        if hits.is_empty() {
-            return Ok((0.0, hits));
-        }
-        let top1 = hits[0].similarity;
-        let near: Vec<&SimilarExample> = hits
-            .iter()
-            .filter(|h| h.similarity >= RELEVANT_NEIGHBOR_SIM)
-            .collect();
-        if near.is_empty() {
-            return Ok((top1, hits));
-        }
-
-        let mut by_verdict: HashMap<String, (f32, usize)> = HashMap::new();
-        let mut total_weight = 0.0_f32;
-        for h in &near {
-            let key = h.example.verdict.trim().to_uppercase();
-            let entry = by_verdict.entry(key).or_insert((0.0, 0));
-            entry.0 += h.similarity;
-            entry.1 += 1;
-            total_weight += h.similarity;
-        }
-
-        let (max_weight, agreeing_count) = by_verdict
-            .into_values()
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .unwrap_or((total_weight, 1));
-        let agreement = if total_weight > 0.0 {
-            (max_weight / total_weight).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let extra_support = ((agreeing_count.saturating_sub(1)).min(3) as f32) * 0.015;
-        let score = ((top1 * agreement) + extra_support).clamp(0.0, 1.0);
-        Ok((score, hits))
-    }
-
-    pub fn count(&self) -> Result<usize> {
-        let n: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM clone_examples", [], |r| r.get(0))?;
-        Ok(n as usize)
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    /// Deterministic unit-test embedder mapping keyword axes into orthogonal unit vectors.
-    pub(crate) struct BasisEmbedder;
-
-    impl Embedder for BasisEmbedder {
-        fn dim(&self) -> usize {
-            4
-        }
-
-        fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-            Ok(texts
-                .iter()
-                .map(|t| {
-                    let s = t.to_lowercase();
-                    let mut v = vec![0.0_f32; 4];
-                    if s.contains("color") || s.contains("linear") || s.contains("minimal") {
-                        v[0] += 1.0;
-                    }
-                    if s.contains("auth") || s.contains("login") || s.contains("password") {
-                        v[1] += 1.0;
-                    }
-                    if s.contains("database") || s.contains("sqlite") || s.contains("persist") {
-                        v[2] += 1.0;
-                    }
-                    if v.iter().all(|&x| x == 0.0) {
-                        v[3] = 1.0;
-                    }
-                    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-                    v.into_iter().map(|x| x / norm).collect()
-                })
-                .collect())
-        }
-    }
-
-    #[test]
-    fn sqlite_vec_cosine_similarity_and_persistence() -> Result<()> {
-        let dir = tempdir()?;
-        let db_path = dir.path().join("rag.db");
-        let emb = BasisEmbedder;
-
+    pub fn insert_precomputed_batch(&mut self, project: &str, rows: &[(String, Vec<i8>)]) -> Result<Vec<i64>> {
+        let tx = self.conn.transaction()?;
+        let (mut items, mut ids) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
         {
-            let mut store = RagStore::open(&db_path, emb.dim())?;
-            assert_eq!(store.count()?, 0);
-            store.add_example(
-                &emb,
-                "Clean minimal linear-style color palette",
-                "PASS",
-                "Matches Linear restraint",
-                "seed",
-            )?;
-            store.add_example(
-                &emb,
-                "Persist habits in sqlite database",
-                "PASS",
-                "Survives refresh",
-                "seed",
-            )?;
-            assert_eq!(store.count()?, 2);
+            let mut stmt = tx.prepare("INSERT INTO clone_examples (project, chat_id, prompt, verdict, reasoning, source, created_at, indexed, vec_i8) VALUES (?1,'batch',?2,'PASS','batch','batch',0,0,?3)")?;
+            for (text, q) in rows {
+                stmt.execute(params![project, text, i8_to_bytes(q)])?;
+                let id = tx.last_insert_rowid();
+                ids.push(id);
+                items.push((id as u64, q.clone()));
+            }
         }
-
-        let store = RagStore::open(&db_path, emb.dim())?;
-        let (high_conf, hits) = store.confidence_score(&emb, "Minimal linear color theme", 3)?;
-        assert!(high_conf >= 0.90, "expected >=0.90, got {high_conf}");
-        assert_eq!(hits[0].example.verdict, "PASS");
-
-        let (low_conf, _) = store.confidence_score(&emb, "Rounded corner radius 6px", 3)?;
-        assert!(
-            low_conf < 0.1,
-            "expected <0.1 for orthogonal topic, got {low_conf}"
-        );
-        Ok(())
+        tx.commit()?;
+        parallel_add(&self.delta_index, &items)?;
+        Ok(ids)
     }
 
-    #[test]
-    fn conflicting_verdicts_lower_confidence_to_force_escalation() -> Result<()> {
-        let emb = BasisEmbedder;
-        let mut store = RagStore::open_in_memory(emb.dim())?;
-        store.add_example(
-            &emb,
-            "Require authentication login screen",
-            "PASS",
-            "Cloud sync needs login",
-            "seed",
-        )?;
-        store.add_example(
-            &emb,
-            "Require authentication password screen",
-            "FAIL",
-            "Local-first mode rejects login",
-            "escalation_verdict",
-        )?;
-
-        let (conf, hits) = store.confidence_score(&emb, "Authentication login flow", 3)?;
-        assert_eq!(hits.len(), 2);
-        assert!(
-            conf < 0.75,
-            "conflicting PASS/FAIL must drop confidence below 0.75, got {conf}"
-        );
-        Ok(())
+    pub fn search(&self, embedder: &dyn Embedder, query: &str, top_k: usize) -> Result<Vec<SimilarExample>> {
+        self.search_scoped(embedder, query, top_k, None)
     }
 
-    #[test]
-    #[ignore = "downloads/runs local Qwen3-Embedding-0.6B-Q8_0 (256-dim MRL) into user model cache"]
-    fn test_real_fastembed_sqlite_vec_semantic() -> Result<()> {
-        let t0 = std::time::Instant::now();
-        let emb = Qwen3Embedder::try_new(default_model_cache_dir(), DEFAULT_EMBED_DIM)?;
-        let load_ms = t0.elapsed().as_millis();
-
-        let mut store = RagStore::open_in_memory(emb.dim())?;
-        store.add_example(
-            &emb,
-            "Clean minimal design akin to Linear, crisp and uncluttered layout",
-            "PASS",
-            "User explicitly prefers Linear-inspired minimalism",
-            "seed",
-        )?;
-
-        let q0 = std::time::Instant::now();
-        let (near_score, _) = store.confidence_score(
-            &emb,
-            "Minimalist crisp UI inspired by Linear without visual clutter",
-            1,
-        )?;
-        let query_ms = q0.elapsed().as_millis();
-        let (subtle_diff, _) = store.confidence_score(&emb, "Rounded button corner radius 6px", 1)?;
-        let (far_score, _) = store.confidence_score(
-            &emb,
-            "Kubernetes helm chart ingress TLS certificate rotation",
-            1,
-        )?;
-
-        println!(
-            "REAL_QWEN3_MRL256_SCORES load_ms={load_ms} query_ms={query_ms} near={near_score:.4} subtle_diff={subtle_diff:.4} far={far_score:.4}"
-        );
-        assert!(
-            near_score > subtle_diff + 0.10,
-            "expected paraphrase ({near_score}) > subtle UI detail ({subtle_diff})"
-        );
-        assert!(
-            near_score > far_score + 0.25,
-            "expected paraphrase ({near_score}) >> unrelated ({far_score})"
-        );
-        Ok(())
+    pub fn search_scoped(&self, embedder: &dyn Embedder, query: &str, top_k: usize, project: Option<&str>) -> Result<Vec<SimilarExample>> {
+        if top_k == 0 || embedder.dim() != self.dim { return Ok(Vec::new()); }
+        let q_i8 = quantize_i8(&embedder.embed_query(query)?);
+        let allowed = match project {
+            Some(p) => {
+                let mut stmt = self.conn.prepare_cached("SELECT id FROM clone_examples WHERE project = ?1 ORDER BY id")?;
+                Some(stmt.query_map(params![p], |r| r.get::<_, i64>(0).map(|id| id as u64))?.collect::<std::result::Result<Vec<_>, _>>()?)
+            }
+            None => None,
+        };
+        let dense = search_pair(self.base_index.as_ref(), &self.delta_index, &q_i8, (top_k * 3).max(16), allowed.as_deref())?;
+        let fts_hits = self.search_fts(query, project, (top_k * 3).max(16))?;
+        let mut pool: HashMap<u64, (Option<usize>, Option<usize>, f32)> = HashMap::new();
+        for (rank, (key, dist)) in dense.into_iter().enumerate() { pool.insert(key, (Some(rank + 1), None, dist)); }
+        for (rank, key) in fts_hits.into_iter().enumerate() {
+            if let Some(e) = pool.get_mut(&key) { e.1 = Some(rank + 1); }
+            else if let Some(dv) = fetch_vec_i8(self.base_index.as_ref(), &self.delta_index, key, self.dim) {
+                pool.insert(key, (None, Some(rank + 1), cos_distance_i8(&q_i8, &dv)));
+            }
+        }
+        let mut ranked: Vec<(u64, f32, f32, bool)> = pool.into_iter().map(|(key, (dr, fr, dist))| {
+            let rrf = dr.map_or(0.0, |r| 1.0 / (RRF_K + r as f32)) + fr.map_or(0.0, |r| 0.5 / (RRF_K + r as f32));
+            (key, dist, (1.0 - dist).clamp(0.0, 1.0) + rrf * RRF_TIE_BOOST, fr.is_some())
+        }).collect();
+        ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
+        ranked.truncate(top_k);
+        let mut stmt = self.conn.prepare_cached("SELECT id, project, chat_id, prompt, verdict, reasoning, source, created_at FROM clone_examples WHERE id = ?1")?;
+        let mut out = Vec::with_capacity(ranked.len());
+        for (key, dist, hyb, lex) in ranked {
+            if let Ok(ex) = stmt.query_row(params![key as i64], |r| Ok(CloneExample {
+                id: r.get(0)?, project: r.get(1)?, chat_id: r.get(2)?, prompt: r.get(3)?,
+                verdict: r.get(4)?, reasoning: r.get(5)?, source: r.get(6)?, created_at: r.get(7)?,
+            })) {
+                out.push(SimilarExample { example: ex, cosine_distance: dist, similarity: (1.0 - dist).clamp(0.0, 1.0), hybrid_score: hyb, lexical_match: lex });
+            }
+        }
+        Ok(out)
     }
 
-    #[test]
-    #[ignore = "benchmarks sqlite-vec 256-dim exact KNN at N=100, 1000, 10000"]
-    fn bench_sqlite_vec_scaling() -> Result<()> {
-        for n in [100_usize, 1_000, 10_000] {
-            let dir = tempdir()?;
-            let db_path = dir.path().join("bench.db");
-            let mut store = RagStore::open(&db_path, DEFAULT_EMBED_DIM)?;
+    fn search_fts(&self, raw_query: &str, project: Option<&str>, limit: usize) -> Result<Vec<u64>> {
+        let Some(fq) = sanitize_fts5_query(raw_query) else { return Ok(Vec::new()); };
+        if let Some(proj) = project {
+            let mut stmt = self.conn.prepare_cached("SELECT clone_examples.id FROM clone_examples_fts JOIN clone_examples ON clone_examples.id = clone_examples_fts.rowid WHERE clone_examples_fts MATCH ?1 AND clone_examples.project = ?2 ORDER BY clone_examples_fts.rank LIMIT ?3")?;
+            return Ok(stmt.query_map(params![fq, proj, limit as i64], |r| r.get::<_, i64>(0).map(|id| id as u64))?.collect::<std::result::Result<Vec<_>, _>>()?);
+        }
+        let mut stmt = self.conn.prepare_cached("SELECT rowid FROM clone_examples_fts WHERE clone_examples_fts MATCH ?1 ORDER BY rank LIMIT ?2")?;
+        Ok(stmt.query_map(params![fq, limit as i64], |r| r.get::<_, i64>(0).map(|id| id as u64))?.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
 
-            let t_ins = std::time::Instant::now();
+    pub fn search_raw_i8(&self, query_i8: &[i8], k: usize, allowed_sorted: Option<&[u64]>) -> Result<Vec<(u64, f32)>> {
+        search_pair(self.base_index.as_ref(), &self.delta_index, query_i8, k, allowed_sorted)
+    }
+
+    pub fn confidence_score(&self, embedder: &dyn Embedder, query: &str, top_k: usize) -> Result<(f32, Vec<SimilarExample>)> {
+        self.confidence_score_scoped(embedder, query, top_k, None)
+    }
+
+    pub fn confidence_score_scoped(&self, embedder: &dyn Embedder, query: &str, top_k: usize, project: Option<&str>) -> Result<(f32, Vec<SimilarExample>)> {
+        let hits = self.search_scoped(embedder, query, top_k, project)?;
+        if hits.is_empty() { return Ok((0.0, hits)); }
+        let top1 = hits.iter().map(|h| h.similarity).fold(0.0_f32, f32::max);
+        let (mut seen_keys, mut near) = (HashSet::new(), Vec::new());
+        for h in hits.iter().filter(|h| h.similarity >= RELEVANT_NEIGHBOR_SIM) {
+            if seen_keys.insert((h.example.prompt.trim().to_lowercase(), h.example.verdict.trim().to_uppercase())) { near.push(h); }
+        }
+        if near.is_empty() { return Ok((top1, hits)); }
+        let (mut by_verdict, mut total) = (HashMap::<String, (f32, usize)>::new(), 0.0_f32);
+        for h in &near {
+            let e = by_verdict.entry(h.example.verdict.trim().to_uppercase()).or_insert((0.0, 0));
+            e.0 += h.similarity; e.1 += 1; total += h.similarity;
+        }
+        let (max_w, agree_n) = by_verdict.into_values().max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((total, 1));
+        let agree = if total > 0.0 { (max_w / total).clamp(0.0, 1.0) } else { 1.0 };
+        Ok((((top1 * agree) + ((agree_n.saturating_sub(1)).min(3) as f32) * 0.015).clamp(0.0, 1.0), hits))
+    }
+
+    pub fn compact_index(&mut self) -> Result<usize> {
+        let idx_path = self.index_path.clone().ok_or_else(|| anyhow!("cannot compact an in-memory RagStore"))?;
+        let pending: usize = self.conn.query_row("SELECT COUNT(*) FROM clone_examples WHERE indexed = 0 AND vec_i8 IS NOT NULL", [], |r| r.get::<_, i64>(0).map(|n| n as usize))?;
+        if pending == 0 && self.base_index.is_some() { return Ok(0); }
+        let tmp = idx_path.with_extension(format!("usearch.tmp.{}", std::process::id()));
+        if self.base_index.is_none() && self.delta_index.size() == pending && pending > 0 {
+            self.delta_index.save(&tmp.to_string_lossy()).map_err(|e| anyhow!("compact save delta: {e}"))?;
+        } else {
+            let merged = Index::new(&index_options(self.dim)).map_err(|e| anyhow!("compact init: {e}"))?;
+            if idx_path.exists() && fs::metadata(&idx_path)?.len() > 0 { merged.load(&idx_path.to_string_lossy()).map_err(|e| anyhow!("compact load: {e}"))?; }
+            let mut items = Vec::with_capacity(pending);
             {
-                let tx = store.conn.transaction()?;
-                let mut s1 = tx.prepare(
-                    "INSERT INTO clone_examples (prompt, verdict, reasoning, source, created_at) VALUES (?1, 'PASS', 'bench', 'bench', 0)",
-                )?;
-                let mut s2 = tx.prepare(
-                    "INSERT INTO clone_examples_vec (rowid, embedding) VALUES (?1, ?2)",
-                )?;
-                for i in 0..n {
-                    let mut v = vec![0.0_f32; DEFAULT_EMBED_DIM];
-                    v[i % DEFAULT_EMBED_DIM] = 1.0;
-                    v[(i * 7 + 13) % DEFAULT_EMBED_DIM] += 0.5;
-                    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-                    for x in &mut v {
-                        *x /= norm;
-                    }
-                    s1.execute(params![format!("item-{i}")])?;
-                    let rowid = tx.last_insert_rowid();
-                    s2.execute(params![rowid, f32_slice_as_bytes(&v).as_ref()])?;
-                }
-                drop(s1);
-                drop(s2);
-                tx.commit()?;
-            }
-            let insert_ms = t_ins.elapsed().as_secs_f64() * 1000.0;
-            let db_bytes = fs::metadata(&db_path)?.len();
-
-            let mut q = vec![0.0_f32; DEFAULT_EMBED_DIM];
-            q[3] = 1.0;
-            let q_blob = f32_slice_as_bytes(&q);
-            let mut stmt = store.conn.prepare(
-                "WITH knn AS (SELECT rowid, distance FROM clone_examples_vec WHERE embedding MATCH ?1 AND k = 5 ORDER BY distance) SELECT rowid, distance FROM knn",
-            )?;
-            let iters = 25;
-            let t_q = std::time::Instant::now();
-            for _ in 0..iters {
-                let mut rows = stmt.query(params![q_blob.as_ref()])?;
-                while let Some(r) = rows.next()? {
-                    let _: i64 = r.get(0)?;
+                let mut stmt = self.conn.prepare("SELECT id, vec_i8 FROM clone_examples WHERE indexed = 0 AND vec_i8 IS NOT NULL ORDER BY id")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let (key, blob): (u64, Vec<u8>) = (row.get::<_, i64>(0)? as u64, row.get(1)?);
+                    if blob.len() == self.dim && !merged.contains(key) { items.push((key, bytes_to_i8(&blob))); }
                 }
             }
-            let mean_query_ms = (t_q.elapsed().as_secs_f64() * 1000.0) / iters as f64;
-            println!(
-                "SQLITE_VEC_BENCH N={n:5} insert_ms={insert_ms:7.2} db_kb={:6.1} mean_knn_ms={mean_query_ms:.3}",
-                db_bytes as f64 / 1024.0
-            );
+            parallel_add(&merged, &items)?;
+            merged.save(&tmp.to_string_lossy()).map_err(|e| anyhow!("compact save: {e}"))?;
         }
-        Ok(())
+        self.base_index = None;
+        fs::rename(&tmp, &idx_path)?;
+        self.conn.execute("UPDATE clone_examples SET indexed = 1, vec_i8 = NULL WHERE indexed = 0", [])?;
+        self.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        self.base_index = open_mmap_base(Some(&idx_path), self.dim)?;
+        self.delta_index = Index::new(&index_options(self.dim)).map_err(|e| anyhow!("reset delta: {e}"))?;
+        Ok(pending)
+    }
+
+    pub fn count(&self) -> Result<usize> { Ok(self.conn.query_row("SELECT COUNT(*) FROM clone_examples", [], |r| r.get::<_, i64>(0))? as usize) }
+    pub fn stats(&self) -> Result<RagStats> {
+        let base_vectors = self.base_index.as_ref().map_or(0, |i| i.size());
+        Ok(RagStats {
+            total_messages: self.count()?, base_vectors, delta_vectors: self.delta_index.size(),
+            base_index_bytes: self.index_path.as_deref().and_then(|p| fs::metadata(p).ok()).map_or(0, |m| m.len()),
+            db_bytes: self.db_path.as_deref().and_then(|p| fs::metadata(p).ok()).map_or(0, |m| m.len()),
+            dim: self.dim, memory_usage_bytes: self.base_index.as_ref().map_or(0, |i| i.memory_usage()) + self.delta_index.memory_usage(),
+            hardware_accel: self.delta_index.hardware_acceleration(),
+        })
     }
 }

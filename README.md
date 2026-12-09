@@ -1,83 +1,91 @@
 # Mochi
 
-**Mochi** is a minimal, spec-driven AI agent harness built in **Rust** (inspired by Microsoft Research's Freehand harness).
+**Mochi** is a minimal, spec-driven AI agent harness built in **Rust** (inspired by Microsoft Research's Freehand harness). Instead of letting a coding agent guess ambiguous requirements or silently drift from what you want, Mochi separates clarification, specification, execution, and personalized taste judgment into tight, verifiable loops.
 
 ![Mochi Architecture Blueprint](MochiBlueprint.png)
 
-## Core Architecture
+## How Mochi Works
 
-1. **Orchestrator + Global Persona (`~/.config/mochi/persona.md`) + Living Ledger:**
-   - Resolves ambiguity at a high level (zero code jargon, concrete trade-offs) using your editable `persona.md` and the local **Clone**'s probable prediction (never treated as ground truth), persisting `.mochi/ledger.json`.
-2. **Specifier:** Translates snapshots of the living ledger into read-only executable **Probes** and adjudicates 3-fail Appeals without blocking Orchestrator chat.
-3. **Freehand Executor (`bash` + `bash_batch` + Self-Editing `.mochi/transcript.jsonl`):**
-   - Runs shell commands with model-chosen `timeout_sec`, `[Turn | Context | Cost | Time]` resource meter on every turn, and read-only Probe `blake3` tamper checks.
-   - Live context is synced with `.mochi/transcript.jsonl`: when `MANDATORY COMPACTION` fires, the model prunes its own verbose turns via `bash` (with system prompt protection, malformed JSONL rollback, and emergency fallback compaction).
-4. **Probe <-> Adapter `stdio` + Canonical `blake3` Cache:**
-   - Runs stateful NDJSON `request`s, `intermediate` `cleanup`, and mandatory `finalize` against any-language Adapters (`run_many` parallelizes independent Probes).
-   - `.spec_cache/` caches canonicalized `(spec_code + action + payload + stdout + metadata)` in 78–103 B files with an in-RAM read-through cache.
-5. **Local RAG Confidence Gate (`Qwen3-Embedding-0.6B-Q8_0` + `sqlite-vec` WAL):**
-   - Pure-Rust Candle `Qwen3-Embedding-0.6B-Q8_0` with **256-dim Matryoshka truncation (MRL)**, asymmetric `Instruct:` query prompting, and Apple Accelerate (`macos`).
-   - Relevance-filtered, verdict-agreement-weighted scoring over `sqlite-vec` (`vec0` cosine distance) escalates unseen or contradictory high-stake topics to the user and feeds verdicts back into `clone_rag.db` and `clone_training.jsonl`.
-6. **3-Fail Circuit Breaker:** After 3 consecutive Probe failures, the Executor must either fix its own bug or submit a logical `Appeal` to the Specifier (`ProbeFixed` / `EscalateToUser` / `RejectedBySpecifier`).
+1. **Orchestrator, Written Persona & Living Ledger**
+   - Talks with you at a high level without code jargon, asks follow-up questions to uncover *why* you want something (e.g., what "clean and minimal" actually means for your workflow), surfaces concrete trade-offs, and updates a structured `LivingLedger` (`.mochi/ledger.json`).
+   - Your editable [`persona.md`](~/.config/mochi/persona.md) captures standing preferences (communication style, taste, decision rules) that are hard to infer from single prompts.
 
-## Strict `$0.00` OpenRouter Policy
+2. **Specifier, Read-Only Probes & Language-Agnostic Adapters**
+   - Translates the Living Ledger into read-only **Probes** (`ProbeSpec` JSON) containing explicit functional and subjective checks.
+   - Any deliverable talks to Probes over a simple newline-delimited JSON (`stdio`) **Adapter** (`request`, optional intermediate `cleanup`, and mandatory `finalize` reset).
+   - Responses are canonicalized and hashed with `blake3` into `.spec_cache/` so unchanged runs finish immediately.
 
-Mochi blocks any model ID not ending with `:free` before any network request:
+3. **Freehand Executor & Circuit Breaker**
+   - Works in a raw `bash` / `bash_batch` loop with model-chosen timeouts, an isolated integrity hash over read-only Probe files, and a `[Turn | Context | Cost | Time]` resource meter attached to every turn.
+   - Live conversation state mirrors `.mochi/transcript.jsonl`, allowing the model to prune verbose tool output when approaching `MANDATORY COMPACTION` (with automatic validation and rollback).
+   - After repeated consecutive failures on the same Probe request, a **Circuit Breaker** stops brute-force retries and lets the Executor submit a reasoned **Appeal** (`ProbeFixed`, `EscalateToUser`, or `RejectedBySpecifier`) to the Specifier.
 
-- **Orchestrator & Specifier:** `nvidia/nemotron-3-ultra-550b-a55b:free`
-- **Executor:** `meta/muse-ember-1.1:free`
+4. **User Clone & Cross-Project Memory (RAG Confidence Gate)**
+   - **What is the User Clone?** You can optionally fine-tune a small local model (for example, via QLoRA on Apple Silicon) on your past answers, preferences, and design verdicts so it acts as a fast first-person **User Clone**.
+   - **How it is used safely:** The Orchestrator may ask the Clone to predict how you would answer a draft question so it can tailor options to your taste—treating the guess purely as context and *always* asking you to confirm. For subjective Probes ("Does this feel cluttered?"), Mochi runs hybrid retrieval (dense `Qwen3-Embedding-0.6B-Q8_0` 256-dim `USearch` HNSW `I8` `mmap` + SQLite `FTS5` BM25 fused via RRF, with `blake3` query caching and incremental compaction) across your global cross-project decision history. High-confidence topics matching past verdicts pass to the Clone; unseen or conflicting high-stake topics escalate directly to you, and your verdict feeds right back into memory and training JSONL.
+   - **Completely optional:** Mochi works out of the box without running any local Clone model.
 
-## Measured Performance (macOS arm64)
+## Quickstart
 
-- **Stripped Release Binary:** `5.9 MB` (`opt-level = "z"`, `lto = true`, `strip = true`, `panic = "abort"`)
-- **CLI Peak RSS (`/usr/bin/time -l`):** `7.95 MB` (`--version`), `14.9 MB` (`probe` cold `50 ms` / warm `20 ms`), `1.31 GB` (`rag query` loading 639 MB `Qwen3-Embedding-0.6B-Q8_0` GGUF)
-- **`sqlite-vec` 256-dim Exact KNN Scaling:**
-  - `N = 100`: `4.53 ms` insert, `0.147 ms` query
-  - `N = 1,000`: `11.93 ms` insert, `0.362 ms` query
-  - `N = 10,000`: `119.42 ms` insert, `10.6 MB` DB, `4.369 ms` query
-- **Offline Test Suite:** 42 tests (38 unit + 4 integration) in `~0.44s` (`cargo test`, 0 live API calls)
-
-## Quickstart (CLI & TUI)
+Requires **Rust 1.85+** (edition 2024) and an [OpenRouter](https://openrouter.ai/) API key. You can use **any model available on OpenRouter** (free defaults are pre-configured so new setups start safely with zero surprise spend).
 
 ```bash
-# Launch Mochi's 3-pane TUI (F2: OpenRouter setup wizard, F3: guided persona editor, /spec, /run)
-cargo run --release
+# Build release binary
+cargo build --release
 
-# Configure OpenRouter API key via CLI wizard (saved 0600 in ~/.config/mochi/config.json)
+# Configure your OpenRouter API key (stored with 0600 permissions in ~/.config/mochi/config.json)
 cargo run --release -- setup
-cargo run --release -- config show
 
-# View, guide, or update ~/.config/mochi/persona.md
-cargo run --release -- persona guide
-cargo run --release -- persona set --text "- Linear minimalism\n- Show concrete trade-offs"
+# Optionally select any OpenRouter models
+cargo run --release -- config set \
+  --orchestrator-model anthropic/claude-sonnet-4 \
+  --executor-model openai/gpt-4.1
 
-# Verify OpenRouter :free models
-cargo run --release -- smoke
-
-# Run a Probe spec or headless Executor task
-cargo run --release -- probe --spec path/to/probe.json
-cargo run --release -- run --spec path/to/probe.json --task "Build adapter.py and pass all probes"
-
-# Manage the local Qwen3 + sqlite-vec RAG store
-cargo run --release -- rag add --prompt "Clean minimal Linear-inspired layout" --verdict PASS --reasoning "Crisp spacing"
-cargo run --release -- rag query --text "Minimalist crisp UI without clutter"
+# Launch the 3-pane TUI (F2: setup, F3: persona editor, /spec, /run)
+cargo run --release
 ```
 
-## Local MLX Clone (`clone/`, Apple Silicon)
+## CLI Reference
 
-Python tooling is isolated inside `clone/` via [`uv`](https://docs.astral.sh/uv/):
+```bash
+# View or edit your global persona.md
+mochi persona guide
+mochi persona set --text "- Linear-inspired minimalism\n- Always present concrete trade-offs"
+
+# Check connectivity with your configured models
+mochi smoke
+
+# Run a single Probe spec or headless Executor loop
+mochi probe --spec path/to/probe.json
+mochi run --spec path/to/probe.json --task "Build adapter.py and pass all probes"
+
+# Manage your global per-user RAG memory (shared across projects & chats)
+mochi rag add --project habit-tracker --prompt "Single-screen Linear layout" --verdict PASS --reasoning "Zero clutter"
+mochi rag query --text "Minimalist dashboard layout"
+mochi rag query --project habit-tracker --text "Minimalist layout"
+mochi rag stats
+mochi rag compact
+```
+
+## Optional: Local User Clone (`clone/`)
+
+The `clone/` directory provides lightweight, Apple Silicon QLoRA training and serving scripts managed via [`uv`](https://docs.astral.sh/uv/) (only needed if you want to host a fine-tuned local Clone alongside Mochi):
 
 ```bash
 cd clone
 uv sync --extra mlx
 
-# Validate training data & gentle QLoRA config without heating your Mac
-uv run python train_clone.py --dry-run --dataset ../.mochi/clone_training.jsonl
+# Validate training JSONL & QLoRA config without starting a heavy training run
+uv run python train_clone.py --dry-run --dataset ~/.local/share/mochi/clone_training.jsonl
 
-# Check / launch optiq serve with hot-swappable LoRA adapters
+# Check or launch a local OpenAI-compatible Clone endpoint (default: http://127.0.0.1:8000/v1/chat/completions)
 uv run python serve_clone.py --check
 ```
 
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
 ## License
 
-Licensed under **GNU AGPL-3.0**. See [LICENSE](LICENSE).
+Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. See [LICENSE](LICENSE) for the full text.

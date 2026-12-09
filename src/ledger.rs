@@ -73,8 +73,7 @@ impl LivingLedger {
                 .with_context(|| format!("create ledger dir {}", parent.display()))?;
         }
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        let json = serde_json::to_string_pretty(self)?;
-        fs::write(&tmp, json)?;
+        fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
         fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -103,35 +102,5 @@ impl LivingLedger {
             ));
         }
         out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    #[test]
-    fn ledger_roundtrip_and_status_updates() -> Result<()> {
-        let dir = tempdir()?;
-        let path = dir.path().join("ledger.json");
-        let mut ledger = LivingLedger::new("Minimal habit tracker");
-        ledger.upsert(Requirement {
-            id: "req-1".into(),
-            summary: "Check off daily habits".into(),
-            rationale: "Core user workflow".into(),
-            context: "No bloated modals".into(),
-            high_stake: true,
-            status: RequirementStatus::Pending,
-            probe_name: Some("habit_core".into()),
-        });
-        assert!(ledger.set_status("req-1", RequirementStatus::Pass));
-        ledger.save(&path)?;
-
-        let loaded = LivingLedger::load(&path)?;
-        assert_eq!(loaded.project_goal, "Minimal habit tracker");
-        assert_eq!(loaded.requirements.len(), 1);
-        assert_eq!(loaded.requirements[0].status, RequirementStatus::Pass);
-        Ok(())
     }
 }

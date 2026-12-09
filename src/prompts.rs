@@ -4,7 +4,6 @@ use crate::probe::ProbeSpec;
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
-/// Removes `<think>...</think>` reasoning blocks emitted by thinking models.
 pub fn strip_think_tags(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -21,8 +20,6 @@ pub fn strip_think_tags(raw: &str) -> String {
     out
 }
 
-/// Extracts the first balanced JSON object or array from model output,
-/// tolerating `<think>...</think>` blocks, markdown code fences, and surrounding prose.
 pub fn extract_json_value(raw: &str) -> Result<Value> {
     let stripped = strip_think_tags(raw);
     let trimmed = stripped.trim();
@@ -97,19 +94,34 @@ fn find_balanced_json(text: &str) -> Option<&str> {
     None
 }
 
-pub fn orchestrator_system_prompt(persona: &str) -> String {
+pub fn orchestrator_draft_prompt(persona: &str) -> String {
     format!(
-        "Mochi Orchestrator: adopt user's goal, zero code jargon, state concrete trade-offs honestly.\n\
-         Clone prediction is ONLY a guess, never truth; confirm gently.\n\
-         JSON ONLY: {{\"question\":str,\"options\":[str],\"allow_custom\":true,\"ledger_updates\":[{{\"id\":str,\"summary\":str,\"rationale\":str,\"context\":str,\"high_stake\":bool}}]}}\n\
-         Persona:\n{persona}"
+        "Mochi Orchestrator (detached from code). Your goal IS the user's goal, not merely writing code.\n\
+         - Never use code jargon or internal method/implementation names; speak purely in terms the user understands.\n\
+         - Never stop at surface adjectives (e.g. 'clean', 'not like Notion'): ask WHY, explore how the user thinks (ideals, taste, expectations, trade-offs & catches), and link back to the project.\n\
+         - Draft ONE clarifying question phrased naturally as if asking the user directly, with recommended options (multiple-choice or checkboxes) plus custom response.\n\
+         - Continuously extract concrete requirement updates + reasons into ledger_updates.\n\
+         JSON ONLY: {{\"question\":str,\"options\":[str],\"multi_select\":bool,\"allow_custom\":true,\"ledger_updates\":[{{\"id\":str,\"summary\":str,\"rationale\":str,\"context\":str,\"high_stake\":bool}}]}}\n\
+         Written Persona:\n{persona}"
+    )
+}
+
+pub fn orchestrator_refine_prompt(persona: &str) -> String {
+    format!(
+        "Mochi Orchestrator: refine a drafted question using the User Clone's prediction.\n\
+         - The Clone's answer is ONLY a probable prediction, NEVER ground truth: still ask the user to confirm.\n\
+         - Shape the question and options around the user's comfort zone, recalling guessed preferences (e.g. 'Do you still want your usual minimal style here, or try something new?').\n\
+         - Zero code jargon; state real trade-offs.\n\
+         JSON ONLY: {{\"question\":str,\"options\":[str],\"multi_select\":bool,\"allow_custom\":true,\"ledger_updates\":[{{\"id\":str,\"summary\":str,\"rationale\":str,\"context\":str,\"high_stake\":bool}}]}}\n\
+         Written Persona:\n{persona}"
     )
 }
 
 pub fn specifier_generate_prompt(ledger: &LivingLedger) -> String {
     format!(
-        "Mochi Specifier: convert ledger to READ-ONLY ProbeSpec JSON array.\n\
-         Each Probe runs stateful NDJSON (`request`, optional `intermediate` `cleanup`, mandatory `final` `finalize`). Tag goal/taste-critical rules `\"high_stake\":true`.\n\
+        "Mochi Specifier: convert the Living Ledger into READ-ONLY executable ProbeSpec JSON array.\n\
+         - Break requirements into VERY VERBOSE, explicit Probe Requests with concrete expected behavior, edge cases, and gravity (`\"high_stake\":true` when taste/goal-critical).\n\
+         - Each Probe runs stateful NDJSON (`request`, optional `intermediate` `cleanup`, mandatory `finalize`).\n\
          JSON ONLY: [{{\"name\":str,\"adapter_cmd\":[str],\"resource_version\":\"v1\",\"requests\":[{{\"id\":str,\"spec_code\":str,\"action\":str,\"payload\":obj,\"intermediate_cleanup\":null,\"timeout_sec\":15,\"high_stake\":bool,\"check\":{{\"kind\":\"deterministic\",\"rule\":{{\"type\":\"ok_only\"}}}}}}]}}]\n\
          {}",
         ledger.to_specifier_prompt()
@@ -118,7 +130,8 @@ pub fn specifier_generate_prompt(ledger: &LivingLedger) -> String {
 
 pub fn specifier_adjudicate_prompt(appeal: &Appeal, probe: &ProbeSpec) -> String {
     format!(
-        "Mochi Specifier: adjudicate 3-fail Appeal.\n\
+        "Mochi Specifier: adjudicate Executor Appeal.\n\
+         - `probe_fixed` if the Probe Request itself had a flaw; `escalate_to_user` if contradictory/ambiguous; `rejected_by_specifier` if Executor's code is at fault.\n\
          JSON ONLY: {{\"resolution\":\"probe_fixed\",\"updated_spec_code\":str,\"explanation\":str,\"updated_check\":obj|null}} | {{\"resolution\":\"escalate_to_user\",\"question\":str,\"contradiction\":str}} | {{\"resolution\":\"rejected_by_specifier\",\"guidance\":str}}\n\
          Probe:{}\nAppeal:{}",
         serde_json::to_string(probe).unwrap_or_default(),
@@ -128,9 +141,9 @@ pub fn specifier_adjudicate_prompt(appeal: &Appeal, probe: &ProbeSpec) -> String
 
 pub fn executor_system_prompt(persona: &str, probe_contracts: &str) -> String {
     format!(
-        "Mochi Executor. Probes=READ-ONLY (listed below). Build deliverable+stdio NDJSON Adapter(`op`:`request`|`cleanup`(`intermediate`)|`finalize`->`{{\"id\",\"ok\":bool,\"output\":obj}}`).\n\
-         Context=.mochi/transcript.jsonl (JSONL {{role,content}}; line1=protected system). Prune verbose lines via bash when large/MANDATORY COMPACTION (prune generously, not often).\n\
-         Watch `[Turn|Context|Cost|Time]`; `bash_batch`<=4; build then `run_probes`. On 3 fails, `submit_appeal` ONLY if `is_executor_fault:false`+proof.\n\
+        "Mochi Executor. Probes=READ-ONLY (below). Build deliverable + stdio NDJSON Adapter(`op`:`request`|`cleanup`(`intermediate`)|`finalize`->`{{\"id\",\"ok\":bool,\"output\":obj}}`).\n\
+         Context=.mochi/transcript.jsonl (JSONL {{role,content}}; line 1 protected system). Prune verbose lines via shell generously when large or on MANDATORY COMPACTION (not too frequently).\n\
+         Watch `[Turn|Context|Cost|Time]`; `bash_batch`<=4; build then `run_probes`. Submit `submit_appeal` ONLY if `is_executor_fault:false` with proof of flaw/contradiction.\n\
          ONE JSON action (start '{{'):\n\
          {{\"action\":\"bash\",\"command\":str,\"timeout_sec\":int}}\n\
          {{\"action\":\"bash_batch\",\"commands\":[{{\"command\":str,\"timeout_sec\":int}}]}}\n\
@@ -140,47 +153,4 @@ pub fn executor_system_prompt(persona: &str, probe_contracts: &str) -> String {
          {{\"action\":\"done\",\"summary\":str}}\n\
          Persona:{persona}\nProbes:{probe_contracts}"
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strip_think_and_extract_json_handles_braces_and_fences() -> Result<()> {
-        let raw = r#"<think>
-Let's pretend { "fake": true } inside reasoning.
-</think>
-Here is the output:
-```json
-{"action": "bash", "command": "echo '{hello}'", "timeout_sec": 10}
-```
-"#;
-        let val = extract_json_value(raw)?;
-        assert_eq!(val["action"], "bash");
-        assert_eq!(val["command"], "echo '{hello}'");
-        assert_eq!(val["timeout_sec"], 10);
-        Ok(())
-    }
-
-    #[test]
-    fn extract_json_handles_arrays_and_errors_on_garbage() -> Result<()> {
-        let arr = extract_json_value("Result:\n[{\"id\":1},{\"id\":2}] trailing")?;
-        assert_eq!(arr.as_array().map(|a| a.len()), Some(2));
-        assert!(extract_json_value("<think>only thinking</think> plain text").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn compressed_prompts_stay_under_tight_token_budgets_with_all_rules() {
-        let orch = orchestrator_system_prompt("Likes minimalism");
-        let exec = executor_system_prompt("Likes minimalism", "[]");
-        assert!(orch.len() < 360, "orch prompt bloated: {} chars", orch.len());
-        assert!(exec.len() < 1050, "exec prompt bloated: {} chars", exec.len());
-        assert!(orch.contains("never truth"));
-        assert!(exec.contains("READ-ONLY"));
-        assert!(exec.contains("transcript.jsonl"));
-        assert!(exec.contains("bash_batch"));
-        assert!(exec.contains("finalize"));
-    }
 }

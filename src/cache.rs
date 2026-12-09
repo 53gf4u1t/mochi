@@ -22,7 +22,6 @@ pub struct CacheKeyInput<'a> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CacheEntry {
-    // Filename IS `<key_hash>.json`, so skip duplicating 64 bytes of hex inside every cache file.
     #[serde(default, skip_serializing)]
     pub key_hash: String,
     pub passed: bool,
@@ -32,7 +31,6 @@ pub struct CacheEntry {
     pub cached_at_unix: u64,
 }
 
-/// Produces a deterministic sorted-key JSON string so equivalent payloads/outputs hit the cache.
 pub fn canonicalize_json(val: &Value) -> String {
     match val {
         Value::Object(map) => {
@@ -69,12 +67,10 @@ pub fn canonicalize_json(val: &Value) -> String {
     }
 }
 
-/// Collapses superfluous whitespace in `spec_code` so formatting edits still hit the cache.
 pub fn normalize_spec_code(code: &str) -> String {
     code.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Computes an unambiguous, length-prefixed `blake3` hash over probe code, stdin, stdout, and metadata.
 pub fn compute_hash(input: &CacheKeyInput<'_>) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(CACHE_DOMAIN);
@@ -135,14 +131,10 @@ impl SpecCache {
         fs::create_dir_all(&self.dir)?;
         let target = self.path_for(&entry.key_hash);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = self.dir.join(format!(
-            "{}.tmp.{}.{}",
-            entry.key_hash,
-            std::process::id(),
-            seq
-        ));
-        let json = serde_json::to_string(entry)?;
-        fs::write(&tmp, json)?;
+        let tmp = self
+            .dir
+            .join(format!("{}.tmp.{}.{}", entry.key_hash, std::process::id(), seq));
+        fs::write(&tmp, serde_json::to_string(entry)?)?;
         fs::rename(&tmp, &target)?;
         self.insert_mem(&entry.key_hash, entry.clone());
         Ok(())
@@ -178,101 +170,10 @@ impl SpecCache {
         }
         let mut count = 0;
         for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+            if entry?.path().extension().and_then(|e| e.to_str()) == Some("json") {
                 count += 1;
             }
         }
         Ok(count)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    #[test]
-    fn blake3_is_deterministic_and_length_prefixed() {
-        let a = compute_hash(&CacheKeyInput {
-            probe_code: "ab",
-            stdin: "c",
-            stdout: "out",
-            metadata: "v1",
-        });
-        let b = compute_hash(&CacheKeyInput {
-            probe_code: "a",
-            stdin: "bc",
-            stdout: "out",
-            metadata: "v1",
-        });
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn canonicalize_json_ignores_key_order_and_ram_cache_hits_without_disk() -> Result<()> {
-        let v1 = serde_json::json!({"b": 2, "a": {"y": 1, "x": 0}});
-        let v2 = serde_json::json!({"a": {"x": 0, "y": 1}, "b": 2});
-        assert_eq!(canonicalize_json(&v1), canonicalize_json(&v2));
-        assert_eq!(
-            normalize_spec_code("assert   a  ==  1\n"),
-            "assert a == 1"
-        );
-
-        let dir = tempdir()?;
-        let cache = SpecCache::open(dir.path().join(".spec_cache"))?;
-        let key = compute_hash(&CacheKeyInput {
-            probe_code: "ok",
-            stdin: "in",
-            stdout: &canonicalize_json(&v1),
-            metadata: "v1",
-        });
-        let entry = CacheEntry {
-            key_hash: key.clone(),
-            passed: true,
-            summary: "ok".into(),
-            judge_confidence: None,
-            cached_at_unix: now_unix_secs(),
-        };
-        cache.put(&entry)?;
-        let disk_bytes = fs::read_to_string(cache.path_for(&key))?;
-        assert!(!disk_bytes.contains("key_hash"));
-
-        // Remove disk file; in-memory read-through still serves hit cleanly.
-        fs::remove_file(cache.path_for(&key))?;
-        assert_eq!(cache.get(&key)?, Some(entry));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn concurrent_puts_to_same_key_never_collide() -> Result<()> {
-        let dir = tempdir()?;
-        let cache = SpecCache::open(dir.path().join(".spec_cache"))?;
-        let key = compute_hash(&CacheKeyInput {
-            probe_code: "concurrent",
-            stdin: "in",
-            stdout: "out",
-            metadata: "v1",
-        });
-        let mut handles = Vec::new();
-        for i in 0..16 {
-            let c = cache.clone();
-            let k = key.clone();
-            handles.push(tokio::spawn(async move {
-                c.put(&CacheEntry {
-                    key_hash: k,
-                    passed: true,
-                    summary: format!("worker-{i}"),
-                    judge_confidence: None,
-                    cached_at_unix: now_unix_secs(),
-                })
-            }));
-        }
-        for h in handles {
-            h.await??;
-        }
-        assert_eq!(cache.count()?, 1);
-        assert!(cache.get(&key)?.is_some());
-        Ok(())
     }
 }
