@@ -2,9 +2,11 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CACHE_DOMAIN: &[u8] = b"mochi-spec-cache-v1";
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy)]
 pub struct CacheKeyInput<'a> {
@@ -74,9 +76,13 @@ impl SpecCache {
     pub fn put(&self, entry: &CacheEntry) -> Result<()> {
         fs::create_dir_all(&self.dir)?;
         let target = self.path_for(&entry.key_hash);
-        let tmp = self
-            .dir
-            .join(format!("{}.tmp.{}", entry.key_hash, std::process::id()));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.dir.join(format!(
+            "{}.tmp.{}.{}",
+            entry.key_hash,
+            std::process::id(),
+            seq
+        ));
         let json = serde_json::to_string(entry)?;
         fs::write(&tmp, json)?;
         fs::rename(&tmp, &target)?;
@@ -174,6 +180,38 @@ mod tests {
         assert!(cache.get(&changed)?.is_none());
         assert_eq!(cache.clear()?, 1);
         assert_eq!(cache.count()?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_puts_to_same_key_never_collide() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = SpecCache::open(dir.path().join(".spec_cache"))?;
+        let key = compute_hash(&CacheKeyInput {
+            probe_code: "concurrent",
+            stdin: "in",
+            stdout: "out",
+            metadata: "v1",
+        });
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let c = cache.clone();
+            let k = key.clone();
+            handles.push(tokio::spawn(async move {
+                c.put(&CacheEntry {
+                    key_hash: k,
+                    passed: true,
+                    summary: format!("worker-{i}"),
+                    judge_confidence: None,
+                    cached_at_unix: now_unix_secs(),
+                })
+            }));
+        }
+        for h in handles {
+            h.await??;
+        }
+        assert_eq!(cache.count()?, 1);
+        assert!(cache.get(&key)?.is_some());
         Ok(())
     }
 }

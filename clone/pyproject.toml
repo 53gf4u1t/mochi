@@ -1,0 +1,14 @@
+[project]
+name = "mochi-clone"
+version = "0.1.0"
+description = "Gentle Apple Silicon MLX QLoRA training and hot-swap adapter serving for Mochi's taste Clone"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+mlx = [
+    "mlx-tune",
+    "mlx-vlm",
+    "mlx-optiq",
+    "datasets",
+]

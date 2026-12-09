@@ -3,6 +3,7 @@
 .mochi/
 .fastembed_cache/
 clone/.venv/
+clone/uv.lock
 clone/__pycache__/
 clone/outputs/
 .env
