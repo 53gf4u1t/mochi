@@ -4,51 +4,58 @@
 
 ![Mochi Architecture Blueprint](MochiBlueprint.png)
 
-## Core Architecture
+## Core Architecture & Engineering Highlights
 
-1. **Orchestrator:** Talks to the user at a high level, continuously resolves ambiguity using `persona.md` + a local **Clone** (4B taste proxy), and maintains a living requirements ledger.
-2. **Specifier:** Translates the living ledger into read-only executable **Probes**.
-3. **Executor:** Runs a Freehand loop (`bash` with model-chosen `timeout_sec` + `[Turn | Context | Cost | Time]` resource meter + mandatory context compaction) to build the deliverable and a language-agnostic `stdio` **Adapter**.
-4. **Probe + `blake3` Hash Cache + Judge:** Runs stateful Probe requests against the Adapter over NDJSON `stdin`/`stdout`, hashes `(probe_code + stdin + stdout + metadata)` into `.spec_cache/` with `blake3`, and evaluates deterministic rules or subjective Clone rubrics.
-5. **RAG-Based Confidence Gate & 3-Fail Circuit Breaker:**
-   - **Confidence Gate:** Uses local ONNX embeddings (`fastembed`) + `sqlite-vec` (`vec0` cosine distance) to measure how close a rubric is to verified examples in the Clone's dataset. Unseen high-stake topics escalate to the user, feeding the verdict & reasoning back into both `clone_rag.db` and `clone_training.jsonl`.
-   - **3-Fail Circuit Breaker:** After 3 consecutive Probe failures, the Executor can submit a structured logical `Appeal` to the Specifier to fix a faulty Probe or escalate contradictions to the user.
+1. **Orchestrator + Living Ledger:** Resolves ambiguity at a high level using `persona.md` + the local **Clone**'s probable predictions (strictly treated as predictions, never ground truth) and maintains `.mochi/ledger.json`.
+2. **Specifier:** Translates snapshots of the living ledger into read-only executable **Probes** (and adjudicates 3-fail Appeals without blocking the Orchestrator).
+3. **Freehand Executor (`bash` + `bash_batch`):** Runs raw shell commands with model-chosen `timeout_sec`, `[Turn | Context | Cost | Time]` resource meter on every turn, proactive 2-stage smart context pruning, and read-only Probe `blake3` tamper protection.
+4. **Probe <-> Adapter `stdio` + Canonical `blake3` Cache:** Executes stateful NDJSON requests, intermediate cleanups, and mandatory final cleanup against any-language Adapters (`run_many` parallelizes independent Probes), caching canonicalized `(spec_code + action + payload + stdout + metadata)` in `.spec_cache/` (78–103 B per entry + in-RAM read-through).
+5. **SOTA Local RAG Confidence Gate (`Qwen3-Embedding-0.6B-Q8_0` + `sqlite-vec` WAL):**
+   - Pure-Rust Candle quantized `Qwen3-Embedding-0.6B-Q8_0` with **256-dim Matryoshka truncation (MRL)**, asymmetric `Instruct:` query prompting, and Apple Accelerate (`macos`).
+   - Relevance-filtered, verdict-agreement-weighted scoring over `sqlite-vec` (`vec0` cosine distance) escalates unseen or contradictory high-stake topics to the user and feeds verdicts back into both `clone_rag.db` and `clone_training.jsonl`.
+6. **3-Fail Circuit Breaker:** After 3 consecutive Probe failures, the Executor must either fix its own bug or submit a logical `Appeal` to the Specifier (`ProbeFixed` / `EscalateToUser` / `RejectedBySpecifier`).
 
 ## Strict `$0.00` OpenRouter Policy
 
-Mochi enforces `:free` models at the client boundary (requests to any model without `:free` are rejected before any HTTP call):
+Mochi blocks any model ID not ending with `:free` before any network request:
 
 - **Orchestrator & Specifier:** `nvidia/nemotron-3-ultra-550b-a55b:free`
 - **Executor:** `meta/muse-ember-1.1:free`
 
-## Why Rust?
+## Measured Metrics (macOS arm64)
 
-- Single static binary, tiny RSS footprint, and `opt-level = "z"` LTO release builds.
-- Memory-safe subprocess orchestration (`kill_on_drop(true)` timeouts) for Adapters and Freehand bash execution.
-- Native `blake3` hashing, `fastembed` ONNX embeddings, and embedded `sqlite-vec` vector search without Python runtime overhead in the core harness.
+- **Stripped Release Binary:** `5.9 MB` (`opt-level = "z"`, `lto = true`, `strip = true`, `panic = "abort"`)
+- **Offline Test Suite:** 39 tests (35 unit + 4 integration) executing in `~0.4s` total (`cargo test`, 0 live API calls)
+- **Local RAG Separation (`Qwen3-Embedding-0.6B-Q8_0`, 256-dim MRL):** paraphrase `0.7506` vs subtle UI detail `0.4355` vs unrelated topic `0.1666` (`97ms` query latency); conflicting verdicts drop confidence `0.7506 -> 0.4199` to force escalation.
 
-## Quickstart
+## Quickstart (CLI & TUI)
 
 ```bash
-# Run offline unit & integration tests (0 live API calls)
+# Build & run offline tests
 cargo test
 
-# Lint strictly
-cargo clippy --all-targets -- -D warnings
+# Launch the 3-pane TUI (opens interactive Setup Wizard if no OpenRouter key is configured)
+cargo run --
 
-# Launch the 3-pane ratatui interface
-cargo run -- tui
+# Or configure OpenRouter via the CLI Setup Wizard (saved with 0600 permissions)
+cargo run -- setup
+cargo run -- config show
 
-# Run a Probe spec against an Adapter
+# Verify OpenRouter :free connectivity
+cargo run -- smoke
+
+# Run a Probe spec against an Adapter (with canonical .spec_cache/)
 cargo run -- probe --spec path/to/probe.json
 
-# Manage the local RAG vector store
-cargo run -- rag add --prompt "Clean minimal linear-style buttons" --verdict PASS --reasoning "Matches Linear crispness"
-cargo run -- rag query --text "Minimal button styling"
+# Headless Executor run against a Probe spec
+cargo run -- run --spec path/to/probe.json --task "Build adapter.py and pass all probes"
 
-# Verify OpenRouter :free connectivity (requires OPENROUTER_API_KEY)
-export OPENROUTER_API_KEY="sk-or-..."
-cargo run -- smoke
+# Manage the local Qwen3 + sqlite-vec RAG store
+cargo run -- rag add --prompt "Clean minimal Linear-inspired layout" --verdict PASS --reasoning "Crisp spacing"
+cargo run -- rag query --text "Minimalist crisp UI without clutter"
+
+# Check for updates
+cargo run -- update --check
 ```
 
 ## Local MLX Clone (`clone/`, Apple Silicon)

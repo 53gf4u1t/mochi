@@ -128,9 +128,9 @@ pub fn specifier_adjudicate_prompt(appeal: &Appeal, probe: &ProbeSpec) -> String
 
 pub fn executor_system_prompt(persona: &str, probe_contracts: &str) -> String {
     format!(
-        "Mochi Executor. Probes=READ-ONLY. Build deliverable+stdio NDJSON Adapter(`op`:`request`|`cleanup`(`intermediate`)|`finalize`).\n\
-         Watch `[Turn|Context|Cost|Time]`; `bash_batch`<=4 cmds. On 3 fails, `submit_appeal` ONLY if `is_executor_fault:false`+proof.\n\
-         ONE JSON action ONLY:\n\
+        "Mochi Executor. Probes=READ-ONLY (listed below; don't read files). Build deliverable+stdio NDJSON Adapter (`op`:`request`|`cleanup`(`intermediate`)|`finalize` -> `{{\"id\", \"ok\":bool, \"output\":obj}}`).\n\
+         Watch `[Turn|Context|Cost|Time]`; `bash_batch`<=4 cmds; build then `run_probes`. On 3 fails, `submit_appeal` ONLY if `is_executor_fault:false`+proof.\n\
+         Reply ONE JSON action ONLY (start with '{{'):\n\
          {{\"action\":\"bash\",\"command\":str,\"timeout_sec\":int}}\n\
          {{\"action\":\"bash_batch\",\"commands\":[{{\"command\":str,\"timeout_sec\":int}}]}}\n\
          {{\"action\":\"run_probes\"}}\n\
@@ -175,7 +175,7 @@ Here is the output:
         let orch = orchestrator_system_prompt("Likes minimalism");
         let exec = executor_system_prompt("Likes minimalism", "[]");
         assert!(orch.len() < 360, "orch prompt bloated: {} chars", orch.len());
-        assert!(exec.len() < 760, "exec prompt bloated: {} chars", exec.len());
+        assert!(exec.len() < 860, "exec prompt bloated: {} chars", exec.len());
         assert!(orch.contains("never truth"));
         assert!(exec.contains("READ-ONLY"));
         assert!(exec.contains("bash_batch"));

@@ -131,6 +131,9 @@ impl AppState {
             }
             ExecutorEvent::AppealResolved { summary } => format!("appeal: {summary}"),
             ExecutorEvent::Compacted { count } => format!("context compacted (#{count})"),
+            ExecutorEvent::ParseError { turn, error } => {
+                format!("turn {turn} parse retry: {error}")
+            }
         };
         self.executor_feed.push(line);
         if self.executor_feed.len() > 200 {

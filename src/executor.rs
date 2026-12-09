@@ -351,6 +351,7 @@ pub enum ExecutorEvent {
     CircuitTripped { probe_name: String, request_id: String, streak: usize },
     AppealResolved { summary: String },
     Compacted { count: usize },
+    ParseError { turn: usize, error: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -453,7 +454,7 @@ impl<'a> ExecutorLoop<'a> {
 
             let reply = self
                 .llm
-                .chat(&self.config.executor_model, &transcript.messages, Some(1024))
+                .chat(&self.config.executor_model, &transcript.messages, Some(4096))
                 .await?;
             transcript.push(ChatMessage::assistant(&reply.content))?;
 
@@ -464,12 +465,21 @@ impl<'a> ExecutorLoop<'a> {
                 }
                 Err(err) => {
                     consecutive_parse_errors += 1;
+                    on_event(ExecutorEvent::ParseError {
+                        turn,
+                        error: err.to_string(),
+                    });
                     if consecutive_parse_errors > 2 {
                         return Err(anyhow!("Executor exceeded parse retry limit: {err}"));
                     }
                     meter.context_tokens = transcript.estimated_tokens();
+                    let hint = if reply.content.trim().is_empty() {
+                        "Empty reply (reasoning exhausted tokens). Output ONE concise JSON action immediately."
+                    } else {
+                        "Invalid action JSON. Output ONLY one valid JSON action."
+                    };
                     transcript.push(ChatMessage::user(format!(
-                        "Invalid action JSON ({err}). Reply ONLY with one valid JSON action.\n{}",
+                        "{hint} ({err})\n{}",
                         meter.format()
                     )))?;
                     continue;

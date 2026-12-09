@@ -361,6 +361,9 @@ async fn run_headless_cmd(
             } => println!("  CIRCUIT TRIPPED `{probe_name}/{request_id}` streak={streak}"),
             ExecutorEvent::AppealResolved { summary } => println!("  appeal: {summary}"),
             ExecutorEvent::Compacted { count } => println!("  context compacted (#{count})"),
+            ExecutorEvent::ParseError { turn, error } => {
+                println!("  parse retry on turn {turn}: {error}")
+            }
         })
         .await?;
 
@@ -400,7 +403,7 @@ async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result<()>
         ("Executor", cfg.executor_model.as_str()),
     ] {
         let resp = client
-            .chat(model, &[ChatMessage::user("Reply with OK")], Some(16))
+            .chat(model, &[ChatMessage::user("Reply with OK")], Some(128))
             .await?;
         println!(
             "[{role}] model={} prompt_tok={} completion_tok={} reply={}",
