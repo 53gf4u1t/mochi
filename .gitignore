@@ -1,0 +1,12 @@
+/target
+.spec_cache/
+.mochi/
+.fastembed_cache/
+clone/.venv/
+clone/__pycache__/
+clone/outputs/
+.env
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
