@@ -86,7 +86,7 @@ impl CloneBackend for OptiqCloneClient {
                 },
             ],
             temperature: 0.1,
-            max_tokens: 256,
+            max_tokens: 1024,
             adapter: self.adapter.as_deref(),
         };
         let resp = self
@@ -193,13 +193,13 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
         let user = format!("Rubric: {rubric}\nContext: {context}\nAdapter Output: {adapter_output}");
 
         if confidence < self.confidence_threshold && high_stake {
-            // If Clone server is offline, escalate gracefully with `clone_guess: None`.
+            // If Clone server is offline or returns empty, escalate gracefully with `clone_guess: None`.
             let clone_guess = match self.backend.predict(&system, &user).await {
-                Ok(raw) => {
+                Ok(raw) if !raw.trim().is_empty() => {
                     let (p, r) = parse_clone_verdict(&raw);
                     Some(format!("{}: {r}", if p { "PASS" } else { "FAIL" }))
                 }
-                Err(_) => None,
+                _ => None,
             };
             return Ok(ConfidenceDecision::EscalateToUser {
                 question: format!(
@@ -213,6 +213,17 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
         }
 
         let raw = self.backend.predict(&system, &user).await?;
+        if raw.trim().is_empty() && high_stake {
+            return Ok(ConfidenceDecision::EscalateToUser {
+                question: format!(
+                    "Clone returned empty verdict on high-stake check (RAG confidence {:.2}): {}. Verdict & reasoning?",
+                    confidence, rubric
+                ),
+                confidence,
+                nearest,
+                clone_guess: None,
+            });
+        }
         let (passed, reasoning) = parse_clone_verdict(&raw);
 
         if confidence >= self.confidence_threshold {

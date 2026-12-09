@@ -116,7 +116,7 @@ impl Orchestrator {
                     ChatMessage::system(sys_prompt),
                     ChatMessage::user(user_prompt),
                 ],
-                Some(512),
+                Some(1536),
             )
             .await?;
 
@@ -223,7 +223,7 @@ impl Specifier {
             .chat(
                 &self.specifier_model,
                 &[ChatMessage::user(prompt)],
-                Some(2048),
+                Some(3072),
             )
             .await?;
         let val = extract_json_value(&resp.content)?;
@@ -275,10 +275,27 @@ impl SpecifierAdjudicator for Specifier {
             .chat(
                 &self.specifier_model,
                 &[ChatMessage::user(prompt)],
-                Some(512),
+                Some(1536),
             )
             .await?;
-        let val = extract_json_value(&resp.content)?;
+        let val = match extract_json_value(&resp.content) {
+            Ok(v) => v,
+            Err(_) => {
+                let retry_prompt = format!(
+                    "{}\nPrevious reply had no JSON. Output ONLY one valid JSON object.",
+                    specifier_adjudicate_prompt(appeal, &probe)
+                );
+                let r2 = self
+                    .llm
+                    .chat(
+                        &self.specifier_model,
+                        &[ChatMessage::user(retry_prompt)],
+                        Some(1536),
+                    )
+                    .await?;
+                extract_json_value(&r2.content)?
+            }
+        };
         let parsed: SpecifierVerdictJson =
             serde_json::from_value(val).context("parse Specifier adjudication JSON")?;
         Ok(match parsed {
@@ -315,7 +332,7 @@ impl SpecifierAdjudicator for Specifier {
             .chat(
                 &self.specifier_model,
                 &[ChatMessage::user(prompt)],
-                Some(256),
+                Some(1024),
             )
             .await?;
         Ok(ElaborationResponse {

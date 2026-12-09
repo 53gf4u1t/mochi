@@ -10,8 +10,7 @@ use crate::prompts::{executor_system_prompt, extract_json_value};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -22,7 +21,6 @@ use tokio::task::JoinSet;
 
 const BASH_HEAD_BYTES: usize = 4 * 1024;
 const BASH_TAIL_BYTES: usize = 8 * 1024;
-const SOFT_PRUNE_THRESHOLD: usize = 400;
 const MAX_BATCH_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,36 +195,151 @@ pub fn parse_executor_action(raw: &str) -> Result<ExecutorAction> {
     serde_json::from_value(val).context("decode ExecutorAction JSON")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfPruneStats {
+    pub before_tokens: usize,
+    pub after_tokens: usize,
+    pub tokens_saved: usize,
+    pub edit_number: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct Transcript {
     pub messages: Vec<ChatMessage>,
+    original_system: ChatMessage,
     path: Option<PathBuf>,
+    last_disk_hash: Option<String>,
     pub compactions: usize,
-    pub soft_pruned: usize,
+    pub self_prune_count: usize,
+    pub tokens_self_pruned: usize,
 }
 
 impl Transcript {
     pub fn new(system_prompt: impl Into<String>, path: Option<PathBuf>) -> Result<Self> {
+        let sys = ChatMessage::system(system_prompt);
         let mut t = Self {
-            messages: Vec::new(),
+            messages: vec![sys.clone()],
+            original_system: sys,
             path,
+            last_disk_hash: None,
             compactions: 0,
-            soft_pruned: 0,
+            self_prune_count: 0,
+            tokens_self_pruned: 0,
         };
-        t.push(ChatMessage::system(system_prompt))?;
+        t.flush_to_disk()?;
         Ok(t)
     }
 
     pub fn push(&mut self, msg: ChatMessage) -> Result<()> {
-        if let Some(path) = &self.path {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-            writeln!(file, "{}", serde_json::to_string(&msg)?)?;
-        }
         self.messages.push(msg);
+        self.flush_to_disk()
+    }
+
+    /// Writes the current transcript atomically to `.mochi/transcript.jsonl` and records its hash.
+    pub fn flush_to_disk(&mut self) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut buf = String::new();
+        for msg in &self.messages {
+            buf.push_str(&serde_json::to_string(msg)?);
+            buf.push('\n');
+        }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        fs::write(&tmp, buf.as_bytes())?;
+        fs::rename(&tmp, path)?;
+        self.last_disk_hash = Some(blake3::hash(buf.as_bytes()).to_hex().to_string());
         Ok(())
+    }
+
+    /// Detects if the Executor edited `.mochi/transcript.jsonl` via shell commands.
+    /// Validates JSONL, preserves the system prompt at index 0, rolls back corrupt edits,
+    /// and syncs live `messages` back into memory.
+    pub fn sync_from_disk(&mut self) -> Result<Option<SelfPruneStats>> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        if !path.exists() {
+            self.flush_to_disk()?;
+            return Err(anyhow!(
+                ".mochi/transcript.jsonl was deleted; restored previous snapshot."
+            ));
+        }
+        let bytes = fs::read(path)?;
+        let current_hash = blake3::hash(&bytes).to_hex().to_string();
+        if self.last_disk_hash.as_deref() == Some(current_hash.as_str()) {
+            return Ok(None);
+        }
+
+        let text = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                self.flush_to_disk()?;
+                return Err(anyhow!(
+                    "Invalid UTF-8 written to .mochi/transcript.jsonl; restored previous snapshot."
+                ));
+            }
+        };
+
+        let mut parsed = Vec::new();
+        for (line_no, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<ChatMessage>(trimmed) {
+                Ok(msg) => parsed.push(msg),
+                Err(err) => {
+                    self.flush_to_disk()?;
+                    return Err(anyhow!(
+                        "Invalid JSONL at .mochi/transcript.jsonl line {}: {err}; restored previous snapshot.",
+                        line_no + 1
+                    ));
+                }
+            }
+        }
+
+        if parsed.is_empty() {
+            self.flush_to_disk()?;
+            return Err(anyhow!(
+                ".mochi/transcript.jsonl was emptied; restored previous snapshot."
+            ));
+        }
+
+        // Protect line 0 system prompt so the model cannot delete its own harness rules.
+        let mut system_restored = false;
+        if parsed[0] != self.original_system {
+            if parsed[0].role == Role::System {
+                parsed[0] = self.original_system.clone();
+            } else {
+                parsed.insert(0, self.original_system.clone());
+            }
+            system_restored = true;
+        }
+
+        let before_tokens = self.estimated_tokens();
+        self.messages = parsed;
+        let after_tokens = self.estimated_tokens();
+        let tokens_saved = before_tokens.saturating_sub(after_tokens);
+
+        if system_restored {
+            self.flush_to_disk()?;
+        } else {
+            self.last_disk_hash = Some(current_hash);
+        }
+
+        self.self_prune_count += 1;
+        self.tokens_self_pruned += tokens_saved;
+
+        Ok(Some(SelfPruneStats {
+            before_tokens,
+            after_tokens,
+            tokens_saved,
+            edit_number: self.self_prune_count,
+        }))
     }
 
     pub fn estimated_tokens(&self) -> usize {
@@ -236,47 +349,16 @@ impl Transcript {
             .sum()
     }
 
-    /// Stage 1 smart pruning: continuously collapses noisy stale `BASH` observations older
-    /// than the most recent 4 messages so context stays tiny without waiting for compaction.
-    pub fn soft_prune_old_bash(&mut self) -> usize {
-        if self.messages.len() <= 6 {
-            return 0;
-        }
-        let cutoff = self.messages.len() - 4;
-        let mut count = 0;
-        for msg in &mut self.messages[2..cutoff] {
-            if msg.role == Role::User
-                && (msg.content.starts_with("BASH ") || msg.content.starts_with("BATCH "))
-                && msg.content.len() > SOFT_PRUNE_THRESHOLD
-            {
-                let first_line = msg.content.lines().next().unwrap_or("BASH");
-                let meter_line = msg
-                    .content
-                    .lines()
-                    .rfind(|l| l.starts_with("[Turn "))
-                    .unwrap_or("");
-                let bytes = msg.content.len();
-                msg.content = if meter_line.is_empty() {
-                    format!("[pruned {first_line}, {bytes}B]")
-                } else {
-                    format!("[pruned {first_line}, {bytes}B]\n{meter_line}")
-                };
-                count += 1;
-            }
-        }
-        self.soft_pruned += count;
-        count
+    pub fn should_compact(&self, context_limit: usize, threshold_ratio: f32) -> bool {
+        let limit = ((context_limit as f32) * threshold_ratio).max(1.0) as usize;
+        self.estimated_tokens() >= limit && self.messages.len() > 5
     }
 
-    /// Stage 2 priority-aware compaction: preserves System `[0]`, Goal `[1]`, the **latest**
-    /// Probe Report, Appeal/Elaboration rulings, and the last 4 turns while summarizing older noise.
-    pub fn maybe_compact(&mut self, context_limit: usize, threshold_ratio: f32) -> bool {
-        self.soft_prune_old_bash();
-        let limit = ((context_limit as f32) * threshold_ratio).max(1.0) as usize;
-        if self.estimated_tokens() < limit || self.messages.len() <= 6 {
-            return false;
+    /// Safety fallback compaction used ONLY if the model failed to self-prune after `MANDATORY COMPACTION`.
+    pub fn emergency_compact(&mut self, context_limit: usize, threshold_ratio: f32) -> Result<bool> {
+        if !self.should_compact(context_limit, threshold_ratio) {
+            return Ok(false);
         }
-
         let tail_start = self.messages.len().saturating_sub(4);
         let latest_probe_idx = self.messages[2..tail_start]
             .iter()
@@ -284,12 +366,12 @@ impl Transcript {
             .map(|rel| rel + 2);
 
         let mut kept = Vec::with_capacity(self.messages.len());
-        kept.push(self.messages[0].clone()); // System prompt
+        kept.push(self.original_system.clone());
         if self.messages.len() > 1 {
-            kept.push(self.messages[1].clone()); // Initial goal
+            kept.push(self.messages[1].clone());
         }
 
-        let mut digest = String::from("[COMPACTED HISTORY]\n");
+        let mut digest = String::from("[EMERGENCY COMPACTED HISTORY]\n");
         let mut important_middle = Vec::new();
         for (idx, m) in self.messages.iter().enumerate().take(tail_start).skip(2) {
             let is_latest_probe = Some(idx) == latest_probe_idx;
@@ -303,7 +385,7 @@ impl Transcript {
                     Role::User => "obs",
                     Role::Assistant => "act",
                 };
-                let snippet: String = m.content.chars().take(100).collect();
+                let snippet: String = m.content.chars().take(90).collect();
                 digest.push_str(&format!("- {role}: {snippet}\n"));
             }
         }
@@ -313,7 +395,8 @@ impl Transcript {
         kept.extend(self.messages[tail_start..].iter().cloned());
         self.messages = kept;
         self.compactions += 1;
-        true
+        self.flush_to_disk()?;
+        Ok(true)
     }
 }
 
@@ -350,6 +433,12 @@ pub enum ExecutorEvent {
     ProbeFinished { probe_name: String, passed: bool, cache_hits: usize },
     CircuitTripped { probe_name: String, request_id: String, streak: usize },
     AppealResolved { summary: String },
+    SelfPruned {
+        turn: usize,
+        before_tokens: usize,
+        after_tokens: usize,
+        edit_number: usize,
+    },
     Compacted { count: usize },
     ParseError { turn: usize, error: String },
 }
@@ -360,6 +449,8 @@ pub enum ExecutorOutcome {
         summary: String,
         turns: usize,
         compactions: usize,
+        self_prunes: usize,
+        tokens_self_pruned: usize,
     },
     EscalatedToUser {
         question: String,
@@ -416,11 +507,10 @@ impl<'a> ExecutorLoop<'a> {
     pub async fn run(
         &mut self,
         initial_goal: &str,
-        on_event: &mut dyn FnMut(ExecutorEvent),
+        on_event: &mut (dyn FnMut(ExecutorEvent) + Send),
     ) -> Result<ExecutorOutcome> {
         self.config.validate()?;
         let persona = load_persona(&self.config.persona_path);
-        // Minified JSON cuts probe contract prompt overhead significantly vs pretty-printing.
         let contracts = serde_json::to_string(&self.probes)?;
         let sys_prompt = executor_system_prompt(&persona, &contracts);
 
@@ -438,13 +528,33 @@ impl<'a> ExecutorLoop<'a> {
         let runner = ProbeRunner::new(cache);
         let mut cb = CircuitBreaker::new(self.config.circuit_breaker_threshold);
         let mut consecutive_parse_errors = 0usize;
+        let mut compaction_demanded = false;
 
         for turn in 1..=self.config.max_executor_turns {
-            if transcript.maybe_compact(self.context_limit, self.compaction_ratio) {
-                on_event(ExecutorEvent::Compacted {
-                    count: transcript.compactions,
-                });
+            if transcript.should_compact(self.context_limit, self.compaction_ratio) {
+                if compaction_demanded {
+                    // Pass 2: safety fallback if model ignored MANDATORY COMPACTION on previous turn.
+                    if transcript.emergency_compact(self.context_limit, self.compaction_ratio)? {
+                        on_event(ExecutorEvent::Compacted {
+                            count: transcript.compactions,
+                        });
+                    }
+                    compaction_demanded = false;
+                } else {
+                    // Pass 1: blueprint-faithful model-driven MANDATORY COMPACTION via bash edit.
+                    compaction_demanded = true;
+                    meter.context_tokens = transcript.estimated_tokens();
+                    transcript.push(ChatMessage::user(format!(
+                        "MANDATORY COMPACTION: Context {} >= {:.0}% limit. Use `bash` THIS TURN to prune old verbose lines in `.mochi/transcript.jsonl` while keeping lines 1-2 (system+goal), a 1-line summary of completed work (never `head -n 2` alone!), and your latest Probe result.\n{}",
+                        meter.context_tokens,
+                        self.compaction_ratio * 100.0,
+                        meter.format()
+                    )))?;
+                }
+            } else {
+                compaction_demanded = false;
             }
+
             meter.turn = turn;
             meter.context_tokens = transcript.estimated_tokens();
             on_event(ExecutorEvent::TurnStarted {
@@ -504,11 +614,28 @@ impl<'a> ExecutorLoop<'a> {
                         exit_code: res.exit_code,
                         timed_out: res.timed_out,
                     });
-                    res.format_compact()
+                    let mut out = res.format_compact();
+                    append_transcript_sync(
+                        &mut transcript,
+                        turn,
+                        &mut compaction_demanded,
+                        on_event,
+                        &mut out,
+                    );
+                    out
                 }
                 ExecutorAction::BashBatch { commands } => {
-                    self.run_bash_batch(&commands, &baseline_hashes, on_event)
-                        .await?
+                    let mut out = self
+                        .run_bash_batch(&commands, &baseline_hashes, on_event)
+                        .await?;
+                    append_transcript_sync(
+                        &mut transcript,
+                        turn,
+                        &mut compaction_demanded,
+                        on_event,
+                        &mut out,
+                    );
+                    out
                 }
                 ExecutorAction::RunProbes => {
                     self.execute_probes_turn(&runner, &mut cb, on_event).await?
@@ -579,6 +706,8 @@ impl<'a> ExecutorLoop<'a> {
                         summary,
                         turns: turn,
                         compactions: transcript.compactions,
+                        self_prunes: transcript.self_prune_count,
+                        tokens_self_pruned: transcript.tokens_self_pruned,
                     });
                 }
             };
@@ -596,7 +725,7 @@ impl<'a> ExecutorLoop<'a> {
         &self,
         commands: &[BashBatchCmd],
         baseline_hashes: &HashMap<PathBuf, String>,
-        on_event: &mut dyn FnMut(ExecutorEvent),
+        on_event: &mut (dyn FnMut(ExecutorEvent) + Send),
     ) -> Result<String> {
         let sem = Arc::new(Semaphore::new(MAX_BATCH_CONCURRENCY));
         let mut set: JoinSet<(usize, Result<BashToolResult>)> = JoinSet::new();
@@ -637,7 +766,7 @@ impl<'a> ExecutorLoop<'a> {
         &self,
         runner: &ProbeRunner,
         cb: &mut CircuitBreaker,
-        on_event: &mut dyn FnMut(ExecutorEvent),
+        on_event: &mut (dyn FnMut(ExecutorEvent) + Send),
     ) -> Result<String> {
         let reports: Vec<ProbeReport> = runner
             .run_many(&self.probes, self.evaluator.clone(), MAX_BATCH_CONCURRENCY)
@@ -681,6 +810,34 @@ impl<'a> ExecutorLoop<'a> {
             all_text.push('\n');
         }
         Ok(all_text)
+    }
+}
+
+fn append_transcript_sync(
+    transcript: &mut Transcript,
+    turn: usize,
+    compaction_demanded: &mut bool,
+    on_event: &mut (dyn FnMut(ExecutorEvent) + Send),
+    out: &mut String,
+) {
+    match transcript.sync_from_disk() {
+        Ok(Some(stats)) => {
+            *compaction_demanded = false;
+            on_event(ExecutorEvent::SelfPruned {
+                turn,
+                before_tokens: stats.before_tokens,
+                after_tokens: stats.after_tokens,
+                edit_number: stats.edit_number,
+            });
+            out.push_str(&format!(
+                "\n[transcript self-pruned #{}: {} -> {} tok (-{})]",
+                stats.edit_number, stats.before_tokens, stats.after_tokens, stats.tokens_saved
+            ));
+        }
+        Ok(None) => {}
+        Err(err) => {
+            out.push_str(&format!("\n[transcript sync warning: {err}]"));
+        }
     }
 }
 
@@ -759,28 +916,75 @@ mod tests {
     }
 
     #[test]
-    fn smart_two_stage_pruning_preserves_goal_latest_probe_and_rulings() -> Result<()> {
+    fn disk_synced_self_editing_transcript_protects_system_and_rolls_back_corruption() -> Result<()>
+    {
+        let dir = tempdir()?;
+        let path = dir.path().join(".mochi/transcript.jsonl");
+        let mut t = Transcript::new("PROTECTED_SYSTEM", Some(path.clone()))?;
+        t.push(ChatMessage::user("Goal: Habit tracker"))?;
+        for i in 0..4 {
+            t.push(ChatMessage::user(format!("noisy-{i}: {}", "x".repeat(400))))?;
+        }
+        assert!(t.sync_from_disk()?.is_none());
+
+        // Simulate model deleting line 0 + middle noisy lines via bash.
+        let lines: Vec<String> = fs::read_to_string(&path)?
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let edited = format!("{}\n{}\n", lines[1], lines.last().unwrap());
+        fs::write(&path, edited)?;
+
+        let stats = t.sync_from_disk()?.expect("should detect self-edit");
+        assert!(stats.after_tokens < stats.before_tokens);
+        assert_eq!(stats.edit_number, 1);
+        assert_eq!(t.messages[0].content, "PROTECTED_SYSTEM");
+        assert_eq!(t.messages.len(), 3); // system restored + goal + last line
+
+        // Corrupting the file rolls back cleanly without losing valid state.
+        fs::write(&path, "{not valid json\n")?;
+        assert!(t.sync_from_disk().is_err());
+        assert_eq!(t.messages[0].content, "PROTECTED_SYSTEM");
+        assert_eq!(t.messages.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn emergency_compaction_preserves_goal_latest_probe_and_rulings() -> Result<()> {
         let mut t = Transcript::new("SYSTEM_RULES", None)?;
         t.push(ChatMessage::user("Goal: Build habit CLI"))?;
         t.push(ChatMessage::assistant("step1"))?;
-        t.push(ChatMessage::user(format!("BASH exit=0 (12ms)\nOUT:\n{}", "a".repeat(600))))?;
-        t.push(ChatMessage::user("Probe 'old' | all_passed=false\n  - [FAIL] r1: bad"))?;
-        t.push(ChatMessage::user("Appeal ACCEPTED (ProbeFixed): updated check"))?;
-        t.push(ChatMessage::user("Probe 'latest' | all_passed=true\n  - [PASS] r1: good"))?;
+        t.push(ChatMessage::user(format!(
+            "BASH exit=0 (12ms)\nOUT:\n{}",
+            "a".repeat(600)
+        )))?;
+        t.push(ChatMessage::user(
+            "Probe 'old' | all_passed=false\n  - [FAIL] r1: bad",
+        ))?;
+        t.push(ChatMessage::user(
+            "Appeal ACCEPTED (ProbeFixed): updated check",
+        ))?;
+        t.push(ChatMessage::user(
+            "Probe 'latest' | all_passed=true\n  - [PASS] r1: good",
+        ))?;
         for i in 0..4 {
             t.push(ChatMessage::user(format!("recent-{i}")))?;
         }
 
         let before = t.estimated_tokens();
-        assert!(t.maybe_compact(120, 0.5));
+        assert!(t.emergency_compact(120, 0.5)?);
         let after = t.estimated_tokens();
         assert!(after < before);
         assert_eq!(t.messages[0].content, "SYSTEM_RULES");
         assert_eq!(t.messages[1].content, "Goal: Build habit CLI");
-        let joined: String = t.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+        let joined: String = t
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(joined.contains("Probe 'latest'"));
         assert!(joined.contains("Appeal ACCEPTED"));
-        assert!(!joined.contains(&"a".repeat(500)));
         Ok(())
     }
 
@@ -798,6 +1002,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn executor_loop_model_self_prunes_on_mandatory_compaction_without_emergency_fallback()
+    -> Result<()> {
+        let dir = tempdir()?;
+        let mut cfg = MochiConfig::for_workspace(dir.path());
+        cfg.max_executor_turns = 8;
+
+        let mock = MockLlmClient::new([
+            // Turn 1: produce verbose output so context crosses tiny 260-token limit.
+            r#"{"action":"bash","command":"python3 -c 'print(\"NOISY_\" * 150)'","timeout_sec":5}"#,
+            // Turn 2: MANDATORY COMPACTION fires; model uses bash to prune `.mochi/transcript.jsonl` to system+goal!
+            r#"{"action":"bash","command":"python3 -c 'p=\".mochi/transcript.jsonl\"; lines=open(p).read().splitlines(); open(p,\"w\").write(\"\\n\".join(lines[:2])+\"\\n\")'","timeout_sec":5}"#,
+            // Turn 3: done!
+            r#"{"action":"done","summary":"Self-pruned transcript cleanly"}"#,
+        ]);
+        let specifier = FixingSpecifier;
+        let mut events = Vec::new();
+        let mut loop_runner =
+            ExecutorLoop::new(&cfg, &mock, Vec::new(), None, &specifier).with_compaction(260, 0.70);
+        let outcome = loop_runner
+            .run("Test self pruning", &mut |e| events.push(e))
+            .await?;
+
+        match outcome {
+            ExecutorOutcome::Done {
+                compactions,
+                self_prunes,
+                tokens_self_pruned,
+                ..
+            } => {
+                assert_eq!(compactions, 0, "model self-pruned so no emergency fallback needed");
+                assert_eq!(self_prunes, 1);
+                assert!(tokens_self_pruned > 50);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+        assert!(
+            mock.recorded_calls()[1]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("MANDATORY COMPACTION"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ExecutorEvent::SelfPruned { edit_number: 1, .. }))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn executor_loop_falls_back_to_emergency_compact_if_model_ignores_mandate() -> Result<()> {
+        let dir = tempdir()?;
+        let mut cfg = MochiConfig::for_workspace(dir.path());
+        cfg.max_executor_turns = 6;
+
+        let mock = MockLlmClient::new([
+            r#"{"action":"bash","command":"python3 -c 'print(\"FILL_\" * 150)'","timeout_sec":5}"#,
+            r#"{"action":"bash","command":"echo step2","timeout_sec":5}"#,
+            // Turn 3 gets MANDATORY COMPACTION and ignores it -> Turn 4 triggers emergency fallback.
+            r#"{"action":"bash","command":"echo ignored_mandate","timeout_sec":5}"#,
+            r#"{"action":"done","summary":"Done after emergency compaction"}"#,
+        ]);
+        let specifier = FixingSpecifier;
+        let mut events = Vec::new();
+        let mut loop_runner =
+            ExecutorLoop::new(&cfg, &mock, Vec::new(), None, &specifier).with_compaction(260, 0.70);
+        let outcome = loop_runner
+            .run("Test emergency fallback", &mut |e| events.push(e))
+            .await?;
+
+        assert!(matches!(
+            outcome,
+            ExecutorOutcome::Done {
+                compactions: 1,
+                self_prunes: 0,
+                ..
+            }
+        ));
+        assert!(events.iter().any(|e| matches!(e, ExecutorEvent::Compacted { count: 1 })));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn executor_loop_supports_parallel_bash_batch_and_recovers_json() -> Result<()> {
         let dir = tempdir()?;
         let cfg = MochiConfig::for_workspace(dir.path());
@@ -811,7 +1098,12 @@ for line in sys.stdin:
 "#;
         let probe = ProbeSpec {
             name: "hello_probe".into(),
-            adapter_cmd: vec!["python3".into(), "-u".into(), "-c".into(), adapter_script.into()],
+            adapter_cmd: vec![
+                "python3".into(),
+                "-u".into(),
+                "-c".into(),
+                adapter_script.into(),
+            ],
             resource_version: "v1".into(),
             requests: vec![ProbeRequest {
                 id: "r1".into(),

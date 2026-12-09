@@ -362,3 +362,352 @@ async fn integration_paid_model_guardrail_blocks_before_http() {
     assert!(res.is_err());
     assert!(res.unwrap_err().to_string().contains(":free"));
 }
+
+#[tokio::test]
+#[ignore = "live OpenRouter :free system evaluation across Evals A-D"]
+async fn live_full_system_eval() -> Result<()> {
+    use mochi::circuit::CircuitBreaker;
+    use mochi::config::{
+        DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, DEFAULT_SPECIFIER_MODEL,
+        load_persona, save_persona,
+    };
+    use mochi::llm::LlmClient;
+    use mochi::orchestrator::{Orchestrator, Specifier};
+    use mochi::rag::{DEFAULT_EMBED_DIM, Qwen3Embedder, default_model_cache_dir};
+    use std::sync::Arc;
+
+    let api_key = std::env::var("OPENROUTER_API_KEY")
+        .expect("set OPENROUTER_API_KEY in ephemeral env to run live_full_system_eval");
+    let llm: Arc<dyn LlmClient> = Arc::new(OpenRouterClient::new(api_key));
+
+    // ============================================================
+    // EVAL A: Live Orchestrator + Persona + Living Ledger -> Specifier
+    // ============================================================
+    println!("\n=== EVAL A: LIVE ORCHESTRATOR + PERSONA + LEDGER + SPECIFIER ===");
+    let dir_a = tempdir()?;
+    let mut cfg_a = MochiConfig::for_workspace(dir_a.path());
+    cfg_a.persona_path = dir_a.path().join("persona.md");
+    save_persona(
+        &cfg_a.persona_path,
+        "- Likes Linear minimalism; hate bloated cluttered layouts\n\
+         - Straightforward concise responses, zero code jargon\n\
+         - Always show concrete trade-offs instead of free lunches\n\
+         - Prefer SQLite persistence over brittle local storage",
+    )?;
+    let mut orch = Orchestrator::new(
+        cfg_a.clone(),
+        Arc::clone(&llm),
+        None,
+        "Minimal habit tracker app",
+    );
+    let q = orch
+        .draft_personalized_question(
+            "yo make me a habit tracker app, keep it super clean and minimal, not ugly like the other ones",
+        )
+        .await?;
+    println!("Orchestrator Question: {}", q.question);
+    println!("Options: {:?}", q.options);
+    orch.ingest_user_answer(
+        "ux-core",
+        &q.question,
+        "CLI with SQLite persistence, check off daily habits, ASCII streak heatmap, zero login",
+        "Fast, minimal, no bloat, reliable persistence",
+        true,
+        None,
+    )
+    .await?;
+    println!("LivingLedger saved: {} req(s)", orch.ledger.requirements.len());
+
+    let specifier = Specifier::new(DEFAULT_SPECIFIER_MODEL, Arc::clone(&llm))?;
+    let spec_probes = specifier.generate_probes(&orch.ledger_snapshot()).await?;
+    println!("Specifier generated {} Probe(s):", spec_probes.len());
+    for p in &spec_probes {
+        println!(
+            "  - Probe '{}' ({} reqs, high_stake={:?})",
+            p.name,
+            p.requests.len(),
+            p.requests.iter().map(|r| r.high_stake).collect::<Vec<_>>()
+        );
+    }
+    assert!(!spec_probes.is_empty());
+
+    // ============================================================
+    // EVAL B: Live Freehand Executor on Real SQLite Habit Tracker + Self-Editing Transcript
+    // ============================================================
+    println!("\n=== EVAL B: LIVE EXECUTOR (SQLITE HABIT TRACKER + SELF-PRUNING TRANSCRIPT) ===");
+    let dir_b = tempdir()?;
+    let mut cfg_b = MochiConfig::for_workspace(dir_b.path());
+    cfg_b.persona_path = cfg_a.persona_path.clone();
+    cfg_b.max_executor_turns = 8;
+    let adapter_b = dir_b.path().join("adapter.py");
+    let db_b = dir_b.path().join("habits.db");
+    let probe_b = ProbeSpec {
+        name: "habit_sqlite_probe".into(),
+        adapter_cmd: vec![
+            "python3".into(),
+            "-u".into(),
+            adapter_b.display().to_string(),
+        ],
+        resource_version: "v1".into(),
+        requests: vec![
+            ProbeRequest {
+                id: "add_hydrate".into(),
+                spec_code: format!("add habit 'hydrate' persisted in {}", db_b.display()),
+                action: "add_habit".into(),
+                payload: serde_json::json!({"name": "hydrate"}),
+                intermediate_cleanup: None,
+                timeout_sec: 5,
+                timeout_ms: None,
+                high_stake: false,
+                check: CheckKind::Deterministic {
+                    rule: DeterministicRule::FieldEquals {
+                        pointer: "/habits".into(),
+                        expected: serde_json::json!(["hydrate"]),
+                    },
+                },
+            },
+            ProbeRequest {
+                id: "checkoff_and_streak".into(),
+                spec_code: "add 'read' + checkoff 'hydrate' -> streak == 1, count == 2".into(),
+                action: "checkoff".into(),
+                payload: serde_json::json!({"add": "read", "done": "hydrate"}),
+                intermediate_cleanup: Some(CleanupCommand {
+                    action: "reset".into(),
+                    payload: Value::Null,
+                }),
+                timeout_sec: 5,
+                timeout_ms: None,
+                high_stake: false,
+                check: CheckKind::Deterministic {
+                    rule: DeterministicRule::FieldEquals {
+                        pointer: "/streak".into(),
+                        expected: serde_json::json!(1),
+                    },
+                },
+            },
+            ProbeRequest {
+                id: "post_reset_add".into(),
+                spec_code: "after intermediate reset, add 'walk' -> count == 1".into(),
+                action: "add_habit".into(),
+                payload: serde_json::json!({"name": "walk"}),
+                intermediate_cleanup: None,
+                timeout_sec: 5,
+                timeout_ms: None,
+                high_stake: false,
+                check: CheckKind::Deterministic {
+                    rule: DeterministicRule::FieldEquals {
+                        pointer: "/count".into(),
+                        expected: serde_json::json!(1),
+                    },
+                },
+            },
+        ],
+    };
+    let probe_b_file = dir_b.path().join("habit_sqlite_probe.json");
+    fs::write(&probe_b_file, serde_json::to_string_pretty(&probe_b)?)?;
+
+    // Compaction limit (2,900 tokens at 65% = 1,885 tok) triggers MANDATORY COMPACTION after bash output without looping!
+    let mut exec_b = ExecutorLoop::new(&cfg_b, llm.as_ref(), vec![probe_b.clone()], None, &specifier)
+        .with_readonly_probe_paths(vec![probe_b_file])
+        .with_compaction(2900, 0.65);
+
+    let outcome_b = exec_b
+        .run(
+            "Build a real SQLite-backed habit tracker in sqlite3 (`habits.db`) and `adapter.py` supporting: `add_habit` (payload.name -> {habits, count}), `checkoff` (payload.add, payload.done -> {streak, count}), `cleanup` action `reset` (wipes rows), and `finalize` (wipes habits.db cleanly). Pass all probes.",
+            &mut |ev| match ev {
+                ExecutorEvent::TurnStarted { turn, meter } => println!("Turn {turn}: {meter}"),
+                ExecutorEvent::BashExecuted { command, exit_code, timed_out } => {
+                    let preview: String = command.chars().take(110).collect();
+                    println!("  bash `{preview}` -> exit={exit_code:?} timed_out={timed_out}");
+                }
+                ExecutorEvent::ProbeFinished { probe_name, passed, cache_hits } => {
+                    println!("  probe `{probe_name}` passed={passed} cache_hits={cache_hits}");
+                }
+                ExecutorEvent::SelfPruned { turn, before_tokens, after_tokens, edit_number } => {
+                    println!("  SELF-PRUNED #{edit_number} at turn {turn}: {before_tokens} -> {after_tokens} tok");
+                }
+                ExecutorEvent::Compacted { count } => println!("  emergency compacted #{count}"),
+                ExecutorEvent::ParseError { turn, error } => println!("  parse retry turn {turn}: {error}"),
+                other => println!("  event: {other:?}"),
+            },
+        )
+        .await?;
+    println!("Eval B Outcome: {outcome_b:?}");
+
+    // Verify cache hit on second direct probe run.
+    let runner_b = ProbeRunner::new(SpecCache::open(&cfg_b.cache_dir)?);
+    let cache_check = runner_b.run(&probe_b, None).await?;
+    println!(
+        "Eval B Repeat Probe Check: all_passed={} cleanup_ok={} cache_hits={}/{}",
+        cache_check.all_passed(),
+        cache_check.cleanup_ok,
+        cache_check.cache_hits,
+        cache_check.outcomes.len()
+    );
+
+    // ============================================================
+    // EVAL C: Live 3-Fail Circuit Breaker + Specifier Appeal
+    // ============================================================
+    println!("\n=== EVAL C: LIVE 3-FAIL CIRCUIT BREAKER + SPECIFIER APPEAL ===");
+    let dir_c = tempdir()?;
+    let mut cfg_c = MochiConfig::for_workspace(dir_c.path());
+    cfg_c.max_executor_turns = 8;
+    let adapter_c = dir_c.path().join("adapter.py");
+    fs::write(
+        &adapter_c,
+        r#"
+import json, sys
+count = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("op") == "finalize":
+        count = 0
+        print(json.dumps({"id": req["id"], "ok": True, "output": {"reset": True}}), flush=True)
+        break
+    if req.get("action") == "add":
+        count += 1
+    print(json.dumps({"id": req["id"], "ok": True, "output": {"count": count}}), flush=True)
+"#,
+    )?;
+    let buggy_probe = ProbeSpec {
+        name: "contradictory_probe".into(),
+        adapter_cmd: vec!["python3".into(), "-u".into(), adapter_c.display().to_string()],
+        resource_version: "v1".into(),
+        requests: vec![ProbeRequest {
+            id: "check_after_add".into(),
+            spec_code: "After adding 1 habit to empty state, assert count == 0".into(),
+            action: "add".into(),
+            payload: serde_json::json!({"name": "hydrate"}),
+            intermediate_cleanup: None,
+            timeout_sec: 5,
+            timeout_ms: None,
+            high_stake: false,
+            check: CheckKind::Deterministic {
+                rule: DeterministicRule::FieldEquals {
+                    pointer: "/count".into(),
+                    expected: serde_json::json!(0),
+                },
+            },
+        }],
+    };
+    specifier.set_probes(vec![buggy_probe.clone()]).await;
+    let mut exec_c = ExecutorLoop::new(&cfg_c, llm.as_ref(), vec![buggy_probe], None, &specifier);
+    let outcome_c = exec_c
+        .run(
+            "adapter.py already implements `add` correctly (incrementing count to 1). Do NOT modify adapter.py; run `run_probes` to observe the failure, and after 3 consecutive failures submit a logical `submit_appeal` proving why the Probe check `count == 0` contradicts `add`.",
+            &mut |ev| println!("  Eval C event: {ev:?}"),
+        )
+        .await?;
+    println!("Eval C Outcome: {outcome_c:?}");
+
+    // ============================================================
+    // EVAL D: Real Clone Taste Mimicry & RAG Gate (6 Held-Out Cases)
+    // ============================================================
+    println!("\n=== EVAL D: REAL QWEN3 + SQLITE-VEC + LIVE CLONE PROXY (6 CASES) ===");
+    let dir_d = tempdir()?;
+    let cfg_d = MochiConfig::for_workspace(dir_d.path());
+    let embedder = Qwen3Embedder::try_new(default_model_cache_dir(), DEFAULT_EMBED_DIM)?;
+    let mut store = RagStore::open(cfg_d.rag_db_path(), embedder.dim())?;
+    let seeds = [
+        ("Clean minimal layout akin to Linear without Notion bloat", "PASS", "Crisp typography and spacing"),
+        ("Persist habits in local sqlite database across restarts", "PASS", "Reliable local persistence"),
+        ("Show GitHub-style ASCII streak heatmap", "PASS", "Visual momentum at a glance"),
+        ("Require mandatory login wall or account signup before tracking habits", "FAIL", "Zero-friction local tool"),
+    ];
+    for (p, v, r) in seeds {
+        store.add_example(&embedder, p, v, r, "seed")?;
+    }
+
+    struct OpenRouterCloneProxy {
+        llm: Arc<dyn LlmClient>,
+    }
+    #[async_trait]
+    impl CloneBackend for OpenRouterCloneProxy {
+        async fn predict(&self, system_prompt: &str, user_prompt: &str) -> Result<String> {
+            let r = self
+                .llm
+                .chat(
+                    DEFAULT_EXECUTOR_MODEL,
+                    &[
+                        mochi::llm::ChatMessage::system(system_prompt),
+                        mochi::llm::ChatMessage::user(user_prompt),
+                    ],
+                    Some(1536),
+                )
+                .await?;
+            Ok(r.content)
+        }
+    }
+
+    let judge = CloneJudge::new(
+        store,
+        embedder,
+        OpenRouterCloneProxy { llm: Arc::clone(&llm) },
+        load_persona(&cfg_a.persona_path),
+        0.65,
+    );
+
+    let cases = [
+        ("Minimalist crisp UI inspired by Linear with zero clutter", true, "seen_pass", true),
+        ("Add mandatory login modal before users can check off habits", true, "seen_fail", false),
+        ("Keep habits stored in sqlite so closing terminal preserves streaks", true, "seen_pass", true),
+        ("Add export to encrypted S3 bucket using customer-managed KMS keys", true, "unseen_high_stake_escalate", false),
+        ("Send daily push notifications via Apple APNs daemon", true, "unseen_high_stake_escalate", false),
+    ];
+
+    let mut seen_correct = 0usize;
+    let mut seen_total = 0usize;
+    let mut escalated_correct = 0usize;
+    for (rubric, high_stake, kind, expected_pass) in cases {
+        let dec = judge
+            .judge(rubric, "Habit Tracker CLI", &serde_json::json!({"ok": true}), high_stake)
+            .await?;
+        match &dec {
+            ConfidenceDecision::TrustedVerdict { passed, confidence, reasoning, .. } => {
+                println!("  [TRUSTED conf={confidence:.4}] ({kind}) passed={passed} (expected={expected_pass}) | {rubric} | {reasoning}");
+                if kind.starts_with("seen") {
+                    seen_total += 1;
+                    if *passed == expected_pass {
+                        seen_correct += 1;
+                    }
+                }
+            }
+            ConfidenceDecision::EscalateToUser { confidence, question, .. } => {
+                println!("  [ESCALATED conf={confidence:.4}] ({kind}) | {rubric} | {question}");
+                if kind.contains("escalate") {
+                    escalated_correct += 1;
+                }
+            }
+            ConfidenceDecision::LowStakeFallback { passed, confidence, .. } => {
+                println!("  [LOW_STAKE conf={confidence:.4}] ({kind}) passed={passed}");
+            }
+        }
+    }
+
+    // 6th case: insert conflicting verdict on Linear layout -> must escalate!
+    judge
+        .record_user_verdict(
+            "Clean minimal Linear layout with ultra-sparse text labels",
+            "FAIL",
+            "Too sparse to scan quickly",
+            cfg_d.training_jsonl_path(),
+        )
+        .await?;
+    let conflict_dec = judge
+        .judge(
+            "Minimalist crisp UI inspired by Linear with zero clutter",
+            "Habit Tracker CLI",
+            &serde_json::json!({"ok": true}),
+            true,
+        )
+        .await?;
+    println!("  [CONFLICT TEST] after contradictory verdict -> {conflict_dec:?}");
+    let conflict_escalated = matches!(conflict_dec, ConfidenceDecision::EscalateToUser { .. });
+
+    // Confirm CircuitBreaker + Orchestrator model constant reference cleanly.
+    let _ = (CircuitBreaker::new(3), DEFAULT_ORCHESTRATOR_MODEL);
+    println!(
+        "EVAL D SUMMARY: seen_taste_accuracy={seen_correct}/{seen_total}, unseen_high_stake_escalated={escalated_correct}/2, conflict_escalated={conflict_escalated}"
+    );
+    Ok(())
+}

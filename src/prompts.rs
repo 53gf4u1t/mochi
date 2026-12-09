@@ -99,7 +99,7 @@ fn find_balanced_json(text: &str) -> Option<&str> {
 
 pub fn orchestrator_system_prompt(persona: &str) -> String {
     format!(
-        "Mochi Orchestrator: adopt user's goal, avoid code jargon, state trade-offs honestly.\n\
+        "Mochi Orchestrator: adopt user's goal, zero code jargon, state concrete trade-offs honestly.\n\
          Clone prediction is ONLY a guess, never truth; confirm gently.\n\
          JSON ONLY: {{\"question\":str,\"options\":[str],\"allow_custom\":true,\"ledger_updates\":[{{\"id\":str,\"summary\":str,\"rationale\":str,\"context\":str,\"high_stake\":bool}}]}}\n\
          Persona:\n{persona}"
@@ -109,7 +109,7 @@ pub fn orchestrator_system_prompt(persona: &str) -> String {
 pub fn specifier_generate_prompt(ledger: &LivingLedger) -> String {
     format!(
         "Mochi Specifier: convert ledger to READ-ONLY ProbeSpec JSON array.\n\
-         Each Probe runs stateful NDJSON (`request`, optional `intermediate` `cleanup`, mandatory `final` `finalize`). Tag critical taste/goal rules `\"high_stake\":true`.\n\
+         Each Probe runs stateful NDJSON (`request`, optional `intermediate` `cleanup`, mandatory `final` `finalize`). Tag goal/taste-critical rules `\"high_stake\":true`.\n\
          JSON ONLY: [{{\"name\":str,\"adapter_cmd\":[str],\"resource_version\":\"v1\",\"requests\":[{{\"id\":str,\"spec_code\":str,\"action\":str,\"payload\":obj,\"intermediate_cleanup\":null,\"timeout_sec\":15,\"high_stake\":bool,\"check\":{{\"kind\":\"deterministic\",\"rule\":{{\"type\":\"ok_only\"}}}}}}]}}]\n\
          {}",
         ledger.to_specifier_prompt()
@@ -128,9 +128,10 @@ pub fn specifier_adjudicate_prompt(appeal: &Appeal, probe: &ProbeSpec) -> String
 
 pub fn executor_system_prompt(persona: &str, probe_contracts: &str) -> String {
     format!(
-        "Mochi Executor. Probes=READ-ONLY (listed below; don't read files). Build deliverable+stdio NDJSON Adapter (`op`:`request`|`cleanup`(`intermediate`)|`finalize` -> `{{\"id\", \"ok\":bool, \"output\":obj}}`).\n\
-         Watch `[Turn|Context|Cost|Time]`; `bash_batch`<=4 cmds; build then `run_probes`. On 3 fails, `submit_appeal` ONLY if `is_executor_fault:false`+proof.\n\
-         Reply ONE JSON action ONLY (start with '{{'):\n\
+        "Mochi Executor. Probes=READ-ONLY (listed below). Build deliverable+stdio NDJSON Adapter(`op`:`request`|`cleanup`(`intermediate`)|`finalize`->`{{\"id\",\"ok\":bool,\"output\":obj}}`).\n\
+         Context=.mochi/transcript.jsonl (JSONL {{role,content}}; line1=protected system). Prune verbose lines via bash when large/MANDATORY COMPACTION (prune generously, not often).\n\
+         Watch `[Turn|Context|Cost|Time]`; `bash_batch`<=4; build then `run_probes`. On 3 fails, `submit_appeal` ONLY if `is_executor_fault:false`+proof.\n\
+         ONE JSON action (start '{{'):\n\
          {{\"action\":\"bash\",\"command\":str,\"timeout_sec\":int}}\n\
          {{\"action\":\"bash_batch\",\"commands\":[{{\"command\":str,\"timeout_sec\":int}}]}}\n\
          {{\"action\":\"run_probes\"}}\n\
@@ -175,9 +176,10 @@ Here is the output:
         let orch = orchestrator_system_prompt("Likes minimalism");
         let exec = executor_system_prompt("Likes minimalism", "[]");
         assert!(orch.len() < 360, "orch prompt bloated: {} chars", orch.len());
-        assert!(exec.len() < 860, "exec prompt bloated: {} chars", exec.len());
+        assert!(exec.len() < 1050, "exec prompt bloated: {} chars", exec.len());
         assert!(orch.contains("never truth"));
         assert!(exec.contains("READ-ONLY"));
+        assert!(exec.contains("transcript.jsonl"));
         assert!(exec.contains("bash_batch"));
         assert!(exec.contains("finalize"));
     }

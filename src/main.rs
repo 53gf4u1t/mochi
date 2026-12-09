@@ -5,8 +5,8 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use mochi::cache::SpecCache;
 use mochi::clone::{CloneJudge, OptiqCloneClient};
 use mochi::config::{
-    DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, MochiConfig, UserSettings, load_persona,
-    mask_api_key,
+    DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, MochiConfig, PERSONA_WRITING_GUIDE,
+    UserSettings, load_persona, mask_api_key, save_persona,
 };
 use mochi::executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome};
 use mochi::ledger::LivingLedger;
@@ -44,6 +44,11 @@ enum Commands {
         #[command(subcommand)]
         action: Option<ConfigCommands>,
     },
+    /// View, guide, or update your global ~/.config/mochi/persona.md
+    Persona {
+        #[command(subcommand)]
+        action: Option<PersonaCommands>,
+    },
     /// Check for updates or print upgrade command
     Update {
         #[arg(long)]
@@ -80,6 +85,17 @@ enum ConfigCommands {
 }
 
 #[derive(Subcommand)]
+enum PersonaCommands {
+    Show,
+    Path,
+    Guide,
+    Set {
+        #[arg(long, allow_hyphen_values = true)]
+        text: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum RagCommands {
     Add {
         #[arg(long)]
@@ -108,9 +124,10 @@ async fn main() -> Result<()> {
     cfg.validate()?;
 
     match cli.command.unwrap_or(Commands::Tui) {
-        Commands::Tui => run_tui(cfg, settings, cfg_path),
+        Commands::Tui => run_tui(cfg, settings, cfg_path).await,
         Commands::Setup => run_setup_wizard(&cfg_path),
         Commands::Config { action } => run_config_cmd(&cfg_path, &settings, action),
+        Commands::Persona { action } => run_persona_cmd(&cfg.persona_path, action),
         Commands::Update { check } => run_update_cmd(check),
         Commands::Probe { spec } => run_probe_cmd(&cfg, &settings, &spec).await,
         Commands::Rag { action } => run_rag_cmd(&cfg, &settings, action),
@@ -126,6 +143,28 @@ async fn main() -> Result<()> {
         }
         Commands::Smoke => run_smoke_cmd(&cfg, &settings).await,
     }
+}
+
+fn run_persona_cmd(persona_path: &PathBuf, action: Option<PersonaCommands>) -> Result<()> {
+    match action.unwrap_or(PersonaCommands::Show) {
+        PersonaCommands::Path => println!("{}", persona_path.display()),
+        PersonaCommands::Guide => println!("{PERSONA_WRITING_GUIDE}"),
+        PersonaCommands::Show => {
+            let content = load_persona(persona_path);
+            println!("Persona path: {}", persona_path.display());
+            if content.trim().is_empty() {
+                println!("(empty — write with `mochi persona set --text ...` or F3 in TUI)");
+                println!("\n{PERSONA_WRITING_GUIDE}");
+            } else {
+                println!("{content}");
+            }
+        }
+        PersonaCommands::Set { text } => {
+            save_persona(persona_path, &text)?;
+            println!("Saved persona to {}", persona_path.display());
+        }
+    }
+    Ok(())
 }
 
 fn run_setup_wizard(cfg_path: &PathBuf) -> Result<()> {
@@ -360,7 +399,15 @@ async fn run_headless_cmd(
                 streak,
             } => println!("  CIRCUIT TRIPPED `{probe_name}/{request_id}` streak={streak}"),
             ExecutorEvent::AppealResolved { summary } => println!("  appeal: {summary}"),
-            ExecutorEvent::Compacted { count } => println!("  context compacted (#{count})"),
+            ExecutorEvent::SelfPruned {
+                turn,
+                before_tokens,
+                after_tokens,
+                edit_number,
+            } => println!(
+                "  self-pruned #{edit_number} (turn {turn}): {before_tokens} -> {after_tokens} tok"
+            ),
+            ExecutorEvent::Compacted { count } => println!("  emergency compacted (#{count})"),
             ExecutorEvent::ParseError { turn, error } => {
                 println!("  parse retry on turn {turn}: {error}")
             }
@@ -372,7 +419,11 @@ async fn run_headless_cmd(
             summary,
             turns,
             compactions,
-        } => println!("DONE in {turns} turns (compactions={compactions}): {summary}"),
+            self_prunes,
+            tokens_self_pruned,
+        } => println!(
+            "DONE in {turns} turns (self_prunes={self_prunes}, saved={tokens_self_pruned} tok, emergency_compactions={compactions}): {summary}"
+        ),
         ExecutorOutcome::EscalatedToUser {
             question,
             contradiction,

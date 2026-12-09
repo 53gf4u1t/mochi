@@ -501,4 +501,63 @@ pub(crate) mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    #[ignore = "benchmarks sqlite-vec 256-dim exact KNN at N=100, 1000, 10000"]
+    fn bench_sqlite_vec_scaling() -> Result<()> {
+        for n in [100_usize, 1_000, 10_000] {
+            let dir = tempdir()?;
+            let db_path = dir.path().join("bench.db");
+            let mut store = RagStore::open(&db_path, DEFAULT_EMBED_DIM)?;
+
+            let t_ins = std::time::Instant::now();
+            {
+                let tx = store.conn.transaction()?;
+                let mut s1 = tx.prepare(
+                    "INSERT INTO clone_examples (prompt, verdict, reasoning, source, created_at) VALUES (?1, 'PASS', 'bench', 'bench', 0)",
+                )?;
+                let mut s2 = tx.prepare(
+                    "INSERT INTO clone_examples_vec (rowid, embedding) VALUES (?1, ?2)",
+                )?;
+                for i in 0..n {
+                    let mut v = vec![0.0_f32; DEFAULT_EMBED_DIM];
+                    v[i % DEFAULT_EMBED_DIM] = 1.0;
+                    v[(i * 7 + 13) % DEFAULT_EMBED_DIM] += 0.5;
+                    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    for x in &mut v {
+                        *x /= norm;
+                    }
+                    s1.execute(params![format!("item-{i}")])?;
+                    let rowid = tx.last_insert_rowid();
+                    s2.execute(params![rowid, f32_slice_as_bytes(&v).as_ref()])?;
+                }
+                drop(s1);
+                drop(s2);
+                tx.commit()?;
+            }
+            let insert_ms = t_ins.elapsed().as_secs_f64() * 1000.0;
+            let db_bytes = fs::metadata(&db_path)?.len();
+
+            let mut q = vec![0.0_f32; DEFAULT_EMBED_DIM];
+            q[3] = 1.0;
+            let q_blob = f32_slice_as_bytes(&q);
+            let mut stmt = store.conn.prepare(
+                "WITH knn AS (SELECT rowid, distance FROM clone_examples_vec WHERE embedding MATCH ?1 AND k = 5 ORDER BY distance) SELECT rowid, distance FROM knn",
+            )?;
+            let iters = 25;
+            let t_q = std::time::Instant::now();
+            for _ in 0..iters {
+                let mut rows = stmt.query(params![q_blob.as_ref()])?;
+                while let Some(r) = rows.next()? {
+                    let _: i64 = r.get(0)?;
+                }
+            }
+            let mean_query_ms = (t_q.elapsed().as_secs_f64() * 1000.0) / iters as f64;
+            println!(
+                "SQLITE_VEC_BENCH N={n:5} insert_ms={insert_ms:7.2} db_kb={:6.1} mean_knn_ms={mean_query_ms:.3}",
+                db_bytes as f64 / 1024.0
+            );
+        }
+        Ok(())
+    }
 }

@@ -11,6 +11,14 @@ pub const DEFAULT_CLONE_URL: &str = "http://127.0.0.1:8000/v1/chat/completions";
 pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 pub const DEFAULT_CONFIDENCE_THRESHOLD: f32 = 0.65;
 
+pub const PERSONA_WRITING_GUIDE: &str = "\
+How to write persona.md (things hard to infer via Q&A):\n\
+- Communication style (concise vs detailed, no jargon)\n\
+- Technical depth & control preferences\n\
+- Aesthetic & UX taste (e.g., Linear minimalism vs dense dashboards)\n\
+- Decision protocol (e.g., always show concrete trade-offs & catches)\n\
+- Performance / memory / architecture priorities";
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("Paid or non-free model blocked by Mochi $0.00 policy: '{0}' (must end with ':free')")]
@@ -113,23 +121,31 @@ impl Default for UserSettings {
 }
 
 impl UserSettings {
-    pub fn config_file_path() -> PathBuf {
+    pub fn config_dir() -> PathBuf {
         if let Ok(dir) = std::env::var("MOCHI_CONFIG_DIR")
             && !dir.trim().is_empty()
         {
-            return PathBuf::from(dir).join("config.json");
+            return PathBuf::from(dir);
         }
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
             && !xdg.trim().is_empty()
         {
-            return PathBuf::from(xdg).join("mochi").join("config.json");
+            return PathBuf::from(xdg).join("mochi");
         }
         if let Ok(home) = std::env::var("HOME")
             && !home.trim().is_empty()
         {
-            return PathBuf::from(home).join(".config").join("mochi").join("config.json");
+            return PathBuf::from(home).join(".config").join("mochi");
         }
-        PathBuf::from(".mochi").join("config.json")
+        PathBuf::from(".mochi")
+    }
+
+    pub fn config_file_path() -> PathBuf {
+        Self::config_dir().join("config.json")
+    }
+
+    pub fn persona_file_path() -> PathBuf {
+        Self::config_dir().join("persona.md")
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -210,7 +226,7 @@ impl MochiConfig {
         Self {
             cache_dir: root.join(".spec_cache"),
             state_dir: root.join(".mochi"),
-            persona_path: root.join("persona.md"),
+            persona_path: UserSettings::persona_file_path(),
             workspace_dir: root,
             orchestrator_model: DEFAULT_ORCHESTRATOR_MODEL.to_string(),
             specifier_model: DEFAULT_SPECIFIER_MODEL.to_string(),
@@ -269,11 +285,27 @@ impl MochiConfig {
     pub fn transcript_path(&self) -> PathBuf {
         self.state_dir.join("transcript.jsonl")
     }
+
+    pub fn probes_dir(&self) -> PathBuf {
+        self.state_dir.join("probes")
+    }
 }
 
 /// Loads `persona.md` if present, returning an empty string when missing.
 pub fn load_persona(path: impl AsRef<Path>) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// Atomically writes user persona text to `path`.
+pub fn save_persona(path: impl AsRef<Path>, content: &str) -> Result<()> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp, content)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -300,9 +332,10 @@ mod tests {
     }
 
     #[test]
-    fn user_settings_save_load_0600_and_masking() -> Result<()> {
+    fn user_settings_and_persona_save_load_0600_and_masking() -> Result<()> {
         let dir = tempdir()?;
         let cfg_path = dir.path().join("mochi/config.json");
+        let persona_path = dir.path().join("mochi/persona.md");
         let settings = UserSettings {
             openrouter_api_key: Some("sk-or-v1-1234567890abcdef".into()),
             ..UserSettings::default()
@@ -322,6 +355,9 @@ mod tests {
             mask_api_key(loaded.openrouter_api_key.as_deref().unwrap()),
             "sk-or-v1...cdef"
         );
+
+        save_persona(&persona_path, "- Concise, zero jargon\n- Show trade-offs\n")?;
+        assert!(load_persona(&persona_path).contains("Show trade-offs"));
         Ok(())
     }
 }
