@@ -45,7 +45,7 @@ cargo install --git https://github.com/53gf4u1t/mochi && mochi setup
 # Optionally customize models
 mochi config set --orchestrator-model anthropic/claude-sonnet-4 --clone-model mlx-community/Qwen3.5-2B-OptiQ-4bit
 
-# Launch the 3-pane TUI (Ctrl+N: Note Box, F2: setup, F3: persona, /chats /new /switch /attach /allow /spec /run)
+# Launch the 3-pane TUI (Ctrl+N: Reasoning Note, F2: setup, F3: persona, /chats /new /switch /attach /allow)
 mochi              # continues active conversation (or use -c / --resume <id|title> / --new)
 ```
 

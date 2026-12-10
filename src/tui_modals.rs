@@ -33,7 +33,7 @@ pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings, ledger:
     let key_status = settings.resolve_api_key().map(|k| format!("OpenRouter ready ({})", mask_api_key(&k)))
         .unwrap_or_else(|| "No API key set — press F2 or type /setup".into());
     let mut lines = vec![
-        "Mochi | Ctrl+N: Note | /chats /new /switch /rename /delete /attach /allow | /spec /run | F2: setup | F3: persona".into(),
+        "Mochi | Ctrl+N: Reasoning Note | /chats /new /switch /rename /delete /attach /allow | F2: setup | F3: persona".into(),
         format!("Project={} | Conv={} | Models: Orch={} | Exec={} | Clone={}",
             config.project_name, config.conversation_title, config.orchestrator_model, config.executor_model, config.clone_model),
         key_status,

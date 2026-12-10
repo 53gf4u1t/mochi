@@ -66,7 +66,7 @@ async fn project_conversation_subconversation_hierarchy_and_cascade_delete() -> 
     assert!(attached.starts_with(store.conv_assets_dir(&proj_a.id, &c1.id)));
     fs::write(store.conv_scratchpad_dir(&proj_a.id, &c1.id).join("notes.md"), "keep clean")?;
 
-    let llm = Arc::new(MockLlmClient::new([r#"{"tool":"ask_question","question":"Auth style?","options":["Passkey","None"],"multi_select":false,"allow_custom":true,"note_prompt":"why?","ledger_updates":[]}"#]));
+    let llm = Arc::new(MockLlmClient::new([r#"{"tool":"ask_question","question":"Auth style?","options":["Passkey","None"],"multi_select":false,"note_prompt":"why?","ledger_updates":[]}"#]));
     let cfg1 = MochiConfig::for_workspace(&root_a).with_conversation(&store, &proj_a, &c1);
     let mut orch1 = Orchestrator::new(cfg1.clone(), llm, None, "MyApp");
     let q = orch1.draft_personalized_question("Build my app").await?;
@@ -222,7 +222,7 @@ fn tui_slash_commands_and_permission_modal_state() -> Result<()> {
     assert!(ui.pending_permission.is_some());
     assert!(matches!(ui.handle_key(KeyCode::Char('c'), KeyModifiers::NONE), Some(UiCommand::ReplyPermission(PermissionDecision::AllowForConversation))));
     assert!(ui.pending_permission.is_none());
-    let _ = ClarifyingQuestion { question: "".into(), options: vec![], multi_select: false, allow_custom: true, note_prompt: "".into(), clone_prediction: None };
+    let _ = ClarifyingQuestion { question: "".into(), options: vec![], multi_select: false, note_prompt: "".into(), clone_prediction: None };
     Ok(())
 }
 

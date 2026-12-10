@@ -1,3 +1,4 @@
+pub mod bg_worker;
 pub mod cache;
 pub mod circuit;
 pub mod cli;

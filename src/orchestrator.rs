@@ -19,7 +19,6 @@ pub struct ClarifyingQuestion {
     pub question: String,
     pub options: Vec<String>,
     pub multi_select: bool,
-    pub allow_custom: bool,
     pub note_prompt: String,
     pub clone_prediction: Option<String>,
 }
@@ -71,13 +70,12 @@ struct OrchestratorReplyJson {
     question: String,
     #[serde(default)] options: Vec<String>,
     #[serde(default)] multi_select: bool,
-    #[serde(default = "default_true")] allow_custom: bool,
     #[serde(default = "default_note_prompt")] note_prompt: String,
     #[serde(default)] ledger_updates: Vec<LedgerUpdateJson>,
 }
 
-fn default_true() -> bool { true }
-fn default_note_prompt() -> String { "Optional note: share your thinking, constraints, or taste context".into() }
+const ORCH_REQUEST_TOKEN_BUDGET: usize = 120_000;
+fn default_note_prompt() -> String { "Why this choice? (optional deeper reasoning/motivation for <think>)".into() }
 
 pub struct Orchestrator {
     config: MochiConfig,
@@ -106,7 +104,8 @@ impl Orchestrator {
             _ => LivingLedger::new(goal_in),
         };
         let history = load_history_file(&config.orchestrator_transcript_path());
-        Self { config, llm, clone, ledger, persona, history, turns_summarized: 0 }
+        let turns_summarized = history.iter().filter(|m| matches!(m.role, crate::llm::Role::User)).count();
+        Self { config, llm, clone, ledger, persona, history, turns_summarized }
     }
 
     pub fn history(&self) -> &[ChatMessage] { &self.history }
@@ -123,23 +122,32 @@ impl Orchestrator {
     }
 
     pub async fn draft_personalized_question(&mut self, user_message: &str) -> Result<ClarifyingQuestion> {
-        validate_model_id(&self.config.orchestrator_model)?;
         self.history.push(ChatMessage::user(user_message));
+        self.draft_next_question(user_message).await
+    }
 
-        let mut messages = vec![ChatMessage::system(orchestrator_draft_prompt(&self.persona))];
-        let recent_start = self.history.len().saturating_sub(12);
-        messages.extend(self.history[recent_start..].iter().cloned());
-        messages.push(ChatMessage::user(format!("Current Ledger:\n{}", self.ledger.to_specifier_prompt())));
+    /// Drafts the next clarifying question using the full append-only history (preserving prompt cache prefix).
+    /// Truncates oldest messages ONLY from the outgoing request when exceeding ORCH_REQUEST_TOKEN_BUDGET.
+    pub async fn draft_next_question(&mut self, latest_user_text: &str) -> Result<ClarifyingQuestion> {
+        validate_model_id(&self.config.orchestrator_model)?;
+        let sys_msg = ChatMessage::system(orchestrator_draft_prompt(&self.persona));
+        let ledger_msg = ChatMessage::user(format!("Current Ledger:\n{}", self.ledger.to_specifier_prompt()));
+        let mut used = (sys_msg.content.len() + ledger_msg.content.len()).div_ceil(4) + 16;
+        let mut start = self.history.len();
+        for (i, m) in self.history.iter().enumerate().rev() {
+            let cost = m.content.len().div_ceil(4) + 8;
+            if used + cost > ORCH_REQUEST_TOKEN_BUDGET && start < self.history.len() { break; }
+            used += cost; start = i;
+        }
+        let mut messages = Vec::with_capacity(self.history.len() - start + 2);
+        messages.push(sys_msg);
+        messages.extend(self.history[start..].iter().cloned());
+        messages.push(ledger_msg);
 
         let draft_resp = self.llm.chat(&self.config.orchestrator_model, &messages, Some(1536)).await?;
-        let mut parsed_draft = extract_json_value(&draft_resp.content)
-            .ok()
+        let mut parsed_draft = extract_json_value(&draft_resp.content).ok()
             .and_then(|v| serde_json::from_value::<OrchestratorReplyJson>(v).ok())
-            .unwrap_or_else(|| OrchestratorReplyJson {
-                question: draft_resp.content.trim().to_string(),
-                options: Vec::new(), multi_select: false, allow_custom: true,
-                note_prompt: default_note_prompt(), ledger_updates: Vec::new(),
-            });
+            .unwrap_or_else(|| OrchestratorReplyJson { question: draft_resp.content.trim().to_string(), options: Vec::new(), multi_select: false, note_prompt: default_note_prompt(), ledger_updates: Vec::new() });
         self.apply_ledger_updates(&mut parsed_draft);
 
         let clone_prediction = if let Some(clone) = &self.clone {
@@ -150,30 +158,17 @@ impl Orchestrator {
         let final_reply = if let Some(pred) = &clone_prediction {
             let refine_msgs = vec![
                 ChatMessage::system(orchestrator_refine_prompt(&self.persona)),
-                ChatMessage::user(format!(
-                    "User message: {user_message}\nDrafted question: {}\nDrafted options: {:?}\nClone probable prediction (NEVER ground truth): {pred}\nCurrent Ledger:\n{}",
-                    parsed_draft.question, parsed_draft.options, self.ledger.to_specifier_prompt()
-                )),
+                ChatMessage::user(format!("User message: {latest_user_text}\nDrafted question: {}\nDrafted options: {:?}\nClone probable prediction (NEVER ground truth): {pred}\nCurrent Ledger:\n{}", parsed_draft.question, parsed_draft.options, self.ledger.to_specifier_prompt())),
             ];
             if let Ok(r2) = self.llm.chat(&self.config.orchestrator_model, &refine_msgs, Some(1536)).await
                 && let Ok(val) = extract_json_value(&r2.content)
                 && let Ok(mut refined) = serde_json::from_value::<OrchestratorReplyJson>(val)
-            {
-                self.apply_ledger_updates(&mut refined);
-                refined
-            } else { parsed_draft }
+            { self.apply_ledger_updates(&mut refined); refined } else { parsed_draft }
         } else { parsed_draft };
 
         self.history.push(ChatMessage::assistant(&final_reply.question));
         let _ = self.save_history();
-        Ok(ClarifyingQuestion {
-            question: final_reply.question,
-            options: final_reply.options,
-            multi_select: final_reply.multi_select,
-            allow_custom: final_reply.allow_custom,
-            note_prompt: final_reply.note_prompt,
-            clone_prediction,
-        })
+        Ok(ClarifyingQuestion { question: final_reply.question, options: final_reply.options, multi_select: final_reply.multi_select, note_prompt: final_reply.note_prompt, clone_prediction })
     }
 
     fn apply_ledger_updates(&mut self, reply: &mut OrchestratorReplyJson) {

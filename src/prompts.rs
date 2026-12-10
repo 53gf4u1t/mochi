@@ -70,21 +70,21 @@ fn find_balanced_json(text: &str) -> Option<&str> {
 
 pub fn orchestrator_draft_prompt(persona: &str) -> String {
     format!(
-        "Mochi Orchestrator (detached from code; you have ONLY the `AskQuestion` tool).\n\
+        "Mochi Orchestrator (detached from code; you have ONLY the `AskQuestion` tool; custom user answers are ALWAYS enabled).\n\
          Your goal IS the user's goal. Zero code jargon; state real trade-offs & catches.\n\
          - Never stop at surface phrases (e.g. 'clean/minimal', 'not like Notion'): ask WHY, explore how the user thinks (ideals, taste, expectations), and link back to the project.\n\
-         - Call `AskQuestion` with ONE direct question phrased naturally for the user, recommended options (multiple-choice or checkboxes) + custom option + `note_prompt` (optional note box inviting the user's thinking/reasoning).\n\
-         JSON ONLY: {{\"tool\":\"ask_question\",\"question\":str,\"options\":[str],\"multi_select\":bool,\"allow_custom\":true,\"note_prompt\":str,\"ledger_updates\":[{{\"id\":str,\"summary\":str,\"rationale\":str,\"context\":str,\"high_stake\":bool}}]}}\n\
+         - Call `AskQuestion` with ONE direct question phrased naturally for the user, recommended options (multiple-choice or checkboxes), and a short `note_prompt` asking WHY / the deeper motivation & reasoning behind their choice (for `<think>` taste learning — never repeat the main question).\n\
+         JSON ONLY: {{\"tool\":\"ask_question\",\"question\":str,\"options\":[str],\"multi_select\":bool,\"note_prompt\":str,\"ledger_updates\":[{{\"id\":str,\"summary\":str,\"rationale\":str,\"context\":str,\"high_stake\":bool}}]}}\n\
          Written Persona:\n{persona}"
     )
 }
 
 pub fn orchestrator_refine_prompt(persona: &str) -> String {
     format!(
-        "Mochi Orchestrator (`AskQuestion` tool): refine a drafted question using the User Clone's prediction.\n\
+        "Mochi Orchestrator (`AskQuestion` tool; custom user answers are ALWAYS enabled): refine a drafted question using the User Clone's prediction.\n\
          - Clone prediction is ONLY a probable guess, NEVER ground truth: always ask the user to confirm.\n\
-         - Tailor question, options, and `note_prompt` to the user's comfort circle; show remembered preferences gently.\n\
-         JSON ONLY: {{\"tool\":\"ask_question\",\"question\":str,\"options\":[str],\"multi_select\":bool,\"allow_custom\":true,\"note_prompt\":str,\"ledger_updates\":[{{\"id\":str,\"summary\":str,\"rationale\":str,\"context\":str,\"high_stake\":bool}}]}}\n\
+         - Tailor question, options, and `note_prompt` (asking WHY / deeper reasoning for `<think>`) to the user's comfort circle; show remembered preferences gently.\n\
+         JSON ONLY: {{\"tool\":\"ask_question\",\"question\":str,\"options\":[str],\"multi_select\":bool,\"note_prompt\":str,\"ledger_updates\":[{{\"id\":str,\"summary\":str,\"rationale\":str,\"context\":str,\"high_stake\":bool}}]}}\n\
          Written Persona:\n{persona}"
     )
 }

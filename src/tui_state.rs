@@ -49,8 +49,6 @@ pub enum UiCommand {
     SendUserMessage { text: String, goal: String },
     AnswerPendingQuestion { req_id: String, question: ClarifyingQuestion, answer: UserAnswer },
     ResolveEscalation { escalation: PendingEscalation, resolution: String, reasoning: String },
-    GenerateProbes(LivingLedger),
-    RunExecutor { goal: String, probes: Vec<ProbeSpec> },
     ManageChat(ChatUiAction),
     ReplyPermission(PermissionDecision),
     RunSetupBootstrap,
@@ -84,7 +82,7 @@ impl AppState {
             project_label: config.project_name.clone(), conv_label: format!("{} ({short_id})", config.conversation_title),
             ledger, probe_badges: BTreeMap::new(), probes: Vec::new(),
             pending_question: None, pending_escalation: None, pending_permission: None,
-            executor_feed: vec!["Idle (bash OS-sandboxed to Project/Data/tmp). Use /spec then /run.".into()],
+            executor_feed: vec!["Idle (Specifier & Executors run automatically in background as you chat).".into()],
             meter_line: ResourceMeter::new(config.max_executor_turns, 1_000_000).format(), busy: false, should_quit: false,
             wizard: SetupWizardState { active: !readiness.is_complete(), api_key_input: String::new(), status_msg, config_path, data_dir, orchestrator_model: config.orchestrator_model.clone(), executor_model: config.executor_model.clone(), readiness, bootstrapping: false },
             persona_editor: PersonaEditorState { active: false, text: load_persona(&config.persona_path), status_msg: "Edit persona above. Ctrl+S: save | Esc: close".into(), persona_path: config.persona_path.clone() },
@@ -111,9 +109,8 @@ impl AppState {
                 self.executor_feed.push(format!("Specifier<-Orch: {}", specifier_summary.lines().next().unwrap_or("turn updated")));
             }
             UiUpdate::ProbesGenerated(probes) => {
-                self.busy = false;
                 for p in &probes { self.probe_badges.entry(p.name.clone()).or_insert_with(|| "PENDING".into()); }
-                self.chat_history.push(format!("Specifier: generated {} Probe(s). Type /run to execute.", probes.len()));
+                self.executor_feed.push(format!("Specifier: {} Probe(s) ready — dispatching Executor(s).", probes.len()));
                 self.probes = probes;
             }
             UiUpdate::ExecEvent(ev) => self.push_executor_event(&ev),
@@ -224,18 +221,6 @@ impl AppState {
             "/delete" if !rest.is_empty() => Some(Some(UiCommand::ManageChat(ChatUiAction::Delete(rest.into())))),
             "/attach" if !rest.is_empty() => Some(Some(UiCommand::ManageChat(ChatUiAction::Attach(PathBuf::from(rest))))),
             "/allow" if !rest.is_empty() => Some(Some(UiCommand::ManageChat(ChatUiAction::Allow(PathBuf::from(rest))))),
-            "/spec" => {
-                if self.ledger.project_goal.is_empty() && self.ledger.requirements.is_empty() {
-                    self.chat_history.push("Describe your goal first before /spec.".into()); return Some(None);
-                }
-                self.busy = true; self.chat_history.push("Specifier: generating Probes...".into());
-                Some(Some(UiCommand::GenerateProbes(self.ledger.clone())))
-            }
-            "/run" => {
-                if self.probes.is_empty() { self.chat_history.push("No Probes loaded. Run /spec first.".into()); return Some(None); }
-                self.busy = true; self.executor_feed.push("Starting Executor(s)...".into());
-                Some(Some(UiCommand::RunExecutor { goal: self.ledger.project_goal.clone(), probes: self.probes.clone() }))
-            }
             _ => None,
         }
     }

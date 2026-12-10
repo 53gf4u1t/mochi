@@ -151,15 +151,16 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let llm = Arc::new(MockLlmClient::new([
-        r#"{"tool":"ask_question","question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"allow_custom":true,"note_prompt":"Optional note: why does Notion slow you down?","ledger_updates":[{"id":"ux-1","summary":"Minimal UI","rationale":"User avoids bloat","context":"not like Notion","high_stake":true}]}"#,
-        r#"{"tool":"ask_question","question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"allow_custom":true,"note_prompt":"Optional note: any exceptions?","ledger_updates":[]}"#,
+        r#"{"tool":"ask_question","question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"note_prompt":"Why does Notion slow you down?","ledger_updates":[{"id":"ux-1","summary":"Minimal UI","rationale":"User avoids bloat","context":"not like Notion","high_stake":true}]}"#,
+        r#"{"tool":"ask_question","question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"note_prompt":"Why does this layout fit you?","ledger_updates":[]}"#,
+        r#"{"tool":"ask_question","question":"How should missed days feel visually?","options":["Subtle gray dot","Rolling consistency %"],"multi_select":false,"note_prompt":"Why does that keep you motivated?","ledger_updates":[]}"#,
     ]));
     let clone = Arc::new(RecordingClone { seen_prompts: Mutex::new(Vec::new()) });
     let mut orch = Orchestrator::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, Some(clone.clone()), "Habit tracker");
 
     let q = orch.draft_personalized_question("Clean and minimal, not like Notion").await?;
     assert!(q.question.contains("Linear"));
-    assert!(q.note_prompt.contains("Optional note"));
+    assert!(q.note_prompt.contains("Why"));
     assert!(q.clone_prediction.as_deref().unwrap().contains("Linear"));
     assert_eq!(orch.history().len(), 2);
     // Step 2: verify Clone received the DRAFTED direct question, NOT the raw initial message!
@@ -177,8 +178,18 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     ).await?;
     assert_eq!(orch.ledger.requirements.len(), 2);
     assert_eq!(store.count()?, 1);
+    assert_eq!(summary.turn_no, 1);
     assert!(summary.message_for_specifier.contains("User Note/Thinking: Fits my 1-screen focus"));
     assert_eq!(DEFAULT_CLONE_MODEL, "mlx-community/Qwen3.5-2B-OptiQ-4bit");
+
+    // Reloading Orchestrator & calling draft_next_question does NOT duplicate user history & preserves turn count
+    let mut orch_reloaded = Orchestrator::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, None, "");
+    assert_eq!(orch_reloaded.history().len(), 3);
+    let q2 = orch_reloaded.draft_next_question(&summary.response).await?;
+    assert!(q2.question.contains("missed days"));
+    assert_eq!(orch_reloaded.history().len(), 4);
+    let s2 = orch_reloaded.ingest_user_answer("ux-3", &q2, &UserAnswer::from_choice("Subtle gray dot", None), "", false, None, None, "habit-tracker", "chat-1").await?;
+    assert!(s2.turn_no >= 2);
 
     // TUI Ctrl+N Note Box & QuestionReady rendering
     let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));
@@ -229,7 +240,7 @@ fn causal_chain_clone_data_covers_all_three_sources_and_passes_train_dry_run() -
     let dry_json = String::from_utf8_lossy(&out.stdout);
     assert!(dry_json.contains("mlx-community/Qwen3.5-2B-OptiQ-4bit"));
     assert!(dry_json.contains("\"with_causal_think\": 3"));
-    let _ = ClarifyingQuestion { question: "q".into(), options: vec![], multi_select: false, allow_custom: true, note_prompt: "".into(), clone_prediction: None };
+    let _ = ClarifyingQuestion { question: "q".into(), options: vec![], multi_select: false, note_prompt: "".into(), clone_prediction: None };
     Ok(())
 }
 
@@ -299,11 +310,8 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     assert_eq!(ui.focus, PaneFocus::Ledger);
     ui.handle_key(KeyCode::Tab, KeyModifiers::NONE);
     ui.handle_key(KeyCode::Tab, KeyModifiers::NONE);
-    for c in "/spec".chars() { ui.handle_key(KeyCode::Char(c), KeyModifiers::NONE); }
-    let _ = ui.handle_key(KeyCode::Enter, KeyModifiers::NONE);
-    ui.ledger.project_goal = "Build app".into();
-    for c in "/spec".chars() { ui.handle_key(KeyCode::Char(c), KeyModifiers::NONE); }
-    assert!(matches!(ui.handle_key(KeyCode::Enter, KeyModifiers::NONE), Some(UiCommand::GenerateProbes(_))));
+    for c in "Build app".chars() { ui.handle_key(KeyCode::Char(c), KeyModifiers::NONE); }
+    assert!(matches!(ui.handle_key(KeyCode::Enter, KeyModifiers::NONE), Some(UiCommand::SendUserMessage { .. })));
 
     assert!(parse_clone_verdict(r#"{"passed":true,"reasoning":"clean"}"#).0);
     let _ = (CloneJudge::new(RagStore::open_in_memory(8)?, BasisEmbedder, RecordingClone { seen_prompts: Mutex::new(Vec::new()) }, "p", 0.65), ConfidenceDecision::LowStakeFallback { passed: true, reasoning: "ok".into(), confidence: 0.2 }, DEFAULT_EXECUTOR_MODEL);
