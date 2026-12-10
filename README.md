@@ -99,6 +99,7 @@ mochi uninstall --all --yes
 Items planned for later (contributions welcome):
 
 - [ ] **Polish TUI:** Improve layout ergonomics, scrolling, markdown/option rendering, interactive selection widgets for `AskQuestion`, and status feedback.
+- [ ] **Additional TUI Themes:** Add more built-in color theme presets (e.g., Catppuccin Latte/Macchiato, Tokyo Night, Gruvbox, Rose Pine, Nord) on top of the customizable theme engine (Catppuccin Mocha default).
 - [ ] **Prebuilt Releases & `mochi update`:** Add GitHub Actions release builds (macOS arm64/x86_64, Linux) so `install.sh` can fetch prebuilt binaries instead of compiling from source, and implement version checking + self-updating in `mochi update`.
 - [x] **Polish Setup Wizard:** Interactive 5-step timeline wizard (`mochi setup` & `F2`) with banner, live searchable OpenRouter model picker, Clone fine-tuning preset selector, Decider mode toggle (`Decision API` / `LLM`), and animated runtime verification.
 - [ ] **Add Additional LLM Providers:** Support additional LLM providers (Anthropic, OpenAI, local OpenAI-compatible/Ollama endpoints) alongside OpenRouter.
