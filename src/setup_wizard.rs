@@ -120,7 +120,7 @@ pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String
         },
         WizardStep::Models => match code {
             KeyCode::Tab => { w.role_idx = (w.role_idx + 1) % 4; w.model_cursor = 0; }
-            KeyCode::F(5) => {
+            KeyCode::Right if w.role_idx == 3 && w.model_search.is_empty() => {
                 w.decider_kind = if w.decider_kind == DeciderKind::Decision { DeciderKind::Llm } else { DeciderKind::Decision };
                 w.status_msg = format!("Decider mode: {:?}", w.decider_kind);
             }

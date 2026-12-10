@@ -1,71 +1,73 @@
-use crate::clone_trainer::{CloneTuneConfig, CloneTunePreset};
-use crate::config::{MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, mask_api_key, save_persona};
+use crate::config::{MochiConfig, UserSettings, mask_api_key};
 use crate::llm::{MessageRole, ResponseItem};
 use crate::orchestrator::{CLONE_TOOL_PREFIX, USER_ANSWER_PREFIX, load_history_file};
 use crate::prompts::extract_json_value;
+use crate::research::FACT_TOOL_PREFIX;
 pub use crate::setup_wizard::{SetupWizardState, WizardAction, handle_wizard_key};
 pub use crate::setup_wizard_ui::render_setup_wizard;
-use crossterm::event::{KeyCode, KeyModifiers};
+use crate::theme::Theme;
+use crate::tui_state::{AppState, PendingEscalation};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct PendingPermissionView { pub paths: Vec<PathBuf>, pub command: String, pub reason: String }
-#[derive(Debug, Clone)]
-pub struct PersonaEditorState { pub active: bool, pub text: String, pub status_msg: String, pub persona_path: PathBuf }
+
+#[derive(Debug, Clone, Copy)]
+pub struct PaletteEntry { pub id: &'static str, pub label: &'static str, pub badge: &'static str }
+
+const ALL_PALETTE: &[PaletteEntry] = &[
+    PaletteEntry { id: "view_chat", label: "1 Chat — Orchestrator Zen Stream", badge: "VIEW" },
+    PaletteEntry { id: "view_probes", label: "2 Probes — LivingLedger & Worktrees", badge: "VIEW" },
+    PaletteEntry { id: "view_clone", label: "3 Clone — QLoRA Loss & RAG Telemetry", badge: "VIEW" },
+    PaletteEntry { id: "view_settings", label: "4 Settings — Theme, Models & PERSONA", badge: "VIEW" },
+    PaletteEntry { id: "setup", label: "Setup Wizard — API Key, Models & Runtime", badge: "SETUP" },
+    PaletteEntry { id: "persona", label: "Edit PERSONA.md — Standing Preferences", badge: "EDIT" },
+    PaletteEntry { id: "toggle_decider", label: "Toggle Judge Decider (Decision API / LLM)", badge: "CONFIG" },
+    PaletteEntry { id: "toggle_pause", label: "Pause / Resume Continuous Clone Trainer", badge: "CLONE" },
+    PaletteEntry { id: "preset_feather", label: "Clone Preset: Feather (ultra-light default)", badge: "CLONE" },
+    PaletteEntry { id: "preset_balanced", label: "Clone Preset: Balanced (medium GPU)", badge: "CLONE" },
+    PaletteEntry { id: "preset_fast", label: "Clone Preset: Fast (max throughput)", badge: "CLONE" },
+    PaletteEntry { id: "chat_new", label: "New Isolated Conversation", badge: "CHAT" },
+    PaletteEntry { id: "chat_list", label: "List Project Conversations (.tar.zst aware)", badge: "CHAT" },
+    PaletteEntry { id: "escalation", label: "Open Pending Escalation Verdict Modal", badge: "JUDGE" },
+];
+
+pub fn palette_entries(query: &str) -> Vec<PaletteEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() { return ALL_PALETTE.to_vec(); }
+    ALL_PALETTE.iter().copied().filter(|e| e.label.to_ascii_lowercase().contains(&q) || e.badge.to_ascii_lowercase().contains(&q)).collect()
+}
 
 pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings) -> Vec<String> {
     let key_status = settings.resolve_api_key().map(|k| format!("OpenRouter ready ({})", mask_api_key(&k)))
-        .unwrap_or_else(|| "No API key set — press F2 or type /setup".into());
+        .unwrap_or_else(|| "API key unset — press / then choose Setup Wizard".into());
     let mut lines = vec![
-        "Mochi | Ctrl+N: Reasoning Note | /chats /new /switch /rename /delete /attach /allow | F2: setup | F3: persona".into(),
-        format!("Project={} | Conv={} | Models: Orch={} | Exec={} | Clone={}",
-            config.project_name, config.conversation_title, config.orchestrator_model, config.executor_model, config.clone_model),
-        key_status,
+        format!("Project={} · Conv={} · {key_status}", config.project_name, config.conversation_title),
     ];
     let items = load_history_file(&config.orchestrator_transcript_path());
     for (i, item) in items.iter().enumerate() {
         match item {
             ResponseItem::Reasoning { .. } => continue,
-            ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX) => continue,
+            ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX) || output.starts_with(FACT_TOOL_PREFIX) => continue,
+            ResponseItem::FunctionCall { name, .. } if name == "ask_project_fact" => continue,
             ResponseItem::FunctionCall { .. }
                 if items.get(i + 1).is_some_and(|n| matches!(n, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX))) => continue,
             ResponseItem::Message { role: MessageRole::User, content } => lines.push(format!("User: {content}")),
             ResponseItem::Message { role: MessageRole::Assistant, content } => lines.push(format!("Orch: {content}")),
             ResponseItem::Message { role: MessageRole::Developer, content } => lines.push(format!("Sys: {content}")),
-            ResponseItem::FunctionCallOutput { output, .. } => {
-                lines.push(format!("User: {}", output.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(output)));
-            }
+            ResponseItem::FunctionCallOutput { output, .. } => lines.push(format!("User: {}", output.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(output))),
             ResponseItem::FunctionCall { arguments, .. } => {
-                let q = extract_json_value(arguments).ok()
-                    .and_then(|v| v.get("question").and_then(|q| q.as_str()).map(str::to_string))
-                    .unwrap_or_else(|| arguments.clone());
+                let q = extract_json_value(arguments).ok().and_then(|v| v.get("question").and_then(|q| q.as_str()).map(str::to_string)).unwrap_or_else(|| arguments.clone());
                 lines.push(format!("Orch: {q}"));
             }
         }
     }
     lines
-}
-
-pub fn handle_persona_key(editor: &mut PersonaEditorState, chat_history: &mut Vec<String>, code: KeyCode, modifiers: KeyModifiers) {
-    if code == KeyCode::Char('s') && modifiers.contains(KeyModifiers::CONTROL) {
-        match save_persona(&editor.persona_path, &editor.text) {
-            Ok(()) => { chat_history.push("Updated PERSONA.md.".into()); editor.active = false; }
-            Err(e) => editor.status_msg = format!("Save failed: {e}"),
-        }
-        return;
-    }
-    match code {
-        KeyCode::Esc => editor.active = false,
-        KeyCode::Enter => editor.text.push('\n'),
-        KeyCode::Backspace => { editor.text.pop(); }
-        KeyCode::Char(c) => editor.text.push(c),
-        _ => {}
-    }
 }
 
 pub fn centered_rect(px: u16, py: u16, r: Rect) -> Rect {
@@ -75,101 +77,94 @@ pub fn centered_rect(px: u16, py: u16, r: Rect) -> Rect {
         .constraints([Constraint::Percentage((100 - px) / 2), Constraint::Percentage(px), Constraint::Percentage((100 - px) / 2)]).split(v[1])[1]
 }
 
-pub fn render_persona_editor(frame: &mut Frame<'_>, editor: &PersonaEditorState) {
-    let area = centered_rect(78, 72, frame.area());
-    frame.render_widget(Clear, area);
-    let mut lines: Vec<Line<'_>> = PERSONA_WRITING_GUIDE.lines().map(|l| Line::from(Span::styled(l, Style::default().fg(Color::DarkGray)))).collect();
-    lines.push(Line::from(format!("File: {}", editor.persona_path.display())));
-    lines.push(Line::from("----------------------------------------"));
-    lines.extend(editor.text.lines().map(|l| Line::from(l.to_string())));
-    if editor.text.ends_with('\n') || editor.text.is_empty() { lines.push(Line::from("_")); }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(editor.status_msg.as_str(), Style::default().fg(Color::Yellow))));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false })
-        .block(Block::default().title(" Mochi Guided Persona Editor (F3) ").borders(Borders::ALL).border_style(Style::default().fg(Color::Green))), area);
+fn centered_box(width: u16, height: u16, r: Rect) -> Rect {
+    let w = width.min(r.width.saturating_sub(4));
+    let h = height.min(r.height.saturating_sub(4));
+    Rect { x: r.x + r.width.saturating_sub(w) / 2, y: r.y + r.height.saturating_sub(h) / 2, width: w, height: h }
 }
 
-pub fn render_permission_modal(frame: &mut Frame<'_>, perm: &PendingPermissionView) {
-    let area = centered_rect(78, 52, frame.area());
+/// B2 · High-Stake Judge / Contradiction Escalation Modal (tight centered card).
+pub fn render_escalation_modal(frame: &mut Frame<'_>, esc: &PendingEscalation, s: &AppState, t: &Theme) {
+    let area = centered_box(92, 13, frame.area());
+    frame.render_widget(Clear, area);
+    let title = format!(" {} Escalation · {}/{} ", if esc.kind == "judge" { "Judge" } else { "Contradiction" }, esc.probe_name, esc.request_id);
+    let v_line = if !s.esc_focus_note { format!("{}_", s.esc_verdict) } else { s.esc_verdict.clone() };
+    let n_line = if s.esc_focus_note { format!("{}_", s.esc_note) } else { s.esc_note.clone() };
+    let rule = "─".repeat(area.width.saturating_sub(4) as usize);
+    let lines = vec![
+        Line::from(vec![Span::styled("Question  : ", Style::default().fg(t.subtext0)), Span::styled(&esc.question, Style::default().fg(t.text).add_modifier(Modifier::BOLD))]),
+        Line::from(vec![Span::styled("Context   : ", Style::default().fg(t.subtext0)), Span::styled(&esc.contradiction, Style::default().fg(t.subtext1))]),
+        Line::from(vec![Span::styled("Decider   : ", Style::default().fg(t.subtext0)), Span::styled(format!("{} ({:?})", s.settings.decider_model, s.settings.decider_kind), Style::default().fg(t.blue))]),
+        Line::from(Span::styled("On reply  : Logs to RAG + QLoRA, caches verdict, resumes WIP worktree directly.", Style::default().fg(t.overlay0))),
+        Line::from(Span::styled(rule, Style::default().fg(t.surface1))),
+        Line::from(vec![Span::styled("Verdict   › ", Style::default().fg(if !s.esc_focus_note { t.accent } else { t.subtext0 }).add_modifier(Modifier::BOLD)), Span::styled(v_line, Style::default().fg(t.text))]),
+        Line::from(vec![Span::styled("Reasoning › ", Style::default().fg(if s.esc_focus_note { t.accent } else { t.subtext0 }).add_modifier(Modifier::BOLD)), Span::styled(n_line, Style::default().fg(t.text))]),
+        Line::from(""),
+        Line::from(vec![Span::styled(" Tab ", t.keycap()), Span::styled(" Field  ", t.key_label()), Span::styled(" Enter ", t.keycap()), Span::styled(" Submit  ", t.key_label()), Span::styled(" Esc ", t.keycap()), Span::styled(" Defer", t.key_label())]),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).style(t.mantle_bg())
+        .block(Block::default().title(title).borders(Borders::ALL).padding(Padding::horizontal(1)).border_style(t.border(true))), area);
+}
+
+/// C3 · Floating `/` Command & Action Palette (tight content-fitted height).
+pub fn render_palette_modal(frame: &mut Frame<'_>, s: &AppState, t: &Theme) {
+    let matches = palette_entries(&s.palette_query);
+    let shown = matches.len().clamp(1, 10);
+    let area = centered_box(76, (shown + 6) as u16, frame.area());
+    frame.render_widget(Clear, area);
+    let rule = "─".repeat(area.width.saturating_sub(4) as usize);
+    let mut lines = vec![
+        Line::from(vec![Span::styled("/ ", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)), Span::styled(format!("{}_", s.palette_query), Style::default().fg(t.text)), Span::styled(format!("   ({} matches · or type /new, /chats, /attach)", matches.len()), Style::default().fg(t.overlay0))]),
+        Line::from(Span::styled(rule, Style::default().fg(t.surface1))),
+    ];
+    for (idx, item) in matches.iter().take(10).enumerate() {
+        let sel = idx == s.palette_cursor;
+        let st = if sel { t.row_selected() } else { Style::default().fg(t.text) };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} {:<54} ", if sel { "▸" } else { " " }, item.label), st),
+            Span::styled(format!(" {:<6}", item.badge), t.pill_blue()),
+        ]));
+    }
+    if matches.is_empty() {
+        lines.push(Line::from(Span::styled("  Press Enter to execute slash command directly", Style::default().fg(t.subtext0))));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![Span::styled(" ↑/↓ ", t.keycap()), Span::styled(" Move  ", t.key_label()), Span::styled(" Enter ", t.keycap()), Span::styled(" Run  ", t.key_label()), Span::styled(" Esc ", t.keycap()), Span::styled(" Close", t.key_label())]));
+    frame.render_widget(Paragraph::new(lines).style(t.mantle_bg())
+        .block(Block::default().title(" / Command Palette ").borders(Borders::ALL).padding(Padding::horizontal(1)).border_style(t.border(true))), area);
+}
+
+pub fn render_permission_modal(frame: &mut Frame<'_>, perm: &PendingPermissionView, t: &Theme) {
+    let area = centered_box(84, (perm.paths.len() as u16 + 8).clamp(9, 16), frame.area());
     frame.render_widget(Clear, area);
     let mut lines = vec![
-        Line::from(Span::styled("Sandbox blocked access outside Project / App Data / tmp", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled("Sandbox blocked access outside Project / App Data / tmp", Style::default().fg(t.red).add_modifier(Modifier::BOLD))),
         Line::from(format!("Reason: {} | Cmd: {}", perm.reason, perm.command)),
-        Line::from("Requested outside path(s):"),
     ];
     for p in &perm.paths { lines.push(Line::from(format!("  - {}", p.display()))); }
-    lines.push(Line::from(Span::styled("[y] Allow once | [c] Allow conversation | [p] Allow project | [n/Esc] Deny", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false })
-        .block(Block::default().title(" Sandbox Allowance Prompt ").borders(Borders::ALL).border_style(Style::default().fg(Color::Red))), area);
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(" y ", t.keycap()), Span::styled(" Once  ", t.key_label()), Span::styled(" c ", t.keycap()), Span::styled(" Conv  ", t.key_label()),
+        Span::styled(" p ", t.keycap()), Span::styled(" Project  ", t.key_label()), Span::styled(" n/Esc ", t.keycap()), Span::styled(" Deny", t.key_label()),
+    ]));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).style(t.mantle_bg())
+        .block(Block::default().title(" Sandbox Allowance Prompt ").borders(Borders::ALL).padding(Padding::horizontal(1)).border_style(Style::default().fg(t.red))), area);
 }
 
-#[derive(Debug, Clone)]
-pub struct TuneModalState {
-    pub active: bool, pub cfg: CloneTuneConfig, pub field_idx: usize,
-    pub config_path: PathBuf, pub data_dir: PathBuf, pub status_msg: String,
-}
-
-impl TuneModalState {
-    pub fn new(cfg: CloneTuneConfig, config_path: PathBuf, data_dir: PathBuf) -> Self {
-        Self { active: false, cfg, field_idx: 0, config_path, data_dir, status_msg: "1:Feather 2:Balanced 3:Fast 4:Custom | P:Pause | Arrows:Edit | Enter:Save".into() }
-    }
-}
-
-pub fn handle_tune_key(modal: &mut TuneModalState, chat_history: &mut Vec<String>, code: KeyCode) -> Option<CloneTuneConfig> {
-    match code {
-        KeyCode::Esc => { modal.active = false; None }
-        KeyCode::Char('1') => { modal.cfg.apply_preset(CloneTunePreset::Feather); None }
-        KeyCode::Char('2') => { modal.cfg.apply_preset(CloneTunePreset::Balanced); None }
-        KeyCode::Char('3') => { modal.cfg.apply_preset(CloneTunePreset::Fast); None }
-        KeyCode::Char('4') => { modal.cfg.apply_preset(CloneTunePreset::Custom); None }
-        KeyCode::Char('p') | KeyCode::Char('P') => { modal.cfg.paused = !modal.cfg.paused; None }
-        KeyCode::Up => { modal.field_idx = modal.field_idx.saturating_sub(1); None }
-        KeyCode::Down => { modal.field_idx = (modal.field_idx + 1).min(5); None }
-        KeyCode::Left | KeyCode::Char('-') => { adjust_tune_field(&mut modal.cfg, modal.field_idx, -1); None }
-        KeyCode::Right | KeyCode::Char('+') | KeyCode::Char('=') => { adjust_tune_field(&mut modal.cfg, modal.field_idx, 1); None }
-        KeyCode::Enter => {
-            let mut s = UserSettings::load_from(&modal.config_path).unwrap_or_default();
-            s.clone_tune = modal.cfg.clone();
-            let _ = s.save_to(&modal.config_path);
-            let _ = modal.cfg.save_live_config(&CloneTuneConfig::live_config_path(&modal.data_dir));
-            chat_history.push(format!("Saved Clone tune (preset={}, paused={}).", modal.cfg.preset.label(), modal.cfg.paused));
-            modal.active = false;
-            Some(modal.cfg.clone())
-        }
-        _ => None,
-    }
-}
-
-fn adjust_tune_field(c: &mut CloneTuneConfig, idx: usize, dir: i32) {
-    c.preset = CloneTunePreset::Custom;
-    match idx {
-        0 => c.rank = ((c.rank as i32 + dir * 2).clamp(2, 64)) as u16,
-        1 => c.max_seq_length = ((c.max_seq_length as i32 + dir * 64).clamp(128, 2048)) as u16,
-        2 => c.batch_size = ((c.batch_size as i32 + dir).clamp(1, 8)) as u8,
-        3 => c.steps_per_cycle = ((c.steps_per_cycle as i32 + dir * 2).clamp(1, 128)) as u16,
-        4 => c.step_cooldown_ms = ((c.step_cooldown_ms as i32 + dir * 100).clamp(0, 5000)) as u32,
-        5 => c.mlx_cache_mb = ((c.mlx_cache_mb as i32 + dir * 128).clamp(128, 8192)) as u32,
-        _ => {}
-    }
-}
-
-pub fn render_tune_modal(frame: &mut Frame<'_>, modal: &TuneModalState) {
-    let area = centered_rect(76, 62, frame.area());
+pub fn render_help_modal(frame: &mut Frame<'_>, t: &Theme) {
+    let area = centered_box(70, 12, frame.area());
     frame.render_widget(Clear, area);
-    let c = &modal.cfg;
-    let mut lines = vec![
-        Line::from(Span::styled("Continuous Background Clone Fine-Tuning (Apple Silicon MLX)", Style::default().add_modifier(Modifier::BOLD))),
-        Line::from(format!("Active: [{}] | Status: {}", c.preset.label().to_uppercase(), if c.paused { "PAUSED" } else { "RUNNING" })),
+    let lines = vec![
+        Line::from(Span::styled("Mochi Keyboard Guide (Zero F-Keys · Safe Quit)", Style::default().fg(t.accent).add_modifier(Modifier::BOLD))), Line::from(""),
+        Line::from("  1 / 2 / 3 / 4  Switch views (Chat · Probes · Clone · Settings)"),
+        Line::from("  Esc / i        Toggle between typing and quick navigation in Chat"),
+        Line::from("  Tab            Switch Answer ↔ Reasoning Note (or pane focus)"),
+        Line::from("  ↑ / ↓          Pick AskQuestion options or navigate lists"),
+        Line::from("  /              Open floating Command & Action Palette"),
+        Line::from("  q twice (q×2)  Safe quit (prevents accidental misclicks)"),
+        Line::from(""),
+        Line::from(vec![Span::styled(" Esc / ? ", t.keycap()), Span::styled(" Close Help", t.key_label())]),
     ];
-    for (idx, p) in [CloneTunePreset::Feather, CloneTunePreset::Balanced, CloneTunePreset::Fast, CloneTunePreset::Custom].iter().enumerate() {
-        let col = if c.preset == *p { Color::Green } else { Color::Gray };
-        lines.push(Line::from(Span::styled(format!(" [{}] ({}) {}", if c.preset == *p { "*" } else { " " }, idx + 1, p.description()), Style::default().fg(col))));
-    }
-    for (i, (k, v)) in [("LoRA Rank (r)", c.rank.to_string()), ("Max Seq Len", c.max_seq_length.to_string()), ("Batch Size", c.batch_size.to_string()), ("Steps / Cycle", c.steps_per_cycle.to_string()), ("Step Cooldown (ms)", c.step_cooldown_ms.to_string()), ("MLX Cache Cap (MB)", c.mlx_cache_mb.to_string())].iter().enumerate() {
-        let st = if i == modal.field_idx { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default() };
-        lines.push(Line::from(Span::styled(format!(" {} {k:<20}: {v}", if i == modal.field_idx { ">" } else { " " }), st)));
-    }
-    lines.push(Line::from(Span::styled(modal.status_msg.as_str(), Style::default().fg(Color::Cyan))));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false })
-        .block(Block::default().title(" Clone Fine-Tune Speed & Budget (F4) ").borders(Borders::ALL).border_style(Style::default().fg(Color::Magenta))), area);
+    frame.render_widget(Paragraph::new(lines).style(t.mantle_bg())
+        .block(Block::default().title(" Help ").borders(Borders::ALL).padding(Padding::horizontal(1)).border_style(t.border(true))), area);
 }

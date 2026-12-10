@@ -5,6 +5,7 @@ use crate::embedder::Embedder;
 use crate::llm::{LlmClient, ModelResponse, ResponseItem, ResponseRequest, ToolChoice};
 use crate::prompts::{extract_json_value, orchestrator_system_prompt, strip_think_tags};
 use crate::rag::RagStore;
+use crate::research::{FACT_TOOL_PREFIX, ProjectFactAgent};
 use crate::tools::orchestrator_tools;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -52,14 +53,9 @@ pub const CLONE_TOOL_PREFIX: &str = "[AskQuestion#";
 pub const USER_ANSWER_PREFIX: &str = "[AskQuestion -> User answer]: ";
 
 pub struct Orchestrator {
-    config: MochiConfig,
-    llm: Arc<dyn LlmClient>,
-    clone: Option<Arc<dyn CloneBackend>>,
-    persona: String,
-    history: Vec<ResponseItem>,
-    turns_summarized: usize,
-    ask_call_index: usize,
-    pending_call_id: Option<String>,
+    config: MochiConfig, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>,
+    persona: String, history: Vec<ResponseItem>, turns_summarized: usize,
+    ask_call_index: usize, pending_call_id: Option<String>,
 }
 
 impl Orchestrator {
@@ -72,10 +68,10 @@ impl Orchestrator {
         let turns_summarized = history.iter()
             .filter(|m| matches!(m, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(USER_ANSWER_PREFIX)))
             .count();
-        let mut ask_call_index = history.iter().filter(|m| matches!(m, ResponseItem::FunctionCall { .. })).count();
+        let mut ask_call_index = history.iter().filter(|m| matches!(m, ResponseItem::FunctionCall { name, .. } if name == "ask_question")).count();
         if !ask_call_index.is_multiple_of(2) { ask_call_index += 1; }
         let pending_call_id = history.last().and_then(|m| match m {
-            ResponseItem::FunctionCall { call_id, .. } => Some(call_id.clone()),
+            ResponseItem::FunctionCall { call_id, name, .. } if name == "ask_question" => Some(call_id.clone()),
             _ => None,
         });
         Self { config, llm, clone, persona, history, turns_summarized, ask_call_index, pending_call_id }
@@ -96,9 +92,7 @@ impl Orchestrator {
         let mut buf = String::new();
         for item in &self.history { buf.push_str(&serde_json::to_string(item)?); buf.push('\n'); }
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, buf)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        fs::write(&tmp, buf)?; fs::rename(&tmp, &path)?; Ok(())
     }
 
     pub async fn draft_personalized_question(&mut self, user_message: &str) -> Result<ClarifyingQuestion> {
@@ -119,11 +113,32 @@ impl Orchestrator {
         if !self.ask_call_index.is_multiple_of(2) { self.ask_call_index += 1; }
 
         let even_idx = self.ask_call_index;
-        let input1 = self.build_input_window(&instructions, budget);
-        let draft_resp = self.llm.respond(
-            ResponseRequest::new(&self.config.orchestrator_model, &input1).with_instructions(&instructions)
-                .with_tools(&tools, ToolChoice::Named("ask_question".into())).with_max_output_tokens(1536).with_session_id(&sid),
-        ).await?;
+        let mut fact_agent: Option<ProjectFactAgent> = None;
+        let mut draft_resp = None;
+        for round in 0..5usize {
+            let input = self.build_input_window(&instructions, budget);
+            let choice = if round == 4 { ToolChoice::Named("ask_question".into()) } else { ToolChoice::Required };
+            let resp = self.llm.respond(
+                ResponseRequest::new(&self.config.orchestrator_model, &input).with_instructions(&instructions)
+                    .with_tools(&tools, choice).with_max_output_tokens(1536).with_session_id(&sid),
+            ).await?;
+            let fact_calls: Vec<(String, String)> = resp.function_calls().into_iter()
+                .filter(|(_, n, _)| *n == "ask_project_fact")
+                .map(|(id, _, a)| (id.to_string(), a.to_string())).collect();
+            if !fact_calls.is_empty() && round < 4 {
+                self.history.extend(resp.output.iter().filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })).cloned());
+                let agent = fact_agent.get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
+                for (cid, raw_args) in fact_calls {
+                    let q = extract_json_value(&raw_args).ok().and_then(|v| v.get("question").and_then(|s| s.as_str()).map(str::to_string)).unwrap_or(raw_args);
+                    let fact = agent.ask(&q).await.unwrap_or_else(|e| format!("Fact check unavailable: {e}"));
+                    self.history.push(ResponseItem::function_call_output(cid, format!("{FACT_TOOL_PREFIX}{fact}")));
+                }
+                continue;
+            }
+            draft_resp = Some(resp);
+            break;
+        }
+        let draft_resp = draft_resp.expect("orchestrator loop always yields a draft response");
         let (call_id1, parsed_draft, out_items1) = decode_ask_response(&draft_resp, even_idx);
 
         let clone_prediction = if let Some(clone) = &self.clone {
@@ -178,41 +193,19 @@ impl Orchestrator {
     }
 
     pub async fn ingest_user_answer(
-        &mut self,
-        question: &ClarifyingQuestion,
-        answer: &UserAnswer,
-        rag: Option<(&mut RagStore, &dyn Embedder)>,
-        jsonl_path: Option<&Path>,
-        project: &str,
-        chat_id: &str,
+        &mut self, question: &ClarifyingQuestion, answer: &UserAnswer, rag: Option<(&mut RagStore, &dyn Embedder)>,
+        jsonl_path: Option<&Path>, project: &str, chat_id: &str,
     ) -> Result<TurnSummary> {
-        let response = answer.formatted_response();
-        let thinking = answer.thinking_text("");
+        let (response, thinking) = (answer.formatted_response(), answer.thinking_text(""));
         self.turns_summarized += 1;
-        let user_turn_msg = if let Some(note) = &answer.note {
-            format!("{USER_ANSWER_PREFIX}{response}\n[User Reasoning (<think>)]: {note}")
-        } else { format!("{USER_ANSWER_PREFIX}{response}") };
-        if let Some(call_id) = self.pending_call_id.take() {
-            self.history.push(ResponseItem::function_call_output(call_id, user_turn_msg));
-        } else {
-            self.history.push(ResponseItem::user(user_turn_msg));
-        }
+        let user_turn_msg = if let Some(note) = &answer.note { format!("{USER_ANSWER_PREFIX}{response}\n[User Reasoning (<think>)]: {note}") } else { format!("{USER_ANSWER_PREFIX}{response}") };
+        if let Some(call_id) = self.pending_call_id.take() { self.history.push(ResponseItem::function_call_output(call_id, user_turn_msg)); }
+        else { self.history.push(ResponseItem::user(user_turn_msg)); }
         let _ = self.save_history();
-
-        if let Some(path) = jsonl_path {
-            record_qa_turn(rag, path, project, chat_id, &question.question, &question.options, &response, thinking)?;
-        } else if let Some((store, emb)) = rag {
-            store.add_message(emb, project, chat_id, &question.question, &response, thinking, "orchestrator_qa")?;
-        }
-
+        if let Some(path) = jsonl_path { record_qa_turn(rag, path, project, chat_id, &question.question, &question.options, &response, thinking)?; }
+        else if let Some((store, emb)) = rag { store.add_message(emb, project, chat_id, &question.question, &response, thinking, "orchestrator_qa")?; }
         let note_line = answer.note.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("(none)");
-        let message_for_specifier = format!(
-            "Orchestrator-User Turn #{turn}:\n\
-             - Question: {}\n\
-             - User Choice/Response: {response}\n\
-             - User Reasoning (<think> Note): {note_line}",
-            question.question, turn = self.turns_summarized
-        );
+        let message_for_specifier = format!("Orchestrator-User Turn #{turn}:\n- Question: {}\n- User Choice/Response: {response}\n- User Reasoning (<think> Note): {note_line}", question.question, turn = self.turns_summarized);
         Ok(TurnSummary { turn_no: self.turns_summarized, question: question.question.clone(), response, note: answer.note.clone(), message_for_specifier })
     }
 }

@@ -19,7 +19,7 @@ use mochi::sandbox::SandboxPolicy;
 use mochi::shell::{run_bash_sandboxed, run_bash_sandboxed_ms, snapshot_probe_hashes, truncate_head_tail, verify_probe_hashes};
 use mochi::specifier::Specifier;
 use mochi::transcript::Transcript;
-use mochi::tui_state::{AppState, PaneFocus, UiCommand};
+use mochi::tui_state::{ActiveView, AppState, ChatFocus, UiCommand};
 use std::fs;
 use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
@@ -180,9 +180,10 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     {
         let calls = llm.recorded_calls();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].tools.len(), 1);
+        assert_eq!(calls[0].tools.len(), 2);
         assert_eq!(calls[0].tools[0].name, "ask_question");
-        assert!(calls[0].tools[0].strict);
+        assert_eq!(calls[0].tools[1].name, "ask_project_fact");
+        assert!(calls[0].tools[0].strict && calls[0].tools[1].strict);
         assert!(calls[0].instructions.is_some());
         assert_eq!(calls[0].instructions, calls[1].instructions);
         assert!(calls[0].session_id.is_some());
@@ -270,12 +271,12 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     assert!(bad_errs.iter().any(|e| e.contains("@stake must be an integer 1..=10")));
     assert!(bad_errs.iter().any(|e| e.contains("missing required '@rationale'")));
 
-    // TUI Ctrl+N Note Box & QuestionReady rendering
+    // TUI Tab Note Box focus & typing (zero Ctrl+ shortcuts)
     let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));
-    ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
-    assert!(!ui.editing_note);
-    ui.handle_key(KeyCode::Char('n'), KeyModifiers::CONTROL);
-    assert!(ui.editing_note);
+    ui.wizard.active = false;
+    assert_eq!(ui.chat_focus, mochi::tui_state::ChatFocus::Answer);
+    ui.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(ui.chat_focus, mochi::tui_state::ChatFocus::Note);
     for c in "prefer crisp typography".chars() { ui.handle_key(KeyCode::Char(c), KeyModifiers::NONE); }
     assert_eq!(ui.note_input, "prefer crisp typography");
     Ok(())
@@ -419,12 +420,23 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     assert!(ui.wizard.active);
     ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
     assert!(!ui.wizard.active);
-    ui.handle_key(KeyCode::Tab, KeyModifiers::NONE);
-    assert_eq!(ui.focus, PaneFocus::Ledger);
-    ui.handle_key(KeyCode::Tab, KeyModifiers::NONE);
-    ui.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+    ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(ui.chat_focus, ChatFocus::Nav);
+    ui.handle_key(KeyCode::Char('2'), KeyModifiers::NONE);
+    assert_eq!(ui.view, ActiveView::Probes);
+    ui.handle_key(KeyCode::Char('1'), KeyModifiers::NONE);
+    assert_eq!(ui.view, ActiveView::Chat);
+    ui.handle_key(KeyCode::Char('i'), KeyModifiers::NONE);
     for c in "Build app".chars() { ui.handle_key(KeyCode::Char(c), KeyModifiers::NONE); }
     assert!(matches!(ui.handle_key(KeyCode::Enter, KeyModifiers::NONE), Some(UiCommand::SendUserMessage { .. })));
+    ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+    ui.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
+    assert!(ui.quit_armed && !ui.should_quit);
+    ui.handle_key(KeyCode::Char('x'), KeyModifiers::NONE);
+    assert!(!ui.quit_armed && !ui.should_quit);
+    ui.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
+    ui.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
+    assert!(ui.should_quit);
 
     assert!(parse_clone_verdict(r#"{"passed":true,"reasoning":"clean"}"#).0);
     // Low-stake Judge MUST skip RAG embedding/confidence computation AND pass screenshot images to multimodal Clone + decider LLM!
@@ -502,22 +514,21 @@ fn continuous_clone_trainer_presets_ema_smoothing_and_tui_modal() -> Result<()> 
     assert!(metrics.format_strip().contains("feather"));
     assert!(metrics.format_strip().contains("loss"));
 
-    // TUI F4 modal switches presets, edits custom rank, and persists live clone_tune.json
+    // View 3 (Clone Lab) switches presets & persists live clone_tune.json using simple keys (zero F-keys!)
     let cfg = MochiConfig::for_workspace(dir.path());
     let cfg_path = dir.path().join("config.json");
     let data_dir = dir.path().join("data");
     let mut ui = AppState::from_config_with_data_dir(&cfg, &UserSettings::default(), cfg_path.clone(), data_dir.clone());
     ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
-    ui.handle_key(KeyCode::F(4), KeyModifiers::NONE);
-    assert!(ui.tune_modal.active);
+    ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
     ui.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
-    assert_eq!(ui.tune_modal.cfg.preset, CloneTunePreset::Fast);
-    ui.handle_key(KeyCode::Right, KeyModifiers::NONE);
-    assert_eq!(ui.tune_modal.cfg.preset, CloneTunePreset::Custom);
-    assert_eq!(ui.tune_modal.cfg.rank, 18);
-    ui.handle_key(KeyCode::Enter, KeyModifiers::NONE);
-    assert!(!ui.tune_modal.active);
+    assert_eq!(ui.view, ActiveView::Clone);
+    ui.handle_key(KeyCode::Char('b'), KeyModifiers::NONE);
+    assert_eq!(ui.settings.clone_tune.preset, CloneTunePreset::Balanced);
     assert!(CloneTuneConfig::live_config_path(&data_dir).exists());
-    assert_eq!(UserSettings::load_from(&cfg_path)?.clone_tune.rank, 18);
+    assert_eq!(UserSettings::load_from(&cfg_path)?.clone_tune.preset, CloneTunePreset::Balanced);
+    ui.handle_key(KeyCode::Char('p'), KeyModifiers::NONE);
+    assert!(ui.settings.clone_tune.paused);
+    assert_eq!(ui.clone_metrics.state, "paused");
     Ok(())
 }

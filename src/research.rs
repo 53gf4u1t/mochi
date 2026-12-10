@@ -1,0 +1,231 @@
+use crate::config::MochiConfig;
+use crate::ledger::LivingLedger;
+use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
+use crate::openai_types::ToolDefinition;
+use crate::prompts::extract_json_value;
+use anyhow::{Result, anyhow};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+pub const FACT_TOOL_PREFIX: &str = "[ProjectFact]: ";
+const MAX_FACT_STEPS: usize = 5;
+const SKIP_DIRS: [&str; 7] = [".git", "target", "node_modules", ".venv", "__pycache__", ".spec_cache", "worktrees"];
+
+pub fn research_tools() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition::function(
+            "list_files",
+            "List project files (read-only) under a relative directory.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "Relative directory ('.' for project root)." },
+                    "max_depth": { "type": "integer", "minimum": 1, "maximum": 6 }
+                },
+                "required": ["dir", "max_depth"],
+                "additionalProperties": false
+            }),
+        ),
+        ToolDefinition::function(
+            "search_text",
+            "Case-insensitive read-only text search across project files.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "dir": { "type": "string", "description": "Relative directory ('.' for root)." }
+                },
+                "required": ["pattern", "dir"],
+                "additionalProperties": false
+            }),
+        ),
+        ToolDefinition::function(
+            "read_file_slice",
+            "Read a bounded line range (max 120 lines) from a project file (read-only).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["path", "start_line", "end_line"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+/// Strictly read-only factual Q&A subagent queried back-and-forth by the code-blind Orchestrator.
+pub struct ProjectFactAgent {
+    workspace: PathBuf,
+    probes_dir: PathBuf,
+    ledger_path: PathBuf,
+    model: String,
+    llm: Arc<dyn LlmClient>,
+    history: Vec<ResponseItem>,
+}
+
+impl ProjectFactAgent {
+    pub fn new(config: &MochiConfig, llm: Arc<dyn LlmClient>) -> Self {
+        Self {
+            workspace: config.workspace_dir.clone(),
+            probes_dir: config.probes_dir(),
+            ledger_path: config.ledger_path(),
+            model: config.orchestrator_model.clone(),
+            llm,
+            history: Vec::new(),
+        }
+    }
+
+    pub async fn ask(&mut self, question: &str) -> Result<String> {
+        let ledger_hint = LivingLedger::load(&self.ledger_path).ok()
+            .filter(|l| !l.requirements.is_empty())
+            .map(|l| l.requirements.iter().map(|r| format!("- [{}] {} (stake={}): {}", r.status.badge(), r.id, r.stake, r.summary)).collect::<Vec<_>>().join("\n"))
+            .unwrap_or_else(|| "(no requirements yet)".into());
+        let instructions = format!(
+            "You are Mochi's strictly READ-ONLY project fact subagent talking to a code-blind Orchestrator.\n\
+             Use ONLY your read-only tools (`list_files`, `search_text`, `read_file_slice`) to verify facts from the actual workspace & probes.\n\
+             CRITICAL: Explain your findings in plain, friendly, non-technical language that any user can understand—NO unexplained code jargon, internal symbol names, or raw file dumps.\n\
+             If the Orchestrator pushes back for clarity or simpler terms, drop ALL remaining jargon and explain the real-world behavior directly.\n\
+             LivingLedger snapshot:\n{ledger_hint}"
+        );
+        self.history.push(ResponseItem::user(question));
+        let tools = research_tools();
+
+        for _ in 0..MAX_FACT_STEPS {
+            let resp = self.llm.respond(
+                ResponseRequest::new(&self.model, &self.history)
+                    .with_instructions(&instructions)
+                    .with_tools(&tools, ToolChoice::Auto)
+                    .with_max_output_tokens(1024),
+            ).await?;
+            self.history.extend(resp.output.clone());
+            let calls: Vec<(String, String, String)> = resp.function_calls().into_iter()
+                .map(|(id, name, args)| (id.to_string(), name.to_string(), args.to_string())).collect();
+            if calls.is_empty() {
+                let ans = resp.output_text().trim().to_string();
+                return Ok(if ans.is_empty() { "No matching facts found in the project yet.".into() } else { ans });
+            }
+            for (cid, name, args) in calls {
+                let out = self.exec_readonly_tool(&name, &args);
+                self.history.push(ResponseItem::function_call_output(cid, out));
+            }
+        }
+        Ok("Reached read-only inspection step limit; summarize what is known so far.".into())
+    }
+
+    fn exec_readonly_tool(&self, name: &str, args: &str) -> String {
+        let val = match extract_json_value(args) {
+            Ok(v) => v,
+            Err(e) => return format!("Invalid tool args: {e}"),
+        };
+        match name {
+            "list_files" => {
+                let rel = val.get("dir").and_then(Value::as_str).unwrap_or(".");
+                let depth = val.get("max_depth").and_then(Value::as_u64).unwrap_or(3).clamp(1, 6) as usize;
+                match self.resolve_safe(rel) {
+                    Ok(root) => list_files_bounded(&self.workspace, &root, depth, 120),
+                    Err(e) => format!("Access denied: {e}"),
+                }
+            }
+            "search_text" => {
+                let pat = val.get("pattern").and_then(Value::as_str).unwrap_or("");
+                let rel = val.get("dir").and_then(Value::as_str).unwrap_or(".");
+                if pat.trim().is_empty() { return "Empty search pattern.".into(); }
+                match self.resolve_safe(rel) {
+                    Ok(root) => search_text_bounded(&self.workspace, &root, pat, 40),
+                    Err(e) => format!("Access denied: {e}"),
+                }
+            }
+            "read_file_slice" => {
+                let rel = val.get("path").and_then(Value::as_str).unwrap_or("");
+                let start = val.get("start_line").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+                let end = val.get("end_line").and_then(Value::as_u64).unwrap_or(start as u64 + 60).max(start as u64) as usize;
+                match self.resolve_safe(rel) {
+                    Ok(p) => read_slice_bounded(&p, start, end.min(start + 119)),
+                    Err(e) => format!("Access denied: {e}"),
+                }
+            }
+            other => format!("Unknown read-only tool '{other}'"),
+        }
+    }
+
+    fn resolve_safe(&self, rel: &str) -> Result<PathBuf> {
+        let trimmed = rel.trim();
+        if let Some(rest) = trimmed.strip_prefix("probes/") {
+            let p = self.probes_dir.join(clean_rel(rest)?);
+            if p.starts_with(&self.probes_dir) { return Ok(p); }
+        }
+        if trimmed == "probes" { return Ok(self.probes_dir.clone()); }
+        let p = self.workspace.join(clean_rel(trimmed)?);
+        let ws = fs::canonicalize(&self.workspace).unwrap_or_else(|_| self.workspace.clone());
+        let cand = fs::canonicalize(&p).unwrap_or(p);
+        if !cand.starts_with(&ws) { return Err(anyhow!("path escapes project workspace")); }
+        Ok(cand)
+    }
+}
+
+fn clean_rel(raw: &str) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for c in Path::new(raw).components() {
+        match c {
+            Component::CurDir => {}
+            Component::Normal(part) => out.push(part),
+            _ => return Err(anyhow!("path traversal not allowed: {raw}")),
+        }
+    }
+    Ok(out)
+}
+
+fn list_files_bounded(ws: &Path, root: &Path, max_depth: usize, limit: usize) -> String {
+    let mut out = Vec::new();
+    walk_files(ws, root, max_depth, &mut out, limit);
+    if out.is_empty() { "(no files found)".into() } else { out.join("\n") }
+}
+
+fn walk_files(ws: &Path, dir: &Path, depth: usize, out: &mut Vec<String>, limit: usize) {
+    if depth == 0 || out.len() >= limit || !dir.is_dir() { return; }
+    let Ok(rd) = fs::read_dir(dir) else { return; };
+    let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        if out.len() >= limit { break; }
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if p.is_dir() {
+            if !SKIP_DIRS.contains(&name) { walk_files(ws, &p, depth - 1, out, limit); }
+        } else {
+            let rel = p.strip_prefix(ws).unwrap_or(&p);
+            out.push(rel.display().to_string());
+        }
+    }
+}
+
+fn search_text_bounded(ws: &Path, root: &Path, pattern: &str, limit: usize) -> String {
+    let needle = pattern.to_ascii_lowercase();
+    let mut files = Vec::new();
+    walk_files(ws, root, 5, &mut files, 300);
+    let mut hits = Vec::new();
+    for rel in files {
+        if hits.len() >= limit { break; }
+        let full = ws.join(&rel);
+        if fs::metadata(&full).map(|m| m.len()).unwrap_or(u64::MAX) > 256 * 1024 { continue; }
+        let Ok(txt) = fs::read_to_string(&full) else { continue; };
+        for (i, line) in txt.lines().enumerate() {
+            if line.to_ascii_lowercase().contains(&needle) {
+                hits.push(format!("{rel}:{}: {}", i + 1, line.trim().chars().take(120).collect::<String>()));
+                if hits.len() >= limit { break; }
+            }
+        }
+    }
+    if hits.is_empty() { format!("No matches for '{pattern}'.") } else { hits.join("\n") }
+}
+
+fn read_slice_bounded(path: &Path, start: usize, end: usize) -> String {
+    let Ok(txt) = fs::read_to_string(path) else { return format!("Cannot read {}", path.display()); };
+    let lines: Vec<String> = txt.lines().enumerate().skip(start - 1).take(end - start + 1)
+        .map(|(i, l)| format!("{}: {l}", i + 1)).collect();
+    if lines.is_empty() { "(empty range)".into() } else { lines.join("\n") }
+}

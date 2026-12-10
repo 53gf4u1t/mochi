@@ -2,21 +2,35 @@ use crate::openai_types::ToolDefinition;
 use serde_json::json;
 
 pub fn orchestrator_tools() -> Vec<ToolDefinition> {
-    vec![ToolDefinition::function(
-        "ask_question",
-        "Ask ONE clarifying question with recommended options and a reasoning note_prompt. Even calls query the User Clone; odd calls go to the real User.",
-        json!({
-            "type": "object",
-            "properties": {
-                "question": { "type": "string", "description": "One clear, jargon-free question phrased naturally for the user." },
-                "options": { "type": "array", "items": { "type": "string" }, "description": "Recommended options (custom user answer is always enabled)." },
-                "multi_select": { "type": "boolean", "description": "True for checkboxes, false for single-choice." },
-                "note_prompt": { "type": "string", "description": "Short prompt asking WHY / the taste, trade-off reasoning, or design judgment behind their choice for <think> (never assume the user is the sole end-user)." }
-            },
-            "required": ["question", "options", "multi_select", "note_prompt"],
-            "additionalProperties": false
-        }),
-    )]
+    vec![
+        ToolDefinition::function(
+            "ask_question",
+            "Ask ONE clarifying question with recommended options and a reasoning note_prompt. Even calls query the User Clone; odd calls go to the real User.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string", "description": "One clear, jargon-free question phrased naturally for the user." },
+                    "options": { "type": "array", "items": { "type": "string" }, "description": "Recommended options (custom user answer is always enabled)." },
+                    "multi_select": { "type": "boolean", "description": "True for checkboxes, false for single-choice." },
+                    "note_prompt": { "type": "string", "description": "Short prompt asking WHY / the taste, trade-off reasoning, or design judgment behind their choice for <think> (never assume the user is the sole end-user)." }
+                },
+                "required": ["question", "options", "multi_select", "note_prompt"],
+                "additionalProperties": false
+            }),
+        ),
+        ToolDefinition::function(
+            "ask_project_fact",
+            "Ask Mochi's strictly read-only project inspector a factual question about the current codebase, probes, or progress. Call again to ask follow-up clarifications until all code jargon is removed.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string", "description": "Factual question or jargon-simplification follow-up for the read-only subagent." }
+                },
+                "required": ["question"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
 }
 
 fn bash_tool() -> ToolDefinition {

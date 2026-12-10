@@ -2,125 +2,141 @@ use crate::clone_trainer::CloneTunePreset;
 use crate::config::{DeciderKind, UserSettings, mask_api_key};
 use crate::setup::resources_dir;
 use crate::setup_wizard::{SetupWizardState, WizardStep};
+use crate::theme::Theme;
 use crate::tui_modals::centered_rect;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub fn render_setup_wizard(frame: &mut Frame<'_>, w: &SetupWizardState) {
-    let area = centered_rect(88, 82, frame.area());
+    let area = centered_rect(88, 84, frame.area());
     frame.render_widget(Clear, area);
     draw_wizard_in(frame, area, w);
 }
 
 pub fn render_standalone_wizard(frame: &mut Frame<'_>, w: &SetupWizardState) {
+    let t = Theme::load_global();
+    frame.render_widget(Block::default().style(t.base_bg()), frame.area());
     let area = centered_rect(94, 92, frame.area());
     draw_wizard_in(frame, area, w);
 }
 
 fn draw_wizard_in(frame: &mut Frame<'_>, area: Rect, w: &SetupWizardState) {
+    let t = Theme::load_global();
+    frame.render_widget(Block::default().style(t.mantle_bg()), area);
     let outer = Block::default()
-        .title(Span::styled(" ◆ MOCHI SETUP ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
+        .title(Span::styled(" ◆ MOCHI SETUP ", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
+        .border_style(t.border(true));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
     let rows = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Length(4), Constraint::Min(10), Constraint::Length(2)]).split(inner);
-    render_banner(frame, rows[0], w);
+        .constraints([Constraint::Length(4), Constraint::Min(10), Constraint::Length(1)]).split(inner);
+    render_banner(frame, rows[0], w, &t);
 
     let body = Layout::default().direction(Direction::Horizontal)
-        .constraints([Constraint::Length(26), Constraint::Min(36)]).split(rows[1]);
-    render_timeline(frame, body[0], w);
-    render_step_panel(frame, body[1], w);
-    render_footer(frame, rows[2], w);
+        .constraints([Constraint::Length(28), Constraint::Min(36)]).split(rows[1]);
+    render_timeline(frame, body[0], w, &t);
+    render_step_panel(frame, body[1], w, &t);
+    render_footer(frame, rows[2], w, &t);
 }
 
-fn render_banner(frame: &mut Frame<'_>, area: Rect, w: &SetupWizardState) {
+fn render_banner(frame: &mut Frame<'_>, area: Rect, w: &SetupWizardState, t: &Theme) {
     let step_badge = format!("Step {} of 5 — {}", w.step.index() + 1, w.step.title());
+    let rule = "─".repeat(area.width.saturating_sub(4) as usize);
+    let raw_path = w.config_path.display().to_string();
+    let max_p = (area.width as usize).saturating_sub(step_badge.len() + 14).max(16);
+    let cfg_disp = if raw_path.chars().count() > max_p {
+        let tail: String = raw_path.chars().rev().take(max_p - 1).collect::<Vec<_>>().into_iter().rev().collect();
+        format!("…{tail}")
+    } else { raw_path };
     let lines = vec![
         Line::from(vec![
-            Span::styled("  ◆  M O C H I  ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::styled("│  Done right, not just done.", Style::default().fg(Color::White)),
+            Span::styled("  ◆  M O C H I  ", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+            Span::styled("│  Done right, not just done.", Style::default().fg(t.text)),
         ]),
         Line::from(vec![
-            Span::styled(format!("     {step_badge}"), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("   ({})", w.config_path.display()), Style::default().fg(Color::DarkGray)),
+            Span::styled(format!("     {step_badge}"), Style::default().fg(t.yellow).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("   ({cfg_disp})"), Style::default().fg(t.overlay0)),
         ]),
-        Line::from(Span::styled("  ────────────────────────────────────────────────────────────────────────", Style::default().fg(Color::DarkGray))),
+        Line::from(Span::styled(format!("  {rule}"), Style::default().fg(t.surface1))),
     ];
-    frame.render_widget(Paragraph::new(lines), area);
+    frame.render_widget(Paragraph::new(lines).style(t.mantle_bg()), area);
 }
 
-fn render_timeline(frame: &mut Frame<'_>, area: Rect, w: &SetupWizardState) {
+fn render_timeline(frame: &mut Frame<'_>, area: Rect, w: &SetupWizardState, t: &Theme) {
     let cur = w.step.index();
     let mut lines = vec![Line::from("")];
     for (idx, step) in WizardStep::ALL.iter().enumerate() {
         let (dot, style) = if idx < cur {
-            ("✓", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+            ("✓", Style::default().fg(t.green).add_modifier(Modifier::BOLD))
         } else if idx == cur {
-            ("●", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+            ("●", Style::default().fg(t.accent).add_modifier(Modifier::BOLD))
         } else {
-            ("○", Style::default().fg(Color::DarkGray))
+            ("○", Style::default().fg(t.overlay0))
         };
         lines.push(Line::from(vec![Span::styled(format!("  {dot} "), style), Span::styled(format!("{}. {}", idx + 1, step.title()), style)]));
         if idx + 1 < WizardStep::ALL.len() {
-            let rail = if idx < cur { Color::Green } else { Color::DarkGray };
+            let rail = if idx < cur { t.green } else { t.surface1 };
             lines.push(Line::from(Span::styled("  │", Style::default().fg(rail))));
         }
     }
-    frame.render_widget(Paragraph::new(lines).block(Block::default().title(" Steps ").borders(Borders::RIGHT).border_style(Style::default().fg(Color::DarkGray))), area);
+    frame.render_widget(
+        Paragraph::new(lines).style(t.mantle_bg())
+            .block(Block::default().title(Span::styled(" Steps ", Style::default().fg(t.subtext0))).borders(Borders::RIGHT).border_style(t.border(false))),
+        area,
+    );
 }
 
-fn render_step_panel(frame: &mut Frame<'_>, area: Rect, w: &SetupWizardState) {
+fn render_step_panel(frame: &mut Frame<'_>, area: Rect, w: &SetupWizardState, t: &Theme) {
     let lines = match w.step {
-        WizardStep::ProviderKey => build_provider_lines(w),
-        WizardStep::Models => build_models_lines(w, area.height.saturating_sub(11) as usize),
-        WizardStep::CloneTune => build_clone_lines(w),
-        WizardStep::Install => build_install_lines(w),
-        WizardStep::Summary => build_summary_lines(w),
+        WizardStep::ProviderKey => build_provider_lines(w, t),
+        WizardStep::Models => build_models_lines(w, area.height.saturating_sub(7) as usize, t),
+        WizardStep::CloneTune => build_clone_lines(w, t),
+        WizardStep::Install => build_install_lines(w, t),
+        WizardStep::Summary => build_summary_lines(w, t),
     };
     frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::NONE)),
+        Paragraph::new(lines).style(t.mantle_bg()).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::NONE)),
         Rect { x: area.x + 2, y: area.y, width: area.width.saturating_sub(3), height: area.height },
     );
 }
 
-fn build_provider_lines(w: &SetupWizardState) -> Vec<Line<'static>> {
+fn build_provider_lines(w: &SetupWizardState, t: &Theme) -> Vec<Line<'static>> {
     let saved = UserSettings::load_from(&w.config_path).ok().and_then(|s| s.resolve_api_key());
     let key_badge = match &saved {
-        Some(k) => Span::styled(format!("✓ Configured ({})", mask_api_key(k)), Style::default().fg(Color::Green)),
-        None => Span::styled("● Required", Style::default().fg(Color::Yellow)),
+        Some(k) => Span::styled(format!("✓ Configured ({})", mask_api_key(k)), Style::default().fg(t.green)),
+        None => Span::styled("● Required", Style::default().fg(t.yellow)),
     };
     let masked_input = if w.api_key_input.is_empty() {
-        Span::styled("(leave blank to keep current, or paste sk-or-v1-...)", Style::default().fg(Color::DarkGray))
+        Span::styled("(leave blank to keep current, or paste sk-or-v1-...)", Style::default().fg(t.overlay0))
     } else {
-        Span::styled(format!("{}_", "*".repeat(w.api_key_input.len())), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+        Span::styled(format!("{}_", "*".repeat(w.api_key_input.len())), Style::default().fg(t.accent).add_modifier(Modifier::BOLD))
     };
     vec![
-        Line::from(Span::styled("Provider & Credentials", Style::default().fg(Color::White).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled("Provider & Credentials", Style::default().fg(t.text).add_modifier(Modifier::BOLD))),
         Line::from(""),
-        Line::from(vec![Span::raw("  Provider : "), Span::styled("OpenRouter (Responses API)", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))]),
-        Line::from(vec![Span::raw("  Key state: "), key_badge]),
-        Line::from(vec![Span::raw("  Storage  : "), Span::styled("0600 local config.json (never committed)", Style::default().fg(Color::DarkGray))]),
+        Line::from(vec![Span::styled("  Provider : ", Style::default().fg(t.subtext0)), Span::styled("OpenRouter (Responses API)", Style::default().fg(t.accent).add_modifier(Modifier::BOLD))]),
+        Line::from(vec![Span::styled("  Key state: ", Style::default().fg(t.subtext0)), key_badge]),
+        Line::from(vec![Span::styled("  Storage  : ", Style::default().fg(t.subtext0)), Span::styled("0600 local config.json (never committed)", Style::default().fg(t.overlay0))]),
         Line::from(""),
-        Line::from(Span::styled("  OpenRouter API Key:", Style::default().fg(Color::Yellow))),
-        Line::from(vec![Span::raw("  ▸ "), masked_input]),
+        Line::from(Span::styled("  OpenRouter API Key:", Style::default().fg(t.yellow))),
+        Line::from(vec![Span::styled("  ▸ ", Style::default().fg(t.accent)), masked_input]),
         Line::from(""),
-        Line::from(Span::styled(format!("  {}", w.status_msg), Style::default().fg(Color::Yellow))),
+        Line::from(Span::styled(format!("  {}", w.status_msg), Style::default().fg(t.yellow))),
     ]
 }
 
-fn build_models_lines(w: &SetupWizardState, max_rows: usize) -> Vec<Line<'static>> {
+fn build_models_lines(w: &SetupWizardState, max_rows: usize, t: &Theme) -> Vec<Line<'static>> {
     let roles = [("Orch", &w.orchestrator_model), ("Spec", &w.specifier_model), ("Exec", &w.executor_model), ("Decider", &w.decider_model)];
     let mut tabs = vec![Span::raw("  ")];
     for (i, (label, _)) in roles.iter().enumerate() {
-        let st = if i == w.role_idx { Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD) } else { Style::default().fg(Color::Gray) };
+        let st = if i == w.role_idx { t.pill_accent() } else { Style::default().fg(t.subtext0).bg(t.surface0) };
         tabs.push(Span::styled(format!(" {label} "), st));
         tabs.push(Span::raw(" "));
     }
@@ -128,13 +144,13 @@ fn build_models_lines(w: &SetupWizardState, max_rows: usize) -> Vec<Line<'static
     let catalog_tag = if w.catalog_live { format!("{} live", w.catalog.len()) } else { "curated (fetching live...)".into() };
     let d_mode = if w.decider_kind == DeciderKind::Decision { "Decision API" } else { "LLM" };
     let mut lines = vec![
-        Line::from(Span::styled(format!("Searchable Model Picker (Tab: role • F5: Decider={d_mode})"), Style::default().fg(Color::White).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(format!("Searchable Model Picker (Tab: role · → on Decider: {d_mode})"), Style::default().fg(t.text).add_modifier(Modifier::BOLD))),
         Line::from(tabs),
-        Line::from(vec![Span::raw("  Active: "), Span::styled(w.current_role_model().to_string(), Style::default().fg(Color::Green))]),
+        Line::from(vec![Span::styled("  Active: ", Style::default().fg(t.subtext0)), Span::styled(w.current_role_model().to_string(), Style::default().fg(t.green))]),
         Line::from(vec![
-            Span::styled("  Search: ", Style::default().fg(Color::Yellow)),
-            Span::styled(format!("{}_", w.model_search), Style::default().fg(Color::Cyan)),
-            Span::styled(format!("   ({} matches • {catalog_tag})", filtered.len()), Style::default().fg(Color::DarkGray)),
+            Span::styled("  Search: ", Style::default().fg(t.yellow)),
+            Span::styled(format!("{}_", w.model_search), Style::default().fg(t.accent)),
+            Span::styled(format!("   ({} matches · {catalog_tag})", filtered.len()), Style::default().fg(t.overlay0)),
         ]),
         Line::from(""),
     ];
@@ -144,85 +160,90 @@ fn build_models_lines(w: &SetupWizardState, max_rows: usize) -> Vec<Line<'static
         let sel = idx == w.model_cursor;
         let ptr = if sel { "▸" } else { " " };
         let badge = if m.free { "[FREE]" } else { "[PAID]" };
-        let row_st = if sel { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default().fg(Color::White) };
-        let b_col = if m.free { Color::Green } else { Color::Magenta };
+        let row_st = if sel { Style::default().fg(t.yellow).add_modifier(Modifier::BOLD) } else { Style::default().fg(t.text) };
+        let b_col = if m.free { t.green } else { t.accent };
         lines.push(Line::from(vec![
-            Span::styled(format!("  {ptr} {:<42} ", m.id), row_st),
+            Span::styled(format!("  {ptr} {:<40} ", m.id), row_st),
             Span::styled(format!("{badge} "), Style::default().fg(b_col)),
-            Span::styled(format!("{:<4} {}", m.context_label, m.tag), Style::default().fg(Color::DarkGray)),
+            Span::styled(format!("{:<4} {}", m.context_label, m.tag), Style::default().fg(t.overlay0)),
         ]));
     }
     lines
 }
 
-fn build_clone_lines(w: &SetupWizardState) -> Vec<Line<'static>> {
+fn build_clone_lines(w: &SetupWizardState, t: &Theme) -> Vec<Line<'static>> {
     let mut lines = vec![
-        Line::from(Span::styled("Local User Clone & Continuous Fine-Tuning", Style::default().fg(Color::White).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled("Local User Clone & Continuous Fine-Tuning", Style::default().fg(t.text).add_modifier(Modifier::BOLD))),
         Line::from(""),
-        Line::from(vec![Span::raw("  Base Model : "), Span::styled(w.clone_model.clone(), Style::default().fg(Color::Cyan))]),
-        Line::from(vec![Span::raw("  Endpoint   : "), Span::styled(w.clone_url.clone(), Style::default().fg(Color::DarkGray))]),
+        Line::from(vec![Span::styled("  Base Model : ", Style::default().fg(t.subtext0)), Span::styled(w.clone_model.clone(), Style::default().fg(t.accent))]),
+        Line::from(vec![Span::styled("  Endpoint   : ", Style::default().fg(t.subtext0)), Span::styled(w.clone_url.clone(), Style::default().fg(t.overlay0))]),
         Line::from(""),
-        Line::from(Span::styled("  Select background QLoRA preset (changeable anytime via F4):", Style::default().fg(Color::Yellow))),
+        Line::from(Span::styled("  Select background QLoRA preset (changeable anytime in 4 Settings):", Style::default().fg(t.yellow))),
     ];
     for (idx, p) in [CloneTunePreset::Feather, CloneTunePreset::Balanced, CloneTunePreset::Fast, CloneTunePreset::Custom].iter().enumerate() {
         let chosen = *p == w.clone_preset;
         let ptr = if chosen { "▸ ●" } else { "  ○" };
-        let st = if chosen { Style::default().fg(Color::Green).add_modifier(Modifier::BOLD) } else { Style::default().fg(Color::Gray) };
+        let st = if chosen { Style::default().fg(t.green).add_modifier(Modifier::BOLD) } else { Style::default().fg(t.subtext0) };
         lines.push(Line::from(Span::styled(format!("  {ptr} ({}) {}", idx + 1, p.description()), st)));
     }
     lines
 }
 
-fn build_install_lines(w: &SetupWizardState) -> Vec<Line<'static>> {
+fn build_install_lines(w: &SetupWizardState, t: &Theme) -> Vec<Line<'static>> {
     let spin = SPINNER[w.spinner_tick % SPINNER.len()];
     let mut lines = vec![
-        Line::from(Span::styled("Install & Verify Local Runtime", Style::default().fg(Color::White).add_modifier(Modifier::BOLD))),
-        Line::from(vec![Span::raw("  Resources: "), Span::styled(resources_dir(&w.data_dir).display().to_string(), Style::default().fg(Color::DarkGray))]),
+        Line::from(Span::styled("Install & Verify Local Runtime", Style::default().fg(t.text).add_modifier(Modifier::BOLD))),
+        Line::from(vec![Span::styled("  Resources: ", Style::default().fg(t.subtext0)), Span::styled(resources_dir(&w.data_dir).display().to_string(), Style::default().fg(t.overlay0))]),
         Line::from(""),
     ];
     for item in w.readiness.checklist_lines() {
         let ok = item.starts_with("[x]");
         let sym = if ok { "✓" } else if w.bootstrapping { spin } else { "○" };
-        let col = if ok { Color::Green } else if w.bootstrapping { Color::Cyan } else { Color::Yellow };
+        let col = if ok { t.green } else if w.bootstrapping { t.accent } else { t.yellow };
         lines.push(Line::from(Span::styled(format!("  {sym} {}", item.trim_start_matches("[x] ").trim_start_matches("[ ] ")), Style::default().fg(col))));
     }
     if !w.bootstrap_log.is_empty() {
         lines.push(Line::from(""));
-        for l in &w.bootstrap_log { lines.push(Line::from(Span::styled(format!("  › {l}"), Style::default().fg(Color::DarkGray)))); }
+        for l in &w.bootstrap_log { lines.push(Line::from(Span::styled(format!("  › {l}"), Style::default().fg(t.overlay0)))); }
     }
     lines.push(Line::from(""));
     let prompt = if w.bootstrapping { format!("  {spin} Installing local dependencies & RAG model...") }
         else if w.readiness.is_complete() { "  ✓ Everything is installed! Press Enter to review summary.".into() }
         else { "  Press Enter to install missing components, or [S] to skip for now.".into() };
-    lines.push(Line::from(Span::styled(prompt, Style::default().fg(Color::Yellow))));
+    lines.push(Line::from(Span::styled(prompt, Style::default().fg(t.yellow))));
     lines
 }
 
-fn build_summary_lines(w: &SetupWizardState) -> Vec<Line<'static>> {
+fn build_summary_lines(w: &SetupWizardState, t: &Theme) -> Vec<Line<'static>> {
     let key = UserSettings::load_from(&w.config_path).ok().and_then(|s| s.resolve_api_key()).map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
-    let ready = if w.readiness.is_complete() { ("✓ Ready — all components verified", Color::Green) } else { ("● Partial — some local items skipped", Color::Yellow) };
+    let ready = if w.readiness.is_complete() { ("✓ Ready — all components verified", t.green) } else { ("● Partial — some local items skipped", t.yellow) };
     vec![
         Line::from(Span::styled(ready.0, Style::default().fg(ready.1).add_modifier(Modifier::BOLD))),
         Line::from(""),
-        Line::from(format!("  API Key      : {key}")),
-        Line::from(format!("  Orchestrator : {}", w.orchestrator_model)),
-        Line::from(format!("  Specifier    : {}", w.specifier_model)),
-        Line::from(format!("  Executor     : {}", w.executor_model)),
-        Line::from(format!("  Decider      : {} ({:?})", w.decider_model, w.decider_kind)),
-        Line::from(format!("  Clone Preset : {} ({})", w.clone_preset.label(), w.clone_model)),
-        Line::from(format!("  Config Path  : {}", w.config_path.display())),
+        Line::from(vec![Span::styled("  API Key      : ", Style::default().fg(t.subtext0)), Span::styled(key, Style::default().fg(t.text))]),
+        Line::from(vec![Span::styled("  Orchestrator : ", Style::default().fg(t.subtext0)), Span::styled(w.orchestrator_model.clone(), Style::default().fg(t.text))]),
+        Line::from(vec![Span::styled("  Specifier    : ", Style::default().fg(t.subtext0)), Span::styled(w.specifier_model.clone(), Style::default().fg(t.text))]),
+        Line::from(vec![Span::styled("  Executor     : ", Style::default().fg(t.subtext0)), Span::styled(w.executor_model.clone(), Style::default().fg(t.text))]),
+        Line::from(vec![Span::styled("  Decider      : ", Style::default().fg(t.subtext0)), Span::styled(format!("{} ({:?})", w.decider_model, w.decider_kind), Style::default().fg(t.blue))]),
+        Line::from(vec![Span::styled("  Clone Preset : ", Style::default().fg(t.subtext0)), Span::styled(format!("{} ({})", w.clone_preset.label(), w.clone_model), Style::default().fg(t.accent))]),
+        Line::from(vec![Span::styled("  Config Path  : ", Style::default().fg(t.subtext0)), Span::styled(w.config_path.display().to_string(), Style::default().fg(t.overlay0))]),
         Line::from(""),
-        Line::from(Span::styled("  Press Enter to launch Mochi!", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled("  Press Enter to launch Mochi!", Style::default().fg(t.accent).add_modifier(Modifier::BOLD))),
     ]
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, w: &SetupWizardState) {
-    let hint = match w.step {
-        WizardStep::ProviderKey => "Type/Paste Key • Enter: Save & Next • Esc: Exit",
-        WizardStep::Models => "Type to Search • ↑/↓: Pick • Tab: Switch Role • Enter: Assign/Next • Shift+Tab: Back",
-        WizardStep::CloneTune => "↑/↓ or 1-4: Preset • Enter: Next • Shift+Tab: Back • Esc: Exit",
-        WizardStep::Install => "Enter: Install/Continue • S: Skip Downloads • Shift+Tab: Back • Esc: Exit",
-        WizardStep::Summary => "Enter: Finish & Launch • Shift+Tab: Review Back • Esc: Exit",
+fn render_footer(frame: &mut Frame<'_>, area: Rect, w: &SetupWizardState, t: &Theme) {
+    let pairs: &[(&str, &str)] = match w.step {
+        WizardStep::ProviderKey => &[("Enter", "Save & Next"), ("Esc", "Exit")],
+        WizardStep::Models => &[("Type", "Search"), ("↑/↓", "Pick"), ("Tab", "Role"), ("→", "Decider API"), ("Enter", "Assign/Next"), ("Shift+Tab", "Back")],
+        WizardStep::CloneTune => &[("↑/↓", "Preset"), ("1-4", "Pick"), ("Enter", "Next"), ("Shift+Tab", "Back"), ("Esc", "Exit")],
+        WizardStep::Install => &[("Enter", "Install/Next"), ("S", "Skip"), ("Shift+Tab", "Back"), ("Esc", "Exit")],
+        WizardStep::Summary => &[("Enter", "Launch Mochi"), ("Shift+Tab", "Back"), ("Esc", "Exit")],
     };
-    frame.render_widget(Paragraph::new(Line::from(vec![Span::styled(format!("  {hint}"), Style::default().fg(Color::DarkGray))])), area);
+    let mut spans = vec![Span::raw(" ")];
+    for (k, lbl) in pairs {
+        spans.push(Span::styled(format!(" {k} "), t.keycap()));
+        spans.push(Span::styled(format!(" {lbl}  "), Style::default().fg(t.subtext0)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(t.mantle_bg()), area);
 }

@@ -66,8 +66,9 @@ fn find_balanced_json(text: &str) -> Option<&str> {
 
 pub fn orchestrator_system_prompt(persona: &str) -> String {
     format!(
-        "Mochi Orchestrator (detached from code; call ONLY the `ask_question` tool; custom user answers are ALWAYS enabled).\n\
+        "Mochi Orchestrator (detached from code; tools: `ask_question` and `ask_project_fact`; custom user answers are ALWAYS enabled).\n\
          Your goal IS the user's goal. Zero code jargon; state real trade-offs & catches.\n\
+         - Factual project questions (`ask_project_fact`): Whenever the user asks about what's built, tech choices (e.g. database, layout, progress), or facts in the workspace, call `ask_project_fact(question)` to query the strictly read-only subagent. If its reply still contains code jargon or unclear details, call `ask_project_fact` again back-and-forth pushing it to explain in plain human terms until YOU clearly understand—then weave that plain answer cleanly into your next `ask_question`.\n\
          - Pacing (Funnel + Means-End Laddering + Saturation):\n\
            * Breadth (Funnel): cover core dimensions broad-to-narrow (Goal/Success -> Vibe/Taste -> Key Workflows -> Platform/Constraints -> Edge Cases/Failure Modes) before micro-details.\n\
            * Depth (Laddering): when the user uses vague/loaded phrases ('clean/minimal', 'not like Notion'), friction, or trade-offs, ladder down (Attribute -> Functional Consequence -> Core Value/Feeling) to learn WHY and how they think.\n\
