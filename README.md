@@ -91,6 +91,7 @@ Items planned for later (contributions welcome):
 - [ ] **Prebuilt Releases & `mochi update`:** Add GitHub Actions release builds (macOS arm64/x86_64, Linux) so `install.sh` can fetch prebuilt binaries instead of compiling from source, and implement version checking + self-updating in `mochi update`.
 - [ ] **Add Providers & Polish Setup Wizard:** Support additional LLM providers (Anthropic, OpenAI, local OpenAI-compatible/Ollama endpoints) alongside OpenRouter, and polish the TUI/CLI setup wizard with guided step navigation and live validation.
 - [ ] **Cross-Platform Local Clone Runtime:** Add non-Apple-Silicon Clone serving/fine-tuning backends (e.g., CUDA / `llama.cpp`) alongside the Apple Silicon MLX (`mlx-optiq` / `mlx-tune`) runtime, plus optional managed background daemon lifecycle.
+- [ ] **Auto-Archive Cold Conversations (`.tar.zst`):** On startup and periodically in the background, compress project/conversation folders untouched for >7 days into high-ratio `.tar.zst` archives (`zstd` level 19 for maximum cross-file JSONL deduplication with ~1 GB/s instant decompression), and transparently decompress on demand when resumed/switched.
 
 ## Contributing
 
