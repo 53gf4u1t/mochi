@@ -263,3 +263,26 @@ fn setup_readiness_embedded_clone_and_tui_wizard_auto_open() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn uninstall_removes_all_data_and_honors_keep_config() -> Result<()> {
+    use mochi::setup::{ensure_clone_runtime_dir, models_dir, uninstall_dirs};
+
+    let dir = tempdir()?;
+    let app = dir.path().join("mochi_app");
+    fs::create_dir_all(models_dir(&app))?;
+    let _ = ensure_clone_runtime_dir(&app)?;
+    fs::write(app.join("config.json"), "{}")?;
+    fs::write(app.join("persona.md"), "taste")?;
+    fs::write(app.join("rag.db"), "db")?;
+
+    let removed_keep = uninstall_dirs(&app, &app, false, true)?;
+    assert!(!removed_keep.is_empty());
+    assert!(app.join("config.json").is_file() && app.join("persona.md").is_file());
+    assert!(!app.join("resources").exists() && !app.join("rag.db").exists());
+
+    let removed_all = uninstall_dirs(&app, &app, false, false)?;
+    assert!(!removed_all.is_empty());
+    assert!(!app.exists());
+    Ok(())
+}

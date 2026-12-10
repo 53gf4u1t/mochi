@@ -9,7 +9,7 @@ use mochi::session::SessionStore;
 use mochi::session_cli::{
     ChatCommands, ProjectCommands, resolve_session_for_run, run_chat_cmd, run_project_cmd,
 };
-use mochi::setup::run_setup_wizard;
+use mochi::setup::{run_setup_wizard, run_uninstall_cmd};
 use mochi::tui::run_tui;
 use std::path::PathBuf;
 
@@ -58,6 +58,15 @@ enum Commands {
     Project { #[command(subcommand)] action: ProjectCommands },
     /// Check for updates or print upgrade command
     Update { #[arg(long)] check: bool },
+    /// Remove all Mochi app data, resources, caches, legacy folders, and installed binary
+    Uninstall {
+        /// Skip confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Keep config.json and persona.md while deleting resources, projects, and caches
+        #[arg(long)]
+        keep_config: bool,
+    },
     /// Run a Rust (.rs) or JSON Probe spec against its stdio Adapter
     Probe { #[arg(long)] spec: PathBuf },
     /// Manage the global USearch LSM-HNSW + FTS5 + SQLite WAL RAG memory store
@@ -97,6 +106,7 @@ async fn main() -> Result<()> {
         Commands::Chat { action } => run_chat_cmd(&store, &cli.workspace, action),
         Commands::Project { action } => run_project_cmd(&store, &cli.workspace, action),
         Commands::Update { check } => run_update_cmd(check),
+        Commands::Uninstall { yes, keep_config } => run_uninstall_cmd(yes, keep_config),
         Commands::Probe { spec } => run_probe_cmd(&cfg, &settings, &spec).await,
         Commands::Rag { action } => run_rag_cmd(&cfg, &settings, action),
         Commands::Run { task, spec, parallel, max_turns } => {
