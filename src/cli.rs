@@ -33,6 +33,8 @@ pub enum ConfigCommands {
         #[arg(long)] confidence_threshold: Option<f32>,
         #[arg(long)] context_ratio: Option<f32>,
         #[arg(long)] context_limit: Option<usize>,
+        #[arg(long)] max_specifier_turns: Option<usize>,
+        #[arg(long)] max_executor_turns: Option<usize>,
     },
 }
 #[derive(Subcommand)]
@@ -75,7 +77,7 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
     match action.unwrap_or(ConfigCommands::Show) {
         ConfigCommands::Path => println!("{}", cfg_path.display()),
         ConfigCommands::Reset => if cfg_path.exists() { fs::remove_file(cfg_path)?; println!("Removed {}", cfg_path.display()); } else { println!("No config file at {}", cfg_path.display()); },
-        ConfigCommands::Set { orchestrator_model, specifier_model, executor_model, clone_model, confidence_threshold, context_ratio, context_limit } => {
+        ConfigCommands::Set { orchestrator_model, specifier_model, executor_model, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
             let mut next = settings.clone();
             for (dst, src) in [
                 (&mut next.orchestrator_model, orchestrator_model), (&mut next.specifier_model, specifier_model),
@@ -84,6 +86,8 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             if let Some(t) = confidence_threshold { next.confidence_threshold = t; }
             if let Some(r) = context_ratio { next.context_budget_ratio = r.clamp(0.1, 1.0); }
             if let Some(l) = context_limit { next.context_limit_override = (l > 0).then_some(l); }
+            if let Some(t) = max_specifier_turns { next.max_specifier_turns = t.max(1); }
+            if let Some(t) = max_executor_turns { next.max_executor_turns = t.max(1); }
             next.save_to(cfg_path)?;
             println!("Updated {} (Orch={}, Spec={}, Exec={}, Clone={})", cfg_path.display(), next.orchestrator_model, next.specifier_model, next.executor_model, next.clone_model);
         }
@@ -93,8 +97,8 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             let setup_str = if readiness.is_complete() { "ready".to_string() } else { format!("incomplete ({})", readiness.missing_items().join(", ")) };
             let ctx_str = settings.context_limit_override.map(|n| format!("override {n} tok")).unwrap_or_else(|| format!("auto ({:.0}% of OpenRouter model context)", settings.context_budget_ratio * 100.0));
             let masked = settings.resolve_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
-            println!("Config path:  {}\nData dir:     {}\nResources:    {}\nSetup:        {setup_str}\nProvider:     {}\nAPI key:      {masked}\nOrchestrator: {}\nSpecifier:    {}\nExecutor:     {}\nClone model:  {} ({})\nContext:      {ctx_str}\nEmbed dim:    {}\nConf thresh:  {:.2}",
-                cfg_path.display(), data_dir.display(), resources_dir(&data_dir).display(), settings.provider, settings.orchestrator_model, settings.specifier_model, settings.executor_model, settings.clone_model, settings.clone_url, settings.embed_dim, settings.confidence_threshold);
+            println!("Config path:  {}\nData dir:     {}\nResources:    {}\nSetup:        {setup_str}\nProvider:     {}\nAPI key:      {masked}\nOrchestrator: {}\nSpecifier:    {}\nExecutor:     {}\nClone model:  {} ({})\nClone tune:   {} (paused={})\nMax turns:    specifier={} executor={}\nContext:      {ctx_str}\nEmbed dim:    {}\nConf thresh:  {:.2}",
+                cfg_path.display(), data_dir.display(), resources_dir(&data_dir).display(), settings.provider, settings.orchestrator_model, settings.specifier_model, settings.executor_model, settings.clone_model, settings.clone_url, settings.clone_tune.preset.label(), settings.clone_tune.paused, settings.max_specifier_turns, settings.max_executor_turns, settings.embed_dim, settings.confidence_threshold);
         }
     }
     Ok(())
@@ -182,7 +186,7 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     } else { Arc::new(DenyAllApprover) };
     let loaded: Vec<(Option<PathBuf>, _)> = if specs_in.is_empty() {
         SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(Arc::clone(&approver))
-            .ingest_orchestrator_turn(task, 8, &mut |_| {}).await?.1.into_iter().map(|(p, s)| (Some(p), s)).collect()
+            .ingest_orchestrator_turn(task, &mut |_| {}).await?.1.into_iter().map(|(p, s)| (Some(p), s)).collect()
     } else {
         specs_in.iter().map(|p| load_probe_spec(p, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins")).map(|s| (Some(p.clone()), s))).collect::<Result<Vec<_>>>()?
     };

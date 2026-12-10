@@ -8,13 +8,13 @@ use crate::prompts::{extract_json_value, specifier_adjudicate_prompt, specifier_
 use crate::rust_probe::discover_probes_in_dir;
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
 use crate::session::SessionStore;
-use crate::shell::{BashBatchCmd, default_cmd_timeout};
+use crate::shell::default_cmd_timeout;
 use crate::tools::{specifier_adjudicate_tools, specifier_tools};
 use crate::transcript::Transcript;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -32,20 +32,13 @@ pub enum SpecifierEvent {
 #[serde(tag = "action", rename_all = "snake_case")]
 enum SpecifierAction {
     Bash { command: String, #[serde(default = "default_cmd_timeout")] timeout_sec: u64 },
-    BashBatch { commands: Vec<BashBatchCmd> },
     Done { summary: String },
 }
 
 pub struct SpecifierSession {
-    config: MochiConfig,
-    llm: Arc<dyn LlmClient>,
-    transcript: Transcript,
-    meter: ResourceMeter,
-    context_limit: usize,
-    compaction_ratio: f32,
-    custom_compaction: bool,
-    policy: SandboxPolicy,
-    approver: Option<Arc<dyn PermissionApprover>>,
+    config: MochiConfig, llm: Arc<dyn LlmClient>, transcript: Transcript, meter: ResourceMeter,
+    context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
+    policy: SandboxPolicy, approver: Option<Arc<dyn PermissionApprover>>,
 }
 
 impl SpecifierSession {
@@ -63,7 +56,7 @@ impl SpecifierSession {
             let _ = store.register_subconversation(pid, cid, "specifier", "specifier", "subconversations/specifier.jsonl");
         }
         let init_limit = config.effective_context_budget(None);
-        let mut meter = ResourceMeter::new(config.max_executor_turns, init_limit);
+        let mut meter = ResourceMeter::new(config.max_specifier_turns.max(1), init_limit);
         meter.context_tokens = transcript.estimated_tokens();
         let policy = SandboxPolicy::from_config(&config);
         Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, approver: None })
@@ -85,7 +78,6 @@ impl SpecifierSession {
     pub async fn ingest_orchestrator_turn(
         &mut self,
         turn_summary: &str,
-        max_agent_turns: usize,
         on_event: &mut (dyn FnMut(SpecifierEvent) + Send),
     ) -> Result<(String, Vec<(PathBuf, ProbeSpec)>)> {
         let mut drv = FreehandDriver::new(
@@ -95,12 +87,14 @@ impl SpecifierSession {
         drv.resolve_dynamic_context(&self.config, self.llm.as_ref(), &self.config.specifier_model, self.custom_compaction, &mut self.meter).await;
         self.context_limit = drv.context_limit;
 
+        let max_steps = self.config.max_specifier_turns.max(1);
+        self.meter.max_turns = max_steps;
         let tools = specifier_tools();
         let sid = self.session_id();
+        let inv = format_probe_inventory(&self.config.probes_dir());
         self.meter.context_tokens = self.transcript.estimated_tokens();
-        self.transcript.push(ResponseItem::user(format!("{turn_summary}\n{}", self.meter.format())))?;
-        let (mut final_summary, max_steps) = (String::new(), max_agent_turns.max(1));
-        let mut cached_probes: Option<Vec<(PathBuf, ProbeSpec)>> = None;
+        self.transcript.push(ResponseItem::user(format!("{turn_summary}\n{inv}\n{}", self.meter.format())))?;
+        let (mut final_summary, mut cached_probes) = (String::new(), None);
 
         'outer: for step in 1..=max_steps {
             if let Some(count) = drv.check_compaction(&mut self.transcript, &mut self.meter)? { on_event(SpecifierEvent::Compacted { count }); }
@@ -116,55 +110,57 @@ impl SpecifierSession {
             self.transcript.extend(out_items)?;
             if calls.is_empty() {
                 self.meter.context_tokens = self.transcript.estimated_tokens();
-                self.transcript.push(ResponseItem::user(format!("Call a tool (`bash`, `bash_batch`, or `done`).\n{}", self.meter.format())))?;
+                self.transcript.push(ResponseItem::user(format!("Call `bash` or `done`.\n{}", self.meter.format())))?;
                 continue;
             }
 
-            for (call_id, name, args) in calls {
-                let action = match decode_specifier_action(&name, &args) {
-                    Ok(a) => a,
-                    Err(e) => { self.meter.context_tokens = self.transcript.estimated_tokens(); self.transcript.push(ResponseItem::function_call_output(&call_id, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; continue; }
-                };
-                let (feedback, finished) = match action {
-                    SpecifierAction::Bash { command, timeout_sec } => {
-                        let (r, pruned, out) = drv.exec_bash(&mut self.transcript, &command, timeout_sec).await?;
+            let mut idx = 0usize;
+            while idx < calls.len() {
+                let (mut bash_ids, mut bash_cmds) = (Vec::new(), Vec::new());
+                while idx < calls.len() && calls[idx].1 == "bash" {
+                    match decode_specifier_action(&calls[idx].1, &calls[idx].2) {
+                        Ok(SpecifierAction::Bash { command, timeout_sec }) => { bash_ids.push(calls[idx].0.clone()); bash_cmds.push((command, timeout_sec)); }
+                        Err(e) => { self.meter.context_tokens = self.transcript.estimated_tokens(); self.transcript.push(ResponseItem::function_call_output(&calls[idx].0, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; }
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+                if !bash_cmds.is_empty() {
+                    let (pairs, pruned) = drv.exec_bash_parallel(&mut self.transcript, &bash_cmds).await?;
+                    if let Some(st) = pruned { on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens }); }
+                    for (cid, (r, out)) in bash_ids.into_iter().zip(pairs) {
                         on_event(SpecifierEvent::BashExecuted { command: r.command, exit_code: r.exit_code, timed_out: r.timed_out });
-                        if let Some(st) = pruned { on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens }); }
-                        (out, false)
+                        self.meter.context_tokens = self.transcript.estimated_tokens();
+                        self.transcript.push(ResponseItem::function_call_output(&cid, format!("{out}\n{}", self.meter.format())))?;
                     }
-                    SpecifierAction::BashBatch { commands } => {
-                        let (rs, pruned, out) = drv.exec_bash_batch(&mut self.transcript, &commands).await?;
-                        for r in rs { on_event(SpecifierEvent::BashExecuted { command: r.command, exit_code: r.exit_code, timed_out: r.timed_out }); }
-                        if let Some(st) = pruned { on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens }); }
-                        (out, false)
-                    }
-                    SpecifierAction::Done { summary } => {
-                        let existing = LivingLedger::load(self.config.ledger_path()).unwrap_or_default();
-                        let (reconciled, mut errs) = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &existing)?;
-                        let discovered = match discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins")) {
-                            Ok(p) => Some(p),
-                            Err(e) => { errs.push(format!("probe compile/describe error: {e}")); None }
-                        };
-                        if errs.is_empty() {
-                            reconciled.save(self.config.ledger_path())?;
-                            cached_probes = discovered;
-                            final_summary = summary;
-                            ("OK: Probes compiled and LivingLedger validated.".into(), true)
-                        } else {
-                            on_event(SpecifierEvent::ValidationFailed { errors: errs.clone() });
-                            if step == max_steps { reconciled.save(self.config.ledger_path())?; final_summary = summary; ("Max steps reached.".into(), true) }
-                            else {
-                                (format!(
-                                    "LEDGER VALIDATION FAILED — fix these Probe metadata/build errors before calling done:\n- {}\nRequired header per block: `//! @id: <slug>`, `//! @summary: <5-300 chars>`, `//! @rationale: <3-500 chars>`, `//! @context: <3-500 chars>`, `//! @stake: <1-10>`.",
-                                    errs.join("\n- ")
-                                ), false)
-                            }
-                        }
-                    }
+                    continue;
+                }
+
+                let (call_id, name, args) = &calls[idx];
+                idx += 1;
+                let action = match decode_specifier_action(name, args) {
+                    Ok(a) => a,
+                    Err(e) => { self.meter.context_tokens = self.transcript.estimated_tokens(); self.transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; continue; }
                 };
-                self.meter.context_tokens = self.transcript.estimated_tokens();
-                self.transcript.push(ResponseItem::function_call_output(&call_id, format!("{feedback}\n{}", self.meter.format())))?;
-                if finished { break 'outer; }
+                if let SpecifierAction::Done { summary } = action {
+                    let existing = LivingLedger::load(self.config.ledger_path()).unwrap_or_default();
+                    let (reconciled, mut errs) = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &existing)?;
+                    let discovered = match discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins")) {
+                        Ok(p) => Some(p),
+                        Err(e) => { errs.push(format!("probe compile/describe error: {e}")); None }
+                    };
+                    let (feedback, finished) = if errs.is_empty() {
+                        reconciled.save(self.config.ledger_path())?; cached_probes = discovered; final_summary = summary;
+                        ("OK: Probes compiled and LivingLedger validated.".into(), true)
+                    } else {
+                        on_event(SpecifierEvent::ValidationFailed { errors: errs.clone() });
+                        if step == max_steps { reconciled.save(self.config.ledger_path())?; final_summary = summary; ("Max steps reached.".into(), true) }
+                        else { (format!("LEDGER VALIDATION FAILED — fix these Probe metadata/build errors before calling done:\n- {}\nRequired header per block: `//! @id: <slug>`, `//! @summary: <5-1000 chars>`, `//! @rationale: <3-1000 chars>`, `//! @context: <3-1000 chars>`, `//! @stake: <1-10>`.", errs.join("\n- ")), false) }
+                    };
+                    self.meter.context_tokens = self.transcript.estimated_tokens();
+                    self.transcript.push(ResponseItem::function_call_output(call_id, format!("{feedback}\n{}", self.meter.format())))?;
+                    if finished { break 'outer; }
+                }
             }
         }
 
@@ -182,13 +178,21 @@ impl SpecifierSession {
     }
 }
 
+fn format_probe_inventory(probes_dir: &Path) -> String {
+    let Ok((ledger, _)) = LivingLedger::reconcile_from_probes_dir(probes_dir, &LivingLedger::new()) else { return "[Existing Probes: none]".into(); };
+    if ledger.requirements.is_empty() { return "[Existing Probes: none]".into(); }
+    let parts: Vec<String> = ledger.requirements.iter()
+        .map(|r| format!("{}.rs (@id: {}, stake={})", r.probe_name.as_deref().unwrap_or("probe"), r.id, r.stake))
+        .collect();
+    format!("[Existing Probes: {}]", parts.join(" | "))
+}
+
 fn normalize_specifier_calls(reply: &ModelResponse, step: usize) -> (Vec<ResponseItem>, Vec<(String, String, String)>) {
     let calls: Vec<_> = reply.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
     if !calls.is_empty() { return (reply.output.clone(), calls); }
     let text = reply.output_text();
     if let Ok(val) = extract_json_value(&text) && let Some(act) = val.get("action").and_then(|v| v.as_str()) {
-        let cid = format!("spec_{step}");
-        let args = val.to_string();
+        let cid = format!("spec_{step}"); let args = val.to_string();
         return (vec![ResponseItem::function_call(&cid, act, &args)], vec![(cid, act.to_string(), args)]);
     }
     (reply.output.clone(), Vec::new())
@@ -227,9 +231,7 @@ impl SpecifierAdjudicator for Specifier {
         });
         let tools = specifier_adjudicate_tools();
         let input = [ResponseItem::user(specifier_adjudicate_prompt(appeal, &probe))];
-        let resp = self.llm.respond(
-            ResponseRequest::new(&self.specifier_model, &input).with_tools(&tools, ToolChoice::Named("adjudicate_appeal".into())).with_max_output_tokens(1536),
-        ).await?;
+        let resp = self.llm.respond(ResponseRequest::new(&self.specifier_model, &input).with_tools(&tools, ToolChoice::Named("adjudicate_appeal".into())).with_max_output_tokens(1536)).await?;
         let text = resp.output_text();
         let raw = resp.function_calls().first().map(|(_, _, a)| *a).unwrap_or(&text);
         let val = extract_json_value(raw).context("extract Specifier adjudication JSON")?;

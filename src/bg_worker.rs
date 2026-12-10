@@ -75,7 +75,7 @@ pub fn spawn_continuous_specifier_worker(
                 }
             }
             let Some(sess) = session.as_mut() else { continue; };
-            let loaded = match sess.ingest_orchestrator_turn(&msg.turn_summary, 6, &mut |ev| {
+            let loaded = match sess.ingest_orchestrator_turn(&msg.turn_summary, &mut |ev| {
                 match ev {
                     SpecifierEvent::ValidationFailed { errors } => {
                         let _ = ui_tx.send(UiUpdate::ExecEvent(ExecutorEvent::AppealResolved {

@@ -58,15 +58,14 @@ pub struct UserSettings {
     #[serde(default = "d_cb")] pub circuit_breaker_threshold: usize,
     #[serde(default = "d_ctx_ratio")] pub context_budget_ratio: f32,
     #[serde(default)] pub context_limit_override: Option<usize>,
+    #[serde(default = "d_turns")] pub max_specifier_turns: usize, #[serde(default = "d_turns")] pub max_executor_turns: usize,
     #[serde(default)] pub clone_tune: crate::clone_trainer::CloneTuneConfig,
 }
-
 fn d_prov() -> String { "openrouter".into() } fn d_orch() -> String { DEFAULT_ORCHESTRATOR_MODEL.into() }
 fn d_spec() -> String { DEFAULT_SPECIFIER_MODEL.into() } fn d_exec() -> String { DEFAULT_EXECUTOR_MODEL.into() }
 fn d_clone_model() -> String { DEFAULT_CLONE_MODEL.into() } fn d_clone_url() -> String { DEFAULT_CLONE_URL.into() }
 fn d_dim() -> usize { 256 } fn d_conf() -> f32 { DEFAULT_CONFIDENCE_THRESHOLD }
-fn d_cb() -> usize { 3 } fn d_ctx_ratio() -> f32 { 0.80 }
-
+fn d_cb() -> usize { 3 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize { 50 }
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
@@ -74,7 +73,8 @@ impl Default for UserSettings {
             orchestrator_model: d_orch(), specifier_model: d_spec(), executor_model: d_exec(),
             clone_model: d_clone_model(), clone_adapter: None, clone_url: d_clone_url(),
             embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
-            context_budget_ratio: d_ctx_ratio(), context_limit_override: None, clone_tune: Default::default(),
+            context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
+            max_specifier_turns: d_turns(), max_executor_turns: d_turns(), clone_tune: Default::default(),
         }
     }
 }
@@ -147,7 +147,7 @@ pub struct MochiConfig {
     pub openrouter_url: String, pub clone_url: String,
     pub confidence_threshold: f32, pub circuit_breaker_threshold: usize,
     pub context_budget_ratio: f32, pub context_limit_override: Option<usize>,
-    pub max_timeout_sec: u64, pub max_executor_turns: usize, pub persona_path: PathBuf,
+    pub max_timeout_sec: u64, pub max_specifier_turns: usize, pub max_executor_turns: usize, pub persona_path: PathBuf,
 }
 
 impl MochiConfig {
@@ -168,7 +168,7 @@ impl MochiConfig {
             openrouter_url: DEFAULT_OPENROUTER_URL.into(), clone_url: d_clone_url(),
             confidence_threshold: DEFAULT_CONFIDENCE_THRESHOLD, circuit_breaker_threshold: 3,
             context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
-            max_timeout_sec: 300, max_executor_turns: 20,
+            max_timeout_sec: 300, max_specifier_turns: d_turns(), max_executor_turns: d_turns(),
         }
     }
 
@@ -178,6 +178,7 @@ impl MochiConfig {
         self.clone_adapter = settings.clone_adapter.clone(); self.clone_url = settings.clone_url.clone();
         self.confidence_threshold = settings.confidence_threshold; self.circuit_breaker_threshold = settings.circuit_breaker_threshold;
         self.context_budget_ratio = settings.context_budget_ratio; self.context_limit_override = settings.context_limit_override;
+        self.max_specifier_turns = settings.max_specifier_turns.max(1); self.max_executor_turns = settings.max_executor_turns.max(1);
         self
     }
 

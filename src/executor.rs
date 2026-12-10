@@ -8,7 +8,7 @@ use crate::probe_runner::ProbeRunner;
 use crate::prompts::{executor_system_prompt, extract_json_value};
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
 use crate::session::SessionStore;
-use crate::shell::{BashBatchCmd, MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes};
+use crate::shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes};
 use crate::tools::executor_tools;
 use crate::transcript::Transcript;
 use anyhow::{Context, Result, anyhow};
@@ -20,7 +20,6 @@ use std::sync::Arc;
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ExecutorAction {
     Bash { command: String, #[serde(default = "default_cmd_timeout")] timeout_sec: u64 },
-    BashBatch { commands: Vec<BashBatchCmd> },
     RunProbes,
     SubmitAppeal { appeal: Appeal },
     DemandElaboration { probe_name: String, request_id: String, question: String },
@@ -51,16 +50,9 @@ pub enum ExecutorOutcome {
 }
 
 pub struct ExecutorLoop<'a> {
-    config: &'a MochiConfig,
-    llm: &'a dyn LlmClient,
-    probes: Vec<ProbeSpec>,
-    readonly_probe_paths: Vec<PathBuf>,
-    evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
-    specifier: &'a dyn SpecifierAdjudicator,
-    approver: Option<Arc<dyn PermissionApprover>>,
-    context_limit: usize,
-    compaction_ratio: f32,
-    custom_compaction: bool,
+    config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>, readonly_probe_paths: Vec<PathBuf>,
+    evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: &'a dyn SpecifierAdjudicator,
+    approver: Option<Arc<dyn PermissionApprover>>, context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
 }
 
 impl<'a> ExecutorLoop<'a> {
@@ -93,8 +85,7 @@ impl<'a> ExecutorLoop<'a> {
         }
         let sys = executor_system_prompt(
             &persona, &contracts, &exec_tpath.display().to_string(),
-            &self.config.project_scratchpad_dir().display().to_string(), &self.config.conv_scratchpad_dir().display().to_string(),
-            &self.config.conv_assets_dir().display().to_string(),
+            &self.config.project_scratchpad_dir().display().to_string(), &self.config.conv_scratchpad_dir().display().to_string(), &self.config.conv_assets_dir().display().to_string(),
         );
         let mut transcript = Transcript::load_or_new(sys, Some(exec_tpath.clone()))?;
         let policy = SandboxPolicy::from_config(self.config).with_readonly_paths(self.readonly_probe_paths.clone());
@@ -143,24 +134,37 @@ impl<'a> ExecutorLoop<'a> {
             }
             parse_errs = 0;
 
-            for (call_id, name, args) in calls {
-                let action = match decode_executor_call(&name, &args) {
+            let mut idx = 0usize;
+            while idx < calls.len() {
+                let mut bash_ids = Vec::new();
+                let mut bash_cmds = Vec::new();
+                while idx < calls.len() && calls[idx].1 == "bash" {
+                    match decode_executor_call(&calls[idx].1, &calls[idx].2) {
+                        Ok(ExecutorAction::Bash { command, timeout_sec }) => { bash_ids.push(calls[idx].0.clone()); bash_cmds.push((command, timeout_sec)); }
+                        Err(err) => { on_event(ExecutorEvent::ParseError { turn, error: err.to_string() }); meter.context_tokens = transcript.estimated_tokens(); transcript.push(ResponseItem::function_call_output(&calls[idx].0, format!("Invalid tool args ({err}).\n{}", meter.format())))?; }
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+                if !bash_cmds.is_empty() {
+                    let (pairs, pruned) = drv.exec_bash_parallel(&mut transcript, &bash_cmds).await?;
+                    if let Some(st) = pruned { on_event(ExecutorEvent::SelfPruned { turn, before_tokens: st.before_tokens, after_tokens: st.after_tokens, edit_number: st.edit_number }); }
+                    for (cid, (res, out)) in bash_ids.into_iter().zip(pairs) {
+                        on_event(ExecutorEvent::BashExecuted { command: res.command, exit_code: res.exit_code, timed_out: res.timed_out });
+                        meter.context_tokens = transcript.estimated_tokens();
+                        transcript.push(ResponseItem::function_call_output(&cid, format!("{out}\n{}", meter.format())))?;
+                    }
+                    continue;
+                }
+
+                let (call_id, name, args) = &calls[idx];
+                idx += 1;
+                let action = match decode_executor_call(name, args) {
                     Ok(a) => a,
-                    Err(err) => { on_event(ExecutorEvent::ParseError { turn, error: err.to_string() }); meter.context_tokens = transcript.estimated_tokens(); transcript.push(ResponseItem::function_call_output(&call_id, format!("Invalid tool args ({err}).\n{}", meter.format())))?; continue; }
+                    Err(err) => { on_event(ExecutorEvent::ParseError { turn, error: err.to_string() }); meter.context_tokens = transcript.estimated_tokens(); transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({err}).\n{}", meter.format())))?; continue; }
                 };
                 let feedback = match action {
-                    ExecutorAction::Bash { command, timeout_sec } => {
-                        let (res, pruned, out) = drv.exec_bash(&mut transcript, &command, timeout_sec).await?;
-                        on_event(ExecutorEvent::BashExecuted { command: res.command, exit_code: res.exit_code, timed_out: res.timed_out });
-                        if let Some(st) = pruned { on_event(ExecutorEvent::SelfPruned { turn, before_tokens: st.before_tokens, after_tokens: st.after_tokens, edit_number: st.edit_number }); }
-                        out
-                    }
-                    ExecutorAction::BashBatch { commands } => {
-                        let (results, pruned, out) = drv.exec_bash_batch(&mut transcript, &commands).await?;
-                        for r in results { on_event(ExecutorEvent::BashExecuted { command: r.command, exit_code: r.exit_code, timed_out: r.timed_out }); }
-                        if let Some(st) = pruned { on_event(ExecutorEvent::SelfPruned { turn, before_tokens: st.before_tokens, after_tokens: st.after_tokens, edit_number: st.edit_number }); }
-                        out
-                    }
+                    ExecutorAction::Bash { .. } => unreachable!(),
                     ExecutorAction::RunProbes => self.execute_probes_turn(&runner, &mut cb, on_event).await?,
                     ExecutorAction::DemandElaboration { probe_name, request_id, question } => {
                         format!("Specifier Elaboration: {}", self.specifier.elaborate(&ElaborationRequest { probe_name, request_id, question }).await?.clarification)
@@ -169,18 +173,18 @@ impl<'a> ExecutorLoop<'a> {
                         let res = cb.adjudicate_appeal(&appeal, self.specifier).await?;
                         if let AppealResolution::EscalateToUser { question, contradiction } = &res {
                             on_event(ExecutorEvent::AppealResolved { summary: format!("Escalated to user: {question}") });
-                            transcript.push(ResponseItem::function_call_output(&call_id, format!("Escalated to user: {question}")))?;
+                            transcript.push(ResponseItem::function_call_output(call_id, format!("Escalated to user: {question}")))?;
                             return Ok(ExecutorOutcome::EscalatedToUser { question: question.clone(), contradiction: contradiction.clone(), turns: turn });
                         }
                         format_appeal_feedback(&mut self.probes, &appeal, &res, on_event)
                     }
                     ExecutorAction::Done { summary } => {
-                        transcript.push(ResponseItem::function_call_output(&call_id, "Done recorded."))?;
+                        transcript.push(ResponseItem::function_call_output(call_id, "Done recorded."))?;
                         return Ok(ExecutorOutcome::Done { summary, turns: turn, compactions: transcript.compactions, self_prunes: transcript.self_prune_count, tokens_self_pruned: transcript.tokens_self_pruned });
                     }
                 };
                 meter.context_tokens = transcript.estimated_tokens();
-                transcript.push(ResponseItem::function_call_output(&call_id, format!("{feedback}\n{}", meter.format())))?;
+                transcript.push(ResponseItem::function_call_output(call_id, format!("{feedback}\n{}", meter.format())))?;
             }
         }
         Ok(ExecutorOutcome::MaxTurnsReached { turns: self.config.max_executor_turns })
@@ -209,8 +213,7 @@ fn normalize_executor_calls(reply: &ModelResponse, turn: usize) -> (Vec<Response
     if !calls.is_empty() { return (reply.output.clone(), calls); }
     let text = reply.output_text();
     if let Ok(val) = extract_json_value(&text) && let Some(act) = val.get("action").and_then(|v| v.as_str()) {
-        let cid = format!("exec_{turn}");
-        let args = val.to_string();
+        let cid = format!("exec_{turn}"); let args = val.to_string();
         return (vec![ResponseItem::function_call(&cid, act, &args)], vec![(cid, act.to_string(), args)]);
     }
     (reply.output.clone(), Vec::new())

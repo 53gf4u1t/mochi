@@ -1,9 +1,7 @@
 use crate::config::MochiConfig;
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem};
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
-use crate::shell::{
-    BashBatchCmd, BashToolResult, run_bash_batch_sandboxed, run_bash_sandboxed, verify_probe_hashes,
-};
+use crate::shell::{BashToolResult, run_bash_parallel_sandboxed, run_bash_sandboxed, verify_probe_hashes};
 use crate::transcript::{SelfPruneStats, Transcript};
 use anyhow::Result;
 use std::collections::HashMap;
@@ -12,7 +10,7 @@ use std::sync::Arc;
 
 /// Shared Freehand agent driver for Specifier and Executor:
 /// handles dynamic model context limits, 2-step self-prune/emergency compaction,
-/// sandboxed `bash`/`bash_batch`, read-only Probe integrity checks, and transcript disk sync.
+/// single or same-turn parallel sandboxed `bash`, read-only Probe integrity checks, and transcript disk sync.
 pub struct FreehandDriver<'a> {
     pub workspace_dir: &'a Path,
     pub max_timeout_sec: u64,
@@ -82,36 +80,28 @@ impl<'a> FreehandDriver<'a> {
         Ok(None)
     }
 
-    pub async fn exec_bash(
+    /// Executes one or more same-turn `bash` calls concurrently (capped at `MAX_BATCH_CONCURRENCY`),
+    /// preserving input order, verifying read-only Probe hashes, and syncing any transcript self-pruning.
+    pub async fn exec_bash_parallel(
         &mut self,
         transcript: &mut Transcript,
-        command: &str,
-        timeout_sec: u64,
-    ) -> Result<(BashToolResult, Option<SelfPruneStats>, String)> {
-        let res = run_bash_sandboxed(
-            self.workspace_dir, command, timeout_sec, self.max_timeout_sec, &self.policy, self.approver.as_deref(),
-        ).await?;
+        commands: &[(String, u64)],
+    ) -> Result<(Vec<(BashToolResult, String)>, Option<SelfPruneStats>)> {
+        let results = if commands.len() == 1 {
+            vec![run_bash_sandboxed(
+                self.workspace_dir, &commands[0].0, commands[0].1, self.max_timeout_sec, &self.policy, self.approver.as_deref(),
+            ).await?]
+        } else {
+            run_bash_parallel_sandboxed(
+                self.workspace_dir, commands, self.max_timeout_sec, &self.policy, self.approver.clone(),
+            ).await?
+        };
         if let Some(hashes) = &self.baseline_hashes { verify_probe_hashes(hashes)?; }
-        let mut out = res.format_compact();
-        let pruned = self.sync_transcript(transcript, &mut out);
-        Ok((res, pruned, out))
-    }
-
-    pub async fn exec_bash_batch(
-        &mut self,
-        transcript: &mut Transcript,
-        commands: &[BashBatchCmd],
-    ) -> Result<(Vec<BashToolResult>, Option<SelfPruneStats>, String)> {
-        let results = run_bash_batch_sandboxed(
-            self.workspace_dir, commands, self.max_timeout_sec, &self.policy, self.approver.clone(),
-        ).await?;
-        if let Some(hashes) = &self.baseline_hashes { verify_probe_hashes(hashes)?; }
-        let mut out = format!("BATCH ({} cmds)", results.len());
-        for (idx, r) in results.iter().enumerate() {
-            out.push_str(&format!("\n#{idx} {}", r.format_compact()));
-        }
-        let pruned = self.sync_transcript(transcript, &mut out);
-        Ok((results, pruned, out))
+        let mut pairs: Vec<(BashToolResult, String)> = results.into_iter().map(|r| { let s = r.format_compact(); (r, s) }).collect();
+        let mut note = String::new();
+        let pruned = self.sync_transcript(transcript, &mut note);
+        if !note.is_empty() && let Some((_, last_out)) = pairs.last_mut() { last_out.push_str(&note); }
+        Ok((pairs, pruned))
     }
 
     fn sync_transcript(&mut self, transcript: &mut Transcript, out: &mut String) -> Option<SelfPruneStats> {

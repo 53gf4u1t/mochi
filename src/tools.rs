@@ -22,7 +22,7 @@ pub fn orchestrator_tools() -> Vec<ToolDefinition> {
 fn bash_tool() -> ToolDefinition {
     ToolDefinition::function(
         "bash",
-        "Execute a sandboxed bash command inside the workspace with a self-chosen timeout in seconds.",
+        "Execute a sandboxed bash command inside the workspace with a self-chosen timeout in seconds. You may invoke multiple `bash` calls in one turn to run independent commands in parallel (up to 4 concurrent).",
         json!({
             "type": "object",
             "properties": {
@@ -30,32 +30,6 @@ fn bash_tool() -> ToolDefinition {
                 "timeout_sec": { "type": "integer", "minimum": 1, "description": "Timeout in seconds." }
             },
             "required": ["command", "timeout_sec"],
-            "additionalProperties": false
-        }),
-    )
-}
-
-fn bash_batch_tool() -> ToolDefinition {
-    ToolDefinition::function(
-        "bash_batch",
-        "Execute up to 4 independent sandboxed bash commands in parallel.",
-        json!({
-            "type": "object",
-            "properties": {
-                "commands": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "command": { "type": "string" },
-                            "timeout_sec": { "type": "integer", "minimum": 1 }
-                        },
-                        "required": ["command", "timeout_sec"],
-                        "additionalProperties": false
-                    }
-                }
-            },
-            "required": ["commands"],
             "additionalProperties": false
         }),
     )
@@ -79,7 +53,6 @@ fn done_tool(description: &str) -> ToolDefinition {
 pub fn specifier_tools() -> Vec<ToolDefinition> {
     vec![
         bash_tool(),
-        bash_batch_tool(),
         done_tool("Finish this Specifier turn once all Rust Probes compile and pass strict metadata validation."),
     ]
 }
@@ -108,7 +81,6 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
 pub fn executor_tools() -> Vec<ToolDefinition> {
     vec![
         bash_tool(),
-        bash_batch_tool(),
         ToolDefinition::function(
             "run_probes",
             "Execute all read-only Probes against your Adapter(s) and return pass/fail results.",

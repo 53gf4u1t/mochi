@@ -34,8 +34,6 @@ impl BashToolResult {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct BashBatchCmd { pub command: String, #[serde(default = "default_cmd_timeout")] pub timeout_sec: u64 }
 pub(crate) fn default_cmd_timeout() -> u64 { 30 }
 
 pub fn truncate_head_tail(input: &str, head_bytes: usize, tail_bytes: usize) -> String {
@@ -117,24 +115,24 @@ pub async fn run_bash_sandboxed(
     run_bash_sandboxed_ms(workspace, command, timeout_sec.saturating_mul(1000), max_timeout_sec, policy, approver).await
 }
 
-pub async fn run_bash_batch_sandboxed(
-    workspace: &Path, commands: &[BashBatchCmd], max_timeout_sec: u64,
+pub async fn run_bash_parallel_sandboxed(
+    workspace: &Path, commands: &[(String, u64)], max_timeout_sec: u64,
     policy: &SandboxPolicy, approver: Option<Arc<dyn PermissionApprover>>,
 ) -> Result<Vec<BashToolResult>> {
     let sem = Arc::new(Semaphore::new(MAX_BATCH_CONCURRENCY));
     let mut set: JoinSet<(usize, Result<BashToolResult>)> = JoinSet::new();
-    for (idx, cmd) in commands.iter().take(MAX_BATCH_CONCURRENCY).enumerate() {
+    for (idx, (cmd_str, timeout_sec)) in commands.iter().enumerate() {
         let (ws, command, timeout_sec, permit_sem, pol, app) = (
-            workspace.to_path_buf(), cmd.command.clone(), cmd.timeout_sec, Arc::clone(&sem), policy.clone(), approver.clone(),
+            workspace.to_path_buf(), cmd_str.clone(), *timeout_sec, Arc::clone(&sem), policy.clone(), approver.clone(),
         );
         set.spawn(async move {
             let _permit = permit_sem.acquire_owned().await.expect("semaphore open");
             (idx, run_bash_sandboxed(&ws, &command, timeout_sec, max_timeout_sec, &pol, app.as_deref()).await)
         });
     }
-    let mut ordered: Vec<Option<BashToolResult>> = vec![None; commands.len().min(MAX_BATCH_CONCURRENCY)];
+    let mut ordered: Vec<Option<BashToolResult>> = vec![None; commands.len()];
     while let Some(joined) = set.join_next().await {
-        let (idx, res) = joined.context("bash_batch task panicked")?;
+        let (idx, res) = joined.context("parallel bash task panicked")?;
         ordered[idx] = Some(res?);
     }
     Ok(ordered.into_iter().flatten().collect())

@@ -213,18 +213,20 @@ fn main() {
         probe_src.display(), probe_src.display(), tmp_bin.display(), tmp_bin.display()
     );
     let mock = Arc::new(MockLlmClient::new([
-        serde_json::json!({"action": "bash", "command": bad_cmd, "timeout_sec": 10}).to_string(),
-        r#"{"action":"done","summary":"Premature done with bad metadata"}"#.to_string(),
-        serde_json::json!({"action": "bash", "command": fix_cmd, "timeout_sec": 20}).to_string(),
-        r#"{"action":"bash","command":"python3 -c 'p=\".mochi/specifier_transcript.jsonl\"; lines=open(p).readlines(); open(p,\"w\").writelines(lines[:1]+lines[-1:])'","timeout_sec":5}"#.to_string(),
-        r#"{"action":"done","summary":"Fixed metadata and compiled smoke_rs_probe.rs"}"#.to_string(),
+        mochi::llm::MockReply(vec![
+            mochi::llm::ResponseItem::function_call("c_bad", "bash", serde_json::json!({"command": bad_cmd, "timeout_sec": 10}).to_string()),
+            mochi::llm::ResponseItem::function_call("c_ls", "bash", serde_json::json!({"command": "echo parallel_ok", "timeout_sec": 5}).to_string()),
+        ]),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_done1", "done", r#"{"summary":"Premature done with bad metadata"}"#)),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_fix", "bash", serde_json::json!({"command": fix_cmd, "timeout_sec": 20}).to_string())),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_prune", "bash", r#"{"command":"python3 -c 'p=\".mochi/specifier_transcript.jsonl\"; lines=open(p).readlines(); open(p,\"w\").writelines(lines[:1]+lines[-1:])'","timeout_sec":5}"#)),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_done2", "done", r#"{"summary":"Fixed metadata and compiled smoke_rs_probe.rs"}"#)),
     ]));
 
     let mut sess = SpecifierSession::new(cfg.clone(), Arc::clone(&mock) as Arc<dyn mochi::llm::LlmClient>)?;
     let mut events = Vec::new();
     let (summary, probes) = sess.ingest_orchestrator_turn(
         "Turn #1: User chose zero-dependency Rust probe checks (Note: fast compile).",
-        8,
         &mut |e| events.push(e),
     ).await?;
     assert!(summary.contains("smoke_rs_probe"));
@@ -234,7 +236,12 @@ fn main() {
     assert_eq!(sess.self_prune_count(), 1);
     assert!(events.iter().any(|e| matches!(e, SpecifierEvent::ValidationFailed { errors } if !errors.is_empty())));
     assert!(events.iter().any(|e| matches!(e, SpecifierEvent::SelfPruned { .. })));
-    // Verify Specifier actually received the Ledger validation diagnostics in its transcript!
+    // Verify BOTH same-turn parallel bash calls produced matching function_call_output items!
+    let turn2_in = &mock.recorded_calls()[1].input;
+    assert!(turn2_in.iter().any(|it| matches!(it, mochi::llm::ResponseItem::FunctionCallOutput { call_id, .. } if call_id == "c_bad")));
+    assert!(turn2_in.iter().any(|it| matches!(it, mochi::llm::ResponseItem::FunctionCallOutput { call_id, output } if call_id == "c_ls" && output.contains("parallel_ok"))));
+    // Verify Specifier received the Ledger validation diagnostics AND [Existing Probes] inventory!
+    assert!(mock.recorded_calls()[0].input[0].text().contains("[Existing Probes: none]"));
     assert!(mock.recorded_calls()[2].input.last().unwrap().is_function_call_output());
     assert!(mock.recorded_calls()[2].input.last().unwrap().text().contains("LEDGER VALIDATION FAILED"));
     // Programmatic LivingLedger reconciliation from smoke_rs_probe.rs metadata comments

@@ -192,9 +192,9 @@ pub fn parse_probe_metadata_comments(source: &str, probe_name: &str) -> (Vec<Req
             None => { errors.push(format!("probe '{probe_name}.rs' line {}: missing required '@id'", b.start_line)); block_ok = false; String::new() }
         };
         let label = if id.is_empty() { format!("line {}", b.start_line) } else { format!("@id '{id}'") };
-        let summary = check_text(&b.summary, "summary", 5, 300, probe_name, &label, &mut errors, &mut block_ok);
-        let rationale = check_text(&b.rationale, "rationale", 3, 500, probe_name, &label, &mut errors, &mut block_ok);
-        let context = check_text(&b.context, "context", 3, 500, probe_name, &label, &mut errors, &mut block_ok);
+        let summary = check_text(&b.summary, "summary", 5, 1000, probe_name, &label, &mut errors, &mut block_ok);
+        let rationale = check_text(&b.rationale, "rationale", 3, 1000, probe_name, &label, &mut errors, &mut block_ok);
+        let context = check_text(&b.context, "context", 3, 1000, probe_name, &label, &mut errors, &mut block_ok);
         let stake = match b.stake_raw.as_deref() {
             Some(raw) => match raw.parse::<u8>() {
                 Ok(n) if (1..=10).contains(&n) => n,

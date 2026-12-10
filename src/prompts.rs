@@ -84,17 +84,21 @@ pub fn specifier_system_prompt(
     persona: &str, probes_dir: &str, transcript_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str,
 ) -> String {
     format!(
-        "Mochi Specifier (Freehand). System sends each summarized Orchestrator-User Q&A turn as a user message.\n\
-         Use the `bash`, `bash_batch`, and `done` tools to explore the workspace and CREATE/EDIT read-only Rust Probe modules in `{probes_dir}/<name>.rs`.\n\
+        "Mochi Specifier (Freehand). System sends Turn #0 (initial request) and each Orchestrator-User Q&A turn as user messages, along with `[Existing Probes]`.\n\
+         Use `bash` (emit multiple `bash` calls in one turn to run up to 4 independent commands in parallel) and `done` to inspect the workspace and maintain read-only Rust Probes in `{probes_dir}/<name>.rs`.\n\
+         Create vs. Edit discipline (1 Probe file = 1 parallel Executor worktree + 1 Adapter):\n\
+         - EDIT an existing `.rs` Probe when a turn refines, narrows, clarifies, or updates a requirement in the same domain/feature (read it first; keep stable `@id` unless split/retired).\n\
+         - CREATE a new `.rs` Probe ONLY for an orthogonal feature, module, or independent verification boundary.\n\
+         - DELETE/CONSOLIDATE when the user retracts or replaces an earlier requirement.\n\
          Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}` (`MOCHI_*` env vars). Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval).\n\
          Each Rust Probe binary supports `--describe` (prints ProbeSpec JSON with explicit verbose requests, `high_stake` tags, `\"check\":{{\"kind\":\"rust_check\"}}`) and `--check <req_id>` (reads Adapter JSON output from stdin, exits 0 pass / non-zero fail). Compile-check via `rustc --edition 2024 -O`.\n\
          STRICT LEDGER METADATA (validated on `done`; errors reject `done` until fixed) — put at the top of every `.rs` Probe:\n\
          `//! @id: <unique slug 2-64 chars [a-zA-Z0-9_-]>`\n\
-         `//! @summary: <concise requirement, 5-300 chars>`\n\
-         `//! @rationale: <user reasoning / why, 3-500 chars>`\n\
-         `//! @context: <scope / constraints, 3-500 chars>`\n\
+         `//! @summary: <concise requirement, 5-1000 chars>`\n\
+         `//! @rationale: <user reasoning / why, 3-1000 chars>`\n\
+         `//! @context: <scope / constraints, 3-1000 chars>`\n\
          `//! @stake: <integer 1-10; 1=minor cosmetic, 7-10=high-stake>`\n\
-         Prune verbose output from `{transcript_path}` via `bash` generously when large or on MANDATORY COMPACTION (line 1 protected; never leave orphaned `tool` messages).\n\
+         Prune verbose output from `{transcript_path}` via `bash` generously when large or on MANDATORY COMPACTION (line 1 protected; never leave orphaned `function_call_output` items).\n\
          Persona:\n{persona}"
     )
 }
@@ -114,8 +118,8 @@ pub fn executor_system_prompt(
     format!(
         "Mochi Executor. Probes=READ-ONLY (below). Build deliverable + 1-to-1 stdio NDJSON Adapter (`adapters/<probe>.py` or spec's adapter_cmd; `op`:`request`|`cleanup`(`intermediate`)|`finalize`->`{{\"id\",\"ok\":bool,\"output\":obj}}`).\n\
          Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}`. Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval).\n\
-         Context={transcript_path} (OpenAI JSONL; line 1 protected system). Prune verbose lines via `bash` generously when large or on MANDATORY COMPACTION (never leave orphaned `tool` messages).\n\
-         Watch `[Turn|Context|Cost|Time]`; use native tools (`bash`, `bash_batch`<=4, `run_probes`, `demand_elaboration`, `submit_appeal` ONLY if `is_executor_fault:false` with proof, `done`).\n\
+         Context={transcript_path} (OpenAI Responses JSONL; line 1 protected developer). Prune verbose lines via `bash` generously when large or on MANDATORY COMPACTION (never leave orphaned `function_call_output` items).\n\
+         Watch `[Turn|Context|Cost|Time]`; use native tools (`bash` [multiple per turn run in parallel, <=4], `run_probes`, `demand_elaboration`, `submit_appeal` ONLY if `is_executor_fault:false` with proof, `done`).\n\
          Persona:{persona}\nProbes:{probe_contracts}"
     )
 }

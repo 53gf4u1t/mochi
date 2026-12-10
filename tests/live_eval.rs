@@ -33,7 +33,7 @@ async fn live_full_system_eval() -> Result<()> {
 
     let specifier = Specifier::new(DEFAULT_SPECIFIER_MODEL, Arc::clone(&llm))?;
     let mut spec_sess = mochi::specifier::SpecifierSession::new(cfg_a.clone(), Arc::clone(&llm))?;
-    let (_, probes) = spec_sess.ingest_orchestrator_turn(&turn.message_for_specifier, 6, &mut |_| {}).await?;
+    let (_, probes) = spec_sess.ingest_orchestrator_turn(&turn.message_for_specifier, &mut |_| {}).await?;
     println!("Specifier created {} probes (default orch={DEFAULT_ORCHESTRATOR_MODEL})", probes.len());
     assert!(!probes.is_empty());
 
