@@ -135,7 +135,7 @@ impl SpecifierSession {
             if calls.is_empty() { self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, or `done`.\n{}", self.meter.format())))?; continue; }
             let mut idx = 0usize;
             while idx < calls.len() {
-                if self.exec_bash_batch(&drv, &calls, &mut idx, on_event).await? { continue; }
+                if self.exec_bash_batch(&drv, &calls, &mut idx, on_event).await? || idx >= calls.len() { continue; }
                 let (call_id, name, args) = &calls[idx]; idx += 1;
                 match decode_action(name, args) {
                     Ok(SpecifierAction::MarkPrunable { call_ids, note }) => {
@@ -176,7 +176,7 @@ impl SpecifierSession {
             if calls.is_empty() { self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, or `adjudicate_appeal`.\n{}", self.meter.format())))?; continue; }
             let mut idx = 0usize;
             while idx < calls.len() {
-                if self.exec_bash_batch(&drv, &calls, &mut idx, &mut noop).await? { continue; }
+                if self.exec_bash_batch(&drv, &calls, &mut idx, &mut noop).await? || idx >= calls.len() { continue; }
                 let (call_id, name, args) = &calls[idx]; idx += 1;
                 match decode_action(name, args) {
                     Ok(SpecifierAction::MarkPrunable { call_ids, note }) => {

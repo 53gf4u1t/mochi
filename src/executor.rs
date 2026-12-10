@@ -147,6 +147,7 @@ impl<'a> ExecutorLoop<'a> {
                     }
                     continue;
                 }
+                if idx >= calls.len() { break; }
                 let (call_id, name, args) = &calls[idx]; idx += 1;
                 let action = match decode_executor_call(name, args) {
                     Ok(a) => a,
