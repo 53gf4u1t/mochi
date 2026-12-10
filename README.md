@@ -1,29 +1,42 @@
-# Mochi
+# Mochi — The AI Agent That Actually Gets Your Taste
 
-**Mochi** is a minimal, spec-driven AI agent harness built in **Rust** (inspired by Microsoft Research's Freehand harness). Mochi aligns the agent with your actual goal, learns your taste over time via your local **User Clone**, writes verifiable Rust Probes from your conversations, and drives parallel Executors in isolated `git worktree`s until every Probe passes.
+**Stop babysitting AI agents that guess what you meant, forget how you think, and ship generic slop.**
+
+Mochi talks to you like a sharp collaborator with zero code jargon, continuously learns your personal taste and reasoning across every project, and builds in parallel behind the scenes — refusing to call anything "done" until independent, read-only specs verify it matches what you actually wanted.
+
+- **No more "that's not what I meant":** Surfaces hidden ambiguities and real trade-offs upfront instead of guessing from vague prompts like *"clean and minimal"*.
+- **Stops forgetting your taste:** A lightweight local **User Clone** continuously learns *why* you make decisions across projects, so Mochi anticipates your preferences and only interrupts you when stakes are high and it's genuinely unsure.
+- **Can't mark its own homework:** Builders never touch the specs that grade them. Every functional and subjective requirement is verified independently, and contradictory specs escalate with proof instead of burning tokens in brute-force retry loops.
+- **Stay in flow while it ships in parallel:** Keep refining ideas with the Orchestrator while Specs compile and isolated parallel builders race in the background — fast, OS-sandboxed, and built in Rust.
 
 ![Mochi Architecture Blueprint](MochiBlueprint.png)
 
+## Overview
+
+**Mochi** is a minimal, spec-driven AI agent harness built in **Rust** (inspired by Microsoft Research's Freehand harness) using the OpenAI **Responses API** (`/api/v1/responses`). It separates user alignment (**Orchestrator**), read-only executable verification (**Specifier** + compiled Rust **Probes**), isolated parallel implementation (**Executors** in `git worktree`s + `stdio` **Adapters**), and personal preference learning (continuous background Apple Silicon QLoRA **User Clone** + hybrid **USearch + FTS5** RAG confidence gating).
+
 ## How Mochi Works
 
-1. **Orchestrator (`AskQuestion` + Note Box) & Written Persona**
+1. **Orchestrator (`ask_question` + Reasoning Note Box) & `PERSONA.md`**
    - Detached from writing code, so conversations stay high-level and free of code jargon.
-   - Uses only the structured `AskQuestion` tool: multiple-choice or checkboxes + custom response + an optional **Note Box** (`Ctrl+N`) where you can explain *why* you want something or share edge-case thinking.
-   - Never stops at vague phrases (*"clean and minimal"*, *"not like Notion"*): digs into *why*, explores how you think, states concrete trade-offs instead of free lunches, and reads your editable [`PERSONA.md`](~/.config/mochi/PERSONA.md) for standing rules.
-   - Standard OS paths resolved via `directories`: isolated hierarchy **Project -> Conversations -> Sub-conversations** (`<app_data>/projects/<project_id>/conversations/<conv_id>/`) containing `orchestrator.jsonl`, `ledger.json`, `scratchpad/`, `assets/`, `probes/`, `spec_cache/`, `worktrees/`, and `subconversations/{specifier.jsonl, executors/*.jsonl}` alongside project-level `scratchpad/`.
+   - Uses only the native `ask_question` tool: multiple-choice or checkboxes + always-on custom response + an optional **Note Box** (`Ctrl+N`) capturing *why* a choice feels right to you.
+   - Uses **Funnel + Means-End Laddering + Saturation** pacing to dig past vague phrases (*"clean and minimal"*, *"not like Notion"*), state real trade-offs, and read your editable [`PERSONA.md`](~/.config/mochi/PERSONA.md) for standing rules.
+   - Standard OS paths resolved via `directories`: isolated hierarchy **Project -> Conversations -> Sub-conversations** (`<app_data>/projects/<project_id>/conversations/<conv_id>/`) storing pure OpenAI Responses JSONL transcripts (`orchestrator.jsonl`, `subconversations/{specifier.jsonl, executors/*.jsonl}`), `ledger.json`, `scratchpad/`, `assets/`, `probes/`, `spec_cache/`, and `worktrees/`.
 
-2. **User Clone & Hybrid RAG Confidence Gate (Core Loop)**
+2. **Continuous Local User Clone & Hybrid RAG Confidence Gate**
    - **Your 1st-Person Taste Proxy:** Powered locally by `mlx-community/Qwen3.5-2B-OptiQ-4bit` (`mlx-optiq` / `mlx-tune`), the **User Clone** sits inside **both** main loops:
-     - **In Orchestrator:** Given a newly drafted question, the Clone predicts your probable 1st-person answer (thinking first in `<think>...</think>`) so the Orchestrator can tailor options and recalled preferences into your comfort zone before asking you to confirm. Clone predictions are never treated as ground truth.
-     - **In Judge:** Subjective Probe Requests query a fresh stateless Clone instance and check confidence via hybrid search (**dense `Qwen3-Embedding-0.6B-Q8_0` 256-dim `USearch` HNSW `I8` `mmap` + SQLite `FTS5` BM25 fused via RRF**) over your global cross-project decision history (`rag.db`). Low-confidence **high-stake** checks escalate to you for your Verdict + Reasoning; low-confidence minor details pass without interrupting you.
-   - **Causal-Chain Fine-Tuning:** Every Q&A turn (predicting your Note Box thinking before your chosen answer), high-stake Judge escalation verdict, and Specifier contradiction resolution is appended to global `clone_training.jsonl` and indexed into the global RAG store.
+     - **In Orchestrator (even→Clone, odd→User):** Even `ask_question` calls query the Clone (with the exact numbered options matching SFT) and return its prediction as a native `function_call_output` on the same KV-cache-hot thread; odd calls refine the question into your comfort circle while asking you to confirm. Clone predictions are never ground truth.
+     - **In Judge:** Subjective Probe Requests query a fresh stateless Clone instance and check confidence via hybrid search (**dense `Qwen3-Embedding-0.6B-Q8_0` 256-dim `USearch` HNSW `I8` `mmap` + SQLite `FTS5` BM25 fused via RRF**) over your global cross-project decision history (`rag.db`). Low-confidence **high-stake** checks escalate to you for your Verdict + Reasoning; minor details pass without interrupting you.
+   - **Ultra-Light Continuous Background Fine-Tuning (`F4` / `/tune`):** Every Q&A turn (predicting `<think>` reasoning before the chosen answer), Judge escalation verdict, and Specifier contradiction resolution is appended to global `clone_training.jsonl` and indexed into RAG in real time. A managed background QLoRA trainer runs continuously at bare-minimum load by default (`feather` preset: `r=4` on `q_proj/v_proj`, `seq=384`, `bs=1`, `800ms` cooldown, `256MB` MLX cache cap, macOS Efficiency-core `taskpolicy -b`), with `balanced`, `fast`, and `custom` presets plus a live smoothed progress strip in the TUI.
 
-3. **System → Freehand Specifier & Compiled Rust Probes**
-   - Each Orchestrator-User Q&A turn is summarized into one message sent asynchronously to a Freehand Specifier session (`subconversations/specifier.jsonl`), keeping Orchestrator interactive.
-   - Specifier uses OS-sandboxed `bash` / `bash_batch` (`procage`: Seatbelt on macOS, Landlock/seccomp/namespaces on Linux) restricted to the Project root, Project data dir (scratchpads/assets), and `/tmp`, with interactive user prompts (`[y]` once / `[c]` conversation / `[p]` project / `[N]` deny) for outside paths, to inspect your repository and write read-only **Rust Probe modules** (`probes/<name>.rs`) supporting `--describe` and `--check <request_id>` assertions compiled via `rustc` and cached by `blake3`.
+3. **System → Freehand Specifier, Compiled Rust Probes & Programmatic Ledger**
+   - Turn #0 (your initial prompt) and each subsequent `(Q, A, <think> Note)` turn stream asynchronously to a persistent Freehand Specifier session (`subconversations/specifier.jsonl`), keeping Orchestrator interactive.
+   - Specifier uses OS-sandboxed `bash` (`procage`: Seatbelt on macOS, Landlock/seccomp/namespaces on Linux; multiple `bash` calls in one turn run in parallel up to 4) restricted to the Project root, Project data dir, and `/tmp`, with interactive user approval (`[y]` once / `[c]` conversation / `[p]` project / `[N]` deny) for outside paths.
+   - Writes/edits read-only **Rust Probe modules** (`probes/<name>.rs`) supporting `--describe` and `--check <request_id>` compiled automatically via `rustc --edition 2024 -O` and cached by `blake3`.
+   - Every `.rs` Probe carries strictly validated `//!` header metadata (`@id`, `@summary`, `@rationale`, `@context`, `@stake` 1–10) that Mochi programmatically compiles into `LivingLedger` (`ledger.json`); any compile or metadata validation error automatically rejects `done` and feeds exact diagnostics back to Specifier.
 
 4. **Parallel `git worktree` Executors, Adapters & Circuit Breaker**
-   - Independent Probes dispatch parallel Freehand Executors inside isolated **`git worktree`s**, building deliverables and 1-to-1 `stdio` **Adapters** (`request`, intermediate `cleanup`, mandatory `finalize`) with `blake3` caching before cleanly merging branches back and persisting per-thread transcripts in `subconversations/executors/<probe>.jsonl`.
+   - Independent Probes dispatch parallel Freehand Executors inside isolated **`git worktree`s**, building deliverables and 1-to-1 `stdio` **Adapters** (`request`, intermediate `cleanup`, mandatory `finalize`) with `blake3` caching before cleanly merging branches back and persisting per-thread Responses JSONL transcripts in `subconversations/executors/<probe>.jsonl`.
    - After repeated consecutive failures on a Probe request, the Circuit Breaker stops brute-force retries and accepts a logical **Appeal** (`ProbeFixed`, `EscalateToUser`, or `RejectedBySpecifier`).
 
 ## Quickstart (One-Command Install)
@@ -45,7 +58,7 @@ cargo install --git https://github.com/53gf4u1t/mochi && mochi setup
 # Optionally customize models
 mochi config set --orchestrator-model anthropic/claude-sonnet-4 --clone-model mlx-community/Qwen3.5-2B-OptiQ-4bit
 
-# Launch the 3-pane TUI (Ctrl+N: Reasoning Note, F2: setup, F3: persona, /chats /new /switch /attach /allow)
+# Launch the 3-pane TUI (Ctrl+N: Reasoning Note, F2: setup, F3: persona, F4: tune, /chats /new /switch /attach /allow)
 mochi              # continues active conversation (or use -c / --resume <id|title> / --new)
 ```
 
