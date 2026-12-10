@@ -1,6 +1,5 @@
-use crate::bg_worker::{BgTurnMsg, RagRecord, SharedRag, index_rag_realtime, spawn_continuous_specifier_worker};
+use crate::bg_worker::{BgMsg, RagRecord, SharedRag, index_rag_realtime, resolve_user_escalation, spawn_continuous_specifier_worker};
 use crate::clone::{CloneBackend, OptiqCloneClient};
-use crate::clone_data::{record_contradiction_resolution, record_escalation_verdict};
 use crate::clone_trainer::spawn_continuous_clone_trainer;
 use crate::config::{MochiConfig, UserSettings};
 use crate::ledger::RequirementStatus;
@@ -124,7 +123,7 @@ pub async fn run_tui(mut config: MochiConfig, _settings: UserSettings, config_pa
     let (perm_tx, mut perm_rx) = mpsc::unbounded_channel::<oneshot::Sender<PermissionDecision>>();
     let mut pending_reply: Option<oneshot::Sender<PermissionDecision>> = None;
     let shared_rag: SharedRag = Arc::new(Mutex::new(None));
-    let mut bg_spec_tx: Option<mpsc::UnboundedSender<BgTurnMsg>> = None;
+    let mut bg_spec_tx: Option<mpsc::UnboundedSender<BgMsg>> = None;
     let (tune_tx, mut tune_rx) = mpsc::unbounded_channel();
     let _tune_stop = spawn_continuous_clone_trainer(
         UserSettings::data_dir(), config.training_jsonl_path(), config.clone_model.clone(), latest.clone_tune.clone(), tune_tx,
@@ -169,7 +168,7 @@ pub async fn run_tui(mut config: MochiConfig, _settings: UserSettings, config_pa
 
 fn spawn_ui_command(
     cmd: UiCommand, config: MochiConfig, config_path: PathBuf,
-    tx: mpsc::UnboundedSender<UiUpdate>, shared_rag: SharedRag, bg_spec_tx: Option<mpsc::UnboundedSender<BgTurnMsg>>,
+    tx: mpsc::UnboundedSender<UiUpdate>, shared_rag: SharedRag, bg_spec_tx: Option<mpsc::UnboundedSender<BgMsg>>,
 ) {
     tokio::spawn(async move {
         let settings = UserSettings::load_from(&config_path).unwrap_or_default();
@@ -200,7 +199,7 @@ fn spawn_ui_command(
                 if let Some(btx) = bg_spec_tx {
                     let turn0 = format!("User Request (Turn #0):\n{text}");
                     let _ = tx.send(UiUpdate::TurnForwarded(turn0.clone()));
-                    let _ = btx.send(BgTurnMsg { config: config.clone(), turn_summary: turn0 });
+                    let _ = btx.send(BgMsg::SpecifierTurn { config: config.clone(), turn_summary: turn0 });
                 }
                 let mut orch = Orchestrator::new(config, llm, clone_opt);
                 match orch.draft_personalized_question(&text).await {
@@ -216,7 +215,7 @@ fn spawn_ui_command(
                         let rec = RagRecord { project: config.project_name.clone(), chat_id: conv_id.clone(), prompt: ts.question.clone(), verdict: ts.response.clone(), reasoning: ts.note.clone().unwrap_or_default(), source: "orchestrator_qa".into() };
                         tokio::task::spawn_blocking(move || { index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec); });
                         let _ = tx.send(UiUpdate::TurnForwarded(ts.message_for_specifier.clone()));
-                        if let Some(btx) = bg_spec_tx { let _ = btx.send(BgTurnMsg { config: config.clone(), turn_summary: ts.message_for_specifier }); }
+                        if let Some(btx) = bg_spec_tx { let _ = btx.send(BgMsg::SpecifierTurn { config: config.clone(), turn_summary: ts.message_for_specifier }); }
                         match orch.draft_next_question().await {
                             Ok(next_q) => { let _ = tx.send(UiUpdate::QuestionReady(next_q)); }
                             Err(e) => { let _ = tx.send(UiUpdate::WorkerError(e.to_string())); }
@@ -226,21 +225,8 @@ fn spawn_ui_command(
                 }
             }
             UiCommand::ResolveEscalation { escalation, resolution, reasoning } => {
-                let (cfg_r, set_r, rag_r) = (config.clone(), settings.clone(), Arc::clone(&shared_rag));
-                let (source, verdict, spec_msg) = if escalation.kind == "judge" {
-                    let up = resolution.trim().to_uppercase();
-                    let passed = !up.contains("FAIL") && !up.contains("NO") && !up.contains("REJECT") && (up.contains("PASS") || up.contains("YES") || up.contains("APPROVE") || up.contains("OK"));
-                    let v = if passed { "PASS" } else { "FAIL" }.to_string();
-                    let _ = record_escalation_verdict(None, &config.training_jsonl_path(), &config.project_name, &conv_id, &escalation.contradiction, passed, &reasoning);
-                    ("judge_verdict", v.clone(), format!("User Judge Verdict for Probe '{}/{}': {v}\nRubric: {}\n<think>\n{reasoning}\n</think>", escalation.probe_name, escalation.request_id, escalation.contradiction))
-                } else {
-                    let _ = record_contradiction_resolution(None, &config.training_jsonl_path(), &config.project_name, &conv_id, &escalation.question, &escalation.contradiction, &resolution, &reasoning);
-                    ("contradiction_resolution", resolution.clone(), format!("User Escalation Resolution for Probe '{}/{}':\nQuestion: {}\nContradiction: {}\nResolution: {resolution}\n<think>\n{reasoning}\n</think>", escalation.probe_name, escalation.request_id, escalation.question, escalation.contradiction))
-                };
-                let rec = RagRecord { project: config.project_name.clone(), chat_id: conv_id.clone(), prompt: format!("{}\n{}", escalation.question, escalation.contradiction), verdict, reasoning, source: source.into() };
-                let _ = tokio::task::spawn_blocking(move || { index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec); }).await;
-                if let Some(btx) = bg_spec_tx { let _ = btx.send(BgTurnMsg { config: config.clone(), turn_summary: spec_msg }); }
-                let _ = tx.send(UiUpdate::ChatLine(format!("Recorded {source}, indexed into RAG, and forwarded resolution to Specifier.")));
+                let msg = resolve_user_escalation(&config, &settings, llm.as_ref(), &shared_rag, &conv_id, &escalation, &resolution, &reasoning, bg_spec_tx.as_ref()).await;
+                let _ = tx.send(UiUpdate::ChatLine(msg));
             }
             UiCommand::ManageChat(_) | UiCommand::ReplyPermission(_) | UiCommand::RunSetupBootstrap => {}
         }

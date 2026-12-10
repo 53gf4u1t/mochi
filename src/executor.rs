@@ -1,5 +1,5 @@
 use crate::cache::SpecCache;
-use crate::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, ElaborationRequest, SpecifierAdjudicator};
+use crate::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator};
 use crate::config::{MochiConfig, load_persona};
 use crate::freehand::{FreehandDriver, normalize_tool_calls};
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
@@ -23,7 +23,6 @@ pub enum ExecutorAction {
     MarkPrunable { call_ids: Vec<String>, #[serde(default)] note: Option<String> },
     RunProbes,
     SubmitAppeal { appeal: Appeal },
-    DemandElaboration { probe_name: String, request_id: String, question: String },
     Done { summary: String },
 }
 
@@ -42,11 +41,11 @@ pub enum ExecutorEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutorOutcome {
     Done { summary: String, turns: usize, compactions: usize, self_prunes: usize, tokens_self_pruned: usize },
-    EscalatedToUser { kind: String, probe_name: String, request_id: String, question: String, contradiction: String, turns: usize },
+    EscalatedToUser { kind: String, probe_name: String, request_id: String, question: String, contradiction: String, cache_key: Option<String>, turns: usize },
     MaxTurnsReached { turns: usize },
 }
 
-struct JudgeEscalation { probe_name: String, request_id: String, question: String, detail: String }
+struct JudgeEscalation { probe_name: String, request_id: String, question: String, detail: String, cache_key: Option<String> }
 
 pub struct ExecutorLoop<'a> {
     config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>, readonly_probe_paths: Vec<PathBuf>,
@@ -164,19 +163,16 @@ impl<'a> ExecutorLoop<'a> {
                         if let Some(esc) = judge_esc {
                             on_event(ExecutorEvent::AppealResolved { summary: format!("Judge escalated '{}/{}' to user", esc.probe_name, esc.request_id) });
                             transcript.push(ResponseItem::function_call_output(call_id, format!("{summary}\nPaused for user Judge verdict.")))?;
-                            return Ok(ExecutorOutcome::EscalatedToUser { kind: "judge".into(), probe_name: esc.probe_name, request_id: esc.request_id, question: esc.question, contradiction: esc.detail, turns: turn });
+                            return Ok(ExecutorOutcome::EscalatedToUser { kind: "judge".into(), probe_name: esc.probe_name, request_id: esc.request_id, question: esc.question, contradiction: esc.detail, cache_key: esc.cache_key, turns: turn });
                         }
                         summary
-                    }
-                    ExecutorAction::DemandElaboration { probe_name, request_id, question } => {
-                        format!("Specifier Elaboration: {}", self.specifier.elaborate(&ElaborationRequest { probe_name, request_id, question }).await?.clarification)
                     }
                     ExecutorAction::SubmitAppeal { appeal } => {
                         let res = cb.adjudicate_appeal(&appeal, self.specifier).await?;
                         if let AppealResolution::EscalateToUser { question, contradiction } = &res {
                             on_event(ExecutorEvent::AppealResolved { summary: format!("Escalated to user: {question}") });
                             transcript.push(ResponseItem::function_call_output(call_id, format!("Escalated to user: {question}")))?;
-                            return Ok(ExecutorOutcome::EscalatedToUser { kind: "contradiction".into(), probe_name: appeal.probe_name, request_id: appeal.request_id, question: question.clone(), contradiction: contradiction.clone(), turns: turn });
+                            return Ok(ExecutorOutcome::EscalatedToUser { kind: "contradiction".into(), probe_name: appeal.probe_name, request_id: appeal.request_id, question: question.clone(), contradiction: contradiction.clone(), cache_key: None, turns: turn });
                         }
                         let fb = format_appeal_feedback(&mut self.probes, &appeal, &res, on_event);
                         if matches!(res, AppealResolution::ProbeFixed { .. }) { drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?); }
@@ -207,7 +203,7 @@ impl<'a> ExecutorLoop<'a> {
                             .and_then(|p| p.requests.iter().find(|r| r.id == o.request_id))
                             .map(|r| match &r.check { CheckKind::Subjective { rubric, context } => if context.is_empty() { rubric.clone() } else { format!("{rubric} ({context})") }, _ => r.spec_code.clone() })
                             .unwrap_or_default();
-                        judge_esc = Some(JudgeEscalation { probe_name: report.probe_name.clone(), request_id: o.request_id.clone(), question: o.summary.clone(), detail });
+                        judge_esc = Some(JudgeEscalation { probe_name: report.probe_name.clone(), request_id: o.request_id.clone(), question: o.summary.clone(), detail, cache_key: o.cache_key.clone() });
                     }
                     continue;
                 }
@@ -239,7 +235,7 @@ fn format_appeal_feedback(probes: &mut [ProbeSpec], appeal: &Appeal, res: &Appea
             on_event(ExecutorEvent::AppealResolved { summary: format!("ProbeFixed: {explanation}") });
             format!("Appeal ACCEPTED (ProbeFixed): {explanation}. Re-run probes.")
         }
-        AppealResolution::RejectedBySpecifier { guidance } => { on_event(ExecutorEvent::AppealResolved { summary: format!("Rejected by Specifier: {guidance}") }); format!("Appeal REJECTED by Specifier: {guidance}") }
+        AppealResolution::DemandElaboration { guidance } => { on_event(ExecutorEvent::AppealResolved { summary: format!("Demand Elaboration: {guidance}") }); format!("Specifier Demand Elaboration: {guidance}") }
         AppealResolution::EscalateToUser { .. } => unreachable!(),
     }
 }

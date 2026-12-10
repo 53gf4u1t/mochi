@@ -145,7 +145,10 @@ pub async fn run_probe_cmd(cfg: &MochiConfig, settings: &UserSettings, spec_path
     let report = if spec.requests.iter().any(|r| matches!(r.check, CheckKind::Subjective { .. })) {
         let embedder = Qwen3Embedder::try_new(default_model_cache_dir(), settings.embed_dim)?;
         let store = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), embedder.dim())?;
-        let judge = CloneJudge::new(store, embedder, OptiqCloneClient::new(cfg.clone_url.clone(), cfg.clone_model.clone(), cfg.clone_adapter.clone()), load_persona(&cfg.persona_path), cfg.confidence_threshold);
+        let mut judge = CloneJudge::new(store, embedder, OptiqCloneClient::new(cfg.clone_url.clone(), cfg.clone_model.clone(), cfg.clone_adapter.clone()), load_persona(&cfg.persona_path), cfg.confidence_threshold);
+        if let Some(key) = settings.resolve_api_key() {
+            judge = judge.with_decider(Arc::new(OpenRouterClient::new(key)), cfg.decider_model.clone());
+        }
         runner.run(&spec, Some(&judge as &dyn SubjectiveEvaluator)).await?
     } else { runner.run(&spec, None).await? };
     print!("{}", report.format_summary());
@@ -203,7 +206,7 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     let conv_id = cfg.conversation_id.as_deref().unwrap_or("default");
     match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await? {
         ExecutorOutcome::Done { summary, turns, self_prunes, .. } => println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"),
-        ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, turns } => {
+        ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, turns, .. } => {
             println!("ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}: {question}\nDetail: {contradiction}");
             if io::stdin().is_terminal() {
                 print!("Resolution/Verdict + reasoning (Enter to skip): "); io::stdout().flush()?;

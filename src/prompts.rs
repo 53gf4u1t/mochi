@@ -107,7 +107,7 @@ pub fn specifier_adjudicate_prompt(appeal: &Appeal, probes_dir: &str) -> String 
         "Executor Appeal on Probe `{}` (request `{}`). Inspect `{probes_dir}/{}.rs` (and read-only `adapters/` if needed) via `bash`:\n\
          - If Specifier-introduced fault: edit `{probes_dir}/{}.rs` via `bash`, compile-check, then call `adjudicate_appeal(resolution=\"probe_fixed\", explanation=...)`.\n\
          - If real contradiction/ambiguity needing user input: call `adjudicate_appeal(resolution=\"escalate_to_user\", question=..., contradiction=...)`.\n\
-         - If Executor's fault: call `adjudicate_appeal(resolution=\"rejected_by_specifier\", guidance=...)`.\n\
+         - If Executor's fault or appeal lacks proof: call `adjudicate_appeal(resolution=\"demand_elaboration\", guidance=...)`.\n\
          Appeal: {}",
         appeal.probe_name, appeal.request_id, appeal.probe_name, appeal.probe_name,
         serde_json::to_string(appeal).unwrap_or_default()
@@ -122,7 +122,7 @@ pub fn executor_system_prompt(
          Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}`. Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval).\n\
          Context management: do NOT edit `{transcript_path}` manually. Call `mark_prunable(call_ids, note)` whenever past verbose outputs are no longer needed; Mochi automatically prunes them at the optimal KV-cache break-even point.\n\
          Circuit breaker trips after {circuit_breaker_threshold} consecutive failures on a request: fix your code, or call `submit_appeal` ONLY if `is_executor_fault:false` with logical proof of a Probe flaw/contradiction.\n\
-         Watch `[Turn|Context|Cost|Time]`; use native tools (`bash` [multiple per turn run in parallel, <=4], `mark_prunable`, `run_probes`, `demand_elaboration`, `submit_appeal`, `done`).\n\
+         Watch `[Turn|Context|Cost|Time]`; use native tools (`bash` [multiple per turn run in parallel, <=4], `mark_prunable`, `run_probes`, `submit_appeal`, `done`).\n\
          Persona:{persona}\nProbes:{probe_contracts}"
     )
 }

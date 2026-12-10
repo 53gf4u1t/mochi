@@ -32,19 +32,7 @@ pub enum AppealResolution {
         updated_probe: Option<ProbeSpec>,
     },
     EscalateToUser { question: String, contradiction: String },
-    RejectedBySpecifier { guidance: String },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ElaborationRequest {
-    pub probe_name: String,
-    pub request_id: String,
-    pub question: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ElaborationResponse {
-    pub clarification: String,
+    DemandElaboration { guidance: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +44,6 @@ pub enum CircuitState {
 #[async_trait]
 pub trait SpecifierAdjudicator: Send + Sync {
     async fn adjudicate(&self, appeal: &Appeal) -> Result<AppealResolution>;
-    async fn elaborate(&self, req: &ElaborationRequest) -> Result<ElaborationResponse>;
 }
 
 #[derive(Debug, Clone)]

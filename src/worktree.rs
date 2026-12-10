@@ -84,6 +84,17 @@ fn sanitize_branch(name: &str) -> String {
         .collect()
 }
 
+fn branch_exists(repo: &Path, branch: &str) -> bool {
+    Command::new("git").arg("-C").arg(repo).args(["rev-parse", "--verify", &format!("refs/heads/{branch}")]).output().is_ok_and(|o| o.status.success())
+}
+
+fn stage_and_commit_if_dirty(wt: &Path, msg: &str) -> Result<()> {
+    run_git(wt, &["add", "-A", "--", ".", ":(exclude).mochi", ":(exclude).spec_cache"])?;
+    let dirty = !Command::new("git").arg("-C").arg(wt).args(["diff", "--cached", "--quiet"]).status()?.success();
+    if dirty { run_git(wt, &["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "commit", "-m", msg])?; }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_probes_in_parallel_worktrees(
     base_config: &MochiConfig,
@@ -102,14 +113,21 @@ pub async fn run_probes_in_parallel_worktrees(
     fs::create_dir_all(base_config.worktrees_dir())?;
     let sem = Arc::new(Semaphore::new(max_parallel.max(1)));
     let pid = std::process::id();
+    let conv_tag = sanitize_branch(base_config.conversation_id.as_deref().unwrap_or("local"));
+    let conv_short = &conv_tag[..conv_tag.len().min(12)];
     type WorktreeJob = (usize, Result<(WorktreeGuard, ProbeSpec, ExecutorOutcome)>);
     let mut set: JoinSet<WorktreeJob> = JoinSet::new();
 
     for (idx, (ro_path, probe)) in probes.into_iter().enumerate() {
-        let branch = format!("mochi/probe-{}-{pid}-{idx}", sanitize_branch(&probe.name));
-        let wt_path = base_config.worktrees_dir().join(format!("{}-{pid}-{idx}", sanitize_branch(&probe.name)));
+        let slug = sanitize_branch(&probe.name);
+        let branch = format!("mochi/wip-{conv_short}-{slug}");
+        let wt_path = base_config.worktrees_dir().join(format!("{slug}-{pid}-{idx}"));
         let wt_str = wt_path.to_string_lossy().to_string();
-        run_git(&repo_root, &["worktree", "add", "-b", &branch, &wt_str, "HEAD"])?;
+        if branch_exists(&repo_root, &branch) {
+            run_git(&repo_root, &["worktree", "add", &wt_str, &branch])?;
+        } else {
+            run_git(&repo_root, &["worktree", "add", "-b", &branch, &wt_str, "HEAD"])?;
+        }
         let guard = WorktreeGuard { repo_root: repo_root.clone(), path: wt_path.clone(), branch, keep_branch: false };
 
         let mut wt_cfg = base_config.clone();
@@ -137,22 +155,12 @@ pub async fn run_probes_in_parallel_worktrees(
             let res = async {
                 let mut exec = ExecutorLoop::new(&wt_cfg, llm_c.as_ref(), vec![probe.clone()], eval_c, spec_c.as_ref());
                 if let Some(app) = app_c { exec = exec.with_approver(app); }
-                if let Some(p) = ro_path {
-                    exec = exec.with_readonly_probe_paths(vec![p]);
-                }
+                if let Some(p) = ro_path { exec = exec.with_readonly_probe_paths(vec![p]); }
                 let outcome = exec.run(&goal_c, &mut |_| {}).await?;
-                if matches!(outcome, ExecutorOutcome::Done { .. }) {
-                    run_git(&guard.path, &["add", "-A", "--", ".", ":(exclude).mochi", ":(exclude).spec_cache"])?;
-                    let dirty = !Command::new("git")
-                        .arg("-C")
-                        .arg(&guard.path)
-                        .args(["diff", "--cached", "--quiet"])
-                        .status()?
-                        .success();
-                    if dirty {
-                        let msg = format!("mochi: complete probe {}", probe.name);
-                        run_git(&guard.path, &["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "commit", "-m", &msg])?;
-                    }
+                match &outcome {
+                    ExecutorOutcome::Done { .. } => stage_and_commit_if_dirty(&guard.path, &format!("mochi: complete probe {}", probe.name))?,
+                    ExecutorOutcome::EscalatedToUser { .. } => stage_and_commit_if_dirty(&guard.path, &format!("mochi: wip escalation pause on {}", probe.name))?,
+                    ExecutorOutcome::MaxTurnsReached { .. } => {}
                 }
                 Ok((guard, probe, outcome))
             }
@@ -172,27 +180,23 @@ pub async fn run_probes_in_parallel_worktrees(
     let mut results = Vec::with_capacity(completed.len());
     for (_idx, mut guard, probe, outcome) in completed {
         let (mut merged, mut merge_conflict) = (false, None);
-        if matches!(outcome, ExecutorOutcome::Done { .. }) {
-            let merge_out = Command::new("git")
-                .arg("-C")
-                .arg(&repo_root)
-                .args(["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "merge", "--no-ff", "--no-edit", &guard.branch])
-                .output()?;
-            if merge_out.status.success() {
-                merged = true;
-            } else {
-                let _ = run_git(&repo_root, &["merge", "--abort"]);
-                guard.keep_branch = true;
-                merge_conflict = Some(String::from_utf8_lossy(&merge_out.stderr).trim().to_string());
+        match &outcome {
+            ExecutorOutcome::Done { .. } => {
+                let merge_out = Command::new("git")
+                    .arg("-C").arg(&repo_root)
+                    .args(["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "merge", "--no-ff", "--no-edit", &guard.branch])
+                    .output()?;
+                if merge_out.status.success() { merged = true; } else {
+                    let _ = run_git(&repo_root, &["merge", "--abort"]);
+                    guard.keep_branch = true;
+                    merge_conflict = Some(String::from_utf8_lossy(&merge_out.stderr).trim().to_string());
+                }
             }
+            // Preserve paused worktree branch so Executor resumes without losing partial edits after user replies!
+            ExecutorOutcome::EscalatedToUser { .. } => { guard.keep_branch = true; }
+            ExecutorOutcome::MaxTurnsReached { .. } => {}
         }
-        results.push(ProbeWorktreeResult {
-            probe_name: probe.name,
-            branch: guard.branch.clone(),
-            outcome,
-            merged,
-            merge_conflict,
-        });
+        results.push(ProbeWorktreeResult { probe_name: probe.name, branch: guard.branch.clone(), outcome, merged, merge_conflict });
     }
     Ok(results)
 }

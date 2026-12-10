@@ -74,6 +74,22 @@ pub fn specifier_tools() -> Vec<ToolDefinition> {
     ]
 }
 
+pub fn verdict_decider_tools() -> Vec<ToolDefinition> {
+    vec![ToolDefinition::function(
+        "decide_verdict",
+        "Classify the judge response (from User or User Clone) into a strict PASS/FAIL verdict with brief reasoning.",
+        json!({
+            "type": "object",
+            "properties": {
+                "passed": { "type": "boolean", "description": "True if the response approves/passes the deliverable; false if it rejects/fails or requests changes." },
+                "reasoning": { "type": "string", "description": "Concise 1-sentence justification extracted from the response." }
+            },
+            "required": ["passed", "reasoning"],
+            "additionalProperties": false
+        }),
+    )]
+}
+
 pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
     vec![
         bash_tool(),
@@ -84,11 +100,11 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "resolution": { "type": "string", "enum": ["probe_fixed", "escalate_to_user", "rejected_by_specifier"] },
+                    "resolution": { "type": "string", "enum": ["probe_fixed", "escalate_to_user", "demand_elaboration"] },
                     "explanation": { "type": ["string", "null"], "description": "Required when resolution=probe_fixed: what was fixed in probes/<name>.rs." },
                     "question": { "type": ["string", "null"], "description": "Required when resolution=escalate_to_user: question for the user." },
                     "contradiction": { "type": ["string", "null"], "description": "Required when resolution=escalate_to_user: logical contradiction/ambiguity." },
-                    "guidance": { "type": ["string", "null"], "description": "Required when resolution=rejected_by_specifier: concrete guidance back to Executor." }
+                    "guidance": { "type": ["string", "null"], "description": "Required when resolution=demand_elaboration: clarification or concrete guidance back to Executor." }
                 },
                 "required": ["resolution", "explanation", "question", "contradiction", "guidance"],
                 "additionalProperties": false
@@ -105,20 +121,6 @@ pub fn executor_tools() -> Vec<ToolDefinition> {
             "run_probes",
             "Execute all read-only Probes against your Adapter(s) and return pass/fail results.",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-        ),
-        ToolDefinition::function(
-            "demand_elaboration",
-            "Ask Specifier to clarify an ambiguous Probe request.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "probe_name": { "type": "string" },
-                    "request_id": { "type": "string" },
-                    "question": { "type": "string" }
-                },
-                "required": ["probe_name", "request_id", "question"],
-                "additionalProperties": false
-            }),
         ),
         ToolDefinition::function(
             "submit_appeal",

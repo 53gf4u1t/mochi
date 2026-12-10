@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use common::BasisEmbedder;
 use crossterm::event::{KeyCode, KeyModifiers};
 use mochi::cache::{CacheEntry, CacheKeyInput, SpecCache, canonicalize_json, compute_hash, normalize_spec_code, now_unix_secs};
-use mochi::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, ElaborationRequest, ElaborationResponse, SpecifierAdjudicator};
-use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision, parse_clone_verdict};
+use mochi::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator};
+use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision, decide_verdict, extract_image_urls, parse_clone_verdict};
 use mochi::clone_data::{dataset_breakdown, record_contradiction_resolution, record_escalation_verdict, record_qa_turn};
 use mochi::config::{DEFAULT_CLONE_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, MochiConfig, UserSettings, load_persona, mask_api_key, save_persona, validate_model_id};
 use mochi::embedder::Embedder;
@@ -329,9 +329,6 @@ async fn specifier_adjudicates_and_circuit_breaker_trips() -> Result<()> {
     #[async_trait]
     impl SpecifierAdjudicator for NoopAdj {
         async fn adjudicate(&self, _: &Appeal) -> Result<AppealResolution> { unreachable!() }
-        async fn elaborate(&self, r: &ElaborationRequest) -> Result<ElaborationResponse> {
-            Ok(ElaborationResponse { clarification: format!("ok {}", r.request_id) })
-        }
     }
     let mut cb = CircuitBreaker::new(5);
     for expected in 1..=4 {
@@ -364,13 +361,14 @@ fn main() {
     let llm = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("sp_1", "bash", serde_json::json!({"command": edit_cmd, "timeout_sec": 10}).to_string()),
         ResponseItem::function_call("sp_2", "adjudicate_appeal", r#"{"resolution":"probe_fixed","explanation":"fixed on disk","question":null,"contradiction":null,"guidance":null}"#),
-        ResponseItem::assistant("Clarified r1"),
+        ResponseItem::function_call("sp_3", "adjudicate_appeal", r#"{"resolution":"demand_elaboration","explanation":null,"question":null,"contradiction":null,"guidance":"Prove why count cannot be 1"}"#),
     ]));
     let spec = Specifier::new(cfg, llm)?;
-    let res = spec.adjudicate(&Appeal {
+    let appeal = Appeal {
         probe_name: "p".into(), request_id: "r1".into(), is_executor_fault: false,
         flaw_description: "wrong".into(), tried_and_failed: vec!["tried".into()], logical_proof: "contradiction proven".into(),
-    }).await?;
+    };
+    let res = spec.adjudicate(&appeal).await?;
     match res {
         AppealResolution::ProbeFixed { explanation, updated_probe } => {
             assert_eq!(explanation, "fixed on disk");
@@ -378,7 +376,7 @@ fn main() {
         }
         other => panic!("expected ProbeFixed, got {other:?}"),
     }
-    assert_eq!(spec.elaborate(&ElaborationRequest { probe_name: "p".into(), request_id: "r1".into(), question: "?".into() }).await?.clarification, "Clarified r1");
+    assert!(matches!(spec.adjudicate(&appeal).await?, AppealResolution::DemandElaboration { guidance } if guidance.contains("Prove")));
     Ok(())
 }
 
@@ -429,14 +427,36 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     assert!(matches!(ui.handle_key(KeyCode::Enter, KeyModifiers::NONE), Some(UiCommand::SendUserMessage { .. })));
 
     assert!(parse_clone_verdict(r#"{"passed":true,"reasoning":"clean"}"#).0);
-    // Low-stake Judge MUST skip RAG embedding/confidence computation completely!
+    // Low-stake Judge MUST skip RAG embedding/confidence computation AND pass screenshot images to multimodal Clone + decider LLM!
     struct PanicEmbedder;
     impl Embedder for PanicEmbedder {
         fn dim(&self) -> usize { 8 }
         fn embed_batch(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>> { panic!("RAG confidence must be skipped on low-stake!"); }
     }
-    let low_judge = CloneJudge::new(RagStore::open_in_memory(8)?, PanicEmbedder, RecordingClone { seen_prompts: Mutex::new(Vec::new()) }, "p", 0.65);
-    assert!(matches!(low_judge.judge("Rounded corners", "", &serde_json::Value::Null, false).await?, ConfidenceDecision::LowStakeVerdict { .. }));
+    struct VisionClone { seen_images: Mutex<Vec<String>> }
+    #[async_trait]
+    impl CloneBackend for VisionClone {
+        async fn predict(&self, _: &str, _: &str) -> Result<String> { Ok("unused".into()) }
+        async fn predict_multimodal(&self, _: &str, _: &str, imgs: &[String]) -> Result<String> {
+            self.seen_images.lock().unwrap().extend(imgs.iter().cloned());
+            Ok("<think>Too cramped like Notion</think>\nNah, way too cluttered for me.".into())
+        }
+    }
+    let png_path = dir.path().join("hero.png");
+    fs::write(&png_path, [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])?;
+    let out_with_img = serde_json::json!({"screenshot": png_path.display().to_string()});
+    assert_eq!(extract_image_urls(&out_with_img).len(), 1);
+    assert!(extract_image_urls(&out_with_img)[0].starts_with("data:image/png;base64,"));
+
+    let decider_llm = Arc::new(MockLlmClient::new([
+        ResponseItem::function_call("d1", "decide_verdict", r#"{"passed":false,"reasoning":"Clone rejected cluttered layout"}"#),
+        ResponseItem::function_call("d2", "decide_verdict", r#"{"passed":true,"reasoning":"User approved crisp layout"}"#),
+    ]));
+    let low_judge = CloneJudge::new(RagStore::open_in_memory(8)?, PanicEmbedder, VisionClone { seen_images: Mutex::new(Vec::new()) }, "p", 0.65)
+        .with_decider(Arc::clone(&decider_llm) as Arc<dyn LlmClient>, "liquid/lfm-3-1.7b:free");
+    assert!(matches!(low_judge.judge("Rounded corners", "", &out_with_img, false).await?, ConfidenceDecision::LowStakeVerdict { passed: false, .. }));
+    let (user_ok, _) = decide_verdict(decider_llm.as_ref(), "liquid/lfm-3-1.7b:free", "Hero layout", "Looks super crisp, ship it!", "user").await?;
+    assert!(user_ok);
     let _ = (BasisEmbedder, DEFAULT_EXECUTOR_MODEL);
     Ok(())
 }

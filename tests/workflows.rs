@@ -3,21 +3,23 @@ mod common;
 use anyhow::Result;
 use async_trait::async_trait;
 use common::{BasisEmbedder, write_habit_adapter};
+use mochi::bg_worker::{BgMsg, SharedRag, resolve_user_escalation};
 use mochi::cache::SpecCache;
-use mochi::circuit::{Appeal, AppealResolution, ElaborationRequest, ElaborationResponse, SpecifierAdjudicator};
+use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision};
-use mochi::config::MochiConfig;
+use mochi::config::{MochiConfig, UserSettings};
 use mochi::embedder::Embedder;
 use mochi::executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome};
-use mochi::llm::MockLlmClient;
+use mochi::llm::{MockLlmClient, ResponseItem};
 use mochi::probe::{CheckKind, ProbeRequest, ProbeSpec};
 use mochi::probe_runner::ProbeRunner;
 use mochi::rag::RagStore;
 use mochi::rust_probe::{load_rust_probe, readonly_adapter_paths};
+use mochi::tui_state::PendingEscalation;
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::tempdir;
 
@@ -42,9 +44,6 @@ impl SpecifierAdjudicator for BugFixingSpecifier {
             explanation: "Adding 1 habit makes count == 1, not 0".into(),
             updated_probe: Some(fixed),
         })
-    }
-    async fn elaborate(&self, req: &ElaborationRequest) -> Result<ElaborationResponse> {
-        Ok(ElaborationResponse { clarification: format!("Clarified {}", req.request_id) })
     }
 }
 
@@ -71,9 +70,6 @@ struct NoopSpec;
 #[async_trait]
 impl SpecifierAdjudicator for NoopSpec {
     async fn adjudicate(&self, _: &Appeal) -> Result<AppealResolution> { unreachable!() }
-    async fn elaborate(&self, r: &ElaborationRequest) -> Result<ElaborationResponse> {
-        Ok(ElaborationResponse { clarification: r.question.clone() })
-    }
 }
 
 #[tokio::test]
@@ -189,20 +185,26 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
 }
 
 #[tokio::test]
-async fn workflow_judge_high_stake_escalation_pauses_executor_and_specifier_readonly_adapters() -> Result<()> {
+async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktree_wip() -> Result<()> {
+    use mochi::worktree::run_probes_in_parallel_worktrees;
+    use std::process::Command;
+
     let dir = tempdir()?;
-    let cfg = MochiConfig::for_workspace(dir.path());
-    let adapters_dir = dir.path().join("adapters");
+    let ws = dir.path();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(ws).status()?.success());
+    let adapters_dir = ws.join("adapters");
     fs::create_dir_all(&adapters_dir)?;
     write_habit_adapter(&adapters_dir.join("taste_probe.py"))?;
+    assert!(Command::new("git").args(["add", "."]).current_dir(ws).status()?.success());
+    assert!(Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]).current_dir(ws).status()?.success());
 
-    // Specifier's readonly adapter list protects adapters/
-    let ro = readonly_adapter_paths(dir.path());
-    assert!(ro.iter().any(|p| p == &adapters_dir));
+    let mut cfg = MochiConfig::for_workspace(ws);
+    cfg.conversation_id = Some("conv-wip-1".into());
+    assert!(readonly_adapter_paths(ws).iter().any(|p| p == &adapters_dir));
 
     let emb = BasisEmbedder;
     let store = RagStore::open(cfg.rag_db_path(), emb.dim())?;
-    let judge = Arc::new(CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Minimal", 0.75));
+    let judge: Arc<dyn mochi::probe::SubjectiveEvaluator> = Arc::new(CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Minimal", 0.75));
     let probe = ProbeSpec {
         name: "taste_probe".into(), adapter_cmd: vec![], resource_version: "v1".into(),
         probe_binary: None, probe_source_hash: None,
@@ -213,10 +215,40 @@ async fn workflow_judge_high_stake_escalation_pauses_executor_and_specifier_read
             check: CheckKind::Subjective { rubric: "Unseen futuristic neon theme".into(), context: "hero".into() },
         }],
     };
-    let llm = MockLlmClient::new([r#"{"action":"run_probes"}"#]);
-    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe], Some(judge), &NoopSpec);
-    let outcome = exec.run("Verify taste", &mut |_| {}).await?;
-    assert!(matches!(outcome, ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, .. } if kind == "judge" && probe_name == "taste_probe" && request_id == "hero_vibe"));
+
+    // Run 1: Executor writes partial_work.txt inside its worktree, then pauses on Judge EscalatedToUser!
+    let llm1 = Arc::new(MockLlmClient::new([
+        r#"{"action":"bash","command":"echo wip_saved > partial_work.txt","timeout_sec":5}"#,
+        r#"{"action":"run_probes"}"#,
+    ]));
+    let r1 = run_probes_in_parallel_worktrees(&cfg, llm1, vec![(None, probe.clone())], Some(Arc::clone(&judge)), Arc::new(NoopSpec), "Verify taste", 1, None).await?;
+    let (esc_q, esc_c, esc_key) = match &r1[0].outcome {
+        ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, .. } => {
+            assert_eq!(kind, "judge"); assert_eq!(probe_name, "taste_probe"); assert_eq!(request_id, "hero_vibe");
+            assert!(cache_key.is_some(), "escalated Judge check must include cache_key");
+            (question.clone(), contradiction.clone(), cache_key.clone())
+        }
+        other => panic!("expected Judge EscalatedToUser, got {other:?}"),
+    };
+    assert!(!ws.join("partial_work.txt").exists(), "not merged yet while paused");
+
+    // User replies naturally -> decider LLM parses PASS, caches into SpecCache, emits direct ResumeExecutor!
+    let decider = MockLlmClient::new([ResponseItem::function_call("dv1", "decide_verdict", r#"{"passed":true,"reasoning":"Looks super crisp"}"#)]);
+    let (btx, mut brx) = tokio::sync::mpsc::unbounded_channel();
+    let shared_rag: SharedRag = Arc::new(Mutex::new(None));
+    let esc = PendingEscalation { kind: "judge".into(), probe_name: "taste_probe".into(), request_id: "hero_vibe".into(), question: esc_q, contradiction: esc_c, cache_key: esc_key };
+    let msg = resolve_user_escalation(&cfg, &UserSettings::default(), &decider, &shared_rag, "conv-wip-1", &esc, "Looks super crisp, ship it!", "Matches my Linear vibe", Some(&btx)).await;
+    assert!(msg.contains("PASS"));
+    assert!(matches!(brx.try_recv().unwrap(), BgMsg::ResumeExecutor { probe_name, .. } if probe_name == "taste_probe"));
+
+    // Run 2: Resumes the exact preserved WIP branch (partial_work.txt intact!), hits cached PASS verdict, merges cleanly!
+    let llm2 = Arc::new(MockLlmClient::new([
+        r#"{"action":"run_probes"}"#,
+        r#"{"action":"done","summary":"Passed via cached user verdict with WIP preserved"}"#,
+    ]));
+    let r2 = run_probes_in_parallel_worktrees(&cfg, llm2, vec![(None, probe)], Some(judge), Arc::new(NoopSpec), "Resume", 1, None).await?;
+    assert!(r2[0].merged && r2[0].merge_conflict.is_none());
+    assert_eq!(fs::read_to_string(ws.join("partial_work.txt"))?.trim(), "wip_saved");
     Ok(())
 }
 

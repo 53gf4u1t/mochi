@@ -8,6 +8,7 @@ use thiserror::Error;
 pub const DEFAULT_ORCHESTRATOR_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
 pub const DEFAULT_SPECIFIER_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
 pub const DEFAULT_EXECUTOR_MODEL: &str = "meta/muse-ember-1.1:free";
+pub const DEFAULT_DECIDER_MODEL: &str = "liquid/lfm-3-1.7b:free";
 pub const DEFAULT_CLONE_MODEL: &str = "mlx-community/Qwen3.5-2B-OptiQ-4bit";
 pub const DEFAULT_CLONE_URL: &str = "http://127.0.0.1:8000/v1/chat/completions";
 pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/responses";
@@ -50,6 +51,7 @@ pub struct UserSettings {
     #[serde(default = "d_orch")] pub orchestrator_model: String,
     #[serde(default = "d_spec")] pub specifier_model: String,
     #[serde(default = "d_exec")] pub executor_model: String,
+    #[serde(default = "d_decider")] pub decider_model: String,
     #[serde(default = "d_clone_model")] pub clone_model: String,
     #[serde(default)] pub clone_adapter: Option<String>,
     #[serde(default = "d_clone_url")] pub clone_url: String,
@@ -63,16 +65,15 @@ pub struct UserSettings {
 }
 fn d_prov() -> String { "openrouter".into() } fn d_orch() -> String { DEFAULT_ORCHESTRATOR_MODEL.into() }
 fn d_spec() -> String { DEFAULT_SPECIFIER_MODEL.into() } fn d_exec() -> String { DEFAULT_EXECUTOR_MODEL.into() }
-fn d_clone_model() -> String { DEFAULT_CLONE_MODEL.into() } fn d_clone_url() -> String { DEFAULT_CLONE_URL.into() }
-fn d_dim() -> usize { 256 } fn d_conf() -> f32 { DEFAULT_CONFIDENCE_THRESHOLD }
+fn d_decider() -> String { DEFAULT_DECIDER_MODEL.into() } fn d_clone_model() -> String { DEFAULT_CLONE_MODEL.into() }
+fn d_clone_url() -> String { DEFAULT_CLONE_URL.into() } fn d_dim() -> usize { 256 } fn d_conf() -> f32 { DEFAULT_CONFIDENCE_THRESHOLD }
 fn d_cb() -> usize { 5 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize { 50 }
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
-            provider: d_prov(), openrouter_api_key: None,
-            orchestrator_model: d_orch(), specifier_model: d_spec(), executor_model: d_exec(),
-            clone_model: d_clone_model(), clone_adapter: None, clone_url: d_clone_url(),
-            embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
+            provider: d_prov(), openrouter_api_key: None, orchestrator_model: d_orch(), specifier_model: d_spec(),
+            executor_model: d_exec(), decider_model: d_decider(), clone_model: d_clone_model(), clone_adapter: None,
+            clone_url: d_clone_url(), embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
             context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
             max_specifier_turns: d_turns(), max_executor_turns: d_turns(), clone_tune: Default::default(),
         }
@@ -142,7 +143,7 @@ pub struct MochiConfig {
     pub conversation_id: Option<String>, pub conversation_title: String, pub conversation_dir: PathBuf,
     pub executor_transcript_override: Option<PathBuf>, pub extra_allowed_paths: Vec<PathBuf>, pub sandbox_enabled: bool,
     pub rag_db_path: PathBuf, pub rag_index_path: PathBuf, pub training_jsonl_path: PathBuf,
-    pub orchestrator_model: String, pub specifier_model: String, pub executor_model: String,
+    pub orchestrator_model: String, pub specifier_model: String, pub executor_model: String, pub decider_model: String,
     pub clone_model: String, pub clone_adapter: Option<String>,
     pub openrouter_url: String, pub clone_url: String,
     pub confidence_threshold: f32, pub circuit_breaker_threshold: usize,
@@ -163,10 +164,9 @@ impl MochiConfig {
             rag_db_path: state_dir.join("rag.db"), rag_index_path: state_dir.join("rag.usearch"),
             training_jsonl_path: state_dir.join("clone_training.jsonl"),
             state_dir, persona_path: UserSettings::persona_file_path(), workspace_dir: root,
-            orchestrator_model: d_orch(), specifier_model: d_spec(), executor_model: d_exec(),
-            clone_model: d_clone_model(), clone_adapter: None,
-            openrouter_url: DEFAULT_OPENROUTER_URL.into(), clone_url: d_clone_url(),
-            confidence_threshold: DEFAULT_CONFIDENCE_THRESHOLD, circuit_breaker_threshold: 3,
+            orchestrator_model: d_orch(), specifier_model: d_spec(), executor_model: d_exec(), decider_model: d_decider(),
+            clone_model: d_clone_model(), clone_adapter: None, openrouter_url: DEFAULT_OPENROUTER_URL.into(), clone_url: d_clone_url(),
+            confidence_threshold: DEFAULT_CONFIDENCE_THRESHOLD, circuit_breaker_threshold: d_cb(),
             context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
             max_timeout_sec: 300, max_specifier_turns: d_turns(), max_executor_turns: d_turns(),
         }
@@ -174,10 +174,11 @@ impl MochiConfig {
 
     pub fn with_settings(mut self, settings: &UserSettings) -> Self {
         self.orchestrator_model = settings.orchestrator_model.clone(); self.specifier_model = settings.specifier_model.clone();
-        self.executor_model = settings.executor_model.clone(); self.clone_model = settings.clone_model.clone();
-        self.clone_adapter = settings.clone_adapter.clone(); self.clone_url = settings.clone_url.clone();
-        self.confidence_threshold = settings.confidence_threshold; self.circuit_breaker_threshold = settings.circuit_breaker_threshold;
-        self.context_budget_ratio = settings.context_budget_ratio; self.context_limit_override = settings.context_limit_override;
+        self.executor_model = settings.executor_model.clone(); self.decider_model = settings.decider_model.clone();
+        self.clone_model = settings.clone_model.clone(); self.clone_adapter = settings.clone_adapter.clone();
+        self.clone_url = settings.clone_url.clone(); self.confidence_threshold = settings.confidence_threshold;
+        self.circuit_breaker_threshold = settings.circuit_breaker_threshold; self.context_budget_ratio = settings.context_budget_ratio;
+        self.context_limit_override = settings.context_limit_override;
         self.max_specifier_turns = settings.max_specifier_turns.max(1); self.max_executor_turns = settings.max_executor_turns.max(1);
         self
     }
@@ -208,7 +209,7 @@ impl MochiConfig {
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_model_id(&self.orchestrator_model)?; validate_model_id(&self.specifier_model)?;
-        validate_model_id(&self.executor_model)?; validate_model_id(&self.clone_model)?;
+        validate_model_id(&self.executor_model)?; validate_model_id(&self.decider_model)?; validate_model_id(&self.clone_model)?;
         if !(0.0..=1.0).contains(&self.confidence_threshold) { return Err(ConfigError::Invalid("confidence_threshold must be between 0.0 and 1.0".into())); }
         if self.circuit_breaker_threshold == 0 || self.max_timeout_sec == 0 { return Err(ConfigError::Invalid("circuit_breaker_threshold and max_timeout_sec must be >= 1".into())); }
         Ok(())

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use crossterm::event::{KeyCode, KeyModifiers};
-use mochi::circuit::{Appeal, AppealResolution, ElaborationRequest, ElaborationResponse, SpecifierAdjudicator};
+use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use mochi::config::{MochiConfig, UserSettings};
 use mochi::llm::MockLlmClient;
 use mochi::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
@@ -24,9 +24,6 @@ struct NoopSpec;
 #[async_trait]
 impl SpecifierAdjudicator for NoopSpec {
     async fn adjudicate(&self, _: &Appeal) -> Result<AppealResolution> { unreachable!() }
-    async fn elaborate(&self, r: &ElaborationRequest) -> Result<ElaborationResponse> {
-        Ok(ElaborationResponse { clarification: r.question.clone() })
-    }
 }
 
 struct GrantConvApprover { store: SessionStore, pid: String, cid: String }

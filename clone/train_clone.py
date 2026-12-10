@@ -188,9 +188,20 @@ def run_continuous_dry(args: argparse.Namespace, cfg: dict) -> None:
     })
 
 
+def has_vision_records(records: list[dict]) -> bool:
+    for rec in records:
+        if rec.get("images"):
+            return True
+        for m in rec.get("messages", []):
+            if isinstance(m.get("content"), list):
+                return True
+    return False
+
+
 def train_cycle_mlx(args: argparse.Namespace, cfg: dict, records: list[dict], total_steps_done: int, ema_loss: float | None) -> tuple[int, float | None]:
     import mlx.core as mx  # type: ignore[import-not-found]
     from datasets import Dataset  # type: ignore[import-not-found]
+    import mlx_tune  # type: ignore[import-not-found]
     from mlx_tune import FastLanguageModel, SFTConfig, SFTTrainer  # type: ignore[import-not-found]
 
     cache_bytes = max(64, int(cfg["mlx_cache_mb"])) * 1024 * 1024
@@ -199,13 +210,13 @@ def train_cycle_mlx(args: argparse.Namespace, cfg: dict, records: list[dict], to
     if hasattr(mx, "clear_cache"):
         mx.clear_cache()
 
-    load_target = str(args.output_dir) if (args.output_dir / "adapters.safetensors").exists() else args.model
-    model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=load_target if load_target == args.model else args.model,
+    model_cls = getattr(mlx_tune, "FastVisionModel", FastLanguageModel) if has_vision_records(records) else FastLanguageModel
+    model, tokenizer = model_cls.from_pretrained(
+        model_name=args.model,
         max_seq_length=int(cfg["max_seq_length"]),
         load_in_4bit=True,
     )
-    model = FastLanguageModel.get_peft_model(
+    model = model_cls.get_peft_model(
         model,
         r=int(cfg["rank"]),
         target_modules=list(cfg["target_modules"]),

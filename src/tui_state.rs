@@ -22,7 +22,7 @@ impl PaneFocus {
 }
 
 #[derive(Debug, Clone)]
-pub struct PendingEscalation { pub kind: String, pub probe_name: String, pub request_id: String, pub question: String, pub contradiction: String }
+pub struct PendingEscalation { pub kind: String, pub probe_name: String, pub request_id: String, pub question: String, pub contradiction: String, pub cache_key: Option<String> }
 
 #[derive(Debug, Clone)]
 pub enum ChatUiAction {

@@ -97,6 +97,8 @@ pub trait SubjectiveEvaluator: Send + Sync {
 pub struct RequestOutcome {
     pub request_id: String, pub passed: bool, pub from_cache: bool,
     pub escalated: bool, pub confidence: Option<f32>, pub summary: String, pub raw_stdout: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

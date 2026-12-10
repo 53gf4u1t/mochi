@@ -1,27 +1,28 @@
 use crate::clone_data::record_escalation_verdict;
 use crate::embedder::Embedder;
+use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::{JudgeOutcome, SubjectiveEvaluator};
 use crate::prompts::extract_json_value;
 use crate::rag::{RagStore, SimilarExample};
+use crate::tools::verdict_decider_tools;
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 #[async_trait]
 pub trait CloneBackend: Send + Sync {
     async fn predict(&self, system_prompt: &str, user_prompt: &str) -> Result<String>;
+    async fn predict_multimodal(&self, system_prompt: &str, user_prompt: &str, _image_urls: &[String]) -> Result<String> {
+        self.predict(system_prompt, user_prompt).await
+    }
 }
 
-pub struct OptiqCloneClient {
-    http: Client,
-    endpoint: String,
-    model: String,
-    adapter: Option<String>,
-}
+pub struct OptiqCloneClient { http: Client, endpoint: String, model: String, adapter: Option<String> }
 
 impl OptiqCloneClient {
     pub fn new(endpoint: impl Into<String>, model: impl Into<String>, adapter: Option<String>) -> Self {
@@ -31,54 +32,36 @@ impl OptiqCloneClient {
 
 #[derive(Serialize)]
 struct CloneChatReq<'a> {
-    model: &'a str,
-    messages: Vec<CloneMsg<'a>>,
-    temperature: f32,
-    max_tokens: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    adapter: Option<&'a str>,
+    model: &'a str, messages: Vec<Value>, temperature: f32, max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")] adapter: Option<&'a str>,
 }
-#[derive(Serialize)]
-struct CloneMsg<'a> { role: &'a str, content: &'a str }
-#[derive(Deserialize)]
-struct CloneChatResp { choices: Vec<CloneChoice> }
-#[derive(Deserialize)]
-struct CloneChoice { message: CloneMessage }
-#[derive(Deserialize)]
-struct CloneMessage { content: String }
+#[derive(Deserialize)] struct CloneChatResp { choices: Vec<CloneChoice> }
+#[derive(Deserialize)] struct CloneChoice { message: CloneMessage }
+#[derive(Deserialize)] struct CloneMessage { content: String }
 
 #[async_trait]
 impl CloneBackend for OptiqCloneClient {
     async fn predict(&self, system_prompt: &str, user_prompt: &str) -> Result<String> {
+        self.predict_multimodal(system_prompt, user_prompt, &[]).await
+    }
+
+    async fn predict_multimodal(&self, system_prompt: &str, user_prompt: &str, image_urls: &[String]) -> Result<String> {
+        let user_content = if image_urls.is_empty() {
+            Value::String(user_prompt.to_string())
+        } else {
+            let mut parts = vec![json!({"type": "text", "text": user_prompt})];
+            for url in image_urls { parts.push(json!({"type": "image_url", "image_url": {"url": url}})); }
+            Value::Array(parts)
+        };
         let req = CloneChatReq {
             model: &self.model,
-            messages: vec![
-                CloneMsg { role: "system", content: system_prompt },
-                CloneMsg { role: "user", content: user_prompt },
-            ],
-            temperature: 0.1,
-            max_tokens: 1024,
-            adapter: self.adapter.as_deref(),
+            messages: vec![json!({"role": "system", "content": system_prompt}), json!({"role": "user", "content": user_content})],
+            temperature: 0.1, max_tokens: 1024, adapter: self.adapter.as_deref(),
         };
-        let resp = self
-            .http
-            .post(&self.endpoint)
-            .json(&req)
-            .send()
-            .await
-            .with_context(|| format!("connect to clone server at {}", self.endpoint))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("clone server returned {status}: {body}"));
-        }
+        let resp = self.http.post(&self.endpoint).json(&req).send().await.with_context(|| format!("connect to clone server at {}", self.endpoint))?;
+        if !resp.status().is_success() { return Err(anyhow!("clone server returned {}: {}", resp.status(), resp.text().await.unwrap_or_default())); }
         let parsed: CloneChatResp = resp.json().await?;
-        parsed
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message.content)
-            .ok_or_else(|| anyhow!("clone server returned no choices"))
+        parsed.choices.into_iter().next().map(|c| c.message.content).ok_or_else(|| anyhow!("clone server returned no choices"))
     }
 }
 
@@ -95,27 +78,31 @@ struct CloneVerdictJson { passed: bool, reasoning: String }
 struct RagInner<E: Embedder> { store: RagStore, embedder: E }
 
 pub struct CloneJudge<E: Embedder, B: CloneBackend> {
-    rag: Mutex<RagInner<E>>,
-    backend: B,
-    persona: String,
-    confidence_threshold: f32,
+    rag: Mutex<RagInner<E>>, backend: B, persona: String,
+    confidence_threshold: f32, decider: Option<(Arc<dyn LlmClient>, String)>,
 }
 
 impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
     pub fn new(store: RagStore, embedder: E, backend: B, persona: impl Into<String>, confidence_threshold: f32) -> Self {
-        Self { rag: Mutex::new(RagInner { store, embedder }), backend, persona: persona.into(), confidence_threshold }
+        Self { rag: Mutex::new(RagInner { store, embedder }), backend, persona: persona.into(), confidence_threshold, decider: None }
+    }
+    pub fn with_decider(mut self, llm: Arc<dyn LlmClient>, model: impl Into<String>) -> Self { self.decider = Some((llm, model.into())); self }
+    async fn classify(&self, rubric: &str, raw: &str) -> (bool, String) {
+        if let Some((llm, model)) = &self.decider && let Ok(res) = decide_verdict(llm.as_ref(), model, rubric, raw, "clone").await { return res; }
+        parse_clone_verdict(raw)
     }
 
     pub async fn judge(&self, rubric: &str, context: &str, adapter_output: &Value, high_stake: bool) -> Result<ConfidenceDecision> {
+        let images = extract_image_urls(adapter_output);
         let user = format!("Rubric: {rubric}\nContext: {context}\nAdapter Output: {adapter_output}");
-        // Low-stake: skip RAG confidence computation completely and trust the Clone's guess directly.
+        // Low-stake: skip RAG confidence computation completely and trust the Clone directly.
         if !high_stake {
             let system = format!(
-                "You are the user's taste Clone judging a deliverable. Inside <think>...</think> predict the user's reasoning first, then respond with JSON {{\"passed\": bool, \"reasoning\": string}}.\nPersona:\n{}",
+                "You are the user's taste Clone judging a deliverable. Inside <think>...</think> predict the user's reasoning first, then give the user's honest PASS/FAIL verdict and why.\nPersona:\n{}",
                 self.persona
             );
-            let raw = self.backend.predict(&system, &user).await?;
-            let (passed, reasoning) = parse_clone_verdict(&raw);
+            let raw = self.backend.predict_multimodal(&system, &user, &images).await?;
+            let (passed, reasoning) = self.classify(rubric, &raw).await;
             return Ok(ConfidenceDecision::LowStakeVerdict { passed, reasoning });
         }
 
@@ -125,41 +112,32 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
             let inner = self.rag.lock().await;
             inner.store.confidence_score(&inner.embedder, &query, 3)?
         };
-        let few_shot = format_rag_few_shot(&nearest);
         let system = format!(
-            "You are the user's taste Clone judging a deliverable. Inside <think>...</think> predict the user's reasoning first, then respond with JSON {{\"passed\": bool, \"reasoning\": string}}.\nPersona:\n{}{}",
-            self.persona, few_shot
+            "You are the user's taste Clone judging a deliverable. Inside <think>...</think> predict the user's reasoning first, then give the user's honest PASS/FAIL verdict and why.\nPersona:\n{}{}",
+            self.persona, format_rag_few_shot(&nearest)
         );
-
         if confidence < self.confidence_threshold {
-            let clone_guess = match self.backend.predict(&system, &user).await {
+            let clone_guess = match self.backend.predict_multimodal(&system, &user, &images).await {
                 Ok(raw) if !raw.trim().is_empty() => {
-                    let (p, r) = parse_clone_verdict(&raw);
+                    let (p, r) = self.classify(rubric, &raw).await;
                     Some(format!("{}: {r}", if p { "PASS" } else { "FAIL" }))
                 }
                 _ => None,
             };
             return Ok(ConfidenceDecision::EscalateToUser {
-                question: format!(
-                    "Unseen/uncertain high-stake taste check (RAG confidence {:.2} < {:.2}): {}. Verdict & reasoning?",
-                    confidence, self.confidence_threshold, rubric
-                ),
-                confidence,
-                nearest,
-                clone_guess,
+                question: format!("Unseen/uncertain high-stake taste check (RAG confidence {:.2} < {:.2}): {}. Verdict & reasoning?", confidence, self.confidence_threshold, rubric),
+                confidence, nearest, clone_guess,
             });
         }
 
-        let raw = self.backend.predict(&system, &user).await?;
+        let raw = self.backend.predict_multimodal(&system, &user, &images).await?;
         if raw.trim().is_empty() {
             return Ok(ConfidenceDecision::EscalateToUser {
                 question: format!("Clone returned empty verdict on high-stake check (RAG confidence {:.2}): {}. Verdict & reasoning?", confidence, rubric),
-                confidence,
-                nearest,
-                clone_guess: None,
+                confidence, nearest, clone_guess: None,
             });
         }
-        let (passed, reasoning) = parse_clone_verdict(&raw);
+        let (passed, reasoning) = self.classify(rubric, &raw).await;
         Ok(ConfidenceDecision::TrustedVerdict { passed, reasoning, confidence, nearest })
     }
 
@@ -188,20 +166,69 @@ impl<E: Embedder + 'static, B: CloneBackend + 'static> SubjectiveEvaluator for C
     }
 }
 
-fn format_rag_few_shot(nearest: &[SimilarExample]) -> String {
-    let relevant: Vec<&SimilarExample> = nearest.iter().filter(|h| h.similarity >= 0.50).take(3).collect();
-    if relevant.is_empty() { return String::new(); }
-    let mut out = String::from("\nVerified User Precedents:\n");
-    for h in relevant {
-        out.push_str(&format!("- (sim {:.2}) \"{}\" => {} ({})\n", h.similarity, h.example.prompt, h.example.verdict, h.example.reasoning));
+/// Calls the configured fast decider LLM to classify any natural Clone or User judge response into PASS/FAIL.
+pub async fn decide_verdict(llm: &dyn LlmClient, model: &str, rubric: &str, response_text: &str, respondent: &str) -> Result<(bool, String)> {
+    let tools = verdict_decider_tools();
+    let input = [ResponseItem::user(format!("Rubric: {rubric}\nRespondent ({respondent}) reply:\n{response_text}"))];
+    let resp = llm.respond(
+        ResponseRequest::new(model, &input)
+            .with_instructions("Classify whether the respondent's reply approves (PASS) or rejects/requests changes (FAIL) for the rubric. Call `decide_verdict`.")
+            .with_tools(&tools, ToolChoice::Named("decide_verdict".into()))
+            .with_max_output_tokens(256),
+    ).await?;
+    let text = resp.output_text();
+    let raw = resp.function_calls().first().map(|(_, _, a)| *a).unwrap_or(&text);
+    Ok(parse_clone_verdict(raw))
+}
+
+/// Extracts `data:image/...` URIs and existing local image file paths (encoded as base64 data URIs) from Adapter output JSON.
+pub fn extract_image_urls(val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_images(val, &mut out);
+    out
+}
+
+fn collect_images(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => {
+            if s.starts_with("data:image/") { out.push(s.clone()); return; }
+            let p = Path::new(s);
+            let mime = match p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+                Some("png") => Some("image/png"), Some("jpg" | "jpeg") => Some("image/jpeg"),
+                Some("webp") => Some("image/webp"), Some("gif") => Some("image/gif"), _ => None,
+            };
+            if let Some(m) = mime && p.is_file() && let Ok(bytes) = std::fs::read(p) {
+                out.push(format!("data:{m};base64,{}", encode_base64(&bytes)));
+            }
+        }
+        Value::Array(arr) => for item in arr { collect_images(item, out); },
+        Value::Object(map) => for v in map.values() { collect_images(v, out); },
+        _ => {}
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for c in input.chunks(3) {
+        let n = ((c[0] as u32) << 16) | ((*c.get(1).unwrap_or(&0) as u32) << 8) | (*c.get(2).unwrap_or(&0) as u32);
+        out.push(T[((n >> 18) & 63) as usize] as char); out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
     }
     out
 }
 
+fn format_rag_few_shot(nearest: &[SimilarExample]) -> String {
+    let relevant: Vec<&SimilarExample> = nearest.iter().filter(|h| h.similarity >= 0.50).take(3).collect();
+    if relevant.is_empty() { return String::new(); }
+    let mut out = String::from("\nVerified User Precedents:\n");
+    for h in relevant { out.push_str(&format!("- (sim {:.2}) \"{}\" => {} ({})\n", h.similarity, h.example.prompt, h.example.verdict, h.example.reasoning)); }
+    out
+}
+
 pub fn parse_clone_verdict(raw: &str) -> (bool, String) {
-    if let Ok(val) = extract_json_value(raw)
-        && let Ok(parsed) = serde_json::from_value::<CloneVerdictJson>(val)
-    {
+    if let Ok(val) = extract_json_value(raw) && let Ok(parsed) = serde_json::from_value::<CloneVerdictJson>(val) {
         return (parsed.passed, parsed.reasoning);
     }
     let upper = raw.trim().to_uppercase();

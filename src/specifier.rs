@@ -1,4 +1,4 @@
-use crate::circuit::{Appeal, AppealResolution, ElaborationRequest, ElaborationResponse, SpecifierAdjudicator};
+use crate::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use crate::config::{MochiConfig, load_persona, validate_model_id};
 use crate::freehand::{FreehandDriver, normalize_tool_calls};
 use crate::ledger::{LivingLedger, format_probe_inventory};
@@ -194,8 +194,8 @@ impl SpecifierSession {
                             return Ok(AppealResolution::EscalateToUser { question: question.unwrap_or_else(|| format!("Resolve contradiction in '{}/{}'", appeal.probe_name, appeal.request_id)), contradiction: contradiction.unwrap_or_else(|| appeal.logical_proof.clone()) });
                         }
                         _ => {
-                            self.transcript.push(ResponseItem::function_call_output(call_id, "Appeal rejected; guidance sent to Executor."))?;
-                            return Ok(AppealResolution::RejectedBySpecifier { guidance: guidance.unwrap_or_else(|| "Probe is valid; fix implementation.".into()) });
+                            self.transcript.push(ResponseItem::function_call_output(call_id, "Demand elaboration / guidance sent to Executor."))?;
+                            return Ok(AppealResolution::DemandElaboration { guidance: guidance.unwrap_or_else(|| "Probe is valid; elaborate logically or fix implementation.".into()) });
                         }
                     },
                     Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; }
@@ -204,14 +204,6 @@ impl SpecifierSession {
             }
         }
         Err(anyhow!("Specifier exceeded max steps while adjudicating appeal for '{}/{}'", appeal.probe_name, appeal.request_id))
-    }
-
-    pub async fn elaborate(&mut self, req: &ElaborationRequest) -> Result<ElaborationResponse> {
-        let sid = self.session_id();
-        self.transcript.push(ResponseItem::user(format!("Executor requests clarification for Probe '{}/{}': {}\nAnswer concisely in plain text.", req.probe_name, req.request_id, req.question)))?;
-        let resp = self.llm.respond(ResponseRequest::new(&self.config.specifier_model, self.transcript.input_items()).with_instructions(self.transcript.instructions()).with_max_output_tokens(1024).with_session_id(&sid)).await?;
-        self.transcript.extend(resp.output.clone())?;
-        Ok(ElaborationResponse { clarification: resp.output_text().trim().to_string() })
     }
 }
 
@@ -243,5 +235,4 @@ impl Specifier {
 #[async_trait]
 impl SpecifierAdjudicator for Specifier {
     async fn adjudicate(&self, appeal: &Appeal) -> Result<AppealResolution> { self.session.lock().await.adjudicate_appeal(appeal).await }
-    async fn elaborate(&self, req: &ElaborationRequest) -> Result<ElaborationResponse> { self.session.lock().await.elaborate(req).await }
 }

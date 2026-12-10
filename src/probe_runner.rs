@@ -105,7 +105,7 @@ impl ProbeRunner {
                 adapter_alive = false;
                 outcomes.push(RequestOutcome {
                     request_id: format!("{}__cleanup", req.id), passed: false, from_cache: false,
-                    escalated: false, confidence: None, summary: msg, raw_stdout: String::new(),
+                    escalated: false, confidence: None, summary: msg, raw_stdout: String::new(), cache_key: None,
                 });
                 break;
             }
@@ -136,7 +136,7 @@ impl ProbeRunner {
         if let Some(hit) = self.cache.get(&key_hash)? {
             return Ok(RequestOutcome {
                 request_id: req.id.clone(), passed: hit.passed, from_cache: true, escalated: false,
-                confidence: hit.judge_confidence, summary: hit.summary, raw_stdout: stdout_line,
+                confidence: hit.judge_confidence, summary: hit.summary, raw_stdout: stdout_line, cache_key: Some(key_hash),
             });
         }
         let (passed, escalated, confidence, summary) = if !resp.ok {
@@ -156,16 +156,16 @@ impl ProbeRunner {
             }
         };
         if !escalated {
-            self.cache.put(&CacheEntry { key_hash, passed, summary: summary.clone(), judge_confidence: confidence, cached_at_unix: now_unix_secs() })?;
+            self.cache.put(&CacheEntry { key_hash: key_hash.clone(), passed, summary: summary.clone(), judge_confidence: confidence, cached_at_unix: now_unix_secs() })?;
         }
-        Ok(RequestOutcome { request_id: req.id.clone(), passed, from_cache: false, escalated, confidence, summary, raw_stdout: stdout_line })
+        Ok(RequestOutcome { request_id: req.id.clone(), passed, from_cache: false, escalated, confidence, summary, raw_stdout: stdout_line, cache_key: Some(key_hash) })
     }
 }
 
 async fn fail_outcome(id: &str, err: &str, stderr_buf: &Arc<Mutex<String>>) -> RequestOutcome {
     let tail = stderr_buf.lock().await.trim().to_string();
     let detail = if tail.is_empty() { format!("adapter transport/timeout failure: {err}") } else { format!("adapter transport/timeout failure: {err} | stderr: {tail}") };
-    RequestOutcome { request_id: id.to_string(), passed: false, from_cache: false, escalated: false, confidence: None, summary: detail, raw_stdout: String::new() }
+    RequestOutcome { request_id: id.to_string(), passed: false, from_cache: false, escalated: false, confidence: None, summary: detail, raw_stdout: String::new(), cache_key: None }
 }
 
 async fn run_cleanup(stdin: &mut ChildStdin, lines: &mut Lines<BufReader<ChildStdout>>, req_id: &str, cleanup: &CleanupCommand, timeout_ms: u64) -> std::result::Result<(), String> {
