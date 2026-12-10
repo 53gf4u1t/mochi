@@ -79,7 +79,15 @@ mochi clone dataset
 mochi clone train --dry-run
 mochi clone serve
 
-# Edit PERSONA.md, check connectivity, run Rust (.rs) or JSON Probes, or run parallel worktree Executors
+# Drive any workflow statefully from CLI (full TUI parity, JSON-ready)
+mochi ask "Build a clean CLI habit tracker" [--wait] [--json]
+mochi answer "1" --note "Zero nested menus keeps daily check-ins effortless" [--wait]
+mochi status [--json]
+mochi probes [--json]
+mochi resolve "PASS — clean rhythm" --note "Spacing breathes well" [--wait]
+mochi theme [show | path | reset]
+
+# Edit PERSONA.md, check connectivity, run compiled Rust (.rs) Probes, or run parallel worktree Executors
 mochi persona guide
 mochi smoke
 mochi probe --spec my_probe.rs
@@ -98,14 +106,14 @@ mochi uninstall --all --yes
 
 Items planned for later (contributions welcome):
 
-- [ ] **Polish TUI:** Improve layout ergonomics, scrolling, markdown/option rendering, interactive selection widgets for `AskQuestion`, and status feedback.
+- [x] **Polish TUI:** Catppuccin Mocha hybrid TUI (`1 Chat` Zen Stream, `2 Probes` LivingLedger & Worktrees, `3 Clone` Braille QLoRA Loss Lab, `4 Settings` & inline `PERSONA.md`, floating `/` Command Palette, Judge Escalation modal, customizable `theme.json`, zero F-keys / zero `Ctrl+` shortcuts, safe `q×2` quit, and signature bottom keycap bar).
 - [ ] **Additional TUI Themes:** Add more built-in color theme presets (e.g., Catppuccin Latte/Macchiato, Tokyo Night, Gruvbox, Rose Pine, Nord) on top of the customizable theme engine (Catppuccin Mocha default).
 - [ ] **Prebuilt Releases & `mochi update`:** Add GitHub Actions release builds (macOS arm64/x86_64, Linux) so `install.sh` can fetch prebuilt binaries instead of compiling from source, and implement version checking + self-updating in `mochi update`.
-- [x] **Polish Setup Wizard:** Interactive 5-step timeline wizard (`mochi setup` & `F2`) with banner, live searchable OpenRouter model picker, Clone fine-tuning preset selector, Decider mode toggle (`Decision API` / `LLM`), and animated runtime verification.
+- [x] **Polish Setup Wizard:** Interactive 5-step timeline wizard (`mochi setup` & `/` Command Palette) with banner, live searchable OpenRouter model picker, Clone fine-tuning preset selector, Decider mode toggle (`Decision API` / `LLM`), and animated runtime verification.
 - [ ] **Add Additional LLM Providers:** Support additional LLM providers (Anthropic, OpenAI, local OpenAI-compatible/Ollama endpoints) alongside OpenRouter.
 - [ ] **Cross-Platform Local Clone Runtime:** Add non-Apple-Silicon Clone serving/fine-tuning backends (e.g., CUDA / `llama.cpp`) alongside the Apple Silicon MLX (`mlx-optiq` / `mlx-tune`) runtime, plus optional managed background daemon lifecycle.
 - [x] **Auto-Archive Cold Conversations (`.tar.zst`):** On startup and periodically in the background, compress conversation folders untouched for >7 days into verified high-ratio `.tar.zst` archives (`zstd` level 19 with ~1 GB/s instant decompression), and transparently decompress on demand when resumed/switched.
-- [ ] **Read-Only Factual Q&A Subagent for Orchestrator (`/btw`-style):** Allow Orchestrator to launch a lightweight read-only subagent when the user asks implementation questions (e.g., *"what database are you using?"*), returning plain non-jargon answers from actual project state without giving Orchestrator code-editing tools.
+- [x] **Read-Only Factual Q&A Subagent for Orchestrator (`ask_project_fact`):** Strictly read-only native Rust subagent (`list_files`, `search_text`, `read_file_slice`; zero bash/write tools) invoked by Orchestrator for multi-turn back-and-forth jargon stripping so implementation answers reach the user in plain human language.
 
 ## Contributing
 
