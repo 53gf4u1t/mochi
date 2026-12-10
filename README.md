@@ -10,42 +10,53 @@
    - Detached from writing code, so conversations stay high-level and free of code jargon.
    - Uses only the structured `AskQuestion` tool: multiple-choice or checkboxes + custom response + an optional **Note Box** (`Ctrl+N`) where you can explain *why* you want something or share edge-case thinking.
    - Never stops at vague phrases (*"clean and minimal"*, *"not like Notion"*): digs into *why*, explores how you think, states concrete trade-offs instead of free lunches, and reads your editable [`persona.md`](~/.config/mochi/persona.md) for standing rules.
+   - Standard OS paths resolved via `directories`: isolated hierarchy **Project -> Conversations -> Sub-conversations** (`<app_data>/projects/<project_id>/conversations/<conv_id>/`) containing `orchestrator.jsonl`, `ledger.json`, `scratchpad/`, `assets/`, `probes/`, `spec_cache/`, `worktrees/`, and `subconversations/{specifier.jsonl, executors/*.jsonl}` alongside project-level `scratchpad/`.
 
 2. **User Clone & Hybrid RAG Confidence Gate (Core Loop)**
    - **Your 1st-Person Taste Proxy:** Powered locally by `mlx-community/Qwen3.5-2B-OptiQ-4bit` (`mlx-optiq` / `mlx-tune`), the **User Clone** sits inside **both** main loops:
      - **In Orchestrator:** Given a newly drafted question, the Clone predicts your probable 1st-person answer (thinking first in `<think>...</think>`) so the Orchestrator can tailor options and recalled preferences into your comfort zone before asking you to confirm. Clone predictions are never treated as ground truth.
-     - **In Judge:** Subjective Probe Requests query a fresh stateless Clone instance and check confidence via hybrid search (**dense `Qwen3-Embedding-0.6B-Q8_0` 256-dim `USearch` HNSW `I8` `mmap` + SQLite `FTS5` BM25 fused via RRF**) over your global cross-project decision history (`~/.local/share/mochi/rag.db`). Low-confidence **high-stake** checks escalate to you for your Verdict + Reasoning; low-confidence minor details pass without interrupting you.
-   - **Causal-Chain Fine-Tuning:** Every Q&A turn (predicting your Note Box thinking before your chosen answer), high-stake Judge escalation verdict, and Specifier contradiction resolution is appended to `~/.local/share/mochi/clone_training.jsonl` and indexed into the global RAG store.
+     - **In Judge:** Subjective Probe Requests query a fresh stateless Clone instance and check confidence via hybrid search (**dense `Qwen3-Embedding-0.6B-Q8_0` 256-dim `USearch` HNSW `I8` `mmap` + SQLite `FTS5` BM25 fused via RRF**) over your global cross-project decision history (`rag.db`). Low-confidence **high-stake** checks escalate to you for your Verdict + Reasoning; low-confidence minor details pass without interrupting you.
+   - **Causal-Chain Fine-Tuning:** Every Q&A turn (predicting your Note Box thinking before your chosen answer), high-stake Judge escalation verdict, and Specifier contradiction resolution is appended to global `clone_training.jsonl` and indexed into the global RAG store.
 
 3. **System → Freehand Specifier & Compiled Rust Probes**
-   - Each Orchestrator-User Q&A turn is summarized into one message sent asynchronously to a Freehand Specifier session (`.mochi/specifier_transcript.jsonl`), keeping Orchestrator interactive.
-   - Specifier uses `bash` / `bash_batch` to inspect your repository and write read-only **Rust Probe modules** (`.mochi/probes/<name>.rs`) supporting `--describe` and `--check <request_id>` assertions compiled via `rustc` and cached by `blake3`.
+   - Each Orchestrator-User Q&A turn is summarized into one message sent asynchronously to a Freehand Specifier session (`subconversations/specifier.jsonl`), keeping Orchestrator interactive.
+   - Specifier uses OS-sandboxed `bash` / `bash_batch` (`procage`: Seatbelt on macOS, Landlock/seccomp/namespaces on Linux) restricted to the Project root, Project data dir (scratchpads/assets), and `/tmp`, with interactive user prompts (`[y]` once / `[c]` conversation / `[p]` project / `[N]` deny) for outside paths, to inspect your repository and write read-only **Rust Probe modules** (`probes/<name>.rs`) supporting `--describe` and `--check <request_id>` assertions compiled via `rustc` and cached by `blake3`.
 
 4. **Parallel `git worktree` Executors, Adapters & Circuit Breaker**
-   - Independent Probes dispatch parallel Freehand Executors inside isolated **`git worktree`s**, building deliverables and 1-to-1 `stdio` **Adapters** (`request`, intermediate `cleanup`, mandatory `finalize`) with `.spec_cache/` `blake3` caching before cleanly merging branches back.
+   - Independent Probes dispatch parallel Freehand Executors inside isolated **`git worktree`s**, building deliverables and 1-to-1 `stdio` **Adapters** (`request`, intermediate `cleanup`, mandatory `finalize`) with `blake3` caching before cleanly merging branches back and persisting per-thread transcripts in `subconversations/executors/<probe>.jsonl`.
    - After repeated consecutive failures on a Probe request, the Circuit Breaker stops brute-force retries and accepts a logical **Appeal** (`ProbeFixed`, `EscalateToUser`, or `RejectedBySpecifier`).
 
 ## Quickstart
 
-Requires **Rust 1.85+** (edition 2024), an [OpenRouter](https://openrouter.ai/) API key, and [`uv`](https://docs.astral.sh/uv/) for your local Clone runtime (`clone/`). Any OpenRouter model ID is supported (free defaults are pre-configured).
+Requires **Rust 1.99+** (edition 2024), an [OpenRouter](https://openrouter.ai/) API key, and [`uv`](https://docs.astral.sh/uv/) for your local Clone runtime (`clone/`). Any OpenRouter model ID is supported (free defaults are pre-configured).
 
 ```bash
 # Build release binary
 cargo build --release
 
-# Configure your OpenRouter API key (saved 0600 in ~/.config/mochi/config.json)
+# Configure your OpenRouter API key (saved 0600 in OS config dir)
 mochi setup
 
 # Optionally set any OpenRouter models or local Clone model
 mochi config set --orchestrator-model anthropic/claude-sonnet-4 --clone-model mlx-community/Qwen3.5-2B-OptiQ-4bit
 
-# Launch the 3-pane TUI (Ctrl+N: Note Box, F2: setup, F3: persona editor, /spec, /run)
-mochi
+# Launch the 3-pane TUI (Ctrl+N: Note Box, F2: setup, F3: persona, /chats /new /switch /attach /allow /spec /run)
+mochi              # continues active conversation (or use -c / --resume <id|title> / --new)
 ```
 
 ## CLI Reference
 
 ```bash
+# Project -> Conversation isolation & sandbox permissions
+mochi project show
+mochi chat list
+mochi chat new --title "Auth redesign"
+mochi chat switch "Auth redesign"
+mochi chat rename "Auth redesign" "Auth v2"
+mochi chat attach ./mockup.png
+mochi chat allow /path/to/shared-docs --project
+mochi chat delete "Auth v2"
+
 # Manage & train your User Clone (Apple Silicon MLX + optiq serve)
 mochi clone status
 mochi clone dataset
@@ -56,7 +67,7 @@ mochi clone serve
 # Edit persona.md, check connectivity, run Rust (.rs) or JSON Probes, or run parallel worktree Executors
 mochi persona guide
 mochi smoke
-mochi probe --spec .mochi/probes/my_probe.rs
+mochi probe --spec my_probe.rs
 mochi run --spec probe_a.rs --spec probe_b.rs --parallel --task "Implement adapters and pass all probes"
 
 # Query or compact the global cross-project RAG store

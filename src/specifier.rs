@@ -5,10 +5,12 @@ use crate::llm::{ChatMessage, LlmClient, ResourceMeter};
 use crate::probe::ProbeSpec;
 use crate::prompts::{
     extract_json_value, specifier_adjudicate_prompt, specifier_generate_prompt,
-    specifier_system_prompt,
+    specifier_system_prompt_with_paths,
 };
 use crate::rust_probe::discover_probes_in_dir;
-use crate::shell::{BashBatchCmd, default_cmd_timeout, run_bash, run_bash_batch};
+use crate::sandbox::{PermissionApprover, SandboxPolicy};
+use crate::session::SessionStore;
+use crate::shell::{BashBatchCmd, default_cmd_timeout, run_bash_batch_sandboxed, run_bash_sandboxed};
 use crate::transcript::Transcript;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -43,18 +45,39 @@ pub struct SpecifierSession {
     meter: ResourceMeter,
     context_limit: usize,
     compaction_ratio: f32,
+    policy: SandboxPolicy,
+    approver: Option<Arc<dyn PermissionApprover>>,
 }
 
 impl SpecifierSession {
     pub fn new(config: MochiConfig, llm: Arc<dyn LlmClient>) -> Result<Self> {
         validate_model_id(&config.specifier_model)?;
         let persona = load_persona(&config.persona_path);
+        for d in [config.probes_dir(), config.project_scratchpad_dir(), config.conv_scratchpad_dir(), config.conv_assets_dir()] {
+            let _ = std::fs::create_dir_all(d);
+        }
         let probes_dir = config.probes_dir();
-        let sys = specifier_system_prompt(&persona, &probes_dir.display().to_string());
-        let transcript = Transcript::new(sys, Some(config.specifier_transcript_path()))?;
+        let spec_tpath = config.specifier_transcript_path();
+        let sys = specifier_system_prompt_with_paths(
+            &persona, &probes_dir.display().to_string(), &spec_tpath.display().to_string(),
+            &config.project_scratchpad_dir().display().to_string(), &config.conv_scratchpad_dir().display().to_string(),
+            &config.conv_assets_dir().display().to_string(),
+        );
+        let transcript = Transcript::load_or_new(sys, Some(spec_tpath))?;
+        if let Some(pid) = &config.project_id && let Some(cid) = &config.conversation_id
+            && let Some(store) = SessionStore::from_project_data_dir(&config.project_data_dir)
+        {
+            let _ = store.register_subconversation(pid, cid, "specifier", "specifier", "subconversations/specifier.jsonl");
+        }
         let mut meter = ResourceMeter::new(config.max_executor_turns, 1_000_000);
         meter.context_tokens = transcript.estimated_tokens();
-        Ok(Self { config, llm, transcript, meter, context_limit: 1_000_000, compaction_ratio: 0.75 })
+        let policy = SandboxPolicy::from_config(&config);
+        Ok(Self { config, llm, transcript, meter, context_limit: 1_000_000, compaction_ratio: 0.75, policy, approver: None })
+    }
+
+    pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self {
+        self.approver = Some(approver);
+        self
     }
 
     pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self {
@@ -88,8 +111,8 @@ impl SpecifierSession {
                     compaction_demanded = true;
                     self.meter.context_tokens = self.transcript.estimated_tokens();
                     self.transcript.push(ChatMessage::user(format!(
-                        "MANDATORY COMPACTION: Prune verbose lines in `.mochi/specifier_transcript.jsonl` via `bash` now.\n{}",
-                        self.meter.format()
+                        "MANDATORY COMPACTION: Prune verbose lines in `{}` via `bash` now.\n{}",
+                        self.config.specifier_transcript_path().display(), self.meter.format()
                     )))?;
                 }
             } else { compaction_demanded = false; }
@@ -112,7 +135,7 @@ impl SpecifierSession {
 
             let feedback = match action {
                 SpecifierAction::Bash { command, timeout_sec } => {
-                    let r = run_bash(&self.config.workspace_dir, &command, timeout_sec, self.config.max_timeout_sec).await?;
+                    let r = run_bash_sandboxed(&self.config.workspace_dir, &command, timeout_sec, self.config.max_timeout_sec, &self.policy, self.approver.as_deref()).await?;
                     on_event(SpecifierEvent::BashExecuted { command: r.command.clone(), exit_code: r.exit_code, timed_out: r.timed_out });
                     let mut out = r.format_compact();
                     if let Ok(Some(st)) = self.transcript.sync_from_disk() {
@@ -123,7 +146,7 @@ impl SpecifierSession {
                     out
                 }
                 SpecifierAction::BashBatch { commands } => {
-                    let rs = run_bash_batch(&self.config.workspace_dir, &commands, self.config.max_timeout_sec).await?;
+                    let rs = run_bash_batch_sandboxed(&self.config.workspace_dir, &commands, self.config.max_timeout_sec, &self.policy, self.approver.clone()).await?;
                     let mut out = format!("BATCH ({} cmds)", rs.len());
                     for (i, r) in rs.into_iter().enumerate() {
                         on_event(SpecifierEvent::BashExecuted { command: r.command.clone(), exit_code: r.exit_code, timed_out: r.timed_out });

@@ -9,10 +9,13 @@ Mochi uses a small, flat module layout so individual components stay focused and
 ```text
 mochi/
 ├── src/
-│   ├── config.rs         # Persistent UserSettings & per-workspace MochiConfig
+│   ├── config.rs         # Standard OS dirs (`directories`), UserSettings & MochiConfig
+│   ├── session.rs        # Project metadata, scratchpad/asset paths & atomic store
+│   ├── session_conv.rs   # Conversation & sub-conversation CRUD & cascade delete
+│   ├── session_cli.rs    # `mochi chat` / `mochi project` CLI & TUI slash-command bridge
 │   ├── prompts.rs        # System prompts & structured JSON extraction
 │   ├── orchestrator.rs   # Clarifying loop, Clone prediction & refinement, LivingLedger updates
-│   ├── specifier.rs      # Probe generation, elaboration, and Appeal adjudication
+│   ├── specifier.rs      # Freehand Specifier, Rust Probe creation & Appeal adjudication
 │   ├── ledger.rs         # LivingLedger state serialization
 │   ├── probe.rs          # ProbeSpec / Adapter JSON types & deterministic checks
 │   ├── rust_probe.rs     # Compiled Rust Probe compiler/loader (blake3 cached) & adapter lookup
@@ -24,23 +27,26 @@ mochi/
 │   ├── rag.rs            # Two-tier LSM-HNSW + FTS5 BM25/RRF hybrid store & SQLite WAL
 │   ├── clone_data.rs     # Causal-chain <think> SFT dataset builder across Q&A & escalations
 │   ├── clone.rs          # Confidence-gated subjective Judge & Clone HTTP client
-│   ├── shell.rs          # Bounded bash / bash_batch & Probe integrity hashes
+│   ├── sandbox.rs        # SandboxPolicy, outside-path detector & PermissionApprover trait
+│   ├── sandbox_procage.rs# OS-level Seatbelt / Landlock confinement & violation reporting (`procage`)
+│   ├── shell.rs          # Sandboxed bash / bash_batch & Probe integrity hashes
 │   ├── transcript.rs     # Self-editable JSONL transcript sync & fallback compaction
 │   ├── executor.rs       # Freehand Executor loop & [Turn | Context | Cost | Time] meter
 │   ├── worktree.rs       # Parallel per-Probe git worktree runner, merge & RAII cleanup
+│   ├── tui_modals.rs     # Setup wizard, Persona editor & Sandbox permission modal
 │   ├── tui_state.rs      # Terminal UI state & key handling
 │   ├── tui.rs            # Minimal 3-pane ratatui renderer & async workers
 │   ├── cli.rs            # CLI subcommand handlers
-│   └── main.rs           # Entry point
-├── tests/                # Offline unit, integration, USearch scaling & optional live evals
-└── clone/                # Optional Apple Silicon QLoRA training & serving scripts (uv project)
+│   └── main.rs           # Entry point & `-c/--resume/--new` session resolution
+├── tests/                # Offline unit, integration, USearch, sandbox & optional live evals
+└── clone/                # Apple Silicon QLoRA training & serving scripts (uv project)
 ```
 
 ## Development Setup
 
 ### Prerequisites
 
-- **Rust toolchain** (1.85+ / Edition 2024)
+- **Rust toolchain** (1.99+ / Edition 2024)
 - **Python 3.11+** (used by test stdio Adapter fixtures and optional `clone/` scripts)
 - **[`uv`](https://docs.astral.sh/uv/)** (optional, if working on Python scripts inside `clone/`)
 

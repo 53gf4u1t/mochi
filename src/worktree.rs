@@ -3,6 +3,8 @@ use crate::config::MochiConfig;
 use crate::executor::{ExecutorLoop, ExecutorOutcome};
 use crate::llm::LlmClient;
 use crate::probe::{ProbeSpec, SubjectiveEvaluator};
+use crate::sandbox::PermissionApprover;
+use crate::session::{SessionStore, sanitize_slug};
 use anyhow::{Context, Result, anyhow};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -91,6 +93,20 @@ pub async fn run_probes_in_parallel_worktrees(
     goal: &str,
     max_parallel: usize,
 ) -> Result<Vec<ProbeWorktreeResult>> {
+    run_probes_in_parallel_worktrees_with_approver(base_config, llm, probes, evaluator, specifier, goal, max_parallel, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_probes_in_parallel_worktrees_with_approver(
+    base_config: &MochiConfig,
+    llm: Arc<dyn LlmClient>,
+    probes: Vec<(Option<PathBuf>, ProbeSpec)>,
+    evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
+    specifier: Arc<dyn SpecifierAdjudicator>,
+    goal: &str,
+    max_parallel: usize,
+    approver: Option<Arc<dyn PermissionApprover>>,
+) -> Result<Vec<ProbeWorktreeResult>> {
     let repo_root = base_config.workspace_dir.clone();
     if !is_git_workspace(&repo_root) {
         return Err(anyhow!("{} is not a git repository with a valid HEAD commit", repo_root.display()));
@@ -111,9 +127,20 @@ pub async fn run_probes_in_parallel_worktrees(
         let mut wt_cfg = base_config.clone();
         wt_cfg.workspace_dir = wt_path.clone();
         wt_cfg.state_dir = wt_path.join(".mochi");
+        wt_cfg.executor_transcript_override = Some(base_config.executor_thread_transcript_path(&probe.name));
+        if !wt_cfg.extra_allowed_paths.contains(&repo_root) { wt_cfg.extra_allowed_paths.push(repo_root.clone()); }
+        if let Some(pid) = &base_config.project_id && let Some(cid) = &base_config.conversation_id
+            && let Some(store) = SessionStore::from_project_data_dir(&base_config.project_data_dir)
+        {
+            let _ = store.register_subconversation(
+                pid, cid, &format!("executor:{}", probe.name), "executor",
+                &format!("subconversations/executors/{}.jsonl", sanitize_slug(&probe.name)),
+            );
+        }
         let llm_c = Arc::clone(&llm);
         let eval_c = evaluator.clone();
         let spec_c = Arc::clone(&specifier);
+        let app_c = approver.clone();
         let goal_c = goal.to_string();
         let perm_sem = Arc::clone(&sem);
 
@@ -121,6 +148,7 @@ pub async fn run_probes_in_parallel_worktrees(
             let _permit = perm_sem.acquire_owned().await.expect("semaphore open");
             let res = async {
                 let mut exec = ExecutorLoop::new(&wt_cfg, llm_c.as_ref(), vec![probe.clone()], eval_c, spec_c.as_ref());
+                if let Some(app) = app_c { exec = exec.with_approver(app); }
                 if let Some(p) = ro_path {
                     exec = exec.with_readonly_probe_paths(vec![p]);
                 }

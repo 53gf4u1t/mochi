@@ -1,9 +1,14 @@
-use crate::config::{MochiConfig, UserSettings, load_persona, mask_api_key, save_persona};
+use crate::config::{MochiConfig, UserSettings, load_persona};
 use crate::executor::ExecutorEvent;
 use crate::ledger::LivingLedger;
 use crate::llm::ResourceMeter;
 use crate::orchestrator::{ClarifyingQuestion, UserAnswer};
 use crate::probe::ProbeSpec;
+use crate::sandbox::PermissionDecision;
+pub use crate::tui_modals::{
+    PendingPermissionView, PersonaEditorState, SetupWizardState, handle_persona_key,
+    handle_wizard_key, hydrate_chat_lines,
+};
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -15,15 +20,12 @@ impl PaneFocus {
 }
 
 #[derive(Debug, Clone)]
-pub struct SetupWizardState {
-    pub active: bool, pub api_key_input: String, pub status_msg: String,
-    pub config_path: PathBuf, pub orchestrator_model: String, pub executor_model: String,
-}
-#[derive(Debug, Clone)]
-pub struct PersonaEditorState { pub active: bool, pub text: String, pub status_msg: String, pub persona_path: PathBuf }
+pub struct PendingEscalation { pub kind: String, pub question: String, pub contradiction: String }
 
 #[derive(Debug, Clone)]
-pub struct PendingEscalation { pub kind: String, pub question: String, pub contradiction: String }
+pub enum ChatUiAction {
+    List, New(Option<String>), Switch(String), Rename(String), Delete(String), Attach(PathBuf), Allow(PathBuf),
+}
 
 #[derive(Debug, Clone)]
 pub enum UiUpdate {
@@ -33,6 +35,8 @@ pub enum UiUpdate {
     ProbesGenerated(Vec<ProbeSpec>),
     ExecEvent(ExecutorEvent),
     EscalationNeeded(PendingEscalation),
+    PermissionNeeded(PendingPermissionView),
+    ConversationLoaded { config: Box<MochiConfig>, chat_lines: Vec<String>, ledger: LivingLedger },
     ExecFinished(String),
     WorkerError(String),
 }
@@ -44,14 +48,18 @@ pub enum UiCommand {
     ResolveEscalation { escalation: PendingEscalation, resolution: String, reasoning: String },
     GenerateProbes(LivingLedger),
     RunExecutor { goal: String, probes: Vec<ProbeSpec> },
+    ManageChat(ChatUiAction),
+    ReplyPermission(PermissionDecision),
 }
 
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub focus: PaneFocus, pub chat_history: Vec<String>, pub input: String,
     pub note_input: String, pub editing_note: bool,
+    pub project_label: String, pub conv_label: String,
     pub ledger: LivingLedger, pub probe_badges: BTreeMap<String, String>, pub probes: Vec<ProbeSpec>,
     pub pending_question: Option<ClarifyingQuestion>, pub pending_escalation: Option<PendingEscalation>,
+    pub pending_permission: Option<PendingPermissionView>,
     pub executor_feed: Vec<String>, pub meter_line: String, pub busy: bool,
     pub wizard: SetupWizardState, pub persona_editor: PersonaEditorState, pub should_quit: bool,
 }
@@ -59,18 +67,14 @@ pub struct AppState {
 impl AppState {
     pub fn from_config(config: &MochiConfig, settings: &UserSettings, config_path: PathBuf) -> Self {
         let ledger = LivingLedger::load(config.ledger_path()).unwrap_or_default();
-        let key_status = settings.resolve_api_key().map(|k| format!("OpenRouter ready ({})", mask_api_key(&k)))
-            .unwrap_or_else(|| "No API key set — press F2 or type /setup".into());
-        let mut chat_history = vec![
-            "Mochi | Enter: chat | Ctrl+N: toggle Note Box | /spec: probes | /run: execute | F2: setup | F3: persona".into(),
-            format!("Models: Orch={} | Exec={} | Clone={}", config.orchestrator_model, config.executor_model, config.clone_model),
-            key_status,
-        ];
-        if !ledger.project_goal.is_empty() { chat_history.push(format!("Loaded goal: {}", ledger.project_goal)); }
+        let chat_history = hydrate_chat_lines(config, settings, &ledger);
+        let short_id = config.conversation_id.as_deref().map(|s| &s[..s.len().min(12)]).unwrap_or("local");
         Self {
             focus: PaneFocus::Chat, chat_history, input: String::new(), note_input: String::new(), editing_note: false,
-            ledger, probe_badges: BTreeMap::new(), probes: Vec::new(), pending_question: None, pending_escalation: None,
-            executor_feed: vec!["Idle. Use /spec then /run (or `mochi run --task ...`).".into()],
+            project_label: config.project_name.clone(), conv_label: format!("{} ({short_id})", config.conversation_title),
+            ledger, probe_badges: BTreeMap::new(), probes: Vec::new(),
+            pending_question: None, pending_escalation: None, pending_permission: None,
+            executor_feed: vec!["Idle (bash OS-sandboxed to Project/Data/tmp). Use /spec then /run.".into()],
             meter_line: ResourceMeter::new(config.max_executor_turns, 1_000_000).format(), busy: false, should_quit: false,
             wizard: SetupWizardState {
                 active: settings.resolve_api_key().is_none(), api_key_input: String::new(),
@@ -115,6 +119,14 @@ impl AppState {
                 self.chat_history.push(format!("ESCALATION ({}): {} ({}) — reply with verdict/reasoning + Ctrl+N note.", esc.kind, esc.question, esc.contradiction));
                 self.pending_escalation = Some(esc);
             }
+            UiUpdate::PermissionNeeded(view) => { self.pending_permission = Some(view); }
+            UiUpdate::ConversationLoaded { config, chat_lines, ledger } => {
+                self.busy = false; self.project_label = config.project_name;
+                let sid = config.conversation_id.as_deref().map(|s| &s[..s.len().min(12)]).unwrap_or("local");
+                self.conv_label = format!("{} ({sid})", config.conversation_title);
+                self.chat_history = chat_lines; self.ledger = ledger;
+                self.probes.clear(); self.probe_badges.clear(); self.pending_question = None; self.pending_escalation = None;
+            }
             UiUpdate::ExecFinished(msg) => { self.busy = false; self.executor_feed.push(msg.clone()); self.chat_history.push(msg); }
             UiUpdate::WorkerError(err) => { self.busy = false; self.chat_history.push(format!("Error: {err}")); }
         }
@@ -144,8 +156,19 @@ impl AppState {
 
     pub fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Option<UiCommand> {
         if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) { self.should_quit = true; return None; }
-        if self.wizard.active { self.handle_wizard_key(code); return None; }
-        if self.persona_editor.active { self.handle_persona_key(code, modifiers); return None; }
+        if self.pending_permission.is_some() {
+            let dec = match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => Some(PermissionDecision::AllowOnce),
+                KeyCode::Char('c') | KeyCode::Char('C') => Some(PermissionDecision::AllowForConversation),
+                KeyCode::Char('p') | KeyCode::Char('P') => Some(PermissionDecision::AllowForProject),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(PermissionDecision::Deny),
+                _ => None,
+            };
+            if let Some(d) = dec { self.pending_permission = None; return Some(UiCommand::ReplyPermission(d)); }
+            return None;
+        }
+        if self.wizard.active { handle_wizard_key(&mut self.wizard, &mut self.chat_history, code); return None; }
+        if self.persona_editor.active { handle_persona_key(&mut self.persona_editor, &mut self.chat_history, code, modifiers); return None; }
         if code == KeyCode::Char('n') && modifiers.contains(KeyModifiers::CONTROL) && self.focus == PaneFocus::Chat {
             self.editing_note = !self.editing_note; return None;
         }
@@ -155,12 +178,8 @@ impl AppState {
             KeyCode::F(3) => self.persona_editor.active = true,
             KeyCode::Tab => self.focus = self.focus.next(),
             KeyCode::Enter if self.focus == PaneFocus::Chat => return self.submit_chat_input(),
-            KeyCode::Backspace if self.focus == PaneFocus::Chat => {
-                if self.editing_note { self.note_input.pop(); } else { self.input.pop(); }
-            }
-            KeyCode::Char(c) if self.focus == PaneFocus::Chat => {
-                if self.editing_note { self.note_input.push(c); } else { self.input.push(c); }
-            }
+            KeyCode::Backspace if self.focus == PaneFocus::Chat => { if self.editing_note { self.note_input.pop(); } else { self.input.pop(); } }
+            KeyCode::Char(c) if self.focus == PaneFocus::Chat => { if self.editing_note { self.note_input.push(c); } else { self.input.push(c); } }
             _ => {}
         }
         None
@@ -171,23 +190,7 @@ impl AppState {
         let note = (!self.note_input.trim().is_empty()).then(|| self.note_input.trim().to_string());
         self.input.clear(); self.note_input.clear(); self.editing_note = false;
         if msg.is_empty() { return None; }
-        match msg.as_str() {
-            "/setup" => { self.wizard.active = true; return None; }
-            "/persona" => { self.persona_editor.active = true; return None; }
-            "/spec" => {
-                if self.ledger.project_goal.is_empty() && self.ledger.requirements.is_empty() {
-                    self.chat_history.push("Describe your goal first before /spec.".into()); return None;
-                }
-                self.busy = true; self.chat_history.push("Specifier: generating Probes...".into());
-                return Some(UiCommand::GenerateProbes(self.ledger.clone()));
-            }
-            "/run" => {
-                if self.probes.is_empty() { self.chat_history.push("No Probes loaded. Run /spec first.".into()); return None; }
-                self.busy = true; self.executor_feed.push("Starting Executor(s)...".into());
-                return Some(UiCommand::RunExecutor { goal: self.ledger.project_goal.clone(), probes: self.probes.clone() });
-            }
-            _ => {}
-        }
+        if let Some(cmd) = self.parse_slash_cmd(&msg) { return cmd; }
         self.chat_history.push(if let Some(n) = &note { format!("User: {msg} [Note: {n}]") } else { format!("User: {msg}") });
         if self.ledger.project_goal.is_empty() { self.ledger.project_goal = msg.clone(); }
         if let Some(esc) = self.pending_escalation.take() {
@@ -204,39 +207,32 @@ impl AppState {
         Some(UiCommand::SendUserMessage { text: msg, goal: self.ledger.project_goal.clone() })
     }
 
-    fn handle_wizard_key(&mut self, code: KeyCode) {
-        match code {
-            KeyCode::Esc => self.wizard.active = false,
-            KeyCode::Backspace => { self.wizard.api_key_input.pop(); }
-            KeyCode::Char(c) => self.wizard.api_key_input.push(c),
-            KeyCode::Enter => {
-                let key = self.wizard.api_key_input.trim().to_string();
-                if key.is_empty() { self.wizard.status_msg = "Key cannot be empty (Esc for offline)".into(); return; }
-                let mut settings = UserSettings::load_from(&self.wizard.config_path).unwrap_or_default();
-                settings.openrouter_api_key = Some(key.clone());
-                match settings.save_to(&self.wizard.config_path) {
-                    Ok(()) => { self.chat_history.push(format!("Saved OpenRouter config ({}) 0600.", mask_api_key(&key))); self.wizard.api_key_input.clear(); self.wizard.active = false; }
-                    Err(e) => self.wizard.status_msg = format!("Save failed: {e}"),
+    fn parse_slash_cmd(&mut self, msg: &str) -> Option<Option<UiCommand>> {
+        if !msg.starts_with('/') { return None; }
+        let (cmd, rest) = msg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((msg, ""));
+        match cmd {
+            "/setup" => { self.wizard.active = true; Some(None) }
+            "/persona" => { self.persona_editor.active = true; Some(None) }
+            "/chats" => Some(Some(UiCommand::ManageChat(ChatUiAction::List))),
+            "/new" => Some(Some(UiCommand::ManageChat(ChatUiAction::New((!rest.is_empty()).then(|| rest.into()))))),
+            "/switch" if !rest.is_empty() => Some(Some(UiCommand::ManageChat(ChatUiAction::Switch(rest.into())))),
+            "/rename" if !rest.is_empty() => Some(Some(UiCommand::ManageChat(ChatUiAction::Rename(rest.into())))),
+            "/delete" if !rest.is_empty() => Some(Some(UiCommand::ManageChat(ChatUiAction::Delete(rest.into())))),
+            "/attach" if !rest.is_empty() => Some(Some(UiCommand::ManageChat(ChatUiAction::Attach(PathBuf::from(rest))))),
+            "/allow" if !rest.is_empty() => Some(Some(UiCommand::ManageChat(ChatUiAction::Allow(PathBuf::from(rest))))),
+            "/spec" => {
+                if self.ledger.project_goal.is_empty() && self.ledger.requirements.is_empty() {
+                    self.chat_history.push("Describe your goal first before /spec.".into()); return Some(None);
                 }
+                self.busy = true; self.chat_history.push("Specifier: generating Probes...".into());
+                Some(Some(UiCommand::GenerateProbes(self.ledger.clone())))
             }
-            _ => {}
-        }
-    }
-
-    fn handle_persona_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        if code == KeyCode::Char('s') && modifiers.contains(KeyModifiers::CONTROL) {
-            match save_persona(&self.persona_editor.persona_path, &self.persona_editor.text) {
-                Ok(()) => { self.chat_history.push("Updated persona.md.".into()); self.persona_editor.active = false; }
-                Err(e) => self.persona_editor.status_msg = format!("Save failed: {e}"),
+            "/run" => {
+                if self.probes.is_empty() { self.chat_history.push("No Probes loaded. Run /spec first.".into()); return Some(None); }
+                self.busy = true; self.executor_feed.push("Starting Executor(s)...".into());
+                Some(Some(UiCommand::RunExecutor { goal: self.ledger.project_goal.clone(), probes: self.probes.clone() }))
             }
-            return;
-        }
-        match code {
-            KeyCode::Esc => self.persona_editor.active = false,
-            KeyCode::Enter => self.persona_editor.text.push('\n'),
-            KeyCode::Backspace => { self.persona_editor.text.pop(); }
-            KeyCode::Char(c) => self.persona_editor.text.push(c),
-            _ => {}
+            _ => None,
         }
     }
 }

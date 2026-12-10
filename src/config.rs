@@ -1,3 +1,4 @@
+use crate::session::{ConversationMeta, ProjectMeta, SessionStore, canonicalize_abs, sanitize_slug};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -85,11 +86,13 @@ fn env_dir(name: &str) -> Option<PathBuf> {
 impl UserSettings {
     pub fn config_dir() -> PathBuf {
         env_dir("MOCHI_CONFIG_DIR").or_else(|| env_dir("XDG_CONFIG_HOME").map(|p| p.join("mochi")))
+            .or_else(|| directories::ProjectDirs::from("", "", "mochi").map(|d| d.config_dir().to_path_buf()))
             .or_else(|| env_dir("HOME").map(|p| p.join(".config").join("mochi"))).unwrap_or_else(|| PathBuf::from(".mochi"))
     }
     pub fn data_dir() -> PathBuf {
         env_dir("MOCHI_DATA_DIR").or_else(|| env_dir("MOCHI_CONFIG_DIR"))
             .or_else(|| env_dir("XDG_DATA_HOME").map(|p| p.join("mochi")))
+            .or_else(|| directories::ProjectDirs::from("", "", "mochi").map(|d| d.data_dir().to_path_buf()))
             .or_else(|| env_dir("HOME").map(|p| p.join(".local").join("share").join("mochi"))).unwrap_or_else(|| PathBuf::from(".mochi"))
     }
     pub fn config_file_path() -> PathBuf { Self::config_dir().join("config.json") }
@@ -99,13 +102,9 @@ impl UserSettings {
     pub fn training_jsonl_path() -> PathBuf { Self::data_dir().join("clone_training.jsonl") }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.provider != "openrouter" {
-            return Err(ConfigError::Invalid(format!("unsupported provider '{}' (only 'openrouter' is supported)", self.provider)));
-        }
-        validate_model_id(&self.orchestrator_model)?;
-        validate_model_id(&self.specifier_model)?;
-        validate_model_id(&self.executor_model)?;
-        validate_model_id(&self.clone_model)?;
+        if self.provider != "openrouter" { return Err(ConfigError::Invalid(format!("unsupported provider '{}' (only 'openrouter' is supported)", self.provider))); }
+        validate_model_id(&self.orchestrator_model)?; validate_model_id(&self.specifier_model)?;
+        validate_model_id(&self.executor_model)?; validate_model_id(&self.clone_model)?;
         Ok(())
     }
 
@@ -141,6 +140,9 @@ impl UserSettings {
 #[derive(Debug, Clone)]
 pub struct MochiConfig {
     pub workspace_dir: PathBuf, pub cache_dir: PathBuf, pub state_dir: PathBuf,
+    pub project_id: Option<String>, pub project_name: String, pub project_data_dir: PathBuf,
+    pub conversation_id: Option<String>, pub conversation_title: String, pub conversation_dir: PathBuf,
+    pub executor_transcript_override: Option<PathBuf>, pub extra_allowed_paths: Vec<PathBuf>, pub sandbox_enabled: bool,
     pub rag_db_path: PathBuf, pub rag_index_path: PathBuf, pub training_jsonl_path: PathBuf,
     pub orchestrator_model: String, pub specifier_model: String, pub executor_model: String,
     pub clone_model: String, pub clone_adapter: Option<String>,
@@ -153,8 +155,12 @@ impl MochiConfig {
     pub fn for_workspace(workspace: impl AsRef<Path>) -> Self {
         let root = workspace.as_ref().to_path_buf();
         let state_dir = root.join(".mochi");
+        let project_name = canonicalize_abs(&root).file_name().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).unwrap_or("project").to_string();
         Self {
             cache_dir: root.join(".spec_cache"),
+            project_id: None, project_name, project_data_dir: state_dir.clone(),
+            conversation_id: None, conversation_title: "default".into(), conversation_dir: state_dir.clone(),
+            executor_transcript_override: None, extra_allowed_paths: Vec::new(), sandbox_enabled: true,
             rag_db_path: state_dir.join("rag.db"),
             rag_index_path: state_dir.join("rag.usearch"),
             training_jsonl_path: state_dir.join("clone_training.jsonl"),
@@ -186,26 +192,44 @@ impl MochiConfig {
         self
     }
 
+    pub fn with_conversation(mut self, store: &SessionStore, project: &ProjectMeta, conv: &ConversationMeta) -> Self {
+        let (pdir, cdir) = (store.project_dir(&project.id), store.conversation_dir(&project.id, &conv.id));
+        self.project_id = Some(project.id.clone()); self.project_name = project.name.clone(); self.project_data_dir = pdir;
+        self.conversation_id = Some(conv.id.clone()); self.conversation_title = conv.title.clone(); self.conversation_dir = cdir.clone();
+        self.state_dir = cdir; self.cache_dir = store.conv_cache_dir(&project.id, &conv.id);
+        for p in project.allowed_paths.iter().chain(conv.allowed_paths.iter()) {
+            if !self.extra_allowed_paths.contains(p) { self.extra_allowed_paths.push(p.clone()); }
+        }
+        self
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
-        validate_model_id(&self.orchestrator_model)?;
-        validate_model_id(&self.specifier_model)?;
-        validate_model_id(&self.executor_model)?;
-        validate_model_id(&self.clone_model)?;
-        if !(0.0..=1.0).contains(&self.confidence_threshold) {
-            return Err(ConfigError::Invalid("confidence_threshold must be between 0.0 and 1.0".into()));
-        }
-        if self.circuit_breaker_threshold == 0 || self.max_timeout_sec == 0 {
-            return Err(ConfigError::Invalid("circuit_breaker_threshold and max_timeout_sec must be >= 1".into()));
-        }
+        validate_model_id(&self.orchestrator_model)?; validate_model_id(&self.specifier_model)?;
+        validate_model_id(&self.executor_model)?; validate_model_id(&self.clone_model)?;
+        if !(0.0..=1.0).contains(&self.confidence_threshold) { return Err(ConfigError::Invalid("confidence_threshold must be between 0.0 and 1.0".into())); }
+        if self.circuit_breaker_threshold == 0 || self.max_timeout_sec == 0 { return Err(ConfigError::Invalid("circuit_breaker_threshold and max_timeout_sec must be >= 1".into())); }
         Ok(())
     }
 
     pub fn rag_db_path(&self) -> PathBuf { self.rag_db_path.clone() }
     pub fn rag_index_path(&self) -> PathBuf { self.rag_index_path.clone() }
     pub fn training_jsonl_path(&self) -> PathBuf { self.training_jsonl_path.clone() }
-    pub fn ledger_path(&self) -> PathBuf { self.state_dir.join("ledger.json") }
-    pub fn transcript_path(&self) -> PathBuf { self.state_dir.join("transcript.jsonl") }
-    pub fn specifier_transcript_path(&self) -> PathBuf { self.state_dir.join("specifier_transcript.jsonl") }
+    pub fn ledger_path(&self) -> PathBuf { self.conversation_dir.join("ledger.json") }
+    pub fn orchestrator_transcript_path(&self) -> PathBuf { self.conversation_dir.join("orchestrator.jsonl") }
+    pub fn project_scratchpad_dir(&self) -> PathBuf { self.project_data_dir.join("scratchpad") }
+    pub fn conv_scratchpad_dir(&self) -> PathBuf { self.conversation_dir.join("scratchpad") }
+    pub fn conv_assets_dir(&self) -> PathBuf { self.conversation_dir.join("assets") }
+    pub fn transcript_path(&self) -> PathBuf {
+        if let Some(p) = &self.executor_transcript_override { return p.clone(); }
+        if self.conversation_id.is_some() { self.conversation_dir.join("subconversations").join("executors").join("default.jsonl") } else { self.state_dir.join("transcript.jsonl") }
+    }
+    pub fn executor_thread_transcript_path(&self, thread: &str) -> PathBuf {
+        let slug = sanitize_slug(thread);
+        if self.conversation_id.is_some() { self.conversation_dir.join("subconversations").join("executors").join(format!("{slug}.jsonl")) } else { self.state_dir.join(format!("transcript-{slug}.jsonl")) }
+    }
+    pub fn specifier_transcript_path(&self) -> PathBuf {
+        if self.conversation_id.is_some() { self.conversation_dir.join("subconversations").join("specifier.jsonl") } else { self.state_dir.join("specifier_transcript.jsonl") }
+    }
     pub fn probes_dir(&self) -> PathBuf { self.state_dir.join("probes") }
     pub fn worktrees_dir(&self) -> PathBuf { self.state_dir.join("worktrees") }
 }

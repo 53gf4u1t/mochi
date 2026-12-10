@@ -12,6 +12,7 @@ blake3 = "1.8"
 candle-core = "0.11"
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage"] }
 crossterm = "0.29"
+directories = "6"
 fastembed = { version = "7.8", default-features = false, features = ["qwen3-text", "hf-hub-native-tls", "fancy-regex"] }
 hf-hub = { version = "0.5", default-features = false, features = ["ureq", "native-tls"] }
 ratatui = "0.30"
@@ -25,6 +26,9 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process", 
 
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-core = { version = "0.11", features = ["accelerate"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+procage = { version = "0.8", features = ["tokio"] }
 
 [dev-dependencies]
 tempfile = "3.27"

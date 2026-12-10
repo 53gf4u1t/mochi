@@ -16,14 +16,15 @@ const QUERY_INSTRUCT: &str =
     "Given a user preference or taste rubric, retrieve previously verified user decisions on the same topic";
 
 pub fn default_model_cache_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("mochi").join("models");
+    for var in ["MOCHI_CACHE_DIR", "XDG_CACHE_HOME"] {
+        if let Ok(v) = std::env::var(var) && !v.trim().is_empty() {
+            return if var == "MOCHI_CACHE_DIR" { PathBuf::from(v) } else { PathBuf::from(v).join("mochi").join("models") };
+        }
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
+    if let Some(dirs) = directories::ProjectDirs::from("", "", "mochi") {
+        return dirs.cache_dir().join("models");
+    }
+    if let Ok(home) = std::env::var("HOME") && !home.trim().is_empty() {
         return PathBuf::from(home).join(".cache").join("mochi").join("models");
     }
     PathBuf::from(".mochi/models")

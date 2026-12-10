@@ -1,0 +1,227 @@
+use anyhow::Result;
+use async_trait::async_trait;
+use crossterm::event::{KeyCode, KeyModifiers};
+use mochi::circuit::{Appeal, AppealResolution, ElaborationRequest, ElaborationResponse, SpecifierAdjudicator};
+use mochi::config::{MochiConfig, UserSettings};
+use mochi::llm::MockLlmClient;
+use mochi::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
+use mochi::probe::ProbeSpec;
+use mochi::sandbox::{
+    AllowAllApprover, DenyAllApprover, PermissionApprover, PermissionDecision, PermissionRequest,
+    SandboxBackend, SandboxPolicy, detect_sandbox_backend,
+};
+use mochi::session::SessionStore;
+use mochi::shell::run_bash_sandboxed;
+use mochi::tui_state::{AppState, ChatUiAction, PendingPermissionView, UiCommand, UiUpdate};
+use mochi::worktree::run_probes_in_parallel_worktrees;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use tempfile::tempdir;
+
+struct NoopSpec;
+#[async_trait]
+impl SpecifierAdjudicator for NoopSpec {
+    async fn adjudicate(&self, _: &Appeal) -> Result<AppealResolution> { unreachable!() }
+    async fn elaborate(&self, r: &ElaborationRequest) -> Result<ElaborationResponse> {
+        Ok(ElaborationResponse { clarification: r.question.clone() })
+    }
+}
+
+struct GrantConvApprover { store: SessionStore, pid: String, cid: String }
+#[async_trait]
+impl PermissionApprover for GrantConvApprover {
+    async fn approve(&self, req: &PermissionRequest) -> PermissionDecision {
+        for p in &req.outside_paths { let _ = self.store.add_conversation_allowed_path(&self.pid, &self.cid, p.clone()); }
+        PermissionDecision::AllowForConversation
+    }
+}
+
+#[tokio::test]
+async fn project_conversation_subconversation_hierarchy_and_cascade_delete() -> Result<()> {
+    let dir = tempdir()?;
+    let store = SessionStore::new(dir.path().join("appdata"));
+    let root_a = dir.path().join("work_a/myapp");
+    let root_b = dir.path().join("work_b/myapp");
+    fs::create_dir_all(&root_a)?;
+    fs::create_dir_all(&root_b)?;
+
+    let proj_a = store.ensure_project(&root_a)?;
+    let proj_b = store.ensure_project(&root_b)?;
+    assert_eq!(proj_a.name, "myapp");
+    assert_eq!(proj_b.name, "myapp");
+    assert_ne!(proj_a.id, proj_b.id);
+    assert!(store.project_scratchpad_dir(&proj_a.id).is_dir());
+
+    let c1 = store.create_conversation(&proj_a.id, Some("Auth flow"))?;
+    let c2 = store.create_conversation(&proj_a.id, Some("CLI polish"))?;
+    assert_eq!(store.load_project(&proj_a.id)?.active_conversation_id.as_deref(), Some(c2.id.as_str()));
+
+    let c1_sw = store.switch_conversation(&proj_a.id, &c1.id)?;
+    assert_eq!(c1_sw.id, c1.id);
+    let sample = dir.path().join("sketch.png");
+    fs::write(&sample, b"fake-png-bytes")?;
+    let attached = store.attach_asset(&proj_a.id, &c1.id, &sample)?;
+    assert!(attached.starts_with(store.conv_assets_dir(&proj_a.id, &c1.id)));
+    fs::write(store.conv_scratchpad_dir(&proj_a.id, &c1.id).join("notes.md"), "keep clean")?;
+
+    let llm = Arc::new(MockLlmClient::new([r#"{"tool":"ask_question","question":"Auth style?","options":["Passkey","None"],"multi_select":false,"allow_custom":true,"note_prompt":"why?","ledger_updates":[]}"#]));
+    let cfg1 = MochiConfig::for_workspace(&root_a).with_conversation(&store, &proj_a, &c1);
+    let mut orch1 = Orchestrator::new(cfg1.clone(), llm, None, "MyApp");
+    let q = orch1.draft_personalized_question("Build my app").await?;
+    let _ = orch1.ingest_user_answer("req-1", &q, &UserAnswer::from_choice("None", Some("Local-first".into())), "", true, None, None, &proj_a.name, &c1.id).await?;
+
+    store.register_subconversation(&proj_a.id, &c1.id, "specifier", "specifier", "subconversations/specifier.jsonl")?;
+    fs::write(store.specifier_transcript_path(&proj_a.id, &c1.id), "{\"role\":\"system\",\"content\":\"s\"}\n")?;
+    store.register_subconversation(&proj_a.id, &c1.id, "executor:p1", "executor", "subconversations/executors/p1.jsonl")?;
+    fs::write(store.executor_transcript_path(&proj_a.id, &c1.id, "p1"), "{\"role\":\"user\",\"content\":\"hi\"}\n")?;
+
+    // Reopening c1 loads persisted orchestrator history & ledger; c2 stays isolated
+    let orch1_reloaded = Orchestrator::new(cfg1.clone(), Arc::new(MockLlmClient::new([""; 0])), None, "");
+    assert_eq!(orch1_reloaded.history().len(), 3);
+    assert_eq!(orch1_reloaded.ledger.requirements.len(), 1);
+    let cfg2 = MochiConfig::for_workspace(&root_a).with_conversation(&store, &proj_a, &c2);
+    let orch2 = Orchestrator::new(cfg2, Arc::new(MockLlmClient::new([""; 0])), None, "");
+    assert!(orch2.history().is_empty());
+
+    let renamed = store.rename_conversation(&proj_a.id, &c1.id, "Auth v2")?;
+    assert_eq!(store.resolve_conversation(&proj_a.id, "Auth v2")?.id, renamed.id);
+
+    // Cascade delete removes parent conversation AND all sub-conversations, assets, scratchpad
+    store.delete_conversation(&proj_a.id, "Auth v2")?;
+    assert!(!store.conversation_dir(&proj_a.id, &c1.id).exists());
+    assert_eq!(store.load_project(&proj_a.id)?.active_conversation_id.as_deref(), Some(c2.id.as_str()));
+    assert!(store.conversation_dir(&proj_a.id, &c2.id).exists());
+    assert!(store.project_dir(&proj_b.id).exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn parallel_worktree_executors_persist_subconversations_inside_parent() -> Result<()> {
+    let dir = tempdir()?;
+    let store = SessionStore::new(dir.path().join("appdata"));
+    let ws = dir.path().join("repo");
+    fs::create_dir_all(&ws)?;
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&ws).status()?.success());
+    fs::write(ws.join("README.txt"), "base\n")?;
+    assert!(Command::new("git").args(["add", "README.txt"]).current_dir(&ws).status()?.success());
+    assert!(Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]).current_dir(&ws).status()?.success());
+
+    let proj = store.ensure_project(&ws)?;
+    let conv = store.create_conversation(&proj.id, Some("Parallel Probes"))?;
+    let cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
+    let probes = vec![
+        (None, ProbeSpec { name: "probe_alpha".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] }),
+        (None, ProbeSpec { name: "probe_beta".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] }),
+    ];
+    let llm = Arc::new(MockLlmClient::new([
+        r#"{"action":"bash","command":"echo alpha > alpha.txt","timeout_sec":5}"#,
+        r#"{"action":"bash","command":"echo beta > beta.txt","timeout_sec":5}"#,
+        r#"{"action":"done","summary":"alpha done"}"#,
+        r#"{"action":"done","summary":"beta done"}"#,
+    ]));
+    let res = run_probes_in_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "parallel files", 2).await?;
+    assert_eq!(res.len(), 2);
+    assert!(res.iter().all(|r| r.merged));
+    assert!(store.executor_transcript_path(&proj.id, &conv.id, "probe_alpha").exists());
+    assert!(store.executor_transcript_path(&proj.id, &conv.id, "probe_beta").exists());
+    let updated = store.load_conversation(&proj.id, &conv.id)?;
+    assert_eq!(updated.subconversations.len(), 2);
+
+    store.delete_conversation(&proj.id, &conv.id)?;
+    assert!(!store.conversation_dir(&proj.id, &conv.id).exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn procage_sandbox_restricts_bash_and_supports_user_allowance() -> Result<()> {
+    let dir = tempdir()?;
+    let store = SessionStore::new(dir.path().join("appdata"));
+    let ws = dir.path().join("proj");
+    let outside = dir.path().join("outside_secret");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&outside)?;
+    let secret = outside.join("secret.txt");
+    fs::write(&secret, "TOP_SECRET\n")?;
+
+    let proj = store.ensure_project(&ws)?;
+    let conv1 = store.create_conversation(&proj.id, Some("Conv 1"))?;
+    let conv2 = store.create_conversation(&proj.id, Some("Conv 2"))?;
+    let cfg1 = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv1);
+    let pol1 = SandboxPolicy::from_config(&cfg1);
+
+    // Allowed: project dir, scratchpads, assets, and /tmp
+    let ok = run_bash_sandboxed(&ws, "echo hi > in_proj.txt && echo p > \"$MOCHI_PROJECT_SCRATCHPAD/p.txt\" && echo c > \"$MOCHI_CONV_SCRATCHPAD/c.txt\" && echo a > \"$MOCHI_CONV_ASSETS/a.txt\" && cat in_proj.txt", 10, 30, &pol1, Some(&DenyAllApprover)).await?;
+    assert_eq!(ok.exit_code, Some(0), "stderr: {}", ok.stderr);
+    assert!(ok.stdout.contains("hi"));
+
+    // Denied outside read & write by pre-flight + DenyAllApprover
+    let d1 = run_bash_sandboxed(&ws, &format!("cat {}", secret.display()), 10, 30, &pol1, Some(&DenyAllApprover)).await?;
+    assert_eq!(d1.exit_code, Some(126));
+    assert!(d1.stderr.contains("SANDBOX DENIED"));
+    let d2 = run_bash_sandboxed(&ws, &format!("echo x > {}/hack.txt", outside.display()), 10, 30, &pol1, Some(&DenyAllApprover)).await?;
+    assert_eq!(d2.exit_code, Some(126));
+
+    // Obfuscated escape + secret env scrubbing when OS procage kernel sandbox is active
+    if detect_sandbox_backend() == SandboxBackend::Procage {
+        let rel_no_slash = outside.canonicalize()?.to_string_lossy().trim_start_matches('/').to_string();
+        let obf = format!("python3 -c \"import sys; p=chr(47)+sys.argv[1]+'/secret.txt'; print(open(p).read())\" '{rel_no_slash}'");
+        let r = run_bash_sandboxed(&ws, &obf, 10, 30, &pol1, None).await?;
+        assert_ne!(r.exit_code, Some(0), "kernel sandbox must block obfuscated escape");
+        assert!(!r.stdout.contains("TOP_SECRET"));
+
+        unsafe { std::env::set_var("OPENROUTER_API_KEY", "sk-test-scrubbed"); }
+        let env_r = run_bash_sandboxed(&ws, "printf '%s' \"${OPENROUTER_API_KEY:-SCRUBBED}\"", 10, 30, &pol1, Some(&DenyAllApprover)).await?;
+        assert_eq!(env_r.stdout.trim(), "SCRUBBED");
+    }
+
+    // AllowOnce grants single run only; next DenyAll run still blocked
+    let once = run_bash_sandboxed(&ws, &format!("cat {}", secret.display()), 10, 30, &pol1, Some(&AllowAllApprover)).await?;
+    assert_eq!(once.exit_code, Some(0), "stderr: {}", once.stderr);
+    assert!(once.stdout.contains("TOP_SECRET"));
+    let again_denied = run_bash_sandboxed(&ws, &format!("cat {}", secret.display()), 10, 30, &pol1, Some(&DenyAllApprover)).await?;
+    assert_eq!(again_denied.exit_code, Some(126));
+
+    // AllowForConversation persists in conversation.json; unlocks conv1 while conv2 stays blocked
+    let app_conv = GrantConvApprover { store: store.clone(), pid: proj.id.clone(), cid: conv1.id.clone() };
+    let r_c = run_bash_sandboxed(&ws, &format!("cat {}", secret.display()), 10, 30, &pol1, Some(&app_conv)).await?;
+    assert_eq!(r_c.exit_code, Some(0), "stderr: {}", r_c.stderr);
+    let pol1_reloaded = SandboxPolicy::from_config(&MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &store.load_conversation(&proj.id, &conv1.id)?));
+    assert_eq!(run_bash_sandboxed(&ws, &format!("cat {}", secret.display()), 10, 30, &pol1_reloaded, Some(&DenyAllApprover)).await?.exit_code, Some(0));
+    let pol2 = SandboxPolicy::from_config(&MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &store.load_conversation(&proj.id, &conv2.id)?));
+    assert_eq!(run_bash_sandboxed(&ws, &format!("cat {}", secret.display()), 10, 30, &pol2, Some(&DenyAllApprover)).await?.exit_code, Some(126));
+
+    // AllowForProject unlocks all conversations in project
+    let proj_upd = store.add_project_allowed_path(&proj.id, outside.clone())?;
+    let pol2_proj = SandboxPolicy::from_config(&MochiConfig::for_workspace(&ws).with_conversation(&store, &proj_upd, &store.load_conversation(&proj.id, &conv2.id)?));
+    assert_eq!(run_bash_sandboxed(&ws, &format!("cat {}", secret.display()), 10, 30, &pol2_proj, Some(&DenyAllApprover)).await?.exit_code, Some(0));
+    Ok(())
+}
+
+#[test]
+fn tui_slash_commands_and_permission_modal_state() -> Result<()> {
+    let dir = tempdir()?;
+    let cfg = MochiConfig::for_workspace(dir.path());
+    let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));
+    ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+    let type_line = |ui: &mut AppState, s: &str| -> Option<UiCommand> {
+        for c in s.chars() { ui.handle_key(KeyCode::Char(c), KeyModifiers::NONE); }
+        ui.handle_key(KeyCode::Enter, KeyModifiers::NONE)
+    };
+    assert!(matches!(type_line(&mut ui, "/chats"), Some(UiCommand::ManageChat(ChatUiAction::List))));
+    assert!(matches!(type_line(&mut ui, "/new Auth"), Some(UiCommand::ManageChat(ChatUiAction::New(Some(t)))) if t == "Auth"));
+    assert!(matches!(type_line(&mut ui, "/switch c1"), Some(UiCommand::ManageChat(ChatUiAction::Switch(q))) if q == "c1"));
+    assert!(matches!(type_line(&mut ui, "/rename V2"), Some(UiCommand::ManageChat(ChatUiAction::Rename(t))) if t == "V2"));
+    assert!(matches!(type_line(&mut ui, "/delete c1"), Some(UiCommand::ManageChat(ChatUiAction::Delete(q))) if q == "c1"));
+    assert!(matches!(type_line(&mut ui, "/attach /tmp/a.png"), Some(UiCommand::ManageChat(ChatUiAction::Attach(p))) if p == *"/tmp/a.png"));
+    assert!(matches!(type_line(&mut ui, "/allow /tmp/ext"), Some(UiCommand::ManageChat(ChatUiAction::Allow(p))) if p == *"/tmp/ext"));
+
+    ui.apply_update(UiUpdate::PermissionNeeded(PendingPermissionView { paths: vec![PathBuf::from("/etc/hosts")], command: "cat /etc/hosts".into(), reason: "test".into() }));
+    assert!(ui.pending_permission.is_some());
+    assert!(matches!(ui.handle_key(KeyCode::Char('c'), KeyModifiers::NONE), Some(UiCommand::ReplyPermission(PermissionDecision::AllowForConversation))));
+    assert!(ui.pending_permission.is_none());
+    let _ = ClarifyingQuestion { question: "".into(), options: vec![], multi_select: false, allow_custom: true, note_prompt: "".into(), clone_prediction: None };
+    Ok(())
+}

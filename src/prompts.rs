@@ -90,11 +90,18 @@ pub fn orchestrator_refine_prompt(persona: &str) -> String {
 }
 
 pub fn specifier_system_prompt(persona: &str, probes_dir: &str) -> String {
+    specifier_system_prompt_with_paths(persona, probes_dir, ".mochi/specifier_transcript.jsonl", ".mochi/scratchpad", ".mochi/scratchpad", ".mochi/assets")
+}
+
+pub fn specifier_system_prompt_with_paths(
+    persona: &str, probes_dir: &str, transcript_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str,
+) -> String {
     format!(
         "Mochi Specifier (Freehand). System sends each summarized Orchestrator-User Q&A turn as a user message.\n\
          Explore the workspace via `bash`/`bash_batch` and CREATE/EDIT read-only Rust Probe modules in `{probes_dir}/<name>.rs`.\n\
+         Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}` (`MOCHI_*` env vars). Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval).\n\
          Each Rust Probe binary supports `--describe` (prints ProbeSpec JSON with explicit verbose requests, `high_stake` tags, `\"check\":{{\"kind\":\"rust_check\"}}`) and `--check <req_id>` (reads Adapter JSON output from stdin, exits 0 pass / non-zero fail). Compile-check via `rustc --edition 2024 -O`.\n\
-         Prune verbose output from `.mochi/specifier_transcript.jsonl` via bash generously when large or on MANDATORY COMPACTION (line 1 protected).\n\
+         Prune verbose output from `{transcript_path}` via bash generously when large or on MANDATORY COMPACTION (line 1 protected).\n\
          ONE JSON action: {{\"action\":\"bash\",\"command\":str,\"timeout_sec\":int}} | {{\"action\":\"bash_batch\",\"commands\":[{{\"command\":str,\"timeout_sec\":int}}]}} | {{\"action\":\"done\",\"summary\":str}}\n\
          Persona:\n{persona}"
     )
@@ -121,9 +128,16 @@ pub fn specifier_adjudicate_prompt(appeal: &Appeal, probe: &ProbeSpec) -> String
 }
 
 pub fn executor_system_prompt(persona: &str, probe_contracts: &str) -> String {
+    executor_system_prompt_with_paths(persona, probe_contracts, ".mochi/transcript.jsonl", ".mochi/scratchpad", ".mochi/scratchpad", ".mochi/assets")
+}
+
+pub fn executor_system_prompt_with_paths(
+    persona: &str, probe_contracts: &str, transcript_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str,
+) -> String {
     format!(
         "Mochi Executor. Probes=READ-ONLY (below). Build deliverable + 1-to-1 stdio NDJSON Adapter (`adapters/<probe>.py` or spec's adapter_cmd; `op`:`request`|`cleanup`(`intermediate`)|`finalize`->`{{\"id\",\"ok\":bool,\"output\":obj}}`).\n\
-         Context=.mochi/transcript.jsonl (JSONL {{role,content}}; line 1 protected system). Prune verbose lines via bash generously when large or on MANDATORY COMPACTION (not too frequently).\n\
+         Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}`. Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval).\n\
+         Context={transcript_path} (JSONL {{role,content}}; line 1 protected system). Prune verbose lines via bash generously when large or on MANDATORY COMPACTION (not too frequently).\n\
          Watch `[Turn|Context|Cost|Time]`; `bash_batch`<=4; build then `run_probes`. Submit `submit_appeal` ONLY if `is_executor_fault:false` with proof.\n\
          ONE JSON action: {{\"action\":\"bash\",\"command\":str,\"timeout_sec\":int}} | {{\"action\":\"bash_batch\",\"commands\":[{{\"command\":str,\"timeout_sec\":int}}]}} | {{\"action\":\"run_probes\"}} | {{\"action\":\"demand_elaboration\",\"probe_name\":str,\"request_id\":str,\"question\":str}} | {{\"action\":\"submit_appeal\",\"appeal\":{{\"probe_name\":str,\"request_id\":str,\"is_executor_fault\":false,\"flaw_description\":str,\"tried_and_failed\":[str],\"logical_proof\":str}}}} | {{\"action\":\"done\",\"summary\":str}}\n\
          Persona:{persona}\nProbes:{probe_contracts}"

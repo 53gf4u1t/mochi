@@ -10,6 +10,7 @@ use crate::prompts::{
 use crate::rag::RagStore;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -91,10 +92,35 @@ pub struct Orchestrator {
 impl Orchestrator {
     pub fn new(config: MochiConfig, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>, project_goal: impl Into<String>) -> Self {
         let persona = load_persona(&config.persona_path);
-        Self { config, llm, clone, ledger: LivingLedger::new(project_goal), persona, history: Vec::new(), turns_summarized: 0 }
+        let goal_in = project_goal.into();
+        if config.conversation_id.is_some() {
+            for d in [config.project_scratchpad_dir(), config.conv_scratchpad_dir(), config.conv_assets_dir()] {
+                let _ = fs::create_dir_all(d);
+            }
+        }
+        let ledger = match LivingLedger::load(config.ledger_path()) {
+            Ok(mut l) if !l.project_goal.is_empty() || !l.requirements.is_empty() => {
+                if l.project_goal.is_empty() && !goal_in.is_empty() { l.project_goal = goal_in; }
+                l
+            }
+            _ => LivingLedger::new(goal_in),
+        };
+        let history = load_history_file(&config.orchestrator_transcript_path());
+        Self { config, llm, clone, ledger, persona, history, turns_summarized: 0 }
     }
 
     pub fn history(&self) -> &[ChatMessage] { &self.history }
+
+    pub fn save_history(&self) -> Result<()> {
+        let path = self.config.orchestrator_transcript_path();
+        if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
+        let mut buf = String::new();
+        for m in &self.history { buf.push_str(&serde_json::to_string(m)?); buf.push('\n'); }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        fs::write(&tmp, buf)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
 
     pub async fn draft_personalized_question(&mut self, user_message: &str) -> Result<ClarifyingQuestion> {
         validate_model_id(&self.config.orchestrator_model)?;
@@ -139,6 +165,7 @@ impl Orchestrator {
         } else { parsed_draft };
 
         self.history.push(ChatMessage::assistant(&final_reply.question));
+        let _ = self.save_history();
         Ok(ClarifyingQuestion {
             question: final_reply.question,
             options: final_reply.options,
@@ -178,6 +205,7 @@ impl Orchestrator {
             format!("{response} [Note: {note}]")
         } else { response.clone() };
         self.history.push(ChatMessage::user(user_turn_msg));
+        let _ = self.save_history();
 
         self.ledger.upsert(Requirement {
             id: req_id.to_string(), summary: response.clone(), rationale: thinking.to_string(),
@@ -208,4 +236,9 @@ impl Orchestrator {
     }
 
     pub fn ledger_snapshot(&self) -> LivingLedger { self.ledger.clone() }
+}
+
+pub fn load_history_file(path: &Path) -> Vec<ChatMessage> {
+    let Ok(raw) = fs::read_to_string(path) else { return Vec::new(); };
+    raw.lines().filter_map(|l| serde_json::from_str::<ChatMessage>(l.trim()).ok()).collect()
 }

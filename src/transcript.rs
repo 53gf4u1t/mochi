@@ -38,6 +38,39 @@ impl Transcript {
         Ok(t)
     }
 
+    pub fn load_or_new(system_prompt: impl Into<String>, path: Option<PathBuf>) -> Result<Self> {
+        let sys_str: String = system_prompt.into();
+        if let Some(p) = &path && p.exists() && let Ok(bytes) = fs::read(p) {
+            let text = String::from_utf8_lossy(&bytes);
+            let mut parsed = Vec::new();
+            let mut valid = true;
+            for line in text.lines() {
+                let tr = line.trim();
+                if tr.is_empty() { continue; }
+                match serde_json::from_str::<ChatMessage>(tr) {
+                    Ok(m) => parsed.push(m),
+                    Err(_) => { valid = false; break; }
+                }
+            }
+            if valid && !parsed.is_empty() {
+                let sys = ChatMessage::system(sys_str);
+                let mut adjusted = false;
+                if parsed[0] != sys {
+                    if parsed[0].role == Role::System { parsed[0] = sys.clone(); } else { parsed.insert(0, sys.clone()); }
+                    adjusted = true;
+                }
+                let mut t = Self {
+                    messages: parsed, original_system: sys, path,
+                    last_disk_hash: Some(blake3::hash(&bytes).to_hex().to_string()),
+                    compactions: 0, self_prune_count: 0, tokens_self_pruned: 0,
+                };
+                if adjusted { t.flush_to_disk()?; }
+                return Ok(t);
+            }
+        }
+        Self::new(sys_str, path)
+    }
+
     pub fn push(&mut self, msg: ChatMessage) -> Result<()> {
         self.messages.push(msg);
         self.flush_to_disk()
@@ -67,8 +100,9 @@ impl Transcript {
             return Ok(None);
         };
         if !path.exists() {
+            let p_str = path.display().to_string();
             self.flush_to_disk()?;
-            return Err(anyhow!(".mochi/transcript.jsonl was deleted; restored previous snapshot."));
+            return Err(anyhow!("{p_str} was deleted; restored previous snapshot."));
         }
         let bytes = fs::read(path)?;
         let current_hash = blake3::hash(&bytes).to_hex().to_string();
@@ -78,8 +112,9 @@ impl Transcript {
         let text = match String::from_utf8(bytes) {
             Ok(s) => s,
             Err(_) => {
+                let p_str = path.display().to_string();
                 self.flush_to_disk()?;
-                return Err(anyhow!("Invalid UTF-8 in .mochi/transcript.jsonl; restored previous snapshot."));
+                return Err(anyhow!("Invalid UTF-8 in {p_str}; restored previous snapshot."));
             }
         };
         let mut parsed = Vec::new();
@@ -91,17 +126,19 @@ impl Transcript {
             match serde_json::from_str::<ChatMessage>(trimmed) {
                 Ok(msg) => parsed.push(msg),
                 Err(err) => {
+                    let p_str = path.display().to_string();
                     self.flush_to_disk()?;
                     return Err(anyhow!(
-                        "Invalid JSONL at .mochi/transcript.jsonl line {}: {err}; restored previous snapshot.",
+                        "Invalid JSONL at {p_str} line {}: {err}; restored previous snapshot.",
                         line_no + 1
                     ));
                 }
             }
         }
         if parsed.is_empty() {
+            let p_str = path.display().to_string();
             self.flush_to_disk()?;
-            return Err(anyhow!(".mochi/transcript.jsonl was emptied; restored previous snapshot."));
+            return Err(anyhow!("{p_str} was emptied; restored previous snapshot."));
         }
 
         let mut system_restored = false;

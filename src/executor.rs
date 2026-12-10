@@ -4,9 +4,11 @@ use crate::config::{MochiConfig, load_persona};
 use crate::llm::{ChatMessage, LlmClient, ResourceMeter};
 use crate::probe::{ProbeReport, ProbeSpec, SubjectiveEvaluator};
 use crate::probe_runner::ProbeRunner;
-use crate::prompts::{executor_system_prompt, extract_json_value};
+use crate::prompts::{executor_system_prompt_with_paths, extract_json_value};
+use crate::sandbox::{PermissionApprover, SandboxPolicy};
+use crate::session::SessionStore;
 use crate::shell::{
-    BashBatchCmd, MAX_BATCH_CONCURRENCY, default_cmd_timeout, run_bash, run_bash_batch,
+    BashBatchCmd, MAX_BATCH_CONCURRENCY, default_cmd_timeout, run_bash_batch_sandboxed, run_bash_sandboxed,
     snapshot_probe_hashes, verify_probe_hashes,
 };
 use crate::transcript::Transcript;
@@ -56,6 +58,7 @@ pub struct ExecutorLoop<'a> {
     readonly_probe_paths: Vec<PathBuf>,
     evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
     specifier: &'a dyn SpecifierAdjudicator,
+    approver: Option<Arc<dyn PermissionApprover>>,
     context_limit: usize,
     compaction_ratio: f32,
 }
@@ -65,9 +68,10 @@ impl<'a> ExecutorLoop<'a> {
         config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>,
         evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: &'a dyn SpecifierAdjudicator,
     ) -> Self {
-        Self { config, llm, probes, readonly_probe_paths: Vec::new(), evaluator, specifier, context_limit: 1_000_000, compaction_ratio: 0.75 }
+        Self { config, llm, probes, readonly_probe_paths: Vec::new(), evaluator, specifier, approver: None, context_limit: 1_000_000, compaction_ratio: 0.75 }
     }
 
+    pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
     pub fn with_readonly_probe_paths(mut self, paths: Vec<PathBuf>) -> Self { self.readonly_probe_paths = paths; self }
 
     pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self {
@@ -80,7 +84,20 @@ impl<'a> ExecutorLoop<'a> {
         self.config.validate()?;
         let persona = load_persona(&self.config.persona_path);
         let contracts = serde_json::to_string(&self.probes)?;
-        let mut transcript = Transcript::new(executor_system_prompt(&persona, &contracts), Some(self.config.transcript_path()))?;
+        let exec_tpath = self.config.transcript_path();
+        if self.config.conversation_id.is_some() {
+            for d in [self.config.project_scratchpad_dir(), self.config.conv_scratchpad_dir(), self.config.conv_assets_dir()] { let _ = std::fs::create_dir_all(d); }
+            if self.config.executor_transcript_override.is_none() && let Some(pid) = &self.config.project_id && let Some(cid) = &self.config.conversation_id
+                && let Some(store) = SessionStore::from_project_data_dir(&self.config.project_data_dir)
+            { let _ = store.register_subconversation(pid, cid, "executor:default", "executor", "subconversations/executors/default.jsonl"); }
+        }
+        let sys = executor_system_prompt_with_paths(
+            &persona, &contracts, &exec_tpath.display().to_string(),
+            &self.config.project_scratchpad_dir().display().to_string(), &self.config.conv_scratchpad_dir().display().to_string(),
+            &self.config.conv_assets_dir().display().to_string(),
+        );
+        let mut transcript = Transcript::load_or_new(sys, Some(exec_tpath.clone()))?;
+        let policy = SandboxPolicy::from_config(self.config).with_readonly_paths(self.readonly_probe_paths.clone());
         let mut meter = ResourceMeter::new(self.config.max_executor_turns, self.context_limit);
         meter.context_tokens = transcript.estimated_tokens();
         transcript.push(ChatMessage::user(format!("Goal: {initial_goal}\nWorkspace: {}\n{}", self.config.workspace_dir.display(), meter.format())))?;
@@ -101,8 +118,8 @@ impl<'a> ExecutorLoop<'a> {
                     compaction_demanded = true;
                     meter.context_tokens = transcript.estimated_tokens();
                     transcript.push(ChatMessage::user(format!(
-                        "MANDATORY COMPACTION: Context {} >= {:.0}% limit. Use `bash` THIS TURN to prune verbose lines in `.mochi/transcript.jsonl` keeping lines 1-2, a work summary, and your latest Probe result.\n{}",
-                        meter.context_tokens, self.compaction_ratio * 100.0, meter.format()
+                        "MANDATORY COMPACTION: Context {} >= {:.0}% limit. Use `bash` THIS TURN to prune verbose lines in `{}` keeping lines 1-2, a work summary, and your latest Probe result.\n{}",
+                        meter.context_tokens, self.compaction_ratio * 100.0, exec_tpath.display(), meter.format()
                     )))?;
                 }
             } else { compaction_demanded = false; }
@@ -129,7 +146,7 @@ impl<'a> ExecutorLoop<'a> {
 
             let feedback = match action {
                 ExecutorAction::Bash { command, timeout_sec } => {
-                    let res = run_bash(&self.config.workspace_dir, &command, timeout_sec, self.config.max_timeout_sec).await?;
+                    let res = run_bash_sandboxed(&self.config.workspace_dir, &command, timeout_sec, self.config.max_timeout_sec, &policy, self.approver.as_deref()).await?;
                     verify_probe_hashes(&baseline_hashes)?;
                     on_event(ExecutorEvent::BashExecuted { command: res.command.clone(), exit_code: res.exit_code, timed_out: res.timed_out });
                     let mut out = res.format_compact();
@@ -137,7 +154,7 @@ impl<'a> ExecutorLoop<'a> {
                     out
                 }
                 ExecutorAction::BashBatch { commands } => {
-                    let results = run_bash_batch(&self.config.workspace_dir, &commands, self.config.max_timeout_sec).await?;
+                    let results = run_bash_batch_sandboxed(&self.config.workspace_dir, &commands, self.config.max_timeout_sec, &policy, self.approver.clone()).await?;
                     verify_probe_hashes(&baseline_hashes)?;
                     let mut out = format!("BATCH ({} cmds)", results.len());
                     for (idx, r) in results.into_iter().enumerate() {

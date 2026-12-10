@@ -9,8 +9,10 @@ use crate::probe::{CheckKind, SubjectiveEvaluator};
 use crate::probe_runner::ProbeRunner;
 use crate::rag::RagStore;
 use crate::rust_probe::load_probe_spec;
+use crate::sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover};
+use crate::session::SessionStore;
 use crate::specifier::{Specifier, SpecifierSession};
-use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees};
+use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_approver};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -102,10 +104,10 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
         ConfigCommands::Reset => if cfg_path.exists() { fs::remove_file(cfg_path)?; println!("Removed {}", cfg_path.display()); } else { println!("No config file at {}", cfg_path.display()); },
         ConfigCommands::Set { orchestrator_model, specifier_model, executor_model, clone_model, confidence_threshold } => {
             let mut next = settings.clone();
-            if let Some(m) = orchestrator_model { next.orchestrator_model = m; }
-            if let Some(m) = specifier_model { next.specifier_model = m; }
-            if let Some(m) = executor_model { next.executor_model = m; }
-            if let Some(m) = clone_model { next.clone_model = m; }
+            for (dst, src) in [
+                (&mut next.orchestrator_model, orchestrator_model), (&mut next.specifier_model, specifier_model),
+                (&mut next.executor_model, executor_model), (&mut next.clone_model, clone_model),
+            ] { if let Some(m) = src { *dst = m; } }
             if let Some(t) = confidence_threshold { next.confidence_threshold = t; }
             next.save_to(cfg_path)?;
             println!("Updated {} (Orch={}, Spec={}, Exec={}, Clone={})", cfg_path.display(), next.orchestrator_model, next.specifier_model, next.executor_model, next.clone_model);
@@ -172,16 +174,8 @@ pub fn run_rag_cmd(cfg: &MochiConfig, settings: &UserSettings, action: RagComman
     let dim = DEFAULT_EMBED_DIM.min(settings.embed_dim.max(32));
     let mut store = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), dim)?;
     match action {
-        RagCommands::Stats => {
-            let s = store.stats()?;
-            println!("RAG Store (USearch LSM-HNSW I8 + FTS5 + SQLite WAL):\n  DB:          {} ({} B)\n  USearch idx: {} ({} B)\n  Messages:    {} (base_mmap={}, delta_ram={})\n  Dim / SIMD:  {} / {}\n  Index RAM:   {} B",
-                cfg.rag_db_path().display(), s.db_bytes, cfg.rag_index_path().display(), s.base_index_bytes, s.total_messages, s.base_vectors, s.delta_vectors, s.dim, s.hardware_accel, s.memory_usage_bytes);
-        }
-        RagCommands::Compact => {
-            let merged = store.compact_index()?;
-            let s = store.stats()?;
-            println!("Compacted {merged} delta vectors into {} (base_mmap={}, delta_ram={}, index={} B)", cfg.rag_index_path().display(), s.base_vectors, s.delta_vectors, s.base_index_bytes);
-        }
+        RagCommands::Stats => { let s = store.stats()?; println!("RAG Store (USearch LSM-HNSW I8 + FTS5 + SQLite WAL):\n  DB:          {} ({} B)\n  USearch idx: {} ({} B)\n  Messages:    {} (base_mmap={}, delta_ram={})\n  Dim / SIMD:  {} / {}\n  Index RAM:   {} B", cfg.rag_db_path().display(), s.db_bytes, cfg.rag_index_path().display(), s.base_index_bytes, s.total_messages, s.base_vectors, s.delta_vectors, s.dim, s.hardware_accel, s.memory_usage_bytes); }
+        RagCommands::Compact => { let merged = store.compact_index()?; let s = store.stats()?; println!("Compacted {merged} delta vectors into {} (base_mmap={}, delta_ram={}, index={} B)", cfg.rag_index_path().display(), s.base_vectors, s.delta_vectors, s.base_index_bytes); }
         RagCommands::Add { prompt, verdict, reasoning, source, project, chat } => {
             let embedder = Qwen3Embedder::try_new(default_model_cache_dir(), dim)?;
             let rowid = store.add_message(&embedder, &project, &chat, &prompt, &verdict, &reasoning, &source)?;
@@ -204,8 +198,12 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     let api_key = settings.resolve_api_key().context("No OpenRouter API key found. Run `mochi setup` or export OPENROUTER_API_KEY.")?;
     let llm: Arc<dyn LlmClient> = Arc::new(OpenRouterClient::new(api_key));
     let specifier = Arc::new(Specifier::new(&cfg.specifier_model, Arc::clone(&llm))?);
+    let approver: Arc<dyn PermissionApprover> = if io::stdin().is_terminal() {
+        Arc::new(TerminalApprover { store: SessionStore::from_project_data_dir(&cfg.project_data_dir), project_id: cfg.project_id.clone(), conversation_id: cfg.conversation_id.clone() })
+    } else { Arc::new(DenyAllApprover) };
     let loaded: Vec<(Option<PathBuf>, _)> = if specs_in.is_empty() {
-        SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.ingest_orchestrator_turn(task, 8, &mut |_| {}).await?.1.into_iter().map(|(p, s)| (Some(p), s)).collect()
+        SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(Arc::clone(&approver))
+            .ingest_orchestrator_turn(task, 8, &mut |_| {}).await?.1.into_iter().map(|(p, s)| (Some(p), s)).collect()
     } else {
         specs_in.iter().map(|p| load_probe_spec(p, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins")).map(|s| (Some(p.clone()), s))).collect::<Result<Vec<_>>>()?
     };
@@ -213,13 +211,14 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     specifier.set_probes(probes_only.clone()).await;
 
     if (parallel || loaded.len() > 1) && is_git_workspace(&cfg.workspace_dir) {
-        for r in run_probes_in_parallel_worktrees(cfg, Arc::clone(&llm), loaded, None, specifier, task, 4).await? {
+        for r in run_probes_in_parallel_worktrees_with_approver(cfg, Arc::clone(&llm), loaded, None, specifier, task, 4, Some(Arc::clone(&approver))).await? {
             println!("[worktree {}] branch={} merged={} outcome={:?} conflict={:?}", r.probe_name, r.branch, r.merged, r.outcome, r.merge_conflict);
         }
         return Ok(());
     }
     let ro: Vec<_> = loaded.iter().filter_map(|(p, _)| p.clone()).collect();
-    let mut executor = ExecutorLoop::new(cfg, llm.as_ref(), probes_only, None, specifier.as_ref()).with_readonly_probe_paths(ro);
+    let mut executor = ExecutorLoop::new(cfg, llm.as_ref(), probes_only, None, specifier.as_ref()).with_approver(approver).with_readonly_probe_paths(ro);
+    let conv_id = cfg.conversation_id.as_deref().unwrap_or("default");
     match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await? {
         ExecutorOutcome::Done { summary, turns, self_prunes, .. } => println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"),
         ExecutorOutcome::EscalatedToUser { question, contradiction, turns } => {
@@ -227,7 +226,7 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
             if io::stdin().is_terminal() {
                 print!("Resolution + reasoning (Enter to skip): "); io::stdout().flush()?;
                 let mut line = String::new(); io::stdin().read_line(&mut line)?;
-                if !line.trim().is_empty() { record_contradiction_resolution(None, &cfg.training_jsonl_path(), "cli", "default", &question, &contradiction, line.trim(), line.trim())?; }
+                if !line.trim().is_empty() { record_contradiction_resolution(None, &cfg.training_jsonl_path(), &cfg.project_name, conv_id, &question, &contradiction, line.trim(), line.trim())?; }
             }
         }
         ExecutorOutcome::MaxTurnsReached { turns } => println!("Stopped at max_turns={turns}"),
