@@ -147,8 +147,11 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     assert_eq!(w.role_idx, 1);
     assert!(w.model_search.is_empty());
 
-    // Toggle Decider kind via F5 (Decision -> Llm) and advance to CloneTune
-    handle_wizard_key(&mut w, &mut log, KeyCode::F(5));
+    // Tab to Decider role (idx 3), toggle Decider kind via Right arrow (Decision -> Llm), and advance to CloneTune
+    handle_wizard_key(&mut w, &mut log, KeyCode::Tab);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Tab);
+    assert_eq!(w.role_idx, 3);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.decider_kind, DeciderKind::Llm);
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
     assert_eq!(w.step, WizardStep::CloneTune);
