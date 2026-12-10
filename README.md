@@ -1,15 +1,15 @@
-# Mochi — The AI Agent That Actually Gets Your Taste
+# Mochi — Your Personal AI That Actually Gets What You Mean
 
-**Stop babysitting AI agents that guess what you meant, forget how you think, and ship generic slop.**
+**Tell Mochi what you want in plain language. It learns how you think, asks before guessing, and checks its own work — so things get done right, not just done.**
 
-Mochi talks to you like a sharp collaborator with zero code jargon, continuously learns your personal taste and reasoning across every project, and builds in parallel behind the scenes — refusing to call anything "done" until independent, read-only specs verify it matches what you actually wanted.
+Most AI tools rush ahead on your first vague prompt, forget your preferences the next day, and hand back generic work you still have to fix yourself. Mochi works like a sharp personal collaborator for any task:
 
-- **No more "that's not what I meant":** Surfaces hidden ambiguities and real trade-offs upfront instead of guessing from vague prompts like *"clean and minimal"*.
-- **Stops forgetting your taste:** A lightweight local **User Clone** continuously learns *why* you make decisions across projects, so Mochi anticipates your preferences and only interrupts you when stakes are high and it's genuinely unsure.
-- **Can't mark its own homework:** Builders never touch the specs that grade them. Every functional and subjective requirement is verified independently, and contradictory specs escalate with proof instead of burning tokens in brute-force retry loops.
-- **Stay in flow while it ships in parallel:** Keep refining ideas with the Orchestrator while Specs compile and isolated parallel builders race in the background — fast, OS-sandboxed, and built in Rust.
+- **Actually understands what you meant:** Asks the right questions and surfaces real trade-offs upfront instead of guessing — with zero technical jargon.
+- **Learns how you think:** Quietly builds a private, local model of your taste and reasoning across every project, so you stop repeating yourself and only get interrupted when a decision truly matters.
+- **Checks its own work independently:** Never lets the builder grade its own homework. Every detail is verified against what you asked for, and impossible assumptions are flagged instead of papered over.
+- **Gets things done while you stay in flow:** Keep chatting naturally while Mochi works in parallel behind the scenes — fast, lightweight, and safe on your machine.
 
-![Mochi Architecture Blueprint](MochiBlueprint.png)
+> **Architecture Blueprint:** [View interactive diagram on Excalidraw →](https://excalidraw.com/#json=OR6cpSVZ8kuSFqVTW2z5V,9g7T27Pf3uqW7LABY5yZ-g)
 
 ## Overview
 

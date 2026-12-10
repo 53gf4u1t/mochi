@@ -16,3 +16,5 @@ clone/outputs/
 *.usearch.*
 .DS_Store
 graphify-out/
+MochiBlueprint.excalidraw
+MochiBlueprint.png
