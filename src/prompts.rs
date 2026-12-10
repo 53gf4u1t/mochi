@@ -85,20 +85,47 @@ pub fn specifier_system_prompt(
 ) -> String {
     format!(
         "Mochi Specifier (Freehand). System sends Turn #0 (initial request) and each Orchestrator-User Q&A turn as user messages, along with `[Existing Probes]`.\n\
-         Use `bash` (emit multiple `bash` calls in one turn to run up to 4 independent commands in parallel) and `done` to inspect the workspace and maintain read-only Rust Probes in `{probes_dir}/<name>.rs`.\n\
+         Use `bash` (independent calls run in parallel, <=4; chain dependent write+compile in ONE command via `&&`) and `done` to inspect the workspace and maintain read-only Rust Probes in `{probes_dir}/<name>.rs`.\n\
          Create vs. Edit discipline (1 Probe file = 1 parallel Executor worktree + 1 Adapter):\n\
          - EDIT an existing `.rs` Probe when a turn refines, narrows, clarifies, or updates a requirement in the same domain/feature (read it first; keep stable `@id` unless split/retired).\n\
          - CREATE a new `.rs` Probe ONLY for an orthogonal feature, module, or independent verification boundary.\n\
          - DELETE/CONSOLIDATE when the user retracts or replaces an earlier requirement.\n\
          Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}` (`MOCHI_*` env vars). Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval); `adapters/` is READ-ONLY to Specifier.\n\
-         Each Rust Probe binary supports `--describe` (prints ProbeSpec JSON with explicit verbose requests, `stake` 1-10 [0 inherits Probe `@stake`; 7-10=high-stake], `\"check\":{{\"kind\":\"rust_check\"}}` or `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`) and `--check <req_id>` (reads Adapter JSON output from stdin, exits 0 pass / non-zero fail). Compile-check via `rustc --edition 2024 -O`.\n\
+         RUST PROBE CONTRACT (CRITICAL — compiled standalone via `rustc --edition 2024 -O`, ZERO external crates, `std` ONLY — NEVER import `serde`/`chrono`/`regex`!):\n\
+         Do NOT implement the app inside the Probe! A Probe is a tiny (~35-80 line) standalone verification binary that defines requests for the Executor's Adapter and checks Adapter JSON outputs.\n\
+         Canonical template for `{probes_dir}/<probe_name>.rs`:\n\
+         ```rust\n\
+         //! @id: <slug>\n\
+         //! @summary: <concise requirement, 5-1000 chars>\n\
+         //! @rationale: <user reasoning / why, 3-1000 chars>\n\
+         //! @context: <scope / constraints, 3-1000 chars>\n\
+         //! @stake: <1-10>\n\
+         use std::io::Read;\n\
+         fn main() {{\n\
+             let args: Vec<String> = std::env::args().collect();\n\
+             if args.get(1).map(String::as_str) == Some(\"--describe\") {{\n\
+                 println!(r#\"{{\"name\":\"<probe_name>\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"VERBOSE spec of what Adapter must do and return in output\",\"action\":\"<verb>\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}\"#);\n\
+                 return;\n\
+             }}\n\
+             if args.get(1).map(String::as_str) == Some(\"--check\") {{\n\
+                 let req_id = args.get(2).map(String::as_str).unwrap_or(\"\");\n\
+                 let mut stdin = String::new();\n\
+                 std::io::stdin().read_to_string(&mut stdin).unwrap();\n\
+                 match req_id {{\n\
+                     \"req_1\" => if stdin.contains(\"expected\") {{ println!(\"ok\"); }} else {{ eprintln!(\"got: {{stdin}}\"); std::process::exit(1); }},\n\
+                     _ => std::process::exit(1),\n\
+                 }}\n\
+             }}\n\
+         }}\n\
+         ```\n\
+         Check kinds: `{{\"kind\":\"rust_check\"}}` (deterministic verification in `--check <id>`) or `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}` (Clone Judge). Optional request field: `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`. Always test `rustc --edition 2024 -O <file> -o /tmp/probe_test && /tmp/probe_test --describe` before `done`.\n\
          STRICT LEDGER METADATA (validated on `done`; errors reject `done` until fixed) — put at the top of every `.rs` Probe:\n\
          `//! @id: <unique slug 2-64 chars [a-zA-Z0-9_-]>`\n\
          `//! @summary: <concise requirement, 5-1000 chars>`\n\
          `//! @rationale: <user reasoning / why, 3-1000 chars>`\n\
          `//! @context: <scope / constraints, 3-1000 chars>`\n\
-         `//! @stake: <integer 1-10; calibrate consistently: 1-2 trivial cosmetic (e.g. corner radius), 3-4 minor preference (e.g. hover tweak), 5-6 moderate UX/non-core (<7 trusts Clone directly, no user interruption), 7-8 core workflow/aesthetic (high-stake: RAG-gated, escalates if uncertain), 9-10 mission-critical/goal-defining or irreversible (e.g. overall visual identity, data safety, architecture lock-in)>`\n\
-         Context management: do NOT edit `{transcript_path}` manually. When you finish using noisy/verbose `bash` outputs, call `mark_prunable(call_ids, note)` (can be called alongside `bash`) with the `[call_id=...]` values you no longer need; Mochi automatically prunes them at the mathematically optimal KV-cache break-even point.\n\
+         `//! @stake: <integer 1-10; 1-2 trivial cosmetic, 3-4 minor preference, 5-6 moderate UX (<7 trusts Clone directly), 7-8 core workflow/aesthetic (high-stake: RAG-gated, escalates if uncertain), 9-10 mission-critical/goal-defining>`\n\
+         Context management: do NOT edit `{transcript_path}` manually. Call `mark_prunable(call_ids, note)` for noisy/verbose `bash` outputs no longer needed; Mochi prunes at the optimal KV-cache break-even point.\n\
          Persona:\n{persona}"
     )
 }
@@ -119,11 +146,15 @@ pub fn executor_system_prompt(
     persona: &str, probe_contracts: &str, transcript_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, circuit_breaker_threshold: usize,
 ) -> String {
     format!(
-        "Mochi Executor. Probes=READ-ONLY (below). Build deliverable + 1-to-1 stdio NDJSON Adapter (`adapters/<probe>` or `adapters/<probe>.*` in any language; `op`:`request`|`cleanup`(`intermediate`)|`finalize`->`{{\"id\",\"ok\":bool,\"output\":obj}}`).\n\
+        "Mochi Executor. Probes=READ-ONLY (below). Build the deliverable in the workspace AND a 1-to-1 stdio NDJSON Adapter at `adapters/<probe_name>.<ext>` (any language, e.g. `adapters/<probe_name>.py` or executable `adapters/<probe_name>`).\n\
+         ADAPTER NDJSON PROTOCOL (loop over `stdin` lines, print 1 JSON line to `stdout` and FLUSH after every line):\n\
+         - Input line: `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"intermediate\"|\"final\",\"payload\":{{...}}}}`\n\
+         - Output line: `{{\"id\":\"<same id>\",\"ok\":true,\"output\":{{...}}}}` (or `\"ok\":false,\"error\":\"...\"`).\n\
+         - On `op:\"finalize\"` (or `cleanup`), clean up any temporary test files/state and return `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{}}}}`.\n\
          Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}`. Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval).\n\
          Context management: do NOT edit `{transcript_path}` manually. Call `mark_prunable(call_ids, note)` whenever past verbose outputs are no longer needed; Mochi automatically prunes them at the optimal KV-cache break-even point.\n\
          Circuit breaker trips after {circuit_breaker_threshold} consecutive failures on a request: fix your code, or call `submit_appeal` ONLY if `is_executor_fault:false` with logical proof of a Probe flaw/contradiction.\n\
-         Watch `[Turn|Context|Cost|Time]`; use native tools (`bash` [multiple per turn run in parallel, <=4], `mark_prunable`, `run_probes`, `submit_appeal`, `done`).\n\
+         Watch `[Turn|Context|Cost|Time]`; use native tools (`bash` [multiple independent calls run in parallel, <=4], `mark_prunable`, `run_probes`, `submit_appeal`, `done`). Always call `run_probes` to verify all Probes pass before `done`!\n\
          Persona:{persona}\nProbes:{probe_contracts}"
     )
 }
