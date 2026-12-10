@@ -1,13 +1,13 @@
-# Mochi — Your Personal AI That Actually Gets What You Mean
+# Mochi — Done right, not just done.
 
-**Tell Mochi what you want in plain language. It learns how you think, asks before guessing, and checks its own work — so things get done right, not just done.**
+**An AI agent built around one rule: never confuse "finished" with "right." Aligned to your standards, verified independently, and shaped by your taste.**
 
-Most AI tools rush ahead on your first vague prompt, forget your preferences the next day, and hand back generic work you still have to fix yourself. Mochi works like a sharp personal collaborator for any task:
+Most AI tools rush ahead on your first vague prompt, forget your preferences the next day, and hand back generic work you still have to fix yourself. Mochi treats "good enough" as a bug:
 
-- **Actually understands what you meant:** Asks the right questions and surfaces real trade-offs upfront instead of guessing — with zero technical jargon.
-- **Learns how you think:** Quietly builds a private, local model of your taste and reasoning across every project, so you stop repeating yourself and only get interrupted when a decision truly matters.
-- **Checks its own work independently:** Never lets the builder grade its own homework. Every detail is verified against what you asked for, and impossible assumptions are flagged instead of papered over.
-- **Gets things done while you stay in flow:** Keep chatting naturally while Mochi works in parallel behind the scenes — fast, lightweight, and safe on your machine.
+- **Alignment before execution:** Clarifies intent and surfaces real trade-offs upfront — in plain language, without code jargon.
+- **Taste that compounds:** Builds a private, local model of how you think and judge quality across every project, only pulling you in when a high-stakes call is genuinely uncertain.
+- **Independent verification:** Separates building from checking. Every requirement is verified against what you actually asked for, and contradictions are surfaced instead of papered over.
+- **Parallel execution while you stay in flow:** Keep steering naturally while work runs isolated behind the scenes — fast, minimal, and sandboxed on your machine.
 
 > **Architecture Blueprint:** [View interactive diagram on Excalidraw →](https://excalidraw.com/#json=OR6cpSVZ8kuSFqVTW2z5V,9g7T27Pf3uqW7LABY5yZ-g)
 
