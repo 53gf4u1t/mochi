@@ -68,7 +68,7 @@ pub async fn resolve_user_escalation(
         let rec = RagRecord { project: config.project_name.clone(), chat_id: conv_id.into(), prompt: esc.contradiction.clone(), verdict: v.clone(), reasoning: why.clone(), source: "judge_verdict".into() };
         let _ = tokio::task::spawn_blocking(move || { index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec); }).await;
         if let Some(btx) = bg_tx {
-            let note = format!("User judged '{}/{}' as {v}: {why}. Re-run probes and finish or fix.", esc.probe_name, esc.request_id);
+            let note = format!("User judged '{}/{}' as {v}: {why} (cached in SpecCache). Call `run_probes` FIRST before editing files; if all probes pass, call `done` immediately.", esc.probe_name, esc.request_id);
             let _ = btx.send(BgMsg::ResumeExecutor { config: config.clone(), probe_name: esc.probe_name.clone(), note });
         }
         format!("Judge verdict parsed as {v} via {}, indexed into RAG, cached, and resumed Executor.", config.decider_model)

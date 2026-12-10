@@ -141,7 +141,7 @@ async fn main() -> Result<()> {
         Commands::Project { action } => run_project_cmd(&store, &cli.workspace, action),
         Commands::Update { check } => run_update_cmd(check),
         Commands::Uninstall { yes, all, delete_models, delete_data } => run_uninstall_cmd(yes, all, delete_models, delete_data),
-        Commands::Probe { spec } => run_probe_cmd(&cfg, &settings, &spec).await,
+        Commands::Probe { spec } => run_probe_cmd(&attach(cfg)?, &settings, &spec).await,
         Commands::Rag { action } => run_rag_cmd(&cfg, &settings, action),
         Commands::Run { task, spec, parallel, max_turns } => {
             let mut c = attach(cfg)?;

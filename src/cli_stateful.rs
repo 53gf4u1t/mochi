@@ -114,7 +114,7 @@ pub async fn stateful_resolve(cfg: &MochiConfig, settings: &UserSettings, llm: A
     if wait {
         let (sum, next_esc) = if esc.kind == "judge" {
             let ppath = cfg.probes_dir().join(format!("{}.rs", esc.probe_name));
-            if ppath.exists() { run_loaded_probes(cfg, settings, llm, vec![(ppath.clone(), load_rust_probe(&ppath, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?)], &format!("User Judge reply: {resolution} ({why})")).await? }
+            if ppath.exists() { run_loaded_probes(cfg, settings, llm, vec![(ppath.clone(), load_rust_probe(&ppath, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?)], &format!("User Judge reply: {resolution} ({why}). The verdict is cached in SpecCache — call `run_probes` FIRST before editing files; if all probes pass, call `done` immediately.")).await? }
             else { ("Probe file not found to resume.".into(), None) }
         } else {
             run_specifier_turn_and_executors(cfg, settings, llm, &format!("Contradiction Resolution ({}/{}):\nQuestion: {}\nResolution: {resolution}\n<think>\n{why}\n</think>", esc.probe_name, esc.request_id, esc.question)).await?

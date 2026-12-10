@@ -104,7 +104,7 @@ pub fn specifier_system_prompt(
          fn main() {{\n\
              let args: Vec<String> = std::env::args().collect();\n\
              if args.get(1).map(String::as_str) == Some(\"--describe\") {{\n\
-                 println!(r#\"{{\"name\":\"<probe_name>\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"VERBOSE spec of what Adapter must do and return in output\",\"action\":\"<verb>\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}\"#);\n\
+                 println!(\"{{}}\", r#\"{{\"name\":\"<probe_name>\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"VERBOSE spec of what Adapter must do and return in output\",\"action\":\"<verb>\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}\"#);\n\
                  return;\n\
              }}\n\
              if args.get(1).map(String::as_str) == Some(\"--check\") {{\n\
