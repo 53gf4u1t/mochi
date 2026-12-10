@@ -1,3 +1,7 @@
+use crate::archive::{
+    ARCHIVE_SUFFIX, conversation_archive_path, is_conversation_archived,
+    read_archived_conversation_meta, unpack_conversation_archive,
+};
 use crate::session::{
     ConversationMeta, SEQ_COUNTER, SessionStore, SubConversationRef, canonicalize_abs,
     now_unix_ms, write_json_atomic,
@@ -31,7 +35,18 @@ impl SessionStore {
         Ok(conv)
     }
 
+    /// Transparently unpacks `<cid>.tar.zst` on demand if the conversation was cold-archived.
+    pub fn ensure_conversation_unpacked(&self, pid: &str, cid: &str) -> Result<bool> {
+        if is_conversation_archived(self, pid, cid) {
+            let arc = conversation_archive_path(self, pid, cid);
+            unpack_conversation_archive(&arc, &self.conversation_dir(pid, cid))?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn load_conversation(&self, pid: &str, cid: &str) -> Result<ConversationMeta> {
+        let _ = self.ensure_conversation_unpacked(pid, cid)?;
         let p = self.conversation_meta_path(pid, cid);
         let raw = fs::read_to_string(&p).with_context(|| format!("read conversation {}", p.display()))?;
         Ok(serde_json::from_str(&raw)?)
@@ -42,8 +57,15 @@ impl SessionStore {
         if !dir.exists() { return Ok(Vec::new()); }
         let mut out = Vec::new();
         for ent in fs::read_dir(dir)? {
-            let p = ent?.path().join("conversation.json");
-            if p.exists() && let Ok(c) = serde_json::from_str::<ConversationMeta>(&fs::read_to_string(&p)?) { out.push(c); }
+            let path = ent?.path();
+            if path.is_dir() {
+                let p = path.join("conversation.json");
+                if p.exists() && let Ok(c) = serde_json::from_str::<ConversationMeta>(&fs::read_to_string(&p)?) { out.push(c); }
+            } else if path.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.ends_with(ARCHIVE_SUFFIX))
+                && let Ok(c) = read_archived_conversation_meta(&path)
+            {
+                out.push(c);
+            }
         }
         out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         Ok(out)
@@ -51,7 +73,9 @@ impl SessionStore {
 
     pub fn get_or_create_active_conversation(&self, pid: &str) -> Result<ConversationMeta> {
         let proj = self.load_project(pid)?;
-        if let Some(cid) = &proj.active_conversation_id && self.conversation_meta_path(pid, cid).exists() {
+        if let Some(cid) = &proj.active_conversation_id
+            && (self.conversation_meta_path(pid, cid).exists() || is_conversation_archived(self, pid, cid))
+        {
             return self.load_conversation(pid, cid);
         }
         if let Some(latest) = self.list_conversations(pid)?.into_iter().next() {
@@ -75,6 +99,8 @@ impl SessionStore {
     pub fn switch_conversation(&self, pid: &str, query: &str) -> Result<ConversationMeta> {
         let mut proj = self.load_project(pid)?;
         let conv = self.resolve_conversation(pid, query)?;
+        let _ = self.ensure_conversation_unpacked(pid, &conv.id)?;
+        let conv = self.load_conversation(pid, &conv.id)?;
         proj.active_conversation_id = Some(conv.id.clone());
         proj.updated_at = now_unix_ms();
         write_json_atomic(&self.project_meta_path(pid), &proj)?;
@@ -84,7 +110,8 @@ impl SessionStore {
     pub fn rename_conversation(&self, pid: &str, query: &str, new_title: &str) -> Result<ConversationMeta> {
         let t = new_title.trim();
         if t.is_empty() { anyhow::bail!("conversation title cannot be empty"); }
-        let mut conv = self.resolve_conversation(pid, query)?;
+        let target = self.resolve_conversation(pid, query)?;
+        let mut conv = self.load_conversation(pid, &target.id)?;
         conv.title = t.into();
         conv.updated_at = now_unix_ms();
         write_json_atomic(&self.conversation_meta_path(pid, &conv.id), &conv)?;
@@ -96,6 +123,8 @@ impl SessionStore {
         let target = self.resolve_conversation(pid, query)?;
         let cdir = self.conversation_dir(pid, &target.id);
         if cdir.exists() { fs::remove_dir_all(&cdir)?; }
+        let arc = conversation_archive_path(self, pid, &target.id);
+        if arc.is_file() { fs::remove_file(&arc)?; }
         let _ = Command::new("git").arg("-C").arg(&proj.root_path).args(["worktree", "prune"]).output();
         if proj.active_conversation_id.as_deref() == Some(&target.id) {
             proj.active_conversation_id = self.list_conversations(pid)?.into_iter().next().map(|c| c.id);
@@ -131,6 +160,7 @@ impl SessionStore {
     }
 
     pub fn attach_asset(&self, pid: &str, cid: &str, src: &Path) -> Result<PathBuf> {
+        let _ = self.ensure_conversation_unpacked(pid, cid)?;
         if !src.is_file() { anyhow::bail!("asset not found or not a file: {}", src.display()); }
         let assets = self.conv_assets_dir(pid, cid);
         fs::create_dir_all(&assets)?;

@@ -1,3 +1,4 @@
+use crate::archive::is_conversation_archived;
 use crate::config::{MochiConfig, UserSettings};
 use crate::ledger::LivingLedger;
 use crate::session::{ConversationMeta, ProjectMeta, SessionStore};
@@ -75,7 +76,8 @@ pub fn run_chat_cmd(store: &SessionStore, workspace: &Path, action: ChatCommands
             }
             for c in convs {
                 let mark = if proj.active_conversation_id.as_deref() == Some(&c.id) { "*" } else { " " };
-                println!(" {mark} {} | {} | subconvs={}", c.id, c.title, c.subconversations.len());
+                let arch = if is_conversation_archived(store, &proj.id, &c.id) { " [archived]" } else { "" };
+                println!(" {mark} {} | {} | subconvs={}{arch}", c.id, c.title, c.subconversations.len());
             }
         }
         ChatCommands::New { title } => {
@@ -182,7 +184,8 @@ pub fn handle_tui_chat_action(act: ChatUiAction, config: &MochiConfig, settings:
         ChatUiAction::List => {
             let lines = store.list_conversations(&proj.id)?.into_iter().map(|c| {
                 let m = if proj.active_conversation_id.as_deref() == Some(&c.id) { "*" } else { " " };
-                format!(" {m} {} | {} (sub={})", c.id, c.title, c.subconversations.len())
+                let arch = if is_conversation_archived(&store, &proj.id, &c.id) { " [archived]" } else { "" };
+                format!(" {m} {} | {} (sub={}){arch}", c.id, c.title, c.subconversations.len())
             }).collect::<Vec<_>>().join("\n");
             Ok(UiUpdate::ChatLine(format!("Conversations:\n{lines}")))
         }

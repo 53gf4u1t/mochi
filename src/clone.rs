@@ -1,4 +1,5 @@
 use crate::clone_data::record_escalation_verdict;
+use crate::config::DeciderKind;
 use crate::embedder::Embedder;
 use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::{JudgeOutcome, SubjectiveEvaluator};
@@ -77,18 +78,24 @@ struct CloneVerdictJson { passed: bool, reasoning: String }
 
 struct RagInner<E: Embedder> { store: RagStore, embedder: E }
 
+struct DeciderCfg { llm: Arc<dyn LlmClient>, model: String, kind: DeciderKind, fallback_llm: String }
+
 pub struct CloneJudge<E: Embedder, B: CloneBackend> {
     rag: Mutex<RagInner<E>>, backend: B, persona: String,
-    confidence_threshold: f32, decider: Option<(Arc<dyn LlmClient>, String)>,
+    confidence_threshold: f32, decider: Option<DeciderCfg>,
 }
 
 impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
     pub fn new(store: RagStore, embedder: E, backend: B, persona: impl Into<String>, confidence_threshold: f32) -> Self {
         Self { rag: Mutex::new(RagInner { store, embedder }), backend, persona: persona.into(), confidence_threshold, decider: None }
     }
-    pub fn with_decider(mut self, llm: Arc<dyn LlmClient>, model: impl Into<String>) -> Self { self.decider = Some((llm, model.into())); self }
+    pub fn with_decider(mut self, llm: Arc<dyn LlmClient>, model: impl Into<String>, kind: DeciderKind, fallback_llm: impl Into<String>) -> Self {
+        self.decider = Some(DeciderCfg { llm, model: model.into(), kind, fallback_llm: fallback_llm.into() }); self
+    }
     async fn classify(&self, rubric: &str, raw: &str) -> (bool, String) {
-        if let Some((llm, model)) = &self.decider && let Ok(res) = decide_verdict(llm.as_ref(), model, rubric, raw, "clone").await { return res; }
+        if let Some(d) = &self.decider
+            && let Ok(res) = decide_verdict(d.llm.as_ref(), &d.model, d.kind, &d.fallback_llm, rubric, raw, "clone").await
+        { return res; }
         parse_clone_verdict(raw)
     }
 
@@ -166,27 +173,28 @@ impl<E: Embedder + 'static, B: CloneBackend + 'static> SubjectiveEvaluator for C
     }
 }
 
-/// Calls the configured fast decider LLM to classify any natural Clone or User judge response into PASS/FAIL.
-pub async fn decide_verdict(llm: &dyn LlmClient, model: &str, rubric: &str, response_text: &str, respondent: &str) -> Result<(bool, String)> {
-    let tools = verdict_decider_tools();
-    let input = [ResponseItem::user(format!("Rubric: {rubric}\nRespondent ({respondent}) reply:\n{response_text}"))];
-    let resp = llm.respond(
-        ResponseRequest::new(model, &input)
-            .with_instructions("Classify whether the respondent's reply approves (PASS) or rejects/requests changes (FAIL) for the rubric. Call `decide_verdict`.")
-            .with_tools(&tools, ToolChoice::Named("decide_verdict".into()))
-            .with_max_output_tokens(256),
-    ).await?;
+pub async fn decide_verdict(
+    llm: &dyn LlmClient, model: &str, kind: DeciderKind, fallback_llm: &str,
+    rubric: &str, response_text: &str, respondent: &str,
+) -> Result<(bool, String)> {
+    let state_text = format!("Rubric: {rubric}\nRespondent ({respondent}) reply:\n{response_text}");
+    if kind == DeciderKind::Decision && let Ok(Some((passed, prob))) = llm.decide_noul(
+        model, Value::String(state_text.clone()), "Does the respondent approve (PASS) the deliverable against the rubric?",
+        "The respondent approves, passes, or accepts the deliverable", "The respondent rejects, fails, dislikes, or requests changes to the deliverable",
+    ).await {
+        return Ok((passed, format!("p={prob:.2}: {}", response_text.trim().chars().take(180).collect::<String>())));
+    }
+    let llm_model = if kind == DeciderKind::Llm { model } else { fallback_llm };
+    let (tools, input) = (verdict_decider_tools(), [ResponseItem::user(state_text)]);
+    let resp = llm.respond(ResponseRequest::new(llm_model, &input)
+        .with_instructions("Classify whether the respondent's reply approves (PASS) or rejects/requests changes (FAIL) for the rubric. Call `decide_verdict`.")
+        .with_tools(&tools, ToolChoice::Named("decide_verdict".into())).with_max_output_tokens(256)).await?;
     let text = resp.output_text();
-    let raw = resp.function_calls().first().map(|(_, _, a)| *a).unwrap_or(&text);
-    Ok(parse_clone_verdict(raw))
+    Ok(parse_clone_verdict(resp.function_calls().first().map(|(_, _, a)| *a).unwrap_or(&text)))
 }
 
-/// Extracts `data:image/...` URIs and existing local image file paths (encoded as base64 data URIs) from Adapter output JSON.
-pub fn extract_image_urls(val: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_images(val, &mut out);
-    out
-}
+/// Extracts `data:image/...` URIs and existing local image paths (as base64 data URIs) from Adapter output JSON.
+pub fn extract_image_urls(val: &Value) -> Vec<String> { let mut out = Vec::new(); collect_images(val, &mut out); out }
 
 fn collect_images(val: &Value, out: &mut Vec<String>) {
     match val {

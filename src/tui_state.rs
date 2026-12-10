@@ -7,6 +7,7 @@ use crate::orchestrator::{ClarifyingQuestion, UserAnswer};
 use crate::probe::ProbeSpec;
 use crate::sandbox::PermissionDecision;
 use crate::setup::{SetupReadiness, check_readiness};
+use crate::setup_wizard::{ModelOption, WizardAction, WizardStep};
 pub use crate::tui_modals::{
     PendingPermissionView, PersonaEditorState, SetupWizardState, TuneModalState,
     handle_persona_key, handle_tune_key, handle_wizard_key, hydrate_chat_lines,
@@ -42,6 +43,7 @@ pub enum UiUpdate {
     ConversationLoaded { config: Box<MochiConfig>, chat_lines: Vec<String>, ledger: LivingLedger },
     SetupProgress(String),
     SetupFinished(SetupReadiness),
+    SetupCatalogLoaded(Vec<ModelOption>),
     CloneTuneUpdate(TrainerTelemetry),
     ExecFinished(String),
     WorkerError(String),
@@ -80,7 +82,6 @@ impl AppState {
         let chat_history = hydrate_chat_lines(config, settings);
         let short_id = config.conversation_id.as_deref().map(|s| &s[..s.len().min(12)]).unwrap_or("local");
         let readiness = check_readiness(&config_path, &data_dir, settings);
-        let status_msg = if readiness.is_complete() { "All mandatory components ready.".into() } else { format!("Incomplete setup: {}", readiness.missing_items().join(", ")) };
         Self {
             focus: PaneFocus::Chat, chat_history, input: String::new(), note_input: String::new(), editing_note: false,
             project_label: config.project_name.clone(), conv_label: format!("{} ({short_id})", config.conversation_title),
@@ -88,7 +89,7 @@ impl AppState {
             pending_question: None, pending_escalation: None, pending_permission: None,
             executor_feed: vec!["Idle (Specifier & Executors run automatically in background as you chat).".into()],
             meter_line: ResourceMeter::new(config.max_executor_turns, 1_000_000).format(), busy: false, should_quit: false,
-            wizard: SetupWizardState { active: !readiness.is_complete(), api_key_input: String::new(), status_msg, config_path: config_path.clone(), data_dir: data_dir.clone(), orchestrator_model: config.orchestrator_model.clone(), executor_model: config.executor_model.clone(), readiness, bootstrapping: false },
+            wizard: SetupWizardState::from_settings(settings, config_path.clone(), data_dir.clone(), !readiness.is_complete()),
             persona_editor: PersonaEditorState { active: false, text: load_persona(&config.persona_path), status_msg: "Edit persona above. Ctrl+S: save | Esc: close".into(), persona_path: config.persona_path.clone() },
             tune_modal: TuneModalState::new(settings.clone_tune.clone(), config_path, data_dir),
             clone_metrics: CloneTuneMetrics::new(&settings.clone_tune),
@@ -136,12 +137,13 @@ impl AppState {
                 self.chat_history = chat_lines; self.ledger = ledger;
                 self.probes.clear(); self.probe_badges.clear(); self.pending_question = None; self.pending_escalation = None;
             }
-            UiUpdate::SetupProgress(msg) => { self.wizard.status_msg = msg; }
+            UiUpdate::SetupProgress(msg) => { self.wizard.push_log(msg); }
             UiUpdate::SetupFinished(r) => {
-                self.wizard.bootstrapping = false; self.wizard.readiness = r;
-                if self.wizard.readiness.is_complete() { self.wizard.active = false; self.chat_history.push("Setup complete — all mandatory components ready.".into()); }
-                else { self.wizard.status_msg = format!("Remaining: {}", self.wizard.readiness.missing_items().join(", ")); }
+                self.wizard.bootstrapping = false; self.wizard.readiness = r; self.wizard.step = WizardStep::Summary;
+                if self.wizard.readiness.is_complete() { self.chat_history.push("Setup complete — all mandatory components ready.".into()); }
+                else { self.wizard.push_log(format!("Remaining: {}", self.wizard.readiness.missing_items().join(", "))); }
             }
+            UiUpdate::SetupCatalogLoaded(models) => { self.wizard.apply_live_catalog(models); }
             UiUpdate::CloneTuneUpdate(ev) => self.clone_metrics.ingest(&ev),
             UiUpdate::ExecFinished(msg) => { self.busy = false; self.executor_feed.push(msg.clone()); self.chat_history.push(msg); }
             UiUpdate::WorkerError(err) => { self.busy = false; self.chat_history.push(format!("Error: {err}")); }
@@ -177,7 +179,7 @@ impl AppState {
             return None;
         }
         if self.wizard.active {
-            return handle_wizard_key(&mut self.wizard, &mut self.chat_history, code).then_some(UiCommand::RunSetupBootstrap);
+            return matches!(handle_wizard_key(&mut self.wizard, &mut self.chat_history, code), WizardAction::StartBootstrap).then_some(UiCommand::RunSetupBootstrap);
         }
         if self.persona_editor.active { handle_persona_key(&mut self.persona_editor, &mut self.chat_history, code, modifiers); return None; }
         if self.tune_modal.active {

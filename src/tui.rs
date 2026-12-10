@@ -1,3 +1,4 @@
+use crate::archive::spawn_periodic_archive_sweeper;
 use crate::bg_worker::{BgMsg, RagRecord, SharedRag, index_rag_realtime, resolve_user_escalation, spawn_continuous_specifier_worker};
 use crate::clone::{CloneBackend, OptiqCloneClient};
 use crate::clone_trainer::spawn_continuous_clone_trainer;
@@ -9,6 +10,7 @@ use crate::sandbox::{PermissionApprover, PermissionDecision, PermissionRequest};
 use crate::session::SessionStore;
 use crate::session_cli::handle_tui_chat_action;
 use crate::setup::bootstrap_resources;
+use crate::setup_wizard::fetch_openrouter_catalog;
 use crate::tui_modals::{render_permission_modal, render_persona_editor, render_setup_wizard, render_tune_modal};
 use crate::tui_state::{AppState, PaneFocus, PendingPermissionView, UiCommand, UiUpdate};
 use anyhow::Result;
@@ -124,6 +126,9 @@ pub async fn run_tui(mut config: MochiConfig, _settings: UserSettings, config_pa
     let mut pending_reply: Option<oneshot::Sender<PermissionDecision>> = None;
     let shared_rag: SharedRag = Arc::new(Mutex::new(None));
     let mut bg_spec_tx: Option<mpsc::UnboundedSender<BgMsg>> = None;
+    spawn_periodic_archive_sweeper(UserSettings::data_dir(), config.project_id.clone(), config.conversation_id.clone());
+    let cat_tx = ui_tx.clone();
+    tokio::spawn(async move { if let Ok(models) = fetch_openrouter_catalog().await { let _ = cat_tx.send(UiUpdate::SetupCatalogLoaded(models)); } });
     let (tune_tx, mut tune_rx) = mpsc::unbounded_channel();
     let _tune_stop = spawn_continuous_clone_trainer(
         UserSettings::data_dir(), config.training_jsonl_path(), config.clone_model.clone(), latest.clone_tune.clone(), tune_tx,
@@ -132,6 +137,7 @@ pub async fn run_tui(mut config: MochiConfig, _settings: UserSettings, config_pa
     while !state.should_quit {
         while let Ok(ev) = tune_rx.try_recv() { state.apply_update(UiUpdate::CloneTuneUpdate(ev)); }
         state.clone_metrics.tick_smooth();
+        state.wizard.spinner_tick = state.wizard.spinner_tick.wrapping_add(1);
         while let Ok(upd) = ui_rx.try_recv() {
             if let UiUpdate::ConversationLoaded { config: ref new_cfg, .. } = upd { config = (**new_cfg).clone(); }
             state.apply_update(upd);

@@ -1,7 +1,7 @@
 use crate::cache::SpecCache;
 use crate::clone::{CloneJudge, OptiqCloneClient};
 use crate::clone_data::{dataset_breakdown, record_contradiction_resolution};
-use crate::config::{MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona};
+use crate::config::{DeciderKind, MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona};
 use crate::embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, default_model_cache_dir};
 use crate::executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome};
 use crate::llm::{LlmClient, OpenRouterClient, ResponseItem, ResponseRequest};
@@ -23,12 +23,15 @@ use std::process::Command;
 use std::sync::Arc;
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum ConfigCommands {
     Show, Path, Reset,
     Set {
         #[arg(long)] orchestrator_model: Option<String>,
         #[arg(long)] specifier_model: Option<String>,
         #[arg(long)] executor_model: Option<String>,
+        #[arg(long)] decider_model: Option<String>,
+        #[arg(long)] decider_kind: Option<String>,
         #[arg(long)] clone_model: Option<String>,
         #[arg(long)] confidence_threshold: Option<f32>,
         #[arg(long)] context_ratio: Option<f32>,
@@ -77,19 +80,26 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
     match action.unwrap_or(ConfigCommands::Show) {
         ConfigCommands::Path => println!("{}", cfg_path.display()),
         ConfigCommands::Reset => if cfg_path.exists() { fs::remove_file(cfg_path)?; println!("Removed {}", cfg_path.display()); } else { println!("No config file at {}", cfg_path.display()); },
-        ConfigCommands::Set { orchestrator_model, specifier_model, executor_model, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
+        ConfigCommands::Set { orchestrator_model, specifier_model, executor_model, decider_model, decider_kind, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
             let mut next = settings.clone();
             for (dst, src) in [
                 (&mut next.orchestrator_model, orchestrator_model), (&mut next.specifier_model, specifier_model),
-                (&mut next.executor_model, executor_model), (&mut next.clone_model, clone_model),
+                (&mut next.executor_model, executor_model), (&mut next.decider_model, decider_model), (&mut next.clone_model, clone_model),
             ] { if let Some(m) = src { *dst = m; } }
+            if let Some(k) = decider_kind {
+                next.decider_kind = match k.to_ascii_lowercase().as_str() {
+                    "decision" | "decisions" => DeciderKind::Decision,
+                    "llm" | "chat" | "responses" => DeciderKind::Llm,
+                    _ => anyhow::bail!("invalid --decider-kind '{k}' (expected 'decision' or 'llm')"),
+                };
+            }
             if let Some(t) = confidence_threshold { next.confidence_threshold = t; }
             if let Some(r) = context_ratio { next.context_budget_ratio = r.clamp(0.1, 1.0); }
             if let Some(l) = context_limit { next.context_limit_override = (l > 0).then_some(l); }
             if let Some(t) = max_specifier_turns { next.max_specifier_turns = t.max(1); }
             if let Some(t) = max_executor_turns { next.max_executor_turns = t.max(1); }
             next.save_to(cfg_path)?;
-            println!("Updated {} (Orch={}, Spec={}, Exec={}, Clone={})", cfg_path.display(), next.orchestrator_model, next.specifier_model, next.executor_model, next.clone_model);
+            println!("Updated {} (Orch={}, Spec={}, Exec={}, Decider={} [{:?}], Clone={})", cfg_path.display(), next.orchestrator_model, next.specifier_model, next.executor_model, next.decider_model, next.decider_kind, next.clone_model);
         }
         ConfigCommands::Show => {
             let data_dir = UserSettings::data_dir();
@@ -97,8 +107,8 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             let setup_str = if readiness.is_complete() { "ready".to_string() } else { format!("incomplete ({})", readiness.missing_items().join(", ")) };
             let ctx_str = settings.context_limit_override.map(|n| format!("override {n} tok")).unwrap_or_else(|| format!("auto ({:.0}% of OpenRouter model context)", settings.context_budget_ratio * 100.0));
             let masked = settings.resolve_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
-            println!("Config path:  {}\nData dir:     {}\nResources:    {}\nSetup:        {setup_str}\nProvider:     {}\nAPI key:      {masked}\nOrchestrator: {}\nSpecifier:    {}\nExecutor:     {}\nClone model:  {} ({})\nClone tune:   {} (paused={})\nMax turns:    specifier={} executor={}\nContext:      {ctx_str}\nEmbed dim:    {}\nConf thresh:  {:.2}",
-                cfg_path.display(), data_dir.display(), resources_dir(&data_dir).display(), settings.provider, settings.orchestrator_model, settings.specifier_model, settings.executor_model, settings.clone_model, settings.clone_url, settings.clone_tune.preset.label(), settings.clone_tune.paused, settings.max_specifier_turns, settings.max_executor_turns, settings.embed_dim, settings.confidence_threshold);
+            println!("Config path:  {}\nData dir:     {}\nResources:    {}\nSetup:        {setup_str}\nProvider:     {}\nAPI key:      {masked}\nOrchestrator: {}\nSpecifier:    {}\nExecutor:     {}\nDecider:      {} ({:?})\nClone model:  {} ({})\nClone tune:   {} (paused={})\nMax turns:    specifier={} executor={}\nContext:      {ctx_str}\nEmbed dim:    {}\nConf thresh:  {:.2}",
+                cfg_path.display(), data_dir.display(), resources_dir(&data_dir).display(), settings.provider, settings.orchestrator_model, settings.specifier_model, settings.executor_model, settings.decider_model, settings.decider_kind, settings.clone_model, settings.clone_url, settings.clone_tune.preset.label(), settings.clone_tune.paused, settings.max_specifier_turns, settings.max_executor_turns, settings.embed_dim, settings.confidence_threshold);
         }
     }
     Ok(())
@@ -147,7 +157,7 @@ pub async fn run_probe_cmd(cfg: &MochiConfig, settings: &UserSettings, spec_path
         let store = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), embedder.dim())?;
         let mut judge = CloneJudge::new(store, embedder, OptiqCloneClient::new(cfg.clone_url.clone(), cfg.clone_model.clone(), cfg.clone_adapter.clone()), load_persona(&cfg.persona_path), cfg.confidence_threshold);
         if let Some(key) = settings.resolve_api_key() {
-            judge = judge.with_decider(Arc::new(OpenRouterClient::new(key)), cfg.decider_model.clone());
+            judge = judge.with_decider(Arc::new(OpenRouterClient::new(key)), cfg.decider_model.clone(), cfg.decider_kind, cfg.executor_model.clone());
         }
         runner.run(&spec, Some(&judge as &dyn SubjectiveEvaluator)).await?
     } else { runner.run(&spec, None).await? };

@@ -58,7 +58,7 @@ pub async fn resolve_user_escalation(
     let (cfg_r, set_r, rag_r) = (config.clone(), settings.clone(), Arc::clone(shared_rag));
     if esc.kind == "judge" {
         let combined = if reasoning == resolution { resolution.to_string() } else { format!("{resolution}\nReasoning: {reasoning}") };
-        let (passed, why) = decide_verdict(llm, &config.decider_model, &esc.contradiction, &combined, "user")
+        let (passed, why) = decide_verdict(llm, &config.decider_model, config.decider_kind, &config.executor_model, &esc.contradiction, &combined, "user")
             .await.unwrap_or_else(|_| parse_clone_verdict(&combined));
         let v = if passed { "PASS" } else { "FAIL" }.to_string();
         let _ = record_escalation_verdict(None, &config.training_jsonl_path(), &config.project_name, conv_id, &esc.contradiction, passed, &why);
@@ -91,7 +91,7 @@ fn build_subjective_judge(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<d
     let client = OptiqCloneClient::new(cfg.clone_url.clone(), cfg.clone_model.clone(), cfg.clone_adapter.clone());
     Some(Arc::new(
         CloneJudge::new(store, emb, client, load_persona(&cfg.persona_path), cfg.confidence_threshold)
-            .with_decider(llm, cfg.decider_model.clone()),
+            .with_decider(llm, cfg.decider_model.clone(), cfg.decider_kind, cfg.executor_model.clone()),
     ))
 }
 

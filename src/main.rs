@@ -39,11 +39,14 @@ struct Cli {
 enum Commands {
     /// Launch the minimal 3-pane terminal UI (default when invoked bare)
     Tui,
-    /// Unified setup wizard: OpenRouter API key, Clone Python runtime & RAG embedding model
+    /// Interactive stepper setup wizard: API key, searchable model picker, Clone preset & runtime install
     Setup {
         /// Write config & materialize Clone scripts without downloading models or syncing venv
         #[arg(long)]
         skip_downloads: bool,
+        /// Run plain non-interactive CLI setup instead of the full-screen interactive wizard
+        #[arg(long)]
+        non_interactive: bool,
     },
     /// Inspect, update, or reset stored user configuration
     Config { #[command(subcommand)] action: Option<ConfigCommands> },
@@ -105,7 +108,7 @@ async fn main() -> Result<()> {
             cfg = cfg.with_conversation(&store, &proj, &conv);
             run_tui(cfg, settings, cfg_path).await
         }
-        Commands::Setup { skip_downloads } => run_setup_wizard(&cfg_path, &UserSettings::data_dir(), skip_downloads),
+        Commands::Setup { skip_downloads, non_interactive } => run_setup_wizard(&cfg_path, &UserSettings::data_dir(), skip_downloads, non_interactive),
         Commands::Config { action } => run_config_cmd(&cfg_path, &settings, action),
         Commands::Persona { action } => run_persona_cmd(&cfg.persona_path, action),
         Commands::Clone { action } => run_clone_cmd(&cfg, action),

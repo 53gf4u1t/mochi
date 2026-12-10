@@ -1,5 +1,6 @@
-use crate::config::{DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, UserSettings, mask_api_key};
+use crate::config::{DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, UserSettings, mask_api_key};
 use crate::embedder::{QWEN3_GGUF_FILE, Qwen3Embedder};
+use crate::setup_wizard::run_interactive_setup_wizard;
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
@@ -136,12 +137,15 @@ pub fn bootstrap_resources(
     Ok(check_readiness(cfg_path, data_dir, settings))
 }
 
-pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool) -> Result<()> {
+pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, non_interactive: bool) -> Result<()> {
+    if !non_interactive && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        return run_interactive_setup_wizard(cfg_path, data_dir, skip_downloads);
+    }
     let mut settings = UserSettings::load_from(cfg_path).unwrap_or_default();
     let initial = check_readiness(cfg_path, data_dir, &settings);
     println!("Mochi Setup Wizard\n------------------");
     println!("Config:    {}\nResources: {}", cfg_path.display(), resources_dir(data_dir).display());
-    println!("Defaults:  Orch/Spec={DEFAULT_ORCHESTRATOR_MODEL} | Exec={DEFAULT_EXECUTOR_MODEL}");
+    println!("Defaults:  Orch/Spec={DEFAULT_ORCHESTRATOR_MODEL} | Exec={DEFAULT_EXECUTOR_MODEL} | Decider={DEFAULT_DECIDER_MODEL}");
     for line in initial.checklist_lines() { println!("  {line}"); }
 
     if io::stdin().is_terminal() {
@@ -161,11 +165,8 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool) 
     let final_state = bootstrap_resources(cfg_path, data_dir, &settings, skip_downloads, &mut |msg| println!("-> {msg}"))?;
     println!("\nReadiness:");
     for line in final_state.checklist_lines() { println!("  {line}"); }
-    if final_state.is_complete() {
-        println!("\nMochi is fully configured. Launch with `mochi`.");
-    } else {
-        println!("\nRemaining items: {}", final_state.missing_items().join(", "));
-    }
+    if final_state.is_complete() { println!("\nMochi is fully configured. Launch with `mochi`."); }
+    else { println!("\nRemaining items: {}", final_state.missing_items().join(", ")); }
     Ok(())
 }
 

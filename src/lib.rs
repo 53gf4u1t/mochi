@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod bg_worker;
 pub mod cache;
 pub mod circuit;
@@ -25,6 +26,8 @@ pub mod session;
 pub mod session_cli;
 pub mod session_conv;
 pub mod setup;
+pub mod setup_wizard;
+pub mod setup_wizard_ui;
 pub mod shell;
 pub mod specifier;
 pub mod tools;

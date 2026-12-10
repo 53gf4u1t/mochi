@@ -8,7 +8,7 @@ use mochi::cache::{CacheEntry, CacheKeyInput, SpecCache, canonicalize_json, comp
 use mochi::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator};
 use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision, decide_verdict, extract_image_urls, parse_clone_verdict};
 use mochi::clone_data::{dataset_breakdown, record_contradiction_resolution, record_escalation_verdict, record_qa_turn};
-use mochi::config::{DEFAULT_CLONE_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, MochiConfig, UserSettings, load_persona, mask_api_key, save_persona, validate_model_id};
+use mochi::config::{DEFAULT_CLONE_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, DeciderKind, MochiConfig, UserSettings, load_persona, mask_api_key, save_persona, validate_model_id};
 use mochi::embedder::Embedder;
 use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
 use mochi::llm::{LlmClient, MockLlmClient, ModelCaps, OpenRouterClient, ResourceMeter, ResponseItem, ResponseRequest};
@@ -448,14 +448,17 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     assert_eq!(extract_image_urls(&out_with_img).len(), 1);
     assert!(extract_image_urls(&out_with_img)[0].starts_with("data:image/png;base64,"));
 
-    let decider_llm = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("d1", "decide_verdict", r#"{"passed":false,"reasoning":"Clone rejected cluttered layout"}"#),
-        ResponseItem::function_call("d2", "decide_verdict", r#"{"passed":true,"reasoning":"User approved crisp layout"}"#),
-    ]));
+    // Verify BOTH Decision API (`perplexity/pplx-decider-v1.3:free`) AND LLM fallback paths!
+    let decider_llm = Arc::new(
+        MockLlmClient::new([
+            ResponseItem::function_call("d2", "decide_verdict", r#"{"passed":true,"reasoning":"User approved crisp layout"}"#),
+        ])
+        .with_decisions([(false, 0.12)]),
+    );
     let low_judge = CloneJudge::new(RagStore::open_in_memory(8)?, PanicEmbedder, VisionClone { seen_images: Mutex::new(Vec::new()) }, "p", 0.65)
-        .with_decider(Arc::clone(&decider_llm) as Arc<dyn LlmClient>, "liquid/lfm-3-1.7b:free");
-    assert!(matches!(low_judge.judge("Rounded corners", "", &out_with_img, false).await?, ConfidenceDecision::LowStakeVerdict { passed: false, .. }));
-    let (user_ok, _) = decide_verdict(decider_llm.as_ref(), "liquid/lfm-3-1.7b:free", "Hero layout", "Looks super crisp, ship it!", "user").await?;
+        .with_decider(Arc::clone(&decider_llm) as Arc<dyn LlmClient>, DEFAULT_DECIDER_MODEL, DeciderKind::Decision, DEFAULT_EXECUTOR_MODEL);
+    assert!(matches!(low_judge.judge("Rounded corners", "", &out_with_img, false).await?, ConfidenceDecision::LowStakeVerdict { passed: false, reasoning } if reasoning.contains("p=0.12")));
+    let (user_ok, _) = decide_verdict(decider_llm.as_ref(), "liquid/lfm-3-1.7b:free", DeciderKind::Llm, DEFAULT_EXECUTOR_MODEL, "Hero layout", "Looks super crisp, ship it!", "user").await?;
     assert!(user_ok);
     let _ = (BasisEmbedder, DEFAULT_EXECUTOR_MODEL);
     Ok(())

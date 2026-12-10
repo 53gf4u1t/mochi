@@ -1,0 +1,178 @@
+use anyhow::Result;
+use crossterm::event::KeyCode;
+use mochi::archive::{
+    DEFAULT_COLD_AGE_SECS, ZSTD_ARCHIVE_LEVEL, archive_conversation_dir, conversation_archive_path,
+    is_conversation_archived, read_archived_conversation_meta, sweep_cold_conversations,
+    unpack_conversation_archive,
+};
+use mochi::clone_trainer::CloneTunePreset;
+use mochi::config::{DEFAULT_DECIDER_MODEL, DeciderKind, UserSettings};
+use mochi::session::SessionStore;
+use mochi::setup_wizard::{ModelOption, SetupWizardState, WizardAction, WizardStep, handle_wizard_key};
+use std::fs::{self, File};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tempfile::tempdir;
+
+#[test]
+fn cold_conversations_archive_to_tar_zst_and_transparently_unpack_on_demand() -> Result<()> {
+    let dir = tempdir()?;
+    let data_dir = dir.path().join("data");
+    let ws = dir.path().join("workspace");
+    fs::create_dir_all(&ws)?;
+    let store = SessionStore::new(data_dir.clone());
+    let proj = store.ensure_project(&ws)?;
+
+    let cold = store.create_conversation(&proj.id, Some("Old Design Sprint"))?;
+    let active = store.create_conversation(&proj.id, Some("Active Sprint"))?;
+
+    // Populate nested transcripts, probes, and ledger in cold conversation (repetitive JSONL compresses strongly).
+    let orch_path = store.orchestrator_transcript_path(&proj.id, &cold.id);
+    let spec_path = store.specifier_transcript_path(&proj.id, &cold.id);
+    let probe_path = store.conv_probes_dir(&proj.id, &cold.id).join("layout.rs");
+    let big_jsonl = "{\"type\":\"message\",\"role\":\"user\",\"content\":\"Linear minimalist habit tracker with crisp clicks\"}\n".repeat(120);
+    fs::write(&orch_path, &big_jsonl)?;
+    fs::write(&spec_path, &big_jsonl)?;
+    fs::write(&probe_path, "//! @id: layout\nfn main() {}\n")?;
+
+    // Simulate 10 days later (cold is untouched for > 7 days; active is currently open and skipped).
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let future_now = now_secs + DEFAULT_COLD_AGE_SECS + 3 * 24 * 3600;
+    let rep = sweep_cold_conversations(&data_dir, Some(&proj.id), Some(&active.id), DEFAULT_COLD_AGE_SECS, Some(future_now))?;
+    assert_eq!(rep.archived, 1);
+    assert_eq!(rep.skipped_active, 1);
+    assert!(rep.bytes_after > 0 && rep.bytes_after < rep.bytes_before / 5, "expected >5x zstd compression: {rep:?}");
+
+    // Cold folder is replaced by `.tar.zst`, while active folder remains untouched.
+    assert!(is_conversation_archived(&store, &proj.id, &cold.id));
+    assert!(!store.conversation_dir(&proj.id, &cold.id).exists());
+    assert!(store.conversation_dir(&proj.id, &active.id).is_dir());
+
+    // Listing conversations sees BOTH without unpacking the archived folder!
+    let listed = store.list_conversations(&proj.id)?;
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|c| c.id == cold.id && c.title == "Old Design Sprint"));
+    assert!(is_conversation_archived(&store, &proj.id, &cold.id), "list_conversations must NOT unpack archives");
+
+    // Metadata peek works directly on the archive.
+    let peeked = read_archived_conversation_meta(&conversation_archive_path(&store, &proj.id, &cold.id))?;
+    assert_eq!(peeked.id, cold.id);
+
+    // Switching to the archived conversation transparently decompresses it byte-for-byte & removes .tar.zst!
+    let switched = store.switch_conversation(&proj.id, "Old Design Sprint")?;
+    assert_eq!(switched.id, cold.id);
+    assert!(!is_conversation_archived(&store, &proj.id, &cold.id));
+    assert!(!conversation_archive_path(&store, &proj.id, &cold.id).exists());
+    assert_eq!(fs::read_to_string(&orch_path)?, big_jsonl);
+    assert_eq!(fs::read_to_string(&spec_path)?, big_jsonl);
+    assert_eq!(fs::read_to_string(&probe_path)?, "//! @id: layout\nfn main() {}\n");
+
+    // Deleting an archived conversation removes the .tar.zst cleanly.
+    let arc_path = conversation_archive_path(&store, &proj.id, &cold.id);
+    archive_conversation_dir(&store.conversation_dir(&proj.id, &cold.id), &arc_path, ZSTD_ARCHIVE_LEVEL)?;
+    assert!(arc_path.is_file());
+    store.delete_conversation(&proj.id, &cold.id)?;
+    assert!(!arc_path.exists());
+    assert_eq!(store.list_conversations(&proj.id)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn archive_unpack_rejects_path_traversal() -> Result<()> {
+    use std::io::Write;
+    let dir = tempdir()?;
+    let evil_arc = dir.path().join("evil.tar.zst");
+    {
+        // Craft a raw 512-byte tar header with `../escape.txt` to exercise Zip-Slip protection on unpack.
+        let mut hdr = [0u8; 512];
+        let name = b"../escape.txt";
+        hdr[..name.len()].copy_from_slice(name);
+        hdr[100..107].copy_from_slice(b"0000644");
+        hdr[124..135].copy_from_slice(b"00000000005");
+        hdr[136..147].copy_from_slice(b"00000000000");
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'0';
+        let cksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        let ck_str = format!("{cksum:06o}\0 ");
+        hdr[148..156].copy_from_slice(ck_str.as_bytes());
+
+        let mut payload = [0u8; 512];
+        payload[..5].copy_from_slice(b"pwned");
+        let f = File::create(&evil_arc)?;
+        let mut enc = zstd::stream::Encoder::new(f, 3)?;
+        enc.write_all(&hdr)?;
+        enc.write_all(&payload)?;
+        enc.write_all(&[0u8; 1024])?;
+        enc.finish()?;
+    }
+    let dst = dir.path().join("unpacked");
+    let err = unpack_conversation_archive(&evil_arc, &dst).unwrap_err();
+    assert!(err.to_string().contains("unsafe path"), "unexpected error: {err}");
+    assert!(!dir.path().join("escape.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Result<()> {
+    let dir = tempdir()?;
+    let cfg_path = dir.path().join("config.json");
+    let data_dir = dir.path().join("data");
+    let defaults = UserSettings::default();
+    assert_eq!(defaults.decider_model, DEFAULT_DECIDER_MODEL);
+    assert_eq!(defaults.decider_kind, DeciderKind::Decision);
+
+    let mut w = SetupWizardState::from_settings(&defaults, cfg_path.clone(), data_dir, true);
+    let mut log = Vec::new();
+    assert_eq!(w.step, WizardStep::ProviderKey);
+
+    // Step 1: Enter API key and advance
+    for c in "sk-or-v1-testkey123456".chars() {
+        assert_eq!(handle_wizard_key(&mut w, &mut log, KeyCode::Char(c)), WizardAction::None);
+    }
+    assert_eq!(handle_wizard_key(&mut w, &mut log, KeyCode::Enter), WizardAction::None);
+    assert_eq!(w.step, WizardStep::Models);
+
+    // Step 2: Live catalog enrichment + searchable model filtering + Decider mode toggle (F5)
+    w.apply_live_catalog(vec![
+        ModelOption { id: "perplexity/pplx-decider-v1.3:free".into(), context_label: "S1".into(), free: true, tag: "Decision".into() },
+        ModelOption { id: "anthropic/claude-sonnet-4".into(), context_label: "200K".into(), free: false, tag: "Anthropic".into() },
+        ModelOption { id: "openai/gpt-4.1".into(), context_label: "1M".into(), free: false, tag: "OpenAI".into() },
+    ]);
+    assert!(w.catalog_live);
+    for c in "claude".chars() { handle_wizard_key(&mut w, &mut log, KeyCode::Char(c)); }
+    assert_eq!(w.filtered_models().len(), 1);
+    assert_eq!(w.filtered_models()[0].id, "anthropic/claude-sonnet-4");
+    // Assign Orchestrator -> advances to role 1 and clears search
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    assert_eq!(w.orchestrator_model, "anthropic/claude-sonnet-4");
+    assert_eq!(w.role_idx, 1);
+    assert!(w.model_search.is_empty());
+
+    // Toggle Decider kind via F5 (Decision -> Llm) and advance to CloneTune
+    handle_wizard_key(&mut w, &mut log, KeyCode::F(5));
+    assert_eq!(w.decider_kind, DeciderKind::Llm);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    assert_eq!(w.step, WizardStep::CloneTune);
+
+    // Step 3: Select Balanced preset & advance to Install
+    handle_wizard_key(&mut w, &mut log, KeyCode::Char('2'));
+    assert_eq!(w.clone_preset, CloneTunePreset::Balanced);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    assert_eq!(w.step, WizardStep::Install);
+
+    // Step 4: BackTab navigates back cleanly, then Skip to Summary and Finish
+    handle_wizard_key(&mut w, &mut log, KeyCode::BackTab);
+    assert_eq!(w.step, WizardStep::CloneTune);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Char('s'));
+    assert_eq!(w.step, WizardStep::Summary);
+    assert_eq!(handle_wizard_key(&mut w, &mut log, KeyCode::Enter), WizardAction::Close);
+    assert!(!w.active);
+
+    // Verify everything persisted cleanly to config.json!
+    let saved = UserSettings::load_from(&cfg_path)?;
+    assert_eq!(saved.openrouter_api_key.as_deref(), Some("sk-or-v1-testkey123456"));
+    assert_eq!(saved.orchestrator_model, "anthropic/claude-sonnet-4");
+    assert_eq!(saved.decider_kind, DeciderKind::Llm);
+    assert_eq!(saved.clone_tune.preset, CloneTunePreset::Balanced);
+    Ok(())
+}
