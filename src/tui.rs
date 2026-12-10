@@ -2,7 +2,7 @@ use crate::bg_worker::{BgTurnMsg, RagRecord, SharedRag, index_rag_realtime, spaw
 use crate::clone::{CloneBackend, OptiqCloneClient};
 use crate::clone_data::record_contradiction_resolution;
 use crate::config::{MochiConfig, UserSettings};
-use crate::ledger::{LivingLedger, RequirementStatus};
+use crate::ledger::RequirementStatus;
 use crate::llm::{LlmClient, OpenRouterClient};
 use crate::orchestrator::Orchestrator;
 use crate::sandbox::{PermissionApprover, PermissionDecision, PermissionRequest};
@@ -60,7 +60,6 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
 fn render_ledger_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let mut items = Vec::new();
-    if !state.ledger.project_goal.is_empty() { items.push(ListItem::new(Line::from(Span::styled(format!("Goal: {}", state.ledger.project_goal), Style::default().add_modifier(Modifier::BOLD))))); }
     for req in &state.ledger.requirements {
         let c = match req.status { RequirementStatus::Pass => Color::Green, RequirementStatus::Fail => Color::Red, RequirementStatus::Appeal => Color::Yellow, RequirementStatus::Escalated => Color::Magenta, RequirementStatus::Pending => Color::Gray };
         items.push(ListItem::new(Line::from(vec![Span::styled(format!("[{}] ({}/10) ", req.status.badge(), req.stake), Style::default().fg(c).add_modifier(Modifier::BOLD)), Span::raw(format!("{}: {}", req.id, req.summary))])));
@@ -147,7 +146,7 @@ pub async fn run_tui(mut config: MochiConfig, _settings: UserSettings, config_pa
                         spawn_continuous_specifier_worker(brx, llm, s, app, ui_tx.clone());
                         bg_spec_tx = Some(btx);
                     }
-                    spawn_ui_command(other, config.clone(), config_path.clone(), state.ledger.clone(), ui_tx.clone(), Arc::clone(&shared_rag), bg_spec_tx.clone());
+                    spawn_ui_command(other, config.clone(), config_path.clone(), ui_tx.clone(), Arc::clone(&shared_rag), bg_spec_tx.clone());
                 }
             }
         }
@@ -156,7 +155,7 @@ pub async fn run_tui(mut config: MochiConfig, _settings: UserSettings, config_pa
 }
 
 fn spawn_ui_command(
-    cmd: UiCommand, config: MochiConfig, config_path: PathBuf, ledger: LivingLedger,
+    cmd: UiCommand, config: MochiConfig, config_path: PathBuf,
     tx: mpsc::UnboundedSender<UiUpdate>, shared_rag: SharedRag, bg_spec_tx: Option<mpsc::UnboundedSender<BgTurnMsg>>,
 ) {
     tokio::spawn(async move {
@@ -184,23 +183,27 @@ fn spawn_ui_command(
         let clone_opt: Option<Arc<dyn CloneBackend>> = Some(Arc::new(OptiqCloneClient::new(config.clone_url.clone(), config.clone_model.clone(), config.clone_adapter.clone())));
         let conv_id = config.conversation_id.clone().unwrap_or_else(|| "tui".into());
         match cmd {
-            UiCommand::SendUserMessage { text, goal } => {
-                let mut orch = Orchestrator::new(config, llm, clone_opt, goal);
+            UiCommand::SendUserMessage { text } => {
+                if let Some(btx) = bg_spec_tx {
+                    let turn0 = format!("User Request (Turn #0):\n{text}");
+                    let _ = tx.send(UiUpdate::TurnForwarded(turn0.clone()));
+                    let _ = btx.send(BgTurnMsg { config: config.clone(), turn_summary: turn0 });
+                }
+                let mut orch = Orchestrator::new(config, llm, clone_opt);
                 match orch.draft_personalized_question(&text).await {
                     Ok(q) => { let _ = tx.send(UiUpdate::QuestionReady(q)); }
                     Err(e) => { let _ = tx.send(UiUpdate::WorkerError(e.to_string())); }
                 }
             }
             UiCommand::AnswerPendingQuestion { question, answer } => {
-                let goal = ledger.project_goal.clone();
-                let mut orch = Orchestrator::new(config.clone(), llm, clone_opt, goal.clone());
+                let mut orch = Orchestrator::new(config.clone(), llm, clone_opt);
                 match orch.ingest_user_answer(&question, &answer, None, Some(&config.training_jsonl_path()), &config.project_name, &conv_id).await {
                     Ok(ts) => {
                         let (cfg_r, set_r, rag_r) = (config.clone(), settings.clone(), Arc::clone(&shared_rag));
                         let rec = RagRecord { project: config.project_name.clone(), chat_id: conv_id.clone(), prompt: ts.question.clone(), verdict: ts.response.clone(), reasoning: ts.note.clone().unwrap_or_default(), source: "orchestrator_qa".into() };
                         tokio::task::spawn_blocking(move || { index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec); });
                         let _ = tx.send(UiUpdate::TurnForwarded(ts.message_for_specifier.clone()));
-                        if let Some(btx) = bg_spec_tx { let _ = btx.send(BgTurnMsg { config: config.clone(), goal, turn_summary: ts.message_for_specifier }); }
+                        if let Some(btx) = bg_spec_tx { let _ = btx.send(BgTurnMsg { config: config.clone(), turn_summary: ts.message_for_specifier }); }
                         match orch.draft_next_question().await {
                             Ok(next_q) => { let _ = tx.send(UiUpdate::QuestionReady(next_q)); }
                             Err(e) => { let _ = tx.send(UiUpdate::WorkerError(e.to_string())); }

@@ -1,5 +1,5 @@
 use crate::config::MochiConfig;
-use crate::llm::{ChatMessage, LlmClient, ResourceMeter};
+use crate::llm::{LlmClient, ResourceMeter, ResponseItem};
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
 use crate::shell::{
     BashBatchCmd, BashToolResult, run_bash_batch_sandboxed, run_bash_sandboxed, verify_probe_hashes,
@@ -75,7 +75,7 @@ impl<'a> FreehandDriver<'a> {
         }
         self.compaction_demanded = true;
         meter.context_tokens = transcript.estimated_tokens();
-        transcript.push(ChatMessage::user(format!(
+        transcript.push(ResponseItem::user(format!(
             "MANDATORY COMPACTION: Context {} >= {:.0}% limit. Use `bash` THIS TURN to prune verbose lines in `{}` keeping lines 1-2, a work summary, and your latest state.\n{}",
             meter.context_tokens, self.compaction_ratio * 100.0, self.transcript_path.display(), meter.format()
         )))?;

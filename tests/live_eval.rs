@@ -25,7 +25,7 @@ async fn live_full_system_eval() -> Result<()> {
     cfg_a.persona_path = dir_a.path().join("PERSONA.md");
     save_persona(&cfg_a.persona_path, "- Likes Linear minimalism\n- Zero code jargon\n- Show concrete trade-offs")?;
 
-    let mut orch = Orchestrator::new(cfg_a.clone(), Arc::clone(&llm), None, "Minimal habit tracker app");
+    let mut orch = Orchestrator::new(cfg_a.clone(), Arc::clone(&llm), None);
     let q = orch.draft_personalized_question("yo make me a habit tracker app, keep it super clean and minimal, not ugly like Notion").await?;
     println!("Orchestrator Q: {}", q.question);
     let ans = UserAnswer::from_choice("CLI with SQLite persistence, zero login", Some("Fast and minimal".into()));
@@ -67,8 +67,8 @@ async fn live_full_system_eval() -> Result<()> {
     #[async_trait]
     impl CloneBackend for Proxy {
         async fn predict(&self, sys: &str, user: &str) -> Result<String> {
-            let msgs = [mochi::llm::ChatMessage::system(sys), mochi::llm::ChatMessage::user(user)];
-            Ok(self.llm.chat(mochi::llm::ChatRequest::new(DEFAULT_EXECUTOR_MODEL, &msgs).with_max_tokens(1024)).await?.content)
+            let input = [mochi::llm::ResponseItem::user(user)];
+            Ok(self.llm.respond(mochi::llm::ResponseRequest::new(DEFAULT_EXECUTOR_MODEL, &input).with_instructions(sys).with_max_output_tokens(1024)).await?.output_text())
         }
     }
     let dir_d = tempdir()?;

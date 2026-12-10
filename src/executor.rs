@@ -2,7 +2,7 @@ use crate::cache::SpecCache;
 use crate::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, ElaborationRequest, SpecifierAdjudicator};
 use crate::config::{MochiConfig, load_persona};
 use crate::freehand::FreehandDriver;
-use crate::llm::{ChatMessage, ChatRequest, ChatResponse, LlmClient, ResourceMeter, ToolCall, ToolChoice};
+use crate::llm::{LlmClient, ModelResponse, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::{ProbeReport, ProbeSpec, SubjectiveEvaluator};
 use crate::probe_runner::ProbeRunner;
 use crate::prompts::{executor_system_prompt, extract_json_value};
@@ -80,7 +80,7 @@ impl<'a> ExecutorLoop<'a> {
         self.context_limit = context_limit.max(64); self.compaction_ratio = compaction_ratio; self.custom_compaction = true; self
     }
 
-    pub async fn run(&mut self, initial_goal: &str, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> Result<ExecutorOutcome> {
+    pub async fn run(&mut self, initial_prompt: &str, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> Result<ExecutorOutcome> {
         self.config.validate()?;
         let persona = load_persona(&self.config.persona_path);
         let contracts = serde_json::to_string(&self.probes)?;
@@ -114,42 +114,39 @@ impl<'a> ExecutorLoop<'a> {
         let sid = format!("mochi:{pid}:{cid}:executor:{thread}");
 
         meter.context_tokens = transcript.estimated_tokens();
-        transcript.push(ChatMessage::user(format!("Goal: {initial_goal}\nWorkspace: {}\n{}", self.config.workspace_dir.display(), meter.format())))?;
+        let kickoff = if initial_prompt.trim().is_empty() {
+            format!("Workspace: {}\nImplement the deliverable and stdio Adapter(s) to pass all read-only Probes.\n{}", self.config.workspace_dir.display(), meter.format())
+        } else { format!("{initial_prompt}\nWorkspace: {}\n{}", self.config.workspace_dir.display(), meter.format()) };
+        transcript.push(ResponseItem::user(kickoff))?;
 
         let runner = ProbeRunner::new(SpecCache::open(&self.config.cache_dir)?);
-        let mut cb = CircuitBreaker::new(self.config.circuit_breaker_threshold);
-        let mut parse_errs = 0usize;
+        let (mut cb, mut parse_errs) = (CircuitBreaker::new(self.config.circuit_breaker_threshold), 0usize);
 
         for turn in 1..=self.config.max_executor_turns {
             if let Some(count) = drv.check_compaction(&mut transcript, &mut meter)? { on_event(ExecutorEvent::Compacted { count }); }
             meter.turn = turn; meter.context_tokens = transcript.estimated_tokens();
             on_event(ExecutorEvent::TurnStarted { turn, meter: meter.format() });
-            let reply = self.llm.chat(
-                ChatRequest::new(&self.config.executor_model, &transcript.messages).with_tools(&tools, ToolChoice::Required).with_max_tokens(4096).with_session_id(&sid),
+            let reply = self.llm.respond(
+                ResponseRequest::new(&self.config.executor_model, transcript.input_items()).with_instructions(transcript.instructions())
+                    .with_tools(&tools, ToolChoice::Required).with_max_output_tokens(4096).with_session_id(&sid),
             ).await?;
             meter.add_cost(reply.cost_usd); meter.add_cached_tokens(reply.cached_tokens);
 
-            let (asst_msg, calls) = normalize_executor_calls(&reply, turn);
-            transcript.push(asst_msg)?;
+            let (out_items, calls) = normalize_executor_calls(&reply, turn);
+            transcript.extend(out_items)?;
             if calls.is_empty() {
-                parse_errs += 1;
-                on_event(ExecutorEvent::ParseError { turn, error: "no tool call returned".into() });
+                parse_errs += 1; on_event(ExecutorEvent::ParseError { turn, error: "no tool call returned".into() });
                 if parse_errs > 2 { return Err(anyhow!("Executor exceeded parse retry limit: no tool call")); }
                 meter.context_tokens = transcript.estimated_tokens();
-                transcript.push(ChatMessage::user(format!("Call one of the registered tools immediately.\n{}", meter.format())))?;
+                transcript.push(ResponseItem::user(format!("Call one of the registered tools immediately.\n{}", meter.format())))?;
                 continue;
             }
             parse_errs = 0;
 
-            for call in calls {
-                let action = match decode_executor_call(&call) {
+            for (call_id, name, args) in calls {
+                let action = match decode_executor_call(&name, &args) {
                     Ok(a) => a,
-                    Err(err) => {
-                        on_event(ExecutorEvent::ParseError { turn, error: err.to_string() });
-                        meter.context_tokens = transcript.estimated_tokens();
-                        transcript.push(ChatMessage::tool(&call.id, &call.function.name, format!("Invalid tool args ({err}).\n{}", meter.format())))?;
-                        continue;
-                    }
+                    Err(err) => { on_event(ExecutorEvent::ParseError { turn, error: err.to_string() }); meter.context_tokens = transcript.estimated_tokens(); transcript.push(ResponseItem::function_call_output(&call_id, format!("Invalid tool args ({err}).\n{}", meter.format())))?; continue; }
                 };
                 let feedback = match action {
                     ExecutorAction::Bash { command, timeout_sec } => {
@@ -172,18 +169,18 @@ impl<'a> ExecutorLoop<'a> {
                         let res = cb.adjudicate_appeal(&appeal, self.specifier).await?;
                         if let AppealResolution::EscalateToUser { question, contradiction } = &res {
                             on_event(ExecutorEvent::AppealResolved { summary: format!("Escalated to user: {question}") });
-                            transcript.push(ChatMessage::tool(&call.id, &call.function.name, format!("Escalated to user: {question}")))?;
+                            transcript.push(ResponseItem::function_call_output(&call_id, format!("Escalated to user: {question}")))?;
                             return Ok(ExecutorOutcome::EscalatedToUser { question: question.clone(), contradiction: contradiction.clone(), turns: turn });
                         }
                         format_appeal_feedback(&mut self.probes, &appeal, &res, on_event)
                     }
                     ExecutorAction::Done { summary } => {
-                        transcript.push(ChatMessage::tool(&call.id, &call.function.name, "Done recorded."))?;
+                        transcript.push(ResponseItem::function_call_output(&call_id, "Done recorded."))?;
                         return Ok(ExecutorOutcome::Done { summary, turns: turn, compactions: transcript.compactions, self_prunes: transcript.self_prune_count, tokens_self_pruned: transcript.tokens_self_pruned });
                     }
                 };
                 meter.context_tokens = transcript.estimated_tokens();
-                transcript.push(ChatMessage::tool(&call.id, &call.function.name, format!("{feedback}\n{}", meter.format())))?;
+                transcript.push(ResponseItem::function_call_output(&call_id, format!("{feedback}\n{}", meter.format())))?;
             }
         }
         Ok(ExecutorOutcome::MaxTurnsReached { turns: self.config.max_executor_turns })
@@ -207,24 +204,25 @@ impl<'a> ExecutorLoop<'a> {
     }
 }
 
-fn normalize_executor_calls(reply: &ChatResponse, turn: usize) -> (ChatMessage, Vec<ToolCall>) {
-    if !reply.tool_calls.is_empty() { return (reply.to_assistant_message(), reply.tool_calls.clone()); }
-    if let Ok(val) = extract_json_value(&reply.content) && let Some(act) = val.get("action").and_then(|v| v.as_str()) {
-        let tc = ToolCall::function(format!("exec_{turn}"), act, val.to_string());
-        return (ChatMessage::assistant_tool_calls(None, vec![tc.clone()]), vec![tc]);
+fn normalize_executor_calls(reply: &ModelResponse, turn: usize) -> (Vec<ResponseItem>, Vec<(String, String, String)>) {
+    let calls: Vec<_> = reply.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
+    if !calls.is_empty() { return (reply.output.clone(), calls); }
+    let text = reply.output_text();
+    if let Ok(val) = extract_json_value(&text) && let Some(act) = val.get("action").and_then(|v| v.as_str()) {
+        let cid = format!("exec_{turn}");
+        let args = val.to_string();
+        return (vec![ResponseItem::function_call(&cid, act, &args)], vec![(cid, act.to_string(), args)]);
     }
-    (ChatMessage::assistant(&reply.content), Vec::new())
+    (reply.output.clone(), Vec::new())
 }
 
-fn decode_executor_call(call: &ToolCall) -> Result<ExecutorAction> {
-    let args = call.function.arguments.trim();
-    if call.function.name == "run_probes" && (args.is_empty() || args == "{}") { return Ok(ExecutorAction::RunProbes); }
+fn decode_executor_call(name: &str, args: &str) -> Result<ExecutorAction> {
+    if name == "run_probes" && (args.trim().is_empty() || args.trim() == "{}") { return Ok(ExecutorAction::RunProbes); }
     let mut val = extract_json_value(args)?;
-    if call.function.name == "submit_appeal" && val.get("appeal").is_none() {
-        let appeal: Appeal = serde_json::from_value(val).context("decode submit_appeal args")?;
-        return Ok(ExecutorAction::SubmitAppeal { appeal });
+    if name == "submit_appeal" && val.get("appeal").is_none() {
+        return Ok(ExecutorAction::SubmitAppeal { appeal: serde_json::from_value(val).context("decode submit_appeal args")? });
     }
-    if let Some(obj) = val.as_object_mut() { obj.entry("action").or_insert_with(|| serde_json::Value::String(call.function.name.clone())); }
+    if let Some(obj) = val.as_object_mut() { obj.entry("action").or_insert_with(|| serde_json::Value::String(name.to_string())); }
     serde_json::from_value(val).context("decode ExecutorAction tool args")
 }
 

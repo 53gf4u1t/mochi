@@ -1,6 +1,5 @@
 use crate::config::{MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, mask_api_key, save_persona};
-use crate::ledger::LivingLedger;
-use crate::llm::Role;
+use crate::llm::{MessageRole, ResponseItem};
 use crate::orchestrator::{CLONE_TOOL_PREFIX, USER_ANSWER_PREFIX, load_history_file};
 use crate::prompts::extract_json_value;
 use crate::setup::{SetupReadiness, check_readiness, resources_dir};
@@ -30,7 +29,7 @@ pub struct PendingPermissionView {
     pub paths: Vec<PathBuf>, pub command: String, pub reason: String,
 }
 
-pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings, ledger: &LivingLedger) -> Vec<String> {
+pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings) -> Vec<String> {
     let key_status = settings.resolve_api_key().map(|k| format!("OpenRouter ready ({})", mask_api_key(&k)))
         .unwrap_or_else(|| "No API key set — press F2 or type /setup".into());
     let mut lines = vec![
@@ -39,30 +38,27 @@ pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings, ledger:
             config.project_name, config.conversation_title, config.orchestrator_model, config.executor_model, config.clone_model),
         key_status,
     ];
-    let msgs = load_history_file(&config.orchestrator_transcript_path());
-    for (i, m) in msgs.iter().enumerate() {
-        let content = m.content_str();
-        if m.role == Role::Tool && content.starts_with(CLONE_TOOL_PREFIX) { continue; }
-        if m.role == Role::Assistant
-            && msgs.get(i + 1).is_some_and(|n| n.role == Role::Tool && n.content_str().starts_with(CLONE_TOOL_PREFIX))
-        {
-            continue;
-        }
-        let (who, text) = match m.role {
-            Role::User => ("User", content.to_string()),
-            Role::Tool => ("User", content.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(content).to_string()),
-            Role::Assistant => {
-                let raw = m.tool_calls.as_ref().and_then(|v| v.first()).map(|c| c.function.arguments.as_str()).unwrap_or(content);
-                let q = extract_json_value(raw).ok()
-                    .and_then(|v| v.get("question").and_then(|q| q.as_str()).map(str::to_string))
-                    .unwrap_or_else(|| raw.to_string());
-                ("Orch", q)
+    let items = load_history_file(&config.orchestrator_transcript_path());
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            ResponseItem::Reasoning { .. } => continue,
+            ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX) => continue,
+            ResponseItem::FunctionCall { .. }
+                if items.get(i + 1).is_some_and(|n| matches!(n, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX))) => continue,
+            ResponseItem::Message { role: MessageRole::User, content } => lines.push(format!("User: {content}")),
+            ResponseItem::Message { role: MessageRole::Assistant, content } => lines.push(format!("Orch: {content}")),
+            ResponseItem::Message { role: MessageRole::Developer, content } => lines.push(format!("Sys: {content}")),
+            ResponseItem::FunctionCallOutput { output, .. } => {
+                lines.push(format!("User: {}", output.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(output)));
             }
-            Role::System => ("Sys", content.to_string()),
-        };
-        lines.push(format!("{who}: {text}"));
+            ResponseItem::FunctionCall { arguments, .. } => {
+                let q = extract_json_value(arguments).ok()
+                    .and_then(|v| v.get("question").and_then(|q| q.as_str()).map(str::to_string))
+                    .unwrap_or_else(|| arguments.clone());
+                lines.push(format!("Orch: {q}"));
+            }
+        }
     }
-    if !ledger.project_goal.is_empty() { lines.push(format!("Goal: {}", ledger.project_goal)); }
     lines
 }
 

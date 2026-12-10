@@ -39,14 +39,11 @@ impl Requirement {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LivingLedger {
-    pub project_goal: String,
     pub requirements: Vec<Requirement>,
 }
 
 impl LivingLedger {
-    pub fn new(project_goal: impl Into<String>) -> Self {
-        Self { project_goal: project_goal.into(), requirements: Vec::new() }
-    }
+    pub fn new() -> Self { Self::default() }
 
     pub fn upsert(&mut self, req: Requirement) {
         if let Some(slot) = self.requirements.iter_mut().find(|r| r.id == req.id) { *slot = req; }
@@ -82,7 +79,7 @@ impl LivingLedger {
     pub fn reconcile_from_probes_dir(probes_dir: &Path, existing: &LivingLedger) -> Result<(Self, Vec<String>)> {
         let prev_status: HashMap<&str, RequirementStatus> =
             existing.requirements.iter().map(|r| (r.id.as_str(), r.status)).collect();
-        let mut next = LivingLedger::new(existing.project_goal.clone());
+        let mut next = LivingLedger::new();
         let mut errors = Vec::new();
         let mut seen_ids: HashMap<String, String> = HashMap::new();
         if !probes_dir.is_dir() { return Ok((next, errors)); }

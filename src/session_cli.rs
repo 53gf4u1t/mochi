@@ -204,6 +204,6 @@ fn reload_conv(store: &SessionStore, base: &MochiConfig, settings: &UserSettings
     let conv = store.load_conversation(&proj.id, &cid)?;
     let next_cfg = MochiConfig::for_workspace(&base.workspace_dir).with_settings(settings).with_global_user_store().with_conversation(store, &proj, &conv);
     let ledger = LivingLedger::load(next_cfg.ledger_path()).unwrap_or_default();
-    let chat_lines = hydrate_chat_lines(&next_cfg, settings, &ledger);
+    let chat_lines = hydrate_chat_lines(&next_cfg, settings);
     Ok(UiUpdate::ConversationLoaded { config: Box::new(next_cfg), chat_lines, ledger })
 }

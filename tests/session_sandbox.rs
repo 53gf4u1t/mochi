@@ -68,7 +68,7 @@ async fn project_conversation_subconversation_hierarchy_and_cascade_delete() -> 
 
     let llm = Arc::new(MockLlmClient::new([r#"{"tool":"ask_question","question":"Auth style?","options":["Passkey","None"],"multi_select":false,"note_prompt":"why?","ledger_updates":[]}"#]));
     let cfg1 = MochiConfig::for_workspace(&root_a).with_conversation(&store, &proj_a, &c1);
-    let mut orch1 = Orchestrator::new(cfg1.clone(), llm, None, "MyApp");
+    let mut orch1 = Orchestrator::new(cfg1.clone(), llm, None);
     let q = orch1.draft_personalized_question("Build my app").await?;
     let _ = orch1.ingest_user_answer(&q, &UserAnswer::from_choice("None", Some("Local-first".into())), None, None, &proj_a.name, &c1.id).await?;
 
@@ -78,10 +78,10 @@ async fn project_conversation_subconversation_hierarchy_and_cascade_delete() -> 
     fs::write(store.executor_transcript_path(&proj_a.id, &c1.id, "p1"), "{\"role\":\"user\",\"content\":\"hi\"}\n")?;
 
     // Reopening c1 loads persisted orchestrator history; c2 stays isolated
-    let orch1_reloaded = Orchestrator::new(cfg1.clone(), Arc::new(MockLlmClient::new([""; 0])), None, "");
+    let orch1_reloaded = Orchestrator::new(cfg1.clone(), Arc::new(MockLlmClient::new([""; 0])), None);
     assert_eq!(orch1_reloaded.history().len(), 3);
     let cfg2 = MochiConfig::for_workspace(&root_a).with_conversation(&store, &proj_a, &c2);
-    let orch2 = Orchestrator::new(cfg2, Arc::new(MockLlmClient::new([""; 0])), None, "");
+    let orch2 = Orchestrator::new(cfg2, Arc::new(MockLlmClient::new([""; 0])), None);
     assert!(orch2.history().is_empty());
 
     let renamed = store.rename_conversation(&proj_a.id, &c1.id, "Auth v2")?;

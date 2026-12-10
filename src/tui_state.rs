@@ -47,7 +47,7 @@ pub enum UiUpdate {
 
 #[derive(Debug, Clone)]
 pub enum UiCommand {
-    SendUserMessage { text: String, goal: String },
+    SendUserMessage { text: String },
     AnswerPendingQuestion { question: ClarifyingQuestion, answer: UserAnswer },
     ResolveEscalation { escalation: PendingEscalation, resolution: String, reasoning: String },
     ManageChat(ChatUiAction),
@@ -74,7 +74,7 @@ impl AppState {
 
     pub fn from_config_with_data_dir(config: &MochiConfig, settings: &UserSettings, config_path: PathBuf, data_dir: PathBuf) -> Self {
         let ledger = LivingLedger::load(config.ledger_path()).unwrap_or_default();
-        let chat_history = hydrate_chat_lines(config, settings, &ledger);
+        let chat_history = hydrate_chat_lines(config, settings);
         let short_id = config.conversation_id.as_deref().map(|s| &s[..s.len().min(12)]).unwrap_or("local");
         let readiness = check_readiness(&config_path, &data_dir, settings);
         let status_msg = if readiness.is_complete() { "All mandatory components ready.".into() } else { format!("Incomplete setup: {}", readiness.missing_items().join(", ")) };
@@ -196,7 +196,6 @@ impl AppState {
         if msg.is_empty() { return None; }
         if let Some(cmd) = self.parse_slash_cmd(&msg) { return cmd; }
         self.chat_history.push(if let Some(n) = &note { format!("User: {msg} [Note: {n}]") } else { format!("User: {msg}") });
-        if self.ledger.project_goal.is_empty() { self.ledger.project_goal = msg.clone(); }
         if let Some(esc) = self.pending_escalation.take() {
             self.busy = true;
             return Some(UiCommand::ResolveEscalation { escalation: esc, resolution: msg.clone(), reasoning: note.unwrap_or(msg) });
@@ -208,7 +207,7 @@ impl AppState {
             return Some(UiCommand::AnswerPendingQuestion { question: pending, answer: ans });
         }
         self.busy = true;
-        Some(UiCommand::SendUserMessage { text: msg, goal: self.ledger.project_goal.clone() })
+        Some(UiCommand::SendUserMessage { text: msg })
     }
 
     fn parse_slash_cmd(&mut self, msg: &str) -> Option<Option<UiCommand>> {

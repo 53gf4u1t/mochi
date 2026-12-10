@@ -92,14 +92,14 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
             "type": "object",
             "properties": {
                 "resolution": { "type": "string", "enum": ["probe_fixed", "escalate_to_user", "rejected_by_specifier"] },
-                "updated_spec_code": { "type": "string" },
-                "explanation": { "type": "string" },
+                "updated_spec_code": { "type": ["string", "null"] },
+                "explanation": { "type": ["string", "null"] },
                 "updated_check": { "type": ["object", "null"] },
-                "question": { "type": "string" },
-                "contradiction": { "type": "string" },
-                "guidance": { "type": "string" }
+                "question": { "type": ["string", "null"] },
+                "contradiction": { "type": ["string", "null"] },
+                "guidance": { "type": ["string", "null"] }
             },
-            "required": ["resolution"],
+            "required": ["resolution", "updated_spec_code", "explanation", "updated_check", "question", "contradiction", "guidance"],
             "additionalProperties": false
         }),
     )]

@@ -1,4 +1,4 @@
-use crate::llm::{ChatMessage, Role};
+use crate::llm::{MessageRole, ResponseItem};
 use anyhow::{Result, anyhow};
 use std::fs;
 use std::path::PathBuf;
@@ -11,10 +11,11 @@ pub struct SelfPruneStats {
     pub edit_number: usize,
 }
 
+/// OpenAI Responses API JSONL transcript (`ResponseItem` per line; line 1 = protected developer instructions).
 #[derive(Debug, Clone)]
 pub struct Transcript {
-    pub messages: Vec<ChatMessage>,
-    original_system: ChatMessage,
+    pub items: Vec<ResponseItem>,
+    original_developer: ResponseItem,
     path: Option<PathBuf>,
     last_disk_hash: Option<String>,
     pub compactions: usize,
@@ -23,11 +24,11 @@ pub struct Transcript {
 }
 
 impl Transcript {
-    pub fn new(system_prompt: impl Into<String>, path: Option<PathBuf>) -> Result<Self> {
-        let sys = ChatMessage::system(system_prompt);
+    pub fn new(instructions: impl Into<String>, path: Option<PathBuf>) -> Result<Self> {
+        let dev = ResponseItem::developer(instructions);
         let mut t = Self {
-            messages: vec![sys.clone()],
-            original_system: sys,
+            items: vec![dev.clone()],
+            original_developer: dev,
             path,
             last_disk_hash: None,
             compactions: 0,
@@ -38,29 +39,27 @@ impl Transcript {
         Ok(t)
     }
 
-    pub fn load_or_new(system_prompt: impl Into<String>, path: Option<PathBuf>) -> Result<Self> {
-        let sys_str: String = system_prompt.into();
+    pub fn load_or_new(instructions: impl Into<String>, path: Option<PathBuf>) -> Result<Self> {
+        let dev_str: String = instructions.into();
         if let Some(p) = &path && p.exists() && let Ok(bytes) = fs::read(p) {
             let text = String::from_utf8_lossy(&bytes);
             let mut parsed = Vec::new();
             let mut valid = true;
-            for line in text.lines() {
-                let tr = line.trim();
-                if tr.is_empty() { continue; }
-                match serde_json::from_str::<ChatMessage>(tr) {
-                    Ok(m) => parsed.push(m),
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                match serde_json::from_str::<ResponseItem>(line) {
+                    Ok(item) => parsed.push(item),
                     Err(_) => { valid = false; break; }
                 }
             }
             if valid && !parsed.is_empty() {
-                let sys = ChatMessage::system(sys_str);
+                let dev = ResponseItem::developer(dev_str);
                 let mut adjusted = false;
-                if parsed[0] != sys {
-                    if parsed[0].role == Role::System { parsed[0] = sys.clone(); } else { parsed.insert(0, sys.clone()); }
+                if parsed[0] != dev {
+                    if parsed[0].is_developer() { parsed[0] = dev.clone(); } else { parsed.insert(0, dev.clone()); }
                     adjusted = true;
                 }
                 let mut t = Self {
-                    messages: parsed, original_system: sys, path,
+                    items: parsed, original_developer: dev, path,
                     last_disk_hash: Some(blake3::hash(&bytes).to_hex().to_string()),
                     compactions: 0, self_prune_count: 0, tokens_self_pruned: 0,
                 };
@@ -68,24 +67,28 @@ impl Transcript {
                 return Ok(t);
             }
         }
-        Self::new(sys_str, path)
+        Self::new(dev_str, path)
     }
 
-    pub fn push(&mut self, msg: ChatMessage) -> Result<()> {
-        self.messages.push(msg);
+    pub fn instructions(&self) -> &str { self.original_developer.text() }
+    pub fn input_items(&self) -> &[ResponseItem] { if self.items.len() > 1 { &self.items[1..] } else { &[] } }
+
+    pub fn push(&mut self, item: ResponseItem) -> Result<()> {
+        self.items.push(item);
+        self.flush_to_disk()
+    }
+
+    pub fn extend(&mut self, items: impl IntoIterator<Item = ResponseItem>) -> Result<()> {
+        self.items.extend(items);
         self.flush_to_disk()
     }
 
     pub fn flush_to_disk(&mut self) -> Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let Some(path) = &self.path else { return Ok(()); };
+        if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
         let mut buf = String::new();
-        for msg in &self.messages {
-            buf.push_str(&serde_json::to_string(msg)?);
+        for item in &self.items {
+            buf.push_str(&serde_json::to_string(item)?);
             buf.push('\n');
         }
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
@@ -96,9 +99,7 @@ impl Transcript {
     }
 
     pub fn sync_from_disk(&mut self) -> Result<Option<SelfPruneStats>> {
-        let Some(path) = &self.path else {
-            return Ok(None);
-        };
+        let Some(path) = &self.path else { return Ok(None); };
         if !path.exists() {
             let p_str = path.display().to_string();
             self.flush_to_disk()?;
@@ -106,9 +107,7 @@ impl Transcript {
         }
         let bytes = fs::read(path)?;
         let current_hash = blake3::hash(&bytes).to_hex().to_string();
-        if self.last_disk_hash.as_deref() == Some(current_hash.as_str()) {
-            return Ok(None);
-        }
+        if self.last_disk_hash.as_deref() == Some(current_hash.as_str()) { return Ok(None); }
         let text = match String::from_utf8(bytes) {
             Ok(s) => s,
             Err(_) => {
@@ -120,18 +119,13 @@ impl Transcript {
         let mut parsed = Vec::new();
         for (line_no, line) in text.lines().enumerate() {
             let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<ChatMessage>(trimmed) {
-                Ok(msg) => parsed.push(msg),
+            if trimmed.is_empty() { continue; }
+            match serde_json::from_str::<ResponseItem>(trimmed) {
+                Ok(item) => parsed.push(item),
                 Err(err) => {
                     let p_str = path.display().to_string();
                     self.flush_to_disk()?;
-                    return Err(anyhow!(
-                        "Invalid JSONL at {p_str} line {}: {err}; restored previous snapshot.",
-                        line_no + 1
-                    ));
+                    return Err(anyhow!("Invalid JSONL at {p_str} line {}: {err}; restored previous snapshot.", line_no + 1));
                 }
             }
         }
@@ -141,71 +135,53 @@ impl Transcript {
             return Err(anyhow!("{p_str} was emptied; restored previous snapshot."));
         }
 
-        let mut system_restored = false;
-        if parsed[0] != self.original_system {
-            if parsed[0].role == Role::System {
-                parsed[0] = self.original_system.clone();
-            } else {
-                parsed.insert(0, self.original_system.clone());
-            }
-            system_restored = true;
+        let mut dev_restored = false;
+        if parsed[0] != self.original_developer {
+            if parsed[0].is_developer() { parsed[0] = self.original_developer.clone(); } else { parsed.insert(0, self.original_developer.clone()); }
+            dev_restored = true;
         }
-
         let before_tokens = self.estimated_tokens();
-        self.messages = parsed;
+        self.items = parsed;
         let after_tokens = self.estimated_tokens();
         let tokens_saved = before_tokens.saturating_sub(after_tokens);
 
-        if system_restored {
-            self.flush_to_disk()?;
-        } else {
-            self.last_disk_hash = Some(current_hash);
-        }
+        if dev_restored { self.flush_to_disk()?; } else { self.last_disk_hash = Some(current_hash); }
         self.self_prune_count += 1;
         self.tokens_self_pruned += tokens_saved;
-
-        Ok(Some(SelfPruneStats {
-            before_tokens,
-            after_tokens,
-            tokens_saved,
-            edit_number: self.self_prune_count,
-        }))
+        Ok(Some(SelfPruneStats { before_tokens, after_tokens, tokens_saved, edit_number: self.self_prune_count }))
     }
 
-    pub fn estimated_tokens(&self) -> usize {
-        self.messages.iter().map(ChatMessage::estimated_tokens).sum()
-    }
+    pub fn estimated_tokens(&self) -> usize { self.items.iter().map(ResponseItem::estimated_tokens).sum() }
 
     pub fn should_compact(&self, context_limit: usize, threshold_ratio: f32) -> bool {
         let limit = ((context_limit as f32) * threshold_ratio).max(1.0) as usize;
-        self.estimated_tokens() >= limit && self.messages.len() > 5
+        self.estimated_tokens() >= limit && self.items.len() > 5
     }
 
     pub fn emergency_compact(&mut self, context_limit: usize, threshold_ratio: f32) -> Result<bool> {
-        if !self.should_compact(context_limit, threshold_ratio) {
-            return Ok(false);
-        }
-        // Never leave orphaned `role: "tool"` messages at the start of the retained tail.
-        let mut tail_start = self.messages.len().saturating_sub(4);
-        while tail_start < self.messages.len() && self.messages[tail_start].role == Role::Tool {
+        if !self.should_compact(context_limit, threshold_ratio) { return Ok(false); }
+        let mut tail_start = self.items.len().saturating_sub(4);
+        while tail_start < self.items.len() && self.items[tail_start].is_function_call_output() {
             tail_start += 1;
         }
-        let mut kept = Vec::with_capacity(self.messages.len());
-        kept.push(self.original_system.clone());
-        if self.messages.len() > 1 { kept.push(self.messages[1].clone()); }
+        let mut kept = Vec::with_capacity(self.items.len());
+        kept.push(self.original_developer.clone());
+        if self.items.len() > 1 { kept.push(self.items[1].clone()); }
         let mut digest = String::from("[EMERGENCY COMPACTED HISTORY]\n");
-        for m in self.messages.iter().take(tail_start).skip(2) {
-            let role = match m.role { Role::System => "sys", Role::User => "usr", Role::Assistant => "act", Role::Tool => "tool" };
-            let text = if !m.content_str().is_empty() {
-                m.content_str().chars().take(100).collect::<String>()
-            } else if let Some(tcs) = &m.tool_calls {
-                tcs.iter().map(|c| c.function.name.as_str()).collect::<Vec<_>>().join(",")
-            } else { String::new() };
-            digest.push_str(&format!("- {role}: {text}\n"));
+        for item in self.items.iter().take(tail_start).skip(2) {
+            let (tag, body) = match item {
+                ResponseItem::Message { role: MessageRole::Developer, content } => ("dev", content.chars().take(100).collect::<String>()),
+                ResponseItem::Message { role: MessageRole::User, content } => ("usr", content.chars().take(100).collect::<String>()),
+                ResponseItem::Message { role: MessageRole::Assistant, content } => ("asst", content.chars().take(100).collect::<String>()),
+                ResponseItem::FunctionCall { name, .. } => ("call", name.clone()),
+                ResponseItem::FunctionCallOutput { output, .. } => ("out", output.chars().take(100).collect::<String>()),
+                ResponseItem::Reasoning { .. } => continue,
+            };
+            digest.push_str(&format!("- {tag}: {body}\n"));
         }
-        kept.push(ChatMessage::user(digest));
-        kept.extend(self.messages[tail_start..].iter().cloned());
-        self.messages = kept;
+        kept.push(ResponseItem::user(digest));
+        kept.extend(self.items[tail_start..].iter().cloned());
+        self.items = kept;
         self.compactions += 1;
         self.flush_to_disk()?;
         Ok(true)

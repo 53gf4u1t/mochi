@@ -2,7 +2,7 @@ use crate::circuit::{Appeal, AppealResolution, ElaborationRequest, ElaborationRe
 use crate::config::{MochiConfig, load_persona, validate_model_id};
 use crate::freehand::FreehandDriver;
 use crate::ledger::LivingLedger;
-use crate::llm::{ChatMessage, ChatRequest, ChatResponse, LlmClient, ResourceMeter, ToolCall, ToolChoice};
+use crate::llm::{LlmClient, ModelResponse, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::ProbeSpec;
 use crate::prompts::{extract_json_value, specifier_adjudicate_prompt, specifier_system_prompt};
 use crate::rust_probe::discover_probes_in_dir;
@@ -98,7 +98,7 @@ impl SpecifierSession {
         let tools = specifier_tools();
         let sid = self.session_id();
         self.meter.context_tokens = self.transcript.estimated_tokens();
-        self.transcript.push(ChatMessage::user(format!("{turn_summary}\n{}", self.meter.format())))?;
+        self.transcript.push(ResponseItem::user(format!("{turn_summary}\n{}", self.meter.format())))?;
         let (mut final_summary, max_steps) = (String::new(), max_agent_turns.max(1));
         let mut cached_probes: Option<Vec<(PathBuf, ProbeSpec)>> = None;
 
@@ -106,27 +106,24 @@ impl SpecifierSession {
             if let Some(count) = drv.check_compaction(&mut self.transcript, &mut self.meter)? { on_event(SpecifierEvent::Compacted { count }); }
             self.meter.turn = step; self.meter.context_tokens = self.transcript.estimated_tokens();
             on_event(SpecifierEvent::TurnStarted { turn: step, meter: self.meter.format() });
-            let reply = self.llm.chat(
-                ChatRequest::new(&self.config.specifier_model, &self.transcript.messages).with_tools(&tools, ToolChoice::Required).with_max_tokens(4096).with_session_id(&sid),
+            let reply = self.llm.respond(
+                ResponseRequest::new(&self.config.specifier_model, self.transcript.input_items()).with_instructions(self.transcript.instructions())
+                    .with_tools(&tools, ToolChoice::Required).with_max_output_tokens(4096).with_session_id(&sid),
             ).await?;
             self.meter.add_cost(reply.cost_usd); self.meter.add_cached_tokens(reply.cached_tokens);
 
-            let (asst_msg, calls) = normalize_specifier_calls(&reply, step);
-            self.transcript.push(asst_msg)?;
+            let (out_items, calls) = normalize_specifier_calls(&reply, step);
+            self.transcript.extend(out_items)?;
             if calls.is_empty() {
                 self.meter.context_tokens = self.transcript.estimated_tokens();
-                self.transcript.push(ChatMessage::user(format!("Call a tool (`bash`, `bash_batch`, or `done`).\n{}", self.meter.format())))?;
+                self.transcript.push(ResponseItem::user(format!("Call a tool (`bash`, `bash_batch`, or `done`).\n{}", self.meter.format())))?;
                 continue;
             }
 
-            for call in calls {
-                let action = match decode_specifier_action(&call) {
+            for (call_id, name, args) in calls {
+                let action = match decode_specifier_action(&name, &args) {
                     Ok(a) => a,
-                    Err(e) => {
-                        self.meter.context_tokens = self.transcript.estimated_tokens();
-                        self.transcript.push(ChatMessage::tool(&call.id, &call.function.name, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?;
-                        continue;
-                    }
+                    Err(e) => { self.meter.context_tokens = self.transcript.estimated_tokens(); self.transcript.push(ResponseItem::function_call_output(&call_id, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; continue; }
                 };
                 let (feedback, finished) = match action {
                     SpecifierAction::Bash { command, timeout_sec } => {
@@ -166,7 +163,7 @@ impl SpecifierSession {
                     }
                 };
                 self.meter.context_tokens = self.transcript.estimated_tokens();
-                self.transcript.push(ChatMessage::tool(&call.id, &call.function.name, format!("{feedback}\n{}", self.meter.format())))?;
+                self.transcript.push(ResponseItem::function_call_output(&call_id, format!("{feedback}\n{}", self.meter.format())))?;
                 if finished { break 'outer; }
             }
         }
@@ -185,18 +182,21 @@ impl SpecifierSession {
     }
 }
 
-fn normalize_specifier_calls(reply: &ChatResponse, step: usize) -> (ChatMessage, Vec<ToolCall>) {
-    if !reply.tool_calls.is_empty() { return (reply.to_assistant_message(), reply.tool_calls.clone()); }
-    if let Ok(val) = extract_json_value(&reply.content) && let Some(act) = val.get("action").and_then(|v| v.as_str()) {
-        let tc = ToolCall::function(format!("spec_{step}"), act, val.to_string());
-        return (ChatMessage::assistant_tool_calls(None, vec![tc.clone()]), vec![tc]);
+fn normalize_specifier_calls(reply: &ModelResponse, step: usize) -> (Vec<ResponseItem>, Vec<(String, String, String)>) {
+    let calls: Vec<_> = reply.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
+    if !calls.is_empty() { return (reply.output.clone(), calls); }
+    let text = reply.output_text();
+    if let Ok(val) = extract_json_value(&text) && let Some(act) = val.get("action").and_then(|v| v.as_str()) {
+        let cid = format!("spec_{step}");
+        let args = val.to_string();
+        return (vec![ResponseItem::function_call(&cid, act, &args)], vec![(cid, act.to_string(), args)]);
     }
-    (ChatMessage::assistant(&reply.content), Vec::new())
+    (reply.output.clone(), Vec::new())
 }
 
-fn decode_specifier_action(call: &ToolCall) -> Result<SpecifierAction> {
-    let mut val = extract_json_value(&call.function.arguments)?;
-    if let Some(obj) = val.as_object_mut() { obj.entry("action").or_insert_with(|| serde_json::Value::String(call.function.name.clone())); }
+fn decode_specifier_action(name: &str, args: &str) -> Result<SpecifierAction> {
+    let mut val = extract_json_value(args)?;
+    if let Some(obj) = val.as_object_mut() { obj.entry("action").or_insert_with(|| serde_json::Value::String(name.to_string())); }
     Ok(serde_json::from_value(val)?)
 }
 
@@ -226,9 +226,12 @@ impl SpecifierAdjudicator for Specifier {
             name: appeal.probe_name.clone(), adapter_cmd: Vec::new(), resource_version: "v1".into(), requests: Vec::new(), probe_binary: None, probe_source_hash: None,
         });
         let tools = specifier_adjudicate_tools();
-        let msgs = [ChatMessage::user(specifier_adjudicate_prompt(appeal, &probe))];
-        let resp = self.llm.chat(ChatRequest::new(&self.specifier_model, &msgs).with_tools(&tools, ToolChoice::Named("adjudicate_appeal".into())).with_max_tokens(1536)).await?;
-        let raw = resp.tool_calls.first().map(|c| c.function.arguments.as_str()).unwrap_or(&resp.content);
+        let input = [ResponseItem::user(specifier_adjudicate_prompt(appeal, &probe))];
+        let resp = self.llm.respond(
+            ResponseRequest::new(&self.specifier_model, &input).with_tools(&tools, ToolChoice::Named("adjudicate_appeal".into())).with_max_output_tokens(1536),
+        ).await?;
+        let text = resp.output_text();
+        let raw = resp.function_calls().first().map(|(_, _, a)| *a).unwrap_or(&text);
         let val = extract_json_value(raw).context("extract Specifier adjudication JSON")?;
         Ok(match serde_json::from_value::<SpecifierVerdictJson>(val).context("parse Specifier adjudication JSON")? {
             SpecifierVerdictJson::ProbeFixed { updated_spec_code, explanation, updated_check } => AppealResolution::ProbeFixed { updated_spec_code, explanation, updated_check },
@@ -238,8 +241,8 @@ impl SpecifierAdjudicator for Specifier {
     }
     async fn elaborate(&self, req: &ElaborationRequest) -> Result<ElaborationResponse> {
         validate_model_id(&self.specifier_model)?;
-        let msgs = [ChatMessage::user(format!("Clarify Probe '{}/{}' concisely:\n{}", req.probe_name, req.request_id, req.question))];
-        let resp = self.llm.chat(ChatRequest::new(&self.specifier_model, &msgs).with_max_tokens(1024)).await?;
-        Ok(ElaborationResponse { clarification: resp.content.trim().to_string() })
+        let input = [ResponseItem::user(format!("Clarify Probe '{}/{}' concisely:\n{}", req.probe_name, req.request_id, req.question))];
+        let resp = self.llm.respond(ResponseRequest::new(&self.specifier_model, &input).with_max_output_tokens(1024)).await?;
+        Ok(ElaborationResponse { clarification: resp.output_text().trim().to_string() })
     }
 }

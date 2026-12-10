@@ -2,7 +2,7 @@ use crate::clone::CloneBackend;
 use crate::clone_data::{format_question_with_options, record_qa_turn};
 use crate::config::{MochiConfig, load_persona, validate_model_id};
 use crate::embedder::Embedder;
-use crate::llm::{ChatMessage, ChatRequest, ChatResponse, LlmClient, Role, ToolCall, ToolChoice};
+use crate::llm::{LlmClient, ModelResponse, ResponseItem, ResponseRequest, ToolChoice};
 use crate::prompts::{extract_json_value, orchestrator_system_prompt, strip_think_tags};
 use crate::rag::RagStore;
 use crate::tools::orchestrator_tools;
@@ -55,31 +55,33 @@ pub struct Orchestrator {
     config: MochiConfig,
     llm: Arc<dyn LlmClient>,
     clone: Option<Arc<dyn CloneBackend>>,
-    project_goal: String,
     persona: String,
-    history: Vec<ChatMessage>,
+    history: Vec<ResponseItem>,
     turns_summarized: usize,
     ask_call_index: usize,
-    pending_tool_call_id: Option<String>,
+    pending_call_id: Option<String>,
 }
 
 impl Orchestrator {
-    pub fn new(config: MochiConfig, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>, project_goal: impl Into<String>) -> Self {
+    pub fn new(config: MochiConfig, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>) -> Self {
         let persona = load_persona(&config.persona_path);
         if config.conversation_id.is_some() {
             for d in [config.project_scratchpad_dir(), config.conv_scratchpad_dir(), config.conv_assets_dir()] { let _ = fs::create_dir_all(d); }
         }
         let history = load_history_file(&config.orchestrator_transcript_path());
-        let turns_summarized = history.iter().filter(|m| m.role == Role::Tool && m.content_str().starts_with(USER_ANSWER_PREFIX)).count();
-        let mut ask_call_index = history.iter().filter(|m| m.role == Role::Assistant).count();
+        let turns_summarized = history.iter()
+            .filter(|m| matches!(m, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(USER_ANSWER_PREFIX)))
+            .count();
+        let mut ask_call_index = history.iter().filter(|m| matches!(m, ResponseItem::FunctionCall { .. })).count();
         if !ask_call_index.is_multiple_of(2) { ask_call_index += 1; }
-        let pending_tool_call_id = history.last()
-            .filter(|m| m.role == Role::Assistant)
-            .and_then(|m| m.tool_calls.as_ref()?.first().map(|c| c.id.clone()));
-        Self { config, llm, clone, project_goal: project_goal.into(), persona, history, turns_summarized, ask_call_index, pending_tool_call_id }
+        let pending_call_id = history.last().and_then(|m| match m {
+            ResponseItem::FunctionCall { call_id, .. } => Some(call_id.clone()),
+            _ => None,
+        });
+        Self { config, llm, clone, persona, history, turns_summarized, ask_call_index, pending_call_id }
     }
 
-    pub fn history(&self) -> &[ChatMessage] { &self.history }
+    pub fn history(&self) -> &[ResponseItem] { &self.history }
     pub fn ask_call_index(&self) -> usize { self.ask_call_index }
 
     fn session_id(&self) -> String {
@@ -92,7 +94,7 @@ impl Orchestrator {
         let path = self.config.orchestrator_transcript_path();
         if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
         let mut buf = String::new();
-        for m in &self.history { buf.push_str(&serde_json::to_string(m)?); buf.push('\n'); }
+        for item in &self.history { buf.push_str(&serde_json::to_string(item)?); buf.push('\n'); }
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
         fs::write(&tmp, buf)?;
         fs::rename(&tmp, &path)?;
@@ -100,30 +102,29 @@ impl Orchestrator {
     }
 
     pub async fn draft_personalized_question(&mut self, user_message: &str) -> Result<ClarifyingQuestion> {
-        if self.project_goal.is_empty() { self.project_goal = user_message.trim().to_string(); }
-        self.history.push(ChatMessage::user(user_message));
+        self.history.push(ResponseItem::user(user_message));
         self.draft_next_question().await
     }
 
-    /// Single-thread, KV-cache-hot OpenAI native tool-calling loop:
-    /// even `ask_question` (`#0,#2,...`) queries User Clone (with formatted options matching SFT 1:1)
-    /// and returns Clone's reply as a native `role: "tool"` message;
-    /// odd `ask_question` (`#1,#3,...`) continues the exact same history for the real User.
+    /// Single-thread, KV-cache-hot OpenAI Responses API two-beat `ask_question` loop:
+    /// even calls (`#0,#2,...`) query User Clone (with formatted options matching SFT 1:1) and
+    /// append a native `function_call_output`; odd calls (`#1,#3,...`) refine for the real User.
     pub async fn draft_next_question(&mut self) -> Result<ClarifyingQuestion> {
         validate_model_id(&self.config.orchestrator_model)?;
         let model_ctx = self.llm.model_context_window(&self.config.orchestrator_model).await;
         let budget = self.config.effective_context_budget(model_ctx);
-        let sys_msg = ChatMessage::system(orchestrator_system_prompt(&self.persona));
+        let instructions = orchestrator_system_prompt(&self.persona);
         let tools = orchestrator_tools();
         let sid = self.session_id();
         if !self.ask_call_index.is_multiple_of(2) { self.ask_call_index += 1; }
 
         let even_idx = self.ask_call_index;
-        let req1_msgs = self.build_request_messages(&sys_msg, budget);
-        let draft_resp = self.llm.chat(
-            ChatRequest::new(&self.config.orchestrator_model, &req1_msgs).with_tools(&tools, ToolChoice::Named("ask_question".into())).with_max_tokens(1536).with_session_id(&sid),
+        let input1 = self.build_input_window(&instructions, budget);
+        let draft_resp = self.llm.respond(
+            ResponseRequest::new(&self.config.orchestrator_model, &input1).with_instructions(&instructions)
+                .with_tools(&tools, ToolChoice::Named("ask_question".into())).with_max_output_tokens(1536).with_session_id(&sid),
         ).await?;
-        let (call_id1, parsed_draft, asst_msg1) = decode_ask_response(&draft_resp, even_idx);
+        let (call_id1, parsed_draft, out_items1) = decode_ask_response(&draft_resp, even_idx);
 
         let clone_prediction = if let Some(clone) = &self.clone {
             let sys = format!("Answer in 1st person as the user based on their preferences.\nPersona:\n{}", self.persona);
@@ -131,30 +132,29 @@ impl Orchestrator {
         } else { None };
 
         let final_reply = if let Some(pred) = &clone_prediction {
-            self.history.push(asst_msg1.clone());
-            self.history.push(ChatMessage::tool(&call_id1, "ask_question", format!(
+            self.history.extend(out_items1);
+            self.history.push(ResponseItem::function_call_output(&call_id1, format!(
                 "{CLONE_TOOL_PREFIX}{even_idx} -> Clone prediction (PROBABLE guess, NEVER ground truth)]: {pred}\n\
                  Refine your question, recommended options, and reasoning `note_prompt` for the real user and call `ask_question` again."
             )));
             self.ask_call_index += 1;
             let odd_idx = self.ask_call_index;
-            let req2_msgs = self.build_request_messages(&sys_msg, budget);
-            let refined = match self.llm.chat(
-                ChatRequest::new(&self.config.orchestrator_model, &req2_msgs).with_tools(&tools, ToolChoice::Named("ask_question".into())).with_max_tokens(1536).with_session_id(&sid),
+            let input2 = self.build_input_window(&instructions, budget);
+            let refined = match self.llm.respond(
+                ResponseRequest::new(&self.config.orchestrator_model, &input2).with_instructions(&instructions)
+                    .with_tools(&tools, ToolChoice::Named("ask_question".into())).with_max_output_tokens(1536).with_session_id(&sid),
             ).await {
-                Ok(r2) => { let (cid2, args2, am2) = decode_ask_response(&r2, odd_idx); self.history.push(am2); self.pending_tool_call_id = Some(cid2); args2 }
+                Ok(r2) => { let (cid2, args2, out2) = decode_ask_response(&r2, odd_idx); self.history.extend(out2); self.pending_call_id = Some(cid2); args2 }
                 Err(_) => {
                     let fid = format!("ask_{odd_idx}");
-                    let tc = ToolCall::function(&fid, "ask_question", serde_json::to_string(&parsed_draft).unwrap_or_default());
-                    self.history.push(ChatMessage::assistant_tool_calls(None, vec![tc]));
-                    self.pending_tool_call_id = Some(fid);
-                    parsed_draft
+                    self.history.push(ResponseItem::function_call(&fid, "ask_question", serde_json::to_string(&parsed_draft).unwrap_or_default()));
+                    self.pending_call_id = Some(fid); parsed_draft
                 }
             };
             self.ask_call_index += 1;
             refined
         } else {
-            self.history.push(asst_msg1); self.pending_tool_call_id = Some(call_id1); self.ask_call_index += 2; parsed_draft
+            self.history.extend(out_items1); self.pending_call_id = Some(call_id1); self.ask_call_index += 2; parsed_draft
         };
 
         let _ = self.save_history();
@@ -164,20 +164,17 @@ impl Orchestrator {
         })
     }
 
-    fn build_request_messages(&self, sys_msg: &ChatMessage, budget: usize) -> Vec<ChatMessage> {
-        let mut used = sys_msg.estimated_tokens();
+    fn build_input_window(&self, instructions: &str, budget: usize) -> Vec<ResponseItem> {
+        let mut used = instructions.len().div_ceil(4) + 16;
         let mut start = self.history.len();
-        for (i, m) in self.history.iter().enumerate().rev() {
-            let cost = m.estimated_tokens();
+        for (i, item) in self.history.iter().enumerate().rev() {
+            let cost = item.estimated_tokens();
             if used + cost > budget && start < self.history.len() { break; }
             used += cost;
             start = i;
         }
-        while start < self.history.len() && self.history[start].role == Role::Tool { start += 1; }
-        let mut messages = Vec::with_capacity(self.history.len() - start + 1);
-        messages.push(sys_msg.clone());
-        messages.extend(self.history[start..].iter().cloned());
-        messages
+        while start < self.history.len() && self.history[start].is_function_call_output() { start += 1; }
+        self.history[start..].to_vec()
     }
 
     pub async fn ingest_user_answer(
@@ -195,10 +192,10 @@ impl Orchestrator {
         let user_turn_msg = if let Some(note) = &answer.note {
             format!("{USER_ANSWER_PREFIX}{response}\n[User Reasoning (<think>)]: {note}")
         } else { format!("{USER_ANSWER_PREFIX}{response}") };
-        if let Some(tc_id) = self.pending_tool_call_id.take() {
-            self.history.push(ChatMessage::tool(tc_id, "ask_question", user_turn_msg));
+        if let Some(call_id) = self.pending_call_id.take() {
+            self.history.push(ResponseItem::function_call_output(call_id, user_turn_msg));
         } else {
-            self.history.push(ChatMessage::user(user_turn_msg));
+            self.history.push(ResponseItem::user(user_turn_msg));
         }
         let _ = self.save_history();
 
@@ -209,10 +206,8 @@ impl Orchestrator {
         }
 
         let note_line = answer.note.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("(none)");
-        let goal_line = if self.project_goal.is_empty() { "(ongoing)" } else { self.project_goal.as_str() };
         let message_for_specifier = format!(
-            "Orchestrator-User Turn #{turn} Summary:\n\
-             - Project Goal: {goal_line}\n\
+            "Orchestrator-User Turn #{turn}:\n\
              - Question: {}\n\
              - User Choice/Response: {response}\n\
              - User Reasoning (<think> Note): {note_line}",
@@ -222,23 +217,26 @@ impl Orchestrator {
     }
 }
 
-fn decode_ask_response(resp: &ChatResponse, idx: usize) -> (String, AskQuestionArgs, ChatMessage) {
-    if let Some(tc) = resp.tool_calls.first() {
-        let args = extract_json_value(&tc.function.arguments).ok()
+fn decode_ask_response(resp: &ModelResponse, idx: usize) -> (String, AskQuestionArgs, Vec<ResponseItem>) {
+    if let Some((cid, _, args_str)) = resp.function_calls().first() {
+        let args = extract_json_value(args_str).ok()
             .and_then(|v| serde_json::from_value::<AskQuestionArgs>(v).ok())
-            .unwrap_or_else(|| AskQuestionArgs { question: tc.function.arguments.trim().to_string(), options: Vec::new(), multi_select: false, note_prompt: default_note_prompt() });
-        return (tc.id.clone(), args, ChatMessage::assistant_tool_calls(None, vec![tc.clone()]));
+            .unwrap_or_else(|| AskQuestionArgs { question: args_str.trim().to_string(), options: Vec::new(), multi_select: false, note_prompt: default_note_prompt() });
+        let preserved: Vec<ResponseItem> = resp.output.iter()
+            .filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. }))
+            .cloned().collect();
+        return ((*cid).to_string(), args, preserved);
     }
-    let cleaned = strip_think_tags(&resp.content);
+    let cleaned = strip_think_tags(&resp.output_text());
     let args = extract_json_value(&cleaned).ok()
         .and_then(|v| serde_json::from_value::<AskQuestionArgs>(v).ok())
         .unwrap_or_else(|| AskQuestionArgs { question: cleaned.trim().to_string(), options: Vec::new(), multi_select: false, note_prompt: default_note_prompt() });
     let id = format!("ask_{idx}");
-    let tc = ToolCall::function(&id, "ask_question", serde_json::to_string(&args).unwrap_or_default());
-    (id, args, ChatMessage::assistant_tool_calls(None, vec![tc]))
+    let fc = ResponseItem::function_call(&id, "ask_question", serde_json::to_string(&args).unwrap_or_default());
+    (id, args, vec![fc])
 }
 
-pub fn load_history_file(path: &Path) -> Vec<ChatMessage> {
+pub fn load_history_file(path: &Path) -> Vec<ResponseItem> {
     let Ok(raw) = fs::read_to_string(path) else { return Vec::new(); };
-    raw.lines().filter_map(|l| serde_json::from_str::<ChatMessage>(l.trim()).ok()).collect()
+    raw.lines().filter_map(|l| serde_json::from_str::<ResponseItem>(l.trim()).ok()).collect()
 }

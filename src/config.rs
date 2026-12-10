@@ -10,7 +10,7 @@ pub const DEFAULT_SPECIFIER_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:fre
 pub const DEFAULT_EXECUTOR_MODEL: &str = "meta/muse-ember-1.1:free";
 pub const DEFAULT_CLONE_MODEL: &str = "mlx-community/Qwen3.5-2B-OptiQ-4bit";
 pub const DEFAULT_CLONE_URL: &str = "http://127.0.0.1:8000/v1/chat/completions";
-pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
+pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/responses";
 pub const DEFAULT_CONFIDENCE_THRESHOLD: f32 = 0.65;
 
 pub const PERSONA_WRITING_GUIDE: &str = "\

@@ -17,7 +17,6 @@ pub type SharedRag = Arc<Mutex<Option<(RagStore, Qwen3Embedder)>>>;
 
 pub struct BgTurnMsg {
     pub config: MochiConfig,
-    pub goal: String,
     pub turn_summary: String,
 }
 
@@ -95,10 +94,6 @@ pub fn spawn_continuous_specifier_worker(
                 Err(e) => { let _ = ui_tx.send(UiUpdate::WorkerError(format!("Specifier error: {e}"))); continue; }
             };
             let mut ledger = LivingLedger::load(msg.config.ledger_path()).unwrap_or_default();
-            if ledger.project_goal.is_empty() && !msg.goal.is_empty() {
-                ledger.project_goal = msg.goal.clone();
-                let _ = ledger.save(msg.config.ledger_path());
-            }
             let _ = ui_tx.send(UiUpdate::LedgerUpdated(ledger.clone()));
             if loaded.is_empty() { continue; }
             let probes: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
@@ -109,7 +104,7 @@ pub fn spawn_continuous_specifier_worker(
 
             if loaded.len() > 1 && is_git_workspace(&msg.config.workspace_dir) {
                 let wrapped = loaded.into_iter().map(|(p, s)| (Some(p), s)).collect();
-                match run_probes_in_parallel_worktrees(&msg.config, Arc::clone(&llm), wrapped, judge, Arc::new(spec), &msg.goal, 4, Some(Arc::clone(&approver))).await {
+                match run_probes_in_parallel_worktrees(&msg.config, Arc::clone(&llm), wrapped, judge, Arc::new(spec), "", 4, Some(Arc::clone(&approver))).await {
                     Ok(rs) => {
                         for r in &rs {
                             let st = if r.merged && r.merge_conflict.is_none() { RequirementStatus::Pass } else { RequirementStatus::Fail };
@@ -141,7 +136,7 @@ pub fn spawn_continuous_specifier_worker(
                     }
                     let _ = ui_tx.send(UiUpdate::ExecEvent(ev));
                 };
-                match exec.run(&msg.goal, &mut forward).await {
+                match exec.run("", &mut forward).await {
                     Ok(ExecutorOutcome::Done { summary, turns, .. }) => { let _ = ui_tx.send(UiUpdate::ExecFinished(format!("Completed in {turns} turns: {summary}"))); }
                     Ok(ExecutorOutcome::EscalatedToUser { question, contradiction, .. }) => { let _ = ui_tx.send(UiUpdate::EscalationNeeded(PendingEscalation { kind: "contradiction".into(), question, contradiction })); }
                     Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { let _ = ui_tx.send(UiUpdate::ExecFinished(format!("Background executor paused at max_turns={turns}"))); }

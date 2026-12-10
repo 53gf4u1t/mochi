@@ -11,7 +11,7 @@ use mochi::clone_data::{dataset_breakdown, record_contradiction_resolution, reco
 use mochi::config::{DEFAULT_CLONE_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, MochiConfig, UserSettings, load_persona, mask_api_key, save_persona, validate_model_id};
 use mochi::embedder::Embedder;
 use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
-use mochi::llm::{ChatMessage, ChatRequest, LlmClient, MockLlmClient, ModelCaps, OpenRouterClient, ResourceMeter, Role, ToolCall};
+use mochi::llm::{LlmClient, MockLlmClient, ModelCaps, OpenRouterClient, ResourceMeter, ResponseItem, ResponseRequest};
 use mochi::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
 use mochi::probe::{DeterministicRule, eval_deterministic};
 use mochi::prompts::{executor_system_prompt, extract_json_value, orchestrator_system_prompt, strip_think_tags};
@@ -71,14 +71,14 @@ fn config_global_user_store_and_workspace_isolation() -> Result<()> {
 #[tokio::test]
 async fn llm_resource_meter_tracks_cost_and_client_accepts_paid_models() -> Result<()> {
     let mock = MockLlmClient::new([r#"{"ok":true}"#]);
-    let msgs = [ChatMessage::user("hi")];
-    let resp = mock.chat(ChatRequest::new("anthropic/claude-sonnet-4", &msgs).with_max_tokens(32).with_session_id("sess-1")).await?;
+    let input = [ResponseItem::user("hi")];
+    let resp = mock.respond(ResponseRequest::new("anthropic/claude-sonnet-4", &input).with_max_output_tokens(32).with_session_id("sess-1")).await?;
     assert_eq!(resp.model, "anthropic/claude-sonnet-4");
     assert_eq!(mock.recorded_calls().len(), 1);
     assert_eq!(mock.recorded_calls()[0].session_id.as_deref(), Some("sess-1"));
 
     let client = OpenRouterClient::new("");
-    let err = client.chat(ChatRequest::new("openai/gpt-4.1", &msgs).with_max_tokens(8)).await.unwrap_err();
+    let err = client.respond(ResponseRequest::new("openai/gpt-4.1", &input).with_max_output_tokens(8)).await.unwrap_err();
     assert!(err.to_string().contains("OPENROUTER_API_KEY is empty"));
     // Dynamic prompt-cache detection from OpenRouter model caps (all providers, not hardcoded to one!)
     let explicit_caps = ModelCaps { context_length: 200_000, supports_cache_write: true, supports_cache_read: true, supports_tools: true };
@@ -99,7 +99,7 @@ async fn llm_resource_meter_tracks_cost_and_client_accepts_paid_models() -> Resu
 #[test]
 fn ledger_and_cache_canonical_and_in_ram() -> Result<()> {
     let dir = tempdir()?;
-    let mut ledger = LivingLedger::new("Habit tracker");
+    let mut ledger = LivingLedger::new();
     ledger.upsert(Requirement {
         id: "r1".into(), summary: "Streaks".into(), rationale: "Core".into(),
         context: "Minimal".into(), stake: 9, status: RequirementStatus::Pending, probe_name: Some("streaks".into()),
@@ -162,41 +162,41 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let llm = Arc::new(MockLlmClient::new([
-        ToolCall::function("call_0", "ask_question", r#"{"question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"note_prompt":"Why does Notion slow you down?"}"#),
-        ToolCall::function("call_1", "ask_question", r#"{"question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"note_prompt":"Why does this layout feel better to you?"}"#),
-        ToolCall::function("call_2", "ask_question", r#"{"question":"How should missed days feel visually?","options":["Subtle gray dot","Rolling consistency %"],"multi_select":false,"note_prompt":"Why does that feel better to you?"}"#),
+        ResponseItem::function_call("call_0", "ask_question", r#"{"question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"note_prompt":"Why does Notion slow you down?"}"#),
+        ResponseItem::function_call("call_1", "ask_question", r#"{"question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"note_prompt":"Why does this layout feel better to you?"}"#),
+        ResponseItem::function_call("call_2", "ask_question", r#"{"question":"How should missed days feel visually?","options":["Subtle gray dot","Rolling consistency %"],"multi_select":false,"note_prompt":"Why does that feel better to you?"}"#),
     ]));
     let clone = Arc::new(RecordingClone { seen_prompts: Mutex::new(Vec::new()) });
-    let mut orch = Orchestrator::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, Some(clone.clone()), "Habit tracker");
+    let mut orch = Orchestrator::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, Some(clone.clone()));
 
     let q = orch.draft_personalized_question("Clean and minimal, not like Notion").await?;
     assert!(q.question.contains("Linear"));
     assert!(q.note_prompt.contains("Why"));
     assert!(q.clone_prediction.as_deref().unwrap().contains("Linear"));
     assert_eq!(orch.ask_call_index(), 2);
-    // Single-thread OpenAI history: [user_msg, assistant(tool_calls:call_0), tool(call_0:clone), assistant(tool_calls:call_1)]
+    // Single-thread Responses API history: [user_msg, function_call(call_0), function_call_output(call_0:clone), function_call(call_1)]
     assert_eq!(orch.history().len(), 4);
-    assert_eq!(orch.history()[1].role, Role::Assistant);
-    assert_eq!(orch.history()[2].role, Role::Tool);
-    assert_eq!(orch.history()[2].tool_call_id.as_deref(), Some("call_0"));
+    assert!(matches!(&orch.history()[1], ResponseItem::FunctionCall { call_id, name, .. } if call_id == "call_0" && name == "ask_question"));
+    assert!(matches!(&orch.history()[2], ResponseItem::FunctionCallOutput { call_id, .. } if call_id == "call_0"));
     assert!(!cfg.ledger_path().exists(), "Orchestrator must NEVER write ledger.json");
-    // Verify Call #2 continues Call #1's exact KV-cache-hot prefix + native OpenAI tool output + sticky session_id!
+    // Verify Call #2 continues Call #1's exact KV-cache-hot prefix + native Responses function_call_output + sticky session_id!
     {
         let calls = llm.recorded_calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].tools.len(), 1);
-        assert_eq!(calls[0].tools[0].function.name, "ask_question");
+        assert_eq!(calls[0].tools[0].name, "ask_question");
+        assert!(calls[0].tools[0].strict);
+        assert!(calls[0].instructions.is_some());
+        assert_eq!(calls[0].instructions, calls[1].instructions);
         assert!(calls[0].session_id.is_some());
         assert_eq!(calls[0].session_id, calls[1].session_id);
-        let req1 = &calls[0].messages;
-        let req2 = &calls[1].messages;
+        let req1 = &calls[0].input;
+        let req2 = &calls[1].input;
         assert_eq!(req2.len(), req1.len() + 2);
         for (a, b) in req1.iter().zip(req2.iter()) {
-            assert_eq!(a, b, "Call #2 must preserve Call #1's exact OpenAI KV prefix");
+            assert_eq!(a, b, "Call #2 must preserve Call #1's exact Responses KV prefix");
         }
-        assert_eq!(req2.last().unwrap().role, Role::Tool);
-        assert_eq!(req2.last().unwrap().tool_call_id.as_deref(), Some("call_0"));
-        assert!(req2.last().unwrap().content_str().contains("[AskQuestion#0 -> Clone prediction"));
+        assert!(matches!(req2.last().unwrap(), ResponseItem::FunctionCallOutput { call_id, output } if call_id == "call_0" && output.contains("[AskQuestion#0 -> Clone prediction")));
     }
     // Step 2: verify Clone received the DRAFTED direct question WITH numbered options (1:1 SFT match)!
     {
@@ -214,13 +214,14 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
         Some((&mut store, &BasisEmbedder)), Some(&cfg.training_jsonl_path()), "habit-tracker", "chat-1",
     ).await?;
     assert!(!cfg.ledger_path().exists(), "Ledger belongs to Specifier/Probes, not Orchestrator");
+    assert!(!summary.message_for_specifier.contains("Project Goal"), "Goal must not be repeated");
     assert_eq!(store.count()?, 1);
     assert_eq!(summary.turn_no, 1);
     assert!(summary.message_for_specifier.contains("User Reasoning (<think> Note): Fits my 1-screen focus"));
     assert_eq!(DEFAULT_CLONE_MODEL, "mlx-community/Qwen3.5-2B-OptiQ-4bit");
 
     // Reloading Orchestrator & calling draft_next_question does NOT duplicate user history & preserves turn count
-    let mut orch_reloaded = Orchestrator::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, None, "");
+    let mut orch_reloaded = Orchestrator::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, None);
     assert_eq!(orch_reloaded.history().len(), 5);
     let q2 = orch_reloaded.draft_next_question().await?;
     assert!(q2.question.contains("missed days"));
@@ -247,7 +248,7 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
         "//! @stake: 9\n",
         "fn main() {}\n"
     ))?;
-    let (mut ledger, errs) = mochi::ledger::LivingLedger::reconcile_from_probes_dir(&probes_dir, &mochi::ledger::LivingLedger::new("Habit tracker"))?;
+    let (mut ledger, errs) = mochi::ledger::LivingLedger::reconcile_from_probes_dir(&probes_dir, &mochi::ledger::LivingLedger::new())?;
     assert!(errs.is_empty(), "unexpected validation errors: {errs:?}");
     assert_eq!(ledger.requirements.len(), 1);
     assert_eq!(ledger.requirements[0].id, "ux-clean");
@@ -376,8 +377,8 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
 
     let tpath = dir.path().join(".mochi/transcript.jsonl");
     let mut t = Transcript::new("PROTECTED SYS", Some(tpath.clone()))?;
-    t.push(ChatMessage::user("goal"))?;
-    t.push(ChatMessage::user("verbose output ".repeat(80)))?;
+    t.push(ResponseItem::user("goal"))?;
+    t.push(ResponseItem::user("verbose output ".repeat(80)))?;
     fs::write(&tpath, "not valid json\n")?;
     assert!(t.sync_from_disk().is_err());
     assert!(fs::read_to_string(&tpath)?.contains("PROTECTED SYS"));
