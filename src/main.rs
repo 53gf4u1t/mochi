@@ -47,7 +47,7 @@ enum Commands {
     },
     /// Inspect, update, or reset stored user configuration
     Config { #[command(subcommand)] action: Option<ConfigCommands> },
-    /// View, guide, or update your global persona.md
+    /// View, guide, or update your global PERSONA.md
     Persona { #[command(subcommand)] action: Option<PersonaCommands> },
     /// Manage the User Clone model, causal-chain dataset, and optiq serving
     Clone { #[command(subcommand)] action: CloneCommands },

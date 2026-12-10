@@ -9,7 +9,7 @@
 1. **Orchestrator (`AskQuestion` + Note Box) & Written Persona**
    - Detached from writing code, so conversations stay high-level and free of code jargon.
    - Uses only the structured `AskQuestion` tool: multiple-choice or checkboxes + custom response + an optional **Note Box** (`Ctrl+N`) where you can explain *why* you want something or share edge-case thinking.
-   - Never stops at vague phrases (*"clean and minimal"*, *"not like Notion"*): digs into *why*, explores how you think, states concrete trade-offs instead of free lunches, and reads your editable [`persona.md`](~/.config/mochi/persona.md) for standing rules.
+   - Never stops at vague phrases (*"clean and minimal"*, *"not like Notion"*): digs into *why*, explores how you think, states concrete trade-offs instead of free lunches, and reads your editable [`PERSONA.md`](~/.config/mochi/PERSONA.md) for standing rules.
    - Standard OS paths resolved via `directories`: isolated hierarchy **Project -> Conversations -> Sub-conversations** (`<app_data>/projects/<project_id>/conversations/<conv_id>/`) containing `orchestrator.jsonl`, `ledger.json`, `scratchpad/`, `assets/`, `probes/`, `spec_cache/`, `worktrees/`, and `subconversations/{specifier.jsonl, executors/*.jsonl}` alongside project-level `scratchpad/`.
 
 2. **User Clone & Hybrid RAG Confidence Gate (Core Loop)**
@@ -68,7 +68,7 @@ mochi clone dataset
 mochi clone train --dry-run
 mochi clone serve
 
-# Edit persona.md, check connectivity, run Rust (.rs) or JSON Probes, or run parallel worktree Executors
+# Edit PERSONA.md, check connectivity, run Rust (.rs) or JSON Probes, or run parallel worktree Executors
 mochi persona guide
 mochi smoke
 mochi probe --spec my_probe.rs

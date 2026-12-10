@@ -108,7 +108,7 @@ pub fn handle_wizard_key(wizard: &mut SetupWizardState, chat_history: &mut Vec<S
 pub fn handle_persona_key(editor: &mut PersonaEditorState, chat_history: &mut Vec<String>, code: KeyCode, modifiers: KeyModifiers) {
     if code == KeyCode::Char('s') && modifiers.contains(KeyModifiers::CONTROL) {
         match save_persona(&editor.persona_path, &editor.text) {
-            Ok(()) => { chat_history.push("Updated persona.md.".into()); editor.active = false; }
+            Ok(()) => { chat_history.push("Updated PERSONA.md.".into()); editor.active = false; }
             Err(e) => editor.status_msg = format!("Save failed: {e}"),
         }
         return;

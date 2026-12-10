@@ -14,7 +14,7 @@ pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/comp
 pub const DEFAULT_CONFIDENCE_THRESHOLD: f32 = 0.65;
 
 pub const PERSONA_WRITING_GUIDE: &str = "\
-How to write persona.md (things hard to infer from Q&A):\n\
+How to write PERSONA.md (things hard to infer from Q&A):\n\
 - Communication style: verbosity, directness, zero code jargon in high-level UX\n\
 - Decision protocol: always show concrete trade-offs and catches instead of free lunches\n\
 - Visual & UX taste: minimalism, motion, layout density, reference apps liked/disliked\n\
@@ -95,7 +95,7 @@ impl UserSettings {
             .or_else(|| env_dir("HOME").map(|p| p.join(".local").join("share").join("mochi"))).unwrap_or_else(|| PathBuf::from(".mochi"))
     }
     pub fn config_file_path() -> PathBuf { Self::config_dir().join("config.json") }
-    pub fn persona_file_path() -> PathBuf { Self::config_dir().join("persona.md") }
+    pub fn persona_file_path() -> PathBuf { Self::config_dir().join("PERSONA.md") }
     pub fn rag_db_path() -> PathBuf { Self::data_dir().join("rag.db") }
     pub fn rag_index_path() -> PathBuf { Self::data_dir().join("rag.usearch") }
     pub fn training_jsonl_path() -> PathBuf { Self::data_dir().join("clone_training.jsonl") }
