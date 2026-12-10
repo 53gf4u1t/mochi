@@ -181,11 +181,21 @@ async fn workflow_freehand_specifier_creates_rust_probe_and_self_prunes() -> Res
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let probe_src = dir.path().join(".mochi/probes/smoke_rs_probe.rs");
-    let rust_src = r####"//! @id: smoke-rust-probe
+    let bad_rust_src = r####"//! @id: smoke-rust-probe
+//! @sumary: typo key
+//! @context: Core harness verification
+//! @stake: 99
+fn main() {
+  if std::env::args().nth(1).as_deref() == Some("--describe") {
+    println!("{}", r#"{"name":"smoke_rs_probe","adapter_cmd":["echo"],"resource_version":"v1","requests":[]}"#);
+  }
+}
+"####;
+    let good_rust_src = r####"//! @id: smoke-rust-probe
 //! @summary: Zero-dependency compiled Rust probe check
 //! @rationale: Fast compile and standalone binary execution
 //! @context: Core harness verification
-//! @high_stake: true
+//! @stake: 9
 fn main() {
   if std::env::args().nth(1).as_deref() == Some("--describe") {
     println!("{}", r#"{"name":"smoke_rs_probe","adapter_cmd":["echo"],"resource_version":"v1","requests":[]}"#);
@@ -193,21 +203,27 @@ fn main() {
 }
 "####;
     let tmp_bin = dir.path().join(".mochi/probe_check_bin");
-    let cmd_str = format!(
-        "mkdir -p {} && cat <<'EOF' > {}\n{rust_src}EOF\nrustc --edition 2024 -O {} -o {} && rm -f {}",
-        probe_src.parent().unwrap().display(), probe_src.display(), probe_src.display(), tmp_bin.display(), tmp_bin.display()
+    let bad_cmd = format!(
+        "mkdir -p {} && cat <<'EOF' > {}\n{bad_rust_src}EOF",
+        probe_src.parent().unwrap().display(), probe_src.display()
+    );
+    let fix_cmd = format!(
+        "cat <<'EOF' > {}\n{good_rust_src}EOF\nrustc --edition 2024 -O {} -o {} && rm -f {}",
+        probe_src.display(), probe_src.display(), tmp_bin.display(), tmp_bin.display()
     );
     let mock = Arc::new(MockLlmClient::new([
-        serde_json::json!({"action": "bash", "command": cmd_str, "timeout_sec": 20}).to_string(),
+        serde_json::json!({"action": "bash", "command": bad_cmd, "timeout_sec": 10}).to_string(),
+        r#"{"action":"done","summary":"Premature done with bad metadata"}"#.to_string(),
+        serde_json::json!({"action": "bash", "command": fix_cmd, "timeout_sec": 20}).to_string(),
         r#"{"action":"bash","command":"python3 -c 'p=\".mochi/specifier_transcript.jsonl\"; lines=open(p).readlines(); open(p,\"w\").writelines(lines[:1]+lines[-1:])'","timeout_sec":5}"#.to_string(),
-        r#"{"action":"done","summary":"Created and compiled smoke_rs_probe.rs"}"#.to_string(),
+        r#"{"action":"done","summary":"Fixed metadata and compiled smoke_rs_probe.rs"}"#.to_string(),
     ]));
 
-    let mut sess = SpecifierSession::new(cfg.clone(), mock)?;
+    let mut sess = SpecifierSession::new(cfg.clone(), Arc::clone(&mock) as Arc<dyn mochi::llm::LlmClient>)?;
     let mut events = Vec::new();
     let (summary, probes) = sess.ingest_orchestrator_turn(
         "Turn #1: User chose zero-dependency Rust probe checks (Note: fast compile).",
-        6,
+        8,
         &mut |e| events.push(e),
     ).await?;
     assert!(summary.contains("smoke_rs_probe"));
@@ -215,13 +231,17 @@ fn main() {
     assert_eq!(probes[0].1.name, "smoke_rs_probe");
     assert!(probes[0].1.probe_binary.is_some());
     assert_eq!(sess.self_prune_count(), 1);
+    assert!(events.iter().any(|e| matches!(e, SpecifierEvent::ValidationFailed { errors } if !errors.is_empty())));
     assert!(events.iter().any(|e| matches!(e, SpecifierEvent::SelfPruned { .. })));
+    // Verify Specifier actually received the Ledger validation diagnostics in its transcript!
+    assert!(mock.recorded_calls()[2].messages.last().unwrap().content.contains("LEDGER VALIDATION FAILED"));
     // Programmatic LivingLedger reconciliation from smoke_rs_probe.rs metadata comments
     let ledger = mochi::ledger::LivingLedger::load(cfg.ledger_path())?;
     assert_eq!(ledger.requirements.len(), 1);
     assert_eq!(ledger.requirements[0].id, "smoke-rust-probe");
     assert_eq!(ledger.requirements[0].probe_name.as_deref(), Some("smoke_rs_probe"));
-    assert!(ledger.requirements[0].high_stake);
+    assert_eq!(ledger.requirements[0].stake, 9);
+    assert!(ledger.requirements[0].is_high_stake());
     Ok(())
 }
 
@@ -253,7 +273,7 @@ async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<
     ]));
 
     let results = run_probes_in_parallel_worktrees(
-        &cfg, llm, probes, None, Arc::new(NoopSpec), "Create independent files in parallel worktrees", 2,
+        &cfg, llm, probes, None, Arc::new(NoopSpec), "Create independent files in parallel worktrees", 2, None,
     ).await?;
     assert_eq!(results.len(), 2);
     assert!(results.iter().all(|r| r.merged && r.merge_conflict.is_none()));

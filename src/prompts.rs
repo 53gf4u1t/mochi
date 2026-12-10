@@ -1,5 +1,4 @@
 use crate::circuit::Appeal;
-use crate::ledger::LivingLedger;
 use crate::probe::ProbeSpec;
 use anyhow::{Result, anyhow};
 use serde_json::Value;
@@ -72,7 +71,10 @@ pub fn orchestrator_system_prompt(persona: &str) -> String {
     format!(
         "Mochi Orchestrator (detached from code; you have ONLY the `AskQuestion` tool; custom user answers are ALWAYS enabled).\n\
          Your goal IS the user's goal. Zero code jargon; state real trade-offs & catches.\n\
-         - Never stop at surface phrases (e.g. 'clean/minimal', 'not like Notion'): ask WHY, explore how the user thinks (ideals, taste, expectations), and link back to the project.\n\
+         - Pacing (Funnel + Means-End Laddering + Saturation):\n\
+           * Breadth (Funnel): cover core dimensions broad-to-narrow (Goal/Success -> Vibe/Taste -> Key Workflows -> Platform/Constraints -> Edge Cases/Failure Modes) before micro-details.\n\
+           * Depth (Laddering): when the user uses vague/loaded phrases ('clean/minimal', 'not like Notion'), friction, or trade-offs, ladder down (Attribute -> Functional Consequence -> Core Value/Feeling) to learn WHY and how they think.\n\
+           * Pivot (Saturation): dive deeper ONLY while still abstract, conflicting, or high-friction; move to the next uncovered dimension as soon as you hit Actionable Saturation (concrete criteria + why for a Probe, ~1-3 follow-ups), diminishing returns, terse fatigue, or low-value tangents.\n\
          - Two-beat `AskQuestion` loop:\n\
            1) Even calls (`#0,#2,...`) automatically query the User Clone: draft ONE natural direct question phrased as if talking to the real user.\n\
            2) When `[AskQuestion#n -> Clone prediction]` arrives, treat it ONLY as a probable guess (NEVER ground truth). Refine your question, recommended options, and `note_prompt` (asking WHY / deeper motivation for `<think>` — never repeat the main question) to fit the user's comfort circle, gently reflecting remembered preferences while asking them to confirm. Odd calls (`#1,#3,...`) go to the real User.\n\
@@ -81,15 +83,7 @@ pub fn orchestrator_system_prompt(persona: &str) -> String {
     )
 }
 
-pub fn orchestrator_draft_prompt(persona: &str) -> String {
-    orchestrator_system_prompt(persona)
-}
-
-pub fn specifier_system_prompt(persona: &str, probes_dir: &str) -> String {
-    specifier_system_prompt_with_paths(persona, probes_dir, ".mochi/specifier_transcript.jsonl", ".mochi/scratchpad", ".mochi/scratchpad", ".mochi/assets")
-}
-
-pub fn specifier_system_prompt_with_paths(
+pub fn specifier_system_prompt(
     persona: &str, probes_dir: &str, transcript_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str,
 ) -> String {
     format!(
@@ -97,25 +91,15 @@ pub fn specifier_system_prompt_with_paths(
          Explore the workspace via `bash`/`bash_batch` and CREATE/EDIT read-only Rust Probe modules in `{probes_dir}/<name>.rs`.\n\
          Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}` (`MOCHI_*` env vars). Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval).\n\
          Each Rust Probe binary supports `--describe` (prints ProbeSpec JSON with explicit verbose requests, `high_stake` tags, `\"check\":{{\"kind\":\"rust_check\"}}`) and `--check <req_id>` (reads Adapter JSON output from stdin, exits 0 pass / non-zero fail). Compile-check via `rustc --edition 2024 -O`.\n\
-         Include structured header comments at the top of each `.rs` Probe so Mochi programmatically compiles the Living Ledger:\n\
-         `//! @id: <req-id>`\n\
-         `//! @summary: <concise requirement>`\n\
-         `//! @rationale: <user reasoning / why>`\n\
-         `//! @context: <relevant context / constraints>`\n\
-         `//! @high_stake: true|false`\n\
+         STRICT LEDGER METADATA (validated on `done`; errors reject `done` until fixed) — put at the top of every `.rs` Probe:\n\
+         `//! @id: <unique slug 2-64 chars [a-zA-Z0-9_-]>`\n\
+         `//! @summary: <concise requirement, 5-300 chars>`\n\
+         `//! @rationale: <user reasoning / why, 3-500 chars>`\n\
+         `//! @context: <scope / constraints, 3-500 chars>`\n\
+         `//! @stake: <integer 1-10; 1=minor cosmetic, 7-10=high-stake>`\n\
          Prune verbose output from `{transcript_path}` via bash generously when large or on MANDATORY COMPACTION (line 1 protected).\n\
          ONE JSON action: {{\"action\":\"bash\",\"command\":str,\"timeout_sec\":int}} | {{\"action\":\"bash_batch\",\"commands\":[{{\"command\":str,\"timeout_sec\":int}}]}} | {{\"action\":\"done\",\"summary\":str}}\n\
          Persona:\n{persona}"
-    )
-}
-
-pub fn specifier_generate_prompt(ledger: &LivingLedger) -> String {
-    format!(
-        "Mochi Specifier: convert the Living Ledger into READ-ONLY ProbeSpec JSON array.\n\
-         Break requirements into VERY VERBOSE Probe Requests with explicit gravity (`\"high_stake\":true` when goal/taste-critical).\n\
-         JSON ONLY: [{{\"name\":str,\"adapter_cmd\":[str],\"resource_version\":\"v1\",\"requests\":[{{\"id\":str,\"spec_code\":str,\"action\":str,\"payload\":obj,\"intermediate_cleanup\":null,\"timeout_sec\":15,\"high_stake\":bool,\"check\":{{\"kind\":\"deterministic\",\"rule\":{{\"type\":\"ok_only\"}}}}}}]}}]\n\
-         {}",
-        ledger.to_specifier_prompt()
     )
 }
 
@@ -129,11 +113,7 @@ pub fn specifier_adjudicate_prompt(appeal: &Appeal, probe: &ProbeSpec) -> String
     )
 }
 
-pub fn executor_system_prompt(persona: &str, probe_contracts: &str) -> String {
-    executor_system_prompt_with_paths(persona, probe_contracts, ".mochi/transcript.jsonl", ".mochi/scratchpad", ".mochi/scratchpad", ".mochi/assets")
-}
-
-pub fn executor_system_prompt_with_paths(
+pub fn executor_system_prompt(
     persona: &str, probe_contracts: &str, transcript_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str,
 ) -> String {
     format!(

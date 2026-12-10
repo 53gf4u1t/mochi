@@ -48,7 +48,7 @@ pub enum UiUpdate {
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     SendUserMessage { text: String, goal: String },
-    AnswerPendingQuestion { req_id: String, question: ClarifyingQuestion, answer: UserAnswer },
+    AnswerPendingQuestion { question: ClarifyingQuestion, answer: UserAnswer },
     ResolveEscalation { escalation: PendingEscalation, resolution: String, reasoning: String },
     ManageChat(ChatUiAction),
     ReplyPermission(PermissionDecision),
@@ -205,7 +205,7 @@ impl AppState {
             let selected: Vec<String> = msg.split(',').filter_map(|p| p.trim().parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| pending.options.get(i).cloned())).collect();
             let ans = if selected.is_empty() { UserAnswer { selected: vec![msg], custom: None, note } } else { UserAnswer { selected, custom: None, note } };
             self.busy = true;
-            return Some(UiCommand::AnswerPendingQuestion { req_id: format!("req-{}", self.ledger.requirements.len() + 1), question: pending, answer: ans });
+            return Some(UiCommand::AnswerPendingQuestion { question: pending, answer: ans });
         }
         self.busy = true;
         Some(UiCommand::SendUserMessage { text: msg, goal: self.ledger.project_goal.clone() })

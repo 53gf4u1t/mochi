@@ -22,19 +22,19 @@ async fn live_full_system_eval() -> Result<()> {
 
     let dir_a = tempdir()?;
     let mut cfg_a = MochiConfig::for_workspace(dir_a.path());
-    cfg_a.persona_path = dir_a.path().join("persona.md");
+    cfg_a.persona_path = dir_a.path().join("PERSONA.md");
     save_persona(&cfg_a.persona_path, "- Likes Linear minimalism\n- Zero code jargon\n- Show concrete trade-offs")?;
 
     let mut orch = Orchestrator::new(cfg_a.clone(), Arc::clone(&llm), None, "Minimal habit tracker app");
     let q = orch.draft_personalized_question("yo make me a habit tracker app, keep it super clean and minimal, not ugly like Notion").await?;
     println!("Orchestrator Q: {}", q.question);
     let ans = UserAnswer::from_choice("CLI with SQLite persistence, zero login", Some("Fast and minimal".into()));
-    orch.ingest_user_answer("ux-core", &q, &ans, "Fast and minimal", true, None, None, "habit-tracker", "live").await?;
+    let turn = orch.ingest_user_answer(&q, &ans, None, None, "habit-tracker", "live").await?;
 
     let specifier = Specifier::new(DEFAULT_SPECIFIER_MODEL, Arc::clone(&llm))?;
-    let ledger = mochi::ledger::LivingLedger::new("Minimal habit tracker app");
-    let probes = specifier.generate_probes(&ledger).await?;
-    println!("Specifier generated {} probes (default orch={DEFAULT_ORCHESTRATOR_MODEL})", probes.len());
+    let mut spec_sess = mochi::specifier::SpecifierSession::new(cfg_a.clone(), Arc::clone(&llm))?;
+    let (_, probes) = spec_sess.ingest_orchestrator_turn(&turn.message_for_specifier, 6, &mut |_| {}).await?;
+    println!("Specifier created {} probes (default orch={DEFAULT_ORCHESTRATOR_MODEL})", probes.len());
     assert!(!probes.is_empty());
 
     let dir_b = tempdir()?;

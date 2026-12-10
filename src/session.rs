@@ -110,7 +110,6 @@ impl SessionStore {
     pub fn conv_assets_dir(&self, pid: &str, cid: &str) -> PathBuf { self.conversation_dir(pid, cid).join("assets") }
     pub fn conv_probes_dir(&self, pid: &str, cid: &str) -> PathBuf { self.conversation_dir(pid, cid).join("probes") }
     pub fn conv_cache_dir(&self, pid: &str, cid: &str) -> PathBuf { self.conversation_dir(pid, cid).join("spec_cache") }
-    pub fn conv_worktrees_dir(&self, pid: &str, cid: &str) -> PathBuf { self.conversation_dir(pid, cid).join("worktrees") }
     pub fn specifier_transcript_path(&self, pid: &str, cid: &str) -> PathBuf {
         self.conversation_dir(pid, cid).join("subconversations").join("specifier.jsonl")
     }

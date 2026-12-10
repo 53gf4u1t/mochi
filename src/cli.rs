@@ -13,7 +13,7 @@ use crate::sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover};
 use crate::session::SessionStore;
 use crate::setup::{check_readiness, ensure_clone_runtime_dir, resources_dir};
 use crate::specifier::{Specifier, SpecifierSession};
-use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_approver};
+use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use std::fs;
@@ -190,7 +190,7 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     specifier.set_probes(probes_only.clone()).await;
 
     if (parallel || loaded.len() > 1) && is_git_workspace(&cfg.workspace_dir) {
-        for r in run_probes_in_parallel_worktrees_with_approver(cfg, Arc::clone(&llm), loaded, None, specifier, task, 4, Some(Arc::clone(&approver))).await? {
+        for r in run_probes_in_parallel_worktrees(cfg, Arc::clone(&llm), loaded, None, specifier, task, 4, Some(Arc::clone(&approver))).await? {
             println!("[worktree {}] branch={} merged={} outcome={:?} conflict={:?}", r.probe_name, r.branch, r.merged, r.outcome, r.merge_conflict);
         }
         return Ok(());

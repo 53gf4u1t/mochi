@@ -169,21 +169,17 @@ impl Orchestrator {
         messages
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn ingest_user_answer(
         &mut self,
-        req_id: &str,
         question: &ClarifyingQuestion,
         answer: &UserAnswer,
-        rationale: &str,
-        high_stake: bool,
         rag: Option<(&mut RagStore, &dyn Embedder)>,
         jsonl_path: Option<&Path>,
         project: &str,
         chat_id: &str,
     ) -> Result<TurnSummary> {
         let response = answer.formatted_response();
-        let thinking = answer.thinking_text(rationale);
+        let thinking = answer.thinking_text("");
         self.turns_summarized += 1;
         let user_turn_msg = if let Some(note) = &answer.note {
             format!("{USER_ANSWER_PREFIX}{response}\n[User Reasoning (<think>)]: {note}")
@@ -202,7 +198,6 @@ impl Orchestrator {
         let message_for_specifier = format!(
             "Orchestrator-User Turn #{turn} Summary:\n\
              - Project Goal: {goal_line}\n\
-             - Suggested ID: {req_id} (high_stake={high_stake})\n\
              - Question: {}\n\
              - User Choice/Response: {response}\n\
              - User Reasoning (<think> Note): {note_line}",

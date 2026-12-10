@@ -4,7 +4,7 @@ use crate::config::{MochiConfig, load_persona};
 use crate::llm::{ChatMessage, LlmClient, ResourceMeter};
 use crate::probe::{ProbeReport, ProbeSpec, SubjectiveEvaluator};
 use crate::probe_runner::ProbeRunner;
-use crate::prompts::{executor_system_prompt_with_paths, extract_json_value};
+use crate::prompts::{executor_system_prompt, extract_json_value};
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
 use crate::session::SessionStore;
 use crate::shell::{
@@ -91,7 +91,7 @@ impl<'a> ExecutorLoop<'a> {
                 && let Some(store) = SessionStore::from_project_data_dir(&self.config.project_data_dir)
             { let _ = store.register_subconversation(pid, cid, "executor:default", "executor", "subconversations/executors/default.jsonl"); }
         }
-        let sys = executor_system_prompt_with_paths(
+        let sys = executor_system_prompt(
             &persona, &contracts, &exec_tpath.display().to_string(),
             &self.config.project_scratchpad_dir().display().to_string(), &self.config.conv_scratchpad_dir().display().to_string(),
             &self.config.conv_assets_dir().display().to_string(),

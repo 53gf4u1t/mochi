@@ -161,14 +161,6 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
         let RagInner { store, embedder } = &mut *inner;
         record_escalation_verdict(Some((store, embedder)), training_jsonl_path.as_ref(), "global", "judge", prompt, passed, reasoning)
     }
-
-    pub async fn predict_user_answer(&self, draft_question: &str) -> Result<String> {
-        let system = format!(
-            "Predict how this user would answer in 1st person. Inside <think>...</think> predict their internal thinking first, then give their brief answer.\nPersona:\n{}",
-            self.persona
-        );
-        self.backend.predict(&system, draft_question).await
-    }
 }
 
 #[async_trait]

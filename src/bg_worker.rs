@@ -9,7 +9,7 @@ use crate::rag::RagStore;
 use crate::sandbox::PermissionApprover;
 use crate::specifier::{Specifier, SpecifierEvent, SpecifierSession};
 use crate::tui_state::{PendingEscalation, UiUpdate};
-use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_approver};
+use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -19,15 +19,6 @@ pub struct BgTurnMsg {
     pub config: MochiConfig,
     pub goal: String,
     pub turn_summary: String,
-}
-
-/// Opens or reuses the global USearch+FTS5 RAG store & Qwen3 embedder for real-time TUI updates.
-pub fn init_shared_rag(cfg: &MochiConfig, settings: &UserSettings) -> SharedRag {
-    let dim = DEFAULT_EMBED_DIM.min(settings.embed_dim.max(32));
-    let pair = Qwen3Embedder::try_new(default_model_cache_dir(), dim)
-        .ok()
-        .and_then(|emb| RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), emb.dim()).ok().map(|s| (s, emb)));
-    Arc::new(Mutex::new(pair))
 }
 
 pub struct RagRecord {
@@ -86,10 +77,18 @@ pub fn spawn_continuous_specifier_worker(
             }
             let Some(sess) = session.as_mut() else { continue; };
             let loaded = match sess.ingest_orchestrator_turn(&msg.turn_summary, 6, &mut |ev| {
-                if let SpecifierEvent::Finished { summary, probes_found } = ev {
-                    let _ = ui_tx.send(UiUpdate::ExecEvent(ExecutorEvent::AppealResolved {
-                        summary: format!("Specifier updated ({probes_found} probes): {summary}"),
-                    }));
+                match ev {
+                    SpecifierEvent::ValidationFailed { errors } => {
+                        let _ = ui_tx.send(UiUpdate::ExecEvent(ExecutorEvent::AppealResolved {
+                            summary: format!("Specifier fixing {} Probe metadata error(s): {}", errors.len(), errors.first().map(String::as_str).unwrap_or("")),
+                        }));
+                    }
+                    SpecifierEvent::Finished { summary, probes_found } => {
+                        let _ = ui_tx.send(UiUpdate::ExecEvent(ExecutorEvent::AppealResolved {
+                            summary: format!("Specifier updated ({probes_found} probes): {summary}"),
+                        }));
+                    }
+                    _ => {}
                 }
             }).await {
                 Ok((_, probes)) => probes,
@@ -110,7 +109,7 @@ pub fn spawn_continuous_specifier_worker(
 
             if loaded.len() > 1 && is_git_workspace(&msg.config.workspace_dir) {
                 let wrapped = loaded.into_iter().map(|(p, s)| (Some(p), s)).collect();
-                match run_probes_in_parallel_worktrees_with_approver(&msg.config, Arc::clone(&llm), wrapped, judge, Arc::new(spec), &msg.goal, 4, Some(Arc::clone(&approver))).await {
+                match run_probes_in_parallel_worktrees(&msg.config, Arc::clone(&llm), wrapped, judge, Arc::new(spec), &msg.goal, 4, Some(Arc::clone(&approver))).await {
                     Ok(rs) => {
                         for r in &rs {
                             let st = if r.merged && r.merge_conflict.is_none() { RequirementStatus::Pass } else { RequirementStatus::Fail };

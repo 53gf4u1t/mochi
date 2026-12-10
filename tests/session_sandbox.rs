@@ -70,7 +70,7 @@ async fn project_conversation_subconversation_hierarchy_and_cascade_delete() -> 
     let cfg1 = MochiConfig::for_workspace(&root_a).with_conversation(&store, &proj_a, &c1);
     let mut orch1 = Orchestrator::new(cfg1.clone(), llm, None, "MyApp");
     let q = orch1.draft_personalized_question("Build my app").await?;
-    let _ = orch1.ingest_user_answer("req-1", &q, &UserAnswer::from_choice("None", Some("Local-first".into())), "", true, None, None, &proj_a.name, &c1.id).await?;
+    let _ = orch1.ingest_user_answer(&q, &UserAnswer::from_choice("None", Some("Local-first".into())), None, None, &proj_a.name, &c1.id).await?;
 
     store.register_subconversation(&proj_a.id, &c1.id, "specifier", "specifier", "subconversations/specifier.jsonl")?;
     fs::write(store.specifier_transcript_path(&proj_a.id, &c1.id), "{\"role\":\"system\",\"content\":\"s\"}\n")?;
@@ -120,7 +120,7 @@ async fn parallel_worktree_executors_persist_subconversations_inside_parent() ->
         r#"{"action":"done","summary":"alpha done"}"#,
         r#"{"action":"done","summary":"beta done"}"#,
     ]));
-    let res = run_probes_in_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "parallel files", 2).await?;
+    let res = run_probes_in_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "parallel files", 2, None).await?;
     assert_eq!(res.len(), 2);
     assert!(res.iter().all(|r| r.merged));
     assert!(store.executor_transcript_path(&proj.id, &conv.id, "probe_alpha").exists());
@@ -274,7 +274,7 @@ fn uninstall_flags_default_models_data_and_all() -> Result<()> {
         fs::write(models_dir(&app).join("m.gguf"), b"w")?;
         let _ = ensure_clone_runtime_dir(&app)?;
         fs::write(app.join("config.json"), "{}")?;
-        fs::write(app.join("persona.md"), "taste")?;
+        fs::write(app.join("PERSONA.md"), "taste")?;
         fs::write(app.join("rag.db"), "db")?;
         Ok(())
     };

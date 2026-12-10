@@ -14,7 +14,7 @@ use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
 use mochi::llm::{ChatMessage, LlmClient, MockLlmClient, OpenRouterClient, ResourceMeter};
 use mochi::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
 use mochi::probe::{DeterministicRule, eval_deterministic};
-use mochi::prompts::{executor_system_prompt, extract_json_value, orchestrator_draft_prompt, strip_think_tags};
+use mochi::prompts::{executor_system_prompt, extract_json_value, orchestrator_system_prompt, strip_think_tags};
 use mochi::rag::RagStore;
 use mochi::shell::{run_bash, run_bash_ms, snapshot_probe_hashes, truncate_head_tail, verify_probe_hashes};
 use mochi::specifier::Specifier;
@@ -56,7 +56,7 @@ fn config_global_user_store_and_workspace_isolation() -> Result<()> {
     assert_eq!(cfg.rag_db_path().parent(), Some(UserSettings::data_dir().as_path()));
 
     let cfg_path = ws.path().join("cfg.json");
-    let persona_path = ws.path().join("persona.md");
+    let persona_path = ws.path().join("PERSONA.md");
     let s = UserSettings { openrouter_api_key: Some("sk-or-v1-secretkey9876".into()), ..UserSettings::default() };
     s.save_to(&cfg_path)?;
     let loaded = UserSettings::load_from(&cfg_path)?;
@@ -94,9 +94,11 @@ fn ledger_and_cache_canonical_and_in_ram() -> Result<()> {
     let mut ledger = LivingLedger::new("Habit tracker");
     ledger.upsert(Requirement {
         id: "r1".into(), summary: "Streaks".into(), rationale: "Core".into(),
-        context: "Minimal".into(), high_stake: true, status: RequirementStatus::Pending, probe_name: None,
+        context: "Minimal".into(), stake: 9, status: RequirementStatus::Pending, probe_name: Some("streaks".into()),
     });
-    assert!(ledger.set_status("r1", RequirementStatus::Pass));
+    assert!(ledger.requirements[0].is_high_stake());
+    ledger.set_probe_status("streaks", RequirementStatus::Pass);
+    assert_eq!(ledger.requirements[0].status, RequirementStatus::Pass);
     ledger.save(dir.path().join("ledger.json"))?;
     assert_eq!(LivingLedger::load(dir.path().join("ledger.json"))?.requirements.len(), 1);
 
@@ -127,8 +129,9 @@ fn prompts_strip_think_and_deterministic_eval() -> Result<()> {
     assert_eq!(strip_think_tags("a<think>b</think>c"), "ac");
     let v = extract_json_value("<think>hmm</think>\n```json\n[1,2]\n```")?;
     assert_eq!(v.as_array().map(|a| a.len()), Some(2));
-    assert!(orchestrator_draft_prompt("Linear").contains("trade-offs"));
-    assert!(executor_system_prompt("Linear", "[]").contains("transcript.jsonl"));
+    let orch_p = orchestrator_system_prompt("Linear");
+    assert!(orch_p.contains("trade-offs") && orch_p.contains("Funnel") && orch_p.contains("Laddering") && orch_p.contains("Saturation"));
+    assert!(executor_system_prompt("Linear", "[]", ".mochi/transcript.jsonl", ".mochi/sp", ".mochi/csp", ".mochi/a").contains("transcript.jsonl"));
 
     let out = serde_json::json!({"items": ["a"], "status": "ok"});
     assert!(eval_deterministic(&DeterministicRule::OkOnly, &out).0);
@@ -188,7 +191,7 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     let mut store = RagStore::open(cfg.rag_db_path(), BasisEmbedder.dim())?;
     let ans = UserAnswer::from_choice("Single clean screen", Some("Fits my 1-screen focus without switching panes".into()));
     let summary = orch.ingest_user_answer(
-        "ux-2", &q, &ans, "Matches Linear taste", true,
+        &q, &ans,
         Some((&mut store, &BasisEmbedder)), Some(&cfg.training_jsonl_path()), "habit-tracker", "chat-1",
     ).await?;
     assert!(!cfg.ledger_path().exists(), "Ledger belongs to Specifier/Probes, not Orchestrator");
@@ -203,7 +206,7 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     let q2 = orch_reloaded.draft_next_question().await?;
     assert!(q2.question.contains("missed days"));
     assert_eq!(orch_reloaded.history().len(), 6);
-    let s2 = orch_reloaded.ingest_user_answer("ux-3", &q2, &UserAnswer::from_choice("Subtle gray dot", None), "", false, None, None, "habit-tracker", "chat-1").await?;
+    let s2 = orch_reloaded.ingest_user_answer(&q2, &UserAnswer::from_choice("Subtle gray dot", None), None, None, "habit-tracker", "chat-1").await?;
     assert_eq!(s2.turn_no, 2);
 
     // Dynamic context budget uses OpenRouter model context * ratio, or explicit override
@@ -214,7 +217,7 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     budget_cfg.context_limit_override = Some(64_000);
     assert_eq!(budget_cfg.effective_context_budget(Some(200_000)), 64_000);
 
-    // Programmatic LivingLedger reconciliation from Probe metadata comments
+    // Programmatic LivingLedger reconciliation + strict metadata validation
     let probes_dir = cfg.probes_dir();
     fs::create_dir_all(&probes_dir)?;
     fs::write(probes_dir.join("ui_clean.rs"), concat!(
@@ -222,17 +225,33 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
         "//! @summary: Single-screen Linear minimalism\n",
         "//! @rationale: Avoids Notion sidebar clutter\n",
         "//! @context: Main habit dashboard\n",
-        "//! @high_stake: true\n",
+        "//! @stake: 9\n",
         "fn main() {}\n"
     ))?;
-    let mut ledger = mochi::ledger::LivingLedger::reconcile_from_probes_dir(&probes_dir, &mochi::ledger::LivingLedger::new("Habit tracker"))?;
+    let (mut ledger, errs) = mochi::ledger::LivingLedger::reconcile_from_probes_dir(&probes_dir, &mochi::ledger::LivingLedger::new("Habit tracker"))?;
+    assert!(errs.is_empty(), "unexpected validation errors: {errs:?}");
     assert_eq!(ledger.requirements.len(), 1);
     assert_eq!(ledger.requirements[0].id, "ux-clean");
     assert_eq!(ledger.requirements[0].probe_name.as_deref(), Some("ui_clean"));
-    assert!(ledger.requirements[0].high_stake);
+    assert_eq!(ledger.requirements[0].stake, 9);
+    assert!(ledger.requirements[0].is_high_stake());
     ledger.set_probe_status("ui_clean", mochi::ledger::RequirementStatus::Pass);
-    let ledger2 = mochi::ledger::LivingLedger::reconcile_from_probes_dir(&probes_dir, &ledger)?;
+    let (ledger2, errs2) = mochi::ledger::LivingLedger::reconcile_from_probes_dir(&probes_dir, &ledger)?;
+    assert!(errs2.is_empty());
     assert_eq!(ledger2.requirements[0].status, mochi::ledger::RequirementStatus::Pass);
+
+    // Malformed metadata (unknown key + out-of-range stake + missing rationale) produces strict errors
+    fs::write(probes_dir.join("bad_probe.rs"), concat!(
+        "//! @id: bad-1\n",
+        "//! @sumary: typo key\n",
+        "//! @context: test context\n",
+        "//! @stake: 42\n",
+        "fn main() {}\n"
+    ))?;
+    let (_, bad_errs) = mochi::ledger::LivingLedger::reconcile_from_probes_dir(&probes_dir, &ledger2)?;
+    assert!(bad_errs.iter().any(|e| e.contains("unknown metadata key '@sumary'")));
+    assert!(bad_errs.iter().any(|e| e.contains("@stake must be an integer 1..=10")));
+    assert!(bad_errs.iter().any(|e| e.contains("missing required '@rationale'")));
 
     // TUI Ctrl+N Note Box & QuestionReady rendering
     let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));

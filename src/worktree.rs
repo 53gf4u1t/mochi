@@ -84,20 +84,8 @@ fn sanitize_branch(name: &str) -> String {
         .collect()
 }
 
-pub async fn run_probes_in_parallel_worktrees(
-    base_config: &MochiConfig,
-    llm: Arc<dyn LlmClient>,
-    probes: Vec<(Option<PathBuf>, ProbeSpec)>,
-    evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
-    specifier: Arc<dyn SpecifierAdjudicator>,
-    goal: &str,
-    max_parallel: usize,
-) -> Result<Vec<ProbeWorktreeResult>> {
-    run_probes_in_parallel_worktrees_with_approver(base_config, llm, probes, evaluator, specifier, goal, max_parallel, None).await
-}
-
 #[allow(clippy::too_many_arguments)]
-pub async fn run_probes_in_parallel_worktrees_with_approver(
+pub async fn run_probes_in_parallel_worktrees(
     base_config: &MochiConfig,
     llm: Arc<dyn LlmClient>,
     probes: Vec<(Option<PathBuf>, ProbeSpec)>,

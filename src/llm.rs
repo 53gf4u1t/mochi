@@ -156,7 +156,6 @@ impl MockLlmClient {
     pub fn new(responses: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self { responses: Mutex::new(responses.into_iter().map(Into::into).collect()), calls: Mutex::new(Vec::new()) }
     }
-    pub fn push_response(&self, reply: impl Into<String>) { self.responses.lock().unwrap().push_back(reply.into()); }
     pub fn recorded_calls(&self) -> Vec<RecordedCall> { self.calls.lock().unwrap().clone() }
 }
 

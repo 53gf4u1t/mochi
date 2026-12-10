@@ -3,10 +3,7 @@ use crate::config::{MochiConfig, load_persona, validate_model_id};
 use crate::ledger::LivingLedger;
 use crate::llm::{ChatMessage, LlmClient, ResourceMeter};
 use crate::probe::ProbeSpec;
-use crate::prompts::{
-    extract_json_value, specifier_adjudicate_prompt, specifier_generate_prompt,
-    specifier_system_prompt_with_paths,
-};
+use crate::prompts::{extract_json_value, specifier_adjudicate_prompt, specifier_system_prompt};
 use crate::rust_probe::discover_probes_in_dir;
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
 use crate::session::SessionStore;
@@ -25,6 +22,7 @@ pub enum SpecifierEvent {
     BashExecuted { command: String, exit_code: Option<i32>, timed_out: bool },
     SelfPruned { turn: usize, before_tokens: usize, after_tokens: usize },
     Compacted { count: usize },
+    ValidationFailed { errors: Vec<String> },
     Finished { summary: String, probes_found: usize },
 }
 
@@ -57,10 +55,9 @@ impl SpecifierSession {
         for d in [config.probes_dir(), config.project_scratchpad_dir(), config.conv_scratchpad_dir(), config.conv_assets_dir()] {
             let _ = std::fs::create_dir_all(d);
         }
-        let probes_dir = config.probes_dir();
         let spec_tpath = config.specifier_transcript_path();
-        let sys = specifier_system_prompt_with_paths(
-            &persona, &probes_dir.display().to_string(), &spec_tpath.display().to_string(),
+        let sys = specifier_system_prompt(
+            &persona, &config.probes_dir().display().to_string(), &spec_tpath.display().to_string(),
             &config.project_scratchpad_dir().display().to_string(), &config.conv_scratchpad_dir().display().to_string(),
             &config.conv_assets_dir().display().to_string(),
         );
@@ -70,27 +67,18 @@ impl SpecifierSession {
         {
             let _ = store.register_subconversation(pid, cid, "specifier", "specifier", "subconversations/specifier.jsonl");
         }
-        let mut meter = ResourceMeter::new(config.max_executor_turns, 1_000_000);
+        let init_limit = config.effective_context_budget(None);
+        let mut meter = ResourceMeter::new(config.max_executor_turns, init_limit);
         meter.context_tokens = transcript.estimated_tokens();
         let policy = SandboxPolicy::from_config(&config);
-        let init_limit = config.effective_context_budget(None);
-        meter.context_limit = init_limit;
         Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, approver: None })
     }
 
-    pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self {
-        self.approver = Some(approver);
-        self
-    }
-
+    pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
     pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self {
-        self.context_limit = context_limit.max(64);
-        self.compaction_ratio = compaction_ratio;
-        self.custom_compaction = true;
-        self.meter.context_limit = self.context_limit;
-        self
+        self.context_limit = context_limit.max(64); self.compaction_ratio = compaction_ratio;
+        self.custom_compaction = true; self.meter.context_limit = self.context_limit; self
     }
-
     pub fn self_prune_count(&self) -> usize { self.transcript.self_prune_count }
 
     pub async fn ingest_orchestrator_turn(
@@ -109,8 +97,10 @@ impl SpecifierSession {
         self.transcript.push(ChatMessage::user(format!("{turn_summary}\n{}", self.meter.format())))?;
         let mut compaction_demanded = false;
         let mut final_summary = String::new();
+        let max_steps = max_agent_turns.max(1);
+        let mut cached_probes: Option<Vec<(PathBuf, ProbeSpec)>> = None;
 
-        for step in 1..=max_agent_turns.max(1) {
+        for step in 1..=max_steps {
             if self.transcript.should_compact(self.context_limit, self.compaction_ratio) {
                 if compaction_demanded {
                     if self.transcript.emergency_compact(self.context_limit, self.compaction_ratio)? {
@@ -169,16 +159,35 @@ impl SpecifierSession {
                     }
                     out
                 }
-                SpecifierAction::Done { summary } => { final_summary = summary; break; }
+                SpecifierAction::Done { summary } => {
+                    let existing = LivingLedger::load(self.config.ledger_path()).unwrap_or_default();
+                    let (reconciled, mut errs) = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &existing)?;
+                    let discovered = match discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins")) {
+                        Ok(p) => Some(p),
+                        Err(e) => { errs.push(format!("probe compile/describe error: {e}")); None }
+                    };
+                    if errs.is_empty() { reconciled.save(self.config.ledger_path())?; cached_probes = discovered; final_summary = summary; break; }
+                    on_event(SpecifierEvent::ValidationFailed { errors: errs.clone() });
+                    if step == max_steps { reconciled.save(self.config.ledger_path())?; final_summary = summary; break; }
+                    format!(
+                        "LEDGER VALIDATION FAILED — fix these Probe metadata/build errors before calling done:\n- {}\nRequired header per block: `//! @id: <slug>`, `//! @summary: <5-300 chars>`, `//! @rationale: <3-500 chars>`, `//! @context: <3-500 chars>`, `//! @stake: <1-10>`.",
+                        errs.join("\n- ")
+                    )
+                }
             };
             self.meter.context_tokens = self.transcript.estimated_tokens();
             self.transcript.push(ChatMessage::user(format!("{feedback}\n{}", self.meter.format())))?;
         }
 
-        let probes = discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins"))?;
-        let existing = LivingLedger::load(self.config.ledger_path()).unwrap_or_default();
-        let reconciled = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &existing)?;
-        reconciled.save(self.config.ledger_path())?;
+        let probes = match cached_probes {
+            Some(p) => p,
+            None => {
+                let existing = LivingLedger::load(self.config.ledger_path()).unwrap_or_default();
+                let (reconciled, _) = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &existing)?;
+                reconciled.save(self.config.ledger_path())?;
+                discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins"))?
+            }
+        };
         on_event(SpecifierEvent::Finished { summary: final_summary.clone(), probes_found: probes.len() });
         Ok((final_summary, probes))
     }
@@ -197,13 +206,6 @@ impl Specifier {
         Ok(Self { specifier_model: model, llm, active_probes: Mutex::new(Vec::new()) })
     }
     pub async fn set_probes(&self, probes: Vec<ProbeSpec>) { *self.active_probes.lock().await = probes; }
-    pub async fn generate_probes(&self, ledger_snapshot: &LivingLedger) -> Result<Vec<ProbeSpec>> {
-        validate_model_id(&self.specifier_model)?;
-        let resp = self.llm.chat(&self.specifier_model, &[ChatMessage::user(specifier_generate_prompt(ledger_snapshot))], Some(3072)).await?;
-        let probes: Vec<ProbeSpec> = serde_json::from_value(extract_json_value(&resp.content)?).context("parse generated ProbeSpec array")?;
-        *self.active_probes.lock().await = probes.clone();
-        Ok(probes)
-    }
 }
 
 #[derive(Debug, Deserialize)]

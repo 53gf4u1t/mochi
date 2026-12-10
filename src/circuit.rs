@@ -77,13 +77,6 @@ impl CircuitBreaker {
         self.threshold
     }
 
-    pub fn current_streak(&self, probe_name: &str, request_id: &str) -> usize {
-        self.streaks
-            .get(&(probe_name.to_string(), request_id.to_string()))
-            .map(|v| v.len())
-            .unwrap_or(0)
-    }
-
     pub fn record_outcome(
         &mut self,
         probe_name: &str,

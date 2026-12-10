@@ -63,7 +63,7 @@ fn render_ledger_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if !state.ledger.project_goal.is_empty() { items.push(ListItem::new(Line::from(Span::styled(format!("Goal: {}", state.ledger.project_goal), Style::default().add_modifier(Modifier::BOLD))))); }
     for req in &state.ledger.requirements {
         let c = match req.status { RequirementStatus::Pass => Color::Green, RequirementStatus::Fail => Color::Red, RequirementStatus::Appeal => Color::Yellow, RequirementStatus::Escalated => Color::Magenta, RequirementStatus::Pending => Color::Gray };
-        items.push(ListItem::new(Line::from(vec![Span::styled(format!("[{}] ", req.status.badge()), Style::default().fg(c).add_modifier(Modifier::BOLD)), Span::raw(format!("{}: {}", req.id, req.summary))])));
+        items.push(ListItem::new(Line::from(vec![Span::styled(format!("[{}] ({}/10) ", req.status.badge(), req.stake), Style::default().fg(c).add_modifier(Modifier::BOLD)), Span::raw(format!("{}: {}", req.id, req.summary))])));
     }
     for (probe, badge) in &state.probe_badges {
         let c = match badge.as_str() { "PASS" => Color::Green, "FAIL" => Color::Red, "APPEAL" => Color::Yellow, _ => Color::Gray };
@@ -191,13 +191,13 @@ fn spawn_ui_command(
                     Err(e) => { let _ = tx.send(UiUpdate::WorkerError(e.to_string())); }
                 }
             }
-            UiCommand::AnswerPendingQuestion { req_id, question, answer } => {
+            UiCommand::AnswerPendingQuestion { question, answer } => {
                 let goal = ledger.project_goal.clone();
                 let mut orch = Orchestrator::new(config.clone(), llm, clone_opt, goal.clone());
-                match orch.ingest_user_answer(&req_id, &question, &answer, "Confirmed in TUI", true, None, Some(&config.training_jsonl_path()), &config.project_name, &conv_id).await {
+                match orch.ingest_user_answer(&question, &answer, None, Some(&config.training_jsonl_path()), &config.project_name, &conv_id).await {
                     Ok(ts) => {
                         let (cfg_r, set_r, rag_r) = (config.clone(), settings.clone(), Arc::clone(&shared_rag));
-                        let rec = RagRecord { project: config.project_name.clone(), chat_id: conv_id.clone(), prompt: ts.question.clone(), verdict: ts.response.clone(), reasoning: ts.note.clone().unwrap_or_else(|| "Confirmed in TUI".into()), source: "orchestrator_qa".into() };
+                        let rec = RagRecord { project: config.project_name.clone(), chat_id: conv_id.clone(), prompt: ts.question.clone(), verdict: ts.response.clone(), reasoning: ts.note.clone().unwrap_or_default(), source: "orchestrator_qa".into() };
                         tokio::task::spawn_blocking(move || { index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec); });
                         let _ = tx.send(UiUpdate::TurnForwarded(ts.message_for_specifier.clone()));
                         if let Some(btx) = bg_spec_tx { let _ = btx.send(BgTurnMsg { config: config.clone(), goal, turn_summary: ts.message_for_specifier }); }

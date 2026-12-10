@@ -117,11 +117,6 @@ pub async fn run_bash_sandboxed(
     run_bash_sandboxed_ms(workspace, command, timeout_sec.saturating_mul(1000), max_timeout_sec, policy, approver).await
 }
 
-pub async fn run_bash_batch(workspace: &Path, commands: &[BashBatchCmd], max_timeout_sec: u64) -> Result<Vec<BashToolResult>> {
-    let pol = SandboxPolicy::disabled(workspace);
-    run_bash_batch_sandboxed(workspace, commands, max_timeout_sec, &pol, None).await
-}
-
 pub async fn run_bash_batch_sandboxed(
     workspace: &Path, commands: &[BashBatchCmd], max_timeout_sec: u64,
     policy: &SandboxPolicy, approver: Option<Arc<dyn PermissionApprover>>,
