@@ -3,7 +3,7 @@ use crate::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, Ela
 use crate::config::{MochiConfig, load_persona};
 use crate::freehand::{FreehandDriver, normalize_tool_calls};
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
-use crate::probe::{ProbeReport, ProbeSpec, SubjectiveEvaluator};
+use crate::probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator};
 use crate::probe_runner::ProbeRunner;
 use crate::prompts::{executor_system_prompt, extract_json_value};
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
@@ -42,9 +42,11 @@ pub enum ExecutorEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutorOutcome {
     Done { summary: String, turns: usize, compactions: usize, self_prunes: usize, tokens_self_pruned: usize },
-    EscalatedToUser { question: String, contradiction: String, turns: usize },
+    EscalatedToUser { kind: String, probe_name: String, request_id: String, question: String, contradiction: String, turns: usize },
     MaxTurnsReached { turns: usize },
 }
+
+struct JudgeEscalation { probe_name: String, request_id: String, question: String, detail: String }
 
 pub struct ExecutorLoop<'a> {
     config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>, readonly_probe_paths: Vec<PathBuf>,
@@ -78,18 +80,14 @@ impl<'a> ExecutorLoop<'a> {
                 && let Some(store) = SessionStore::from_project_data_dir(&self.config.project_data_dir)
             { let _ = store.register_subconversation(pid, cid, "executor:default", "executor", "subconversations/executors/default.jsonl"); }
         }
-        let sys = executor_system_prompt(
-            &persona, &contracts, &exec_tpath.display().to_string(),
-            &self.config.project_scratchpad_dir().display().to_string(), &self.config.conv_scratchpad_dir().display().to_string(), &self.config.conv_assets_dir().display().to_string(),
-        );
+        let sys = executor_system_prompt(&persona, &contracts, &exec_tpath.display().to_string(),
+            &self.config.project_scratchpad_dir().display().to_string(), &self.config.conv_scratchpad_dir().display().to_string(),
+            &self.config.conv_assets_dir().display().to_string(), self.config.circuit_breaker_threshold);
         let mut transcript = Transcript::load_or_new(sys, Some(exec_tpath.clone()))?;
         let policy = SandboxPolicy::from_config(self.config).with_readonly_paths(self.readonly_probe_paths.clone());
-        let baseline_hashes = snapshot_probe_hashes(&self.readonly_probe_paths)?;
         let mut meter = ResourceMeter::new(self.config.max_executor_turns, self.context_limit);
-        let mut drv = FreehandDriver::new(
-            &self.config.workspace_dir, self.config.max_timeout_sec, self.context_limit,
-            self.compaction_ratio, policy, self.approver.clone(), Some(baseline_hashes),
-        );
+        let mut drv = FreehandDriver::new(&self.config.workspace_dir, self.config.max_timeout_sec, self.context_limit,
+            self.compaction_ratio, policy, self.approver.clone(), Some(snapshot_probe_hashes(&self.readonly_probe_paths)?));
         drv.resolve_dynamic_context(self.config, self.llm, &self.config.executor_model, self.custom_compaction, &mut meter).await;
         self.context_limit = drv.context_limit;
 
@@ -104,7 +102,7 @@ impl<'a> ExecutorLoop<'a> {
         } else { format!("{initial_prompt}\nWorkspace: {}\n{}", self.config.workspace_dir.display(), meter.format()) };
         transcript.push(ResponseItem::user(kickoff))?;
 
-        let runner = ProbeRunner::new(SpecCache::open(&self.config.cache_dir)?);
+        let runner = ProbeRunner::new(SpecCache::open(&self.config.cache_dir)?, &self.config.workspace_dir);
         let (mut cb, mut parse_errs) = (CircuitBreaker::new(self.config.circuit_breaker_threshold), 0usize);
 
         for turn in 1..=self.config.max_executor_turns {
@@ -150,8 +148,7 @@ impl<'a> ExecutorLoop<'a> {
                     }
                     continue;
                 }
-                let (call_id, name, args) = &calls[idx];
-                idx += 1;
+                let (call_id, name, args) = &calls[idx]; idx += 1;
                 let action = match decode_executor_call(name, args) {
                     Ok(a) => a,
                     Err(err) => { on_event(ExecutorEvent::ParseError { turn, error: err.to_string() }); meter.context_tokens = transcript.estimated_tokens(); transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({err}).\n{}", meter.format())))?; continue; }
@@ -162,7 +159,15 @@ impl<'a> ExecutorLoop<'a> {
                         let n = transcript.mark_prunable(call_id, &call_ids, note);
                         format!("Marked {n} output(s) for KV-optimal GC (pending={}).", transcript.pending_marked_count())
                     }
-                    ExecutorAction::RunProbes => self.execute_probes_turn(&runner, &mut cb, on_event).await?,
+                    ExecutorAction::RunProbes => {
+                        let (summary, judge_esc) = self.execute_probes_turn(&runner, &mut cb, on_event).await?;
+                        if let Some(esc) = judge_esc {
+                            on_event(ExecutorEvent::AppealResolved { summary: format!("Judge escalated '{}/{}' to user", esc.probe_name, esc.request_id) });
+                            transcript.push(ResponseItem::function_call_output(call_id, format!("{summary}\nPaused for user Judge verdict.")))?;
+                            return Ok(ExecutorOutcome::EscalatedToUser { kind: "judge".into(), probe_name: esc.probe_name, request_id: esc.request_id, question: esc.question, contradiction: esc.detail, turns: turn });
+                        }
+                        summary
+                    }
                     ExecutorAction::DemandElaboration { probe_name, request_id, question } => {
                         format!("Specifier Elaboration: {}", self.specifier.elaborate(&ElaborationRequest { probe_name, request_id, question }).await?.clarification)
                     }
@@ -171,9 +176,11 @@ impl<'a> ExecutorLoop<'a> {
                         if let AppealResolution::EscalateToUser { question, contradiction } = &res {
                             on_event(ExecutorEvent::AppealResolved { summary: format!("Escalated to user: {question}") });
                             transcript.push(ResponseItem::function_call_output(call_id, format!("Escalated to user: {question}")))?;
-                            return Ok(ExecutorOutcome::EscalatedToUser { question: question.clone(), contradiction: contradiction.clone(), turns: turn });
+                            return Ok(ExecutorOutcome::EscalatedToUser { kind: "contradiction".into(), probe_name: appeal.probe_name, request_id: appeal.request_id, question: question.clone(), contradiction: contradiction.clone(), turns: turn });
                         }
-                        format_appeal_feedback(&mut self.probes, &appeal, &res, on_event)
+                        let fb = format_appeal_feedback(&mut self.probes, &appeal, &res, on_event);
+                        if matches!(res, AppealResolution::ProbeFixed { .. }) { drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?); }
+                        fb
                     }
                     ExecutorAction::Done { summary } => {
                         transcript.push(ResponseItem::function_call_output(call_id, "Done recorded."))?;
@@ -187,21 +194,31 @@ impl<'a> ExecutorLoop<'a> {
         Ok(ExecutorOutcome::MaxTurnsReached { turns: self.config.max_executor_turns })
     }
 
-    async fn execute_probes_turn(&self, runner: &ProbeRunner, cb: &mut CircuitBreaker, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> Result<String> {
+    async fn execute_probes_turn(&self, runner: &ProbeRunner, cb: &mut CircuitBreaker, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> Result<(String, Option<JudgeEscalation>)> {
         let reports: Vec<ProbeReport> = runner.run_many(&self.probes, self.evaluator.clone(), MAX_BATCH_CONCURRENCY).await?;
-        let (mut all_text, mut tripped) = (String::new(), Vec::new());
+        let (mut all_text, mut tripped, mut judge_esc) = (String::new(), Vec::new(), None);
         for report in reports {
             on_event(ExecutorEvent::ProbeFinished { probe_name: report.probe_name.clone(), passed: report.all_passed(), cache_hits: report.cache_hits });
             all_text.push_str(&report.format_summary());
             for o in &report.outcomes {
-                if let CircuitState::Tripped { streak, history } = cb.record_outcome(&report.probe_name, &o.request_id, o.passed && !o.escalated && report.cleanup_ok, &o.summary) {
+                if o.escalated {
+                    if judge_esc.is_none() {
+                        let detail = self.probes.iter().find(|p| p.name == report.probe_name)
+                            .and_then(|p| p.requests.iter().find(|r| r.id == o.request_id))
+                            .map(|r| match &r.check { CheckKind::Subjective { rubric, context } => if context.is_empty() { rubric.clone() } else { format!("{rubric} ({context})") }, _ => r.spec_code.clone() })
+                            .unwrap_or_default();
+                        judge_esc = Some(JudgeEscalation { probe_name: report.probe_name.clone(), request_id: o.request_id.clone(), question: o.summary.clone(), detail });
+                    }
+                    continue;
+                }
+                if let CircuitState::Tripped { streak, history } = cb.record_outcome(&report.probe_name, &o.request_id, o.passed && report.cleanup_ok, &o.summary) {
                     on_event(ExecutorEvent::CircuitTripped { probe_name: report.probe_name.clone(), request_id: o.request_id.clone(), streak });
                     tripped.push(format!("CIRCUIT_BREAKER_TRIPPED on '{}/{}' after {streak} consecutive failures ({}). Fix code or call `submit_appeal`.", report.probe_name, o.request_id, history.join("; ")));
                 }
             }
         }
         for msg in tripped { all_text.push_str(&msg); all_text.push('\n'); }
-        Ok(all_text)
+        Ok((all_text, judge_esc))
     }
 }
 
@@ -215,13 +232,9 @@ fn decode_executor_call(name: &str, args: &str) -> Result<ExecutorAction> {
 fn format_appeal_feedback(probes: &mut [ProbeSpec], appeal: &Appeal, res: &AppealResolution, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> String {
     match res {
         AppealResolution::RejectedExecutorFault { reason } => { on_event(ExecutorEvent::AppealResolved { summary: format!("Rejected (executor fault): {reason}") }); format!("Appeal REJECTED (executor fault): {reason}") }
-        AppealResolution::ProbeFixed { updated_spec_code, explanation, updated_check } => {
-            for probe in probes.iter_mut().filter(|p| p.name == appeal.probe_name) {
-                for req in probe.requests.iter_mut().filter(|r| r.id == appeal.request_id) {
-                    req.spec_code = updated_spec_code.to_string();
-                    if let Some(cv) = updated_check && let Ok(parsed) = serde_json::from_value(cv.clone()) { req.check = parsed; }
-                }
-                probe.resource_version = format!("{}-fixed", probe.resource_version);
+        AppealResolution::ProbeFixed { explanation, updated_probe } => {
+            if let Some(new_spec) = updated_probe {
+                for slot in probes.iter_mut().filter(|p| p.name == appeal.probe_name) { *slot = new_spec.clone(); }
             }
             on_event(ExecutorEvent::AppealResolved { summary: format!("ProbeFixed: {explanation}") });
             format!("Appeal ACCEPTED (ProbeFixed): {explanation}. Re-run probes.")

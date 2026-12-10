@@ -1,5 +1,4 @@
 use crate::circuit::Appeal;
-use crate::probe::ProbeSpec;
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
@@ -90,8 +89,8 @@ pub fn specifier_system_prompt(
          - EDIT an existing `.rs` Probe when a turn refines, narrows, clarifies, or updates a requirement in the same domain/feature (read it first; keep stable `@id` unless split/retired).\n\
          - CREATE a new `.rs` Probe ONLY for an orthogonal feature, module, or independent verification boundary.\n\
          - DELETE/CONSOLIDATE when the user retracts or replaces an earlier requirement.\n\
-         Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}` (`MOCHI_*` env vars). Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval).\n\
-         Each Rust Probe binary supports `--describe` (prints ProbeSpec JSON with explicit verbose requests, `high_stake` tags, `\"check\":{{\"kind\":\"rust_check\"}}`) and `--check <req_id>` (reads Adapter JSON output from stdin, exits 0 pass / non-zero fail). Compile-check via `rustc --edition 2024 -O`.\n\
+         Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}` (`MOCHI_*` env vars). Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval); `adapters/` is READ-ONLY to Specifier.\n\
+         Each Rust Probe binary supports `--describe` (prints ProbeSpec JSON with explicit verbose requests, `stake` 1-10 [0 inherits Probe `@stake`; 7-10=high-stake], `\"check\":{{\"kind\":\"rust_check\"}}` or `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`) and `--check <req_id>` (reads Adapter JSON output from stdin, exits 0 pass / non-zero fail). Compile-check via `rustc --edition 2024 -O`.\n\
          STRICT LEDGER METADATA (validated on `done`; errors reject `done` until fixed) — put at the top of every `.rs` Probe:\n\
          `//! @id: <unique slug 2-64 chars [a-zA-Z0-9_-]>`\n\
          `//! @summary: <concise requirement, 5-1000 chars>`\n\
@@ -103,23 +102,27 @@ pub fn specifier_system_prompt(
     )
 }
 
-pub fn specifier_adjudicate_prompt(appeal: &Appeal, probe: &ProbeSpec) -> String {
+pub fn specifier_adjudicate_prompt(appeal: &Appeal, probes_dir: &str) -> String {
     format!(
-        "Mochi Specifier: adjudicate this Executor Appeal by calling `adjudicate_appeal`.\n\
-         Probe:{}\nAppeal:{}",
-        serde_json::to_string(probe).unwrap_or_default(),
+        "Executor Appeal on Probe `{}` (request `{}`). Inspect `{probes_dir}/{}.rs` (and read-only `adapters/` if needed) via `bash`:\n\
+         - If Specifier-introduced fault: edit `{probes_dir}/{}.rs` via `bash`, compile-check, then call `adjudicate_appeal(resolution=\"probe_fixed\", explanation=...)`.\n\
+         - If real contradiction/ambiguity needing user input: call `adjudicate_appeal(resolution=\"escalate_to_user\", question=..., contradiction=...)`.\n\
+         - If Executor's fault: call `adjudicate_appeal(resolution=\"rejected_by_specifier\", guidance=...)`.\n\
+         Appeal: {}",
+        appeal.probe_name, appeal.request_id, appeal.probe_name, appeal.probe_name,
         serde_json::to_string(appeal).unwrap_or_default()
     )
 }
 
 pub fn executor_system_prompt(
-    persona: &str, probe_contracts: &str, transcript_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str,
+    persona: &str, probe_contracts: &str, transcript_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, circuit_breaker_threshold: usize,
 ) -> String {
     format!(
-        "Mochi Executor. Probes=READ-ONLY (below). Build deliverable + 1-to-1 stdio NDJSON Adapter (`adapters/<probe>.py` or spec's adapter_cmd; `op`:`request`|`cleanup`(`intermediate`)|`finalize`->`{{\"id\",\"ok\":bool,\"output\":obj}}`).\n\
+        "Mochi Executor. Probes=READ-ONLY (below). Build deliverable + 1-to-1 stdio NDJSON Adapter (`adapters/<probe>.{{py,sh,js,ts,rb}}` or executable; `op`:`request`|`cleanup`(`intermediate`)|`finalize`->`{{\"id\",\"ok\":bool,\"output\":obj}}`).\n\
          Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}`. Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval).\n\
          Context management: do NOT edit `{transcript_path}` manually. Call `mark_prunable(call_ids, note)` whenever past verbose outputs are no longer needed; Mochi automatically prunes them at the optimal KV-cache break-even point.\n\
-         Watch `[Turn|Context|Cost|Time]`; use native tools (`bash` [multiple per turn run in parallel, <=4], `mark_prunable`, `run_probes`, `demand_elaboration`, `submit_appeal` ONLY if `is_executor_fault:false` with proof, `done`).\n\
+         Circuit breaker trips after {circuit_breaker_threshold} consecutive failures on a request: fix your code, or call `submit_appeal` ONLY if `is_executor_fault:false` with logical proof of a Probe flaw/contradiction.\n\
+         Watch `[Turn|Context|Cost|Time]`; use native tools (`bash` [multiple per turn run in parallel, <=4], `mark_prunable`, `run_probes`, `demand_elaboration`, `submit_appeal`, `done`).\n\
          Persona:{persona}\nProbes:{probe_contracts}"
     )
 }

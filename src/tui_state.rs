@@ -22,7 +22,7 @@ impl PaneFocus {
 }
 
 #[derive(Debug, Clone)]
-pub struct PendingEscalation { pub kind: String, pub question: String, pub contradiction: String }
+pub struct PendingEscalation { pub kind: String, pub probe_name: String, pub request_id: String, pub question: String, pub contradiction: String }
 
 #[derive(Debug, Clone)]
 pub enum ChatUiAction {
@@ -124,7 +124,8 @@ impl AppState {
             UiUpdate::ExecEvent(ev) => self.push_executor_event(&ev),
             UiUpdate::EscalationNeeded(esc) => {
                 self.busy = false;
-                self.chat_history.push(format!("ESCALATION ({}): {} ({}) — reply with verdict/reasoning + Ctrl+N note.", esc.kind, esc.question, esc.contradiction));
+                let hint = if esc.kind == "judge" { "reply PASS/FAIL + Ctrl+N reasoning" } else { "reply with resolution + Ctrl+N reasoning" };
+                self.chat_history.push(format!("ESCALATION ({} {}/{}): {} ({}) — {hint}.", esc.kind, esc.probe_name, esc.request_id, esc.question, esc.contradiction));
                 self.pending_escalation = Some(esc);
             }
             UiUpdate::PermissionNeeded(view) => { self.pending_permission = Some(view); }
@@ -208,14 +209,11 @@ impl AppState {
         if let Some(cmd) = self.parse_slash_cmd(&msg) { return cmd; }
         self.chat_history.push(if let Some(n) = &note { format!("User: {msg} [Note: {n}]") } else { format!("User: {msg}") });
         if let Some(esc) = self.pending_escalation.take() {
-            self.busy = true;
-            return Some(UiCommand::ResolveEscalation { escalation: esc, resolution: msg.clone(), reasoning: note.unwrap_or(msg) });
+            self.busy = true; return Some(UiCommand::ResolveEscalation { escalation: esc, resolution: msg.clone(), reasoning: note.unwrap_or(msg) });
         }
         if let Some(pending) = self.pending_question.take() {
-            let selected: Vec<String> = msg.split(',').filter_map(|p| p.trim().parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| pending.options.get(i).cloned())).collect();
-            let ans = if selected.is_empty() { UserAnswer { selected: vec![msg], custom: None, note } } else { UserAnswer { selected, custom: None, note } };
-            self.busy = true;
-            return Some(UiCommand::AnswerPendingQuestion { question: pending, answer: ans });
+            let sel: Vec<String> = msg.split(',').filter_map(|p| p.trim().parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| pending.options.get(i).cloned())).collect();
+            self.busy = true; return Some(UiCommand::AnswerPendingQuestion { question: pending, answer: UserAnswer { selected: if sel.is_empty() { vec![msg] } else { sel }, custom: None, note } });
         }
         self.busy = true;
         Some(UiCommand::SendUserMessage { text: msg })

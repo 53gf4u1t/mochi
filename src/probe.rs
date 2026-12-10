@@ -7,6 +7,9 @@ use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout};
 
+pub const HIGH_STAKE_THRESHOLD: u8 = 7;
+pub const DEFAULT_STAKE: u8 = 5;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CleanupCommand {
     pub action: String,
@@ -15,21 +18,12 @@ pub struct CleanupCommand {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum DeterministicRule {
-    OkOnly,
-    ExactOutput { expected: Value },
-    FieldEquals { pointer: String, expected: Value },
-    Contains { substring: String },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CheckKind {
-    Deterministic { rule: DeterministicRule },
-    Subjective { rubric: String, #[serde(default)] context: String },
     /// Compiled Rust Probe check: runs `<probe_binary> --check <request_id>` with Adapter JSON on stdin.
     RustCheck,
+    /// Subjective taste check judged by the User Clone (+ RAG confidence gate when high-stake).
+    Subjective { rubric: String, #[serde(default)] context: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,11 +35,20 @@ pub struct ProbeRequest {
     #[serde(default)] pub intermediate_cleanup: Option<CleanupCommand>,
     #[serde(default = "default_probe_timeout")] pub timeout_sec: u64,
     #[serde(default)] pub timeout_ms: Option<u64>,
-    #[serde(default)] pub high_stake: bool,
+    /// Gravity of decision (1..=10; 0 inherits Probe header `@stake` or defaults to 5; >= 7 is high-stake).
+    #[serde(default)] pub stake: u8,
     pub check: CheckKind,
 }
 
 impl ProbeRequest {
+    pub fn effective_stake(&self) -> u8 {
+        if self.stake == 0 { DEFAULT_STAKE } else { self.stake.min(10) }
+    }
+
+    pub fn is_high_stake(&self) -> bool {
+        self.effective_stake() >= HIGH_STAKE_THRESHOLD
+    }
+
     pub(crate) fn effective_timeout_ms(&self) -> u64 {
         self.timeout_ms.unwrap_or_else(|| self.timeout_sec.saturating_mul(1000)).max(50)
     }
@@ -83,7 +86,7 @@ pub struct AdapterResponse {
 }
 
 #[derive(Debug, Clone)]
-pub struct JudgeOutcome { pub passed: bool, pub escalated: bool, pub confidence: f32, pub summary: String }
+pub struct JudgeOutcome { pub passed: bool, pub escalated: bool, pub confidence: Option<f32>, pub summary: String }
 
 #[async_trait]
 pub trait SubjectiveEvaluator: Send + Sync {
@@ -148,22 +151,4 @@ pub(crate) async fn send_and_recv(
         return Err(anyhow!("adapter response id mismatch: expected '{}', got '{}'", req.id, resp.id));
     }
     Ok((resp, raw_out))
-}
-
-pub fn eval_deterministic(rule: &DeterministicRule, output: &Value) -> (bool, String) {
-    match rule {
-        DeterministicRule::OkOnly => (true, "adapter ok=true".into()),
-        DeterministicRule::ExactOutput { expected } => {
-            if output == expected { (true, "exact output matched".into()) } else { (false, format!("expected {expected}, got {output}")) }
-        }
-        DeterministicRule::FieldEquals { pointer, expected } => match output.pointer(pointer) {
-            Some(actual) if actual == expected => (true, format!("field {pointer} matched {expected}")),
-            Some(actual) => (false, format!("field {pointer}: expected {expected}, got {actual}")),
-            None => (false, format!("field {pointer} missing in {output}")),
-        },
-        DeterministicRule::Contains { substring } => {
-            if output.to_string().contains(substring) { (true, format!("output contains '{substring}'")) }
-            else { (false, format!("output missing substring '{substring}'")) }
-        }
-    }
 }

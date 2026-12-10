@@ -1,15 +1,14 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision};
-use mochi::config::{DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, DEFAULT_SPECIFIER_MODEL, MochiConfig, load_persona, save_persona};
+use mochi::config::{DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, MochiConfig, load_persona, save_persona};
 use mochi::embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, default_model_cache_dir};
 use mochi::executor::{ExecutorEvent, ExecutorLoop};
 use mochi::llm::{LlmClient, OpenRouterClient};
 use mochi::orchestrator::{Orchestrator, UserAnswer};
-use mochi::probe::{CheckKind, CleanupCommand, DeterministicRule, ProbeRequest, ProbeSpec};
 use mochi::rag::RagStore;
+use mochi::rust_probe::load_rust_probe;
 use mochi::specifier::Specifier;
-use serde_json::Value;
 use std::fs;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -31,7 +30,6 @@ async fn live_full_system_eval() -> Result<()> {
     let ans = UserAnswer::from_choice("CLI with SQLite persistence, zero login", Some("Fast and minimal".into()));
     let turn = orch.ingest_user_answer(&q, &ans, None, None, "habit-tracker", "live").await?;
 
-    let specifier = Specifier::new(DEFAULT_SPECIFIER_MODEL, Arc::clone(&llm))?;
     let mut spec_sess = mochi::specifier::SpecifierSession::new(cfg_a.clone(), Arc::clone(&llm))?;
     let (_, probes) = spec_sess.ingest_orchestrator_turn(&turn.message_for_specifier, &mut |_| {}).await?;
     println!("Specifier created {} probes (default orch={DEFAULT_ORCHESTRATOR_MODEL})", probes.len());
@@ -41,24 +39,27 @@ async fn live_full_system_eval() -> Result<()> {
     let mut cfg_b = MochiConfig::for_workspace(dir_b.path());
     cfg_b.persona_path = cfg_a.persona_path.clone();
     cfg_b.max_executor_turns = 8;
-    let adapter_b = dir_b.path().join("adapter.py");
-    let probe_b = ProbeSpec {
-        name: "habit_sqlite_probe".into(),
-        adapter_cmd: vec!["python3".into(), "-u".into(), adapter_b.display().to_string()],
-        resource_version: "v1".into(),
-        requests: vec![ProbeRequest {
-            id: "add_hydrate".into(), spec_code: "add habit hydrate".into(), action: "add_habit".into(),
-            payload: serde_json::json!({"name": "hydrate"}),
-            intermediate_cleanup: Some(CleanupCommand { action: "reset".into(), payload: Value::Null }),
-            timeout_sec: 5, timeout_ms: None, high_stake: false,
-            check: CheckKind::Deterministic { rule: DeterministicRule::FieldEquals { pointer: "/habits".into(), expected: serde_json::json!(["hydrate"]) } },
-        }],
-        probe_binary: None, probe_source_hash: None,
-    };
-    let pf = dir_b.path().join("probe.json");
-    fs::write(&pf, serde_json::to_string_pretty(&probe_b)?)?;
+    let specifier = Specifier::new(cfg_b.clone(), Arc::clone(&llm))?;
+    let pf = cfg_b.probes_dir().join("habit_sqlite_probe.rs");
+    fs::create_dir_all(cfg_b.probes_dir())?;
+    fs::write(&pf, r####"//! @id: habit-sqlite
+//! @summary: Adding hydrate returns hydrate in habits list
+//! @rationale: Core habit creation check
+//! @context: Live smoke probe
+//! @stake: 5
+use std::io::{self, Read};
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"habit_sqlite_probe","adapter_cmd":[],"resource_version":"v1","requests":[{"id":"add_hydrate","spec_code":"add hydrate","action":"add_habit","payload":{"name":"hydrate"},"intermediate_cleanup":{"action":"reset","payload":null},"timeout_sec":5,"stake":5,"check":{"kind":"rust_check"}}]}"#);
+    } else if a.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new(); io::stdin().read_to_string(&mut s).unwrap();
+        if !s.contains("hydrate") { std::process::exit(1); }
+    }
+}"####)?;
+    let probe_b = load_rust_probe(&pf, dir_b.path(), &cfg_b.cache_dir.join("probe_bins"))?;
     let mut exec = ExecutorLoop::new(&cfg_b, llm.as_ref(), vec![probe_b], None, &specifier).with_readonly_probe_paths(vec![pf]);
-    let out = exec.run("Build adapter.py handling add_habit, cleanup reset, finalize.", &mut |ev| {
+    let out = exec.run("Build adapters/habit_sqlite_probe.py handling add_habit, cleanup reset, finalize.", &mut |ev| {
         if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }
     }).await?;
     println!("Live Executor Outcome: {out:?}");

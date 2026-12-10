@@ -4,11 +4,12 @@ use crate::cache::{
 };
 use crate::probe::{
     AdapterRequest, CheckKind, CleanupCommand, ProbeReport, ProbeRequest, ProbeSpec,
-    RequestOutcome, SubjectiveEvaluator, eval_deterministic, send_and_recv,
+    RequestOutcome, SubjectiveEvaluator, send_and_recv,
 };
-use crate::rust_probe::run_rust_check;
+use crate::rust_probe::{discover_adapter, run_rust_check};
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,10 +21,12 @@ use tokio::task::JoinSet;
 const STDERR_CAP_BYTES: usize = 8 * 1024;
 
 #[derive(Clone)]
-pub struct ProbeRunner { cache: SpecCache }
+pub struct ProbeRunner { cache: SpecCache, workspace: PathBuf }
 
 impl ProbeRunner {
-    pub fn new(cache: SpecCache) -> Self { Self { cache } }
+    pub fn new(cache: SpecCache, workspace: impl Into<PathBuf>) -> Self {
+        Self { cache, workspace: workspace.into() }
+    }
 
     pub async fn run_many(&self, specs: &[ProbeSpec], evaluator: Option<Arc<dyn SubjectiveEvaluator>>, max_concurrency: usize) -> Result<Vec<ProbeReport>> {
         if specs.len() <= 1 {
@@ -49,8 +52,15 @@ impl ProbeRunner {
     }
 
     pub async fn run(&self, spec: &ProbeSpec, evaluator: Option<&dyn SubjectiveEvaluator>) -> Result<ProbeReport> {
-        let (program, args) = spec.adapter_cmd.split_first().ok_or_else(|| anyhow!("Probe '{}' has no adapter command", spec.name))?;
-        let mut child: Child = Command::new(program).args(args)
+        let adapter_cmd = if spec.adapter_cmd.is_empty() {
+            discover_adapter(&self.workspace, &spec.name)
+        } else {
+            spec.adapter_cmd.clone()
+        };
+        let (program, args) = adapter_cmd.split_first().ok_or_else(|| {
+            anyhow!("Probe '{}' has no adapter in {} (expected adapters/{}.{{py,sh,js,ts,rb}} or executable)", spec.name, self.workspace.display(), spec.name)
+        })?;
+        let mut child: Child = Command::new(program).args(args).current_dir(&self.workspace)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)
             .spawn().with_context(|| format!("spawn adapter '{}' for probe '{}'", program, spec.name))?;
 
@@ -133,14 +143,10 @@ impl ProbeRunner {
             (false, false, None, resp.error.clone().unwrap_or_else(|| "adapter returned ok=false".into()))
         } else {
             match &req.check {
-                CheckKind::Deterministic { rule } => {
-                    let (ok, msg) = eval_deterministic(rule, &resp.output);
-                    (ok, false, None, msg)
-                }
                 CheckKind::Subjective { rubric, context } => {
                     let eval = evaluator.ok_or_else(|| anyhow!("Subjective check on '{}' requires a SubjectiveEvaluator", req.id))?;
-                    let judge = eval.evaluate(rubric, context, &resp.output, req.high_stake).await?;
-                    (judge.passed, judge.escalated, Some(judge.confidence), judge.summary)
+                    let judge = eval.evaluate(rubric, context, &resp.output, req.is_high_stake()).await?;
+                    (judge.passed, judge.escalated, judge.confidence, judge.summary)
                 }
                 CheckKind::RustCheck => {
                     let bin = spec.probe_binary.as_deref().ok_or_else(|| anyhow!("RustCheck on '{}' requires a compiled probe_binary", req.id))?;

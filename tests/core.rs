@@ -13,7 +13,6 @@ use mochi::embedder::Embedder;
 use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
 use mochi::llm::{LlmClient, MockLlmClient, ModelCaps, OpenRouterClient, ResourceMeter, ResponseItem, ResponseRequest};
 use mochi::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
-use mochi::probe::{DeterministicRule, eval_deterministic};
 use mochi::prompts::{executor_system_prompt, extract_json_value, orchestrator_system_prompt, strip_think_tags};
 use mochi::rag::RagStore;
 use mochi::sandbox::SandboxPolicy;
@@ -41,6 +40,7 @@ fn config_allows_any_openrouter_model_and_rejects_empty() {
         executor_model: "qwen/qwen3-coder".into(),
         ..UserSettings::default()
     };
+    assert_eq!(s.circuit_breaker_threshold, 5);
     assert!(s.validate().is_ok());
 }
 
@@ -134,18 +134,14 @@ fn ledger_and_cache_canonical_and_in_ram() -> Result<()> {
 }
 
 #[test]
-fn prompts_strip_think_and_deterministic_eval() -> Result<()> {
+fn prompts_strip_think_and_format_contracts() -> Result<()> {
     assert_eq!(strip_think_tags("a<think>b</think>c"), "ac");
     let v = extract_json_value("<think>hmm</think>\n```json\n[1,2]\n```")?;
     assert_eq!(v.as_array().map(|a| a.len()), Some(2));
     let orch_p = orchestrator_system_prompt("Linear");
     assert!(orch_p.contains("trade-offs") && orch_p.contains("Funnel") && orch_p.contains("Laddering") && orch_p.contains("Saturation"));
-    assert!(executor_system_prompt("Linear", "[]", ".mochi/transcript.jsonl", ".mochi/sp", ".mochi/csp", ".mochi/a").contains("transcript.jsonl"));
-
-    let out = serde_json::json!({"items": ["a"], "status": "ok"});
-    assert!(eval_deterministic(&DeterministicRule::OkOnly, &out).0);
-    assert!(eval_deterministic(&DeterministicRule::FieldEquals { pointer: "/status".into(), expected: "ok".into() }, &out).0);
-    assert!(!eval_deterministic(&DeterministicRule::Contains { substring: "missing".into() }, &out).0);
+    let exec_p = executor_system_prompt("Linear", "[]", ".mochi/transcript.jsonl", ".mochi/sp", ".mochi/csp", ".mochi/a", 5);
+    assert!(exec_p.contains("transcript.jsonl") && exec_p.contains("5 consecutive failures"));
     Ok(())
 }
 
@@ -337,26 +333,51 @@ async fn specifier_adjudicates_and_circuit_breaker_trips() -> Result<()> {
             Ok(ElaborationResponse { clarification: format!("ok {}", r.request_id) })
         }
     }
-    let mut cb = CircuitBreaker::new(3);
-    assert!(matches!(cb.record_outcome("p", "r", false, "e1"), CircuitState::Closed { streak: 1 }));
-    assert!(matches!(cb.record_outcome("p", "r", false, "e2"), CircuitState::Closed { streak: 2 }));
-    assert!(matches!(cb.record_outcome("p", "r", false, "e3"), CircuitState::Tripped { streak: 3, .. }));
+    let mut cb = CircuitBreaker::new(5);
+    for expected in 1..=4 {
+        assert!(matches!(cb.record_outcome("p", "r", false, "err"), CircuitState::Closed { streak } if streak == expected));
+    }
+    assert!(matches!(cb.record_outcome("p", "r", false, "e5"), CircuitState::Tripped { streak: 5, .. }));
     let rejected = cb.adjudicate_appeal(&Appeal {
         probe_name: "p".into(), request_id: "r".into(), is_executor_fault: true,
         flaw_description: "bug".into(), tried_and_failed: vec!["x".into()], logical_proof: "valid proof text".into(),
     }, &NoopAdj).await?;
     assert!(matches!(rejected, AppealResolution::RejectedExecutorFault { .. }));
 
+    // Stateful SpecifierSession actually edits probes/p.rs on disk via bash, compiles & validates it!
+    let dir = tempdir()?;
+    let cfg = MochiConfig::for_workspace(dir.path());
+    let probes_dir = cfg.probes_dir();
+    fs::create_dir_all(&probes_dir)?;
+    let fixed_src = r####"//! @id: p-fixed
+//! @summary: Fixed probe after valid Executor appeal
+//! @rationale: Specifier fixed faulty expectation on disk
+//! @context: Core adjudication test
+//! @stake: 6
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--describe") {
+        println!("{}", r#"{"name":"p","adapter_cmd":[],"resource_version":"v2","requests":[]}"#);
+    }
+}
+"####;
+    let edit_cmd = format!("cat <<'EOF' > {}\n{fixed_src}EOF", probes_dir.join("p.rs").display());
     let llm = Arc::new(MockLlmClient::new([
-        r#"{"resolution":"probe_fixed","updated_spec_code":"len==1","explanation":"fixed","updated_check":{"kind":"deterministic","rule":{"type":"ok_only"}}}"#,
-        "Clarified r1",
+        ResponseItem::function_call("sp_1", "bash", serde_json::json!({"command": edit_cmd, "timeout_sec": 10}).to_string()),
+        ResponseItem::function_call("sp_2", "adjudicate_appeal", r#"{"resolution":"probe_fixed","explanation":"fixed on disk","question":null,"contradiction":null,"guidance":null}"#),
+        ResponseItem::assistant("Clarified r1"),
     ]));
-    let spec = Specifier::new(DEFAULT_ORCHESTRATOR_MODEL, llm)?;
+    let spec = Specifier::new(cfg, llm)?;
     let res = spec.adjudicate(&Appeal {
         probe_name: "p".into(), request_id: "r1".into(), is_executor_fault: false,
         flaw_description: "wrong".into(), tried_and_failed: vec!["tried".into()], logical_proof: "contradiction proven".into(),
     }).await?;
-    assert!(matches!(res, AppealResolution::ProbeFixed { .. }));
+    match res {
+        AppealResolution::ProbeFixed { explanation, updated_probe } => {
+            assert_eq!(explanation, "fixed on disk");
+            assert_eq!(updated_probe.expect("compiled probe returned").resource_version, "v2");
+        }
+        other => panic!("expected ProbeFixed, got {other:?}"),
+    }
     assert_eq!(spec.elaborate(&ElaborationRequest { probe_name: "p".into(), request_id: "r1".into(), question: "?".into() }).await?.clarification, "Clarified r1");
     Ok(())
 }
@@ -408,7 +429,15 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     assert!(matches!(ui.handle_key(KeyCode::Enter, KeyModifiers::NONE), Some(UiCommand::SendUserMessage { .. })));
 
     assert!(parse_clone_verdict(r#"{"passed":true,"reasoning":"clean"}"#).0);
-    let _ = (CloneJudge::new(RagStore::open_in_memory(8)?, BasisEmbedder, RecordingClone { seen_prompts: Mutex::new(Vec::new()) }, "p", 0.65), ConfidenceDecision::LowStakeFallback { passed: true, reasoning: "ok".into(), confidence: 0.2 }, DEFAULT_EXECUTOR_MODEL);
+    // Low-stake Judge MUST skip RAG embedding/confidence computation completely!
+    struct PanicEmbedder;
+    impl Embedder for PanicEmbedder {
+        fn dim(&self) -> usize { 8 }
+        fn embed_batch(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>> { panic!("RAG confidence must be skipped on low-stake!"); }
+    }
+    let low_judge = CloneJudge::new(RagStore::open_in_memory(8)?, PanicEmbedder, RecordingClone { seen_prompts: Mutex::new(Vec::new()) }, "p", 0.65);
+    assert!(matches!(low_judge.judge("Rounded corners", "", &serde_json::Value::Null, false).await?, ConfidenceDecision::LowStakeVerdict { .. }));
+    let _ = (BasisEmbedder, DEFAULT_EXECUTOR_MODEL);
     Ok(())
 }
 

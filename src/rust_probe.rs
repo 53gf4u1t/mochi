@@ -1,4 +1,5 @@
-use crate::probe::ProbeSpec;
+use crate::ledger::probe_header_stake;
+use crate::probe::{DEFAULT_STAKE, ProbeSpec};
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use std::fs;
@@ -38,6 +39,11 @@ pub fn compile_rust_probe(rs_path: &Path, cache_bin_dir: &Path) -> Result<(PathB
 }
 
 pub fn load_rust_probe(rs_path: &Path, workspace: &Path, cache_bin_dir: &Path) -> Result<ProbeSpec> {
+    if rs_path.extension().and_then(|e| e.to_str()) != Some("rs") {
+        return Err(anyhow!("Probes must be Rust (.rs) modules, got {}", rs_path.display()));
+    }
+    let src = fs::read_to_string(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
+    let default_stake = probe_header_stake(&src).unwrap_or(DEFAULT_STAKE);
     let (bin_path, source_hash) = compile_rust_probe(rs_path, cache_bin_dir)?;
     let out = StdCommand::new(&bin_path)
         .arg("--describe")
@@ -50,23 +56,15 @@ pub fn load_rust_probe(rs_path: &Path, workspace: &Path, cache_bin_dir: &Path) -
     }
     let mut spec: ProbeSpec = serde_json::from_slice(&out.stdout)
         .with_context(|| format!("parse `--describe` JSON from {}", rs_path.display()))?;
+    for req in &mut spec.requests {
+        if req.stake == 0 {
+            req.stake = default_stake;
+        } else if req.stake > 10 {
+            return Err(anyhow!("probe '{}' request '{}' has invalid stake {} (expected 1..=10)", spec.name, req.id, req.stake));
+        }
+    }
     spec.probe_binary = Some(bin_path);
     spec.probe_source_hash = Some(source_hash);
-    if spec.adapter_cmd.is_empty() {
-        spec.adapter_cmd = discover_adapter(workspace, &spec.name);
-    }
-    Ok(spec)
-}
-
-pub fn load_probe_spec(path: &Path, workspace: &Path, cache_bin_dir: &Path) -> Result<ProbeSpec> {
-    if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-        return load_rust_probe(path, workspace, cache_bin_dir);
-    }
-    let raw = fs::read_to_string(path).with_context(|| format!("read probe spec {}", path.display()))?;
-    let mut spec: ProbeSpec = serde_json::from_str(&raw).context("parse ProbeSpec JSON")?;
-    if spec.adapter_cmd.is_empty() {
-        spec.adapter_cmd = discover_adapter(workspace, &spec.name);
-    }
     Ok(spec)
 }
 
@@ -77,41 +75,61 @@ pub fn discover_probes_in_dir(probes_dir: &Path, workspace: &Path, cache_bin_dir
     let mut files = Vec::new();
     for entry in fs::read_dir(probes_dir)? {
         let p = entry?.path();
-        let ext = p.extension().and_then(|e| e.to_str());
-        if matches!(ext, Some("rs") | Some("json")) {
+        if p.extension().and_then(|e| e.to_str()) == Some("rs") {
             files.push(p);
         }
     }
     files.sort();
     let mut out = Vec::with_capacity(files.len());
     for p in files {
-        out.push((p.clone(), load_probe_spec(&p, workspace, cache_bin_dir)?));
+        out.push((p.clone(), load_rust_probe(&p, workspace, cache_bin_dir)?));
     }
     Ok(out)
 }
 
 pub fn discover_adapter(workspace: &Path, probe_name: &str) -> Vec<String> {
-    let candidates = [
-        workspace.join("adapters").join(format!("{probe_name}.py")),
-        workspace.join(format!("adapter_{probe_name}.py")),
-        workspace.join("adapters").join(format!("{probe_name}.sh")),
-        workspace.join("adapters").join(format!("{probe_name}.js")),
-        workspace.join("adapters").join(probe_name),
-        workspace.join("adapter.py"),
-    ];
+    let exts = ["py", "sh", "js", "mjs", "ts", "rb"];
+    let mut candidates = Vec::with_capacity(exts.len() * 3 + 3);
+    for ext in exts { candidates.push(workspace.join("adapters").join(format!("{probe_name}.{ext}"))); }
+    candidates.push(workspace.join("adapters").join(probe_name));
+    for ext in exts { candidates.push(workspace.join(format!("adapter_{probe_name}.{ext}"))); }
+    candidates.push(workspace.join(format!("adapter_{probe_name}")));
+    for ext in exts { candidates.push(workspace.join(format!("adapter.{ext}"))); }
+    candidates.push(workspace.join("adapter"));
+
     for p in candidates {
-        if !p.exists() {
-            continue;
-        }
+        if !p.is_file() { continue; }
         let s = p.display().to_string();
         return match p.extension().and_then(|e| e.to_str()) {
             Some("py") => vec!["python3".into(), "-u".into(), s],
             Some("sh") => vec!["bash".into(), s],
-            Some("js") => vec!["node".into(), s],
+            Some("js") | Some("mjs") => vec!["node".into(), s],
+            Some("ts") => ts_runner_cmd(s),
+            Some("rb") => vec!["ruby".into(), s],
             _ => vec![s],
         };
     }
     Vec::new()
+}
+
+fn ts_runner_cmd(script: String) -> Vec<String> {
+    if StdCommand::new("bun").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+        return vec!["bun".into(), "run".into(), script];
+    }
+    vec!["npx".into(), "--yes".into(), "tsx".into(), script]
+}
+
+/// Returns adapter paths that must remain read-only for Specifier (`adapters/` and top-level `adapter*`).
+pub fn readonly_adapter_paths(workspace: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![workspace.join("adapters")];
+    if let Ok(entries) = fs::read_dir(workspace) {
+        for p in entries.flatten().map(|e| e.path()) {
+            if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == "adapter" || n.starts_with("adapter.") || n.starts_with("adapter_")) {
+                paths.push(p);
+            }
+        }
+    }
+    paths
 }
 
 pub async fn run_rust_check(binary: &Path, request_id: &str, adapter_output: &Value, timeout_ms: u64) -> Result<(bool, String)> {

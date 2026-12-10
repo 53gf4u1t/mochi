@@ -75,24 +75,26 @@ pub fn specifier_tools() -> Vec<ToolDefinition> {
 }
 
 pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
-    vec![ToolDefinition::function(
-        "adjudicate_appeal",
-        "Submit adjudication verdict for an Executor Appeal.",
-        json!({
-            "type": "object",
-            "properties": {
-                "resolution": { "type": "string", "enum": ["probe_fixed", "escalate_to_user", "rejected_by_specifier"] },
-                "updated_spec_code": { "type": ["string", "null"] },
-                "explanation": { "type": ["string", "null"] },
-                "updated_check": { "type": ["object", "null"] },
-                "question": { "type": ["string", "null"] },
-                "contradiction": { "type": ["string", "null"] },
-                "guidance": { "type": ["string", "null"] }
-            },
-            "required": ["resolution", "updated_spec_code", "explanation", "updated_check", "question", "contradiction", "guidance"],
-            "additionalProperties": false
-        }),
-    )]
+    vec![
+        bash_tool(),
+        mark_prunable_tool(),
+        ToolDefinition::function(
+            "adjudicate_appeal",
+            "Submit final adjudication for an Executor Appeal. If `probe_fixed`, first edit & compile-check the `.rs` Probe file on disk via `bash`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "resolution": { "type": "string", "enum": ["probe_fixed", "escalate_to_user", "rejected_by_specifier"] },
+                    "explanation": { "type": ["string", "null"], "description": "Required when resolution=probe_fixed: what was fixed in probes/<name>.rs." },
+                    "question": { "type": ["string", "null"], "description": "Required when resolution=escalate_to_user: question for the user." },
+                    "contradiction": { "type": ["string", "null"], "description": "Required when resolution=escalate_to_user: logical contradiction/ambiguity." },
+                    "guidance": { "type": ["string", "null"], "description": "Required when resolution=rejected_by_specifier: concrete guidance back to Executor." }
+                },
+                "required": ["resolution", "explanation", "question", "contradiction", "guidance"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
 }
 
 pub fn executor_tools() -> Vec<ToolDefinition> {

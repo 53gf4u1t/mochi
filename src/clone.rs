@@ -85,7 +85,7 @@ impl CloneBackend for OptiqCloneClient {
 #[derive(Debug, Clone)]
 pub enum ConfidenceDecision {
     TrustedVerdict { passed: bool, reasoning: String, confidence: f32, nearest: Vec<SimilarExample> },
-    LowStakeFallback { passed: bool, reasoning: String, confidence: f32 },
+    LowStakeVerdict { passed: bool, reasoning: String },
     EscalateToUser { question: String, confidence: f32, nearest: Vec<SimilarExample>, clone_guess: Option<String> },
 }
 
@@ -107,6 +107,19 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
     }
 
     pub async fn judge(&self, rubric: &str, context: &str, adapter_output: &Value, high_stake: bool) -> Result<ConfidenceDecision> {
+        let user = format!("Rubric: {rubric}\nContext: {context}\nAdapter Output: {adapter_output}");
+        // Low-stake: skip RAG confidence computation completely and trust the Clone's guess directly.
+        if !high_stake {
+            let system = format!(
+                "You are the user's taste Clone judging a deliverable. Inside <think>...</think> predict the user's reasoning first, then respond with JSON {{\"passed\": bool, \"reasoning\": string}}.\nPersona:\n{}",
+                self.persona
+            );
+            let raw = self.backend.predict(&system, &user).await?;
+            let (passed, reasoning) = parse_clone_verdict(&raw);
+            return Ok(ConfidenceDecision::LowStakeVerdict { passed, reasoning });
+        }
+
+        // High-stake: compute RAG confidence; escalate when uncertain, trust Clone when confident.
         let query = if context.is_empty() { rubric.to_string() } else { format!("{rubric}\nContext: {context}") };
         let (confidence, nearest) = {
             let inner = self.rag.lock().await;
@@ -117,9 +130,8 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
             "You are the user's taste Clone judging a deliverable. Inside <think>...</think> predict the user's reasoning first, then respond with JSON {{\"passed\": bool, \"reasoning\": string}}.\nPersona:\n{}{}",
             self.persona, few_shot
         );
-        let user = format!("Rubric: {rubric}\nContext: {context}\nAdapter Output: {adapter_output}");
 
-        if confidence < self.confidence_threshold && high_stake {
+        if confidence < self.confidence_threshold {
             let clone_guess = match self.backend.predict(&system, &user).await {
                 Ok(raw) if !raw.trim().is_empty() => {
                     let (p, r) = parse_clone_verdict(&raw);
@@ -139,7 +151,7 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
         }
 
         let raw = self.backend.predict(&system, &user).await?;
-        if raw.trim().is_empty() && high_stake {
+        if raw.trim().is_empty() {
             return Ok(ConfidenceDecision::EscalateToUser {
                 question: format!("Clone returned empty verdict on high-stake check (RAG confidence {:.2}): {}. Verdict & reasoning?", confidence, rubric),
                 confidence,
@@ -148,11 +160,7 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
             });
         }
         let (passed, reasoning) = parse_clone_verdict(&raw);
-        if confidence >= self.confidence_threshold {
-            Ok(ConfidenceDecision::TrustedVerdict { passed, reasoning, confidence, nearest })
-        } else {
-            Ok(ConfidenceDecision::LowStakeFallback { passed, reasoning, confidence })
-        }
+        Ok(ConfidenceDecision::TrustedVerdict { passed, reasoning, confidence, nearest })
     }
 
     pub async fn record_user_verdict(&self, prompt: &str, verdict: &str, reasoning: &str, training_jsonl_path: impl AsRef<Path>) -> Result<i64> {
@@ -168,13 +176,13 @@ impl<E: Embedder + 'static, B: CloneBackend + 'static> SubjectiveEvaluator for C
     async fn evaluate(&self, rubric: &str, context: &str, adapter_output: &Value, high_stake: bool) -> Result<JudgeOutcome> {
         match self.judge(rubric, context, adapter_output, high_stake).await? {
             ConfidenceDecision::TrustedVerdict { passed, reasoning, confidence, .. } => Ok(JudgeOutcome {
-                passed, escalated: false, confidence, summary: format!("Clone trusted (conf {confidence:.2}): {reasoning}"),
+                passed, escalated: false, confidence: Some(confidence), summary: format!("Clone trusted (conf {confidence:.2}): {reasoning}"),
             }),
-            ConfidenceDecision::LowStakeFallback { passed, reasoning, confidence } => Ok(JudgeOutcome {
-                passed, escalated: false, confidence, summary: format!("Low-stake fallback (conf {confidence:.2}): {reasoning}"),
+            ConfidenceDecision::LowStakeVerdict { passed, reasoning } => Ok(JudgeOutcome {
+                passed, escalated: false, confidence: None, summary: format!("Low-stake Clone verdict: {reasoning}"),
             }),
             ConfidenceDecision::EscalateToUser { question, confidence, .. } => Ok(JudgeOutcome {
-                passed: false, escalated: true, confidence, summary: question,
+                passed: false, escalated: true, confidence: Some(confidence), summary: question,
             }),
         }
     }

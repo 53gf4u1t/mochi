@@ -65,7 +65,7 @@ fn d_prov() -> String { "openrouter".into() } fn d_orch() -> String { DEFAULT_OR
 fn d_spec() -> String { DEFAULT_SPECIFIER_MODEL.into() } fn d_exec() -> String { DEFAULT_EXECUTOR_MODEL.into() }
 fn d_clone_model() -> String { DEFAULT_CLONE_MODEL.into() } fn d_clone_url() -> String { DEFAULT_CLONE_URL.into() }
 fn d_dim() -> usize { 256 } fn d_conf() -> f32 { DEFAULT_CONFIDENCE_THRESHOLD }
-fn d_cb() -> usize { 3 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize { 50 }
+fn d_cb() -> usize { 5 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize { 50 }
 impl Default for UserSettings {
     fn default() -> Self {
         Self {

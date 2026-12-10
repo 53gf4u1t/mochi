@@ -11,7 +11,7 @@ use crate::specifier::{Specifier, SpecifierEvent, SpecifierSession};
 use crate::tui_state::{PendingEscalation, UiUpdate};
 use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 pub type SharedRag = Arc<Mutex<Option<(RagStore, Qwen3Embedder)>>>;
 
@@ -55,7 +55,7 @@ fn build_subjective_judge(cfg: &MochiConfig, settings: &UserSettings) -> Option<
 }
 
 /// Persistent continuous background System->Specifier->Executor worker for TUI.
-/// Receives summarized Orchestrator-User turns sequentially without blocking Orchestrator chat.
+/// Receives summarized Orchestrator-User turns and User Escalation Resolutions without blocking chat.
 pub fn spawn_continuous_specifier_worker(
     mut rx: mpsc::UnboundedReceiver<BgTurnMsg>,
     llm: Arc<dyn LlmClient>,
@@ -65,18 +65,19 @@ pub fn spawn_continuous_specifier_worker(
 ) {
     tokio::spawn(async move {
         let mut active_conv: Option<String> = None;
-        let mut session: Option<SpecifierSession> = None;
+        let mut session: Option<Arc<AsyncMutex<SpecifierSession>>> = None;
         while let Some(msg) = rx.recv().await {
             let conv_key = msg.config.conversation_id.clone().unwrap_or_else(|| msg.config.conversation_dir.display().to_string());
             if active_conv.as_deref() != Some(conv_key.as_str()) || session.is_none() {
                 match SpecifierSession::new(msg.config.clone(), Arc::clone(&llm)) {
-                    Ok(s) => { session = Some(s.with_approver(Arc::clone(&approver))); active_conv = Some(conv_key); }
+                    Ok(s) => { session = Some(Arc::new(AsyncMutex::new(s.with_approver(Arc::clone(&approver))))); active_conv = Some(conv_key); }
                     Err(e) => { let _ = ui_tx.send(UiUpdate::WorkerError(format!("Specifier init: {e}"))); continue; }
                 }
             }
-            let Some(sess) = session.as_mut() else { continue; };
-            let loaded = match sess.ingest_orchestrator_turn(&msg.turn_summary, &mut |ev| {
-                match ev {
+            let Some(sess_arc) = session.as_ref() else { continue; };
+            let loaded = {
+                let mut sess = sess_arc.lock().await;
+                match sess.ingest_orchestrator_turn(&msg.turn_summary, &mut |ev| match ev {
                     SpecifierEvent::ValidationFailed { errors } => {
                         let _ = ui_tx.send(UiUpdate::ExecEvent(ExecutorEvent::AppealResolved {
                             summary: format!("Specifier fixing {} Probe metadata error(s): {}", errors.len(), errors.first().map(String::as_str).unwrap_or("")),
@@ -88,27 +89,34 @@ pub fn spawn_continuous_specifier_worker(
                         }));
                     }
                     _ => {}
+                }).await {
+                    Ok((_, probes)) => probes,
+                    Err(e) => { let _ = ui_tx.send(UiUpdate::WorkerError(format!("Specifier error: {e}"))); continue; }
                 }
-            }).await {
-                Ok((_, probes)) => probes,
-                Err(e) => { let _ = ui_tx.send(UiUpdate::WorkerError(format!("Specifier error: {e}"))); continue; }
             };
             let mut ledger = LivingLedger::load(msg.config.ledger_path()).unwrap_or_default();
             let _ = ui_tx.send(UiUpdate::LedgerUpdated(ledger.clone()));
             if loaded.is_empty() { continue; }
             let probes: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
             let _ = ui_tx.send(UiUpdate::ProbesGenerated(probes.clone()));
-            let Ok(spec) = Specifier::new(&msg.config.specifier_model, Arc::clone(&llm)) else { continue; };
-            spec.set_probes(probes.clone()).await;
+            let spec = Arc::new(Specifier::from_session(Arc::clone(sess_arc)));
             let judge = build_subjective_judge(&msg.config, &settings);
 
             if loaded.len() > 1 && is_git_workspace(&msg.config.workspace_dir) {
                 let wrapped = loaded.into_iter().map(|(p, s)| (Some(p), s)).collect();
-                match run_probes_in_parallel_worktrees(&msg.config, Arc::clone(&llm), wrapped, judge, Arc::new(spec), "", 4, Some(Arc::clone(&approver))).await {
+                match run_probes_in_parallel_worktrees(&msg.config, Arc::clone(&llm), wrapped, judge, spec, "", 4, Some(Arc::clone(&approver))).await {
                     Ok(rs) => {
                         for r in &rs {
-                            let st = if r.merged && r.merge_conflict.is_none() { RequirementStatus::Pass } else { RequirementStatus::Fail };
-                            ledger.set_probe_status(&r.probe_name, st);
+                            if let ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, .. } = &r.outcome {
+                                ledger.set_probe_status(&r.probe_name, RequirementStatus::Escalated);
+                                let _ = ui_tx.send(UiUpdate::EscalationNeeded(PendingEscalation {
+                                    kind: kind.clone(), probe_name: probe_name.clone(), request_id: request_id.clone(),
+                                    question: question.clone(), contradiction: contradiction.clone(),
+                                }));
+                            } else {
+                                let st = if r.merged && r.merge_conflict.is_none() { RequirementStatus::Pass } else { RequirementStatus::Fail };
+                                ledger.set_probe_status(&r.probe_name, st);
+                            }
                         }
                         let _ = ledger.save(msg.config.ledger_path());
                         let _ = ui_tx.send(UiUpdate::LedgerUpdated(ledger));
@@ -118,7 +126,7 @@ pub fn spawn_continuous_specifier_worker(
                 }
             } else {
                 let ro: Vec<_> = loaded.into_iter().map(|(p, _)| p).collect();
-                let mut exec = ExecutorLoop::new(&msg.config, llm.as_ref(), probes, judge, &spec).with_approver(Arc::clone(&approver)).with_readonly_probe_paths(ro);
+                let mut exec = ExecutorLoop::new(&msg.config, llm.as_ref(), probes, judge, spec.as_ref()).with_approver(Arc::clone(&approver)).with_readonly_probe_paths(ro);
                 let ledger_path = msg.config.ledger_path();
                 let mut forward = |ev: ExecutorEvent| {
                     match &ev {
@@ -138,7 +146,12 @@ pub fn spawn_continuous_specifier_worker(
                 };
                 match exec.run("", &mut forward).await {
                     Ok(ExecutorOutcome::Done { summary, turns, .. }) => { let _ = ui_tx.send(UiUpdate::ExecFinished(format!("Completed in {turns} turns: {summary}"))); }
-                    Ok(ExecutorOutcome::EscalatedToUser { question, contradiction, .. }) => { let _ = ui_tx.send(UiUpdate::EscalationNeeded(PendingEscalation { kind: "contradiction".into(), question, contradiction })); }
+                    Ok(ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, .. }) => {
+                        ledger.set_probe_status(&probe_name, RequirementStatus::Escalated);
+                        let _ = ledger.save(&ledger_path);
+                        let _ = ui_tx.send(UiUpdate::LedgerUpdated(ledger));
+                        let _ = ui_tx.send(UiUpdate::EscalationNeeded(PendingEscalation { kind, probe_name, request_id, question, contradiction }));
+                    }
                     Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { let _ = ui_tx.send(UiUpdate::ExecFinished(format!("Background executor paused at max_turns={turns}"))); }
                     Err(e) => { let _ = ui_tx.send(UiUpdate::WorkerError(format!("Executor error: {e}"))); }
                 }

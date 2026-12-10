@@ -1,11 +1,9 @@
-use crate::probe::ProbeSpec;
+pub use crate::probe::HIGH_STAKE_THRESHOLD;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-
-pub const HIGH_STAKE_THRESHOLD: u8 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,39 +85,42 @@ impl LivingLedger {
         let mut entries: Vec<_> = fs::read_dir(probes_dir)?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
         entries.sort();
         for path in entries {
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") { continue; }
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
             let file_label = path.file_name().and_then(|s| s.to_str()).unwrap_or(stem);
-            if ext == "rs" {
-                let src = fs::read_to_string(&path).with_context(|| format!("read probe {}", path.display()))?;
-                let (parsed, file_errs) = parse_probe_metadata_comments(&src, stem);
-                errors.extend(file_errs);
-                for mut req in parsed {
-                    if let Some(prev_file) = seen_ids.insert(req.id.clone(), file_label.to_string()) {
-                        errors.push(format!("probe '{file_label}': duplicate @id '{}' (already defined in '{prev_file}')", req.id));
-                        continue;
-                    }
-                    if let Some(&st) = prev_status.get(req.id.as_str()) { req.status = st; }
-                    next.upsert(req);
+            let src = fs::read_to_string(&path).with_context(|| format!("read probe {}", path.display()))?;
+            let (parsed, file_errs) = parse_probe_metadata_comments(&src, stem);
+            errors.extend(file_errs);
+            for mut req in parsed {
+                if let Some(prev_file) = seen_ids.insert(req.id.clone(), file_label.to_string()) {
+                    errors.push(format!("probe '{file_label}': duplicate @id '{}' (already defined in '{prev_file}')", req.id));
+                    continue;
                 }
-            } else if ext == "json" {
-                let raw = fs::read_to_string(&path)?;
-                let spec: ProbeSpec = match serde_json::from_str(&raw) {
-                    Ok(s) => s,
-                    Err(e) => { errors.push(format!("probe '{file_label}': invalid ProbeSpec JSON ({e})")); continue; }
-                };
-                for r in spec.requests {
-                    let id = format!("{}/{}", spec.name, r.id);
-                    let status = prev_status.get(id.as_str()).copied().unwrap_or(RequirementStatus::Pending);
-                    next.upsert(Requirement {
-                        id, summary: r.spec_code, rationale: String::new(), context: r.action,
-                        stake: if r.high_stake { 8 } else { 4 }, status, probe_name: Some(spec.name.clone()),
-                    });
-                }
+                if let Some(&st) = prev_status.get(req.id.as_str()) { req.status = st; }
+                next.upsert(req);
             }
         }
         Ok((next, errors))
     }
+}
+
+/// Extracts the highest valid `@stake` (1..=10) declared in a Rust Probe's `//!` metadata header.
+pub fn probe_header_stake(src: &str) -> Option<u8> {
+    let (reqs, _) = parse_probe_metadata_comments(src, "probe");
+    reqs.into_iter().map(|r| r.stake).max()
+}
+
+/// Formats existing Probes and their validated metadata for Specifier's per-turn inventory.
+pub fn format_probe_inventory(probes_dir: &Path) -> String {
+    let Ok((ledger, _)) = LivingLedger::reconcile_from_probes_dir(probes_dir, &LivingLedger::new()) else { return "[Existing Probes: none]".into(); };
+    if ledger.requirements.is_empty() { return "[Existing Probes: none]".into(); }
+    let mut lines = vec!["[Existing Probes]".to_string()];
+    for r in &ledger.requirements {
+        lines.push(format!("- probes/{}.rs | @id: {} (stake={}) | {} [{}]",
+            r.probe_name.as_deref().unwrap_or("probe"), r.id, r.stake,
+            r.summary.chars().take(90).collect::<String>(), r.context.chars().take(60).collect::<String>()));
+    }
+    lines.join("\n")
 }
 
 #[derive(Default)]

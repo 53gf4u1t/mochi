@@ -1,3 +1,4 @@
+use crate::probe::ProbeSpec;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -21,15 +22,14 @@ pub struct Appeal {
     pub logical_proof: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "resolution", rename_all = "snake_case")]
 pub enum AppealResolution {
     RejectedExecutorFault { reason: String },
     ProbeFixed {
-        updated_spec_code: String,
         explanation: String,
         #[serde(default)]
-        updated_check: Option<serde_json::Value>,
+        updated_probe: Option<ProbeSpec>,
     },
     EscalateToUser { question: String, contradiction: String },
     RejectedBySpecifier { guidance: String },

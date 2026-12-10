@@ -8,7 +8,7 @@ use crate::llm::{LlmClient, OpenRouterClient, ResponseItem, ResponseRequest};
 use crate::probe::{CheckKind, SubjectiveEvaluator};
 use crate::probe_runner::ProbeRunner;
 use crate::rag::RagStore;
-use crate::rust_probe::load_probe_spec;
+use crate::rust_probe::load_rust_probe;
 use crate::sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover};
 use crate::session::SessionStore;
 use crate::setup::{check_readiness, ensure_clone_runtime_dir, resources_dir};
@@ -140,8 +140,8 @@ pub fn run_clone_cmd(cfg: &MochiConfig, action: CloneCommands) -> Result<()> {
 }
 
 pub async fn run_probe_cmd(cfg: &MochiConfig, settings: &UserSettings, spec_path: &Path) -> Result<()> {
-    let spec = load_probe_spec(spec_path, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?;
-    let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?);
+    let spec = load_rust_probe(spec_path, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?;
+    let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &cfg.workspace_dir);
     let report = if spec.requests.iter().any(|r| matches!(r.check, CheckKind::Subjective { .. })) {
         let embedder = Qwen3Embedder::try_new(default_model_cache_dir(), settings.embed_dim)?;
         let store = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), embedder.dim())?;
@@ -180,18 +180,17 @@ pub fn run_rag_cmd(cfg: &MochiConfig, settings: &UserSettings, action: RagComman
 pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: &str, specs_in: &[PathBuf], parallel: bool) -> Result<()> {
     let api_key = settings.resolve_api_key().context("No OpenRouter API key found. Run `mochi setup` or export OPENROUTER_API_KEY.")?;
     let llm: Arc<dyn LlmClient> = Arc::new(OpenRouterClient::new(api_key));
-    let specifier = Arc::new(Specifier::new(&cfg.specifier_model, Arc::clone(&llm))?);
     let approver: Arc<dyn PermissionApprover> = if io::stdin().is_terminal() {
         Arc::new(TerminalApprover { store: SessionStore::from_project_data_dir(&cfg.project_data_dir), project_id: cfg.project_id.clone(), conversation_id: cfg.conversation_id.clone() })
     } else { Arc::new(DenyAllApprover) };
+    let spec_sess = Arc::new(tokio::sync::Mutex::new(SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(Arc::clone(&approver))));
+    let specifier = Arc::new(Specifier::from_session(Arc::clone(&spec_sess)));
     let loaded: Vec<(Option<PathBuf>, _)> = if specs_in.is_empty() {
-        SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(Arc::clone(&approver))
-            .ingest_orchestrator_turn(task, &mut |_| {}).await?.1.into_iter().map(|(p, s)| (Some(p), s)).collect()
+        spec_sess.lock().await.ingest_orchestrator_turn(task, &mut |_| {}).await?.1.into_iter().map(|(p, s)| (Some(p), s)).collect()
     } else {
-        specs_in.iter().map(|p| load_probe_spec(p, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins")).map(|s| (Some(p.clone()), s))).collect::<Result<Vec<_>>>()?
+        specs_in.iter().map(|p| load_rust_probe(p, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins")).map(|s| (Some(p.clone()), s))).collect::<Result<Vec<_>>>()?
     };
     let probes_only: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
-    specifier.set_probes(probes_only.clone()).await;
 
     if (parallel || loaded.len() > 1) && is_git_workspace(&cfg.workspace_dir) {
         for r in run_probes_in_parallel_worktrees(cfg, Arc::clone(&llm), loaded, None, specifier, task, 4, Some(Arc::clone(&approver))).await? {
@@ -204,10 +203,10 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     let conv_id = cfg.conversation_id.as_deref().unwrap_or("default");
     match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await? {
         ExecutorOutcome::Done { summary, turns, self_prunes, .. } => println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"),
-        ExecutorOutcome::EscalatedToUser { question, contradiction, turns } => {
-            println!("ESCALATED at turn {turns}: {question}\nContradiction: {contradiction}");
+        ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, turns } => {
+            println!("ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}: {question}\nDetail: {contradiction}");
             if io::stdin().is_terminal() {
-                print!("Resolution + reasoning (Enter to skip): "); io::stdout().flush()?;
+                print!("Resolution/Verdict + reasoning (Enter to skip): "); io::stdout().flush()?;
                 let mut line = String::new(); io::stdin().read_line(&mut line)?;
                 if !line.trim().is_empty() { record_contradiction_resolution(None, &cfg.training_jsonl_path(), &cfg.project_name, conv_id, &question, &contradiction, line.trim(), line.trim())?; }
             }
