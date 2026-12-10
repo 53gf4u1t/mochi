@@ -2,13 +2,14 @@ use crate::circuit::{Appeal, AppealResolution, ElaborationRequest, ElaborationRe
 use crate::config::{MochiConfig, load_persona, validate_model_id};
 use crate::freehand::FreehandDriver;
 use crate::ledger::LivingLedger;
-use crate::llm::{ChatMessage, LlmClient, ResourceMeter};
+use crate::llm::{ChatMessage, ChatRequest, ChatResponse, LlmClient, ResourceMeter, ToolCall, ToolChoice};
 use crate::probe::ProbeSpec;
 use crate::prompts::{extract_json_value, specifier_adjudicate_prompt, specifier_system_prompt};
 use crate::rust_probe::discover_probes_in_dir;
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
 use crate::session::SessionStore;
 use crate::shell::{BashBatchCmd, default_cmd_timeout};
+use crate::tools::{specifier_adjudicate_tools, specifier_tools};
 use crate::transcript::Transcript;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -35,8 +36,6 @@ enum SpecifierAction {
     Done { summary: String },
 }
 
-/// Freehand System->Specifier session: each Orchestrator-User turn summary arrives as a user
-/// message; Specifier uses Bash to inspect the repo, write/compile Rust Probes, and prune context.
 pub struct SpecifierSession {
     config: MochiConfig,
     llm: Arc<dyn LlmClient>,
@@ -53,19 +52,14 @@ impl SpecifierSession {
     pub fn new(config: MochiConfig, llm: Arc<dyn LlmClient>) -> Result<Self> {
         validate_model_id(&config.specifier_model)?;
         let persona = load_persona(&config.persona_path);
-        for d in [config.probes_dir(), config.project_scratchpad_dir(), config.conv_scratchpad_dir(), config.conv_assets_dir()] {
-            let _ = std::fs::create_dir_all(d);
-        }
+        for d in [config.probes_dir(), config.project_scratchpad_dir(), config.conv_scratchpad_dir(), config.conv_assets_dir()] { let _ = std::fs::create_dir_all(d); }
         let spec_tpath = config.specifier_transcript_path();
         let sys = specifier_system_prompt(
             &persona, &config.probes_dir().display().to_string(), &spec_tpath.display().to_string(),
-            &config.project_scratchpad_dir().display().to_string(), &config.conv_scratchpad_dir().display().to_string(),
-            &config.conv_assets_dir().display().to_string(),
+            &config.project_scratchpad_dir().display().to_string(), &config.conv_scratchpad_dir().display().to_string(), &config.conv_assets_dir().display().to_string(),
         );
         let transcript = Transcript::load_or_new(sys, Some(spec_tpath))?;
-        if let Some(pid) = &config.project_id && let Some(cid) = &config.conversation_id
-            && let Some(store) = SessionStore::from_project_data_dir(&config.project_data_dir)
-        {
+        if let Some(pid) = &config.project_id && let Some(cid) = &config.conversation_id && let Some(store) = SessionStore::from_project_data_dir(&config.project_data_dir) {
             let _ = store.register_subconversation(pid, cid, "specifier", "specifier", "subconversations/specifier.jsonl");
         }
         let init_limit = config.effective_context_budget(None);
@@ -82,6 +76,12 @@ impl SpecifierSession {
     }
     pub fn self_prune_count(&self) -> usize { self.transcript.self_prune_count }
 
+    fn session_id(&self) -> String {
+        let pid = self.config.project_id.as_deref().unwrap_or(&self.config.project_name);
+        let cid = self.config.conversation_id.as_deref().unwrap_or("default");
+        format!("mochi:{pid}:{cid}:specifier")
+    }
+
     pub async fn ingest_orchestrator_turn(
         &mut self,
         turn_summary: &str,
@@ -95,62 +95,80 @@ impl SpecifierSession {
         drv.resolve_dynamic_context(&self.config, self.llm.as_ref(), &self.config.specifier_model, self.custom_compaction, &mut self.meter).await;
         self.context_limit = drv.context_limit;
 
+        let tools = specifier_tools();
+        let sid = self.session_id();
         self.meter.context_tokens = self.transcript.estimated_tokens();
         self.transcript.push(ChatMessage::user(format!("{turn_summary}\n{}", self.meter.format())))?;
         let (mut final_summary, max_steps) = (String::new(), max_agent_turns.max(1));
         let mut cached_probes: Option<Vec<(PathBuf, ProbeSpec)>> = None;
 
-        for step in 1..=max_steps {
-            if let Some(count) = drv.check_compaction(&mut self.transcript, &mut self.meter)? {
-                on_event(SpecifierEvent::Compacted { count });
-            }
-            self.meter.turn = step;
-            self.meter.context_tokens = self.transcript.estimated_tokens();
+        'outer: for step in 1..=max_steps {
+            if let Some(count) = drv.check_compaction(&mut self.transcript, &mut self.meter)? { on_event(SpecifierEvent::Compacted { count }); }
+            self.meter.turn = step; self.meter.context_tokens = self.transcript.estimated_tokens();
             on_event(SpecifierEvent::TurnStarted { turn: step, meter: self.meter.format() });
-            let reply = self.llm.chat(&self.config.specifier_model, &self.transcript.messages, Some(4096)).await?;
-            self.meter.add_cost(reply.cost_usd);
-            self.transcript.push(ChatMessage::assistant(&reply.content))?;
+            let reply = self.llm.chat(
+                ChatRequest::new(&self.config.specifier_model, &self.transcript.messages).with_tools(&tools, ToolChoice::Required).with_max_tokens(4096).with_session_id(&sid),
+            ).await?;
+            self.meter.add_cost(reply.cost_usd); self.meter.add_cached_tokens(reply.cached_tokens);
 
-            let action: SpecifierAction = match extract_json_value(&reply.content).and_then(|v| Ok(serde_json::from_value(v)?)) {
-                Ok(a) => a,
-                Err(e) => {
-                    self.meter.context_tokens = self.transcript.estimated_tokens();
-                    self.transcript.push(ChatMessage::user(format!("Invalid JSON action ({e}). Output bash, bash_batch, or done.\n{}", self.meter.format())))?;
-                    continue;
-                }
-            };
+            let (asst_msg, calls) = normalize_specifier_calls(&reply, step);
+            self.transcript.push(asst_msg)?;
+            if calls.is_empty() {
+                self.meter.context_tokens = self.transcript.estimated_tokens();
+                self.transcript.push(ChatMessage::user(format!("Call a tool (`bash`, `bash_batch`, or `done`).\n{}", self.meter.format())))?;
+                continue;
+            }
 
-            let feedback = match action {
-                SpecifierAction::Bash { command, timeout_sec } => {
-                    let (r, pruned, out) = drv.exec_bash(&mut self.transcript, &command, timeout_sec).await?;
-                    on_event(SpecifierEvent::BashExecuted { command: r.command, exit_code: r.exit_code, timed_out: r.timed_out });
-                    if let Some(st) = pruned { on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens }); }
-                    out
-                }
-                SpecifierAction::BashBatch { commands } => {
-                    let (rs, pruned, out) = drv.exec_bash_batch(&mut self.transcript, &commands).await?;
-                    for r in rs { on_event(SpecifierEvent::BashExecuted { command: r.command, exit_code: r.exit_code, timed_out: r.timed_out }); }
-                    if let Some(st) = pruned { on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens }); }
-                    out
-                }
-                SpecifierAction::Done { summary } => {
-                    let existing = LivingLedger::load(self.config.ledger_path()).unwrap_or_default();
-                    let (reconciled, mut errs) = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &existing)?;
-                    let discovered = match discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins")) {
-                        Ok(p) => Some(p),
-                        Err(e) => { errs.push(format!("probe compile/describe error: {e}")); None }
-                    };
-                    if errs.is_empty() { reconciled.save(self.config.ledger_path())?; cached_probes = discovered; final_summary = summary; break; }
-                    on_event(SpecifierEvent::ValidationFailed { errors: errs.clone() });
-                    if step == max_steps { reconciled.save(self.config.ledger_path())?; final_summary = summary; break; }
-                    format!(
-                        "LEDGER VALIDATION FAILED — fix these Probe metadata/build errors before calling done:\n- {}\nRequired header per block: `//! @id: <slug>`, `//! @summary: <5-300 chars>`, `//! @rationale: <3-500 chars>`, `//! @context: <3-500 chars>`, `//! @stake: <1-10>`.",
-                        errs.join("\n- ")
-                    )
-                }
-            };
-            self.meter.context_tokens = self.transcript.estimated_tokens();
-            self.transcript.push(ChatMessage::user(format!("{feedback}\n{}", self.meter.format())))?;
+            for call in calls {
+                let action = match decode_specifier_action(&call) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        self.meter.context_tokens = self.transcript.estimated_tokens();
+                        self.transcript.push(ChatMessage::tool(&call.id, &call.function.name, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?;
+                        continue;
+                    }
+                };
+                let (feedback, finished) = match action {
+                    SpecifierAction::Bash { command, timeout_sec } => {
+                        let (r, pruned, out) = drv.exec_bash(&mut self.transcript, &command, timeout_sec).await?;
+                        on_event(SpecifierEvent::BashExecuted { command: r.command, exit_code: r.exit_code, timed_out: r.timed_out });
+                        if let Some(st) = pruned { on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens }); }
+                        (out, false)
+                    }
+                    SpecifierAction::BashBatch { commands } => {
+                        let (rs, pruned, out) = drv.exec_bash_batch(&mut self.transcript, &commands).await?;
+                        for r in rs { on_event(SpecifierEvent::BashExecuted { command: r.command, exit_code: r.exit_code, timed_out: r.timed_out }); }
+                        if let Some(st) = pruned { on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens }); }
+                        (out, false)
+                    }
+                    SpecifierAction::Done { summary } => {
+                        let existing = LivingLedger::load(self.config.ledger_path()).unwrap_or_default();
+                        let (reconciled, mut errs) = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &existing)?;
+                        let discovered = match discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins")) {
+                            Ok(p) => Some(p),
+                            Err(e) => { errs.push(format!("probe compile/describe error: {e}")); None }
+                        };
+                        if errs.is_empty() {
+                            reconciled.save(self.config.ledger_path())?;
+                            cached_probes = discovered;
+                            final_summary = summary;
+                            ("OK: Probes compiled and LivingLedger validated.".into(), true)
+                        } else {
+                            on_event(SpecifierEvent::ValidationFailed { errors: errs.clone() });
+                            if step == max_steps { reconciled.save(self.config.ledger_path())?; final_summary = summary; ("Max steps reached.".into(), true) }
+                            else {
+                                (format!(
+                                    "LEDGER VALIDATION FAILED — fix these Probe metadata/build errors before calling done:\n- {}\nRequired header per block: `//! @id: <slug>`, `//! @summary: <5-300 chars>`, `//! @rationale: <3-500 chars>`, `//! @context: <3-500 chars>`, `//! @stake: <1-10>`.",
+                                    errs.join("\n- ")
+                                ), false)
+                            }
+                        }
+                    }
+                };
+                self.meter.context_tokens = self.transcript.estimated_tokens();
+                self.transcript.push(ChatMessage::tool(&call.id, &call.function.name, format!("{feedback}\n{}", self.meter.format())))?;
+                if finished { break 'outer; }
+            }
         }
 
         let probes = match cached_probes {
@@ -167,16 +185,26 @@ impl SpecifierSession {
     }
 }
 
-pub struct Specifier {
-    specifier_model: String,
-    llm: Arc<dyn LlmClient>,
-    active_probes: Mutex<Vec<ProbeSpec>>,
+fn normalize_specifier_calls(reply: &ChatResponse, step: usize) -> (ChatMessage, Vec<ToolCall>) {
+    if !reply.tool_calls.is_empty() { return (reply.to_assistant_message(), reply.tool_calls.clone()); }
+    if let Ok(val) = extract_json_value(&reply.content) && let Some(act) = val.get("action").and_then(|v| v.as_str()) {
+        let tc = ToolCall::function(format!("spec_{step}"), act, val.to_string());
+        return (ChatMessage::assistant_tool_calls(None, vec![tc.clone()]), vec![tc]);
+    }
+    (ChatMessage::assistant(&reply.content), Vec::new())
 }
+
+fn decode_specifier_action(call: &ToolCall) -> Result<SpecifierAction> {
+    let mut val = extract_json_value(&call.function.arguments)?;
+    if let Some(obj) = val.as_object_mut() { obj.entry("action").or_insert_with(|| serde_json::Value::String(call.function.name.clone())); }
+    Ok(serde_json::from_value(val)?)
+}
+
+pub struct Specifier { specifier_model: String, llm: Arc<dyn LlmClient>, active_probes: Mutex<Vec<ProbeSpec>> }
 
 impl Specifier {
     pub fn new(specifier_model: impl Into<String>, llm: Arc<dyn LlmClient>) -> Result<Self> {
-        let model = specifier_model.into();
-        validate_model_id(&model)?;
+        let model = specifier_model.into(); validate_model_id(&model)?;
         Ok(Self { specifier_model: model, llm, active_probes: Mutex::new(Vec::new()) })
     }
     pub async fn set_probes(&self, probes: Vec<ProbeSpec>) { *self.active_probes.lock().await = probes; }
@@ -197,12 +225,11 @@ impl SpecifierAdjudicator for Specifier {
         let probe = self.active_probes.lock().await.iter().find(|p| p.name == appeal.probe_name).cloned().unwrap_or(ProbeSpec {
             name: appeal.probe_name.clone(), adapter_cmd: Vec::new(), resource_version: "v1".into(), requests: Vec::new(), probe_binary: None, probe_source_hash: None,
         });
-        let prompt = specifier_adjudicate_prompt(appeal, &probe);
-        let resp = self.llm.chat(&self.specifier_model, &[ChatMessage::user(prompt.clone())], Some(1536)).await?;
-        let val = match extract_json_value(&resp.content) {
-            Ok(v) => v,
-            Err(_) => extract_json_value(&self.llm.chat(&self.specifier_model, &[ChatMessage::user(format!("{prompt}\nOutput ONLY valid JSON."))], Some(1536)).await?.content)?,
-        };
+        let tools = specifier_adjudicate_tools();
+        let msgs = [ChatMessage::user(specifier_adjudicate_prompt(appeal, &probe))];
+        let resp = self.llm.chat(ChatRequest::new(&self.specifier_model, &msgs).with_tools(&tools, ToolChoice::Named("adjudicate_appeal".into())).with_max_tokens(1536)).await?;
+        let raw = resp.tool_calls.first().map(|c| c.function.arguments.as_str()).unwrap_or(&resp.content);
+        let val = extract_json_value(raw).context("extract Specifier adjudication JSON")?;
         Ok(match serde_json::from_value::<SpecifierVerdictJson>(val).context("parse Specifier adjudication JSON")? {
             SpecifierVerdictJson::ProbeFixed { updated_spec_code, explanation, updated_check } => AppealResolution::ProbeFixed { updated_spec_code, explanation, updated_check },
             SpecifierVerdictJson::EscalateToUser { question, contradiction } => AppealResolution::EscalateToUser { question, contradiction },
@@ -211,8 +238,8 @@ impl SpecifierAdjudicator for Specifier {
     }
     async fn elaborate(&self, req: &ElaborationRequest) -> Result<ElaborationResponse> {
         validate_model_id(&self.specifier_model)?;
-        let prompt = format!("Clarify Probe '{}/{}' concisely:\n{}", req.probe_name, req.request_id, req.question);
-        let resp = self.llm.chat(&self.specifier_model, &[ChatMessage::user(prompt)], Some(1024)).await?;
+        let msgs = [ChatMessage::user(format!("Clarify Probe '{}/{}' concisely:\n{}", req.probe_name, req.request_id, req.question))];
+        let resp = self.llm.chat(ChatRequest::new(&self.specifier_model, &msgs).with_max_tokens(1024)).await?;
         Ok(ElaborationResponse { clarification: resp.content.trim().to_string() })
     }
 }

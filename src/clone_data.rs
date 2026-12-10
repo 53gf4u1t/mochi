@@ -29,7 +29,7 @@ pub fn format_causal_answer(thinking: &str, final_answer: &str) -> String {
     format!("<think>\n{thought}\n</think>\n{}", final_answer.trim())
 }
 
-fn format_question_with_options(question: &str, options: &[String]) -> String {
+pub fn format_question_with_options(question: &str, options: &[String]) -> String {
     if options.is_empty() {
         return question.to_string();
     }

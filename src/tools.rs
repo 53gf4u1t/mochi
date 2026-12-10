@@ -1,0 +1,150 @@
+use crate::openai_types::ToolDefinition;
+use serde_json::json;
+
+pub fn orchestrator_tools() -> Vec<ToolDefinition> {
+    vec![ToolDefinition::function(
+        "ask_question",
+        "Ask ONE clarifying question with recommended options and a reasoning note_prompt. Even calls query the User Clone; odd calls go to the real User.",
+        json!({
+            "type": "object",
+            "properties": {
+                "question": { "type": "string", "description": "One clear, jargon-free question phrased naturally for the user." },
+                "options": { "type": "array", "items": { "type": "string" }, "description": "Recommended options (custom user answer is always enabled)." },
+                "multi_select": { "type": "boolean", "description": "True for checkboxes, false for single-choice." },
+                "note_prompt": { "type": "string", "description": "Short prompt asking WHY / the taste, trade-off reasoning, or design judgment behind their choice for <think> (never assume the user is the sole end-user)." }
+            },
+            "required": ["question", "options", "multi_select", "note_prompt"],
+            "additionalProperties": false
+        }),
+    )]
+}
+
+fn bash_tool() -> ToolDefinition {
+    ToolDefinition::function(
+        "bash",
+        "Execute a sandboxed bash command inside the workspace with a self-chosen timeout in seconds.",
+        json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string", "description": "Shell command to run." },
+                "timeout_sec": { "type": "integer", "minimum": 1, "description": "Timeout in seconds." }
+            },
+            "required": ["command", "timeout_sec"],
+            "additionalProperties": false
+        }),
+    )
+}
+
+fn bash_batch_tool() -> ToolDefinition {
+    ToolDefinition::function(
+        "bash_batch",
+        "Execute up to 4 independent sandboxed bash commands in parallel.",
+        json!({
+            "type": "object",
+            "properties": {
+                "commands": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "command": { "type": "string" },
+                            "timeout_sec": { "type": "integer", "minimum": 1 }
+                        },
+                        "required": ["command", "timeout_sec"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["commands"],
+            "additionalProperties": false
+        }),
+    )
+}
+
+fn done_tool(description: &str) -> ToolDefinition {
+    ToolDefinition::function(
+        "done",
+        description,
+        json!({
+            "type": "object",
+            "properties": {
+                "summary": { "type": "string", "description": "Concise summary of completed work." }
+            },
+            "required": ["summary"],
+            "additionalProperties": false
+        }),
+    )
+}
+
+pub fn specifier_tools() -> Vec<ToolDefinition> {
+    vec![
+        bash_tool(),
+        bash_batch_tool(),
+        done_tool("Finish this Specifier turn once all Rust Probes compile and pass strict metadata validation."),
+    ]
+}
+
+pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
+    vec![ToolDefinition::function(
+        "adjudicate_appeal",
+        "Submit adjudication verdict for an Executor Appeal.",
+        json!({
+            "type": "object",
+            "properties": {
+                "resolution": { "type": "string", "enum": ["probe_fixed", "escalate_to_user", "rejected_by_specifier"] },
+                "updated_spec_code": { "type": "string" },
+                "explanation": { "type": "string" },
+                "updated_check": { "type": ["object", "null"] },
+                "question": { "type": "string" },
+                "contradiction": { "type": "string" },
+                "guidance": { "type": "string" }
+            },
+            "required": ["resolution"],
+            "additionalProperties": false
+        }),
+    )]
+}
+
+pub fn executor_tools() -> Vec<ToolDefinition> {
+    vec![
+        bash_tool(),
+        bash_batch_tool(),
+        ToolDefinition::function(
+            "run_probes",
+            "Execute all read-only Probes against your Adapter(s) and return pass/fail results.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        ),
+        ToolDefinition::function(
+            "demand_elaboration",
+            "Ask Specifier to clarify an ambiguous Probe request.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "probe_name": { "type": "string" },
+                    "request_id": { "type": "string" },
+                    "question": { "type": "string" }
+                },
+                "required": ["probe_name", "request_id", "question"],
+                "additionalProperties": false
+            }),
+        ),
+        ToolDefinition::function(
+            "submit_appeal",
+            "Submit a logical Appeal to Specifier ONLY when a Probe is flawed/contradictory (is_executor_fault must be false).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "probe_name": { "type": "string" },
+                    "request_id": { "type": "string" },
+                    "is_executor_fault": { "type": "boolean" },
+                    "flaw_description": { "type": "string" },
+                    "tried_and_failed": { "type": "array", "items": { "type": "string" } },
+                    "logical_proof": { "type": "string" }
+                },
+                "required": ["probe_name", "request_id", "is_executor_fault", "flaw_description", "tried_and_failed", "logical_proof"],
+                "additionalProperties": false
+            }),
+        ),
+        done_tool("Finish execution after all Probes pass."),
+    ]
+}

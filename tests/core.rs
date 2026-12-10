@@ -11,7 +11,7 @@ use mochi::clone_data::{dataset_breakdown, record_contradiction_resolution, reco
 use mochi::config::{DEFAULT_CLONE_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, MochiConfig, UserSettings, load_persona, mask_api_key, save_persona, validate_model_id};
 use mochi::embedder::Embedder;
 use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
-use mochi::llm::{ChatMessage, LlmClient, MockLlmClient, OpenRouterClient, ResourceMeter};
+use mochi::llm::{ChatMessage, ChatRequest, LlmClient, MockLlmClient, ModelCaps, OpenRouterClient, ResourceMeter, Role, ToolCall};
 use mochi::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
 use mochi::probe::{DeterministicRule, eval_deterministic};
 use mochi::prompts::{executor_system_prompt, extract_json_value, orchestrator_system_prompt, strip_think_tags};
@@ -71,16 +71,21 @@ fn config_global_user_store_and_workspace_isolation() -> Result<()> {
 #[tokio::test]
 async fn llm_resource_meter_tracks_cost_and_client_accepts_paid_models() -> Result<()> {
     let mock = MockLlmClient::new([r#"{"ok":true}"#]);
-    let resp = mock.chat("anthropic/claude-sonnet-4", &[ChatMessage::user("hi")], Some(32)).await?;
+    let msgs = [ChatMessage::user("hi")];
+    let resp = mock.chat(ChatRequest::new("anthropic/claude-sonnet-4", &msgs).with_max_tokens(32).with_session_id("sess-1")).await?;
     assert_eq!(resp.model, "anthropic/claude-sonnet-4");
     assert_eq!(mock.recorded_calls().len(), 1);
-    assert!(mochi::llm::needs_explicit_cache_control("anthropic/claude-sonnet-4"));
-    assert!(!mochi::llm::needs_explicit_cache_control("openai/gpt-4.1"));
-    assert!(!mochi::llm::needs_explicit_cache_control("nvidia/nemotron-3-ultra-550b-a55b:free"));
+    assert_eq!(mock.recorded_calls()[0].session_id.as_deref(), Some("sess-1"));
 
     let client = OpenRouterClient::new("");
-    let err = client.chat("openai/gpt-4.1", &[ChatMessage::user("hi")], Some(8)).await.unwrap_err();
+    let err = client.chat(ChatRequest::new("openai/gpt-4.1", &msgs).with_max_tokens(8)).await.unwrap_err();
     assert!(err.to_string().contains("OPENROUTER_API_KEY is empty"));
+    // Dynamic prompt-cache detection from OpenRouter model caps (all providers, not hardcoded to one!)
+    let explicit_caps = ModelCaps { context_length: 200_000, supports_cache_write: true, supports_cache_read: true, supports_tools: true };
+    let implicit_caps = ModelCaps { context_length: 1_000_000, supports_cache_write: false, supports_cache_read: true, supports_tools: true };
+    assert!(client.should_send_cache_control("google/gemini-2.5-pro", Some(explicit_caps)));
+    assert!(client.should_send_cache_control("qwen/qwen3-coder", Some(explicit_caps)));
+    assert!(!client.should_send_cache_control("deepseek/deepseek-chat", Some(implicit_caps)));
 
     let mut meter = ResourceMeter::new(20, 1_000_000);
     meter.turn = 2;
@@ -157,9 +162,9 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let llm = Arc::new(MockLlmClient::new([
-        r#"{"tool":"ask_question","question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"note_prompt":"Why does Notion slow you down?"}"#,
-        r#"{"tool":"ask_question","question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"note_prompt":"Why does this layout fit you?"}"#,
-        r#"{"tool":"ask_question","question":"How should missed days feel visually?","options":["Subtle gray dot","Rolling consistency %"],"multi_select":false,"note_prompt":"Why does that keep you motivated?"}"#,
+        ToolCall::function("call_0", "ask_question", r#"{"question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"note_prompt":"Why does Notion slow you down?"}"#),
+        ToolCall::function("call_1", "ask_question", r#"{"question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"note_prompt":"Why does this layout feel better to you?"}"#),
+        ToolCall::function("call_2", "ask_question", r#"{"question":"How should missed days feel visually?","options":["Subtle gray dot","Rolling consistency %"],"multi_select":false,"note_prompt":"Why does that feel better to you?"}"#),
     ]));
     let clone = Arc::new(RecordingClone { seen_prompts: Mutex::new(Vec::new()) });
     let mut orch = Orchestrator::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, Some(clone.clone()), "Habit tracker");
@@ -169,26 +174,37 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     assert!(q.note_prompt.contains("Why"));
     assert!(q.clone_prediction.as_deref().unwrap().contains("Linear"));
     assert_eq!(orch.ask_call_index(), 2);
-    // Single-thread history: [user_msg, even_draft_assistant, clone_tool_output, odd_refined_assistant]
+    // Single-thread OpenAI history: [user_msg, assistant(tool_calls:call_0), tool(call_0:clone), assistant(tool_calls:call_1)]
     assert_eq!(orch.history().len(), 4);
+    assert_eq!(orch.history()[1].role, Role::Assistant);
+    assert_eq!(orch.history()[2].role, Role::Tool);
+    assert_eq!(orch.history()[2].tool_call_id.as_deref(), Some("call_0"));
     assert!(!cfg.ledger_path().exists(), "Orchestrator must NEVER write ledger.json");
-    // Verify Call #2 continues Call #1's exact KV-cache-hot prefix + appended Clone tool output!
+    // Verify Call #2 continues Call #1's exact KV-cache-hot prefix + native OpenAI tool output + sticky session_id!
     {
         let calls = llm.recorded_calls();
         assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].tools.len(), 1);
+        assert_eq!(calls[0].tools[0].function.name, "ask_question");
+        assert!(calls[0].session_id.is_some());
+        assert_eq!(calls[0].session_id, calls[1].session_id);
         let req1 = &calls[0].messages;
         let req2 = &calls[1].messages;
         assert_eq!(req2.len(), req1.len() + 2);
         for (a, b) in req1.iter().zip(req2.iter()) {
-            assert_eq!(a.content, b.content, "Call #2 must preserve Call #1's exact KV prefix");
+            assert_eq!(a, b, "Call #2 must preserve Call #1's exact OpenAI KV prefix");
         }
-        assert!(req2.last().unwrap().content.contains("[AskQuestion#0 -> Clone prediction"));
+        assert_eq!(req2.last().unwrap().role, Role::Tool);
+        assert_eq!(req2.last().unwrap().tool_call_id.as_deref(), Some("call_0"));
+        assert!(req2.last().unwrap().content_str().contains("[AskQuestion#0 -> Clone prediction"));
     }
-    // Step 2: verify Clone received the DRAFTED direct question, NOT the raw initial message!
+    // Step 2: verify Clone received the DRAFTED direct question WITH numbered options (1:1 SFT match)!
     {
         let seen = clone.seen_prompts.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert!(seen[0].contains("What parts of Notion feel cluttered"));
+        assert!(seen[0].contains("[1] Nested databases"));
+        assert!(seen[0].contains("[2] Sidebars"));
     }
 
     let mut store = RagStore::open(cfg.rag_db_path(), BasisEmbedder.dim())?;

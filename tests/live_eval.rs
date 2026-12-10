@@ -67,7 +67,8 @@ async fn live_full_system_eval() -> Result<()> {
     #[async_trait]
     impl CloneBackend for Proxy {
         async fn predict(&self, sys: &str, user: &str) -> Result<String> {
-            Ok(self.llm.chat(DEFAULT_EXECUTOR_MODEL, &[mochi::llm::ChatMessage::system(sys), mochi::llm::ChatMessage::user(user)], Some(1024)).await?.content)
+            let msgs = [mochi::llm::ChatMessage::system(sys), mochi::llm::ChatMessage::user(user)];
+            Ok(self.llm.chat(mochi::llm::ChatRequest::new(DEFAULT_EXECUTOR_MODEL, &msgs).with_max_tokens(1024)).await?.content)
         }
     }
     let dir_d = tempdir()?;

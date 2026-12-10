@@ -1,67 +1,102 @@
 use crate::config::{DEFAULT_OPENROUTER_URL, validate_model_id};
+pub use crate::openai_types::{
+    ChatMessage, ChatRequest, ChatResponse, FunctionCall, FunctionDef, ModelCaps, ResourceMeter,
+    Role, ToolCall, ToolChoice, ToolDefinition,
+};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::OnceCell;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role { System, User, Assistant }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChatMessage { pub role: Role, pub content: String }
-
-impl ChatMessage {
-    pub fn system(content: impl Into<String>) -> Self { Self { role: Role::System, content: content.into() } }
-    pub fn user(content: impl Into<String>) -> Self { Self { role: Role::User, content: content.into() } }
-    pub fn assistant(content: impl Into<String>) -> Self { Self { role: Role::Assistant, content: content.into() } }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatResponse {
-    pub content: String,
-    pub prompt_tokens: u32,
-    pub completion_tokens: u32,
-    pub cost_usd: f64,
-    pub model: String,
-}
 
 #[async_trait]
 pub trait LlmClient: Send + Sync {
-    async fn chat(&self, model: &str, messages: &[ChatMessage], max_tokens: Option<u32>) -> Result<ChatResponse>;
-    async fn model_context_window(&self, _model: &str) -> Option<usize> { None }
+    async fn chat(&self, req: ChatRequest<'_>) -> Result<ChatResponse>;
+    async fn model_caps(&self, _model: &str) -> Option<ModelCaps> { None }
+    async fn model_context_window(&self, model: &str) -> Option<usize> {
+        self.model_caps(model).await.map(|c| c.context_length).filter(|&n| n > 0)
+    }
 }
 
 pub struct OpenRouterClient {
     http: Client,
     api_key: String,
     endpoint: String,
-    model_ctx_cache: OnceCell<HashMap<String, usize>>,
+    caps_cache: OnceCell<HashMap<String, ModelCaps>>,
+    cache_ctrl_unsupported: Mutex<HashSet<String>>,
 }
 
 impl OpenRouterClient {
     pub fn new(api_key: impl Into<String>) -> Self { Self::with_endpoint(api_key, DEFAULT_OPENROUTER_URL) }
     pub fn with_endpoint(api_key: impl Into<String>, endpoint: impl Into<String>) -> Self {
-        Self { http: Client::new(), api_key: api_key.into(), endpoint: endpoint.into(), model_ctx_cache: OnceCell::new() }
+        Self {
+            http: Client::new(), api_key: api_key.into(), endpoint: endpoint.into(),
+            caps_cache: OnceCell::new(), cache_ctrl_unsupported: Mutex::new(HashSet::new()),
+        }
     }
 
     fn models_endpoint(&self) -> String {
-        if let Some(prefix) = self.endpoint.strip_suffix("/chat/completions") {
-            format!("{prefix}/models")
-        } else {
-            "https://openrouter.ai/api/v1/models".into()
+        self.endpoint.strip_suffix("/chat/completions")
+            .map(|p| format!("{p}/models"))
+            .unwrap_or_else(|| "https://openrouter.ai/api/v1/models".into())
+    }
+
+    async fn load_catalog(&self) -> &HashMap<String, ModelCaps> {
+        self.caps_cache.get_or_init(|| async {
+            let mut out = HashMap::new();
+            if let Ok(resp) = self.http.get(self.models_endpoint()).timeout(Duration::from_secs(5)).send().await
+                && resp.status().is_success()
+                && let Ok(parsed) = resp.json::<OpenRouterModelsResp>().await
+            {
+                for m in parsed.data {
+                    let pricing = m.pricing.unwrap_or_default();
+                    let caps = ModelCaps {
+                        context_length: m.context_length.unwrap_or(0),
+                        supports_cache_write: parse_pos_price(pricing.input_cache_write.as_deref()),
+                        supports_cache_read: parse_pos_price(pricing.input_cache_read.as_deref()),
+                        supports_tools: m.supported_parameters.iter().any(|p| p == "tools"),
+                    };
+                    out.insert(m.id, caps);
+                }
+            }
+            out
+        }).await
+    }
+
+    /// Decides whether to send OpenRouter's top-level `cache_control: {"type": "ephemeral"}`
+    /// dynamically from `/api/v1/models` (`pricing.input_cache_write > 0`) for ALL explicit-cache
+    /// models (Anthropic, Qwen, Gemini explicit, Bedrock, etc.), with offline fallback and
+    /// runtime downgrade if an upstream rejects `cache_control`.
+    pub fn should_send_cache_control(&self, model: &str, caps: Option<ModelCaps>) -> bool {
+        if self.cache_ctrl_unsupported.lock().unwrap().contains(model) { return false; }
+        match caps {
+            Some(c) => c.supports_cache_write,
+            None => model.starts_with("anthropic/") || model.starts_with("qwen/"),
         }
     }
+}
+
+fn parse_pos_price(raw: Option<&str>) -> bool {
+    raw.and_then(|s| s.parse::<f64>().ok()).is_some_and(|v| v > 0.0)
 }
 
 #[derive(Deserialize)]
 struct OpenRouterModelsResp { #[serde(default)] data: Vec<OpenRouterModelInfo> }
 #[derive(Deserialize)]
-struct OpenRouterModelInfo { id: String, #[serde(default)] context_length: Option<usize> }
+struct OpenRouterModelInfo {
+    id: String,
+    #[serde(default)] context_length: Option<usize>,
+    #[serde(default)] pricing: Option<OpenRouterPricing>,
+    #[serde(default)] supported_parameters: Vec<String>,
+}
+#[derive(Deserialize, Default)]
+struct OpenRouterPricing {
+    #[serde(default)] input_cache_read: Option<String>,
+    #[serde(default)] input_cache_write: Option<String>,
+}
 
 #[derive(Serialize)]
 struct CacheControl { r#type: &'static str }
@@ -70,15 +105,12 @@ struct CacheControl { r#type: &'static str }
 struct OpenRouterReq<'a> {
     model: &'a str,
     messages: &'a [ChatMessage],
+    #[serde(skip_serializing_if = "Option::is_none")] tools: Option<&'a [ToolDefinition]>,
+    #[serde(skip_serializing_if = "Option::is_none")] tool_choice: Option<&'a ToolChoice>,
     #[serde(skip_serializing_if = "Option::is_none")] max_tokens: Option<u32>,
     temperature: f32,
     #[serde(skip_serializing_if = "Option::is_none")] cache_control: Option<CacheControl>,
-}
-
-/// Anthropic Claude models on OpenRouter require explicit `cache_control`; other providers
-/// (OpenAI, Gemini, DeepSeek, Qwen, Nvidia) perform automatic implicit prefix caching.
-pub fn needs_explicit_cache_control(model: &str) -> bool {
-    model.starts_with("anthropic/")
+    #[serde(skip_serializing_if = "Option::is_none")] prompt_cache_key: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -90,32 +122,46 @@ struct OpenRouterResp {
 #[derive(Deserialize)]
 struct OpenRouterChoice { message: OpenRouterMsg }
 #[derive(Deserialize)]
-struct OpenRouterMsg { #[serde(default)] content: Option<String> }
+struct OpenRouterMsg {
+    #[serde(default)] content: Option<String>,
+    #[serde(default)] tool_calls: Option<Vec<ToolCall>>,
+}
 #[derive(Deserialize, Default)]
 struct OpenRouterUsage {
     #[serde(default)] prompt_tokens: u32,
     #[serde(default)] completion_tokens: u32,
+    #[serde(default)] prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default)] cost: Option<f64>,
 }
+#[derive(Deserialize, Default)]
+struct PromptTokensDetails { #[serde(default)] cached_tokens: u32 }
 
 #[async_trait]
 impl LlmClient for OpenRouterClient {
-    async fn chat(&self, model: &str, messages: &[ChatMessage], max_tokens: Option<u32>) -> Result<ChatResponse> {
-        validate_model_id(model)?;
-        if self.api_key.trim().is_empty() {
-            return Err(anyhow!("OPENROUTER_API_KEY is empty"));
-        }
-        let cache_control = needs_explicit_cache_control(model).then_some(CacheControl { r#type: "ephemeral" });
-        let payload = OpenRouterReq { model, messages, max_tokens, temperature: 0.2, cache_control };
+    async fn chat(&self, req: ChatRequest<'_>) -> Result<ChatResponse> {
+        validate_model_id(req.model)?;
+        if self.api_key.trim().is_empty() { return Err(anyhow!("OPENROUTER_API_KEY is empty")); }
+        let caps = self.model_caps(req.model).await;
+        let mut send_cc = self.should_send_cache_control(req.model, caps);
         let backoffs = [1_u64, 2_u64];
+
         for attempt in 0..=backoffs.len() {
-            let resp = self.http.post(&self.endpoint)
+            let payload = OpenRouterReq {
+                model: req.model,
+                messages: req.messages,
+                tools: (!req.tools.is_empty()).then_some(req.tools),
+                tool_choice: (!req.tools.is_empty()).then_some(req.tool_choice.as_ref()).flatten(),
+                max_tokens: req.max_tokens,
+                temperature: 0.2,
+                cache_control: send_cc.then_some(CacheControl { r#type: "ephemeral" }),
+                prompt_cache_key: req.session_id,
+            };
+            let mut http_req = self.http.post(&self.endpoint)
                 .header("Authorization", format!("Bearer {}", self.api_key))
                 .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi")
-                .header("X-Title", "Mochi")
-                .json(&payload)
-                .send()
-                .await
+                .header("X-Title", "Mochi");
+            if let Some(sid) = req.session_id { http_req = http_req.header("x-session-id", sid); }
+            let resp = http_req.json(&payload).send().await
                 .with_context(|| format!("OpenRouter request to {}", self.endpoint))?;
 
             let status = resp.status();
@@ -125,46 +171,58 @@ impl LlmClient for OpenRouterClient {
             }
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
-                return Err(anyhow!("OpenRouter HTTP {status} for {model}: {body}"));
+                if status.as_u16() == 400 && send_cc && body.to_ascii_lowercase().contains("cache_control") {
+                    self.cache_ctrl_unsupported.lock().unwrap().insert(req.model.to_string());
+                    send_cc = false;
+                    continue;
+                }
+                return Err(anyhow!("OpenRouter HTTP {status} for {}: {body}", req.model));
             }
             let parsed: OpenRouterResp = resp.json().await.context("parse OpenRouter JSON")?;
-            let content = parsed.choices.into_iter().next().and_then(|c| c.message.content).unwrap_or_default();
+            let msg = parsed.choices.into_iter().next().map(|c| c.message);
+            let content = msg.as_ref().and_then(|m| m.content.clone()).unwrap_or_default();
+            let tool_calls = msg.and_then(|m| m.tool_calls).unwrap_or_default();
             let usage = parsed.usage.unwrap_or_default();
+            let cached_tokens = usage.prompt_tokens_details.map(|d| d.cached_tokens).unwrap_or(0);
             return Ok(ChatResponse {
-                content,
-                prompt_tokens: usage.prompt_tokens,
-                completion_tokens: usage.completion_tokens,
-                cost_usd: usage.cost.unwrap_or(0.0),
-                model: parsed.model.unwrap_or_else(|| model.to_string()),
+                content, tool_calls, prompt_tokens: usage.prompt_tokens, cached_tokens,
+                completion_tokens: usage.completion_tokens, cost_usd: usage.cost.unwrap_or(0.0),
+                model: parsed.model.unwrap_or_else(|| req.model.to_string()),
             });
         }
         Err(anyhow!("OpenRouter rate-limited (HTTP 429) after retries"))
     }
 
-    async fn model_context_window(&self, model: &str) -> Option<usize> {
-        let map = self.model_ctx_cache.get_or_init(|| async {
-            let mut out = HashMap::new();
-            if let Ok(resp) = self.http.get(self.models_endpoint()).timeout(Duration::from_secs(5)).send().await
-                && resp.status().is_success()
-                && let Ok(parsed) = resp.json::<OpenRouterModelsResp>().await
-            {
-                for m in parsed.data {
-                    if let Some(ctx) = m.context_length && ctx > 0 { out.insert(m.id, ctx); }
-                }
-            }
-            out
-        }).await;
-        map.get(model).copied()
+    async fn model_caps(&self, model: &str) -> Option<ModelCaps> {
+        self.load_catalog().await.get(model).copied()
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct RecordedCall { pub model: String, pub messages: Vec<ChatMessage>, pub max_tokens: Option<u32> }
+pub struct RecordedCall {
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ToolDefinition>,
+    pub tool_choice: Option<ToolChoice>,
+    pub max_tokens: Option<u32>,
+    pub session_id: Option<String>,
+}
 
-pub struct MockLlmClient { responses: Mutex<VecDeque<String>>, calls: Mutex<Vec<RecordedCall>> }
+#[derive(Debug, Clone)]
+pub enum MockReply {
+    Text(String),
+    ToolCalls(Vec<ToolCall>),
+}
+
+impl From<&str> for MockReply { fn from(s: &str) -> Self { Self::Text(s.to_string()) } }
+impl From<String> for MockReply { fn from(s: String) -> Self { Self::Text(s) } }
+impl From<ToolCall> for MockReply { fn from(tc: ToolCall) -> Self { Self::ToolCalls(vec![tc]) } }
+impl From<Vec<ToolCall>> for MockReply { fn from(tcs: Vec<ToolCall>) -> Self { Self::ToolCalls(tcs) } }
+
+pub struct MockLlmClient { responses: Mutex<VecDeque<MockReply>>, calls: Mutex<Vec<RecordedCall>> }
 
 impl MockLlmClient {
-    pub fn new(responses: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    pub fn new<I, R>(responses: I) -> Self where I: IntoIterator<Item = R>, R: Into<MockReply> {
         Self { responses: Mutex::new(responses.into_iter().map(Into::into).collect()), calls: Mutex::new(Vec::new()) }
     }
     pub fn recorded_calls(&self) -> Vec<RecordedCall> { self.calls.lock().unwrap().clone() }
@@ -172,51 +230,21 @@ impl MockLlmClient {
 
 #[async_trait]
 impl LlmClient for MockLlmClient {
-    async fn chat(&self, model: &str, messages: &[ChatMessage], max_tokens: Option<u32>) -> Result<ChatResponse> {
-        validate_model_id(model)?;
-        self.calls.lock().unwrap().push(RecordedCall { model: model.to_string(), messages: messages.to_vec(), max_tokens });
-        let content = self.responses.lock().unwrap().pop_front().ok_or_else(|| anyhow!("MockLlmClient queue exhausted"))?;
+    async fn chat(&self, req: ChatRequest<'_>) -> Result<ChatResponse> {
+        validate_model_id(req.model)?;
+        self.calls.lock().unwrap().push(RecordedCall {
+            model: req.model.to_string(), messages: req.messages.to_vec(), tools: req.tools.to_vec(),
+            tool_choice: req.tool_choice.clone(), max_tokens: req.max_tokens, session_id: req.session_id.map(str::to_string),
+        });
+        let next = self.responses.lock().unwrap().pop_front().ok_or_else(|| anyhow!("MockLlmClient queue exhausted"))?;
+        let (content, tool_calls) = match next {
+            MockReply::Text(s) => (s, Vec::new()),
+            MockReply::ToolCalls(tcs) => (String::new(), tcs),
+        };
+        let prompt_tokens = req.messages.iter().map(|m| m.estimated_tokens() as u32).sum();
         Ok(ChatResponse {
-            prompt_tokens: messages.iter().map(|m| (m.content.len() / 4) as u32).sum(),
-            completion_tokens: (content.len() / 4) as u32,
-            cost_usd: 0.0, content, model: model.to_string(),
+            prompt_tokens, cached_tokens: 0, completion_tokens: (content.len() / 4) as u32,
+            cost_usd: 0.0, content, tool_calls, model: req.model.to_string(),
         })
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct ResourceMeter {
-    pub turn: usize,
-    pub max_turns: usize,
-    pub context_tokens: usize,
-    pub context_limit: usize,
-    pub cost_usd: f64,
-    started_at: Instant,
-}
-
-impl ResourceMeter {
-    pub fn new(max_turns: usize, context_limit: usize) -> Self {
-        Self { turn: 0, max_turns, context_tokens: 0, context_limit: context_limit.max(1), cost_usd: 0.0, started_at: Instant::now() }
-    }
-    pub fn add_cost(&mut self, usd: f64) {
-        if usd.is_finite() && usd > 0.0 { self.cost_usd += usd; }
-    }
-    pub fn format(&self) -> String {
-        let pct = (self.context_tokens as f64 / self.context_limit as f64) * 100.0;
-        let elapsed = self.started_at.elapsed().as_secs_f64();
-        format!(
-            "[Turn {}/{} | Context {}/{} ({:.1}%) | Cost ${:.4} | Time {:.1}s]",
-            self.turn, self.max_turns, format_commas(self.context_tokens), format_commas(self.context_limit), pct, self.cost_usd, elapsed
-        )
-    }
-}
-
-fn format_commas(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (idx, ch) in s.chars().rev().enumerate() {
-        if idx > 0 && idx % 3 == 0 { out.push(','); }
-        out.push(ch);
-    }
-    out.chars().rev().collect()
 }

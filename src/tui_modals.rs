@@ -41,21 +41,24 @@ pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings, ledger:
     ];
     let msgs = load_history_file(&config.orchestrator_transcript_path());
     for (i, m) in msgs.iter().enumerate() {
-        if matches!(m.role, Role::User) && m.content.starts_with(CLONE_TOOL_PREFIX) { continue; }
-        if matches!(m.role, Role::Assistant)
-            && msgs.get(i + 1).is_some_and(|n| matches!(n.role, Role::User) && n.content.starts_with(CLONE_TOOL_PREFIX))
+        let content = m.content_str();
+        if m.role == Role::Tool && content.starts_with(CLONE_TOOL_PREFIX) { continue; }
+        if m.role == Role::Assistant
+            && msgs.get(i + 1).is_some_and(|n| n.role == Role::Tool && n.content_str().starts_with(CLONE_TOOL_PREFIX))
         {
             continue;
         }
         let (who, text) = match m.role {
-            Role::User => ("User", m.content.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(&m.content).to_string()),
+            Role::User => ("User", content.to_string()),
+            Role::Tool => ("User", content.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(content).to_string()),
             Role::Assistant => {
-                let q = extract_json_value(&m.content).ok()
+                let raw = m.tool_calls.as_ref().and_then(|v| v.first()).map(|c| c.function.arguments.as_str()).unwrap_or(content);
+                let q = extract_json_value(raw).ok()
                     .and_then(|v| v.get("question").and_then(|q| q.as_str()).map(str::to_string))
-                    .unwrap_or_else(|| m.content.clone());
+                    .unwrap_or_else(|| raw.to_string());
                 ("Orch", q)
             }
-            Role::System => ("Sys", m.content.clone()),
+            Role::System => ("Sys", content.to_string()),
         };
         lines.push(format!("{who}: {text}"));
     }

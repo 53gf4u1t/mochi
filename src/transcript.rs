@@ -173,7 +173,7 @@ impl Transcript {
     }
 
     pub fn estimated_tokens(&self) -> usize {
-        self.messages.iter().map(|m| m.content.len().div_ceil(4) + 8).sum()
+        self.messages.iter().map(ChatMessage::estimated_tokens).sum()
     }
 
     pub fn should_compact(&self, context_limit: usize, threshold_ratio: f32) -> bool {
@@ -185,36 +185,25 @@ impl Transcript {
         if !self.should_compact(context_limit, threshold_ratio) {
             return Ok(false);
         }
-        let tail_start = self.messages.len().saturating_sub(4);
-        let latest_probe_idx = self.messages[2..tail_start]
-            .iter()
-            .rposition(|m| m.role == Role::User && m.content.starts_with("Probe '"))
-            .map(|rel| rel + 2);
-
+        // Never leave orphaned `role: "tool"` messages at the start of the retained tail.
+        let mut tail_start = self.messages.len().saturating_sub(4);
+        while tail_start < self.messages.len() && self.messages[tail_start].role == Role::Tool {
+            tail_start += 1;
+        }
         let mut kept = Vec::with_capacity(self.messages.len());
         kept.push(self.original_system.clone());
-        if self.messages.len() > 1 {
-            kept.push(self.messages[1].clone());
-        }
+        if self.messages.len() > 1 { kept.push(self.messages[1].clone()); }
         let mut digest = String::from("[EMERGENCY COMPACTED HISTORY]\n");
-        let mut important_middle = Vec::new();
-        for (idx, m) in self.messages.iter().enumerate().take(tail_start).skip(2) {
-            let is_ruling = m.role == Role::User
-                && (m.content.starts_with("Appeal ") || m.content.starts_with("Specifier "));
-            if Some(idx) == latest_probe_idx || is_ruling {
-                important_middle.push(m.clone());
-            } else {
-                let role = match m.role {
-                    Role::System => "sys",
-                    Role::User => "obs",
-                    Role::Assistant => "act",
-                };
-                let snippet: String = m.content.chars().take(90).collect();
-                digest.push_str(&format!("- {role}: {snippet}\n"));
-            }
+        for m in self.messages.iter().take(tail_start).skip(2) {
+            let role = match m.role { Role::System => "sys", Role::User => "usr", Role::Assistant => "act", Role::Tool => "tool" };
+            let text = if !m.content_str().is_empty() {
+                m.content_str().chars().take(100).collect::<String>()
+            } else if let Some(tcs) = &m.tool_calls {
+                tcs.iter().map(|c| c.function.name.as_str()).collect::<Vec<_>>().join(",")
+            } else { String::new() };
+            digest.push_str(&format!("- {role}: {text}\n"));
         }
         kept.push(ChatMessage::user(digest));
-        kept.extend(important_middle);
         kept.extend(self.messages[tail_start..].iter().cloned());
         self.messages = kept;
         self.compactions += 1;

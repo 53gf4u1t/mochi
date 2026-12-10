@@ -167,8 +167,9 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
     assert!(events.iter().any(|e| matches!(e, ExecutorEvent::CircuitTripped { streak: 3, .. })));
     assert!(events.iter().any(|e| matches!(e, ExecutorEvent::SelfPruned { .. })));
     for call in llm.recorded_calls().iter().skip(1) {
-        let last_user = call.messages.last().unwrap().content.as_str();
-        assert!(last_user.contains("[Turn ") && last_user.contains("Cost $0.0000"));
+        let last_msg = call.messages.last().unwrap();
+        assert_eq!(last_msg.role, mochi::llm::Role::Tool);
+        assert!(last_msg.content_str().contains("[Turn ") && last_msg.content_str().contains("Cost $0.0000"));
     }
     Ok(())
 }
@@ -234,7 +235,8 @@ fn main() {
     assert!(events.iter().any(|e| matches!(e, SpecifierEvent::ValidationFailed { errors } if !errors.is_empty())));
     assert!(events.iter().any(|e| matches!(e, SpecifierEvent::SelfPruned { .. })));
     // Verify Specifier actually received the Ledger validation diagnostics in its transcript!
-    assert!(mock.recorded_calls()[2].messages.last().unwrap().content.contains("LEDGER VALIDATION FAILED"));
+    assert_eq!(mock.recorded_calls()[2].messages.last().unwrap().role, mochi::llm::Role::Tool);
+    assert!(mock.recorded_calls()[2].messages.last().unwrap().content_str().contains("LEDGER VALIDATION FAILED"));
     // Programmatic LivingLedger reconciliation from smoke_rs_probe.rs metadata comments
     let ledger = mochi::ledger::LivingLedger::load(cfg.ledger_path())?;
     assert_eq!(ledger.requirements.len(), 1);

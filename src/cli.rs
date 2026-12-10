@@ -4,7 +4,7 @@ use crate::clone_data::{dataset_breakdown, record_contradiction_resolution};
 use crate::config::{MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona};
 use crate::embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, default_model_cache_dir};
 use crate::executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome};
-use crate::llm::{ChatMessage, LlmClient, OpenRouterClient};
+use crate::llm::{ChatMessage, ChatRequest, LlmClient, OpenRouterClient};
 use crate::probe::{CheckKind, SubjectiveEvaluator};
 use crate::probe_runner::ProbeRunner;
 use crate::rag::RagStore;
@@ -217,8 +217,9 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
     let Some(api_key) = settings.resolve_api_key() else { println!("No OpenRouter API key configured; skipping live smoke call."); return Ok(()); };
     let client = OpenRouterClient::with_endpoint(api_key, &cfg.openrouter_url);
     for (role, model) in [("Orchestrator/Specifier", cfg.orchestrator_model.as_str()), ("Executor", cfg.executor_model.as_str())] {
-        let resp = client.chat(model, &[ChatMessage::user("Reply with OK")], Some(128)).await?;
-        println!("[{role}] model={} tok={}/{} cost=${:.5} reply={}", resp.model, resp.prompt_tokens, resp.completion_tokens, resp.cost_usd, resp.content.trim());
+        let msgs = [ChatMessage::user("Reply with OK")];
+        let resp = client.chat(ChatRequest::new(model, &msgs).with_max_tokens(128)).await?;
+        println!("[{role}] model={} tok={}/{} cached={} cost=${:.5} reply={}", resp.model, resp.prompt_tokens, resp.completion_tokens, resp.cached_tokens, resp.cost_usd, resp.content.trim());
     }
     Ok(())
 }
