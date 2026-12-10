@@ -2,6 +2,7 @@ use crate::config::{MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, mask_api_k
 use crate::ledger::LivingLedger;
 use crate::llm::Role;
 use crate::orchestrator::load_history_file;
+use crate::setup::{SetupReadiness, check_readiness, resources_dir};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -13,7 +14,9 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub struct SetupWizardState {
     pub active: bool, pub api_key_input: String, pub status_msg: String,
-    pub config_path: PathBuf, pub orchestrator_model: String, pub executor_model: String,
+    pub config_path: PathBuf, pub data_dir: PathBuf,
+    pub orchestrator_model: String, pub executor_model: String,
+    pub readiness: SetupReadiness, pub bootstrapping: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -43,23 +46,46 @@ pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings, ledger:
     lines
 }
 
-pub fn handle_wizard_key(wizard: &mut SetupWizardState, chat_history: &mut Vec<String>, code: KeyCode) {
+pub fn handle_wizard_key(wizard: &mut SetupWizardState, chat_history: &mut Vec<String>, code: KeyCode) -> bool {
+    if wizard.bootstrapping {
+        if code == KeyCode::Esc { wizard.active = false; }
+        return false;
+    }
     match code {
         KeyCode::Esc => wizard.active = false,
         KeyCode::Backspace => { wizard.api_key_input.pop(); }
         KeyCode::Char(c) => wizard.api_key_input.push(c),
         KeyCode::Enter => {
-            let key = wizard.api_key_input.trim().to_string();
-            if key.is_empty() { wizard.status_msg = "Key cannot be empty (Esc for offline)".into(); return; }
             let mut settings = UserSettings::load_from(&wizard.config_path).unwrap_or_default();
-            settings.openrouter_api_key = Some(key.clone());
-            match settings.save_to(&wizard.config_path) {
-                Ok(()) => { chat_history.push(format!("Saved OpenRouter config ({}) 0600.", mask_api_key(&key))); wizard.api_key_input.clear(); wizard.active = false; }
-                Err(e) => wizard.status_msg = format!("Save failed: {e}"),
+            let typed = wizard.api_key_input.trim().to_string();
+            if !typed.is_empty() {
+                settings.openrouter_api_key = Some(typed.clone());
+                match settings.save_to(&wizard.config_path) {
+                    Ok(()) => {
+                        chat_history.push(format!("Saved OpenRouter config ({}) 0600.", mask_api_key(&typed)));
+                        wizard.api_key_input.clear();
+                    }
+                    Err(e) => { wizard.status_msg = format!("Save failed: {e}"); return false; }
+                }
+            } else if !wizard.config_path.is_file() && settings.resolve_api_key().is_some() {
+                let _ = settings.save_to(&wizard.config_path);
             }
+            wizard.readiness = check_readiness(&wizard.config_path, &wizard.data_dir, &settings);
+            if !wizard.readiness.api_key_set {
+                wizard.status_msg = "OpenRouter API key required (type key + Enter, or Esc for offline)".into();
+                return false;
+            }
+            if wizard.readiness.is_complete() {
+                wizard.active = false;
+                return false;
+            }
+            wizard.bootstrapping = true;
+            wizard.status_msg = "Bootstrapping Clone runtime & RAG embedding model into resources/...".into();
+            return true;
         }
         _ => {}
     }
+    false
 }
 
 pub fn handle_persona_key(editor: &mut PersonaEditorState, chat_history: &mut Vec<String>, code: KeyCode, modifiers: KeyModifiers) {
@@ -87,18 +113,25 @@ pub fn centered_rect(px: u16, py: u16, r: Rect) -> Rect {
 }
 
 pub fn render_setup_wizard(frame: &mut Frame<'_>, wizard: &SetupWizardState) {
-    let area = centered_rect(72, 48, frame.area());
+    let area = centered_rect(76, 62, frame.area());
     frame.render_widget(Clear, area);
     let masked = "*".repeat(wizard.api_key_input.len());
-    let text = vec![
-        Line::from(Span::styled("Provider: OpenRouter (any model ID supported; customize via `mochi config set`)", Style::default().add_modifier(Modifier::BOLD))),
-        Line::from(format!("Orch/Spec: {}", wizard.orchestrator_model)),
-        Line::from(format!("Executor:  {}", wizard.executor_model)),
-        Line::from(""), Line::from(format!("API Key: {masked}_")),
-        Line::from(format!("Config:  {}", wizard.config_path.display())),
-        Line::from(""), Line::from(Span::styled(wizard.status_msg.as_str(), Style::default().fg(Color::Yellow))),
-        Line::from("Enter: save (0600) | Esc: skip (offline mode)"),
+    let mut text = vec![
+        Line::from(Span::styled("Mochi Setup — Mandatory Readiness Checklist", Style::default().add_modifier(Modifier::BOLD))),
+        Line::from(format!("Config:    {}", wizard.config_path.display())),
+        Line::from(format!("Resources: {}", resources_dir(&wizard.data_dir).display())),
+        Line::from(format!("Models:    Orch={} | Exec={}", wizard.orchestrator_model, wizard.executor_model)),
+        Line::from(""),
     ];
+    for item in wizard.readiness.checklist_lines() {
+        let color = if item.starts_with("[x]") { Color::Green } else { Color::Yellow };
+        text.push(Line::from(Span::styled(format!("  {item}"), Style::default().fg(color))));
+    }
+    text.push(Line::from(""));
+    text.push(Line::from(format!("OpenRouter API Key (leave empty to keep existing): {masked}_")));
+    text.push(Line::from(""));
+    text.push(Line::from(Span::styled(wizard.status_msg.as_str(), Style::default().fg(Color::Yellow))));
+    text.push(Line::from("Enter: save & install missing resources | Esc: skip (offline mode)"));
     frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false })
         .block(Block::default().title(" Mochi Setup Wizard ").borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan))), area);
 }

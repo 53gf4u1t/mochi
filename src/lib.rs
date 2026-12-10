@@ -20,6 +20,7 @@ pub mod sandbox_procage;
 pub mod session;
 pub mod session_cli;
 pub mod session_conv;
+pub mod setup;
 pub mod shell;
 pub mod specifier;
 pub mod transcript;

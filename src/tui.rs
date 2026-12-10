@@ -8,6 +8,7 @@ use crate::orchestrator::Orchestrator;
 use crate::sandbox::{PermissionApprover, PermissionDecision, PermissionRequest};
 use crate::session::SessionStore;
 use crate::session_cli::handle_tui_chat_action;
+use crate::setup::bootstrap_resources;
 use crate::specifier::Specifier;
 use crate::tui_modals::{render_permission_modal, render_persona_editor, render_setup_wizard};
 use crate::tui_state::{AppState, PaneFocus, PendingEscalation, PendingPermissionView, UiCommand, UiUpdate};
@@ -145,6 +146,21 @@ fn spawn_ui_command(
 ) {
     tokio::spawn(async move {
         let settings = UserSettings::load_from(&config_path).unwrap_or_default();
+        if let UiCommand::RunSetupBootstrap = cmd {
+            let data_dir = UserSettings::data_dir();
+            let tx_c = tx.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                bootstrap_resources(&config_path, &data_dir, &settings, false, &mut |msg| {
+                    let _ = tx_c.send(UiUpdate::SetupProgress(msg.to_string()));
+                })
+            }).await;
+            match res {
+                Ok(Ok(r)) => { let _ = tx.send(UiUpdate::SetupFinished(r)); }
+                Ok(Err(e)) => { let _ = tx.send(UiUpdate::SetupProgress(format!("Bootstrap failed: {e}"))); }
+                Err(e) => { let _ = tx.send(UiUpdate::SetupProgress(format!("Bootstrap task panicked: {e}"))); }
+            }
+            return;
+        }
         if let UiCommand::ManageChat(act) = cmd {
             match handle_tui_chat_action(act, &config, &settings) {
                 Ok(upd) => { let _ = tx.send(upd); }
@@ -221,7 +237,7 @@ fn spawn_ui_command(
                     Err(e) => { let _ = tx.send(UiUpdate::WorkerError(e.to_string())); }
                 }
             }
-            UiCommand::ManageChat(_) | UiCommand::ReplyPermission(_) => {}
+            UiCommand::ManageChat(_) | UiCommand::ReplyPermission(_) | UiCommand::RunSetupBootstrap => {}
         }
     });
 }

@@ -13,6 +13,7 @@ mochi/
 │   ├── session.rs        # Project metadata, scratchpad/asset paths & atomic store
 │   ├── session_conv.rs   # Conversation & sub-conversation CRUD & cascade delete
 │   ├── session_cli.rs    # `mochi chat` / `mochi project` CLI & TUI slash-command bridge
+│   ├── setup.rs          # Mandatory readiness checks, embedded Clone runtime & unified setup wizard
 │   ├── prompts.rs        # System prompts & structured JSON extraction
 │   ├── orchestrator.rs   # Clarifying loop, Clone prediction & refinement, LivingLedger updates
 │   ├── specifier.rs      # Freehand Specifier, Rust Probe creation & Appeal adjudication

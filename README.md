@@ -26,18 +26,23 @@
    - Independent Probes dispatch parallel Freehand Executors inside isolated **`git worktree`s**, building deliverables and 1-to-1 `stdio` **Adapters** (`request`, intermediate `cleanup`, mandatory `finalize`) with `blake3` caching before cleanly merging branches back and persisting per-thread transcripts in `subconversations/executors/<probe>.jsonl`.
    - After repeated consecutive failures on a Probe request, the Circuit Breaker stops brute-force retries and accepts a logical **Appeal** (`ProbeFixed`, `EscalateToUser`, or `RejectedBySpecifier`).
 
-## Quickstart
-
-Requires **Rust 1.99+** (edition 2024), an [OpenRouter](https://openrouter.ai/) API key, and [`uv`](https://docs.astral.sh/uv/) for your local Clone runtime (`clone/`). Any OpenRouter model ID is supported (free defaults are pre-configured).
+## Quickstart (One-Command Install)
 
 ```bash
-# Build release binary
-cargo build --release
+# Installs Rust/uv if needed, builds mochi (self-contained), and launches the unified setup wizard
+curl -fsSL https://raw.githubusercontent.com/53gf4u1t/mochi/main/install.sh | sh
+```
 
-# Configure your OpenRouter API key (saved 0600 in OS config dir)
-mochi setup
+Or with Rust 1.99+ and [`uv`](https://docs.astral.sh/uv/) already installed:
 
-# Optionally set any OpenRouter models or local Clone model
+```bash
+cargo install --git https://github.com/53gf4u1t/mochi && mochi setup
+```
+
+`mochi setup` (and the TUI wizard, which auto-opens whenever mandatory config, host tools, Clone `.venv`, or RAG embedding weights are missing) handles everything in one place—saving `config.json` (`0600`), materializing the embedded Clone scripts into `<app_data>/resources/clone/` (`uv sync`), and installing the Qwen3-Embedding model into `<app_data>/resources/models/`. Any OpenRouter model ID is supported (free defaults are pre-configured).
+
+```bash
+# Optionally customize models
 mochi config set --orchestrator-model anthropic/claude-sonnet-4 --clone-model mlx-community/Qwen3.5-2B-OptiQ-4bit
 
 # Launch the 3-pane TUI (Ctrl+N: Note Box, F2: setup, F3: persona, /chats /new /switch /attach /allow /spec /run)
@@ -57,10 +62,9 @@ mochi chat attach ./mockup.png
 mochi chat allow /path/to/shared-docs --project
 mochi chat delete "Auth v2"
 
-# Manage & train your User Clone (Apple Silicon MLX + optiq serve)
+# Manage & train your User Clone (uses bundled <app_data>/resources/clone/)
 mochi clone status
 mochi clone dataset
-(cd clone && uv sync --extra mlx)
 mochi clone train --dry-run
 mochi clone serve
 
@@ -76,6 +80,14 @@ mochi rag query --project habit-tracker --text "Minimalist layout"
 mochi rag stats
 mochi rag compact
 ```
+
+## TODO
+
+Items planned for later (contributions welcome):
+
+- **Prebuilt Releases & `mochi update`:** Add GitHub Actions release builds (macOS arm64/x86_64, Linux) so `install.sh` can fetch prebuilt binaries instead of compiling from source, and implement version checking + self-updating in `mochi update`.
+- **Add Providers & Polish Setup Wizard:** Support additional LLM providers (Anthropic, OpenAI, local OpenAI-compatible/Ollama endpoints) alongside OpenRouter, and polish the TUI/CLI setup wizard with guided step navigation and live validation.
+- **Cross-Platform Local Clone Runtime:** Add non-Apple-Silicon Clone serving/fine-tuning backends (e.g., CUDA / `llama.cpp`) alongside the Apple Silicon MLX (`mlx-optiq` / `mlx-tune`) runtime, plus optional managed background daemon lifecycle.
 
 ## Contributing
 

@@ -1,7 +1,7 @@
 use crate::cache::SpecCache;
 use crate::clone::{CloneJudge, OptiqCloneClient};
 use crate::clone_data::{dataset_breakdown, record_contradiction_resolution};
-use crate::config::{DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona};
+use crate::config::{MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona};
 use crate::embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, default_model_cache_dir};
 use crate::executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome};
 use crate::llm::{ChatMessage, LlmClient, OpenRouterClient};
@@ -11,12 +11,11 @@ use crate::rag::RagStore;
 use crate::rust_probe::load_probe_spec;
 use crate::sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover};
 use crate::session::SessionStore;
+use crate::setup::{check_readiness, ensure_clone_runtime_dir, resources_dir};
 use crate::specifier::{Specifier, SpecifierSession};
 use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_approver};
 use anyhow::{Context, Result};
 use clap::Subcommand;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -70,34 +69,6 @@ pub fn run_persona_cmd(persona_path: &Path, action: Option<PersonaCommands>) -> 
     Ok(())
 }
 
-pub fn run_setup_wizard(cfg_path: &Path) -> Result<()> {
-    println!("Mochi Setup Wizard\n------------------\nProvider: OpenRouter (any model ID supported; customize via `mochi config set`)");
-    println!("  Default Orchestrator/Specifier: {DEFAULT_ORCHESTRATOR_MODEL}\n  Default Executor:               {DEFAULT_EXECUTOR_MODEL}");
-    print!("Enter OpenRouter API key (input hidden, Enter to confirm): ");
-    io::stdout().flush()?;
-    let key = read_secret_line()?;
-    println!();
-    if key.trim().is_empty() { anyhow::bail!("Aborted: empty API key."); }
-    let mut settings = UserSettings::load_from(cfg_path).unwrap_or_default();
-    settings.openrouter_api_key = Some(key.trim().to_string());
-    settings.save_to(cfg_path)?;
-    println!("Saved {} ({}) with 0600 permissions.", cfg_path.display(), mask_api_key(key.trim()));
-    Ok(())
-}
-
-fn read_secret_line() -> Result<String> {
-    if enable_raw_mode().is_err() { let mut b = String::new(); io::stdin().read_line(&mut b)?; return Ok(b); }
-    struct RawGuard;
-    impl Drop for RawGuard { fn drop(&mut self) { let _ = disable_raw_mode(); } }
-    let _g = RawGuard;
-    let mut out = String::new();
-    while let Event::Key(k) = event::read()? {
-        if k.kind != KeyEventKind::Press { continue; }
-        match k.code { KeyCode::Enter => break, KeyCode::Backspace => { out.pop(); } KeyCode::Esc => { out.clear(); break; } KeyCode::Char(c) => out.push(c), _ => {} }
-    }
-    Ok(out)
-}
-
 pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<ConfigCommands>) -> Result<()> {
     match action.unwrap_or(ConfigCommands::Show) {
         ConfigCommands::Path => println!("{}", cfg_path.display()),
@@ -113,9 +84,12 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             println!("Updated {} (Orch={}, Spec={}, Exec={}, Clone={})", cfg_path.display(), next.orchestrator_model, next.specifier_model, next.executor_model, next.clone_model);
         }
         ConfigCommands::Show => {
+            let data_dir = UserSettings::data_dir();
+            let readiness = check_readiness(cfg_path, &data_dir, settings);
+            let setup_str = if readiness.is_complete() { "ready".to_string() } else { format!("incomplete ({})", readiness.missing_items().join(", ")) };
             let masked = settings.resolve_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
-            println!("Config path:  {}\nData dir:     {}\nProvider:     {}\nAPI key:      {masked}\nOrchestrator: {}\nSpecifier:    {}\nExecutor:     {}\nClone model:  {} ({})\nEmbed dim:    {}\nConf thresh:  {:.2}",
-                cfg_path.display(), UserSettings::data_dir().display(), settings.provider, settings.orchestrator_model, settings.specifier_model, settings.executor_model, settings.clone_model, settings.clone_url, settings.embed_dim, settings.confidence_threshold);
+            println!("Config path:  {}\nData dir:     {}\nResources:    {}\nSetup:        {setup_str}\nProvider:     {}\nAPI key:      {masked}\nOrchestrator: {}\nSpecifier:    {}\nExecutor:     {}\nClone model:  {} ({})\nEmbed dim:    {}\nConf thresh:  {:.2}",
+                cfg_path.display(), data_dir.display(), resources_dir(&data_dir).display(), settings.provider, settings.orchestrator_model, settings.specifier_model, settings.executor_model, settings.clone_model, settings.clone_url, settings.embed_dim, settings.confidence_threshold);
         }
     }
     Ok(())
@@ -128,7 +102,7 @@ pub fn run_update_cmd(_check_only: bool) -> Result<()> {
 
 pub fn run_clone_cmd(cfg: &MochiConfig, action: CloneCommands) -> Result<()> {
     let jsonl = cfg.training_jsonl_path();
-    let py_dir = if cfg.workspace_dir.join("clone").exists() { cfg.workspace_dir.join("clone") } else { PathBuf::from("clone") };
+    let py_dir = ensure_clone_runtime_dir(&UserSettings::data_dir())?;
     match action {
         CloneCommands::Status => {
             let bd = dataset_breakdown(&jsonl)?;

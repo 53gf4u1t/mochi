@@ -1,0 +1,203 @@
+use crate::config::{DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, UserSettings, mask_api_key};
+use crate::embedder::{QWEN3_GGUF_FILE, Qwen3Embedder};
+use anyhow::{Context, Result};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const CLONE_PYPROJECT: &str = include_str!("../clone/pyproject.toml");
+const CLONE_SERVE_PY: &str = include_str!("../clone/serve_clone.py");
+const CLONE_TRAIN_PY: &str = include_str!("../clone/train_clone.py");
+
+pub fn resources_dir(data_dir: &Path) -> PathBuf { data_dir.join("resources") }
+pub fn models_dir(data_dir: &Path) -> PathBuf { resources_dir(data_dir).join("models") }
+pub fn clone_runtime_dir(data_dir: &Path) -> PathBuf { resources_dir(data_dir).join("clone") }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetupReadiness {
+    pub config_exists: bool,
+    pub api_key_set: bool,
+    pub provider_valid: bool,
+    pub has_rustc: bool,
+    pub has_git: bool,
+    pub has_uv: bool,
+    pub embedding_model_installed: bool,
+    pub clone_runtime_synced: bool,
+}
+
+impl SetupReadiness {
+    pub fn is_complete(&self) -> bool {
+        self.config_exists
+            && self.api_key_set
+            && self.provider_valid
+            && self.has_rustc
+            && self.has_git
+            && self.has_uv
+            && self.embedding_model_installed
+            && self.clone_runtime_synced
+    }
+
+    pub fn missing_items(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !self.config_exists { out.push("config.json missing"); }
+        if !self.provider_valid { out.push("invalid provider/model config"); }
+        if !self.api_key_set { out.push("OpenRouter API key unset"); }
+        if !self.has_rustc { out.push("rustc not on PATH"); }
+        if !self.has_git { out.push("git not on PATH"); }
+        if !self.has_uv { out.push("uv not on PATH"); }
+        if !self.embedding_model_installed { out.push("RAG embedding model not installed"); }
+        if !self.clone_runtime_synced { out.push("Clone runtime (.venv) not synced"); }
+        out
+    }
+
+    pub fn checklist_lines(&self) -> Vec<String> {
+        let mark = |ok: bool| if ok { "[x]" } else { "[ ]" };
+        vec![
+            format!("{} Config & OpenRouter API key", mark(self.config_exists && self.provider_valid && self.api_key_set)),
+            format!("{} Host tools (rustc={}, git={}, uv={})", mark(self.has_rustc && self.has_git && self.has_uv), mark(self.has_rustc), mark(self.has_git), mark(self.has_uv)),
+            format!("{} RAG embedding model (resources/models/)", mark(self.embedding_model_installed)),
+            format!("{} Local Clone runtime (resources/clone/.venv)", mark(self.clone_runtime_synced)),
+        ]
+    }
+}
+
+pub fn find_in_path(bin: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else { return false; };
+    std::env::split_paths(&paths).any(|dir| {
+        let p = dir.join(bin);
+        p.is_file() || dir.join(format!("{bin}.exe")).is_file()
+    })
+}
+
+fn dir_contains_file(root: &Path, filename: &str, depth: usize) -> bool {
+    if depth == 0 || !root.is_dir() { return false; }
+    let Ok(entries) = fs::read_dir(root) else { return false; };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.file_name().and_then(|s| s.to_str()) == Some(filename) && p.exists() {
+            return true;
+        }
+        if p.is_dir() && dir_contains_file(&p, filename, depth - 1) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn check_readiness(cfg_path: &Path, data_dir: &Path, settings: &UserSettings) -> SetupReadiness {
+    let mdir = models_dir(data_dir);
+    let cdir = clone_runtime_dir(data_dir);
+    let has_model = dir_contains_file(&mdir, QWEN3_GGUF_FILE, 5) && dir_contains_file(&mdir, "tokenizer.json", 5);
+    let clone_ok = cdir.join("pyproject.toml").is_file()
+        && cdir.join("serve_clone.py").is_file()
+        && cdir.join("train_clone.py").is_file()
+        && cdir.join(".venv").is_dir();
+    SetupReadiness {
+        config_exists: cfg_path.is_file(),
+        api_key_set: settings.resolve_api_key().is_some(),
+        provider_valid: settings.validate().is_ok(),
+        has_rustc: find_in_path("rustc"),
+        has_git: find_in_path("git"),
+        has_uv: find_in_path("uv"),
+        embedding_model_installed: has_model,
+        clone_runtime_synced: clone_ok,
+    }
+}
+
+pub fn ensure_clone_runtime_dir(data_dir: &Path) -> Result<PathBuf> {
+    let dir = clone_runtime_dir(data_dir);
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    for (name, content) in [("pyproject.toml", CLONE_PYPROJECT), ("serve_clone.py", CLONE_SERVE_PY), ("train_clone.py", CLONE_TRAIN_PY)] {
+        let p = dir.join(name);
+        let needs_write = fs::read_to_string(&p).map(|cur| cur != content).unwrap_or(true);
+        if needs_write {
+            fs::write(&p, content).with_context(|| format!("write {}", p.display()))?;
+        }
+    }
+    Ok(dir)
+}
+
+pub fn sync_clone_venv(clone_dir: &Path) -> Result<()> {
+    let mut cmd = Command::new("uv");
+    cmd.args(["sync", "--project"]).arg(clone_dir);
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        cmd.args(["--extra", "mlx"]);
+    }
+    let status = cmd.status().context("run `uv sync` for Clone runtime")?;
+    if !status.success() {
+        anyhow::bail!("`uv sync` failed for Clone runtime in {}", clone_dir.display());
+    }
+    Ok(())
+}
+
+pub fn bootstrap_resources(
+    cfg_path: &Path,
+    data_dir: &Path,
+    settings: &UserSettings,
+    skip_downloads: bool,
+    on_step: &mut dyn FnMut(&str),
+) -> Result<SetupReadiness> {
+    on_step("Materializing Clone runtime scripts into app data resources...");
+    let cdir = ensure_clone_runtime_dir(data_dir)?;
+    let r0 = check_readiness(cfg_path, data_dir, settings);
+    if !skip_downloads {
+        if r0.has_uv && !r0.clone_runtime_synced {
+            on_step("Syncing local Clone Python environment via uv...");
+            sync_clone_venv(&cdir)?;
+        }
+        if !r0.embedding_model_installed {
+            on_step("Downloading RAG embedding model (Qwen3-Embedding-0.6B-Q8_0) into resources/models/...");
+            let _ = Qwen3Embedder::try_new(models_dir(data_dir), settings.embed_dim)?;
+        }
+    }
+    Ok(check_readiness(cfg_path, data_dir, settings))
+}
+
+pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool) -> Result<()> {
+    let mut settings = UserSettings::load_from(cfg_path).unwrap_or_default();
+    let initial = check_readiness(cfg_path, data_dir, &settings);
+    println!("Mochi Setup Wizard\n------------------");
+    println!("Config:    {}\nResources: {}", cfg_path.display(), resources_dir(data_dir).display());
+    println!("Defaults:  Orch/Spec={DEFAULT_ORCHESTRATOR_MODEL} | Exec={DEFAULT_EXECUTOR_MODEL}");
+    for line in initial.checklist_lines() { println!("  {line}"); }
+
+    if io::stdin().is_terminal() {
+        let cur = settings.resolve_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
+        print!("\nOpenRouter API key [current: {cur}] (hidden, Enter to keep): ");
+        io::stdout().flush()?;
+        let key = read_secret_line()?;
+        println!();
+        if !key.trim().is_empty() {
+            settings.openrouter_api_key = Some(key.trim().to_string());
+        }
+    }
+    settings.save_to(cfg_path)?;
+    let key_label = settings.resolve_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
+    println!("Saved {} ({key_label}) with 0600 permissions.", cfg_path.display());
+
+    let final_state = bootstrap_resources(cfg_path, data_dir, &settings, skip_downloads, &mut |msg| println!("-> {msg}"))?;
+    println!("\nReadiness:");
+    for line in final_state.checklist_lines() { println!("  {line}"); }
+    if final_state.is_complete() {
+        println!("\nMochi is fully configured. Launch with `mochi`.");
+    } else {
+        println!("\nRemaining items: {}", final_state.missing_items().join(", "));
+    }
+    Ok(())
+}
+
+fn read_secret_line() -> Result<String> {
+    if enable_raw_mode().is_err() { let mut b = String::new(); io::stdin().read_line(&mut b)?; return Ok(b); }
+    struct RawGuard;
+    impl Drop for RawGuard { fn drop(&mut self) { let _ = disable_raw_mode(); } }
+    let _g = RawGuard;
+    let mut out = String::new();
+    while let Event::Key(k) = event::read()? {
+        if k.kind != KeyEventKind::Press { continue; }
+        match k.code { KeyCode::Enter => break, KeyCode::Backspace => { out.pop(); } KeyCode::Esc => { out.clear(); break; } KeyCode::Char(c) => out.push(c), _ => {} }
+    }
+    Ok(out)
+}

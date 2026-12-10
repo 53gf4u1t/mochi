@@ -5,6 +5,7 @@ use crate::llm::ResourceMeter;
 use crate::orchestrator::{ClarifyingQuestion, UserAnswer};
 use crate::probe::ProbeSpec;
 use crate::sandbox::PermissionDecision;
+use crate::setup::{SetupReadiness, check_readiness};
 pub use crate::tui_modals::{
     PendingPermissionView, PersonaEditorState, SetupWizardState, handle_persona_key,
     handle_wizard_key, hydrate_chat_lines,
@@ -37,6 +38,8 @@ pub enum UiUpdate {
     EscalationNeeded(PendingEscalation),
     PermissionNeeded(PendingPermissionView),
     ConversationLoaded { config: Box<MochiConfig>, chat_lines: Vec<String>, ledger: LivingLedger },
+    SetupProgress(String),
+    SetupFinished(SetupReadiness),
     ExecFinished(String),
     WorkerError(String),
 }
@@ -50,6 +53,7 @@ pub enum UiCommand {
     RunExecutor { goal: String, probes: Vec<ProbeSpec> },
     ManageChat(ChatUiAction),
     ReplyPermission(PermissionDecision),
+    RunSetupBootstrap,
 }
 
 #[derive(Debug, Clone)]
@@ -66,9 +70,15 @@ pub struct AppState {
 
 impl AppState {
     pub fn from_config(config: &MochiConfig, settings: &UserSettings, config_path: PathBuf) -> Self {
+        Self::from_config_with_data_dir(config, settings, config_path, UserSettings::data_dir())
+    }
+
+    pub fn from_config_with_data_dir(config: &MochiConfig, settings: &UserSettings, config_path: PathBuf, data_dir: PathBuf) -> Self {
         let ledger = LivingLedger::load(config.ledger_path()).unwrap_or_default();
         let chat_history = hydrate_chat_lines(config, settings, &ledger);
         let short_id = config.conversation_id.as_deref().map(|s| &s[..s.len().min(12)]).unwrap_or("local");
+        let readiness = check_readiness(&config_path, &data_dir, settings);
+        let status_msg = if readiness.is_complete() { "All mandatory components ready.".into() } else { format!("Incomplete setup: {}", readiness.missing_items().join(", ")) };
         Self {
             focus: PaneFocus::Chat, chat_history, input: String::new(), note_input: String::new(), editing_note: false,
             project_label: config.project_name.clone(), conv_label: format!("{} ({short_id})", config.conversation_title),
@@ -76,15 +86,8 @@ impl AppState {
             pending_question: None, pending_escalation: None, pending_permission: None,
             executor_feed: vec!["Idle (bash OS-sandboxed to Project/Data/tmp). Use /spec then /run.".into()],
             meter_line: ResourceMeter::new(config.max_executor_turns, 1_000_000).format(), busy: false, should_quit: false,
-            wizard: SetupWizardState {
-                active: settings.resolve_api_key().is_none(), api_key_input: String::new(),
-                status_msg: "Enter OpenRouter API key (or Esc for offline mode)".into(), config_path,
-                orchestrator_model: config.orchestrator_model.clone(), executor_model: config.executor_model.clone(),
-            },
-            persona_editor: PersonaEditorState {
-                active: false, text: load_persona(&config.persona_path),
-                status_msg: "Edit persona above. Ctrl+S: save | Esc: close".into(), persona_path: config.persona_path.clone(),
-            },
+            wizard: SetupWizardState { active: !readiness.is_complete(), api_key_input: String::new(), status_msg, config_path, data_dir, orchestrator_model: config.orchestrator_model.clone(), executor_model: config.executor_model.clone(), readiness, bootstrapping: false },
+            persona_editor: PersonaEditorState { active: false, text: load_persona(&config.persona_path), status_msg: "Edit persona above. Ctrl+S: save | Esc: close".into(), persona_path: config.persona_path.clone() },
         }
     }
 
@@ -127,6 +130,12 @@ impl AppState {
                 self.chat_history = chat_lines; self.ledger = ledger;
                 self.probes.clear(); self.probe_badges.clear(); self.pending_question = None; self.pending_escalation = None;
             }
+            UiUpdate::SetupProgress(msg) => { self.wizard.status_msg = msg; }
+            UiUpdate::SetupFinished(r) => {
+                self.wizard.bootstrapping = false; self.wizard.readiness = r;
+                if self.wizard.readiness.is_complete() { self.wizard.active = false; self.chat_history.push("Setup complete — all mandatory components ready.".into()); }
+                else { self.wizard.status_msg = format!("Remaining: {}", self.wizard.readiness.missing_items().join(", ")); }
+            }
             UiUpdate::ExecFinished(msg) => { self.busy = false; self.executor_feed.push(msg.clone()); self.chat_history.push(msg); }
             UiUpdate::WorkerError(err) => { self.busy = false; self.chat_history.push(format!("Error: {err}")); }
         }
@@ -136,15 +145,8 @@ impl AppState {
         let line = match event {
             ExecutorEvent::TurnStarted { turn, meter } => { self.meter_line = meter.clone(); format!("Turn {turn} started") }
             ExecutorEvent::BashExecuted { command, exit_code, timed_out } => format!("bash `{command}` -> exit={exit_code:?} timed_out={timed_out}"),
-            ExecutorEvent::ProbeFinished { probe_name, passed, cache_hits } => {
-                let badge = if *passed { "PASS" } else { "FAIL" };
-                self.probe_badges.insert(probe_name.clone(), badge.into());
-                format!("probe `{probe_name}` -> [{badge}] (cache_hits={cache_hits})")
-            }
-            ExecutorEvent::CircuitTripped { probe_name, request_id, streak } => {
-                self.probe_badges.insert(probe_name.clone(), "APPEAL".into());
-                format!("circuit tripped on `{probe_name}/{request_id}` (streak={streak})")
-            }
+            ExecutorEvent::ProbeFinished { probe_name, passed, cache_hits } => { let b = if *passed { "PASS" } else { "FAIL" }; self.probe_badges.insert(probe_name.clone(), b.into()); format!("probe `{probe_name}` -> [{b}] (cache_hits={cache_hits})") }
+            ExecutorEvent::CircuitTripped { probe_name, request_id, streak } => { self.probe_badges.insert(probe_name.clone(), "APPEAL".into()); format!("circuit tripped on `{probe_name}/{request_id}` (streak={streak})") }
             ExecutorEvent::AppealResolved { summary } => format!("appeal: {summary}"),
             ExecutorEvent::SelfPruned { turn, before_tokens, after_tokens, edit_number } => format!("self-pruned #{edit_number} turn {turn}: {before_tokens}->{after_tokens} tok"),
             ExecutorEvent::Compacted { count } => format!("emergency compacted (#{count})"),
@@ -167,7 +169,9 @@ impl AppState {
             if let Some(d) = dec { self.pending_permission = None; return Some(UiCommand::ReplyPermission(d)); }
             return None;
         }
-        if self.wizard.active { handle_wizard_key(&mut self.wizard, &mut self.chat_history, code); return None; }
+        if self.wizard.active {
+            return handle_wizard_key(&mut self.wizard, &mut self.chat_history, code).then_some(UiCommand::RunSetupBootstrap);
+        }
         if self.persona_editor.active { handle_persona_key(&mut self.persona_editor, &mut self.chat_history, code, modifiers); return None; }
         if code == KeyCode::Char('n') && modifiers.contains(KeyModifiers::CONTROL) && self.focus == PaneFocus::Chat {
             self.editing_note = !self.editing_note; return None;

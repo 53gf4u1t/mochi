@@ -225,3 +225,41 @@ fn tui_slash_commands_and_permission_modal_state() -> Result<()> {
     let _ = ClarifyingQuestion { question: "".into(), options: vec![], multi_select: false, allow_custom: true, note_prompt: "".into(), clone_prediction: None };
     Ok(())
 }
+
+#[test]
+fn setup_readiness_embedded_clone_and_tui_wizard_auto_open() -> Result<()> {
+    use mochi::embedder::QWEN3_GGUF_FILE;
+    use mochi::setup::{check_readiness, ensure_clone_runtime_dir, models_dir};
+
+    let dir = tempdir()?;
+    let data_dir = dir.path().join("appdata");
+    let cfg_path = data_dir.join("config.json");
+    let cfg = MochiConfig::for_workspace(dir.path());
+
+    // 1. Key set in memory but config.json, model, and Clone .venv missing -> wizard MUST auto-open
+    let settings = UserSettings { openrouter_api_key: Some("sk-or-v1-test1234567890".into()), ..UserSettings::default() };
+    let r0 = check_readiness(&cfg_path, &data_dir, &settings);
+    assert!(!r0.is_complete());
+    assert!(!r0.config_exists && !r0.embedding_model_installed && !r0.clone_runtime_synced);
+    let ui_incomplete = AppState::from_config_with_data_dir(&cfg, &settings, cfg_path.clone(), data_dir.clone());
+    assert!(ui_incomplete.wizard.active, "wizard must auto-open when resources/config are incomplete");
+
+    // 2. Save config.json, materialize embedded clone scripts + fake .venv, and place model files in resources/models/
+    settings.save_to(&cfg_path)?;
+    let cdir = ensure_clone_runtime_dir(&data_dir)?;
+    assert!(cdir.join("pyproject.toml").is_file() && cdir.join("serve_clone.py").is_file() && cdir.join("train_clone.py").is_file());
+    fs::create_dir_all(cdir.join(".venv"))?;
+    let mdir = models_dir(&data_dir).join("snap");
+    fs::create_dir_all(&mdir)?;
+    fs::write(mdir.join(QWEN3_GGUF_FILE), b"gguf")?;
+    fs::write(mdir.join("tokenizer.json"), b"{}")?;
+
+    let r1 = check_readiness(&cfg_path, &data_dir, &settings);
+    assert!(r1.config_exists && r1.api_key_set && r1.provider_valid && r1.embedding_model_installed && r1.clone_runtime_synced);
+    if r1.has_rustc && r1.has_git && r1.has_uv {
+        assert!(r1.is_complete());
+        let ui_ready = AppState::from_config_with_data_dir(&cfg, &settings, cfg_path, data_dir);
+        assert!(!ui_ready.wizard.active, "wizard should stay closed when fully configured");
+    }
+    Ok(())
+}

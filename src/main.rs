@@ -2,14 +2,14 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mochi::cli::{
     CloneCommands, ConfigCommands, PersonaCommands, RagCommands, run_clone_cmd, run_config_cmd,
-    run_headless_cmd, run_persona_cmd, run_probe_cmd, run_rag_cmd, run_setup_wizard,
-    run_smoke_cmd, run_update_cmd,
+    run_headless_cmd, run_persona_cmd, run_probe_cmd, run_rag_cmd, run_smoke_cmd, run_update_cmd,
 };
 use mochi::config::{MochiConfig, UserSettings};
 use mochi::session::SessionStore;
 use mochi::session_cli::{
     ChatCommands, ProjectCommands, resolve_session_for_run, run_chat_cmd, run_project_cmd,
 };
+use mochi::setup::run_setup_wizard;
 use mochi::tui::run_tui;
 use std::path::PathBuf;
 
@@ -39,8 +39,12 @@ struct Cli {
 enum Commands {
     /// Launch the minimal 3-pane terminal UI (default when invoked bare)
     Tui,
-    /// Interactive setup wizard for OpenRouter API key & settings (saved 0600)
-    Setup,
+    /// Unified setup wizard: OpenRouter API key, Clone Python runtime & RAG embedding model
+    Setup {
+        /// Write config & materialize Clone scripts without downloading models or syncing venv
+        #[arg(long)]
+        skip_downloads: bool,
+    },
     /// Inspect, update, or reset stored user configuration
     Config { #[command(subcommand)] action: Option<ConfigCommands> },
     /// View, guide, or update your global persona.md
@@ -86,7 +90,7 @@ async fn main() -> Result<()> {
             cfg = cfg.with_conversation(&store, &proj, &conv);
             run_tui(cfg, settings, cfg_path).await
         }
-        Commands::Setup => run_setup_wizard(&cfg_path),
+        Commands::Setup { skip_downloads } => run_setup_wizard(&cfg_path, &UserSettings::data_dir(), skip_downloads),
         Commands::Config { action } => run_config_cmd(&cfg_path, &settings, action),
         Commands::Persona { action } => run_persona_cmd(&cfg.persona_path, action),
         Commands::Clone { action } => run_clone_cmd(&cfg, action),
