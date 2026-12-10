@@ -58,7 +58,7 @@ impl ProbeRunner {
             spec.adapter_cmd.clone()
         };
         let (program, args) = adapter_cmd.split_first().ok_or_else(|| {
-            anyhow!("Probe '{}' has no adapter in {} (expected adapters/{}.{{py,sh,js,ts,rb}} or executable)", spec.name, self.workspace.display(), spec.name)
+            anyhow!("Probe '{}' has no adapter in {} (expected adapters/{} or adapters/{}.*)", spec.name, self.workspace.display(), spec.name, spec.name)
         })?;
         let mut child: Child = Command::new(program).args(args).current_dir(&self.workspace)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)

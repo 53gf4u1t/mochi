@@ -126,5 +126,11 @@ for line in sys.stdin:
     let r3 = runner.run(&spec_edited, None).await?;
     assert!(!r3.all_passed());
     assert_eq!(r3.cache_hits, 0);
+
+    // Arbitrary file extension (via shebang) is discovered automatically without any hardcoded extension list!
+    let custom_path = adapters_dir.join("any_ext_probe.myext");
+    fs::write(&custom_path, "#!/usr/bin/env python3\nprint('ok')\n")?;
+    let cmd = mochi::rust_probe::discover_adapter(ws, "any_ext_probe");
+    assert_eq!(cmd, vec!["/usr/bin/env", "python3", &custom_path.display().to_string()]);
     Ok(())
 }

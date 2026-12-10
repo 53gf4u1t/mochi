@@ -88,28 +88,82 @@ pub fn discover_probes_in_dir(probes_dir: &Path, workspace: &Path, cache_bin_dir
 }
 
 pub fn discover_adapter(workspace: &Path, probe_name: &str) -> Vec<String> {
-    let exts = ["py", "sh", "js", "mjs", "ts", "rb"];
-    let mut candidates = Vec::with_capacity(exts.len() * 3 + 3);
-    for ext in exts { candidates.push(workspace.join("adapters").join(format!("{probe_name}.{ext}"))); }
-    candidates.push(workspace.join("adapters").join(probe_name));
-    for ext in exts { candidates.push(workspace.join(format!("adapter_{probe_name}.{ext}"))); }
-    candidates.push(workspace.join(format!("adapter_{probe_name}")));
-    for ext in exts { candidates.push(workspace.join(format!("adapter.{ext}"))); }
-    candidates.push(workspace.join("adapter"));
-
-    for p in candidates {
-        if !p.is_file() { continue; }
-        let s = p.display().to_string();
-        return match p.extension().and_then(|e| e.to_str()) {
-            Some("py") => vec!["python3".into(), "-u".into(), s],
-            Some("sh") => vec!["bash".into(), s],
-            Some("js") | Some("mjs") => vec!["node".into(), s],
-            Some("ts") => ts_runner_cmd(s),
-            Some("rb") => vec!["ruby".into(), s],
-            _ => vec![s],
-        };
+    let exact_dir = workspace.join("adapters");
+    let stem_alt = format!("adapter_{probe_name}");
+    if let Some(p) = find_matching_file(&exact_dir, probe_name)
+        .or_else(|| find_matching_file(workspace, &stem_alt))
+        .or_else(|| find_matching_file(workspace, "adapter"))
+    {
+        return adapter_launch_cmd(&p);
     }
     Vec::new()
+}
+
+fn find_matching_file(dir: &Path, expected_stem: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut matches: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter(|p| {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.starts_with('.') { return false; }
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if matches!(ext, "pyc" | "pyo" | "o" | "obj" | "map" | "tmp" | "bak" | "md" | "txt") { return false; }
+            name == expected_stem || p.file_stem().and_then(|s| s.to_str()) == Some(expected_stem)
+        })
+        .collect();
+    matches.sort();
+    // Prefer an executable file (or exact stem match without extension) over interpreted scripts.
+    if let Some(pos) = matches.iter().position(|p| is_executable(p)) {
+        return Some(matches.swap_remove(pos));
+    }
+    matches.into_iter().next()
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        matches!(path.extension().and_then(|e| e.to_str()), Some("exe" | "bat" | "cmd"))
+    }
+}
+
+fn parse_shebang(path: &Path) -> Option<Vec<String>> {
+    let raw = fs::read(path).ok()?;
+    let first = raw.split(|&b| b == b'\n').next()?;
+    let line = std::str::from_utf8(first).ok()?.trim();
+    let rest = line.strip_prefix("#!")?.trim();
+    let parts: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn adapter_launch_cmd(path: &Path) -> Vec<String> {
+    let s = path.display().to_string();
+    if is_executable(path) {
+        return vec![s];
+    }
+    if let Some(mut cmd) = parse_shebang(path) {
+        cmd.push(s);
+        return cmd;
+    }
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("py") => vec!["python3".into(), "-u".into(), s],
+        Some("sh" | "bash") => vec!["bash".into(), s],
+        Some("zsh") => vec!["zsh".into(), s],
+        Some("js" | "mjs" | "cjs") => vec!["node".into(), s],
+        Some("ts" | "mts") => ts_runner_cmd(s),
+        Some("rb") => vec!["ruby".into(), s],
+        Some("pl") => vec!["perl".into(), s],
+        Some("php") => vec!["php".into(), s],
+        Some("lua") => vec!["lua".into(), s],
+        Some("go") => vec!["go".into(), "run".into(), s],
+        _ => vec![s],
+    }
 }
 
 fn ts_runner_cmd(script: String) -> Vec<String> {

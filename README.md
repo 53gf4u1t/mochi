@@ -9,8 +9,6 @@ Most AI tools rush ahead on your first vague prompt, forget your preferences the
 - **Independent verification:** Separates building from checking. Every requirement is verified against what you actually asked for, and contradictions are surfaced instead of papered over.
 - **Parallel execution while you stay in flow:** Keep steering naturally while work runs isolated behind the scenes — fast, minimal, and sandboxed on your machine.
 
-> **Architecture Blueprint:** [View interactive diagram on Excalidraw →](https://excalidraw.com/#json=OR6cpSVZ8kuSFqVTW2z5V,9g7T27Pf3uqW7LABY5yZ-g)
-
 ## Overview
 
 **Mochi** is a minimal, spec-driven AI agent harness built in **Rust** (inspired by Microsoft Research's Freehand harness) using the OpenAI **Responses API** (`/api/v1/responses`). It separates user alignment (**Orchestrator**), read-only executable verification (**Specifier** + compiled Rust **Probes**), isolated parallel implementation (**Executors** in `git worktree`s + `stdio` **Adapters**), and personal preference learning (continuous background Apple Silicon QLoRA **User Clone** + hybrid **USearch + FTS5** RAG confidence gating).

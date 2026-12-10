@@ -96,7 +96,7 @@ pub fn specifier_system_prompt(
          `//! @summary: <concise requirement, 5-1000 chars>`\n\
          `//! @rationale: <user reasoning / why, 3-1000 chars>`\n\
          `//! @context: <scope / constraints, 3-1000 chars>`\n\
-         `//! @stake: <integer 1-10; 1=minor cosmetic, 7-10=high-stake>`\n\
+         `//! @stake: <integer 1-10; calibrate consistently: 1-2 trivial cosmetic (e.g. corner radius), 3-4 minor preference (e.g. hover tweak), 5-6 moderate UX/non-core (<7 trusts Clone directly, no user interruption), 7-8 core workflow/aesthetic (high-stake: RAG-gated, escalates if uncertain), 9-10 mission-critical/goal-defining or irreversible (e.g. overall visual identity, data safety, architecture lock-in)>`\n\
          Context management: do NOT edit `{transcript_path}` manually. When you finish using noisy/verbose `bash` outputs, call `mark_prunable(call_ids, note)` (can be called alongside `bash`) with the `[call_id=...]` values you no longer need; Mochi automatically prunes them at the mathematically optimal KV-cache break-even point.\n\
          Persona:\n{persona}"
     )
@@ -118,7 +118,7 @@ pub fn executor_system_prompt(
     persona: &str, probe_contracts: &str, transcript_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, circuit_breaker_threshold: usize,
 ) -> String {
     format!(
-        "Mochi Executor. Probes=READ-ONLY (below). Build deliverable + 1-to-1 stdio NDJSON Adapter (`adapters/<probe>.{{py,sh,js,ts,rb}}` or executable; `op`:`request`|`cleanup`(`intermediate`)|`finalize`->`{{\"id\",\"ok\":bool,\"output\":obj}}`).\n\
+        "Mochi Executor. Probes=READ-ONLY (below). Build deliverable + 1-to-1 stdio NDJSON Adapter (`adapters/<probe>` or `adapters/<probe>.*` in any language; `op`:`request`|`cleanup`(`intermediate`)|`finalize`->`{{\"id\",\"ok\":bool,\"output\":obj}}`).\n\
          Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}`. Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval).\n\
          Context management: do NOT edit `{transcript_path}` manually. Call `mark_prunable(call_ids, note)` whenever past verbose outputs are no longer needed; Mochi automatically prunes them at the optimal KV-cache break-even point.\n\
          Circuit breaker trips after {circuit_breaker_threshold} consecutive failures on a request: fix your code, or call `submit_appeal` ONLY if `is_executor_fault:false` with logical proof of a Probe flaw/contradiction.\n\
