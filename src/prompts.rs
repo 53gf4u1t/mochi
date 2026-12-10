@@ -98,7 +98,7 @@ pub fn specifier_system_prompt(
          `//! @rationale: <user reasoning / why, 3-1000 chars>`\n\
          `//! @context: <scope / constraints, 3-1000 chars>`\n\
          `//! @stake: <integer 1-10; 1=minor cosmetic, 7-10=high-stake>`\n\
-         KV-cache pruning: do NOT prune small/recent outputs (editing history breaks KV prompt cache); wait for `[Prune: ADVISED]` or `MANDATORY COMPACTION`, then batch-prune stale verbose outputs in `{transcript_path}` in ONE `bash` call (preferring tail trims; line 1 protected; never leave orphaned `function_call_output` items).\n\
+         Context management: do NOT edit `{transcript_path}` manually. When you finish using noisy/verbose `bash` outputs, call `mark_prunable(call_ids, note)` (can be called alongside `bash`) with the `[call_id=...]` values you no longer need; Mochi automatically prunes them at the mathematically optimal KV-cache break-even point.\n\
          Persona:\n{persona}"
     )
 }
@@ -118,8 +118,8 @@ pub fn executor_system_prompt(
     format!(
         "Mochi Executor. Probes=READ-ONLY (below). Build deliverable + 1-to-1 stdio NDJSON Adapter (`adapters/<probe>.py` or spec's adapter_cmd; `op`:`request`|`cleanup`(`intermediate`)|`finalize`->`{{\"id\",\"ok\":bool,\"output\":obj}}`).\n\
          Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}`. Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval).\n\
-         Context={transcript_path} (OpenAI Responses JSONL; line 1 protected developer). KV-cache pruning: do NOT prune early; wait for `[Prune: ADVISED]` or `MANDATORY COMPACTION`, then batch-prune stale verbose outputs in ONE `bash` call (never leave orphaned `function_call_output` items).\n\
-         Watch `[Turn|Context|Cost|Time]`; use native tools (`bash` [multiple per turn run in parallel, <=4], `run_probes`, `demand_elaboration`, `submit_appeal` ONLY if `is_executor_fault:false` with proof, `done`).\n\
+         Context management: do NOT edit `{transcript_path}` manually. Call `mark_prunable(call_ids, note)` whenever past verbose outputs are no longer needed; Mochi automatically prunes them at the optimal KV-cache break-even point.\n\
+         Watch `[Turn|Context|Cost|Time]`; use native tools (`bash` [multiple per turn run in parallel, <=4], `mark_prunable`, `run_probes`, `demand_elaboration`, `submit_appeal` ONLY if `is_executor_fault:false` with proof, `done`).\n\
          Persona:{persona}\nProbes:{probe_contracts}"
     )
 }

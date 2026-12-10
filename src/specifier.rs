@@ -1,8 +1,8 @@
 use crate::circuit::{Appeal, AppealResolution, ElaborationRequest, ElaborationResponse, SpecifierAdjudicator};
 use crate::config::{MochiConfig, load_persona, validate_model_id};
-use crate::freehand::FreehandDriver;
+use crate::freehand::{FreehandDriver, normalize_tool_calls};
 use crate::ledger::LivingLedger;
-use crate::llm::{LlmClient, ModelResponse, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
+use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::ProbeSpec;
 use crate::prompts::{extract_json_value, specifier_adjudicate_prompt, specifier_system_prompt};
 use crate::rust_probe::discover_probes_in_dir;
@@ -32,6 +32,7 @@ pub enum SpecifierEvent {
 #[serde(tag = "action", rename_all = "snake_case")]
 enum SpecifierAction {
     Bash { command: String, #[serde(default = "default_cmd_timeout")] timeout_sec: u64 },
+    MarkPrunable { call_ids: Vec<String>, #[serde(default)] note: Option<String> },
     Done { summary: String },
 }
 
@@ -81,25 +82,25 @@ impl SpecifierSession {
         on_event: &mut (dyn FnMut(SpecifierEvent) + Send),
     ) -> Result<(String, Vec<(PathBuf, ProbeSpec)>)> {
         let mut drv = FreehandDriver::new(
-            &self.config.workspace_dir, self.config.max_timeout_sec, self.config.specifier_transcript_path(),
-            self.context_limit, self.compaction_ratio, self.policy.clone(), self.approver.clone(), None,
+            &self.config.workspace_dir, self.config.max_timeout_sec, self.context_limit,
+            self.compaction_ratio, self.policy.clone(), self.approver.clone(), None,
         );
         drv.resolve_dynamic_context(&self.config, self.llm.as_ref(), &self.config.specifier_model, self.custom_compaction, &mut self.meter).await;
         self.context_limit = drv.context_limit;
 
         let max_steps = self.config.max_specifier_turns.max(1);
         self.meter.max_turns = max_steps;
-        let tools = specifier_tools();
-        let sid = self.session_id();
-        let inv = format_probe_inventory(&self.config.probes_dir());
+        let (tools, sid, inv) = (specifier_tools(), self.session_id(), format_probe_inventory(&self.config.probes_dir()));
         self.meter.context_tokens = self.transcript.estimated_tokens();
         self.transcript.push(ResponseItem::user(format!("{turn_summary}\n{inv}\n{}", self.meter.format())))?;
         let (mut final_summary, mut cached_probes) = (String::new(), None);
 
         'outer: for step in 1..=max_steps {
-            drv.note_turn();
-            if let Some(count) = drv.check_compaction(&mut self.transcript, &mut self.meter)? { on_event(SpecifierEvent::Compacted { count }); }
-            self.meter.turn = step; self.meter.context_tokens = self.transcript.estimated_tokens();
+            self.meter.turn = step;
+            let (pruned, compacted) = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter)?;
+            if let Some(st) = pruned { on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens }); }
+            if let Some(count) = compacted { on_event(SpecifierEvent::Compacted { count }); }
+            self.meter.context_tokens = self.transcript.estimated_tokens();
             on_event(SpecifierEvent::TurnStarted { turn: step, meter: self.meter.format() });
             let reply = self.llm.respond(
                 ResponseRequest::new(&self.config.specifier_model, self.transcript.input_items()).with_instructions(self.transcript.instructions())
@@ -107,11 +108,11 @@ impl SpecifierSession {
             ).await?;
             self.meter.add_cost(reply.cost_usd); self.meter.add_cached_tokens(reply.cached_tokens);
 
-            let (out_items, calls) = normalize_specifier_calls(&reply, step);
+            let (out_items, calls) = normalize_tool_calls(&reply, "spec", step);
             self.transcript.extend(out_items)?;
             if calls.is_empty() {
                 self.meter.context_tokens = self.transcript.estimated_tokens();
-                self.transcript.push(ResponseItem::user(format!("Call `bash` or `done`.\n{}", self.meter.format())))?;
+                self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, or `done`.\n{}", self.meter.format())))?;
                 continue;
             }
 
@@ -127,40 +128,41 @@ impl SpecifierSession {
                     idx += 1;
                 }
                 if !bash_cmds.is_empty() {
-                    let (pairs, pruned) = drv.exec_bash_parallel(&mut self.transcript, &bash_cmds).await?;
-                    if let Some(st) = pruned { on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens }); }
-                    for (cid, (r, out)) in bash_ids.into_iter().zip(pairs) {
+                    for (cid, (r, out)) in bash_ids.into_iter().zip(drv.exec_bash_parallel(&bash_cmds).await?) {
                         on_event(SpecifierEvent::BashExecuted { command: r.command, exit_code: r.exit_code, timed_out: r.timed_out });
                         self.meter.context_tokens = self.transcript.estimated_tokens();
-                        self.transcript.push(ResponseItem::function_call_output(&cid, format!("{out}\n{}", drv.format_meter_with_prune_advice(&self.transcript, &self.meter))))?;
+                        self.transcript.push(ResponseItem::function_call_output(&cid, format!("[call_id={cid}] {out}\n{}", self.meter.format())))?;
                     }
                     continue;
                 }
-
                 let (call_id, name, args) = &calls[idx];
                 idx += 1;
-                let action = match decode_specifier_action(name, args) {
-                    Ok(a) => a,
-                    Err(e) => { self.meter.context_tokens = self.transcript.estimated_tokens(); self.transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; continue; }
-                };
-                if let SpecifierAction::Done { summary } = action {
-                    let existing = LivingLedger::load(self.config.ledger_path()).unwrap_or_default();
-                    let (reconciled, mut errs) = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &existing)?;
-                    let discovered = match discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins")) {
-                        Ok(p) => Some(p),
-                        Err(e) => { errs.push(format!("probe compile/describe error: {e}")); None }
-                    };
-                    let (feedback, finished) = if errs.is_empty() {
-                        reconciled.save(self.config.ledger_path())?; cached_probes = discovered; final_summary = summary;
-                        ("OK: Probes compiled and LivingLedger validated.".into(), true)
-                    } else {
-                        on_event(SpecifierEvent::ValidationFailed { errors: errs.clone() });
-                        if step == max_steps { reconciled.save(self.config.ledger_path())?; final_summary = summary; ("Max steps reached.".into(), true) }
-                        else { (format!("LEDGER VALIDATION FAILED — fix these Probe metadata/build errors before calling done:\n- {}\nRequired header per block: `//! @id: <slug>`, `//! @summary: <5-1000 chars>`, `//! @rationale: <3-1000 chars>`, `//! @context: <3-1000 chars>`, `//! @stake: <1-10>`.", errs.join("\n- ")), false) }
-                    };
-                    self.meter.context_tokens = self.transcript.estimated_tokens();
-                    self.transcript.push(ResponseItem::function_call_output(call_id, format!("{feedback}\n{}", self.meter.format())))?;
-                    if finished { break 'outer; }
+                match decode_specifier_action(name, args) {
+                    Ok(SpecifierAction::MarkPrunable { call_ids, note }) => {
+                        let n = self.transcript.mark_prunable(call_id, &call_ids, note);
+                        self.meter.context_tokens = self.transcript.estimated_tokens();
+                        self.transcript.push(ResponseItem::function_call_output(call_id, format!("Marked {n} output(s) for KV-optimal GC (pending={}).\n{}", self.transcript.pending_marked_count(), self.meter.format())))?;
+                    }
+                    Ok(SpecifierAction::Done { summary }) => {
+                        let existing = LivingLedger::load(self.config.ledger_path()).unwrap_or_default();
+                        let (reconciled, mut errs) = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &existing)?;
+                        let discovered = match discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins")) {
+                            Ok(p) => Some(p), Err(e) => { errs.push(format!("probe compile/describe error: {e}")); None }
+                        };
+                        let (feedback, finished) = if errs.is_empty() {
+                            reconciled.save(self.config.ledger_path())?; cached_probes = discovered; final_summary = summary;
+                            ("OK: Probes compiled and LivingLedger validated.".into(), true)
+                        } else {
+                            on_event(SpecifierEvent::ValidationFailed { errors: errs.clone() });
+                            if step == max_steps { reconciled.save(self.config.ledger_path())?; final_summary = summary; ("Max steps reached.".into(), true) }
+                            else { (format!("LEDGER VALIDATION FAILED — fix these Probe metadata/build errors before calling done:\n- {}\nRequired header per block: `//! @id: <slug>`, `//! @summary: <5-1000 chars>`, `//! @rationale: <3-1000 chars>`, `//! @context: <3-1000 chars>`, `//! @stake: <1-10>`.", errs.join("\n- ")), false) }
+                        };
+                        self.meter.context_tokens = self.transcript.estimated_tokens();
+                        self.transcript.push(ResponseItem::function_call_output(call_id, format!("{feedback}\n{}", self.meter.format())))?;
+                        if finished { break 'outer; }
+                    }
+                    Err(e) => { self.meter.context_tokens = self.transcript.estimated_tokens(); self.transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; }
+                    _ => {}
                 }
             }
         }
@@ -189,16 +191,6 @@ fn format_probe_inventory(probes_dir: &Path) -> String {
     }
     lines.join("\n")
 }
-fn normalize_specifier_calls(reply: &ModelResponse, step: usize) -> (Vec<ResponseItem>, Vec<(String, String, String)>) {
-    let calls: Vec<_> = reply.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
-    if !calls.is_empty() { return (reply.output.clone(), calls); }
-    let text = reply.output_text();
-    if let Ok(val) = extract_json_value(&text) && let Some(act) = val.get("action").and_then(|v| v.as_str()) {
-        let (cid, args) = (format!("spec_{step}"), val.to_string());
-        return (vec![ResponseItem::function_call(&cid, act, &args)], vec![(cid, act.to_string(), args)]);
-    }
-    (reply.output.clone(), Vec::new())
-}
 fn decode_specifier_action(name: &str, args: &str) -> Result<SpecifierAction> {
     let mut val = extract_json_value(args)?;
     if let Some(obj) = val.as_object_mut() { obj.entry("action").or_insert_with(|| serde_json::Value::String(name.to_string())); }
@@ -206,7 +198,6 @@ fn decode_specifier_action(name: &str, args: &str) -> Result<SpecifierAction> {
 }
 
 pub struct Specifier { specifier_model: String, llm: Arc<dyn LlmClient>, active_probes: Mutex<Vec<ProbeSpec>> }
-
 impl Specifier {
     pub fn new(specifier_model: impl Into<String>, llm: Arc<dyn LlmClient>) -> Result<Self> {
         let model = specifier_model.into(); validate_model_id(&model)?;
@@ -214,7 +205,6 @@ impl Specifier {
     }
     pub async fn set_probes(&self, probes: Vec<ProbeSpec>) { *self.active_probes.lock().await = probes; }
 }
-
 #[derive(Debug, Deserialize)]
 #[serde(tag = "resolution", rename_all = "snake_case")]
 enum SpecifierVerdictJson {
@@ -222,7 +212,6 @@ enum SpecifierVerdictJson {
     EscalateToUser { question: String, contradiction: String },
     RejectedBySpecifier { guidance: String },
 }
-
 #[async_trait]
 impl SpecifierAdjudicator for Specifier {
     async fn adjudicate(&self, appeal: &Appeal) -> Result<AppealResolution> {

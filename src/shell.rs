@@ -99,15 +99,6 @@ pub async fn run_bash_sandboxed_ms(
     })
 }
 
-pub async fn run_bash_ms(workspace: impl AsRef<Path>, command: &str, timeout_ms: u64, max_timeout_sec: u64) -> Result<BashToolResult> {
-    let pol = SandboxPolicy::disabled(workspace.as_ref());
-    run_bash_sandboxed_ms(workspace, command, timeout_ms, max_timeout_sec, &pol, None).await
-}
-
-pub async fn run_bash(workspace: impl AsRef<Path>, command: &str, timeout_sec: u64, max_timeout_sec: u64) -> Result<BashToolResult> {
-    run_bash_ms(workspace, command, timeout_sec.saturating_mul(1000), max_timeout_sec).await
-}
-
 pub async fn run_bash_sandboxed(
     workspace: impl AsRef<Path>, command: &str, timeout_sec: u64, max_timeout_sec: u64,
     policy: &SandboxPolicy, approver: Option<&dyn PermissionApprover>,

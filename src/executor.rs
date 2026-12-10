@@ -1,8 +1,8 @@
 use crate::cache::SpecCache;
 use crate::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, ElaborationRequest, SpecifierAdjudicator};
 use crate::config::{MochiConfig, load_persona};
-use crate::freehand::FreehandDriver;
-use crate::llm::{LlmClient, ModelResponse, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
+use crate::freehand::{FreehandDriver, normalize_tool_calls};
+use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::{ProbeReport, ProbeSpec, SubjectiveEvaluator};
 use crate::probe_runner::ProbeRunner;
 use crate::prompts::{executor_system_prompt, extract_json_value};
@@ -20,14 +20,11 @@ use std::sync::Arc;
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ExecutorAction {
     Bash { command: String, #[serde(default = "default_cmd_timeout")] timeout_sec: u64 },
+    MarkPrunable { call_ids: Vec<String>, #[serde(default)] note: Option<String> },
     RunProbes,
     SubmitAppeal { appeal: Appeal },
     DemandElaboration { probe_name: String, request_id: String, question: String },
     Done { summary: String },
-}
-
-pub fn parse_executor_action(raw: &str) -> Result<ExecutorAction> {
-    serde_json::from_value(extract_json_value(raw)?).context("decode ExecutorAction JSON")
 }
 
 #[derive(Debug, Clone)]
@@ -74,9 +71,7 @@ impl<'a> ExecutorLoop<'a> {
 
     pub async fn run(&mut self, initial_prompt: &str, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> Result<ExecutorOutcome> {
         self.config.validate()?;
-        let persona = load_persona(&self.config.persona_path);
-        let contracts = serde_json::to_string(&self.probes)?;
-        let exec_tpath = self.config.transcript_path();
+        let (persona, contracts, exec_tpath) = (load_persona(&self.config.persona_path), serde_json::to_string(&self.probes)?, self.config.transcript_path());
         if self.config.conversation_id.is_some() {
             for d in [self.config.project_scratchpad_dir(), self.config.conv_scratchpad_dir(), self.config.conv_assets_dir()] { let _ = std::fs::create_dir_all(d); }
             if self.config.executor_transcript_override.is_none() && let Some(pid) = &self.config.project_id && let Some(cid) = &self.config.conversation_id
@@ -92,18 +87,17 @@ impl<'a> ExecutorLoop<'a> {
         let baseline_hashes = snapshot_probe_hashes(&self.readonly_probe_paths)?;
         let mut meter = ResourceMeter::new(self.config.max_executor_turns, self.context_limit);
         let mut drv = FreehandDriver::new(
-            &self.config.workspace_dir, self.config.max_timeout_sec, exec_tpath.clone(),
-            self.context_limit, self.compaction_ratio, policy, self.approver.clone(), Some(baseline_hashes),
+            &self.config.workspace_dir, self.config.max_timeout_sec, self.context_limit,
+            self.compaction_ratio, policy, self.approver.clone(), Some(baseline_hashes),
         );
         drv.resolve_dynamic_context(self.config, self.llm, &self.config.executor_model, self.custom_compaction, &mut meter).await;
         self.context_limit = drv.context_limit;
 
         let tools = executor_tools();
-        let pid = self.config.project_id.as_deref().unwrap_or(&self.config.project_name);
-        let cid = self.config.conversation_id.as_deref().unwrap_or("default");
-        let thread = exec_tpath.file_stem().and_then(|s| s.to_str()).unwrap_or("default");
-        let sid = format!("mochi:{pid}:{cid}:executor:{thread}");
-
+        let sid = format!("mochi:{}:{}:executor:{}",
+            self.config.project_id.as_deref().unwrap_or(&self.config.project_name),
+            self.config.conversation_id.as_deref().unwrap_or("default"),
+            exec_tpath.file_stem().and_then(|s| s.to_str()).unwrap_or("default"));
         meter.context_tokens = transcript.estimated_tokens();
         let kickoff = if initial_prompt.trim().is_empty() {
             format!("Workspace: {}\nImplement the deliverable and stdio Adapter(s) to pass all read-only Probes.\n{}", self.config.workspace_dir.display(), meter.format())
@@ -114,9 +108,11 @@ impl<'a> ExecutorLoop<'a> {
         let (mut cb, mut parse_errs) = (CircuitBreaker::new(self.config.circuit_breaker_threshold), 0usize);
 
         for turn in 1..=self.config.max_executor_turns {
-            drv.note_turn();
-            if let Some(count) = drv.check_compaction(&mut transcript, &mut meter)? { on_event(ExecutorEvent::Compacted { count }); }
-            meter.turn = turn; meter.context_tokens = transcript.estimated_tokens();
+            meter.turn = turn;
+            let (pruned, compacted) = drv.maybe_gc_or_compact(&mut transcript, &meter)?;
+            if let Some(st) = pruned { on_event(ExecutorEvent::SelfPruned { turn, before_tokens: st.before_tokens, after_tokens: st.after_tokens, edit_number: st.edit_number }); }
+            if let Some(count) = compacted { on_event(ExecutorEvent::Compacted { count }); }
+            meter.context_tokens = transcript.estimated_tokens();
             on_event(ExecutorEvent::TurnStarted { turn, meter: meter.format() });
             let reply = self.llm.respond(
                 ResponseRequest::new(&self.config.executor_model, transcript.input_items()).with_instructions(transcript.instructions())
@@ -124,7 +120,7 @@ impl<'a> ExecutorLoop<'a> {
             ).await?;
             meter.add_cost(reply.cost_usd); meter.add_cached_tokens(reply.cached_tokens);
 
-            let (out_items, calls) = normalize_executor_calls(&reply, turn);
+            let (out_items, calls) = normalize_tool_calls(&reply, "exec", turn);
             transcript.extend(out_items)?;
             if calls.is_empty() {
                 parse_errs += 1; on_event(ExecutorEvent::ParseError { turn, error: "no tool call returned".into() });
@@ -137,8 +133,7 @@ impl<'a> ExecutorLoop<'a> {
 
             let mut idx = 0usize;
             while idx < calls.len() {
-                let mut bash_ids = Vec::new();
-                let mut bash_cmds = Vec::new();
+                let (mut bash_ids, mut bash_cmds) = (Vec::new(), Vec::new());
                 while idx < calls.len() && calls[idx].1 == "bash" {
                     match decode_executor_call(&calls[idx].1, &calls[idx].2) {
                         Ok(ExecutorAction::Bash { command, timeout_sec }) => { bash_ids.push(calls[idx].0.clone()); bash_cmds.push((command, timeout_sec)); }
@@ -148,16 +143,13 @@ impl<'a> ExecutorLoop<'a> {
                     idx += 1;
                 }
                 if !bash_cmds.is_empty() {
-                    let (pairs, pruned) = drv.exec_bash_parallel(&mut transcript, &bash_cmds).await?;
-                    if let Some(st) = pruned { on_event(ExecutorEvent::SelfPruned { turn, before_tokens: st.before_tokens, after_tokens: st.after_tokens, edit_number: st.edit_number }); }
-                    for (cid, (res, out)) in bash_ids.into_iter().zip(pairs) {
+                    for (cid, (res, out)) in bash_ids.into_iter().zip(drv.exec_bash_parallel(&bash_cmds).await?) {
                         on_event(ExecutorEvent::BashExecuted { command: res.command, exit_code: res.exit_code, timed_out: res.timed_out });
                         meter.context_tokens = transcript.estimated_tokens();
-                        transcript.push(ResponseItem::function_call_output(&cid, format!("{out}\n{}", drv.format_meter_with_prune_advice(&transcript, &meter))))?;
+                        transcript.push(ResponseItem::function_call_output(&cid, format!("[call_id={cid}] {out}\n{}", meter.format())))?;
                     }
                     continue;
                 }
-
                 let (call_id, name, args) = &calls[idx];
                 idx += 1;
                 let action = match decode_executor_call(name, args) {
@@ -166,6 +158,10 @@ impl<'a> ExecutorLoop<'a> {
                 };
                 let feedback = match action {
                     ExecutorAction::Bash { .. } => unreachable!(),
+                    ExecutorAction::MarkPrunable { call_ids, note } => {
+                        let n = transcript.mark_prunable(call_id, &call_ids, note);
+                        format!("Marked {n} output(s) for KV-optimal GC (pending={}).", transcript.pending_marked_count())
+                    }
                     ExecutorAction::RunProbes => self.execute_probes_turn(&runner, &mut cb, on_event).await?,
                     ExecutorAction::DemandElaboration { probe_name, request_id, question } => {
                         format!("Specifier Elaboration: {}", self.specifier.elaborate(&ElaborationRequest { probe_name, request_id, question }).await?.clarification)
@@ -209,27 +205,13 @@ impl<'a> ExecutorLoop<'a> {
     }
 }
 
-fn normalize_executor_calls(reply: &ModelResponse, turn: usize) -> (Vec<ResponseItem>, Vec<(String, String, String)>) {
-    let calls: Vec<_> = reply.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
-    if !calls.is_empty() { return (reply.output.clone(), calls); }
-    let text = reply.output_text();
-    if let Ok(val) = extract_json_value(&text) && let Some(act) = val.get("action").and_then(|v| v.as_str()) {
-        let cid = format!("exec_{turn}"); let args = val.to_string();
-        return (vec![ResponseItem::function_call(&cid, act, &args)], vec![(cid, act.to_string(), args)]);
-    }
-    (reply.output.clone(), Vec::new())
-}
-
 fn decode_executor_call(name: &str, args: &str) -> Result<ExecutorAction> {
     if name == "run_probes" && (args.trim().is_empty() || args.trim() == "{}") { return Ok(ExecutorAction::RunProbes); }
     let mut val = extract_json_value(args)?;
-    if name == "submit_appeal" && val.get("appeal").is_none() {
-        return Ok(ExecutorAction::SubmitAppeal { appeal: serde_json::from_value(val).context("decode submit_appeal args")? });
-    }
+    if name == "submit_appeal" && val.get("appeal").is_none() { return Ok(ExecutorAction::SubmitAppeal { appeal: serde_json::from_value(val).context("decode submit_appeal args")? }); }
     if let Some(obj) = val.as_object_mut() { obj.entry("action").or_insert_with(|| serde_json::Value::String(name.to_string())); }
     serde_json::from_value(val).context("decode ExecutorAction tool args")
 }
-
 fn format_appeal_feedback(probes: &mut [ProbeSpec], appeal: &Appeal, res: &AppealResolution, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> String {
     match res {
         AppealResolution::RejectedExecutorFault { reason } => { on_event(ExecutorEvent::AppealResolved { summary: format!("Rejected (executor fault): {reason}") }); format!("Appeal REJECTED (executor fault): {reason}") }

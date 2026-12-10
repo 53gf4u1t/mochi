@@ -1,5 +1,6 @@
 use crate::config::MochiConfig;
-use crate::llm::{LlmClient, ResourceMeter, ResponseItem};
+use crate::llm::{LlmClient, ModelResponse, ResourceMeter, ResponseItem};
+use crate::prompts::extract_json_value;
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
 use crate::shell::{BashToolResult, run_bash_parallel_sandboxed, run_bash_sandboxed, verify_probe_hashes};
 use crate::transcript::{SelfPruneStats, Transcript};
@@ -9,17 +10,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Shared Freehand agent driver for Specifier and Executor:
-/// handles dynamic model context limits, 2-step self-prune/emergency compaction,
-/// single or same-turn parallel sandboxed `bash`, read-only Probe integrity checks, and transcript disk sync.
+/// handles dynamic model context & KV-cache pricing, suffix-optimal garbage collection of
+/// model-marked prunable outputs + emergency compaction, parallel sandboxed `bash`, and Probe integrity.
 pub struct FreehandDriver<'a> {
     pub workspace_dir: &'a Path,
     pub max_timeout_sec: u64,
-    pub transcript_path: PathBuf,
     pub context_limit: usize,
     pub compaction_ratio: f32,
-    pub compaction_demanded: bool,
     pub cache_read_ratio: f32,
-    pub turns_since_prune: usize,
     pub policy: SandboxPolicy,
     pub approver: Option<Arc<dyn PermissionApprover>>,
     pub baseline_hashes: Option<HashMap<PathBuf, String>>,
@@ -30,7 +28,6 @@ impl<'a> FreehandDriver<'a> {
     pub fn new(
         workspace_dir: &'a Path,
         max_timeout_sec: u64,
-        transcript_path: PathBuf,
         context_limit: usize,
         compaction_ratio: f32,
         policy: SandboxPolicy,
@@ -38,8 +35,7 @@ impl<'a> FreehandDriver<'a> {
         baseline_hashes: Option<HashMap<PathBuf, String>>,
     ) -> Self {
         Self {
-            workspace_dir, max_timeout_sec, transcript_path, context_limit, compaction_ratio,
-            compaction_demanded: false, cache_read_ratio: 0.15, turns_since_prune: 0,
+            workspace_dir, max_timeout_sec, context_limit, compaction_ratio, cache_read_ratio: 0.15,
             policy, approver, baseline_hashes,
         }
     }
@@ -61,47 +57,29 @@ impl<'a> FreehandDriver<'a> {
         }
     }
 
-    pub fn note_turn(&mut self) { self.turns_since_prune += 1; }
-
-    pub fn format_meter_with_prune_advice(&self, transcript: &Transcript, meter: &ResourceMeter) -> String {
-        let base = meter.format();
+    /// Runs suffix-optimal KV-cache garbage collection on model-marked outputs before each LLM turn,
+    /// falling back to deterministic emergency compaction only if context still hits `compaction_ratio`.
+    pub fn maybe_gc_or_compact(
+        &self,
+        transcript: &mut Transcript,
+        meter: &ResourceMeter,
+    ) -> Result<(Option<SelfPruneStats>, Option<usize>)> {
+        let force = transcript.should_compact(self.context_limit, self.compaction_ratio);
         let rem = meter.max_turns.saturating_sub(meter.turn);
-        if let Some((waste, be)) = transcript.kv_prune_advice(self.cache_read_ratio, rem, self.turns_since_prune) {
-            format!("{base}\n[Prune: ADVISED — ~{waste} stale tool tok >= {be} KV break-even; batch-prune stale lines in 1 bash call now]")
-        } else { base }
-    }
-
-    /// Enforces 2-step compaction: first demands model-driven bash pruning; on next turn falls back
-    /// to emergency deterministic compaction and returns `Some(compactions_count)`.
-    pub fn check_compaction(&mut self, transcript: &mut Transcript, meter: &mut ResourceMeter) -> Result<Option<usize>> {
-        if !transcript.should_compact(self.context_limit, self.compaction_ratio) {
-            self.compaction_demanded = false;
-            return Ok(None);
-        }
-        if self.compaction_demanded {
-            self.compaction_demanded = false;
-            if transcript.emergency_compact(self.context_limit, self.compaction_ratio)? {
-                self.turns_since_prune = 0;
-                return Ok(Some(transcript.compactions));
-            }
-            return Ok(None);
-        }
-        self.compaction_demanded = true;
-        meter.context_tokens = transcript.estimated_tokens();
-        transcript.push(ResponseItem::user(format!(
-            "MANDATORY COMPACTION: Context {} >= {:.0}% limit. Use `bash` THIS TURN to prune verbose lines in `{}` keeping lines 1-2, a work summary, and your latest state.\n{}",
-            meter.context_tokens, self.compaction_ratio * 100.0, self.transcript_path.display(), meter.format()
-        )))?;
-        Ok(None)
+        let pruned = transcript.collect_marked_if_optimal(self.cache_read_ratio, rem, force)?;
+        let compacted = if transcript.should_compact(self.context_limit, self.compaction_ratio)
+            && transcript.emergency_compact(self.context_limit, self.compaction_ratio)?
+        {
+            Some(transcript.compactions)
+        } else {
+            None
+        };
+        Ok((pruned, compacted))
     }
 
     /// Executes one or more same-turn `bash` calls concurrently (capped at `MAX_BATCH_CONCURRENCY`),
-    /// preserving input order, verifying read-only Probe hashes, and syncing any transcript self-pruning.
-    pub async fn exec_bash_parallel(
-        &mut self,
-        transcript: &mut Transcript,
-        commands: &[(String, u64)],
-    ) -> Result<(Vec<(BashToolResult, String)>, Option<SelfPruneStats>)> {
+    /// preserving input order and verifying read-only Probe hashes.
+    pub async fn exec_bash_parallel(&self, commands: &[(String, u64)]) -> Result<Vec<(BashToolResult, String)>> {
         let results = if commands.len() == 1 {
             vec![run_bash_sandboxed(
                 self.workspace_dir, &commands[0].0, commands[0].1, self.max_timeout_sec, &self.policy, self.approver.as_deref(),
@@ -112,29 +90,18 @@ impl<'a> FreehandDriver<'a> {
             ).await?
         };
         if let Some(hashes) = &self.baseline_hashes { verify_probe_hashes(hashes)?; }
-        let mut pairs: Vec<(BashToolResult, String)> = results.into_iter().map(|r| { let s = r.format_compact(); (r, s) }).collect();
-        let mut note = String::new();
-        let pruned = self.sync_transcript(transcript, &mut note);
-        if !note.is_empty() && let Some((_, last_out)) = pairs.last_mut() { last_out.push_str(&note); }
-        Ok((pairs, pruned))
+        Ok(results.into_iter().map(|r| { let s = r.format_compact(); (r, s) }).collect())
     }
+}
 
-    fn sync_transcript(&mut self, transcript: &mut Transcript, out: &mut String) -> Option<SelfPruneStats> {
-        match transcript.sync_from_disk() {
-            Ok(Some(st)) => {
-                self.compaction_demanded = false;
-                self.turns_since_prune = 0;
-                out.push_str(&format!(
-                    "\n[transcript self-pruned #{}: {} -> {} tok (-{})]",
-                    st.edit_number, st.before_tokens, st.after_tokens, st.tokens_saved
-                ));
-                Some(st)
-            }
-            Ok(None) => None,
-            Err(err) => {
-                out.push_str(&format!("\n[transcript sync warning: {err}]"));
-                None
-            }
-        }
+/// Extracts native OpenAI Responses `function_call` items, with a clean fallback for text-JSON models.
+pub fn normalize_tool_calls(reply: &ModelResponse, prefix: &str, step: usize) -> (Vec<ResponseItem>, Vec<(String, String, String)>) {
+    let calls: Vec<_> = reply.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
+    if !calls.is_empty() { return (reply.output.clone(), calls); }
+    let text = reply.output_text();
+    if let Ok(val) = extract_json_value(&text) && let Some(act) = val.get("action").and_then(|v| v.as_str()) {
+        let (cid, args) = (format!("{prefix}_{step}"), val.to_string());
+        return (vec![ResponseItem::function_call(&cid, act, &args)], vec![(cid, act.to_string(), args)]);
     }
+    (reply.output.clone(), Vec::new())
 }

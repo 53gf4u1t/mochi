@@ -64,7 +64,7 @@ async fn workflow_probe_state_cleanup_blake3_cache_and_rag_judge() -> Result<()>
 
     let emb = BasisEmbedder;
     let mut store = RagStore::open(cfg.rag_db_path(), emb.dim())?;
-    store.add_example(&emb, "Minimal linear habit layout", "PASS", "Crisp single-column layout", "seed")?;
+    store.add_message(&emb, "global", "default", "Minimal linear habit layout", "PASS", "Crisp single-column layout", "seed")?;
     let judge = CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Likes minimalism", 0.75);
     let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?);
 
@@ -152,9 +152,10 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
         r#"{"action":"submit_appeal","appeal":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":true,"flaw_description":"my bug","tried_and_failed":["retry"],"logical_proof":"my code failed"}}"#,
         r#"{"action":"submit_appeal","appeal":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":false,"flaw_description":"Probe expects count==0 after 1 add","tried_and_failed":["Verified add increments"],"logical_proof":"Adding 1 item implies count==1, contradicting count==0"}}"#,
         r#"{"action":"run_probes"}"#,
-        // Self-prune transcript via shell before done!
-        r#"{"action":"bash","command":"python3 -c 'p=\".mochi/transcript.jsonl\"; lines=open(p).readlines(); open(p,\"w\").writelines(lines[:2]+lines[-2:])'","timeout_sec":5}"#,
-        r#"{"action":"done","summary":"Passed probes after appeal & self-prune"}"#,
+        // Emit a noisy tail output, mark it prunable, and verify automatic KV-optimal GC runs before done!
+        r#"{"action":"bash","command":"python3 -c \"print('x'*4000)\"","timeout_sec":5}"#,
+        r#"{"action":"mark_prunable","call_ids":["exec_8"],"note":"discarded verbose output"}"#,
+        r#"{"action":"done","summary":"Passed probes after appeal & automatic KV GC"}"#,
     ]);
 
     let specifier = BugFixingSpecifier { appeals_seen: AtomicUsize::new(0) };
@@ -162,14 +163,15 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
     let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe], None, &specifier).with_readonly_probe_paths(vec![probe_file]);
     let outcome = exec.run("Build habit adapter", &mut |ev| events.push(ev)).await?;
 
-    assert!(matches!(outcome, ExecutorOutcome::Done { turns: 9, self_prunes: 1, .. }));
+    assert!(matches!(outcome, ExecutorOutcome::Done { turns: 10, self_prunes: 1, .. }));
     assert_eq!(specifier.appeals_seen.load(Ordering::SeqCst), 1);
     assert!(events.iter().any(|e| matches!(e, ExecutorEvent::CircuitTripped { streak: 3, .. })));
     assert!(events.iter().any(|e| matches!(e, ExecutorEvent::SelfPruned { .. })));
     for call in llm.recorded_calls().iter().skip(1) {
         let last_item = call.input.last().unwrap();
-        assert!(last_item.is_function_call_output());
-        assert!(last_item.text().contains("[Turn ") && last_item.text().contains("Cost $0.0000"));
+        let is_tool_meter = last_item.is_function_call_output() && last_item.text().contains("[Turn ") && last_item.text().contains("Cost $0.0000");
+        let is_pruned_note = last_item.text().starts_with("[Pruned ");
+        assert!(is_tool_meter || is_pruned_note, "unexpected trailing item: {last_item:?}");
     }
     Ok(())
 }
@@ -215,11 +217,11 @@ fn main() {
     let mock = Arc::new(MockLlmClient::new([
         mochi::llm::MockReply(vec![
             mochi::llm::ResponseItem::function_call("c_bad", "bash", serde_json::json!({"command": bad_cmd, "timeout_sec": 10}).to_string()),
-            mochi::llm::ResponseItem::function_call("c_ls", "bash", serde_json::json!({"command": "echo parallel_ok", "timeout_sec": 5}).to_string()),
+            mochi::llm::ResponseItem::function_call("c_ls", "bash", serde_json::json!({"command": "python3 -c \"print('parallel_ok ' + 'z'*4000)\"", "timeout_sec": 5}).to_string()),
         ]),
         mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_done1", "done", r#"{"summary":"Premature done with bad metadata"}"#)),
         mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_fix", "bash", serde_json::json!({"command": fix_cmd, "timeout_sec": 20}).to_string())),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_prune", "bash", r#"{"command":"python3 -c 'p=\".mochi/specifier_transcript.jsonl\"; lines=open(p).readlines(); open(p,\"w\").writelines(lines[:1]+lines[-1:])'","timeout_sec":5}"#)),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_mark", "mark_prunable", r#"{"call_ids":["c_ls"],"note":"parallel check done"}"#)),
         mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_done2", "done", r#"{"summary":"Fixed metadata and compiled smoke_rs_probe.rs"}"#)),
     ]));
 

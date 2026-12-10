@@ -73,10 +73,6 @@ impl CircuitBreaker {
         }
     }
 
-    pub fn threshold(&self) -> usize {
-        self.threshold
-    }
-
     pub fn record_outcome(
         &mut self,
         probe_name: &str,

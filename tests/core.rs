@@ -16,7 +16,8 @@ use mochi::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
 use mochi::probe::{DeterministicRule, eval_deterministic};
 use mochi::prompts::{executor_system_prompt, extract_json_value, orchestrator_system_prompt, strip_think_tags};
 use mochi::rag::RagStore;
-use mochi::shell::{run_bash, run_bash_ms, snapshot_probe_hashes, truncate_head_tail, verify_probe_hashes};
+use mochi::sandbox::SandboxPolicy;
+use mochi::shell::{run_bash_sandboxed, run_bash_sandboxed_ms, snapshot_probe_hashes, truncate_head_tail, verify_probe_hashes};
 use mochi::specifier::Specifier;
 use mochi::transcript::Transcript;
 use mochi::tui_state::{AppState, PaneFocus, UiCommand};
@@ -370,30 +371,29 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     fs::write(&probe_path, "{\"name\":\"tampered\"}")?;
     assert!(verify_probe_hashes(&hashes).is_err());
 
-    let to = run_bash_ms(dir.path(), "sleep 2", 120, 10).await?;
+    let pol = SandboxPolicy::disabled(dir.path());
+    let to = run_bash_sandboxed_ms(dir.path(), "sleep 2", 120, 10, &pol, None).await?;
     assert!(to.timed_out);
-    assert!(run_bash(dir.path(), "echo ok", 5, 10).await?.format_compact().contains("ok"));
+    assert!(run_bash_sandboxed(dir.path(), "echo ok", 5, 10, &pol, None).await?.format_compact().contains("ok"));
     assert!(truncate_head_tail(&"a".repeat(200), 10, 10).contains("truncated"));
 
-    let tpath = dir.path().join(".mochi/transcript.jsonl");
-    let mut t = Transcript::new("PROTECTED SYS", Some(tpath.clone()))?;
-    t.push(ResponseItem::user("goal"))?;
-    t.push(ResponseItem::user("verbose output ".repeat(80)))?;
-    fs::write(&tpath, "not valid json\n")?;
-    assert!(t.sync_from_disk().is_err());
-    assert!(fs::read_to_string(&tpath)?.contains("PROTECTED SYS"));
-
-    // KV-cache break-even pruning advisor: stays quiet below break-even / cooldown, advises once waste crosses break-even
-    let mut kv_t = Transcript::new("SYS", None)?;
+    // Model-marks / code-times-and-prunes: suffix-optimal KV-cache garbage collection
+    let mut kv_t = Transcript::new("SYS", Some(dir.path().join(".mochi/transcript.jsonl")))?;
     kv_t.push(ResponseItem::user("initial request"))?;
-    kv_t.push(ResponseItem::function_call("c1", "bash", "{}"))?;
-    kv_t.push(ResponseItem::function_call_output("c1", "x".repeat(12_000)))?; // ~3,000 tok stale tool output
-    kv_t.push(ResponseItem::user("keep1"))?;
-    kv_t.push(ResponseItem::user("keep2"))?;
-    kv_t.push(ResponseItem::user("keep3"))?;
-    kv_t.push(ResponseItem::user("keep4"))?;
-    assert!(kv_t.kv_prune_advice(0.10, 10, 2).is_none(), "cooldown must suppress early prune");
-    assert!(kv_t.kv_prune_advice(0.10, 10, 5).is_some(), "heavy stale tool output must advise prune past break-even");
+    kv_t.push(ResponseItem::function_call("c_early", "bash", r#"{"command":"ls","timeout_sec":5}"#))?;
+    kv_t.push(ResponseItem::function_call_output("c_early", "small ".repeat(40)))?;
+    kv_t.push(ResponseItem::user("important context ".repeat(400)))?; // big kept suffix after c_early
+    kv_t.push(ResponseItem::function_call("c_tail", "bash", r#"{"command":"cat big","timeout_sec":5}"#))?;
+    kv_t.push(ResponseItem::function_call_output("c_tail", "x".repeat(8_000)))?; // huge tail waste
+    assert_eq!(kv_t.mark_prunable("c_mark1", &["c_early".into()], Some("checked dir".into())), 1);
+    assert!(kv_t.collect_marked_if_optimal(0.10, 10, false)?.is_none(), "early small mark must NOT break warm KV cache");
+    assert_eq!(kv_t.mark_prunable("c_mark2", &["c_tail".into()], Some("read big log".into())), 1);
+    let pruned = kv_t.collect_marked_if_optimal(0.10, 10, false)?.expect("heavy tail mark crosses KV break-even");
+    assert!(pruned.tokens_saved > 1_500);
+    assert_eq!(kv_t.pending_marked_count(), 1, "c_early stays preserved while tail c_tail was GC'd");
+    // Forced GC reclaims remaining early mark cleanly
+    assert!(kv_t.collect_marked_if_optimal(0.10, 10, true)?.is_some());
+    assert_eq!(kv_t.pending_marked_count(), 0);
 
     let cfg = MochiConfig::for_workspace(dir.path());
     let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));

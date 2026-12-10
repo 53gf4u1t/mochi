@@ -74,7 +74,7 @@ async fn live_full_system_eval() -> Result<()> {
     let dir_d = tempdir()?;
     let embedder = Qwen3Embedder::try_new(default_model_cache_dir(), DEFAULT_EMBED_DIM)?;
     let mut store = RagStore::open(dir_d.path().join("rag.db"), embedder.dim())?;
-    store.add_example(&embedder, "Clean minimal layout akin to Linear", "PASS", "Crisp typography", "seed")?;
+    store.add_message(&embedder, "global", "default", "Clean minimal layout akin to Linear", "PASS", "Crisp typography", "seed")?;
     store.compact_index()?;
     let judge = CloneJudge::new(store, embedder, Proxy { llm }, load_persona(&cfg_a.persona_path), 0.65);
     let dec = judge.judge("Minimalist Linear UI", "Habit CLI", &serde_json::json!({"ok": true}), true).await?;

@@ -50,9 +50,26 @@ fn done_tool(description: &str) -> ToolDefinition {
     )
 }
 
+fn mark_prunable_tool() -> ToolDefinition {
+    ToolDefinition::function(
+        "mark_prunable",
+        "Mark past tool call_ids whose verbose outputs are no longer needed so Mochi automatically prunes them at the optimal KV-cache break-even point. May be called alongside `bash`.",
+        json!({
+            "type": "object",
+            "properties": {
+                "call_ids": { "type": "array", "items": { "type": "string" }, "description": "Past call_id strings whose outputs can be pruned." },
+                "note": { "type": ["string", "null"], "description": "Optional brief takeaway to preserve when those outputs are pruned." }
+            },
+            "required": ["call_ids", "note"],
+            "additionalProperties": false
+        }),
+    )
+}
+
 pub fn specifier_tools() -> Vec<ToolDefinition> {
     vec![
         bash_tool(),
+        mark_prunable_tool(),
         done_tool("Finish this Specifier turn once all Rust Probes compile and pass strict metadata validation."),
     ]
 }
@@ -81,6 +98,7 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
 pub fn executor_tools() -> Vec<ToolDefinition> {
     vec![
         bash_tool(),
+        mark_prunable_tool(),
         ToolDefinition::function(
             "run_probes",
             "Execute all read-only Probes against your Adapter(s) and return pass/fail results.",

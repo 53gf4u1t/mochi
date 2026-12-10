@@ -82,10 +82,6 @@ impl RagStore {
         parallel_add(&self.delta_index, &items)
     }
 
-    pub fn add_example(&mut self, embedder: &dyn Embedder, prompt: &str, verdict: &str, reasoning: &str, source: &str) -> Result<i64> {
-        self.add_message(embedder, "global", "default", prompt, verdict, reasoning, source)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn add_message(&mut self, embedder: &dyn Embedder, project: &str, chat_id: &str, prompt: &str, verdict: &str, reasoning: &str, source: &str) -> Result<i64> {
         if embedder.dim() != self.dim { return Err(anyhow!("embedder dim {} != store dim {}", embedder.dim(), self.dim)); }
