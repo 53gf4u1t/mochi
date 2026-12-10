@@ -77,8 +77,8 @@ impl<'a> ExecutorLoop<'a> {
         let runner = ProbeRunner::new(SpecCache::open(&self.config.cache_dir)?, &self.config.workspace_dir);
         let (mut cb, mut parse_errs, mut last_probes_passed) = (CircuitBreaker::new(self.config.circuit_breaker_threshold), 0usize, false);
         let mut precheck_note = String::new();
-        if !transcript.input_items().is_empty() && !self.probes.is_empty() && self.all_adapters_ready() {
-            let (summary, all_ok, esc) = self.execute_probes_turn(&runner, &mut cb, on_event).await?;
+        if !transcript.input_items().is_empty() && !self.probes.is_empty() && self.all_adapters_ready()
+            && let Ok((summary, all_ok, esc)) = self.execute_probes_turn(&runner, &mut cb, on_event).await {
             if let Some(e) = esc { return Ok(escalated_outcome(e, 0)); }
             if all_ok { return Ok(done_outcome(format!("Verified via SpecCache/Probes (0 extra LLM turns).\n{summary}"), 0, &transcript)); }
             precheck_note = format!("\nPre-check probe results (fix failing items only):\n{summary}");
@@ -148,16 +148,14 @@ impl<'a> ExecutorLoop<'a> {
                 let feedback = match action {
                     ExecutorAction::Bash { .. } => unreachable!(),
                     ExecutorAction::MarkPrunable { call_ids, note } => format!("Marked {} output(s) for KV-optimal GC (pending={}).", transcript.mark_prunable(call_id, &call_ids, note), transcript.pending_marked_count()),
-                    ExecutorAction::RunProbes => {
-                        let (summary, all_ok, esc) = self.execute_probes_turn(&runner, &mut cb, on_event).await?;
-                        last_probes_passed = all_ok;
-                        if let Some(e) = esc {
-                            on_event(ExecutorEvent::AppealResolved { summary: format!("Judge escalated '{}/{}' to user", e.probe_name, e.request_id) });
-                            transcript.push(ResponseItem::function_call_output(call_id, format!("{summary}\nPaused for user Judge verdict.")))?;
-                            return Ok(escalated_outcome(e, turn));
+                    ExecutorAction::RunProbes => match self.execute_probes_turn(&runner, &mut cb, on_event).await {
+                        Ok((summary, all_ok, esc)) => {
+                            last_probes_passed = all_ok;
+                            if let Some(e) = esc { on_event(ExecutorEvent::AppealResolved { summary: format!("Judge escalated '{}/{}' to user", e.probe_name, e.request_id) }); transcript.push(ResponseItem::function_call_output(call_id, format!("{summary}\nPaused for user Judge verdict.")))?; return Ok(escalated_outcome(e, turn)); }
+                            summary
                         }
-                        summary
-                    }
+                        Err(e) => { last_probes_passed = false; format!("PROBE ERROR: {e}\nCreate/fix the Adapter and deliverable, then call `run_probes` again.") }
+                    },
                     ExecutorAction::SubmitAppeal { appeal } => {
                         let res = cb.adjudicate_appeal(&appeal, self.specifier).await?;
                         if let AppealResolution::EscalateToUser { question, contradiction } = &res {
@@ -170,16 +168,17 @@ impl<'a> ExecutorLoop<'a> {
                         fb
                     }
                     ExecutorAction::Done { summary } => {
-                        let has_reqs = self.probes.iter().any(|p| !p.requests.is_empty());
-                        if has_reqs && !last_probes_passed {
-                            if !self.all_adapters_ready() { "DONE REJECTED — missing Adapter (`adapters/<probe_name>.*`) or probes not verified. Build Adapter and run `run_probes`.".into() }
-                            else {
-                                let (p_sum, all_ok, esc) = self.execute_probes_turn(&runner, &mut cb, on_event).await?;
-                                last_probes_passed = all_ok;
-                                if let Some(e) = esc { transcript.push(ResponseItem::function_call_output(call_id, format!("{p_sum}\nPaused for user Judge verdict.")))?; return Ok(escalated_outcome(e, turn)); }
-                                if !all_ok { format!("DONE REJECTED — probes not passing yet:\n{p_sum}\nFix failing checks before `done`.") }
-                                else { transcript.push(ResponseItem::function_call_output(call_id, "Verified & Done recorded."))?; return Ok(done_outcome(summary, turn, &transcript)); }
-                            }
+                        if self.probes.iter().any(|p| !p.requests.is_empty()) && !last_probes_passed {
+                            if !self.all_adapters_ready() { "DONE REJECTED — missing Adapter (`adapters/<probe_name>.*`). Build Adapter and run `run_probes`.".into() }
+                            else { match self.execute_probes_turn(&runner, &mut cb, on_event).await {
+                                Ok((p_sum, all_ok, esc)) => {
+                                    last_probes_passed = all_ok;
+                                    if let Some(e) = esc { transcript.push(ResponseItem::function_call_output(call_id, format!("{p_sum}\nPaused for user Judge verdict.")))?; return Ok(escalated_outcome(e, turn)); }
+                                    if !all_ok { format!("DONE REJECTED — probes not passing yet:\n{p_sum}\nFix failing checks before `done`.") }
+                                    else { transcript.push(ResponseItem::function_call_output(call_id, "Verified & Done recorded."))?; return Ok(done_outcome(summary, turn, &transcript)); }
+                                }
+                                Err(e) => { last_probes_passed = false; format!("DONE REJECTED — probe error: {e}") }
+                            }}
                         } else { transcript.push(ResponseItem::function_call_output(call_id, "Done recorded."))?; return Ok(done_outcome(summary, turn, &transcript)); }
                     }
                 };
