@@ -58,6 +58,7 @@ pub struct UserSettings {
     #[serde(default = "d_cb")] pub circuit_breaker_threshold: usize,
     #[serde(default = "d_ctx_ratio")] pub context_budget_ratio: f32,
     #[serde(default)] pub context_limit_override: Option<usize>,
+    #[serde(default)] pub clone_tune: crate::clone_trainer::CloneTuneConfig,
 }
 
 fn d_prov() -> String { "openrouter".into() } fn d_orch() -> String { DEFAULT_ORCHESTRATOR_MODEL.into() }
@@ -73,14 +74,12 @@ impl Default for UserSettings {
             orchestrator_model: d_orch(), specifier_model: d_spec(), executor_model: d_exec(),
             clone_model: d_clone_model(), clone_adapter: None, clone_url: d_clone_url(),
             embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
-            context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
+            context_budget_ratio: d_ctx_ratio(), context_limit_override: None, clone_tune: Default::default(),
         }
     }
 }
 
-fn env_dir(name: &str) -> Option<PathBuf> {
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from)
-}
+fn env_dir(name: &str) -> Option<PathBuf> { std::env::var(name).ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from) }
 
 impl UserSettings {
     pub fn config_dir() -> PathBuf {

@@ -1,6 +1,7 @@
 use crate::bg_worker::{BgTurnMsg, RagRecord, SharedRag, index_rag_realtime, spawn_continuous_specifier_worker};
 use crate::clone::{CloneBackend, OptiqCloneClient};
 use crate::clone_data::record_contradiction_resolution;
+use crate::clone_trainer::spawn_continuous_clone_trainer;
 use crate::config::{MochiConfig, UserSettings};
 use crate::ledger::RequirementStatus;
 use crate::llm::{LlmClient, OpenRouterClient};
@@ -9,7 +10,7 @@ use crate::sandbox::{PermissionApprover, PermissionDecision, PermissionRequest};
 use crate::session::SessionStore;
 use crate::session_cli::handle_tui_chat_action;
 use crate::setup::bootstrap_resources;
-use crate::tui_modals::{render_permission_modal, render_persona_editor, render_setup_wizard};
+use crate::tui_modals::{render_permission_modal, render_persona_editor, render_setup_wizard, render_tune_modal};
 use crate::tui_state::{AppState, PaneFocus, PendingPermissionView, UiCommand, UiUpdate};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -30,21 +31,27 @@ use tokio::sync::{mpsc, oneshot};
 
 pub fn render_ui(frame: &mut Frame<'_>, state: &AppState) {
     let root = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(55), Constraint::Min(7), Constraint::Length(1)]).split(frame.area());
+        .constraints([Constraint::Percentage(55), Constraint::Min(6), Constraint::Length(1), Constraint::Length(1)]).split(frame.area());
     let top = Layout::default().direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)]).split(root[0]);
     render_chat_pane(frame, top[0], state);
     render_ledger_pane(frame, top[1], state);
     render_executor_pane(frame, root[1], state);
 
+    let tune_color = match state.clone_metrics.state.as_str() {
+        "training" => Color::Green, "saved" | "idle" => Color::Cyan, "paused" => Color::Yellow, "error" => Color::Red, _ => Color::DarkGray,
+    };
+    frame.render_widget(Paragraph::new(Line::from(Span::styled(format!(" {}", state.clone_metrics.format_strip()), Style::default().fg(tune_color)))), root[2]);
+
     let busy_tag = if state.busy { " [WORKING]" } else { "" };
     frame.render_widget(Paragraph::new(Line::from(vec![
         Span::styled(format!(" {}{} ", state.meter_line, busy_tag), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        Span::raw(" | Tab: focus | Ctrl+N: reasoning | F2: setup | F3: persona | Esc: quit"),
-    ])), root[2]);
+        Span::raw(" | Tab: focus | Ctrl+N: note | F2: setup | F3: persona | F4: tune | Esc: quit"),
+    ])), root[3]);
     if let Some(perm) = &state.pending_permission { render_permission_modal(frame, perm); }
     else if state.wizard.active { render_setup_wizard(frame, &state.wizard); }
     else if state.persona_editor.active { render_persona_editor(frame, &state.persona_editor); }
+    else if state.tune_modal.active { render_tune_modal(frame, &state.tune_modal); }
 }
 
 fn pane_border(focused: bool) -> Style { if focused { Style::default().fg(Color::Yellow) } else { Style::default().fg(Color::DarkGray) } }
@@ -118,8 +125,14 @@ pub async fn run_tui(mut config: MochiConfig, _settings: UserSettings, config_pa
     let mut pending_reply: Option<oneshot::Sender<PermissionDecision>> = None;
     let shared_rag: SharedRag = Arc::new(Mutex::new(None));
     let mut bg_spec_tx: Option<mpsc::UnboundedSender<BgTurnMsg>> = None;
+    let (tune_tx, mut tune_rx) = mpsc::unbounded_channel();
+    let _tune_stop = spawn_continuous_clone_trainer(
+        UserSettings::data_dir(), config.training_jsonl_path(), config.clone_model.clone(), latest.clone_tune.clone(), tune_tx,
+    );
 
     while !state.should_quit {
+        while let Ok(ev) = tune_rx.try_recv() { state.apply_update(UiUpdate::CloneTuneUpdate(ev)); }
+        state.clone_metrics.tick_smooth();
         while let Ok(upd) = ui_rx.try_recv() {
             if let UiUpdate::ConversationLoaded { config: ref new_cfg, .. } = upd { config = (**new_cfg).clone(); }
             state.apply_update(upd);

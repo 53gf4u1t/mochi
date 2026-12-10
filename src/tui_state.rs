@@ -1,3 +1,4 @@
+use crate::clone_trainer::{CloneTuneConfig, CloneTuneMetrics, TrainerTelemetry};
 use crate::config::{MochiConfig, UserSettings, load_persona};
 use crate::executor::ExecutorEvent;
 use crate::ledger::LivingLedger;
@@ -7,8 +8,8 @@ use crate::probe::ProbeSpec;
 use crate::sandbox::PermissionDecision;
 use crate::setup::{SetupReadiness, check_readiness};
 pub use crate::tui_modals::{
-    PendingPermissionView, PersonaEditorState, SetupWizardState, handle_persona_key,
-    handle_wizard_key, hydrate_chat_lines,
+    PendingPermissionView, PersonaEditorState, SetupWizardState, TuneModalState,
+    handle_persona_key, handle_tune_key, handle_wizard_key, hydrate_chat_lines,
 };
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::collections::BTreeMap;
@@ -41,6 +42,7 @@ pub enum UiUpdate {
     ConversationLoaded { config: Box<MochiConfig>, chat_lines: Vec<String>, ledger: LivingLedger },
     SetupProgress(String),
     SetupFinished(SetupReadiness),
+    CloneTuneUpdate(TrainerTelemetry),
     ExecFinished(String),
     WorkerError(String),
 }
@@ -64,7 +66,8 @@ pub struct AppState {
     pub pending_question: Option<ClarifyingQuestion>, pub pending_escalation: Option<PendingEscalation>,
     pub pending_permission: Option<PendingPermissionView>,
     pub executor_feed: Vec<String>, pub meter_line: String, pub busy: bool,
-    pub wizard: SetupWizardState, pub persona_editor: PersonaEditorState, pub should_quit: bool,
+    pub wizard: SetupWizardState, pub persona_editor: PersonaEditorState,
+    pub tune_modal: TuneModalState, pub clone_metrics: CloneTuneMetrics, pub should_quit: bool,
 }
 
 impl AppState {
@@ -85,8 +88,10 @@ impl AppState {
             pending_question: None, pending_escalation: None, pending_permission: None,
             executor_feed: vec!["Idle (Specifier & Executors run automatically in background as you chat).".into()],
             meter_line: ResourceMeter::new(config.max_executor_turns, 1_000_000).format(), busy: false, should_quit: false,
-            wizard: SetupWizardState { active: !readiness.is_complete(), api_key_input: String::new(), status_msg, config_path, data_dir, orchestrator_model: config.orchestrator_model.clone(), executor_model: config.executor_model.clone(), readiness, bootstrapping: false },
+            wizard: SetupWizardState { active: !readiness.is_complete(), api_key_input: String::new(), status_msg, config_path: config_path.clone(), data_dir: data_dir.clone(), orchestrator_model: config.orchestrator_model.clone(), executor_model: config.executor_model.clone(), readiness, bootstrapping: false },
             persona_editor: PersonaEditorState { active: false, text: load_persona(&config.persona_path), status_msg: "Edit persona above. Ctrl+S: save | Esc: close".into(), persona_path: config.persona_path.clone() },
+            tune_modal: TuneModalState::new(settings.clone_tune.clone(), config_path, data_dir),
+            clone_metrics: CloneTuneMetrics::new(&settings.clone_tune),
         }
     }
 
@@ -136,6 +141,7 @@ impl AppState {
                 if self.wizard.readiness.is_complete() { self.wizard.active = false; self.chat_history.push("Setup complete — all mandatory components ready.".into()); }
                 else { self.wizard.status_msg = format!("Remaining: {}", self.wizard.readiness.missing_items().join(", ")); }
             }
+            UiUpdate::CloneTuneUpdate(ev) => self.clone_metrics.ingest(&ev),
             UiUpdate::ExecFinished(msg) => { self.busy = false; self.executor_feed.push(msg.clone()); self.chat_history.push(msg); }
             UiUpdate::WorkerError(err) => { self.busy = false; self.chat_history.push(format!("Error: {err}")); }
         }
@@ -173,6 +179,10 @@ impl AppState {
             return handle_wizard_key(&mut self.wizard, &mut self.chat_history, code).then_some(UiCommand::RunSetupBootstrap);
         }
         if self.persona_editor.active { handle_persona_key(&mut self.persona_editor, &mut self.chat_history, code, modifiers); return None; }
+        if self.tune_modal.active {
+            if let Some(updated) = handle_tune_key(&mut self.tune_modal, &mut self.chat_history, code) { self.apply_tune_config(&updated); }
+            return None;
+        }
         if code == KeyCode::Char('n') && modifiers.contains(KeyModifiers::CONTROL) && self.focus == PaneFocus::Chat {
             self.editing_note = !self.editing_note; return None;
         }
@@ -180,6 +190,7 @@ impl AppState {
         match code {
             KeyCode::F(2) => self.wizard.active = true,
             KeyCode::F(3) => self.persona_editor.active = true,
+            KeyCode::F(4) => self.tune_modal.active = true,
             KeyCode::Tab => self.focus = self.focus.next(),
             KeyCode::Enter if self.focus == PaneFocus::Chat => return self.submit_chat_input(),
             KeyCode::Backspace if self.focus == PaneFocus::Chat => { if self.editing_note { self.note_input.pop(); } else { self.input.pop(); } }
@@ -216,6 +227,7 @@ impl AppState {
         match cmd {
             "/setup" => { self.wizard.active = true; Some(None) }
             "/persona" => { self.persona_editor.active = true; Some(None) }
+            "/tune" | "/clone" => { self.tune_modal.active = true; Some(None) }
             "/chats" => Some(Some(UiCommand::ManageChat(ChatUiAction::List))),
             "/new" => Some(Some(UiCommand::ManageChat(ChatUiAction::New((!rest.is_empty()).then(|| rest.into()))))),
             "/switch" if !rest.is_empty() => Some(Some(UiCommand::ManageChat(ChatUiAction::Switch(rest.into())))),
@@ -225,5 +237,11 @@ impl AppState {
             "/allow" if !rest.is_empty() => Some(Some(UiCommand::ManageChat(ChatUiAction::Allow(PathBuf::from(rest))))),
             _ => None,
         }
+    }
+
+    fn apply_tune_config(&mut self, cfg: &CloneTuneConfig) {
+        self.clone_metrics.preset = cfg.preset.label().into();
+        if cfg.paused { self.clone_metrics.state = "paused".into(); }
+        else if self.clone_metrics.state == "paused" { self.clone_metrics.state = "idle".into(); }
     }
 }

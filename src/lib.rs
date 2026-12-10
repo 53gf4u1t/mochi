@@ -4,6 +4,7 @@ pub mod circuit;
 pub mod cli;
 pub mod clone;
 pub mod clone_data;
+pub mod clone_trainer;
 pub mod config;
 pub mod embedder;
 pub mod executor;

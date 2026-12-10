@@ -399,3 +399,61 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     let _ = (CloneJudge::new(RagStore::open_in_memory(8)?, BasisEmbedder, RecordingClone { seen_prompts: Mutex::new(Vec::new()) }, "p", 0.65), ConfidenceDecision::LowStakeFallback { passed: true, reasoning: "ok".into(), confidence: 0.2 }, DEFAULT_EXECUTOR_MODEL);
     Ok(())
 }
+
+#[test]
+fn continuous_clone_trainer_presets_ema_smoothing_and_tui_modal() -> Result<()> {
+    use mochi::clone_trainer::{CloneTuneConfig, CloneTuneMetrics, CloneTunePreset, TrainerTelemetry};
+
+    let def = CloneTuneConfig::default();
+    assert_eq!(def.preset, CloneTunePreset::Feather);
+    assert_eq!(def.rank, 4);
+    assert_eq!(def.max_seq_length, 384);
+    assert_eq!(def.batch_size, 1);
+    assert!(def.grad_checkpoint);
+    assert_eq!(def.mlx_cache_mb, 256);
+
+    let fast = CloneTuneConfig::for_preset(CloneTunePreset::Fast);
+    assert_eq!(fast.rank, 16);
+    assert_eq!(fast.step_cooldown_ms, 0);
+
+    // Dry-run continuous daemon emits valid NDJSON telemetry parsed by Rust + EMA smoothing
+    let dir = tempdir()?;
+    let jsonl = dir.path().join("clone_training.jsonl");
+    record_qa_turn(None, &jsonl, "habits", "c1", "Layout?", &["Single".into()], "Single", "Less clutter")?;
+    let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("clone/train_clone.py");
+    let out = std::process::Command::new("python3")
+        .args([script.to_str().unwrap(), "--dataset", jsonl.to_str().unwrap(), "--preset", "feather", "--continuous", "--dry-run"])
+        .output()?;
+    assert!(out.status.success(), "train_clone.py continuous dry-run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let mut metrics = CloneTuneMetrics::new(&def);
+    let mut parsed_count = 0usize;
+    for line in String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()) {
+        let ev: TrainerTelemetry = serde_json::from_str(line)?;
+        metrics.ingest(&ev);
+        metrics.tick_smooth();
+        parsed_count += 1;
+    }
+    assert!(parsed_count >= 5);
+    assert!(metrics.ema_loss.is_some());
+    assert!(metrics.format_strip().contains("feather"));
+    assert!(metrics.format_strip().contains("loss"));
+
+    // TUI F4 modal switches presets, edits custom rank, and persists live clone_tune.json
+    let cfg = MochiConfig::for_workspace(dir.path());
+    let cfg_path = dir.path().join("config.json");
+    let data_dir = dir.path().join("data");
+    let mut ui = AppState::from_config_with_data_dir(&cfg, &UserSettings::default(), cfg_path.clone(), data_dir.clone());
+    ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+    ui.handle_key(KeyCode::F(4), KeyModifiers::NONE);
+    assert!(ui.tune_modal.active);
+    ui.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
+    assert_eq!(ui.tune_modal.cfg.preset, CloneTunePreset::Fast);
+    ui.handle_key(KeyCode::Right, KeyModifiers::NONE);
+    assert_eq!(ui.tune_modal.cfg.preset, CloneTunePreset::Custom);
+    assert_eq!(ui.tune_modal.cfg.rank, 18);
+    ui.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(!ui.tune_modal.active);
+    assert!(CloneTuneConfig::live_config_path(&data_dir).exists());
+    assert_eq!(UserSettings::load_from(&cfg_path)?.clone_tune.rank, 18);
+    Ok(())
+}
