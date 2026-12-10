@@ -161,12 +161,20 @@ impl ModelResponse {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct ModelCaps {
     pub context_length: usize,
     pub supports_cache_write: bool,
     pub supports_cache_read: bool,
     pub supports_tools: bool,
+    /// `input_cache_read / prompt` price ratio (e.g. 0.10 = 90% KV cache discount).
+    pub cache_read_ratio: f32,
+}
+
+impl Default for ModelCaps {
+    fn default() -> Self {
+        Self { context_length: 0, supports_cache_write: false, supports_cache_read: false, supports_tools: false, cache_read_ratio: 0.15 }
+    }
 }
 
 #[derive(Debug, Clone)]

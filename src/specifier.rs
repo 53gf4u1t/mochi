@@ -97,6 +97,7 @@ impl SpecifierSession {
         let (mut final_summary, mut cached_probes) = (String::new(), None);
 
         'outer: for step in 1..=max_steps {
+            drv.note_turn();
             if let Some(count) = drv.check_compaction(&mut self.transcript, &mut self.meter)? { on_event(SpecifierEvent::Compacted { count }); }
             self.meter.turn = step; self.meter.context_tokens = self.transcript.estimated_tokens();
             on_event(SpecifierEvent::TurnStarted { turn: step, meter: self.meter.format() });
@@ -131,7 +132,7 @@ impl SpecifierSession {
                     for (cid, (r, out)) in bash_ids.into_iter().zip(pairs) {
                         on_event(SpecifierEvent::BashExecuted { command: r.command, exit_code: r.exit_code, timed_out: r.timed_out });
                         self.meter.context_tokens = self.transcript.estimated_tokens();
-                        self.transcript.push(ResponseItem::function_call_output(&cid, format!("{out}\n{}", self.meter.format())))?;
+                        self.transcript.push(ResponseItem::function_call_output(&cid, format!("{out}\n{}", drv.format_meter_with_prune_advice(&self.transcript, &self.meter))))?;
                     }
                     continue;
                 }
@@ -181,23 +182,23 @@ impl SpecifierSession {
 fn format_probe_inventory(probes_dir: &Path) -> String {
     let Ok((ledger, _)) = LivingLedger::reconcile_from_probes_dir(probes_dir, &LivingLedger::new()) else { return "[Existing Probes: none]".into(); };
     if ledger.requirements.is_empty() { return "[Existing Probes: none]".into(); }
-    let parts: Vec<String> = ledger.requirements.iter()
-        .map(|r| format!("{}.rs (@id: {}, stake={})", r.probe_name.as_deref().unwrap_or("probe"), r.id, r.stake))
-        .collect();
-    format!("[Existing Probes: {}]", parts.join(" | "))
+    let mut lines = vec!["[Existing Probes]".to_string()];
+    for r in &ledger.requirements {
+        let (sum, ctx): (String, String) = (r.summary.chars().take(90).collect(), r.context.chars().take(60).collect());
+        lines.push(format!("- probes/{}.rs | @id: {} (stake={}) | {sum} [{ctx}]", r.probe_name.as_deref().unwrap_or("probe"), r.id, r.stake));
+    }
+    lines.join("\n")
 }
-
 fn normalize_specifier_calls(reply: &ModelResponse, step: usize) -> (Vec<ResponseItem>, Vec<(String, String, String)>) {
     let calls: Vec<_> = reply.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
     if !calls.is_empty() { return (reply.output.clone(), calls); }
     let text = reply.output_text();
     if let Ok(val) = extract_json_value(&text) && let Some(act) = val.get("action").and_then(|v| v.as_str()) {
-        let cid = format!("spec_{step}"); let args = val.to_string();
+        let (cid, args) = (format!("spec_{step}"), val.to_string());
         return (vec![ResponseItem::function_call(&cid, act, &args)], vec![(cid, act.to_string(), args)]);
     }
     (reply.output.clone(), Vec::new())
 }
-
 fn decode_specifier_action(name: &str, args: &str) -> Result<SpecifierAction> {
     let mut val = extract_json_value(args)?;
     if let Some(obj) = val.as_object_mut() { obj.entry("action").or_insert_with(|| serde_json::Value::String(name.to_string())); }

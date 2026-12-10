@@ -18,6 +18,8 @@ pub struct FreehandDriver<'a> {
     pub context_limit: usize,
     pub compaction_ratio: f32,
     pub compaction_demanded: bool,
+    pub cache_read_ratio: f32,
+    pub turns_since_prune: usize,
     pub policy: SandboxPolicy,
     pub approver: Option<Arc<dyn PermissionApprover>>,
     pub baseline_hashes: Option<HashMap<PathBuf, String>>,
@@ -37,7 +39,8 @@ impl<'a> FreehandDriver<'a> {
     ) -> Self {
         Self {
             workspace_dir, max_timeout_sec, transcript_path, context_limit, compaction_ratio,
-            compaction_demanded: false, policy, approver, baseline_hashes,
+            compaction_demanded: false, cache_read_ratio: 0.15, turns_since_prune: 0,
+            policy, approver, baseline_hashes,
         }
     }
 
@@ -49,12 +52,23 @@ impl<'a> FreehandDriver<'a> {
         custom_compaction: bool,
         meter: &mut ResourceMeter,
     ) {
-        if !custom_compaction
-            && let Some(model_ctx) = llm.model_context_window(model).await
-        {
-            self.context_limit = config.effective_context_budget(Some(model_ctx));
-            meter.context_limit = self.context_limit;
+        if let Some(caps) = llm.model_caps(model).await {
+            self.cache_read_ratio = caps.cache_read_ratio;
+            if !custom_compaction && caps.context_length > 0 {
+                self.context_limit = config.effective_context_budget(Some(caps.context_length));
+                meter.context_limit = self.context_limit;
+            }
         }
+    }
+
+    pub fn note_turn(&mut self) { self.turns_since_prune += 1; }
+
+    pub fn format_meter_with_prune_advice(&self, transcript: &Transcript, meter: &ResourceMeter) -> String {
+        let base = meter.format();
+        let rem = meter.max_turns.saturating_sub(meter.turn);
+        if let Some((waste, be)) = transcript.kv_prune_advice(self.cache_read_ratio, rem, self.turns_since_prune) {
+            format!("{base}\n[Prune: ADVISED — ~{waste} stale tool tok >= {be} KV break-even; batch-prune stale lines in 1 bash call now]")
+        } else { base }
     }
 
     /// Enforces 2-step compaction: first demands model-driven bash pruning; on next turn falls back
@@ -67,6 +81,7 @@ impl<'a> FreehandDriver<'a> {
         if self.compaction_demanded {
             self.compaction_demanded = false;
             if transcript.emergency_compact(self.context_limit, self.compaction_ratio)? {
+                self.turns_since_prune = 0;
                 return Ok(Some(transcript.compactions));
             }
             return Ok(None);
@@ -108,6 +123,7 @@ impl<'a> FreehandDriver<'a> {
         match transcript.sync_from_disk() {
             Ok(Some(st)) => {
                 self.compaction_demanded = false;
+                self.turns_since_prune = 0;
                 out.push_str(&format!(
                     "\n[transcript self-pruned #{}: {} -> {} tok (-{})]",
                     st.edit_number, st.before_tokens, st.after_tokens, st.tokens_saved

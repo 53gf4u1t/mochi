@@ -55,11 +55,16 @@ impl OpenRouterClient {
             {
                 for m in parsed.data {
                     let pricing = m.pricing.unwrap_or_default();
+                    let (p_in, p_cr) = (parse_price(pricing.prompt.as_deref()), parse_price(pricing.input_cache_read.as_deref()));
+                    let cache_read_ratio = match (p_in, p_cr) {
+                        (Some(i), Some(c)) if i > 0.0 && c > 0.0 => ((c / i) as f32).clamp(0.05, 0.95), _ => 0.15,
+                    };
                     out.insert(m.id, ModelCaps {
                         context_length: m.context_length.unwrap_or(0),
-                        supports_cache_write: parse_pos_price(pricing.input_cache_write.as_deref()),
-                        supports_cache_read: parse_pos_price(pricing.input_cache_read.as_deref()),
+                        supports_cache_write: parse_price(pricing.input_cache_write.as_deref()).is_some_and(|v| v > 0.0),
+                        supports_cache_read: p_cr.is_some_and(|v| v > 0.0),
                         supports_tools: m.supported_parameters.iter().any(|p| p == "tools"),
+                        cache_read_ratio,
                     });
                 }
             }
@@ -78,7 +83,7 @@ impl OpenRouterClient {
     }
 }
 
-fn parse_pos_price(raw: Option<&str>) -> bool { raw.and_then(|s| s.parse::<f64>().ok()).is_some_and(|v| v > 0.0) }
+fn parse_price(raw: Option<&str>) -> Option<f64> { raw.and_then(|s| s.parse::<f64>().ok()) }
 
 #[derive(Deserialize)]
 struct OpenRouterModelsResp { #[serde(default)] data: Vec<OpenRouterModelInfo> }
@@ -88,7 +93,7 @@ struct OpenRouterModelInfo {
     #[serde(default)] pricing: Option<OpenRouterPricing>, #[serde(default)] supported_parameters: Vec<String>,
 }
 #[derive(Deserialize, Default)]
-struct OpenRouterPricing { #[serde(default)] input_cache_read: Option<String>, #[serde(default)] input_cache_write: Option<String> }
+struct OpenRouterPricing { #[serde(default)] prompt: Option<String>, #[serde(default)] input_cache_read: Option<String>, #[serde(default)] input_cache_write: Option<String> }
 
 #[derive(Serialize)]
 struct CacheControl { r#type: &'static str }

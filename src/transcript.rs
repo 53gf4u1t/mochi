@@ -153,6 +153,25 @@ impl Transcript {
 
     pub fn estimated_tokens(&self) -> usize { self.items.iter().map(ResponseItem::estimated_tokens).sum() }
 
+    /// Exact KV-cache break-even check: pruning pays off when stale prunable tool waste `P`
+    /// exceeds `((1 - alpha) / (H * alpha)) * R` where `alpha` is cached-read price ratio,
+    /// `H = min(remaining_turns, 12)`, and `R = total - P` is the kept suffix to re-prefill once.
+    pub fn kv_prune_advice(&self, cache_read_ratio: f32, remaining_turns: usize, turns_since_prune: usize) -> Option<(usize, usize)> {
+        if turns_since_prune < 4 || self.items.len() <= 6 { return None; }
+        let alpha = cache_read_ratio.clamp(0.05, 0.95);
+        let horizon = remaining_turns.clamp(1, 12) as f32;
+        let stale_end = self.items.len().saturating_sub(4);
+        let prunable: usize = self.items[1..stale_end].iter()
+            .filter(|it| it.is_function_call_output())
+            .map(|it| it.estimated_tokens().saturating_sub(40))
+            .filter(|&w| w >= 80)
+            .sum();
+        if prunable < 1_500 { return None; }
+        let kept = self.estimated_tokens().saturating_sub(prunable);
+        let break_even = ((((1.0 - alpha) / (horizon * alpha)) * (kept as f32)).ceil() as usize).max(1_500);
+        (prunable >= break_even).then_some((prunable, break_even))
+    }
+
     pub fn should_compact(&self, context_limit: usize, threshold_ratio: f32) -> bool {
         let limit = ((context_limit as f32) * threshold_ratio).max(1.0) as usize;
         self.estimated_tokens() >= limit && self.items.len() > 5

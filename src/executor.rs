@@ -114,6 +114,7 @@ impl<'a> ExecutorLoop<'a> {
         let (mut cb, mut parse_errs) = (CircuitBreaker::new(self.config.circuit_breaker_threshold), 0usize);
 
         for turn in 1..=self.config.max_executor_turns {
+            drv.note_turn();
             if let Some(count) = drv.check_compaction(&mut transcript, &mut meter)? { on_event(ExecutorEvent::Compacted { count }); }
             meter.turn = turn; meter.context_tokens = transcript.estimated_tokens();
             on_event(ExecutorEvent::TurnStarted { turn, meter: meter.format() });
@@ -152,7 +153,7 @@ impl<'a> ExecutorLoop<'a> {
                     for (cid, (res, out)) in bash_ids.into_iter().zip(pairs) {
                         on_event(ExecutorEvent::BashExecuted { command: res.command, exit_code: res.exit_code, timed_out: res.timed_out });
                         meter.context_tokens = transcript.estimated_tokens();
-                        transcript.push(ResponseItem::function_call_output(&cid, format!("{out}\n{}", meter.format())))?;
+                        transcript.push(ResponseItem::function_call_output(&cid, format!("{out}\n{}", drv.format_meter_with_prune_advice(&transcript, &meter))))?;
                     }
                     continue;
                 }

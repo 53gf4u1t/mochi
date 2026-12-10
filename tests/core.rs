@@ -81,8 +81,8 @@ async fn llm_resource_meter_tracks_cost_and_client_accepts_paid_models() -> Resu
     let err = client.respond(ResponseRequest::new("openai/gpt-4.1", &input).with_max_output_tokens(8)).await.unwrap_err();
     assert!(err.to_string().contains("OPENROUTER_API_KEY is empty"));
     // Dynamic prompt-cache detection from OpenRouter model caps (all providers, not hardcoded to one!)
-    let explicit_caps = ModelCaps { context_length: 200_000, supports_cache_write: true, supports_cache_read: true, supports_tools: true };
-    let implicit_caps = ModelCaps { context_length: 1_000_000, supports_cache_write: false, supports_cache_read: true, supports_tools: true };
+    let explicit_caps = ModelCaps { context_length: 200_000, supports_cache_write: true, supports_cache_read: true, supports_tools: true, cache_read_ratio: 0.10 };
+    let implicit_caps = ModelCaps { context_length: 1_000_000, supports_cache_write: false, supports_cache_read: true, supports_tools: true, cache_read_ratio: 0.25 };
     assert!(client.should_send_cache_control("google/gemini-2.5-pro", Some(explicit_caps)));
     assert!(client.should_send_cache_control("qwen/qwen3-coder", Some(explicit_caps)));
     assert!(!client.should_send_cache_control("deepseek/deepseek-chat", Some(implicit_caps)));
@@ -382,6 +382,18 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     fs::write(&tpath, "not valid json\n")?;
     assert!(t.sync_from_disk().is_err());
     assert!(fs::read_to_string(&tpath)?.contains("PROTECTED SYS"));
+
+    // KV-cache break-even pruning advisor: stays quiet below break-even / cooldown, advises once waste crosses break-even
+    let mut kv_t = Transcript::new("SYS", None)?;
+    kv_t.push(ResponseItem::user("initial request"))?;
+    kv_t.push(ResponseItem::function_call("c1", "bash", "{}"))?;
+    kv_t.push(ResponseItem::function_call_output("c1", "x".repeat(12_000)))?; // ~3,000 tok stale tool output
+    kv_t.push(ResponseItem::user("keep1"))?;
+    kv_t.push(ResponseItem::user("keep2"))?;
+    kv_t.push(ResponseItem::user("keep3"))?;
+    kv_t.push(ResponseItem::user("keep4"))?;
+    assert!(kv_t.kv_prune_advice(0.10, 10, 2).is_none(), "cooldown must suppress early prune");
+    assert!(kv_t.kv_prune_advice(0.10, 10, 5).is_some(), "heavy stale tool output must advise prune past break-even");
 
     let cfg = MochiConfig::for_workspace(dir.path());
     let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));

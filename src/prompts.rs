@@ -98,7 +98,7 @@ pub fn specifier_system_prompt(
          `//! @rationale: <user reasoning / why, 3-1000 chars>`\n\
          `//! @context: <scope / constraints, 3-1000 chars>`\n\
          `//! @stake: <integer 1-10; 1=minor cosmetic, 7-10=high-stake>`\n\
-         Prune verbose output from `{transcript_path}` via `bash` generously when large or on MANDATORY COMPACTION (line 1 protected; never leave orphaned `function_call_output` items).\n\
+         KV-cache pruning: do NOT prune small/recent outputs (editing history breaks KV prompt cache); wait for `[Prune: ADVISED]` or `MANDATORY COMPACTION`, then batch-prune stale verbose outputs in `{transcript_path}` in ONE `bash` call (preferring tail trims; line 1 protected; never leave orphaned `function_call_output` items).\n\
          Persona:\n{persona}"
     )
 }
@@ -118,7 +118,7 @@ pub fn executor_system_prompt(
     format!(
         "Mochi Executor. Probes=READ-ONLY (below). Build deliverable + 1-to-1 stdio NDJSON Adapter (`adapters/<probe>.py` or spec's adapter_cmd; `op`:`request`|`cleanup`(`intermediate`)|`finalize`->`{{\"id\",\"ok\":bool,\"output\":obj}}`).\n\
          Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}`. Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval).\n\
-         Context={transcript_path} (OpenAI Responses JSONL; line 1 protected developer). Prune verbose lines via `bash` generously when large or on MANDATORY COMPACTION (never leave orphaned `function_call_output` items).\n\
+         Context={transcript_path} (OpenAI Responses JSONL; line 1 protected developer). KV-cache pruning: do NOT prune early; wait for `[Prune: ADVISED]` or `MANDATORY COMPACTION`, then batch-prune stale verbose outputs in ONE `bash` call (never leave orphaned `function_call_output` items).\n\
          Watch `[Turn|Context|Cost|Time]`; use native tools (`bash` [multiple per turn run in parallel, <=4], `run_probes`, `demand_elaboration`, `submit_appeal` ONLY if `is_executor_fault:false` with proof, `done`).\n\
          Persona:{persona}\nProbes:{probe_contracts}"
     )
