@@ -58,14 +58,20 @@ enum Commands {
     Project { #[command(subcommand)] action: ProjectCommands },
     /// Check for updates or print upgrade command
     Update { #[arg(long)] check: bool },
-    /// Remove all Mochi app data, resources, caches, legacy folders, and installed binary
+    /// Remove installed binary & caches (keeps config, models & resources by default)
     Uninstall {
         /// Skip confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Keep config.json and persona.md while deleting resources, projects, and caches
+        /// Shorthand for --delete-models --delete-data (deletes everything)
         #[arg(long)]
-        keep_config: bool,
+        all: bool,
+        /// Also delete downloaded models in resources/models/ (keeps config & data)
+        #[arg(long)]
+        delete_models: bool,
+        /// Also delete app data, projects, RAG store, Clone venv & config (keeps models unless --delete-models)
+        #[arg(long)]
+        delete_data: bool,
     },
     /// Run a Rust (.rs) or JSON Probe spec against its stdio Adapter
     Probe { #[arg(long)] spec: PathBuf },
@@ -106,7 +112,7 @@ async fn main() -> Result<()> {
         Commands::Chat { action } => run_chat_cmd(&store, &cli.workspace, action),
         Commands::Project { action } => run_project_cmd(&store, &cli.workspace, action),
         Commands::Update { check } => run_update_cmd(check),
-        Commands::Uninstall { yes, keep_config } => run_uninstall_cmd(yes, keep_config),
+        Commands::Uninstall { yes, all, delete_models, delete_data } => run_uninstall_cmd(yes, all, delete_models, delete_data),
         Commands::Probe { spec } => run_probe_cmd(&cfg, &settings, &spec).await,
         Commands::Rag { action } => run_rag_cmd(&cfg, &settings, action),
         Commands::Run { task, spec, parallel, max_turns } => {

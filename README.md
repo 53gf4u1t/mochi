@@ -79,14 +79,15 @@ mochi rag query --text "Minimalist Linear-inspired layout"
 mochi rag query --project habit-tracker --text "Minimalist layout"
 mochi rag stats
 mochi rag compact
-# Uninstall everything (binary, app data, models, Clone venv, and legacy dirs)
-mochi uninstall --yes
+# Uninstall binary & caches (keeps config, models & resources by default; add --delete-models, --delete-data, or --all)
+mochi uninstall --all --yes
 ```
 
 ## TODO
 
 Items planned for later (contributions welcome):
 
+- [ ] **Polish TUI:** Improve layout ergonomics, scrolling, markdown/option rendering, interactive selection widgets for `AskQuestion`, and status feedback.
 - [ ] **Prebuilt Releases & `mochi update`:** Add GitHub Actions release builds (macOS arm64/x86_64, Linux) so `install.sh` can fetch prebuilt binaries instead of compiling from source, and implement version checking + self-updating in `mochi update`.
 - [ ] **Add Providers & Polish Setup Wizard:** Support additional LLM providers (Anthropic, OpenAI, local OpenAI-compatible/Ollama endpoints) alongside OpenRouter, and polish the TUI/CLI setup wizard with guided step navigation and live validation.
 - [ ] **Cross-Platform Local Clone Runtime:** Add non-Apple-Silicon Clone serving/fine-tuning backends (e.g., CUDA / `llama.cpp`) alongside the Apple Silicon MLX (`mlx-optiq` / `mlx-tune`) runtime, plus optional managed background daemon lifecycle.

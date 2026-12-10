@@ -31,16 +31,13 @@ impl SetupReadiness {
     }
 
     pub fn missing_items(&self) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        if !self.config_exists { out.push("config.json missing"); }
-        if !self.provider_valid { out.push("invalid provider/model config"); }
-        if !self.api_key_set { out.push("OpenRouter API key unset"); }
-        if !self.has_rustc { out.push("rustc not on PATH"); }
-        if !self.has_git { out.push("git not on PATH"); }
-        if !self.has_uv { out.push("uv not on PATH"); }
-        if !self.embedding_model_installed { out.push("RAG embedding model not installed"); }
-        if !self.clone_runtime_synced { out.push("Clone runtime (.venv) not synced"); }
-        out
+        [
+            (self.config_exists, "config.json missing"), (self.provider_valid, "invalid provider/model config"),
+            (self.api_key_set, "OpenRouter API key unset"), (self.has_rustc, "rustc not on PATH"),
+            (self.has_git, "git not on PATH"), (self.has_uv, "uv not on PATH"),
+            (self.embedding_model_installed, "RAG embedding model not installed"),
+            (self.clone_runtime_synced, "Clone runtime (.venv) not synced"),
+        ].into_iter().filter_map(|(ok, msg)| (!ok).then_some(msg)).collect()
     }
 
     pub fn checklist_lines(&self) -> Vec<String> {
@@ -55,11 +52,7 @@ impl SetupReadiness {
 }
 
 pub fn find_in_path(bin: &str) -> bool {
-    let Some(paths) = std::env::var_os("PATH") else { return false; };
-    std::env::split_paths(&paths).any(|dir| {
-        let p = dir.join(bin);
-        p.is_file() || dir.join(format!("{bin}.exe")).is_file()
-    })
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file() || d.join(format!("{bin}.exe")).is_file()))
 }
 
 fn dir_contains_file(root: &Path, filename: &str, depth: usize) -> bool {
@@ -192,48 +185,62 @@ fn read_secret_line() -> Result<String> {
     Ok(out)
 }
 
-pub fn uninstall_dirs(cfg_dir: &Path, data_dir: &Path, include_legacy: bool, keep_config: bool) -> Result<Vec<PathBuf>> {
-    let mut targets = vec![data_dir.to_path_buf(), cfg_dir.to_path_buf()];
+pub fn uninstall_dirs(cfg_dir: &Path, data_dir: &Path, include_legacy: bool, delete_models: bool, delete_data: bool) -> Result<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    let rm = |p: &Path, out: &mut Vec<PathBuf>| -> Result<()> {
+        if !p.exists() { return Ok(()); }
+        if p.is_dir() { fs::remove_dir_all(p)?; } else { fs::remove_file(p)?; }
+        out.push(p.to_path_buf());
+        Ok(())
+    };
     if include_legacy {
-        if let Some(pd) = directories::ProjectDirs::from("", "", "mochi") {
-            targets.extend([pd.config_dir().to_path_buf(), pd.data_dir().to_path_buf(), pd.cache_dir().to_path_buf()]);
-        }
+        let mut cache_legacy = Vec::new();
+        if let Some(pd) = directories::ProjectDirs::from("", "", "mochi") { cache_legacy.push(pd.cache_dir().to_path_buf()); }
         if let Ok(home) = std::env::var("HOME") {
             let h = PathBuf::from(home);
-            targets.extend([h.join(".config/mochi"), h.join(".local/share/mochi"), h.join(".cache/mochi")]);
-        }
-    }
-    targets.sort();
-    targets.dedup();
-    let mut removed = Vec::new();
-    for dir in targets {
-        if !dir.exists() { continue; }
-        if keep_config && dir == cfg_dir {
-            for ent in fs::read_dir(&dir)? {
-                let p = ent?.path();
-                if matches!(p.file_name().and_then(|s| s.to_str()), Some("config.json" | "persona.md")) { continue; }
-                if p.is_dir() { fs::remove_dir_all(&p)?; } else { fs::remove_file(&p)?; }
-                removed.push(p);
+            for p in [h.join(".cache/mochi"), h.join(".config/mochi"), h.join(".local/share/mochi")] {
+                if p != cfg_dir && p != data_dir { cache_legacy.push(p); }
             }
-        } else {
-            fs::remove_dir_all(&dir)?;
-            removed.push(dir);
         }
+        cache_legacy.sort(); cache_legacy.dedup();
+        for p in cache_legacy { rm(&p, &mut removed)?; }
+    }
+    if delete_models && delete_data {
+        rm(data_dir, &mut removed)?;
+        if cfg_dir != data_dir { rm(cfg_dir, &mut removed)?; }
+        return Ok(removed);
+    }
+    let rm_if_empty = |d: &Path, out: &mut Vec<PathBuf>| -> Result<()> {
+        if d.is_dir() && fs::read_dir(d)?.next().is_none() { rm(d, out)?; }
+        Ok(())
+    };
+    if delete_models { rm(&models_dir(data_dir), &mut removed)?; rm_if_empty(&resources_dir(data_dir), &mut removed)?; }
+    if delete_data {
+        if data_dir.is_dir() {
+            for ent in fs::read_dir(data_dir)? {
+                let p = ent?.path();
+                if p == resources_dir(data_dir) { rm(&clone_runtime_dir(data_dir), &mut removed)?; rm_if_empty(&p, &mut removed)?; }
+                else { rm(&p, &mut removed)?; }
+            }
+            rm_if_empty(data_dir, &mut removed)?;
+        }
+        if cfg_dir != data_dir { rm(cfg_dir, &mut removed)?; }
     }
     Ok(removed)
 }
 
-pub fn run_uninstall_cmd(yes: bool, keep_config: bool) -> Result<()> {
+pub fn run_uninstall_cmd(yes: bool, all: bool, delete_models: bool, delete_data: bool) -> Result<()> {
+    let (del_m, del_d) = (all || delete_models, all || delete_data);
     let (cfg_dir, data_dir) = (UserSettings::config_dir(), UserSettings::data_dir());
     let custom_env = std::env::var("MOCHI_CONFIG_DIR").is_ok() || std::env::var("MOCHI_DATA_DIR").is_ok();
     if !yes {
-        print!("Remove Mochi data/resources/caches (keep_config={keep_config}) and installed binary? [y/N]: ");
+        print!("Uninstall Mochi binary & caches (delete_models={del_m}, delete_data={del_d})? [y/N]: ");
         io::stdout().flush()?;
         let mut ans = String::new();
         io::stdin().read_line(&mut ans)?;
         if !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") { println!("Aborted."); return Ok(()); }
     }
-    for p in uninstall_dirs(&cfg_dir, &data_dir, !custom_env, keep_config)? { println!("Removed {}", p.display()); }
+    for p in uninstall_dirs(&cfg_dir, &data_dir, !custom_env, del_m, del_d)? { println!("Removed {}", p.display()); }
     if !custom_env && let Ok(home) = std::env::var("HOME") {
         for bin in [PathBuf::from(&home).join(".cargo/bin/mochi"), PathBuf::from(&home).join(".local/bin/mochi")] {
             if bin.is_file() { let _ = fs::remove_file(&bin); println!("Removed {}", bin.display()); }

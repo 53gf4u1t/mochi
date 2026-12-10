@@ -265,24 +265,42 @@ fn setup_readiness_embedded_clone_and_tui_wizard_auto_open() -> Result<()> {
 }
 
 #[test]
-fn uninstall_removes_all_data_and_honors_keep_config() -> Result<()> {
-    use mochi::setup::{ensure_clone_runtime_dir, models_dir, uninstall_dirs};
+fn uninstall_flags_default_models_data_and_all() -> Result<()> {
+    use mochi::setup::{clone_runtime_dir, ensure_clone_runtime_dir, models_dir, uninstall_dirs};
 
     let dir = tempdir()?;
     let app = dir.path().join("mochi_app");
-    fs::create_dir_all(models_dir(&app))?;
-    let _ = ensure_clone_runtime_dir(&app)?;
-    fs::write(app.join("config.json"), "{}")?;
-    fs::write(app.join("persona.md"), "taste")?;
-    fs::write(app.join("rag.db"), "db")?;
+    let seed = || -> Result<()> {
+        fs::create_dir_all(models_dir(&app))?;
+        fs::write(models_dir(&app).join("m.gguf"), b"w")?;
+        let _ = ensure_clone_runtime_dir(&app)?;
+        fs::write(app.join("config.json"), "{}")?;
+        fs::write(app.join("persona.md"), "taste")?;
+        fs::write(app.join("rag.db"), "db")?;
+        Ok(())
+    };
 
-    let removed_keep = uninstall_dirs(&app, &app, false, true)?;
-    assert!(!removed_keep.is_empty());
-    assert!(app.join("config.json").is_file() && app.join("persona.md").is_file());
-    assert!(!app.join("resources").exists() && !app.join("rag.db").exists());
+    // 1. Default: keeps config, models, resources, and data
+    seed()?;
+    assert!(uninstall_dirs(&app, &app, false, false, false)?.is_empty());
+    assert!(app.join("config.json").is_file() && models_dir(&app).join("m.gguf").is_file() && app.join("rag.db").is_file());
 
-    let removed_all = uninstall_dirs(&app, &app, false, false)?;
-    assert!(!removed_all.is_empty());
-    assert!(!app.exists());
+    // 2. --delete-models: deletes models, keeps config, clone resources & data
+    let rm_m = uninstall_dirs(&app, &app, false, true, false)?;
+    assert!(!rm_m.is_empty());
+    assert!(!models_dir(&app).exists());
+    assert!(app.join("config.json").is_file() && clone_runtime_dir(&app).is_dir() && app.join("rag.db").is_file());
+
+    // 3. --delete-data: deletes config, clone resources & data, keeps models
+    seed()?;
+    let rm_d = uninstall_dirs(&app, &app, false, false, true)?;
+    assert!(!rm_d.is_empty());
+    assert!(models_dir(&app).join("m.gguf").is_file());
+    assert!(!app.join("config.json").exists() && !app.join("rag.db").exists() && !clone_runtime_dir(&app).exists());
+
+    // 4. --all (--delete-models --delete-data): deletes everything
+    seed()?;
+    let rm_all = uninstall_dirs(&app, &app, false, true, true)?;
+    assert!(!rm_all.is_empty() && !app.exists());
     Ok(())
 }
