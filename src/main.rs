@@ -4,6 +4,10 @@ use mochi::cli::{
     CloneCommands, ConfigCommands, PersonaCommands, RagCommands, run_clone_cmd, run_config_cmd,
     run_headless_cmd, run_persona_cmd, run_probe_cmd, run_rag_cmd, run_smoke_cmd, run_update_cmd,
 };
+use mochi::cli_stateful::{
+    ThemeCommands, run_answer_cmd, run_ask_cmd, run_probes_cmd, run_resolve_cmd, run_status_cmd,
+    run_theme_cmd,
+};
 use mochi::config::{MochiConfig, UserSettings};
 use mochi::session::SessionStore;
 use mochi::session_cli::{
@@ -17,7 +21,7 @@ use std::path::PathBuf;
 #[command(
     name = "mochi",
     version,
-    about = "Minimal spec-driven AI agent harness (invoke `mochi` with no subcommand for TUI)"
+    about = "Done right, not just done. Invoke `mochi` for TUI or drive any workflow statefully via CLI."
 )]
 struct Cli {
     #[arg(long, default_value = ".")]
@@ -37,16 +41,38 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Launch the minimal 3-pane terminal UI (default when invoked bare)
+    /// Launch the Catppuccin Mocha terminal UI (default when invoked bare)
     Tui,
+    /// Start or send a message to the stateful Orchestrator (and optionally run Specifier + Executors)
+    Ask {
+        message: String,
+        #[arg(long)] wait: bool,
+        #[arg(long)] json: bool,
+    },
+    /// Answer the active conversation's pending Orchestrator question with optional reasoning note
+    Answer {
+        choice: String,
+        #[arg(long)] note: Option<String>,
+        #[arg(long)] wait: bool,
+        #[arg(long)] json: bool,
+    },
+    /// Show active Project/Conversation, LivingLedger, pending Question/Escalation & Clone dataset
+    Status { #[arg(long)] json: bool },
+    /// List compiled Rust Probes and LivingLedger requirements for the active conversation
+    Probes { #[arg(long)] json: bool },
+    /// Resolve a pending high-stake Judge or Contradiction escalation
+    Resolve {
+        resolution: String,
+        #[arg(long)] note: Option<String>,
+        #[arg(long)] wait: bool,
+        #[arg(long)] json: bool,
+    },
+    /// Inspect or reset the customizable Catppuccin Mocha TUI theme (~/.config/mochi/theme.json)
+    Theme { #[command(subcommand)] action: Option<ThemeCommands> },
     /// Interactive stepper setup wizard: API key, searchable model picker, Clone preset & runtime install
     Setup {
-        /// Write config & materialize Clone scripts without downloading models or syncing venv
-        #[arg(long)]
-        skip_downloads: bool,
-        /// Run plain non-interactive CLI setup instead of the full-screen interactive wizard
-        #[arg(long)]
-        non_interactive: bool,
+        #[arg(long)] skip_downloads: bool,
+        #[arg(long)] non_interactive: bool,
     },
     /// Inspect, update, or reset stored user configuration
     Config { #[command(subcommand)] action: Option<ConfigCommands> },
@@ -63,20 +89,12 @@ enum Commands {
     Update { #[arg(long)] check: bool },
     /// Remove installed binary & caches (keeps config, models & resources by default)
     Uninstall {
-        /// Skip confirmation prompt
-        #[arg(short = 'y', long)]
-        yes: bool,
-        /// Shorthand for --delete-models --delete-data (deletes everything)
-        #[arg(long)]
-        all: bool,
-        /// Also delete downloaded models in resources/models/ (keeps config & data)
-        #[arg(long)]
-        delete_models: bool,
-        /// Also delete app data, projects, RAG store, Clone venv & config (keeps models unless --delete-models)
-        #[arg(long)]
-        delete_data: bool,
+        #[arg(short = 'y', long)] yes: bool,
+        #[arg(long)] all: bool,
+        #[arg(long)] delete_models: bool,
+        #[arg(long)] delete_data: bool,
     },
-    /// Run a Rust (.rs) or JSON Probe spec against its stdio Adapter
+    /// Run a compiled Rust (.rs) Probe spec against its stdio Adapter
     Probe { #[arg(long)] spec: PathBuf },
     /// Manage the global USearch LSM-HNSW + FTS5 + SQLite WAL RAG memory store
     Rag { #[command(subcommand)] action: RagCommands },
@@ -97,17 +115,24 @@ async fn main() -> Result<()> {
     let cfg_path = UserSettings::config_file_path();
     let settings = UserSettings::load_from(&cfg_path)?;
     let store = SessionStore::default_global();
-    let mut cfg = MochiConfig::for_workspace(&cli.workspace)
+    let cfg = MochiConfig::for_workspace(&cli.workspace)
         .with_settings(&settings)
         .with_global_user_store();
     cfg.validate()?;
 
+    let attach = |cfg: MochiConfig| -> Result<MochiConfig> {
+        let (proj, conv) = resolve_session_for_run(&store, &cli.workspace, cli.new, cli.resume.as_deref())?;
+        Ok(cfg.with_conversation(&store, &proj, &conv))
+    };
+
     match cli.command.unwrap_or(Commands::Tui) {
-        Commands::Tui => {
-            let (proj, conv) = resolve_session_for_run(&store, &cli.workspace, cli.new, cli.resume.as_deref())?;
-            cfg = cfg.with_conversation(&store, &proj, &conv);
-            run_tui(cfg, settings, cfg_path).await
-        }
+        Commands::Tui => run_tui(attach(cfg)?, settings, cfg_path).await,
+        Commands::Ask { message, wait, json } => run_ask_cmd(&attach(cfg)?, &settings, &message, wait, json).await,
+        Commands::Answer { choice, note, wait, json } => run_answer_cmd(&attach(cfg)?, &settings, &choice, note, wait, json).await,
+        Commands::Status { json } => run_status_cmd(&attach(cfg)?, json),
+        Commands::Probes { json } => run_probes_cmd(&attach(cfg)?, json),
+        Commands::Resolve { resolution, note, wait, json } => run_resolve_cmd(&attach(cfg)?, &settings, &resolution, note, wait, json).await,
+        Commands::Theme { action } => run_theme_cmd(action),
         Commands::Setup { skip_downloads, non_interactive } => run_setup_wizard(&cfg_path, &UserSettings::data_dir(), skip_downloads, non_interactive),
         Commands::Config { action } => run_config_cmd(&cfg_path, &settings, action),
         Commands::Persona { action } => run_persona_cmd(&cfg.persona_path, action),
@@ -119,10 +144,9 @@ async fn main() -> Result<()> {
         Commands::Probe { spec } => run_probe_cmd(&cfg, &settings, &spec).await,
         Commands::Rag { action } => run_rag_cmd(&cfg, &settings, action),
         Commands::Run { task, spec, parallel, max_turns } => {
-            let (proj, conv) = resolve_session_for_run(&store, &cli.workspace, cli.new, cli.resume.as_deref())?;
-            cfg = cfg.with_conversation(&store, &proj, &conv);
-            if let Some(t) = max_turns { cfg.max_executor_turns = t.max(1); }
-            run_headless_cmd(&cfg, &settings, &task, &spec, parallel).await
+            let mut c = attach(cfg)?;
+            if let Some(t) = max_turns { c.max_executor_turns = t.max(1); }
+            run_headless_cmd(&c, &settings, &task, &spec, parallel).await
         }
         Commands::Smoke => run_smoke_cmd(&cfg, &settings).await,
     }

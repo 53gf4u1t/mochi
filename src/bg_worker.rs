@@ -84,7 +84,7 @@ pub async fn resolve_user_escalation(
     }
 }
 
-fn build_subjective_judge(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>) -> Option<Arc<dyn SubjectiveEvaluator>> {
+pub fn build_subjective_judge(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>) -> Option<Arc<dyn SubjectiveEvaluator>> {
     let dim = DEFAULT_EMBED_DIM.min(settings.embed_dim.max(32));
     let emb = Qwen3Embedder::try_new(default_model_cache_dir(), dim).ok()?;
     let store = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), emb.dim()).ok()?;

@@ -3,6 +3,7 @@ pub mod bg_worker;
 pub mod cache;
 pub mod circuit;
 pub mod cli;
+pub mod cli_stateful;
 pub mod clone;
 pub mod clone_data;
 pub mod clone_trainer;

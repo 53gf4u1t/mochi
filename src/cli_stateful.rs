@@ -1,0 +1,241 @@
+use crate::bg_worker::{RagRecord, build_subjective_judge, index_rag_realtime, resolve_user_escalation};
+use crate::clone::{CloneBackend, OptiqCloneClient};
+use crate::clone_data::dataset_breakdown;
+use crate::config::{MochiConfig, UserSettings};
+use crate::executor::{ExecutorLoop, ExecutorOutcome};
+use crate::ledger::{LivingLedger, RequirementStatus};
+use crate::llm::{LlmClient, OpenRouterClient};
+use crate::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
+use crate::probe::ProbeSpec;
+use crate::rust_probe::load_rust_probe;
+use crate::sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover};
+use crate::session::SessionStore;
+use crate::specifier::{Specifier, SpecifierSession};
+use crate::theme::ThemePalette;
+use crate::tui_state::PendingEscalation;
+use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees};
+use anyhow::{Context, Result};
+use clap::Subcommand;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{self, IsTerminal};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+type LiveClients = (Arc<dyn LlmClient>, Option<Arc<dyn CloneBackend>>);
+
+#[derive(Subcommand)]
+pub enum ThemeCommands { Show, Path, Reset }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedEscalation {
+    pub kind: String, pub probe_name: String, pub request_id: String,
+    pub question: String, pub contradiction: String, pub cache_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PendingCliState {
+    pub pending_question: Option<ClarifyingQuestion>,
+    pub pending_escalation: Option<SavedEscalation>,
+}
+
+impl PendingCliState {
+    pub fn path(cfg: &MochiConfig) -> PathBuf { cfg.conversation_dir.join("pending_state.json") }
+    pub fn load(cfg: &MochiConfig) -> Self { fs::read_to_string(Self::path(cfg)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
+    pub fn save(&self, cfg: &MochiConfig) -> Result<()> {
+        let path = Self::path(cfg);
+        if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatefulTurnReport {
+    pub question: Option<ClarifyingQuestion>, pub spec_summary: Option<String>, pub escalation: Option<SavedEscalation>,
+}
+
+pub fn run_theme_cmd(action: Option<ThemeCommands>) -> Result<()> {
+    let path = ThemePalette::file_path();
+    match action.unwrap_or(ThemeCommands::Show) {
+        ThemeCommands::Path => println!("{}", path.display()),
+        ThemeCommands::Reset => { ThemePalette::catppuccin_mocha().save_to(&path)?; println!("Reset theme to Catppuccin Mocha at {}", path.display()); }
+        ThemeCommands::Show => {
+            let p = ThemePalette::load_or_default(&path);
+            println!("Theme: {} ({})\n  base={} mantle={} surface0={} text={}\n  accent={} green={} blue={} peach={} red={}",
+                p.name, path.display(), p.base, p.mantle, p.surface0, p.text, p.accent, p.green, p.blue, p.peach, p.red);
+        }
+    }
+    Ok(())
+}
+
+pub async fn stateful_ask(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>, message: &str, wait: bool) -> Result<StatefulTurnReport> {
+    let mut orch = Orchestrator::new(cfg.clone(), Arc::clone(&llm), clone);
+    let q = orch.draft_personalized_question(message).await?;
+    let mut state = PendingCliState::load(cfg);
+    state.pending_question = Some(q.clone());
+    let spec_summary = if wait {
+        let (sum, esc) = run_specifier_turn_and_executors(cfg, settings, Arc::clone(&llm), &format!("User Request (Turn #0):\n{message}")).await?;
+        state.pending_escalation = esc; Some(sum)
+    } else { None };
+    state.save(cfg)?;
+    Ok(StatefulTurnReport { question: Some(q), spec_summary, escalation: state.pending_escalation })
+}
+
+pub async fn stateful_answer(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>, choice_or_text: &str, note: Option<String>, wait: bool) -> Result<StatefulTurnReport> {
+    let mut state = PendingCliState::load(cfg);
+    let pending = state.pending_question.take().context("No pending Orchestrator question. Start with `mochi ask \"...\"`.")?;
+    let conv_id = cfg.conversation_id.clone().unwrap_or_else(|| "cli".into());
+    let mut orch = Orchestrator::new(cfg.clone(), Arc::clone(&llm), clone);
+    let ts = orch.ingest_user_answer(&pending, &parse_user_answer(&pending, choice_or_text, note), None, Some(&cfg.training_jsonl_path()), &cfg.project_name, &conv_id).await?;
+    let _ = index_rag_realtime(&Arc::new(Mutex::new(None)), cfg, settings, &RagRecord {
+        project: cfg.project_name.clone(), chat_id: conv_id, prompt: ts.question.clone(),
+        verdict: ts.response.clone(), reasoning: ts.note.clone().unwrap_or_default(), source: "orchestrator_qa".into(),
+    });
+    let spec_summary = if wait {
+        let (sum, esc) = run_specifier_turn_and_executors(cfg, settings, Arc::clone(&llm), &ts.message_for_specifier).await?;
+        state.pending_escalation = esc; Some(sum)
+    } else { None };
+    let next_q = orch.draft_next_question().await?;
+    state.pending_question = Some(next_q.clone());
+    state.save(cfg)?;
+    Ok(StatefulTurnReport { question: Some(next_q), spec_summary, escalation: state.pending_escalation })
+}
+
+pub async fn stateful_resolve(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, resolution: &str, note: Option<String>, wait: bool) -> Result<String> {
+    let mut state = PendingCliState::load(cfg);
+    let esc = state.pending_escalation.take().context("No pending escalation to resolve.")?;
+    let why = note.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(resolution).to_string();
+    let conv_id = cfg.conversation_id.clone().unwrap_or_else(|| "cli".into());
+    let pe = PendingEscalation { kind: esc.kind.clone(), probe_name: esc.probe_name.clone(), request_id: esc.request_id.clone(), question: esc.question.clone(), contradiction: esc.contradiction.clone(), cache_key: esc.cache_key.clone() };
+    let mut out = resolve_user_escalation(cfg, settings, llm.as_ref(), &Arc::new(Mutex::new(None)), &conv_id, &pe, resolution, &why, None).await;
+    if wait {
+        let (sum, next_esc) = if esc.kind == "judge" {
+            let ppath = cfg.probes_dir().join(format!("{}.rs", esc.probe_name));
+            if ppath.exists() { run_loaded_probes(cfg, settings, llm, vec![(ppath.clone(), load_rust_probe(&ppath, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?)], &format!("User Judge reply: {resolution} ({why})")).await? }
+            else { ("Probe file not found to resume.".into(), None) }
+        } else {
+            run_specifier_turn_and_executors(cfg, settings, llm, &format!("Contradiction Resolution ({}/{}):\nQuestion: {}\nResolution: {resolution}\n<think>\n{why}\n</think>", esc.probe_name, esc.request_id, esc.question)).await?
+        };
+        state.pending_escalation = next_esc;
+        out.push_str(&format!("\n{sum}"));
+    }
+    state.save(cfg)?;
+    Ok(out)
+}
+
+pub fn run_status_cmd(cfg: &MochiConfig, json_out: bool) -> Result<()> {
+    let ledger = LivingLedger::load(cfg.ledger_path()).unwrap_or_default();
+    let pending = PendingCliState::load(cfg);
+    let bd = dataset_breakdown(&cfg.training_jsonl_path()).unwrap_or_default();
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+            "project": cfg.project_name, "conversation_id": cfg.conversation_id, "conversation_title": cfg.conversation_title,
+            "ledger": ledger.requirements, "pending_question": pending.pending_question, "pending_escalation": pending.pending_escalation,
+            "clone_dataset": { "total": bd.total, "causal_think": bd.with_causal_think, "qa": bd.orchestrator_qa, "escalation": bd.escalation_verdict, "contradiction": bd.contradiction_resolution },
+        }))?);
+        return Ok(());
+    }
+    let pass = ledger.requirements.iter().filter(|r| r.status == RequirementStatus::Pass).count();
+    println!("Project: {} · Conv: {} ({})\nProbes:  {pass}/{} passed · Clone dataset: {} examples ({} <think>)",
+        cfg.project_name, cfg.conversation_title, cfg.conversation_id.as_deref().unwrap_or("local"), ledger.requirements.len(), bd.total, bd.with_causal_think);
+    for r in &ledger.requirements { println!("  [{:<9}] {:<18} @{:<14} stake={}/10  {}", r.status.badge(), r.probe_name.as_deref().unwrap_or("-"), r.id, r.stake, r.summary); }
+    if let Some(q) = &pending.pending_question { print_question(q); }
+    if let Some(e) = &pending.pending_escalation { println!("\nPending {} Escalation ({}/{}): {}\n  Resolve: mochi resolve \"<verdict>\" --note \"<why>\"", e.kind, e.probe_name, e.request_id, e.question); }
+    Ok(())
+}
+
+pub fn run_probes_cmd(cfg: &MochiConfig, json_out: bool) -> Result<()> {
+    let ledger = LivingLedger::load(cfg.ledger_path()).unwrap_or_default();
+    let mut files: Vec<String> = fs::read_dir(cfg.probes_dir()).ok().into_iter().flatten().flatten()
+        .map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).collect();
+    files.sort();
+    if json_out { println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "probes_dir": cfg.probes_dir(), "files": files, "requirements": ledger.requirements }))?); return Ok(()); }
+    println!("Probes dir: {} ({} .rs files)", cfg.probes_dir().display(), files.len());
+    for r in &ledger.requirements { println!("  {:<18} @{:<14} stake={}/10  {:<9}  {}", r.probe_name.as_deref().unwrap_or("-"), r.id, r.stake, r.status.badge(), r.summary); }
+    Ok(())
+}
+
+pub async fn run_ask_cmd(cfg: &MochiConfig, settings: &UserSettings, message: &str, wait: bool, json_out: bool) -> Result<()> {
+    let (llm, clone) = build_live_clients(cfg, settings)?;
+    print_turn_report(&stateful_ask(cfg, settings, llm, clone, message, wait).await?, json_out)
+}
+
+pub async fn run_answer_cmd(cfg: &MochiConfig, settings: &UserSettings, choice: &str, note: Option<String>, wait: bool, json_out: bool) -> Result<()> {
+    let (llm, clone) = build_live_clients(cfg, settings)?;
+    print_turn_report(&stateful_answer(cfg, settings, llm, clone, choice, note, wait).await?, json_out)
+}
+
+pub async fn run_resolve_cmd(cfg: &MochiConfig, settings: &UserSettings, resolution: &str, note: Option<String>, wait: bool, json_out: bool) -> Result<()> {
+    let (llm, _) = build_live_clients(cfg, settings)?;
+    let msg = stateful_resolve(cfg, settings, llm, resolution, note, wait).await?;
+    if json_out { println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "status": msg }))?); } else { println!("{msg}"); }
+    Ok(())
+}
+
+fn build_live_clients(cfg: &MochiConfig, settings: &UserSettings) -> Result<LiveClients> {
+    let key = settings.resolve_api_key().context("No OpenRouter API key found. Run `mochi setup` or export OPENROUTER_API_KEY.")?;
+    Ok((Arc::new(OpenRouterClient::with_endpoint(key, &cfg.openrouter_url)), Some(Arc::new(OptiqCloneClient::new(cfg.clone_url.clone(), cfg.clone_model.clone(), cfg.clone_adapter.clone())))))
+}
+
+fn parse_user_answer(pending: &ClarifyingQuestion, raw: &str, note: Option<String>) -> UserAnswer {
+    let t = raw.trim();
+    let nums: Vec<String> = t.split(',').filter_map(|p| p.trim().parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| pending.options.get(i).cloned())).collect();
+    if nums.is_empty() { UserAnswer { selected: vec![t.to_string()], custom: None, note } } else { UserAnswer { selected: nums, custom: None, note } }
+}
+
+fn print_turn_report(rep: &StatefulTurnReport, json_out: bool) -> Result<()> {
+    if json_out { println!("{}", serde_json::to_string_pretty(rep)?); return Ok(()); }
+    if let Some(s) = &rep.spec_summary { println!("{s}"); }
+    if let Some(e) = &rep.escalation { println!("\n[ESCALATION {}/{}] {}\n  Resolve: mochi resolve \"<verdict>\" --note \"<why>\"", e.probe_name, e.request_id, e.question); }
+    if let Some(q) = &rep.question { print_question(q); }
+    Ok(())
+}
+
+fn print_question(q: &ClarifyingQuestion) {
+    println!("\nMochi: {}", q.question);
+    if let Some(pred) = &q.clone_prediction { println!("  (Clone guess, unconfirmed: {})", pred.lines().next().unwrap_or("")); }
+    for (i, o) in q.options.iter().enumerate() { println!("  [{}] {o}", i + 1); }
+    println!("  Note prompt: {}\n  Reply: mochi answer \"<number_or_custom>\" --note \"<your reasoning>\" [--wait]", q.note_prompt);
+}
+
+async fn run_specifier_turn_and_executors(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, turn_msg: &str) -> Result<(String, Option<SavedEscalation>)> {
+    let sess = Arc::new(tokio::sync::Mutex::new(SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(default_approver(cfg))));
+    let (_, specs) = sess.lock().await.ingest_orchestrator_turn(turn_msg, &mut |_| {}).await?;
+    if specs.is_empty() { return Ok(("Specifier processed turn (no compiled probes yet).".into(), None)); }
+    run_loaded_probes(cfg, settings, llm, specs, turn_msg).await
+}
+
+async fn run_loaded_probes(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, specs: Vec<(PathBuf, ProbeSpec)>, task: &str) -> Result<(String, Option<SavedEscalation>)> {
+    let approver = default_approver(cfg);
+    let sess = Arc::new(tokio::sync::Mutex::new(SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(Arc::clone(&approver))));
+    let specifier = Arc::new(Specifier::from_session(sess));
+    let judge = build_subjective_judge(cfg, settings, Arc::clone(&llm));
+    if is_git_workspace(&cfg.workspace_dir) && specs.len() > 1 {
+        let loaded: Vec<(Option<PathBuf>, ProbeSpec)> = specs.into_iter().map(|(p, s)| (Some(p), s)).collect();
+        let (mut lines, mut esc) = (Vec::new(), None);
+        for r in run_probes_in_parallel_worktrees(cfg, llm, loaded, judge, specifier, task, 4, Some(approver)).await? {
+            lines.push(format!("[{}] merged={} outcome={:?}", r.probe_name, r.merged, r.outcome));
+            if let ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, .. } = r.outcome {
+                esc = Some(SavedEscalation { kind, probe_name, request_id, question, contradiction, cache_key });
+            }
+        }
+        return Ok((lines.join("\n"), esc));
+    }
+    let ro: Vec<_> = specs.iter().map(|(p, _)| p.clone()).collect();
+    let probes: Vec<_> = specs.into_iter().map(|(_, s)| s).collect();
+    let mut exec = ExecutorLoop::new(cfg, llm.as_ref(), probes, judge, specifier.as_ref()).with_approver(approver).with_readonly_probe_paths(ro);
+    match exec.run(task, &mut |_| {}).await? {
+        ExecutorOutcome::Done { summary, turns, self_prunes, .. } => Ok((format!("Executor DONE in {turns} turns (prunes={self_prunes}): {summary}"), None)),
+        ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, turns, .. } =>
+            Ok((format!("Executor ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}"), Some(SavedEscalation { kind, probe_name, request_id, question, contradiction, cache_key }))),
+        ExecutorOutcome::MaxTurnsReached { turns } => Ok((format!("Executor reached max_turns={turns}"), None)),
+    }
+}
+
+fn default_approver(cfg: &MochiConfig) -> Arc<dyn PermissionApprover> {
+    if io::stdin().is_terminal() { Arc::new(TerminalApprover { store: SessionStore::from_project_data_dir(&cfg.project_data_dir), project_id: cfg.project_id.clone(), conversation_id: cfg.conversation_id.clone() }) } else { Arc::new(DenyAllApprover) }
+}

@@ -69,7 +69,7 @@ pub fn run_persona_cmd(persona_path: &Path, action: Option<PersonaCommands>) -> 
         PersonaCommands::Show => {
             let content = load_persona(persona_path);
             println!("Persona path: {}", persona_path.display());
-            if content.trim().is_empty() { println!("(empty — write with `mochi persona set --text ...` or F3 in TUI)\n\n{PERSONA_WRITING_GUIDE}"); } else { println!("{content}"); }
+            if content.trim().is_empty() { println!("(empty — write with `mochi persona set --text ...` or 4 Settings -> PERSONA.md in TUI)\n\n{PERSONA_WRITING_GUIDE}"); } else { println!("{content}"); }
         }
         PersonaCommands::Set { text } => { save_persona(persona_path, &text)?; println!("Saved persona to {}", persona_path.display()); }
     }
