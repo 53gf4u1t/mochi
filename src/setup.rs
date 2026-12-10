@@ -106,11 +106,8 @@ pub fn ensure_clone_runtime_dir(data_dir: &Path) -> Result<PathBuf> {
 pub fn sync_clone_venv(clone_dir: &Path) -> Result<()> {
     let mut cmd = Command::new("uv");
     cmd.args(["sync", "--project"]).arg(clone_dir);
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        cmd.args(["--extra", "mlx"]);
-    }
-    let status = cmd.status().context("run `uv sync` for Clone runtime")?;
-    if !status.success() {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) { cmd.args(["--extra", "mlx"]); }
+    if !cmd.status().context("run `uv sync` for Clone runtime")?.success() {
         anyhow::bail!("`uv sync` failed for Clone runtime in {}", clone_dir.display());
     }
     Ok(())
