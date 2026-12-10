@@ -1,4 +1,6 @@
+use crate::bg_worker::build_subjective_judge;
 use crate::cache::SpecCache;
+use crate::cli_stateful::{PendingCliState, SavedEscalation};
 use crate::clone::{CloneJudge, OptiqCloneClient};
 use crate::clone_data::{dataset_breakdown, record_contradiction_resolution};
 use crate::config::{DeciderKind, MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona};
@@ -205,19 +207,23 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     };
     let probes_only: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
 
+    let judge = build_subjective_judge(cfg, settings, Arc::clone(&llm));
     if (parallel || loaded.len() > 1) && is_git_workspace(&cfg.workspace_dir) {
-        for r in run_probes_in_parallel_worktrees(cfg, Arc::clone(&llm), loaded, None, specifier, task, 4, Some(Arc::clone(&approver))).await? {
+        for r in run_probes_in_parallel_worktrees(cfg, Arc::clone(&llm), loaded, judge, specifier, task, 4, Some(Arc::clone(&approver))).await? {
             println!("[worktree {}] branch={} merged={} outcome={:?} conflict={:?}", r.probe_name, r.branch, r.merged, r.outcome, r.merge_conflict);
         }
         return Ok(());
     }
     let ro: Vec<_> = loaded.iter().filter_map(|(p, _)| p.clone()).collect();
-    let mut executor = ExecutorLoop::new(cfg, llm.as_ref(), probes_only, None, specifier.as_ref()).with_approver(approver).with_readonly_probe_paths(ro);
+    let mut executor = ExecutorLoop::new(cfg, llm.as_ref(), probes_only, judge, specifier.as_ref()).with_approver(approver).with_readonly_probe_paths(ro);
     let conv_id = cfg.conversation_id.as_deref().unwrap_or("default");
     match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await? {
         ExecutorOutcome::Done { summary, turns, self_prunes, .. } => println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"),
-        ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, turns, .. } => {
-            println!("ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}: {question}\nDetail: {contradiction}");
+        ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, turns, .. } => {
+            let mut st = PendingCliState::load(cfg);
+            st.pending_escalation = Some(SavedEscalation { kind: kind.clone(), probe_name: probe_name.clone(), request_id: request_id.clone(), question: question.clone(), contradiction: contradiction.clone(), cache_key });
+            let _ = st.save(cfg);
+            println!("ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}: {question}\nDetail: {contradiction}\nResolve: mochi resolve \"<verdict>\" --note \"<reasoning>\" --wait");
             if io::stdin().is_terminal() {
                 print!("Resolution/Verdict + reasoning (Enter to skip): "); io::stdout().flush()?;
                 let mut line = String::new(); io::stdin().read_line(&mut line)?;
