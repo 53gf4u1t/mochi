@@ -46,6 +46,15 @@ impl SpecifierAdjudicator for BugFixingSpecifier {
     }
 }
 
+struct NoopSpec;
+#[async_trait]
+impl SpecifierAdjudicator for NoopSpec {
+    async fn adjudicate(&self, _: &Appeal) -> Result<AppealResolution> { unreachable!() }
+    async fn elaborate(&self, r: &ElaborationRequest) -> Result<ElaborationResponse> {
+        Ok(ElaborationResponse { clarification: r.question.clone() })
+    }
+}
+
 #[tokio::test]
 async fn workflow_probe_state_cleanup_blake3_cache_and_rag_judge() -> Result<()> {
     let dir = tempdir()?;
@@ -63,6 +72,7 @@ async fn workflow_probe_state_cleanup_blake3_cache_and_rag_judge() -> Result<()>
         name: "habit_e2e".into(),
         adapter_cmd: vec!["python3".into(), "-u".into(), adapter_path.display().to_string()],
         resource_version: "v1".into(),
+        probe_binary: None, probe_source_hash: None,
         requests: vec![
             ProbeRequest {
                 id: "s1".into(), spec_code: "add hydrate".into(), action: "add".into(),
@@ -124,6 +134,7 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
         name: "habit_buggy_probe".into(),
         adapter_cmd: vec!["python3".into(), "-u".into(), adapter_path.display().to_string()],
         resource_version: "v1".into(),
+        probe_binary: None, probe_source_hash: None,
         requests: vec![ProbeRequest {
             id: "check_after_add".into(), spec_code: "assert count == 0".into(), action: "add".into(),
             payload: serde_json::json!({"name": "hydrate"}), intermediate_cleanup: None,
@@ -159,5 +170,89 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
         let last_user = call.messages.last().unwrap().content.as_str();
         assert!(last_user.contains("[Turn ") && last_user.contains("Cost $0.0000"));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn workflow_freehand_specifier_creates_rust_probe_and_self_prunes() -> Result<()> {
+    use mochi::specifier::{SpecifierEvent, SpecifierSession};
+    use std::sync::Arc;
+
+    let dir = tempdir()?;
+    let cfg = MochiConfig::for_workspace(dir.path());
+    let probe_src = dir.path().join(".mochi/probes/smoke_rs_probe.rs");
+    let rust_src = r####"fn main() {
+  if std::env::args().nth(1).as_deref() == Some("--describe") {
+    println!("{}", r#"{"name":"smoke_rs_probe","adapter_cmd":["echo"],"resource_version":"v1","requests":[]}"#);
+  }
+}
+"####;
+    let tmp_bin = dir.path().join(".mochi/probe_check_bin");
+    let cmd_str = format!(
+        "mkdir -p {} && cat <<'EOF' > {}\n{rust_src}EOF\nrustc --edition 2024 -O {} -o {} && rm -f {}",
+        probe_src.parent().unwrap().display(), probe_src.display(), probe_src.display(), tmp_bin.display(), tmp_bin.display()
+    );
+    let mock = Arc::new(MockLlmClient::new([
+        serde_json::json!({"action": "bash", "command": cmd_str, "timeout_sec": 20}).to_string(),
+        r#"{"action":"bash","command":"python3 -c 'p=\".mochi/specifier_transcript.jsonl\"; lines=open(p).readlines(); open(p,\"w\").writelines(lines[:1]+lines[-1:])'","timeout_sec":5}"#.to_string(),
+        r#"{"action":"done","summary":"Created and compiled smoke_rs_probe.rs"}"#.to_string(),
+    ]));
+
+    let mut sess = SpecifierSession::new(cfg, mock)?;
+    let mut events = Vec::new();
+    let (summary, probes) = sess.ingest_orchestrator_turn(
+        "Turn #1: User chose zero-dependency Rust probe checks (Note: fast compile).",
+        6,
+        &mut |e| events.push(e),
+    ).await?;
+    assert!(summary.contains("smoke_rs_probe"));
+    assert_eq!(probes.len(), 1);
+    assert_eq!(probes[0].1.name, "smoke_rs_probe");
+    assert!(probes[0].1.probe_binary.is_some());
+    assert_eq!(sess.self_prune_count(), 1);
+    assert!(events.iter().any(|e| matches!(e, SpecifierEvent::SelfPruned { .. })));
+    Ok(())
+}
+
+#[tokio::test]
+async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<()> {
+    use mochi::worktree::run_probes_in_parallel_worktrees;
+    use std::process::Command;
+    use std::sync::Arc;
+
+    let dir = tempdir()?;
+    let ws = dir.path();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(ws).status()?.success());
+    fs::write(ws.join("README.txt"), "base repo\n")?;
+    assert!(Command::new("git").args(["add", "README.txt"]).current_dir(ws).status()?.success());
+    assert!(Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]).current_dir(ws).status()?.success());
+
+    let cfg = MochiConfig::for_workspace(ws);
+    let probes = vec![
+        (None, ProbeSpec { name: "probe_alpha".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] }),
+        (None, ProbeSpec { name: "probe_beta".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] }),
+    ];
+
+    // Queue 2 turns each for 2 concurrent ExecutorLoops running in isolated worktrees
+    let llm = Arc::new(MockLlmClient::new([
+        r#"{"action":"bash","command":"echo alpha > alpha.txt","timeout_sec":5}"#,
+        r#"{"action":"bash","command":"echo beta > beta.txt","timeout_sec":5}"#,
+        r#"{"action":"done","summary":"alpha done"}"#,
+        r#"{"action":"done","summary":"beta done"}"#,
+    ]));
+
+    let results = run_probes_in_parallel_worktrees(
+        &cfg, llm, probes, None, Arc::new(NoopSpec), "Create independent files in parallel worktrees", 2,
+    ).await?;
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.merged && r.merge_conflict.is_none()));
+    assert!(ws.join("alpha.txt").exists());
+    assert!(ws.join("beta.txt").exists());
+
+    // Zero leftover worktrees after completion!
+    let wt_list = Command::new("git").args(["-C", &ws.display().to_string(), "worktree", "list"]).output()?;
+    let wt_out = String::from_utf8_lossy(&wt_list.stdout);
+    let lines: Vec<_> = wt_out.lines().collect();
+    assert_eq!(lines.len(), 1, "expected zero leftover worktrees, got: {lines:?}");
     Ok(())
 }

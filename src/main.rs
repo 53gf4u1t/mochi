@@ -1,8 +1,9 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mochi::cli::{
-    ConfigCommands, PersonaCommands, RagCommands, run_config_cmd, run_headless_cmd,
-    run_persona_cmd, run_probe_cmd, run_rag_cmd, run_setup_wizard, run_smoke_cmd, run_update_cmd,
+    CloneCommands, ConfigCommands, PersonaCommands, RagCommands, run_clone_cmd, run_config_cmd,
+    run_headless_cmd, run_persona_cmd, run_probe_cmd, run_rag_cmd, run_setup_wizard,
+    run_smoke_cmd, run_update_cmd,
 };
 use mochi::config::{MochiConfig, UserSettings};
 use mochi::tui::run_tui;
@@ -37,17 +38,22 @@ enum Commands {
         #[command(subcommand)]
         action: Option<PersonaCommands>,
     },
+    /// Manage the User Clone model, causal-chain dataset, and optiq serving
+    Clone {
+        #[command(subcommand)]
+        action: CloneCommands,
+    },
     /// Check for updates or print upgrade command
     Update {
         #[arg(long)]
         check: bool,
     },
-    /// Run a Probe JSON spec against its stdio Adapter
+    /// Run a Rust (.rs) or JSON Probe spec against its stdio Adapter
     Probe {
         #[arg(long)]
         spec: PathBuf,
     },
-    /// Manage the global USearch LSM-HNSW + SQLite WAL RAG memory store
+    /// Manage the global USearch LSM-HNSW + FTS5 + SQLite WAL RAG memory store
     Rag {
         #[command(subcommand)]
         action: RagCommands,
@@ -57,7 +63,9 @@ enum Commands {
         #[arg(long)]
         task: String,
         #[arg(long)]
-        spec: Option<PathBuf>,
+        spec: Vec<PathBuf>,
+        #[arg(long)]
+        parallel: bool,
         #[arg(long)]
         max_turns: Option<usize>,
     },
@@ -80,14 +88,15 @@ async fn main() -> Result<()> {
         Commands::Setup => run_setup_wizard(&cfg_path),
         Commands::Config { action } => run_config_cmd(&cfg_path, &settings, action),
         Commands::Persona { action } => run_persona_cmd(&cfg.persona_path, action),
+        Commands::Clone { action } => run_clone_cmd(&cfg, action),
         Commands::Update { check } => run_update_cmd(check),
         Commands::Probe { spec } => run_probe_cmd(&cfg, &settings, &spec).await,
         Commands::Rag { action } => run_rag_cmd(&cfg, &settings, action),
-        Commands::Run { task, spec, max_turns } => {
+        Commands::Run { task, spec, parallel, max_turns } => {
             if let Some(t) = max_turns {
                 cfg.max_executor_turns = t.max(1);
             }
-            run_headless_cmd(&cfg, &settings, &task, spec.as_deref()).await
+            run_headless_cmd(&cfg, &settings, &task, &spec, parallel).await
         }
         Commands::Smoke => run_smoke_cmd(&cfg, &settings).await,
     }

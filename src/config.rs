@@ -7,6 +7,7 @@ use thiserror::Error;
 pub const DEFAULT_ORCHESTRATOR_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
 pub const DEFAULT_SPECIFIER_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
 pub const DEFAULT_EXECUTOR_MODEL: &str = "meta/muse-ember-1.1:free";
+pub const DEFAULT_CLONE_MODEL: &str = "mlx-community/Qwen3.5-2B-OptiQ-4bit";
 pub const DEFAULT_CLONE_URL: &str = "http://127.0.0.1:8000/v1/chat/completions";
 pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 pub const DEFAULT_CONFIDENCE_THRESHOLD: f32 = 0.65;
@@ -27,9 +28,7 @@ pub enum ConfigError {
 pub fn validate_model_id(model: &str) -> Result<(), ConfigError> {
     let trimmed = model.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
-        return Err(ConfigError::Invalid(format!(
-            "invalid model ID '{model}' (must be non-empty without whitespace)"
-        )));
+        return Err(ConfigError::Invalid(format!("invalid model ID '{model}' (must be non-empty without whitespace)")));
     }
     Ok(())
 }
@@ -50,7 +49,9 @@ pub struct UserSettings {
     #[serde(default = "d_orch")] pub orchestrator_model: String,
     #[serde(default = "d_spec")] pub specifier_model: String,
     #[serde(default = "d_exec")] pub executor_model: String,
-    #[serde(default = "d_clone")] pub clone_url: String,
+    #[serde(default = "d_clone_model")] pub clone_model: String,
+    #[serde(default)] pub clone_adapter: Option<String>,
+    #[serde(default = "d_clone_url")] pub clone_url: String,
     #[serde(default = "d_dim")] pub embed_dim: usize,
     #[serde(default = "d_conf")] pub confidence_threshold: f32,
     #[serde(default = "d_cb")] pub circuit_breaker_threshold: usize,
@@ -60,7 +61,8 @@ fn d_prov() -> String { "openrouter".into() }
 fn d_orch() -> String { DEFAULT_ORCHESTRATOR_MODEL.into() }
 fn d_spec() -> String { DEFAULT_SPECIFIER_MODEL.into() }
 fn d_exec() -> String { DEFAULT_EXECUTOR_MODEL.into() }
-fn d_clone() -> String { DEFAULT_CLONE_URL.into() }
+fn d_clone_model() -> String { DEFAULT_CLONE_MODEL.into() }
+fn d_clone_url() -> String { DEFAULT_CLONE_URL.into() }
 fn d_dim() -> usize { 256 }
 fn d_conf() -> f32 { DEFAULT_CONFIDENCE_THRESHOLD }
 fn d_cb() -> usize { 3 }
@@ -70,7 +72,8 @@ impl Default for UserSettings {
         Self {
             provider: d_prov(), openrouter_api_key: None,
             orchestrator_model: d_orch(), specifier_model: d_spec(), executor_model: d_exec(),
-            clone_url: d_clone(), embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
+            clone_model: d_clone_model(), clone_adapter: None, clone_url: d_clone_url(),
+            embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
         }
     }
 }
@@ -81,17 +84,13 @@ fn env_dir(name: &str) -> Option<PathBuf> {
 
 impl UserSettings {
     pub fn config_dir() -> PathBuf {
-        env_dir("MOCHI_CONFIG_DIR")
-            .or_else(|| env_dir("XDG_CONFIG_HOME").map(|p| p.join("mochi")))
-            .or_else(|| env_dir("HOME").map(|p| p.join(".config").join("mochi")))
-            .unwrap_or_else(|| PathBuf::from(".mochi"))
+        env_dir("MOCHI_CONFIG_DIR").or_else(|| env_dir("XDG_CONFIG_HOME").map(|p| p.join("mochi")))
+            .or_else(|| env_dir("HOME").map(|p| p.join(".config").join("mochi"))).unwrap_or_else(|| PathBuf::from(".mochi"))
     }
     pub fn data_dir() -> PathBuf {
-        env_dir("MOCHI_DATA_DIR")
-            .or_else(|| env_dir("MOCHI_CONFIG_DIR"))
+        env_dir("MOCHI_DATA_DIR").or_else(|| env_dir("MOCHI_CONFIG_DIR"))
             .or_else(|| env_dir("XDG_DATA_HOME").map(|p| p.join("mochi")))
-            .or_else(|| env_dir("HOME").map(|p| p.join(".local").join("share").join("mochi")))
-            .unwrap_or_else(|| PathBuf::from(".mochi"))
+            .or_else(|| env_dir("HOME").map(|p| p.join(".local").join("share").join("mochi"))).unwrap_or_else(|| PathBuf::from(".mochi"))
     }
     pub fn config_file_path() -> PathBuf { Self::config_dir().join("config.json") }
     pub fn persona_file_path() -> PathBuf { Self::config_dir().join("persona.md") }
@@ -106,6 +105,7 @@ impl UserSettings {
         validate_model_id(&self.orchestrator_model)?;
         validate_model_id(&self.specifier_model)?;
         validate_model_id(&self.executor_model)?;
+        validate_model_id(&self.clone_model)?;
         Ok(())
     }
 
@@ -140,22 +140,13 @@ impl UserSettings {
 
 #[derive(Debug, Clone)]
 pub struct MochiConfig {
-    pub workspace_dir: PathBuf,
-    pub cache_dir: PathBuf,
-    pub state_dir: PathBuf,
-    pub rag_db_path: PathBuf,
-    pub rag_index_path: PathBuf,
-    pub training_jsonl_path: PathBuf,
-    pub orchestrator_model: String,
-    pub specifier_model: String,
-    pub executor_model: String,
-    pub openrouter_url: String,
-    pub clone_url: String,
-    pub confidence_threshold: f32,
-    pub circuit_breaker_threshold: usize,
-    pub max_timeout_sec: u64,
-    pub max_executor_turns: usize,
-    pub persona_path: PathBuf,
+    pub workspace_dir: PathBuf, pub cache_dir: PathBuf, pub state_dir: PathBuf,
+    pub rag_db_path: PathBuf, pub rag_index_path: PathBuf, pub training_jsonl_path: PathBuf,
+    pub orchestrator_model: String, pub specifier_model: String, pub executor_model: String,
+    pub clone_model: String, pub clone_adapter: Option<String>,
+    pub openrouter_url: String, pub clone_url: String,
+    pub confidence_threshold: f32, pub circuit_breaker_threshold: usize,
+    pub max_timeout_sec: u64, pub max_executor_turns: usize, pub persona_path: PathBuf,
 }
 
 impl MochiConfig {
@@ -167,11 +158,10 @@ impl MochiConfig {
             rag_db_path: state_dir.join("rag.db"),
             rag_index_path: state_dir.join("rag.usearch"),
             training_jsonl_path: state_dir.join("clone_training.jsonl"),
-            state_dir,
-            persona_path: UserSettings::persona_file_path(),
-            workspace_dir: root,
+            state_dir, persona_path: UserSettings::persona_file_path(), workspace_dir: root,
             orchestrator_model: d_orch(), specifier_model: d_spec(), executor_model: d_exec(),
-            openrouter_url: DEFAULT_OPENROUTER_URL.into(), clone_url: d_clone(),
+            clone_model: d_clone_model(), clone_adapter: None,
+            openrouter_url: DEFAULT_OPENROUTER_URL.into(), clone_url: d_clone_url(),
             confidence_threshold: DEFAULT_CONFIDENCE_THRESHOLD, circuit_breaker_threshold: 3,
             max_timeout_sec: 300, max_executor_turns: 20,
         }
@@ -181,6 +171,8 @@ impl MochiConfig {
         self.orchestrator_model = settings.orchestrator_model.clone();
         self.specifier_model = settings.specifier_model.clone();
         self.executor_model = settings.executor_model.clone();
+        self.clone_model = settings.clone_model.clone();
+        self.clone_adapter = settings.clone_adapter.clone();
         self.clone_url = settings.clone_url.clone();
         self.confidence_threshold = settings.confidence_threshold;
         self.circuit_breaker_threshold = settings.circuit_breaker_threshold;
@@ -198,6 +190,7 @@ impl MochiConfig {
         validate_model_id(&self.orchestrator_model)?;
         validate_model_id(&self.specifier_model)?;
         validate_model_id(&self.executor_model)?;
+        validate_model_id(&self.clone_model)?;
         if !(0.0..=1.0).contains(&self.confidence_threshold) {
             return Err(ConfigError::Invalid("confidence_threshold must be between 0.0 and 1.0".into()));
         }
@@ -212,7 +205,9 @@ impl MochiConfig {
     pub fn training_jsonl_path(&self) -> PathBuf { self.training_jsonl_path.clone() }
     pub fn ledger_path(&self) -> PathBuf { self.state_dir.join("ledger.json") }
     pub fn transcript_path(&self) -> PathBuf { self.state_dir.join("transcript.jsonl") }
+    pub fn specifier_transcript_path(&self) -> PathBuf { self.state_dir.join("specifier_transcript.jsonl") }
     pub fn probes_dir(&self) -> PathBuf { self.state_dir.join("probes") }
+    pub fn worktrees_dir(&self) -> PathBuf { self.state_dir.join("worktrees") }
 }
 
 pub fn load_persona(path: impl AsRef<Path>) -> String { fs::read_to_string(path).unwrap_or_default() }

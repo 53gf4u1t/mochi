@@ -1,3 +1,4 @@
+use crate::clone_data::record_escalation_verdict;
 use crate::embedder::Embedder;
 use crate::probe::{JudgeOutcome, SubjectiveEvaluator};
 use crate::prompts::extract_json_value;
@@ -7,8 +8,6 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::Path;
 use tokio::sync::Mutex;
 
@@ -39,27 +38,14 @@ struct CloneChatReq<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     adapter: Option<&'a str>,
 }
-
 #[derive(Serialize)]
-struct CloneMsg<'a> {
-    role: &'a str,
-    content: &'a str,
-}
-
+struct CloneMsg<'a> { role: &'a str, content: &'a str }
 #[derive(Deserialize)]
-struct CloneChatResp {
-    choices: Vec<CloneChoice>,
-}
-
+struct CloneChatResp { choices: Vec<CloneChoice> }
 #[derive(Deserialize)]
-struct CloneChoice {
-    message: CloneMessage,
-}
-
+struct CloneChoice { message: CloneMessage }
 #[derive(Deserialize)]
-struct CloneMessage {
-    content: String,
-}
+struct CloneMessage { content: String }
 
 #[async_trait]
 impl CloneBackend for OptiqCloneClient {
@@ -104,15 +90,9 @@ pub enum ConfidenceDecision {
 }
 
 #[derive(Debug, Deserialize)]
-struct CloneVerdictJson {
-    passed: bool,
-    reasoning: String,
-}
+struct CloneVerdictJson { passed: bool, reasoning: String }
 
-struct RagInner<E: Embedder> {
-    store: RagStore,
-    embedder: E,
-}
+struct RagInner<E: Embedder> { store: RagStore, embedder: E }
 
 pub struct CloneJudge<E: Embedder, B: CloneBackend> {
     rag: Mutex<RagInner<E>>,
@@ -134,7 +114,7 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
         };
         let few_shot = format_rag_few_shot(&nearest);
         let system = format!(
-            "You are the user's taste Clone judging a deliverable. Respond ONLY with JSON {{\"passed\": bool, \"reasoning\": string}}.\nPersona:\n{}{}",
+            "You are the user's taste Clone judging a deliverable. Inside <think>...</think> predict the user's reasoning first, then respond with JSON {{\"passed\": bool, \"reasoning\": string}}.\nPersona:\n{}{}",
             self.persona, few_shot
         );
         let user = format!("Rubric: {rubric}\nContext: {context}\nAdapter Output: {adapter_output}");
@@ -176,29 +156,17 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
     }
 
     pub async fn record_user_verdict(&self, prompt: &str, verdict: &str, reasoning: &str, training_jsonl_path: impl AsRef<Path>) -> Result<i64> {
-        let rowid = {
-            let mut inner = self.rag.lock().await;
-            let RagInner { store, embedder } = &mut *inner;
-            store.add_example(embedder, prompt, verdict, reasoning, "escalation_verdict")?
-        };
-        let path = training_jsonl_path.as_ref();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let sft_record = serde_json::json!({
-            "messages": [
-                {"role": "system", "content": "You are the user's personal taste Clone. Reply from the 1st-person user perspective."},
-                {"role": "user", "content": prompt},
-                {"role": "assistant", "content": format!("Verdict: {verdict}\nReasoning: {reasoning}")}
-            ]
-        });
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        writeln!(file, "{}", serde_json::to_string(&sft_record)?)?;
-        Ok(rowid)
+        let passed = verdict.trim().eq_ignore_ascii_case("PASS");
+        let mut inner = self.rag.lock().await;
+        let RagInner { store, embedder } = &mut *inner;
+        record_escalation_verdict(Some((store, embedder)), training_jsonl_path.as_ref(), "global", "judge", prompt, passed, reasoning)
     }
 
     pub async fn predict_user_answer(&self, draft_question: &str) -> Result<String> {
-        let system = format!("Mimic how the user thinks and speaks in 1st person. Answer briefly.\nPersona:\n{}", self.persona);
+        let system = format!(
+            "Predict how this user would answer in 1st person. Inside <think>...</think> predict their internal thinking first, then give their brief answer.\nPersona:\n{}",
+            self.persona
+        );
         self.backend.predict(&system, draft_question).await
     }
 }
@@ -222,9 +190,7 @@ impl<E: Embedder + 'static, B: CloneBackend + 'static> SubjectiveEvaluator for C
 
 fn format_rag_few_shot(nearest: &[SimilarExample]) -> String {
     let relevant: Vec<&SimilarExample> = nearest.iter().filter(|h| h.similarity >= 0.50).take(3).collect();
-    if relevant.is_empty() {
-        return String::new();
-    }
+    if relevant.is_empty() { return String::new(); }
     let mut out = String::from("\nVerified User Precedents:\n");
     for h in relevant {
         out.push_str(&format!("- (sim {:.2}) \"{}\" => {} ({})\n", h.similarity, h.example.prompt, h.example.verdict, h.example.reasoning));

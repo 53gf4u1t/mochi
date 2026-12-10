@@ -7,11 +7,12 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use mochi::cache::{CacheEntry, CacheKeyInput, SpecCache, canonicalize_json, compute_hash, normalize_spec_code, now_unix_secs};
 use mochi::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, ElaborationRequest, ElaborationResponse, SpecifierAdjudicator};
 use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision, parse_clone_verdict};
-use mochi::config::{DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, MochiConfig, UserSettings, load_persona, mask_api_key, save_persona, validate_model_id};
+use mochi::clone_data::{dataset_breakdown, record_contradiction_resolution, record_escalation_verdict, record_qa_turn};
+use mochi::config::{DEFAULT_CLONE_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, MochiConfig, UserSettings, load_persona, mask_api_key, save_persona, validate_model_id};
 use mochi::embedder::Embedder;
 use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
 use mochi::llm::{ChatMessage, LlmClient, MockLlmClient, OpenRouterClient, ResourceMeter};
-use mochi::orchestrator::Orchestrator;
+use mochi::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
 use mochi::probe::{DeterministicRule, eval_deterministic};
 use mochi::prompts::{executor_system_prompt, extract_json_value, orchestrator_draft_prompt, strip_think_tags};
 use mochi::rag::RagStore;
@@ -150,14 +151,15 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let llm = Arc::new(MockLlmClient::new([
-        r#"{"question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"allow_custom":true,"ledger_updates":[{"id":"ux-1","summary":"Minimal UI","rationale":"User avoids bloat","context":"not like Notion","high_stake":true}]}"#,
-        r#"{"question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"allow_custom":true,"ledger_updates":[]}"#,
+        r#"{"tool":"ask_question","question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"allow_custom":true,"note_prompt":"Optional note: why does Notion slow you down?","ledger_updates":[{"id":"ux-1","summary":"Minimal UI","rationale":"User avoids bloat","context":"not like Notion","high_stake":true}]}"#,
+        r#"{"tool":"ask_question","question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"allow_custom":true,"note_prompt":"Optional note: any exceptions?","ledger_updates":[]}"#,
     ]));
     let clone = Arc::new(RecordingClone { seen_prompts: Mutex::new(Vec::new()) });
     let mut orch = Orchestrator::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, Some(clone.clone()), "Habit tracker");
 
     let q = orch.draft_personalized_question("Clean and minimal, not like Notion").await?;
     assert!(q.question.contains("Linear"));
+    assert!(q.note_prompt.contains("Optional note"));
     assert!(q.clone_prediction.as_deref().unwrap().contains("Linear"));
     assert_eq!(orch.history().len(), 2);
     // Step 2: verify Clone received the DRAFTED direct question, NOT the raw initial message!
@@ -168,12 +170,66 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     }
 
     let mut store = RagStore::open(cfg.rag_db_path(), BasisEmbedder.dim())?;
-    orch.ingest_user_answer(
-        "ux-2", &q.question, "Single clean screen", "Matches Linear taste", true,
-        Some((&mut store, &BasisEmbedder, &cfg.training_jsonl_path(), "habit-tracker", "chat-1")),
+    let ans = UserAnswer::from_choice("Single clean screen", Some("Fits my 1-screen focus without switching panes".into()));
+    let summary = orch.ingest_user_answer(
+        "ux-2", &q, &ans, "Matches Linear taste", true,
+        Some((&mut store, &BasisEmbedder)), Some(&cfg.training_jsonl_path()), "habit-tracker", "chat-1",
     ).await?;
     assert_eq!(orch.ledger.requirements.len(), 2);
     assert_eq!(store.count()?, 1);
+    assert!(summary.message_for_specifier.contains("User Note/Thinking: Fits my 1-screen focus"));
+    assert_eq!(DEFAULT_CLONE_MODEL, "mlx-community/Qwen3.5-2B-OptiQ-4bit");
+
+    // TUI Ctrl+N Note Box & QuestionReady rendering
+    let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));
+    ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!ui.editing_note);
+    ui.handle_key(KeyCode::Char('n'), KeyModifiers::CONTROL);
+    assert!(ui.editing_note);
+    for c in "prefer crisp typography".chars() { ui.handle_key(KeyCode::Char(c), KeyModifiers::NONE); }
+    assert_eq!(ui.note_input, "prefer crisp typography");
+    Ok(())
+}
+
+#[test]
+fn causal_chain_clone_data_covers_all_three_sources_and_passes_train_dry_run() -> Result<()> {
+    let dir = tempdir()?;
+    let jsonl = dir.path().join("clone_training.jsonl");
+    let mut store = RagStore::open(dir.path().join("rag.db"), BasisEmbedder.dim())?;
+
+    record_qa_turn(Some((&mut store, &BasisEmbedder)), &jsonl, "habit-tracker", "c1",
+        "Navigation layout?", &["Single screen".into(), "Sidebar".into()],
+        "Single screen", "Sidebars distract me while checking off daily tasks")?;
+    record_escalation_verdict(Some((&mut store, &BasisEmbedder)), &jsonl, "habit-tracker", "judge",
+        "Linear-style zero clutter check", true, "Clean hierarchy with zero extra badges")?;
+    record_contradiction_resolution(Some((&mut store, &BasisEmbedder)), &jsonl, "habit-tracker", "appeal",
+        "Auth wall vs offline CLI", "Probe expected login token while ledger requires offline first",
+        "Drop auth wall", "Local single-user CLI has zero reason for login")?;
+
+    let bd = dataset_breakdown(&jsonl)?;
+    assert_eq!(bd.total, 3);
+    assert_eq!(bd.orchestrator_qa, 1);
+    assert_eq!(bd.escalation_verdict, 1);
+    assert_eq!(bd.contradiction_resolution, 1);
+    assert_eq!(bd.with_causal_think, 3);
+    assert_eq!(store.count()?, 3);
+
+    let raw = fs::read_to_string(&jsonl)?;
+    let first_line: serde_json::Value = serde_json::from_str(raw.lines().next().unwrap())?;
+    let content = first_line["messages"][2]["content"].as_str().unwrap();
+    let think_end = content.find("</think>").unwrap();
+    let answer_pos = content.find("Single screen").unwrap();
+    assert!(think_end < answer_pos);
+
+    let out = std::process::Command::new("python3")
+        .args(["clone/train_clone.py", "--dry-run", "--dataset"])
+        .arg(&jsonl)
+        .output()?;
+    assert!(out.status.success(), "train_clone.py --dry-run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let dry_json = String::from_utf8_lossy(&out.stdout);
+    assert!(dry_json.contains("mlx-community/Qwen3.5-2B-OptiQ-4bit"));
+    assert!(dry_json.contains("\"with_causal_think\": 3"));
+    let _ = ClarifyingQuestion { question: "q".into(), options: vec![], multi_select: false, allow_custom: true, note_prompt: "".into(), clone_prediction: None };
     Ok(())
 }
 

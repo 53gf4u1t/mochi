@@ -6,6 +6,7 @@ use crate::probe::{
     AdapterRequest, CheckKind, CleanupCommand, ProbeReport, ProbeRequest, ProbeSpec,
     RequestOutcome, SubjectiveEvaluator, eval_deterministic, send_and_recv,
 };
+use crate::rust_probe::run_rust_check;
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use std::process::Stdio;
@@ -48,7 +49,7 @@ impl ProbeRunner {
     }
 
     pub async fn run(&self, spec: &ProbeSpec, evaluator: Option<&dyn SubjectiveEvaluator>) -> Result<ProbeReport> {
-        let (program, args) = spec.adapter_cmd.split_first().ok_or_else(|| anyhow!("Probe '{}' has empty adapter_cmd", spec.name))?;
+        let (program, args) = spec.adapter_cmd.split_first().ok_or_else(|| anyhow!("Probe '{}' has no adapter command", spec.name))?;
         let mut child: Child = Command::new(program).args(args)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)
             .spawn().with_context(|| format!("spawn adapter '{}' for probe '{}'", program, spec.name))?;
@@ -77,7 +78,7 @@ impl ProbeRunner {
 
         for req in &spec.requests {
             let timeout_ms = req.effective_timeout_ms();
-            match self.execute_request(&spec.resource_version, req, timeout_ms, &mut stdin, &mut lines, evaluator).await {
+            match self.execute_request(spec, req, timeout_ms, &mut stdin, &mut lines, evaluator).await {
                 Ok(outcome) => {
                     if outcome.from_cache { cache_hits += 1; }
                     outcomes.push(outcome);
@@ -109,7 +110,7 @@ impl ProbeRunner {
     }
 
     async fn execute_request(
-        &self, resource_version: &str, req: &ProbeRequest, timeout_ms: u64,
+        &self, spec: &ProbeSpec, req: &ProbeRequest, timeout_ms: u64,
         stdin: &mut ChildStdin, lines: &mut Lines<BufReader<ChildStdout>>, evaluator: Option<&dyn SubjectiveEvaluator>,
     ) -> Result<RequestOutcome> {
         let wire = AdapterRequest { op: "request", id: &req.id, action: &req.action, scope: "request", payload: &req.payload };
@@ -118,7 +119,8 @@ impl ProbeRunner {
         let norm_code = normalize_spec_code(&req.spec_code);
         let canon_stdin = format!("{}|{}", req.action, canonicalize_json(&req.payload));
         let canon_stdout = format!("ok={}|out={}|err={}", resp.ok, canonicalize_json(&resp.output), resp.error.as_deref().unwrap_or(""));
-        let canon_meta = format!("rv={};resp_meta={}", resource_version, canonicalize_json(&resp.metadata));
+        let src_tag = spec.probe_source_hash.as_deref().unwrap_or("");
+        let canon_meta = format!("rv={};src={src_tag};resp_meta={}", spec.resource_version, canonicalize_json(&resp.metadata));
         let key_hash = compute_hash(&CacheKeyInput { probe_code: &norm_code, stdin: &canon_stdin, stdout: &canon_stdout, metadata: &canon_meta });
 
         if let Some(hit) = self.cache.get(&key_hash)? {
@@ -139,6 +141,11 @@ impl ProbeRunner {
                     let eval = evaluator.ok_or_else(|| anyhow!("Subjective check on '{}' requires a SubjectiveEvaluator", req.id))?;
                     let judge = eval.evaluate(rubric, context, &resp.output, req.high_stake).await?;
                     (judge.passed, judge.escalated, Some(judge.confidence), judge.summary)
+                }
+                CheckKind::RustCheck => {
+                    let bin = spec.probe_binary.as_deref().ok_or_else(|| anyhow!("RustCheck on '{}' requires a compiled probe_binary", req.id))?;
+                    let (ok, msg) = run_rust_check(bin, &req.id, &resp.output, timeout_ms).await?;
+                    (ok, false, None, msg)
                 }
             }
         };

@@ -11,7 +11,7 @@ import sys
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Serve Mochi's local Clone via optiq serve.")
-    p.add_argument("--model", default="mlx-community/Qwen2.5-3B-Instruct-4bit")
+    p.add_argument("--model", default="mlx-community/Qwen3.5-2B-OptiQ-4bit")
     p.add_argument("--adapter", action="append", default=[], help="LoRA adapter path (repeatable for hot-swap)")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--host", default="127.0.0.1")

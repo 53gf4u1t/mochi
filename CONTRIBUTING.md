@@ -15,16 +15,19 @@ mochi/
 │   ├── specifier.rs      # Probe generation, elaboration, and Appeal adjudication
 │   ├── ledger.rs         # LivingLedger state serialization
 │   ├── probe.rs          # ProbeSpec / Adapter JSON types & deterministic checks
+│   ├── rust_probe.rs     # Compiled Rust Probe compiler/loader (blake3 cached) & adapter lookup
 │   ├── probe_runner.rs   # Stateful Adapter runner, timeouts, cleanup/finalize & caching
 │   ├── cache.rs          # Canonicalized blake3 verification cache (.spec_cache/)
 │   ├── circuit.rs        # N-fail CircuitBreaker & Appeal validation
 │   ├── embedder.rs       # Qwen3-Embedding-0.6B-Q8_0 (256-dim MRL), int8 quant & blake3 cache
 │   ├── rag_index.rs      # USearch HNSW mmap, parallel indexing, filtered search & FTS5 helpers
 │   ├── rag.rs            # Two-tier LSM-HNSW + FTS5 BM25/RRF hybrid store & SQLite WAL
+│   ├── clone_data.rs     # Causal-chain <think> SFT dataset builder across Q&A & escalations
 │   ├── clone.rs          # Confidence-gated subjective Judge & Clone HTTP client
 │   ├── shell.rs          # Bounded bash / bash_batch & Probe integrity hashes
-│   ├── transcript.rs     # Self-editable .mochi/transcript.jsonl sync & fallback compaction
+│   ├── transcript.rs     # Self-editable JSONL transcript sync & fallback compaction
 │   ├── executor.rs       # Freehand Executor loop & [Turn | Context | Cost | Time] meter
+│   ├── worktree.rs       # Parallel per-Probe git worktree runner, merge & RAII cleanup
 │   ├── tui_state.rs      # Terminal UI state & key handling
 │   ├── tui.rs            # Minimal 3-pane ratatui renderer & async workers
 │   ├── cli.rs            # CLI subcommand handlers

@@ -5,7 +5,7 @@ use mochi::config::{DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, DEFAULT_
 use mochi::embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, default_model_cache_dir};
 use mochi::executor::{ExecutorEvent, ExecutorLoop};
 use mochi::llm::{LlmClient, OpenRouterClient};
-use mochi::orchestrator::Orchestrator;
+use mochi::orchestrator::{Orchestrator, UserAnswer};
 use mochi::probe::{CheckKind, CleanupCommand, DeterministicRule, ProbeRequest, ProbeSpec};
 use mochi::rag::RagStore;
 use mochi::specifier::Specifier;
@@ -28,7 +28,8 @@ async fn live_full_system_eval() -> Result<()> {
     let mut orch = Orchestrator::new(cfg_a.clone(), Arc::clone(&llm), None, "Minimal habit tracker app");
     let q = orch.draft_personalized_question("yo make me a habit tracker app, keep it super clean and minimal, not ugly like Notion").await?;
     println!("Orchestrator Q: {}", q.question);
-    orch.ingest_user_answer("ux-core", &q.question, "CLI with SQLite persistence, zero login", "Fast and minimal", true, None).await?;
+    let ans = UserAnswer::from_choice("CLI with SQLite persistence, zero login", Some("Fast and minimal".into()));
+    orch.ingest_user_answer("ux-core", &q, &ans, "Fast and minimal", true, None, None, "habit-tracker", "live").await?;
 
     let specifier = Specifier::new(DEFAULT_SPECIFIER_MODEL, Arc::clone(&llm))?;
     let probes = specifier.generate_probes(&orch.ledger_snapshot()).await?;
@@ -51,6 +52,7 @@ async fn live_full_system_eval() -> Result<()> {
             timeout_sec: 5, timeout_ms: None, high_stake: false,
             check: CheckKind::Deterministic { rule: DeterministicRule::FieldEquals { pointer: "/habits".into(), expected: serde_json::json!(["hydrate"]) } },
         }],
+        probe_binary: None, probe_source_hash: None,
     };
     let pf = dir_b.path().join("probe.json");
     fs::write(&pf, serde_json::to_string_pretty(&probe_b)?)?;

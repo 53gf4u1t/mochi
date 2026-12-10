@@ -11,8 +11,8 @@ from pathlib import Path
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train Mochi's local Clone gently on Apple Silicon.")
-    p.add_argument("--dataset", type=Path, required=True, help="Path to .mochi/clone_training.jsonl")
-    p.add_argument("--model", default="mlx-community/Qwen2.5-3B-Instruct-4bit", help="4-bit MLX base model")
+    p.add_argument("--dataset", type=Path, required=True, help="Path to clone_training.jsonl")
+    p.add_argument("--model", default="mlx-community/Qwen3.5-2B-OptiQ-4bit", help="4-bit MLX base model")
     p.add_argument("--output-dir", type=Path, default=Path("outputs/mochi-clone-lora"))
     p.add_argument("--rank", type=int, default=8, help="Gentle LoRA rank (8 or 16)")
     p.add_argument("--max-seq-length", type=int, default=1024)
@@ -43,9 +43,22 @@ def load_jsonl_messages(path: Path) -> list[dict]:
     return records
 
 
+def summarize_sources(records: list[dict]) -> dict[str, int]:
+    counts = {"orchestrator_qa": 0, "escalation_verdict": 0, "contradiction_resolution": 0, "with_causal_think": 0}
+    for rec in records:
+        src = rec.get("source", "")
+        if src in counts:
+            counts[src] += 1
+        last = rec["messages"][-1].get("content", "")
+        if "<think>" in last and "</think>" in last:
+            counts["with_causal_think"] += 1
+    return counts
+
+
 def main() -> None:
     args = parse_args()
     records = load_jsonl_messages(args.dataset)
+    sources = summarize_sources(records)
     gentle_cfg = {
         "base_model": args.model,
         "load_in_4bit": True,
@@ -58,6 +71,7 @@ def main() -> None:
         "max_steps": args.max_steps,
         "use_gradient_checkpointing": "unsloth",
         "records": len(records),
+        "sources": sources,
         "output_dir": str(args.output_dir),
     }
 
