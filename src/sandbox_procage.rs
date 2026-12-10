@@ -114,7 +114,7 @@ pub async fn run_caged_command(workspace: &Path, command: &str, timeout_ms: u64,
                 for v in child.violations().iter() {
                     if let Some(t) = &v.target {
                         let tp = canonicalize_best_effort(Path::new(t));
-                        if !policy.is_path_allowed(&tp, extra_once) && !t.starts_with("/dev") && !t.starts_with("/Library/Preferences") && !denied_paths.contains(&tp) {
+                        if !policy.is_path_allowed(&tp, extra_once) && !is_benign_os_metadata(t) && !denied_paths.contains(&tp) {
                             denied_paths.push(tp);
                         }
                     }
@@ -130,6 +130,15 @@ pub async fn run_caged_command(workspace: &Path, command: &str, timeout_ms: u64,
         };
     }
     run_uncaged(cmd, timeout_ms).await
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_benign_os_metadata(raw: &str) -> bool {
+    raw.starts_with("/dev")
+        || raw.starts_with("/Library/Preferences")
+        || raw.ends_with("vfs.disk-space")
+        || raw.contains("/Library/Preferences/.GlobalPreferences")
+        || raw.contains("/Library/Preferences/ByHost/.GlobalPreferences")
 }
 
 async fn run_uncaged(mut cmd: Command, timeout_ms: u64) -> Result<CagedRunOutput> {

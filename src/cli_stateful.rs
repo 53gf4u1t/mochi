@@ -37,18 +37,16 @@ pub struct SavedEscalation {
 pub struct PendingCliState {
     pub pending_question: Option<ClarifyingQuestion>,
     pub pending_escalation: Option<SavedEscalation>,
+    #[serde(default)] pub pending_specifier_turns: Vec<String>,
 }
 
 impl PendingCliState {
     pub fn path(cfg: &MochiConfig) -> PathBuf { cfg.conversation_dir.join("pending_state.json") }
     pub fn load(cfg: &MochiConfig) -> Self { fs::read_to_string(Self::path(cfg)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
     pub fn save(&self, cfg: &MochiConfig) -> Result<()> {
-        let path = Self::path(cfg);
-        if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
+        let path = Self::path(cfg); if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        fs::write(&tmp, serde_json::to_string_pretty(self)?)?; fs::rename(&tmp, &path)?; Ok(())
     }
 }
 
@@ -76,8 +74,10 @@ pub async fn stateful_ask(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<d
     let q = orch.draft_personalized_question(message).await?;
     let mut state = PendingCliState::load(cfg);
     state.pending_question = Some(q.clone());
+    state.pending_specifier_turns.push(format!("User Request (Turn #0):\n{message}"));
     let spec_summary = if wait {
-        let (sum, esc) = run_specifier_turn_and_executors(cfg, settings, Arc::clone(&llm), &format!("User Request (Turn #0):\n{message}")).await?;
+        let batch = std::mem::take(&mut state.pending_specifier_turns).join("\n\n---\n\n");
+        let (sum, esc) = run_specifier_turn_and_executors(cfg, settings, Arc::clone(&llm), &batch).await?;
         state.pending_escalation = esc; Some(sum)
     } else { None };
     state.save(cfg)?;
@@ -94,8 +94,10 @@ pub async fn stateful_answer(cfg: &MochiConfig, settings: &UserSettings, llm: Ar
         project: cfg.project_name.clone(), chat_id: conv_id, prompt: ts.question.clone(),
         verdict: ts.response.clone(), reasoning: ts.note.clone().unwrap_or_default(), source: "orchestrator_qa".into(),
     });
+    state.pending_specifier_turns.push(ts.message_for_specifier);
     let spec_summary = if wait {
-        let (sum, esc) = run_specifier_turn_and_executors(cfg, settings, Arc::clone(&llm), &ts.message_for_specifier).await?;
+        let batch = std::mem::take(&mut state.pending_specifier_turns).join("\n\n---\n\n");
+        let (sum, esc) = run_specifier_turn_and_executors(cfg, settings, Arc::clone(&llm), &batch).await?;
         state.pending_escalation = esc; Some(sum)
     } else { None };
     let next_q = orch.draft_next_question().await?;

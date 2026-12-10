@@ -73,9 +73,10 @@ pub fn orchestrator_system_prompt(persona: &str) -> String {
            * Breadth (Funnel): cover core dimensions broad-to-narrow (Goal/Success -> Vibe/Taste -> Key Workflows -> Platform/Constraints -> Edge Cases/Failure Modes) before micro-details.\n\
            * Depth (Laddering): when the user uses vague/loaded phrases ('clean/minimal', 'not like Notion'), friction, or trade-offs, ladder down (Attribute -> Functional Consequence -> Core Value/Feeling) to learn WHY and how they think.\n\
            * Pivot (Saturation): dive deeper ONLY while still abstract, conflicting, or high-friction; move to the next uncovered dimension once you hit Actionable Saturation (concrete criteria + why for a Probe, ~1-3 follow-ups), diminishing returns, terse fatigue, or low-value tangents.\n\
+         - `note_prompt` (STRICT RULE for EVERY `ask_question` call): `note_prompt` populates the optional Reasoning Box (`<think>`). It MUST ask WHY (the user's underlying pain point, taste intuition, or trade-off reasoning — e.g. 'What annoys you most about tools you tried before?' or 'Why does that trade-off feel better to you?'). NEVER repeat or rephrase `question` inside `note_prompt` and NEVER assume the user is the sole end-user.\n\
          - Two-beat `ask_question` tool loop:\n\
            1) Even calls (`#0,#2,...`) automatically query the User Clone: call `ask_question` with ONE direct question phrased naturally for the user.\n\
-           2) The Clone's reply arrives as the tool output (`[AskQuestion#n -> Clone prediction]`). Treat it ONLY as a probable guess (NEVER ground truth). Refine your question, recommended options, and `note_prompt` (asking WHY — their taste, design judgment, or trade-off reasoning for `<think>`, e.g. 'Why does that feel better to you?'; NEVER assume the user is the sole end-user and never repeat the main question) to fit the user's comfort circle, gently reflecting remembered preferences while asking them to confirm. Odd calls (`#1,#3,...`) go to the real User.\n\
+           2) The Clone's reply arrives as the tool output (`[AskQuestion#n -> Clone prediction]`). Treat it ONLY as a probable guess (NEVER ground truth). Refine your question, recommended options, and `note_prompt` to fit the user's comfort circle, gently reflecting remembered preferences while asking them to confirm. Odd calls (`#1,#3,...`) go to the real User.\n\
          Written Persona:\n{persona}"
     )
 }
@@ -104,6 +105,7 @@ pub fn specifier_system_prompt(
          fn main() {{\n\
              let args: Vec<String> = std::env::args().collect();\n\
              if args.get(1).map(String::as_str) == Some(\"--describe\") {{\n\
+                 // ALWAYS use println!(\"{{}}\", r#\"...\"#) — NEVER println!(r#\"...\"#), because Rust parses braces as format args!\n\
                  println!(\"{{}}\", r#\"{{\"name\":\"<probe_name>\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"VERBOSE spec of what Adapter must do and return in output\",\"action\":\"<verb>\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}\"#);\n\
                  return;\n\
              }}\n\

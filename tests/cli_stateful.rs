@@ -28,6 +28,8 @@ async fn stateful_cli_ask_answer_and_judge_resolve_roundtrip() -> Result<()> {
     assert_eq!(r1.question.as_ref().unwrap().question, "Which layout feels cleanest?");
     let saved1 = PendingCliState::load(&cfg);
     assert_eq!(saved1.pending_question.as_ref().unwrap().options.len(), 2);
+    assert_eq!(saved1.pending_specifier_turns.len(), 1);
+    assert!(saved1.pending_specifier_turns[0].contains("Build a minimal habit tracker"));
 
     // Step 2: `mochi answer "1" --note "..."` resolves option #1, writes causal <think> training data, and drafts Q2
     let r2 = stateful_answer(
