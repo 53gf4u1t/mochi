@@ -64,11 +64,21 @@ struct OpenRouterModelsResp { #[serde(default)] data: Vec<OpenRouterModelInfo> }
 struct OpenRouterModelInfo { id: String, #[serde(default)] context_length: Option<usize> }
 
 #[derive(Serialize)]
+struct CacheControl { r#type: &'static str }
+
+#[derive(Serialize)]
 struct OpenRouterReq<'a> {
     model: &'a str,
     messages: &'a [ChatMessage],
     #[serde(skip_serializing_if = "Option::is_none")] max_tokens: Option<u32>,
     temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")] cache_control: Option<CacheControl>,
+}
+
+/// Anthropic Claude models on OpenRouter require explicit `cache_control`; other providers
+/// (OpenAI, Gemini, DeepSeek, Qwen, Nvidia) perform automatic implicit prefix caching.
+pub fn needs_explicit_cache_control(model: &str) -> bool {
+    model.starts_with("anthropic/")
 }
 
 #[derive(Deserialize)]
@@ -95,7 +105,8 @@ impl LlmClient for OpenRouterClient {
         if self.api_key.trim().is_empty() {
             return Err(anyhow!("OPENROUTER_API_KEY is empty"));
         }
-        let payload = OpenRouterReq { model, messages, max_tokens, temperature: 0.2 };
+        let cache_control = needs_explicit_cache_control(model).then_some(CacheControl { r#type: "ephemeral" });
+        let payload = OpenRouterReq { model, messages, max_tokens, temperature: 0.2, cache_control };
         let backoffs = [1_u64, 2_u64];
         for attempt in 0..=backoffs.len() {
             let resp = self.http.post(&self.endpoint)

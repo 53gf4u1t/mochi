@@ -1,5 +1,6 @@
 use crate::circuit::{Appeal, AppealResolution, ElaborationRequest, ElaborationResponse, SpecifierAdjudicator};
 use crate::config::{MochiConfig, load_persona, validate_model_id};
+use crate::freehand::FreehandDriver;
 use crate::ledger::LivingLedger;
 use crate::llm::{ChatMessage, LlmClient, ResourceMeter};
 use crate::probe::ProbeSpec;
@@ -7,7 +8,7 @@ use crate::prompts::{extract_json_value, specifier_adjudicate_prompt, specifier_
 use crate::rust_probe::discover_probes_in_dir;
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
 use crate::session::SessionStore;
-use crate::shell::{BashBatchCmd, default_cmd_timeout, run_bash_batch_sandboxed, run_bash_sandboxed};
+use crate::shell::{BashBatchCmd, default_cmd_timeout};
 use crate::transcript::Transcript;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -87,36 +88,22 @@ impl SpecifierSession {
         max_agent_turns: usize,
         on_event: &mut (dyn FnMut(SpecifierEvent) + Send),
     ) -> Result<(String, Vec<(PathBuf, ProbeSpec)>)> {
-        if !self.custom_compaction
-            && let Some(model_ctx) = self.llm.model_context_window(&self.config.specifier_model).await
-        {
-            self.context_limit = self.config.effective_context_budget(Some(model_ctx));
-            self.meter.context_limit = self.context_limit;
-        }
+        let mut drv = FreehandDriver::new(
+            &self.config.workspace_dir, self.config.max_timeout_sec, self.config.specifier_transcript_path(),
+            self.context_limit, self.compaction_ratio, self.policy.clone(), self.approver.clone(), None,
+        );
+        drv.resolve_dynamic_context(&self.config, self.llm.as_ref(), &self.config.specifier_model, self.custom_compaction, &mut self.meter).await;
+        self.context_limit = drv.context_limit;
+
         self.meter.context_tokens = self.transcript.estimated_tokens();
         self.transcript.push(ChatMessage::user(format!("{turn_summary}\n{}", self.meter.format())))?;
-        let mut compaction_demanded = false;
-        let mut final_summary = String::new();
-        let max_steps = max_agent_turns.max(1);
+        let (mut final_summary, max_steps) = (String::new(), max_agent_turns.max(1));
         let mut cached_probes: Option<Vec<(PathBuf, ProbeSpec)>> = None;
 
         for step in 1..=max_steps {
-            if self.transcript.should_compact(self.context_limit, self.compaction_ratio) {
-                if compaction_demanded {
-                    if self.transcript.emergency_compact(self.context_limit, self.compaction_ratio)? {
-                        on_event(SpecifierEvent::Compacted { count: self.transcript.compactions });
-                    }
-                    compaction_demanded = false;
-                } else {
-                    compaction_demanded = true;
-                    self.meter.context_tokens = self.transcript.estimated_tokens();
-                    self.transcript.push(ChatMessage::user(format!(
-                        "MANDATORY COMPACTION: Prune verbose lines in `{}` via `bash` now.\n{}",
-                        self.config.specifier_transcript_path().display(), self.meter.format()
-                    )))?;
-                }
-            } else { compaction_demanded = false; }
-
+            if let Some(count) = drv.check_compaction(&mut self.transcript, &mut self.meter)? {
+                on_event(SpecifierEvent::Compacted { count });
+            }
             self.meter.turn = step;
             self.meter.context_tokens = self.transcript.estimated_tokens();
             on_event(SpecifierEvent::TurnStarted { turn: step, meter: self.meter.format() });
@@ -135,28 +122,15 @@ impl SpecifierSession {
 
             let feedback = match action {
                 SpecifierAction::Bash { command, timeout_sec } => {
-                    let r = run_bash_sandboxed(&self.config.workspace_dir, &command, timeout_sec, self.config.max_timeout_sec, &self.policy, self.approver.as_deref()).await?;
-                    on_event(SpecifierEvent::BashExecuted { command: r.command.clone(), exit_code: r.exit_code, timed_out: r.timed_out });
-                    let mut out = r.format_compact();
-                    if let Ok(Some(st)) = self.transcript.sync_from_disk() {
-                        compaction_demanded = false;
-                        on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens });
-                        out.push_str(&format!("\n[specifier self-pruned #{}: {} -> {} tok]", st.edit_number, st.before_tokens, st.after_tokens));
-                    }
+                    let (r, pruned, out) = drv.exec_bash(&mut self.transcript, &command, timeout_sec).await?;
+                    on_event(SpecifierEvent::BashExecuted { command: r.command, exit_code: r.exit_code, timed_out: r.timed_out });
+                    if let Some(st) = pruned { on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens }); }
                     out
                 }
                 SpecifierAction::BashBatch { commands } => {
-                    let rs = run_bash_batch_sandboxed(&self.config.workspace_dir, &commands, self.config.max_timeout_sec, &self.policy, self.approver.clone()).await?;
-                    let mut out = format!("BATCH ({} cmds)", rs.len());
-                    for (i, r) in rs.into_iter().enumerate() {
-                        on_event(SpecifierEvent::BashExecuted { command: r.command.clone(), exit_code: r.exit_code, timed_out: r.timed_out });
-                        out.push_str(&format!("\n#{i} {}", r.format_compact()));
-                    }
-                    if let Ok(Some(st)) = self.transcript.sync_from_disk() {
-                        compaction_demanded = false;
-                        on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens });
-                        out.push_str(&format!("\n[specifier self-pruned #{}: {} -> {} tok]", st.edit_number, st.before_tokens, st.after_tokens));
-                    }
+                    let (rs, pruned, out) = drv.exec_bash_batch(&mut self.transcript, &commands).await?;
+                    for r in rs { on_event(SpecifierEvent::BashExecuted { command: r.command, exit_code: r.exit_code, timed_out: r.timed_out }); }
+                    if let Some(st) = pruned { on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens }); }
                     out
                 }
                 SpecifierAction::Done { summary } => {

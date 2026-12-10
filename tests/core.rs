@@ -74,6 +74,9 @@ async fn llm_resource_meter_tracks_cost_and_client_accepts_paid_models() -> Resu
     let resp = mock.chat("anthropic/claude-sonnet-4", &[ChatMessage::user("hi")], Some(32)).await?;
     assert_eq!(resp.model, "anthropic/claude-sonnet-4");
     assert_eq!(mock.recorded_calls().len(), 1);
+    assert!(mochi::llm::needs_explicit_cache_control("anthropic/claude-sonnet-4"));
+    assert!(!mochi::llm::needs_explicit_cache_control("openai/gpt-4.1"));
+    assert!(!mochi::llm::needs_explicit_cache_control("nvidia/nemotron-3-ultra-550b-a55b:free"));
 
     let client = OpenRouterClient::new("");
     let err = client.chat("openai/gpt-4.1", &[ChatMessage::user("hi")], Some(8)).await.unwrap_err();

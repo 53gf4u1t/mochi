@@ -7,6 +7,7 @@ pub mod clone_data;
 pub mod config;
 pub mod embedder;
 pub mod executor;
+pub mod freehand;
 pub mod ledger;
 pub mod llm;
 pub mod orchestrator;

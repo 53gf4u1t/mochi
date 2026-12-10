@@ -1,16 +1,14 @@
 use crate::cache::SpecCache;
 use crate::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, ElaborationRequest, SpecifierAdjudicator};
 use crate::config::{MochiConfig, load_persona};
+use crate::freehand::FreehandDriver;
 use crate::llm::{ChatMessage, LlmClient, ResourceMeter};
 use crate::probe::{ProbeReport, ProbeSpec, SubjectiveEvaluator};
 use crate::probe_runner::ProbeRunner;
 use crate::prompts::{executor_system_prompt, extract_json_value};
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
 use crate::session::SessionStore;
-use crate::shell::{
-    BashBatchCmd, MAX_BATCH_CONCURRENCY, default_cmd_timeout, run_bash_batch_sandboxed, run_bash_sandboxed,
-    snapshot_probe_hashes, verify_probe_hashes,
-};
+use crate::shell::{BashBatchCmd, MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes};
 use crate::transcript::Transcript;
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
@@ -61,6 +59,7 @@ pub struct ExecutorLoop<'a> {
     approver: Option<Arc<dyn PermissionApprover>>,
     context_limit: usize,
     compaction_ratio: f32,
+    custom_compaction: bool,
 }
 
 impl<'a> ExecutorLoop<'a> {
@@ -68,7 +67,10 @@ impl<'a> ExecutorLoop<'a> {
         config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>,
         evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: &'a dyn SpecifierAdjudicator,
     ) -> Self {
-        Self { config, llm, probes, readonly_probe_paths: Vec::new(), evaluator, specifier, approver: None, context_limit: 1_000_000, compaction_ratio: 0.75 }
+        Self {
+            config, llm, probes, readonly_probe_paths: Vec::new(), evaluator, specifier, approver: None,
+            context_limit: config.effective_context_budget(None), compaction_ratio: 0.75, custom_compaction: false,
+        }
     }
 
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
@@ -77,6 +79,7 @@ impl<'a> ExecutorLoop<'a> {
     pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self {
         self.context_limit = context_limit.max(64);
         self.compaction_ratio = compaction_ratio;
+        self.custom_compaction = true;
         self
     }
 
@@ -98,32 +101,26 @@ impl<'a> ExecutorLoop<'a> {
         );
         let mut transcript = Transcript::load_or_new(sys, Some(exec_tpath.clone()))?;
         let policy = SandboxPolicy::from_config(self.config).with_readonly_paths(self.readonly_probe_paths.clone());
+        let baseline_hashes = snapshot_probe_hashes(&self.readonly_probe_paths)?;
         let mut meter = ResourceMeter::new(self.config.max_executor_turns, self.context_limit);
+        let mut drv = FreehandDriver::new(
+            &self.config.workspace_dir, self.config.max_timeout_sec, exec_tpath,
+            self.context_limit, self.compaction_ratio, policy, self.approver.clone(), Some(baseline_hashes),
+        );
+        drv.resolve_dynamic_context(self.config, self.llm, &self.config.executor_model, self.custom_compaction, &mut meter).await;
+        self.context_limit = drv.context_limit;
+
         meter.context_tokens = transcript.estimated_tokens();
         transcript.push(ChatMessage::user(format!("Goal: {initial_goal}\nWorkspace: {}\n{}", self.config.workspace_dir.display(), meter.format())))?;
 
-        let baseline_hashes = snapshot_probe_hashes(&self.readonly_probe_paths)?;
         let runner = ProbeRunner::new(SpecCache::open(&self.config.cache_dir)?);
         let mut cb = CircuitBreaker::new(self.config.circuit_breaker_threshold);
-        let (mut parse_errs, mut compaction_demanded) = (0usize, false);
+        let mut parse_errs = 0usize;
 
         for turn in 1..=self.config.max_executor_turns {
-            if transcript.should_compact(self.context_limit, self.compaction_ratio) {
-                if compaction_demanded {
-                    if transcript.emergency_compact(self.context_limit, self.compaction_ratio)? {
-                        on_event(ExecutorEvent::Compacted { count: transcript.compactions });
-                    }
-                    compaction_demanded = false;
-                } else {
-                    compaction_demanded = true;
-                    meter.context_tokens = transcript.estimated_tokens();
-                    transcript.push(ChatMessage::user(format!(
-                        "MANDATORY COMPACTION: Context {} >= {:.0}% limit. Use `bash` THIS TURN to prune verbose lines in `{}` keeping lines 1-2, a work summary, and your latest Probe result.\n{}",
-                        meter.context_tokens, self.compaction_ratio * 100.0, exec_tpath.display(), meter.format()
-                    )))?;
-                }
-            } else { compaction_demanded = false; }
-
+            if let Some(count) = drv.check_compaction(&mut transcript, &mut meter)? {
+                on_event(ExecutorEvent::Compacted { count });
+            }
             meter.turn = turn;
             meter.context_tokens = transcript.estimated_tokens();
             on_event(ExecutorEvent::TurnStarted { turn, meter: meter.format() });
@@ -146,22 +143,15 @@ impl<'a> ExecutorLoop<'a> {
 
             let feedback = match action {
                 ExecutorAction::Bash { command, timeout_sec } => {
-                    let res = run_bash_sandboxed(&self.config.workspace_dir, &command, timeout_sec, self.config.max_timeout_sec, &policy, self.approver.as_deref()).await?;
-                    verify_probe_hashes(&baseline_hashes)?;
-                    on_event(ExecutorEvent::BashExecuted { command: res.command.clone(), exit_code: res.exit_code, timed_out: res.timed_out });
-                    let mut out = res.format_compact();
-                    append_transcript_sync(&mut transcript, turn, &mut compaction_demanded, on_event, &mut out);
+                    let (res, pruned, out) = drv.exec_bash(&mut transcript, &command, timeout_sec).await?;
+                    on_event(ExecutorEvent::BashExecuted { command: res.command, exit_code: res.exit_code, timed_out: res.timed_out });
+                    if let Some(st) = pruned { on_event(ExecutorEvent::SelfPruned { turn, before_tokens: st.before_tokens, after_tokens: st.after_tokens, edit_number: st.edit_number }); }
                     out
                 }
                 ExecutorAction::BashBatch { commands } => {
-                    let results = run_bash_batch_sandboxed(&self.config.workspace_dir, &commands, self.config.max_timeout_sec, &policy, self.approver.clone()).await?;
-                    verify_probe_hashes(&baseline_hashes)?;
-                    let mut out = format!("BATCH ({} cmds)", results.len());
-                    for (idx, r) in results.into_iter().enumerate() {
-                        on_event(ExecutorEvent::BashExecuted { command: r.command.clone(), exit_code: r.exit_code, timed_out: r.timed_out });
-                        out.push_str(&format!("\n#{idx} {}", r.format_compact()));
-                    }
-                    append_transcript_sync(&mut transcript, turn, &mut compaction_demanded, on_event, &mut out);
+                    let (results, pruned, out) = drv.exec_bash_batch(&mut transcript, &commands).await?;
+                    for r in results { on_event(ExecutorEvent::BashExecuted { command: r.command, exit_code: r.exit_code, timed_out: r.timed_out }); }
+                    if let Some(st) = pruned { on_event(ExecutorEvent::SelfPruned { turn, before_tokens: st.before_tokens, after_tokens: st.after_tokens, edit_number: st.edit_number }); }
                     out
                 }
                 ExecutorAction::RunProbes => self.execute_probes_turn(&runner, &mut cb, on_event).await?,
@@ -227,17 +217,5 @@ fn format_appeal_feedback(probes: &mut [ProbeSpec], appeal: &Appeal, res: &Appea
             format!("Appeal REJECTED by Specifier: {guidance}")
         }
         AppealResolution::EscalateToUser { .. } => unreachable!(),
-    }
-}
-
-fn append_transcript_sync(transcript: &mut Transcript, turn: usize, compaction_demanded: &mut bool, on_event: &mut (dyn FnMut(ExecutorEvent) + Send), out: &mut String) {
-    match transcript.sync_from_disk() {
-        Ok(Some(stats)) => {
-            *compaction_demanded = false;
-            on_event(ExecutorEvent::SelfPruned { turn, before_tokens: stats.before_tokens, after_tokens: stats.after_tokens, edit_number: stats.edit_number });
-            out.push_str(&format!("\n[transcript self-pruned #{}: {} -> {} tok (-{})]", stats.edit_number, stats.before_tokens, stats.after_tokens, stats.tokens_saved));
-        }
-        Ok(None) => {}
-        Err(err) => out.push_str(&format!("\n[transcript sync warning: {err}]")),
     }
 }
