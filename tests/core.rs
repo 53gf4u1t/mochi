@@ -151,9 +151,9 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let llm = Arc::new(MockLlmClient::new([
-        r#"{"tool":"ask_question","question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"note_prompt":"Why does Notion slow you down?","ledger_updates":[{"id":"ux-1","summary":"Minimal UI","rationale":"User avoids bloat","context":"not like Notion","high_stake":true}]}"#,
-        r#"{"tool":"ask_question","question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"note_prompt":"Why does this layout fit you?","ledger_updates":[]}"#,
-        r#"{"tool":"ask_question","question":"How should missed days feel visually?","options":["Subtle gray dot","Rolling consistency %"],"multi_select":false,"note_prompt":"Why does that keep you motivated?","ledger_updates":[]}"#,
+        r#"{"tool":"ask_question","question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"note_prompt":"Why does Notion slow you down?"}"#,
+        r#"{"tool":"ask_question","question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"note_prompt":"Why does this layout fit you?"}"#,
+        r#"{"tool":"ask_question","question":"How should missed days feel visually?","options":["Subtle gray dot","Rolling consistency %"],"multi_select":false,"note_prompt":"Why does that keep you motivated?"}"#,
     ]));
     let clone = Arc::new(RecordingClone { seen_prompts: Mutex::new(Vec::new()) });
     let mut orch = Orchestrator::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, Some(clone.clone()), "Habit tracker");
@@ -162,7 +162,22 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     assert!(q.question.contains("Linear"));
     assert!(q.note_prompt.contains("Why"));
     assert!(q.clone_prediction.as_deref().unwrap().contains("Linear"));
-    assert_eq!(orch.history().len(), 2);
+    assert_eq!(orch.ask_call_index(), 2);
+    // Single-thread history: [user_msg, even_draft_assistant, clone_tool_output, odd_refined_assistant]
+    assert_eq!(orch.history().len(), 4);
+    assert!(!cfg.ledger_path().exists(), "Orchestrator must NEVER write ledger.json");
+    // Verify Call #2 continues Call #1's exact KV-cache-hot prefix + appended Clone tool output!
+    {
+        let calls = llm.recorded_calls();
+        assert_eq!(calls.len(), 2);
+        let req1 = &calls[0].messages;
+        let req2 = &calls[1].messages;
+        assert_eq!(req2.len(), req1.len() + 2);
+        for (a, b) in req1.iter().zip(req2.iter()) {
+            assert_eq!(a.content, b.content, "Call #2 must preserve Call #1's exact KV prefix");
+        }
+        assert!(req2.last().unwrap().content.contains("[AskQuestion#0 -> Clone prediction"));
+    }
     // Step 2: verify Clone received the DRAFTED direct question, NOT the raw initial message!
     {
         let seen = clone.seen_prompts.lock().unwrap();
@@ -176,20 +191,48 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
         "ux-2", &q, &ans, "Matches Linear taste", true,
         Some((&mut store, &BasisEmbedder)), Some(&cfg.training_jsonl_path()), "habit-tracker", "chat-1",
     ).await?;
-    assert_eq!(orch.ledger.requirements.len(), 2);
+    assert!(!cfg.ledger_path().exists(), "Ledger belongs to Specifier/Probes, not Orchestrator");
     assert_eq!(store.count()?, 1);
     assert_eq!(summary.turn_no, 1);
-    assert!(summary.message_for_specifier.contains("User Note/Thinking: Fits my 1-screen focus"));
+    assert!(summary.message_for_specifier.contains("User Reasoning (<think> Note): Fits my 1-screen focus"));
     assert_eq!(DEFAULT_CLONE_MODEL, "mlx-community/Qwen3.5-2B-OptiQ-4bit");
 
     // Reloading Orchestrator & calling draft_next_question does NOT duplicate user history & preserves turn count
     let mut orch_reloaded = Orchestrator::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, None, "");
-    assert_eq!(orch_reloaded.history().len(), 3);
-    let q2 = orch_reloaded.draft_next_question(&summary.response).await?;
+    assert_eq!(orch_reloaded.history().len(), 5);
+    let q2 = orch_reloaded.draft_next_question().await?;
     assert!(q2.question.contains("missed days"));
-    assert_eq!(orch_reloaded.history().len(), 4);
+    assert_eq!(orch_reloaded.history().len(), 6);
     let s2 = orch_reloaded.ingest_user_answer("ux-3", &q2, &UserAnswer::from_choice("Subtle gray dot", None), "", false, None, None, "habit-tracker", "chat-1").await?;
-    assert!(s2.turn_no >= 2);
+    assert_eq!(s2.turn_no, 2);
+
+    // Dynamic context budget uses OpenRouter model context * ratio, or explicit override
+    let mut budget_cfg = cfg.clone();
+    budget_cfg.context_budget_ratio = 0.80;
+    budget_cfg.context_limit_override = None;
+    assert_eq!(budget_cfg.effective_context_budget(Some(200_000)), 160_000);
+    budget_cfg.context_limit_override = Some(64_000);
+    assert_eq!(budget_cfg.effective_context_budget(Some(200_000)), 64_000);
+
+    // Programmatic LivingLedger reconciliation from Probe metadata comments
+    let probes_dir = cfg.probes_dir();
+    fs::create_dir_all(&probes_dir)?;
+    fs::write(probes_dir.join("ui_clean.rs"), concat!(
+        "//! @id: ux-clean\n",
+        "//! @summary: Single-screen Linear minimalism\n",
+        "//! @rationale: Avoids Notion sidebar clutter\n",
+        "//! @context: Main habit dashboard\n",
+        "//! @high_stake: true\n",
+        "fn main() {}\n"
+    ))?;
+    let mut ledger = mochi::ledger::LivingLedger::reconcile_from_probes_dir(&probes_dir, &mochi::ledger::LivingLedger::new("Habit tracker"))?;
+    assert_eq!(ledger.requirements.len(), 1);
+    assert_eq!(ledger.requirements[0].id, "ux-clean");
+    assert_eq!(ledger.requirements[0].probe_name.as_deref(), Some("ui_clean"));
+    assert!(ledger.requirements[0].high_stake);
+    ledger.set_probe_status("ui_clean", mochi::ledger::RequirementStatus::Pass);
+    let ledger2 = mochi::ledger::LivingLedger::reconcile_from_probes_dir(&probes_dir, &ledger)?;
+    assert_eq!(ledger2.requirements[0].status, mochi::ledger::RequirementStatus::Pass);
 
     // TUI Ctrl+N Note Box & QuestionReady rendering
     let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));

@@ -1,7 +1,8 @@
 use crate::config::{MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, mask_api_key, save_persona};
 use crate::ledger::LivingLedger;
 use crate::llm::Role;
-use crate::orchestrator::load_history_file;
+use crate::orchestrator::{CLONE_TOOL_PREFIX, USER_ANSWER_PREFIX, load_history_file};
+use crate::prompts::extract_json_value;
 use crate::setup::{SetupReadiness, check_readiness, resources_dir};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::Frame;
@@ -38,9 +39,25 @@ pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings, ledger:
             config.project_name, config.conversation_title, config.orchestrator_model, config.executor_model, config.clone_model),
         key_status,
     ];
-    for m in load_history_file(&config.orchestrator_transcript_path()) {
-        let who = match m.role { Role::User => "User", Role::Assistant => "Orch", Role::System => "Sys" };
-        lines.push(format!("{who}: {}", m.content));
+    let msgs = load_history_file(&config.orchestrator_transcript_path());
+    for (i, m) in msgs.iter().enumerate() {
+        if matches!(m.role, Role::User) && m.content.starts_with(CLONE_TOOL_PREFIX) { continue; }
+        if matches!(m.role, Role::Assistant)
+            && msgs.get(i + 1).is_some_and(|n| matches!(n.role, Role::User) && n.content.starts_with(CLONE_TOOL_PREFIX))
+        {
+            continue;
+        }
+        let (who, text) = match m.role {
+            Role::User => ("User", m.content.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(&m.content).to_string()),
+            Role::Assistant => {
+                let q = extract_json_value(&m.content).ok()
+                    .and_then(|v| v.get("question").and_then(|q| q.as_str()).map(str::to_string))
+                    .unwrap_or_else(|| m.content.clone());
+                ("Orch", q)
+            }
+            Role::System => ("Sys", m.content.clone()),
+        };
+        lines.push(format!("{who}: {text}"));
     }
     if !ledger.project_goal.is_empty() { lines.push(format!("Goal: {}", ledger.project_goal)); }
     lines

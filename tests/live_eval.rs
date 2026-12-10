@@ -32,7 +32,8 @@ async fn live_full_system_eval() -> Result<()> {
     orch.ingest_user_answer("ux-core", &q, &ans, "Fast and minimal", true, None, None, "habit-tracker", "live").await?;
 
     let specifier = Specifier::new(DEFAULT_SPECIFIER_MODEL, Arc::clone(&llm))?;
-    let probes = specifier.generate_probes(&orch.ledger_snapshot()).await?;
+    let ledger = mochi::ledger::LivingLedger::new("Minimal habit tracker app");
+    let probes = specifier.generate_probes(&ledger).await?;
     println!("Specifier generated {} probes (default orch={DEFAULT_ORCHESTRATOR_MODEL})", probes.len());
     assert!(!probes.is_empty());
 

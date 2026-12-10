@@ -77,10 +77,9 @@ async fn project_conversation_subconversation_hierarchy_and_cascade_delete() -> 
     store.register_subconversation(&proj_a.id, &c1.id, "executor:p1", "executor", "subconversations/executors/p1.jsonl")?;
     fs::write(store.executor_transcript_path(&proj_a.id, &c1.id, "p1"), "{\"role\":\"user\",\"content\":\"hi\"}\n")?;
 
-    // Reopening c1 loads persisted orchestrator history & ledger; c2 stays isolated
+    // Reopening c1 loads persisted orchestrator history; c2 stays isolated
     let orch1_reloaded = Orchestrator::new(cfg1.clone(), Arc::new(MockLlmClient::new([""; 0])), None, "");
     assert_eq!(orch1_reloaded.history().len(), 3);
-    assert_eq!(orch1_reloaded.ledger.requirements.len(), 1);
     let cfg2 = MochiConfig::for_workspace(&root_a).with_conversation(&store, &proj_a, &c2);
     let orch2 = Orchestrator::new(cfg2, Arc::new(MockLlmClient::new([""; 0])), None, "");
     assert!(orch2.history().is_empty());

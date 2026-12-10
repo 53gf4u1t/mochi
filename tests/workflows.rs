@@ -181,7 +181,12 @@ async fn workflow_freehand_specifier_creates_rust_probe_and_self_prunes() -> Res
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let probe_src = dir.path().join(".mochi/probes/smoke_rs_probe.rs");
-    let rust_src = r####"fn main() {
+    let rust_src = r####"//! @id: smoke-rust-probe
+//! @summary: Zero-dependency compiled Rust probe check
+//! @rationale: Fast compile and standalone binary execution
+//! @context: Core harness verification
+//! @high_stake: true
+fn main() {
   if std::env::args().nth(1).as_deref() == Some("--describe") {
     println!("{}", r#"{"name":"smoke_rs_probe","adapter_cmd":["echo"],"resource_version":"v1","requests":[]}"#);
   }
@@ -198,7 +203,7 @@ async fn workflow_freehand_specifier_creates_rust_probe_and_self_prunes() -> Res
         r#"{"action":"done","summary":"Created and compiled smoke_rs_probe.rs"}"#.to_string(),
     ]));
 
-    let mut sess = SpecifierSession::new(cfg, mock)?;
+    let mut sess = SpecifierSession::new(cfg.clone(), mock)?;
     let mut events = Vec::new();
     let (summary, probes) = sess.ingest_orchestrator_turn(
         "Turn #1: User chose zero-dependency Rust probe checks (Note: fast compile).",
@@ -211,6 +216,12 @@ async fn workflow_freehand_specifier_creates_rust_probe_and_self_prunes() -> Res
     assert!(probes[0].1.probe_binary.is_some());
     assert_eq!(sess.self_prune_count(), 1);
     assert!(events.iter().any(|e| matches!(e, SpecifierEvent::SelfPruned { .. })));
+    // Programmatic LivingLedger reconciliation from smoke_rs_probe.rs metadata comments
+    let ledger = mochi::ledger::LivingLedger::load(cfg.ledger_path())?;
+    assert_eq!(ledger.requirements.len(), 1);
+    assert_eq!(ledger.requirements[0].id, "smoke-rust-probe");
+    assert_eq!(ledger.requirements[0].probe_name.as_deref(), Some("smoke_rs_probe"));
+    assert!(ledger.requirements[0].high_stake);
     Ok(())
 }
 

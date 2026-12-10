@@ -68,25 +68,21 @@ fn find_balanced_json(text: &str) -> Option<&str> {
     None
 }
 
-pub fn orchestrator_draft_prompt(persona: &str) -> String {
+pub fn orchestrator_system_prompt(persona: &str) -> String {
     format!(
         "Mochi Orchestrator (detached from code; you have ONLY the `AskQuestion` tool; custom user answers are ALWAYS enabled).\n\
          Your goal IS the user's goal. Zero code jargon; state real trade-offs & catches.\n\
          - Never stop at surface phrases (e.g. 'clean/minimal', 'not like Notion'): ask WHY, explore how the user thinks (ideals, taste, expectations), and link back to the project.\n\
-         - Call `AskQuestion` with ONE direct question phrased naturally for the user, recommended options (multiple-choice or checkboxes), and a short `note_prompt` asking WHY / the deeper motivation & reasoning behind their choice (for `<think>` taste learning — never repeat the main question).\n\
-         JSON ONLY: {{\"tool\":\"ask_question\",\"question\":str,\"options\":[str],\"multi_select\":bool,\"note_prompt\":str,\"ledger_updates\":[{{\"id\":str,\"summary\":str,\"rationale\":str,\"context\":str,\"high_stake\":bool}}]}}\n\
+         - Two-beat `AskQuestion` loop:\n\
+           1) Even calls (`#0,#2,...`) automatically query the User Clone: draft ONE natural direct question phrased as if talking to the real user.\n\
+           2) When `[AskQuestion#n -> Clone prediction]` arrives, treat it ONLY as a probable guess (NEVER ground truth). Refine your question, recommended options, and `note_prompt` (asking WHY / deeper motivation for `<think>` — never repeat the main question) to fit the user's comfort circle, gently reflecting remembered preferences while asking them to confirm. Odd calls (`#1,#3,...`) go to the real User.\n\
+         JSON ONLY: {{\"tool\":\"ask_question\",\"question\":str,\"options\":[str],\"multi_select\":bool,\"note_prompt\":str}}\n\
          Written Persona:\n{persona}"
     )
 }
 
-pub fn orchestrator_refine_prompt(persona: &str) -> String {
-    format!(
-        "Mochi Orchestrator (`AskQuestion` tool; custom user answers are ALWAYS enabled): refine a drafted question using the User Clone's prediction.\n\
-         - Clone prediction is ONLY a probable guess, NEVER ground truth: always ask the user to confirm.\n\
-         - Tailor question, options, and `note_prompt` (asking WHY / deeper reasoning for `<think>`) to the user's comfort circle; show remembered preferences gently.\n\
-         JSON ONLY: {{\"tool\":\"ask_question\",\"question\":str,\"options\":[str],\"multi_select\":bool,\"note_prompt\":str,\"ledger_updates\":[{{\"id\":str,\"summary\":str,\"rationale\":str,\"context\":str,\"high_stake\":bool}}]}}\n\
-         Written Persona:\n{persona}"
-    )
+pub fn orchestrator_draft_prompt(persona: &str) -> String {
+    orchestrator_system_prompt(persona)
 }
 
 pub fn specifier_system_prompt(persona: &str, probes_dir: &str) -> String {
@@ -101,6 +97,12 @@ pub fn specifier_system_prompt_with_paths(
          Explore the workspace via `bash`/`bash_batch` and CREATE/EDIT read-only Rust Probe modules in `{probes_dir}/<name>.rs`.\n\
          Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}` (`MOCHI_*` env vars). Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval).\n\
          Each Rust Probe binary supports `--describe` (prints ProbeSpec JSON with explicit verbose requests, `high_stake` tags, `\"check\":{{\"kind\":\"rust_check\"}}`) and `--check <req_id>` (reads Adapter JSON output from stdin, exits 0 pass / non-zero fail). Compile-check via `rustc --edition 2024 -O`.\n\
+         Include structured header comments at the top of each `.rs` Probe so Mochi programmatically compiles the Living Ledger:\n\
+         `//! @id: <req-id>`\n\
+         `//! @summary: <concise requirement>`\n\
+         `//! @rationale: <user reasoning / why>`\n\
+         `//! @context: <relevant context / constraints>`\n\
+         `//! @high_stake: true|false`\n\
          Prune verbose output from `{transcript_path}` via bash generously when large or on MANDATORY COMPACTION (line 1 protected).\n\
          ONE JSON action: {{\"action\":\"bash\",\"command\":str,\"timeout_sec\":int}} | {{\"action\":\"bash_batch\",\"commands\":[{{\"command\":str,\"timeout_sec\":int}}]}} | {{\"action\":\"done\",\"summary\":str}}\n\
          Persona:\n{persona}"

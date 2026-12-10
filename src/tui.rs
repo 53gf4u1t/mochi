@@ -186,25 +186,23 @@ fn spawn_ui_command(
         match cmd {
             UiCommand::SendUserMessage { text, goal } => {
                 let mut orch = Orchestrator::new(config, llm, clone_opt, goal);
-                if orch.ledger.requirements.is_empty() && !ledger.requirements.is_empty() { orch.ledger = ledger; }
                 match orch.draft_personalized_question(&text).await {
-                    Ok(q) => { let _ = tx.send(UiUpdate::QuestionReady { question: q, ledger: orch.ledger_snapshot() }); }
+                    Ok(q) => { let _ = tx.send(UiUpdate::QuestionReady(q)); }
                     Err(e) => { let _ = tx.send(UiUpdate::WorkerError(e.to_string())); }
                 }
             }
             UiCommand::AnswerPendingQuestion { req_id, question, answer } => {
                 let goal = ledger.project_goal.clone();
                 let mut orch = Orchestrator::new(config.clone(), llm, clone_opt, goal.clone());
-                orch.ledger = ledger;
                 match orch.ingest_user_answer(&req_id, &question, &answer, "Confirmed in TUI", true, None, Some(&config.training_jsonl_path()), &config.project_name, &conv_id).await {
                     Ok(ts) => {
                         let (cfg_r, set_r, rag_r) = (config.clone(), settings.clone(), Arc::clone(&shared_rag));
                         let rec = RagRecord { project: config.project_name.clone(), chat_id: conv_id.clone(), prompt: ts.question.clone(), verdict: ts.response.clone(), reasoning: ts.note.clone().unwrap_or_else(|| "Confirmed in TUI".into()), source: "orchestrator_qa".into() };
                         tokio::task::spawn_blocking(move || { index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec); });
-                        let _ = tx.send(UiUpdate::LedgerAndTurnSummary { ledger: orch.ledger_snapshot(), specifier_summary: ts.message_for_specifier.clone() });
+                        let _ = tx.send(UiUpdate::TurnForwarded(ts.message_for_specifier.clone()));
                         if let Some(btx) = bg_spec_tx { let _ = btx.send(BgTurnMsg { config: config.clone(), goal, turn_summary: ts.message_for_specifier }); }
-                        match orch.draft_next_question(&ts.response).await {
-                            Ok(next_q) => { let _ = tx.send(UiUpdate::QuestionReady { question: next_q, ledger: orch.ledger_snapshot() }); }
+                        match orch.draft_next_question().await {
+                            Ok(next_q) => { let _ = tx.send(UiUpdate::QuestionReady(next_q)); }
                             Err(e) => { let _ = tx.send(UiUpdate::WorkerError(e.to_string())); }
                         }
                     }

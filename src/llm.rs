@@ -3,9 +3,10 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use tokio::sync::OnceCell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,16 +33,35 @@ pub struct ChatResponse {
 #[async_trait]
 pub trait LlmClient: Send + Sync {
     async fn chat(&self, model: &str, messages: &[ChatMessage], max_tokens: Option<u32>) -> Result<ChatResponse>;
+    async fn model_context_window(&self, _model: &str) -> Option<usize> { None }
 }
 
-pub struct OpenRouterClient { http: Client, api_key: String, endpoint: String }
+pub struct OpenRouterClient {
+    http: Client,
+    api_key: String,
+    endpoint: String,
+    model_ctx_cache: OnceCell<HashMap<String, usize>>,
+}
 
 impl OpenRouterClient {
     pub fn new(api_key: impl Into<String>) -> Self { Self::with_endpoint(api_key, DEFAULT_OPENROUTER_URL) }
     pub fn with_endpoint(api_key: impl Into<String>, endpoint: impl Into<String>) -> Self {
-        Self { http: Client::new(), api_key: api_key.into(), endpoint: endpoint.into() }
+        Self { http: Client::new(), api_key: api_key.into(), endpoint: endpoint.into(), model_ctx_cache: OnceCell::new() }
+    }
+
+    fn models_endpoint(&self) -> String {
+        if let Some(prefix) = self.endpoint.strip_suffix("/chat/completions") {
+            format!("{prefix}/models")
+        } else {
+            "https://openrouter.ai/api/v1/models".into()
+        }
     }
 }
+
+#[derive(Deserialize)]
+struct OpenRouterModelsResp { #[serde(default)] data: Vec<OpenRouterModelInfo> }
+#[derive(Deserialize)]
+struct OpenRouterModelInfo { id: String, #[serde(default)] context_length: Option<usize> }
 
 #[derive(Serialize)]
 struct OpenRouterReq<'a> {
@@ -108,6 +128,22 @@ impl LlmClient for OpenRouterClient {
             });
         }
         Err(anyhow!("OpenRouter rate-limited (HTTP 429) after retries"))
+    }
+
+    async fn model_context_window(&self, model: &str) -> Option<usize> {
+        let map = self.model_ctx_cache.get_or_init(|| async {
+            let mut out = HashMap::new();
+            if let Ok(resp) = self.http.get(self.models_endpoint()).timeout(Duration::from_secs(5)).send().await
+                && resp.status().is_success()
+                && let Ok(parsed) = resp.json::<OpenRouterModelsResp>().await
+            {
+                for m in parsed.data {
+                    if let Some(ctx) = m.context_length && ctx > 0 { out.insert(m.id, ctx); }
+                }
+            }
+            out
+        }).await;
+        map.get(model).copied()
     }
 }
 

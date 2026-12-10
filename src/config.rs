@@ -56,17 +56,15 @@ pub struct UserSettings {
     #[serde(default = "d_dim")] pub embed_dim: usize,
     #[serde(default = "d_conf")] pub confidence_threshold: f32,
     #[serde(default = "d_cb")] pub circuit_breaker_threshold: usize,
+    #[serde(default = "d_ctx_ratio")] pub context_budget_ratio: f32,
+    #[serde(default)] pub context_limit_override: Option<usize>,
 }
 
-fn d_prov() -> String { "openrouter".into() }
-fn d_orch() -> String { DEFAULT_ORCHESTRATOR_MODEL.into() }
-fn d_spec() -> String { DEFAULT_SPECIFIER_MODEL.into() }
-fn d_exec() -> String { DEFAULT_EXECUTOR_MODEL.into() }
-fn d_clone_model() -> String { DEFAULT_CLONE_MODEL.into() }
-fn d_clone_url() -> String { DEFAULT_CLONE_URL.into() }
-fn d_dim() -> usize { 256 }
-fn d_conf() -> f32 { DEFAULT_CONFIDENCE_THRESHOLD }
-fn d_cb() -> usize { 3 }
+fn d_prov() -> String { "openrouter".into() } fn d_orch() -> String { DEFAULT_ORCHESTRATOR_MODEL.into() }
+fn d_spec() -> String { DEFAULT_SPECIFIER_MODEL.into() } fn d_exec() -> String { DEFAULT_EXECUTOR_MODEL.into() }
+fn d_clone_model() -> String { DEFAULT_CLONE_MODEL.into() } fn d_clone_url() -> String { DEFAULT_CLONE_URL.into() }
+fn d_dim() -> usize { 256 } fn d_conf() -> f32 { DEFAULT_CONFIDENCE_THRESHOLD }
+fn d_cb() -> usize { 3 } fn d_ctx_ratio() -> f32 { 0.80 }
 
 impl Default for UserSettings {
     fn default() -> Self {
@@ -75,6 +73,7 @@ impl Default for UserSettings {
             orchestrator_model: d_orch(), specifier_model: d_spec(), executor_model: d_exec(),
             clone_model: d_clone_model(), clone_adapter: None, clone_url: d_clone_url(),
             embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
+            context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
         }
     }
 }
@@ -148,6 +147,7 @@ pub struct MochiConfig {
     pub clone_model: String, pub clone_adapter: Option<String>,
     pub openrouter_url: String, pub clone_url: String,
     pub confidence_threshold: f32, pub circuit_breaker_threshold: usize,
+    pub context_budget_ratio: f32, pub context_limit_override: Option<usize>,
     pub max_timeout_sec: u64, pub max_executor_turns: usize, pub persona_path: PathBuf,
 }
 
@@ -161,28 +161,31 @@ impl MochiConfig {
             project_id: None, project_name, project_data_dir: state_dir.clone(),
             conversation_id: None, conversation_title: "default".into(), conversation_dir: state_dir.clone(),
             executor_transcript_override: None, extra_allowed_paths: Vec::new(), sandbox_enabled: true,
-            rag_db_path: state_dir.join("rag.db"),
-            rag_index_path: state_dir.join("rag.usearch"),
+            rag_db_path: state_dir.join("rag.db"), rag_index_path: state_dir.join("rag.usearch"),
             training_jsonl_path: state_dir.join("clone_training.jsonl"),
             state_dir, persona_path: UserSettings::persona_file_path(), workspace_dir: root,
             orchestrator_model: d_orch(), specifier_model: d_spec(), executor_model: d_exec(),
             clone_model: d_clone_model(), clone_adapter: None,
             openrouter_url: DEFAULT_OPENROUTER_URL.into(), clone_url: d_clone_url(),
             confidence_threshold: DEFAULT_CONFIDENCE_THRESHOLD, circuit_breaker_threshold: 3,
+            context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
             max_timeout_sec: 300, max_executor_turns: 20,
         }
     }
 
     pub fn with_settings(mut self, settings: &UserSettings) -> Self {
-        self.orchestrator_model = settings.orchestrator_model.clone();
-        self.specifier_model = settings.specifier_model.clone();
-        self.executor_model = settings.executor_model.clone();
-        self.clone_model = settings.clone_model.clone();
-        self.clone_adapter = settings.clone_adapter.clone();
-        self.clone_url = settings.clone_url.clone();
-        self.confidence_threshold = settings.confidence_threshold;
-        self.circuit_breaker_threshold = settings.circuit_breaker_threshold;
+        self.orchestrator_model = settings.orchestrator_model.clone(); self.specifier_model = settings.specifier_model.clone();
+        self.executor_model = settings.executor_model.clone(); self.clone_model = settings.clone_model.clone();
+        self.clone_adapter = settings.clone_adapter.clone(); self.clone_url = settings.clone_url.clone();
+        self.confidence_threshold = settings.confidence_threshold; self.circuit_breaker_threshold = settings.circuit_breaker_threshold;
+        self.context_budget_ratio = settings.context_budget_ratio; self.context_limit_override = settings.context_limit_override;
         self
+    }
+
+    pub fn effective_context_budget(&self, model_context_len: Option<usize>) -> usize {
+        if let Some(ov) = self.context_limit_override { return ov.max(1024); }
+        let base = model_context_len.unwrap_or(128_000);
+        ((base as f32) * self.context_budget_ratio.clamp(0.1, 1.0)).max(1024.0) as usize
     }
 
     pub fn with_global_user_store(mut self) -> Self {

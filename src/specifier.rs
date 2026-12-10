@@ -45,6 +45,7 @@ pub struct SpecifierSession {
     meter: ResourceMeter,
     context_limit: usize,
     compaction_ratio: f32,
+    custom_compaction: bool,
     policy: SandboxPolicy,
     approver: Option<Arc<dyn PermissionApprover>>,
 }
@@ -72,7 +73,9 @@ impl SpecifierSession {
         let mut meter = ResourceMeter::new(config.max_executor_turns, 1_000_000);
         meter.context_tokens = transcript.estimated_tokens();
         let policy = SandboxPolicy::from_config(&config);
-        Ok(Self { config, llm, transcript, meter, context_limit: 1_000_000, compaction_ratio: 0.75, policy, approver: None })
+        let init_limit = config.effective_context_budget(None);
+        meter.context_limit = init_limit;
+        Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, approver: None })
     }
 
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self {
@@ -83,6 +86,7 @@ impl SpecifierSession {
     pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self {
         self.context_limit = context_limit.max(64);
         self.compaction_ratio = compaction_ratio;
+        self.custom_compaction = true;
         self.meter.context_limit = self.context_limit;
         self
     }
@@ -95,6 +99,12 @@ impl SpecifierSession {
         max_agent_turns: usize,
         on_event: &mut (dyn FnMut(SpecifierEvent) + Send),
     ) -> Result<(String, Vec<(PathBuf, ProbeSpec)>)> {
+        if !self.custom_compaction
+            && let Some(model_ctx) = self.llm.model_context_window(&self.config.specifier_model).await
+        {
+            self.context_limit = self.config.effective_context_budget(Some(model_ctx));
+            self.meter.context_limit = self.context_limit;
+        }
         self.meter.context_tokens = self.transcript.estimated_tokens();
         self.transcript.push(ChatMessage::user(format!("{turn_summary}\n{}", self.meter.format())))?;
         let mut compaction_demanded = false;
@@ -166,6 +176,9 @@ impl SpecifierSession {
         }
 
         let probes = discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins"))?;
+        let existing = LivingLedger::load(self.config.ledger_path()).unwrap_or_default();
+        let reconciled = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &existing)?;
+        reconciled.save(self.config.ledger_path())?;
         on_event(SpecifierEvent::Finished { summary: final_summary.clone(), probes_found: probes.len() });
         Ok((final_summary, probes))
     }

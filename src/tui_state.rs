@@ -31,8 +31,9 @@ pub enum ChatUiAction {
 #[derive(Debug, Clone)]
 pub enum UiUpdate {
     ChatLine(String),
-    QuestionReady { question: ClarifyingQuestion, ledger: LivingLedger },
-    LedgerAndTurnSummary { ledger: LivingLedger, specifier_summary: String },
+    QuestionReady(ClarifyingQuestion),
+    TurnForwarded(String),
+    LedgerUpdated(LivingLedger),
     ProbesGenerated(Vec<ProbeSpec>),
     ExecEvent(ExecutorEvent),
     EscalationNeeded(PendingEscalation),
@@ -92,8 +93,8 @@ impl AppState {
     pub fn apply_update(&mut self, upd: UiUpdate) {
         match upd {
             UiUpdate::ChatLine(line) => self.chat_history.push(line),
-            UiUpdate::QuestionReady { question, ledger } => {
-                self.busy = false; self.ledger = ledger;
+            UiUpdate::QuestionReady(question) => {
+                self.busy = false;
                 self.chat_history.push(format!("Orch: {}", question.question));
                 if let Some(pred) = &question.clone_prediction { self.chat_history.push(format!("  (Clone guess, unconfirmed: {pred})")); }
                 if !question.options.is_empty() {
@@ -104,9 +105,11 @@ impl AppState {
                 self.chat_history.push(format!("  Note Box (Ctrl+N): {}", question.note_prompt));
                 self.pending_question = Some(question);
             }
-            UiUpdate::LedgerAndTurnSummary { ledger, specifier_summary } => {
+            UiUpdate::TurnForwarded(specifier_summary) => {
+                self.executor_feed.push(format!("Specifier<-Orch: {}", specifier_summary.lines().next().unwrap_or("turn forwarded")));
+            }
+            UiUpdate::LedgerUpdated(ledger) => {
                 self.ledger = ledger;
-                self.executor_feed.push(format!("Specifier<-Orch: {}", specifier_summary.lines().next().unwrap_or("turn updated")));
             }
             UiUpdate::ProbesGenerated(probes) => {
                 for p in &probes { self.probe_badges.entry(p.name.clone()).or_insert_with(|| "PENDING".into()); }
