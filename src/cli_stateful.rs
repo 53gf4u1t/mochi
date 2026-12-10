@@ -228,10 +228,16 @@ async fn run_loaded_probes(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<
     let ro: Vec<_> = specs.iter().map(|(p, _)| p.clone()).collect();
     let probes: Vec<_> = specs.into_iter().map(|(_, s)| s).collect();
     let mut exec = ExecutorLoop::new(cfg, llm.as_ref(), probes, judge, specifier.as_ref()).with_approver(approver).with_readonly_probe_paths(ro);
-    match exec.run(task, &mut |_| {}).await? {
+    let mut ledger = LivingLedger::load(cfg.ledger_path()).unwrap_or_default();
+    let res = exec.run(task, &mut |ev| {
+        if let crate::executor::ExecutorEvent::ProbeFinished { probe_name, passed, .. } = ev { ledger.set_probe_status(&probe_name, if passed { RequirementStatus::Pass } else { RequirementStatus::Fail }); let _ = ledger.save(cfg.ledger_path()); }
+    }).await?;
+    match res {
         ExecutorOutcome::Done { summary, turns, self_prunes, .. } => Ok((format!("Executor DONE in {turns} turns (prunes={self_prunes}): {summary}"), None)),
-        ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, turns, .. } =>
-            Ok((format!("Executor ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}"), Some(SavedEscalation { kind, probe_name, request_id, question, contradiction, cache_key }))),
+        ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, turns } => {
+            ledger.set_probe_status(&probe_name, RequirementStatus::Escalated); let _ = ledger.save(cfg.ledger_path());
+            Ok((format!("Executor ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}"), Some(SavedEscalation { kind, probe_name, request_id, question, contradiction, cache_key })))
+        }
         ExecutorOutcome::MaxTurnsReached { turns } => Ok((format!("Executor reached max_turns={turns}"), None)),
     }
 }

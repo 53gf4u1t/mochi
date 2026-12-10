@@ -15,17 +15,17 @@ Most AI tools rush ahead on your first vague prompt, forget your preferences the
 
 ## How Mochi Works
 
-1. **Orchestrator (`ask_question` + Reasoning Note Box) & `PERSONA.md`**
+1. **Orchestrator (`ask_question` + `ask_project_fact` + Reasoning Note Box) & `PERSONA.md`**
    - Detached from writing code, so conversations stay high-level and free of code jargon.
-   - Uses only the native `ask_question` tool: multiple-choice or checkboxes + always-on custom response + an optional **Note Box** (`Ctrl+N`) capturing *why* a choice feels right to you.
+   - Uses only `ask_question` (multiple-choice or checkboxes + always-on custom response + optional **Reasoning Note** box via `Tab` capturing *why* a choice feels right) and `ask_project_fact` (a strictly read-only subagent that translates real codebase state into plain English without exposing code jargon).
    - Uses **Funnel + Means-End Laddering + Saturation** pacing to dig past vague phrases (*"clean and minimal"*, *"not like Notion"*), state real trade-offs, and read your editable [`PERSONA.md`](~/.config/mochi/PERSONA.md) for standing rules.
    - Standard OS paths resolved via `directories`: isolated hierarchy **Project -> Conversations -> Sub-conversations** (`<app_data>/projects/<project_id>/conversations/<conv_id>/`) storing pure OpenAI Responses JSONL transcripts (`orchestrator.jsonl`, `subconversations/{specifier.jsonl, executors/*.jsonl}`), `ledger.json`, `scratchpad/`, `assets/`, `probes/`, `spec_cache/`, and `worktrees/`.
 
 2. **Continuous Local User Clone & Hybrid RAG Confidence Gate**
    - **Your 1st-Person Taste Proxy:** Powered locally by `mlx-community/Qwen3.5-2B-OptiQ-4bit` (`mlx-optiq` / `mlx-tune`), the **User Clone** sits inside **both** main loops:
      - **In Orchestrator (even→Clone, odd→User):** Even `ask_question` calls query the Clone (with the exact numbered options matching SFT) and return its prediction as a native `function_call_output` on the same KV-cache-hot thread; odd calls refine the question into your comfort circle while asking you to confirm. Clone predictions are never ground truth.
-     - **In Judge:** Subjective Probe Requests query a fresh stateless Clone instance and check confidence via hybrid search (**dense `Qwen3-Embedding-0.6B-Q8_0` 256-dim `USearch` HNSW `I8` `mmap` + SQLite `FTS5` BM25 fused via RRF**) over your global cross-project decision history (`rag.db`). Low-confidence **high-stake** checks escalate to you for your Verdict + Reasoning; minor details pass without interrupting you.
-   - **Ultra-Light Continuous Background Fine-Tuning (`F4` / `/tune`):** Every Q&A turn (predicting `<think>` reasoning before the chosen answer), Judge escalation verdict, and Specifier contradiction resolution is appended to global `clone_training.jsonl` and indexed into RAG in real time. A managed background QLoRA trainer runs continuously at bare-minimum load by default (`feather` preset: `r=4` on `q_proj/v_proj`, `seq=384`, `bs=1`, `800ms` cooldown, `256MB` MLX cache cap, macOS Efficiency-core `taskpolicy -b`), with `balanced`, `fast`, and `custom` presets plus a live smoothed progress strip in the TUI.
+     - **In Judge:** Subjective Probe Requests query a fresh stateless Clone instance and check confidence via hybrid search (**dense `Qwen3-Embedding-0.6B-Q8_0` 256-dim `USearch` HNSW `I8` `mmap` + SQLite `FTS5` BM25 fused via RRF**) over your global cross-project decision history (`rag.db`). Low-confidence **high-stake** checks (`stake >= 7`) pause and escalate to you for your Verdict + Reasoning (parsed via OpenRouter's Decisions API `perplexity/pplx-decider-v1.3:free` or configurable LLM fallback, cached via `blake3`, and short-circuited in 0 extra LLM turns when all probes pass); lower-stake checks trust the Clone directly without interrupting you.
+   - **Ultra-Light Continuous Background Fine-Tuning (`3 Clone` / `4 Settings`):** Every Q&A turn (predicting `<think>` reasoning before the chosen answer), Judge escalation verdict, and Specifier contradiction resolution is appended to global `clone_training.jsonl` and indexed into RAG in real time. A managed background QLoRA trainer runs continuously at bare-minimum load by default (`feather` preset: `r=4` on `q_proj/v_proj`, `seq=384`, `bs=1`, `800ms` cooldown, `256MB` MLX cache cap, macOS Efficiency-core `taskpolicy -b`), with `balanced`, `fast`, and `custom` presets plus a live Braille EMA loss curve in `3 Clone`.
 
 3. **System → Freehand Specifier, Compiled Rust Probes & Programmatic Ledger**
    - Turn #0 (your initial prompt) and each subsequent `(Q, A, <think> Note)` turn stream asynchronously to a persistent Freehand Specifier session (`subconversations/specifier.jsonl`), keeping Orchestrator interactive.
@@ -52,11 +52,13 @@ cargo install --git https://github.com/53gf4u1t/mochi && mochi setup
 
 `mochi setup` (and the TUI wizard, which auto-opens whenever mandatory config, host tools, Clone `.venv`, or RAG embedding weights are missing) handles everything in one place—saving `config.json` (`0600`), materializing the embedded Clone scripts into `<app_data>/resources/clone/` (`uv sync`), and installing the Qwen3-Embedding model into `<app_data>/resources/models/`. Any OpenRouter model ID is supported (free defaults are pre-configured).
 
+> **Model Requirements:** Mochi's multi-agent architecture (Orchestrator alignment, standalone Rust 2024 Probe synthesis, and verification-gated Executor loops) is designed for **large / frontier reasoning models** (e.g., Claude Sonnet/Opus, GPT-5, Gemini Pro, Nemotron-3-Ultra-550B). Small or weak models are not recommended for Orchestrator/Specifier/Executor roles (the local 2B Qwen3.5 model is used exclusively as your fine-tuned 1st-person User Clone).
+
 ```bash
 # Optionally customize models
 mochi config set --orchestrator-model anthropic/claude-sonnet-4 --clone-model mlx-community/Qwen3.5-2B-OptiQ-4bit
 
-# Launch the 3-pane TUI (Ctrl+N: Reasoning Note, F2: setup, F3: persona, F4: tune, /chats /new /switch /attach /allow)
+# Launch the Catppuccin Mocha TUI (1-4: Views, Tab: Reasoning Note, /: Command Palette, ?: Help, q×2: Safe Quit)
 mochi              # continues active conversation (or use -c / --resume <id|title> / --new)
 ```
 

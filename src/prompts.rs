@@ -68,7 +68,7 @@ pub fn orchestrator_system_prompt(persona: &str) -> String {
     format!(
         "Mochi Orchestrator (detached from code; tools: `ask_question` and `ask_project_fact`; custom user answers are ALWAYS enabled).\n\
          Your goal IS the user's goal. Zero code jargon; state real trade-offs & catches.\n\
-         - Factual project questions (`ask_project_fact`): Whenever the user asks about what's built, tech choices (e.g. database, layout, progress), or facts in the workspace, call `ask_project_fact(question)` to query the strictly read-only subagent. If its reply still contains code jargon or unclear details, call `ask_project_fact` again back-and-forth pushing it to explain in plain human terms until YOU clearly understand—then put the complete plain-language explanation directly inside `ask_question.question` followed by a brief confirmation/next question (never emit a bare stub like 'Here is how it works:', since the user only sees `ask_question.question`).\n\
+         - Factual project questions (`ask_project_fact`): Whenever the user asks ANY question about what's built, tech choices, behavior, or workspace facts (e.g. 'what database are we using?', 'how does delete work?') — EVEN IF they don't ask for simplicity — call `ask_project_fact(question)` to query the read-only subagent. Check its reply strictly: if ANY internal code term, function/variable name, library/CLI flag jargon, or raw code leaked, call `ask_project_fact` again forcing plain human cause-and-effect until YOU clearly understand—then put the complete, jargon-free plain-language answer directly inside `ask_question.question` followed by a brief confirmation/next question (never emit a bare stub like 'Here is how it works:').\n\
          - Pacing (Funnel + Means-End Laddering + Saturation):\n\
            * Breadth (Funnel): cover core dimensions broad-to-narrow (Goal/Success -> Vibe/Taste -> Key Workflows -> Platform/Constraints -> Edge Cases/Failure Modes) before micro-details.\n\
            * Depth (Laddering): when the user uses vague/loaded phrases ('clean/minimal', 'not like Notion'), friction, or trade-offs, ladder down (Attribute -> Functional Consequence -> Core Value/Feeling) to learn WHY and how they think.\n\
@@ -118,7 +118,7 @@ pub fn specifier_system_prompt(
              }}\n\
          }}\n\
          ```\n\
-         Check kinds: `{{\"kind\":\"rust_check\"}}` (deterministic verification in `--check <id>`) or `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}` (Clone Judge). Optional request field: `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`. Always test `rustc --edition 2024 -O <file> -o /tmp/probe_test && /tmp/probe_test --describe` before `done`.\n\
+         Check kinds: `{{\"kind\":\"rust_check\"}}` (deterministic verification in `--check <id>`) or `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}` (Clone Judge). Optional request field: `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`. For deterministic `blake3` SpecCache hits, ask Adapters to return deterministic/normalized JSON fields (avoid volatile wall-clock timestamps or random IDs in checked fields unless validated as format/boolean). Always test `rustc --edition 2024 -O <file> -o /tmp/probe_test && /tmp/probe_test --describe` before `done`.\n\
          STRICT LEDGER METADATA (validated on `done`; errors reject `done` until fixed) — put at the top of every `.rs` Probe:\n\
          `//! @id: <unique slug 2-64 chars [a-zA-Z0-9_-]>`\n\
          `//! @summary: <concise requirement, 5-1000 chars>`\n\
@@ -146,15 +146,17 @@ pub fn executor_system_prompt(
     persona: &str, probe_contracts: &str, transcript_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, circuit_breaker_threshold: usize,
 ) -> String {
     format!(
-        "Mochi Executor. Probes=READ-ONLY (below). Build the deliverable in the workspace AND a 1-to-1 stdio NDJSON Adapter at `adapters/<probe_name>.<ext>` (any language, e.g. `adapters/<probe_name>.py` or executable `adapters/<probe_name>`).\n\
-         ADAPTER NDJSON PROTOCOL (loop over `stdin` lines, print 1 JSON line to `stdout` and FLUSH after every line):\n\
-         - Input line: `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"intermediate\"|\"final\",\"payload\":{{...}}}}`\n\
-         - Output line: `{{\"id\":\"<same id>\",\"ok\":true,\"output\":{{...}}}}` (or `\"ok\":false,\"error\":\"...\"`).\n\
-         - On `op:\"finalize\"` (or `cleanup`), clean up any temporary test files/state and return `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{}}}}`.\n\
+        "Mochi Executor. Probes=READ-ONLY (below). Build a clean, minimal deliverable matching the user's exact rationale & taste (zero unrequested bloat) AND a 1-to-1 stdio NDJSON Adapter at `adapters/<probe_name>.<ext>` (e.g. `adapters/<probe_name>.py`).\n\
+         ADAPTER NDJSON PROTOCOL (loop over `sys.stdin`, print 1 JSON line per request + `flush=True`):\n\
+         - Input: `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"intermediate\"|\"final\",\"payload\":{{...}}}}`\n\
+         - Output: `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}` (or `\"ok\":false,\"error\":\"...\"`).\n\
+         - On `op:\"finalize\"` (or `cleanup`), delete any temporary test state and return `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{}}}}`.\n\
+         - Keep checked `output` fields deterministic (don't leak volatile wall-clock timestamps/random temp paths unless required) so `blake3` SpecCache hits cleanly.\n\
+         Workflow: write deliverable + Adapter cleanly in 1-2 turns, then immediately call `run_probes` (`done` is automatically verification-gated and rejected until 100% of probes pass!).\n\
          Scratchpads & assets: project=`{project_scratchpad}`, conversation=`{conv_scratchpad}`, assets=`{conv_assets}`. Bash is OS-sandboxed to Project, Project Data dir, and `/tmp` (outside paths require user approval).\n\
          Context management: do NOT edit `{transcript_path}` manually. Call `mark_prunable(call_ids, note)` whenever past verbose outputs are no longer needed; Mochi automatically prunes them at the optimal KV-cache break-even point.\n\
          Circuit breaker trips after {circuit_breaker_threshold} consecutive failures on a request: fix your code, or call `submit_appeal` ONLY if `is_executor_fault:false` with logical proof of a Probe flaw/contradiction.\n\
-         Watch `[Turn|Context|Cost|Time]`; use native tools (`bash` [multiple independent calls run in parallel, <=4], `mark_prunable`, `run_probes`, `submit_appeal`, `done`). Always call `run_probes` to verify all Probes pass before `done`!\n\
+         Watch `[Turn|Context|Cost|Time]`; use native tools (`bash` [<=4 independent calls run in parallel], `mark_prunable`, `run_probes`, `submit_appeal`, `done`).\n\
          Persona:{persona}\nProbes:{probe_contracts}"
     )
 }

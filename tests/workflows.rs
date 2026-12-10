@@ -241,13 +241,12 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
     assert!(msg.contains("PASS"));
     assert!(matches!(brx.try_recv().unwrap(), BgMsg::ResumeExecutor { probe_name, .. } if probe_name == "taste_probe"));
 
-    // Run 2: Resumes the exact preserved WIP branch (partial_work.txt intact!), hits cached PASS verdict, merges cleanly!
-    let llm2 = Arc::new(MockLlmClient::new([
-        r#"{"action":"run_probes"}"#,
-        r#"{"action":"done","summary":"Passed via cached user verdict with WIP preserved"}"#,
-    ]));
-    let r2 = run_probes_in_parallel_worktrees(&cfg, llm2, vec![(None, probe)], Some(judge), Arc::new(NoopSpec), "Resume", 1, None).await?;
+    // Run 2: Resumes the exact preserved WIP branch (partial_work.txt intact!), short-circuits in 0 LLM turns via SpecCache PASS, merges cleanly!
+    let llm2 = Arc::new(MockLlmClient::new(Vec::<&str>::new()));
+    let r2 = run_probes_in_parallel_worktrees(&cfg, Arc::clone(&llm2) as Arc<dyn mochi::llm::LlmClient>, vec![(None, probe)], Some(judge), Arc::new(NoopSpec), "Resume", 1, None).await?;
     assert!(r2[0].merged && r2[0].merge_conflict.is_none());
+    assert!(matches!(r2[0].outcome, ExecutorOutcome::Done { turns: 0, .. }), "Judge PASS resume must finish in 0 extra LLM turns");
+    assert_eq!(llm2.recorded_calls().len(), 0, "must not wake Executor LLM when SpecCache already makes all probes PASS");
     assert_eq!(fs::read_to_string(ws.join("partial_work.txt"))?.trim(), "wip_saved");
     Ok(())
 }

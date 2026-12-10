@@ -6,6 +6,7 @@ use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolCh
 use crate::probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator};
 use crate::probe_runner::ProbeRunner;
 use crate::prompts::{executor_system_prompt, extract_json_value};
+use crate::rust_probe::discover_adapter;
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
 use crate::session::SessionStore;
 use crate::shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes};
@@ -21,9 +22,7 @@ use std::sync::Arc;
 pub enum ExecutorAction {
     Bash { command: String, #[serde(default = "default_cmd_timeout")] timeout_sec: u64 },
     MarkPrunable { call_ids: Vec<String>, #[serde(default)] note: Option<String> },
-    RunProbes,
-    SubmitAppeal { appeal: Appeal },
-    Done { summary: String },
+    RunProbes, SubmitAppeal { appeal: Appeal }, Done { summary: String },
 }
 
 #[derive(Debug, Clone)]
@@ -34,8 +33,7 @@ pub enum ExecutorEvent {
     CircuitTripped { probe_name: String, request_id: String, streak: usize },
     AppealResolved { summary: String },
     SelfPruned { turn: usize, before_tokens: usize, after_tokens: usize, edit_number: usize },
-    Compacted { count: usize },
-    ParseError { turn: usize, error: String },
+    Compacted { count: usize }, ParseError { turn: usize, error: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,16 +52,9 @@ pub struct ExecutorLoop<'a> {
 }
 
 impl<'a> ExecutorLoop<'a> {
-    pub fn new(
-        config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>,
-        evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: &'a dyn SpecifierAdjudicator,
-    ) -> Self {
-        Self {
-            config, llm, probes, readonly_probe_paths: Vec::new(), evaluator, specifier, approver: None,
-            context_limit: config.effective_context_budget(None), compaction_ratio: 0.75, custom_compaction: false,
-        }
+    pub fn new(config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>, evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: &'a dyn SpecifierAdjudicator) -> Self {
+        Self { config, llm, probes, readonly_probe_paths: Vec::new(), evaluator, specifier, approver: None, context_limit: config.effective_context_budget(None), compaction_ratio: 0.75, custom_compaction: false }
     }
-
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
     pub fn with_readonly_probe_paths(mut self, paths: Vec<PathBuf>) -> Self { self.readonly_probe_paths = paths; self }
     pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self {
@@ -75,7 +66,7 @@ impl<'a> ExecutorLoop<'a> {
         let (persona, contracts, exec_tpath) = (load_persona(&self.config.persona_path), serde_json::to_string(&self.probes)?, self.config.transcript_path());
         if self.config.conversation_id.is_some() {
             for d in [self.config.project_scratchpad_dir(), self.config.conv_scratchpad_dir(), self.config.conv_assets_dir()] { let _ = std::fs::create_dir_all(d); }
-            if self.config.executor_transcript_override.is_none() && let Some(pid) = &self.config.project_id && let Some(cid) = &self.config.conversation_id
+            if self.config.executor_transcript_override.is_none() && let (Some(pid), Some(cid)) = (&self.config.project_id, &self.config.conversation_id)
                 && let Some(store) = SessionStore::from_project_data_dir(&self.config.project_data_dir)
             { let _ = store.register_subconversation(pid, cid, "executor:default", "executor", "subconversations/executors/default.jsonl"); }
         }
@@ -83,26 +74,26 @@ impl<'a> ExecutorLoop<'a> {
             &self.config.project_scratchpad_dir().display().to_string(), &self.config.conv_scratchpad_dir().display().to_string(),
             &self.config.conv_assets_dir().display().to_string(), self.config.circuit_breaker_threshold);
         let mut transcript = Transcript::load_or_new(sys, Some(exec_tpath.clone()))?;
+        let runner = ProbeRunner::new(SpecCache::open(&self.config.cache_dir)?, &self.config.workspace_dir);
+        let (mut cb, mut parse_errs, mut last_probes_passed) = (CircuitBreaker::new(self.config.circuit_breaker_threshold), 0usize, false);
+        let mut precheck_note = String::new();
+        if !transcript.input_items().is_empty() && !self.probes.is_empty() && self.all_adapters_ready() {
+            let (summary, all_ok, esc) = self.execute_probes_turn(&runner, &mut cb, on_event).await?;
+            if let Some(e) = esc { return Ok(escalated_outcome(e, 0)); }
+            if all_ok { return Ok(done_outcome(format!("Verified via SpecCache/Probes (0 extra LLM turns).\n{summary}"), 0, &transcript)); }
+            precheck_note = format!("\nPre-check probe results (fix failing items only):\n{summary}");
+        }
         let policy = SandboxPolicy::from_config(self.config).with_readonly_paths(self.readonly_probe_paths.clone());
         let mut meter = ResourceMeter::new(self.config.max_executor_turns, self.context_limit);
-        let mut drv = FreehandDriver::new(&self.config.workspace_dir, self.config.max_timeout_sec, self.context_limit,
-            self.compaction_ratio, policy, self.approver.clone(), Some(snapshot_probe_hashes(&self.readonly_probe_paths)?));
+        let mut drv = FreehandDriver::new(&self.config.workspace_dir, self.config.max_timeout_sec, self.context_limit, self.compaction_ratio, policy, self.approver.clone(), Some(snapshot_probe_hashes(&self.readonly_probe_paths)?));
         drv.resolve_dynamic_context(self.config, self.llm, &self.config.executor_model, self.custom_compaction, &mut meter).await;
         self.context_limit = drv.context_limit;
-
         let tools = executor_tools();
-        let sid = format!("mochi:{}:{}:executor:{}",
-            self.config.project_id.as_deref().unwrap_or(&self.config.project_name),
-            self.config.conversation_id.as_deref().unwrap_or("default"),
-            exec_tpath.file_stem().and_then(|s| s.to_str()).unwrap_or("default"));
+        let sid = format!("mochi:{}:{}:executor:{}", self.config.project_id.as_deref().unwrap_or(&self.config.project_name), self.config.conversation_id.as_deref().unwrap_or("default"), exec_tpath.file_stem().and_then(|s| s.to_str()).unwrap_or("default"));
         meter.context_tokens = transcript.estimated_tokens();
-        let kickoff = if initial_prompt.trim().is_empty() {
-            format!("Workspace: {}\nImplement the deliverable and stdio Adapter(s) to pass all read-only Probes.\n{}", self.config.workspace_dir.display(), meter.format())
-        } else { format!("{initial_prompt}\nWorkspace: {}\n{}", self.config.workspace_dir.display(), meter.format()) };
+        let kickoff = if initial_prompt.trim().is_empty() { format!("Workspace: {}\nImplement deliverable + stdio Adapter(s) to pass all read-only Probes.{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format()) }
+            else { format!("{initial_prompt}\nWorkspace: {}{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format()) };
         transcript.push(ResponseItem::user(kickoff))?;
-
-        let runner = ProbeRunner::new(SpecCache::open(&self.config.cache_dir)?, &self.config.workspace_dir);
-        let (mut cb, mut parse_errs) = (CircuitBreaker::new(self.config.circuit_breaker_threshold), 0usize);
 
         for turn in 1..=self.config.max_executor_turns {
             meter.turn = turn;
@@ -140,6 +131,7 @@ impl<'a> ExecutorLoop<'a> {
                     idx += 1;
                 }
                 if !bash_cmds.is_empty() {
+                    last_probes_passed = false;
                     for (cid, (res, out)) in bash_ids.into_iter().zip(drv.exec_bash_parallel(&bash_cmds).await?) {
                         on_event(ExecutorEvent::BashExecuted { command: res.command, exit_code: res.exit_code, timed_out: res.timed_out });
                         meter.context_tokens = transcript.estimated_tokens();
@@ -155,16 +147,14 @@ impl<'a> ExecutorLoop<'a> {
                 };
                 let feedback = match action {
                     ExecutorAction::Bash { .. } => unreachable!(),
-                    ExecutorAction::MarkPrunable { call_ids, note } => {
-                        let n = transcript.mark_prunable(call_id, &call_ids, note);
-                        format!("Marked {n} output(s) for KV-optimal GC (pending={}).", transcript.pending_marked_count())
-                    }
+                    ExecutorAction::MarkPrunable { call_ids, note } => format!("Marked {} output(s) for KV-optimal GC (pending={}).", transcript.mark_prunable(call_id, &call_ids, note), transcript.pending_marked_count()),
                     ExecutorAction::RunProbes => {
-                        let (summary, judge_esc) = self.execute_probes_turn(&runner, &mut cb, on_event).await?;
-                        if let Some(esc) = judge_esc {
-                            on_event(ExecutorEvent::AppealResolved { summary: format!("Judge escalated '{}/{}' to user", esc.probe_name, esc.request_id) });
+                        let (summary, all_ok, esc) = self.execute_probes_turn(&runner, &mut cb, on_event).await?;
+                        last_probes_passed = all_ok;
+                        if let Some(e) = esc {
+                            on_event(ExecutorEvent::AppealResolved { summary: format!("Judge escalated '{}/{}' to user", e.probe_name, e.request_id) });
                             transcript.push(ResponseItem::function_call_output(call_id, format!("{summary}\nPaused for user Judge verdict.")))?;
-                            return Ok(ExecutorOutcome::EscalatedToUser { kind: "judge".into(), probe_name: esc.probe_name, request_id: esc.request_id, question: esc.question, contradiction: esc.detail, cache_key: esc.cache_key, turns: turn });
+                            return Ok(escalated_outcome(e, turn));
                         }
                         summary
                     }
@@ -176,12 +166,21 @@ impl<'a> ExecutorLoop<'a> {
                             return Ok(ExecutorOutcome::EscalatedToUser { kind: "contradiction".into(), probe_name: appeal.probe_name, request_id: appeal.request_id, question: question.clone(), contradiction: contradiction.clone(), cache_key: None, turns: turn });
                         }
                         let fb = format_appeal_feedback(&mut self.probes, &appeal, &res, on_event);
-                        if matches!(res, AppealResolution::ProbeFixed { .. }) { drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?); }
+                        if matches!(res, AppealResolution::ProbeFixed { .. }) { drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?); last_probes_passed = false; }
                         fb
                     }
                     ExecutorAction::Done { summary } => {
-                        transcript.push(ResponseItem::function_call_output(call_id, "Done recorded."))?;
-                        return Ok(ExecutorOutcome::Done { summary, turns: turn, compactions: transcript.compactions, self_prunes: transcript.self_prune_count, tokens_self_pruned: transcript.tokens_self_pruned });
+                        let has_reqs = self.probes.iter().any(|p| !p.requests.is_empty());
+                        if has_reqs && !last_probes_passed {
+                            if !self.all_adapters_ready() { "DONE REJECTED — missing Adapter (`adapters/<probe_name>.*`) or probes not verified. Build Adapter and run `run_probes`.".into() }
+                            else {
+                                let (p_sum, all_ok, esc) = self.execute_probes_turn(&runner, &mut cb, on_event).await?;
+                                last_probes_passed = all_ok;
+                                if let Some(e) = esc { transcript.push(ResponseItem::function_call_output(call_id, format!("{p_sum}\nPaused for user Judge verdict.")))?; return Ok(escalated_outcome(e, turn)); }
+                                if !all_ok { format!("DONE REJECTED — probes not passing yet:\n{p_sum}\nFix failing checks before `done`.") }
+                                else { transcript.push(ResponseItem::function_call_output(call_id, "Verified & Done recorded."))?; return Ok(done_outcome(summary, turn, &transcript)); }
+                            }
+                        } else { transcript.push(ResponseItem::function_call_output(call_id, "Done recorded."))?; return Ok(done_outcome(summary, turn, &transcript)); }
                     }
                 };
                 meter.context_tokens = transcript.estimated_tokens();
@@ -191,19 +190,23 @@ impl<'a> ExecutorLoop<'a> {
         Ok(ExecutorOutcome::MaxTurnsReached { turns: self.config.max_executor_turns })
     }
 
-    async fn execute_probes_turn(&self, runner: &ProbeRunner, cb: &mut CircuitBreaker, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> Result<(String, Option<JudgeEscalation>)> {
+    fn all_adapters_ready(&self) -> bool {
+        self.probes.iter().all(|p| !p.adapter_cmd.is_empty() || !discover_adapter(&self.config.workspace_dir, &p.name).is_empty())
+    }
+
+    async fn execute_probes_turn(&self, runner: &ProbeRunner, cb: &mut CircuitBreaker, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> Result<(String, bool, Option<JudgeEscalation>)> {
         let reports: Vec<ProbeReport> = runner.run_many(&self.probes, self.evaluator.clone(), MAX_BATCH_CONCURRENCY).await?;
-        let (mut all_text, mut tripped, mut judge_esc) = (String::new(), Vec::new(), None);
+        let (mut all_text, mut tripped, mut judge_esc, mut all_ok) = (String::new(), Vec::new(), None, !reports.is_empty());
         for report in reports {
-            on_event(ExecutorEvent::ProbeFinished { probe_name: report.probe_name.clone(), passed: report.all_passed(), cache_hits: report.cache_hits });
+            let passed = report.all_passed();
+            all_ok &= passed;
+            on_event(ExecutorEvent::ProbeFinished { probe_name: report.probe_name.clone(), passed, cache_hits: report.cache_hits });
             all_text.push_str(&report.format_summary());
             for o in &report.outcomes {
                 if o.escalated {
                     if judge_esc.is_none() {
-                        let detail = self.probes.iter().find(|p| p.name == report.probe_name)
-                            .and_then(|p| p.requests.iter().find(|r| r.id == o.request_id))
-                            .map(|r| match &r.check { CheckKind::Subjective { rubric, context } => if context.is_empty() { rubric.clone() } else { format!("{rubric} ({context})") }, _ => r.spec_code.clone() })
-                            .unwrap_or_default();
+                        let detail = self.probes.iter().find(|p| p.name == report.probe_name).and_then(|p| p.requests.iter().find(|r| r.id == o.request_id))
+                            .map(|r| match &r.check { CheckKind::Subjective { rubric, context } => if context.is_empty() { rubric.clone() } else { format!("{rubric} ({context})") }, _ => r.spec_code.clone() }).unwrap_or_default();
                         judge_esc = Some(JudgeEscalation { probe_name: report.probe_name.clone(), request_id: o.request_id.clone(), question: o.summary.clone(), detail, cache_key: o.cache_key.clone() });
                     }
                     continue;
@@ -215,10 +218,16 @@ impl<'a> ExecutorLoop<'a> {
             }
         }
         for msg in tripped { all_text.push_str(&msg); all_text.push('\n'); }
-        Ok((all_text, judge_esc))
+        Ok((all_text, all_ok && judge_esc.is_none(), judge_esc))
     }
 }
 
+fn done_outcome(summary: String, turns: usize, tr: &Transcript) -> ExecutorOutcome {
+    ExecutorOutcome::Done { summary, turns, compactions: tr.compactions, self_prunes: tr.self_prune_count, tokens_self_pruned: tr.tokens_self_pruned }
+}
+fn escalated_outcome(e: JudgeEscalation, turns: usize) -> ExecutorOutcome {
+    ExecutorOutcome::EscalatedToUser { kind: "judge".into(), probe_name: e.probe_name, request_id: e.request_id, question: e.question, contradiction: e.detail, cache_key: e.cache_key, turns }
+}
 fn decode_executor_call(name: &str, args: &str) -> Result<ExecutorAction> {
     if name == "run_probes" && (args.trim().is_empty() || args.trim() == "{}") { return Ok(ExecutorAction::RunProbes); }
     let mut val = extract_json_value(args)?;
@@ -230,11 +239,8 @@ fn format_appeal_feedback(probes: &mut [ProbeSpec], appeal: &Appeal, res: &Appea
     match res {
         AppealResolution::RejectedExecutorFault { reason } => { on_event(ExecutorEvent::AppealResolved { summary: format!("Rejected (executor fault): {reason}") }); format!("Appeal REJECTED (executor fault): {reason}") }
         AppealResolution::ProbeFixed { explanation, updated_probe } => {
-            if let Some(new_spec) = updated_probe {
-                for slot in probes.iter_mut().filter(|p| p.name == appeal.probe_name) { *slot = new_spec.clone(); }
-            }
-            on_event(ExecutorEvent::AppealResolved { summary: format!("ProbeFixed: {explanation}") });
-            format!("Appeal ACCEPTED (ProbeFixed): {explanation}. Re-run probes.")
+            if let Some(new_spec) = updated_probe { for slot in probes.iter_mut().filter(|p| p.name == appeal.probe_name) { *slot = new_spec.clone(); } }
+            on_event(ExecutorEvent::AppealResolved { summary: format!("ProbeFixed: {explanation}") }); format!("Appeal ACCEPTED (ProbeFixed): {explanation}. Re-run probes.")
         }
         AppealResolution::DemandElaboration { guidance } => { on_event(ExecutorEvent::AppealResolved { summary: format!("Demand Elaboration: {guidance}") }); format!("Specifier Demand Elaboration: {guidance}") }
         AppealResolution::EscalateToUser { .. } => unreachable!(),
