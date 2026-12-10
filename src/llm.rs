@@ -143,13 +143,13 @@ impl LlmClient for OpenRouterClient {
         if self.api_key.trim().is_empty() { return Err(anyhow!("OPENROUTER_API_KEY is empty")); }
         let caps = self.model_caps(req.model).await;
         let mut send_cc = self.should_send_cache_control(req.model, caps);
-        let backoffs = [1_u64, 2_u64];
-
+        let mut tc_override: Option<ToolChoice> = None;
+        let backoffs = [1_u64, 2_u64, 4_u64];
         for attempt in 0..=backoffs.len() {
             let payload = ResponsesApiReq {
                 model: req.model, instructions: req.instructions, input: req.input,
                 tools: (!req.tools.is_empty()).then_some(req.tools),
-                tool_choice: (!req.tools.is_empty()).then_some(req.tool_choice.as_ref()).flatten(),
+                tool_choice: (!req.tools.is_empty()).then_some(tc_override.as_ref().or(req.tool_choice.as_ref())).flatten(),
                 max_output_tokens: req.max_output_tokens, temperature: 0.2, store: false,
                 cache_control: send_cc.then_some(CacheControl { r#type: "ephemeral" }),
                 prompt_cache_key: req.session_id,
@@ -164,9 +164,9 @@ impl LlmClient for OpenRouterClient {
             if status.as_u16() == 429 && attempt < backoffs.len() { tokio::time::sleep(Duration::from_secs(backoffs[attempt])).await; continue; }
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
-                if status.as_u16() == 400 && send_cc && body.to_ascii_lowercase().contains("cache_control") {
-                    self.cache_ctrl_unsupported.lock().unwrap().insert(req.model.to_string()); send_cc = false; continue;
-                }
+                let lo = body.to_ascii_lowercase();
+                if status.as_u16() == 400 && send_cc && lo.contains("cache_control") { self.cache_ctrl_unsupported.lock().unwrap().insert(req.model.to_string()); send_cc = false; continue; }
+                if status.as_u16() == 400 && tc_override.is_none() && lo.contains("tool_choice") { tc_override = Some(ToolChoice::Auto); continue; }
                 return Err(anyhow!("OpenRouter HTTP {status} for {}: {body}", req.model));
             }
             let parsed: ResponsesApiResp = resp.json().await.context("parse OpenRouter Responses JSON")?;
