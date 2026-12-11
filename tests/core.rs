@@ -81,12 +81,25 @@ async fn llm_resource_meter_tracks_cost_and_client_accepts_paid_models() -> Resu
     let client = OpenRouterClient::new("");
     let err = client.respond(ResponseRequest::new("openai/gpt-4.1", &input).with_max_output_tokens(8)).await.unwrap_err();
     assert!(err.to_string().contains("OPENROUTER_API_KEY is empty"));
-    // Dynamic prompt-cache detection from OpenRouter model caps (all providers, not hardcoded to one!)
+    // Dynamic prompt-cache detection from OpenRouter model caps (with runtime 400 auto-downgrade)
     let explicit_caps = ModelCaps { context_length: 200_000, supports_cache_write: true, supports_cache_read: true, supports_tools: true, cache_read_ratio: 0.10 };
     let implicit_caps = ModelCaps { context_length: 1_000_000, supports_cache_write: false, supports_cache_read: true, supports_tools: true, cache_read_ratio: 0.25 };
+    let no_cache_caps = ModelCaps { context_length: 128_000, supports_cache_write: false, supports_cache_read: false, supports_tools: true, cache_read_ratio: 0.15 };
     assert!(client.should_send_cache_control("google/gemini-2.5-pro", Some(explicit_caps)));
     assert!(client.should_send_cache_control("qwen/qwen3-coder", Some(explicit_caps)));
-    assert!(!client.should_send_cache_control("deepseek/deepseek-chat", Some(implicit_caps)));
+    assert!(client.should_send_cache_control("deepseek/deepseek-chat", Some(implicit_caps)));
+    assert!(client.should_send_cache_control("nvidia/nemotron-3.5-super-vl:free", Some(no_cache_caps)));
+    assert!(!client.should_send_cache_control("paid/no-cache-model", Some(no_cache_caps)));
+
+    // 24h OpenRouter model catalog disk cache round-trip + TTL check
+    let tmp = tempdir()?;
+    let cache_path = tmp.path().join("openrouter_models.json");
+    let mut map = std::collections::HashMap::new();
+    map.insert("google/gemini-2.5-pro".to_string(), explicit_caps);
+    mochi::models_cache::write_catalog_atomic(&cache_path, &map);
+    let loaded = mochi::models_cache::read_fresh_catalog(&cache_path, std::time::Duration::from_secs(60)).expect("fresh cache");
+    assert_eq!(loaded["google/gemini-2.5-pro"].context_length, 200_000);
+    assert!(mochi::models_cache::read_fresh_catalog(&cache_path, std::time::Duration::ZERO).is_none());
 
     let mut meter = ResourceMeter::new(20, 1_000_000);
     meter.turn = 2;

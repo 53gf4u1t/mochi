@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::{HashMap, HashSet, VecDeque}, sync::Mutex, time::Duration};
+use std::{collections::{HashMap, HashSet, VecDeque}, sync::Mutex};
 use tokio::sync::OnceCell;
 
 #[async_trait]
@@ -48,48 +48,20 @@ impl OpenRouterClient {
 
     async fn load_catalog(&self) -> &HashMap<String, ModelCaps> {
         self.caps_cache.get_or_init(|| async {
-            let mut out = HashMap::new();
-            if let Ok(resp) = self.http.get(self.models_endpoint()).timeout(Duration::from_secs(5)).send().await
-                && resp.status().is_success()
-                && let Ok(parsed) = resp.json::<OpenRouterModelsResp>().await
-            {
-                for m in parsed.data {
-                    let pricing = m.pricing.unwrap_or_default();
-                    let (p_in, p_cr) = (parse_price(pricing.prompt.as_deref()), parse_price(pricing.input_cache_read.as_deref()));
-                    let cache_read_ratio = match (p_in, p_cr) {
-                        (Some(i), Some(c)) if i > 0.0 && c > 0.0 => ((c / i) as f32).clamp(0.05, 0.95), _ => 0.15,
-                    };
-                    out.insert(m.id, ModelCaps {
-                        context_length: m.context_length.unwrap_or(0),
-                        supports_cache_write: parse_price(pricing.input_cache_write.as_deref()).is_some_and(|v| v > 0.0),
-                        supports_cache_read: p_cr.is_some_and(|v| v > 0.0),
-                        supports_tools: m.supported_parameters.iter().any(|p| p == "tools"),
-                        cache_read_ratio,
-                    });
-                }
-            }
-            out
+            crate::models_cache::load_or_fetch_catalog(&self.http, &self.models_endpoint()).await
         }).await
     }
 
-    /// Dynamically enables top-level `cache_control: {"type": "ephemeral"}` from `/api/v1/models`
-    /// (`pricing.input_cache_write > 0`) for ALL explicit-cache models, with runtime 400 downgrade.
+    /// Enables top-level `cache_control: {"type": "ephemeral"}` across explicit-cache, cache-read,
+    /// and `:free` models, relying on the runtime HTTP 400 auto-downgrade if an endpoint rejects it.
     pub fn should_send_cache_control(&self, model: &str, caps: Option<ModelCaps>) -> bool {
         if self.cache_ctrl_unsupported.lock().unwrap().contains(model) { return false; }
-        match caps { Some(c) => c.supports_cache_write, None => model.starts_with("anthropic/") || model.starts_with("qwen/") }
+        match caps {
+            Some(c) => c.supports_cache_write || c.supports_cache_read || model.ends_with(":free"),
+            None => model.starts_with("anthropic/") || model.starts_with("qwen/") || model.ends_with(":free"),
+        }
     }
 }
-fn parse_price(raw: Option<&str>) -> Option<f64> { raw.and_then(|s| s.parse::<f64>().ok()) }
-
-#[derive(Deserialize)]
-struct OpenRouterModelsResp { #[serde(default)] data: Vec<OpenRouterModelInfo> }
-#[derive(Deserialize)]
-struct OpenRouterModelInfo {
-    id: String, #[serde(default)] context_length: Option<usize>,
-    #[serde(default)] pricing: Option<OpenRouterPricing>, #[serde(default)] supported_parameters: Vec<String>,
-}
-#[derive(Deserialize, Default)]
-struct OpenRouterPricing { #[serde(default)] prompt: Option<String>, #[serde(default)] input_cache_read: Option<String>, #[serde(default)] input_cache_write: Option<String> }
 
 #[derive(Serialize)] struct CacheControl { r#type: &'static str }
 #[derive(Serialize)]

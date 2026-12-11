@@ -161,7 +161,7 @@ impl ModelResponse {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ModelCaps {
     pub context_length: usize,
     pub supports_cache_write: bool,

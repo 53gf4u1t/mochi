@@ -22,6 +22,7 @@ pub mod ledger;
 pub mod llm;
 pub mod mcp_client;
 pub mod mcp_config;
+pub mod models_cache;
 pub mod openai_types;
 pub mod orchestrator;
 pub mod plugins;
