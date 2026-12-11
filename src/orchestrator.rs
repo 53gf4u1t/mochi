@@ -116,6 +116,7 @@ impl Orchestrator {
 
         let even_idx = self.ask_call_index;
         let mut fact_agent: Option<ProjectFactAgent> = None;
+        let mut seen_facts = std::collections::HashSet::new();
         let mut draft_resp = None;
         for round in 0..5usize {
             let input = self.build_input_window(&instructions, budget);
@@ -131,9 +132,13 @@ impl Orchestrator {
                 self.history.extend(resp.output.iter().filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })).cloned());
                 for (cid, name, raw_args) in side_calls {
                     let out = if let Some(ext_out) = ext.try_handle_call(&name, &raw_args).await { ext_out } else {
-                        let agent = fact_agent.get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
                         let q = extract_json_value(&raw_args).ok().and_then(|v| v.get("question").and_then(|s| s.as_str()).map(str::to_string)).unwrap_or(raw_args);
-                        format!("{FACT_TOOL_PREFIX}{}", agent.ask(&q).await.unwrap_or_else(|e| format!("Fact check unavailable: {e}")))
+                        if !seen_facts.insert(q.trim().to_ascii_lowercase()) {
+                            format!("{FACT_TOOL_PREFIX}Already answered above. Call `ask_question` now to reply to the user.")
+                        } else {
+                            let agent = fact_agent.get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
+                            format!("{FACT_TOOL_PREFIX}{}\n(Answer received — weave this in plain language into `ask_question` now unless a different follow-up is genuinely needed.)", agent.ask(&q).await.unwrap_or_else(|e| format!("Fact check unavailable: {e}")))
+                        }
                     };
                     self.history.push(ResponseItem::function_call_output(cid, out));
                 }
