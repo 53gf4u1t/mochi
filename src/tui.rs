@@ -1,4 +1,6 @@
 use crate::archive::spawn_periodic_archive_sweeper;
+use crate::banner::{ExitReceipt, print_exit_receipt};
+use crate::bench_metrics::{CountingLlmClient, TokenUsageTotals};
 use crate::bg_worker::{BgMsg, RagRecord, SharedRag, index_rag_realtime, resolve_user_escalation, spawn_continuous_specifier_worker};
 use crate::clone::{CloneBackend, OptiqCloneClient};
 use crate::clone_trainer::spawn_continuous_clone_trainer;
@@ -52,6 +54,8 @@ impl PermissionApprover for TuiPermissionApprover {
 }
 
 pub async fn run_tui(mut config: MochiConfig, settings: UserSettings, config_path: PathBuf) -> Result<()> {
+    let session_started = std::time::Instant::now();
+    let session_usage = Arc::new(Mutex::new(TokenUsageTotals::default()));
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -93,7 +97,7 @@ pub async fn run_tui(mut config: MochiConfig, settings: UserSettings, config_pat
                         && let Some(key) = s.resolve_api_key()
                     {
                         let (btx, brx) = mpsc::unbounded_channel();
-                        let llm: Arc<dyn LlmClient> = Arc::new(OpenRouterClient::new(key));
+                        let llm: Arc<dyn LlmClient> = Arc::new(CountingLlmClient::with_shared(Arc::new(OpenRouterClient::new(key)), Arc::clone(&session_usage)));
                         let app: Arc<dyn PermissionApprover> = Arc::new(TuiPermissionApprover {
                             ui_tx: ui_tx.clone(), prompt_tx: perm_tx.clone(),
                             store: SessionStore::from_project_data_dir(&config.project_data_dir),
@@ -102,17 +106,27 @@ pub async fn run_tui(mut config: MochiConfig, settings: UserSettings, config_pat
                         spawn_continuous_specifier_worker(brx, llm, s, app, ui_tx.clone());
                         bg_spec_tx = Some(btx);
                     }
-                    spawn_ui_command(other, config.clone(), config_path.clone(), ui_tx.clone(), Arc::clone(&shared_rag), bg_spec_tx.clone());
+                    spawn_ui_command(other, config.clone(), config_path.clone(), ui_tx.clone(), Arc::clone(&shared_rag), bg_spec_tx.clone(), Arc::clone(&session_usage));
                 }
             }
         }
     }
+    drop(guard);
+    let usage = session_usage.lock().map(|u| u.clone()).unwrap_or_default();
+    let passed = state.ledger.requirements.iter().filter(|r| matches!(r.status, crate::ledger::RequirementStatus::Pass)).count();
+    let turns = state.chat_history.iter().filter(|l| l.starts_with("User:")).count();
+    print_exit_receipt(&ExitReceipt {
+        project_name: &config.project_name, conv_title: &config.conversation_title,
+        conv_id: config.conversation_id.as_deref(), elapsed: session_started.elapsed(),
+        turns, usage: &usage, probes_passed: passed, probes_total: state.ledger.requirements.len(),
+    });
     Ok(())
 }
 
 fn spawn_ui_command(
     cmd: UiCommand, config: MochiConfig, config_path: PathBuf,
     tx: mpsc::UnboundedSender<UiUpdate>, shared_rag: SharedRag, bg_spec_tx: Option<mpsc::UnboundedSender<BgMsg>>,
+    session_usage: Arc<Mutex<TokenUsageTotals>>,
 ) {
     tokio::spawn(async move {
         let settings = UserSettings::load_from(&config_path).unwrap_or_default();
@@ -135,7 +149,7 @@ fn spawn_ui_command(
         let Some(api_key) = settings.resolve_api_key() else {
             let _ = tx.send(UiUpdate::WorkerError("No OpenRouter API key set. Press / and pick Setup Wizard.".into())); return;
         };
-        let llm: Arc<dyn LlmClient> = Arc::new(OpenRouterClient::new(api_key));
+        let llm: Arc<dyn LlmClient> = Arc::new(CountingLlmClient::with_shared(Arc::new(OpenRouterClient::new(api_key)), session_usage));
         let clone_opt: Option<Arc<dyn CloneBackend>> = Some(Arc::new(OptiqCloneClient::new(config.clone_url.clone(), config.clone_model.clone(), config.clone_adapter.clone())));
         let conv_id = config.conversation_id.clone().unwrap_or_else(|| "tui".into());
         match cmd {

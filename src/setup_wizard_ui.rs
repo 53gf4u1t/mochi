@@ -1,14 +1,8 @@
-use crate::clone_trainer::CloneTunePreset;
-use crate::config::{DeciderKind, UserSettings, mask_api_key};
-use crate::setup::resources_dir;
-use crate::setup_wizard::{SetupWizardState, WizardStep};
-use crate::theme::Theme;
-use crate::tui_modals::centered_rect;
-use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use crate::{
+    banner::ASCII_LINES, clone_trainer::CloneTunePreset, config::{DeciderKind, UserSettings, mask_api_key},
+    setup::resources_dir, setup_wizard::{SetupWizardState, WizardStep}, theme::Theme, tui_modals::centered_rect,
+};
+use ratatui::{Frame, layout::{Constraint, Direction, Layout, Rect}, style::{Modifier, Style}, text::{Line, Span}, widgets::{Block, Borders, Clear, Paragraph, Wrap}};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -36,7 +30,7 @@ fn draw_wizard_in(frame: &mut Frame<'_>, area: Rect, w: &SetupWizardState) {
     frame.render_widget(outer, area);
 
     let rows = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Length(4), Constraint::Min(10), Constraint::Length(1)]).split(inner);
+        .constraints([Constraint::Length(5), Constraint::Min(10), Constraint::Length(1)]).split(inner);
     render_banner(frame, rows[0], w, &t);
 
     let body = Layout::default().direction(Direction::Horizontal)
@@ -57,12 +51,16 @@ fn render_banner(frame: &mut Frame<'_>, area: Rect, w: &SetupWizardState, t: &Th
     } else { raw_path };
     let lines = vec![
         Line::from(vec![
-            Span::styled("  ◆  M O C H I  ", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
-            Span::styled("│  Done right, not just done.", Style::default().fg(t.text)),
+            Span::styled(format!("  {}  ", ASCII_LINES[0]), Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+            Span::styled("Done right, not just done.", Style::default().fg(t.text).add_modifier(Modifier::BOLD)),
         ]),
         Line::from(vec![
-            Span::styled(format!("     {step_badge}"), Style::default().fg(t.yellow).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("   ({cfg_disp})"), Style::default().fg(t.overlay0)),
+            Span::styled(format!("  {}  ", ASCII_LINES[1]), Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(step_badge, Style::default().fg(t.yellow).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("  {}  ", ASCII_LINES[2]), Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(cfg_disp, Style::default().fg(t.overlay0)),
         ]),
         Line::from(Span::styled(format!("  {rule}"), Style::default().fg(t.surface1))),
     ];

@@ -23,12 +23,16 @@ impl TokenUsageTotals {
 /// across Specifier, Executors, WebResearchAgent, and Decider calls for benchmark reporting.
 pub struct CountingLlmClient {
     inner: Arc<dyn LlmClient>,
-    totals: Mutex<TokenUsageTotals>,
+    totals: Arc<Mutex<TokenUsageTotals>>,
 }
 
 impl CountingLlmClient {
     pub fn new(inner: Arc<dyn LlmClient>) -> Self {
-        Self { inner, totals: Mutex::new(TokenUsageTotals::default()) }
+        Self::with_shared(inner, Arc::new(Mutex::new(TokenUsageTotals::default())))
+    }
+
+    pub fn with_shared(inner: Arc<dyn LlmClient>, totals: Arc<Mutex<TokenUsageTotals>>) -> Self {
+        Self { inner, totals }
     }
 
     pub fn snapshot(&self) -> TokenUsageTotals {

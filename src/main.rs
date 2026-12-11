@@ -22,6 +22,7 @@ use std::path::PathBuf;
 #[command(
     name = "mochi",
     version,
+    before_help = mochi::banner::CLI_HELP_BANNER,
     about = "Done right, not just done. Invoke `mochi` for TUI or drive any workflow statefully via CLI."
 )]
 struct Cli {

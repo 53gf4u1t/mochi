@@ -139,6 +139,17 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     let braille = render_braille_chart(&[1.9, 1.2, 0.7, 0.4], 24, 4);
     assert_eq!(braille.len(), 4);
     assert!(braille.iter().any(|r| r.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))));
+
+    // Compact ASCII banner + TUI exit summary receipt (Claude Code / OpenCode style)
+    let usage = mochi::bench_metrics::TokenUsageTotals {
+        llm_calls: 6, input_tokens: 18_400, cached_tokens: 15_088, output_tokens: 2_100, cost_usd: 0.0042,
+    };
+    let receipt = mochi::banner::format_exit_receipt(&mochi::banner::ExitReceipt {
+        project_name: "habit-tracker", conv_title: "linear-habits", conv_id: Some("conv-1234-ab"),
+        elapsed: std::time::Duration::from_secs(252), turns: 6, usage: &usage, probes_passed: 3, probes_total: 4,
+    }, false);
+    assert!(receipt.contains("█▀▄▀█") && receipt.contains("habit-tracker") && receipt.contains("82% cached"));
+    assert!(receipt.contains("mochi --resume conv-1234-ab") && receipt.contains("Probes 3/4"));
     Ok(())
 }
 
