@@ -177,3 +177,50 @@ async fn web_research_manager_spawn_push_delivery_send_and_kill() -> Result<()> 
     assert!(kill_msg.contains("Removed") || kill_msg.contains("Killed"));
     Ok(())
 }
+
+#[tokio::test]
+async fn exa_lite_default_fresh_auto_upgrade_and_cost_guards() -> Result<()> {
+    use mochi::exa::rustxng_exa_overlay;
+    // Overlay enables exaapi lite (results_per_page=8, highlights=500, weight=2.0) with zero plaintext key
+    let toml = rustxng_exa_overlay(true);
+    assert!(toml.contains("search_type = \"lite\"") && toml.contains("results_per_page = 8") && !toml.contains("api_key"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let cap_bg = Arc::clone(&captured);
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else { break; };
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if let Some(body_s) = req.split("\r\n\r\n").nth(1)
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(body_s)
+            { cap_bg.lock().unwrap().push(v); }
+            let body = serde_json::json!({"results":[{"url":"https://exa.ai/docs","title":"Exa Docs","highlights":["Fast neural search."]}]}).to_string();
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let tmp = tempdir()?;
+    let client = RustXngClient::new(tmp.path().to_path_buf(), 18997, None)
+        .with_exa(Some("exa-test-key".into()), Some(format!("http://{addr}/search")));
+    // 1. Exa category with fresh=false -> stays on cheap `lite`, caps numResults <= 10, no maxAgeHours
+    let r1 = client.search_with_options("attention paper", None, 25, false, Some("research paper")).await?;
+    assert_eq!(r1.hits[0].engine, "exa:lite");
+    // 2. fresh=true -> upgrades to `auto` + `maxAgeHours=0` live crawl
+    let r2 = client.search_with_options("breaking rust release", None, 8, true, None).await?;
+    assert_eq!(r2.hits[0].engine, "exa:auto");
+
+    let reqs = captured.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["type"], "lite");
+    assert_eq!(reqs[0]["numResults"], 10); // cost guard: never > 10!
+    assert_eq!(reqs[0]["category"], "research paper");
+    assert!(reqs[0]["contents"].get("maxAgeHours").is_none());
+    assert_eq!(reqs[1]["type"], "auto");
+    assert_eq!(reqs[1]["contents"]["maxAgeHours"], 0);
+    Ok(())
+}

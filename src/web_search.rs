@@ -1,15 +1,8 @@
-use crate::setup::resources_dir;
+use crate::{config::UserSettings, exa::{EXA_SEARCH_URL, normalize_exa_category, rustxng_exa_overlay, search_exa}, setup::resources_dir};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
-use tokio::process::{Child, Command};
-use tokio::sync::Semaphore;
+use std::{collections::{HashSet, VecDeque}, fs, path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use tokio::{net::TcpStream, process::{Child, Command}, sync::Semaphore};
 
 pub const VALID_CATEGORIES: [&str; 10] = [
     "general", "it", "science", "news", "images", "videos", "music", "files", "social media", "maps",
@@ -21,10 +14,15 @@ const IDLE_SHUTDOWN: Duration = Duration::from_secs(10 * 60);
 pub fn rustxng_bin_path(data_dir: &Path) -> PathBuf { resources_dir(data_dir).join("bin").join(if cfg!(windows) { "rustxng.exe" } else { "rustxng" }) }
 pub fn rustxng_config_path(data_dir: &Path) -> PathBuf { resources_dir(data_dir).join("rustxng").join("settings.toml") }
 
-pub fn ensure_rustxng_config(data_dir: &Path, port: u16) -> Result<PathBuf> {
+pub fn ensure_rustxng_config_with_exa(data_dir: &Path, port: u16, enable_exa: bool) -> Result<PathBuf> {
     let path = rustxng_config_path(data_dir); if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
-    fs::write(&path, format!("# Mochi managed RustXNG overlay (all 10 built-in categories, 3s per-engine timeout)\n[server]\nbind_address = \"127.0.0.1\"\nport = {port}\n\n[search]\nformats = [\"json\"]\n\n[outgoing]\nrequest_timeout = 3.0\nmax_request_timeout = 4.5\npool_connections = 32\npool_maxsize = 8\n"))?;
+    let exa_block = rustxng_exa_overlay(enable_exa);
+    fs::write(&path, format!("# Mochi managed RustXNG overlay (all 10 built-in categories, 3s per-engine timeout)\n[server]\nbind_address = \"127.0.0.1\"\nport = {port}\n\n[search]\nformats = [\"json\"]\n\n[outgoing]\nrequest_timeout = 3.0\nmax_request_timeout = 4.5\npool_connections = 32\npool_maxsize = 8\n{exa_block}"))?;
     Ok(path)
+}
+pub fn ensure_rustxng_config(data_dir: &Path, port: u16) -> Result<PathBuf> {
+    let has_exa = UserSettings::load_from(UserSettings::config_file_path()).ok().and_then(|s| s.resolve_exa_api_key()).is_some();
+    ensure_rustxng_config_with_exa(data_dir, port, has_exa)
 }
 
 pub const RUSTXNG_REPO_URL: &str = "https://github.com/kuboes/RustXNG.git";
@@ -102,7 +100,7 @@ struct DaemonState { child: Option<Child>, last_used: Instant }
 
 /// Managed RustXNG metasearch client with lazy spawn, 10m idle sleep, token-bucket limiter & bounded LRU cache.
 pub struct RustXngClient {
-    data_dir: PathBuf, port: u16, external_url: Option<String>, http: reqwest::Client,
+    data_dir: PathBuf, port: u16, external_url: Option<String>, exa_api_key: Option<String>, exa_url: String, http: reqwest::Client,
     daemon: tokio::sync::Mutex<DaemonState>, cache: Mutex<BoundedLru<(String, String), Vec<SearchHit>>>,
     inflight: Arc<Semaphore>, next_slot: tokio::sync::Mutex<Instant>,
     cache_hits: std::sync::atomic::AtomicUsize, total_queries: std::sync::atomic::AtomicUsize,
@@ -110,14 +108,20 @@ pub struct RustXngClient {
 
 impl RustXngClient {
     pub fn new(data_dir: PathBuf, port: u16, external_url: Option<String>) -> Self {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).user_agent("mochi-harness/0.1").build().unwrap_or_default();
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(6)).user_agent("mochi-harness/0.1").build().unwrap_or_default();
+        let exa_api_key = UserSettings::load_from(UserSettings::config_file_path()).ok().and_then(|s| s.resolve_exa_api_key());
         Self {
-            data_dir, port, external_url: external_url.filter(|u| !u.trim().is_empty()), http,
+            data_dir, port, external_url: external_url.filter(|u| !u.trim().is_empty()), exa_api_key, exa_url: EXA_SEARCH_URL.into(), http,
             daemon: tokio::sync::Mutex::new(DaemonState { child: None, last_used: Instant::now() }),
             cache: Mutex::new(BoundedLru::new(MAX_CACHE_ENTRIES, CACHE_TTL)),
             inflight: Arc::new(Semaphore::new(2)), next_slot: tokio::sync::Mutex::new(Instant::now()),
             cache_hits: Default::default(), total_queries: Default::default(),
         }
+    }
+    pub fn with_exa(mut self, api_key: Option<String>, endpoint: Option<String>) -> Self {
+        self.exa_api_key = api_key.filter(|s| !s.trim().is_empty());
+        if let Some(ep) = endpoint { self.exa_url = ep; }
+        self
     }
 
     pub fn base_url(&self) -> String {
@@ -141,14 +145,17 @@ impl RustXngClient {
         let mut st = self.daemon.lock().await;
         st.last_used = Instant::now();
         if let Some(child) = &mut st.child && child.try_wait()?.is_none() { return Ok(()); }
+        let addr = format!("127.0.0.1:{}", self.port);
+        // Reuse an already-running local Mochi RustXNG daemon if another mochi instance started it.
+        if TcpStream::connect(&addr).await.is_ok() { return Ok(()); }
         let bin = find_rustxng_binary(&self.data_dir)
             .ok_or_else(|| anyhow!("RustXNG binary not installed. Run `mochi setup` or configure `web_search_url`."))?;
-        let cfg_path = ensure_rustxng_config(&self.data_dir, self.port)?;
+        let cfg_path = ensure_rustxng_config_with_exa(&self.data_dir, self.port, self.exa_api_key.is_some())?;
         let mut cmd = Command::new(&bin);
         cmd.args(["--bind", "127.0.0.1", "--port", &self.port.to_string(), "--config"])
             .arg(&cfg_path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+        if let Some(k) = &self.exa_api_key { cmd.env("EXA_API_KEY", k); }
         st.child = Some(cmd.spawn().with_context(|| format!("spawn {}", bin.display()))?);
-        let addr = format!("127.0.0.1:{}", self.port);
         for _ in 0..30 {
             if TcpStream::connect(&addr).await.is_ok() { return Ok(()); }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -168,14 +175,29 @@ impl RustXngClient {
     }
 
     pub async fn search(&self, query: &str, category: Option<&str>, limit: usize) -> Result<SearchResponse> {
+        self.search_with_options(query, category, limit, false, None).await
+    }
+
+    pub async fn search_with_options(&self, query: &str, category: Option<&str>, limit: usize, fresh: bool, exa_category: Option<&str>) -> Result<SearchResponse> {
         let q = query.trim();
         if q.is_empty() { return Err(anyhow!("search query cannot be empty")); }
         let cat = normalize_category(category)?;
+        let exa_cat = normalize_exa_category(exa_category);
         self.total_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let key = (q.to_ascii_lowercase(), cat.to_string());
-        if let Some(hits) = self.cache.lock().unwrap().get(&key) {
+        let cache_tag = format!("{cat}:{fresh}:{}", exa_cat.unwrap_or(""));
+        let key = (q.to_ascii_lowercase(), cache_tag);
+        if !fresh && let Some(hits) = self.cache.lock().unwrap().get(&key) {
             self.cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(SearchResponse { query: q.into(), category: cat.into(), hits: hits.into_iter().take(limit.clamp(1, 8)).collect(), cached: true });
+            return Ok(SearchResponse { query: q.into(), category: exa_cat.unwrap_or(cat).into(), hits: hits.into_iter().take(limit.clamp(1, 10)).collect(), cached: true });
+        }
+        // Use direct Exa `/search` when `fresh=true` (`type=auto` + `maxAgeHours=0`) OR when an Exa-native category is requested;
+        // default queries route through RustXNG (fusing Exa `lite` + free GitHub/HN/arXiv/Wikipedia engines!).
+        if (fresh || exa_cat.is_some()) && let Some(exa_key) = &self.exa_api_key {
+            let _permit = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;
+            self.acquire_rate_slot().await;
+            let hits = search_exa(&self.http, &self.exa_url, exa_key, q, limit.clamp(1, 10), fresh, exa_cat).await?;
+            if !fresh { self.cache.lock().unwrap().put(key, hits.clone()); }
+            return Ok(SearchResponse { query: q.into(), category: exa_cat.unwrap_or(cat).into(), hits, cached: false });
         }
         self.ensure_daemon().await?;
         let _permit = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;

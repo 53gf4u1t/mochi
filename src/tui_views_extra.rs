@@ -139,10 +139,12 @@ pub fn render_settings_view(frame: &mut Frame<'_>, area: Rect, s: &AppState, t: 
                 Span::styled(" MISSING ", Style::default().fg(t.crust).bg(t.peach).add_modifier(Modifier::BOLD))
             };
             let ep = s.settings.web_search_url.clone().unwrap_or_else(|| format!("http://127.0.0.1:{}", s.settings.web_search_port));
+            let exa_str = s.settings.resolve_exa_api_key().map(|k| format!("{} (lite default · fresh->auto)", mask_api_key(&k))).unwrap_or_else(|| "(unset — mochi config set --exa-api-key <key>)".into());
             vec![
                 Line::from(vec![Span::styled("Web Search (Bundled RustXNG)  ", Style::default().fg(t.text).add_modifier(Modifier::BOLD)), status_span]), Line::from(""),
                 Line::from(format!("Research Model : {}", s.settings.research_model)),
-                Line::from(format!("Endpoint       : {ep} (lazy start · 10m idle stop)")),
+                Line::from(format!("Exa Search API : {exa_str}")),
+                Line::from(format!("Endpoint       : {ep} (lazy start · multi-instance reuse · 10m idle stop)")),
                 Line::from(format!("Binary         : {}", bin.map(|p| p.display().to_string()).unwrap_or_else(|| "not installed".into()))),
                 Line::from(format!("Config         : {}", rustxng_config_path(&s.data_dir).display())),
                 Line::from(format!("Categories     : {}", VALID_CATEGORIES.join(", "))), Line::from(""),

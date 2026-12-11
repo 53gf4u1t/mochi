@@ -53,7 +53,7 @@ pub fn mask_api_key(key: &str) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSettings {
     #[serde(default = "d_prov")] pub provider: String,
-    #[serde(default)] pub openrouter_api_key: Option<String>,
+    #[serde(default)] pub openrouter_api_key: Option<String>, #[serde(default)] pub exa_api_key: Option<String>,
     #[serde(default = "d_orch")] pub orchestrator_model: String, #[serde(default = "d_spec")] pub specifier_model: String,
     #[serde(default = "d_exec")] pub executor_model: String, #[serde(default = "d_decider")] pub decider_model: String,
     #[serde(default)] pub decider_kind: DeciderKind, #[serde(default = "d_research")] pub research_model: String,
@@ -75,7 +75,7 @@ fn d_cb() -> usize { 5 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize 
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
-            provider: d_prov(), openrouter_api_key: None, orchestrator_model: d_orch(), specifier_model: d_spec(),
+            provider: d_prov(), openrouter_api_key: None, exa_api_key: None, orchestrator_model: d_orch(), specifier_model: d_spec(),
             executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision, research_model: d_research(),
             web_search_port: d_ws_port(), web_search_url: None, clone_model: d_clone_model(), clone_adapter: None,
             clone_url: d_clone_url(), embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
@@ -136,8 +136,10 @@ impl UserSettings {
     }
 
     pub fn resolve_api_key(&self) -> Option<String> {
-        self.openrouter_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-            .or_else(|| std::env::var("OPENROUTER_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        self.openrouter_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| std::env::var("OPENROUTER_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+    }
+    pub fn resolve_exa_api_key(&self) -> Option<String> {
+        self.exa_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| std::env::var("EXA_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
     }
 }
 

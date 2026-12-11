@@ -1,28 +1,17 @@
-use crate::bg_worker::build_subjective_judge;
-use crate::cache::SpecCache;
-use crate::cli_stateful::{PendingCliState, SavedEscalation};
-use crate::clone::{CloneJudge, OptiqCloneClient};
-use crate::clone_data::{dataset_breakdown, record_contradiction_resolution};
-use crate::config::{DeciderKind, MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona};
-use crate::embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, default_model_cache_dir};
-use crate::executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome};
-use crate::llm::{LlmClient, OpenRouterClient, ResponseItem, ResponseRequest};
-use crate::probe::{CheckKind, SubjectiveEvaluator};
-use crate::probe_runner::ProbeRunner;
-use crate::rag::RagStore;
-use crate::rust_probe::load_rust_probe;
-use crate::sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover};
-use crate::session::SessionStore;
-use crate::setup::{check_readiness, ensure_clone_runtime_dir};
-use crate::specifier::{Specifier, SpecifierSession};
-use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees};
+use crate::{
+    bg_worker::build_subjective_judge, cache::SpecCache, cli_stateful::{PendingCliState, SavedEscalation},
+    clone::{CloneJudge, OptiqCloneClient}, clone_data::{dataset_breakdown, record_contradiction_resolution},
+    config::{DeciderKind, MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona},
+    embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, default_model_cache_dir},
+    executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome}, llm::{LlmClient, OpenRouterClient, ResponseItem, ResponseRequest},
+    probe::{CheckKind, SubjectiveEvaluator}, probe_runner::ProbeRunner, rag::RagStore, rust_probe::load_rust_probe,
+    sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover}, session::SessionStore,
+    setup::{check_readiness, ensure_clone_runtime_dir}, specifier::{Specifier, SpecifierSession},
+    worktree::{is_git_workspace, run_probes_in_parallel_worktrees},
+};
 use anyhow::{Context, Result};
 use clap::Subcommand;
-use std::fs;
-use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
+use std::{fs, io::{self, IsTerminal, Write}, path::{Path, PathBuf}, process::Command, sync::Arc};
 
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
@@ -36,6 +25,7 @@ pub enum ConfigCommands {
         #[arg(long)] decider_kind: Option<String>,
         #[arg(long)] research_model: Option<String>,
         #[arg(long)] web_search_url: Option<String>,
+        #[arg(long)] exa_api_key: Option<String>,
         #[arg(long)] clone_model: Option<String>,
         #[arg(long)] confidence_threshold: Option<f32>,
         #[arg(long)] context_ratio: Option<f32>,
@@ -84,7 +74,7 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
     match action.unwrap_or(ConfigCommands::Show) {
         ConfigCommands::Path => println!("{}", cfg_path.display()),
         ConfigCommands::Reset => if cfg_path.exists() { fs::remove_file(cfg_path)?; println!("Removed {}", cfg_path.display()); } else { println!("No config file at {}", cfg_path.display()); },
-        ConfigCommands::Set { orchestrator_model, specifier_model, executor_model, decider_model, decider_kind, research_model, web_search_url, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
+        ConfigCommands::Set { orchestrator_model, specifier_model, executor_model, decider_model, decider_kind, research_model, web_search_url, exa_api_key, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
             let mut next = settings.clone();
             for (dst, src) in [
                 (&mut next.orchestrator_model, orchestrator_model), (&mut next.specifier_model, specifier_model),
@@ -92,6 +82,7 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
                 (&mut next.research_model, research_model), (&mut next.clone_model, clone_model),
             ] { if let Some(m) = src { *dst = m; } }
             if let Some(u) = web_search_url { next.web_search_url = (!u.trim().is_empty()).then_some(u); }
+            if let Some(k) = exa_api_key { next.exa_api_key = (!k.trim().is_empty()).then_some(k.trim().to_string()); }
             if let Some(k) = decider_kind {
                 next.decider_kind = match k.to_ascii_lowercase().as_str() {
                     "decision" | "decisions" => DeciderKind::Decision,
@@ -113,7 +104,8 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             let setup_str = if r.is_complete() { "ready".into() } else { format!("incomplete ({})", r.missing_items().join(", ")) };
             let ctx_str = settings.context_limit_override.map(|n| format!("override {n} tok")).unwrap_or_else(|| format!("auto ({:.0}% of OpenRouter model context)", settings.context_budget_ratio * 100.0));
             let masked = settings.resolve_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
-            println!("Config: {} | Data: {} | Setup: {setup_str}\nProvider: {} | Key: {masked}\nOrch: {} | Spec: {} | Exec: {}\nDecider: {} ({:?}) | Research: {} | Web: {}\nClone: {} ({}, tune={}, paused={})\nTurns: spec={} exec={} | Context: {ctx_str} | Dim={} | Conf={:.2}",
+            let exa_m = settings.resolve_exa_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
+            println!("Config: {} | Data: {} | Setup: {setup_str}\nProvider: {} | Key: {masked} | Exa: {exa_m}\nOrch: {} | Spec: {} | Exec: {}\nDecider: {} ({:?}) | Research: {} | Web: {}\nClone: {} ({}, tune={}, paused={})\nTurns: spec={} exec={} | Context: {ctx_str} | Dim={} | Conf={:.2}",
                 cfg_path.display(), data_dir.display(), settings.provider, settings.orchestrator_model, settings.specifier_model, settings.executor_model, settings.decider_model, settings.decider_kind, settings.research_model, settings.web_search_url.as_deref().unwrap_or("managed RustXNG"), settings.clone_model, settings.clone_url, settings.clone_tune.preset.label(), settings.clone_tune.paused, settings.max_specifier_turns, settings.max_executor_turns, settings.embed_dim, settings.confidence_threshold);
         }
     }

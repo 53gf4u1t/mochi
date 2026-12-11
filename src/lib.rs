@@ -9,6 +9,7 @@ pub mod clone_data;
 pub mod clone_trainer;
 pub mod config;
 pub mod embedder;
+pub mod exa;
 pub mod executor;
 pub mod ext_cli;
 pub mod ext_router;

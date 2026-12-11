@@ -1,18 +1,12 @@
-use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
-use crate::openai_types::ToolDefinition;
-use crate::prompts::extract_json_value;
-use crate::web_fetch::WebFetcher;
-use crate::web_search::{RustXngClient, VALID_CATEGORIES};
+use crate::{
+    exa::EXA_CATEGORIES, llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice},
+    openai_types::ToolDefinition, prompts::extract_json_value, web_fetch::WebFetcher,
+    web_search::{RustXngClient, VALID_CATEGORIES},
+};
 use anyhow::{Result, anyhow};
 use serde_json::json;
-use std::collections::{HashMap, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::{Mutex, Semaphore, mpsc};
-use tokio::task::JoinHandle;
+use std::{collections::{HashMap, VecDeque}, fs::{self, OpenOptions}, io::Write, path::PathBuf, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
+use tokio::{sync::{Mutex, Semaphore, mpsc}, task::JoinHandle};
 
 const MAX_CONCURRENT_WORKERS: usize = 6;
 const MAX_WORKER_STEPS: usize = 6;
@@ -187,7 +181,9 @@ async fn run_worker_tool(tk: &WebToolkit, name: &str, args: &str) -> String {
         "web_search" => {
             let q = v.get("query").and_then(|x| x.as_str()).unwrap_or("");
             let cat = v.get("category").and_then(|x| x.as_str());
-            match tk.search.search(q, cat, 8).await { Ok(r) => r.format_compact(), Err(e) => format!("web_search error: {e}") }
+            let fresh = v.get("fresh").and_then(|x| x.as_bool()).unwrap_or(false);
+            let exa_cat = v.get("exa_category").and_then(|x| x.as_str());
+            match tk.search.search_with_options(q, cat, 8, fresh, exa_cat).await { Ok(r) => r.format_compact(), Err(e) => format!("web_search error: {e}") }
         }
         "web_fetch" => {
             let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
@@ -206,8 +202,13 @@ fn spill_history_to_disk(dir: &PathBuf, rid: &str, items: &[ResponseItem]) -> Re
 
 pub fn worker_web_tools() -> Vec<ToolDefinition> {
     vec![
-        ToolDefinition::function("web_search", "Search local RustXNG metasearch engine (3s per-engine timeout, session-cached). Returns top 5-8 titles, URLs, snippets.", json!({
-            "type": "object", "properties": { "query": { "type": "string" }, "category": { "type": "string", "enum": VALID_CATEGORIES } }, "required": ["query"], "additionalProperties": false
+        ToolDefinition::function("web_search", "Search RustXNG + Exa `lite` (default, fast & cheap; returns <=8 results with highlights). Pass `fresh: true` ONLY when live crawl (`maxAgeHours=0`, Exa `auto`) is required (breaking news, live pricing, newly filed issues). Optional `exa_category` filters Exa's neural index.", json!({
+            "type": "object", "properties": {
+                "query": { "type": "string" },
+                "category": { "type": "string", "enum": VALID_CATEGORIES },
+                "fresh": { "type": "boolean", "description": "Default false (Exa lite + RustXNG). Set true only when live crawl / maxAgeHours=0 matters." },
+                "exa_category": { "type": "string", "enum": EXA_CATEGORIES }
+            }, "required": ["query"], "additionalProperties": false
         })),
         ToolDefinition::function("web_fetch", "Fetch a URL locally, strip boilerplate with Readability, and return clean Markdown capped at ~10,000 chars.", json!({
             "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"], "additionalProperties": false
