@@ -91,11 +91,12 @@ mochi chat attach ./mockup.png
 mochi chat allow /path/to/shared-docs --project
 mochi chat delete "Auth v2"
 
-# Manage & train your User Clone (uses bundled <app_data>/resources/clone/)
+# Manage, serve (MLX / CUDA / llama-server), & train your User Clone
 mochi clone status
 mochi clone dataset
 mochi clone train --dry-run
-mochi clone serve
+mochi clone serve [--daemon] [--backend auto|mlx|cuda|llamacpp]
+mochi clone stop
 
 # Drive any workflow statefully from CLI (full TUI parity, JSON-ready)
 mochi ask "Build a clean CLI habit tracker" [--wait] [--json]
@@ -135,8 +136,7 @@ Items planned for later (contributions welcome):
 - [ ] **Additional TUI Themes:** Add more built-in color theme presets (e.g., Catppuccin Latte/Macchiato, Tokyo Night, Gruvbox, Rose Pine, Nord) on top of the customizable theme engine (Catppuccin Mocha default).
 - [ ] **Prebuilt Releases & `mochi update`:** Add GitHub Actions release builds (macOS arm64/x86_64, Linux) so `install.sh` can fetch prebuilt binaries instead of compiling from source, and implement version checking + self-updating in `mochi update`.
 - [x] **Polish Setup Wizard:** Interactive 5-step timeline wizard (`mochi setup` & `/` Command Palette) with banner, live searchable OpenRouter model picker, Clone fine-tuning preset selector, Decider mode toggle (`Decision API` / `LLM`), and animated runtime verification.
-- [ ] **Add Additional LLM Providers:** Support additional LLM providers (Anthropic, OpenAI, local OpenAI-compatible/Ollama endpoints) alongside OpenRouter.
-- [ ] **Cross-Platform Local Clone Runtime:** Add non-Apple-Silicon Clone serving/fine-tuning backends (e.g., CUDA / `llama.cpp`) alongside the Apple Silicon MLX (`mlx-optiq` / `mlx-tune`) runtime, plus optional managed background daemon lifecycle.
+- [x] **Cross-Platform Local Clone Runtime:** Auto-detects Apple Silicon MLX (`mlx-optiq` / `mlx-tune`), NVIDIA CUDA (`llama-server -ngl 99` / CUDA 4-bit NF4 `bitsandbytes` + `peft` QLoRA), and `llama-server` GGUF inference for CPU/Vulkan/ROCm (no slow CPU PyTorch training — CPU-only machines continue learning via RAG), with managed background daemon lifecycle (`mochi clone serve --daemon`, `mochi clone stop`, `mochi clone status`).
 - [x] **Auto-Archive Cold Conversations (`.tar.zst`):** On startup and periodically in the background, compress conversation folders untouched for >7 days into verified high-ratio `.tar.zst` archives (`zstd` level 19 with ~1 GB/s instant decompression), and transparently decompress on demand when resumed/switched.
 - [x] **Read-Only Factual Q&A Subagent for Orchestrator (`ask_project_fact`):** Strictly read-only native Rust subagent (`list_files`, `search_text`, `read_file_slice`, plus async `WebResearchAgent` & read-only MCP/Skills) invoked by Orchestrator for multi-turn back-and-forth jargon stripping so implementation answers reach the user in plain human language.
 - [ ] **MCP OAuth 2.0 (`rmcp` `auth` feature):** Enable browser-based OAuth 2.0 / PKCE authorization and token refresh for authenticated remote Streamable HTTP MCP servers via `rmcp`'s `auth` feature.
