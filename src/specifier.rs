@@ -101,7 +101,7 @@ impl SpecifierSession {
         if let Some(count) = compacted { on_event(SpecifierEvent::Compacted { count }); }
         self.meter.context_tokens = self.transcript.estimated_tokens();
         on_event(SpecifierEvent::TurnStarted { turn: step, meter: self.meter.format() });
-        let reply = self.llm.respond(ResponseRequest::new(&self.config.specifier_model, self.transcript.input_items()).with_instructions(instructions).with_tools(tools, ToolChoice::Required).with_max_output_tokens(4096).with_session_id(sid)).await?;
+        let reply = self.llm.respond(ResponseRequest::new(&self.config.specifier_model, self.transcript.input_items()).with_instructions(instructions).with_tools(tools, ToolChoice::Required).with_max_output_tokens(8192).with_session_id(sid)).await?;
         self.meter.add_cost(reply.cost_usd); self.meter.add_cached_tokens(reply.cached_tokens);
         let (out_items, calls) = normalize_tool_calls(&reply, "spec", step);
         self.transcript.extend(out_items)?; Ok(calls)

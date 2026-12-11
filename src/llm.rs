@@ -35,7 +35,8 @@ pub struct OpenRouterClient {
 impl OpenRouterClient {
     pub fn new(api_key: impl Into<String>) -> Self { Self::with_endpoint(api_key, DEFAULT_OPENROUTER_URL) }
     pub fn with_endpoint(api_key: impl Into<String>, endpoint: impl Into<String>) -> Self {
-        Self { http: Client::new(), api_key: api_key.into(), endpoint: endpoint.into(), caps_cache: OnceCell::new(), cache_ctrl_unsupported: Mutex::new(HashSet::new()) }
+        let http = Client::builder().timeout(std::time::Duration::from_secs(120)).build().unwrap_or_default();
+        Self { http, api_key: api_key.into(), endpoint: endpoint.into(), caps_cache: OnceCell::new(), cache_ctrl_unsupported: Mutex::new(HashSet::new()) }
     }
     fn models_endpoint(&self) -> String {
         for suffix in ["/responses", "/chat/completions"] { if let Some(p) = self.endpoint.strip_suffix(suffix) { return format!("{p}/models"); } }

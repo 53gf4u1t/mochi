@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 from pathlib import Path
 from typing import Dict, List
 
@@ -69,12 +70,19 @@ class MochiOpenBenchAgent(BaseCodeAgent):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            start_new_session=True,
         )
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self.get_timeout_seconds())
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
             return json.dumps({"outcome": "timeout", "error": f"exceeded {self.get_timeout_seconds()}s"})
 
         out_text = stdout.decode("utf-8", "replace")

@@ -94,10 +94,27 @@ impl<'a> FreehandDriver<'a> {
     }
 }
 
-/// Extracts native OpenAI Responses `function_call` items, with a clean fallback for text-JSON models.
+fn sanitize_tool_args(raw: &str) -> String {
+    if serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|v| v.is_object()) {
+        raw.to_string()
+    } else {
+        r#"{"_truncated_invalid_json":true}"#.into()
+    }
+}
+
+/// Extracts native OpenAI Responses `function_call` items (sanitizing truncated JSON so transcripts
+/// never poison subsequent OpenRouter requests with HTTP 400), with a clean text-JSON fallback.
 pub fn normalize_tool_calls(reply: &ModelResponse, prefix: &str, step: usize) -> (Vec<ResponseItem>, Vec<(String, String, String)>) {
-    let calls: Vec<_> = reply.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
-    if !calls.is_empty() { return (reply.output.clone(), calls); }
+    let calls: Vec<_> = reply.function_calls().into_iter()
+        .map(|(c, n, a)| (c.to_string(), n.to_string(), sanitize_tool_args(a))).collect();
+    if !calls.is_empty() {
+        let sanitized: Vec<ResponseItem> = reply.output.iter().cloned().map(|it| match it {
+            ResponseItem::FunctionCall { call_id, name, arguments } =>
+                ResponseItem::FunctionCall { call_id, name, arguments: sanitize_tool_args(&arguments) },
+            other => other,
+        }).collect();
+        return (sanitized, calls);
+    }
     let text = reply.output_text();
     if let Ok(val) = extract_json_value(&text) && let Some(act) = val.get("action").and_then(|v| v.as_str()) {
         let (cid, args) = (format!("{prefix}_{step}"), val.to_string());
