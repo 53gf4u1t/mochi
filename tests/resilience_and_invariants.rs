@@ -539,3 +539,147 @@ fn cross_platform_clone_runtime_backends_daemon_lifecycle_and_no_cpu_training() 
     assert!(v_unsup["reason"].as_str().unwrap().contains("RAG"));
     Ok(())
 }
+
+#[tokio::test]
+async fn multimodal_media_dedup_vl_embedder_ragd_rpc_unified_judge_and_qlora_vision_jsonl() -> Result<()> {
+    use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision};
+    use mochi::clone_data::record_escalation_verdict_with_media;
+    use mochi::media::{encode_base64, ingest_image_ref, ingest_images_from_json, media_dir, resolve_media_to_base64, store_image_bytes};
+    use mochi::rag::RagStore;
+    use mochi::ragd::{SharedEmbedder, serve_embedder_on_socket};
+    use mochi::vl_embedder::{QWEN3_VL_GGUF_FILE, QWEN3_VL_MMPROJ_FILE, Qwen3VlEmbedder};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::Path;
+    use std::process::Command;
+
+    let tmp = tempdir()?;
+    let data_dir = tmp.path();
+
+    // 1) Content-addressed BLAKE3 media deduplication: pasting same image 3 ways stores EXACTLY 1 file!
+    let png_bytes = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let jpg_bytes = [0xFFu8, 0xD8, 0xFF, 0xE0, 9, 8, 7];
+    let raw_file = tmp.path().join("shot.png");
+    fs::write(&raw_file, png_bytes)?;
+    let data_url = format!("data:image/png;base64,{}", encode_base64(&png_bytes));
+    let k1 = store_image_bytes(data_dir, &png_bytes, Some("png"))?;
+    let k2 = ingest_image_ref(data_dir, raw_file.to_str().unwrap()).unwrap();
+    let k3 = ingest_image_ref(data_dir, &data_url).unwrap();
+    assert_eq!(k1, k2);
+    assert_eq!(k2, k3);
+    assert!(k1.starts_with("media/") && k1.ends_with(".png"));
+    let k_jpg = store_image_bytes(data_dir, &jpg_bytes, Some("png"))?; // magic bytes override wrong hint
+    assert!(k_jpg.ends_with(".jpg"));
+    assert_eq!(fs::read_dir(media_dir(data_dir))?.count(), 2, "must deduplicate identical images into 1 file");
+
+    let nested = serde_json::json!({"a": raw_file.display().to_string(), "b": [data_url, k1.clone()]});
+    assert_eq!(ingest_images_from_json(data_dir, &nested), vec![k1.clone()]);
+
+    // 2) Qwen3-VL-Embedding-2B RAM-optimized llama-server args + live HTTP /embedding contract + Matryoshka L2 + cache
+    let args = Qwen3VlEmbedder::build_server_args(Path::new(QWEN3_VL_GGUF_FILE), Path::new(QWEN3_VL_MMPROJ_FILE), 9191);
+    for flag in ["--embedding", "--pooling", "last", "--ctx-size", "2048", "--parallel", "1", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--flash-attn", "on", "--image-max-tokens", "256", "--no-warmup"] {
+        assert!(args.iter().any(|a| a == flag), "missing RAM-opt flag {flag}");
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?.to_string();
+    let seen_bodies: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen_bodies);
+    let srv = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut s, _)) = listener.accept() else { break };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = s.read(&mut chunk) {
+                if n == 0 { break; }
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..idx]);
+                    let cl: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0);
+                    if raw.len() >= idx + 4 + cl {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&raw[idx + 4..idx + 4 + cl]) {
+                            seen_bg.lock().unwrap().push(v);
+                        }
+                        break;
+                    }
+                }
+            }
+            let body = r#"[{"index":0,"embedding":[[3.0,4.0,0.0,0.0,0.0,0.0,0.0,0.0,99.0,99.0]]}]"#;
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let vl = Qwen3VlEmbedder::for_endpoint(&addr, 8);
+    let b64 = resolve_media_to_base64(data_dir, &k1).unwrap();
+    let v1 = vl.embed_multimodal_document("Dark navbar", std::slice::from_ref(&b64))?;
+    let v1_cached = vl.embed_multimodal_document("Dark navbar", std::slice::from_ref(&b64))?; // cache hit!
+    let v2 = vl.embed_multimodal_query("Dark navbar", std::slice::from_ref(&b64))?;
+    let _ = srv.join();
+    assert_eq!(v1, v1_cached);
+    assert_eq!(v1.len(), 8, "Matryoshka truncation to 8 dims");
+    let norm: f32 = v1.iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!((norm - 1.0).abs() < 1e-4, "must L2 normalize after truncation (norm={norm})");
+    assert!((v2[0] - 0.6).abs() < 1e-4 && (v2[1] - 0.8).abs() < 1e-4);
+    {
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "second identical doc call must hit cache");
+        assert!(bodies[0]["content"]["prompt_string"].as_str().unwrap().contains("(__media__)"));
+        assert_eq!(bodies[0]["content"]["multimodal_data"][0], b64);
+    }
+
+    // 3) Multimodal ragd UDS RPC + RagStore media_json round-trip + Unified Judge visual precedent recall
+    struct MmSpyEmbedder(Arc<std::sync::Mutex<usize>>);
+    impl Embedder for MmSpyEmbedder {
+        fn dim(&self) -> usize { 8 }
+        fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> { Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).collect()) }
+        fn embed_multimodal_document(&self, _: &str, imgs: &[String]) -> Result<Vec<f32>> { *self.0.lock().unwrap() += imgs.len(); Ok(vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) }
+        fn embed_multimodal_query(&self, _: &str, imgs: &[String]) -> Result<Vec<f32>> { *self.0.lock().unwrap() += imgs.len(); Ok(vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) }
+    }
+    let img_calls = Arc::new(std::sync::Mutex::new(0usize));
+    let sock = tmp.path().join("ragd_mm.sock");
+    let sock_bg = sock.clone();
+    let calls_bg = Arc::clone(&img_calls);
+    let ragd_t = std::thread::spawn(move || serve_embedder_on_socket(&sock_bg, &MmSpyEmbedder(calls_bg), Duration::from_secs(5)));
+    for _ in 0..40 { if sock.exists() { break; } std::thread::sleep(Duration::from_millis(20)); }
+    let shared_emb = SharedEmbedder::for_socket(sock.clone(), 8);
+    let mut store = RagStore::open_in_memory(8)?;
+    store.add_message_multimodal(&shared_emb, "p", "c", "Hero card layout", "PASS", "Crisp Linear spacing", "judge", std::slice::from_ref(&k1), std::slice::from_ref(&b64))?;
+    let hits = store.search_multimodal(&shared_emb, "Hero card", std::slice::from_ref(&b64), 3)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].example.media_paths, vec![k1.clone()], "media_paths must persist in SQLite media_json");
+    assert!(*img_calls.lock().unwrap() >= 2, "multimodal doc + query must traverse ragd UDS RPC");
+
+    let seen_clone_imgs = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+    struct VisualSpyClone(Arc<std::sync::Mutex<Vec<Vec<String>>>>);
+    #[async_trait::async_trait]
+    impl CloneBackend for VisualSpyClone {
+        async fn predict(&self, _: &str, _: &str) -> Result<String> { Ok("PASS: ok".into()) }
+        async fn predict_multimodal(&self, _: &str, _: &str, imgs: &[String]) -> Result<String> {
+            self.0.lock().unwrap().push(imgs.to_vec());
+            Ok("PASS: matches approved screenshot".into())
+        }
+    }
+    let judge = CloneJudge::new(store, shared_emb, VisualSpyClone(Arc::clone(&seen_clone_imgs)), "Minimal UI", 0.65).with_media_root(data_dir);
+    let out_jpg = serde_json::json!({"screenshot": data_dir.join(&k_jpg).display().to_string()});
+    // Low-stake: unified RAG + visual precedent recall (2 images: precedent PNG + current JPG), never escalates!
+    assert!(matches!(judge.judge("Hero card", "", &out_jpg, false).await?, ConfidenceDecision::LowStakeVerdict { passed: true, .. }));
+    assert!(matches!(judge.judge("Hero card", "", &out_jpg, true).await?, ConfidenceDecision::TrustedVerdict { passed: true, .. }));
+    let calls_imgs = seen_clone_imgs.lock().unwrap();
+    assert_eq!(calls_imgs[0].len(), 2, "low-stake must attach precedent image + deliverable image");
+    assert_eq!(calls_imgs[1].len(), 2, "high-stake must attach precedent image + deliverable image");
+    assert!(SharedEmbedder::shutdown_socket(&sock));
+    let _ = ragd_t.join();
+
+    // 4) QLoRA multimodal JSONL record detected as vision dataset by clone/train_clone.py
+    let jsonl = tmp.path().join("clone_training.jsonl");
+    record_escalation_verdict_with_media(None, &jsonl, "p", "c", "Hero card layout", true, "Crisp spacing", std::slice::from_ref(&k1))?;
+    let line = fs::read_to_string(&jsonl)?;
+    let rec: Value = serde_json::from_str(line.trim())?;
+    let parts = rec["messages"][1]["content"].as_array().expect("multimodal content array");
+    assert_eq!(parts[0]["type"], "image_url");
+    assert_eq!(parts[1]["type"], "text");
+    let py_check = Command::new("python3")
+        .args(["-c", &format!("import sys; sys.path.insert(0, 'clone'); import train_clone; recs = train_clone.load_jsonl_messages(train_clone.Path({:?})); assert train_clone.has_vision_records(recs)", jsonl.to_str().unwrap())])
+        .output()?;
+    assert!(py_check.status.success(), "train_clone.has_vision_records failed: {}", String::from_utf8_lossy(&py_check.stderr));
+    Ok(())
+}

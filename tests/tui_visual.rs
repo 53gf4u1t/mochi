@@ -123,7 +123,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     // Floating Judge Escalation Modal (B2)
     state.apply_update(UiUpdate::EscalationNeeded(PendingEscalation {
         kind: "judge".into(), probe_name: "layout_probe".into(), request_id: "hero".into(),
-        question: "Does the hero card feel airy?".into(), contradiction: "Linear minimalism".into(), cache_key: Some("k1".into()),
+        question: "Does the hero card feel airy?".into(), contradiction: "Linear minimalism".into(), cache_key: Some("k1".into()), media_paths: vec![],
     }));
     term.draw(|f| render_ui(f, &state))?;
     let esc_txt = buffer_text(term.backend().buffer());
@@ -313,7 +313,7 @@ fn export_all_tui_views_for_visual_audit() -> Result<()> {
         kind: "judge".into(), probe_name: "aesthetics_probe".into(), request_id: "hero_spacing".into(),
         question: "Does the daily habit list have clean, airy spacing without feeling cramped?".into(),
         contradiction: "Linear minimalism vs compact 7-day dot strip density".into(),
-        cache_key: Some("blake3:9f4a21".into()),
+        cache_key: Some("blake3:9f4a21".into()), media_paths: vec![],
     }));
     state.esc_verdict = "PASS — spacing looks clean".into();
     state.esc_note = "Row height breathes nicely while keeping 8 habits visible".into();

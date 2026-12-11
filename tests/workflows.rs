@@ -236,7 +236,7 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
     let decider = MockLlmClient::new([ResponseItem::function_call("dv1", "decide_verdict", r#"{"passed":true,"reasoning":"Looks super crisp"}"#)]);
     let (btx, mut brx) = tokio::sync::mpsc::unbounded_channel();
     let shared_rag: SharedRag = Arc::new(Mutex::new(None));
-    let esc = PendingEscalation { kind: "judge".into(), probe_name: "taste_probe".into(), request_id: "hero_vibe".into(), question: esc_q, contradiction: esc_c, cache_key: esc_key };
+    let esc = PendingEscalation { kind: "judge".into(), probe_name: "taste_probe".into(), request_id: "hero_vibe".into(), question: esc_q, contradiction: esc_c, cache_key: esc_key, media_paths: vec![] };
     let msg = resolve_user_escalation(&cfg, &UserSettings::default(), &decider, &shared_rag, "conv-wip-1", &esc, "Looks super crisp, ship it!", "Matches my Linear vibe", Some(&btx)).await;
     assert!(msg.contains("PASS"));
     assert!(matches!(brx.try_recv().unwrap(), BgMsg::ResumeExecutor { probe_name, .. } if probe_name == "taste_probe"));

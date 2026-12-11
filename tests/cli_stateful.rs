@@ -46,7 +46,7 @@ async fn stateful_cli_ask_answer_and_judge_resolve_roundtrip() -> Result<()> {
     st.pending_escalation = Some(SavedEscalation {
         kind: "judge".into(), probe_name: "ui_probe".into(), request_id: "spacing".into(),
         question: "Does the layout breathe nicely?".into(), contradiction: "Linear minimalism".into(),
-        cache_key: Some("blake3:test-key-1".into()),
+        cache_key: Some("blake3:test-key-1".into()), media_paths: vec![],
     });
     st.save(&cfg)?;
 
