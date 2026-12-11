@@ -27,6 +27,8 @@ const ALL_PALETTE: &[PaletteEntry] = &[
     PaletteEntry { id: "view_settings", label: "4 Settings — Theme, Models & PERSONA", badge: "VIEW" },
     PaletteEntry { id: "setup", label: "Setup Wizard — API Key, Models & Runtime", badge: "SETUP" },
     PaletteEntry { id: "persona", label: "Edit PERSONA.md — Standing Preferences", badge: "EDIT" },
+    PaletteEntry { id: "web_search", label: "Web Search — RustXNG & Research Model", badge: "WEB" },
+    PaletteEntry { id: "extensions", label: "Extensions — Plugins, Skills & MCP Servers", badge: "EXT" },
     PaletteEntry { id: "toggle_decider", label: "Toggle Judge Decider (Decision API / LLM)", badge: "CONFIG" },
     PaletteEntry { id: "toggle_pause", label: "Pause / Resume Continuous Clone Trainer", badge: "CLONE" },
     PaletteEntry { id: "preset_feather", label: "Clone Preset: Feather (ultra-light default)", badge: "CLONE" },

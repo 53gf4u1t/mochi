@@ -60,7 +60,7 @@ pub struct AppState {
     pub view: ActiveView, pub chat_focus: ChatFocus, pub theme: Theme,
     pub chat_history: Vec<String>, pub input: String, pub note_input: String, pub option_cursor: usize,
     pub project_label: String, pub conv_label: String, pub settings: UserSettings,
-    pub config_path: PathBuf, pub data_dir: PathBuf, pub persona_path: PathBuf, pub persona_text: String,
+    pub config_path: PathBuf, pub data_dir: PathBuf, pub workspace_dir: PathBuf, pub persona_path: PathBuf, pub persona_text: String,
     pub ledger: LivingLedger, pub probe_badges: BTreeMap<String, String>, pub probes: Vec<ProbeSpec>,
     pub probe_cursor: usize, pub probes_focus_feed: bool,
     pub pending_question: Option<ClarifyingQuestion>, pub pending_escalation: Option<PendingEscalation>,
@@ -69,7 +69,7 @@ pub struct AppState {
     pub executor_feed: Vec<String>, pub meter_line: String, pub busy: bool, pub status_whisper: String,
     pub wizard: SetupWizardState, pub clone_metrics: CloneTuneMetrics, pub loss_history: Vec<f32>,
     pub palette_open: bool, pub palette_query: String, pub palette_cursor: usize,
-    pub settings_section: usize, pub editing_persona: bool, pub help_open: bool,
+    pub settings_section: usize, pub ext_cursor: usize, pub editing_persona: bool, pub help_open: bool,
     pub quit_armed: bool, pub should_quit: bool,
 }
 
@@ -88,6 +88,7 @@ impl AppState {
             chat_history, input: String::new(), note_input: String::new(), option_cursor: 0,
             project_label: config.project_name.clone(), conv_label: format!("{} ({short_id})", config.conversation_title),
             settings: settings.clone(), config_path: config_path.clone(), data_dir: data_dir.clone(),
+            workspace_dir: config.workspace_dir.clone(),
             persona_path: config.persona_path.clone(), persona_text: load_persona(&config.persona_path),
             ledger, probe_badges: BTreeMap::new(), probes: Vec::new(), probe_cursor: 0, probes_focus_feed: false,
             pending_question: None, pending_escalation: None,
@@ -99,7 +100,7 @@ impl AppState {
             wizard: SetupWizardState::from_settings(settings, config_path, data_dir, !readiness.is_complete()),
             clone_metrics: CloneTuneMetrics::new(&settings.clone_tune), loss_history: Vec::new(),
             palette_open: false, palette_query: String::new(), palette_cursor: 0,
-            settings_section: 0, editing_persona: false, help_open: false, quit_armed: false, should_quit: false,
+            settings_section: 0, ext_cursor: 0, editing_persona: false, help_open: false, quit_armed: false, should_quit: false,
         }
     }
 

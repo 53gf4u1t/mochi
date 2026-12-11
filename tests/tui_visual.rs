@@ -76,13 +76,49 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
         assert_eq!(buf[(0, 0)].bg, Color::Rgb(30, 30, 46), "expected Catppuccin Mocha Base bg");
     }
 
-    // Floating `/` Command Palette (C3)
+    // Floating `/` Command Palette (C3) — verify Web Search & Extensions entries exist
     state.view = ActiveView::Chat;
     state.handle_key(KeyCode::Char('/'), KeyModifiers::NONE);
     assert!(state.palette_open);
     term.draw(|f| render_ui(f, &state))?;
-    assert!(buffer_text(term.backend().buffer()).contains("Command Palette"));
+    let pal_txt = buffer_text(term.backend().buffer());
+    assert!(pal_txt.contains("Command Palette"));
+    assert!(pal_txt.contains("Web Search"));
+    assert!(pal_txt.contains("Extensions"));
     state.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // Settings sections 7 (Web Search) & 8 (Extensions with live toggle)
+    state.view = ActiveView::Settings;
+    state.settings_section = 6;
+    term.draw(|f| render_ui(f, &state))?;
+    let web_txt = buffer_text(term.backend().buffer());
+    assert!(web_txt.contains("Web Search (Bundled RustXNG)"));
+    assert!(web_txt.contains("nemotron-3.5-lightning:free"));
+    assert!(web_txt.contains("general, it, science, news"));
+
+    let sk_dir = dir.path().join("data/skills/00-ux-review");
+    fs::create_dir_all(&sk_dir)?;
+    fs::write(sk_dir.join("SKILL.md"), "---\nname: 00-ux-review\ndescription: Clean UX interview checklist\n---\n# UX\n")?;
+    let mut ext_store = mochi::ext_router::ExtensionsStore::default();
+    ext_store.skills.insert("00-ux-review".into(), mochi::ext_router::ExtensionRoute {
+        enabled: true,
+        agents: vec![mochi::ext_router::AgentRole::Orchestrator, mochi::ext_router::AgentRole::Specifier],
+        rationale: "test".into(), locked: false, source: "user".into(),
+    });
+    ext_store.save_to(&mochi::ext_router::ExtensionsStore::path_in(dir.path()))?;
+    state.settings_section = 7;
+    term.draw(|f| render_ui(f, &state))?;
+    let ext_txt = buffer_text(term.backend().buffer());
+    assert!(ext_txt.contains("Extensions — Plugins · Skills · MCP"), "missing header:\n{ext_txt}");
+    assert!(ext_txt.contains("00-ux-review") && ext_txt.contains("[Orch][Spec]"), "missing skill row:\n{ext_txt}");
+    // Toggle skill OFF with Space and verify pill flips to OFF
+    state.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+    term.draw(|f| render_ui(f, &state))?;
+    let ext_off = buffer_text(term.backend().buffer());
+    assert!(ext_off.contains("OFF"), "expected OFF badge after Space toggle:\n{ext_off}");
+    if std::env::var("MOCHI_PRINT_TUI").is_ok() {
+        eprintln!("=== SETTINGS 7: WEB SEARCH ===\n{web_txt}\n=== SETTINGS 8: EXTENSIONS ===\n{ext_txt}");
+    }
 
     // Floating Judge Escalation Modal (B2)
     state.apply_update(UiUpdate::EscalationNeeded(PendingEscalation {
