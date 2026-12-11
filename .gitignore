@@ -18,3 +18,7 @@ clone/outputs/
 graphify-out/
 MochiBlueprint.excalidraw
 MochiBlueprint.png
+benchmarks/.venv/
+benchmarks/uv.lock
+benchmarks/results/*.json
+benchmarks/results/runs/
