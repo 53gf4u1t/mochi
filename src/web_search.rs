@@ -9,7 +9,6 @@ pub const VALID_CATEGORIES: [&str; 10] = [
 ];
 const MAX_CACHE_ENTRIES: usize = 128;
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
-const IDLE_SHUTDOWN: Duration = Duration::from_secs(10 * 60);
 
 pub fn rustxng_bin_path(data_dir: &Path) -> PathBuf { resources_dir(data_dir).join("bin").join(if cfg!(windows) { "rustxng.exe" } else { "rustxng" }) }
 pub fn rustxng_config_path(data_dir: &Path) -> PathBuf { resources_dir(data_dir).join("rustxng").join("settings.toml") }
@@ -96,7 +95,7 @@ impl<K: PartialEq, V: Clone> BoundedLru<K, V> {
     pub fn is_empty(&self) -> bool { self.items.is_empty() }
 }
 
-struct DaemonState { child: Option<Child>, last_used: Instant }
+struct DaemonState { child: Option<Child> }
 
 /// Managed RustXNG metasearch client with lazy spawn, 10m idle sleep, token-bucket limiter & bounded LRU cache.
 pub struct RustXngClient {
@@ -112,7 +111,7 @@ impl RustXngClient {
         let exa_api_key = UserSettings::load_from(UserSettings::config_file_path()).ok().and_then(|s| s.resolve_exa_api_key());
         Self {
             data_dir, port, external_url: external_url.filter(|u| !u.trim().is_empty()), exa_api_key, exa_url: EXA_SEARCH_URL.into(), http,
-            daemon: tokio::sync::Mutex::new(DaemonState { child: None, last_used: Instant::now() }),
+            daemon: tokio::sync::Mutex::new(DaemonState { child: None }),
             cache: Mutex::new(BoundedLru::new(MAX_CACHE_ENTRIES, CACHE_TTL)),
             inflight: Arc::new(Semaphore::new(2)), next_slot: tokio::sync::Mutex::new(Instant::now()),
             cache_hits: Default::default(), total_queries: Default::default(),
@@ -133,17 +132,9 @@ impl RustXngClient {
         (self.total_queries.load(std::sync::atomic::Ordering::Relaxed), self.cache_hits.load(std::sync::atomic::Ordering::Relaxed), len)
     }
 
-    pub async fn shutdown_if_idle(&self) {
-        let mut st = self.daemon.lock().await;
-        if st.child.is_some() && st.last_used.elapsed() >= IDLE_SHUTDOWN && let Some(mut c) = st.child.take() {
-            let _ = c.kill().await;
-        }
-    }
-
     async fn ensure_daemon(&self) -> Result<()> {
         if self.external_url.is_some() { return Ok(()); }
         let mut st = self.daemon.lock().await;
-        st.last_used = Instant::now();
         if let Some(child) = &mut st.child && child.try_wait()?.is_none() { return Ok(()); }
         let addr = format!("127.0.0.1:{}", self.port);
         // Reuse an already-running local Mochi RustXNG daemon if another mochi instance started it.

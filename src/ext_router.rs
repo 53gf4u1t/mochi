@@ -79,7 +79,6 @@ pub struct ExtensionsStore {
 }
 
 impl ExtensionsStore {
-    pub fn default_path() -> PathBuf { UserSettings::config_dir().join("extensions.json") }
     pub fn path_in(config_dir: &Path) -> PathBuf { config_dir.join("extensions.json") }
     pub fn load_from(path: &Path) -> Self {
         fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
