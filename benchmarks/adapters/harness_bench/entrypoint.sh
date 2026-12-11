@@ -27,7 +27,7 @@ set +e
 mochi --workspace "${HARNESSBENCH_WORKSPACE}" --new run \
   --auto-spec \
   --no-sandbox \
-  --max-turns "${MOCHI_BENCH_MAX_TURNS:-40}" \
+  --max-turns "${MOCHI_BENCH_MAX_TURNS:-512}" \
   --metrics-out "${HARNESSBENCH_TRACE}/session-summary.json" \
   "${model_flag[@]}" \
   --task "${prompt}" \

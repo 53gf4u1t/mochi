@@ -94,7 +94,8 @@ impl<'a> ExecutorLoop<'a> {
             else { format!("{initial_prompt}\nWorkspace: {}{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format()) };
         transcript.push(ResponseItem::user(kickoff))?;
 
-        for turn in 1..=self.config.max_executor_turns {
+        let max_turns = if self.config.max_executor_turns == 0 { usize::MAX } else { self.config.max_executor_turns };
+        for turn in 1..=max_turns {
             if let Some(w) = &mut self.web { for n in w.drain_completed() { transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?; } }
             meter.turn = turn;
             let (pruned, compacted) = drv.maybe_gc_or_compact(&mut transcript, &meter)?;

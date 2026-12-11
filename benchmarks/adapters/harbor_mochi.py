@@ -84,7 +84,7 @@ class MochiHarborAgent(BaseInstalledAgent):
         context: AgentContext,
     ) -> None:
         model = normalize_openrouter_model(getattr(self, "model_name", None))
-        max_turns = int(os.environ.get("MOCHI_BENCH_MAX_TURNS", "40"))
+        max_turns = int(os.environ.get("MOCHI_BENCH_MAX_TURNS", "512"))
         api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
         if not api_key:
             raise ValueError("OPENROUTER_API_KEY must be set in the environment for MochiHarborAgent")

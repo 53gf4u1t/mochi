@@ -62,7 +62,7 @@ impl SpecifierSession {
             let _ = store.register_subconversation(pid, cid, "specifier", "specifier", "subconversations/specifier.jsonl");
         }
         let init_limit = config.effective_context_budget(None);
-        let mut meter = ResourceMeter::new(config.max_specifier_turns.max(1), init_limit);
+        let mut meter = ResourceMeter::new(config.max_specifier_turns, init_limit);
         meter.context_tokens = transcript.estimated_tokens();
         let policy = SandboxPolicy::from_config(&config).with_readonly_paths(readonly_adapter_paths(&config.workspace_dir));
         let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
@@ -89,7 +89,7 @@ impl SpecifierSession {
         let mut drv = FreehandDriver::new(ws, self.config.max_timeout_sec, self.context_limit, self.compaction_ratio, self.policy.clone(), self.approver.clone(), None);
         drv.resolve_dynamic_context(&self.config, self.llm.as_ref(), &self.config.specifier_model, self.custom_compaction, &mut self.meter).await;
         self.context_limit = drv.context_limit;
-        self.meter.max_turns = self.config.max_specifier_turns.max(1);
+        self.meter.max_turns = self.config.max_specifier_turns;
         drv
     }
 
@@ -130,7 +130,7 @@ impl SpecifierSession {
         let ws = self.config.workspace_dir.clone();
         let drv = self.prepare_driver(&ws).await;
         let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), specifier_tools()).await;
-        let (sid, inv, max_steps) = (self.session_id(), format_probe_inventory(&self.config.probes_dir()), self.meter.max_turns);
+        let (sid, inv, max_steps) = (self.session_id(), format_probe_inventory(&self.config.probes_dir()), if self.meter.max_turns == 0 { usize::MAX } else { self.meter.max_turns });
         self.meter.context_tokens = self.transcript.estimated_tokens();
         self.transcript.push(ResponseItem::user(format!("{turn_summary}\n{inv}\n{}", self.meter.format())))?;
         let (mut final_summary, mut cached_probes) = (String::new(), None);
@@ -175,7 +175,7 @@ impl SpecifierSession {
         let ws = self.config.workspace_dir.clone();
         let drv = self.prepare_driver(&ws).await;
         let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), specifier_adjudicate_tools()).await;
-        let (sid, max_steps) = (self.session_id(), self.meter.max_turns);
+        let (sid, max_steps) = (self.session_id(), if self.meter.max_turns == 0 { usize::MAX } else { self.meter.max_turns });
         self.meter.context_tokens = self.transcript.estimated_tokens();
         self.transcript.push(ResponseItem::user(format!("{}\n{}", specifier_adjudicate_prompt(appeal, &self.config.probes_dir().display().to_string()), self.meter.format())))?;
         let mut noop = |_: SpecifierEvent| {};

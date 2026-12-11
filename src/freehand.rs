@@ -65,7 +65,7 @@ impl<'a> FreehandDriver<'a> {
         meter: &ResourceMeter,
     ) -> Result<(Option<SelfPruneStats>, Option<usize>)> {
         let force = transcript.should_compact(self.context_limit, self.compaction_ratio);
-        let rem = meter.max_turns.saturating_sub(meter.turn);
+        let rem = meter.remaining_turns();
         let pruned = transcript.collect_marked_if_optimal(self.cache_read_ratio, rem, force)?;
         let compacted = if transcript.should_compact(self.context_limit, self.compaction_ratio)
             && transcript.emergency_compact(self.context_limit, self.compaction_ratio)?

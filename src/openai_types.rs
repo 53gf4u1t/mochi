@@ -190,11 +190,15 @@ impl ResourceMeter {
     }
     pub fn add_cost(&mut self, delta: f64) { self.cost_usd += delta; }
     pub fn add_cached_tokens(&mut self, delta: u32) { self.cached_tokens += u64::from(delta); }
+    pub fn remaining_turns(&self) -> usize {
+        if self.max_turns == 0 { 64 } else { self.max_turns.saturating_sub(self.turn) }
+    }
     pub fn format(&self) -> String {
         let elapsed = self.started_at.elapsed().as_secs();
         let time_str = if elapsed >= 60 { format!("{}m {:02}s", elapsed / 60, elapsed % 60) } else { format!("{elapsed}s") };
-        format!("[Turn {}/{} | Context {}/{} | Cost ${:.4} | Time {}]",
-            self.turn, self.max_turns, fmt_commas(self.context_tokens), fmt_commas(self.context_limit), self.cost_usd, time_str)
+        let turn_str = if self.max_turns == 0 { format!("Turn {}", self.turn) } else { format!("Turn {}/{}", self.turn, self.max_turns) };
+        format!("[{turn_str} | Context {}/{} | Cost ${:.4} | Time {}]",
+            fmt_commas(self.context_tokens), fmt_commas(self.context_limit), self.cost_usd, time_str)
     }
 }
 

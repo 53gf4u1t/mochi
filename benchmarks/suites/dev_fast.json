@@ -2,7 +2,7 @@
   "suite": "mochi-dev-fast",
   "max_budget_usd": 2.0,
   "default_model": "nvidia/nemotron-3.5-super-vl:free",
-  "max_turns": 20,
+  "max_turns": 512,
   "concurrency": 4,
   "tasks": [
     {

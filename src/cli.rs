@@ -83,8 +83,8 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             if let Some(t) = confidence_threshold { next.confidence_threshold = t; }
             if let Some(r) = context_ratio { next.context_budget_ratio = r.clamp(0.1, 1.0); }
             if let Some(l) = context_limit { next.context_limit_override = (l > 0).then_some(l); }
-            if let Some(t) = max_specifier_turns { next.max_specifier_turns = t.max(1); }
-            if let Some(t) = max_executor_turns { next.max_executor_turns = t.max(1); }
+            if let Some(t) = max_specifier_turns { next.max_specifier_turns = t; }
+            if let Some(t) = max_executor_turns { next.max_executor_turns = t; }
             next.save_to(cfg_path)?;
             println!("Updated {} (Orch={}, Spec={}, Exec={}, Decider={} [{:?}], Clone={})", cfg_path.display(), next.orchestrator_model, next.specifier_model, next.executor_model, next.decider_model, next.decider_kind, next.clone_model);
         }

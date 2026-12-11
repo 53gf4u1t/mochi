@@ -21,10 +21,11 @@ except ImportError:
 class MochiOpenBenchAgent(BaseCodeAgent):
     """Drives local `mochi run --auto-spec` inside OpenBench task workspaces."""
 
-    def __init__(self, binary: str | None = None, max_turns: int = 25) -> None:
+    def __init__(self, binary: str | None = None, max_turns: int = 512, timeout_sec: int | None = None) -> None:
         super().__init__("mochi")
         self.binary = binary or shutil.which("mochi") or str(Path("target/release/mochi").resolve())
         self.max_turns = max_turns
+        self.timeout_sec = timeout_sec
 
     def get_default_model(self) -> str:
         return os.environ.get("MOCHI_DEV_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
@@ -33,7 +34,9 @@ class MochiOpenBenchAgent(BaseCodeAgent):
         return "Mochi Rust spec-driven harness (Specifier + Rust Probes + Executor + KV-cache GC)"
 
     def get_timeout_seconds(self) -> int:
-        return int(os.environ.get("MOCHI_BENCH_TIMEOUT_SEC", "300"))
+        if self.timeout_sec is not None:
+            return self.timeout_sec
+        return int(os.environ.get("MOCHI_BENCH_TIMEOUT_SEC", "0"))
 
     def get_env_requirements(self) -> List[str]:
         return ["OPENROUTER_API_KEY"]
@@ -75,8 +78,10 @@ class MochiOpenBenchAgent(BaseCodeAgent):
             env=env,
             start_new_session=True,
         )
+        timeout = self.get_timeout_seconds()
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self.get_timeout_seconds())
+            coro = proc.communicate()
+            stdout, stderr = await (asyncio.wait_for(coro, timeout=timeout) if timeout > 0 else coro)
         except asyncio.TimeoutError:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -86,7 +91,7 @@ class MochiOpenBenchAgent(BaseCodeAgent):
                 await asyncio.wait_for(proc.wait(), timeout=5)
             except asyncio.TimeoutError:
                 pass
-            return json.dumps({"outcome": "timeout", "error": f"exceeded {self.get_timeout_seconds()}s"})
+            return json.dumps({"outcome": "timeout", "error": f"exceeded {timeout}s"})
 
         out_text = stdout.decode("utf-8", "replace")
         err_text = stderr.decode("utf-8", "replace")
