@@ -99,12 +99,16 @@ enum Commands {
     Probe { #[arg(long)] spec: PathBuf },
     /// Manage the global USearch LSM-HNSW + FTS5 + SQLite WAL RAG memory store
     Rag { #[command(subcommand)] action: RagCommands },
-    /// Run headless Specifier/Executor loop on a task
+    /// Run headless Specifier/Executor loop on a task (also used by benchmarks)
     Run {
         #[arg(long)] task: String,
         #[arg(long)] spec: Vec<PathBuf>,
         #[arg(long)] parallel: bool,
+        #[arg(long)] auto_spec: bool,
         #[arg(long)] max_turns: Option<usize>,
+        #[arg(long)] model: Option<String>,
+        #[arg(long)] no_sandbox: bool,
+        #[arg(long)] metrics_out: Option<PathBuf>,
     },
     /// Send 1 small connectivity ping each to configured Orchestrator and Executor models
     Smoke,
@@ -152,10 +156,12 @@ async fn main() -> Result<()> {
         Commands::Uninstall { yes, all, delete_models, delete_data } => run_uninstall_cmd(yes, all, delete_models, delete_data),
         Commands::Probe { spec } => run_probe_cmd(&attach(cfg)?, &settings, &spec).await,
         Commands::Rag { action } => run_rag_cmd(&cfg, &settings, action),
-        Commands::Run { task, spec, parallel, max_turns } => {
+        Commands::Run { task, spec, parallel, auto_spec, max_turns, model, no_sandbox, metrics_out } => {
             let mut c = attach(cfg)?;
-            if let Some(t) = max_turns { c.max_executor_turns = t.max(1); }
-            run_headless_cmd(&c, &settings, &task, &spec, parallel).await
+            if let Some(t) = max_turns { c.max_executor_turns = t.max(1); c.max_specifier_turns = t.max(1); }
+            if let Some(m) = model { c.orchestrator_model = m.clone(); c.specifier_model = m.clone(); c.executor_model = m; }
+            if no_sandbox { c.sandbox_enabled = false; }
+            run_headless_cmd(&c, &settings, &task, &spec, parallel, auto_spec, metrics_out.as_deref()).await
         }
         Commands::Smoke => run_smoke_cmd(&cfg, &settings).await,
         Commands::Skill { args } => run_skill_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await,

@@ -1,5 +1,5 @@
 use crate::{
-    bg_worker::build_subjective_judge, cache::SpecCache, cli_stateful::{PendingCliState, SavedEscalation},
+    bench_metrics::{BenchMetrics, CountingLlmClient}, bg_worker::build_subjective_judge, cache::SpecCache, cli_stateful::{PendingCliState, SavedEscalation},
     clone::{CloneJudge, OptiqCloneClient}, clone_data::{dataset_breakdown, record_contradiction_resolution},
     config::{DeciderKind, MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona},
     embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, default_model_cache_dir},
@@ -187,10 +187,12 @@ pub fn run_rag_cmd(cfg: &MochiConfig, settings: &UserSettings, action: RagComman
     Ok(())
 }
 
-pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: &str, specs_in: &[PathBuf], parallel: bool) -> Result<()> {
+pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: &str, specs_in: &[PathBuf], parallel: bool, auto_spec: bool, metrics_out: Option<&Path>) -> Result<()> {
+    let started = std::time::Instant::now();
     let api_key = settings.resolve_api_key().context("No OpenRouter API key found. Run `mochi setup` or export OPENROUTER_API_KEY.")?;
-    let llm: Arc<dyn LlmClient> = Arc::new(OpenRouterClient::new(api_key));
-    let approver: Arc<dyn PermissionApprover> = if io::stdin().is_terminal() {
+    let counter = Arc::new(CountingLlmClient::new(Arc::new(OpenRouterClient::with_endpoint(api_key, &cfg.openrouter_url))));
+    let llm: Arc<dyn LlmClient> = counter.clone();
+    let approver: Arc<dyn PermissionApprover> = if !auto_spec && io::stdin().is_terminal() {
         Arc::new(TerminalApprover { store: SessionStore::from_project_data_dir(&cfg.project_data_dir), project_id: cfg.project_id.clone(), conversation_id: cfg.conversation_id.clone() })
     } else { Arc::new(DenyAllApprover) };
     let spec_sess = Arc::new(tokio::sync::Mutex::new(SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(Arc::clone(&approver))));
@@ -201,31 +203,38 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
         specs_in.iter().map(|p| load_rust_probe(p, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins")).map(|s| (Some(p.clone()), s))).collect::<Result<Vec<_>>>()?
     };
     let probes_only: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
-
+    let probes_total = probes_only.len();
     let judge = build_subjective_judge(cfg, settings, Arc::clone(&llm));
-    if (parallel || loaded.len() > 1) && is_git_workspace(&cfg.workspace_dir) {
+    let (outcome_s, turns, self_prunes, probes_passed) = if (parallel || loaded.len() > 1) && is_git_workspace(&cfg.workspace_dir) {
+        let (mut tot_t, mut tot_p, mut passed) = (0usize, 0usize, 0usize);
         for r in run_probes_in_parallel_worktrees(cfg, Arc::clone(&llm), loaded, judge, specifier, task, 4, Some(Arc::clone(&approver))).await? {
             println!("[worktree {}] branch={} merged={} outcome={:?} conflict={:?}", r.probe_name, r.branch, r.merged, r.outcome, r.merge_conflict);
+            if let ExecutorOutcome::Done { turns, self_prunes, .. } = r.outcome { tot_t += turns; tot_p += self_prunes; if r.merged { passed += 1; } }
         }
-        return Ok(());
-    }
-    let ro: Vec<_> = loaded.iter().filter_map(|(p, _)| p.clone()).collect();
-    let mut executor = ExecutorLoop::new(cfg, llm.as_ref(), probes_only, judge, specifier.as_ref()).with_approver(approver).with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(ro);
-    let conv_id = cfg.conversation_id.as_deref().unwrap_or("default");
-    match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await? {
-        ExecutorOutcome::Done { summary, turns, self_prunes, .. } => println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"),
-        ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, turns, .. } => {
-            let mut st = PendingCliState::load(cfg);
-            st.pending_escalation = Some(SavedEscalation { kind: kind.clone(), probe_name: probe_name.clone(), request_id: request_id.clone(), question: question.clone(), contradiction: contradiction.clone(), cache_key });
-            let _ = st.save(cfg);
-            println!("ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}: {question}\nDetail: {contradiction}\nResolve: mochi resolve \"<verdict>\" --note \"<reasoning>\" --wait");
-            if io::stdin().is_terminal() {
-                print!("Resolution/Verdict + reasoning (Enter to skip): "); io::stdout().flush()?;
-                let mut line = String::new(); io::stdin().read_line(&mut line)?;
-                if !line.trim().is_empty() { record_contradiction_resolution(None, &cfg.training_jsonl_path(), &cfg.project_name, conv_id, &question, &contradiction, line.trim(), line.trim())?; }
+        (if passed == probes_total { "done" } else { "partial" }.into(), tot_t, tot_p, passed)
+    } else {
+        let ro: Vec<_> = loaded.iter().filter_map(|(p, _)| p.clone()).collect();
+        let mut executor = ExecutorLoop::new(cfg, llm.as_ref(), probes_only, judge, specifier.as_ref()).with_approver(approver).with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(ro);
+        let conv_id = cfg.conversation_id.as_deref().unwrap_or("default");
+        match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await? {
+            ExecutorOutcome::Done { summary, turns, self_prunes, .. } => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); ("done".into(), turns, self_prunes, probes_total) }
+            ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, turns, .. } => {
+                let mut st = PendingCliState::load(cfg);
+                st.pending_escalation = Some(SavedEscalation { kind: kind.clone(), probe_name: probe_name.clone(), request_id: request_id.clone(), question: question.clone(), contradiction: contradiction.clone(), cache_key });
+                let _ = st.save(cfg);
+                println!("ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}: {question}\nDetail: {contradiction}");
+                if !auto_spec && io::stdin().is_terminal() {
+                    print!("Resolution/Verdict + reasoning (Enter to skip): "); io::stdout().flush()?;
+                    let mut line = String::new(); io::stdin().read_line(&mut line)?;
+                    if !line.trim().is_empty() { record_contradiction_resolution(None, &cfg.training_jsonl_path(), &cfg.project_name, conv_id, &question, &contradiction, line.trim(), line.trim())?; }
+                }
+                ("escalated".into(), turns, 0, 0)
             }
+            ExecutorOutcome::MaxTurnsReached { turns } => { println!("Stopped at max_turns={turns}"); ("max_turns".into(), turns, 0, 0) }
         }
-        ExecutorOutcome::MaxTurnsReached { turns } => println!("Stopped at max_turns={turns}"),
+    };
+    if let Some(out_path) = metrics_out {
+        BenchMetrics::build(outcome_s, cfg.executor_model.clone(), turns, self_prunes, probes_total, probes_passed, &counter.snapshot(), started, &cfg.conversation_dir).write_json(out_path)?;
     }
     Ok(())
 }
@@ -234,8 +243,7 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
     let Some(api_key) = settings.resolve_api_key() else { println!("No OpenRouter API key configured; skipping live smoke call."); return Ok(()); };
     let client = OpenRouterClient::with_endpoint(api_key, &cfg.openrouter_url);
     for (role, model) in [("Orchestrator/Specifier", cfg.orchestrator_model.as_str()), ("Executor", cfg.executor_model.as_str())] {
-        let input = [ResponseItem::user("Reply with OK")];
-        let resp = client.respond(ResponseRequest::new(model, &input).with_max_output_tokens(128)).await?;
+        let resp = client.respond(ResponseRequest::new(model, &[ResponseItem::user("Reply with OK")]).with_max_output_tokens(128)).await?;
         println!("[{role}] model={} tok={}/{} cached={} cost=${:.5} reply={}", resp.model, resp.input_tokens, resp.output_tokens, resp.cached_tokens, resp.cost_usd, resp.output_text().trim());
     }
     Ok(())

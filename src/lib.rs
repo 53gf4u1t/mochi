@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod bench_metrics;
 pub mod bg_worker;
 pub mod cache;
 pub mod circuit;
