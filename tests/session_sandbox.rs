@@ -224,7 +224,7 @@ fn tui_slash_commands_and_permission_modal_state() -> Result<()> {
 
 #[test]
 fn setup_readiness_embedded_clone_and_tui_wizard_auto_open() -> Result<()> {
-    use mochi::embedder::QWEN3_GGUF_FILE;
+    use mochi::embedder_policy::{EmbedderBackend, EmbedderManifest};
     use mochi::setup::{check_readiness, ensure_clone_runtime_dir, models_dir};
 
     let dir = tempdir()?;
@@ -245,10 +245,10 @@ fn setup_readiness_embedded_clone_and_tui_wizard_auto_open() -> Result<()> {
     let cdir = ensure_clone_runtime_dir(&data_dir)?;
     assert!(cdir.join("pyproject.toml").is_file() && cdir.join("serve_clone.py").is_file() && cdir.join("train_clone.py").is_file());
     fs::create_dir_all(cdir.join(".venv"))?;
-    let mdir = models_dir(&data_dir).join("snap");
-    fs::create_dir_all(&mdir)?;
-    fs::write(mdir.join(QWEN3_GGUF_FILE), b"gguf")?;
-    fs::write(mdir.join("tokenizer.json"), b"{}")?;
+    let mdir = models_dir(&data_dir);
+    fs::create_dir_all(mdir.join("nomic"))?;
+    fs::write(mdir.join("nomic/model_quantized.onnx"), b"onnx")?;
+    EmbedderManifest { backend: EmbedderBackend::NomicVlV15, dim: 256 }.save(&mdir)?;
     let rx_bin = mochi::web_search::rustxng_bin_path(&data_dir);
     fs::create_dir_all(rx_bin.parent().unwrap())?;
     fs::write(&rx_bin, b"#!/bin/sh\n")?;

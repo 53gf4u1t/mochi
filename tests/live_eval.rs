@@ -2,7 +2,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision};
 use mochi::config::{DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, MochiConfig, load_persona, save_persona};
-use mochi::embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, default_model_cache_dir};
+use mochi::embedder::{DEFAULT_EMBED_DIM, default_model_cache_dir};
+use mochi::embedder_policy::open_configured_embedder;
 use mochi::executor::{ExecutorEvent, ExecutorLoop};
 use mochi::llm::{LlmClient, OpenRouterClient};
 use mochi::orchestrator::{Orchestrator, UserAnswer};
@@ -73,11 +74,11 @@ fn main() {
         }
     }
     let dir_d = tempdir()?;
-    let embedder = Qwen3Embedder::try_new(default_model_cache_dir(), DEFAULT_EMBED_DIM)?;
+    let embedder = open_configured_embedder(&default_model_cache_dir(), DEFAULT_EMBED_DIM)?;
     let mut store = RagStore::open(dir_d.path().join("rag.db"), embedder.dim())?;
-    store.add_message(&embedder, "global", "default", "Clean minimal layout akin to Linear", "PASS", "Crisp typography", "seed")?;
+    store.add_message(embedder.as_ref(), "global", "default", "Clean minimal layout akin to Linear", "PASS", "Crisp typography", "seed")?;
     store.compact_index()?;
-    let judge = CloneJudge::new(store, embedder, Proxy { llm }, load_persona(&cfg_a.persona_path), 0.65);
+    let judge = CloneJudge::new(store, mochi::ragd::SharedEmbedder::default_shared(DEFAULT_EMBED_DIM), Proxy { llm }, load_persona(&cfg_a.persona_path), 0.65);
     let dec = judge.judge("Minimalist Linear UI", "Habit CLI", &serde_json::json!({"ok": true}), true).await?;
     assert!(matches!(dec, ConfidenceDecision::TrustedVerdict { passed: true, .. }));
     Ok(())

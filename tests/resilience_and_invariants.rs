@@ -683,3 +683,92 @@ async fn multimodal_media_dedup_vl_embedder_ragd_rpc_unified_judge_and_qlora_vis
     assert!(py_check.status.success(), "train_clone.has_vision_records failed: {}", String::from_utf8_lossy(&py_check.stderr));
     Ok(())
 }
+
+#[test]
+fn single_embedder_hardware_mismatch_policy_nomic_fusion_and_rag_reindex() -> Result<()> {
+    use mochi::embedder::fuse_normalized_vectors;
+    use mochi::embedder_policy::{
+        EmbedderBackend, EmbedderManifest, detect_hardware_mismatch_for, is_embedder_installed, wipe_models_dir,
+    };
+    use mochi::media::{resolve_media_to_base64, store_image_bytes};
+    use mochi::rag::RagStore;
+    use mochi::vl_embedder::{QWEN3_VL_GGUF_FILE, QWEN3_VL_MMPROJ_FILE};
+
+    // 1) Hardware mismatch matrix: ALWAYS triggers when mismatched (never suppressed!)
+    let up_ready = detect_hardware_mismatch_for(EmbedderBackend::NomicVlV15, true, true).expect("CPU->GPU must prompt");
+    assert_eq!(up_ready.recommended, EmbedderBackend::Qwen3Vl2b);
+    assert!(up_ready.llama_server_ready);
+    assert!(up_ready.message.contains("Replace with Qwen3-VL-Embedding-2B"));
+
+    let up_no_bin = detect_hardware_mismatch_for(EmbedderBackend::NomicVlV15, true, false).expect("CPU->GPU without llama-server still notifies");
+    assert!(!up_no_bin.llama_server_ready);
+    assert!(up_no_bin.message.contains("llama-server"));
+
+    let down = detect_hardware_mismatch_for(EmbedderBackend::Qwen3Vl2b, false, true).expect("GPU->CPU must prompt");
+    assert_eq!(down.recommended, EmbedderBackend::NomicVlV15);
+    assert!(detect_hardware_mismatch_for(EmbedderBackend::Qwen3Vl2b, true, true).is_none());
+    assert!(detect_hardware_mismatch_for(EmbedderBackend::NomicVlV15, false, false).is_none());
+
+    // 2) Single-embedder manifest + wipe invariant (no two embedders coexist on disk)
+    let tmp = tempdir()?;
+    let mdir = tmp.path().join("models");
+    fs::create_dir_all(mdir.join("nomic"))?;
+    fs::write(mdir.join("nomic/model_quantized.onnx"), b"onnx")?;
+    EmbedderManifest { backend: EmbedderBackend::NomicVlV15, dim: 256 }.save(&mdir)?;
+    assert!(is_embedder_installed(&mdir));
+
+    wipe_models_dir(&mdir)?;
+    assert!(!is_embedder_installed(&mdir), "wiping models dir must remove previous embedder completely");
+    fs::write(mdir.join(QWEN3_VL_GGUF_FILE), b"gguf")?;
+    fs::write(mdir.join(QWEN3_VL_MMPROJ_FILE), b"mmproj")?;
+    EmbedderManifest { backend: EmbedderBackend::Qwen3Vl2b, dim: 256 }.save(&mdir)?;
+    assert!(is_embedder_installed(&mdir));
+    assert!(!mdir.join("nomic").exists(), "old CPU embedder files must be completely gone");
+
+    // 3) Matryoshka truncation + aligned joint text+image fusion yields unit-length vector
+    let fused = fuse_normalized_vectors(&[vec![3.0, 0.0, 0.0, 99.0], vec![0.0, 4.0, 0.0, -99.0]], 3)?;
+    assert_eq!(fused.len(), 3);
+    let norm: f32 = fused.iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!((norm - 1.0).abs() < 1e-5);
+    assert!((fused[0] - fused[1]).abs() < 1e-5, "equal-weight normalized text+image fusion");
+
+    // 4) Switching embedder re-indexes ALL rows (including persisted media screenshots) into the new vector space!
+    struct AxisEmbedder(usize, Arc<std::sync::Mutex<usize>>);
+    impl Embedder for AxisEmbedder {
+        fn dim(&self) -> usize { 8 }
+        fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|_| { let mut v = vec![0.0; 8]; v[self.0] = 1.0; v }).collect())
+        }
+        fn embed_multimodal_document(&self, _: &str, imgs: &[String]) -> Result<Vec<f32>> {
+            *self.1.lock().unwrap() += imgs.len();
+            let mut v = vec![0.0; 8]; v[self.0] = 1.0; Ok(v)
+        }
+        fn embed_multimodal_query(&self, _: &str, imgs: &[String]) -> Result<Vec<f32>> {
+            *self.1.lock().unwrap() += imgs.len();
+            let mut v = vec![0.0; 8]; v[self.0] = 1.0; Ok(v)
+        }
+    }
+    let data_dir = tmp.path().join("data");
+    let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 7, 7];
+    let media_key = store_image_bytes(&data_dir, &png, Some("png"))?;
+    let b64 = resolve_media_to_base64(&data_dir, &media_key).unwrap();
+    let old_emb = AxisEmbedder(0, Arc::new(std::sync::Mutex::new(0)));
+    let new_img_count = Arc::new(std::sync::Mutex::new(0usize));
+    let new_emb = AxisEmbedder(3, Arc::clone(&new_img_count));
+
+    let mut store = RagStore::open(data_dir.join("rag.db"), 8)?;
+    store.add_message_multimodal(&old_emb, "p", "c", "Card layout", "PASS", "Airy", "judge", std::slice::from_ref(&media_key), std::slice::from_ref(&b64))?;
+    store.compact_index()?;
+    // Before re-index: orthogonal new embedder sees ~0 similarity!
+    let before = store.search_multimodal(&new_emb, "unrelated", std::slice::from_ref(&b64), 1)?;
+    assert!(before[0].similarity < 0.05, "old vector space must be orthogonal to new embedder");
+
+    // Re-index with new embedder: MUST re-embed persisted media + text and achieve ~1.0 similarity!
+    let count = store.reindex_all(&new_emb, &data_dir)?;
+    assert_eq!(count, 1);
+    assert!(*new_img_count.lock().unwrap() >= 2, "reindex_all must pass persisted image bytes to new multimodal embedder");
+    let after = store.search_multimodal(&new_emb, "unrelated", std::slice::from_ref(&b64), 1)?;
+    assert!(after[0].similarity > 0.99, "reindexed vector must match new embedder space (got {})", after[0].similarity);
+    assert_eq!(after[0].example.media_paths, vec![media_key]);
+    Ok(())
+}

@@ -2,7 +2,7 @@ mod common;
 
 use anyhow::Result;
 use common::BasisEmbedder;
-use mochi::embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, bytes_to_i8, default_model_cache_dir, i8_to_bytes, l2_normalize, quantize_i8};
+use mochi::embedder::{DEFAULT_EMBED_DIM, Embedder, NomicVlEmbedder, bytes_to_i8, default_model_cache_dir, i8_to_bytes, l2_normalize, quantize_i8};
 use mochi::rag::RagStore;
 use std::collections::HashSet;
 use std::fs;
@@ -135,11 +135,11 @@ fn confidence_deduplicates_identical_precedents() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires local Qwen3-Embedding-0.6B-Q8_0 model"]
-fn test_real_qwen3_usearch_i8_semantic() -> Result<()> {
+#[ignore = "requires local Nomic multimodal ONNX model"]
+fn test_real_nomic_usearch_i8_semantic() -> Result<()> {
     let dir = tempdir()?;
-    let db = dir.path().join("qwen3_usearch.db");
-    let embedder = Qwen3Embedder::try_new(default_model_cache_dir(), DEFAULT_EMBED_DIM)?;
+    let db = dir.path().join("nomic_usearch.db");
+    let embedder = NomicVlEmbedder::try_new(default_model_cache_dir(), DEFAULT_EMBED_DIM)?;
     let (seed_prompt, seed_reason) = ("Clean minimal design akin to Linear, crisp and uncluttered layout", "User prefers Linear minimalism");
     let (near_q, subtle_q, far_q) = ("Minimalist crisp UI inspired by Linear without visual clutter", "Rounded button corner radius 6px", "Kubernetes helm chart ingress TLS certificate rotation");
 
