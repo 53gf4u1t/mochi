@@ -92,6 +92,22 @@ def register_with_openbench() -> None:
     AgentManager._agents["mochi"] = MochiOpenBenchAdapter
 
 
+def ensure_docker_image_built() -> None:
+    """Pre-build & cache OpenBench's `openbench-mochi:<hash>` image without inspect_ai's 240s build timeout."""
+    import subprocess
+    from openbench.agents.docker_manager import DockerManager
+    from openbench.evals.exercism.exercism import TASK_DIR
+
+    DockerManager.generate_eval_files("mochi", TASK_DIR)
+    tag = DockerManager.get_container_tag("mochi")
+    if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode == 0:
+        return
+    print(f"Building & caching OpenBench container image `{tag}` (one-time)...", flush=True)
+    res = subprocess.run(["docker", "build", "-t", tag, str(TASK_DIR)])
+    if res.returncode != 0:
+        raise RuntimeError(f"docker build failed for {tag} (exit {res.returncode})")
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description="Run real OpenBench Exercism eval with Mochi")
     p.add_argument("--model", required=True, help="OpenRouter model slug (e.g. nvidia/nemotron-3.5-super-vl:free)")
@@ -103,6 +119,7 @@ def main() -> int:
     args = p.parse_args()
 
     register_with_openbench()
+    ensure_docker_image_built()
     os.environ["MOCHI_DEV_MODEL"] = args.model.removeprefix("openrouter/").strip()
     os.environ["MOCHI_MAX_TURNS"] = str(args.max_turns)
 
