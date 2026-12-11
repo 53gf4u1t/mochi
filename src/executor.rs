@@ -152,7 +152,7 @@ impl<'a> ExecutorLoop<'a> {
                         Ok((summary, all_ok, esc)) => {
                             last_probes_passed = all_ok;
                             if let Some(e) = esc { on_event(ExecutorEvent::AppealResolved { summary: format!("Judge escalated '{}/{}' to user", e.probe_name, e.request_id) }); transcript.push(ResponseItem::function_call_output(call_id, format!("{summary}\nPaused for user Judge verdict.")))?; return Ok(escalated_outcome(e, turn)); }
-                            summary
+                            if all_ok { format!("{summary}\nAll probes passed — call `done` now.") } else { summary }
                         }
                         Err(e) => { last_probes_passed = false; format!("PROBE ERROR: {e}\nCreate/fix the Adapter and deliverable, then call `run_probes` again.") }
                     },
