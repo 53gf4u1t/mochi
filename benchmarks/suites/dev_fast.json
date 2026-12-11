@@ -8,7 +8,7 @@
     {
       "id": "cli-csv-stats",
       "category": "coding",
-      "prompt": "Create a standalone Python script `csv_stats.py` that reads a CSV file path from argv[1] and prints JSON with row_count, numeric column means (rounded to 2 decimals), and min/max. Handle empty files and malformed numeric cells gracefully without crashing.",
+      "prompt": "Create a standalone Python script `csv_stats.py` that reads a CSV file path from argv[1] and prints a JSON object with top-level `row_count` and one top-level key per numeric column mapped to `{\"mean\": <rounded to 2 decimals>, \"min\": <val>, \"max\": <val>}` (e.g. `{\"row_count\": 3, \"score\": {\"mean\": 15.0, \"min\": 10.0, \"max\": 20.0}}`). Handle empty files and malformed numeric cells gracefully without crashing.",
       "verify_cmd": "python3 -c \"import json, subprocess, tempfile, pathlib; p = pathlib.Path(tempfile.mktemp(suffix='.csv')); p.write_text('name,score\\na,10\\nb,20\\nc,bad\\n'); out = json.loads(subprocess.check_output(['python3','csv_stats.py',str(p)], text=True)); assert out['row_count']==3 and out['score']['mean']==15.0\""
     },
     {
