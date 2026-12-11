@@ -48,6 +48,9 @@ class MochiOpenBenchAgent(BaseCodeAgent):
         state_root = ws / ".mochi_openbench_state"
         metrics_path = state_root / "metrics.json"
         env = dict(os.environ)
+        home_dir = state_root / "home"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        env["HOME"] = str(home_dir)
         env["MOCHI_CONFIG_DIR"] = str(state_root / "cfg")
         env["MOCHI_DATA_DIR"] = str(state_root / "data")
 

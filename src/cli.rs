@@ -76,20 +76,10 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
         ConfigCommands::Reset => if cfg_path.exists() { fs::remove_file(cfg_path)?; println!("Removed {}", cfg_path.display()); } else { println!("No config file at {}", cfg_path.display()); },
         ConfigCommands::Set { orchestrator_model, specifier_model, executor_model, decider_model, decider_kind, research_model, web_search_url, exa_api_key, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
             let mut next = settings.clone();
-            for (dst, src) in [
-                (&mut next.orchestrator_model, orchestrator_model), (&mut next.specifier_model, specifier_model),
-                (&mut next.executor_model, executor_model), (&mut next.decider_model, decider_model),
-                (&mut next.research_model, research_model), (&mut next.clone_model, clone_model),
-            ] { if let Some(m) = src { *dst = m; } }
+            for (dst, src) in [(&mut next.orchestrator_model, orchestrator_model), (&mut next.specifier_model, specifier_model), (&mut next.executor_model, executor_model), (&mut next.decider_model, decider_model), (&mut next.research_model, research_model), (&mut next.clone_model, clone_model)] { if let Some(m) = src { *dst = m; } }
             if let Some(u) = web_search_url { next.web_search_url = (!u.trim().is_empty()).then_some(u); }
             if let Some(k) = exa_api_key { next.exa_api_key = (!k.trim().is_empty()).then_some(k.trim().to_string()); }
-            if let Some(k) = decider_kind {
-                next.decider_kind = match k.to_ascii_lowercase().as_str() {
-                    "decision" | "decisions" => DeciderKind::Decision,
-                    "llm" | "chat" | "responses" => DeciderKind::Llm,
-                    _ => anyhow::bail!("invalid --decider-kind '{k}' (expected 'decision' or 'llm')"),
-                };
-            }
+            if let Some(k) = decider_kind { next.decider_kind = match k.to_ascii_lowercase().as_str() { "decision" | "decisions" => DeciderKind::Decision, "llm" | "chat" | "responses" => DeciderKind::Llm, _ => anyhow::bail!("invalid --decider-kind '{k}' (expected 'decision' or 'llm')") }; }
             if let Some(t) = confidence_threshold { next.confidence_threshold = t; }
             if let Some(r) = context_ratio { next.context_budget_ratio = r.clamp(0.1, 1.0); }
             if let Some(l) = context_limit { next.context_limit_override = (l > 0).then_some(l); }
@@ -197,10 +187,14 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     } else { Arc::new(DenyAllApprover) };
     let spec_sess = Arc::new(tokio::sync::Mutex::new(SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(Arc::clone(&approver))));
     let specifier = Arc::new(Specifier::from_session(Arc::clone(&spec_sess)));
-    let loaded: Vec<(Option<PathBuf>, _)> = if specs_in.is_empty() {
-        spec_sess.lock().await.ingest_orchestrator_turn(task, &mut |_| {}).await?.1.into_iter().map(|(p, s)| (Some(p), s)).collect()
+    let loaded_res: Result<Vec<(Option<PathBuf>, _)>> = if specs_in.is_empty() {
+        spec_sess.lock().await.ingest_orchestrator_turn(task, &mut |_| {}).await.map(|(_, ps)| ps.into_iter().map(|(p, s)| (Some(p), s)).collect())
     } else {
-        specs_in.iter().map(|p| load_rust_probe(p, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins")).map(|s| (Some(p.clone()), s))).collect::<Result<Vec<_>>>()?
+        specs_in.iter().map(|p| load_rust_probe(p, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins")).map(|s| (Some(p.clone()), s))).collect()
+    };
+    let loaded = match loaded_res {
+        Ok(v) => v,
+        Err(e) => { if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cfg.executor_model.clone(), 0, 0, 0, 0, &counter.snapshot(), started, &cfg.conversation_dir).write_json(p); } return Err(e); }
     };
     let probes_only: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
     let probes_total = probes_only.len();

@@ -132,20 +132,27 @@ async def run_dev_local_suite(args: argparse.Namespace) -> dict[str, Any]:
             row = {
                 "id": task["id"],
                 "passed": passed,
+                "outcome": metrics.get("outcome", "unknown"),
                 "turns": metrics.get("turns", 0),
+                "llm_calls": metrics.get("llm_calls", 0),
                 "cache_hit_pct": metrics.get("cache_hit_pct", 0.0),
                 "input_tokens": metrics.get("input_tokens", 0),
                 "output_tokens": metrics.get("output_tokens", 0),
                 "self_prunes": metrics.get("self_prunes", 0),
+                "probes": f"{metrics.get('probes_passed', 0)}/{metrics.get('probes_total', 0)}",
                 "cost_usd": cost,
                 "wall_sec": round(time.monotonic() - started, 2),
+                "error": metrics.get("error") or metrics.get("stderr_tail") or "",
             }
             rows.append(row)
             status = "PASS" if passed else "FAIL"
+            err_note = f" | {row['outcome']}" if not passed else ""
+            if not passed and row["error"]:
+                err_note += f": {row['error'].splitlines()[-1][:100]}"
             print(
-                f"  [{status}] {row['id']:<18} turns={row['turns']:<2} "
-                f"cache={row['cache_hit_pct']:>5.1f}% prunes={row['self_prunes']} "
-                f"tok={row['input_tokens']}/{row['output_tokens']} cost=${cost:.4f} ({row['wall_sec']}s)"
+                f"  [{status}] {row['id']:<18} turns={row['turns']:<2} calls={row['llm_calls']:<2} "
+                f"probes={row['probes']} cache={row['cache_hit_pct']:>5.1f}% prunes={row['self_prunes']} "
+                f"tok={row['input_tokens']}/{row['output_tokens']} cost=${cost:.4f} ({row['wall_sec']}s){err_note}"
             )
 
     summary = summarize_dev(rows, model, spent)

@@ -121,7 +121,9 @@ pub fn discover_skills(workspace: &Path, data_dir: &Path, store: &ExtensionsStor
         (workspace.join(".claude/skills"), "project".into()),
         (data_dir.join("skills"), "user".into()),
     ];
-    if let Ok(home) = std::env::var("HOME") { dirs.push((PathBuf::from(home).join(".agents/skills"), "user".into())); }
+    if std::env::var_os("MOCHI_DATA_DIR").is_none() && let Ok(home) = std::env::var("HOME") {
+        dirs.push((PathBuf::from(home).join(".agents/skills"), "user".into()));
+    }
     for p in store.plugins.values().filter(|p| p.enabled) {
         dirs.push((data_dir.join("plugins").join(&p.name).join("skills"), format!("plugin:{}", p.name)));
     }
