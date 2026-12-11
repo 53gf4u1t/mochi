@@ -93,18 +93,20 @@ pub async fn run_caged_command(workspace: &Path, command: &str, timeout_ms: u64,
         let procage_pol = build_procage_policy(policy, extra_once)?;
         let mut opts = CageOptions::default();
         opts.violations = true;
-        let cage = match Cage::fit(&procage_pol, &opts, &Relax::default()) {
+        opts.lower = opts.lower.accept_spawn_snapshot();
+        let relax = Relax::new().leave_out_protect().leave_out_hide().signals_same_user();
+        let cage = match Cage::fit(&procage_pol, &opts, &relax) {
             Ok((c, _)) => c,
             #[cfg(target_os = "macos")]
             Err(SpawnError::AlreadySandboxed) => return run_uncaged(cmd, timeout_ms).await,
-            Err(SpawnError::Unsupported(_)) => return run_uncaged(cmd, timeout_ms).await,
+            Err(SpawnError::Unsupported(_)) | Err(SpawnError::Lower(_)) => return run_uncaged(cmd, timeout_ms).await,
             Err(e) => return Err(anyhow::anyhow!("procage policy init failed: {e}")),
         };
         let mut child = match cage.spawn_async(&mut cmd, &Grants::new()) {
             Ok(c) => c,
             #[cfg(target_os = "macos")]
             Err(SpawnError::AlreadySandboxed) => return run_uncaged(cmd, timeout_ms).await,
-            Err(SpawnError::Unsupported(_)) => return run_uncaged(cmd, timeout_ms).await,
+            Err(SpawnError::Unsupported(_)) | Err(SpawnError::Lower(_)) => return run_uncaged(cmd, timeout_ms).await,
             Err(e) => return Err(anyhow::anyhow!("procage spawn failed: {e}")),
         };
         let mut out_rx = child.stdout.take().expect("piped");
