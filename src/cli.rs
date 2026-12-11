@@ -214,9 +214,9 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
         let ro: Vec<_> = loaded.iter().filter_map(|(p, _)| p.clone()).collect();
         let mut executor = ExecutorLoop::new(cfg, llm.as_ref(), probes_only, judge, specifier.as_ref()).with_approver(approver).with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(ro);
         let conv_id = cfg.conversation_id.as_deref().unwrap_or("default");
-        match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await? {
-            ExecutorOutcome::Done { summary, turns, self_prunes, .. } => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); ("done".into(), turns, self_prunes, probes_total) }
-            ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, turns, .. } => {
+        match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await {
+            Ok(ExecutorOutcome::Done { summary, turns, self_prunes, .. }) => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); ("done".into(), turns, self_prunes, probes_total) }
+            Ok(ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, turns, .. }) => {
                 let mut st = PendingCliState::load(cfg);
                 st.pending_escalation = Some(SavedEscalation { kind: kind.clone(), probe_name: probe_name.clone(), request_id: request_id.clone(), question: question.clone(), contradiction: contradiction.clone(), cache_key });
                 let _ = st.save(cfg);
@@ -228,7 +228,8 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
                 }
                 ("escalated".into(), turns, 0, 0)
             }
-            ExecutorOutcome::MaxTurnsReached { turns } => { println!("Stopped at max_turns={turns}"); ("max_turns".into(), turns, 0, 0) }
+            Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { println!("Stopped at max_turns={turns}"); ("max_turns".into(), turns, 0, 0) }
+            Err(e) => { if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cfg.executor_model.clone(), 0, 0, probes_total, 0, &counter.snapshot(), counter.traces(), started, spec_ms, exec_t0.elapsed().as_millis() as u64, &cfg.conversation_dir).write_json(p); } return Err(e); }
         }
     };
     let exec_ms = exec_t0.elapsed().as_millis() as u64;

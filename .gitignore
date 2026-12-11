@@ -19,6 +19,7 @@ graphify-out/
 MochiBlueprint.excalidraw
 MochiBlueprint.png
 benchmarks/.venv/
+benchmarks/.cache/
 benchmarks/uv.lock
 benchmarks/results/*.json
 benchmarks/results/runs/

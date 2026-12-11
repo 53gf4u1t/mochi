@@ -56,10 +56,15 @@ class MochiOpenBenchAgent(BaseCodeAgent):
         env.setdefault("RUSTUP_HOME", str(real_home / ".rustup"))
         env.setdefault("CARGO_HOME", str(real_home / ".cargo"))
         home_dir = state_root / "home"
-        home_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dir = state_root / "tmp"
+        cache_dir = Path(__file__).resolve().parent.parent / ".cache"
+        for d in (home_dir, tmp_dir, cache_dir):
+            d.mkdir(parents=True, exist_ok=True)
         env["HOME"] = str(home_dir)
+        env["TMPDIR"] = str(tmp_dir)
         env["MOCHI_CONFIG_DIR"] = str(state_root / "cfg")
         env["MOCHI_DATA_DIR"] = str(state_root / "data")
+        env["MOCHI_CACHE_DIR"] = str(cache_dir)
 
         clean_model = model.removeprefix("openrouter/").strip() or self.get_default_model()
         proc = await asyncio.create_subprocess_exec(

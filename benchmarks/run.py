@@ -135,6 +135,8 @@ async def run_dev_local_suite(args: argparse.Namespace) -> dict[str, Any]:
                 verify = subprocess.run(task["verify_cmd"], shell=True, cwd=td, capture_output=True, text=True)
                 passed = verify.returncode == 0
                 verify_err = (verify.stderr or verify.stdout or "").strip()
+                if not passed and not verify_err:
+                    verify_err = f"verify_cmd failed (exit {verify.returncode})"
                 cost = float(metrics.get("cost_usd", 0.0))
                 async with budget_lock:
                     spent += cost
@@ -189,6 +191,10 @@ async def run_dev_local_suite(args: argparse.Namespace) -> dict[str, Any]:
     summary = summarize_dev(rows, model, spent)
     out_file = RESULTS_DIR / f"dev_{int(time.time())}.json"
     out_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    # Auto-prune old dev result snapshots (keep dev_baseline.json + 5 newest runs).
+    old_runs = sorted(RESULTS_DIR.glob("dev_[0-9]*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for stale in old_runs[5:]:
+        stale.unlink(missing_ok=True)
     print_dev_diff(summary, RESULTS_DIR / "dev_baseline.json")
     if args.save_baseline:
         (RESULTS_DIR / "dev_baseline.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
