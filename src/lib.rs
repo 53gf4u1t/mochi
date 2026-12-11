@@ -31,6 +31,7 @@ pub mod probe_runner;
 pub mod prompts;
 pub mod rag;
 pub mod rag_index;
+pub mod ragd;
 pub mod research;
 pub mod rust_probe;
 pub mod sandbox;

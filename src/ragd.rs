@@ -1,0 +1,216 @@
+use crate::config::UserSettings;
+use crate::embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, default_model_cache_dir};
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+
+pub const DEFAULT_RAGD_IDLE_SECS: u64 = 600;
+
+pub fn ragd_socket_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("run").join("ragd.sock")
+}
+
+pub fn ragd_lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("run").join("ragd.lock")
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum RagdReq {
+    Ping,
+    Embed { texts: Vec<String> },
+    Shutdown,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RagdResp {
+    ok: bool,
+    #[serde(default)]
+    dim: usize,
+    #[serde(default)]
+    vecs: Vec<Vec<f32>>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Runs the shared single-instance Unix-domain-socket embedding daemon for `data_dir`.
+/// Exits cleanly after `idle_secs` of inactivity so idle RAM returns to 0 MB.
+#[cfg(unix)]
+pub fn run_ragd_server(data_dir: &Path, model_dir: &Path, dim: usize, idle_secs: u64) -> Result<()> {
+    let run_dir = data_dir.join("run");
+    fs::create_dir_all(&run_dir)?;
+    let lock_file = fs::OpenOptions::new()
+        .create(true).read(true).write(true).truncate(false)
+        .open(ragd_lock_path(data_dir))?;
+    if lock_file.try_lock().is_err() {
+        return Ok(());
+    }
+    let embedder = Qwen3Embedder::try_new(model_dir, dim)?;
+    let sock_path = ragd_socket_path(data_dir);
+    serve_embedder_on_socket(&sock_path, &embedder, Duration::from_secs(idle_secs))?;
+    drop(lock_file);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn run_ragd_server(_data_dir: &Path, _model_dir: &Path, _dim: usize, _idle_secs: u64) -> Result<()> {
+    Ok(())
+}
+
+/// Core UDS NDJSON request loop (separated so unit tests can exercise it with any `Embedder`).
+#[cfg(unix)]
+pub fn serve_embedder_on_socket(sock_path: &Path, embedder: &dyn Embedder, idle_timeout: Duration) -> Result<()> {
+    if let Some(p) = sock_path.parent() { fs::create_dir_all(p)?; }
+    let _ = fs::remove_file(sock_path);
+    let listener = UnixListener::bind(sock_path).with_context(|| format!("bind {}", sock_path.display()))?;
+    let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600));
+    listener.set_nonblocking(true)?;
+    let mut last_active = Instant::now();
+    let res: Result<()> = loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                last_active = Instant::now();
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                if handle_conn(stream, embedder) { break Ok(()); }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if last_active.elapsed() >= idle_timeout { break Ok(()); }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => break Err(e.into()),
+        }
+    };
+    let _ = fs::remove_file(sock_path);
+    res
+}
+
+#[cfg(unix)]
+fn handle_conn(mut stream: UnixStream, embedder: &dyn Embedder) -> bool {
+    let mut line = String::new();
+    {
+        let mut reader = BufReader::new(&stream);
+        if reader.read_line(&mut line).is_err() || line.trim().is_empty() { return false; }
+    }
+    let (resp, shutdown) = match serde_json::from_str::<RagdReq>(line.trim()) {
+        Ok(RagdReq::Ping) => (RagdResp { ok: true, dim: embedder.dim(), vecs: vec![], error: None }, false),
+        Ok(RagdReq::Shutdown) => (RagdResp { ok: true, dim: embedder.dim(), vecs: vec![], error: None }, true),
+        Ok(RagdReq::Embed { texts }) => match embedder.embed_batch(&texts) {
+            Ok(vecs) => (RagdResp { ok: true, dim: embedder.dim(), vecs, error: None }, false),
+            Err(e) => (RagdResp { ok: false, dim: embedder.dim(), vecs: vec![], error: Some(e.to_string()) }, false),
+        },
+        Err(e) => (RagdResp { ok: false, dim: embedder.dim(), vecs: vec![], error: Some(e.to_string()) }, false),
+    };
+    if let Ok(mut wire) = serde_json::to_vec(&resp) {
+        wire.push(b'\n');
+        let _ = stream.write_all(&wire);
+    }
+    shutdown
+}
+
+/// Multi-instance embedder backed by the shared lazy `mochi ragd` Unix-domain-socket daemon,
+/// with transparent in-process fallback when UDS daemon spawning is unavailable.
+pub struct SharedEmbedder {
+    sock_path: PathBuf,
+    model_dir: PathBuf,
+    dim: usize,
+    allow_spawn: bool,
+    fallback: OnceLock<Qwen3Embedder>,
+}
+
+impl SharedEmbedder {
+    pub fn default_shared(dim: usize) -> Self {
+        let data_dir = UserSettings::data_dir();
+        Self {
+            sock_path: ragd_socket_path(&data_dir),
+            model_dir: default_model_cache_dir(),
+            dim: DEFAULT_EMBED_DIM.min(dim.max(32)),
+            allow_spawn: true,
+            fallback: OnceLock::new(),
+        }
+    }
+
+    pub fn for_socket(sock_path: PathBuf, dim: usize) -> Self {
+        Self { sock_path, model_dir: default_model_cache_dir(), dim, allow_spawn: false, fallback: OnceLock::new() }
+    }
+
+    #[cfg(unix)]
+    fn rpc(&self, req: &RagdReq) -> Result<RagdResp> {
+        let mut stream = UnixStream::connect(&self.sock_path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let mut wire = serde_json::to_vec(req)?;
+        wire.push(b'\n');
+        stream.write_all(&wire)?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line)?;
+        let resp: RagdResp = serde_json::from_str(line.trim()).context("parse ragd response")?;
+        if !resp.ok { return Err(anyhow!("{}", resp.error.unwrap_or_else(|| "ragd error".into()))); }
+        Ok(resp)
+    }
+
+    #[cfg(unix)]
+    fn ensure_daemon(&self) -> bool {
+        if self.rpc(&RagdReq::Ping).is_ok() { return true; }
+        if !self.allow_spawn { return false; }
+        let Ok(exe) = std::env::current_exe() else { return false; };
+        let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !name.starts_with("mochi") { return false; }
+        let idle = std::env::var("MOCHI_RAGD_IDLE_SECS").ok().unwrap_or_else(|| DEFAULT_RAGD_IDLE_SECS.to_string());
+        let _ = std::process::Command::new(exe)
+            .args(["ragd", "--dim", &self.dim.to_string(), "--idle-secs", &idle])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while Instant::now() < deadline {
+            if self.rpc(&RagdReq::Ping).is_ok() { return true; }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    pub fn shutdown_socket(sock_path: &Path) -> bool {
+        Self::for_socket(sock_path.to_path_buf(), DEFAULT_EMBED_DIM).rpc(&RagdReq::Shutdown).is_ok()
+    }
+}
+
+impl Embedder for SharedEmbedder {
+    fn dim(&self) -> usize { self.dim }
+
+    fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() { return Ok(Vec::new()); }
+        #[cfg(unix)]
+        if self.ensure_daemon()
+            && let Ok(resp) = self.rpc(&RagdReq::Embed { texts: texts.to_vec() })
+        {
+            return Ok(resp.vecs);
+        }
+        let local = match self.fallback.get() {
+            Some(e) => e,
+            None => {
+                let built = Qwen3Embedder::try_new(&self.model_dir, self.dim)?;
+                let _ = self.fallback.set(built);
+                self.fallback.get().ok_or_else(|| anyhow!("local embedder init failed"))?
+            }
+        };
+        local.embed_batch(texts)
+    }
+
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        self.embed_document(&Qwen3Embedder::format_query_instruction(query))
+    }
+}

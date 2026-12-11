@@ -2,12 +2,13 @@ use crate::cache::{CacheEntry, SpecCache, now_unix_secs};
 use crate::clone::{CloneJudge, OptiqCloneClient, decide_verdict, parse_clone_verdict};
 use crate::clone_data::{record_contradiction_resolution, record_escalation_verdict};
 use crate::config::{MochiConfig, UserSettings, load_persona};
-use crate::embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, default_model_cache_dir};
+use crate::embedder::{DEFAULT_EMBED_DIM, Embedder};
 use crate::executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome};
 use crate::ledger::{LivingLedger, RequirementStatus};
 use crate::llm::LlmClient;
 use crate::probe::SubjectiveEvaluator;
 use crate::rag::RagStore;
+use crate::ragd::SharedEmbedder;
 use crate::rust_probe::discover_probes_in_dir;
 use crate::sandbox::PermissionApprover;
 use crate::specifier::{Specifier, SpecifierEvent, SpecifierSession};
@@ -16,7 +17,7 @@ use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
-pub type SharedRag = Arc<Mutex<Option<(RagStore, Qwen3Embedder)>>>;
+pub type SharedRag = Arc<Mutex<Option<(RagStore, SharedEmbedder)>>>;
 
 pub enum BgMsg {
     SpecifierTurn { config: MochiConfig, turn_summary: String },
@@ -33,9 +34,8 @@ pub fn index_rag_realtime(rag: &SharedRag, cfg: &MochiConfig, settings: &UserSet
     let Ok(mut guard) = rag.lock() else { return false; };
     if guard.is_none() {
         let dim = DEFAULT_EMBED_DIM.min(settings.embed_dim.max(32));
-        if let Ok(emb) = Qwen3Embedder::try_new(default_model_cache_dir(), dim)
-            && let Ok(store) = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), emb.dim())
-        {
+        let emb = SharedEmbedder::default_shared(dim);
+        if let Ok(store) = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), emb.dim()) {
             *guard = Some((store, emb));
         }
     }
@@ -94,7 +94,7 @@ impl SubjectiveEvaluator for LazySubjectiveJudge {
     async fn evaluate(&self, rubric: &str, context: &str, adapter_output: &serde_json::Value, high_stake: bool) -> anyhow::Result<crate::probe::JudgeOutcome> {
         let judge = self.inner.get_or_init(|| async {
             let dim = DEFAULT_EMBED_DIM.min(self.settings.embed_dim.max(32));
-            let emb = Qwen3Embedder::try_new(default_model_cache_dir(), dim).ok()?;
+            let emb = SharedEmbedder::default_shared(dim);
             let store = RagStore::open_with_index_path(self.cfg.rag_db_path(), self.cfg.rag_index_path(), emb.dim()).ok()?;
             let client = OptiqCloneClient::new(self.cfg.clone_url.clone(), self.cfg.clone_model.clone(), self.cfg.clone_adapter.clone());
             Some(Arc::new(

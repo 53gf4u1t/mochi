@@ -121,6 +121,12 @@ enum Commands {
     Plugin { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
     /// Query bundled RustXNG web search or fetch clean Markdown (`search|fetch`)
     Web { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
+    /// Internal shared Unix-socket RAG embedding daemon (auto-spawned lazily)
+    #[command(hide = true)]
+    Ragd {
+        #[arg(long, default_value_t = 256)] dim: usize,
+        #[arg(long, default_value_t = 600)] idle_secs: u64,
+    },
 }
 
 #[tokio::main]
@@ -169,5 +175,8 @@ async fn main() -> Result<()> {
         Commands::Mcp { args } => run_mcp_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await,
         Commands::Plugin { args } => run_plugin_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await,
         Commands::Web { args } => run_web_cli(&args, &UserSettings::config_dir(), &UserSettings::data_dir()).await,
+        Commands::Ragd { dim, idle_secs } => {
+            mochi::ragd::run_ragd_server(&UserSettings::data_dir(), &mochi::embedder::default_model_cache_dir(), dim, idle_secs)
+        }
     }
 }

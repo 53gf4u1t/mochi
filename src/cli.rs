@@ -2,9 +2,9 @@ use crate::{
     bench_metrics::{BenchMetrics, CountingLlmClient}, bg_worker::build_subjective_judge, cache::SpecCache, cli_stateful::{PendingCliState, SavedEscalation},
     clone::{CloneJudge, OptiqCloneClient}, clone_data::{dataset_breakdown, record_contradiction_resolution},
     config::{DeciderKind, MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona},
-    embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, default_model_cache_dir},
+    embedder::{DEFAULT_EMBED_DIM, Embedder},
     executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome}, llm::{LlmClient, OpenRouterClient, ResponseItem, ResponseRequest},
-    probe::{CheckKind, SubjectiveEvaluator}, probe_runner::ProbeRunner, rag::RagStore, rust_probe::load_rust_probe,
+    probe::{CheckKind, SubjectiveEvaluator}, probe_runner::ProbeRunner, rag::RagStore, ragd::SharedEmbedder, rust_probe::load_rust_probe,
     sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover}, session::SessionStore,
     setup::{check_readiness, ensure_clone_runtime_dir}, specifier::{Specifier, SpecifierSession},
     worktree::{is_git_workspace, run_probes_in_parallel_worktrees},
@@ -141,7 +141,7 @@ pub async fn run_probe_cmd(cfg: &MochiConfig, settings: &UserSettings, spec_path
     let spec = load_rust_probe(spec_path, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?;
     let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &cfg.workspace_dir);
     let report = if spec.requests.iter().any(|r| matches!(r.check, CheckKind::Subjective { .. })) {
-        let embedder = Qwen3Embedder::try_new(default_model_cache_dir(), settings.embed_dim)?;
+        let embedder = SharedEmbedder::default_shared(settings.embed_dim);
         let store = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), embedder.dim())?;
         let mut judge = CloneJudge::new(store, embedder, OptiqCloneClient::new(cfg.clone_url.clone(), cfg.clone_model.clone(), cfg.clone_adapter.clone()), load_persona(&cfg.persona_path), cfg.confidence_threshold);
         if let Some(key) = settings.resolve_api_key() {
@@ -161,12 +161,12 @@ pub fn run_rag_cmd(cfg: &MochiConfig, settings: &UserSettings, action: RagComman
         RagCommands::Stats => { let s = store.stats()?; println!("RAG Store (USearch LSM-HNSW I8 + FTS5 + SQLite WAL):\n  DB:          {} ({} B)\n  USearch idx: {} ({} B)\n  Messages:    {} (base_mmap={}, delta_ram={})\n  Dim / SIMD:  {} / {}\n  Index RAM:   {} B", cfg.rag_db_path().display(), s.db_bytes, cfg.rag_index_path().display(), s.base_index_bytes, s.total_messages, s.base_vectors, s.delta_vectors, s.dim, s.hardware_accel, s.memory_usage_bytes); }
         RagCommands::Compact => { let merged = store.compact_index()?; let s = store.stats()?; println!("Compacted {merged} delta vectors into {} (base_mmap={}, delta_ram={}, index={} B)", cfg.rag_index_path().display(), s.base_vectors, s.delta_vectors, s.base_index_bytes); }
         RagCommands::Add { prompt, verdict, reasoning, source, project, chat } => {
-            let embedder = Qwen3Embedder::try_new(default_model_cache_dir(), dim)?;
+            let embedder = SharedEmbedder::default_shared(dim);
             let rowid = store.add_message(&embedder, &project, &chat, &prompt, &verdict, &reasoning, &source)?;
             println!("Added RAG message #{rowid} [project={project}, chat={chat}] (total={}) -> {}", store.count()?, cfg.rag_db_path().display());
         }
         RagCommands::Query { text, top_k, project } => {
-            let embedder = Qwen3Embedder::try_new(default_model_cache_dir(), dim)?;
+            let embedder = SharedEmbedder::default_shared(dim);
             let (confidence, hits) = store.confidence_score_scoped(&embedder, &text, top_k, project.as_deref())?;
             println!("Query: \"{text}\" (scope={})\nConfidence: {confidence:.4} (threshold={:.2}, total_messages={})", project.as_deref().unwrap_or("global"), cfg.confidence_threshold, store.count()?);
             for (idx, h) in hits.iter().enumerate() {

@@ -107,6 +107,33 @@ async fn llm_resource_meter_tracks_cost_and_client_accepts_paid_models() -> Resu
     drop(lock1);
     assert!(mochi::clone_trainer::try_acquire_trainer_lock(tmp.path()).is_some(), "lock must release on drop");
 
+    // Shared Unix-domain-socket ragd protocol round-trip + clean shutdown
+    #[cfg(unix)]
+    {
+        struct FakeEmb;
+        impl Embedder for FakeEmb {
+            fn dim(&self) -> usize { 4 }
+            fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                Ok(texts.iter().map(|t| vec![t.len() as f32, 1.0, 0.0, 0.5]).collect())
+            }
+        }
+        let sock = tmp.path().join("ragd.sock");
+        let sock_srv = sock.clone();
+        let srv = std::thread::spawn(move || {
+            mochi::ragd::serve_embedder_on_socket(&sock_srv, &FakeEmb, std::time::Duration::from_secs(5))
+        });
+        for _ in 0..40 {
+            if sock.exists() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let client_emb = mochi::ragd::SharedEmbedder::for_socket(sock.clone(), 4);
+        let vecs = client_emb.embed_batch(&["minimal".into(), "fast".into()])?;
+        assert_eq!(vecs, vec![vec![7.0, 1.0, 0.0, 0.5], vec![4.0, 1.0, 0.0, 0.5]]);
+        assert!(mochi::ragd::SharedEmbedder::shutdown_socket(&sock));
+        srv.join().unwrap()?;
+        assert!(!sock.exists(), "ragd must unlink socket on clean shutdown");
+    }
+
     let mut meter = ResourceMeter::new(20, 1_000_000);
     meter.turn = 2;
     meter.context_tokens = 4_210;
