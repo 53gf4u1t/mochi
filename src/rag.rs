@@ -1,4 +1,5 @@
 use crate::embedder::{Embedder, bytes_to_i8, i8_to_bytes, quantize_i8};
+use crate::media::resolve_media_to_base64;
 pub use crate::rag_index::{CloneExample, RagStats, SimilarExample};
 use crate::rag_index::{
     cos_distance_i8, fetch_vec_i8, index_options, open_mmap_base, parallel_add,
@@ -17,19 +18,12 @@ const RRF_K: f32 = 60.0;
 const RRF_TIE_BOOST: f32 = 12.0;
 
 pub struct RagStore {
-    conn: Connection,
-    db_path: Option<PathBuf>,
-    index_path: Option<PathBuf>,
-    dim: usize,
-    base_index: Option<Index>,
-    delta_index: Index,
+    conn: Connection, db_path: Option<PathBuf>, index_path: Option<PathBuf>,
+    dim: usize, base_index: Option<Index>, delta_index: Index,
 }
 
 impl RagStore {
-    pub fn open(db_path: impl AsRef<Path>, dim: usize) -> Result<Self> {
-        let db = db_path.as_ref();
-        Self::open_with_index_path(db, db.with_extension("usearch"), dim)
-    }
+    pub fn open(db_path: impl AsRef<Path>, dim: usize) -> Result<Self> { let db = db_path.as_ref(); Self::open_with_index_path(db, db.with_extension("usearch"), dim) }
     pub fn open_with_index_path(db_path: impl AsRef<Path>, index_path: impl AsRef<Path>, dim: usize) -> Result<Self> {
         let (db, idx_path) = (db_path.as_ref().to_path_buf(), index_path.as_ref().to_path_buf());
         if let Some(p) = db.parent() { fs::create_dir_all(p)?; }
@@ -60,9 +54,7 @@ impl RagStore {
         let _ = conn.execute("ALTER TABLE clone_examples ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]'", []);
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM clone_examples", [], |r| r.get(0))?;
         let fts_n: i64 = conn.query_row("SELECT COUNT(*) FROM clone_examples_fts", [], |r| r.get(0)).unwrap_or(0);
-        if total > 0 && fts_n == 0 {
-            conn.execute("INSERT INTO clone_examples_fts(clone_examples_fts) VALUES('rebuild')", [])?;
-        }
+        if total > 0 && fts_n == 0 { conn.execute("INSERT INTO clone_examples_fts(clone_examples_fts) VALUES('rebuild')", [])?; }
         let base_index = open_mmap_base(index_path.as_deref(), dim)?;
         let delta_index = Index::new(&index_options(dim)).map_err(|e| anyhow!("usearch delta init: {e}"))?;
         let mut store = Self { conn, db_path, index_path, dim, base_index, delta_index };
@@ -93,10 +85,7 @@ impl RagStore {
         if embedder.dim() != self.dim { return Err(anyhow!("embedder dim {} != store dim {}", embedder.dim(), self.dim)); }
         let vec = if image_b64s.is_empty() { embedder.embed_document(&format!("{prompt}\n{reasoning}"))? } else { embedder.embed_multimodal_document(&format!("{prompt}\n{reasoning}"), image_b64s)? };
         let (q, ts, mj) = (quantize_i8(&vec), SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0), serde_json::to_string(media_paths).unwrap_or_else(|_| "[]".into()));
-        self.conn.execute(
-            "INSERT INTO clone_examples (project, chat_id, prompt, verdict, reasoning, source, created_at, indexed, vec_i8, media_json) VALUES (?1,?2,?3,?4,?5,?6,?7,0,?8,?9)",
-            params![project, chat_id, prompt, verdict, reasoning, source, ts, i8_to_bytes(&q), mj],
-        )?;
+        self.conn.execute("INSERT INTO clone_examples (project, chat_id, prompt, verdict, reasoning, source, created_at, indexed, vec_i8, media_json) VALUES (?1,?2,?3,?4,?5,?6,?7,0,?8,?9)", params![project, chat_id, prompt, verdict, reasoning, source, ts, i8_to_bytes(&q), mj])?;
         let rowid = self.conn.last_insert_rowid();
         if self.delta_index.size() >= self.delta_index.capacity() { self.delta_index.reserve((self.delta_index.capacity() * 2).max(64)).map_err(|e| anyhow!("delta reserve: {e}"))?; }
         self.delta_index.add(rowid as u64, &q).map_err(|e| anyhow!("delta add: {e}"))?;
@@ -111,14 +100,10 @@ impl RagStore {
             let mut stmt = tx.prepare("INSERT INTO clone_examples (project, chat_id, prompt, verdict, reasoning, source, created_at, indexed, vec_i8) VALUES (?1,'batch',?2,'PASS','batch','batch',0,0,?3)")?;
             for (text, q) in rows {
                 stmt.execute(params![project, text, i8_to_bytes(q)])?;
-                let id = tx.last_insert_rowid();
-                ids.push(id);
-                items.push((id as u64, q.clone()));
+                let id = tx.last_insert_rowid(); ids.push(id); items.push((id as u64, q.clone()));
             }
         }
-        tx.commit()?;
-        parallel_add(&self.delta_index, &items)?;
-        Ok(ids)
+        tx.commit()?; parallel_add(&self.delta_index, &items)?; Ok(ids)
     }
 
     pub fn search(&self, embedder: &dyn Embedder, query: &str, top_k: usize) -> Result<Vec<SimilarExample>> { self.search_scoped_multimodal(embedder, query, &[], top_k, None) }
@@ -180,19 +165,11 @@ impl RagStore {
         Ok(stmt.query_map(params![fq, limit as i64], |r| r.get::<_, i64>(0).map(|id| id as u64))?.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    pub fn search_raw_i8(&self, query_i8: &[i8], k: usize, allowed_sorted: Option<&[u64]>) -> Result<Vec<(u64, f32)>> {
-        search_pair(self.base_index.as_ref(), &self.delta_index, query_i8, k, allowed_sorted)
-    }
+    pub fn search_raw_i8(&self, query_i8: &[i8], k: usize, allowed_sorted: Option<&[u64]>) -> Result<Vec<(u64, f32)>> { search_pair(self.base_index.as_ref(), &self.delta_index, query_i8, k, allowed_sorted) }
 
-    pub fn confidence_score(&self, embedder: &dyn Embedder, query: &str, top_k: usize) -> Result<(f32, Vec<SimilarExample>)> {
-        self.confidence_score_scoped_multimodal(embedder, query, &[], top_k, None)
-    }
-    pub fn confidence_score_multimodal(&self, embedder: &dyn Embedder, query: &str, image_b64s: &[String], top_k: usize) -> Result<(f32, Vec<SimilarExample>)> {
-        self.confidence_score_scoped_multimodal(embedder, query, image_b64s, top_k, None)
-    }
-    pub fn confidence_score_scoped(&self, embedder: &dyn Embedder, query: &str, top_k: usize, project: Option<&str>) -> Result<(f32, Vec<SimilarExample>)> {
-        self.confidence_score_scoped_multimodal(embedder, query, &[], top_k, project)
-    }
+    pub fn confidence_score(&self, embedder: &dyn Embedder, query: &str, top_k: usize) -> Result<(f32, Vec<SimilarExample>)> { self.confidence_score_scoped_multimodal(embedder, query, &[], top_k, None) }
+    pub fn confidence_score_multimodal(&self, embedder: &dyn Embedder, query: &str, image_b64s: &[String], top_k: usize) -> Result<(f32, Vec<SimilarExample>)> { self.confidence_score_scoped_multimodal(embedder, query, image_b64s, top_k, None) }
+    pub fn confidence_score_scoped(&self, embedder: &dyn Embedder, query: &str, top_k: usize, project: Option<&str>) -> Result<(f32, Vec<SimilarExample>)> { self.confidence_score_scoped_multimodal(embedder, query, &[], top_k, project) }
     pub fn confidence_score_scoped_multimodal(&self, embedder: &dyn Embedder, query: &str, image_b64s: &[String], top_k: usize, project: Option<&str>) -> Result<(f32, Vec<SimilarExample>)> {
         let hits = self.search_scoped_multimodal(embedder, query, image_b64s, top_k, project)?;
         Ok((score_hits(&hits), hits))
@@ -230,6 +207,33 @@ impl RagStore {
     }
 
     pub fn count(&self) -> Result<usize> { Ok(self.conn.query_row("SELECT COUNT(*) FROM clone_examples", [], |r| r.get::<_, i64>(0))? as usize) }
+
+    pub fn reindex_all(&mut self, embedder: &dyn Embedder, data_dir: &Path) -> Result<usize> {
+        if embedder.dim() != self.dim { return Err(anyhow!("embedder dim {} != store dim {}", embedder.dim(), self.dim)); }
+        let mut rows_out = Vec::new();
+        {
+            let mut stmt = self.conn.prepare("SELECT id, prompt, reasoning, media_json FROM clone_examples ORDER BY id")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let (id, prompt, reasoning, mj): (i64, String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3).unwrap_or_else(|_| "[]".into()));
+                let media: Vec<String> = serde_json::from_str(&mj).unwrap_or_default();
+                let b64s: Vec<String> = media.iter().filter_map(|m| resolve_media_to_base64(data_dir, m)).collect();
+                let vec = if b64s.is_empty() { embedder.embed_document(&format!("{prompt}\n{reasoning}"))? } else { embedder.embed_multimodal_document(&format!("{prompt}\n{reasoning}"), &b64s)? };
+                rows_out.push((id, quantize_i8(&vec)));
+            }
+        }
+        let tx = self.conn.transaction()?;
+        { let mut upd = tx.prepare("UPDATE clone_examples SET vec_i8 = ?1, indexed = 0 WHERE id = ?2")?; for (id, q) in &rows_out { upd.execute(params![i8_to_bytes(q), id])?; } }
+        tx.commit()?;
+        self.base_index = None;
+        if let Some(p) = &self.index_path && p.exists() { let _ = fs::remove_file(p); }
+        self.delta_index = Index::new(&index_options(self.dim)).map_err(|e| anyhow!("reindex delta init: {e}"))?;
+        let items: Vec<(u64, Vec<i8>)> = rows_out.iter().map(|(id, q)| (*id as u64, q.clone())).collect();
+        parallel_add(&self.delta_index, &items)?;
+        if self.index_path.is_some() && !items.is_empty() { let _ = self.compact_index()?; }
+        Ok(items.len())
+    }
+
     pub fn stats(&self) -> Result<RagStats> {
         let base_vectors = self.base_index.as_ref().map_or(0, |i| i.size());
         Ok(RagStats {

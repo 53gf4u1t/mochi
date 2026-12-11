@@ -1,5 +1,5 @@
 use crate::config::{DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, UserSettings, mask_api_key};
-use crate::embedder::{QWEN3_GGUF_FILE, Qwen3Embedder};
+use crate::embedder_policy::{install_single_embedder, is_embedder_installed, preferred_embedder_for_hardware};
 use crate::setup_wizard::run_interactive_setup_wizard;
 use crate::web_search::{ensure_rustxng_config, find_rustxng_binary, install_rustxng};
 use anyhow::{Context, Result};
@@ -56,21 +56,10 @@ pub fn find_in_path(bin: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file() || d.join(format!("{bin}.exe")).is_file()))
 }
 
-fn dir_contains_file(root: &Path, filename: &str, depth: usize) -> bool {
-    if depth == 0 || !root.is_dir() { return false; }
-    let Ok(entries) = fs::read_dir(root) else { return false; };
-    for ent in entries.flatten() {
-        let p = ent.path();
-        if p.file_name().and_then(|s| s.to_str()) == Some(filename) && p.exists() { return true; }
-        if p.is_dir() && dir_contains_file(&p, filename, depth - 1) { return true; }
-    }
-    false
-}
-
 pub fn check_readiness(cfg_path: &Path, data_dir: &Path, settings: &UserSettings) -> SetupReadiness {
     let mdir = models_dir(data_dir);
     let cdir = clone_runtime_dir(data_dir);
-    let has_model = dir_contains_file(&mdir, QWEN3_GGUF_FILE, 5) && dir_contains_file(&mdir, "tokenizer.json", 5);
+    let has_model = is_embedder_installed(&mdir);
     let clone_ok = cdir.join("pyproject.toml").is_file()
         && cdir.join("serve_clone.py").is_file()
         && cdir.join("train_clone.py").is_file()
@@ -125,7 +114,11 @@ pub fn bootstrap_resources(
     let r0 = check_readiness(cfg_path, data_dir, settings);
     if !skip_downloads {
         if r0.has_uv && !r0.clone_runtime_synced { on_step("Syncing local Clone Python environment via uv..."); sync_clone_venv(&cdir)?; }
-        if !r0.embedding_model_installed { on_step("Downloading RAG embedding model (Qwen3-Embedding-0.6B-Q8_0)..."); let _ = Qwen3Embedder::try_new(models_dir(data_dir), settings.embed_dim)?; }
+        if !r0.embedding_model_installed {
+            let target = preferred_embedder_for_hardware();
+            on_step(&format!("Installing single multimodal RAG embedder: {}...", target.label()));
+            let _ = install_single_embedder(&models_dir(data_dir), target, settings.embed_dim)?;
+        }
         if !r0.rustxng_installed { let _ = install_rustxng(data_dir, settings.web_search_port, on_step)?; }
     }
     Ok(check_readiness(cfg_path, data_dir, settings))

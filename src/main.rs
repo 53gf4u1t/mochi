@@ -14,6 +14,7 @@ use mochi::session::SessionStore;
 use mochi::session_cli::{
     ChatCommands, ProjectCommands, resolve_session_for_run, run_chat_cmd, run_project_cmd,
 };
+use mochi::embedder_policy::prompt_hardware_embedder_mismatch;
 use mochi::setup::{run_setup_wizard, run_uninstall_cmd};
 use mochi::tui::run_tui;
 use std::path::PathBuf;
@@ -125,7 +126,7 @@ enum Commands {
     #[command(hide = true)]
     Ragd {
         #[arg(long, default_value_t = 256)] dim: usize,
-        #[arg(long, default_value_t = 600)] idle_secs: u64,
+        #[arg(long, default_value_t = 300)] idle_secs: u64,
     },
 }
 
@@ -152,7 +153,12 @@ fn main() -> Result<()> {
         Ok(cfg.with_conversation(&store, &proj, &conv))
     };
 
-    match cli.command.unwrap_or(Commands::Tui) {
+    let cmd = cli.command.unwrap_or(Commands::Tui);
+    if !matches!(cmd, Commands::Ragd { .. } | Commands::Setup { .. } | Commands::Uninstall { .. } | Commands::Update { .. } | Commands::Config { .. } | Commands::Theme { .. }) {
+        prompt_hardware_embedder_mismatch(&UserSettings::data_dir(), settings.embed_dim);
+    }
+
+    match cmd {
         Commands::Tui => block_on_lean(run_tui(attach(cfg)?, settings, cfg_path)),
         Commands::Ask { message, wait, json } => block_on_lean(async { run_ask_cmd(&attach(cfg)?, &settings, &message, wait, json).await }),
         Commands::Answer { choice, note, wait, json } => block_on_lean(async { run_answer_cmd(&attach(cfg)?, &settings, &choice, note, wait, json).await }),

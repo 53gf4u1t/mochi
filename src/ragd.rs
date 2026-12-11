@@ -1,6 +1,6 @@
 use crate::config::UserSettings;
-use crate::embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, default_model_cache_dir};
-use crate::vl_embedder::Qwen3VlEmbedder;
+use crate::embedder::{DEFAULT_EMBED_DIM, Embedder, default_model_cache_dir};
+use crate::embedder_policy::open_configured_embedder;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -50,7 +50,7 @@ pub fn run_ragd_server(data_dir: &Path, model_dir: &Path, dim: usize, idle_secs:
     if lock_file.try_lock().is_err() {
         return Ok(());
     }
-    let embedder = open_best_embedder(model_dir, dim)?;
+    let embedder = open_configured_embedder(model_dir, dim)?;
     let sock_path = ragd_socket_path(data_dir);
     serve_embedder_on_socket(&sock_path, embedder.as_ref(), Duration::from_secs(idle_secs))?;
     drop(lock_file);
@@ -132,17 +132,6 @@ pub struct SharedEmbedder {
     fallback: OnceLock<Box<dyn Embedder>>,
 }
 
-/// Picks native multimodal `Qwen3-VL-Embedding-2B` (via `llama-server`) when installed,
-/// transparently falling back to bundled Rust `Qwen3-Embedding-0.6B-Q8_0` otherwise.
-pub fn open_best_embedder(model_dir: &Path, dim: usize) -> Result<Box<dyn Embedder>> {
-    if Qwen3VlEmbedder::binary_available()
-        && let Ok(vl) = Qwen3VlEmbedder::try_new(model_dir, dim)
-    {
-        return Ok(Box::new(vl));
-    }
-    Ok(Box::new(Qwen3Embedder::try_new(model_dir, dim)?))
-}
-
 impl SharedEmbedder {
     pub fn default_shared(dim: usize) -> Self {
         let data_dir = UserSettings::data_dir();
@@ -202,7 +191,7 @@ impl SharedEmbedder {
     }
     fn local_fallback(&self) -> Result<&dyn Embedder> {
         if let Some(e) = self.fallback.get() { return Ok(e.as_ref()); }
-        let built = open_best_embedder(&self.model_dir, self.dim)?;
+        let built = open_configured_embedder(&self.model_dir, self.dim)?;
         let _ = self.fallback.set(built);
         self.fallback.get().map(|b| b.as_ref()).ok_or_else(|| anyhow!("local embedder init failed"))
     }
@@ -219,11 +208,10 @@ impl Embedder for SharedEmbedder {
     }
 
     fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
-        self.embed_document(&Qwen3Embedder::format_query_instruction(query))
+        self.embed_multimodal_query(query, &[])
     }
 
     fn embed_multimodal_document(&self, text: &str, image_b64s: &[String]) -> Result<Vec<f32>> {
-        if image_b64s.is_empty() { return self.embed_document(text); }
         #[cfg(unix)]
         if self.ensure_daemon()
             && let Ok(mut resp) = self.rpc(&RagdReq::EmbedMmDoc { text: text.to_string(), images: image_b64s.to_vec() })
@@ -233,7 +221,6 @@ impl Embedder for SharedEmbedder {
     }
 
     fn embed_multimodal_query(&self, query: &str, image_b64s: &[String]) -> Result<Vec<f32>> {
-        if image_b64s.is_empty() { return self.embed_query(query); }
         #[cfg(unix)]
         if self.ensure_daemon()
             && let Ok(mut resp) = self.rpc(&RagdReq::EmbedMmQuery { query: query.to_string(), images: image_b64s.to_vec() })
