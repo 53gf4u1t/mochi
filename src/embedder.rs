@@ -62,6 +62,16 @@ pub trait Embedder: Send + Sync {
     fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
         self.embed_document(query)
     }
+
+    fn embed_multimodal_document(&self, text: &str, image_b64s: &[String]) -> Result<Vec<f32>> {
+        let _ = image_b64s;
+        self.embed_document(text)
+    }
+
+    fn embed_multimodal_query(&self, query: &str, image_b64s: &[String]) -> Result<Vec<f32>> {
+        let _ = image_b64s;
+        self.embed_query(query)
+    }
 }
 
 pub struct Qwen3Embedder {
