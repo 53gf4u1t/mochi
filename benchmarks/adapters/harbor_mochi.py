@@ -73,7 +73,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
             "export PATH=\"$HOME/.cargo/bin:$PATH\"; "
             "rm -rf /tmp/mochi-bench-cfg /tmp/mochi-bench-data /tmp/mochi-bench-tmp; "
             "mkdir -p /logs/agent /tmp/mochi-bench-cfg /tmp/mochi-bench-data /tmp/mochi-bench-tmp; "
-            f"mochi --workspace . --new run --auto-spec --no-sandbox "
+            f"mochi --workspace . --new run --auto-spec "
             f"--model {shlex.quote(clean_model)} "
             f"--max-turns {shlex.quote(max_turns)} "
             f"--metrics-out {shlex.quote(metrics_remote)} "

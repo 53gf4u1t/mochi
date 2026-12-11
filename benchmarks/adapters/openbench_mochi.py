@@ -48,7 +48,7 @@ class MochiOpenBenchAdapter(BaseCodeAgent):
                 "export MOCHI_CONFIG_DIR=\"$STATE/cfg\" MOCHI_DATA_DIR=\"$STATE/data\" TMPDIR=\"$STATE/tmp\"",
                 "PROMPT=\"$(cat /tmp/mochi_prompt.txt)\"",
                 (
-                    f"mochi --workspace {shlex.quote(workdir)} --new run --auto-spec --no-sandbox "
+                    f"mochi --workspace {shlex.quote(workdir)} --new run --auto-spec "
                     f"--model {shlex.quote(clean_model)} --max-turns {shlex.quote(max_turns)} "
                     "--metrics-out /tmp/mochi-metrics.json --task \"$PROMPT\" "
                     "2>&1 | tee /tmp/mochi-output.log"
@@ -56,8 +56,8 @@ class MochiOpenBenchAdapter(BaseCodeAgent):
             ])
             result = await write_and_execute_script(script, "mochi_script.sh", timeout=1800)
             logs: List[str] = []
-            for path, tag in [("/tmp/mochi-output.log", "MOCHI"), ("/tmp/mochi-metrics.json", "MOCHI_METRICS")]:
-                log = await read_log_file(path, tag, tail_lines=200)
+            for path, tag, tail in [("/tmp/mochi-output.log", "MOCHI", 200), ("/tmp/mochi-metrics.json", "MOCHI_METRICS", 4000)]:
+                log = await read_log_file(path, tag, tail_lines=tail)
                 if log:
                     logs.append(log)
             return format_execution_output(result, logs)
@@ -108,6 +108,19 @@ def ensure_docker_image_built() -> None:
         raise RuntimeError(f"docker build failed for {tag} (exit {res.returncode})")
 
 
+def cleanup_inspect_docker_artifacts() -> None:
+    """Remove temporary `inspect-*` containers and duplicate alias image tags left by inspect_ai."""
+    import subprocess
+    subprocess.run(
+        ["bash", "-lc", "docker ps -aq --filter 'name=inspect-' | xargs -r docker rm -f >/dev/null 2>&1 || true"],
+        capture_output=True,
+    )
+    subprocess.run(
+        ["bash", "-lc", "docker images --format '{{.Repository}}:{{.Tag}}' | grep '^inspect-' | xargs -r docker rmi -f >/dev/null 2>&1 || true"],
+        capture_output=True,
+    )
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description="Run real OpenBench Exercism eval with Mochi")
     p.add_argument("--model", required=True, help="OpenRouter model slug (e.g. nvidia/nemotron-3.5-super-vl:free)")
@@ -129,13 +142,16 @@ def main() -> int:
     langs = [x.strip() for x in args.languages.split(",") if x.strip()]
     inspect_model = args.model if args.model.startswith("openrouter/") else f"openrouter/{args.model}"
     task = exercism(languages=langs or None, code_agent="mochi")
-    inspect_eval(
-        task,
-        model=inspect_model,
-        limit=args.limit,
-        max_connections=max(1, args.concurrency),
-        log_dir=args.log_dir,
-    )
+    try:
+        inspect_eval(
+            task,
+            model=inspect_model,
+            limit=args.limit,
+            max_connections=max(1, args.concurrency),
+            log_dir=args.log_dir,
+        )
+    finally:
+        cleanup_inspect_docker_artifacts()
     return 0
 
 
