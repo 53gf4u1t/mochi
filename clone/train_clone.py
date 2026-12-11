@@ -316,23 +316,29 @@ def train_cycle_cuda(
     total_steps_done: int,
     ema_loss: float | None,
 ) -> tuple[int, float | None]:
-    """NVIDIA CUDA 4-bit NF4 QLoRA micro-cycle trainer (bitsandbytes + peft)."""
+    """NVIDIA CUDA 4-bit NF4 QLoRA micro-cycle trainer (bitsandbytes + peft, text & VLM multimodal)."""
     import torch  # type: ignore[import-not-found]
     from peft import LoraConfig, PeftModel, get_peft_model  # type: ignore[import-not-found]
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig  # type: ignore[import-not-found]
+    from transformers import AutoModelForCausalLM, AutoProcessor, AutoTokenizer, BitsAndBytesConfig  # type: ignore[import-not-found]
 
     if not torch.cuda.is_available():
         raise RuntimeError("NVIDIA CUDA GPU not available; local QLoRA training requires Apple Silicon (MLX) or CUDA.")
     model_id = "Qwen/Qwen3.5-2B" if args.model.startswith("mlx-community/") else args.model
+    is_vision = has_vision_records(records)
     steps = max(1, int(cfg["steps_per_cycle"]))
     cooldown_s = max(0.0, int(cfg["step_cooldown_ms"]) / 1000.0)
-    emit({"state": "loading", "preset": cfg["preset"], "step": 0, "total_steps": steps, "total_trained_steps": total_steps_done, "mem_mb": current_mem_mb(), "examples": len(records), "message": f"Loading {model_id} (cuda nf4 {cfg['preset']} r={cfg['rank']})"})
+    emit({"state": "loading", "preset": cfg["preset"], "step": 0, "total_steps": steps, "total_trained_steps": total_steps_done, "mem_mb": current_mem_mb(), "examples": len(records), "message": f"Loading {model_id} (cuda nf4 {'vlm' if is_vision else 'text'} {cfg['preset']} r={cfg['rank']})"})
 
-    tok = AutoTokenizer.from_pretrained(model_id)
+    qcfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
+    processor = AutoProcessor.from_pretrained(model_id) if is_vision else None
+    tok = processor.tokenizer if (processor is not None and hasattr(processor, "tokenizer")) else AutoTokenizer.from_pretrained(model_id)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    qcfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
-    base = AutoModelForCausalLM.from_pretrained(model_id, quantization_config=qcfg, device_map="auto")
+    if is_vision:
+        from transformers import AutoModelForImageTextToText  # type: ignore[import-not-found]
+        base = AutoModelForImageTextToText.from_pretrained(model_id, quantization_config=qcfg, device_map="auto")
+    else:
+        base = AutoModelForCausalLM.from_pretrained(model_id, quantization_config=qcfg, device_map="auto")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     if (args.output_dir / "adapter_config.json").exists():
         model = PeftModel.from_pretrained(base, str(args.output_dir), is_trainable=True)
@@ -344,19 +350,35 @@ def train_cycle_cuda(
     model.train()
     opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
 
-    texts = []
+    samples: list[tuple[str, list]] = []
     for rec in records:
         msgs = rec.get("messages") or []
-        t = tok.apply_chat_template(msgs, tokenize=False) if hasattr(tok, "apply_chat_template") else "\n".join(m.get("content", "") for m in msgs)
+        imgs: list = []
+        if is_vision:
+            from PIL import Image  # type: ignore[import-not-found]
+            for m in msgs:
+                if isinstance(m.get("content"), list):
+                    for part in m["content"]:
+                        if isinstance(part, dict) and part.get("type") == "image_url":
+                            u = (part.get("image_url") or {}).get("url", "")
+                            p = Path(u.removeprefix("file://"))
+                            if p.is_file():
+                                imgs.append(Image.open(p).convert("RGB"))
+        t = (processor.apply_chat_template(msgs, tokenize=False) if (processor is not None and hasattr(processor, "apply_chat_template"))
+             else tok.apply_chat_template(msgs, tokenize=False) if hasattr(tok, "apply_chat_template")
+             else "\n".join(str(m.get("content", "")) for m in msgs))
         if t.strip():
-            texts.append(t)
-    if not texts:
+            samples.append((t, imgs))
+    if not samples:
         return total_steps_done, ema_loss
 
     for s in range(1, steps + 1):
-        txt = texts[(total_steps_done + s - 1) % len(texts)]
-        batch = tok(txt, return_tensors="pt", truncation=True, max_length=int(cfg["max_seq_length"]))
-        batch = {k: v.to("cuda") for k, v in batch.items()}
+        txt, imgs = samples[(total_steps_done + s - 1) % len(samples)]
+        if processor is not None and imgs:
+            batch = processor(text=[txt], images=imgs, return_tensors="pt", truncation=True, max_length=int(cfg["max_seq_length"]))
+        else:
+            batch = tok(txt, return_tensors="pt", truncation=True, max_length=int(cfg["max_seq_length"]))
+        batch = {k: (v.to("cuda") if hasattr(v, "to") else v) for k, v in batch.items()}
         out = model(**batch, labels=batch["input_ids"])
         loss_val = float(out.loss.detach().cpu().item())
         opt.zero_grad()

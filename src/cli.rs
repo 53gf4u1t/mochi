@@ -216,9 +216,9 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
         let conv_id = cfg.conversation_id.as_deref().unwrap_or("default");
         match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await {
             Ok(ExecutorOutcome::Done { summary, turns, self_prunes, .. }) => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); ("done".into(), turns, self_prunes, probes_total) }
-            Ok(ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, turns, .. }) => {
+            Ok(ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, media_paths, turns }) => {
                 let mut st = PendingCliState::load(cfg);
-                st.pending_escalation = Some(SavedEscalation { kind: kind.clone(), probe_name: probe_name.clone(), request_id: request_id.clone(), question: question.clone(), contradiction: contradiction.clone(), cache_key });
+                st.pending_escalation = Some(SavedEscalation { kind: kind.clone(), probe_name: probe_name.clone(), request_id: request_id.clone(), question: question.clone(), contradiction: contradiction.clone(), cache_key, media_paths });
                 let _ = st.save(cfg);
                 println!("ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}: {question}\nDetail: {contradiction}");
                 if !auto_spec && io::stdin().is_terminal() {

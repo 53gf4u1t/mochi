@@ -1,10 +1,11 @@
 use crate::clone::CloneBackend;
-use crate::clone_data::{format_question_with_options, record_qa_turn};
-use crate::config::{MochiConfig, load_persona, validate_model_id};
+use crate::clone_data::{format_question_with_options, record_qa_turn_with_media};
+use crate::config::{MochiConfig, UserSettings, load_persona, validate_model_id};
 use crate::embedder::Embedder;
 use crate::ext_router::AgentRole;
 use crate::ext_runtime::AgentExtensions;
 use crate::llm::{LlmClient, ModelResponse, ResponseItem, ResponseRequest, ToolChoice};
+use crate::media::{ingest_image_ref, resolve_media_to_base64};
 use crate::prompts::{extract_json_value, orchestrator_system_prompt, strip_think_tags};
 use crate::rag::RagStore;
 use crate::research::{FACT_TOOL_PREFIX, ProjectFactAgent};
@@ -40,8 +41,8 @@ impl UserAnswer {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnSummary {
-    pub turn_no: usize, pub question: String, pub response: String,
-    pub note: Option<String>, pub message_for_specifier: String,
+    pub turn_no: usize, pub question: String, pub response: String, pub note: Option<String>,
+    pub message_for_specifier: String, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub media_paths: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -211,11 +212,16 @@ impl Orchestrator {
         if let Some(call_id) = self.pending_call_id.take() { self.history.push(ResponseItem::function_call_output(call_id, user_turn_msg)); }
         else { self.history.push(ResponseItem::user(user_turn_msg)); }
         let _ = self.save_history();
-        if let Some(path) = jsonl_path { record_qa_turn(rag, path, project, chat_id, &question.question, &question.options, &response, thinking)?; }
-        else if let Some((store, emb)) = rag { store.add_message(emb, project, chat_id, &question.question, &response, thinking, "orchestrator_qa")?; }
+        let media_paths: Vec<String> = fs::read_dir(self.config.conversation_dir.join("attachments")).into_iter().flatten().flatten()
+            .filter_map(|e| ingest_image_ref(&UserSettings::data_dir(), &e.path().to_string_lossy())).collect();
+        if let Some(path) = jsonl_path { record_qa_turn_with_media(rag, path, project, chat_id, &question.question, &question.options, &response, thinking, &media_paths)?; }
+        else if let Some((store, emb)) = rag {
+            let b64s: Vec<String> = media_paths.iter().filter_map(|m| resolve_media_to_base64(&UserSettings::data_dir(), m)).collect();
+            store.add_message_multimodal(emb, project, chat_id, &question.question, &response, thinking, "orchestrator_qa", &media_paths, &b64s)?;
+        }
         let note_line = answer.note.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("(none)");
         let message_for_specifier = format!("Orchestrator-User Turn #{turn}:\n- Question: {}\n- User Choice/Response: {response}\n- User Reasoning (<think> Note): {note_line}", question.question, turn = self.turns_summarized);
-        Ok(TurnSummary { turn_no: self.turns_summarized, question: question.question.clone(), response, note: answer.note.clone(), message_for_specifier })
+        Ok(TurnSummary { turn_no: self.turns_summarized, question: question.question.clone(), response, note: answer.note.clone(), message_for_specifier, media_paths })
     }
 }
 

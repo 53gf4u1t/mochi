@@ -34,11 +34,11 @@ pub enum ExecutorEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutorOutcome {
     Done { summary: String, turns: usize, compactions: usize, self_prunes: usize, tokens_self_pruned: usize },
-    EscalatedToUser { kind: String, probe_name: String, request_id: String, question: String, contradiction: String, cache_key: Option<String>, turns: usize },
+    EscalatedToUser { kind: String, probe_name: String, request_id: String, question: String, contradiction: String, cache_key: Option<String>, media_paths: Vec<String>, turns: usize },
     MaxTurnsReached { turns: usize },
 }
 
-struct JudgeEscalation { probe_name: String, request_id: String, question: String, detail: String, cache_key: Option<String> }
+struct JudgeEscalation { probe_name: String, request_id: String, question: String, detail: String, cache_key: Option<String>, media_paths: Vec<String> }
 
 pub struct ExecutorLoop<'a> {
     config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>, readonly_probe_paths: Vec<PathBuf>,
@@ -164,7 +164,7 @@ impl<'a> ExecutorLoop<'a> {
                         if let AppealResolution::EscalateToUser { question, contradiction } = &res {
                             on_event(ExecutorEvent::AppealResolved { summary: format!("Escalated to user: {question}") });
                             transcript.push(ResponseItem::function_call_output(call_id, format!("Escalated to user: {question}")))?;
-                            return Ok(ExecutorOutcome::EscalatedToUser { kind: "contradiction".into(), probe_name: appeal.probe_name, request_id: appeal.request_id, question: question.clone(), contradiction: contradiction.clone(), cache_key: None, turns: turn });
+                            return Ok(ExecutorOutcome::EscalatedToUser { kind: "contradiction".into(), probe_name: appeal.probe_name, request_id: appeal.request_id, question: question.clone(), contradiction: contradiction.clone(), cache_key: None, media_paths: vec![], turns: turn });
                         }
                         let fb = format_appeal_feedback(&mut self.probes, &appeal, &res, on_event);
                         if matches!(res, AppealResolution::ProbeFixed { .. }) { drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?); last_probes_passed = false; }
@@ -209,7 +209,7 @@ impl<'a> ExecutorLoop<'a> {
                     if judge_esc.is_none() {
                         let detail = self.probes.iter().find(|p| p.name == report.probe_name).and_then(|p| p.requests.iter().find(|r| r.id == o.request_id))
                             .map(|r| match &r.check { CheckKind::Subjective { rubric, context } => if context.is_empty() { rubric.clone() } else { format!("{rubric} ({context})") }, _ => r.spec_code.clone() }).unwrap_or_default();
-                        judge_esc = Some(JudgeEscalation { probe_name: report.probe_name.clone(), request_id: o.request_id.clone(), question: o.summary.clone(), detail, cache_key: o.cache_key.clone() });
+                        judge_esc = Some(JudgeEscalation { probe_name: report.probe_name.clone(), request_id: o.request_id.clone(), question: o.summary.clone(), detail, cache_key: o.cache_key.clone(), media_paths: o.media_paths.clone() });
                     }
                     continue;
                 }
@@ -228,7 +228,7 @@ fn done_outcome(summary: String, turns: usize, tr: &Transcript) -> ExecutorOutco
     ExecutorOutcome::Done { summary, turns, compactions: tr.compactions, self_prunes: tr.self_prune_count, tokens_self_pruned: tr.tokens_self_pruned }
 }
 fn escalated_outcome(e: JudgeEscalation, turns: usize) -> ExecutorOutcome {
-    ExecutorOutcome::EscalatedToUser { kind: "judge".into(), probe_name: e.probe_name, request_id: e.request_id, question: e.question, contradiction: e.detail, cache_key: e.cache_key, turns }
+    ExecutorOutcome::EscalatedToUser { kind: "judge".into(), probe_name: e.probe_name, request_id: e.request_id, question: e.question, contradiction: e.detail, cache_key: e.cache_key, media_paths: e.media_paths, turns }
 }
 fn decode_executor_call(name: &str, args: &str) -> Result<ExecutorAction> {
     if name == "run_probes" && (args.trim().is_empty() || args.trim() == "{}") { return Ok(ExecutorAction::RunProbes); }

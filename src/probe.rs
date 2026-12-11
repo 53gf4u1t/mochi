@@ -87,7 +87,7 @@ pub struct AdapterResponse {
 }
 
 #[derive(Debug, Clone)]
-pub struct JudgeOutcome { pub passed: bool, pub escalated: bool, pub confidence: Option<f32>, pub summary: String }
+pub struct JudgeOutcome { pub passed: bool, pub escalated: bool, pub confidence: Option<f32>, pub summary: String, pub media_paths: Vec<String> }
 
 #[async_trait]
 pub trait SubjectiveEvaluator: Send + Sync {
@@ -100,6 +100,8 @@ pub struct RequestOutcome {
     pub escalated: bool, pub confidence: Option<f32>, pub summary: String, pub raw_stdout: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

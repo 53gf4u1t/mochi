@@ -31,6 +31,7 @@ pub enum ThemeCommands { Show, Path, Reset }
 pub struct SavedEscalation {
     pub kind: String, pub probe_name: String, pub request_id: String,
     pub question: String, pub contradiction: String, pub cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub media_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -92,7 +93,7 @@ pub async fn stateful_answer(cfg: &MochiConfig, settings: &UserSettings, llm: Ar
     let ts = orch.ingest_user_answer(&pending, &parse_user_answer(&pending, choice_or_text, note), None, Some(&cfg.training_jsonl_path()), &cfg.project_name, &conv_id).await?;
     let _ = index_rag_realtime(&Arc::new(Mutex::new(None)), cfg, settings, &RagRecord {
         project: cfg.project_name.clone(), chat_id: conv_id, prompt: ts.question.clone(),
-        verdict: ts.response.clone(), reasoning: ts.note.clone().unwrap_or_default(), source: "orchestrator_qa".into(),
+        verdict: ts.response.clone(), reasoning: ts.note.clone().unwrap_or_default(), source: "orchestrator_qa".into(), media_paths: ts.media_paths.clone(),
     });
     state.pending_specifier_turns.push(ts.message_for_specifier);
     let spec_summary = if wait {
@@ -111,7 +112,7 @@ pub async fn stateful_resolve(cfg: &MochiConfig, settings: &UserSettings, llm: A
     let esc = state.pending_escalation.take().context("No pending escalation to resolve.")?;
     let why = note.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(resolution).to_string();
     let conv_id = cfg.conversation_id.clone().unwrap_or_else(|| "cli".into());
-    let pe = PendingEscalation { kind: esc.kind.clone(), probe_name: esc.probe_name.clone(), request_id: esc.request_id.clone(), question: esc.question.clone(), contradiction: esc.contradiction.clone(), cache_key: esc.cache_key.clone() };
+    let pe = PendingEscalation { kind: esc.kind.clone(), probe_name: esc.probe_name.clone(), request_id: esc.request_id.clone(), question: esc.question.clone(), contradiction: esc.contradiction.clone(), cache_key: esc.cache_key.clone(), media_paths: esc.media_paths.clone() };
     let mut out = resolve_user_escalation(cfg, settings, llm.as_ref(), &Arc::new(Mutex::new(None)), &conv_id, &pe, resolution, &why, None).await;
     if wait {
         let (sum, next_esc) = if esc.kind == "judge" {
@@ -221,8 +222,8 @@ async fn run_loaded_probes(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<
         let (mut lines, mut esc) = (Vec::new(), None);
         for r in run_probes_in_parallel_worktrees(cfg, llm, loaded, judge, specifier, task, 4, Some(approver)).await? {
             lines.push(format!("[{}] merged={} outcome={:?}", r.probe_name, r.merged, r.outcome));
-            if let ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, .. } = r.outcome {
-                esc = Some(SavedEscalation { kind, probe_name, request_id, question, contradiction, cache_key });
+            if let ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, media_paths, .. } = r.outcome {
+                esc = Some(SavedEscalation { kind, probe_name, request_id, question, contradiction, cache_key, media_paths });
             }
         }
         return Ok((lines.join("\n"), esc));
@@ -236,9 +237,9 @@ async fn run_loaded_probes(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<
     }).await?;
     match res {
         ExecutorOutcome::Done { summary, turns, self_prunes, .. } => Ok((format!("Executor DONE in {turns} turns (prunes={self_prunes}): {summary}"), None)),
-        ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, turns } => {
+        ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, media_paths, turns } => {
             ledger.set_probe_status(&probe_name, RequirementStatus::Escalated); let _ = ledger.save(cfg.ledger_path());
-            Ok((format!("Executor ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}"), Some(SavedEscalation { kind, probe_name, request_id, question, contradiction, cache_key })))
+            Ok((format!("Executor ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}"), Some(SavedEscalation { kind, probe_name, request_id, question, contradiction, cache_key, media_paths })))
         }
         ExecutorOutcome::MaxTurnsReached { turns } => Ok((format!("Executor reached max_turns={turns}"), None)),
     }

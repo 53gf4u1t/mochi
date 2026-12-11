@@ -1,6 +1,7 @@
 use crate::cache::{CacheEntry, SpecCache, now_unix_secs};
 use crate::clone::{CloneJudge, OptiqCloneClient, decide_verdict, parse_clone_verdict};
-use crate::clone_data::{record_contradiction_resolution, record_escalation_verdict};
+use crate::clone_data::{record_contradiction_resolution, record_escalation_verdict_with_media};
+use crate::media::resolve_media_to_base64;
 use crate::config::{MochiConfig, UserSettings, load_persona};
 use crate::embedder::{DEFAULT_EMBED_DIM, Embedder};
 use crate::executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome};
@@ -26,7 +27,7 @@ pub enum BgMsg {
 
 pub struct RagRecord {
     pub project: String, pub chat_id: String, pub prompt: String,
-    pub verdict: String, pub reasoning: String, pub source: String,
+    pub verdict: String, pub reasoning: String, pub source: String, pub media_paths: Vec<String>,
 }
 
 /// Real-time RAG indexing helper (runs inside spawn_blocking so TUI never stutters).
@@ -35,12 +36,12 @@ pub fn index_rag_realtime(rag: &SharedRag, cfg: &MochiConfig, settings: &UserSet
     if guard.is_none() {
         let dim = DEFAULT_EMBED_DIM.min(settings.embed_dim.max(32));
         let emb = SharedEmbedder::default_shared(dim);
-        if let Ok(store) = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), emb.dim()) {
-            *guard = Some((store, emb));
-        }
+        if let Ok(store) = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), emb.dim()) { *guard = Some((store, emb)); }
     }
     if let Some((store, emb)) = guard.as_mut() {
-        return store.add_message(emb, &rec.project, &rec.chat_id, &rec.prompt, &rec.verdict, &rec.reasoning, &rec.source).is_ok();
+        let data_dir = UserSettings::data_dir();
+        let b64s: Vec<String> = rec.media_paths.iter().filter_map(|m| resolve_media_to_base64(&data_dir, m)).collect();
+        return store.add_message_multimodal(emb, &rec.project, &rec.chat_id, &rec.prompt, &rec.verdict, &rec.reasoning, &rec.source, &rec.media_paths, &b64s).is_ok();
     }
     false
 }
@@ -61,11 +62,11 @@ pub async fn resolve_user_escalation(
         let (passed, why) = decide_verdict(llm, &config.decider_model, config.decider_kind, &config.executor_model, &esc.contradiction, &combined, "user")
             .await.unwrap_or_else(|_| parse_clone_verdict(&combined));
         let v = if passed { "PASS" } else { "FAIL" }.to_string();
-        let _ = record_escalation_verdict(None, &config.training_jsonl_path(), &config.project_name, conv_id, &esc.contradiction, passed, &why);
+        let _ = record_escalation_verdict_with_media(None, &config.training_jsonl_path(), &config.project_name, conv_id, &esc.contradiction, passed, &why, &esc.media_paths);
         if let Some(key_hash) = &esc.cache_key && let Ok(cache) = SpecCache::open(&config.cache_dir) {
             let _ = cache.put(&CacheEntry { key_hash: key_hash.clone(), passed, summary: format!("User verdict ({v}): {why}"), judge_confidence: Some(1.0), cached_at_unix: now_unix_secs() });
         }
-        let rec = RagRecord { project: config.project_name.clone(), chat_id: conv_id.into(), prompt: esc.contradiction.clone(), verdict: v.clone(), reasoning: why.clone(), source: "judge_verdict".into() };
+        let rec = RagRecord { project: config.project_name.clone(), chat_id: conv_id.into(), prompt: esc.contradiction.clone(), verdict: v.clone(), reasoning: why.clone(), source: "judge_verdict".into(), media_paths: esc.media_paths.clone() };
         let _ = tokio::task::spawn_blocking(move || { index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec); }).await;
         if let Some(btx) = bg_tx {
             let note = format!("User judged '{}/{}' as {v}: {why} (cached in SpecCache). Call `run_probes` FIRST before editing files; if all probes pass, call `done` immediately.", esc.probe_name, esc.request_id);
@@ -74,7 +75,7 @@ pub async fn resolve_user_escalation(
         format!("Judge verdict parsed as {v} via {}, indexed into RAG, cached, and resumed Executor.", config.decider_model)
     } else {
         let _ = record_contradiction_resolution(None, &config.training_jsonl_path(), &config.project_name, conv_id, &esc.question, &esc.contradiction, resolution, reasoning);
-        let rec = RagRecord { project: config.project_name.clone(), chat_id: conv_id.into(), prompt: format!("{}\n{}", esc.question, esc.contradiction), verdict: resolution.into(), reasoning: reasoning.into(), source: "contradiction_resolution".into() };
+        let rec = RagRecord { project: config.project_name.clone(), chat_id: conv_id.into(), prompt: format!("{}\n{}", esc.question, esc.contradiction), verdict: resolution.into(), reasoning: reasoning.into(), source: "contradiction_resolution".into(), media_paths: esc.media_paths.clone() };
         let _ = tokio::task::spawn_blocking(move || { index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec); }).await;
         if let Some(btx) = bg_tx {
             let turn_summary = format!("User Escalation Resolution for Probe '{}/{}':\nQuestion: {}\nContradiction: {}\nResolution: {resolution}\n<think>\n{reasoning}\n</think>", esc.probe_name, esc.request_id, esc.question, esc.contradiction);
@@ -184,11 +185,11 @@ pub fn spawn_continuous_specifier_worker(
                 match run_probes_in_parallel_worktrees(&config, Arc::clone(&llm), wrapped, judge, spec, &kickoff_note, 4, Some(Arc::clone(&approver))).await {
                     Ok(rs) => {
                         for r in &rs {
-                            if let ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, .. } = &r.outcome {
+                            if let ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, media_paths, .. } = &r.outcome {
                                 ledger.set_probe_status(&r.probe_name, RequirementStatus::Escalated);
                                 let _ = ui_tx.send(UiUpdate::EscalationNeeded(PendingEscalation {
                                     kind: kind.clone(), probe_name: probe_name.clone(), request_id: request_id.clone(),
-                                    question: question.clone(), contradiction: contradiction.clone(), cache_key: cache_key.clone(),
+                                    question: question.clone(), contradiction: contradiction.clone(), cache_key: cache_key.clone(), media_paths: media_paths.clone(),
                                 }));
                             } else {
                                 let st = if r.merged && r.merge_conflict.is_none() { RequirementStatus::Pass } else { RequirementStatus::Fail };
@@ -221,10 +222,10 @@ pub fn spawn_continuous_specifier_worker(
                 };
                 match exec.run(&kickoff_note, &mut forward).await {
                     Ok(ExecutorOutcome::Done { summary, turns, .. }) => { let _ = ui_tx.send(UiUpdate::ExecFinished(format!("Completed in {turns} turns: {summary}"))); }
-                    Ok(ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, .. }) => {
+                    Ok(ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, media_paths, .. }) => {
                         ledger.set_probe_status(&probe_name, RequirementStatus::Escalated);
                         let _ = ledger.save(&ledger_path); let _ = ui_tx.send(UiUpdate::LedgerUpdated(ledger));
-                        let _ = ui_tx.send(UiUpdate::EscalationNeeded(PendingEscalation { kind, probe_name, request_id, question, contradiction, cache_key }));
+                        let _ = ui_tx.send(UiUpdate::EscalationNeeded(PendingEscalation { kind, probe_name, request_id, question, contradiction, cache_key, media_paths }));
                     }
                     Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { let _ = ui_tx.send(UiUpdate::ExecFinished(format!("Background executor paused at max_turns={turns}"))); }
                     Err(e) => { let _ = ui_tx.send(UiUpdate::WorkerError(format!("Executor error: {e}"))); }

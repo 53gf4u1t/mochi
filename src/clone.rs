@@ -1,7 +1,8 @@
 use crate::clone_data::record_escalation_verdict;
-use crate::config::DeciderKind;
+use crate::config::{DeciderKind, UserSettings};
 use crate::embedder::Embedder;
 use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
+use crate::media::{ingest_images_from_json, resolve_media_to_base64, resolve_media_to_data_url};
 use crate::probe::{JudgeOutcome, SubjectiveEvaluator};
 use crate::prompts::extract_json_value;
 use crate::rag::{RagStore, SimilarExample};
@@ -11,7 +12,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -82,13 +83,14 @@ struct DeciderCfg { llm: Arc<dyn LlmClient>, model: String, kind: DeciderKind, f
 
 pub struct CloneJudge<E: Embedder, B: CloneBackend> {
     rag: Mutex<RagInner<E>>, backend: B, persona: String,
-    confidence_threshold: f32, decider: Option<DeciderCfg>,
+    confidence_threshold: f32, decider: Option<DeciderCfg>, media_root: PathBuf,
 }
 
 impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
     pub fn new(store: RagStore, embedder: E, backend: B, persona: impl Into<String>, confidence_threshold: f32) -> Self {
-        Self { rag: Mutex::new(RagInner { store, embedder }), backend, persona: persona.into(), confidence_threshold, decider: None }
+        Self { rag: Mutex::new(RagInner { store, embedder }), backend, persona: persona.into(), confidence_threshold, decider: None, media_root: UserSettings::data_dir() }
     }
+    pub fn with_media_root(mut self, root: impl Into<PathBuf>) -> Self { self.media_root = root.into(); self }
     pub fn with_decider(mut self, llm: Arc<dyn LlmClient>, model: impl Into<String>, kind: DeciderKind, fallback_llm: impl Into<String>) -> Self {
         self.decider = Some(DeciderCfg { llm, model: model.into(), kind, fallback_llm: fallback_llm.into() }); self
     }
@@ -100,32 +102,30 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
     }
 
     pub async fn judge(&self, rubric: &str, context: &str, adapter_output: &Value, high_stake: bool) -> Result<ConfidenceDecision> {
-        let images = extract_image_urls(adapter_output);
+        let media_paths = ingest_images_from_json(&self.media_root, adapter_output);
+        let image_b64s: Vec<String> = media_paths.iter().filter_map(|m| resolve_media_to_base64(&self.media_root, m)).collect();
+        let mut images: Vec<String> = media_paths.iter().filter_map(|m| resolve_media_to_data_url(&self.media_root, m)).collect();
+        if images.is_empty() { images = extract_image_urls(adapter_output); }
         let user = format!("Rubric: {rubric}\nContext: {context}\nAdapter Output: {adapter_output}");
         let query = if context.is_empty() { rubric.to_string() } else { format!("{rubric}\nContext: {context}") };
-        // Low-stake: inject Persona + RAG few-shot examples, but skip confidence gating and trust Clone directly.
-        if !high_stake {
-            let nearest = { let inner = self.rag.lock().await; inner.store.search(&inner.embedder, &query, 3)? };
-            let system = format!(
-                "You are the user's taste Clone judging a deliverable. Inside <think>...</think> predict the user's reasoning first, then give the user's honest PASS/FAIL verdict and why.\nPersona:\n{}{}",
-                self.persona, format_rag_few_shot(&nearest)
-            );
-            let raw = self.backend.predict_multimodal(&system, &user, &images).await?;
-            let (passed, reasoning) = self.classify(rubric, &raw).await;
-            return Ok(ConfidenceDecision::LowStakeVerdict { passed, reasoning });
-        }
 
-        // High-stake: compute RAG confidence; escalate when uncertain, trust Clone when confident.
+        // Unified path for ALL Judge calls: retrieve multimodal RAG precedents + Persona; stake ONLY gates escalation.
         let (confidence, nearest) = {
             let inner = self.rag.lock().await;
-            inner.store.confidence_score(&inner.embedder, &query, 3)?
+            inner.store.confidence_score_multimodal(&inner.embedder, &query, &image_b64s, 3)?
         };
         let system = format!(
             "You are the user's taste Clone judging a deliverable. Inside <think>...</think> predict the user's reasoning first, then give the user's honest PASS/FAIL verdict and why.\nPersona:\n{}{}",
             self.persona, format_rag_few_shot(&nearest)
         );
-        if confidence < self.confidence_threshold {
-            let clone_guess = match self.backend.predict_multimodal(&system, &user, &images).await {
+        // Attach up to 2 persisted precedent screenshots alongside the deliverable for visual comparison.
+        let mut all_images: Vec<String> = nearest.iter().filter(|h| h.similarity >= 0.50)
+            .flat_map(|h| h.example.media_paths.iter()).take(2)
+            .filter_map(|m| resolve_media_to_data_url(&self.media_root, m)).collect();
+        all_images.extend(images);
+
+        if high_stake && confidence < self.confidence_threshold {
+            let clone_guess = match self.backend.predict_multimodal(&system, &user, &all_images).await {
                 Ok(raw) if !raw.trim().is_empty() => {
                     let (p, r) = self.classify(rubric, &raw).await;
                     Some(format!("{}: {r}", if p { "PASS" } else { "FAIL" }))
@@ -138,15 +138,16 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
             });
         }
 
-        let raw = self.backend.predict_multimodal(&system, &user, &images).await?;
-        if raw.trim().is_empty() {
+        let raw = self.backend.predict_multimodal(&system, &user, &all_images).await?;
+        if high_stake && raw.trim().is_empty() {
             return Ok(ConfidenceDecision::EscalateToUser {
                 question: format!("Clone returned empty verdict on high-stake check (RAG confidence {:.2}): {}. Verdict & reasoning?", confidence, rubric),
                 confidence, nearest, clone_guess: None,
             });
         }
         let (passed, reasoning) = self.classify(rubric, &raw).await;
-        Ok(ConfidenceDecision::TrustedVerdict { passed, reasoning, confidence, nearest })
+        if high_stake { Ok(ConfidenceDecision::TrustedVerdict { passed, reasoning, confidence, nearest }) }
+        else { Ok(ConfidenceDecision::LowStakeVerdict { passed, reasoning }) }
     }
 
     pub async fn record_user_verdict(&self, prompt: &str, verdict: &str, reasoning: &str, training_jsonl_path: impl AsRef<Path>) -> Result<i64> {
@@ -160,15 +161,16 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
 #[async_trait]
 impl<E: Embedder + 'static, B: CloneBackend + 'static> SubjectiveEvaluator for CloneJudge<E, B> {
     async fn evaluate(&self, rubric: &str, context: &str, adapter_output: &Value, high_stake: bool) -> Result<JudgeOutcome> {
+        let media_paths = ingest_images_from_json(&self.media_root, adapter_output);
         match self.judge(rubric, context, adapter_output, high_stake).await? {
             ConfidenceDecision::TrustedVerdict { passed, reasoning, confidence, .. } => Ok(JudgeOutcome {
-                passed, escalated: false, confidence: Some(confidence), summary: format!("Clone trusted (conf {confidence:.2}): {reasoning}"),
+                passed, escalated: false, confidence: Some(confidence), summary: format!("Clone trusted (conf {confidence:.2}): {reasoning}"), media_paths,
             }),
             ConfidenceDecision::LowStakeVerdict { passed, reasoning } => Ok(JudgeOutcome {
-                passed, escalated: false, confidence: None, summary: format!("Low-stake Clone verdict: {reasoning}"),
+                passed, escalated: false, confidence: None, summary: format!("Low-stake Clone verdict: {reasoning}"), media_paths,
             }),
             ConfidenceDecision::EscalateToUser { question, confidence, .. } => Ok(JudgeOutcome {
-                passed: false, escalated: true, confidence: Some(confidence), summary: question,
+                passed: false, escalated: true, confidence: Some(confidence), summary: question, media_paths,
             }),
         }
     }
@@ -195,37 +197,25 @@ pub async fn decide_verdict(
 }
 
 /// Extracts `data:image/...` URIs and existing local image paths (as base64 data URIs) from Adapter output JSON.
-pub fn extract_image_urls(val: &Value) -> Vec<String> { let mut out = Vec::new(); collect_images(val, &mut out); out }
-
-fn collect_images(val: &Value, out: &mut Vec<String>) {
-    match val {
-        Value::String(s) => {
-            if s.starts_with("data:image/") { out.push(s.clone()); return; }
-            let p = Path::new(s);
-            let mime = match p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
-                Some("png") => Some("image/png"), Some("jpg" | "jpeg") => Some("image/jpeg"),
-                Some("webp") => Some("image/webp"), Some("gif") => Some("image/gif"), _ => None,
-            };
-            if let Some(m) = mime && p.is_file() && let Ok(bytes) = std::fs::read(p) {
-                out.push(format!("data:{m};base64,{}", encode_base64(&bytes)));
-            }
-        }
-        Value::Array(arr) => for item in arr { collect_images(item, out); },
-        Value::Object(map) => for v in map.values() { collect_images(v, out); },
-        _ => {}
-    }
+pub fn extract_image_urls(val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_image_urls(val, &mut out);
+    out
 }
 
-fn encode_base64(input: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for c in input.chunks(3) {
-        let n = ((c[0] as u32) << 16) | ((*c.get(1).unwrap_or(&0) as u32) << 8) | (*c.get(2).unwrap_or(&0) as u32);
-        out.push(T[((n >> 18) & 63) as usize] as char); out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+fn collect_image_urls(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.starts_with("data:image/") { out.push(t.to_string()); }
+            else if let Some(u) = resolve_media_to_data_url(&UserSettings::data_dir(), t)
+                && (u.starts_with("data:image/") || u.starts_with("http"))
+            { out.push(u); }
+        }
+        Value::Array(arr) => for item in arr { collect_image_urls(item, out); },
+        Value::Object(map) => for v in map.values() { collect_image_urls(v, out); },
+        _ => {}
     }
-    out
 }
 
 fn format_rag_few_shot(nearest: &[SimilarExample]) -> String {

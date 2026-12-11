@@ -105,7 +105,7 @@ impl ProbeRunner {
                 adapter_alive = false;
                 outcomes.push(RequestOutcome {
                     request_id: format!("{}__cleanup", req.id), passed: false, from_cache: false,
-                    escalated: false, confidence: None, summary: msg, raw_stdout: String::new(), cache_key: None,
+                    escalated: false, confidence: None, summary: msg, raw_stdout: String::new(), cache_key: None, media_paths: vec![],
                 });
                 break;
             }
@@ -136,36 +136,36 @@ impl ProbeRunner {
         if let Some(hit) = self.cache.get(&key_hash)? {
             return Ok(RequestOutcome {
                 request_id: req.id.clone(), passed: hit.passed, from_cache: true, escalated: false,
-                confidence: hit.judge_confidence, summary: hit.summary, raw_stdout: stdout_line, cache_key: Some(key_hash),
+                confidence: hit.judge_confidence, summary: hit.summary, raw_stdout: stdout_line, cache_key: Some(key_hash), media_paths: vec![],
             });
         }
-        let (passed, escalated, confidence, summary) = if !resp.ok {
-            (false, false, None, resp.error.clone().unwrap_or_else(|| "adapter returned ok=false".into()))
+        let (passed, escalated, confidence, summary, media_paths) = if !resp.ok {
+            (false, false, None, resp.error.clone().unwrap_or_else(|| "adapter returned ok=false".into()), vec![])
         } else {
             match &req.check {
                 CheckKind::Subjective { rubric, context } => {
                     let eval = evaluator.ok_or_else(|| anyhow!("Subjective check on '{}' requires a SubjectiveEvaluator", req.id))?;
                     let judge = eval.evaluate(rubric, context, &resp.output, req.is_high_stake()).await?;
-                    (judge.passed, judge.escalated, judge.confidence, judge.summary)
+                    (judge.passed, judge.escalated, judge.confidence, judge.summary, judge.media_paths)
                 }
                 CheckKind::RustCheck => {
                     let bin = spec.probe_binary.as_deref().ok_or_else(|| anyhow!("RustCheck on '{}' requires a compiled probe_binary", req.id))?;
                     let (ok, msg) = run_rust_check(bin, &req.id, &resp.output, timeout_ms).await?;
-                    (ok, false, None, msg)
+                    (ok, false, None, msg, vec![])
                 }
             }
         };
         if !escalated {
             self.cache.put(&CacheEntry { key_hash: key_hash.clone(), passed, summary: summary.clone(), judge_confidence: confidence, cached_at_unix: now_unix_secs() })?;
         }
-        Ok(RequestOutcome { request_id: req.id.clone(), passed, from_cache: false, escalated, confidence, summary, raw_stdout: stdout_line, cache_key: Some(key_hash) })
+        Ok(RequestOutcome { request_id: req.id.clone(), passed, from_cache: false, escalated, confidence, summary, raw_stdout: stdout_line, cache_key: Some(key_hash), media_paths })
     }
 }
 
 async fn fail_outcome(id: &str, err: &str, stderr_buf: &Arc<Mutex<String>>) -> RequestOutcome {
     let tail = stderr_buf.lock().await.trim().to_string();
     let detail = if tail.is_empty() { format!("adapter transport/timeout failure: {err}") } else { format!("adapter transport/timeout failure: {err} | stderr: {tail}") };
-    RequestOutcome { request_id: id.to_string(), passed: false, from_cache: false, escalated: false, confidence: None, summary: detail, raw_stdout: String::new(), cache_key: None }
+    RequestOutcome { request_id: id.to_string(), passed: false, from_cache: false, escalated: false, confidence: None, summary: detail, raw_stdout: String::new(), cache_key: None, media_paths: vec![] }
 }
 
 async fn run_cleanup(stdin: &mut ChildStdin, lines: &mut Lines<BufReader<ChildStdout>>, req_id: &str, cleanup: &CleanupCommand, timeout_ms: u64) -> std::result::Result<(), String> {
