@@ -146,10 +146,25 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     };
     let receipt = mochi::banner::format_exit_receipt(&mochi::banner::ExitReceipt {
         project_name: "habit-tracker", conv_title: "linear-habits", conv_id: Some("conv-1234-ab"),
-        elapsed: std::time::Duration::from_secs(252), turns: 6, usage: &usage, probes_passed: 3, probes_total: 4,
+        elapsed: std::time::Duration::from_secs(252), turns: 6, usage: &usage,
     }, false);
     assert!(receipt.contains("█▀▄▀█") && receipt.contains("habit-tracker") && receipt.contains("82% cached"));
-    assert!(receipt.contains("mochi --resume conv-1234-ab") && receipt.contains("Probes 3/4"));
+    assert!(receipt.contains("mochi --resume conv-1234-ab") && !receipt.contains("Probes"));
+
+    // Designed Catppuccin Mocha Error Notification Card (dismissible via Esc, never dumps raw JSON into chat)
+    state.view = ActiveView::Chat;
+    state.pending_escalation = None;
+    state.apply_update(UiUpdate::WorkerError(
+        r#"OpenRouter (test) failed after 6 attempts (HTTP 429: {"error":{"message":"Provider rate-limited upstream"}})"#.into()
+    ));
+    assert!(state.active_error.is_some());
+    assert!(!state.chat_history.last().unwrap_or(&String::new()).contains("{\"error\""));
+    term.draw(|f| render_ui(f, &state))?;
+    let err_buf = buffer_text(term.backend().buffer());
+    assert!(err_buf.contains("RATE LIMIT") && err_buf.contains("Provider rate limit reached") && err_buf.contains("Dismiss"), "error card missing:\n{err_buf}");
+    if std::env::var("MOCHI_PRINT_TUI").is_ok() { eprintln!("=== ERROR NOTIFICATION CARD ===\n{err_buf}"); }
+    state.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(state.active_error.is_none());
     Ok(())
 }
 

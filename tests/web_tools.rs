@@ -224,3 +224,43 @@ async fn exa_lite_default_fresh_auto_upgrade_and_cost_guards() -> Result<()> {
     assert_eq!(reqs[1]["contents"]["maxAgeHours"], 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn http_retry_recovers_after_transient_503_and_formats_friendly_ui_error() -> Result<()> {
+    use mochi::http_retry::{UiError, send_with_retries};
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let att_bg = Arc::clone(&attempts);
+    tokio::spawn(async move {
+        for _ in 0..10 {
+            let Ok((mut sock, _)) = listener.accept().await else { break; };
+            let n = att_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = if n < 2 {
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"message\":\"busy\"}"
+            } else if n == 2 {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            } else {
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"message\":\"down\"}"
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/test");
+    // Recovers cleanly on attempt #3 after 2 transient 503s (using 0s backoff in test for speed)
+    let ok_resp = send_with_retries(|| client.get(&url), "mock", &[0, 0, 0, 0, 0]).await?;
+    assert_eq!(ok_resp.status().as_u16(), 200);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+    // Exhausts all 5 retries (6 total attempts) and maps cleanly to a friendly UiError
+    let err = send_with_retries(|| client.get(&url), "OpenRouter", &[0, 0, 0, 0, 0]).await.unwrap_err();
+    let ui = UiError::from_raw(&err.to_string());
+    assert_eq!(ui.badge, "UPSTREAM");
+    assert!(ui.detail.contains("down"));
+    assert_eq!(UiError::from_raw("OpenRouter timed out after 6 attempts").badge, "TIMEOUT");
+    Ok(())
+}

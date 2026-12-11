@@ -17,6 +17,7 @@ pub mod ext_cli;
 pub mod ext_router;
 pub mod ext_runtime;
 pub mod freehand;
+pub mod http_retry;
 pub mod ledger;
 pub mod llm;
 pub mod mcp_client;

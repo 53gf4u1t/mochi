@@ -67,6 +67,7 @@ pub struct AppState {
     pub esc_verdict: String, pub esc_note: String, pub esc_focus_note: bool, pub esc_deferred: bool,
     pub pending_permission: Option<PendingPermissionView>,
     pub executor_feed: Vec<String>, pub meter_line: String, pub busy: bool, pub status_whisper: String,
+    pub active_error: Option<crate::http_retry::UiError>,
     pub wizard: SetupWizardState, pub clone_metrics: CloneTuneMetrics, pub loss_history: Vec<f32>,
     pub palette_open: bool, pub palette_query: String, pub palette_cursor: usize,
     pub settings_section: usize, pub ext_cursor: usize, pub editing_persona: bool, pub help_open: bool,
@@ -97,6 +98,7 @@ impl AppState {
             executor_feed: vec!["Idle — Specifier & parallel worktrees run automatically as you steer.".into()],
             meter_line: ResourceMeter::new(config.max_executor_turns, 200_000).format(),
             busy: false, status_whisper: "Ready — tell Mochi what you want to build or research.".into(),
+            active_error: None,
             wizard: SetupWizardState::from_settings(settings, config_path, data_dir, !readiness.is_complete()),
             clone_metrics: CloneTuneMetrics::new(&settings.clone_tune), loss_history: Vec::new(),
             palette_open: false, palette_query: String::new(), palette_cursor: 0,
@@ -108,7 +110,7 @@ impl AppState {
         match upd {
             UiUpdate::ChatLine(line) => self.chat_history.push(line),
             UiUpdate::QuestionReady(q) => {
-                self.busy = false; self.option_cursor = 0; self.chat_focus = ChatFocus::Answer;
+                self.busy = false; self.active_error = None; self.option_cursor = 0; self.chat_focus = ChatFocus::Answer;
                 self.chat_history.push(format!("Orch: {}", q.question));
                 self.pending_question = Some(q);
             }
@@ -151,7 +153,12 @@ impl AppState {
                 }
             }
             UiUpdate::ExecFinished(msg) => { self.busy = false; self.status_whisper = msg.clone(); self.executor_feed.push(msg); }
-            UiUpdate::WorkerError(err) => { self.busy = false; self.status_whisper = format!("Error: {err}"); self.chat_history.push(format!("Error: {err}")); }
+            UiUpdate::WorkerError(err) => {
+                self.busy = false;
+                let ui_err = crate::http_retry::UiError::from_raw(&err);
+                self.status_whisper = format!("{} — press Esc to dismiss", ui_err.title);
+                self.active_error = Some(ui_err);
+            }
         }
     }
 

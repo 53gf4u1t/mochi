@@ -20,8 +20,6 @@ pub struct ExitReceipt<'a> {
     pub elapsed: Duration,
     pub turns: usize,
     pub usage: &'a TokenUsageTotals,
-    pub probes_passed: usize,
-    pub probes_total: usize,
 }
 
 fn fmt_tokens(n: usize) -> String {
@@ -50,13 +48,8 @@ pub fn format_exit_receipt(r: &ExitReceipt<'_>, color: bool) -> String {
     } else {
         String::new()
     };
-    let probes_str = if r.probes_total > 0 {
-        format!(" · Probes {}/{}", r.probes_passed, r.probes_total)
-    } else {
-        String::new()
-    };
     let stats = format!(
-        "{} · {} turns · {} in{cache_str} · {} out · ${:.4}{probes_str}",
+        "{} · {} turns · {} in{cache_str} · {} out · ${:.4}",
         fmt_duration(r.elapsed),
         r.turns,
         fmt_tokens(r.usage.input_tokens),

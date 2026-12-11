@@ -113,12 +113,11 @@ pub async fn run_tui(mut config: MochiConfig, settings: UserSettings, config_pat
     }
     drop(guard);
     let usage = session_usage.lock().map(|u| u.clone()).unwrap_or_default();
-    let passed = state.ledger.requirements.iter().filter(|r| matches!(r.status, crate::ledger::RequirementStatus::Pass)).count();
     let turns = state.chat_history.iter().filter(|l| l.starts_with("User:")).count();
     print_exit_receipt(&ExitReceipt {
         project_name: &config.project_name, conv_title: &config.conversation_title,
         conv_id: config.conversation_id.as_deref(), elapsed: session_started.elapsed(),
-        turns, usage: &usage, probes_passed: passed, probes_total: state.ledger.requirements.len(),
+        turns, usage: &usage,
     });
     Ok(())
 }

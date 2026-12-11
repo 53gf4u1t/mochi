@@ -1,4 +1,5 @@
 use crate::config::{DEFAULT_OPENROUTER_URL, validate_model_id};
+use crate::http_retry::{RETRY_BACKOFFS_SECS, send_with_retries};
 pub use crate::openai_types::{
     MessageRole, ModelCaps, ModelResponse, ResourceMeter, ResponseItem, ResponseRequest,
     ToolChoice, ToolDefinition,
@@ -8,9 +9,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::{collections::{HashMap, HashSet, VecDeque}, sync::Mutex, time::Duration};
 use tokio::sync::OnceCell;
 
 #[async_trait]
@@ -145,8 +144,7 @@ impl LlmClient for OpenRouterClient {
         let caps = self.model_caps(req.model).await;
         let mut send_cc = self.should_send_cache_control(req.model, caps);
         let mut tc_override: Option<ToolChoice> = None;
-        let backoffs = [1_u64, 2_u64, 4_u64];
-        for attempt in 0..=backoffs.len() {
+        for _ in 0..3 {
             let payload = ResponsesApiReq {
                 model: req.model, instructions: req.instructions, input: req.input,
                 tools: (!req.tools.is_empty()).then_some(req.tools),
@@ -155,14 +153,16 @@ impl LlmClient for OpenRouterClient {
                 cache_control: send_cc.then_some(CacheControl { r#type: "ephemeral" }),
                 prompt_cache_key: req.session_id,
             };
-            let mut http_req = self.http.post(&self.endpoint)
-                .header("Authorization", format!("Bearer {}", self.api_key))
-                .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi")
-                .header("X-Title", "Mochi");
-            if let Some(sid) = req.session_id { http_req = http_req.header("x-session-id", sid); }
-            let resp = http_req.json(&payload).send().await.with_context(|| format!("OpenRouter Responses request to {}", self.endpoint))?;
+            let resp = send_with_retries(
+                || {
+                    let mut r = self.http.post(&self.endpoint).header("Authorization", format!("Bearer {}", self.api_key))
+                        .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi");
+                    if let Some(sid) = req.session_id { r = r.header("x-session-id", sid); }
+                    r.json(&payload)
+                },
+                &format!("OpenRouter ({})", req.model), &RETRY_BACKOFFS_SECS,
+            ).await?;
             let status = resp.status();
-            if status.as_u16() == 429 && attempt < backoffs.len() { tokio::time::sleep(Duration::from_secs(backoffs[attempt])).await; continue; }
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
                 let lo = body.to_ascii_lowercase();
@@ -179,7 +179,7 @@ impl LlmClient for OpenRouterClient {
                 model: parsed.model.unwrap_or_else(|| req.model.to_string()),
             });
         }
-        Err(anyhow!("OpenRouter rate-limited (HTTP 429) after retries"))
+        Err(anyhow!("OpenRouter request to {} failed after schema fallback", req.model))
     }
 
     async fn model_caps(&self, model: &str) -> Option<ModelCaps> { self.load_catalog().await.get(model).copied() }
@@ -191,10 +191,11 @@ impl LlmClient for OpenRouterClient {
             "model": model, "state": state,
             "questions": { "verdict": { "type": "noul", "instructions": instructions, "criteria": { "true": true_crit, "false": false_crit } } }
         });
-        let resp = self.http.post(self.decisions_endpoint())
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi")
-            .json(&payload).send().await.context("OpenRouter Decisions API request")?;
+        let ep = self.decisions_endpoint();
+        let resp = send_with_retries(
+            || self.http.post(&ep).header("Authorization", format!("Bearer {}", self.api_key)).header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi").json(&payload),
+            &format!("OpenRouter Decisions ({model})"), &RETRY_BACKOFFS_SECS,
+        ).await?;
         if !resp.status().is_success() {
             return Err(anyhow!("OpenRouter Decisions HTTP {} for {model}: {}", resp.status(), resp.text().await.unwrap_or_default()));
         }

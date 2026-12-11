@@ -1,6 +1,6 @@
 use crate::ledger::RequirementStatus;
 use crate::theme::Theme;
-use crate::tui_modals::{render_escalation_modal, render_help_modal, render_palette_modal, render_permission_modal, render_setup_wizard};
+use crate::tui_modals::{render_error_card, render_escalation_modal, render_help_modal, render_palette_modal, render_permission_modal, render_setup_wizard};
 use crate::tui_state::{ActiveView, AppState, ChatFocus};
 use crate::tui_views_extra::{render_clone_lab, render_settings_view};
 use ratatui::Frame;
@@ -29,12 +29,14 @@ pub fn render_ui(frame: &mut Frame<'_>, state: &AppState) {
     else if state.help_open { render_help_modal(frame, t); }
     else if state.palette_open { render_palette_modal(frame, state, t); }
     else if let Some(esc) = &state.pending_escalation && !state.esc_deferred { render_escalation_modal(frame, esc, state, t); }
+    else if let Some(err) = &state.active_error { render_error_card(frame, err, t); }
 }
 
 fn render_top_strip(frame: &mut Frame<'_>, area: Rect, s: &AppState, t: &Theme) {
     let pass = s.ledger.requirements.iter().filter(|r| r.status == RequirementStatus::Pass).count();
     let total = s.ledger.requirements.len();
     let (status_lbl, status_st) = if s.pending_escalation.is_some() { (" ESCALATION ", t.pill_red()) }
+        else if s.active_error.is_some() { (" ERROR ", t.pill_red()) }
         else if s.busy { (" WORKING ", t.pill_yellow()) } else { (" READY ", t.pill_green()) };
     let clone_chip = match s.clone_metrics.ema_loss {
         Some(l) => format!(" Clone {:.2} ", l),

@@ -170,3 +170,28 @@ pub fn render_help_modal(frame: &mut Frame<'_>, t: &Theme) {
     frame.render_widget(Paragraph::new(lines).style(t.mantle_bg())
         .block(Block::default().title(" Help ").borders(Borders::ALL).padding(Padding::horizontal(1)).border_style(t.border(true))), area);
 }
+
+/// Sleek centered Catppuccin Mocha Error Notification Card (never dumps raw JSON into chat).
+pub fn render_error_card(frame: &mut Frame<'_>, err: &crate::http_retry::UiError, t: &Theme) {
+    let area = centered_box(76, 9, frame.area());
+    frame.render_widget(Clear, area);
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(format!(" {} ", err.badge), t.pill_red()),
+            Span::raw("  "),
+            Span::styled(&err.title, Style::default().fg(t.text).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(&err.detail, Style::default().fg(t.subtext0))),
+        Line::from(Span::styled(&err.hint, Style::default().fg(t.blue))),
+        Line::from(""),
+        Line::from(vec![Span::styled(" Esc ", t.keycap()), Span::styled(" Dismiss", t.key_label())]),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }).style(t.mantle_bg()).block(
+            Block::default().title(Span::styled(" Notice ", Style::default().fg(t.red).add_modifier(Modifier::BOLD)))
+                .borders(Borders::ALL).padding(Padding::horizontal(1)).border_style(Style::default().fg(t.red)),
+        ),
+        area,
+    );
+}

@@ -20,6 +20,7 @@ impl AppState {
             return matches!(handle_wizard_key(&mut self.wizard, &mut self.chat_history, code), WizardAction::StartBootstrap).then_some(UiCommand::RunSetupBootstrap);
         }
         if self.help_open { if matches!(code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter) { self.help_open = false; } return None; }
+        if self.active_error.is_some() && code == KeyCode::Esc { self.active_error = None; self.status_whisper = "Ready.".into(); return None; }
         if self.palette_open { return self.handle_palette_key(code); }
         if self.pending_escalation.is_some() && !self.esc_deferred { return self.handle_escalation_key(code); }
         if self.view == ActiveView::Chat && self.chat_focus != ChatFocus::Nav { return self.handle_chat_typing_key(code); }
