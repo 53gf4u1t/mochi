@@ -84,15 +84,37 @@ pub async fn resolve_user_escalation(
     }
 }
 
+struct LazySubjectiveJudge {
+    cfg: MochiConfig, settings: UserSettings, llm: Arc<dyn LlmClient>,
+    inner: tokio::sync::OnceCell<Option<Arc<dyn SubjectiveEvaluator>>>,
+}
+
+#[async_trait::async_trait]
+impl SubjectiveEvaluator for LazySubjectiveJudge {
+    async fn evaluate(&self, rubric: &str, context: &str, adapter_output: &serde_json::Value, high_stake: bool) -> anyhow::Result<crate::probe::JudgeOutcome> {
+        let judge = self.inner.get_or_init(|| async {
+            let dim = DEFAULT_EMBED_DIM.min(self.settings.embed_dim.max(32));
+            let emb = Qwen3Embedder::try_new(default_model_cache_dir(), dim).ok()?;
+            let store = RagStore::open_with_index_path(self.cfg.rag_db_path(), self.cfg.rag_index_path(), emb.dim()).ok()?;
+            let client = OptiqCloneClient::new(self.cfg.clone_url.clone(), self.cfg.clone_model.clone(), self.cfg.clone_adapter.clone());
+            Some(Arc::new(
+                CloneJudge::new(store, emb, client, load_persona(&self.cfg.persona_path), self.cfg.confidence_threshold)
+                    .with_decider(Arc::clone(&self.llm), self.cfg.decider_model.clone(), self.cfg.decider_kind, self.cfg.executor_model.clone()),
+            ) as Arc<dyn SubjectiveEvaluator>)
+        }).await;
+        match judge {
+            Some(j) => j.evaluate(rubric, context, adapter_output, high_stake).await,
+            None => anyhow::bail!("Subjective judge unavailable (Qwen3 embedding model or RAG store not ready)"),
+        }
+    }
+}
+
+/// Lazily initializes `Qwen3Embedder` + `RagStore` only if a Probe actually invokes a subjective Judge check
+/// (avoids ~850 MB RAM & ~25s ONNX startup overhead on deterministic-only runs).
 pub fn build_subjective_judge(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>) -> Option<Arc<dyn SubjectiveEvaluator>> {
-    let dim = DEFAULT_EMBED_DIM.min(settings.embed_dim.max(32));
-    let emb = Qwen3Embedder::try_new(default_model_cache_dir(), dim).ok()?;
-    let store = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), emb.dim()).ok()?;
-    let client = OptiqCloneClient::new(cfg.clone_url.clone(), cfg.clone_model.clone(), cfg.clone_adapter.clone());
-    Some(Arc::new(
-        CloneJudge::new(store, emb, client, load_persona(&cfg.persona_path), cfg.confidence_threshold)
-            .with_decider(llm, cfg.decider_model.clone(), cfg.decider_kind, cfg.executor_model.clone()),
-    ))
+    Some(Arc::new(LazySubjectiveJudge {
+        cfg: cfg.clone(), settings: settings.clone(), llm, inner: tokio::sync::OnceCell::new(),
+    }))
 }
 
 /// Persistent continuous background System->Specifier->Executor worker for TUI.
