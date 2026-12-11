@@ -1,0 +1,447 @@
+use anyhow::Result;
+use async_trait::async_trait;
+use mochi::banner::{ExitReceipt, format_exit_receipt};
+use mochi::bench_metrics::{CountingLlmClient, TokenUsageTotals};
+use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
+use mochi::config::MochiConfig;
+use mochi::embedder::Embedder;
+use mochi::exa::{normalize_exa_category, rustxng_exa_overlay, search_exa};
+use mochi::executor::{ExecutorLoop, ExecutorOutcome};
+use mochi::ext_cli::{run_mcp_cli, run_plugin_cli, run_skill_cli};
+use mochi::freehand::normalize_tool_calls;
+use mochi::http_retry::{UiError, is_retryable_status};
+use mochi::llm::{LlmClient, MockLlmClient, ModelResponse, OpenRouterClient, ResponseItem, ResponseRequest};
+use mochi::probe::{CheckKind, ProbeRequest, ProbeSpec};
+use mochi::research::research_tools;
+use mochi::tools::{executor_tools, orchestrator_tools, specifier_adjudicate_tools, specifier_tools, verdict_decider_tools};
+use mochi::tui_sessions::format_relative_age;
+use mochi::web_research::parent_web_research_tools;
+use mochi::worktree::run_probes_in_parallel_worktrees;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+struct NoopSpec;
+#[async_trait]
+impl SpecifierAdjudicator for NoopSpec {
+    async fn adjudicate(&self, _appeal: &Appeal) -> Result<AppealResolution> {
+        Ok(AppealResolution::DemandElaboration { guidance: "fix".into() })
+    }
+}
+
+/// Spawns a local scripted HTTP/1.1 server returning `(status_line, headers, body)` in sequence
+/// while recording each raw request body for strict wire-protocol assertions.
+async fn spawn_scripted_http(
+    responses: Vec<(&'static str, &'static str, String)>,
+) -> (String, Arc<std::sync::Mutex<Vec<String>>>, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (bodies_c, hits_c) = (Arc::clone(&seen_bodies), Arc::clone(&hits));
+    tokio::spawn(async move {
+        let mut queue = std::collections::VecDeque::from(responses);
+        while !queue.is_empty() {
+            let Ok((mut sock, _)) = listener.accept().await else { break; };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut expected_total = None;
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 { break; }
+                buf.extend_from_slice(&chunk[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let hdr = String::from_utf8_lossy(&buf[..pos]);
+                    let cl: usize = hdr.lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|l| l.split(':').nth(1))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + cl);
+                }
+                if let Some(tot) = expected_total && buf.len() >= tot { break; }
+            }
+            let req_str = String::from_utf8_lossy(&buf);
+            if req_str.starts_with("GET /v1/models") {
+                let body = r#"{"data":[]}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+                continue;
+            }
+            let Some((status, extra_hdr, body)) = queue.pop_front() else { break; };
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            let req_body = req_str.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+            bodies_c.lock().unwrap().push(req_body);
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    (format!("http://{addr}"), seen_bodies, hits)
+}
+
+#[tokio::test]
+async fn openrouter_retries_http200_error_body_and_truncated_json_and_fails_fast_on_401() -> Result<()> {
+    // 1) HTTP 200 with OpenRouter {"error": ...}, then truncated JSON body, then valid Responses JSON -> recovers!
+    let ok_json = json!({
+        "model": "test/model:free",
+        "status": "completed",
+        "output": [{"type": "message", "role": "assistant", "content": "recovered"}],
+        "usage": {"input_tokens": 100, "output_tokens": 12, "input_tokens_details": {"cached_tokens": 80}, "cost": 0.0}
+    }).to_string();
+    let (base, _bodies, hits) = spawn_scripted_http(vec![
+        ("200 OK", "", r#"{"error":{"message":"Provider returned error","code":502}}"#.into()),
+        ("200 OK", "", r#"{"output":[{"type":"message""#.into()),
+        ("200 OK", "", ok_json),
+    ]).await;
+    let client = OpenRouterClient::with_endpoint("sk-test-key", format!("{base}/v1/responses"));
+    let input = [ResponseItem::user("hi")];
+    let resp = client.respond(ResponseRequest::new("test/model:free", &input)).await?;
+    assert_eq!(resp.output_text(), "recovered");
+    assert_eq!(resp.cached_tokens, 80);
+    assert_eq!(hits.load(Ordering::SeqCst), 3, "must retry both 200-error and truncated-JSON bodies");
+
+    // 2) HTTP 401 Unauthorized must fail fast (1 hit, ZERO retries) and produce clean UiError (no raw JSON)
+    let (base401, _, hits401) = spawn_scripted_http(vec![
+        ("401 Unauthorized", "", r#"{"error":{"message":"Invalid API key provided"}}"#.into()),
+        ("200 OK", "", r#"{"output":[]}"#.into()),
+    ]).await;
+    let client401 = OpenRouterClient::with_endpoint("sk-bad", format!("{base401}/v1/responses"));
+    let err = client401.respond(ResponseRequest::new("test/model", &input)).await.unwrap_err();
+    assert_eq!(hits401.load(Ordering::SeqCst), 1, "401 must NEVER retry");
+    let ui_err = UiError::from_raw(&err.to_string());
+    assert_eq!(ui_err.badge, "AUTH");
+    assert!(ui_err.detail.contains("Invalid API key"), "detail={}", ui_err.detail);
+    assert!(!ui_err.detail.contains("{\"error\""), "must strip raw JSON from UiError");
+    assert!(!is_retryable_status(400) && !is_retryable_status(401) && !is_retryable_status(403) && !is_retryable_status(404));
+    assert!(is_retryable_status(408) && is_retryable_status(429) && is_retryable_status(502) && is_retryable_status(503));
+    Ok(())
+}
+
+#[tokio::test]
+async fn openrouter_downgrades_unsupported_cache_control_and_caches_per_model() -> Result<()> {
+    let ok = json!({"model":"anthropic/test","output":[{"type":"message","role":"assistant","content":"ok"}],"usage":{"input_tokens":10,"output_tokens":2}}).to_string();
+    let (base, bodies, hits) = spawn_scripted_http(vec![
+        ("400 Bad Request", "", r#"{"error":{"message":"Unknown parameter: cache_control"}}"#.into()),
+        ("200 OK", "", ok.clone()),
+        ("200 OK", "", ok),
+    ]).await;
+    let client = OpenRouterClient::with_endpoint("sk-test", format!("{base}/v1/responses"));
+    let input = [ResponseItem::user("hello")];
+    let r1 = client.respond(ResponseRequest::new("anthropic/test", &input)).await?;
+    assert_eq!(r1.output_text(), "ok");
+    let r2 = client.respond(ResponseRequest::new("anthropic/test", &input)).await?;
+    assert_eq!(r2.output_text(), "ok");
+    assert_eq!(hits.load(Ordering::SeqCst), 3, "call1 retries once without cache_control; call2 sends once");
+    let reqs = bodies.lock().unwrap();
+    assert!(reqs[0].contains("cache_control"), "first call tries cache_control");
+    assert!(!reqs[1].contains("cache_control"), "retry drops cache_control");
+    assert!(!reqs[2].contains("cache_control"), "subsequent call remembers downgrade");
+    Ok(())
+}
+
+#[tokio::test]
+async fn openrouter_parses_incomplete_max_output_tokens_and_executor_recovers_cleanly() -> Result<()> {
+    // 1) Verify ResponsesApiResp parses status="incomplete" + incomplete_details.reason
+    let trunc_json = json!({
+        "model": "reasoner:free",
+        "status": "incomplete",
+        "incomplete_details": {"reason": "max_output_tokens"},
+        "output": [{"type": "reasoning", "id": "r1", "summary": []}],
+        "usage": {"input_tokens": 500, "output_tokens": 16384}
+    }).to_string();
+    let (base, bodies, _) = spawn_scripted_http(vec![("200 OK", "", trunc_json)]).await;
+    let client = OpenRouterClient::with_endpoint("sk-test", format!("{base}/v1/responses"));
+    let resp = client.respond(ResponseRequest::new("reasoner:free", &[ResponseItem::user("solve")])).await?;
+    assert_eq!(resp.incomplete_reason.as_deref(), Some("max_output_tokens"));
+    assert!(!bodies.lock().unwrap()[0].contains("max_output_tokens"), "omitted cap must not serialize max_output_tokens");
+
+    // 2) Verify ExecutorLoop recovers when turn 1 is incomplete reasoning-only (drops dead stub, nudges concisely)
+    struct IncompleteOnceLlm { n: AtomicUsize, seen: std::sync::Mutex<Vec<Vec<ResponseItem>>> }
+    #[async_trait]
+    impl LlmClient for IncompleteOnceLlm {
+        async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
+            self.seen.lock().unwrap().push(req.input.to_vec());
+            if self.n.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(ModelResponse {
+                    output: vec![ResponseItem::Reasoning { id: Some("dead_stub".into()), summary: vec![], content: None, encrypted_content: None }],
+                    input_tokens: 200, cached_tokens: 0, output_tokens: 16384, cost_usd: 0.0,
+                    model: req.model.into(), incomplete_reason: Some("max_output_tokens".into()),
+                })
+            } else {
+                Ok(ModelResponse {
+                    output: vec![ResponseItem::function_call("c1", "done", r#"{"summary":"done cleanly"}"#)],
+                    input_tokens: 220, cached_tokens: 180, output_tokens: 20, cost_usd: 0.0,
+                    model: req.model.into(), incomplete_reason: None,
+                })
+            }
+        }
+    }
+    let dir = tempdir()?;
+    let cfg = MochiConfig::for_workspace(dir.path());
+    let llm = IncompleteOnceLlm { n: AtomicUsize::new(0), seen: std::sync::Mutex::new(vec![]) };
+    let spec = ProbeSpec { name: "p".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] };
+    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![spec], None, &NoopSpec);
+    let out = exec.run("task", &mut |_| {}).await?;
+    assert!(matches!(out, ExecutorOutcome::Done { .. }));
+    let turn2_input = &llm.seen.lock().unwrap()[1];
+    let serialized = serde_json::to_string(turn2_input)?;
+    assert!(!serialized.contains("dead_stub"), "truncated reasoning-only stub must NOT pollute transcript");
+    assert!(serialized.contains("max_output_tokens"), "must nudge concisely about max_output_tokens");
+    Ok(())
+}
+
+#[tokio::test]
+async fn bench_metrics_detects_prefix_breaks_and_accounts_failed_llm_wait() -> Result<()> {
+    struct FailOn4thLlm { n: AtomicUsize }
+    #[async_trait]
+    impl LlmClient for FailOn4thLlm {
+        async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
+            let k = self.n.fetch_add(1, Ordering::SeqCst);
+            if k == 3 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                anyhow::bail!("simulated upstream timeout");
+            }
+            let cached = if k == 0 { 0 } else if k == 1 { 800 } else { 0 };
+            Ok(ModelResponse {
+                output: vec![ResponseItem::assistant("ok")],
+                input_tokens: 1000, cached_tokens: cached, output_tokens: 10, cost_usd: 0.001,
+                model: req.model.into(), incomplete_reason: None,
+            })
+        }
+    }
+    let counter = CountingLlmClient::new(Arc::new(FailOn4thLlm { n: AtomicUsize::new(0) }));
+    let i1 = [ResponseItem::user("a")];
+    let i2 = [ResponseItem::user("a"), ResponseItem::assistant("ok"), ResponseItem::user("b")];
+    let i3 = [ResponseItem::user("MUTATED_PREFIX"), ResponseItem::assistant("ok"), ResponseItem::user("b")];
+
+    counter.respond(ResponseRequest::new("m", &i1).with_instructions("sys").with_session_id("s:exec")).await?;
+    counter.respond(ResponseRequest::new("m", &i2).with_instructions("sys").with_session_id("s:exec")).await?;
+    counter.respond(ResponseRequest::new("m", &i3).with_instructions("sys").with_session_id("s:exec")).await?;
+    assert!(counter.respond(ResponseRequest::new("m", &i3).with_instructions("sys").with_session_id("s:exec")).await.is_err());
+
+    let traces = counter.traces();
+    assert_eq!(traces.len(), 3);
+    assert_eq!(traces[0].prefix_stable, None, "call 1 is cold");
+    assert_eq!(traces[1].prefix_stable, Some(true), "append-only call 2 must be prefix-stable");
+    assert_eq!(traces[2].prefix_stable, Some(false), "mutated prefix on call 3 must trip prefix_breaks");
+    let snap = counter.snapshot();
+    assert!(snap.llm_wait_ms >= 35, "failed call wait time must count toward llm_wait_ms, got {}", snap.llm_wait_ms);
+    Ok(())
+}
+
+#[test]
+fn freehand_sanitizes_truncated_tool_json_and_all_tool_schemas_are_openai_strict() {
+    // 1) Truncated JSON arguments must be sanitized in BOTH returned calls and transcript output items
+    let broken = ModelResponse {
+        output: vec![ResponseItem::function_call("c1", "bash", r#"{"command":"echo hi"#)],
+        ..Default::default()
+    };
+    let (items, calls) = normalize_tool_calls(&broken, "exec", 1);
+    assert_eq!(calls.len(), 1);
+    assert!(serde_json::from_str::<Value>(&calls[0].2).is_ok(), "returned args must be valid JSON");
+    if let ResponseItem::FunctionCall { arguments, .. } = &items[0] {
+        assert!(serde_json::from_str::<Value>(arguments).is_ok(), "transcript args must be valid JSON");
+    } else {
+        panic!("expected FunctionCall item");
+    }
+
+    // 2) Every registered agent toolset must satisfy OpenAI strict function-calling schema invariants
+    let suites = [
+        ("orchestrator", orchestrator_tools()),
+        ("specifier", specifier_tools()),
+        ("verdict", verdict_decider_tools()),
+        ("adjudicate", specifier_adjudicate_tools()),
+        ("executor", executor_tools()),
+        ("research", research_tools()),
+        ("web_parent", parent_web_research_tools()),
+    ];
+    for (suite_name, tools) in suites {
+        let mut names = HashSet::new();
+        for t in &tools {
+            assert!(!t.name.is_empty() && !t.description.is_empty(), "{suite_name}: empty tool name/desc");
+            assert!(names.insert(t.name.clone()), "{suite_name}: duplicate tool '{}'", t.name);
+            assert!(t.strict, "{suite_name}.{}: must set strict=true", t.name);
+            assert_eq!(t.parameters.get("additionalProperties"), Some(&Value::Bool(false)), "{suite_name}.{}: additionalProperties must be false", t.name);
+            let props = t.parameters.get("properties").and_then(Value::as_object).expect("properties object");
+            let req: HashSet<&str> = t.parameters.get("required").and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            for k in props.keys() {
+                assert!(req.contains(k.as_str()), "{suite_name}.{}: strict schema requires property '{k}' in `required`", t.name);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn exa_routing_overlay_and_cost_control_invariants() -> Result<()> {
+    // 1) RustXNG Exa overlay MUST exclude `it` and `science` ($0 free engines) and use `lite` + `highlights`
+    assert!(rustxng_exa_overlay(false).is_empty());
+    let ov = rustxng_exa_overlay(true);
+    assert!(ov.contains("search_type = \"lite\"") && ov.contains("content_mode = \"highlights\""));
+    assert!(ov.contains("\"general\"") && ov.contains("\"news\""));
+    assert!(!ov.contains("\"it\"") && !ov.contains("\"science\""), "must keep it/science on free RustXNG");
+    assert!(!ov.contains("deep") && !ov.contains("/answer"));
+
+    assert_eq!(normalize_exa_category(Some("Research Paper")), Some("research paper"));
+    assert_eq!(normalize_exa_category(Some("company")), Some("company"));
+    assert_eq!(normalize_exa_category(Some("it")), None);
+
+    // 2) Live wire check against local HTTP server: fresh=false -> lite, fresh=true -> auto + maxAgeHours=0, limit clamped <= 10
+    let ok = json!({"results": [{"title": "Doc", "url": "https://example.com", "highlights": ["hello"]}]}).to_string();
+    let (base, bodies, _) = spawn_scripted_http(vec![("200 OK", "", ok.clone()), ("200 OK", "", ok)]).await;
+    let http = reqwest::Client::new();
+    let hits1 = search_exa(&http, &format!("{base}/search"), "exa-key", "rust async", 99, false, None).await?;
+    assert_eq!(hits1.len(), 1);
+    let _hits2 = search_exa(&http, &format!("{base}/search"), "exa-key", "cve today", 5, true, Some("news")).await?;
+    let reqs = bodies.lock().unwrap();
+    let b1: Value = serde_json::from_str(&reqs[0])?;
+    let b2: Value = serde_json::from_str(&reqs[1])?;
+    assert_eq!(b1["type"], "lite");
+    assert_eq!(b1["numResults"], 10, "must clamp numResults <= 10");
+    assert!(b1["contents"].get("highlights").is_some() && b1["contents"].get("summary").is_none());
+    assert!(b1["contents"].get("maxAgeHours").is_none());
+    assert_eq!(b2["type"], "auto");
+    assert_eq!(b2["contents"]["maxAgeHours"], 0);
+    assert_eq!(b2["category"], "news");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn ragd_uds_permissions_concurrency_malformed_rpc_and_idle_exit() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+
+    struct EchoEmb;
+    impl Embedder for EchoEmb {
+        fn dim(&self) -> usize { 4 }
+        fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|t| vec![t.len() as f32, 0.25, 0.5, 1.0]).collect())
+        }
+    }
+
+    let dir = tempdir()?;
+    let sock = dir.path().join("run").join("ragd.sock");
+    let sock_srv = sock.clone();
+    let srv = std::thread::spawn(move || {
+        mochi::ragd::serve_embedder_on_socket(&sock_srv, &EchoEmb, Duration::from_millis(300))
+    });
+    for _ in 0..50 { if sock.exists() { break; } std::thread::sleep(Duration::from_millis(10)); }
+    assert!(sock.exists());
+
+    // 1) Security invariant: socket mode MUST be owner-only 0600
+    let mode = fs::metadata(&sock)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "ragd.sock must be 0600, got {:o}", mode);
+
+    // 2) Malformed RPC must return ok=false and NOT crash the daemon
+    {
+        let mut s = UnixStream::connect(&sock)?;
+        s.write_all(b"{not-valid-json\n")?;
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line)?;
+        let v: Value = serde_json::from_str(line.trim())?;
+        assert_eq!(v["ok"], false);
+    }
+
+    // 3) 6 concurrent UDS clients embedding simultaneously
+    let mut handles = Vec::new();
+    for i in 0..6usize {
+        let sp = sock.clone();
+        handles.push(std::thread::spawn(move || {
+            let cli = mochi::ragd::SharedEmbedder::for_socket(sp, 4);
+            let txt = "a".repeat(i + 3);
+            let vecs = cli.embed_batch(&[txt]).unwrap();
+            assert_eq!(vecs[0][0], (i + 3) as f32);
+        }));
+    }
+    for h in handles { h.join().unwrap(); }
+
+    // 4) Idle auto-exit must cleanly terminate server and unlink socket (0 MB idle RAM)
+    std::thread::sleep(Duration::from_millis(450));
+    srv.join().unwrap()?;
+    assert!(!sock.exists(), "ragd must unlink socket after idle exit");
+    Ok(())
+}
+
+#[tokio::test]
+async fn worktree_monorepo_subdir_isolation_and_post_merge_regression_check() -> Result<()> {
+    use std::process::Command;
+
+    // 1) Monorepo subdirectory: --workspace <repo>/packages/sub must isolate worktree CWD to <wt>/packages/sub
+    let dir = tempdir()?;
+    let repo = dir.path();
+    let sub = repo.join("packages").join("sub");
+    fs::create_dir_all(&sub)?;
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(repo).status()?.success());
+    fs::write(sub.join("base.txt"), "init\n")?;
+    assert!(Command::new("git").args(["add", "-A"]).current_dir(repo).status()?.success());
+    assert!(Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]).current_dir(repo).status()?.success());
+
+    let cfg = MochiConfig::for_workspace(&sub);
+    let probes = vec![
+        (None, ProbeSpec { name: "sub_p".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] }),
+    ];
+    let llm = Arc::new(MockLlmClient::new([
+        r#"{"action":"bash","command":"pwd > where.txt && echo ok > out.txt","timeout_sec":5}"#,
+        r#"{"action":"done","summary":"sub done"}"#,
+    ]));
+    let results = run_probes_in_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "write in subdir", 1, None).await?;
+    assert!(results[0].merged);
+    assert!(sub.join("out.txt").exists(), "file must merge into packages/sub/out.txt, not repo root");
+    assert!(!repo.join("out.txt").exists(), "must NOT write into repo root");
+    let ran_in = fs::read_to_string(sub.join("where.txt"))?;
+    assert!(ran_in.trim().ends_with("packages/sub"), "worktree executor CWD must end in packages/sub, got: {ran_in}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn probe_defaults_banner_receipt_relative_age_and_ext_cli_contracts() -> Result<()> {
+    // 1) ProbeSpec JSON omitting `check` and `spec_code` must default cleanly to RustCheck + ""
+    let spec: ProbeSpec = serde_json::from_str(r#"{"name":"minimal","requests":[{"id":"r1","action":"run","stake":7}]}"#)?;
+    assert!(matches!(spec.requests[0].check, CheckKind::RustCheck));
+    assert_eq!(spec.requests[0].spec_code, "");
+    assert!(spec.requests[0].is_high_stake());
+    let low = ProbeRequest { id: "r2".into(), spec_code: "".into(), action: "a".into(), payload: Value::Null, intermediate_cleanup: None, timeout_sec: 15, timeout_ms: None, stake: 6, check: CheckKind::RustCheck };
+    assert!(!low.is_high_stake());
+
+    // 2) ExitReceipt MUST include resume command + tokens/cache, and NEVER show "Probes "
+    let usage = TokenUsageTotals { llm_calls: 4, input_tokens: 12_500, cached_tokens: 10_000, output_tokens: 600, cost_usd: 0.0123, llm_wait_ms: 3000 };
+    let receipt = format_exit_receipt(&ExitReceipt {
+        project_name: "mochi", conv_title: "perf", conv_id: Some("conv-abc123"),
+        elapsed: Duration::from_secs(75), turns: 3, usage: &usage,
+    }, false);
+    assert!(receipt.contains("mochi --resume conv-abc123"));
+    assert!(receipt.contains("80% cached"));
+    assert!(!receipt.contains("Probes "), "Probes X/Y must not appear in exit receipt");
+
+    // 3) Relative age edge cases (including future clock skew)
+    assert_eq!(format_relative_age(100_000, 100_000), "just now");
+    assert_eq!(format_relative_age(200_000, 100_000), "just now");
+    assert_eq!(format_relative_age(0, 60_000), "1m ago");
+    assert_eq!(format_relative_age(0, 3_600_000), "1h ago");
+    assert_eq!(format_relative_age(0, 86_400_000 * 3), "3d ago");
+
+    // 4) ext_cli subcommands (`skill list`, `mcp list`, `plugin list`, unknown cmd error) in isolated tempdir
+    let tmp = tempdir()?;
+    let (ws, cfg_d, data_d) = (tmp.path().join("ws"), tmp.path().join("cfg"), tmp.path().join("data"));
+    fs::create_dir_all(&ws)?;
+    run_skill_cli(&["list".into()], &ws, &cfg_d, &data_d).await?;
+    run_mcp_cli(&["list".into()], &ws, &cfg_d, &data_d).await?;
+    run_plugin_cli(&["list".into()], &ws, &cfg_d, &data_d).await?;
+    assert!(run_skill_cli(&["unknown_subcmd".into()], &ws, &cfg_d, &data_d).await.is_err());
+    Ok(())
+}
