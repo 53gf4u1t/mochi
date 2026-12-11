@@ -46,7 +46,7 @@ class MochiOpenBenchAdapter(BaseCodeAgent):
                 "STATE=/tmp/mochi-ob-state",
                 "rm -rf \"$STATE\" && mkdir -p \"$STATE/cfg\" \"$STATE/data\" \"$STATE/tmp\"",
                 "export MOCHI_CONFIG_DIR=\"$STATE/cfg\" MOCHI_DATA_DIR=\"$STATE/data\" TMPDIR=\"$STATE/tmp\"",
-                "PROMPT=\"$(cat mochi_prompt.txt)\"",
+                "PROMPT=\"$(cat /tmp/mochi_prompt.txt)\"",
                 (
                     f"mochi --workspace {shlex.quote(workdir)} --new run --auto-spec --no-sandbox "
                     f"--model {shlex.quote(clean_model)} --max-turns {shlex.quote(max_turns)} "
