@@ -24,21 +24,22 @@ Most AI tools rush ahead on your first vague prompt, forget your preferences the
 2. **Continuous Local User Clone & Hybrid RAG Confidence Gate**
    - **Your 1st-Person Taste Proxy:** Powered locally by `mlx-community/Qwen3.5-2B-OptiQ-4bit` (`mlx-optiq` / `mlx-tune`), the **User Clone** sits inside **both** main loops:
      - **In Orchestrator (even→Clone, odd→User):** Even `ask_question` calls query the Clone (with the exact numbered options matching SFT) and return its prediction as a native `function_call_output` on the same KV-cache-hot thread; odd calls refine the question into your comfort circle while asking you to confirm. Clone predictions are never ground truth.
-     - **In Judge:** Subjective Probe Requests query a fresh stateless Clone instance and check confidence via hybrid search (**dense `Qwen3-Embedding-0.6B-Q8_0` 256-dim `USearch` HNSW `I8` `mmap` + SQLite `FTS5` BM25 fused via RRF**) over your global cross-project decision history (`rag.db`). Low-confidence **high-stake** checks (`stake >= 7`) pause and escalate to you for your Verdict + Reasoning (parsed via OpenRouter's Decisions API `perplexity/pplx-decider-v1.3:free` or configurable LLM fallback, cached via `blake3`, and short-circuited in 0 extra LLM turns when all probes pass); lower-stake checks trust the Clone directly without interrupting you.
-   - **Ultra-Light Continuous Background Fine-Tuning (`3 Clone` / `4 Settings`):** Every Q&A turn (predicting `<think>` reasoning before the chosen answer), Judge escalation verdict, and Specifier contradiction resolution is appended to global `clone_training.jsonl` and indexed into RAG in real time. A managed background QLoRA trainer runs continuously at bare-minimum load by default (`feather` preset: `r=4` on `q_proj/v_proj`, `seq=384`, `bs=1`, `800ms` cooldown, `256MB` MLX cache cap, macOS Efficiency-core `taskpolicy -b`), with `balanced`, `fast`, and `custom` presets plus a live Braille EMA loss curve in `3 Clone`.
+     - **In Judge:** Subjective Probe Requests query a fresh stateless Clone instance and check confidence via hybrid search (**dense `Qwen3-Embedding-0.6B-Q8_0` 256-dim `USearch` HNSW `I8` `mmap` + SQLite `FTS5` BM25 fused via RRF**, served across all open Mochi instances by a single lazily-spawned `mochi ragd` Unix-domain-socket daemon at `<app_data>/run/ragd.sock` (`0600`) that auto-unloads after 10 min idle) over your global cross-project decision history (`rag.db`). Low-confidence **high-stake** checks (`stake >= 7`) pause and escalate to you for your Verdict + Reasoning (parsed via OpenRouter's Decisions API `perplexity/pplx-decider-v1.3:free` or configurable LLM fallback, cached via `blake3`, and short-circuited in 0 extra LLM turns when all probes pass); lower-stake checks trust the Clone directly without interrupting you.
+   - **Ultra-Light Continuous Background Fine-Tuning (`3 Clone` / `4 Settings`):** Every Q&A turn (predicting `<think>` reasoning before the chosen answer), Judge escalation verdict, and Specifier contradiction resolution is appended to global `clone_training.jsonl` and indexed into RAG in real time. A single OS-`flock`-guarded background QLoRA trainer (`<app_data>/run/clone_trainer.lock`, mirrored live across secondary TUI windows) runs continuously at bare-minimum load by default (`feather` preset: `r=4` on `q_proj/v_proj`, `seq=384`, `bs=1`, `800ms` cooldown, `256MB` MLX cache cap, macOS Efficiency-core `taskpolicy -b`), with `balanced`, `fast`, and `custom` presets plus a live Braille EMA loss curve in `3 Clone`.
 
 3. **System → Freehand Specifier, Compiled Rust Probes & Programmatic Ledger**
    - Turn #0 (your initial prompt) and each subsequent `(Q, A, <think> Note)` turn stream asynchronously to a persistent Freehand Specifier session (`subconversations/specifier.jsonl`), keeping Orchestrator interactive.
    - Specifier uses OS-sandboxed `bash` (`procage`: Seatbelt on macOS, Landlock/seccomp/namespaces on Linux; multiple `bash` calls in one turn run in parallel up to 4) restricted to the Project root, Project data dir, and `/tmp`, with interactive user approval (`[y]` once / `[c]` conversation / `[p]` project / `[N]` deny) for outside paths.
-   - Writes/edits read-only **Rust Probe modules** (`probes/<name>.rs`) supporting `--describe` and `--check <request_id>` compiled automatically via `rustc --edition 2024 -O` and cached by `blake3`.
+   - Writes/edits read-only **Rust Probe modules** (`probes/<name>.rs`) supporting `--describe` and `--check <request_id>` compiled automatically via `rustc --edition 2024 -C opt-level=0 -C debuginfo=0` and cached by `blake3`.
    - Every `.rs` Probe carries strictly validated `//!` header metadata (`@id`, `@summary`, `@rationale`, `@context`, `@stake` 1–10) that Mochi programmatically compiles into `LivingLedger` (`ledger.json`); any compile or metadata validation error automatically rejects `done` and feeds exact diagnostics back to Specifier.
 
-4. **Parallel `git worktree` Executors, Adapters & Circuit Breaker**
-   - Independent Probes dispatch parallel Freehand Executors inside isolated **`git worktree`s**, building deliverables and 1-to-1 `stdio` **Adapters** (`request`, intermediate `cleanup`, mandatory `finalize`) with `blake3` caching before cleanly merging branches back and persisting per-thread Responses JSONL transcripts in `subconversations/executors/<probe>.jsonl`.
+4. **Parallel `git worktree` Executors, Merger Reconciliation, Adapters & Circuit Breaker**
+   - Independent Probes dispatch parallel Freehand Executors inside isolated **`git worktree`s** (monorepo-subdirectory aware), building deliverables and 1-to-1 `stdio` **Adapters** (`request`, intermediate `cleanup`, mandatory `finalize`) with `blake3` caching and per-thread Responses JSONL transcripts in `subconversations/executors/<probe>.jsonl`.
+   - Clean branches merge back automatically and run a fast cross-Probe `ProbeRunner` verification; if any branch hits a git merge conflict or post-merge regression, a **Merger Executor** holding all read-only Probes reconciles the branches and verifies 100% of Probes pass together.
    - After repeated consecutive failures on a Probe request, the Circuit Breaker stops brute-force retries and accepts a logical **Appeal** (`ProbeFixed`, `EscalateToUser`, or `RejectedBySpecifier`).
 
-5. **Async Web Research Pool (`RustXNG`) & Ecosystem Extensions (Skills · MCP · Plugins)**
-   - **Bundled RustXNG Web Research:** Specifier, Executor, and `ProjectFactAgent` can spawn parallel, low-RAM non-reasoning `WebResearchAgent` workers (`web_research_spawn` / `send` / `kill`, default `nvidia/nemotron-3.5-lightning:free`) backed by a lazily managed local `RustXNG` metasearch daemon (all 10 categories, 3s per-engine timeout, 10m idle shutdown, bounded LRU cache) and SSRF-guarded Readability Markdown `web_fetch`.
+5. **Async Web Research Pool (`RustXNG` + Exa) & Ecosystem Extensions (Skills · MCP · Plugins)**
+   - **Balanced Web Research:** Specifier, Executor, and `ProjectFactAgent` can spawn parallel, low-RAM non-reasoning `WebResearchAgent` workers (`web_research_spawn` / `send` / `kill`, default `nvidia/nemotron-3.5-lightning:free`) backed by a shared local `RustXNG` metasearch daemon (reused across Mochi instances; `$0` free `it`/`science` engines) paired with optional cost-controlled Exa (`lite` default, `auto` + `maxAgeHours=0` only when `fresh=true`, `highlights` only, `<=10` results) and SSRF-guarded Readability Markdown `web_fetch`.
    - **Skills, MCP (`rmcp`), & Plugins:** Compatible with `agentskills.io` / `openskills` `SKILL.md` directories, standard `.mcp.json` (`stdio` + Streamable HTTP with `ToolAnnotations`, `Roots`, and `Resources`), and `.claude-plugin` / `.mochi-plugin` bundles + marketplaces. A 3-tier automatic multi-agent router (manifest hint → capability safety matrix keeping Orchestrator code-blind and `ProjectFactAgent` strictly read-only → single multi-`noul` Decider call) routes each extension to the right agents with zero nag, manageable via CLI or `4 Settings` sections 7–8.
 
 ## Quickstart (One-Command Install)
@@ -62,9 +63,20 @@ cargo install --git https://github.com/53gf4u1t/mochi && mochi setup
 # Optionally customize models
 mochi config set --orchestrator-model anthropic/claude-sonnet-4 --clone-model mlx-community/Qwen3.5-2B-OptiQ-4bit
 
-# Launch the Catppuccin Mocha TUI (1-4: Views, Tab: Reasoning Note, /: Command Palette, ?: Help, q×2: Safe Quit)
+# Launch the Catppuccin Mocha TUI (1-4: Views, s: Projects & Conversations, Tab: Reasoning Note, /: Palette, ?: Help, q×2: Safe Quit)
 mochi              # continues active conversation (or use -c / --resume <id|title> / --new)
 ```
+
+## Footprint & Performance
+
+Built in pure Rust (`~12.3K LOC`, every `src/*.rs <= 250` lines, sync `main()` with zero Tokio threads on sync CLI commands, 24h OpenRouter model catalog disk cache, shared `ragd` UDS daemon, and lazy `SubjectiveJudge`):
+
+- **Release binary:** `~9.5 MB` (macOS arm64, `opt-level="z"`, LTO, strip, `panic="abort"`)
+- **Cold CLI startup (`--help` / `status`):** `~11–12 ms` at `~8.4–9.3 MB` Peak RSS
+- **Active multi-agent Peak RSS (Mochi process):** `~16–20 MB` (shared `ragd` warm query: `~109 ms` at `~11 MB` client RSS)
+- **KV Prompt Cache:** `0` prefix breaks (`blake3`-verified) with suffix-optimal `mark_prunable` GC and spaced HTTP/body retries
+
+See [benchmarks/README.md](benchmarks/README.md) for dev (`OpenBench` in a single shared container) and release (`Terminal-Bench` via Harbor + `Qihoo360 Harness-Bench`) benchmark commands.
 
 ## CLI Reference
 
@@ -119,7 +131,7 @@ mochi uninstall --all --yes
 
 Items planned for later (contributions welcome):
 
-- [x] **Polish TUI:** Catppuccin Mocha hybrid TUI (`1 Chat` Zen Stream, `2 Probes` LivingLedger & Worktrees, `3 Clone` Braille QLoRA Loss Lab, `4 Settings` & inline `PERSONA.md`, floating `/` Command Palette, Judge Escalation modal, customizable `theme.json`, zero F-keys / zero `Ctrl+` shortcuts, safe `q×2` quit, and signature bottom keycap bar).
+- [x] **Polish TUI:** Catppuccin Mocha hybrid TUI (`1 Chat` Zen Stream, `2 Probes` LivingLedger & Worktrees, `3 Clone` Braille QLoRA Loss Lab, `4 Settings` & inline `PERSONA.md`, `s` Projects & Conversations switcher with Active/Idle state, floating `/` Command Palette, styled Error Card, Judge Escalation modal, customizable `theme.json`, zero F-keys / zero `Ctrl+` shortcuts, safe `q×2` quit, exit receipt with resume command, and signature bottom keycap bar).
 - [ ] **Additional TUI Themes:** Add more built-in color theme presets (e.g., Catppuccin Latte/Macchiato, Tokyo Night, Gruvbox, Rose Pine, Nord) on top of the customizable theme engine (Catppuccin Mocha default).
 - [ ] **Prebuilt Releases & `mochi update`:** Add GitHub Actions release builds (macOS arm64/x86_64, Linux) so `install.sh` can fetch prebuilt binaries instead of compiling from source, and implement version checking + self-updating in `mochi update`.
 - [x] **Polish Setup Wizard:** Interactive 5-step timeline wizard (`mochi setup` & `/` Command Palette) with banner, live searchable OpenRouter model picker, Clone fine-tuning preset selector, Decider mode toggle (`Decision API` / `LLM`), and animated runtime verification.
