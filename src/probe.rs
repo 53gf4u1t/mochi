@@ -17,10 +17,11 @@ pub struct CleanupCommand {
     pub payload: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CheckKind {
     /// Compiled Rust Probe check: runs `<probe_binary> --check <request_id>` with Adapter JSON on stdin.
+    #[default]
     RustCheck,
     /// Subjective taste check judged by the User Clone (+ RAG confidence gate when high-stake).
     Subjective { rubric: String, #[serde(default)] context: String },
@@ -29,7 +30,7 @@ pub enum CheckKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeRequest {
     pub id: String,
-    pub spec_code: String,
+    #[serde(default)] pub spec_code: String,
     pub action: String,
     #[serde(default)] pub payload: Value,
     #[serde(default)] pub intermediate_cleanup: Option<CleanupCommand>,
@@ -37,7 +38,7 @@ pub struct ProbeRequest {
     #[serde(default)] pub timeout_ms: Option<u64>,
     /// Gravity of decision (1..=10; 0 inherits Probe header `@stake` or defaults to 5; >= 7 is high-stake).
     #[serde(default)] pub stake: u8,
-    pub check: CheckKind,
+    #[serde(default)] pub check: CheckKind,
 }
 
 impl ProbeRequest {

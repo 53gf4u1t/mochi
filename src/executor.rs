@@ -109,8 +109,10 @@ impl<'a> ExecutorLoop<'a> {
             transcript.extend(out_items)?;
             if calls.is_empty() {
                 parse_errs += 1; on_event(ExecutorEvent::ParseError { turn, error: "no tool call returned".into() });
-                if parse_errs > 2 { return Err(anyhow!("Executor exceeded parse retry limit: no tool call")); }
-                meter.context_tokens = transcript.estimated_tokens(); transcript.push(ResponseItem::user(format!("Call one of the registered tools immediately.\n{}", meter.format())))?; continue;
+                if parse_errs > 5 { return Err(anyhow!("Executor exceeded parse retry limit: no tool call")); }
+                meter.context_tokens = transcript.estimated_tokens();
+                let hint = if last_probes_passed { "All Probes already passed — call `done(summary)` now." } else { "Respond with a tool call (`bash`, `run_probes`, `mark_prunable`, `done`, or `appeal`) — do not emit plain text without a tool call." };
+                transcript.push(ResponseItem::user(format!("{hint}\n{}", meter.format())))?; continue;
             }
             parse_errs = 0;
 

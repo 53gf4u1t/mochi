@@ -224,7 +224,7 @@ fn validate_probes(config: &MochiConfig, force: bool, on_event: &mut (dyn FnMut(
     let (reconciled, mut errs) = LivingLedger::reconcile_from_probes_dir(&config.probes_dir(), &LivingLedger::load(config.ledger_path()).unwrap_or_default())?;
     let discovered = match discover_probes_in_dir(&config.probes_dir(), &config.workspace_dir, &config.cache_dir.join("probe_bins")) {
         Ok(p) => { if p.is_empty() { errs.push(format!("no .rs Probes found in {} — write Rust verification Probes (not deliverables) so Executors can build and verify them", config.probes_dir().display())); } Some(p) }
-        Err(e) => { errs.push(format!("probe compile/describe error: {e}")); None }
+        Err(e) => { errs.push(format!("probe compile/describe error: {e:#}")); None }
     };
     if errs.is_empty() { reconciled.save(config.ledger_path())?; Ok(("OK: Probes compiled and LivingLedger validated.".into(), true, discovered)) }
     else {
