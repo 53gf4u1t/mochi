@@ -1,22 +1,16 @@
-use crate::cache::SpecCache;
-use crate::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator};
-use crate::config::{MochiConfig, UserSettings, load_persona};
-use crate::freehand::{FreehandDriver, normalize_tool_calls};
-use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
-use crate::probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator};
-use crate::probe_runner::ProbeRunner;
-use crate::prompts::{executor_system_prompt, extract_json_value};
-use crate::rust_probe::discover_adapter;
-use crate::sandbox::{PermissionApprover, SandboxPolicy};
-use crate::session::SessionStore;
-use crate::shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes};
-use crate::tools::executor_tools;
-use crate::transcript::Transcript;
-use crate::web_research::{WebResearchManager, WebToolkit, handle_web_research_call};
+use crate::{
+    cache::SpecCache, circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator},
+    config::{MochiConfig, UserSettings, load_persona}, ext_router::AgentRole, ext_runtime::AgentExtensions,
+    freehand::{FreehandDriver, normalize_tool_calls}, llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice},
+    probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator}, probe_runner::ProbeRunner,
+    prompts::{executor_system_prompt, extract_json_value}, rust_probe::discover_adapter,
+    sandbox::{PermissionApprover, SandboxPolicy}, session::SessionStore,
+    shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes}, tools::executor_tools,
+    transcript::Transcript, web_research::{WebResearchManager, WebToolkit, handle_web_research_call},
+};
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -92,7 +86,8 @@ impl<'a> ExecutorLoop<'a> {
         let mut drv = FreehandDriver::new(&self.config.workspace_dir, self.config.max_timeout_sec, self.context_limit, self.compaction_ratio, policy, self.approver.clone(), Some(snapshot_probe_hashes(&self.readonly_probe_paths)?));
         drv.resolve_dynamic_context(self.config, self.llm, &self.config.executor_model, self.custom_compaction, &mut meter).await;
         self.context_limit = drv.context_limit;
-        let tools = executor_tools();
+        let ext = AgentExtensions::load_for_config(self.config, AgentRole::Executor);
+        let (instructions, tools) = ext.augment(transcript.instructions().to_string(), executor_tools()).await;
         let sid = format!("mochi:{}:{}:executor:{}", self.config.project_id.as_deref().unwrap_or(&self.config.project_name), self.config.conversation_id.as_deref().unwrap_or("default"), exec_tpath.file_stem().and_then(|s| s.to_str()).unwrap_or("default"));
         meter.context_tokens = transcript.estimated_tokens();
         let kickoff = if initial_prompt.trim().is_empty() { format!("Workspace: {}\nImplement deliverable + stdio Adapter(s) to pass all read-only Probes.{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format()) }
@@ -107,7 +102,7 @@ impl<'a> ExecutorLoop<'a> {
             if let Some(count) = compacted { on_event(ExecutorEvent::Compacted { count }); }
             meter.context_tokens = transcript.estimated_tokens();
             on_event(ExecutorEvent::TurnStarted { turn, meter: meter.format() });
-            let reply = self.llm.respond(ResponseRequest::new(&self.config.executor_model, transcript.input_items()).with_instructions(transcript.instructions()).with_tools(&tools, ToolChoice::Required).with_max_output_tokens(4096).with_session_id(&sid)).await?;
+            let reply = self.llm.respond(ResponseRequest::new(&self.config.executor_model, transcript.input_items()).with_instructions(&instructions).with_tools(&tools, ToolChoice::Required).with_max_output_tokens(4096).with_session_id(&sid)).await?;
             meter.add_cost(reply.cost_usd); meter.add_cached_tokens(reply.cached_tokens);
             let (out_items, calls) = normalize_tool_calls(&reply, "exec", turn);
             transcript.extend(out_items)?;
@@ -140,7 +135,7 @@ impl<'a> ExecutorLoop<'a> {
                 }
                 if idx >= calls.len() { break; }
                 let (call_id, name, args) = &calls[idx]; idx += 1;
-                if let Some(w) = &mut self.web && let Some(out) = handle_web_research_call(w, name, args) {
+                if let Some(out) = self.web.as_mut().and_then(|w| handle_web_research_call(w, name, args)).or(ext.try_handle_call(name, args).await) {
                     meter.context_tokens = transcript.estimated_tokens(); transcript.push(ResponseItem::function_call_output(call_id, format!("{out}\n{}", meter.format())))?; continue;
                 }
                 let action = match decode_executor_call(name, args) {

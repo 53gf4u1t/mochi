@@ -1,4 +1,6 @@
 use crate::config::{MochiConfig, UserSettings};
+use crate::ext_router::AgentRole;
+use crate::ext_runtime::AgentExtensions;
 use crate::ledger::LivingLedger;
 use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
 use crate::openai_types::ToolDefinition;
@@ -63,14 +65,15 @@ pub fn research_tools() -> Vec<ToolDefinition> {
 /// Can inspect local workspace/probes (read-only) AND dispatch cheap async WebResearchAgent tasks.
 pub struct ProjectFactAgent {
     workspace: PathBuf, probes_dir: PathBuf, ledger_path: PathBuf, model: String,
-    llm: Arc<dyn LlmClient>, history: Vec<ResponseItem>, web: WebResearchManager,
+    llm: Arc<dyn LlmClient>, history: Vec<ResponseItem>, web: WebResearchManager, ext: AgentExtensions,
 }
 
 impl ProjectFactAgent {
     pub fn new(config: &MochiConfig, llm: Arc<dyn LlmClient>) -> Self {
         let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
         let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()));
-        Self { workspace: config.workspace_dir.clone(), probes_dir: config.probes_dir(), ledger_path: config.ledger_path(), model: config.orchestrator_model.clone(), llm, history: Vec::new(), web }
+        let ext = AgentExtensions::load_for_config(config, AgentRole::FactAgent);
+        Self { workspace: config.workspace_dir.clone(), probes_dir: config.probes_dir(), ledger_path: config.ledger_path(), model: config.orchestrator_model.clone(), llm, history: Vec::new(), web, ext }
     }
 
     pub async fn ask(&mut self, question: &str) -> Result<String> {
@@ -84,8 +87,9 @@ impl ProjectFactAgent {
              LivingLedger snapshot:\n{ledger_hint}"
         );
         self.history.push(ResponseItem::user(question));
-        let mut tools = research_tools();
-        tools.extend(parent_web_research_tools());
+        let mut base_tools = research_tools();
+        base_tools.extend(parent_web_research_tools());
+        let (instructions, tools) = self.ext.augment(instructions, base_tools).await;
 
         for _ in 0..(MAX_FACT_STEPS + 3) {
             for n in self.web.drain_completed() {
@@ -106,7 +110,7 @@ impl ProjectFactAgent {
                 return Ok(if ans.is_empty() { "No matching facts found in the project yet.".into() } else { ans });
             }
             for (cid, name, args) in calls {
-                let out = self.exec_tool(&name, &args);
+                let out = match self.ext.try_handle_call(&name, &args).await { Some(o) => o, None => self.exec_tool(&name, &args) };
                 self.history.push(ResponseItem::function_call_output(cid, out));
             }
         }

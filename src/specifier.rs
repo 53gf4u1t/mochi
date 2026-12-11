@@ -1,5 +1,7 @@
 use crate::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use crate::config::{MochiConfig, UserSettings, load_persona, validate_model_id};
+use crate::ext_router::AgentRole;
+use crate::ext_runtime::AgentExtensions;
 use crate::freehand::{FreehandDriver, normalize_tool_calls};
 use crate::ledger::{LivingLedger, format_probe_inventory};
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
@@ -42,7 +44,7 @@ enum SpecifierAction {
 pub struct SpecifierSession {
     config: MochiConfig, llm: Arc<dyn LlmClient>, transcript: Transcript, meter: ResourceMeter,
     context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
-    policy: SandboxPolicy, approver: Option<Arc<dyn PermissionApprover>>, web: WebResearchManager,
+    policy: SandboxPolicy, approver: Option<Arc<dyn PermissionApprover>>, web: WebResearchManager, ext: AgentExtensions,
 }
 
 impl SpecifierSession {
@@ -65,7 +67,8 @@ impl SpecifierSession {
         let policy = SandboxPolicy::from_config(&config).with_readonly_paths(readonly_adapter_paths(&config.workspace_dir));
         let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
         let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()));
-        Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, approver: None, web })
+        let ext = AgentExtensions::load_for_config(&config, AgentRole::Specifier);
+        Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, approver: None, web, ext })
     }
 
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
@@ -90,7 +93,7 @@ impl SpecifierSession {
         drv
     }
 
-    async fn step_llm(&mut self, drv: &FreehandDriver<'_>, step: usize, tools: &[ToolDefinition], sid: &str, on_event: &mut (dyn FnMut(SpecifierEvent) + Send)) -> Result<Vec<(String, String, String)>> {
+    async fn step_llm(&mut self, drv: &FreehandDriver<'_>, step: usize, instructions: &str, tools: &[ToolDefinition], sid: &str, on_event: &mut (dyn FnMut(SpecifierEvent) + Send)) -> Result<Vec<(String, String, String)>> {
         for n in self.web.drain_completed() { self.transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?; }
         self.meter.turn = step;
         let (pruned, compacted) = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter)?;
@@ -98,7 +101,7 @@ impl SpecifierSession {
         if let Some(count) = compacted { on_event(SpecifierEvent::Compacted { count }); }
         self.meter.context_tokens = self.transcript.estimated_tokens();
         on_event(SpecifierEvent::TurnStarted { turn: step, meter: self.meter.format() });
-        let reply = self.llm.respond(ResponseRequest::new(&self.config.specifier_model, self.transcript.input_items()).with_instructions(self.transcript.instructions()).with_tools(tools, ToolChoice::Required).with_max_output_tokens(4096).with_session_id(sid)).await?;
+        let reply = self.llm.respond(ResponseRequest::new(&self.config.specifier_model, self.transcript.input_items()).with_instructions(instructions).with_tools(tools, ToolChoice::Required).with_max_output_tokens(4096).with_session_id(sid)).await?;
         self.meter.add_cost(reply.cost_usd); self.meter.add_cached_tokens(reply.cached_tokens);
         let (out_items, calls) = normalize_tool_calls(&reply, "spec", step);
         self.transcript.extend(out_items)?; Ok(calls)
@@ -126,20 +129,20 @@ impl SpecifierSession {
     pub async fn ingest_orchestrator_turn(&mut self, turn_summary: &str, on_event: &mut (dyn FnMut(SpecifierEvent) + Send)) -> Result<(String, Vec<(PathBuf, ProbeSpec)>)> {
         let ws = self.config.workspace_dir.clone();
         let drv = self.prepare_driver(&ws).await;
-        let (tools, sid, inv, max_steps) = (specifier_tools(), self.session_id(), format_probe_inventory(&self.config.probes_dir()), self.meter.max_turns);
+        let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), specifier_tools()).await;
+        let (sid, inv, max_steps) = (self.session_id(), format_probe_inventory(&self.config.probes_dir()), self.meter.max_turns);
         self.meter.context_tokens = self.transcript.estimated_tokens();
         self.transcript.push(ResponseItem::user(format!("{turn_summary}\n{inv}\n{}", self.meter.format())))?;
         let (mut final_summary, mut cached_probes) = (String::new(), None);
         'outer: for step in 1..=max_steps {
-            let calls = self.step_llm(&drv, step, &tools, &sid, on_event).await?;
+            let calls = self.step_llm(&drv, step, &instructions, &tools, &sid, on_event).await?;
             if calls.is_empty() { self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, or `done`.\n{}", self.meter.format())))?; continue; }
             let mut idx = 0usize;
             while idx < calls.len() {
                 if self.exec_bash_batch(&drv, &calls, &mut idx, on_event).await? || idx >= calls.len() { continue; }
                 let (call_id, name, args) = &calls[idx]; idx += 1;
-                if let Some(wr_out) = handle_web_research_call(&mut self.web, name, args) {
-                    self.transcript.push(ResponseItem::function_call_output(call_id, format!("{wr_out}\n{}", self.meter.format())))?;
-                    continue;
+                if let Some(out) = handle_web_research_call(&mut self.web, name, args).or(self.ext.try_handle_call(name, args).await) {
+                    self.transcript.push(ResponseItem::function_call_output(call_id, format!("{out}\n{}", self.meter.format())))?; continue;
                 }
                 match decode_action(name, args) {
                     Ok(SpecifierAction::MarkPrunable { call_ids, note }) => {
@@ -171,20 +174,20 @@ impl SpecifierSession {
     pub async fn adjudicate_appeal(&mut self, appeal: &Appeal) -> Result<AppealResolution> {
         let ws = self.config.workspace_dir.clone();
         let drv = self.prepare_driver(&ws).await;
-        let (tools, sid, max_steps) = (specifier_adjudicate_tools(), self.session_id(), self.meter.max_turns);
+        let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), specifier_adjudicate_tools()).await;
+        let (sid, max_steps) = (self.session_id(), self.meter.max_turns);
         self.meter.context_tokens = self.transcript.estimated_tokens();
         self.transcript.push(ResponseItem::user(format!("{}\n{}", specifier_adjudicate_prompt(appeal, &self.config.probes_dir().display().to_string()), self.meter.format())))?;
         let mut noop = |_: SpecifierEvent| {};
         for step in 1..=max_steps {
-            let calls = self.step_llm(&drv, step, &tools, &sid, &mut noop).await?;
+            let calls = self.step_llm(&drv, step, &instructions, &tools, &sid, &mut noop).await?;
             if calls.is_empty() { self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, or `adjudicate_appeal`.\n{}", self.meter.format())))?; continue; }
             let mut idx = 0usize;
             while idx < calls.len() {
                 if self.exec_bash_batch(&drv, &calls, &mut idx, &mut noop).await? || idx >= calls.len() { continue; }
                 let (call_id, name, args) = &calls[idx]; idx += 1;
-                if let Some(wr_out) = handle_web_research_call(&mut self.web, name, args) {
-                    self.transcript.push(ResponseItem::function_call_output(call_id, format!("{wr_out}\n{}", self.meter.format())))?;
-                    continue;
+                if let Some(out) = handle_web_research_call(&mut self.web, name, args).or(self.ext.try_handle_call(name, args).await) {
+                    self.transcript.push(ResponseItem::function_call_output(call_id, format!("{out}\n{}", self.meter.format())))?; continue;
                 }
                 match decode_action(name, args) {
                     Ok(SpecifierAction::MarkPrunable { call_ids, note }) => {

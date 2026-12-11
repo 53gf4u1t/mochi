@@ -9,6 +9,7 @@ use mochi::cli_stateful::{
     run_theme_cmd,
 };
 use mochi::config::{MochiConfig, UserSettings};
+use mochi::ext_cli::{run_mcp_cli, run_plugin_cli, run_skill_cli, run_web_cli};
 use mochi::session::SessionStore;
 use mochi::session_cli::{
     ChatCommands, ProjectCommands, resolve_session_for_run, run_chat_cmd, run_project_cmd,
@@ -107,6 +108,14 @@ enum Commands {
     },
     /// Send 1 small connectivity ping each to configured Orchestrator and Executor models
     Smoke,
+    /// Manage agentskills.io / openskills Skills (`list|add|remove|enable|disable|route`)
+    Skill { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
+    /// Manage MCP servers (`list|add|remove|enable|disable|trust|test|route`)
+    Mcp { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
+    /// Manage Plugins & Marketplaces (`list|install|enable|disable|remove|marketplace`)
+    Plugin { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
+    /// Query bundled RustXNG web search or fetch clean Markdown (`search|fetch`)
+    Web { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
 }
 
 #[tokio::main]
@@ -149,5 +158,9 @@ async fn main() -> Result<()> {
             run_headless_cmd(&c, &settings, &task, &spec, parallel).await
         }
         Commands::Smoke => run_smoke_cmd(&cfg, &settings).await,
+        Commands::Skill { args } => run_skill_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await,
+        Commands::Mcp { args } => run_mcp_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await,
+        Commands::Plugin { args } => run_plugin_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await,
+        Commands::Web { args } => run_web_cli(&args, &UserSettings::config_dir(), &UserSettings::data_dir()).await,
     }
 }

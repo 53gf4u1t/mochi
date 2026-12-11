@@ -2,6 +2,8 @@ use crate::clone::CloneBackend;
 use crate::clone_data::{format_question_with_options, record_qa_turn};
 use crate::config::{MochiConfig, load_persona, validate_model_id};
 use crate::embedder::Embedder;
+use crate::ext_router::AgentRole;
+use crate::ext_runtime::AgentExtensions;
 use crate::llm::{LlmClient, ModelResponse, ResponseItem, ResponseRequest, ToolChoice};
 use crate::prompts::{extract_json_value, orchestrator_system_prompt, strip_think_tags};
 use crate::rag::RagStore;
@@ -107,8 +109,8 @@ impl Orchestrator {
         validate_model_id(&self.config.orchestrator_model)?;
         let model_ctx = self.llm.model_context_window(&self.config.orchestrator_model).await;
         let budget = self.config.effective_context_budget(model_ctx);
-        let instructions = orchestrator_system_prompt(&self.persona);
-        let tools = orchestrator_tools();
+        let ext = AgentExtensions::load_for_config(&self.config, AgentRole::Orchestrator);
+        let (instructions, tools) = ext.augment(orchestrator_system_prompt(&self.persona), orchestrator_tools()).await;
         let sid = self.session_id();
         if !self.ask_call_index.is_multiple_of(2) { self.ask_call_index += 1; }
 
@@ -122,16 +124,18 @@ impl Orchestrator {
                 ResponseRequest::new(&self.config.orchestrator_model, &input).with_instructions(&instructions)
                     .with_tools(&tools, choice).with_max_output_tokens(1536).with_session_id(&sid),
             ).await?;
-            let fact_calls: Vec<(String, String)> = resp.function_calls().into_iter()
-                .filter(|(_, n, _)| *n == "ask_project_fact")
-                .map(|(id, _, a)| (id.to_string(), a.to_string())).collect();
-            if !fact_calls.is_empty() && round < 4 {
+            let side_calls: Vec<(String, String, String)> = resp.function_calls().into_iter()
+                .filter(|(_, n, _)| *n == "ask_project_fact" || *n == "read_skill")
+                .map(|(id, n, a)| (id.to_string(), n.to_string(), a.to_string())).collect();
+            if !side_calls.is_empty() && round < 4 {
                 self.history.extend(resp.output.iter().filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })).cloned());
-                let agent = fact_agent.get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
-                for (cid, raw_args) in fact_calls {
-                    let q = extract_json_value(&raw_args).ok().and_then(|v| v.get("question").and_then(|s| s.as_str()).map(str::to_string)).unwrap_or(raw_args);
-                    let fact = agent.ask(&q).await.unwrap_or_else(|e| format!("Fact check unavailable: {e}"));
-                    self.history.push(ResponseItem::function_call_output(cid, format!("{FACT_TOOL_PREFIX}{fact}")));
+                for (cid, name, raw_args) in side_calls {
+                    let out = if let Some(ext_out) = ext.try_handle_call(&name, &raw_args).await { ext_out } else {
+                        let agent = fact_agent.get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
+                        let q = extract_json_value(&raw_args).ok().and_then(|v| v.get("question").and_then(|s| s.as_str()).map(str::to_string)).unwrap_or(raw_args);
+                        format!("{FACT_TOOL_PREFIX}{}", agent.ask(&q).await.unwrap_or_else(|e| format!("Fact check unavailable: {e}")))
+                    };
+                    self.history.push(ResponseItem::function_call_output(cid, out));
                 }
                 continue;
             }
