@@ -73,7 +73,8 @@ struct ResponsesApiReq<'a> {
     temperature: f32, store: bool, #[serde(skip_serializing_if = "Option::is_none")] cache_control: Option<CacheControl>,
     #[serde(skip_serializing_if = "Option::is_none")] prompt_cache_key: Option<&'a str>,
 }
-#[derive(Deserialize)] struct ResponsesApiResp { #[serde(default)] output: Vec<Value>, #[serde(default)] usage: Option<ResponsesUsage>, #[serde(default)] model: Option<String> }
+#[derive(Deserialize)] struct ResponsesApiResp { #[serde(default)] output: Vec<Value>, #[serde(default)] usage: Option<ResponsesUsage>, #[serde(default)] model: Option<String>, #[serde(default)] status: Option<String>, #[serde(default)] incomplete_details: Option<IncompleteDetails> }
+#[derive(Deserialize, Default)] struct IncompleteDetails { #[serde(default)] reason: Option<String> }
 #[derive(Deserialize, Default)] struct ResponsesUsage { #[serde(default)] input_tokens: u32, #[serde(default)] output_tokens: u32, #[serde(default)] input_tokens_details: Option<InputTokensDetails>, #[serde(default)] cost: Option<f64> }
 #[derive(Deserialize, Default)] struct InputTokensDetails { #[serde(default)] cached_tokens: u32 }
 
@@ -144,11 +145,13 @@ impl LlmClient for OpenRouterClient {
             }
             let parsed: ResponsesApiResp = resp.json().await.context("parse OpenRouter Responses JSON")?;
             let usage = parsed.usage.unwrap_or_default();
+            let incomplete_reason = parsed.incomplete_details.and_then(|d| d.reason)
+                .or_else(|| (parsed.status.as_deref() == Some("incomplete")).then(|| "incomplete".into()));
             return Ok(ModelResponse {
                 output: parse_output_items(parsed.output), input_tokens: usage.input_tokens,
                 cached_tokens: usage.input_tokens_details.map(|d| d.cached_tokens).unwrap_or(0),
                 output_tokens: usage.output_tokens, cost_usd: usage.cost.unwrap_or(0.0),
-                model: parsed.model.unwrap_or_else(|| req.model.to_string()),
+                model: parsed.model.unwrap_or_else(|| req.model.to_string()), incomplete_reason,
             });
         }
         Err(anyhow!("OpenRouter request to {} failed after schema fallback", req.model))
@@ -214,7 +217,7 @@ impl LlmClient for MockLlmClient {
         let next = self.responses.lock().unwrap().pop_front().ok_or_else(|| anyhow!("MockLlmClient queue exhausted"))?;
         let input_tokens = req.input.iter().map(|m| m.estimated_tokens() as u32).sum();
         let output_tokens = next.0.iter().map(|m| m.estimated_tokens() as u32).sum();
-        Ok(ModelResponse { output: next.0, input_tokens, cached_tokens: 0, output_tokens, cost_usd: 0.0, model: req.model.to_string() })
+        Ok(ModelResponse { output: next.0, input_tokens, cached_tokens: 0, output_tokens, cost_usd: 0.0, model: req.model.to_string(), incomplete_reason: None })
     }
     async fn decide_noul(&self, _model: &str, _state: Value, _instructions: &str, _t: &str, _f: &str) -> Result<Option<(bool, f32)>> {
         Ok(self.decisions.lock().unwrap().pop_front())

@@ -138,6 +138,8 @@ pub struct ModelResponse {
     pub output_tokens: u32,
     pub cost_usd: f64,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
 }
 
 impl ModelResponse {

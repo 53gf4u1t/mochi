@@ -123,7 +123,7 @@ impl Orchestrator {
             let choice = if round == 4 { ToolChoice::Named("ask_question".into()) } else { ToolChoice::Required };
             let resp = self.llm.respond(
                 ResponseRequest::new(&self.config.orchestrator_model, &input).with_instructions(&instructions)
-                    .with_tools(&tools, choice).with_max_output_tokens(1536).with_session_id(&sid),
+                    .with_tools(&tools, choice).with_session_id(&sid),
             ).await?;
             let side_calls: Vec<(String, String, String)> = resp.function_calls().into_iter()
                 .filter(|(_, n, _)| *n == "ask_project_fact" || *n == "read_skill")
@@ -166,7 +166,7 @@ impl Orchestrator {
             let input2 = self.build_input_window(&instructions, budget);
             let refined = match self.llm.respond(
                 ResponseRequest::new(&self.config.orchestrator_model, &input2).with_instructions(&instructions)
-                    .with_tools(&tools, ToolChoice::Named("ask_question".into())).with_max_output_tokens(1536).with_session_id(&sid),
+                    .with_tools(&tools, ToolChoice::Named("ask_question".into())).with_session_id(&sid),
             ).await {
                 Ok(r2) => { let (cid2, args2, out2) = decode_ask_response(&r2, odd_idx); self.history.extend(out2); self.pending_call_id = Some(cid2); args2 }
                 Err(_) => {

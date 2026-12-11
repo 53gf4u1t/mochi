@@ -160,7 +160,7 @@ Search decision rules (balance free local engines with Exa):\n\
     for _ in 0..MAX_WORKER_STEPS {
         let snap = history.lock().await.clone();
         let resp = llm.respond(
-            ResponseRequest::new(model, &snap).with_instructions(instructions).with_tools(&tools, ToolChoice::Auto).with_max_output_tokens(1500),
+            ResponseRequest::new(model, &snap).with_instructions(instructions).with_tools(&tools, ToolChoice::Auto),
         ).await?;
         history.lock().await.extend(resp.output.clone());
         let calls: Vec<(String, String, String)> = resp.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
@@ -175,7 +175,7 @@ Search decision rules (balance free local engines with Exa):\n\
     }
     let snap = history.lock().await.clone();
     let final_resp = llm.respond(
-        ResponseRequest::new(model, &snap).with_instructions("Step budget reached. Synthesize ONLY the facts & source URLs already fetched above.").with_max_output_tokens(1500),
+        ResponseRequest::new(model, &snap).with_instructions("Step budget reached. Synthesize ONLY the facts & source URLs already fetched above."),
     ).await?;
     Ok(final_resp.output_text().trim().to_string())
 }

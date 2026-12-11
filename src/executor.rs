@@ -103,17 +103,20 @@ impl<'a> ExecutorLoop<'a> {
             if let Some(count) = compacted { on_event(ExecutorEvent::Compacted { count }); }
             meter.context_tokens = transcript.estimated_tokens();
             on_event(ExecutorEvent::TurnStarted { turn, meter: meter.format() });
-            let reply = self.llm.respond(ResponseRequest::new(&self.config.executor_model, transcript.input_items()).with_instructions(&instructions).with_tools(&tools, ToolChoice::Required).with_max_output_tokens(8192).with_session_id(&sid)).await?;
+            let reply = self.llm.respond(ResponseRequest::new(&self.config.executor_model, transcript.input_items()).with_instructions(&instructions).with_tools(&tools, ToolChoice::Required).with_session_id(&sid)).await?;
             meter.add_cost(reply.cost_usd); meter.add_cached_tokens(reply.cached_tokens);
             let (out_items, calls) = normalize_tool_calls(&reply, "exec", turn);
-            transcript.extend(out_items)?;
             if calls.is_empty() {
-                parse_errs += 1; on_event(ExecutorEvent::ParseError { turn, error: "no tool call returned".into() });
+                parse_errs += 1; on_event(ExecutorEvent::ParseError { turn, error: reply.incomplete_reason.clone().unwrap_or_else(|| "no tool call returned".into()) });
                 if parse_errs > 5 { return Err(anyhow!("Executor exceeded parse retry limit: no tool call")); }
+                if reply.incomplete_reason.as_deref() != Some("max_output_tokens") { transcript.extend(out_items)?; }
                 meter.context_tokens = transcript.estimated_tokens();
-                let hint = if last_probes_passed { "All Probes already passed — call `done(summary)` now." } else { "Respond with a tool call (`bash`, `run_probes`, `mark_prunable`, `done`, or `appeal`) — do not emit plain text without a tool call." };
+                let hint = if reply.incomplete_reason.as_deref() == Some("max_output_tokens") { "Previous response hit max_output_tokens mid-reasoning; keep reasoning concise and emit a tool call now." }
+                    else if last_probes_passed { "All Probes already passed — call `done(summary)` now." }
+                    else { "Respond with a tool call (`bash`, `run_probes`, `mark_prunable`, `done`, or `appeal`) — do not emit plain text without a tool call." };
                 transcript.push(ResponseItem::user(format!("{hint}\n{}", meter.format())))?; continue;
             }
+            transcript.extend(out_items)?;
             parse_errs = 0;
 
             let mut idx = 0usize;

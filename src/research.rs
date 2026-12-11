@@ -96,7 +96,7 @@ impl ProjectFactAgent {
                 self.history.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)));
             }
             let resp = self.llm.respond(
-                ResponseRequest::new(&self.model, &self.history).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto).with_max_output_tokens(1024),
+                ResponseRequest::new(&self.model, &self.history).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto),
             ).await?;
             self.history.extend(resp.output.clone());
             let calls: Vec<(String, String, String)> = resp.function_calls().into_iter()
