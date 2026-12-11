@@ -1,54 +1,45 @@
-# Mochi Benchmarks
+# Mochi Benchmarks (`--mode dev` & `--mode release`)
 
-Reproducible evaluation harness for **Mochi**, split cleanly into fast/cheap development sweeps and public release benchmarks.
+All benchmarks run the **exact same compiled `mochi` Rust binary** (`mochi run --auto-spec --metrics-out ...`) through thin Python/Docker adapters. `uvx` runs **OpenBench** (`rich<14`, Python 3.12) and **Harbor** (`rich>=14`) in isolated cached environments with zero local `.venv` conflicts.
 
-## Runner Architecture
+## Prerequisites
+- `OPENROUTER_API_KEY` exported in your shell
+- `uv` (`uvx`) installed
+- Docker running locally (or `--sandbox daytona|modal` for Harbor cloud sandboxes)
 
-| Mode | Benchmarks | Runner | Purpose |
-| :--- | :--- | :--- | :--- |
-| `--mode dev` | Local `dev_fast.json` + **OpenBench** (`groq/openbench`) + optional 10-task TB-2.1 smoke | `MochiOpenBenchAgent` + `benchmarks/run.py` | Fast **$1–$2** iteration on loop turns, **KV prompt cache hit %**, `mark_prunable` GC, and token cost. |
-| `--mode release` | **Terminal-Bench 2.1** (`terminal-bench/terminal-bench-2-1`, `-k 5`) + **Qihoo360 Harness-Bench** (300 tasks, 6 families) | **Harbor** (`--agent-import-path benchmarks.adapters.harbor_mochi:MochiHarborAgent`) + Harness-Bench Docker controller | Public README numbers proving both coding/CLI strength and research/general workflow strength. |
-
-## Setup
+## 1. Dev Mode — Real OpenBench (`groq/openbench` Exercism)
+Fast, cheap (`$0–$2`) sweeps on real upstream OpenBench Exercism coding exercises (no self-invented tasks):
 
 ```bash
-# 1. Build the release binary
-cargo build --release
+# Preview resolved command
+python3 benchmarks/run.py --mode dev --limit 5 --languages python,rust --dry-run
 
-# 2. Install isolated Python benchmark tooling via uv
-uv sync --project benchmarks --extra all
-# (or `uv tool install harbor` for standalone Harbor CLI)
+# Run 5 real OpenBench tasks on a free or cheap model
+python3 benchmarks/run.py --mode dev --model nvidia/nemotron-3.5-super-vl:free --limit 5 --languages python,rust
 
-# 3. Export API credentials (never hardcode keys)
-export OPENROUTER_API_KEY="sk-or-v1-..."
-export EXA_API_KEY="..."   # optional: enables Exa lite/auto web research during benchmarks
+# Optional: also run a 5-task Terminal-Bench sample slice via Harbor
+python3 benchmarks/run.py --mode dev --limit 5 --include-tb-smoke
 ```
 
-## Quick Commands
+## 2. Release Mode — Terminal-Bench (Harbor) + Qihoo360 Harness-Bench
+Public README benchmark runs:
 
 ```bash
-# Dev sweep ($1-$2 hard budget cap, prints cache hit % and baseline diff)
-python3 benchmarks/run.py --mode dev --max-budget 2.00 --save-baseline
-
-# Dev dry-run (verify commands & suite wiring at $0.00)
-python3 benchmarks/run.py --mode dev --dry-run --include-tb-smoke
-
-# Release: Terminal-Bench 2.1 (Harbor) + Qihoo360 Harness-Bench
+# Terminal-Bench via Harbor (k=5 trials/task)
 python3 benchmarks/run.py --mode release \
   --model anthropic/claude-sonnet-4 \
-  --sandbox docker -k 5 -n 4 \
-  --harness-bench-dir /path/to/Qihoo360/harness-bench
+  --tb-dataset terminal-bench@2.0 \
+  --sandbox docker -k 5 -n 4
+
+# Add Qihoo360 Harness-Bench (requires local checkout of Qihoo360/harness-bench)
+python3 benchmarks/run.py --mode release \
+  --model anthropic/claude-sonnet-4 \
+  --harness-bench-dir ~/src/harness-bench \
+  --hb-suite general
 ```
 
-## Headless Contract
-
-All three adapters invoke Mochi's non-interactive autonomous harness mode:
-
-```bash
-mochi --workspace <dir> --new run --auto-spec --no-sandbox \
-  --model <slug> --max-turns <n> --metrics-out <path> --task "<prompt>"
-```
-
-- Runs **Specifier → compiled Rust Probes → Parallel Executors → WebResearch** with zero stdin prompts.
-- `--no-sandbox` disables nested `procage` inside Docker containers (Docker itself provides OS isolation).
-- Emits exact token, cached-token %, self-prune, probe pass/fail, and USD cost telemetry to `--metrics-out`.
+## Layout
+- `benchmarks/run.py` — Unified CLI (`--mode dev` / `--mode release`)
+- `benchmarks/adapters/openbench_mochi.py` — Thin `BaseCodeAgent` adapter registering `mochi` with OpenBench
+- `benchmarks/adapters/harbor_mochi.py` — Thin Harbor 0.28+ `BaseInstalledAgent` adapter exporting tokens/cache/cost/RSS
+- `benchmarks/adapters/harness_bench/` — Official Qihoo360 Harness-Bench `Dockerfile` + `entrypoint.sh`
