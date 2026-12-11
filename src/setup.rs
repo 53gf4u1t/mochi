@@ -61,12 +61,8 @@ fn dir_contains_file(root: &Path, filename: &str, depth: usize) -> bool {
     let Ok(entries) = fs::read_dir(root) else { return false; };
     for ent in entries.flatten() {
         let p = ent.path();
-        if p.file_name().and_then(|s| s.to_str()) == Some(filename) && p.exists() {
-            return true;
-        }
-        if p.is_dir() && dir_contains_file(&p, filename, depth - 1) {
-            return true;
-        }
+        if p.file_name().and_then(|s| s.to_str()) == Some(filename) && p.exists() { return true; }
+        if p.is_dir() && dir_contains_file(&p, filename, depth - 1) { return true; }
     }
     false
 }
@@ -109,6 +105,7 @@ pub fn sync_clone_venv(clone_dir: &Path) -> Result<()> {
     let mut cmd = Command::new("uv");
     cmd.args(["sync", "--project"]).arg(clone_dir);
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) { cmd.args(["--extra", "mlx"]); }
+    else if find_in_path("nvidia-smi") { cmd.args(["--extra", "cuda"]); }
     if !cmd.status().context("run `uv sync` for Clone runtime")?.success() {
         anyhow::bail!("`uv sync` failed for Clone runtime in {}", clone_dir.display());
     }

@@ -18,20 +18,13 @@ use std::{fs, io::{self, IsTerminal, Write}, path::{Path, PathBuf}, process::Com
 pub enum ConfigCommands {
     Show, Path, Reset,
     Set {
-        #[arg(long)] orchestrator_model: Option<String>,
-        #[arg(long)] specifier_model: Option<String>,
-        #[arg(long)] executor_model: Option<String>,
-        #[arg(long)] decider_model: Option<String>,
-        #[arg(long)] decider_kind: Option<String>,
-        #[arg(long)] research_model: Option<String>,
-        #[arg(long)] web_search_url: Option<String>,
-        #[arg(long)] exa_api_key: Option<String>,
-        #[arg(long)] clone_model: Option<String>,
-        #[arg(long)] confidence_threshold: Option<f32>,
-        #[arg(long)] context_ratio: Option<f32>,
-        #[arg(long)] context_limit: Option<usize>,
-        #[arg(long)] max_specifier_turns: Option<usize>,
-        #[arg(long)] max_executor_turns: Option<usize>,
+        #[arg(long)] orchestrator_model: Option<String>, #[arg(long)] specifier_model: Option<String>,
+        #[arg(long)] executor_model: Option<String>, #[arg(long)] decider_model: Option<String>,
+        #[arg(long)] decider_kind: Option<String>, #[arg(long)] research_model: Option<String>,
+        #[arg(long)] web_search_url: Option<String>, #[arg(long)] exa_api_key: Option<String>,
+        #[arg(long)] clone_model: Option<String>, #[arg(long)] confidence_threshold: Option<f32>,
+        #[arg(long)] context_ratio: Option<f32>, #[arg(long)] context_limit: Option<usize>,
+        #[arg(long)] max_specifier_turns: Option<usize>, #[arg(long)] max_executor_turns: Option<usize>,
     },
 }
 #[derive(Subcommand)]
@@ -51,9 +44,9 @@ pub enum RagCommands {
 }
 #[derive(Subcommand)]
 pub enum CloneCommands {
-    Status, Dataset,
-    Serve { #[arg(long)] dry_run: bool },
-    Train { #[arg(long)] dry_run: bool, #[arg(long, default_value_t = 40)] max_steps: usize },
+    Status, Dataset, Stop,
+    Serve { #[arg(long)] dry_run: bool, #[arg(long)] daemon: bool, #[arg(long, default_value = "auto")] backend: String },
+    Train { #[arg(long)] dry_run: bool, #[arg(long, default_value_t = 40)] max_steps: usize, #[arg(long, default_value = "auto")] backend: String },
 }
 
 pub fn run_persona_cmd(persona_path: &Path, action: Option<PersonaCommands>) -> Result<()> {
@@ -108,28 +101,35 @@ pub fn run_update_cmd(_check_only: bool) -> Result<()> {
 }
 
 pub fn run_clone_cmd(cfg: &MochiConfig, action: CloneCommands) -> Result<()> {
-    let jsonl = cfg.training_jsonl_path();
-    let py_dir = ensure_clone_runtime_dir(&UserSettings::data_dir())?;
+    let data_dir = UserSettings::data_dir();
+    let (jsonl, py_dir, pid_file) = (cfg.training_jsonl_path(), ensure_clone_runtime_dir(&data_dir)?, data_dir.join("run/clone_server.pid"));
+    let uv_py = |script: &str| { let mut c = Command::new("uv"); c.args(["run", "--project"]).arg(&py_dir).arg("python").arg(py_dir.join(script)); c };
     match action {
         CloneCommands::Status => {
             let bd = dataset_breakdown(&jsonl)?;
             println!("Clone Endpoint: {} | Model: {}\nDataset: {} ({} records: qa={}, escalation={}, contradiction={}, causal_think={})",
                 cfg.clone_url, cfg.clone_model, jsonl.display(), bd.total, bd.orchestrator_qa, bd.escalation_verdict, bd.contradiction_resolution, bd.with_causal_think);
+            let _ = uv_py("serve_clone.py").args(["--status", "--pid-file"]).arg(&pid_file).args(["--model", &cfg.clone_model]).status();
         }
         CloneCommands::Dataset => {
             let bd = dataset_breakdown(&jsonl)?;
             println!("Training JSONL: {}\n  Total records:           {}\n  Causal <think> chains:   {}\n  Orchestrator Q&A turns:  {}\n  Escalated Judge verdicts:{}\n  Contradiction resolves:  {}",
                 jsonl.display(), bd.total, bd.with_causal_think, bd.orchestrator_qa, bd.escalation_verdict, bd.contradiction_resolution);
         }
-        CloneCommands::Serve { dry_run } => {
-            let mut cmd = Command::new("uv");
-            cmd.args(["run", "--project"]).arg(&py_dir).args(["python"]).arg(py_dir.join("serve_clone.py")).args(["--model", &cfg.clone_model]);
+        CloneCommands::Stop => {
+            if !uv_py("serve_clone.py").args(["--stop", "--pid-file"]).arg(&pid_file).status()?.success() { anyhow::bail!("serve_clone.py --stop exited non-zero"); }
+        }
+        CloneCommands::Serve { dry_run, daemon, backend } => {
+            let mut cmd = uv_py("serve_clone.py");
+            cmd.args(["--backend", &backend, "--model", &cfg.clone_model, "--pid-file"]).arg(&pid_file);
+            if let Some(ad) = &cfg.clone_adapter { cmd.args(["--adapter", ad]); }
+            if daemon { cmd.arg("--daemon"); }
             if dry_run { cmd.arg("--dry-run"); }
             if !cmd.status()?.success() { anyhow::bail!("serve_clone.py exited non-zero"); }
         }
-        CloneCommands::Train { dry_run, max_steps } => {
-            let mut cmd = Command::new("uv");
-            cmd.args(["run", "--project"]).arg(&py_dir).args(["python"]).arg(py_dir.join("train_clone.py")).arg("--dataset").arg(&jsonl).args(["--model", &cfg.clone_model, "--max-steps", &max_steps.to_string()]);
+        CloneCommands::Train { dry_run, max_steps, backend } => {
+            let mut cmd = uv_py("train_clone.py");
+            cmd.arg("--dataset").arg(&jsonl).args(["--backend", &backend, "--model", &cfg.clone_model, "--max-steps", &max_steps.to_string()]);
             if dry_run { cmd.arg("--dry-run"); }
             if !cmd.status()?.success() { anyhow::bail!("train_clone.py exited non-zero"); }
         }

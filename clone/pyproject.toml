@@ -1,7 +1,7 @@
 [project]
 name = "mochi-clone"
 version = "0.1.0"
-description = "Gentle Apple Silicon MLX QLoRA training and hot-swap adapter serving for Mochi's taste Clone"
+description = "Cross-platform local QLoRA training (Apple Silicon MLX, NVIDIA CUDA) and serving (optiq, llama-server, CUDA PEFT) for Mochi's taste Clone"
 requires-python = ">=3.11"
 dependencies = []
 
@@ -10,5 +10,13 @@ mlx = [
     "mlx-tune",
     "mlx-vlm",
     "mlx-optiq",
+    "datasets",
+]
+cuda = [
+    "torch",
+    "transformers",
+    "peft",
+    "bitsandbytes",
+    "accelerate",
     "datasets",
 ]

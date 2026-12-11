@@ -445,3 +445,97 @@ async fn probe_defaults_banner_receipt_relative_age_and_ext_cli_contracts() -> R
     assert!(run_skill_cli(&["unknown_subcmd".into()], &ws, &cfg_d, &data_d).await.is_err());
     Ok(())
 }
+
+#[test]
+fn cross_platform_clone_runtime_backends_daemon_lifecycle_and_no_cpu_training() -> Result<()> {
+    use mochi::setup::ensure_clone_runtime_dir;
+    use std::process::Command;
+    let tmp = tempdir()?;
+    let clone_dir = ensure_clone_runtime_dir(tmp.path())?;
+    let pyproject = fs::read_to_string(clone_dir.join("pyproject.toml"))?;
+    assert!(pyproject.contains("mlx = ["), "mlx extra must exist");
+    assert!(pyproject.contains("cuda = ["), "cuda extra must exist");
+    assert!(!pyproject.contains("\ncpu = ["), "CPU PyTorch extra must not exist");
+
+    let serve_py = clone_dir.join("serve_clone.py");
+    let train_py = clone_dir.join("train_clone.py");
+    let run_py = |args: &[&str]| -> Result<Value> {
+        let out = Command::new("python3").args(args).output()?;
+        assert!(out.status.success(), "python3 {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        Ok(serde_json::from_slice(&out.stdout)?)
+    };
+
+    // 1) MLX backend resolves optiq serve + --adapter
+    let v_mlx = run_py(&[serve_py.to_str().unwrap(), "--backend", "mlx", "--adapter", "/tmp/a", "--dry-run"])?;
+    assert_eq!(v_mlx["backend"], "mlx");
+    let cmd_mlx: Vec<&str> = v_mlx["command"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert_eq!(&cmd_mlx[0..2], &["optiq", "serve"]);
+    assert!(cmd_mlx.windows(2).any(|w| w == ["--adapter", "/tmp/a"]));
+
+    // 2) llama-server backend resolves GGUF model + --lora
+    let v_llama = run_py(&[serve_py.to_str().unwrap(), "--backend", "llamacpp", "--adapter", "/tmp/a.gguf", "--dry-run"])?;
+    assert_eq!(v_llama["backend"], "llamacpp");
+    let cmd_llama: Vec<&str> = v_llama["command"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert_eq!(cmd_llama[0], "llama-server");
+    assert!(cmd_llama.windows(2).any(|w| w == ["--lora", "/tmp/a.gguf"]));
+    assert!(!cmd_llama.contains(&"-ngl"));
+
+    // 3) CUDA without PEFT adapter uses llama-server -ngl 99
+    let v_cuda = run_py(&[serve_py.to_str().unwrap(), "--backend", "cuda", "--dry-run"])?;
+    let cmd_cuda: Vec<&str> = v_cuda["command"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert_eq!(cmd_cuda[0], "llama-server");
+    assert!(cmd_cuda.windows(2).any(|w| w == ["-ngl", "99"]));
+
+    // 4) CUDA with PEFT safetensors adapter routes to built-in CUDA PEFT server with HF base model
+    let peft_dir = tmp.path().join("peft_adapter");
+    fs::create_dir_all(&peft_dir)?;
+    fs::write(peft_dir.join("adapter_config.json"), r#"{"peft_type":"LORA"}"#)?;
+    let v_peft = run_py(&[serve_py.to_str().unwrap(), "--backend", "cuda", "--model", "mlx-community/Qwen3.5-2B-OptiQ-4bit", "--adapter", peft_dir.to_str().unwrap(), "--dry-run"])?;
+    assert_eq!(v_peft["model"], "Qwen/Qwen3.5-2B");
+    let cmd_peft: Vec<&str> = v_peft["command"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(cmd_peft.iter().any(|s| s.ends_with("serve_clone.py")));
+
+    // 5) Real managed daemon PID lifecycle (--status, --stop terminating a real dummy child, stale PID cleanup)
+    let pid_file = tmp.path().join("run/clone_server.pid");
+    let st0 = run_py(&[serve_py.to_str().unwrap(), "--status", "--port", "59997", "--pid-file", pid_file.to_str().unwrap()])?;
+    assert_eq!(st0["running"], false);
+    let mut sleeper = Command::new("python3").args(["-c", "import time; time.sleep(30)"]).spawn()?;
+    fs::create_dir_all(pid_file.parent().unwrap())?;
+    fs::write(&pid_file, sleeper.id().to_string())?;
+    let st1 = run_py(&[serve_py.to_str().unwrap(), "--status", "--port", "59997", "--pid-file", pid_file.to_str().unwrap()])?;
+    assert_eq!(st1["running"], true);
+    assert_eq!(st1["pid"], sleeper.id());
+    let stop1 = run_py(&[serve_py.to_str().unwrap(), "--stop", "--pid-file", pid_file.to_str().unwrap()])?;
+    assert_eq!(stop1["stopped"], true);
+    assert!(!pid_file.exists(), "--stop must remove PID file");
+    let _ = sleeper.wait();
+
+    // 6) train_clone.py dry-run across MLX, CUDA, and non-GPU refusal (never fakes CPU PyTorch training)
+    let ds = tmp.path().join("clone_training.jsonl");
+    fs::write(&ds, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"ok\"}],\"source\":\"qa\"}\n")?;
+    let t_mlx = run_py(&[train_py.to_str().unwrap(), "--dataset", ds.to_str().unwrap(), "--backend", "mlx", "--dry-run"])?;
+    assert_eq!(t_mlx["status"], "dry_run_ok");
+    assert_eq!(t_mlx["config"]["backend"], "mlx");
+    assert_eq!(t_mlx["config"]["load_in_4bit"], true);
+
+    let t_cuda = run_py(&[train_py.to_str().unwrap(), "--dataset", ds.to_str().unwrap(), "--backend", "cuda", "--dry-run"])?;
+    assert_eq!(t_cuda["status"], "dry_run_ok");
+    assert_eq!(t_cuda["config"]["backend"], "cuda");
+    assert_eq!(t_cuda["config"]["base_model"], "Qwen/Qwen3.5-2B");
+    assert_eq!(t_cuda["config"]["load_in_4bit"], true);
+
+    let sim_cpu = Command::new("python3")
+        .args(["-c", &format!(
+            "import sys, platform, shutil; sys.path.insert(0, {:?}); import train_clone; \
+             platform.system = lambda: 'Linux'; platform.machine = lambda: 'x86_64'; shutil.which = lambda _: None; \
+             assert train_clone.detect_backend('auto') == 'unsupported'; \
+             sys.argv = ['train_clone.py', '--dataset', {:?}, '--dry-run']; train_clone.main()",
+            clone_dir.to_str().unwrap(), ds.to_str().unwrap()
+        )])
+        .output()?;
+    assert!(sim_cpu.status.success(), "non-GPU refusal failed: {}", String::from_utf8_lossy(&sim_cpu.stderr));
+    let v_unsup: Value = serde_json::from_slice(&sim_cpu.stdout)?;
+    assert_eq!(v_unsup["status"], "unsupported");
+    assert!(v_unsup["reason"].as_str().unwrap().contains("RAG"));
+    Ok(())
+}

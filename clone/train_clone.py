@@ -1,15 +1,28 @@
-"""Ultra-lightweight continuous Apple Silicon QLoRA SFT trainer for Mochi's taste Clone."""
+"""Cross-platform continuous QLoRA SFT trainer for Mochi's taste Clone (Apple Silicon MLX & NVIDIA CUDA)."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import platform
 import resource
+import shutil
 import signal
 import sys
 import time
 from pathlib import Path
+
+
+def detect_backend(requested: str = "auto") -> str:
+    req = (requested or "auto").strip().lower()
+    if req in ("mlx", "cuda"):
+        return req
+    if platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+        return "mlx"
+    if shutil.which("nvidia-smi") is not None:
+        return "cuda"
+    return "unsupported"
 
 PRESETS: dict[str, dict] = {
     "feather": {
@@ -54,7 +67,8 @@ PRESETS: dict[str, dict] = {
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Continuous ultra-light QLoRA trainer for Mochi's local Clone.")
     p.add_argument("--dataset", type=Path, required=True, help="Path to clone_training.jsonl")
-    p.add_argument("--model", default="mlx-community/Qwen3.5-2B-OptiQ-4bit", help="4-bit MLX base model")
+    p.add_argument("--backend", choices=["auto", "mlx", "cuda"], default="auto", help="Training backend (auto detects Apple Silicon MLX or NVIDIA CUDA)")
+    p.add_argument("--model", default="mlx-community/Qwen3.5-2B-OptiQ-4bit", help="Base model ID (MLX or HF repo)")
     p.add_argument("--output-dir", type=Path, default=Path("outputs/mochi-clone-lora"))
     p.add_argument("--preset", choices=["feather", "balanced", "fast", "custom"], default="feather")
     p.add_argument("--rank", type=int, default=None)
@@ -295,9 +309,87 @@ def train_cycle_mlx(args: argparse.Namespace, cfg: dict, records: list[dict], to
     return total_steps_done, ema_loss
 
 
+def train_cycle_cuda(
+    args: argparse.Namespace,
+    cfg: dict,
+    records: list[dict],
+    total_steps_done: int,
+    ema_loss: float | None,
+) -> tuple[int, float | None]:
+    """NVIDIA CUDA 4-bit NF4 QLoRA micro-cycle trainer (bitsandbytes + peft)."""
+    import torch  # type: ignore[import-not-found]
+    from peft import LoraConfig, PeftModel, get_peft_model  # type: ignore[import-not-found]
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig  # type: ignore[import-not-found]
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("NVIDIA CUDA GPU not available; local QLoRA training requires Apple Silicon (MLX) or CUDA.")
+    model_id = "Qwen/Qwen3.5-2B" if args.model.startswith("mlx-community/") else args.model
+    steps = max(1, int(cfg["steps_per_cycle"]))
+    cooldown_s = max(0.0, int(cfg["step_cooldown_ms"]) / 1000.0)
+    emit({"state": "loading", "preset": cfg["preset"], "step": 0, "total_steps": steps, "total_trained_steps": total_steps_done, "mem_mb": current_mem_mb(), "examples": len(records), "message": f"Loading {model_id} (cuda nf4 {cfg['preset']} r={cfg['rank']})"})
+
+    tok = AutoTokenizer.from_pretrained(model_id)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    qcfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
+    base = AutoModelForCausalLM.from_pretrained(model_id, quantization_config=qcfg, device_map="auto")
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    if (args.output_dir / "adapter_config.json").exists():
+        model = PeftModel.from_pretrained(base, str(args.output_dir), is_trainable=True)
+    else:
+        lora_cfg = LoraConfig(r=int(cfg["rank"]), lora_alpha=int(cfg["rank"]) * 2, target_modules=list(cfg["target_modules"]), task_type="CAUSAL_LM")
+        model = get_peft_model(base, lora_cfg)
+    if cfg.get("grad_checkpoint") and hasattr(model, "gradient_checkpointing_enable"):
+        model.gradient_checkpointing_enable()
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+
+    texts = []
+    for rec in records:
+        msgs = rec.get("messages") or []
+        t = tok.apply_chat_template(msgs, tokenize=False) if hasattr(tok, "apply_chat_template") else "\n".join(m.get("content", "") for m in msgs)
+        if t.strip():
+            texts.append(t)
+    if not texts:
+        return total_steps_done, ema_loss
+
+    for s in range(1, steps + 1):
+        txt = texts[(total_steps_done + s - 1) % len(texts)]
+        batch = tok(txt, return_tensors="pt", truncation=True, max_length=int(cfg["max_seq_length"]))
+        batch = {k: v.to("cuda") for k, v in batch.items()}
+        out = model(**batch, labels=batch["input_ids"])
+        loss_val = float(out.loss.detach().cpu().item())
+        opt.zero_grad()
+        out.loss.backward()
+        opt.step()
+        ema_loss = loss_val if ema_loss is None else (0.3 * loss_val + 0.7 * ema_loss)
+        total_steps_done += 1
+        emit({"state": "training", "preset": cfg["preset"], "step": s, "total_steps": steps, "total_trained_steps": total_steps_done, "loss": round(loss_val, 4), "ema_loss": round(ema_loss, 4), "mem_mb": current_mem_mb(), "examples": len(records), "message": f"cuda step {s}/{steps} loss={loss_val:.3f}"})
+        if cooldown_s > 0:
+            time.sleep(cooldown_s)
+
+    model.save_pretrained(str(args.output_dir))
+    return total_steps_done, ema_loss
+
+
+def train_cycle(args: argparse.Namespace, cfg: dict, records: list[dict], backend: str, total_steps_done: int, ema_loss: float | None) -> tuple[int, float | None]:
+    if backend == "mlx":
+        return train_cycle_mlx(args, cfg, records, total_steps_done, ema_loss)
+    return train_cycle_cuda(args, cfg, records, total_steps_done, ema_loss)
+
+
 def main() -> None:
     args = parse_args()
     cfg = resolve_tune_cfg(args)
+    backend = detect_backend(args.backend)
+
+    if backend == "unsupported":
+        msg = "Local QLoRA training requires Apple Silicon (MLX) or an NVIDIA CUDA GPU; Clone continues learning via RAG."
+        if args.dry_run:
+            print(json.dumps({"status": "unsupported", "backend": "unsupported", "reason": msg}, indent=2))
+        else:
+            emit({"state": "unavailable", "preset": cfg["preset"], "step": 0, "total_steps": 0, "total_trained_steps": 0, "mem_mb": current_mem_mb(), "examples": 0, "message": msg})
+        return
 
     if args.dry_run:
         if args.continuous:
@@ -305,8 +397,10 @@ def main() -> None:
             return
         records = load_jsonl_messages(args.dataset)
         sources = summarize_sources(records)
+        resolved_model = "Qwen/Qwen3.5-2B" if (backend == "cuda" and args.model.startswith("mlx-community/")) else args.model
         out_cfg = {
-            "base_model": args.model,
+            "backend": backend,
+            "base_model": resolved_model,
             "load_in_4bit": True,
             "preset": cfg["preset"],
             "lora_r": cfg["rank"],
@@ -344,7 +438,7 @@ def main() -> None:
 
     if not args.continuous:
         records = load_jsonl_messages(args.dataset)
-        train_cycle_mlx(args, cfg, records, 0, None)
+        train_cycle(args, cfg, records, backend, 0, None)
         if args.cooldown_sec > 0:
             time.sleep(args.cooldown_sec)
         return
@@ -391,7 +485,7 @@ def main() -> None:
         target_floor = len(records) * 3
         if len(records) > last_trained_count or total_steps_done < target_floor:
             try:
-                total_steps_done, ema_loss = train_cycle_mlx(args, cfg, records, total_steps_done, ema_loss)
+                total_steps_done, ema_loss = train_cycle(args, cfg, records, backend, total_steps_done, ema_loss)
                 last_trained_count = len(records)
                 cycles += 1
             except ImportError as exc:
@@ -403,7 +497,7 @@ def main() -> None:
                     "total_trained_steps": total_steps_done,
                     "mem_mb": current_mem_mb(),
                     "examples": len(records),
-                    "message": f"MLX runtime unavailable ({exc}); run `mochi setup`",
+                    "message": f"{backend} runtime unavailable ({exc}); run `mochi setup`",
                 })
                 return
             except Exception as exc:
