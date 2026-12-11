@@ -105,12 +105,12 @@ impl SubjectiveEvaluator for LazySubjectiveJudge {
         }).await;
         match judge {
             Some(j) => j.evaluate(rubric, context, adapter_output, high_stake).await,
-            None => anyhow::bail!("Subjective judge unavailable (Qwen3 embedding model or RAG store not ready)"),
+            None => anyhow::bail!("Subjective judge unavailable (multimodal embedding model or RAG store not ready)"),
         }
     }
 }
 
-/// Lazily initializes `Qwen3Embedder` + `RagStore` only if a Probe actually invokes a subjective Judge check
+/// Lazily initializes `SharedEmbedder` + `RagStore` only if a Probe actually invokes a subjective Judge check
 /// (avoids ~850 MB RAM & ~25s ONNX startup overhead on deterministic-only runs).
 pub fn build_subjective_judge(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>) -> Option<Arc<dyn SubjectiveEvaluator>> {
     Some(Arc::new(LazySubjectiveJudge {

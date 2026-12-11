@@ -9,12 +9,11 @@ description = "Done right, not just done. Spec-driven AI agent harness with comp
 anyhow = "1.0"
 async-trait = "0.1"
 blake3 = "1.8"
-candle-core = "0.11"
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage"] }
 crossterm = "0.29"
 directories = "6"
 dom_smoothie = "0.20"
-fastembed = { version = "7.8", default-features = false, features = ["qwen3-text", "hf-hub-rustls-tls", "fancy-regex"] }
+fastembed = { version = "7.8", default-features = false, features = ["onnx", "ort-download-binaries-rustls-tls", "hf-hub-rustls-tls", "image-models", "fancy-regex"] }
 hf-hub = { version = "0.5", default-features = false, features = ["ureq", "rustls-tls"] }
 html2text = "0.17"
 ratatui = "0.30"
@@ -28,9 +27,6 @@ usearch = { version = "2.26", default-features = false }
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process", "time", "io-util", "sync"] }
 zstd = "0.13"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-candle-core = { version = "0.11", features = ["accelerate"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 rusqlite = { version = "0.43", features = ["bundled"] }

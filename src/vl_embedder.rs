@@ -1,4 +1,4 @@
-use crate::embedder::{Embedder, Qwen3Embedder, l2_normalize};
+use crate::embedder::{Embedder, format_vl_query_instruction, l2_normalize};
 use crate::setup::find_in_path;
 use anyhow::{Context, Result, anyhow};
 use hf_hub::api::sync::ApiBuilder;
@@ -133,7 +133,7 @@ impl Embedder for Qwen3VlEmbedder {
     }
 
     fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
-        self.embed_one(&Qwen3Embedder::format_query_instruction(query), &[])
+        self.embed_one(&format_vl_query_instruction(query), &[])
     }
 
     fn embed_multimodal_document(&self, text: &str, image_b64s: &[String]) -> Result<Vec<f32>> {
@@ -141,7 +141,7 @@ impl Embedder for Qwen3VlEmbedder {
     }
 
     fn embed_multimodal_query(&self, query: &str, image_b64s: &[String]) -> Result<Vec<f32>> {
-        self.embed_one(&Qwen3Embedder::format_query_instruction(query), image_b64s)
+        self.embed_one(&format_vl_query_instruction(query), image_b64s)
     }
 }
 

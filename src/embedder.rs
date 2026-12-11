@@ -1,160 +1,143 @@
+use crate::media::decode_base64;
 use anyhow::{Context, Result, anyhow};
-use candle_core::Device;
-use fastembed::Qwen3TextEmbedding;
-use hf_hub::api::sync::ApiBuilder;
+use fastembed::{EmbeddingModel, ImageEmbedding, ImageEmbeddingModel, ImageInitOptions, TextEmbedding, TextInitOptions};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub const DEFAULT_EMBED_DIM: usize = 256;
-pub const QWEN3_GGUF_REPO: &str = "Qwen/Qwen3-Embedding-0.6B-GGUF";
-pub const QWEN3_GGUF_FILE: &str = "Qwen3-Embedding-0.6B-Q8_0.gguf";
-pub const QWEN3_TOKENIZER_REPO: &str = "Qwen/Qwen3-Embedding-0.6B";
 const EMBED_CACHE_CAP: usize = 256;
-const QUERY_INSTRUCT: &str =
+const VL_QUERY_INSTRUCT: &str =
     "Given a user preference or taste rubric, retrieve previously verified user decisions on the same topic";
 
 pub fn default_model_cache_dir() -> PathBuf {
-    if let Ok(v) = std::env::var("MOCHI_MODELS_DIR") && !v.trim().is_empty() {
-        return PathBuf::from(v);
-    }
+    if let Ok(v) = std::env::var("MOCHI_MODELS_DIR") && !v.trim().is_empty() { return PathBuf::from(v); }
     crate::setup::models_dir(&crate::config::UserSettings::data_dir())
 }
 
+pub fn format_vl_query_instruction(query: &str) -> String { format!("Instruct: {VL_QUERY_INSTRUCT}\nQuery:{query}") }
+
 pub fn l2_normalize(vec: &mut [f32]) {
     let norm = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > f32::EPSILON {
-        for x in vec.iter_mut() {
-            *x /= norm;
-        }
+    if norm > f32::EPSILON { for x in vec.iter_mut() { *x /= norm; } }
+}
+
+/// Matryoshka-slices each vector to `dim`, L2-normalizes each, averages them, and L2-normalizes the fused vector.
+pub fn fuse_normalized_vectors(vecs: &[Vec<f32>], dim: usize) -> Result<Vec<f32>> {
+    if vecs.is_empty() { return Err(anyhow!("cannot fuse empty vector list")); }
+    let out_dim = dim.min(vecs[0].len());
+    let mut acc = vec![0.0_f32; out_dim];
+    for raw in vecs {
+        let mut v = raw[..out_dim.min(raw.len())].to_vec();
+        l2_normalize(&mut v);
+        for (a, x) in acc.iter_mut().zip(v.iter()) { *a += x; }
     }
+    l2_normalize(&mut acc);
+    Ok(acc)
 }
 
 pub fn quantize_i8(vec: &[f32]) -> Vec<i8> {
     let max_abs = vec.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
-    if max_abs <= f32::EPSILON {
-        return vec![0_i8; vec.len()];
-    }
+    if max_abs <= f32::EPSILON { return vec![0_i8; vec.len()]; }
     let scale = 127.0 / max_abs;
-    vec.iter()
-        .map(|&x| (x * scale).round().clamp(-127.0, 127.0) as i8)
-        .collect()
+    vec.iter().map(|&x| (x * scale).round().clamp(-127.0, 127.0) as i8).collect()
 }
 
-pub fn i8_to_bytes(vec: &[i8]) -> Vec<u8> {
-    vec.iter().map(|&v| v as u8).collect()
-}
-
-pub fn bytes_to_i8(bytes: &[u8]) -> Vec<i8> {
-    bytes.iter().map(|&b| b as i8).collect()
-}
+pub fn i8_to_bytes(vec: &[i8]) -> Vec<u8> { vec.iter().map(|&v| v as u8).collect() }
+pub fn bytes_to_i8(bytes: &[u8]) -> Vec<i8> { bytes.iter().map(|&b| b as i8).collect() }
 
 pub trait Embedder: Send + Sync {
     fn dim(&self) -> usize;
     fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
-
     fn embed_document(&self, doc: &str) -> Result<Vec<f32>> {
-        let mut out = self.embed_batch(&[doc.to_string()])?;
-        out.pop().ok_or_else(|| anyhow!("embedder returned empty output"))
+        self.embed_batch(&[doc.to_string()])?.pop().ok_or_else(|| anyhow!("embedder returned empty output"))
     }
-
-    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
-        self.embed_document(query)
-    }
-
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>> { self.embed_document(query) }
     fn embed_multimodal_document(&self, text: &str, image_b64s: &[String]) -> Result<Vec<f32>> {
         let _ = image_b64s;
         self.embed_document(text)
     }
-
     fn embed_multimodal_query(&self, query: &str, image_b64s: &[String]) -> Result<Vec<f32>> {
         let _ = image_b64s;
         self.embed_query(query)
     }
 }
 
-pub struct Qwen3Embedder {
-    model: Qwen3TextEmbedding,
+/// CPU-friendly natively multimodal embedder (`nomic-embed-text-v1.5` INT8 + lazy `nomic-embed-vision-v1.5`, ~310 MB total).
+pub struct NomicVlEmbedder {
+    cache_dir: PathBuf,
     dim: usize,
+    text: Mutex<TextEmbedding>,
+    vision: Mutex<Option<ImageEmbedding>>,
     cache: Mutex<HashMap<[u8; 32], Vec<f32>>>,
 }
 
-impl Qwen3Embedder {
+impl NomicVlEmbedder {
     pub fn try_new(cache_dir: impl AsRef<Path>, output_dim: usize) -> Result<Self> {
         let cache_dir = cache_dir.as_ref().to_path_buf();
         fs::create_dir_all(&cache_dir)?;
-        let api = ApiBuilder::new()
-            .with_cache_dir(cache_dir)
-            .with_progress(false)
-            .build()
-            .context("initialize hf-hub API client")?;
-
-        let gguf_path = api
-            .model(QWEN3_GGUF_REPO.to_string())
-            .get(QWEN3_GGUF_FILE)
-            .with_context(|| format!("fetch {QWEN3_GGUF_REPO}/{QWEN3_GGUF_FILE}"))?;
-        let tok_path = api
-            .model(QWEN3_TOKENIZER_REPO.to_string())
-            .get("tokenizer.json")
-            .with_context(|| format!("fetch {QWEN3_TOKENIZER_REPO}/tokenizer.json"))?;
-
-        let model = Qwen3TextEmbedding::from_gguf(&gguf_path, &tok_path, &Device::Cpu, 512)
-            .context("load Qwen3-Embedding-0.6B-Q8_0 GGUF")?
-            .with_output_dim(output_dim)
-            .with_context(|| format!("set Matryoshka output_dim={output_dim}"))?;
-
-        Ok(Self {
-            model,
-            dim: output_dim,
-            cache: Mutex::new(HashMap::new()),
-        })
+        let text = TextEmbedding::try_new(
+            TextInitOptions::new(EmbeddingModel::NomicEmbedTextV15Q)
+                .with_cache_dir(cache_dir.clone())
+                .with_show_download_progress(false),
+        ).context("load nomic-embed-text-v1.5 INT8 ONNX")?;
+        Ok(Self { cache_dir, dim: output_dim, text: Mutex::new(text), vision: Mutex::new(None), cache: Mutex::new(HashMap::new()) })
     }
 
-    pub fn format_query_instruction(query: &str) -> String {
-        format!("Instruct: {QUERY_INSTRUCT}\nQuery:{query}")
+    pub fn ensure_vision_downloaded(&self) -> Result<()> {
+        let mut guard = self.vision.lock().unwrap();
+        if guard.is_none() {
+            let v = ImageEmbedding::try_new(
+                ImageInitOptions::new(ImageEmbeddingModel::NomicEmbedVisionV15)
+                    .with_cache_dir(self.cache_dir.clone())
+                    .with_show_download_progress(false),
+            ).context("load nomic-embed-vision-v1.5 ONNX")?;
+            *guard = Some(v);
+        }
+        Ok(())
+    }
+
+    fn embed_text_prefixed(&self, prefixed: &[String]) -> Result<Vec<Vec<f32>>> {
+        let raw = self.text.lock().unwrap().embed(prefixed, None).context("nomic text embed")?;
+        raw.into_iter().map(|v| fuse_normalized_vectors(&[v], self.dim)).collect()
+    }
+
+    fn embed_mm(&self, prefixed_text: &str, image_b64s: &[String]) -> Result<Vec<f32>> {
+        let mut h = blake3::Hasher::new();
+        h.update(prefixed_text.as_bytes());
+        for img in image_b64s { h.update(&[0u8]); h.update(img.as_bytes()); }
+        let key = *h.finalize().as_bytes();
+        if let Some(hit) = self.cache.lock().unwrap().get(&key).cloned() { return Ok(hit); }
+
+        let mut parts = Vec::new();
+        if !prefixed_text.trim().is_empty() {
+            parts.push(self.embed_text_prefixed(&[prefixed_text.to_string()])?.pop().ok_or_else(|| anyhow!("empty text embed"))?);
+        }
+        let decoded: Vec<Vec<u8>> = image_b64s.iter().filter_map(|b| decode_base64(b)).collect();
+        if !decoded.is_empty() {
+            self.ensure_vision_downloaded()?;
+            let slices: Vec<&[u8]> = decoded.iter().map(|v| v.as_slice()).collect();
+            let mut guard = self.vision.lock().unwrap();
+            let img_vecs = guard.as_mut().unwrap().embed_bytes(&slices, None).context("nomic vision embed")?;
+            parts.extend(img_vecs);
+        }
+        let fused = fuse_normalized_vectors(&parts, self.dim)?;
+        let mut c = self.cache.lock().unwrap();
+        if c.len() >= EMBED_CACHE_CAP { c.clear(); }
+        c.insert(key, fused.clone());
+        Ok(fused)
     }
 }
 
-impl Embedder for Qwen3Embedder {
-    fn dim(&self) -> usize {
-        self.dim
-    }
-
+impl Embedder for NomicVlEmbedder {
+    fn dim(&self) -> usize { self.dim }
     fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let keys: Vec<[u8; 32]> = texts.iter().map(|t| *blake3::hash(t.as_bytes()).as_bytes()).collect();
-        let mut results: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
-        let mut missing_idx = Vec::new();
-        let mut missing_texts = Vec::new();
-        {
-            let guard = self.cache.lock().unwrap();
-            for (i, key) in keys.iter().enumerate() {
-                if let Some(cached) = guard.get(key) {
-                    results[i] = Some(cached.clone());
-                } else {
-                    missing_idx.push(i);
-                    missing_texts.push(texts[i].as_str());
-                }
-            }
-        }
-        if !missing_texts.is_empty() {
-            let computed = self.model.embed(&missing_texts).context("Qwen3TextEmbedding embed_batch")?;
-            let mut guard = self.cache.lock().unwrap();
-            if guard.len() + computed.len() > EMBED_CACHE_CAP {
-                guard.clear();
-            }
-            for (idx, vec) in missing_idx.into_iter().zip(computed) {
-                guard.insert(keys[idx], vec.clone());
-                results[idx] = Some(vec);
-            }
-        }
-        results.into_iter().map(|v| v.ok_or_else(|| anyhow!("missing embedding slot"))).collect()
+        if texts.is_empty() { return Ok(Vec::new()); }
+        let prefixed: Vec<String> = texts.iter().map(|t| if t.starts_with("search_") { t.clone() } else { format!("search_document: {t}") }).collect();
+        self.embed_text_prefixed(&prefixed)
     }
-
-    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
-        self.embed_document(&Self::format_query_instruction(query))
-    }
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>> { self.embed_mm(&format!("search_query: {query}"), &[]) }
+    fn embed_multimodal_document(&self, text: &str, image_b64s: &[String]) -> Result<Vec<f32>> { self.embed_mm(&format!("search_document: {text}"), image_b64s) }
+    fn embed_multimodal_query(&self, query: &str, image_b64s: &[String]) -> Result<Vec<f32>> { self.embed_mm(&format!("search_query: {query}"), image_b64s) }
 }
