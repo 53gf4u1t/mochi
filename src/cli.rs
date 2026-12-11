@@ -95,8 +95,9 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             let ctx_str = settings.context_limit_override.map(|n| format!("override {n} tok")).unwrap_or_else(|| format!("auto ({:.0}% of OpenRouter model context)", settings.context_budget_ratio * 100.0));
             let masked = settings.resolve_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
             let exa_m = settings.resolve_exa_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
+            let ft = |n: usize| if n == 0 { "Unlimited".into() } else { n.to_string() };
             println!("Config: {} | Data: {} | Setup: {setup_str}\nProvider: {} | Key: {masked} | Exa: {exa_m}\nOrch: {} | Spec: {} | Exec: {}\nDecider: {} ({:?}) | Research: {} | Web: {}\nClone: {} ({}, tune={}, paused={})\nTurns: spec={} exec={} | Context: {ctx_str} | Dim={} | Conf={:.2}",
-                cfg_path.display(), data_dir.display(), settings.provider, settings.orchestrator_model, settings.specifier_model, settings.executor_model, settings.decider_model, settings.decider_kind, settings.research_model, settings.web_search_url.as_deref().unwrap_or("managed RustXNG"), settings.clone_model, settings.clone_url, settings.clone_tune.preset.label(), settings.clone_tune.paused, settings.max_specifier_turns, settings.max_executor_turns, settings.embed_dim, settings.confidence_threshold);
+                cfg_path.display(), data_dir.display(), settings.provider, settings.orchestrator_model, settings.specifier_model, settings.executor_model, settings.decider_model, settings.decider_kind, settings.research_model, settings.web_search_url.as_deref().unwrap_or("managed RustXNG"), settings.clone_model, settings.clone_url, settings.clone_tune.preset.label(), settings.clone_tune.paused, ft(settings.max_specifier_turns), ft(settings.max_executor_turns), settings.embed_dim, settings.confidence_threshold);
         }
     }
     Ok(())

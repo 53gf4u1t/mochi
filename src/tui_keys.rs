@@ -149,6 +149,7 @@ impl AppState {
             KeyCode::Down | KeyCode::Char('j') if self.view == ActiveView::Settings => self.settings_section = (self.settings_section + 1).min(7),
             KeyCode::Char('p') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_sub(1),
             KeyCode::Char('n') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_add(1),
+            KeyCode::Char('t') if self.view == ActiveView::Settings && self.settings_section == 1 => self.cycle_turn_budget(),
             KeyCode::Enter | KeyCode::Char(' ') if self.view == ActiveView::Settings => match self.settings_section {
                 0 | 6 => self.wizard.active = true,
                 1 => self.toggle_decider_kind(),
@@ -199,6 +200,12 @@ impl AppState {
         let _ = self.settings.save_to(&self.config_path);
         self.status_whisper = format!("Judge Decider mode -> {:?}", self.settings.decider_kind);
     }
+    fn cycle_turn_budget(&mut self) {
+        let next = match self.settings.max_executor_turns { 512 => 0, 0 => 128, 128 => 256, _ => 512 };
+        self.settings.max_specifier_turns = next; self.settings.max_executor_turns = next;
+        let _ = self.settings.save_to(&self.config_path);
+        self.status_whisper = format!("Turn budget -> {}", if next == 0 { "Unlimited".into() } else { next.to_string() });
+    }
     fn toggle_selected_extension(&mut self) {
         let Some(cfg_dir) = self.config_path.parent() else { return; };
         let path = crate::ext_router::ExtensionsStore::path_in(cfg_dir);
@@ -209,41 +216,31 @@ impl AppState {
         let plugins: Vec<String> = store.plugins.keys().cloned().collect();
         let total = plugins.len() + skills.len() + mcps.len();
         if total == 0 { return; }
-        let idx = self.ext_cursor.min(total - 1);
-        self.ext_cursor = idx;
+        let idx = self.ext_cursor.min(total - 1); self.ext_cursor = idx;
         let def = |src: &str| crate::ext_router::ExtensionRoute { enabled: true, agents: vec![crate::ext_router::AgentRole::Specifier, crate::ext_router::AgentRole::Executor], rationale: "default".into(), locked: false, source: src.into() };
         if idx < plugins.len() {
-            let name = &plugins[idx];
-            let next = !store.plugins[name].enabled;
+            let name = &plugins[idx]; let next = !store.plugins[name].enabled;
             let _ = crate::plugins::set_plugin_enabled(name, next, cfg_dir);
             self.status_whisper = format!("Plugin '{name}' {}.", if next { "enabled" } else { "disabled" });
         } else if idx < plugins.len() + skills.len() {
             let sk = &skills[idx - plugins.len()];
             let en = { let r = store.skills.entry(sk.name.clone()).or_insert_with(|| def(&sk.source)); r.enabled = !r.enabled; r.enabled };
-            let _ = store.save_to(&path);
-            self.status_whisper = format!("Skill '{}' {}.", sk.name, if en { "enabled" } else { "disabled" });
+            let _ = store.save_to(&path); self.status_whisper = format!("Skill '{}' {}.", sk.name, if en { "enabled" } else { "disabled" });
         } else {
             let m = &mcps[idx - plugins.len() - skills.len()];
             let en = { let r = store.mcps.entry(m.name.clone()).or_insert_with(|| def(&m.source)); r.enabled = !r.enabled; r.enabled };
-            let _ = store.save_to(&path);
-            self.status_whisper = format!("MCP '{}' {}.", m.name, if en { "enabled" } else { "disabled" });
+            let _ = store.save_to(&path); self.status_whisper = format!("MCP '{}' {}.", m.name, if en { "enabled" } else { "disabled" });
         }
     }
 }
 
 fn parse_palette_slash(query: &str) -> Option<UiCommand> {
     let mut parts = query.splitn(2, ' ');
-    let cmd = parts.next()?.trim_start_matches('/');
-    let arg = parts.next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let (cmd, arg) = (parts.next()?.trim_start_matches('/'), parts.next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
     let act = match cmd {
-        "chats" => ChatUiAction::List,
-        "new" => ChatUiAction::New(arg),
-        "switch" => ChatUiAction::Switch(arg?),
-        "rename" => ChatUiAction::Rename(arg?),
-        "delete" => ChatUiAction::Delete(arg?),
-        "attach" => ChatUiAction::Attach(PathBuf::from(arg?)),
-        "allow" => ChatUiAction::Allow(PathBuf::from(arg?)),
-        _ => return None,
+        "chats" => ChatUiAction::List, "new" => ChatUiAction::New(arg), "switch" => ChatUiAction::Switch(arg?),
+        "rename" => ChatUiAction::Rename(arg?), "delete" => ChatUiAction::Delete(arg?),
+        "attach" => ChatUiAction::Attach(PathBuf::from(arg?)), "allow" => ChatUiAction::Allow(PathBuf::from(arg?)), _ => return None,
     };
     Some(UiCommand::ManageChat(act))
 }

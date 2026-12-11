@@ -89,15 +89,25 @@ pub fn render_settings_view(frame: &mut Frame<'_>, area: Rect, s: &AppState, t: 
             Line::from(format!("Config   : {}", s.config_path.display())), Line::from(""),
             Line::from(Span::styled("Press Enter to launch the 5-step Setup Wizard.", Style::default().fg(t.accent))),
         ],
-        1 => vec![
-            Line::from(Span::styled("Models & Judge Decider", Style::default().fg(t.text).add_modifier(Modifier::BOLD))), Line::from(""),
-            Line::from(format!("Orchestrator : {}", s.settings.orchestrator_model)),
-            Line::from(format!("Specifier    : {}", s.settings.specifier_model)),
-            Line::from(format!("Executor     : {}", s.settings.executor_model)),
-            Line::from(format!("Decider      : {} ({:?})", s.settings.decider_model, s.settings.decider_kind)),
-            Line::from(format!("Research     : {}", s.settings.research_model)),
-            Line::from(""), Line::from(Span::styled("Press Space/Enter to toggle Decider mode (Decision API / LLM).", Style::default().fg(t.accent))),
-        ],
+        1 => {
+            let fmt_t = |n: usize| if n == 0 { "Unlimited".into() } else { n.to_string() };
+            let turns = if s.settings.max_specifier_turns == s.settings.max_executor_turns {
+                fmt_t(s.settings.max_executor_turns)
+            } else {
+                format!("Spec {} · Exec {}", fmt_t(s.settings.max_specifier_turns), fmt_t(s.settings.max_executor_turns))
+            };
+            vec![
+                Line::from(Span::styled("Models, Decider & Turn Budget", Style::default().fg(t.text).add_modifier(Modifier::BOLD))), Line::from(""),
+                Line::from(format!("Orchestrator : {}", s.settings.orchestrator_model)),
+                Line::from(format!("Specifier    : {}", s.settings.specifier_model)),
+                Line::from(format!("Executor     : {}", s.settings.executor_model)),
+                Line::from(format!("Decider      : {} ({:?})", s.settings.decider_model, s.settings.decider_kind)),
+                Line::from(format!("Research     : {}", s.settings.research_model)),
+                Line::from(format!("Turn Budget  : {turns}")),
+                Line::from(""),
+                Line::from(Span::styled("Space/Enter toggles Decider · t cycles Turn Budget (512 / Unlimited / 128 / 256).", Style::default().fg(t.accent))),
+            ]
+        }
         2 => vec![
             Line::from(Span::styled("Continuous Background Clone Fine-Tuning", Style::default().fg(t.text).add_modifier(Modifier::BOLD))), Line::from(""),
             Line::from(format!("Active Preset : {}", s.settings.clone_tune.preset.description())),
