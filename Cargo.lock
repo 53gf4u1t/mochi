@@ -2382,15 +2382,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "numkong"
-version = "7.8.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "431a7e50171e9b47035d5dcb57e802186688a9e0a878a62beedfcc6afcb43ebd"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "object"
 version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4377,7 +4368,6 @@ checksum = "b0b5eeb9d30a9be03057a1fa6b0096b6d02a42169fb300e096501aa48ee03ce5"
 dependencies = [
  "cxx",
  "cxx-build",
- "numkong",
 ]
 
 [[package]]

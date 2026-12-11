@@ -5,9 +5,9 @@ FROM rust:1-slim-bookworm AS mochi-builder
 ARG MOCHI_GIT_URL=https://github.com/53gf4u1t/mochi
 ARG MOCHI_GIT_REF=main
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config libssl-dev clang g++ git ca-certificates \
+    && apt-get install -y --no-install-recommends pkg-config libssl-dev g++ git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-RUN CC=clang CXX=clang++ cargo install --git "${MOCHI_GIT_URL}" --branch "${MOCHI_GIT_REF}" --locked --root /opt/mochi
+RUN cargo install --git "${MOCHI_GIT_URL}" --branch "${MOCHI_GIT_REF}" --locked --root /opt/mochi
 
 FROM python:3.12-slim-bookworm
 
