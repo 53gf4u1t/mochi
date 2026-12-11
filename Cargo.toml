@@ -3,7 +3,7 @@ name = "mochi"
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
-description = "Minimal, spec-driven AI agent harness with Probe/Adapter stdio, blake3 spec cache, RAG confidence gating, and 3-fail circuit breaker"
+description = "Done right, not just done. Spec-driven AI agent harness with compiled Rust Probes, local User Clone, RustXNG research, and Skills/MCP/Plugins"
 
 [dependencies]
 anyhow = "1.0"
@@ -13,10 +13,13 @@ candle-core = "0.11"
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage"] }
 crossterm = "0.29"
 directories = "6"
+dom_smoothie = "0.20"
 fastembed = { version = "7.8", default-features = false, features = ["qwen3-text", "hf-hub-native-tls", "fancy-regex"] }
 hf-hub = { version = "0.5", default-features = false, features = ["ureq", "native-tls"] }
+html2text = "0.17"
 ratatui = "0.30"
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "http2"] }
+rmcp = { version = "3.13", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-native-tls"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

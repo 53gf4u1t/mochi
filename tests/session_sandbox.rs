@@ -249,9 +249,12 @@ fn setup_readiness_embedded_clone_and_tui_wizard_auto_open() -> Result<()> {
     fs::create_dir_all(&mdir)?;
     fs::write(mdir.join(QWEN3_GGUF_FILE), b"gguf")?;
     fs::write(mdir.join("tokenizer.json"), b"{}")?;
+    let rx_bin = mochi::web_search::rustxng_bin_path(&data_dir);
+    fs::create_dir_all(rx_bin.parent().unwrap())?;
+    fs::write(&rx_bin, b"#!/bin/sh\n")?;
 
     let r1 = check_readiness(&cfg_path, &data_dir, &settings);
-    assert!(r1.config_exists && r1.api_key_set && r1.provider_valid && r1.embedding_model_installed && r1.clone_runtime_synced);
+    assert!(r1.config_exists && r1.api_key_set && r1.provider_valid && r1.embedding_model_installed && r1.clone_runtime_synced && r1.rustxng_installed);
     if r1.has_rustc && r1.has_git && r1.has_uv {
         assert!(r1.is_complete());
         let ui_ready = AppState::from_config_with_data_dir(&cfg, &settings, cfg_path, data_dir);

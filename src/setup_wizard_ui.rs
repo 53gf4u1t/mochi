@@ -133,7 +133,7 @@ fn build_provider_lines(w: &SetupWizardState, t: &Theme) -> Vec<Line<'static>> {
 }
 
 fn build_models_lines(w: &SetupWizardState, max_rows: usize, t: &Theme) -> Vec<Line<'static>> {
-    let roles = [("Orch", &w.orchestrator_model), ("Spec", &w.specifier_model), ("Exec", &w.executor_model), ("Decider", &w.decider_model)];
+    let roles = [("Orch", &w.orchestrator_model), ("Spec", &w.specifier_model), ("Exec", &w.executor_model), ("Decider", &w.decider_model), ("Research", &w.research_model)];
     let mut tabs = vec![Span::raw("  ")];
     for (i, (label, _)) in roles.iter().enumerate() {
         let st = if i == w.role_idx { t.pill_accent() } else { Style::default().fg(t.subtext0).bg(t.surface0) };
@@ -225,6 +225,7 @@ fn build_summary_lines(w: &SetupWizardState, t: &Theme) -> Vec<Line<'static>> {
         Line::from(vec![Span::styled("  Specifier    : ", Style::default().fg(t.subtext0)), Span::styled(w.specifier_model.clone(), Style::default().fg(t.text))]),
         Line::from(vec![Span::styled("  Executor     : ", Style::default().fg(t.subtext0)), Span::styled(w.executor_model.clone(), Style::default().fg(t.text))]),
         Line::from(vec![Span::styled("  Decider      : ", Style::default().fg(t.subtext0)), Span::styled(format!("{} ({:?})", w.decider_model, w.decider_kind), Style::default().fg(t.blue))]),
+        Line::from(vec![Span::styled("  Web Research : ", Style::default().fg(t.subtext0)), Span::styled(w.research_model.clone(), Style::default().fg(t.text))]),
         Line::from(vec![Span::styled("  Clone Preset : ", Style::default().fg(t.subtext0)), Span::styled(format!("{} ({})", w.clone_preset.label(), w.clone_model), Style::default().fg(t.accent))]),
         Line::from(vec![Span::styled("  Config Path  : ", Style::default().fg(t.subtext0)), Span::styled(w.config_path.display().to_string(), Style::default().fg(t.overlay0))]),
         Line::from(""),

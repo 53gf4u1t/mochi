@@ -1,6 +1,7 @@
 use crate::config::{DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, UserSettings, mask_api_key};
 use crate::embedder::{QWEN3_GGUF_FILE, Qwen3Embedder};
 use crate::setup_wizard::run_interactive_setup_wizard;
+use crate::web_search::{ensure_rustxng_config, find_rustxng_binary, install_rustxng};
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
@@ -21,16 +22,14 @@ pub fn clone_runtime_dir(data_dir: &Path) -> PathBuf { resources_dir(data_dir).j
 pub struct SetupReadiness {
     pub config_exists: bool, pub api_key_set: bool, pub provider_valid: bool,
     pub has_rustc: bool, pub has_git: bool, pub has_uv: bool,
-    pub embedding_model_installed: bool, pub clone_runtime_synced: bool,
+    pub embedding_model_installed: bool, pub clone_runtime_synced: bool, pub rustxng_installed: bool,
 }
 
 impl SetupReadiness {
     pub fn is_complete(&self) -> bool {
-        self.config_exists && self.api_key_set && self.provider_valid
-            && self.has_rustc && self.has_git && self.has_uv
-            && self.embedding_model_installed && self.clone_runtime_synced
+        self.config_exists && self.api_key_set && self.provider_valid && self.has_rustc && self.has_git && self.has_uv
+            && self.embedding_model_installed && self.clone_runtime_synced && self.rustxng_installed
     }
-
     pub fn missing_items(&self) -> Vec<&'static str> {
         [
             (self.config_exists, "config.json missing"), (self.provider_valid, "invalid provider/model config"),
@@ -38,9 +37,9 @@ impl SetupReadiness {
             (self.has_git, "git not on PATH"), (self.has_uv, "uv not on PATH"),
             (self.embedding_model_installed, "RAG embedding model not installed"),
             (self.clone_runtime_synced, "Clone runtime (.venv) not synced"),
+            (self.rustxng_installed, "RustXNG web search not installed"),
         ].into_iter().filter_map(|(ok, msg)| (!ok).then_some(msg)).collect()
     }
-
     pub fn checklist_lines(&self) -> Vec<String> {
         let mark = |ok: bool| if ok { "[x]" } else { "[ ]" };
         vec![
@@ -48,6 +47,7 @@ impl SetupReadiness {
             format!("{} Host tools (rustc={}, git={}, uv={})", mark(self.has_rustc && self.has_git && self.has_uv), mark(self.has_rustc), mark(self.has_git), mark(self.has_uv)),
             format!("{} RAG embedding model (resources/models/)", mark(self.embedding_model_installed)),
             format!("{} Local Clone runtime (resources/clone/.venv)", mark(self.clone_runtime_synced)),
+            format!("{} RustXNG metasearch engine (resources/bin/rustxng)", mark(self.rustxng_installed)),
         ]
     }
 }
@@ -88,6 +88,7 @@ pub fn check_readiness(cfg_path: &Path, data_dir: &Path, settings: &UserSettings
         has_uv: find_in_path("uv"),
         embedding_model_installed: has_model,
         clone_runtime_synced: clone_ok,
+        rustxng_installed: settings.web_search_url.is_some() || find_rustxng_binary(data_dir).is_some(),
     }
 }
 
@@ -121,18 +122,14 @@ pub fn bootstrap_resources(
     skip_downloads: bool,
     on_step: &mut dyn FnMut(&str),
 ) -> Result<SetupReadiness> {
-    on_step("Materializing Clone runtime scripts into app data resources...");
+    on_step("Materializing Clone runtime scripts & RustXNG config into app data resources...");
     let cdir = ensure_clone_runtime_dir(data_dir)?;
+    let _ = ensure_rustxng_config(data_dir, settings.web_search_port);
     let r0 = check_readiness(cfg_path, data_dir, settings);
     if !skip_downloads {
-        if r0.has_uv && !r0.clone_runtime_synced {
-            on_step("Syncing local Clone Python environment via uv...");
-            sync_clone_venv(&cdir)?;
-        }
-        if !r0.embedding_model_installed {
-            on_step("Downloading RAG embedding model (Qwen3-Embedding-0.6B-Q8_0) into resources/models/...");
-            let _ = Qwen3Embedder::try_new(models_dir(data_dir), settings.embed_dim)?;
-        }
+        if r0.has_uv && !r0.clone_runtime_synced { on_step("Syncing local Clone Python environment via uv..."); sync_clone_venv(&cdir)?; }
+        if !r0.embedding_model_installed { on_step("Downloading RAG embedding model (Qwen3-Embedding-0.6B-Q8_0)..."); let _ = Qwen3Embedder::try_new(models_dir(data_dir), settings.embed_dim)?; }
+        if !r0.rustxng_installed { let _ = install_rustxng(data_dir, settings.web_search_port, on_step)?; }
     }
     Ok(check_readiness(cfg_path, data_dir, settings))
 }

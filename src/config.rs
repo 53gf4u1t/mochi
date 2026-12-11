@@ -9,7 +9,9 @@ pub const DEFAULT_ORCHESTRATOR_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:
 pub const DEFAULT_SPECIFIER_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
 pub const DEFAULT_EXECUTOR_MODEL: &str = "meta/muse-ember-1.1:free";
 pub const DEFAULT_DECIDER_MODEL: &str = "perplexity/pplx-decider-v1.3:free";
+pub const DEFAULT_RESEARCH_MODEL: &str = "nvidia/nemotron-3.5-lightning:free";
 pub const DEFAULT_CLONE_MODEL: &str = "mlx-community/Qwen3.5-2B-OptiQ-4bit";
+pub const DEFAULT_WEB_SEARCH_PORT: u16 = 18991;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,7 +56,9 @@ pub struct UserSettings {
     #[serde(default)] pub openrouter_api_key: Option<String>,
     #[serde(default = "d_orch")] pub orchestrator_model: String, #[serde(default = "d_spec")] pub specifier_model: String,
     #[serde(default = "d_exec")] pub executor_model: String, #[serde(default = "d_decider")] pub decider_model: String,
-    #[serde(default)] pub decider_kind: DeciderKind, #[serde(default = "d_clone_model")] pub clone_model: String,
+    #[serde(default)] pub decider_kind: DeciderKind, #[serde(default = "d_research")] pub research_model: String,
+    #[serde(default = "d_ws_port")] pub web_search_port: u16, #[serde(default)] pub web_search_url: Option<String>,
+    #[serde(default = "d_clone_model")] pub clone_model: String,
     #[serde(default)] pub clone_adapter: Option<String>, #[serde(default = "d_clone_url")] pub clone_url: String,
     #[serde(default = "d_dim")] pub embed_dim: usize, #[serde(default = "d_conf")] pub confidence_threshold: f32,
     #[serde(default = "d_cb")] pub circuit_breaker_threshold: usize, #[serde(default = "d_ctx_ratio")] pub context_budget_ratio: f32,
@@ -64,14 +68,16 @@ pub struct UserSettings {
 }
 fn d_prov() -> String { "openrouter".into() } fn d_orch() -> String { DEFAULT_ORCHESTRATOR_MODEL.into() }
 fn d_spec() -> String { DEFAULT_SPECIFIER_MODEL.into() } fn d_exec() -> String { DEFAULT_EXECUTOR_MODEL.into() }
-fn d_decider() -> String { DEFAULT_DECIDER_MODEL.into() } fn d_clone_model() -> String { DEFAULT_CLONE_MODEL.into() }
+fn d_decider() -> String { DEFAULT_DECIDER_MODEL.into() } fn d_research() -> String { DEFAULT_RESEARCH_MODEL.into() }
+fn d_ws_port() -> u16 { DEFAULT_WEB_SEARCH_PORT } fn d_clone_model() -> String { DEFAULT_CLONE_MODEL.into() }
 fn d_clone_url() -> String { DEFAULT_CLONE_URL.into() } fn d_dim() -> usize { 256 } fn d_conf() -> f32 { DEFAULT_CONFIDENCE_THRESHOLD }
 fn d_cb() -> usize { 5 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize { 50 }
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
             provider: d_prov(), openrouter_api_key: None, orchestrator_model: d_orch(), specifier_model: d_spec(),
-            executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision, clone_model: d_clone_model(), clone_adapter: None,
+            executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision, research_model: d_research(),
+            web_search_port: d_ws_port(), web_search_url: None, clone_model: d_clone_model(), clone_adapter: None,
             clone_url: d_clone_url(), embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
             context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
             max_specifier_turns: d_turns(), max_executor_turns: d_turns(), clone_tune: Default::default(),
@@ -143,7 +149,7 @@ pub struct MochiConfig {
     pub executor_transcript_override: Option<PathBuf>, pub extra_allowed_paths: Vec<PathBuf>, pub sandbox_enabled: bool,
     pub rag_db_path: PathBuf, pub rag_index_path: PathBuf, pub training_jsonl_path: PathBuf,
     pub orchestrator_model: String, pub specifier_model: String, pub executor_model: String, pub decider_model: String, pub decider_kind: DeciderKind,
-    pub clone_model: String, pub clone_adapter: Option<String>,
+    pub research_model: String, pub web_search_port: u16, pub web_search_url: Option<String>, pub clone_model: String, pub clone_adapter: Option<String>,
     pub openrouter_url: String, pub clone_url: String,
     pub confidence_threshold: f32, pub circuit_breaker_threshold: usize,
     pub context_budget_ratio: f32, pub context_limit_override: Option<usize>,
@@ -164,6 +170,7 @@ impl MochiConfig {
             training_jsonl_path: state_dir.join("clone_training.jsonl"),
             state_dir, persona_path: UserSettings::persona_file_path(), workspace_dir: root,
             orchestrator_model: d_orch(), specifier_model: d_spec(), executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision,
+            research_model: d_research(), web_search_port: d_ws_port(), web_search_url: None,
             clone_model: d_clone_model(), clone_adapter: None, openrouter_url: DEFAULT_OPENROUTER_URL.into(), clone_url: d_clone_url(),
             confidence_threshold: DEFAULT_CONFIDENCE_THRESHOLD, circuit_breaker_threshold: d_cb(),
             context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
@@ -174,6 +181,7 @@ impl MochiConfig {
     pub fn with_settings(mut self, settings: &UserSettings) -> Self {
         self.orchestrator_model = settings.orchestrator_model.clone(); self.specifier_model = settings.specifier_model.clone();
         self.executor_model = settings.executor_model.clone(); self.decider_model = settings.decider_model.clone(); self.decider_kind = settings.decider_kind;
+        self.research_model = settings.research_model.clone(); self.web_search_port = settings.web_search_port; self.web_search_url = settings.web_search_url.clone();
         self.clone_model = settings.clone_model.clone(); self.clone_adapter = settings.clone_adapter.clone();
         self.clone_url = settings.clone_url.clone(); self.confidence_threshold = settings.confidence_threshold;
         self.circuit_breaker_threshold = settings.circuit_breaker_threshold; self.context_budget_ratio = settings.context_budget_ratio;
@@ -189,10 +197,7 @@ impl MochiConfig {
     }
 
     pub fn with_global_user_store(mut self) -> Self {
-        self.rag_db_path = UserSettings::rag_db_path();
-        self.rag_index_path = UserSettings::rag_index_path();
-        self.training_jsonl_path = UserSettings::training_jsonl_path();
-        self
+        self.rag_db_path = UserSettings::rag_db_path(); self.rag_index_path = UserSettings::rag_index_path(); self.training_jsonl_path = UserSettings::training_jsonl_path(); self
     }
 
     pub fn with_conversation(mut self, store: &SessionStore, project: &ProjectMeta, conv: &ConversationMeta) -> Self {
@@ -208,20 +213,20 @@ impl MochiConfig {
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_model_id(&self.orchestrator_model)?; validate_model_id(&self.specifier_model)?;
-        validate_model_id(&self.executor_model)?; validate_model_id(&self.decider_model)?; validate_model_id(&self.clone_model)?;
+        validate_model_id(&self.executor_model)?; validate_model_id(&self.decider_model)?; validate_model_id(&self.research_model)?; validate_model_id(&self.clone_model)?;
         if !(0.0..=1.0).contains(&self.confidence_threshold) { return Err(ConfigError::Invalid("confidence_threshold must be between 0.0 and 1.0".into())); }
         if self.circuit_breaker_threshold == 0 || self.max_timeout_sec == 0 { return Err(ConfigError::Invalid("circuit_breaker_threshold and max_timeout_sec must be >= 1".into())); }
         Ok(())
     }
 
-    pub fn rag_db_path(&self) -> PathBuf { self.rag_db_path.clone() }
-    pub fn rag_index_path(&self) -> PathBuf { self.rag_index_path.clone() }
-    pub fn training_jsonl_path(&self) -> PathBuf { self.training_jsonl_path.clone() }
-    pub fn ledger_path(&self) -> PathBuf { self.conversation_dir.join("ledger.json") }
+    pub fn rag_db_path(&self) -> PathBuf { self.rag_db_path.clone() } pub fn rag_index_path(&self) -> PathBuf { self.rag_index_path.clone() }
+    pub fn training_jsonl_path(&self) -> PathBuf { self.training_jsonl_path.clone() } pub fn ledger_path(&self) -> PathBuf { self.conversation_dir.join("ledger.json") }
     pub fn orchestrator_transcript_path(&self) -> PathBuf { self.conversation_dir.join("orchestrator.jsonl") }
     pub fn project_scratchpad_dir(&self) -> PathBuf { self.project_data_dir.join("scratchpad") }
     pub fn conv_scratchpad_dir(&self) -> PathBuf { self.conversation_dir.join("scratchpad") }
     pub fn conv_assets_dir(&self) -> PathBuf { self.conversation_dir.join("assets") }
+    pub fn research_dir(&self) -> PathBuf { self.conversation_dir.join("subconversations").join("research") }
+    pub fn probes_dir(&self) -> PathBuf { self.state_dir.join("probes") } pub fn worktrees_dir(&self) -> PathBuf { self.state_dir.join("worktrees") }
     pub fn transcript_path(&self) -> PathBuf {
         if let Some(p) = &self.executor_transcript_override { return p.clone(); }
         if self.conversation_id.is_some() { self.conversation_dir.join("subconversations").join("executors").join("default.jsonl") } else { self.state_dir.join("transcript.jsonl") }
@@ -233,17 +238,11 @@ impl MochiConfig {
     pub fn specifier_transcript_path(&self) -> PathBuf {
         if self.conversation_id.is_some() { self.conversation_dir.join("subconversations").join("specifier.jsonl") } else { self.state_dir.join("specifier_transcript.jsonl") }
     }
-    pub fn probes_dir(&self) -> PathBuf { self.state_dir.join("probes") }
-    pub fn worktrees_dir(&self) -> PathBuf { self.state_dir.join("worktrees") }
 }
 
 pub fn load_persona(path: impl AsRef<Path>) -> String { fs::read_to_string(path).unwrap_or_default() }
-
 pub fn save_persona(path: impl AsRef<Path>, content: &str) -> Result<()> {
-    let path = path.as_ref();
-    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    let path = path.as_ref(); if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    fs::write(&tmp, content)?; fs::rename(&tmp, path)?; Ok(())
 }

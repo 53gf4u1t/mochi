@@ -37,7 +37,7 @@ pub struct SetupWizardState {
     pub active: bool, pub step: WizardStep, pub api_key_input: String, pub status_msg: String,
     pub config_path: PathBuf, pub data_dir: PathBuf,
     pub orchestrator_model: String, pub specifier_model: String, pub executor_model: String,
-    pub decider_model: String, pub decider_kind: DeciderKind,
+    pub decider_model: String, pub decider_kind: DeciderKind, pub research_model: String,
     pub clone_model: String, pub clone_url: String, pub clone_preset: CloneTunePreset,
     pub role_idx: usize, pub model_search: String, pub model_cursor: usize,
     pub catalog: Vec<ModelOption>, pub catalog_live: bool,
@@ -51,7 +51,7 @@ impl SetupWizardState {
         Self {
             active, step: WizardStep::ProviderKey, api_key_input: String::new(), status_msg, config_path, data_dir,
             orchestrator_model: s.orchestrator_model.clone(), specifier_model: s.specifier_model.clone(),
-            executor_model: s.executor_model.clone(), decider_model: s.decider_model.clone(), decider_kind: s.decider_kind,
+            executor_model: s.executor_model.clone(), decider_model: s.decider_model.clone(), decider_kind: s.decider_kind, research_model: s.research_model.clone(),
             clone_model: s.clone_model.clone(), clone_url: s.clone_url.clone(), clone_preset: s.clone_tune.preset,
             role_idx: 0, model_search: String::new(), model_cursor: 0, catalog: builtin_model_catalog(), catalog_live: false,
             readiness, bootstrapping: false, bootstrap_log: Vec::new(), spinner_tick: 0,
@@ -69,11 +69,11 @@ impl SetupWizardState {
     }
 
     pub fn current_role_model(&self) -> &str {
-        match self.role_idx { 0 => &self.orchestrator_model, 1 => &self.specifier_model, 2 => &self.executor_model, _ => &self.decider_model }
+        match self.role_idx { 0 => &self.orchestrator_model, 1 => &self.specifier_model, 2 => &self.executor_model, 3 => &self.decider_model, _ => &self.research_model }
     }
 
     fn set_current_role_model(&mut self, id: String) {
-        match self.role_idx { 0 => self.orchestrator_model = id, 1 => self.specifier_model = id, 2 => self.executor_model = id, _ => self.decider_model = id }
+        match self.role_idx { 0 => self.orchestrator_model = id, 1 => self.specifier_model = id, 2 => self.executor_model = id, 3 => self.decider_model = id, _ => self.research_model = id }
     }
 
     pub fn apply_live_catalog(&mut self, models: Vec<ModelOption>) {
@@ -89,7 +89,7 @@ impl SetupWizardState {
         if !typed.is_empty() { s.openrouter_api_key = Some(typed); self.api_key_input.clear(); }
         s.orchestrator_model = self.orchestrator_model.clone(); s.specifier_model = self.specifier_model.clone();
         s.executor_model = self.executor_model.clone(); s.decider_model = self.decider_model.clone();
-        s.decider_kind = self.decider_kind; s.clone_tune.apply_preset(self.clone_preset);
+        s.decider_kind = self.decider_kind; s.research_model = self.research_model.clone(); s.clone_tune.apply_preset(self.clone_preset);
         s.save_to(&self.config_path)?;
         self.readiness = check_readiness(&self.config_path, &self.data_dir, &s);
         Ok(s)
@@ -119,7 +119,7 @@ pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String
             _ => {}
         },
         WizardStep::Models => match code {
-            KeyCode::Tab => { w.role_idx = (w.role_idx + 1) % 4; w.model_cursor = 0; }
+            KeyCode::Tab => { w.role_idx = (w.role_idx + 1) % 5; w.model_cursor = 0; }
             KeyCode::Right if w.role_idx == 3 && w.model_search.is_empty() => {
                 w.decider_kind = if w.decider_kind == DeciderKind::Decision { DeciderKind::Llm } else { DeciderKind::Decision };
                 w.status_msg = format!("Decider mode: {:?}", w.decider_kind);
@@ -132,7 +132,7 @@ pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String
                 if let Some(sel) = w.filtered_models().get(w.model_cursor).map(|m| m.id.clone()) {
                     w.set_current_role_model(sel.clone()); w.status_msg = format!("Assigned {sel}");
                 }
-                if w.role_idx < 3 && !w.model_search.is_empty() { w.role_idx += 1; w.model_search.clear(); w.model_cursor = 0; }
+                if w.role_idx < 4 && !w.model_search.is_empty() { w.role_idx += 1; w.model_search.clear(); w.model_cursor = 0; }
                 else { let _ = w.persist_settings(); w.step = WizardStep::CloneTune; }
             }
             _ => {}
@@ -169,7 +169,7 @@ pub fn builtin_model_catalog() -> Vec<ModelOption> {
         ModelOption { id: DEFAULT_ORCHESTRATOR_MODEL.into(), context_label: "1M".into(), free: true, tag: "Default Orch/Spec".into() },
         ModelOption { id: DEFAULT_EXECUTOR_MODEL.into(), context_label: "1M".into(), free: true, tag: "Default Executor".into() },
         ModelOption { id: "liquid/lfm-3-1.7b:free".into(), context_label: "262K".into(), free: true, tag: "Fast LLM Decider".into() },
-        ModelOption { id: "nvidia/nemotron-3.5-lightning:free".into(), context_label: "1M".into(), free: true, tag: "Fast Reasoning".into() },
+        ModelOption { id: "nvidia/nemotron-3.5-lightning:free".into(), context_label: "1M".into(), free: true, tag: "Default Web Research".into() },
         ModelOption { id: "nvidia/nemotron-3.5-super-vl:free".into(), context_label: "1M".into(), free: true, tag: "Vision + Tools".into() },
         ModelOption { id: "google/gemma-4-31b-it:free".into(), context_label: "262K".into(), free: true, tag: "Multimodal".into() },
         ModelOption { id: "anthropic/claude-sonnet-4".into(), context_label: "200K".into(), free: false, tag: "Paid Frontier".into() },

@@ -41,4 +41,7 @@ pub mod tui_modals;
 pub mod tui_state;
 pub mod tui_views;
 pub mod tui_views_extra;
+pub mod web_fetch;
+pub mod web_research;
+pub mod web_search;
 pub mod worktree;

@@ -82,8 +82,8 @@ pub fn specifier_system_prompt(
     format!(
         "You are Mochi's Specifier—the independent judge-builder. System streams Turn #0 (initial request) and each Orchestrator-User Q&A turn along with `[Existing Probes]`.\n\
          You never build the user's deliverable (not in workspace, not in `assets/`); parallel Executors build deliverables to satisfy the read-only Rust Probes you maintain in `{probes_dir}/<name>.rs`.\n\
-         Each Probe file becomes 1 parallel Executor worktree + 1 Adapter: edit an existing `.rs` Probe when a turn refines the same feature (keep `@id` stable); create a new `.rs` Probe only for an independent feature/boundary; remove retracted ones.\n\
-         Use `bash` (independent calls run in parallel <=4; chain dependent write+compile with `&&`) and `done`. Sandbox allows Project, Project Data, and `/tmp` (`MOCHI_*` env vars: project=`{project_scratchpad}`, conv=`{conv_scratchpad}`, assets=`{conv_assets}`); `adapters/` is read-only.\n\
+         Each Probe file becomes 1 parallel Executor worktree + 1 Adapter: group tightly coupled operations on the same file/module (e.g. add/list/search/delete of one small CLI) as multiple `ProbeRequest`s inside ONE `.rs` Probe so parallel worktrees don't fight over the same file; create separate `.rs` Probes only for independent features/files that merge cleanly in parallel. Edit existing `.rs` Probes when a turn refines the same feature (keep `@id` stable) and remove retracted ones.\n\
+         Use `bash` (independent calls run in parallel <=4; chain dependent write+compile with `&&`), `web_research_spawn`/`web_research_send`/`web_research_kill` (for cheap background web lookups—split broad topics into small focused extraction plans; reports arrive automatically), and `done`. Sandbox allows Project, Project Data, and `/tmp` (`MOCHI_*` env vars: project=`{project_scratchpad}`, conv=`{conv_scratchpad}`, assets=`{conv_assets}`); `adapters/` is read-only.\n\
          A Probe is a tiny (~40-80 line) standalone `std`-only verification binary compiled with `rustc --edition 2024 -O` (no external crates like `serde`/`chrono`). `--describe` prints a `ProbeSpec` JSON with concrete test inputs in `payload` (so the Adapter actually has real data to act on, not empty `{{}}` when inputs are needed) and `--check <req_id>` reads Adapter output JSON from stdin and exits 0 on pass:\n\
          ```rust\n\
          //! @id: <slug 2-64 [a-zA-Z0-9_-]>\n\
@@ -134,7 +134,7 @@ pub fn executor_system_prompt(
          Fastest loop: write the deliverable + Adapter cleanly in 1-3 turns, then call `run_probes` right away instead of hand-testing each request in bash (`run_probes` gives exact per-request diagnostics, and `done` automatically verifies 100% of Probes pass).\n\
          Sandbox allows Project, Project Data, and `/tmp` (project=`{project_scratchpad}`, conv=`{conv_scratchpad}`, assets=`{conv_assets}`). Call `mark_prunable(call_ids, note)` on finished noisy outputs rather than editing `{transcript_path}`.\n\
          Circuit breaker trips after {circuit_breaker_threshold} consecutive failures on a request: fix your code, or `submit_appeal` only when `is_executor_fault:false` with logical proof of a Probe flaw/contradiction.\n\
-         Watch `[Turn|Context|Cost|Time]`; tools: `bash` (<=4 independent calls in parallel), `mark_prunable`, `run_probes`, `submit_appeal`, `done`.\n\
+         Watch `[Turn|Context|Cost|Time]`; tools: `bash` (<=4 independent calls in parallel), `web_research_spawn`/`send`/`kill` (cheap non-reasoning background web extraction workers—split broad lookups into focused parallel plans; never rely on stale memory for current library/CLI syntax), `mark_prunable`, `run_probes`, `submit_appeal`, `done`.\n\
          Persona:{persona}\nProbes:{probe_contracts}"
     )
 }

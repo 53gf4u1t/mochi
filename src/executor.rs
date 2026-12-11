@@ -1,6 +1,6 @@
 use crate::cache::SpecCache;
 use crate::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator};
-use crate::config::{MochiConfig, load_persona};
+use crate::config::{MochiConfig, UserSettings, load_persona};
 use crate::freehand::{FreehandDriver, normalize_tool_calls};
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator};
@@ -12,6 +12,7 @@ use crate::session::SessionStore;
 use crate::shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes};
 use crate::tools::executor_tools;
 use crate::transcript::Transcript;
+use crate::web_research::{WebResearchManager, WebToolkit, handle_web_research_call};
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -48,18 +49,21 @@ struct JudgeEscalation { probe_name: String, request_id: String, question: Strin
 pub struct ExecutorLoop<'a> {
     config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>, readonly_probe_paths: Vec<PathBuf>,
     evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: &'a dyn SpecifierAdjudicator,
-    approver: Option<Arc<dyn PermissionApprover>>, context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
+    approver: Option<Arc<dyn PermissionApprover>>, web: Option<WebResearchManager>,
+    context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
 }
 
 impl<'a> ExecutorLoop<'a> {
     pub fn new(config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>, evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: &'a dyn SpecifierAdjudicator) -> Self {
-        Self { config, llm, probes, readonly_probe_paths: Vec::new(), evaluator, specifier, approver: None, context_limit: config.effective_context_budget(None), compaction_ratio: 0.75, custom_compaction: false }
+        Self { config, llm, probes, readonly_probe_paths: Vec::new(), evaluator, specifier, approver: None, web: None, context_limit: config.effective_context_budget(None), compaction_ratio: 0.75, custom_compaction: false }
     }
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
-    pub fn with_readonly_probe_paths(mut self, paths: Vec<PathBuf>) -> Self { self.readonly_probe_paths = paths; self }
-    pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self {
-        self.context_limit = context_limit.max(64); self.compaction_ratio = compaction_ratio; self.custom_compaction = true; self
+    pub fn with_web_research(mut self, llm: Arc<dyn LlmClient>) -> Self {
+        let tk = WebToolkit::new(UserSettings::data_dir(), self.config.web_search_port, self.config.web_search_url.clone());
+        self.web = Some(WebResearchManager::new(llm, self.config.research_model.clone(), tk, Some(self.config.research_dir()))); self
     }
+    pub fn with_readonly_probe_paths(mut self, paths: Vec<PathBuf>) -> Self { self.readonly_probe_paths = paths; self }
+    pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self { self.context_limit = context_limit.max(64); self.compaction_ratio = compaction_ratio; self.custom_compaction = true; self }
 
     pub async fn run(&mut self, initial_prompt: &str, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> Result<ExecutorOutcome> {
         self.config.validate()?;
@@ -96,26 +100,21 @@ impl<'a> ExecutorLoop<'a> {
         transcript.push(ResponseItem::user(kickoff))?;
 
         for turn in 1..=self.config.max_executor_turns {
+            if let Some(w) = &mut self.web { for n in w.drain_completed() { transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?; } }
             meter.turn = turn;
             let (pruned, compacted) = drv.maybe_gc_or_compact(&mut transcript, &meter)?;
             if let Some(st) = pruned { on_event(ExecutorEvent::SelfPruned { turn, before_tokens: st.before_tokens, after_tokens: st.after_tokens, edit_number: st.edit_number }); }
             if let Some(count) = compacted { on_event(ExecutorEvent::Compacted { count }); }
             meter.context_tokens = transcript.estimated_tokens();
             on_event(ExecutorEvent::TurnStarted { turn, meter: meter.format() });
-            let reply = self.llm.respond(
-                ResponseRequest::new(&self.config.executor_model, transcript.input_items()).with_instructions(transcript.instructions())
-                    .with_tools(&tools, ToolChoice::Required).with_max_output_tokens(4096).with_session_id(&sid),
-            ).await?;
+            let reply = self.llm.respond(ResponseRequest::new(&self.config.executor_model, transcript.input_items()).with_instructions(transcript.instructions()).with_tools(&tools, ToolChoice::Required).with_max_output_tokens(4096).with_session_id(&sid)).await?;
             meter.add_cost(reply.cost_usd); meter.add_cached_tokens(reply.cached_tokens);
-
             let (out_items, calls) = normalize_tool_calls(&reply, "exec", turn);
             transcript.extend(out_items)?;
             if calls.is_empty() {
                 parse_errs += 1; on_event(ExecutorEvent::ParseError { turn, error: "no tool call returned".into() });
                 if parse_errs > 2 { return Err(anyhow!("Executor exceeded parse retry limit: no tool call")); }
-                meter.context_tokens = transcript.estimated_tokens();
-                transcript.push(ResponseItem::user(format!("Call one of the registered tools immediately.\n{}", meter.format())))?;
-                continue;
+                meter.context_tokens = transcript.estimated_tokens(); transcript.push(ResponseItem::user(format!("Call one of the registered tools immediately.\n{}", meter.format())))?; continue;
             }
             parse_errs = 0;
 
@@ -141,6 +140,9 @@ impl<'a> ExecutorLoop<'a> {
                 }
                 if idx >= calls.len() { break; }
                 let (call_id, name, args) = &calls[idx]; idx += 1;
+                if let Some(w) = &mut self.web && let Some(out) = handle_web_research_call(w, name, args) {
+                    meter.context_tokens = transcript.estimated_tokens(); transcript.push(ResponseItem::function_call_output(call_id, format!("{out}\n{}", meter.format())))?; continue;
+                }
                 let action = match decode_executor_call(name, args) {
                     Ok(a) => a,
                     Err(err) => { on_event(ExecutorEvent::ParseError { turn, error: err.to_string() }); meter.context_tokens = transcript.estimated_tokens(); transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({err}).\n{}", meter.format())))?; continue; }

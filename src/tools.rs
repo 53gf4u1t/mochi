@@ -1,4 +1,5 @@
 use crate::openai_types::ToolDefinition;
+use crate::web_research::parent_web_research_tools;
 use serde_json::json;
 
 pub fn orchestrator_tools() -> Vec<ToolDefinition> {
@@ -81,11 +82,13 @@ fn mark_prunable_tool() -> ToolDefinition {
 }
 
 pub fn specifier_tools() -> Vec<ToolDefinition> {
-    vec![
+    let mut t = vec![
         bash_tool(),
         mark_prunable_tool(),
         done_tool("Finish this Specifier turn once all Rust Probes compile and pass strict metadata validation."),
-    ]
+    ];
+    t.extend(parent_web_research_tools());
+    t
 }
 
 pub fn verdict_decider_tools() -> Vec<ToolDefinition> {
@@ -128,7 +131,7 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
 }
 
 pub fn executor_tools() -> Vec<ToolDefinition> {
-    vec![
+    let mut t = vec![
         bash_tool(),
         mark_prunable_tool(),
         ToolDefinition::function(
@@ -154,5 +157,7 @@ pub fn executor_tools() -> Vec<ToolDefinition> {
             }),
         ),
         done_tool("Finish execution after all Probes pass."),
-    ]
+    ];
+    t.extend(parent_web_research_tools());
+    t
 }

@@ -153,14 +153,14 @@ pub async fn run_probes_in_parallel_worktrees(
         set.spawn(async move {
             let _permit = perm_sem.acquire_owned().await.expect("semaphore open");
             let res = async {
-                let mut exec = ExecutorLoop::new(&wt_cfg, llm_c.as_ref(), vec![probe.clone()], eval_c, spec_c.as_ref());
+                let mut exec = ExecutorLoop::new(&wt_cfg, llm_c.as_ref(), vec![probe.clone()], eval_c, spec_c.as_ref()).with_web_research(Arc::clone(&llm_c));
                 if let Some(app) = app_c { exec = exec.with_approver(app); }
                 if let Some(p) = ro_path { exec = exec.with_readonly_probe_paths(vec![p]); }
                 let outcome = exec.run(&goal_c, &mut |_| {}).await?;
                 match &outcome {
                     ExecutorOutcome::Done { .. } => stage_and_commit_if_dirty(&guard.path, &format!("mochi: complete probe {}", probe.name))?,
                     ExecutorOutcome::EscalatedToUser { .. } => stage_and_commit_if_dirty(&guard.path, &format!("mochi: wip escalation pause on {}", probe.name))?,
-                    ExecutorOutcome::MaxTurnsReached { .. } => {}
+                    ExecutorOutcome::MaxTurnsReached { .. } => stage_and_commit_if_dirty(&guard.path, &format!("mochi: wip max_turns pause on {}", probe.name))?,
                 }
                 Ok((guard, probe, outcome))
             }
@@ -189,7 +189,8 @@ pub async fn run_probes_in_parallel_worktrees(
                 if merge_out.status.success() { merged = true; } else {
                     let _ = run_git(&repo_root, &["merge", "--abort"]);
                     guard.keep_branch = true;
-                    merge_conflict = Some(String::from_utf8_lossy(&merge_out.stderr).trim().to_string());
+                    let detail = format!("{}\n{}", String::from_utf8_lossy(&merge_out.stdout), String::from_utf8_lossy(&merge_out.stderr)).trim().to_string();
+                    merge_conflict = Some(format!("branch '{}' preserved; {detail}", guard.branch));
                 }
             }
             // Preserve paused worktree branch so Executor resumes without losing partial edits after user replies!

@@ -1,5 +1,5 @@
 use crate::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
-use crate::config::{MochiConfig, load_persona, validate_model_id};
+use crate::config::{MochiConfig, UserSettings, load_persona, validate_model_id};
 use crate::freehand::{FreehandDriver, normalize_tool_calls};
 use crate::ledger::{LivingLedger, format_probe_inventory};
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
@@ -12,6 +12,7 @@ use crate::session::SessionStore;
 use crate::shell::default_cmd_timeout;
 use crate::tools::{specifier_adjudicate_tools, specifier_tools};
 use crate::transcript::Transcript;
+use crate::web_research::{WebResearchManager, WebToolkit, handle_web_research_call};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -41,7 +42,7 @@ enum SpecifierAction {
 pub struct SpecifierSession {
     config: MochiConfig, llm: Arc<dyn LlmClient>, transcript: Transcript, meter: ResourceMeter,
     context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
-    policy: SandboxPolicy, approver: Option<Arc<dyn PermissionApprover>>,
+    policy: SandboxPolicy, approver: Option<Arc<dyn PermissionApprover>>, web: WebResearchManager,
 }
 
 impl SpecifierSession {
@@ -62,7 +63,9 @@ impl SpecifierSession {
         let mut meter = ResourceMeter::new(config.max_specifier_turns.max(1), init_limit);
         meter.context_tokens = transcript.estimated_tokens();
         let policy = SandboxPolicy::from_config(&config).with_readonly_paths(readonly_adapter_paths(&config.workspace_dir));
-        Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, approver: None })
+        let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
+        let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()));
+        Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, approver: None, web })
     }
 
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
@@ -88,20 +91,17 @@ impl SpecifierSession {
     }
 
     async fn step_llm(&mut self, drv: &FreehandDriver<'_>, step: usize, tools: &[ToolDefinition], sid: &str, on_event: &mut (dyn FnMut(SpecifierEvent) + Send)) -> Result<Vec<(String, String, String)>> {
+        for n in self.web.drain_completed() { self.transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?; }
         self.meter.turn = step;
         let (pruned, compacted) = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter)?;
         if let Some(st) = pruned { on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens }); }
         if let Some(count) = compacted { on_event(SpecifierEvent::Compacted { count }); }
         self.meter.context_tokens = self.transcript.estimated_tokens();
         on_event(SpecifierEvent::TurnStarted { turn: step, meter: self.meter.format() });
-        let reply = self.llm.respond(
-            ResponseRequest::new(&self.config.specifier_model, self.transcript.input_items()).with_instructions(self.transcript.instructions())
-                .with_tools(tools, ToolChoice::Required).with_max_output_tokens(4096).with_session_id(sid),
-        ).await?;
+        let reply = self.llm.respond(ResponseRequest::new(&self.config.specifier_model, self.transcript.input_items()).with_instructions(self.transcript.instructions()).with_tools(tools, ToolChoice::Required).with_max_output_tokens(4096).with_session_id(sid)).await?;
         self.meter.add_cost(reply.cost_usd); self.meter.add_cached_tokens(reply.cached_tokens);
         let (out_items, calls) = normalize_tool_calls(&reply, "spec", step);
-        self.transcript.extend(out_items)?;
-        Ok(calls)
+        self.transcript.extend(out_items)?; Ok(calls)
     }
 
     async fn exec_bash_batch(&mut self, drv: &FreehandDriver<'_>, calls: &[(String, String, String)], idx: &mut usize, on_event: &mut (dyn FnMut(SpecifierEvent) + Send)) -> Result<bool> {
@@ -137,6 +137,10 @@ impl SpecifierSession {
             while idx < calls.len() {
                 if self.exec_bash_batch(&drv, &calls, &mut idx, on_event).await? || idx >= calls.len() { continue; }
                 let (call_id, name, args) = &calls[idx]; idx += 1;
+                if let Some(wr_out) = handle_web_research_call(&mut self.web, name, args) {
+                    self.transcript.push(ResponseItem::function_call_output(call_id, format!("{wr_out}\n{}", self.meter.format())))?;
+                    continue;
+                }
                 match decode_action(name, args) {
                     Ok(SpecifierAction::MarkPrunable { call_ids, note }) => {
                         let n = self.transcript.mark_prunable(call_id, &call_ids, note);
@@ -178,6 +182,10 @@ impl SpecifierSession {
             while idx < calls.len() {
                 if self.exec_bash_batch(&drv, &calls, &mut idx, &mut noop).await? || idx >= calls.len() { continue; }
                 let (call_id, name, args) = &calls[idx]; idx += 1;
+                if let Some(wr_out) = handle_web_research_call(&mut self.web, name, args) {
+                    self.transcript.push(ResponseItem::function_call_output(call_id, format!("{wr_out}\n{}", self.meter.format())))?;
+                    continue;
+                }
                 match decode_action(name, args) {
                     Ok(SpecifierAction::MarkPrunable { call_ids, note }) => {
                         let n = self.transcript.mark_prunable(call_id, &call_ids, note);

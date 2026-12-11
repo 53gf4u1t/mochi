@@ -181,7 +181,7 @@ pub fn spawn_continuous_specifier_worker(
                 }
             } else {
                 let ro: Vec<_> = loaded.into_iter().map(|(p, _)| p).collect();
-                let mut exec = ExecutorLoop::new(&config, llm.as_ref(), probes, judge, spec.as_ref()).with_approver(Arc::clone(&approver)).with_readonly_probe_paths(ro);
+                let mut exec = ExecutorLoop::new(&config, llm.as_ref(), probes, judge, spec.as_ref()).with_approver(Arc::clone(&approver)).with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(ro);
                 let ledger_path = config.ledger_path();
                 let mut forward = |ev: ExecutorEvent| {
                     match &ev {
