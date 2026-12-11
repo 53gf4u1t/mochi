@@ -91,7 +91,7 @@ def build_harnessbench_commands(hb_repo: Path, model: str, suite: str) -> list[l
 async def run_dev_local_suite(args: argparse.Namespace) -> dict[str, Any]:
     from benchmarks.adapters.openbench_mochi import MochiOpenBenchAgent
 
-    suite = load_yaml_or_json(BENCH_DIR / "suites" / "dev_fast.yaml")
+    suite = load_yaml_or_json(BENCH_DIR / "suites" / "dev_fast.json")
     model = args.model or suite.get("default_model", "nvidia/nemotron-3-ultra-550b-a55b:free")
     max_budget = args.max_budget if args.max_budget is not None else float(suite.get("max_budget_usd", 2.0))
     binary = ensure_mochi_binary(args.binary)

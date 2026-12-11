@@ -6,7 +6,7 @@ Reproducible evaluation harness for **Mochi**, split cleanly into fast/cheap dev
 
 | Mode | Benchmarks | Runner | Purpose |
 | :--- | :--- | :--- | :--- |
-| `--mode dev` | Local `dev_fast.yaml` + **OpenBench** (`groq/openbench`) + optional 10-task TB-2.1 smoke | `MochiOpenBenchAgent` + `benchmarks/run.py` | Fast **$1–$2** iteration on loop turns, **KV prompt cache hit %**, `mark_prunable` GC, and token cost. |
+| `--mode dev` | Local `dev_fast.json` + **OpenBench** (`groq/openbench`) + optional 10-task TB-2.1 smoke | `MochiOpenBenchAgent` + `benchmarks/run.py` | Fast **$1–$2** iteration on loop turns, **KV prompt cache hit %**, `mark_prunable` GC, and token cost. |
 | `--mode release` | **Terminal-Bench 2.1** (`terminal-bench/terminal-bench-2-1`, `-k 5`) + **Qihoo360 Harness-Bench** (300 tasks, 6 families) | **Harbor** (`--agent-import-path benchmarks.adapters.harbor_mochi:MochiHarborAgent`) + Harness-Bench Docker controller | Public README numbers proving both coding/CLI strength and research/general workflow strength. |
 
 ## Setup
