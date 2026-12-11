@@ -2,18 +2,17 @@ use crate::embedder::{Embedder, bytes_to_i8, i8_to_bytes, quantize_i8};
 pub use crate::rag_index::{CloneExample, RagStats, SimilarExample};
 use crate::rag_index::{
     cos_distance_i8, fetch_vec_i8, index_options, open_mmap_base, parallel_add,
-    sanitize_fts5_query, search_pair,
+    sanitize_fts5_query, score_hits, search_pair,
 };
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use usearch::Index;
 
 pub const AUTO_COMPACT_DELTA_THRESHOLD: usize = 2_000;
-const RELEVANT_NEIGHBOR_SIM: f32 = 0.50;
 const RRF_K: f32 = 60.0;
 const RRF_TIE_BOOST: f32 = 12.0;
 
@@ -46,7 +45,8 @@ impl RagStore {
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  project TEXT NOT NULL DEFAULT 'global', chat_id TEXT NOT NULL DEFAULT 'default',
                  prompt TEXT NOT NULL, verdict TEXT NOT NULL, reasoning TEXT NOT NULL,
-                 source TEXT NOT NULL, created_at INTEGER NOT NULL, indexed INTEGER NOT NULL DEFAULT 0, vec_i8 BLOB
+                 source TEXT NOT NULL, created_at INTEGER NOT NULL, indexed INTEGER NOT NULL DEFAULT 0, vec_i8 BLOB,
+                 media_json TEXT NOT NULL DEFAULT '[]'
              );
              CREATE INDEX IF NOT EXISTS idx_clone_examples_indexed ON clone_examples(indexed);
              CREATE INDEX IF NOT EXISTS idx_clone_examples_project ON clone_examples(project);
@@ -57,6 +57,7 @@ impl RagStore {
                  INSERT INTO clone_examples_fts(rowid, prompt, reasoning) VALUES (new.id, new.prompt, new.reasoning);
              END;",
         )?;
+        let _ = conn.execute("ALTER TABLE clone_examples ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]'", []);
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM clone_examples", [], |r| r.get(0))?;
         let fts_n: i64 = conn.query_row("SELECT COUNT(*) FROM clone_examples_fts", [], |r| r.get(0)).unwrap_or(0);
         if total > 0 && fts_n == 0 {
@@ -84,17 +85,20 @@ impl RagStore {
 
     #[allow(clippy::too_many_arguments)]
     pub fn add_message(&mut self, embedder: &dyn Embedder, project: &str, chat_id: &str, prompt: &str, verdict: &str, reasoning: &str, source: &str) -> Result<i64> {
+        self.add_message_multimodal(embedder, project, chat_id, prompt, verdict, reasoning, source, &[], &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_message_multimodal(&mut self, embedder: &dyn Embedder, project: &str, chat_id: &str, prompt: &str, verdict: &str, reasoning: &str, source: &str, media_paths: &[String], image_b64s: &[String]) -> Result<i64> {
         if embedder.dim() != self.dim { return Err(anyhow!("embedder dim {} != store dim {}", embedder.dim(), self.dim)); }
-        let q = quantize_i8(&embedder.embed_document(&format!("{prompt}\n{reasoning}"))?);
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let vec = if image_b64s.is_empty() { embedder.embed_document(&format!("{prompt}\n{reasoning}"))? } else { embedder.embed_multimodal_document(&format!("{prompt}\n{reasoning}"), image_b64s)? };
+        let (q, ts, mj) = (quantize_i8(&vec), SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0), serde_json::to_string(media_paths).unwrap_or_else(|_| "[]".into()));
         self.conn.execute(
-            "INSERT INTO clone_examples (project, chat_id, prompt, verdict, reasoning, source, created_at, indexed, vec_i8) VALUES (?1,?2,?3,?4,?5,?6,?7,0,?8)",
-            params![project, chat_id, prompt, verdict, reasoning, source, ts, i8_to_bytes(&q)],
+            "INSERT INTO clone_examples (project, chat_id, prompt, verdict, reasoning, source, created_at, indexed, vec_i8, media_json) VALUES (?1,?2,?3,?4,?5,?6,?7,0,?8,?9)",
+            params![project, chat_id, prompt, verdict, reasoning, source, ts, i8_to_bytes(&q), mj],
         )?;
         let rowid = self.conn.last_insert_rowid();
-        if self.delta_index.size() >= self.delta_index.capacity() {
-            self.delta_index.reserve((self.delta_index.capacity() * 2).max(64)).map_err(|e| anyhow!("delta reserve: {e}"))?;
-        }
+        if self.delta_index.size() >= self.delta_index.capacity() { self.delta_index.reserve((self.delta_index.capacity() * 2).max(64)).map_err(|e| anyhow!("delta reserve: {e}"))?; }
         self.delta_index.add(rowid as u64, &q).map_err(|e| anyhow!("delta add: {e}"))?;
         if self.index_path.is_some() && self.delta_index.size() >= AUTO_COMPACT_DELTA_THRESHOLD { self.compact_index()?; }
         Ok(rowid)
@@ -117,14 +121,15 @@ impl RagStore {
         Ok(ids)
     }
 
-    pub fn search(&self, embedder: &dyn Embedder, query: &str, top_k: usize) -> Result<Vec<SimilarExample>> {
-        self.search_scoped(embedder, query, top_k, None)
-    }
+    pub fn search(&self, embedder: &dyn Embedder, query: &str, top_k: usize) -> Result<Vec<SimilarExample>> { self.search_scoped_multimodal(embedder, query, &[], top_k, None) }
+    pub fn search_multimodal(&self, embedder: &dyn Embedder, query: &str, image_b64s: &[String], top_k: usize) -> Result<Vec<SimilarExample>> { self.search_scoped_multimodal(embedder, query, image_b64s, top_k, None) }
+    pub fn search_scoped(&self, embedder: &dyn Embedder, query: &str, top_k: usize, project: Option<&str>) -> Result<Vec<SimilarExample>> { self.search_scoped_multimodal(embedder, query, &[], top_k, project) }
 
-    pub fn search_scoped(&self, embedder: &dyn Embedder, query: &str, top_k: usize, project: Option<&str>) -> Result<Vec<SimilarExample>> {
+    pub fn search_scoped_multimodal(&self, embedder: &dyn Embedder, query: &str, image_b64s: &[String], top_k: usize, project: Option<&str>) -> Result<Vec<SimilarExample>> {
         let total_vecs = self.base_index.as_ref().map_or(0, |i| i.size()) + self.delta_index.size();
         if top_k == 0 || total_vecs == 0 || embedder.dim() != self.dim { return Ok(Vec::new()); }
-        let q_i8 = quantize_i8(&embedder.embed_query(query)?);
+        let qv = if image_b64s.is_empty() { embedder.embed_query(query)? } else { embedder.embed_multimodal_query(query, image_b64s)? };
+        let q_i8 = quantize_i8(&qv);
         let allowed = match project {
             Some(p) => {
                 let mut stmt = self.conn.prepare_cached("SELECT id FROM clone_examples WHERE project = ?1 ORDER BY id")?;
@@ -148,13 +153,17 @@ impl RagStore {
         }).collect();
         ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
         ranked.truncate(top_k);
-        let mut stmt = self.conn.prepare_cached("SELECT id, project, chat_id, prompt, verdict, reasoning, source, created_at FROM clone_examples WHERE id = ?1")?;
+        let mut stmt = self.conn.prepare_cached("SELECT id, project, chat_id, prompt, verdict, reasoning, source, created_at, media_json FROM clone_examples WHERE id = ?1")?;
         let mut out = Vec::with_capacity(ranked.len());
         for (key, dist, hyb, lex) in ranked {
-            if let Ok(ex) = stmt.query_row(params![key as i64], |r| Ok(CloneExample {
-                id: r.get(0)?, project: r.get(1)?, chat_id: r.get(2)?, prompt: r.get(3)?,
-                verdict: r.get(4)?, reasoning: r.get(5)?, source: r.get(6)?, created_at: r.get(7)?,
-            })) {
+            if let Ok(ex) = stmt.query_row(params![key as i64], |r| {
+                let mj: String = r.get(8).unwrap_or_else(|_| "[]".into());
+                Ok(CloneExample {
+                    id: r.get(0)?, project: r.get(1)?, chat_id: r.get(2)?, prompt: r.get(3)?,
+                    verdict: r.get(4)?, reasoning: r.get(5)?, source: r.get(6)?, created_at: r.get(7)?,
+                    media_paths: serde_json::from_str(&mj).unwrap_or_default(),
+                })
+            }) {
                 out.push(SimilarExample { example: ex, cosine_distance: dist, similarity: (1.0 - dist).clamp(0.0, 1.0), hybrid_score: hyb, lexical_match: lex });
             }
         }
@@ -176,26 +185,17 @@ impl RagStore {
     }
 
     pub fn confidence_score(&self, embedder: &dyn Embedder, query: &str, top_k: usize) -> Result<(f32, Vec<SimilarExample>)> {
-        self.confidence_score_scoped(embedder, query, top_k, None)
+        self.confidence_score_scoped_multimodal(embedder, query, &[], top_k, None)
     }
-
+    pub fn confidence_score_multimodal(&self, embedder: &dyn Embedder, query: &str, image_b64s: &[String], top_k: usize) -> Result<(f32, Vec<SimilarExample>)> {
+        self.confidence_score_scoped_multimodal(embedder, query, image_b64s, top_k, None)
+    }
     pub fn confidence_score_scoped(&self, embedder: &dyn Embedder, query: &str, top_k: usize, project: Option<&str>) -> Result<(f32, Vec<SimilarExample>)> {
-        let hits = self.search_scoped(embedder, query, top_k, project)?;
-        if hits.is_empty() { return Ok((0.0, hits)); }
-        let top1 = hits.iter().map(|h| h.similarity).fold(0.0_f32, f32::max);
-        let (mut seen_keys, mut near) = (HashSet::new(), Vec::new());
-        for h in hits.iter().filter(|h| h.similarity >= RELEVANT_NEIGHBOR_SIM) {
-            if seen_keys.insert((h.example.prompt.trim().to_lowercase(), h.example.verdict.trim().to_uppercase())) { near.push(h); }
-        }
-        if near.is_empty() { return Ok((top1, hits)); }
-        let (mut by_verdict, mut total) = (HashMap::<String, (f32, usize)>::new(), 0.0_f32);
-        for h in &near {
-            let e = by_verdict.entry(h.example.verdict.trim().to_uppercase()).or_insert((0.0, 0));
-            e.0 += h.similarity; e.1 += 1; total += h.similarity;
-        }
-        let (max_w, agree_n) = by_verdict.into_values().max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((total, 1));
-        let agree = if total > 0.0 { (max_w / total).clamp(0.0, 1.0) } else { 1.0 };
-        Ok((((top1 * agree) + ((agree_n.saturating_sub(1)).min(3) as f32) * 0.015).clamp(0.0, 1.0), hits))
+        self.confidence_score_scoped_multimodal(embedder, query, &[], top_k, project)
+    }
+    pub fn confidence_score_scoped_multimodal(&self, embedder: &dyn Embedder, query: &str, image_b64s: &[String], top_k: usize, project: Option<&str>) -> Result<(f32, Vec<SimilarExample>)> {
+        let hits = self.search_scoped_multimodal(embedder, query, image_b64s, top_k, project)?;
+        Ok((score_hits(&hits), hits))
     }
 
     pub fn compact_index(&mut self) -> Result<usize> {

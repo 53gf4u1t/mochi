@@ -1,5 +1,6 @@
 use crate::config::UserSettings;
 use crate::embedder::{DEFAULT_EMBED_DIM, Embedder, Qwen3Embedder, default_model_cache_dir};
+use crate::vl_embedder::Qwen3VlEmbedder;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -14,33 +15,27 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
-pub const DEFAULT_RAGD_IDLE_SECS: u64 = 600;
+pub const DEFAULT_RAGD_IDLE_SECS: u64 = 300;
 
-pub fn ragd_socket_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("run").join("ragd.sock")
-}
-
-pub fn ragd_lock_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("run").join("ragd.lock")
-}
+pub fn ragd_socket_path(data_dir: &Path) -> PathBuf { data_dir.join("run").join("ragd.sock") }
+pub fn ragd_lock_path(data_dir: &Path) -> PathBuf { data_dir.join("run").join("ragd.lock") }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum RagdReq {
     Ping,
     Embed { texts: Vec<String> },
+    EmbedMmDoc { text: String, images: Vec<String> },
+    EmbedMmQuery { query: String, images: Vec<String> },
     Shutdown,
 }
 
 #[derive(Serialize, Deserialize)]
 struct RagdResp {
     ok: bool,
-    #[serde(default)]
-    dim: usize,
-    #[serde(default)]
-    vecs: Vec<Vec<f32>>,
-    #[serde(default)]
-    error: Option<String>,
+    #[serde(default)] dim: usize,
+    #[serde(default)] vecs: Vec<Vec<f32>>,
+    #[serde(default)] error: Option<String>,
 }
 
 /// Runs the shared single-instance Unix-domain-socket embedding daemon for `data_dir`.
@@ -55,9 +50,9 @@ pub fn run_ragd_server(data_dir: &Path, model_dir: &Path, dim: usize, idle_secs:
     if lock_file.try_lock().is_err() {
         return Ok(());
     }
-    let embedder = Qwen3Embedder::try_new(model_dir, dim)?;
+    let embedder = open_best_embedder(model_dir, dim)?;
     let sock_path = ragd_socket_path(data_dir);
-    serve_embedder_on_socket(&sock_path, &embedder, Duration::from_secs(idle_secs))?;
+    serve_embedder_on_socket(&sock_path, embedder.as_ref(), Duration::from_secs(idle_secs))?;
     drop(lock_file);
     Ok(())
 }
@@ -110,6 +105,14 @@ fn handle_conn(mut stream: UnixStream, embedder: &dyn Embedder) -> bool {
             Ok(vecs) => (RagdResp { ok: true, dim: embedder.dim(), vecs, error: None }, false),
             Err(e) => (RagdResp { ok: false, dim: embedder.dim(), vecs: vec![], error: Some(e.to_string()) }, false),
         },
+        Ok(RagdReq::EmbedMmDoc { text, images }) => match embedder.embed_multimodal_document(&text, &images) {
+            Ok(v) => (RagdResp { ok: true, dim: embedder.dim(), vecs: vec![v], error: None }, false),
+            Err(e) => (RagdResp { ok: false, dim: embedder.dim(), vecs: vec![], error: Some(e.to_string()) }, false),
+        },
+        Ok(RagdReq::EmbedMmQuery { query, images }) => match embedder.embed_multimodal_query(&query, &images) {
+            Ok(v) => (RagdResp { ok: true, dim: embedder.dim(), vecs: vec![v], error: None }, false),
+            Err(e) => (RagdResp { ok: false, dim: embedder.dim(), vecs: vec![], error: Some(e.to_string()) }, false),
+        },
         Err(e) => (RagdResp { ok: false, dim: embedder.dim(), vecs: vec![], error: Some(e.to_string()) }, false),
     };
     if let Ok(mut wire) = serde_json::to_vec(&resp) {
@@ -126,7 +129,18 @@ pub struct SharedEmbedder {
     model_dir: PathBuf,
     dim: usize,
     allow_spawn: bool,
-    fallback: OnceLock<Qwen3Embedder>,
+    fallback: OnceLock<Box<dyn Embedder>>,
+}
+
+/// Picks native multimodal `Qwen3-VL-Embedding-2B` (via `llama-server`) when installed,
+/// transparently falling back to bundled Rust `Qwen3-Embedding-0.6B-Q8_0` otherwise.
+pub fn open_best_embedder(model_dir: &Path, dim: usize) -> Result<Box<dyn Embedder>> {
+    if Qwen3VlEmbedder::binary_available()
+        && let Ok(vl) = Qwen3VlEmbedder::try_new(model_dir, dim)
+    {
+        return Ok(Box::new(vl));
+    }
+    Ok(Box::new(Qwen3Embedder::try_new(model_dir, dim)?))
 }
 
 impl SharedEmbedder {
@@ -186,6 +200,12 @@ impl SharedEmbedder {
     pub fn shutdown_socket(sock_path: &Path) -> bool {
         Self::for_socket(sock_path.to_path_buf(), DEFAULT_EMBED_DIM).rpc(&RagdReq::Shutdown).is_ok()
     }
+    fn local_fallback(&self) -> Result<&dyn Embedder> {
+        if let Some(e) = self.fallback.get() { return Ok(e.as_ref()); }
+        let built = open_best_embedder(&self.model_dir, self.dim)?;
+        let _ = self.fallback.set(built);
+        self.fallback.get().map(|b| b.as_ref()).ok_or_else(|| anyhow!("local embedder init failed"))
+    }
 }
 
 impl Embedder for SharedEmbedder {
@@ -194,23 +214,31 @@ impl Embedder for SharedEmbedder {
     fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() { return Ok(Vec::new()); }
         #[cfg(unix)]
-        if self.ensure_daemon()
-            && let Ok(resp) = self.rpc(&RagdReq::Embed { texts: texts.to_vec() })
-        {
-            return Ok(resp.vecs);
-        }
-        let local = match self.fallback.get() {
-            Some(e) => e,
-            None => {
-                let built = Qwen3Embedder::try_new(&self.model_dir, self.dim)?;
-                let _ = self.fallback.set(built);
-                self.fallback.get().ok_or_else(|| anyhow!("local embedder init failed"))?
-            }
-        };
-        local.embed_batch(texts)
+        if self.ensure_daemon() && let Ok(resp) = self.rpc(&RagdReq::Embed { texts: texts.to_vec() }) { return Ok(resp.vecs); }
+        self.local_fallback()?.embed_batch(texts)
     }
 
     fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
         self.embed_document(&Qwen3Embedder::format_query_instruction(query))
+    }
+
+    fn embed_multimodal_document(&self, text: &str, image_b64s: &[String]) -> Result<Vec<f32>> {
+        if image_b64s.is_empty() { return self.embed_document(text); }
+        #[cfg(unix)]
+        if self.ensure_daemon()
+            && let Ok(mut resp) = self.rpc(&RagdReq::EmbedMmDoc { text: text.to_string(), images: image_b64s.to_vec() })
+            && let Some(v) = resp.vecs.pop()
+        { return Ok(v); }
+        self.local_fallback()?.embed_multimodal_document(text, image_b64s)
+    }
+
+    fn embed_multimodal_query(&self, query: &str, image_b64s: &[String]) -> Result<Vec<f32>> {
+        if image_b64s.is_empty() { return self.embed_query(query); }
+        #[cfg(unix)]
+        if self.ensure_daemon()
+            && let Ok(mut resp) = self.rpc(&RagdReq::EmbedMmQuery { query: query.to_string(), images: image_b64s.to_vec() })
+            && let Some(v) = resp.vecs.pop()
+        { return Ok(v); }
+        self.local_fallback()?.embed_multimodal_query(query, image_b64s)
     }
 }

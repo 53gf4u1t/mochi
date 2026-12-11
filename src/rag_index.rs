@@ -9,6 +9,7 @@ use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 pub struct CloneExample {
     pub id: i64, pub project: String, pub chat_id: String, pub prompt: String,
     pub verdict: String, pub reasoning: String, pub source: String, pub created_at: i64,
+    #[serde(default)] pub media_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,4 +154,22 @@ pub(crate) fn sanitize_fts5_query(raw: &str) -> Option<String> {
         }
     }
     if tokens.is_empty() { None } else { Some(tokens.join(" OR ")) }
+}
+
+pub(crate) fn score_hits(hits: &[SimilarExample]) -> f32 {
+    if hits.is_empty() { return 0.0; }
+    let top1 = hits.iter().map(|h| h.similarity).fold(0.0_f32, f32::max);
+    let (mut seen, mut near) = (HashSet::new(), Vec::new());
+    for h in hits.iter().filter(|h| h.similarity >= 0.50) {
+        if seen.insert((h.example.prompt.trim().to_lowercase(), h.example.verdict.trim().to_uppercase())) { near.push(h); }
+    }
+    if near.is_empty() { return top1; }
+    let (mut by_v, mut total) = (HashMap::<String, (f32, usize)>::new(), 0.0_f32);
+    for h in &near {
+        let e = by_v.entry(h.example.verdict.trim().to_uppercase()).or_insert((0.0, 0));
+        e.0 += h.similarity; e.1 += 1; total += h.similarity;
+    }
+    let (max_w, agree_n) = by_v.into_values().max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((total, 1));
+    let agree = if total > 0.0 { (max_w / total).clamp(0.0, 1.0) } else { 1.0 };
+    ((top1 * agree) + ((agree_n.saturating_sub(1)).min(3) as f32) * 0.015).clamp(0.0, 1.0)
 }
