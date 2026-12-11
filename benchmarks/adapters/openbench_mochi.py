@@ -80,11 +80,9 @@ class MochiOpenBenchAdapter(BaseCodeAgent):
 
     def get_dockerfile_commands(self) -> List[str]:
         repo = os.environ.get("MOCHI_REPO_URL", "https://github.com/53gf4u1t/mochi.git")
-        return [
-            "RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal",
-            "ENV PATH=\"/root/.cargo/bin:${PATH}\"",
-            f"RUN cargo install --git {repo} --locked mochi",
-        ]
+        rev = os.environ.get("MOCHI_REPO_REV", "").strip()
+        rev_flag = f" --rev {rev}" if rev else ""
+        return [f"RUN cargo install --git {repo}{rev_flag} --locked mochi"]
 
     def get_env_requirements(self) -> List[str]:
         return ["OPENROUTER_API_KEY"]
