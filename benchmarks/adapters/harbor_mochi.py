@@ -34,7 +34,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
 
     async def install(self, environment: BaseEnvironment) -> None:
         await self.ensure_system_dependencies(
-            environment, ("curl", "git", "ca-certificates", "build-essential", "pkg-config")
+            environment, ("curl", "git", "ca-certificates", "build-essential", "clang", "pkg-config", "libssl-dev")
         )
         repo = os.environ.get("MOCHI_REPO_URL", "https://github.com/53gf4u1t/mochi.git")
         await self.exec_as_agent(
@@ -46,7 +46,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
                 "    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; "
                 "  fi; "
                 "  export PATH=\"$HOME/.cargo/bin:$PATH\"; "
-                f"  cargo install --git {shlex.quote(repo)} --locked mochi; "
+                f"  CC=clang CXX=clang++ cargo install --git {shlex.quote(repo)} --locked mochi; "
                 "fi; "
                 "mochi --version"
             ),

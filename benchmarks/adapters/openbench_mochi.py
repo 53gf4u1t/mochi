@@ -76,13 +76,13 @@ class MochiOpenBenchAdapter(BaseCodeAgent):
         return "Mochi Rust spec-driven harness (Specifier + compiled Rust Probes + Executor)"
 
     def get_base_packages(self) -> List[str]:
-        return ["curl", "git", "ca-certificates", "build-essential", "pkg-config", "libssl-dev", "libsqlite3-dev"]
+        return ["curl", "git", "ca-certificates", "build-essential", "clang", "pkg-config", "libssl-dev"]
 
     def get_dockerfile_commands(self) -> List[str]:
         repo = os.environ.get("MOCHI_REPO_URL", "https://github.com/53gf4u1t/mochi.git")
         rev = os.environ.get("MOCHI_REPO_REV", "").strip()
         rev_flag = f" --rev {rev}" if rev else ""
-        return [f"RUN cargo install --git {repo}{rev_flag} --locked mochi"]
+        return [f"RUN CC=clang CXX=clang++ cargo install --git {repo}{rev_flag} --locked mochi"]
 
     def get_env_requirements(self) -> List[str]:
         return ["OPENROUTER_API_KEY"]
