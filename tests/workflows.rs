@@ -373,3 +373,50 @@ async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<
     assert_eq!(lines.len(), 1, "expected zero leftover worktrees, got: {lines:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn workflow_parallel_worktree_conflict_resolved_by_merger_executor() -> Result<()> {
+    use mochi::worktree::run_probes_in_parallel_worktrees;
+    use std::process::Command;
+    use std::sync::Arc;
+
+    let dir = tempdir()?;
+    let ws = dir.path();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(ws).status()?.success());
+    fs::write(ws.join("shared.txt"), "base\n")?;
+    assert!(Command::new("git").args(["add", "shared.txt"]).current_dir(ws).status()?.success());
+    assert!(Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]).current_dir(ws).status()?.success());
+
+    let cfg = MochiConfig::for_workspace(ws);
+    let probes = vec![
+        (None, ProbeSpec { name: "probe_one".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] }),
+        (None, ProbeSpec { name: "probe_two".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] }),
+    ];
+
+    // 2 sequential worktrees (max_parallel=1 so mock turn order is deterministic) both edit shared.txt -> merge conflict
+    // -> Merger Executor runs automatically to reconcile both changes and call done!
+    let llm = Arc::new(MockLlmClient::new([
+        r#"{"action":"bash","command":"echo alpha > shared.txt","timeout_sec":5}"#,
+        r#"{"action":"done","summary":"one done"}"#,
+        r#"{"action":"bash","command":"echo beta > shared.txt","timeout_sec":5}"#,
+        r#"{"action":"done","summary":"two done"}"#,
+        // Merger Executor turns:
+        r#"{"action":"bash","command":"printf 'alpha\nbeta\n' > shared.txt","timeout_sec":5}"#,
+        r#"{"action":"done","summary":"merged alpha and beta cleanly"}"#,
+    ]));
+
+    let results = run_probes_in_parallel_worktrees(
+        &cfg, Arc::clone(&llm) as Arc<dyn mochi::llm::LlmClient>, probes, None, Arc::new(NoopSpec), "Combine alpha and beta into shared.txt", 1, None,
+    ).await?;
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.merged && r.merge_conflict.is_none()), "Merger Executor must resolve conflict: {results:?}");
+    let merged_txt = fs::read_to_string(ws.join("shared.txt"))?;
+    assert!(merged_txt.contains("alpha") && merged_txt.contains("beta"), "reconciled file missing content: {merged_txt:?}");
+    // Verify Merger Executor ran with the conflicting branch context and deleted wip branches after merge
+    let calls = llm.recorded_calls();
+    assert_eq!(calls.len(), 6);
+    assert!(format!("{:?}", calls[4].input).contains("probe_two"), "Merger Executor must receive conflicting branch name");
+    let branches = String::from_utf8_lossy(&Command::new("git").args(["-C", &ws.display().to_string(), "branch"]).output()?.stdout).to_string();
+    assert!(!branches.contains("mochi/wip-"), "merged wip branches must be cleaned up, got: {branches}");
+    Ok(())
+}

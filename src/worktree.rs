@@ -61,7 +61,7 @@ pub fn is_git_workspace(workspace: &Path) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-fn run_git(repo: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn run_git(repo: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -88,7 +88,7 @@ fn branch_exists(repo: &Path, branch: &str) -> bool {
     Command::new("git").arg("-C").arg(repo).args(["rev-parse", "--verify", &format!("refs/heads/{branch}")]).output().is_ok_and(|o| o.status.success())
 }
 
-fn stage_and_commit_if_dirty(wt: &Path, msg: &str) -> Result<()> {
+pub(crate) fn stage_and_commit_if_dirty(wt: &Path, msg: &str) -> Result<()> {
     run_git(wt, &["add", "-A", "--", ".", ":(exclude).mochi", ":(exclude).spec_cache"])?;
     let dirty = !Command::new("git").arg("-C").arg(wt).args(["diff", "--cached", "--quiet"]).status()?.success();
     if dirty { run_git(wt, &["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "commit", "-m", msg])?; }
@@ -121,6 +121,8 @@ pub async fn run_probes_in_parallel_worktrees(
     let conv_tag = sanitize_branch(base_config.conversation_id.as_deref().unwrap_or("local"));
     let conv_short = &conv_tag[..conv_tag.len().min(12)];
     type WorktreeJob = (usize, Result<(WorktreeGuard, ProbeSpec, ExecutorOutcome)>);
+    let all_specs: Vec<ProbeSpec> = probes.iter().map(|(_, p)| p.clone()).collect();
+    let all_ro_paths: Vec<PathBuf> = probes.iter().filter_map(|(p, _)| p.clone()).collect();
     let mut set: JoinSet<WorktreeJob> = JoinSet::new();
 
     for (idx, (ro_path, probe)) in probes.into_iter().enumerate() {
@@ -203,5 +205,8 @@ pub async fn run_probes_in_parallel_worktrees(
         }
         results.push(ProbeWorktreeResult { probe_name: probe.name, branch: guard.branch.clone(), outcome, merged, merge_conflict });
     }
+    crate::worktree_merge::reconcile_merged_worktrees(
+        base_config, &repo_root, llm, all_specs, all_ro_paths, evaluator, specifier, approver, goal, &mut results,
+    ).await?;
     Ok(results)
 }

@@ -59,3 +59,4 @@ pub mod web_fetch;
 pub mod web_research;
 pub mod web_search;
 pub mod worktree;
+pub mod worktree_merge;
