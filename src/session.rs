@@ -17,6 +17,8 @@ pub struct ProjectMeta {
     pub active_conversation_id: Option<String>,
     #[serde(default)]
     pub allowed_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub trusted_mcp_servers: Vec<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -124,7 +126,7 @@ impl SessionStore {
         let meta_path = self.project_meta_path(&id);
         if meta_path.exists() { return self.load_project(&id); }
         let now = now_unix_ms();
-        let meta = ProjectMeta { id, name, root_path, active_conversation_id: None, allowed_paths: Vec::new(), created_at: now, updated_at: now };
+        let meta = ProjectMeta { id, name, root_path, active_conversation_id: None, allowed_paths: Vec::new(), trusted_mcp_servers: Vec::new(), created_at: now, updated_at: now };
         write_json_atomic(&meta_path, &meta)?;
         Ok(meta)
     }
@@ -165,6 +167,14 @@ impl SessionStore {
             meta.updated_at = now_unix_ms();
             write_json_atomic(&self.project_meta_path(pid), &meta)?;
         }
+        Ok(meta)
+    }
+
+    pub fn trust_project_mcp(&self, pid: &str, names: &[String]) -> Result<ProjectMeta> {
+        let mut meta = self.load_project(pid)?;
+        for n in names { if !meta.trusted_mcp_servers.contains(n) { meta.trusted_mcp_servers.push(n.clone()); } }
+        meta.updated_at = now_unix_ms();
+        write_json_atomic(&self.project_meta_path(pid), &meta)?;
         Ok(meta)
     }
 
