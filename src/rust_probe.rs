@@ -22,7 +22,7 @@ pub fn compile_rust_probe(rs_path: &Path, cache_bin_dir: &Path) -> Result<(PathB
 
     let tmp_bin = cache_bin_dir.join(format!("{stem}-{short_hash}.tmp.{}", std::process::id()));
     let out = StdCommand::new("rustc")
-        .args(["--edition", "2024", "-O"])
+        .args(["--edition", "2024", "-C", "opt-level=0", "-C", "debuginfo=0"])
         .arg(rs_path)
         .arg("-o")
         .arg(&tmp_bin)

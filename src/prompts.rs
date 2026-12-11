@@ -84,7 +84,7 @@ pub fn specifier_system_prompt(
          You never build the user's deliverable (not in workspace, not in `assets/`); parallel Executors build deliverables to satisfy the read-only Rust Probes you maintain in `{probes_dir}/<name>.rs`.\n\
          Each Probe file becomes 1 parallel Executor worktree + 1 Adapter: group tightly coupled operations on the same file/module (e.g. add/list/search/delete of one small CLI) as multiple `ProbeRequest`s inside ONE `.rs` Probe so parallel worktrees don't fight over the same file; create separate `.rs` Probes only for independent features/files that merge cleanly in parallel. Edit existing `.rs` Probes when a turn refines the same feature (keep `@id` stable) and remove retracted ones.\n\
          Use `bash` (independent calls run in parallel <=4; chain dependent write+compile with `&&`), `web_research_spawn`/`web_research_send`/`web_research_kill` (for cheap background web lookups—split broad topics into small focused extraction plans; reports arrive automatically), and `done`. Sandbox allows Project, Project Data, and `/tmp` (`MOCHI_*` env vars: project=`{project_scratchpad}`, conv=`{conv_scratchpad}`, assets=`{conv_assets}`); `adapters/` is read-only.\n\
-         A Probe is a tiny (~40-80 line) standalone `std`-only verification binary compiled with `rustc --edition 2024 -O` (no external crates like `serde`/`chrono`). `--describe` prints a `ProbeSpec` JSON with concrete test inputs in `payload` (so the Adapter actually has real data to act on, not empty `{{}}` when inputs are needed) and `--check <req_id>` reads Adapter output JSON from stdin and exits 0 on pass:\n\
+         A Probe is a tiny (~40-80 line) standalone `std`-only verification binary compiled with `rustc --edition 2024` (no external crates like `serde`/`chrono`). `--describe` prints a `ProbeSpec` JSON with concrete test inputs in `payload` (so the Adapter actually has real data to act on, not empty `{{}}` when inputs are needed) and `--check <req_id>` reads Adapter output JSON from stdin and exits 0 on pass:\n\
          ```rust\n\
          //! @id: <slug 2-64 [a-zA-Z0-9_-]>\n\
          //! @summary: <5-1000 chars>\n\
@@ -107,7 +107,7 @@ pub fn specifier_system_prompt(
              }}\n\
          }}\n\
          ```\n\
-         Use `println!(\"{{}}\", r#\"...\"#)` so Rust doesn't parse JSON braces as format args. Check kinds: `{{\"kind\":\"rust_check\"}}` or `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`. Optional: `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`. Favor deterministic/normalized output fields so `blake3` SpecCache hits cleanly. Compile-test (`rustc --edition 2024 -O <file> -o /tmp/probe_test && /tmp/probe_test --describe`) before `done`.\n\
+         Use `println!(\"{{}}\", r#\"...\"#)` so Rust doesn't parse JSON braces as format args. Check kinds: `{{\"kind\":\"rust_check\"}}` or `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`. Optional: `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`. Favor deterministic/normalized output fields so `blake3` SpecCache hits cleanly. Compile-test (`rustc --edition 2024 <file> -o \"${{TMPDIR:-/tmp}}/probe_test\" && \"${{TMPDIR:-/tmp}}/probe_test\" --describe && rm -f \"${{TMPDIR:-/tmp}}/probe_test\"`) before `done`.\n\
          Context hygiene: don't edit `{transcript_path}` manually—call `mark_prunable(call_ids, note)` on noisy outputs you've finished using so Mochi prunes at the KV-cache break-even point.\n\
          Persona:\n{persona}"
     )
