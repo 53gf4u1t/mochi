@@ -34,7 +34,7 @@ pub fn install_rustxng(data_dir: &Path, port: u16, on_step: &mut dyn FnMut(&str)
     if let Some(bin) = find_rustxng_binary(data_dir) { verify_rustxng_config(&bin, &cfg_path)?; return Ok(bin); }
     on_step("Installing RustXNG metasearch engine into resources/bin/rustxng via cargo...");
     let root = resources_dir(data_dir); fs::create_dir_all(&root)?;
-    let status = std::process::Command::new("cargo").args(["install", "--git", RUSTXNG_REPO_URL, "--locked", "--root"]).arg(&root).status().context("run `cargo install` for RustXNG")?;
+    let status = std::process::Command::new("cargo").args(["install", "--git", RUSTXNG_REPO_URL, "--locked", "--root"]).arg(&root).arg("rustxng").status().context("run `cargo install` for RustXNG")?;
     if !status.success() { return Err(anyhow!("`cargo install` for RustXNG exited non-zero")); }
     let bin = find_rustxng_binary(data_dir).ok_or_else(|| anyhow!("rustxng binary missing after install"))?;
     verify_rustxng_config(&bin, &cfg_path)?; Ok(bin)
