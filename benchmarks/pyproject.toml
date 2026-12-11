@@ -1,0 +1,23 @@
+[project]
+name = "mochi-benchmarks"
+version = "0.1.0"
+description = "Isolated benchmark runner & adapters for Mochi (OpenBench, Terminal-Bench 2.1 via Harbor, Qihoo360 Harness-Bench)"
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "openbench>=0.4.0",
+]
+harbor = [
+    "harbor>=0.1.0",
+]
+all = [
+    "openbench>=0.4.0",
+    "harbor>=0.1.0",
+]
+
+[tool.uv]
+package = false

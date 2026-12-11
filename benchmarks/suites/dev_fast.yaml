@@ -1,0 +1,32 @@
+# Curated $1-$2 OpenBench dev sweep for fast harness iteration
+# Focuses on loop turns, KV prompt cache hit rate, mark_prunable GC, and token efficiency.
+suite: mochi-dev-fast
+max_budget_usd: 2.00
+default_model: nvidia/nemotron-3-ultra-550b-a55b:free
+max_turns: 20
+concurrency: 4
+
+tasks:
+  - id: cli-csv-stats
+    category: coding
+    prompt: >
+      Create a standalone Python script `csv_stats.py` that reads a CSV file path from argv[1]
+      and prints JSON with row_count, numeric column means (rounded to 2 decimals), and min/max.
+      Handle empty files and malformed numeric cells gracefully without crashing.
+    verify_cmd: "python3 -c \"import json, subprocess, tempfile, pathlib; p = pathlib.Path(tempfile.mktemp(suffix='.csv')); p.write_text('name,score\\na,10\\nb,20\\nc,bad\\n'); out = json.loads(subprocess.check_output(['python3','csv_stats.py',str(p)], text=True)); assert out['row_count']==3 and out['score']['mean']==15.0\""
+
+  - id: cli-log-dedup
+    category: cli
+    prompt: >
+      Write a shell or Python tool `dedup_logs.py` that reads stdin lines, strips ISO-8601 timestamps
+      at the start of each line, counts identical messages, and outputs the top N unique messages
+      sorted by descending count (tie-broken alphabetically) when invoked as `python3 dedup_logs.py --top 3`.
+    verify_cmd: "python3 -c \"import subprocess; inp='2026-01-01T00:00:01Z ERR timeout\\n2026-01-01T00:00:02Z WARN retry\\n2026-01-01T00:00:03Z ERR timeout\\n'; out=subprocess.check_output(['python3','dedup_logs.py','--top','2'], input=inp, text=True); assert 'ERR timeout' in out and '2' in out\""
+
+  - id: rust-mini-kv
+    category: coding
+    prompt: >
+      Create a single-file Rust program `mini_kv.rs` compiled to `./mini_kv` supporting
+      `./mini_kv <db_file> set <k> <v>`, `get <k>`, `del <k>`, and `list` (sorted keys)
+      with atomic persistence across invocations.
+    verify_cmd: "bash -c './mini_kv test.kv set a 1 && ./mini_kv test.kv set b 2 && test \"$(./mini_kv test.kv get a)\" = \"1\" && ./mini_kv test.kv del a && ! ./mini_kv test.kv get a >/dev/null 2>&1'"

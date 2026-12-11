@@ -1,0 +1,86 @@
+"""OpenBench (`groq/openbench`) `BaseCodeAgent` adapter for cheap $1-$2 dev sweeps."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+from pathlib import Path
+from typing import Dict, List
+
+try:
+    from openbench.agents.base import BaseCodeAgent
+except ImportError:
+    class BaseCodeAgent:  # type: ignore[no-redef]
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+
+class MochiOpenBenchAgent(BaseCodeAgent):
+    """Drives local `mochi run --auto-spec` inside OpenBench task workspaces."""
+
+    def __init__(self, binary: str | None = None, max_turns: int = 25) -> None:
+        super().__init__("mochi")
+        self.binary = binary or shutil.which("mochi") or str(Path("target/release/mochi").resolve())
+        self.max_turns = max_turns
+
+    def get_default_model(self) -> str:
+        return os.environ.get("MOCHI_DEV_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
+
+    def get_description(self) -> str:
+        return "Mochi Rust spec-driven harness (Specifier + Rust Probes + Executor + KV-cache GC)"
+
+    def get_timeout_seconds(self) -> int:
+        return int(os.environ.get("MOCHI_BENCH_TIMEOUT_SEC", "300"))
+
+    def get_env_requirements(self) -> List[str]:
+        return ["OPENROUTER_API_KEY"]
+
+    def get_setup_commands(self) -> List[str]:
+        return [f"{self.binary} --version"]
+
+    def get_volumes(self) -> Dict[str, str]:
+        return {}
+
+    async def execute(self, workdir: str, prompt_text: str, model: str) -> str:
+        ws = Path(workdir).resolve()
+        state_root = ws / ".mochi_openbench_state"
+        metrics_path = state_root / "metrics.json"
+        env = dict(os.environ)
+        env["MOCHI_CONFIG_DIR"] = str(state_root / "cfg")
+        env["MOCHI_DATA_DIR"] = str(state_root / "data")
+
+        clean_model = model.removeprefix("openrouter/").strip() or self.get_default_model()
+        proc = await asyncio.create_subprocess_exec(
+            self.binary,
+            "--workspace", str(ws),
+            "--new",
+            "run",
+            "--auto-spec",
+            "--no-sandbox",
+            "--model", clean_model,
+            "--max-turns", str(self.max_turns),
+            "--metrics-out", str(metrics_path),
+            "--task", prompt_text,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self.get_timeout_seconds())
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return json.dumps({"outcome": "timeout", "error": f"exceeded {self.get_timeout_seconds()}s"})
+
+        out_text = stdout.decode("utf-8", "replace")
+        err_text = stderr.decode("utf-8", "replace")
+        if metrics_path.is_file():
+            return metrics_path.read_text(encoding="utf-8")
+        return json.dumps({
+            "outcome": "done" if proc.returncode == 0 else "error",
+            "exit_code": proc.returncode,
+            "stdout_tail": out_text[-1200:],
+            "stderr_tail": err_text[-600:],
+        })
