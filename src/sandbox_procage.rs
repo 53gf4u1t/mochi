@@ -21,10 +21,12 @@ pub struct CagedRunOutput {
 pub fn detect_sandbox_backend() -> SandboxBackend {
     static BACKEND: OnceLock<SandboxBackend> = OnceLock::new();
     *BACKEND.get_or_init(|| {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
             if !procage::native::is_sandboxed().unwrap_or(false) { SandboxBackend::Procage } else { SandboxBackend::PolicyOnly }
         }
+        #[cfg(target_os = "linux")]
+        { SandboxBackend::Procage }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         { SandboxBackend::PolicyOnly }
     })
@@ -93,12 +95,16 @@ pub async fn run_caged_command(workspace: &Path, command: &str, timeout_ms: u64,
         opts.violations = true;
         let cage = match Cage::fit(&procage_pol, &opts, &Relax::default()) {
             Ok((c, _)) => c,
+            #[cfg(target_os = "macos")]
             Err(SpawnError::AlreadySandboxed) => return run_uncaged(cmd, timeout_ms).await,
+            Err(SpawnError::Unsupported(_)) => return run_uncaged(cmd, timeout_ms).await,
             Err(e) => return Err(anyhow::anyhow!("procage policy init failed: {e}")),
         };
         let mut child = match cage.spawn_async(&mut cmd, &Grants::new()) {
             Ok(c) => c,
+            #[cfg(target_os = "macos")]
             Err(SpawnError::AlreadySandboxed) => return run_uncaged(cmd, timeout_ms).await,
+            Err(SpawnError::Unsupported(_)) => return run_uncaged(cmd, timeout_ms).await,
             Err(e) => return Err(anyhow::anyhow!("procage spawn failed: {e}")),
         };
         let mut out_rx = child.stdout.take().expect("piped");
