@@ -129,8 +129,15 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn block_on_lean<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(fut)
+}
+
+fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg_path = UserSettings::config_file_path();
     let settings = UserSettings::load_from(&cfg_path)?;
@@ -146,12 +153,12 @@ async fn main() -> Result<()> {
     };
 
     match cli.command.unwrap_or(Commands::Tui) {
-        Commands::Tui => run_tui(attach(cfg)?, settings, cfg_path).await,
-        Commands::Ask { message, wait, json } => run_ask_cmd(&attach(cfg)?, &settings, &message, wait, json).await,
-        Commands::Answer { choice, note, wait, json } => run_answer_cmd(&attach(cfg)?, &settings, &choice, note, wait, json).await,
+        Commands::Tui => block_on_lean(run_tui(attach(cfg)?, settings, cfg_path)),
+        Commands::Ask { message, wait, json } => block_on_lean(async { run_ask_cmd(&attach(cfg)?, &settings, &message, wait, json).await }),
+        Commands::Answer { choice, note, wait, json } => block_on_lean(async { run_answer_cmd(&attach(cfg)?, &settings, &choice, note, wait, json).await }),
         Commands::Status { json } => run_status_cmd(&attach(cfg)?, json),
         Commands::Probes { json } => run_probes_cmd(&attach(cfg)?, json),
-        Commands::Resolve { resolution, note, wait, json } => run_resolve_cmd(&attach(cfg)?, &settings, &resolution, note, wait, json).await,
+        Commands::Resolve { resolution, note, wait, json } => block_on_lean(async { run_resolve_cmd(&attach(cfg)?, &settings, &resolution, note, wait, json).await }),
         Commands::Theme { action } => run_theme_cmd(action),
         Commands::Setup { skip_downloads, non_interactive } => run_setup_wizard(&cfg_path, &UserSettings::data_dir(), skip_downloads, non_interactive),
         Commands::Config { action } => run_config_cmd(&cfg_path, &settings, action),
@@ -161,20 +168,20 @@ async fn main() -> Result<()> {
         Commands::Project { action } => run_project_cmd(&store, &cli.workspace, action),
         Commands::Update { check } => run_update_cmd(check),
         Commands::Uninstall { yes, all, delete_models, delete_data } => run_uninstall_cmd(yes, all, delete_models, delete_data),
-        Commands::Probe { spec } => run_probe_cmd(&attach(cfg)?, &settings, &spec).await,
+        Commands::Probe { spec } => block_on_lean(async { run_probe_cmd(&attach(cfg)?, &settings, &spec).await }),
         Commands::Rag { action } => run_rag_cmd(&cfg, &settings, action),
-        Commands::Run { task, spec, parallel, auto_spec, max_turns, model, no_sandbox, metrics_out } => {
+        Commands::Run { task, spec, parallel, auto_spec, max_turns, model, no_sandbox, metrics_out } => block_on_lean(async {
             let mut c = attach(cfg)?;
             if let Some(t) = max_turns { c.max_executor_turns = t; c.max_specifier_turns = t; }
             if let Some(m) = model { c.orchestrator_model = m.clone(); c.specifier_model = m.clone(); c.executor_model = m; }
             if no_sandbox { c.sandbox_enabled = false; }
             run_headless_cmd(&c, &settings, &task, &spec, parallel, auto_spec, metrics_out.as_deref()).await
-        }
-        Commands::Smoke => run_smoke_cmd(&cfg, &settings).await,
-        Commands::Skill { args } => run_skill_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await,
-        Commands::Mcp { args } => run_mcp_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await,
-        Commands::Plugin { args } => run_plugin_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await,
-        Commands::Web { args } => run_web_cli(&args, &UserSettings::config_dir(), &UserSettings::data_dir()).await,
+        }),
+        Commands::Smoke => block_on_lean(run_smoke_cmd(&cfg, &settings)),
+        Commands::Skill { args } => block_on_lean(async { run_skill_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
+        Commands::Mcp { args } => block_on_lean(async { run_mcp_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
+        Commands::Plugin { args } => block_on_lean(async { run_plugin_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
+        Commands::Web { args } => block_on_lean(async { run_web_cli(&args, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
         Commands::Ragd { dim, idle_secs } => {
             mochi::ragd::run_ragd_server(&UserSettings::data_dir(), &mochi::embedder::default_model_cache_dir(), dim, idle_secs)
         }

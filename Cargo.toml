@@ -14,8 +14,8 @@ clap = { version = "4.6", default-features = false, features = ["std", "derive",
 crossterm = "0.29"
 directories = "6"
 dom_smoothie = "0.20"
-fastembed = { version = "7.8", default-features = false, features = ["qwen3-text", "hf-hub-native-tls", "fancy-regex"] }
-hf-hub = { version = "0.5", default-features = false, features = ["ureq", "native-tls"] }
+fastembed = { version = "7.8", default-features = false, features = ["qwen3-text", "hf-hub-rustls-tls", "fancy-regex"] }
+hf-hub = { version = "0.5", default-features = false, features = ["ureq", "rustls-tls"] }
 html2text = "0.17"
 ratatui = "0.30"
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "http2"] }
