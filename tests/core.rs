@@ -101,6 +101,12 @@ async fn llm_resource_meter_tracks_cost_and_client_accepts_paid_models() -> Resu
     assert_eq!(loaded["google/gemini-2.5-pro"].context_length, 200_000);
     assert!(mochi::models_cache::read_fresh_catalog(&cache_path, std::time::Duration::ZERO).is_none());
 
+    // Single-instance OS flock guard for continuous QLoRA trainer
+    let lock1 = mochi::clone_trainer::try_acquire_trainer_lock(tmp.path()).expect("first lock");
+    assert!(mochi::clone_trainer::try_acquire_trainer_lock(tmp.path()).is_none(), "second lock must block");
+    drop(lock1);
+    assert!(mochi::clone_trainer::try_acquire_trainer_lock(tmp.path()).is_some(), "lock must release on drop");
+
     let mut meter = ResourceMeter::new(20, 1_000_000);
     meter.turn = 2;
     meter.context_tokens = 4_210;

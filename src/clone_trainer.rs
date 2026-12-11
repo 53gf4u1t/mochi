@@ -179,56 +179,53 @@ impl CloneTuneMetrics {
     }
 }
 
-/// Spawns the continuous ultra-light background QLoRA trainer under macOS background QoS (`taskpolicy -b`)
-/// and streams NDJSON telemetry into `tx`. Dropping the returned shutdown sender kills the child cleanly.
+pub fn try_acquire_trainer_lock(data_dir: &Path) -> Option<fs::File> {
+    let run_dir = data_dir.join("run");
+    let _ = fs::create_dir_all(&run_dir);
+    let file = fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(run_dir.join("clone_trainer.lock")).ok()?;
+    file.try_lock().ok().map(|()| file)
+}
+
+/// Spawns one continuous background QLoRA trainer per `data_dir` (OS flock); secondary instances mirror telemetry.
 pub fn spawn_continuous_clone_trainer(
-    data_dir: PathBuf,
-    dataset_path: PathBuf,
-    clone_model: String,
-    tune_cfg: CloneTuneConfig,
-    tx: mpsc::UnboundedSender<TrainerTelemetry>,
+    data_dir: PathBuf, dataset_path: PathBuf, clone_model: String,
+    tune_cfg: CloneTuneConfig, tx: mpsc::UnboundedSender<TrainerTelemetry>,
 ) -> oneshot::Sender<()> {
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
         let live_cfg_path = CloneTuneConfig::live_config_path(&data_dir);
         let _ = tune_cfg.save_live_config(&live_cfg_path);
+        let telem_path = data_dir.join("run").join("clone_trainer.telemetry.json");
+        let Some(_lock_file) = try_acquire_trainer_lock(&data_dir) else {
+            let _ = tx.send(TrainerTelemetry { state: "shared".into(), preset: tune_cfg.preset.label().into(), message: "Shared trainer active in another Mochi window".into(), ..Default::default() });
+            let mut iv = tokio::time::interval(std::time::Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = iv.tick() => if let Ok(raw) = fs::read_to_string(&telem_path) && let Ok(ev) = serde_json::from_str::<TrainerTelemetry>(&raw) { let _ = tx.send(ev); }
+                }
+            }
+            return;
+        };
         let clone_dir = clone_runtime_dir(&data_dir);
         let script = clone_dir.join("train_clone.py");
-        if !script.exists() {
-            let _ = tx.send(TrainerTelemetry { state: "unavailable".into(), preset: tune_cfg.preset.label().into(), message: "Clone runtime not synced; run setup".into(), ..Default::default() });
-            return;
-        }
+        if !script.exists() { let _ = tx.send(TrainerTelemetry { state: "unavailable".into(), preset: tune_cfg.preset.label().into(), message: "Clone runtime not synced; run setup".into(), ..Default::default() }); return; }
         let out_dir = CloneTuneConfig::adapter_output_dir(&data_dir);
-        let mut cmd = if cfg!(target_os = "macos") && crate::setup::find_in_path("taskpolicy") {
-            let mut c = Command::new("taskpolicy");
-            c.args(["-b", "uv"]);
-            c
-        } else {
-            Command::new("uv")
-        };
+        let mut cmd = if cfg!(target_os = "macos") && crate::setup::find_in_path("taskpolicy") { let mut c = Command::new("taskpolicy"); c.args(["-b", "uv"]); c } else { Command::new("uv") };
         cmd.args([
             "run", "--project", &clone_dir.display().to_string(), "python", &script.display().to_string(),
-            "--dataset", &dataset_path.display().to_string(),
-            "--model", &clone_model,
-            "--output-dir", &out_dir.display().to_string(),
-            "--preset", tune_cfg.preset.label(),
-            "--config-file", &live_cfg_path.display().to_string(),
-            "--continuous",
+            "--dataset", &dataset_path.display().to_string(), "--model", &clone_model,
+            "--output-dir", &out_dir.display().to_string(), "--preset", tune_cfg.preset.label(),
+            "--config-file", &live_cfg_path.display().to_string(), "--continuous",
         ]).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-
-        let Ok(mut child) = cmd.spawn() else {
-            let _ = tx.send(TrainerTelemetry { state: "unavailable".into(), preset: tune_cfg.preset.label().into(), message: "Could not launch uv clone trainer".into(), ..Default::default() });
-            return;
-        };
+        let Ok(mut child) = cmd.spawn() else { let _ = tx.send(TrainerTelemetry { state: "unavailable".into(), preset: tune_cfg.preset.label().into(), message: "Could not launch uv clone trainer".into(), ..Default::default() }); return; };
         let Some(stdout) = child.stdout.take() else { return; };
         let mut lines = BufReader::new(stdout).lines();
         loop {
             tokio::select! {
                 _ = &mut stop_rx => { let _ = child.kill().await; break; }
                 line = lines.next_line() => match line {
-                    Ok(Some(raw)) => {
-                        if let Ok(ev) = serde_json::from_str::<TrainerTelemetry>(raw.trim()) { let _ = tx.send(ev); }
-                    }
+                    Ok(Some(raw)) => if let Ok(ev) = serde_json::from_str::<TrainerTelemetry>(raw.trim()) { let _ = fs::write(&telem_path, raw.trim()); let _ = tx.send(ev); },
                     _ => break,
                 }
             }
