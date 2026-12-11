@@ -187,18 +187,21 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     } else { Arc::new(DenyAllApprover) };
     let spec_sess = Arc::new(tokio::sync::Mutex::new(SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(Arc::clone(&approver))));
     let specifier = Arc::new(Specifier::from_session(Arc::clone(&spec_sess)));
+    let spec_t0 = std::time::Instant::now();
     let loaded_res: Result<Vec<(Option<PathBuf>, _)>> = if specs_in.is_empty() {
         spec_sess.lock().await.ingest_orchestrator_turn(task, &mut |_| {}).await.map(|(_, ps)| ps.into_iter().map(|(p, s)| (Some(p), s)).collect())
     } else {
         specs_in.iter().map(|p| load_rust_probe(p, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins")).map(|s| (Some(p.clone()), s))).collect()
     };
+    let spec_ms = spec_t0.elapsed().as_millis() as u64;
     let loaded = match loaded_res {
         Ok(v) => v,
-        Err(e) => { if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cfg.executor_model.clone(), 0, 0, 0, 0, &counter.snapshot(), started, &cfg.conversation_dir).write_json(p); } return Err(e); }
+        Err(e) => { if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cfg.executor_model.clone(), 0, 0, 0, 0, &counter.snapshot(), counter.traces(), started, spec_ms, 0, &cfg.conversation_dir).write_json(p); } return Err(e); }
     };
     let probes_only: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
     let probes_total = probes_only.len();
     let judge = build_subjective_judge(cfg, settings, Arc::clone(&llm));
+    let exec_t0 = std::time::Instant::now();
     let (outcome_s, turns, self_prunes, probes_passed) = if (parallel || loaded.len() > 1) && is_git_workspace(&cfg.workspace_dir) {
         let (mut tot_t, mut tot_p, mut passed) = (0usize, 0usize, 0usize);
         for r in run_probes_in_parallel_worktrees(cfg, Arc::clone(&llm), loaded, judge, specifier, task, 4, Some(Arc::clone(&approver))).await? {
@@ -227,8 +230,9 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
             ExecutorOutcome::MaxTurnsReached { turns } => { println!("Stopped at max_turns={turns}"); ("max_turns".into(), turns, 0, 0) }
         }
     };
+    let exec_ms = exec_t0.elapsed().as_millis() as u64;
     if let Some(out_path) = metrics_out {
-        BenchMetrics::build(outcome_s, cfg.executor_model.clone(), turns, self_prunes, probes_total, probes_passed, &counter.snapshot(), started, &cfg.conversation_dir).write_json(out_path)?;
+        BenchMetrics::build(outcome_s, cfg.executor_model.clone(), turns, self_prunes, probes_total, probes_passed, &counter.snapshot(), counter.traces(), started, spec_ms, exec_ms, &cfg.conversation_dir).write_json(out_path)?;
     }
     Ok(())
 }

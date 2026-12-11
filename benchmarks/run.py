@@ -95,9 +95,12 @@ async def run_dev_local_suite(args: argparse.Namespace) -> dict[str, Any]:
     model = args.model or suite.get("default_model", "nvidia/nemotron-3-ultra-550b-a55b:free")
     max_budget = args.max_budget if args.max_budget is not None else float(suite.get("max_budget_usd", 2.0))
     binary = ensure_mochi_binary(args.binary)
-    agent = MochiOpenBenchAgent(binary=binary, max_turns=int(suite.get("max_turns", 20)))
+    max_turns = args.max_turns if args.max_turns is not None else int(suite.get("max_turns", 512))
+    agent = MochiOpenBenchAgent(binary=binary, max_turns=max_turns, timeout_sec=args.task_timeout)
 
     tasks = suite.get("tasks", [])
+    if args.task:
+        tasks = [t for t in tasks if t["id"] == args.task]
     if args.limit:
         tasks = tasks[: args.limit]
 
@@ -127,8 +130,12 @@ async def run_dev_local_suite(args: argparse.Namespace) -> dict[str, Any]:
             metrics = json.loads(raw)
             verify = subprocess.run(task["verify_cmd"], shell=True, cwd=td, capture_output=True, text=True)
             passed = verify.returncode == 0
+            verify_err = (verify.stderr or verify.stdout or "").strip()
             cost = float(metrics.get("cost_usd", 0.0))
             spent += cost
+            timings = metrics.get("timings") or {}
+            res = metrics.get("resources") or {}
+            calls = metrics.get("calls") or []
             row = {
                 "id": task["id"],
                 "passed": passed,
@@ -136,24 +143,38 @@ async def run_dev_local_suite(args: argparse.Namespace) -> dict[str, Any]:
                 "turns": metrics.get("turns", 0),
                 "llm_calls": metrics.get("llm_calls", 0),
                 "cache_hit_pct": metrics.get("cache_hit_pct", 0.0),
+                "warm_cache_hit_pct": metrics.get("warm_cache_hit_pct", 0.0),
+                "prefix_breaks": metrics.get("prefix_breaks", 0),
                 "input_tokens": metrics.get("input_tokens", 0),
                 "output_tokens": metrics.get("output_tokens", 0),
                 "self_prunes": metrics.get("self_prunes", 0),
                 "probes": f"{metrics.get('probes_passed', 0)}/{metrics.get('probes_total', 0)}",
                 "cost_usd": cost,
                 "wall_sec": round(time.monotonic() - started, 2),
+                "timings": timings,
+                "resources": res,
+                "calls": calls,
+                "verify_err": "" if passed else verify_err[:400],
                 "error": metrics.get("error") or metrics.get("stderr_tail") or "",
             }
             rows.append(row)
             status = "PASS" if passed else "FAIL"
-            err_note = f" | {row['outcome']}" if not passed else ""
-            if not passed and row["error"]:
-                err_note += f": {row['error'].splitlines()[-1][:100]}"
+            llm_s = timings.get("llm_wait_ms", 0) / 1000.0
+            loc_s = timings.get("local_overhead_ms", 0) / 1000.0
+            rss = res.get("self_peak_rss_mb", 0.0)
+            crss = res.get("children_peak_rss_mb", 0.0)
             print(
-                f"  [{status}] {row['id']:<18} turns={row['turns']:<2} calls={row['llm_calls']:<2} "
-                f"probes={row['probes']} cache={row['cache_hit_pct']:>5.1f}% prunes={row['self_prunes']} "
-                f"tok={row['input_tokens']}/{row['output_tokens']} cost=${cost:.4f} ({row['wall_sec']}s){err_note}"
+                f"  [{status}] {row['id']:<16} turns={row['turns']:<3} calls={row['llm_calls']:<2} probes={row['probes']} "
+                f"cache={row['cache_hit_pct']:>5.1f}% (warm={row['warm_cache_hit_pct']:>5.1f}% breaks={row['prefix_breaks']}) "
+                f"tok={row['input_tokens']}/{row['output_tokens']} wall={row['wall_sec']}s (llm={llm_s:.1f}s local={loc_s:.1f}s) "
+                f"rss={rss:.1f}/{crss:.1f}MB cost=${cost:.4f}"
             )
+            if calls:
+                curve = " ".join(f"{c['session'][:4]}:{c['cache_hit_pct']:.0f}%{'!' if c.get('prefix_stable') is False else ''}" for c in calls[:24])
+                print(f"         cache curve: {curve}")
+            if not passed:
+                why = row["error"] or row["verify_err"] or row["outcome"]
+                print(f"         failure: {why.splitlines()[-1][:140]}")
 
     summary = summarize_dev(rows, model, spent)
     out_file = RESULTS_DIR / f"dev_{int(time.time())}.json"
@@ -239,6 +260,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mode", choices=["dev", "release"], required=True)
     p.add_argument("--model", default=None, help="OpenRouter model slug (e.g. anthropic/claude-sonnet-4)")
     p.add_argument("--binary", default=None, help="Path to mochi binary (defaults to target/release/mochi)")
+    p.add_argument("--task", default=None, help="Run a single task ID from the dev suite")
+    p.add_argument("--max-turns", type=int, default=None, help="Override max turns per agent (0 = unlimited, default 512)")
+    p.add_argument("--task-timeout", type=int, default=None, help="Optional per-task timeout in seconds (0 = unlimited)")
     p.add_argument("--limit", type=int, default=None, help="Optional cap on number of tasks")
     p.add_argument("--max-budget", type=float, default=None, help="Hard USD budget cap for dev sweeps (default $2.00)")
     p.add_argument("--openbench-eval", default="exercism", help="OpenBench eval suite name for dev mode")
