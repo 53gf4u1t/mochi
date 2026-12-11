@@ -161,7 +161,7 @@ async def run_dev_local_suite(args: argparse.Namespace) -> dict[str, Any]:
                     "timings": timings,
                     "resources": res,
                     "calls": calls,
-                    "verify_err": "" if passed else verify_err[:400],
+                    "verify_err": "" if passed else verify_err[-400:],
                     "error": metrics.get("error") or metrics.get("stderr_tail") or "",
                 }
                 status = "PASS" if passed else "FAIL"

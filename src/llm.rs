@@ -117,7 +117,8 @@ impl LlmClient for OpenRouterClient {
         let caps = self.model_caps(req.model).await;
         let mut send_cc = self.should_send_cache_control(req.model, caps);
         let mut tc_override: Option<ToolChoice> = None;
-        for _ in 0..3 {
+        let mut body_retries = 0usize;
+        for _ in 0..6 {
             let payload = ResponsesApiReq {
                 model: req.model, instructions: req.instructions, input: req.input,
                 tools: (!req.tools.is_empty()).then_some(req.tools),
@@ -143,7 +144,16 @@ impl LlmClient for OpenRouterClient {
                 if status.as_u16() == 400 && tc_override.is_none() && lo.contains("tool_choice") { tc_override = Some(ToolChoice::Auto); continue; }
                 return Err(anyhow!("OpenRouter HTTP {status} for {}: {body}", req.model));
             }
-            let parsed: ResponsesApiResp = resp.json().await.context("parse OpenRouter Responses JSON")?;
+            let raw_body = match resp.text().await {
+                Ok(t) => t,
+                Err(_) if body_retries < 3 => { body_retries += 1; tokio::time::sleep(std::time::Duration::from_secs(body_retries as u64 * 2)).await; continue; }
+                Err(e) => return Err(anyhow!("read OpenRouter response body: {e}")),
+            };
+            let parsed: ResponsesApiResp = match serde_json::from_str(&raw_body) {
+                Ok(p) => p,
+                Err(_) if body_retries < 3 => { body_retries += 1; tokio::time::sleep(std::time::Duration::from_secs(body_retries as u64 * 2)).await; continue; }
+                Err(e) => return Err(anyhow!("parse OpenRouter Responses JSON: {e} (body: {})", &raw_body[..raw_body.len().min(200)])),
+            };
             let usage = parsed.usage.unwrap_or_default();
             let incomplete_reason = parsed.incomplete_details.and_then(|d| d.reason)
                 .or_else(|| (parsed.status.as_deref() == Some("incomplete")).then(|| "incomplete".into()));

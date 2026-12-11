@@ -103,8 +103,12 @@ impl LlmClient for CountingLlmClient {
         let prefix_stable = self.check_and_record_prefix(sid, &req);
         let input_items = req.input.len();
         let t0 = Instant::now();
-        let resp = self.inner.respond(req).await?;
+        let res = self.inner.respond(req).await;
         let latency_ms = t0.elapsed().as_millis() as u64;
+        let resp = match res {
+            Ok(r) => r,
+            Err(e) => { self.totals.lock().unwrap().llm_wait_ms += latency_ms; return Err(e); }
+        };
         let (in_t, cached_t, out_t) = (resp.input_tokens as usize, resp.cached_tokens as usize, resp.output_tokens as usize);
         let pct = if in_t == 0 { 0.0 } else { (cached_t as f64 / in_t as f64) * 100.0 };
         let seq = {
