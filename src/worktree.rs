@@ -106,7 +106,12 @@ pub async fn run_probes_in_parallel_worktrees(
     max_parallel: usize,
     approver: Option<Arc<dyn PermissionApprover>>,
 ) -> Result<Vec<ProbeWorktreeResult>> {
-    let repo_root = base_config.workspace_dir.clone();
+    let git_top = run_git(&base_config.workspace_dir, &["rev-parse", "--show-toplevel"])
+        .map(|s| PathBuf::from(s.trim()))
+        .unwrap_or_else(|_| base_config.workspace_dir.clone());
+    let repo_root = fs::canonicalize(&git_top).unwrap_or(git_top);
+    let ws_canon = fs::canonicalize(&base_config.workspace_dir).unwrap_or_else(|_| base_config.workspace_dir.clone());
+    let rel_subdir = ws_canon.strip_prefix(&repo_root).unwrap_or(Path::new("")).to_path_buf();
     if !is_git_workspace(&repo_root) {
         return Err(anyhow!("{} is not a git repository with a valid HEAD commit", repo_root.display()));
     }
@@ -131,10 +136,9 @@ pub async fn run_probes_in_parallel_worktrees(
         let guard = WorktreeGuard { repo_root: repo_root.clone(), path: wt_path.clone(), branch, keep_branch: false };
 
         let mut wt_cfg = base_config.clone();
-        wt_cfg.workspace_dir = wt_path.clone();
+        wt_cfg.workspace_dir = if rel_subdir.as_os_str().is_empty() { wt_path.clone() } else { wt_path.join(&rel_subdir) };
         wt_cfg.state_dir = wt_path.join(".mochi");
         wt_cfg.executor_transcript_override = Some(base_config.executor_thread_transcript_path(&probe.name));
-        if !wt_cfg.extra_allowed_paths.contains(&repo_root) { wt_cfg.extra_allowed_paths.push(repo_root.clone()); }
         if let Some(pid) = &base_config.project_id && let Some(cid) = &base_config.conversation_id
             && let Some(store) = SessionStore::from_project_data_dir(&base_config.project_data_dir)
         {
