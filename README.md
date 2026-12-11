@@ -37,6 +37,10 @@ Most AI tools rush ahead on your first vague prompt, forget your preferences the
    - Independent Probes dispatch parallel Freehand Executors inside isolated **`git worktree`s**, building deliverables and 1-to-1 `stdio` **Adapters** (`request`, intermediate `cleanup`, mandatory `finalize`) with `blake3` caching before cleanly merging branches back and persisting per-thread Responses JSONL transcripts in `subconversations/executors/<probe>.jsonl`.
    - After repeated consecutive failures on a Probe request, the Circuit Breaker stops brute-force retries and accepts a logical **Appeal** (`ProbeFixed`, `EscalateToUser`, or `RejectedBySpecifier`).
 
+5. **Async Web Research Pool (`RustXNG`) & Ecosystem Extensions (Skills · MCP · Plugins)**
+   - **Bundled RustXNG Web Research:** Specifier, Executor, and `ProjectFactAgent` can spawn parallel, low-RAM non-reasoning `WebResearchAgent` workers (`web_research_spawn` / `send` / `kill`, default `nvidia/nemotron-3.5-lightning:free`) backed by a lazily managed local `RustXNG` metasearch daemon (all 10 categories, 3s per-engine timeout, 10m idle shutdown, bounded LRU cache) and SSRF-guarded Readability Markdown `web_fetch`.
+   - **Skills, MCP (`rmcp`), & Plugins:** Compatible with `agentskills.io` / `openskills` `SKILL.md` directories, standard `.mcp.json` (`stdio` + Streamable HTTP with `ToolAnnotations`, `Roots`, and `Resources`), and `.claude-plugin` / `.mochi-plugin` bundles + marketplaces. A 3-tier automatic multi-agent router (manifest hint → capability safety matrix keeping Orchestrator code-blind and `ProjectFactAgent` strictly read-only → single multi-`noul` Decider call) routes each extension to the right agents with zero nag, manageable via CLI or `4 Settings` sections 7–8.
+
 ## Quickstart (One-Command Install)
 
 ```bash
@@ -95,6 +99,13 @@ mochi smoke
 mochi probe --spec my_probe.rs
 mochi run --spec probe_a.rs --spec probe_b.rs --parallel --task "Implement adapters and pass all probes"
 
+# Web research (bundled RustXNG + Readability fetch) and Extensions (Skills · MCP · Plugins)
+mochi web search "rust 2024 edition" --category it --limit 6
+mochi web fetch https://doc.rust-lang.org/edition-guide
+mochi skill list | add <path|git-url> | remove <name> | enable|disable <name> | route <name> --agents <csv|auto>
+mochi mcp list | add <name> (--cmd <bin> | --url <url>) | test <name> | trust | route <name> --agents <csv|auto>
+mochi plugin list | install <path|git-url|name@marketplace> | enable|disable <name> | remove <name> | marketplace add <src>
+
 # Query or compact the global cross-project RAG store
 mochi rag query --text "Minimalist Linear-inspired layout"
 mochi rag query --project habit-tracker --text "Minimalist layout"
@@ -115,7 +126,9 @@ Items planned for later (contributions welcome):
 - [ ] **Add Additional LLM Providers:** Support additional LLM providers (Anthropic, OpenAI, local OpenAI-compatible/Ollama endpoints) alongside OpenRouter.
 - [ ] **Cross-Platform Local Clone Runtime:** Add non-Apple-Silicon Clone serving/fine-tuning backends (e.g., CUDA / `llama.cpp`) alongside the Apple Silicon MLX (`mlx-optiq` / `mlx-tune`) runtime, plus optional managed background daemon lifecycle.
 - [x] **Auto-Archive Cold Conversations (`.tar.zst`):** On startup and periodically in the background, compress conversation folders untouched for >7 days into verified high-ratio `.tar.zst` archives (`zstd` level 19 with ~1 GB/s instant decompression), and transparently decompress on demand when resumed/switched.
-- [x] **Read-Only Factual Q&A Subagent for Orchestrator (`ask_project_fact`):** Strictly read-only native Rust subagent (`list_files`, `search_text`, `read_file_slice`; zero bash/write tools) invoked by Orchestrator for multi-turn back-and-forth jargon stripping so implementation answers reach the user in plain human language.
+- [x] **Read-Only Factual Q&A Subagent for Orchestrator (`ask_project_fact`):** Strictly read-only native Rust subagent (`list_files`, `search_text`, `read_file_slice`, plus async `WebResearchAgent` & read-only MCP/Skills) invoked by Orchestrator for multi-turn back-and-forth jargon stripping so implementation answers reach the user in plain human language.
+- [ ] **MCP OAuth 2.0 (`rmcp` `auth` feature):** Enable browser-based OAuth 2.0 / PKCE authorization and token refresh for authenticated remote Streamable HTTP MCP servers via `rmcp`'s `auth` feature.
+- [ ] **MCP Elicitation (`rmcp` `elicitation` feature):** Support MCP server-initiated structured user prompts (elicitation) routed cleanly through Mochi's TUI / CLI modal prompt flow.
 
 ## Contributing
 
