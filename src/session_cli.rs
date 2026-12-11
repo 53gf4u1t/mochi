@@ -199,13 +199,27 @@ pub fn handle_tui_chat_action(act: ChatUiAction, config: &MochiConfig, settings:
         }
         ChatUiAction::Attach(p) => { let d = store.attach_asset(&proj.id, &cid, &p)?; Ok(UiUpdate::ChatLine(format!("Attached -> {}", d.display()))) }
         ChatUiAction::Allow(p) => { let _ = store.add_conversation_allowed_path(&proj.id, &cid, p.clone())?; Ok(UiUpdate::ChatLine(format!("Allowed path for conversation: {}", p.display()))) }
+        ChatUiAction::SwitchProjectConv { project_id, conv_id } => {
+            let target_proj = store.load_project(&project_id)?;
+            let conv = store.switch_conversation(&target_proj.id, &conv_id)?;
+            reload_project_conv(&store, &target_proj, &conv.id, settings)
+        }
+        ChatUiAction::NewInProject { project_id } => {
+            let target_proj = store.load_project(&project_id)?;
+            let conv = store.create_conversation(&target_proj.id, None)?;
+            reload_project_conv(&store, &target_proj, &conv.id, settings)
+        }
     }
 }
 
 fn reload_conv(store: &SessionStore, base: &MochiConfig, settings: &UserSettings, cid: String) -> Result<UiUpdate> {
     let proj = store.ensure_project(&base.workspace_dir)?;
-    let conv = store.load_conversation(&proj.id, &cid)?;
-    let next_cfg = MochiConfig::for_workspace(&base.workspace_dir).with_settings(settings).with_global_user_store().with_conversation(store, &proj, &conv);
+    reload_project_conv(store, &proj, &cid, settings)
+}
+
+fn reload_project_conv(store: &SessionStore, proj: &crate::session::ProjectMeta, cid: &str, settings: &UserSettings) -> Result<UiUpdate> {
+    let conv = store.load_conversation(&proj.id, cid)?;
+    let next_cfg = MochiConfig::for_workspace(&proj.root_path).with_settings(settings).with_global_user_store().with_conversation(store, proj, &conv);
     let ledger = LivingLedger::load(next_cfg.ledger_path()).unwrap_or_default();
     let chat_lines = hydrate_chat_lines(&next_cfg, settings);
     Ok(UiUpdate::ConversationLoaded { config: Box::new(next_cfg), chat_lines, ledger })

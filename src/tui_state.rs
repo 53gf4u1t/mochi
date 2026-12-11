@@ -13,6 +13,7 @@ pub use crate::tui_modals::{
     PaletteEntry, PendingPermissionView, SetupWizardState, handle_wizard_key, hydrate_chat_lines,
     palette_entries,
 };
+pub use crate::tui_sessions::SessionsModalState;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -35,7 +36,11 @@ pub struct PendingEscalation {
 }
 
 #[derive(Debug, Clone)]
-pub enum ChatUiAction { List, New(Option<String>), Switch(String), Rename(String), Delete(String), Attach(PathBuf), Allow(PathBuf) }
+pub enum ChatUiAction {
+    List, New(Option<String>), Switch(String), Rename(String), Delete(String), Attach(PathBuf), Allow(PathBuf),
+    SwitchProjectConv { project_id: String, conv_id: String },
+    NewInProject { project_id: String },
+}
 
 #[derive(Debug, Clone)]
 pub enum UiUpdate {
@@ -59,7 +64,7 @@ pub enum UiCommand {
 pub struct AppState {
     pub view: ActiveView, pub chat_focus: ChatFocus, pub theme: Theme,
     pub chat_history: Vec<String>, pub input: String, pub note_input: String, pub option_cursor: usize,
-    pub project_label: String, pub conv_label: String, pub settings: UserSettings,
+    pub project_label: String, pub conv_label: String, pub project_id: Option<String>, pub conv_id: Option<String>, pub settings: UserSettings,
     pub config_path: PathBuf, pub data_dir: PathBuf, pub workspace_dir: PathBuf, pub persona_path: PathBuf, pub persona_text: String,
     pub ledger: LivingLedger, pub probe_badges: BTreeMap<String, String>, pub probes: Vec<ProbeSpec>,
     pub probe_cursor: usize, pub probes_focus_feed: bool,
@@ -69,7 +74,7 @@ pub struct AppState {
     pub executor_feed: Vec<String>, pub meter_line: String, pub busy: bool, pub status_whisper: String,
     pub active_error: Option<crate::http_retry::UiError>,
     pub wizard: SetupWizardState, pub clone_metrics: CloneTuneMetrics, pub loss_history: Vec<f32>,
-    pub palette_open: bool, pub palette_query: String, pub palette_cursor: usize,
+    pub palette_open: bool, pub palette_query: String, pub palette_cursor: usize, pub sessions: SessionsModalState,
     pub settings_section: usize, pub ext_cursor: usize, pub editing_persona: bool, pub help_open: bool,
     pub quit_armed: bool, pub should_quit: bool,
 }
@@ -88,6 +93,7 @@ impl AppState {
             view: ActiveView::Chat, chat_focus: ChatFocus::Answer, theme: Theme::load_global(),
             chat_history, input: String::new(), note_input: String::new(), option_cursor: 0,
             project_label: config.project_name.clone(), conv_label: format!("{} ({short_id})", config.conversation_title),
+            project_id: config.project_id.clone(), conv_id: config.conversation_id.clone(),
             settings: settings.clone(), config_path: config_path.clone(), data_dir: data_dir.clone(),
             workspace_dir: config.workspace_dir.clone(),
             persona_path: config.persona_path.clone(), persona_text: load_persona(&config.persona_path),
@@ -101,7 +107,7 @@ impl AppState {
             active_error: None,
             wizard: SetupWizardState::from_settings(settings, config_path, data_dir, !readiness.is_complete()),
             clone_metrics: CloneTuneMetrics::new(&settings.clone_tune), loss_history: Vec::new(),
-            palette_open: false, palette_query: String::new(), palette_cursor: 0,
+            palette_open: false, palette_query: String::new(), palette_cursor: 0, sessions: SessionsModalState::default(),
             settings_section: 0, ext_cursor: 0, editing_persona: false, help_open: false, quit_armed: false, should_quit: false,
         }
     }
@@ -136,7 +142,8 @@ impl AppState {
                 self.busy = false; self.project_label = config.project_name;
                 let sid = config.conversation_id.as_deref().map(|s| &s[..s.len().min(12)]).unwrap_or("local");
                 self.conv_label = format!("{} ({sid})", config.conversation_title);
-                self.chat_history = chat_lines; self.ledger = ledger;
+                self.project_id = config.project_id; self.conv_id = config.conversation_id; self.workspace_dir = config.workspace_dir;
+                self.chat_history = chat_lines; self.ledger = ledger; self.view = ActiveView::Chat;
                 self.probes.clear(); self.probe_badges.clear(); self.pending_question = None; self.pending_escalation = None;
             }
             UiUpdate::SetupProgress(msg) => self.wizard.push_log(msg),

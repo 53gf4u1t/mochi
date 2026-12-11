@@ -326,3 +326,58 @@ fn export_all_tui_views_for_visual_audit() -> Result<()> {
     save("8_setup_wizard", &state)?;
     Ok(())
 }
+
+#[test]
+fn tui_sessions_switcher_renders_cleanly_and_switches_archived() -> Result<()> {
+    let dir = tempdir()?;
+    let data_dir = dir.path().join("data");
+    let ws1 = dir.path().join("habit-tracker");
+    let ws2 = dir.path().join("mochi-cli");
+    fs::create_dir_all(&ws1)?;
+    fs::create_dir_all(&ws2)?;
+    let store = mochi::session::SessionStore::new(data_dir.clone());
+    let p1 = store.ensure_project(&ws1)?;
+    let c1 = store.create_conversation(&p1.id, Some("Minimal habit grid"))?;
+    let _c2 = store.create_conversation(&p1.id, Some("Streak heatmap polish"))?;
+    let p2 = store.ensure_project(&ws2)?;
+    let c3 = store.create_conversation(&p2.id, Some("Cold archive compression"))?;
+    // Compress c3 into .tar.zst — UI must NOT leak "archived", and opening it must auto-decompress seamlessly.
+    let arch = mochi::archive::conversation_archive_path(&store, &p2.id, &c3.id);
+    mochi::archive::archive_conversation_dir(&store.conversation_dir(&p2.id, &c3.id), &arch, 3)?;
+    assert!(mochi::archive::is_conversation_archived(&store, &p2.id, &c3.id));
+
+    let settings = UserSettings::default();
+    let cfg = MochiConfig::for_workspace(&ws1).with_settings(&settings).with_conversation(&store, &p1, &c1);
+    let mut state = AppState::from_config_with_data_dir(&cfg, &settings, dir.path().join("config.json"), data_dir.clone());
+    state.wizard.active = false;
+    state.chat_focus = mochi::tui_state::ChatFocus::Nav;
+
+    // Press `s` to open Sessions switcher
+    state.handle_key(KeyCode::Char('s'), KeyModifiers::NONE);
+    assert!(state.sessions.open);
+    let mut term = Terminal::new(TestBackend::new(110, 26))?;
+    term.draw(|f| render_ui(f, &state))?;
+    let rendered = buffer_text(term.backend().buffer());
+    println!("=== SESSIONS SWITCHER RENDER ===\n{rendered}");
+    assert!(rendered.contains("Projects & Conversations"));
+    assert!(rendered.contains("habit-tracker"));
+    assert!(rendered.contains("mochi-cli"));
+    assert!(rendered.contains("Minimal habit grid"));
+    assert!(rendered.contains("Cold archive compression"));
+    assert!(rendered.contains("Active") && rendered.contains("Idle"));
+    assert!(!rendered.to_ascii_lowercase().contains("archived"), "must not show archived label in switcher UI");
+    assert!(rendered.contains("Enter") && rendered.contains("Open") && rendered.contains("Filter"));
+
+    // Filter down to the archived conversation in project 2, press Enter to switch across projects
+    state.handle_key(KeyCode::Char('/'), KeyModifiers::NONE);
+    for ch in "archive".chars() { state.handle_key(KeyCode::Char(ch), KeyModifiers::NONE); }
+    state.handle_key(KeyCode::Enter, KeyModifiers::NONE); // apply filter
+    let cmd = state.handle_key(KeyCode::Enter, KeyModifiers::NONE).expect("switch command");
+    let mochi::tui_state::UiCommand::ManageChat(act) = cmd else { panic!("expected ManageChat"); };
+    let upd = mochi::session_cli::handle_tui_chat_action(act, &cfg, &settings)?;
+    state.apply_update(upd);
+    assert_eq!(state.project_label, "mochi-cli");
+    assert!(state.conv_label.contains("Cold archive compression"));
+    assert!(!mochi::archive::is_conversation_archived(&store, &p2.id, &c3.id), "must transparently decompress on open");
+    Ok(())
+}

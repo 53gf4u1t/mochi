@@ -35,7 +35,7 @@ const ALL_PALETTE: &[PaletteEntry] = &[
     PaletteEntry { id: "preset_balanced", label: "Clone Preset: Balanced (medium GPU)", badge: "CLONE" },
     PaletteEntry { id: "preset_fast", label: "Clone Preset: Fast (max throughput)", badge: "CLONE" },
     PaletteEntry { id: "chat_new", label: "New Isolated Conversation", badge: "CHAT" },
-    PaletteEntry { id: "chat_list", label: "List Project Conversations (.tar.zst aware)", badge: "CHAT" },
+    PaletteEntry { id: "sessions", label: "Sessions — Projects & Conversations", badge: "CHAT" },
     PaletteEntry { id: "escalation", label: "Open Pending Escalation Verdict Modal", badge: "JUDGE" },
 ];
 
@@ -154,11 +154,12 @@ pub fn render_permission_modal(frame: &mut Frame<'_>, perm: &PendingPermissionVi
 }
 
 pub fn render_help_modal(frame: &mut Frame<'_>, t: &Theme) {
-    let area = centered_box(70, 12, frame.area());
+    let area = centered_box(70, 13, frame.area());
     frame.render_widget(Clear, area);
     let lines = vec![
         Line::from(Span::styled("Mochi Keyboard Guide (Zero F-Keys · Safe Quit)", Style::default().fg(t.accent).add_modifier(Modifier::BOLD))), Line::from(""),
         Line::from("  1 / 2 / 3 / 4  Switch views (Chat · Probes · Clone · Settings)"),
+        Line::from("  s              Open Projects & Conversations switcher"),
         Line::from("  Esc / i        Toggle between typing and quick navigation in Chat"),
         Line::from("  Tab            Switch Answer ↔ Reasoning Note (or pane focus)"),
         Line::from("  ↑ / ↓          Pick AskQuestion options or navigate lists"),

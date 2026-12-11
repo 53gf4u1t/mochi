@@ -4,6 +4,7 @@ use crate::orchestrator::UserAnswer;
 use crate::sandbox::PermissionDecision;
 use crate::setup_wizard::WizardAction;
 use crate::tui_modals::{handle_wizard_key, palette_entries};
+use crate::tui_sessions::handle_sessions_key;
 use crate::tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, UiCommand};
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::path::PathBuf;
@@ -22,6 +23,7 @@ impl AppState {
         if self.help_open { if matches!(code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter) { self.help_open = false; } return None; }
         if self.active_error.is_some() && code == KeyCode::Esc { self.active_error = None; self.status_whisper = "Ready.".into(); return None; }
         if self.palette_open { return self.handle_palette_key(code); }
+        if self.sessions.open { return handle_sessions_key(&mut self.sessions, code, self.project_id.as_deref()); }
         if self.pending_escalation.is_some() && !self.esc_deferred { return self.handle_escalation_key(code); }
         if self.view == ActiveView::Chat && self.chat_focus != ChatFocus::Nav { return self.handle_chat_typing_key(code); }
         if self.view == ActiveView::Settings && self.editing_persona { return self.handle_persona_edit_key(code); }
@@ -93,7 +95,7 @@ impl AppState {
             "preset_balanced" => self.set_clone_preset(CloneTunePreset::Balanced),
             "preset_fast" => self.set_clone_preset(CloneTunePreset::Fast),
             "chat_new" => return Some(UiCommand::ManageChat(ChatUiAction::New(None))),
-            "chat_list" => return Some(UiCommand::ManageChat(ChatUiAction::List)),
+            "sessions" => self.sessions.open_and_refresh(&self.data_dir, self.project_id.as_deref(), self.conv_id.as_deref()),
             "escalation" => self.esc_deferred = false,
             _ => {}
         }
@@ -135,6 +137,7 @@ impl AppState {
             KeyCode::Char('3') => self.view = ActiveView::Clone,
             KeyCode::Char('4') => self.view = ActiveView::Settings,
             KeyCode::Char('/') => { self.palette_open = true; self.palette_query.clear(); self.palette_cursor = 0; }
+            KeyCode::Char('s') => self.sessions.open_and_refresh(&self.data_dir, self.project_id.as_deref(), self.conv_id.as_deref()),
             KeyCode::Char('?') => self.help_open = true,
             KeyCode::Char('q') => self.quit_armed = true,
             KeyCode::Char('e') if self.pending_escalation.is_some() => self.esc_deferred = false,

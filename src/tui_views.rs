@@ -1,6 +1,7 @@
 use crate::ledger::RequirementStatus;
 use crate::theme::Theme;
 use crate::tui_modals::{render_error_card, render_escalation_modal, render_help_modal, render_palette_modal, render_permission_modal, render_setup_wizard};
+use crate::tui_sessions::render_sessions_modal;
 use crate::tui_state::{ActiveView, AppState, ChatFocus};
 use crate::tui_views_extra::{render_clone_lab, render_settings_view};
 use ratatui::Frame;
@@ -28,6 +29,7 @@ pub fn render_ui(frame: &mut Frame<'_>, state: &AppState) {
     else if state.wizard.active { render_setup_wizard(frame, &state.wizard); }
     else if state.help_open { render_help_modal(frame, t); }
     else if state.palette_open { render_palette_modal(frame, state, t); }
+    else if state.sessions.open { render_sessions_modal(frame, &state.sessions, t); }
     else if let Some(esc) = &state.pending_escalation && !state.esc_deferred { render_escalation_modal(frame, esc, state, t); }
     else if let Some(err) = &state.active_error { render_error_card(frame, err, t); }
 }
@@ -190,15 +192,18 @@ fn render_keycap_footer(frame: &mut Frame<'_>, area: Rect, s: &AppState, t: &The
         &[("y", "Once"), ("c", "Conv"), ("p", "Project"), ("n/Esc", "Deny")]
     } else if s.palette_open {
         &[("↑/↓", "Move"), ("Enter", "Run"), ("Esc", "Close")]
+    } else if s.sessions.open {
+        if s.sessions.filtering { &[("Type", "Filter"), ("Enter", "Apply"), ("Esc", "Clear")] }
+        else { &[("↑/↓", "Move"), ("Enter", "Open"), ("n", "New"), ("/", "Filter"), ("Esc", "Close")] }
     } else if s.pending_escalation.is_some() && !s.esc_deferred {
         &[("Tab", "Field"), ("Enter", "Submit"), ("Esc", "Defer")]
     } else {
         match s.view {
             ActiveView::Chat if s.chat_focus != ChatFocus::Nav => &[("↑/↓", "Option"), ("Tab", "Note"), ("Enter", "Send"), ("Esc", "Nav")],
-            ActiveView::Chat => &[("i", "Type"), ("/", "Palette"), ("1-4", "Views")],
-            ActiveView::Probes => &[("Tab", "Pane"), ("j/k", "Select"), ("/", "Palette")],
-            ActiveView::Clone => &[("p", "Pause"), ("f", "Feather"), ("b", "Balanced"), ("/", "Palette")],
-            ActiveView::Settings => &[("j/k", "Section"), ("Enter", "Edit/Toggle"), ("/", "Palette")],
+            ActiveView::Chat => &[("i", "Type"), ("s", "Sessions"), ("/", "Palette")],
+            ActiveView::Probes => &[("Tab", "Pane"), ("j/k", "Select"), ("s", "Sessions"), ("/", "Palette")],
+            ActiveView::Clone => &[("p", "Pause"), ("f", "Feather"), ("b", "Balanced"), ("s", "Sessions")],
+            ActiveView::Settings => &[("j/k", "Section"), ("Enter", "Edit/Toggle"), ("s", "Sessions")],
         }
     };
     let right: &[(&str, &str)] = &[("1-4", "Views"), ("?", "Help"), ("q×2", "Quit")];
