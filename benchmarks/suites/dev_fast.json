@@ -1,7 +1,7 @@
 {
   "suite": "mochi-dev-fast",
   "max_budget_usd": 2.0,
-  "default_model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+  "default_model": "nvidia/nemotron-3.5-super-vl:free",
   "max_turns": 20,
   "concurrency": 4,
   "tasks": [
