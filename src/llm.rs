@@ -73,7 +73,7 @@ struct ResponsesApiReq<'a> {
     temperature: f32, store: bool, #[serde(skip_serializing_if = "Option::is_none")] cache_control: Option<CacheControl>,
     #[serde(skip_serializing_if = "Option::is_none")] prompt_cache_key: Option<&'a str>,
 }
-#[derive(Deserialize)] struct ResponsesApiResp { #[serde(default)] output: Vec<Value>, #[serde(default)] usage: Option<ResponsesUsage>, #[serde(default)] model: Option<String>, #[serde(default)] status: Option<String>, #[serde(default)] incomplete_details: Option<IncompleteDetails> }
+#[derive(Deserialize)] struct ResponsesApiResp { #[serde(default)] output: Vec<Value>, #[serde(default)] usage: Option<ResponsesUsage>, #[serde(default)] model: Option<String>, #[serde(default)] status: Option<String>, #[serde(default)] incomplete_details: Option<IncompleteDetails>, #[serde(default)] error: Option<Value> }
 #[derive(Deserialize, Default)] struct IncompleteDetails { #[serde(default)] reason: Option<String> }
 #[derive(Deserialize, Default)] struct ResponsesUsage { #[serde(default)] input_tokens: u32, #[serde(default)] output_tokens: u32, #[serde(default)] input_tokens_details: Option<InputTokensDetails>, #[serde(default)] cost: Option<f64> }
 #[derive(Deserialize, Default)] struct InputTokensDetails { #[serde(default)] cached_tokens: u32 }
@@ -154,6 +154,10 @@ impl LlmClient for OpenRouterClient {
                 Err(_) if body_retries < 3 => { body_retries += 1; tokio::time::sleep(std::time::Duration::from_secs(body_retries as u64 * 2)).await; continue; }
                 Err(e) => return Err(anyhow!("parse OpenRouter Responses JSON: {e} (body: {})", &raw_body[..raw_body.len().min(200)])),
             };
+            if let Some(err_val) = parsed.error {
+                if body_retries < 3 { body_retries += 1; tokio::time::sleep(std::time::Duration::from_secs(body_retries as u64 * 2)).await; continue; }
+                return Err(anyhow!("OpenRouter 200 error body for {}: {err_val}", req.model));
+            }
             let usage = parsed.usage.unwrap_or_default();
             let incomplete_reason = parsed.incomplete_details.and_then(|d| d.reason)
                 .or_else(|| (parsed.status.as_deref() == Some("incomplete")).then(|| "incomplete".into()));
