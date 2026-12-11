@@ -1,7 +1,7 @@
 use crate::{
-    exa::EXA_CATEGORIES, llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice},
+    exa::ALL_SEARCH_CATEGORIES, llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice},
     openai_types::ToolDefinition, prompts::extract_json_value, web_fetch::WebFetcher,
-    web_search::{RustXngClient, VALID_CATEGORIES},
+    web_search::RustXngClient,
 };
 use anyhow::{Result, anyhow};
 use serde_json::json;
@@ -151,7 +151,12 @@ async fn run_worker_task(ctx: WorkerCtx) {
 
 async fn execute_worker_loop(llm: &Arc<dyn LlmClient>, model: &str, tk: &WebToolkit, history: &Arc<Mutex<Vec<ResponseItem>>>) -> Result<String> {
     let tools = worker_web_tools();
-    let instructions = "You are a lightweight web extraction worker. Follow the SEARCH PLAN using `web_search` and `web_fetch`, then output ONLY the facts, quotes, numbers, and source URLs directly observed in fetched results matching REQUIRED REPORT FORMAT. Do NOT reason independently, speculate, or add training-data memory. If a fact is not in the fetched pages, state 'Not found in fetched sources.'";
+    let instructions = "You are a lightweight web extraction worker. Follow the SEARCH PLAN and output ONLY facts, quotes, numbers, and source URLs directly observed in fetched results matching REQUIRED REPORT FORMAT. Do NOT speculate or add training memory.\n\
+Search decision rules (balance free local engines with Exa):\n\
+1. Start FREE when it fits: use `category=\"it\"` for repos/packages/crates/npm/HN (`github`, `crates.io`, `npm`, `hackernews`, $0) or `category=\"science\"` for known arXiv preprints ($0) with `fresh=false`.\n\
+2. Use Exa `lite` (`fresh=false`) whenever semantic web/entity quality helps: `category=\"general\"` (official docs, tutorials, error troubleshooting, comparisons), `research paper` (concept-based paper discovery), `company` (vendor/product pages), `personal site` (engineering blogs/postmortems), `financial report`, `people`, or `news`.\n\
+3. Upgrade to `fresh=true` (Exa `auto` live crawl) ONLY when live/today/just-released info matters OR an earlier `fresh=false` search returned stale/missing results for an exact symbol or error.\n\
+4. Once snippets point to an authoritative doc/page URL, call `web_fetch(url)` (free) instead of running more searches. If absent from fetched pages, state 'Not found in fetched sources.'";
     for _ in 0..MAX_WORKER_STEPS {
         let snap = history.lock().await.clone();
         let resp = llm.respond(
@@ -182,8 +187,7 @@ async fn run_worker_tool(tk: &WebToolkit, name: &str, args: &str) -> String {
             let q = v.get("query").and_then(|x| x.as_str()).unwrap_or("");
             let cat = v.get("category").and_then(|x| x.as_str());
             let fresh = v.get("fresh").and_then(|x| x.as_bool()).unwrap_or(false);
-            let exa_cat = v.get("exa_category").and_then(|x| x.as_str());
-            match tk.search.search_with_options(q, cat, 8, fresh, exa_cat).await { Ok(r) => r.format_compact(), Err(e) => format!("web_search error: {e}") }
+            match tk.search.search_with_options(q, cat, 8, fresh).await { Ok(r) => r.format_compact(), Err(e) => format!("web_search error: {e}") }
         }
         "web_fetch" => {
             let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
@@ -202,12 +206,11 @@ fn spill_history_to_disk(dir: &PathBuf, rid: &str, items: &[ResponseItem]) -> Re
 
 pub fn worker_web_tools() -> Vec<ToolDefinition> {
     vec![
-        ToolDefinition::function("web_search", "Search RustXNG + Exa `lite` (default, fast & cheap; returns <=8 results with highlights). Pass `fresh: true` ONLY when live crawl (`maxAgeHours=0`, Exa `auto`) is required (breaking news, live pricing, newly filed issues). Optional `exa_category` filters Exa's neural index.", json!({
+        ToolDefinition::function("web_search", "Balanced web search (<=8 results with highlights). Prefer free `it` (repos/packages/HN) or `science` (arXiv) when they fit; use Exa `lite` (`general` for docs/web, or `research paper`/`company`/`personal site`/`news`/`financial report`/`people`) when semantic/doc quality helps; set `fresh=true` (Exa `auto` live crawl) for live/just-released data or after a stale miss.", json!({
             "type": "object", "properties": {
                 "query": { "type": "string" },
-                "category": { "type": "string", "enum": VALID_CATEGORIES },
-                "fresh": { "type": "boolean", "description": "Default false (Exa lite + RustXNG). Set true only when live crawl / maxAgeHours=0 matters." },
-                "exa_category": { "type": "string", "enum": EXA_CATEGORIES }
+                "category": { "type": "string", "enum": ALL_SEARCH_CATEGORIES, "description": "Free: it (repos/packages/HN), science (arXiv), images/videos/music/files/maps. Exa lite: general (docs/guides/web), research paper, company, personal site, news, financial report, people." },
+                "fresh": { "type": "boolean", "description": "Default false. Set true ONLY for live/breaking/just-released info or after a stale miss." }
             }, "required": ["query"], "additionalProperties": false
         })),
         ToolDefinition::function("web_fetch", "Fetch a URL locally, strip boilerplate with Readability, and return clean Markdown capped at ~10,000 chars.", json!({
@@ -232,7 +235,7 @@ pub fn handle_web_research_call(mgr: &mut WebResearchManager, name: &str, args: 
 pub fn parent_web_research_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::function("web_research_spawn", "Spawn a cheap, fast background web-research worker (non-reasoning extraction model). Split broad research into multiple small focused parallel calls. Output is delivered automatically when done.", json!({
-            "type": "object", "properties": { "plan": { "type": "string", "description": "Exact search/fetch plan (single query or branching decision tree)." }, "report_format": { "type": "string", "description": "Exact facts needed, purpose, and desired report format." } },
+            "type": "object", "properties": { "plan": { "type": "string", "description": "Exact search/fetch plan (single query or branching steps). Explicitly state if live freshness (`fresh=true`: breaking news, live pricing, brand-new issues) or a specific source type (repos/packages, papers, companies, news) is required." }, "report_format": { "type": "string", "description": "Exact facts needed, purpose, and desired report format." } },
             "required": ["plan", "report_format"], "additionalProperties": false
         })),
         ToolDefinition::function("web_research_send", "Send a follow-up instruction to an existing web research thread.", json!({

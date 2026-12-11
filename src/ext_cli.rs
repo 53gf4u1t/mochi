@@ -216,13 +216,12 @@ pub async fn run_web_cli(args: &[String], cfg_dir: &Path, data_dir: &Path) -> Re
     let settings = UserSettings::load_from(cfg_dir.join("config.json")).unwrap_or_default();
     match sub {
         "search" => {
-            let query = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi web search <query> [--category <cat>] [--exa-category <cat>] [--fresh] [--limit <n>]"))?;
+            let query = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi web search <query> [--category <cat>] [--fresh] [--limit <n>]"))?;
             let cat = flag_val(args, "--category");
-            let exa_cat = flag_val(args, "--exa-category");
             let fresh = args.iter().any(|a| a == "--fresh");
             let limit = flag_val(args, "--limit").and_then(|s| s.parse().ok()).unwrap_or(6);
             let client = RustXngClient::new(data_dir.to_path_buf(), settings.web_search_port, settings.web_search_url.clone()).with_exa(settings.resolve_exa_api_key(), None);
-            let resp = client.search_with_options(query, cat, limit, fresh, exa_cat).await?;
+            let resp = client.search_with_options(query, cat, limit, fresh).await?;
             println!("{}", resp.format_compact());
         }
         "fetch" => {

@@ -207,11 +207,11 @@ async fn exa_lite_default_fresh_auto_upgrade_and_cost_guards() -> Result<()> {
     let tmp = tempdir()?;
     let client = RustXngClient::new(tmp.path().to_path_buf(), 18997, None)
         .with_exa(Some("exa-test-key".into()), Some(format!("http://{addr}/search")));
-    // 1. Exa category with fresh=false -> stays on cheap `lite`, caps numResults <= 10, no maxAgeHours
-    let r1 = client.search_with_options("attention paper", None, 25, false, Some("research paper")).await?;
+    // 1. Exa-exclusive category with fresh=false -> stays on cheap `lite`, caps numResults <= 10, no maxAgeHours
+    let r1 = client.search_with_options("attention paper", Some("research paper"), 25, false).await?;
     assert_eq!(r1.hits[0].engine, "exa:lite");
     // 2. fresh=true -> upgrades to `auto` + `maxAgeHours=0` live crawl
-    let r2 = client.search_with_options("breaking rust release", None, 8, true, None).await?;
+    let r2 = client.search_with_options("breaking rust release", Some("news"), 8, true).await?;
     assert_eq!(r2.hits[0].engine, "exa:auto");
 
     let reqs = captured.lock().unwrap().clone();

@@ -1,4 +1,4 @@
-use crate::{config::UserSettings, exa::{EXA_SEARCH_URL, normalize_exa_category, rustxng_exa_overlay, search_exa}, setup::resources_dir};
+use crate::{config::UserSettings, exa::{EXA_EXCLUSIVE_CATEGORIES, EXA_SEARCH_URL, normalize_exa_category, rustxng_exa_overlay, search_exa}, setup::resources_dir};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::{collections::{HashSet, VecDeque}, fs, path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex}, time::{Duration, Instant}};
@@ -175,41 +175,41 @@ impl RustXngClient {
     }
 
     pub async fn search(&self, query: &str, category: Option<&str>, limit: usize) -> Result<SearchResponse> {
-        self.search_with_options(query, category, limit, false, None).await
+        self.search_with_options(query, category, limit, false).await
     }
 
-    pub async fn search_with_options(&self, query: &str, category: Option<&str>, limit: usize, fresh: bool, exa_category: Option<&str>) -> Result<SearchResponse> {
+    pub async fn search_with_options(&self, query: &str, category: Option<&str>, limit: usize, fresh: bool) -> Result<SearchResponse> {
         let q = query.trim();
         if q.is_empty() { return Err(anyhow!("search query cannot be empty")); }
-        let cat = normalize_category(category)?;
-        let exa_cat = normalize_exa_category(exa_category);
+        let exa_cat = normalize_exa_category(category);
+        let is_exa_only = exa_cat.is_some_and(|c| EXA_EXCLUSIVE_CATEGORIES.contains(&c));
+        let rustxng_cat = if is_exa_only { if exa_cat == Some("research paper") { "science" } else { "general" } } else { normalize_category(category)? };
+        let label = exa_cat.filter(|_| is_exa_only || fresh).unwrap_or(rustxng_cat);
         self.total_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let cache_tag = format!("{cat}:{fresh}:{}", exa_cat.unwrap_or(""));
-        let key = (q.to_ascii_lowercase(), cache_tag);
+        let key = (q.to_ascii_lowercase(), format!("{label}:{fresh}"));
         if !fresh && let Some(hits) = self.cache.lock().unwrap().get(&key) {
             self.cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(SearchResponse { query: q.into(), category: exa_cat.unwrap_or(cat).into(), hits: hits.into_iter().take(limit.clamp(1, 10)).collect(), cached: true });
+            return Ok(SearchResponse { query: q.into(), category: label.into(), hits: hits.into_iter().take(limit.clamp(1, 10)).collect(), cached: true });
         }
-        // Use direct Exa `/search` when `fresh=true` (`type=auto` + `maxAgeHours=0`) OR when an Exa-native category is requested;
-        // default queries route through RustXNG (fusing Exa `lite` + free GitHub/HN/arXiv/Wikipedia engines!).
-        if (fresh || exa_cat.is_some()) && let Some(exa_key) = &self.exa_api_key {
+        // Direct Exa `/search` on `fresh=true` (`auto` + `maxAgeHours=0`) or Exa-exclusive category; else local RustXNG (Exa `lite` + free engines).
+        if (fresh || is_exa_only) && let Some(exa_key) = &self.exa_api_key {
             let _permit = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;
             self.acquire_rate_slot().await;
             let hits = search_exa(&self.http, &self.exa_url, exa_key, q, limit.clamp(1, 10), fresh, exa_cat).await?;
             if !fresh { self.cache.lock().unwrap().put(key, hits.clone()); }
-            return Ok(SearchResponse { query: q.into(), category: exa_cat.unwrap_or(cat).into(), hits, cached: false });
+            return Ok(SearchResponse { query: q.into(), category: label.into(), hits, cached: false });
         }
         self.ensure_daemon().await?;
         let _permit = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;
         self.acquire_rate_slot().await;
         let max_s = limit.clamp(1, 8).to_string();
-        let req_url = reqwest::Url::parse_with_params(&format!("{}/search", self.base_url()), &[("q", q), ("format", "json"), ("categories", cat), ("max_results", max_s.as_str())])?;
+        let req_url = reqwest::Url::parse_with_params(&format!("{}/search", self.base_url()), &[("q", q), ("format", "json"), ("categories", rustxng_cat), ("max_results", max_s.as_str())])?;
         let resp = self.http.get(req_url.clone()).send().await.with_context(|| format!("RustXNG request to {req_url}"))?;
         if !resp.status().is_success() { return Err(anyhow!("RustXNG HTTP {}", resp.status())); }
         let raw: serde_json::Value = resp.json().await.context("parse RustXNG JSON")?;
         let hits = parse_and_dedupe_hits(&raw, 8);
-        self.cache.lock().unwrap().put(key, hits.clone());
-        Ok(SearchResponse { query: q.into(), category: cat.into(), hits: hits.into_iter().take(limit.clamp(1, 8)).collect(), cached: false })
+        if !fresh { self.cache.lock().unwrap().put(key, hits.clone()); }
+        Ok(SearchResponse { query: q.into(), category: rustxng_cat.into(), hits: hits.into_iter().take(limit.clamp(1, 8)).collect(), cached: false })
     }
 }
 

@@ -4,8 +4,12 @@ use serde_json::{Value, json};
 use crate::web_search::SearchHit;
 
 pub const EXA_SEARCH_URL: &str = "https://api.exa.ai/search";
-pub const EXA_CATEGORIES: [&str; 6] = [
-    "company", "research paper", "news", "people", "personal site", "financial report",
+pub const EXA_EXCLUSIVE_CATEGORIES: [&str; 5] = [
+    "research paper", "company", "people", "personal site", "financial report",
+];
+pub const ALL_SEARCH_CATEGORIES: [&str; 15] = [
+    "general", "it", "science", "news", "images", "videos", "music", "files", "social media", "maps",
+    "research paper", "company", "people", "personal site", "financial report",
 ];
 const MAX_EXA_RESULTS: usize = 10; // <= 10 avoids Exa's +$1/1k extra-results surcharge
 const MAX_HIGHLIGHT_CHARS: usize = 500;
@@ -15,7 +19,7 @@ const MAX_HIGHLIGHT_CHARS: usize = 500;
 pub fn rustxng_exa_overlay(enabled: bool) -> String {
     if !enabled { return String::new(); }
     "\n[[engines]]\nname = \"exaapi\"\nengine = \"exaapi\"\nshortcut = \"exa\"\n\
-     categories = [\"general\", \"web\", \"it\", \"science\", \"news\"]\n\
+     categories = [\"general\", \"web\", \"news\"]\n\
      disabled = false\nweight = 2.0\ntimeout = 4.0\n\
      search_type = \"lite\"\nresults_per_page = 8\n\
      content_mode = \"highlights\"\ncontent_max_characters = 500\n".into()
