@@ -177,7 +177,8 @@ async fn classify_remote(
             let v: Value = resp.json().await.ok()?;
             let (mut picked, mut scores) = (Vec::new(), Vec::new());
             for &r in allowed {
-                let p = v.pointer(&format!("/results/{}/probabilities/true", r.key()))
+                let p = v.pointer(&format!("/answers/{}/noul", r.key()))
+                    .or_else(|| v.pointer(&format!("/results/{}/probabilities/true", r.key())))
                     .or_else(|| v.pointer(&format!("/answers/{}/probabilities/true", r.key())))
                     .or_else(|| v.pointer(&format!("/questions/{}/true", r.key())))
                     .and_then(Value::as_f64).map(|x| x as f32).unwrap_or(0.0);
