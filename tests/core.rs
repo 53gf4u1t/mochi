@@ -485,17 +485,19 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     assert!(ui.should_quit);
 
     assert!(parse_clone_verdict(r#"{"passed":true,"reasoning":"clean"}"#).0);
-    // Low-stake Judge MUST skip RAG embedding/confidence computation AND pass screenshot images to multimodal Clone + decider LLM!
+    // Low-stake Judge MUST inject Persona + RAG few-shot examples when RAG is non-empty,
+    // skip embedding when RAG is empty, never escalate on low confidence, and pass images to multimodal Clone + decider!
     struct PanicEmbedder;
     impl Embedder for PanicEmbedder {
         fn dim(&self) -> usize { 8 }
-        fn embed_batch(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>> { panic!("RAG confidence must be skipped on low-stake!"); }
+        fn embed_batch(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>> { panic!("Empty RAG store must skip embedding!"); }
     }
-    struct VisionClone { seen_images: Mutex<Vec<String>> }
+    struct VisionClone { seen_images: Mutex<Vec<String>>, seen_systems: Mutex<Vec<String>> }
     #[async_trait]
     impl CloneBackend for VisionClone {
         async fn predict(&self, _: &str, _: &str) -> Result<String> { Ok("unused".into()) }
-        async fn predict_multimodal(&self, _: &str, _: &str, imgs: &[String]) -> Result<String> {
+        async fn predict_multimodal(&self, sys: &str, _: &str, imgs: &[String]) -> Result<String> {
+            self.seen_systems.lock().unwrap().push(sys.to_string());
             self.seen_images.lock().unwrap().extend(imgs.iter().cloned());
             Ok("<think>Too cramped like Notion</think>\nNah, way too cluttered for me.".into())
         }
@@ -513,12 +515,32 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
         ])
         .with_decisions([(false, 0.12)]),
     );
-    let low_judge = CloneJudge::new(RagStore::open_in_memory(8)?, PanicEmbedder, VisionClone { seen_images: Mutex::new(Vec::new()) }, "p", 0.65)
+    // 1) Empty RAG store skips embedding completely even on low-stake Judge
+    let low_empty = CloneJudge::new(RagStore::open_in_memory(8)?, PanicEmbedder, VisionClone { seen_images: Mutex::new(Vec::new()), seen_systems: Mutex::new(Vec::new()) }, "Crisp Linear aesthetic", 0.65)
         .with_decider(Arc::clone(&decider_llm) as Arc<dyn LlmClient>, DEFAULT_DECIDER_MODEL, DeciderKind::Decision, DEFAULT_EXECUTOR_MODEL);
-    assert!(matches!(low_judge.judge("Rounded corners", "", &out_with_img, false).await?, ConfidenceDecision::LowStakeVerdict { passed: false, reasoning } if reasoning.contains("p=0.12")));
+    assert!(matches!(low_empty.judge("Rounded corners", "", &out_with_img, false).await?, ConfidenceDecision::LowStakeVerdict { passed: false, reasoning } if reasoning.contains("p=0.12")));
+
+    // 2) Populated RAG store injects BOTH Persona AND RAG few-shot examples on low-stake Judge (never escalating even with 0.99 threshold!)
+    let mut pop_store = RagStore::open_in_memory(BasisEmbedder.dim())?;
+    pop_store.add_message(&BasisEmbedder, "proj", "chat", "Rounded corners button radius", "PASS", "Prefer subtle 6px radius over pill buttons", "judge")?;
+    let captured_sys = Arc::new(Mutex::new(Vec::<String>::new()));
+    struct SpyClone(Arc<Mutex<Vec<String>>>);
+    #[async_trait]
+    impl CloneBackend for SpyClone {
+        async fn predict(&self, _: &str, _: &str) -> Result<String> { Ok("PASS: ok".into()) }
+        async fn predict_multimodal(&self, sys: &str, _: &str, _: &[String]) -> Result<String> {
+            self.0.lock().unwrap().push(sys.to_string());
+            Ok("PASS: matches subtle 6px radius taste".into())
+        }
+    }
+    let low_rag = CloneJudge::new(pop_store, BasisEmbedder, SpyClone(Arc::clone(&captured_sys)), "Prefer crisp minimal UI", 0.99);
+    assert!(matches!(low_rag.judge("Unrelated footer padding", "", &serde_json::json!({}), false).await?, ConfidenceDecision::LowStakeVerdict { passed: true, .. }));
+    let sys_sent = captured_sys.lock().unwrap()[0].clone();
+    assert!(sys_sent.contains("Prefer crisp minimal UI"), "Persona must be injected on low-stake Judge");
+    assert!(sys_sent.contains("Prefer subtle 6px radius over pill buttons"), "RAG few-shot memory must be injected on low-stake Judge");
+
     let (user_ok, _) = decide_verdict(decider_llm.as_ref(), "liquid/lfm-3-1.7b:free", DeciderKind::Llm, DEFAULT_EXECUTOR_MODEL, "Hero layout", "Looks super crisp, ship it!", "user").await?;
     assert!(user_ok);
-    let _ = (BasisEmbedder, DEFAULT_EXECUTOR_MODEL);
     Ok(())
 }
 

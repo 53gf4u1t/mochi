@@ -122,7 +122,8 @@ impl RagStore {
     }
 
     pub fn search_scoped(&self, embedder: &dyn Embedder, query: &str, top_k: usize, project: Option<&str>) -> Result<Vec<SimilarExample>> {
-        if top_k == 0 || embedder.dim() != self.dim { return Ok(Vec::new()); }
+        let total_vecs = self.base_index.as_ref().map_or(0, |i| i.size()) + self.delta_index.size();
+        if top_k == 0 || total_vecs == 0 || embedder.dim() != self.dim { return Ok(Vec::new()); }
         let q_i8 = quantize_i8(&embedder.embed_query(query)?);
         let allowed = match project {
             Some(p) => {

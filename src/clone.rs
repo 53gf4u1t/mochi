@@ -102,11 +102,13 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
     pub async fn judge(&self, rubric: &str, context: &str, adapter_output: &Value, high_stake: bool) -> Result<ConfidenceDecision> {
         let images = extract_image_urls(adapter_output);
         let user = format!("Rubric: {rubric}\nContext: {context}\nAdapter Output: {adapter_output}");
-        // Low-stake: skip RAG confidence computation completely and trust the Clone directly.
+        let query = if context.is_empty() { rubric.to_string() } else { format!("{rubric}\nContext: {context}") };
+        // Low-stake: inject Persona + RAG few-shot examples, but skip confidence gating and trust Clone directly.
         if !high_stake {
+            let nearest = { let inner = self.rag.lock().await; inner.store.search(&inner.embedder, &query, 3)? };
             let system = format!(
-                "You are the user's taste Clone judging a deliverable. Inside <think>...</think> predict the user's reasoning first, then give the user's honest PASS/FAIL verdict and why.\nPersona:\n{}",
-                self.persona
+                "You are the user's taste Clone judging a deliverable. Inside <think>...</think> predict the user's reasoning first, then give the user's honest PASS/FAIL verdict and why.\nPersona:\n{}{}",
+                self.persona, format_rag_few_shot(&nearest)
             );
             let raw = self.backend.predict_multimodal(&system, &user, &images).await?;
             let (passed, reasoning) = self.classify(rubric, &raw).await;
@@ -114,7 +116,6 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
         }
 
         // High-stake: compute RAG confidence; escalate when uncertain, trust Clone when confident.
-        let query = if context.is_empty() { rubric.to_string() } else { format!("{rubric}\nContext: {context}") };
         let (confidence, nearest) = {
             let inner = self.rag.lock().await;
             inner.store.confidence_score(&inner.embedder, &query, 3)?
