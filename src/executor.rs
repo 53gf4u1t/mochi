@@ -113,7 +113,7 @@ impl<'a> ExecutorLoop<'a> {
                 meter.context_tokens = transcript.estimated_tokens();
                 let hint = if reply.incomplete_reason.as_deref() == Some("max_output_tokens") { "Previous response hit max_output_tokens mid-reasoning; keep reasoning concise and emit a tool call now." }
                     else if last_probes_passed { "All Probes already passed — call `done(summary)` now." }
-                    else { "Respond with a tool call (`bash`, `run_probes`, `mark_prunable`, `done`, or `appeal`) — do not emit plain text without a tool call." };
+                    else { "Respond with a tool call (`bash`, `run_probes`, `mark_prunable`, `done`, or `submit_appeal`) — do not emit plain text without a tool call." };
                 transcript.push(ResponseItem::user(format!("{hint}\n{}", meter.format())))?; continue;
             }
             transcript.extend(out_items)?;
