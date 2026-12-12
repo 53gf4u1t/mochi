@@ -37,8 +37,7 @@ pub struct ProviderClient {
 impl ProviderClient {
     pub fn new(api_key: impl Into<String>) -> Self { Self::with_endpoint(api_key, DEFAULT_OPENROUTER_URL) }
     pub fn with_endpoint(api_key: impl Into<String>, endpoint: impl Into<String>) -> Self {
-        let http = Client::builder().timeout(std::time::Duration::from_secs(120)).build().unwrap_or_default();
-        Self { http, api_key: api_key.into(), endpoint: endpoint.into(), decisions_override: None, caps_cache: OnceCell::new(), cache_ctrl_unsupported: Mutex::new(HashSet::new()) }
+        Self { http: crate::fs_util::shared_http().clone(), api_key: api_key.into(), endpoint: endpoint.into(), decisions_override: None, caps_cache: OnceCell::new(), cache_ctrl_unsupported: Mutex::new(HashSet::new()) }
     }
     pub fn with_decisions_endpoint(mut self, url: impl Into<String>) -> Self { self.decisions_override = Some(url.into()); self }
     fn is_opencode(&self) -> bool { self.endpoint.contains("opencode.ai") }
@@ -239,8 +238,8 @@ impl LlmClient for MockLlmClient {
         let output_tokens = next.0.iter().map(|m| m.estimated_tokens() as u32).sum();
         Ok(ModelResponse { output: next.0, input_tokens, cached_tokens: 0, output_tokens, reasoning_tokens: 0, cost_usd: 0.0, model: req.model.to_string(), incomplete_reason: None })
     }
-    async fn decide_noul(&self, _model: &str, _state: Value, _instructions: &str, _t: &str, _f: &str, _session_id: Option<&str>) -> Result<Option<(bool, f32)>> {
-        Ok(self.decisions.lock().unwrap().pop_front())
+    async fn decide_noul_batch(&self, _model: &str, _state: Value, questions: &[(&str, &str, &str, &str)], _session_id: Option<&str>) -> Result<Option<HashMap<String, f32>>> {
+        Ok(self.decisions.lock().unwrap().pop_front().map(|(_, p)| questions.iter().map(|(k, ..)| ((*k).to_string(), p)).collect()))
     }
 }
 

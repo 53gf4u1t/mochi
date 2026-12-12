@@ -35,11 +35,7 @@ pub struct PendingCliState {
 impl PendingCliState {
     pub fn path(cfg: &MochiConfig) -> PathBuf { cfg.conversation_dir.join("pending_state.json") }
     pub fn load(cfg: &MochiConfig) -> Self { fs::read_to_string(Self::path(cfg)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
-    pub fn save(&self, cfg: &MochiConfig) -> Result<()> {
-        let path = Self::path(cfg); if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, serde_json::to_string_pretty(self)?)?; fs::rename(&tmp, &path)?; Ok(())
-    }
+    pub fn save(&self, cfg: &MochiConfig) -> Result<()> { crate::fs_util::atomic_write(Self::path(cfg), serde_json::to_string_pretty(self)?) }
 }
 
 #[derive(Debug, Clone, Serialize)]

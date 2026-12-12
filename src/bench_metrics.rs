@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Instant};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Instant};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -213,13 +213,7 @@ impl BenchMetrics {
         }
     }
 
-    pub fn write_json(&self, path: &Path) -> Result<()> {
-        if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
-    }
+    pub fn write_json(&self, path: &Path) -> Result<()> { crate::fs_util::atomic_write(path, serde_json::to_string_pretty(self)?) }
 }
 
 #[cfg(unix)]

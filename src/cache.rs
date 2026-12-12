@@ -4,13 +4,11 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CACHE_DOMAIN: &[u8] = b"mochi-spec-cache";
 const IN_MEM_CAP: usize = 512;
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy)]
 pub struct CacheKeyInput<'a> {
@@ -128,14 +126,7 @@ impl SpecCache {
     }
 
     pub fn put(&self, entry: &CacheEntry) -> Result<()> {
-        fs::create_dir_all(&self.dir)?;
-        let target = self.path_for(&entry.key_hash);
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .dir
-            .join(format!("{}.tmp.{}.{}", entry.key_hash, std::process::id(), seq));
-        fs::write(&tmp, serde_json::to_string(entry)?)?;
-        fs::rename(&tmp, &target)?;
+        crate::fs_util::atomic_write(self.path_for(&entry.key_hash), serde_json::to_string(entry)?)?;
         self.insert_mem(&entry.key_hash, entry.clone());
         Ok(())
     }

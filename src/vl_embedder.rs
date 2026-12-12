@@ -1,7 +1,7 @@
 use crate::embedder::{Embedder, format_vl_query_instruction, l2_normalize};
+use crate::fs_util::shared_http;
 use crate::setup::find_in_path;
 use anyhow::{Context, Result, anyhow};
-use hf_hub::api::sync::ApiBuilder;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
@@ -147,32 +147,40 @@ impl Embedder for Qwen3VlEmbedder {
 
 pub fn ensure_vl_gguf_files(cache_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     fs::create_dir_all(cache_dir)?;
-    let api = ApiBuilder::new().with_cache_dir(cache_dir.to_path_buf()).with_progress(false).build()?;
-    let model = api.model(QWEN3_VL_GGUF_REPO.to_string()).get(QWEN3_VL_GGUF_FILE)
-        .with_context(|| format!("fetch {QWEN3_VL_GGUF_REPO}/{QWEN3_VL_GGUF_FILE}"))?;
-    let mmproj = api.model(QWEN3_VL_GGUF_REPO.to_string()).get(QWEN3_VL_MMPROJ_FILE)
-        .with_context(|| format!("fetch {QWEN3_VL_GGUF_REPO}/{QWEN3_VL_MMPROJ_FILE}"))?;
+    let model = download_hf_file(cache_dir, QWEN3_VL_GGUF_REPO, QWEN3_VL_GGUF_FILE)?;
+    let mmproj = download_hf_file(cache_dir, QWEN3_VL_GGUF_REPO, QWEN3_VL_MMPROJ_FILE)?;
     Ok((model, mmproj))
+}
+
+fn download_hf_file(cache_dir: &Path, repo: &str, file: &str) -> Result<PathBuf> {
+    let dest = cache_dir.join(file);
+    if dest.exists() && fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false) { return Ok(dest); }
+    let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+    let tmp = dest.with_extension(format!("part.{}", std::process::id()));
+    let fetch = async {
+        let mut req = shared_http().get(&url);
+        if let Ok(tok) = std::env::var("HF_TOKEN") && !tok.trim().is_empty() { req = req.bearer_auth(tok.trim()); }
+        let mut resp = req.send().await.with_context(|| format!("fetch {url}"))?.error_for_status()?;
+        let mut out = fs::File::create(&tmp)?;
+        while let Some(chunk) = resp.chunk().await? { out.write_all(&chunk)?; }
+        Ok::<(), anyhow::Error>(())
+    };
+    let res = match tokio::runtime::Handle::try_current() {
+        Ok(h) => tokio::task::block_in_place(|| h.block_on(fetch)),
+        Err(_) => tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(fetch),
+    };
+    if let Err(e) = res { let _ = fs::remove_file(&tmp); return Err(e); }
+    fs::rename(&tmp, &dest)?;
+    Ok(dest)
 }
 
 /// Builds llama.cpp native `/embedding` payload: plain string for text-only, or
 /// `{"content": {"prompt_string": "... (__media__) ...", "multimodal_data": [...]}}` when images are present.
 pub fn build_embedding_payload(text: &str, image_b64s: &[String]) -> Value {
-    if image_b64s.is_empty() {
-        return json!({ "content": text });
-    }
-    let markers: Vec<&str> = vec!["(__media__)"; image_b64s.len()];
-    let prompt_string = if text.trim().is_empty() {
-        markers.join(" ")
-    } else {
-        format!("{}\n{}", markers.join(" "), text)
-    };
-    json!({
-        "content": {
-            "prompt_string": prompt_string,
-            "multimodal_data": image_b64s,
-        }
-    })
+    if image_b64s.is_empty() { return json!({ "content": text }); }
+    let markers = vec!["(__media__)"; image_b64s.len()].join(" ");
+    let prompt_string = if text.trim().is_empty() { markers } else { format!("{markers}\n{text}") };
+    json!({ "content": { "prompt_string": prompt_string, "multimodal_data": image_b64s } })
 }
 
 /// Parses both llama.cpp `/embedding` response shapes (`[{"embedding": [[...]]}]`, `{"embedding": [...]}` or OpenAI `{"data": [{"embedding": [...]}]}`).

@@ -85,13 +85,7 @@ impl LivingLedger {
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
-        let json = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, json).with_context(|| format!("write temp ledger {}", tmp.display()))?;
-        fs::rename(&tmp, path).with_context(|| format!("commit ledger {}", path.display()))?;
-        Ok(())
+        crate::fs_util::atomic_write(path, serde_json::to_string_pretty(self)?)
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {

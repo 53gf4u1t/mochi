@@ -20,6 +20,7 @@ pub mod ext_router;
 pub mod ext_runtime;
 pub mod fast_path;
 pub mod freehand;
+pub mod fs_util;
 pub mod http_retry;
 pub mod ledger;
 pub mod llm;

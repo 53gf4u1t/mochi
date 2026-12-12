@@ -1,5 +1,5 @@
 use crate::{
-    banner::ASCII_LINES, clone_trainer::CloneTunePreset, config::{DeciderKind, UserSettings, mask_api_key},
+    banner::ASCII_LINES, clone_trainer::CloneTunePreset, config::{DeciderKind, UserSettings},
     setup::resources_dir, setup_wizard::{SetupWizardState, WizardStep}, theme::Theme, tui_modals::centered_rect,
 };
 use ratatui::{Frame, layout::{Constraint, Direction, Layout, Rect}, style::{Modifier, Style}, text::{Line, Span}, widgets::{Block, Borders, Clear, Paragraph, Wrap}};
@@ -107,11 +107,9 @@ fn render_step_panel(frame: &mut Frame<'_>, area: Rect, w: &SetupWizardState, t:
 
 fn build_provider_lines(w: &SetupWizardState, t: &Theme) -> Vec<Line<'static>> {
     let is_oc = w.provider == "opencode";
-    let loaded = UserSettings::load_from(&w.config_path).unwrap_or_default();
     let chain = w.provider_priority.iter().enumerate().map(|(i, p)| {
         let st = if w.is_provider_enabled(p) { "ON" } else { "OFF" };
-        let k = loaded.resolve_api_key_for(p).map(|k| mask_api_key(&k)).unwrap_or_else(|| "unset".into());
-        format!("{}. {} [{st}, {k}]", i + 1, UserSettings::provider_label_for(p))
+        format!("{}. {} [{st}, {}]", i + 1, UserSettings::provider_label_for(p), w.key_mask_for(p))
     }).collect::<Vec<_>>().join("  →  ");
     let ph = if is_oc { "(blank keeps current, or paste OpenCode Console API key)" } else { "(blank keeps current, or paste sk-or-v1-...)" };
     let masked_input = if w.api_key_input.is_empty() { Span::styled(ph, Style::default().fg(t.overlay0)) }
@@ -215,7 +213,7 @@ fn build_install_lines(w: &SetupWizardState, t: &Theme) -> Vec<Line<'static>> {
 }
 
 fn build_summary_lines(w: &SetupWizardState, t: &Theme) -> Vec<Line<'static>> {
-    let key = UserSettings::load_from(&w.config_path).ok().and_then(|s| s.resolve_api_key_for(&w.provider)).map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
+    let key = w.key_mask_for(&w.provider).to_string();
     let ready = if w.readiness.is_complete() { ("✓ Ready — all components verified", t.green) } else { ("● Partial — some local items skipped", t.yellow) };
     vec![
         Line::from(Span::styled(ready.0, Style::default().fg(ready.1).add_modifier(Modifier::BOLD))),

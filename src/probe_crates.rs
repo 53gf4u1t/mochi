@@ -205,14 +205,7 @@ fn load_usage(pool_dir: &Path) -> UsageRegistry {
 }
 
 fn save_usage(pool_dir: &Path, reg: &UsageRegistry) -> Result<()> {
-    fs::write(pool_dir.join("usage.json"), serde_json::to_string_pretty(reg)?)?;
-    Ok(())
+    crate::fs_util::atomic_write(pool_dir.join("usage.json"), serde_json::to_string_pretty(reg)?)
 }
 
-fn dir_size_bytes(dir: &Path) -> u64 {
-    let Ok(rd) = fs::read_dir(dir) else { return 0; };
-    rd.flatten().map(|e| {
-        let p = e.path();
-        if p.is_dir() { dir_size_bytes(&p) } else { fs::metadata(&p).map(|m| m.len()).unwrap_or(0) }
-    }).sum()
-}
+use crate::fs_util::dir_size_bytes;

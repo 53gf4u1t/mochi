@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) static SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -82,12 +82,7 @@ pub fn project_id_for_root(root: &Path) -> (String, String, PathBuf) {
 }
 
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()> {
-    if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
-    let seq = SEQ_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, serde_json::to_string_pretty(val)?)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::fs_util::atomic_write(path, serde_json::to_string_pretty(val)?)
 }
 
 impl SessionStore {

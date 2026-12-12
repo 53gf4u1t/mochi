@@ -36,13 +36,7 @@ pub fn read_fresh_catalog(path: &std::path::Path, ttl: Duration) -> Option<HashM
 
 pub fn write_catalog_atomic(path: &std::path::Path, map: &HashMap<String, ModelCaps>) {
     if map.is_empty() { return; }
-    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    if let Ok(bytes) = serde_json::to_vec(map)
-        && fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = fs::rename(&tmp, path);
-    }
+    if let Ok(bytes) = serde_json::to_vec(map) { let _ = crate::fs_util::atomic_write(path, bytes); }
 }
 
 async fn fetch_raw_models(http: &Client, endpoint: &str) -> anyhow::Result<Vec<ProviderModelInfo>> {
@@ -132,7 +126,7 @@ pub fn builtin_model_catalog_for(provider: &str) -> Vec<ModelOption> {
 pub async fn fetch_provider_catalog(provider: &str) -> anyhow::Result<Vec<ModelOption>> {
     use crate::config::{DEFAULT_DECIDER_MODEL, DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENROUTER_MODELS_URL};
     let url = if provider == "opencode" { DEFAULT_OPENCODE_MODELS_URL } else { DEFAULT_OPENROUTER_MODELS_URL };
-    let models = fetch_raw_models(&Client::new(), url).await?;
+    let models = fetch_raw_models(crate::fs_util::shared_http(), url).await?;
     let mut out = if provider == "opencode" { Vec::new() } else { vec![ModelOption { id: DEFAULT_DECIDER_MODEL.into(), context_label: "S1".into(), free: true, tag: "Decision API".into() }] };
     for m in models {
         let ctx = m.context_len();

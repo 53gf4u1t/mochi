@@ -83,13 +83,7 @@ impl CloneTuneConfig {
     pub fn live_config_path(data_dir: &Path) -> PathBuf { data_dir.join("clone_tune.json") }
     pub fn adapter_output_dir(data_dir: &Path) -> PathBuf { clone_runtime_dir(data_dir).join("adapter") }
 
-    pub fn save_live_config(&self, path: &Path) -> Result<()> {
-        if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
-    }
+    pub fn save_live_config(&self, path: &Path) -> Result<()> { crate::fs_util::atomic_write(path, serde_json::to_string_pretty(self)?) }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

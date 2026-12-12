@@ -104,15 +104,12 @@ impl WebFetcher {
 pub fn extract_readable_markdown(html: &str, url: &str) -> (String, String) {
     let cfg = ReadabilityCfg { text_mode: TextMode::Markdown, ..Default::default() };
     if let Ok(mut rd) = Readability::new(html, Some(url), Some(cfg)) && let Ok(art) = rd.parse() {
-        let md = if art.text_content.trim().len() >= 120 {
-            art.text_content.to_string()
-        } else {
-            html2text::from_read(art.content.as_ref().as_bytes(), 100).unwrap_or_else(|_| art.text_content.to_string())
-        };
+        let md = if art.text_content.trim().len() >= 120 { art.text_content.to_string() }
+            else { let stripped = crate::fs_util::strip_html_fallback(art.content.as_ref()); if stripped.trim().is_empty() { art.text_content.to_string() } else { stripped } };
         let compact = collapse_blank_lines(&md);
         if !compact.is_empty() { return (art.title.trim().to_string(), compact); }
     }
-    let fallback = html2text::from_read(html.as_bytes(), 100).unwrap_or_default();
+    let fallback = crate::fs_util::strip_html_fallback(html);
     (String::new(), collapse_blank_lines(&fallback))
 }
 

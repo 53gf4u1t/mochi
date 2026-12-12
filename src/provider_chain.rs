@@ -123,20 +123,4 @@ impl LlmClient for ProviderChainClient {
         }
         Err(anyhow!("All configured decision providers failed ({}): {}", self.provider_names().join(" -> "), errs.join(" | ")))
     }
-
-    async fn decide_noul(
-        &self, model: &str, state: Value, instructions: &str, true_crit: &str, false_crit: &str, session_id: Option<&str>,
-    ) -> Result<Option<(bool, f32)>> {
-        if self.entries.is_empty() { return Err(anyhow!("No enabled LLM providers have an API key configured.")); }
-        let mut errs = Vec::new();
-        for (prov, client) in &self.entries {
-            let mapped = map_model_for_provider(model, prov);
-            match client.decide_noul(&mapped, state.clone(), instructions, true_crit, false_crit, session_id).await {
-                Ok(Some(v)) => return Ok(Some(v)),
-                Ok(None) => errs.push(format!("{prov} ({mapped}): decisions unsupported")),
-                Err(e) => errs.push(format!("{prov} ({mapped}): {e}")),
-            }
-        }
-        Err(anyhow!("All configured decision providers failed ({}): {}", self.provider_names().join(" -> "), errs.join(" | ")))
-    }
 }

@@ -226,13 +226,4 @@ fn newest_mtime_secs(dir: &Path) -> u64 {
     best
 }
 
-fn dir_size_bytes(dir: &Path) -> u64 {
-    let mut total = 0u64;
-    if let Ok(entries) = fs::read_dir(dir) {
-        for ent in entries.flatten() {
-            let p = ent.path();
-            total += if p.is_dir() { dir_size_bytes(&p) } else { fs::metadata(&p).map(|m| m.len()).unwrap_or(0) };
-        }
-    }
-    total
-}
+use crate::fs_util::dir_size_bytes;

@@ -107,7 +107,7 @@ pub struct RustXngClient {
 
 impl RustXngClient {
     pub fn new(data_dir: PathBuf, port: u16, external_url: Option<String>) -> Self {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(6)).user_agent("mochi-harness/0.1").build().unwrap_or_default();
+        let http = crate::fs_util::shared_http().clone();
         let exa_api_key = UserSettings::load_from(UserSettings::config_file_path()).ok().and_then(|s| s.resolve_exa_api_key());
         Self {
             data_dir, port, external_url: external_url.filter(|u| !u.trim().is_empty()), exa_api_key, exa_url: EXA_SEARCH_URL.into(), http,

@@ -33,6 +33,7 @@ pub enum WizardAction { None, StartBootstrap, Close, FetchCatalog }
 #[derive(Debug, Clone)]
 pub struct SetupWizardState {
     pub active: bool, pub step: WizardStep, pub provider: String, pub provider_priority: Vec<String>, pub disabled_providers: Vec<String>,
+    pub opencode_key_mask: String, pub openrouter_key_mask: String,
     pub api_key_input: String, pub status_msg: String, pub config_path: PathBuf, pub data_dir: PathBuf,
     pub orchestrator_model: String, pub specifier_model: String, pub executor_model: String,
     pub decider_model: String, pub decider_kind: DeciderKind, pub research_model: String,
@@ -46,8 +47,10 @@ impl SetupWizardState {
     pub fn from_settings(s: &UserSettings, config_path: PathBuf, data_dir: PathBuf, active: bool) -> Self {
         let readiness = check_readiness(&config_path, &data_dir, s);
         let status_msg = if readiness.is_complete() { "All mandatory components ready.".into() } else { format!("Missing: {}", readiness.missing_items().join(", ")) };
+        let mask_for = |p: &str| s.resolve_api_key_for(p).map(|k| mask_api_key(&k)).unwrap_or_else(|| "unset".into());
         Self {
             active, step: WizardStep::ProviderKey, provider: s.provider.clone(), provider_priority: s.normalized_priority(), disabled_providers: s.disabled_providers.clone(),
+            opencode_key_mask: mask_for("opencode"), openrouter_key_mask: mask_for("openrouter"),
             api_key_input: String::new(), status_msg, config_path, data_dir,
             orchestrator_model: s.orchestrator_model.clone(), specifier_model: s.specifier_model.clone(),
             executor_model: s.executor_model.clone(), decider_model: s.decider_model.clone(), decider_kind: s.decider_kind, research_model: s.research_model.clone(),
@@ -56,6 +59,8 @@ impl SetupWizardState {
             readiness, bootstrapping: false, bootstrap_log: Vec::new(), spinner_tick: 0,
         }
     }
+
+    pub fn key_mask_for(&self, p: &str) -> &str { if p == "opencode" { &self.opencode_key_mask } else { &self.openrouter_key_mask } }
 
     pub fn is_provider_enabled(&self, p: &str) -> bool { !self.disabled_providers.iter().any(|d| d == p) }
 
@@ -115,6 +120,8 @@ impl SetupWizardState {
         s.executor_model = self.executor_model.clone(); s.decider_model = self.decider_model.clone();
         s.decider_kind = self.decider_kind; s.research_model = self.research_model.clone(); s.clone_tune.apply_preset(self.clone_preset);
         s.save_to(&self.config_path)?;
+        self.opencode_key_mask = s.resolve_api_key_for("opencode").map(|k| mask_api_key(&k)).unwrap_or_else(|| "unset".into());
+        self.openrouter_key_mask = s.resolve_api_key_for("openrouter").map(|k| mask_api_key(&k)).unwrap_or_else(|| "unset".into());
         self.readiness = check_readiness(&self.config_path, &self.data_dir, &s);
         Ok(s)
     }

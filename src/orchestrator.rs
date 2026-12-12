@@ -72,11 +72,9 @@ impl Orchestrator {
     pub fn ask_call_index(&self) -> usize { self.ask_call_index }
     fn session_id(&self) -> String { self.config.session_id("orchestrator", "main") }
     pub fn save_history(&self) -> Result<()> {
-        let path = self.config.orchestrator_transcript_path();
-        if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
         let mut buf = String::new();
         for item in &self.history { buf.push_str(&serde_json::to_string(item)?); buf.push('\n'); }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id())); fs::write(&tmp, buf)?; fs::rename(&tmp, &path)?; Ok(())
+        crate::fs_util::atomic_write(self.config.orchestrator_transcript_path(), buf)
     }
 
     /// Form 2 (User Request / Addition, including Turn #0): records the user's request with a short

@@ -41,14 +41,7 @@ impl EmbedderManifest {
     pub fn load(mdir: &Path) -> Option<Self> {
         fs::read_to_string(Self::path(mdir)).ok().and_then(|s| serde_json::from_str(&s).ok())
     }
-    pub fn save(&self, mdir: &Path) -> Result<()> {
-        fs::create_dir_all(mdir)?;
-        let p = Self::path(mdir);
-        let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        fs::rename(&tmp, &p)?;
-        Ok(())
-    }
+    pub fn save(&self, mdir: &Path) -> Result<()> { crate::fs_util::atomic_write(Self::path(mdir), serde_json::to_string_pretty(self)?) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

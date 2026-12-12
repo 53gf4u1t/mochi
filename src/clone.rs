@@ -28,7 +28,7 @@ pub struct OptiqCloneClient { http: Client, endpoint: String, model: String, ada
 
 impl OptiqCloneClient {
     pub fn new(endpoint: impl Into<String>, model: impl Into<String>, adapter: Option<String>) -> Self {
-        Self { http: Client::new(), endpoint: endpoint.into(), model: model.into(), adapter }
+        Self { http: crate::fs_util::shared_http().clone(), endpoint: endpoint.into(), model: model.into(), adapter }
     }
 }
 

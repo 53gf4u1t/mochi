@@ -73,18 +73,36 @@ impl Transcript {
     pub fn input_items(&self) -> &[ResponseItem] { if self.items.len() > 1 { &self.items[1..] } else { &[] } }
     pub fn pending_marked_count(&self) -> usize { self.marked_prunable.len() }
 
-    pub fn push(&mut self, item: ResponseItem) -> Result<()> { self.items.push(item); self.flush_to_disk() }
-    pub fn extend(&mut self, items: impl IntoIterator<Item = ResponseItem>) -> Result<()> { self.items.extend(items); self.flush_to_disk() }
+    pub fn push(&mut self, item: ResponseItem) -> Result<()> {
+        self.append_items(std::slice::from_ref(&item))?;
+        self.items.push(item);
+        Ok(())
+    }
+    pub fn extend(&mut self, items: impl IntoIterator<Item = ResponseItem>) -> Result<()> {
+        let start = self.items.len();
+        self.items.extend(items);
+        self.append_items(&self.items[start..])
+    }
+
+    fn append_items(&self, slice: &[ResponseItem]) -> Result<()> {
+        let Some(path) = &self.path else { return Ok(()); };
+        if slice.is_empty() { return Ok(()); }
+        if !path.exists() {
+            let mut buf = String::new();
+            for item in &self.items { buf.push_str(&serde_json::to_string(item)?); buf.push('\n'); }
+            return crate::fs_util::atomic_write(path, buf);
+        }
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
+        for item in slice { writeln!(f, "{}", serde_json::to_string(item)?)?; }
+        Ok(())
+    }
 
     pub fn flush_to_disk(&mut self) -> Result<()> {
         let Some(path) = &self.path else { return Ok(()); };
-        if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
         let mut buf = String::new();
         for item in &self.items { buf.push_str(&serde_json::to_string(item)?); buf.push('\n'); }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, buf.as_bytes())?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        crate::fs_util::atomic_write(path, buf)
     }
 
     /// Records model-selected `call_id`s as prunable WITHOUT touching `self.items` (KV cache stays 100% warm).

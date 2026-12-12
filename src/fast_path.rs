@@ -5,11 +5,11 @@ use crate::{
     probe_runner::ProbeRunner, prompts::extract_json_value, rust_probe::discover_probes_in_dir,
     sandbox::{PermissionApprover, SandboxPolicy}, session::sanitize_slug,
     shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, run_bash_sandboxed}, tools::bash_tool,
-    worktree::{is_git_workspace, run_git, stage_and_commit_if_dirty},
+    worktree::{WorktreeGuard, is_git_workspace, resolve_repo_root, run_git, stage_and_commit_if_dirty},
 };
 use anyhow::{Context, Result, anyhow};
 use serde_json::json;
-use std::{collections::{BTreeMap, HashSet}, fs, path::{Path, PathBuf}, process::Command, sync::{Arc, atomic::{AtomicU64, Ordering}}};
+use std::{collections::{BTreeMap, HashSet}, fs, path::PathBuf, process::Command, sync::{Arc, atomic::{AtomicU64, Ordering}}};
 
 static FAST_WT_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_FAST_EXEC_STEPS: usize = 20;
@@ -26,15 +26,12 @@ pub struct FastPathSession {
     base_config: MochiConfig,
     llm: Arc<dyn LlmClient>,
     approver: Option<Arc<dyn PermissionApprover>>,
-    repo_root: PathBuf,
-    wt_path: PathBuf,
+    guard: WorktreeGuard,
     work_dir: PathBuf,
-    branch: String,
     before: BTreeMap<String, ProbeRunSnapshot>,
     updated_probes: HashSet<String>,
     exec_hist: Vec<ResponseItem>,
     last_exec_summary: String,
-    cleaned: bool,
 }
 
 impl FastPathSession {
@@ -45,13 +42,10 @@ impl FastPathSession {
         if existing.is_empty() {
             return Err(anyhow!("Fast path is forbidden when no Probes exist yet; use `commit_probe_plan` first."));
         }
-        let git_top = run_git(&base_config.workspace_dir, &["rev-parse", "--show-toplevel"]).map(|s| PathBuf::from(s.trim())).unwrap_or_else(|_| base_config.workspace_dir.clone());
-        let repo_root = fs::canonicalize(&git_top).unwrap_or(git_top);
+        let (repo_root, rel_subdir) = resolve_repo_root(&base_config.workspace_dir);
         if !is_git_workspace(&repo_root) {
             return Err(anyhow!("Fast path requires a git repository with a valid HEAD commit for branch isolation; use `commit_probe_plan` instead."));
         }
-        let ws_canon = fs::canonicalize(&base_config.workspace_dir).unwrap_or_else(|_| base_config.workspace_dir.clone());
-        let rel_subdir = ws_canon.strip_prefix(&repo_root).unwrap_or(Path::new("")).to_path_buf();
 
         // Populate BEFORE baseline from LivingLedger; run only Probes with no recorded result yet.
         let prev_ledger = LivingLedger::load(base_config.ledger_path()).unwrap_or_default();
@@ -74,10 +68,11 @@ impl FastPathSession {
         let wt_path = base_config.worktrees_dir().join(format!("fast-{}-{seq}", std::process::id()));
         run_git(&repo_root, &["worktree", "add", "-b", &branch, &wt_path.to_string_lossy(), "HEAD"])?;
         let work_dir = if rel_subdir.as_os_str().is_empty() { wt_path.clone() } else { wt_path.join(&rel_subdir) };
+        let guard = WorktreeGuard::new(repo_root, wt_path, Some(branch));
 
         let mut sess = Self {
-            base_config, llm, approver, repo_root, wt_path, work_dir, branch, before,
-            updated_probes: HashSet::new(), exec_hist: Vec::new(), last_exec_summary: String::new(), cleaned: false,
+            base_config, llm, approver, guard, work_dir, before,
+            updated_probes: HashSet::new(), exec_hist: Vec::new(), last_exec_summary: String::new(),
         };
         sess.run_executor_pass(&format!("Apply this small, localized change in `{}` and call `done(summary)`:\n{instructions}", sess.work_dir.display())).await?;
         let outcome = sess.verify_suite().await?;
@@ -162,28 +157,20 @@ impl FastPathSession {
     }
 
     fn merge_and_finalize(&mut self, after_reports: &[ProbeReport]) -> Result<()> {
-        stage_and_commit_if_dirty(&self.wt_path, &format!("mochi: fast-path {}", self.last_exec_summary.chars().take(60).collect::<String>()))?;
-        let out = Command::new("git").arg("-C").arg(&self.repo_root)
-            .args(["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "merge", "--no-ff", "--no-edit", &self.branch])
+        let br = self.guard.branch.as_deref().unwrap_or("");
+        stage_and_commit_if_dirty(&self.guard.path, &format!("mochi: fast-path {}", self.last_exec_summary.chars().take(60).collect::<String>()))?;
+        let out = Command::new("git").arg("-C").arg(&self.guard.repo_root)
+            .args(["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "merge", "--no-ff", "--no-edit", br])
             .output().context("git merge fast-path branch")?;
         if !out.status.success() {
-            let _ = run_git(&self.repo_root, &["merge", "--abort"]);
-            return Err(anyhow!("Fast-path branch `{}` had a git merge conflict: {}", self.branch, String::from_utf8_lossy(&out.stderr).trim()));
+            let _ = run_git(&self.guard.repo_root, &["merge", "--abort"]);
+            return Err(anyhow!("Fast-path branch `{br}` had a git merge conflict: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
         let _ = LivingLedger::record_reports_to_file(&self.base_config.ledger_path(), &self.base_config.probes_dir(), after_reports);
-        self.cleanup_worktree();
+        self.guard.remove_now();
         Ok(())
     }
-
-    fn cleanup_worktree(&mut self) {
-        if self.cleaned { return; }
-        self.cleaned = true;
-        let _ = Command::new("git").arg("-C").arg(&self.repo_root).args(["worktree", "remove", "--force"]).arg(&self.wt_path).output();
-        let _ = Command::new("git").arg("-C").arg(&self.repo_root).args(["worktree", "prune"]).output();
-        let _ = Command::new("git").arg("-C").arg(&self.repo_root).args(["branch", "-D", &self.branch]).output();
-    }
 }
-impl Drop for FastPathSession { fn drop(&mut self) { self.cleanup_worktree(); } }
 
 pub fn direct_executor_tools() -> Vec<ToolDefinition> {
     vec![

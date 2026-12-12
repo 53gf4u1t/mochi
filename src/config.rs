@@ -1,9 +1,8 @@
+use crate::fs_util::{atomic_write, atomic_write_private};
 use crate::session::{ConversationMeta, ProjectMeta, SessionStore, canonicalize_abs, sanitize_slug};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::{Path, PathBuf};
-use thiserror::Error;
+use std::{fmt, fs, path::{Path, PathBuf}};
 
 pub const DEFAULT_ORCHESTRATOR_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
 pub const DEFAULT_SPECIFIER_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
@@ -26,7 +25,9 @@ pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/responses
 pub const DEFAULT_OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/decisions"; pub const DEFAULT_OPENCODE_DECISIONS_URL: &str = "https://opencode.ai/inference/systemone/v1/systemone";
 pub const DEFAULT_OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models"; pub const DEFAULT_OPENCODE_MODELS_URL: &str = "https://opencode.ai/inference/v1/models";
 pub const PERSONA_WRITING_GUIDE: &str = "How to write PERSONA.md (things hard to infer from Q&A):\n- Communication style: verbosity, directness, zero code jargon in high-level UX\n- Decision protocol: always show concrete trade-offs and catches instead of free lunches\n- Visual & UX taste: minimalism, motion, layout density, reference apps liked/disliked\n- Architecture & performance priorities: speed, low memory, implementation control";
-#[derive(Debug, Error)] pub enum ConfigError { #[error("Invalid configuration value: {0}")] Invalid(String) }
+#[derive(Debug)] pub enum ConfigError { Invalid(String) }
+impl fmt::Display for ConfigError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self { Self::Invalid(m) => write!(f, "Invalid configuration value: {m}") } } }
+impl std::error::Error for ConfigError {}
 pub fn validate_model_id(model: &str) -> Result<(), ConfigError> {
     if model.trim().is_empty() || model.trim().chars().any(char::is_whitespace) { return Err(ConfigError::Invalid(format!("invalid model ID '{model}' (must be non-empty without whitespace)"))); } Ok(())
 }
@@ -130,12 +131,7 @@ impl UserSettings {
         let s: Self = serde_json::from_str(&fs::read_to_string(path).with_context(|| format!("read user config {}", path.display()))?).context("parse user config JSON")?;
         s.validate()?; Ok(s)
     }
-    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<()> {
-        self.validate()?; let path = path.as_ref(); if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id())); fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?; }
-        fs::rename(&tmp, path)?; Ok(())
-    }
+    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<()> { self.validate()?; atomic_write_private(path, serde_json::to_string_pretty(self)?) }
     pub fn resolve_api_key_for(&self, provider: &str) -> Option<String> {
         let (stored, env) = if provider == "opencode" { (self.opencode_api_key.as_deref(), "OPENCODE_API_KEY") } else { (self.openrouter_api_key.as_deref(), "OPENROUTER_API_KEY") };
         stored.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| std::env::var(env).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
@@ -241,7 +237,4 @@ impl MochiConfig {
 }
 
 pub fn load_persona(path: impl AsRef<Path>) -> String { fs::read_to_string(path).unwrap_or_default() }
-pub fn save_persona(path: impl AsRef<Path>, content: &str) -> Result<()> {
-    let p = path.as_ref(); if let Some(par) = p.parent() { fs::create_dir_all(par)?; }
-    let tmp = p.with_extension(format!("tmp.{}", std::process::id())); fs::write(&tmp, content)?; fs::rename(&tmp, p)?; Ok(())
-}
+pub fn save_persona(path: impl AsRef<Path>, content: &str) -> Result<()> { atomic_write(path, content) }

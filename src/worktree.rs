@@ -23,34 +23,37 @@ pub struct ProbeWorktreeResult {
     pub merge_conflict: Option<String>,
 }
 
-struct WorktreeGuard {
-    repo_root: PathBuf,
-    path: PathBuf,
-    branch: String,
-    keep_branch: bool,
+pub(crate) struct WorktreeGuard {
+    pub(crate) repo_root: PathBuf,
+    pub(crate) path: PathBuf,
+    pub(crate) branch: Option<String>,
+    pub(crate) keep_branch: bool,
+    cleaned: bool,
 }
 
-impl Drop for WorktreeGuard {
-    fn drop(&mut self) {
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&self.repo_root)
-            .args(["worktree", "remove", "--force"])
-            .arg(&self.path)
-            .output();
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&self.repo_root)
-            .args(["worktree", "prune"])
-            .output();
-        if !self.keep_branch {
-            let _ = Command::new("git")
-                .arg("-C")
-                .arg(&self.repo_root)
-                .args(["branch", "-D", &self.branch])
-                .output();
+impl WorktreeGuard {
+    pub(crate) fn new(repo_root: PathBuf, path: PathBuf, branch: Option<String>) -> Self {
+        Self { repo_root, path, branch, keep_branch: false, cleaned: false }
+    }
+    pub(crate) fn remove_now(&mut self) {
+        if self.cleaned { return; }
+        self.cleaned = true;
+        let _ = Command::new("git").arg("-C").arg(&self.repo_root).args(["worktree", "remove", "--force"]).arg(&self.path).output();
+        let _ = Command::new("git").arg("-C").arg(&self.repo_root).args(["worktree", "prune"]).output();
+        if !self.keep_branch && let Some(br) = &self.branch {
+            let _ = Command::new("git").arg("-C").arg(&self.repo_root).args(["branch", "-D", br]).output();
         }
     }
+}
+
+impl Drop for WorktreeGuard { fn drop(&mut self) { self.remove_now(); } }
+
+pub(crate) fn resolve_repo_root(workspace: &Path) -> (PathBuf, PathBuf) {
+    let git_top = run_git(workspace, &["rev-parse", "--show-toplevel"]).map(|s| PathBuf::from(s.trim())).unwrap_or_else(|_| workspace.to_path_buf());
+    let repo_root = fs::canonicalize(&git_top).unwrap_or(git_top);
+    let ws_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let rel = ws_canon.strip_prefix(&repo_root).unwrap_or(Path::new("")).to_path_buf();
+    (repo_root, rel)
 }
 
 pub fn is_git_workspace(workspace: &Path) -> bool {
@@ -112,12 +115,7 @@ pub async fn run_probes_in_parallel_worktrees_with_hub(
     goal: &str, max_parallel: usize, approver: Option<Arc<dyn PermissionApprover>>,
     existing_hub: Option<Arc<ProbeHub>>,
 ) -> Result<Vec<ProbeWorktreeResult>> {
-    let git_top = run_git(&base_config.workspace_dir, &["rev-parse", "--show-toplevel"])
-        .map(|s| PathBuf::from(s.trim()))
-        .unwrap_or_else(|_| base_config.workspace_dir.clone());
-    let repo_root = fs::canonicalize(&git_top).unwrap_or(git_top);
-    let ws_canon = fs::canonicalize(&base_config.workspace_dir).unwrap_or_else(|_| base_config.workspace_dir.clone());
-    let rel_subdir = ws_canon.strip_prefix(&repo_root).unwrap_or(Path::new("")).to_path_buf();
+    let (repo_root, rel_subdir) = resolve_repo_root(&base_config.workspace_dir);
     if !is_git_workspace(&repo_root) {
         return Err(anyhow!("{} is not a git repository with a valid HEAD commit", repo_root.display()));
     }
@@ -144,7 +142,7 @@ pub async fn run_probes_in_parallel_worktrees_with_hub(
         } else {
             run_git(&repo_root, &["worktree", "add", "-b", &branch, &wt_str, "HEAD"])?;
         }
-        let guard = WorktreeGuard { repo_root: repo_root.clone(), path: wt_path.clone(), branch, keep_branch: false };
+        let guard = WorktreeGuard::new(repo_root.clone(), wt_path.clone(), Some(branch));
 
         let mut wt_cfg = base_config.clone();
         wt_cfg.workspace_dir = if rel_subdir.as_os_str().is_empty() { wt_path.clone() } else { wt_path.join(&rel_subdir) };
@@ -197,24 +195,25 @@ pub async fn run_probes_in_parallel_worktrees_with_hub(
     let mut results = Vec::with_capacity(completed.len());
     for (_idx, mut guard, probe, outcome) in completed {
         let (mut merged, mut merge_conflict) = (false, None);
+        let br = guard.branch.as_deref().unwrap_or("");
         match &outcome {
             ExecutorOutcome::Done { .. } => {
                 let merge_out = Command::new("git")
                     .arg("-C").arg(&repo_root)
-                    .args(["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "merge", "--no-ff", "--no-edit", &guard.branch])
+                    .args(["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "merge", "--no-ff", "--no-edit", br])
                     .output()?;
                 if merge_out.status.success() { merged = true; } else {
                     let _ = run_git(&repo_root, &["merge", "--abort"]);
                     guard.keep_branch = true;
                     let detail = format!("{}\n{}", String::from_utf8_lossy(&merge_out.stdout), String::from_utf8_lossy(&merge_out.stderr)).trim().to_string();
-                    merge_conflict = Some(format!("branch '{}' preserved; {detail}", guard.branch));
+                    merge_conflict = Some(format!("branch '{br}' preserved; {detail}"));
                 }
             }
             // Preserve paused worktree branch so Executor resumes without losing partial edits after user replies!
             ExecutorOutcome::EscalatedToUser { .. } => { guard.keep_branch = true; }
             ExecutorOutcome::MaxTurnsReached { .. } => {}
         }
-        results.push(ProbeWorktreeResult { probe_name: probe.name, branch: guard.branch.clone(), outcome, merged, merge_conflict });
+        results.push(ProbeWorktreeResult { probe_name: probe.name, branch: br.to_string(), outcome, merged, merge_conflict });
     }
     if let Some(hub) = &probe_hub {
         for s in &mut all_specs { if let Some(latest) = hub.latest_spec(&s.name) { *s = latest; } }
