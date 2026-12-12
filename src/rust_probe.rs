@@ -1,5 +1,6 @@
 use crate::ledger::probe_header_stake;
 use crate::probe::{DEFAULT_STAKE, ProbeSpec};
+use crate::probe_crates::{compile_probe_with_deps, parse_probe_deps};
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use std::fs;
@@ -11,6 +12,10 @@ use tokio::process::Command;
 
 pub fn compile_rust_probe(rs_path: &Path, cache_bin_dir: &Path) -> Result<(PathBuf, String)> {
     let bytes = fs::read(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
+    let deps = parse_probe_deps(&String::from_utf8_lossy(&bytes))?;
+    if !deps.is_empty() {
+        return compile_probe_with_deps(rs_path, cache_bin_dir, &deps);
+    }
     let source_hash = blake3::hash(&bytes).to_hex().to_string();
     let short_hash = &source_hash[..12];
     let stem = rs_path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");

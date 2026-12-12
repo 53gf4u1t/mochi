@@ -63,7 +63,7 @@ pub struct UserSettings {
     #[serde(default = "d_dim")] pub embed_dim: usize, #[serde(default = "d_conf")] pub confidence_threshold: f32,
     #[serde(default = "d_cb")] pub circuit_breaker_threshold: usize, #[serde(default = "d_ctx_ratio")] pub context_budget_ratio: f32,
     #[serde(default)] pub context_limit_override: Option<usize>,
-    #[serde(default = "d_turns")] pub max_specifier_turns: usize, #[serde(default = "d_turns")] pub max_executor_turns: usize,
+    #[serde(default = "d_turns")] pub max_specifier_turns: usize, #[serde(default = "d_turns")] pub max_executor_turns: usize, #[serde(default = "d_harden")] pub max_hardening_rounds: usize,
     #[serde(default)] pub clone_tune: crate::clone_trainer::CloneTuneConfig,
 }
 fn d_prov() -> String { "openrouter".into() } fn d_orch() -> String { DEFAULT_ORCHESTRATOR_MODEL.into() }
@@ -71,7 +71,7 @@ fn d_spec() -> String { DEFAULT_SPECIFIER_MODEL.into() } fn d_exec() -> String {
 fn d_decider() -> String { DEFAULT_DECIDER_MODEL.into() } fn d_research() -> String { DEFAULT_RESEARCH_MODEL.into() }
 fn d_ws_port() -> u16 { DEFAULT_WEB_SEARCH_PORT } fn d_clone_model() -> String { DEFAULT_CLONE_MODEL.into() }
 fn d_clone_url() -> String { DEFAULT_CLONE_URL.into() } fn d_dim() -> usize { 256 } fn d_conf() -> f32 { DEFAULT_CONFIDENCE_THRESHOLD }
-fn d_cb() -> usize { 5 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize { 512 }
+fn d_cb() -> usize { 5 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize { 512 } fn d_harden() -> usize { 6 }
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
@@ -80,7 +80,7 @@ impl Default for UserSettings {
             web_search_port: d_ws_port(), web_search_url: None, clone_model: d_clone_model(), clone_adapter: None,
             clone_url: d_clone_url(), embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
             context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
-            max_specifier_turns: d_turns(), max_executor_turns: d_turns(), clone_tune: Default::default(),
+            max_specifier_turns: d_turns(), max_executor_turns: d_turns(), max_hardening_rounds: d_harden(), clone_tune: Default::default(),
         }
     }
 }
@@ -155,7 +155,7 @@ pub struct MochiConfig {
     pub openrouter_url: String, pub clone_url: String,
     pub confidence_threshold: f32, pub circuit_breaker_threshold: usize,
     pub context_budget_ratio: f32, pub context_limit_override: Option<usize>,
-    pub max_timeout_sec: u64, pub max_specifier_turns: usize, pub max_executor_turns: usize, pub persona_path: PathBuf,
+    pub max_timeout_sec: u64, pub max_specifier_turns: usize, pub max_executor_turns: usize, pub max_hardening_rounds: usize, pub persona_path: PathBuf,
 }
 
 impl MochiConfig {
@@ -176,7 +176,7 @@ impl MochiConfig {
             clone_model: d_clone_model(), clone_adapter: None, openrouter_url: DEFAULT_OPENROUTER_URL.into(), clone_url: d_clone_url(),
             confidence_threshold: DEFAULT_CONFIDENCE_THRESHOLD, circuit_breaker_threshold: d_cb(),
             context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
-            max_timeout_sec: 300, max_specifier_turns: d_turns(), max_executor_turns: d_turns(),
+            max_timeout_sec: 300, max_specifier_turns: d_turns(), max_executor_turns: d_turns(), max_hardening_rounds: d_harden(),
         }
     }
 
@@ -188,7 +188,7 @@ impl MochiConfig {
         self.clone_url = settings.clone_url.clone(); self.confidence_threshold = settings.confidence_threshold;
         self.circuit_breaker_threshold = settings.circuit_breaker_threshold; self.context_budget_ratio = settings.context_budget_ratio;
         self.context_limit_override = settings.context_limit_override;
-        self.max_specifier_turns = settings.max_specifier_turns; self.max_executor_turns = settings.max_executor_turns;
+        self.max_specifier_turns = settings.max_specifier_turns; self.max_executor_turns = settings.max_executor_turns; self.max_hardening_rounds = settings.max_hardening_rounds;
         self
     }
 

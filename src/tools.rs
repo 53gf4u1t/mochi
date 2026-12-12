@@ -161,3 +161,53 @@ pub fn executor_tools() -> Vec<ToolDefinition> {
     t.extend(parent_web_research_tools());
     t
 }
+
+pub fn exploiter_tools() -> Vec<ToolDefinition> {
+    vec![
+        bash_tool(),
+        ToolDefinition::function(
+            "report_exploit",
+            "Submit a concrete, intentionally WRONG Adapter output JSON that you believe STILL passes the Probe's `--check <request_id>` (Mochi verifies it mechanically before forwarding to Hardener).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "request_id": { "type": "string", "description": "Probe request id to exploit." },
+                    "why_wrong": { "type": "string", "description": "Concise explanation of why this output violates the Probe's @summary/@rationale/spec_code." },
+                    "exploit_output_json": { "type": "string", "description": "Raw JSON string of the wrong Adapter output to pipe into `<probe_bin> --check <request_id>`." }
+                },
+                "required": ["request_id", "why_wrong", "exploit_output_json"],
+                "additionalProperties": false
+            }),
+        ),
+        ToolDefinition::function(
+            "finalize_probe",
+            "Request to finalize and lock this Probe ONLY after you tried concrete attacks and can no longer break it easily. Reviewed by the Decision Model.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string", "description": "Concise summary (<=2000 chars) of concrete attacks you tried, why each failed, and why the Probe now holds." }
+                },
+                "required": ["summary"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+pub fn hardener_tools() -> Vec<ToolDefinition> {
+    vec![
+        bash_tool(),
+        ToolDefinition::function(
+            "probe_updated",
+            "Compile, validate, and publish the hardened Probe `.rs` file so the matching Executor and Exploiter receive it immediately.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string", "description": "Short 1-line summary of the loophole class closed in this Probe revision." }
+                },
+                "required": ["summary"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}

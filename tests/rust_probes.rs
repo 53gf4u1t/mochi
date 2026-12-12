@@ -134,3 +134,101 @@ for line in sys.stdin:
     assert_eq!(cmd, vec!["/usr/bin/env", "python3", &custom_path.display().to_string()]);
     Ok(())
 }
+
+#[test]
+fn parse_probe_deps_supports_at_deps_inline_tables_and_cargo_fenced_blocks() -> Result<()> {
+    use mochi::probe_crates::parse_probe_deps;
+
+    let src1 = r#"
+//! @id: p1
+//! @deps: serde_json = "1", serde = { version = "1", features = ["derive"] }
+//! @deps: csv = "1.3"
+fn main() {}
+"#;
+    let deps1 = parse_probe_deps(src1)?;
+    assert_eq!(deps1, vec![
+        ("csv".into(), "\"1.3\"".into()),
+        ("serde".into(), "{ version = \"1\", features = [\"derive\"] }".into()),
+        ("serde_json".into(), "\"1\"".into()),
+    ]);
+
+    let src2 = r#"
+//! @id: p2
+//! ```cargo
+//! [dependencies]
+//! regex = "1"
+//! # comment ignored
+//! blake3 = { version = "1.8" }
+//! ```
+fn main() {}
+"#;
+    let deps2 = parse_probe_deps(src2)?;
+    assert_eq!(deps2, vec![
+        ("blake3".into(), "{ version = \"1.8\" }".into()),
+        ("regex".into(), "\"1\"".into()),
+    ]);
+
+    assert!(parse_probe_deps("//! @deps: broken_no_equals\nfn main(){}").is_err());
+    assert!(parse_probe_deps("//! @deps: bad!name = \"1\"\nfn main(){}").is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_probe_crate_pool_compiles_reuses_rlib_and_prunes_stale_crates() -> Result<()> {
+    use mochi::probe_crates::{compile_probe_with_deps_in, parse_probe_deps, prune_unused_crates};
+    use mochi::rust_probe::run_rust_check;
+
+    let dir = tempdir()?;
+    let helper_crate = dir.path().join("tiny_helper");
+    fs::create_dir_all(helper_crate.join("src"))?;
+    fs::write(
+        helper_crate.join("Cargo.toml"),
+        "[package]\nname = \"tiny_helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    fs::write(
+        helper_crate.join("src/lib.rs"),
+        "pub fn double(n: i64) -> i64 { n * 2 }\n",
+    )?;
+
+    let pool_dir = dir.path().join("resources/probe_crates");
+    let bin_cache = dir.path().join("probe_bins");
+    let dep_spec = format!("{{ path = \"{}\" }}", helper_crate.display().to_string().replace('\\', "/"));
+
+    let probe_src = format!(
+        "//! @id: helper-probe\n//! @deps: tiny_helper = {dep_spec}\n\
+         use std::io::Read;\n\
+         fn main() {{\n\
+             let args: Vec<String> = std::env::args().collect();\n\
+             if args.get(1).map(String::as_str) == Some(\"--check\") {{\n\
+                 let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap();\n\
+                 let expected = format!(\"{{{{\\\"val\\\":{{}}}}}}\", tiny_helper::double(21));\n\
+                 if s.trim() == expected {{ println!(\"ok\"); }} else {{ eprintln!(\"got {{s}}\"); std::process::exit(1); }}\n\
+             }}\n\
+         }}\n"
+    );
+    let probe_a = dir.path().join("probe_a.rs");
+    fs::write(&probe_a, &probe_src)?;
+
+    let deps = parse_probe_deps(&probe_src)?;
+    let (bin_a, hash_a) = compile_probe_with_deps_in(&probe_a, &bin_cache, &pool_dir, &deps)?;
+    assert!(bin_a.is_file() && !hash_a.is_empty());
+    let (ok, _) = run_rust_check(&bin_a, "r1", &serde_json::json!({"val": 42}), 5_000).await?;
+    assert!(ok);
+    let (bad, _) = run_rust_check(&bin_a, "r1", &serde_json::json!({"val": 99}), 5_000).await?;
+    assert!(!bad);
+
+    // Second probe using the same shared pool compiles reusing compiled rlib in target/
+    let probe_b = dir.path().join("probe_b.rs");
+    fs::write(&probe_b, format!("{probe_src}// second variant\n"))?;
+    let (bin_b, _) = compile_probe_with_deps_in(&probe_b, &bin_cache, &pool_dir, &deps)?;
+    assert!(bin_b.is_file());
+    assert!(pool_dir.join("target/debug").is_dir() && pool_dir.join("Cargo.lock").is_file() && pool_dir.join("usage.json").is_file());
+
+    // Stale-crate pruning removes crates older than max_age_secs
+    let removed_none = prune_unused_crates(&pool_dir, 0, 3600)?;
+    assert!(removed_none.is_empty());
+    let removed = prune_unused_crates(&pool_dir, u64::MAX / 2, 30 * 24 * 3600)?;
+    assert_eq!(removed, vec!["tiny_helper".to_string()]);
+    assert!(!pool_dir.join("target").exists(), "empty pool should clean target dir after pruning");
+    Ok(())
+}
