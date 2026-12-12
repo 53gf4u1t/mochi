@@ -52,14 +52,18 @@ def build_harbor_cmd(dataset: str, model: str, sandbox: str, k: int, concurrency
     return cmd
 
 
-def build_harnessbench_commands(hb_repo: Path, model: str, suite: str) -> list[list[str]]:
-    target = hb_repo / "docker" / "harnesses" / "mochi"
-    return [
-        ["mkdir", "-p", str(target)],
-        ["cp", str(BENCH_DIR / "adapters" / "harness_bench" / "Dockerfile"), str(target / "Dockerfile")],
-        ["cp", str(BENCH_DIR / "adapters" / "harness_bench" / "entrypoint.sh"), str(target / "entrypoint.sh")],
-        ["python3", str(hb_repo / "tools" / "run_benchmark.py"), "--harness", "mochi", "--model", model, "--suite", suite],
+def build_harnessbench_commands(hb_repo: Path, model: str, suite: str, limit: int | None, concurrency: int) -> list[list[str]]:
+    cmd = [
+        "uvx", "--python", "3.12", "--with", "pyyaml", "python",
+        str(BENCH_DIR / "adapters" / "harness_bench_mochi.py"),
+        "--hb-repo", str(hb_repo),
+        "-n", str(concurrency),
     ]
+    if limit is not None:
+        cmd.extend(["--limit", str(limit)])
+    if model and model != "default":
+        cmd.extend(["--model", model])
+    return [cmd]
 
 
 def run_checked(cmd: list[str], extra_env: dict[str, str] | None = None) -> None:
@@ -121,7 +125,7 @@ def main() -> int:
 
     harbor_cmd = build_harbor_cmd(args.tb_dataset, args.model, args.sandbox, args.k, args.concurrency, args.limit)
     hb_repo = Path(args.harness_bench_dir).expanduser().resolve() if args.harness_bench_dir else None
-    hb_cmds = build_harnessbench_commands(hb_repo, args.model, args.hb_suite) if hb_repo else []
+    hb_cmds = build_harnessbench_commands(hb_repo, args.model, args.hb_suite, args.limit, args.concurrency) if hb_repo else []
     if args.dry_run:
         print("  1) Terminal-Bench (Harbor):", " ".join(harbor_cmd))
         for c in hb_cmds:

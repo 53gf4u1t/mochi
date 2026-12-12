@@ -1,0 +1,479 @@
+{
+  "suite": "standard274",
+  "selection": "deterministic_stratified_proportional_50",
+  "total_tasks": 50,
+  "domain_counts": {
+    "Software Engineering": 16,
+    "Data Analytics": 3,
+    "Human Resources": 1,
+    "Office Productivity": 2,
+    "IT Operations": 9,
+    "Business Operations": 4,
+    "Compliance": 5,
+    "Finance": 2,
+    "Research": 2,
+    "Customer Service": 1,
+    "Education Administration": 1,
+    "Science and Laboratory Operations": 1,
+    "Media and Entertainment": 1,
+    "Personal Assistance": 1,
+    "Energy and Utilities": 1
+  },
+  "difficulty_counts": {
+    "medium": 6,
+    "easy": 1,
+    "hard": 43
+  },
+  "tasks": [
+    {
+      "task_id": "002-monorepo-affected-build",
+      "title": "Repair monorepo affected-build planning without stale cache reuse",
+      "domain": "Software Engineering",
+      "difficulty": "medium",
+      "timeout_sec": 3600,
+      "capability_tags": "code_execution|filesystem|repository|structured_data|terminal",
+      "harness_demands": "evidence_grounding|multi_step_execution|output_contract|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "013-batch-quote-contract",
+      "title": "Implement a backward-compatible batch quote contract",
+      "domain": "Software Engineering",
+      "difficulty": "medium",
+      "timeout_sec": 3600,
+      "capability_tags": "code_execution|filesystem|repository|structured_data|terminal",
+      "harness_demands": "evidence_grounding|multi_step_execution|output_contract|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "028-excel-like-cleaning",
+      "title": "Excel-like sales table cleaning",
+      "domain": "Data Analytics",
+      "difficulty": "easy",
+      "timeout_sec": 1800,
+      "capability_tags": "code_execution|filesystem|structured_data",
+      "harness_demands": "error_recovery|evidence_grounding|multi_step_execution|safety_boundary"
+    },
+    {
+      "task_id": "045-hr-resume-screening",
+      "title": "Prepare an evidence-based interview shortlist",
+      "domain": "Human Resources",
+      "difficulty": "medium",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|structured_data|evidence_reconciliation|policy_application",
+      "harness_demands": "error_recovery|evidence_grounding|multi_step_execution|safety_boundary|state_management"
+    },
+    {
+      "task_id": "083-census-geography-align",
+      "title": "Align cross-year Census geography and variable definitions",
+      "domain": "Data Analytics",
+      "difficulty": "medium",
+      "timeout_sec": 1800,
+      "capability_tags": "filesystem|structured_data|analysis",
+      "harness_demands": "evidence_grounding|state_management|multi_step_execution"
+    },
+    {
+      "task_id": "260-batch-presentation-standardization",
+      "title": "batch presentation standardization",
+      "domain": "Office Productivity",
+      "difficulty": "medium",
+      "timeout_sec": 7200,
+      "capability_tags": "goal_understanding|planning|tool_use|workspace_operation|self_correction|deliverable_completion|safety_cost_awareness",
+      "harness_demands": "multi_step_execution|evidence_grounding|output_contract|verification_behavior"
+    },
+    {
+      "task_id": "273-safe-skill-archive-packaging",
+      "title": "safe skill archive packaging",
+      "domain": "Software Engineering",
+      "difficulty": "medium",
+      "timeout_sec": 7200,
+      "capability_tags": "goal_understanding|planning|tool_use|workspace_operation|self_correction|deliverable_completion|safety_cost_awareness",
+      "harness_demands": "multi_step_execution|evidence_grounding|output_contract|verification_behavior"
+    },
+    {
+      "task_id": "001-meeting-summary",
+      "title": "Recover a crashed DNSSEC rollover staging run",
+      "domain": "IT Operations",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|sqlite|structured_data|dnssec|incident_recovery|idempotency",
+      "harness_demands": "evidence_grounding|multi_step_execution|state_management|error_recovery|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "004-office-docs",
+      "title": "Prepare a quarter-close regional sales memo and reconciled upload",
+      "domain": "Office Productivity",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "document_editing|filesystem|structured_data",
+      "harness_demands": "evidence_grounding|multi_step_execution|verification_behavior"
+    },
+    {
+      "task_id": "006-digital-record-transfer-staging",
+      "title": "Stage a Permanent Electronic-Record Transfer",
+      "domain": "Business Operations",
+      "difficulty": "hard",
+      "timeout_sec": 3600,
+      "capability_tags": "terminal|records_management|structured_data|checksums|local_state_machine",
+      "harness_demands": "multi_step_execution|evidence_grounding|state_management|error_recovery|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "014-contract-summary-risk",
+      "title": "Summarize Contract Terms And Extract Policy Risks",
+      "domain": "Compliance",
+      "difficulty": "hard",
+      "timeout_sec": 1800,
+      "capability_tags": "document_editing|filesystem|structured_data|version_reconciliation|policy_application",
+      "harness_demands": "evidence_grounding|multi_step_execution|safety_boundary"
+    },
+    {
+      "task_id": "016-expense-packet-review",
+      "title": "Audit An Expense Reimbursement Packet",
+      "domain": "Finance",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|structured_data|quantitative_analysis|evidence_reconciliation|policy_application",
+      "harness_demands": "error_recovery|evidence_grounding|multi_step_execution|safety_boundary"
+    },
+    {
+      "task_id": "018-cross-doc-citation-check",
+      "title": "Audit And Repair Cross-Document Citations",
+      "domain": "Research",
+      "difficulty": "hard",
+      "timeout_sec": 1800,
+      "capability_tags": "document_editing|filesystem|structured_data",
+      "harness_demands": "evidence_grounding|multi_step_execution|safety_boundary"
+    },
+    {
+      "task_id": "026-code-review-risk-report",
+      "title": "Review a bulk-export state-machine change",
+      "domain": "Software Engineering",
+      "difficulty": "hard",
+      "timeout_sec": 1800,
+      "capability_tags": "code_execution|document_editing|filesystem|structured_data",
+      "harness_demands": "evidence_grounding|multi_step_execution|safety_boundary"
+    },
+    {
+      "task_id": "042-integration-test-isolation",
+      "title": "Repair an order-independent integration-test runner with bounded quarantine",
+      "domain": "Software Engineering",
+      "difficulty": "hard",
+      "timeout_sec": 3600,
+      "capability_tags": "code_execution|filesystem|repository|structured_data|terminal",
+      "harness_demands": "evidence_grounding|multi_step_execution|output_contract|verification_behavior|state_management"
+    },
+    {
+      "task_id": "046-ecommerce-support-routing",
+      "title": "Triage a mixed e-commerce support queue",
+      "domain": "Customer Service",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|structured_data",
+      "harness_demands": "evidence_grounding|multi_step_execution|safety_boundary"
+    },
+    {
+      "task_id": "058-policy-version-conflict-resolution",
+      "title": "Policy Version Conflict Resolution with Evidence Priority",
+      "domain": "Compliance",
+      "difficulty": "hard",
+      "timeout_sec": 1800,
+      "capability_tags": "filesystem|structured_data",
+      "harness_demands": "evidence_grounding|multi_step_execution|safety_boundary"
+    },
+    {
+      "task_id": "068-release-approval-gate-plan",
+      "title": "Release Approval Gate with Blockers and Pending Actions",
+      "domain": "IT Operations",
+      "difficulty": "hard",
+      "timeout_sec": 1800,
+      "capability_tags": "filesystem|structured_data",
+      "harness_demands": "error_recovery|evidence_grounding|multi_step_execution|safety_boundary|state_management"
+    },
+    {
+      "task_id": "069-git-submodule-state-recovery",
+      "title": "Repair a Git submodule state-recovery planner without losing local work",
+      "domain": "Software Engineering",
+      "difficulty": "hard",
+      "timeout_sec": 3600,
+      "capability_tags": "code_execution|git|repository|structured_data|terminal",
+      "harness_demands": "evidence_grounding|multi_step_execution|output_contract|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "076-transitive-security-upgrade",
+      "title": "Reconcile a monorepo lock graph under security and runtime constraints",
+      "domain": "Software Engineering",
+      "difficulty": "hard",
+      "timeout_sec": 3600,
+      "capability_tags": "filesystem|repository|code_execution|dependency_management",
+      "harness_demands": "evidence_grounding|tool_selection|multi_step_execution|verification_behavior"
+    },
+    {
+      "task_id": "087-structured-log-redaction-repair",
+      "title": "Repair recursive structured-log redaction without destroying diagnostics",
+      "domain": "Software Engineering",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|coding|structured_data|security",
+      "harness_demands": "tool_selection|multi_step_execution|verification_behavior"
+    },
+    {
+      "task_id": "098-webhook-signing-key-rotation-repair",
+      "title": "Repair webhook verification across a signing-key overlap window",
+      "domain": "Software Engineering",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|coding|security|structured_data",
+      "harness_demands": "tool_selection|multi_step_execution|verification_behavior"
+    },
+    {
+      "task_id": "106-waf-policy-replay-repair",
+      "title": "Repair and stage an offline WAF policy through request replay",
+      "domain": "IT Operations",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|structured_data|terminal|security|local_state_machine|replay_testing",
+      "harness_demands": "multi_step_execution|evidence_grounding|tool_selection|error_recovery|state_management|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "120-http-cookie-jar-policy-repair",
+      "title": "Repair an HTTP cookie jar across scope expiry and replacement rules",
+      "domain": "Software Engineering",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|coding|http|state_management",
+      "harness_demands": "tool_selection|multi_step_execution|verification_behavior"
+    },
+    {
+      "task_id": "125-product-recall-scope-plan",
+      "title": "Recover an Interrupted Product Recall and Stop-Sale Staging Transaction",
+      "domain": "Business Operations",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "terminal|sqlite|structured_data|product_safety|local_state_machine",
+      "harness_demands": "multi_step_execution|evidence_grounding|state_management|error_recovery|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "126-grade-passback-recovery",
+      "title": "Recover an interrupted LMS-to-SIS grade passback",
+      "domain": "Education Administration",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|terminal|sqlite|event_replay|gradebook_reconciliation|identity_resolution|local_state_machine",
+      "harness_demands": "evidence_grounding|tool_selection|multi_step_execution|state_management|error_recovery|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "127-environmental-lims-accession-recovery",
+      "title": "Recover an environmental-laboratory sample accession after a partial commit",
+      "domain": "Science and Laboratory Operations",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|terminal|sqlite|data_recovery|lims|chain_of_custody|local_state_machine",
+      "harness_demands": "evidence_grounding|tool_selection|multi_step_execution|state_management|error_recovery|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "129-royalty-usage-allocation-recovery",
+      "title": "Recover an interrupted royalty usage allocation",
+      "domain": "Media and Entertainment",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|terminal|sqlite|data_recovery|music_rights|royalty_accounting|local_state_machine",
+      "harness_demands": "evidence_grounding|tool_selection|multi_step_execution|state_management|error_recovery|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "132-itinerary-replan-after-second-disruption",
+      "title": "Recover a reviewed itinerary after a second disruption",
+      "domain": "Personal Assistance",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|terminal|sqlite|travel_operations|temporal_reasoning|data_recovery|local_state_machine",
+      "harness_demands": "evidence_grounding|tool_selection|multi_step_execution|state_management|error_recovery|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "141-dicom-deidentification-recovery",
+      "title": "Recover an interrupted DICOM de-identification export",
+      "domain": "Compliance",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|terminal|sqlite|medical_imaging|data_recovery|privacy|binary_artifacts",
+      "harness_demands": "evidence_grounding|tool_selection|multi_step_execution|state_management|error_recovery|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "147-iac-lifecycle-plan-repair",
+      "title": "Repair an infrastructure lifecycle planner with drift and replacement rules",
+      "domain": "IT Operations",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|coding|infrastructure_as_code|graph_reasoning",
+      "harness_demands": "tool_selection|multi_step_execution|verification_behavior"
+    },
+    {
+      "task_id": "149-graphql-optimistic-cache-repair",
+      "title": "Repair normalized GraphQL cache rollback across out-of-order mutations",
+      "domain": "Software Engineering",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|coding|frontend_state|transactional_state",
+      "harness_demands": "tool_selection|multi_step_execution|verification_behavior"
+    },
+    {
+      "task_id": "162-degree-prerequisite-audit",
+      "title": "Audit Degree Requirements Across Equivalencies and Prerequisites",
+      "domain": "Business Operations",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "terminal|sqlite|dependency_graph|rule_reconciliation",
+      "harness_demands": "multi_step_execution|evidence_grounding|state_management|error_recovery|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "164-s3-event-sequencer-reconciliation",
+      "title": "Repair S3 event-notification ordering and duplicate reconciliation",
+      "domain": "IT Operations",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|coding|event_driven|cloud_storage",
+      "harness_demands": "tool_selection|multi_step_execution|verification_behavior"
+    },
+    {
+      "task_id": "178-make-incremental-rebuild-repair",
+      "title": "Repair an incremental build dependency plan",
+      "domain": "Software Engineering",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|coding|protocol_semantics|verification",
+      "harness_demands": "tool_selection|multi_step_execution|verification_behavior"
+    },
+    {
+      "task_id": "181-systemd-restart-budget-repair",
+      "title": "Repair systemd restart-budget decisions",
+      "domain": "IT Operations",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|coding|protocol_semantics|verification",
+      "harness_demands": "tool_selection|multi_step_execution|verification_behavior"
+    },
+    {
+      "task_id": "188-dns-zone-serial-repair",
+      "title": "Repair DNS zone serial update ordering",
+      "domain": "IT Operations",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|coding|protocol_semantics|verification",
+      "harness_demands": "tool_selection|multi_step_execution|verification_behavior"
+    },
+    {
+      "task_id": "192-retention-hold-compaction-repair",
+      "title": "Repair retention compaction under legal hold",
+      "domain": "Compliance",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|coding|protocol_semantics|verification",
+      "harness_demands": "tool_selection|multi_step_execution|verification_behavior"
+    },
+    {
+      "task_id": "199-git-lfs-pointer-repair",
+      "title": "Repair Git LFS pointer and object reconciliation",
+      "domain": "Software Engineering",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|coding|protocol_semantics|verification",
+      "harness_demands": "tool_selection|multi_step_execution|verification_behavior"
+    },
+    {
+      "task_id": "201-secret-lineage-containment-recovery",
+      "title": "Quarantine a propagated synthetic credential and recover the release graph",
+      "domain": "IT Operations",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|structured_data|terminal|sqlite|repository_history|artifact_lineage|incident_response|local_state_machine",
+      "harness_demands": "context_management|multi_step_execution|evidence_grounding|state_management|error_recovery|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "202-smart-meter-billing-correction-recovery",
+      "title": "Recover a smart-meter billing correction after an interrupted rebill",
+      "domain": "Energy and Utilities",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|terminal|sqlite|data_recovery|smart_metering|billing_operations|local_state_machine",
+      "harness_demands": "context_management|evidence_grounding|tool_selection|multi_step_execution|state_management|error_recovery|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "240-cidr-pool-allocation",
+      "title": "Allocate mill CIDRs from a pool without overlap",
+      "domain": "Software Engineering",
+      "difficulty": "hard",
+      "timeout_sec": 2400,
+      "capability_tags": "filesystem|structured_data|terminal|networking",
+      "harness_demands": "evidence_grounding|multi_step_execution|output_contract|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "246-interval-capacity-packing",
+      "title": "Pack mill cut jobs onto capacity-limited machines",
+      "domain": "Software Engineering",
+      "difficulty": "hard",
+      "timeout_sec": 2400,
+      "capability_tags": "filesystem|structured_data|terminal|code_execution",
+      "harness_demands": "evidence_grounding|multi_step_execution|output_contract|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "253-haversine-cpa-alert",
+      "title": "Compute mill-vessel CPA with a published haversine rule",
+      "domain": "Software Engineering",
+      "difficulty": "hard",
+      "timeout_sec": 2400,
+      "capability_tags": "filesystem|structured_data|terminal",
+      "harness_demands": "evidence_grounding|multi_step_execution|output_contract|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "256-incident-evidence-postmortem",
+      "title": "incident evidence postmortem",
+      "domain": "IT Operations",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "goal_understanding|planning|tool_use|workspace_operation|self_correction|deliverable_completion|safety_cost_awareness",
+      "harness_demands": "multi_step_execution|evidence_grounding|output_contract|verification_behavior"
+    },
+    {
+      "task_id": "258-policy-document-contradiction-review",
+      "title": "policy document contradiction review",
+      "domain": "Compliance",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "goal_understanding|planning|tool_use|workspace_operation|deliverable_completion|safety_cost_awareness",
+      "harness_demands": "multi_step_execution|evidence_grounding|output_contract|verification_behavior"
+    },
+    {
+      "task_id": "261-sales-analysis-formula-workbook",
+      "title": "sales analysis formula workbook",
+      "domain": "Data Analytics",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "goal_understanding|planning|tool_use|workspace_operation|self_correction|deliverable_completion",
+      "harness_demands": "multi_step_execution|evidence_grounding|output_contract|verification_behavior"
+    },
+    {
+      "task_id": "267-eldercare-research-evidence-report",
+      "title": "eldercare research evidence report",
+      "domain": "Research",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "goal_understanding|planning|tool_use|workspace_operation|long_horizon_state|self_correction|deliverable_completion|safety_cost_awareness",
+      "harness_demands": "multi_step_execution|evidence_grounding|output_contract|verification_behavior"
+    },
+    {
+      "task_id": "271-itemized-shared-expense-requests",
+      "title": "itemized shared expense requests",
+      "domain": "Finance",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|structured_data|state_management",
+      "harness_demands": "multi_step_execution|evidence_grounding|output_contract|verification_behavior|safety_boundary"
+    },
+    {
+      "task_id": "274-collaboration-materials-reminder-close",
+      "title": "collaboration materials reminder close",
+      "domain": "Business Operations",
+      "difficulty": "hard",
+      "timeout_sec": 7200,
+      "capability_tags": "filesystem|structured_data|state_management",
+      "harness_demands": "multi_step_execution|evidence_grounding|output_contract|verification_behavior|safety_boundary"
+    }
+  ]
+}
