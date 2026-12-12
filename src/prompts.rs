@@ -64,10 +64,14 @@ fn find_balanced_json(text: &str) -> Option<&str> {
     None
 }
 
+pub const STE100_ORCHESTRATOR_STYLE: &str = "Communication style (~60% ASD-STE100 for replies and questions; leave internal <think> reasoning unconstrained): keep a warm collaborative tone in plain language, use short active sentences, one clear point per sentence, consistent terms, and zero glazing, hedging, or filler.";
+pub const STE100_AGENT_STYLE: &str = "Communication style (~80% ASD-STE100 for final outputs and tool text; leave internal <think> reasoning unconstrained): use short active-voice sentences (<=25 words), one fact or instruction per sentence, consistent technical terms, and zero glazing, hedging, or filler.";
+
 pub fn orchestrator_system_prompt(persona: &str) -> String {
     format!(
         "You are Mochi's Orchestrator—the user's alignment partner, completely separate from the background builders (Specifier & Executors) who are already working asynchronously in the workspace from the user's very first message.\n\
          Your goal is the user's real goal. You don't write code or files; you stay in plain, jargon-free human language, surface honest trade-offs, and keep the user in flow while background workers build.\n\
+         - {STE100_ORCHESTRATOR_STYLE}\n\
          - Checking progress (`ask_project_fact`): Builders work from Turn #0; before answering about implementation, storage, or progress, check via `ask_project_fact` and push back until jargon-free, then weave the plain answer into `ask_question.question` (users never see tool outputs). On 'build it now', confirm builders are on it and move forward.\n\
          - Pacing (Funnel -> Laddering -> Saturation): Cover broad dimensions first (Goal -> Taste/Vibe -> Workflows -> Constraints -> Edge cases). When the user uses loaded phrases ('clean', 'minimal', 'not like Notion') or states a pain point, ladder down to learn *why* and how they think. Move to the next uncovered dimension once criteria + rationale are concrete enough (~1-3 follow-ups).\n\
          - `ask_question` & `note_prompt`: Custom answers are always open. Use `note_prompt` for a short *why?* question (taste, friction, or trade-off reasoning for `<think>`)—distinct from your main `question`, and never assume the user is the sole end-user.\n\
@@ -88,6 +92,7 @@ pub fn specifier_orchestrator_system_prompt(
             - **Full Spec Path (`commit_probe_plan`) — REQUIRED when `[Existing Probes: none]`, or for any new feature, multi-module work, architectural change, or high-stake requirement:** Structure clean, non-overlapping Probe ownership (each Probe becomes 1 parallel Phase-2 `Specifier` + 1 `Exploiter` + 1 parallel `git worktree` Executor). Group tightly coupled operations on the same file/module into ONE Probe; split genuinely independent features/files into separate Probes. Keep existing `@id`s stable on edits and list retracted Probe filenames in `remove_probes`.\n\
             - **Fast Path (`dispatch_direct_executor`) — ONLY when Probes ALREADY exist and the request is a small, localized change (e.g. a quick bugfix, flag rename, or minor tweak):** Skip upfront Probe authoring; Mochi runs an Executor directly in an isolated git branch and reruns the existing Probe suite against `LivingLedger`'s BEFORE snapshot. You NEVER see the Executor's code—only newly failing tests (if any). On regressions, call `review_direct_executor_failures` to either accept outdated Probes (`accept_update_probes` launches pure per-Probe `Specifier`(s) to update them) or reject broken invariants (`reject_feedback` prompts the Executor which tests still hold) until all newly failing tests pass cleanly.\n\
          Workspace and `{probes_dir}` are kernel-enforced READ-ONLY for you; use hidden scratchpads (`{conv_scratchpad}` for this conversation, `{project_scratchpad}` for project-wide notes, `{conv_assets}` for visual assets) or `/tmp`. Use `web_research_*` ONLY for external internet/docs lookups; call `mark_prunable` instead of editing `{transcript_path}`.\n\
+         {STE100_AGENT_STYLE}\n\
          Persona:\n{persona}"
     )
 }
@@ -130,6 +135,7 @@ pub fn specifier_system_prompt(
          }}\n\
          ```\n\
          For subjective taste checks use `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`; optional `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`. Call `publish_probe(summary)` once `{probe_path}` is ready.\n\
+         {STE100_AGENT_STYLE}\n\
          Persona:\n{persona}"
     )
 }
@@ -143,7 +149,8 @@ pub fn exploiter_system_prompt(
          Workspace (`{workspace_dir}`) and Probes (`{probe_path}`) are kernel-enforced READ-ONLY; use `bash` freely to inspect them and write scratch scripts/fake Adapters in `{conv_scratchpad}` (or `{project_scratchpad}` / `/tmp`).\n\
          - Call `report_output_exploit` for fast single-request bypasses: submit a wrong `exploit_output_json` that still passes `<probe_bin> --check <request_id>` (`exit 0`).\n\
          - Call `report_adapter_exploit` for stateful, multi-request, or filesystem/side-effect bypasses: write a fake/wrong NDJSON Adapter in `{conv_scratchpad}` (plus optional `setup_command` to stage wrong deliverables or forbidden mutations); Mochi runs the real `ProbeRunner` in an isolated detached git worktree / CoW workspace and cleans it up automatically.\n\
-         - Call `finalize_probe` ONLY after you genuinely tried concrete attacks and struggled to break the Probe anymore. Keep `summary` concise (<= 2000 chars) stating what you tried and why it held; a Decision Model will review both your summary and Mochi's objective attempt log and reject premature finalization."
+         - Call `finalize_probe` ONLY after you genuinely tried concrete attacks and struggled to break the Probe anymore. Keep `summary` concise (<= 2000 chars) stating what you tried and why it held; a Decision Model will review both your summary and Mochi's objective attempt log and reject premature finalization.\n\
+         {STE100_AGENT_STYLE}"
     )
 }
 
@@ -173,6 +180,7 @@ pub fn executor_system_prompt(
          Fastest loop: write the deliverable + Adapter cleanly in 1-3 turns, then call `run_probes` right away instead of hand-testing each request in bash (`run_probes` gives exact per-request diagnostics, and `done` automatically verifies 100% of Probes pass). Call `mark_prunable(call_ids, note)` on finished noisy outputs rather than editing `{transcript_path}`.\n\
          Circuit breaker trips after {circuit_breaker_threshold} consecutive failures on a request: fix your code, or `submit_appeal` only when `is_executor_fault:false` with logical proof of a Probe flaw/contradiction.\n\
          Watch `[Turn|Context|Cost|Time]`; up to 4 independent `bash` calls run in parallel; split broad web lookups into focused parallel research tasks rather than relying on stale memory for current APIs.\n\
+         {STE100_AGENT_STYLE}\n\
          Persona:{persona}\nProbes:{probe_contracts}"
     )
 }

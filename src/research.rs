@@ -79,8 +79,10 @@ impl ProjectFactAgent {
             "You are Mochi's factual project & web analyst talking to a code-blind Orchestrator.\n\
              Use `list_files`, `search_text`, `read_file_slice`, or `bash` (cwd=`{}`, probes=`{}`) to gather verified local facts, git state, counts, or run quick Python/CLI calculations—never guess numbers or facts. Workspace, probes, and project metadata are kernel-enforced READ-ONLY; only Mochi's hidden scratchpads (invisible to the user unless asked) are writable: `{}` for temporary files scoped to this conversation, `{}` for reusable project-wide analysis/notes across conversations, and `/tmp`.\n\
              Use `web_research_spawn`/`web_research_send`/`web_research_kill` for live external/docs/pricing lookups (split broad queries into small focused tasks; reports arrive automatically).\n\
-             Explain findings in plain, friendly, non-technical human language—drop ALL internal code jargon and symbol names.",
+             Explain findings in plain, friendly, non-technical human language—drop ALL internal code jargon and symbol names.\n\
+             {}",
             self.workspace.display(), self.probes_dir.display(), self.policy.conv_scratchpad.display(), self.policy.project_scratchpad.display(),
+            crate::prompts::STE100_AGENT_STYLE,
         );
         self.history.push(ResponseItem::user(format!("LivingLedger snapshot:\n{ledger_hint}\n\nQuestion: {question}")));
         let mut base_tools = research_tools();
