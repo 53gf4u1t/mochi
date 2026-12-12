@@ -358,7 +358,7 @@ def ensure_mochi_hb_image(hb_repo: Path, mochi_code_hash: str) -> str:
         shutil.copy2(ROOT / "Cargo.lock", ctx / "Cargo.lock")
         shutil.copytree(ROOT / "src", ctx / "src")
         shutil.copytree(ROOT / "clone", ctx / "clone", ignore=shutil.ignore_patterns(".venv", "__pycache__", "outputs"))
-        dockerfile = """FROM python:3.12-slim-bookworm
+        dockerfile = """FROM python:3.12-slim-trixie
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \\
       bash curl git build-essential pkg-config libssl-dev ripgrep sqlite3 libsqlite3-dev \\
