@@ -15,10 +15,10 @@ async fn stateful_cli_ask_answer_and_judge_resolve_roundtrip() -> Result<()> {
     let settings = UserSettings { decider_kind: DeciderKind::Llm, ..Default::default() };
 
     let llm = Arc::new(MockLlmClient::new([
-        // 1. stateful_ask (Form 2) -> Orchestrator acknowledges briefly, then proactively drafts Q1
+        // 1. stateful_ask (Form 2) -> Companion acknowledges briefly, then proactively drafts Q1
         ResponseItem::assistant("Got it — sent directly to SpecifierOrchestrator."),
         ResponseItem::function_call("q1", "ask_question", r#"{"question":"Which layout feels cleanest?","options":["Single-screen grid","Split dashboard"],"multi_select":false,"note_prompt":"Why does that layout feel right?"}"#),
-        // 2. stateful_answer (Form 1) -> Orchestrator drafts Q2 after packing Q1+A1+<think>
+        // 2. stateful_answer (Form 1) -> Companion drafts Q2 after packing Q1+A1+<think>
         ResponseItem::function_call("q2", "ask_question", r#"{"question":"How should streaks appear?","options":["Inline 7-day dots","Hidden toggle"],"multi_select":false,"note_prompt":"Why?"}"#),
         // 3. stateful_resolve -> LLM decider parses user verdict -> PASS
         ResponseItem::assistant("PASS"),
@@ -44,7 +44,7 @@ async fn stateful_cli_ask_answer_and_judge_resolve_roundtrip() -> Result<()> {
     assert_eq!(saved2.pending_specifier_turns.len(), 2);
     assert!(saved2.pending_specifier_turns[1].contains("Which layout feels cleanest?") && saved2.pending_specifier_turns[1].contains("Single-screen grid") && saved2.pending_specifier_turns[1].contains("Zero clutter"));
     let bd = dataset_breakdown(&cfg.training_jsonl_path())?;
-    assert_eq!(bd.orchestrator_qa, 1);
+    assert_eq!(bd.companion_qa, 1);
     assert_eq!(bd.with_causal_think, 1);
 
     // Step 3: Pending Judge escalation -> `mochi resolve` parses via Decider, caches in SpecCache, records to QLoRA dataset

@@ -66,8 +66,15 @@ impl CloneView {
     pub fn sync(&self, s: &AppState, t: &Theme) {
         let base = s.settings.clone_model.rsplit('/').next().unwrap_or("Qwen3.5-2B").to_string();
         let loss_s = s.clone_metrics.ema_loss.map(|l| format!("{l:.4}")).unwrap_or_else(|| "warming".into());
+        let preset_lbl = {
+            let mut c = s.clone_metrics.preset.chars();
+            match c.next() { Some(f) => f.to_uppercase().collect::<String>() + c.as_str(), None => String::new() }
+        };
+        let state_lbl = match s.clone_metrics.state.as_str() {
+            "waiting_data" => "Waiting", "idle" => "Idle", "paused" => "Paused", "training" => "Training", other => other,
+        };
         self.kpi_vals[0].set_text(base.fg(t.accent).bold());
-        self.kpi_vals[1].set_text(format!("{} · {}", s.clone_metrics.preset, s.clone_metrics.state).fg(t.green).bold());
+        self.kpi_vals[1].set_text(format!("{preset_lbl} · {state_lbl}").fg(t.green).bold());
         self.kpi_vals[2].set_text(loss_s.fg(t.blue).bold());
         self.kpi_vals[3].set_text(format!("{} st · {} MB", s.clone_metrics.total_trained_steps, s.clone_metrics.mem_mb.unwrap_or(0)).fg(t.text).bold());
 
@@ -111,8 +118,8 @@ impl CloneView {
         };
         let dec = s.settings.decider_model.rsplit('/').next().unwrap_or(&s.settings.decider_model);
         self.health_text.set_text(vec![
-            "Embedder   ".fg(t.subtext0), (if rd.embedding_model_installed { "Ready\n" } else { "Missing\n" }).fg(if rd.embedding_model_installed { t.green } else { t.yellow }),
-            "Clone Venv ".fg(t.subtext0), (if rd.clone_runtime_synced { "Ready\n" } else { "Missing\n" }).fg(if rd.clone_runtime_synced { t.green } else { t.yellow }),
+            "Embedder   ".fg(t.subtext0), (if rd.embedding_model_installed { "● Ready\n" } else { "○ Missing\n" }).fg(if rd.embedding_model_installed { t.green } else { t.yellow }),
+            "Clone Venv ".fg(t.subtext0), (if rd.clone_runtime_synced { "● Ready\n" } else { "○ Missing\n" }).fg(if rd.clone_runtime_synced { t.green } else { t.yellow }),
             "Decider    ".fg(t.subtext0), format!("{dec} · {:?}", s.settings.decider_kind).fg(t.blue),
         ]);
     }
@@ -189,7 +196,7 @@ impl SettingsView {
                 self.detail_text.set_text(vec![
                     "Models, Decider & Turn Budget\n".fg(t.text).bold(),
                     "Assigned model per agent role and maximum autonomous turns.\n\n".fg(t.subtext0),
-                    "  Orchestrator  ".fg(t.overlay0), format!("{}\n", s.settings.orchestrator_model).fg(t.text),
+                    "  Companion  ".fg(t.overlay0), format!("{}\n", s.settings.companion_model).fg(t.text),
                     "  Specifier     ".fg(t.overlay0), format!("{}\n", s.settings.specifier_model).fg(t.text),
                     "  Executor      ".fg(t.overlay0), format!("{}\n", s.settings.executor_model).fg(t.text),
                     "  Decider       ".fg(t.overlay0), format!("{} ({:?})\n", s.settings.decider_model, s.settings.decider_kind).fg(t.blue),

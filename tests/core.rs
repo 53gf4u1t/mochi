@@ -8,12 +8,12 @@ use mochi::cache::{CacheEntry, CacheKeyInput, SpecCache, canonicalize_json, comp
 use mochi::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator};
 use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision, decide_verdict, extract_image_urls, parse_clone_verdict};
 use mochi::clone_data::{dataset_breakdown, record_contradiction_resolution, record_escalation_verdict, record_qa_turn};
-use mochi::config::{DEFAULT_CLONE_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, DeciderKind, MochiConfig, UserSettings, load_persona, mask_api_key, save_persona, validate_model_id};
+use mochi::config::{DEFAULT_CLONE_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_COMPANION_MODEL, DeciderKind, MochiConfig, UserSettings, load_persona, mask_api_key, save_persona, validate_model_id};
 use mochi::embedder::Embedder;
 use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
 use mochi::llm::{LlmClient, MockLlmClient, ModelCaps, ProviderClient, ResourceMeter, ResponseItem, ResponseRequest};
-use mochi::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
-use mochi::prompts::{executor_system_prompt, extract_json_value, orchestrator_system_prompt, strip_think_tags};
+use mochi::companion::{ClarifyingQuestion, Companion, UserAnswer};
+use mochi::prompts::{executor_system_prompt, extract_json_value, companion_system_prompt, strip_think_tags};
 use mochi::rag::RagStore;
 use mochi::sandbox::SandboxPolicy;
 use mochi::shell::{run_bash_sandboxed, run_bash_sandboxed_ms, snapshot_probe_hashes, truncate_head_tail, verify_probe_hashes};
@@ -26,7 +26,7 @@ use tempfile::tempdir;
 
 #[test]
 fn config_allows_any_openrouter_model_and_rejects_empty() {
-    assert!(validate_model_id(DEFAULT_ORCHESTRATOR_MODEL).is_ok());
+    assert!(validate_model_id(DEFAULT_COMPANION_MODEL).is_ok());
     assert!(validate_model_id("anthropic/claude-sonnet-4").is_ok());
     assert!(validate_model_id("openai/gpt-4.1").is_ok());
     assert!(validate_model_id("qwen/qwen3-coder").is_ok());
@@ -35,7 +35,7 @@ fn config_allows_any_openrouter_model_and_rejects_empty() {
     assert!(validate_model_id("bad model with spaces").is_err());
 
     let s = UserSettings {
-        orchestrator_model: "anthropic/claude-sonnet-4".into(),
+        companion_model: "anthropic/claude-sonnet-4".into(),
         specifier_model: "openai/gpt-4.1".into(),
         executor_model: "qwen/qwen3-coder".into(),
         ..UserSettings::default()
@@ -191,7 +191,7 @@ fn prompts_strip_think_and_format_contracts() -> Result<()> {
     assert_eq!(strip_think_tags("a<think>b</think>c"), "ac");
     let v = extract_json_value("<think>hmm</think>\n```json\n[1,2]\n```")?;
     assert_eq!(v.as_array().map(|a| a.len()), Some(2));
-    let orch_p = orchestrator_system_prompt("Linear");
+    let orch_p = companion_system_prompt("Linear");
     assert!(orch_p.contains("trade-offs") && orch_p.contains("Funnel") && orch_p.contains("Laddering") && orch_p.contains("Saturation"));
     let exec_p = executor_system_prompt("Linear", "[]", ".mochi/transcript.jsonl", ".mochi/sp", ".mochi/csp", ".mochi/a", ".mochi/adapters", 5);
     assert!(exec_p.contains("transcript.jsonl") && exec_p.contains("5 consecutive failures"));
@@ -208,7 +208,7 @@ impl CloneBackend for RecordingClone {
 }
 
 #[tokio::test]
-async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() -> Result<()> {
+async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Result<()> {
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let llm = Arc::new(MockLlmClient::new([
@@ -217,7 +217,7 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
         ResponseItem::function_call("call_2", "ask_question", r#"{"question":"How should missed days feel visually?","options":["Subtle gray dot","Rolling consistency %"],"multi_select":false,"note_prompt":"Why does that feel better to you?"}"#),
     ]));
     let clone = Arc::new(RecordingClone { seen_prompts: Mutex::new(Vec::new()) });
-    let mut orch = Orchestrator::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, Some(clone.clone()));
+    let mut orch = Companion::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, Some(clone.clone()));
 
     let q = orch.draft_personalized_question("Clean and minimal, not like Notion").await?;
     assert!(q.question.contains("Linear"));
@@ -228,7 +228,7 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
     assert_eq!(orch.history().len(), 4);
     assert!(matches!(&orch.history()[1], ResponseItem::FunctionCall { call_id, name, .. } if call_id == "call_0" && name == "ask_question"));
     assert!(matches!(&orch.history()[2], ResponseItem::FunctionCallOutput { call_id, .. } if call_id == "call_0"));
-    assert!(!cfg.ledger_path().exists(), "Orchestrator must NEVER write ledger.json");
+    assert!(!cfg.ledger_path().exists(), "Companion must NEVER write ledger.json");
     // Verify Call #2 continues Call #1's exact KV-cache-hot prefix + native Responses function_call_output + sticky session_id!
     {
         let calls = llm.recorded_calls();
@@ -264,15 +264,15 @@ async fn orchestrator_two_step_clone_personalization_and_multi_turn_history() ->
         &q, &ans,
         Some((&mut store, &BasisEmbedder)), Some(&cfg.training_jsonl_path()), "habit-tracker", "chat-1",
     ).await?;
-    assert!(!cfg.ledger_path().exists(), "Ledger belongs to Specifier/Probes, not Orchestrator");
+    assert!(!cfg.ledger_path().exists(), "Ledger belongs to Specifier/Probes, not Companion");
     assert!(!summary.message_for_specifier.contains("Project Goal"), "Goal must not be repeated");
     assert_eq!(store.count()?, 1);
     assert_eq!(summary.turn_no, 1);
     assert!(summary.message_for_specifier.contains("User Reasoning (<think> Note): Fits my 1-screen focus"));
     assert_eq!(DEFAULT_CLONE_MODEL, "mlx-community/Qwen3.5-2B-OptiQ-4bit");
 
-    // Reloading Orchestrator & calling draft_next_question does NOT duplicate user history & preserves turn count
-    let mut orch_reloaded = Orchestrator::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, None);
+    // Reloading Companion & calling draft_next_question does NOT duplicate user history & preserves turn count
+    let mut orch_reloaded = Companion::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, None);
     assert_eq!(orch_reloaded.history().len(), 5);
     let q2 = orch_reloaded.draft_next_question().await?;
     assert!(q2.question.contains("missed days"));
@@ -352,7 +352,7 @@ fn causal_chain_clone_data_covers_all_three_sources_and_passes_train_dry_run() -
 
     let bd = dataset_breakdown(&jsonl)?;
     assert_eq!(bd.total, 3);
-    assert_eq!(bd.orchestrator_qa, 1);
+    assert_eq!(bd.companion_qa, 1);
     assert_eq!(bd.escalation_verdict, 1);
     assert_eq!(bd.contradiction_resolution, 1);
     assert_eq!(bd.with_causal_think, 3);

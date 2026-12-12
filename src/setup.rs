@@ -1,5 +1,5 @@
 use crate::banner::CliFmt;
-use crate::config::{DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, UserSettings};
+use crate::config::{DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_COMPANION_MODEL, UserSettings};
 use crate::embedder_policy::{install_single_embedder, is_embedder_installed, preferred_embedder_for_hardware};
 use crate::setup_wizard::run_interactive_setup_wizard;
 use crate::web_search::{ensure_rustxng_config, find_rustxng_binary, install_rustxng};
@@ -220,7 +220,7 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
     let mut settings = UserSettings::load_from(cfg_path).unwrap_or_default();
     let initial = check_readiness(cfg_path, data_dir, &settings);
     f.heading("Mochi Setup");
-    f.kv("Defaults", format!("Orch/Spec {DEFAULT_ORCHESTRATOR_MODEL} · Exec {DEFAULT_EXECUTOR_MODEL} · Decider {DEFAULT_DECIDER_MODEL}"));
+    f.kv("Defaults", format!("Comp/Spec {DEFAULT_COMPANION_MODEL} · Exec {DEFAULT_EXECUTOR_MODEL} · Decider {DEFAULT_DECIDER_MODEL}"));
     println!();
     for line in initial.checklist_lines() {
         if let Some(rest) = line.strip_prefix("[x] ") { f.ok(rest); }

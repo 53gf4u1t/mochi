@@ -4,7 +4,7 @@ use crate::auth::OauthTokens;
 use crate::executor::ExecutorEvent;
 use crate::ledger::LivingLedger;
 use crate::llm::ResourceMeter;
-use crate::orchestrator::{ClarifyingQuestion, UserAnswer};
+use crate::companion::{ClarifyingQuestion, UserAnswer};
 use crate::probe::ProbeSpec;
 use crate::sandbox::PermissionDecision;
 use crate::setup::{SetupReadiness, check_readiness};
@@ -78,7 +78,7 @@ pub struct AppState {
     pub active_error: Option<crate::http_retry::UiError>, pub pending_toasts: Vec<ToastItem>,
     pub wizard: SetupWizardState, pub clone_metrics: CloneTuneMetrics, pub loss_history: Vec<f32>,
     pub palette_open: bool, pub palette_query: String, pub palette_cursor: usize, pub sessions: SessionsModalState,
-    pub settings_section: usize, pub ext_cursor: usize, pub editing_persona: bool, pub help_open: bool,
+    pub settings_section: usize, pub settings_focus_ext: bool, pub ext_cursor: usize, pub editing_persona: bool, pub help_open: bool,
     pub quit_armed: bool, pub should_quit: bool,
 }
 
@@ -111,7 +111,7 @@ impl AppState {
             wizard: SetupWizardState::from_settings(settings, config_path, data_dir, !readiness.is_complete()),
             clone_metrics: CloneTuneMetrics::new(&settings.clone_tune), loss_history: Vec::new(),
             palette_open: false, palette_query: String::new(), palette_cursor: 0, sessions: SessionsModalState::default(),
-            settings_section: 0, ext_cursor: 0, editing_persona: false, help_open: false, quit_armed: false, should_quit: false,
+            settings_section: 0, settings_focus_ext: false, ext_cursor: 0, editing_persona: false, help_open: false, quit_armed: false, should_quit: false,
         }
     }
 
@@ -127,13 +127,13 @@ impl AppState {
             UiUpdate::ChatLine(line) => self.chat_history.push(line),
             UiUpdate::QuestionReady(q) => {
                 self.busy = false; self.active_error = None; self.option_cursor = 0; self.chat_focus = ChatFocus::Answer;
-                self.chat_history.push(format!("Orch: {}", q.question));
+                self.chat_history.push(format!("Comp: {}", q.question));
                 self.pending_question = Some(q);
             }
             UiUpdate::TurnForwarded(s) => {
                 let first = s.lines().next().unwrap_or("turn forwarded");
                 self.status_whisper = format!("Specifier synced: {first}");
-                self.executor_feed.push(format!("Specifier<-Orch: {first}"));
+                self.executor_feed.push(format!("Specifier<-Comp: {first}"));
             }
             UiUpdate::LedgerUpdated(l) => self.ledger = l,
             UiUpdate::ProbesGenerated(ps) => {

@@ -1,6 +1,6 @@
 use crate::config::{MochiConfig, UserSettings};
 use crate::llm::{MessageRole, ResponseItem};
-use crate::orchestrator::{CLONE_TOOL_PREFIX, USER_ANSWER_PREFIX, load_history_file};
+use crate::companion::{CLONE_TOOL_PREFIX, USER_ANSWER_PREFIX, load_history_file};
 use crate::prompts::extract_json_value;
 use crate::research::FACT_TOOL_PREFIX;
 pub use crate::setup_wizard::{SetupWizardState, WizardAction, handle_wizard_key, handle_wizard_key_mod};
@@ -18,7 +18,7 @@ pub struct PendingPermissionView { pub paths: Vec<PathBuf>, pub command: String,
 pub struct PaletteEntry { pub id: &'static str, pub label: &'static str, pub badge: &'static str, pub hint: &'static str }
 
 const ALL_PALETTE: &[PaletteEntry] = &[
-    PaletteEntry { id: "view_chat", label: "Chat — Orchestrator Zen Stream", badge: "VIEW", hint: "1" },
+    PaletteEntry { id: "view_chat", label: "Chat — Companion Zen Stream", badge: "VIEW", hint: "1" },
     PaletteEntry { id: "view_probes", label: "Probes — LivingLedger & Worktrees", badge: "VIEW", hint: "2" },
     PaletteEntry { id: "view_clone", label: "Clone — QLoRA Loss & RAG Telemetry", badge: "VIEW", hint: "3" },
     PaletteEntry { id: "view_settings", label: "Settings — Theme, Models & PERSONA", badge: "VIEW", hint: "4" },
@@ -43,10 +43,11 @@ pub fn palette_entries(query: &str) -> Vec<PaletteEntry> {
 }
 
 pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings) -> Vec<String> {
-    let key_status = settings.credential_for(settings.effective_primary_provider()).map(|c| format!("{} ready ({})", settings.provider_label(), c.summary()))
-        .unwrap_or_else(|| "Credentials unset — run `mochi auth login` or press / for Setup Wizard".into());
-    let mut lines = vec![format!("Project={} · Conv={} · {key_status}", config.project_name, config.conversation_title)];
-    let items = load_history_file(&config.orchestrator_transcript_path());
+    let mut lines = Vec::new();
+    if settings.credential_for(settings.effective_primary_provider()).is_none() {
+        lines.push("No enabled provider credentials — press / and open Setup Wizard.".into());
+    }
+    let items = load_history_file(&config.companion_transcript_path());
     for (i, item) in items.iter().enumerate() {
         match item {
             ResponseItem::Reasoning { .. } => continue,
@@ -55,12 +56,12 @@ pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings) -> Vec<
             ResponseItem::FunctionCall { .. }
                 if items.get(i + 1).is_some_and(|n| matches!(n, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX))) => continue,
             ResponseItem::Message { role: MessageRole::User, content } => lines.push(format!("User: {content}")),
-            ResponseItem::Message { role: MessageRole::Assistant, content } => lines.push(format!("Orch: {content}")),
+            ResponseItem::Message { role: MessageRole::Assistant, content } => lines.push(format!("Comp: {content}")),
             ResponseItem::Message { role: MessageRole::Developer, content } => lines.push(format!("Sys: {content}")),
             ResponseItem::FunctionCallOutput { output, .. } => lines.push(format!("User: {}", output.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(output))),
             ResponseItem::FunctionCall { arguments, .. } => {
                 let q = extract_json_value(arguments).ok().and_then(|v| v.get("question").and_then(|q| q.as_str()).map(str::to_string)).unwrap_or_else(|| arguments.clone());
-                lines.push(format!("Orch: {q}"));
+                lines.push(format!("Comp: {q}"));
             }
         }
     }
@@ -97,6 +98,10 @@ pub struct ModalsLayer {
     esc_backdrop: View,
     esc_title: Text,
     esc_body: Text,
+    esc_verdict_box: View,
+    pub esc_verdict_input: Input,
+    esc_note_box: View,
+    pub esc_note_input: Input,
     perm_backdrop: View,
     perm_body: Text,
     pub help_backdrop: View,
@@ -123,8 +128,13 @@ impl ModalsLayer {
 
         let (esc_hdr, esc_title) = modal_header(app, t, "Escalation", "Resolve to cache verdict, log to RAG + Clone, and resume worktree.", t.accent);
         let esc_body = Text::new(app, "").fg(t.text).wrap(WrapMode::Word);
+        let esc_verdict_input = Input::new(app).placeholder("Verdict (e.g. approve, reject, or specific guidance)…").bind("ctrl+v", EditorAction::Paste);
+        let esc_verdict_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.base).padding_x(2).height(1).child(&esc_verdict_input);
+        let esc_note_input = Input::new(app).placeholder("Optional reasoning (why does this feel right?)…").bind("ctrl+v", EditorAction::Paste);
+        let esc_note_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.base).padding_x(2).height(1).child(&esc_note_input);
         let esc_hint = Text::new(app, t.keycap_spans(&[("tab", "field"), ("enter", "submit"), ("esc", "defer")])).margin_edge(Edge::Top, 1);
-        let esc_card = tonal_card(app, t, Some(t.accent), 88).child(&esc_hdr).child(&esc_body).child(&esc_hint);
+        let esc_card = tonal_card(app, t, Some(t.accent), 88)
+            .child(&esc_hdr).child(&esc_body).child(&esc_verdict_box).child(&esc_note_box).child(&esc_hint);
         let esc_backdrop = overlay(app, t, 115, &esc_card);
 
         let (perm_hdr, _) = modal_header(app, t, "Sandbox Allowance", "Command requested access outside the project workspace.", t.red);
@@ -139,8 +149,8 @@ impl ModalsLayer {
              \x20 s              Open Projects & Conversations\n\
              \x20 PgUp / PgDn    Scroll stream (Home / End jump to top / latest)\n\
              \x20 Mouse drag     Select & copy text to clipboard\n\
-             \x20 Esc / i        Toggle typing vs navigation in Chat\n\
-             \x20 Tab            Switch Answer ↔ Reasoning Note (or pane focus)\n\
+             \x20 Esc / Enter    Toggle typing vs navigation in Chat\n\
+             \x20 Tab            Switch pane or input field\n\
              \x20 Shift+Enter    Insert newline in Chat composer\n\
              \x20 q twice (q×2)  Safe quit"
         ).fg(t.text);
@@ -149,7 +159,7 @@ impl ModalsLayer {
 
         Self {
             app: app.clone(), wizard_backdrop, wizard_panel, sessions, palette_backdrop, palette_input, palette_list, palette_empty,
-            esc_backdrop, esc_title, esc_body, perm_backdrop, perm_body, help_backdrop,
+            esc_backdrop, esc_title, esc_body, esc_verdict_box, esc_verdict_input, esc_note_box, esc_note_input, perm_backdrop, perm_body, help_backdrop,
         }
     }
 
@@ -214,14 +224,14 @@ impl ModalsLayer {
     fn sync_escalation(&self, esc: &PendingEscalation, s: &AppState, t: &Theme) {
         let kind = if esc.kind == "judge" { "Judge" } else { "Contradiction" };
         self.esc_title.set_text(format!("{kind} Escalation · {}/{}", esc.probe_name, esc.request_id).fg(t.accent).bold());
-        let v_line = if !s.esc_focus_note { format!("{}_", s.esc_verdict) } else { s.esc_verdict.clone() };
-        let n_line = if s.esc_focus_note { format!("{}_", s.esc_note) } else { s.esc_note.clone() };
         self.esc_body.set_text(vec![
-            "  Question   ".fg(t.overlay0), format!("{}\n", esc.question).fg(t.text).bold(),
-            "  Context    ".fg(t.overlay0), format!("{}\n", esc.contradiction).fg(t.subtext1),
-            "  Decider    ".fg(t.overlay0), format!("{} ({:?})\n\n", s.settings.decider_model, s.settings.decider_kind).fg(t.blue),
-            "  Verdict  › ".fg(if !s.esc_focus_note { t.accent } else { t.overlay0 }).bold(), format!("{v_line}\n").fg(t.text),
-            "  Reason   › ".fg(if s.esc_focus_note { t.accent } else { t.overlay0 }).bold(), n_line.fg(t.text),
+            "  Question  ".fg(t.overlay0), format!("{}\n", esc.question).fg(t.text).bold(),
+            "  Context   ".fg(t.overlay0), format!("{}\n", esc.contradiction).fg(t.subtext1),
+            "  Decider   ".fg(t.overlay0), format!("{} ({:?})", s.settings.decider_model, s.settings.decider_kind).fg(t.blue),
         ]);
+        self.esc_verdict_box.border_color(if !s.esc_focus_note { t.accent } else { t.surface1 });
+        self.esc_note_box.border_color(if s.esc_focus_note { t.accent } else { t.surface1 });
+        if self.esc_verdict_input.value() != s.esc_verdict { self.esc_verdict_input.set_value(&s.esc_verdict); }
+        if self.esc_note_input.value() != s.esc_note { self.esc_note_input.set_value(&s.esc_note); }
     }
 }

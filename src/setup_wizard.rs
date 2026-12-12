@@ -43,7 +43,7 @@ pub struct SetupWizardState {
     pub provider_view: ProviderSubView, pub provider_cursor: usize, pub action_cursor: usize, pub clone_cursor: usize,
     pub api_key_input: String, pub oauth_prompt: Option<String>, pub pending_toasts: Vec<ToastItem>,
     pub config_path: PathBuf, pub data_dir: PathBuf,
-    pub orchestrator_model: String, pub specifier_model: String, pub executor_model: String,
+    pub companion_model: String, pub specifier_model: String, pub executor_model: String,
     pub decider_model: String, pub decider_kind: DeciderKind, pub research_model: String,
     pub clone_model: String, pub clone_url: String, pub clone_preset: CloneTunePreset,
     pub role_idx: usize, pub model_search: String, pub model_cursor: usize,
@@ -82,7 +82,7 @@ impl SetupWizardState {
             opencode_key_mask: mask_for("opencode"), opencode_is_oauth, openrouter_key_mask: mask_for("openrouter"),
             provider_view: ProviderSubView::List, provider_cursor, action_cursor: 0, clone_cursor,
             api_key_input: String::new(), oauth_prompt: None, pending_toasts: Vec::new(), config_path, data_dir,
-            orchestrator_model: map_m(&s.orchestrator_model), specifier_model: map_m(&s.specifier_model),
+            companion_model: map_m(&s.companion_model), specifier_model: map_m(&s.specifier_model),
             executor_model: map_m(&s.executor_model), decider_model: map_m(&s.decider_model), decider_kind: s.decider_kind, research_model: map_m(&s.research_model),
             clone_model: s.clone_model.clone(), clone_url: s.clone_url.clone(), clone_preset: s.clone_tune.preset,
             role_idx: 0, model_search: String::new(), model_cursor: 0, catalog: init_catalog, catalog_live: false,
@@ -132,7 +132,7 @@ impl SetupWizardState {
         if self.provider == prov { return; }
         self.provider = prov.into();
         let (o, s, e, d, r) = UserSettings::default_models_for(&self.provider);
-        self.orchestrator_model = o.into(); self.specifier_model = s.into(); self.executor_model = e.into(); self.decider_model = d.into(); self.research_model = r.into();
+        self.companion_model = o.into(); self.specifier_model = s.into(); self.executor_model = e.into(); self.decider_model = d.into(); self.research_model = r.into();
         self.catalog = builtin_model_catalog_for_providers(&self.catalog_providers()); self.catalog_live = false; self.model_cursor = 0;
     }
 
@@ -183,8 +183,8 @@ impl SetupWizardState {
     }
     pub fn decider_row_offset(&self) -> usize { usize::from(self.role_idx == 3 && self.model_search.trim().is_empty()) }
     pub fn model_list_len(&self) -> usize { self.filtered_models().len() + self.decider_row_offset() }
-    pub fn current_role_model(&self) -> &str { match self.role_idx { 0 => &self.orchestrator_model, 1 => &self.specifier_model, 2 => &self.executor_model, 3 => &self.decider_model, _ => &self.research_model } }
-    pub fn set_current_role_model(&mut self, id: String) { match self.role_idx { 0 => self.orchestrator_model = id, 1 => self.specifier_model = id, 2 => self.executor_model = id, 3 => self.decider_model = id, _ => self.research_model = id } }
+    pub fn current_role_model(&self) -> &str { match self.role_idx { 0 => &self.companion_model, 1 => &self.specifier_model, 2 => &self.executor_model, 3 => &self.decider_model, _ => &self.research_model } }
+    pub fn set_current_role_model(&mut self, id: String) { match self.role_idx { 0 => self.companion_model = id, 1 => self.specifier_model = id, 2 => self.executor_model = id, 3 => self.decider_model = id, _ => self.research_model = id } }
     pub fn toggle_decider_kind(&mut self) { self.decider_kind = if self.decider_kind == DeciderKind::Decision { DeciderKind::Llm } else { DeciderKind::Decision }; self.push_toast(ToastItem::info(format!("Decider: {}", if self.decider_kind == DeciderKind::Decision { "Decision API" } else { "LLM" }))); }
     pub fn apply_live_catalog(&mut self, models: Vec<ModelOption>) { if models.is_empty() { return; } self.catalog = models; self.catalog_live = true; let len = self.model_list_len(); self.model_cursor = if len == 0 { 0 } else { self.model_cursor.min(len - 1) }; }
 
@@ -197,7 +197,7 @@ impl SetupWizardState {
 
     fn finish_persist(&mut self, mut s: UserSettings) -> Result<UserSettings> {
         s.provider = self.provider.clone(); s.provider_priority = self.provider_priority.clone(); s.disabled_providers = self.disabled_providers.clone();
-        s.orchestrator_model = self.orchestrator_model.clone(); s.specifier_model = self.specifier_model.clone();
+        s.companion_model = self.companion_model.clone(); s.specifier_model = self.specifier_model.clone();
         s.executor_model = self.executor_model.clone(); s.decider_model = self.decider_model.clone();
         s.decider_kind = self.decider_kind; s.research_model = self.research_model.clone(); s.clone_tune.apply_preset(self.clone_preset);
         s.save_to(&self.config_path)?;

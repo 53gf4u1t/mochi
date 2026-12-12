@@ -148,7 +148,7 @@ pub fn spawn_continuous_specifier_worker(
             let Some(sess_arc) = session.as_ref() else { continue; };
             let loaded = if let Some(turn_summary) = maybe_turn {
                 let mut sess = sess_arc.lock().await;
-                match sess.ingest_orchestrator_turn(&turn_summary, &mut |ev| match ev {
+                match sess.ingest_companion_turn(&turn_summary, &mut |ev| match ev {
                     SpecifierEvent::ValidationFailed { errors } => {
                         let _ = ui_tx.send(UiUpdate::ExecEvent(ExecutorEvent::AppealResolved {
                             summary: format!("Specifier fixing {} Probe metadata error(s): {}", errors.len(), errors.first().map(String::as_str).unwrap_or("")),

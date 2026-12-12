@@ -4,7 +4,7 @@ use opentui::input::{KeyCode, Modifiers as KeyModifiers};
 use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use mochi::config::{MochiConfig, UserSettings};
 use mochi::llm::MockLlmClient;
-use mochi::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
+use mochi::companion::{ClarifyingQuestion, Companion, UserAnswer};
 use mochi::probe::ProbeSpec;
 use mochi::sandbox::{
     AllowAllApprover, DenyAllApprover, PermissionApprover, PermissionDecision, PermissionRequest,
@@ -65,7 +65,7 @@ async fn project_conversation_subconversation_hierarchy_and_cascade_delete() -> 
 
     let llm = Arc::new(MockLlmClient::new([r#"{"tool":"ask_question","question":"Auth style?","options":["Passkey","None"],"multi_select":false,"note_prompt":"why?","ledger_updates":[]}"#]));
     let cfg1 = MochiConfig::for_workspace(&root_a).with_conversation(&store, &proj_a, &c1);
-    let mut orch1 = Orchestrator::new(cfg1.clone(), llm, None);
+    let mut orch1 = Companion::new(cfg1.clone(), llm, None);
     let q = orch1.draft_personalized_question("Build my app").await?;
     let _ = orch1.ingest_user_answer(&q, &UserAnswer::from_choice("None", Some("Local-first".into())), None, None, &proj_a.name, &c1.id).await?;
 
@@ -74,11 +74,11 @@ async fn project_conversation_subconversation_hierarchy_and_cascade_delete() -> 
     store.register_subconversation(&proj_a.id, &c1.id, "executor:p1", "executor", "subconversations/executors/p1.jsonl")?;
     fs::write(store.executor_transcript_path(&proj_a.id, &c1.id, "p1"), "{\"role\":\"user\",\"content\":\"hi\"}\n")?;
 
-    // Reopening c1 loads persisted orchestrator history; c2 stays isolated
-    let orch1_reloaded = Orchestrator::new(cfg1.clone(), Arc::new(MockLlmClient::new([""; 0])), None);
+    // Reopening c1 loads persisted companion history; c2 stays isolated
+    let orch1_reloaded = Companion::new(cfg1.clone(), Arc::new(MockLlmClient::new([""; 0])), None);
     assert_eq!(orch1_reloaded.history().len(), 3);
     let cfg2 = MochiConfig::for_workspace(&root_a).with_conversation(&store, &proj_a, &c2);
-    let orch2 = Orchestrator::new(cfg2, Arc::new(MockLlmClient::new([""; 0])), None);
+    let orch2 = Companion::new(cfg2, Arc::new(MockLlmClient::new([""; 0])), None);
     assert!(orch2.history().is_empty());
 
     let renamed = store.rename_conversation(&proj_a.id, &c1.id, "Auth v2")?;
@@ -310,7 +310,7 @@ fn uninstall_flags_default_models_data_and_all() -> Result<()> {
 
 #[tokio::test]
 async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_workspace_writes() -> Result<()> {
-    use mochi::prompts::{executor_system_prompt, specifier_orchestrator_system_prompt, specifier_system_prompt};
+    use mochi::prompts::{executor_system_prompt, specifier_companion_system_prompt, specifier_system_prompt};
     use mochi::sandbox::{SandboxBackend, SandboxPolicy, detect_sandbox_backend, run_caged_command};
 
     let tmp = tempdir()?;
@@ -325,7 +325,7 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     cfg.state_dir = cfg.conversation_dir.clone();
     fs::create_dir_all(cfg.probes_dir())?;
 
-    let orch_prompt = specifier_orchestrator_system_prompt(
+    let orch_prompt = specifier_companion_system_prompt(
         "concise", &ws.display().to_string(), &cfg.probes_dir().display().to_string(),
         "/tmp/spec.jsonl", "/tmp/ps", "/tmp/cs", "/tmp/ca",
     );

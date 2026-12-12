@@ -30,7 +30,7 @@ pub mod mcp_config;
 pub mod media;
 pub mod models_cache;
 pub mod openai_types;
-pub mod orchestrator;
+pub mod companion;
 pub mod plugins;
 pub mod probe;
 pub mod probe_crates;

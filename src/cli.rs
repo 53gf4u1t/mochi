@@ -21,7 +21,7 @@ pub enum ConfigCommands {
     Set {
         #[arg(long)] provider: Option<String>, #[arg(long)] api_key: Option<String>,
         #[arg(long)] provider_priority: Option<String>, #[arg(long)] enable_provider: Option<String>, #[arg(long)] disable_provider: Option<String>,
-        #[arg(long)] orchestrator_model: Option<String>, #[arg(long)] specifier_model: Option<String>,
+        #[arg(long, alias = "orchestrator-model")] companion_model: Option<String>, #[arg(long)] specifier_model: Option<String>,
         #[arg(long)] executor_model: Option<String>, #[arg(long)] decider_model: Option<String>,
         #[arg(long)] decider_kind: Option<String>, #[arg(long)] research_model: Option<String>,
         #[arg(long)] web_search_url: Option<String>, #[arg(long)] exa_api_key: Option<String>,
@@ -183,14 +183,14 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
     match action.unwrap_or(ConfigCommands::Show) {
         ConfigCommands::Path => println!("{}", cfg_path.display()),
         ConfigCommands::Reset => if cfg_path.exists() { fs::remove_file(cfg_path)?; println!("Removed {}", cfg_path.display()); } else { println!("No config file at {}", cfg_path.display()); },
-        ConfigCommands::Set { provider, api_key, provider_priority, enable_provider, disable_provider, orchestrator_model, specifier_model, executor_model, decider_model, decider_kind, research_model, web_search_url, exa_api_key, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
+        ConfigCommands::Set { provider, api_key, provider_priority, enable_provider, disable_provider, companion_model, specifier_model, executor_model, decider_model, decider_kind, research_model, web_search_url, exa_api_key, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
             let mut next = settings.clone();
             if let Some(p) = &provider { let p = p.trim().to_ascii_lowercase(); if p != next.provider { next.apply_provider_defaults(&p); } }
             if let Some(k) = api_key && !k.trim().is_empty() { let target = provider.as_deref().map(|s| s.trim().to_ascii_lowercase()).unwrap_or_else(|| next.provider.clone()); next.set_api_key_for(&target, k.trim().to_string()); next.set_provider_enabled(&target, true); }
             if let Some(csv) = provider_priority { next.provider_priority = csv.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(); }
             if let Some(p) = enable_provider { next.set_provider_enabled(&p.trim().to_ascii_lowercase(), true); }
             if let Some(p) = disable_provider { next.set_provider_enabled(&p.trim().to_ascii_lowercase(), false); }
-            for (dst, src) in [(&mut next.orchestrator_model, orchestrator_model), (&mut next.specifier_model, specifier_model), (&mut next.executor_model, executor_model), (&mut next.decider_model, decider_model), (&mut next.research_model, research_model), (&mut next.clone_model, clone_model)] { if let Some(m) = src { *dst = m; } }
+            for (dst, src) in [(&mut next.companion_model, companion_model), (&mut next.specifier_model, specifier_model), (&mut next.executor_model, executor_model), (&mut next.decider_model, decider_model), (&mut next.research_model, research_model), (&mut next.clone_model, clone_model)] { if let Some(m) = src { *dst = m; } }
             if let Some(u) = web_search_url { next.web_search_url = (!u.trim().is_empty()).then_some(u); }
             if let Some(k) = exa_api_key { next.exa_api_key = (!k.trim().is_empty()).then_some(k.trim().to_string()); }
             if let Some(k) = decider_kind { next.decider_kind = match k.to_ascii_lowercase().as_str() { "decision" | "decisions" => DeciderKind::Decision, "llm" | "chat" | "responses" => DeciderKind::Llm, _ => anyhow::bail!("invalid --decider-kind '{k}' (expected 'decision' or 'llm')") }; }
@@ -203,7 +203,7 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             let f = CliFmt::auto();
             f.ok(format!("Updated {}", cfg_path.display()));
             f.kv("Providers", format_provider_chain(&next));
-            f.kv("Models", format!("{} · {} · {}", next.orchestrator_model, next.specifier_model, next.executor_model));
+            f.kv("Models", format!("{} · {} · {}", next.companion_model, next.specifier_model, next.executor_model));
         }
         ConfigCommands::Show => {
             let f = CliFmt::auto();
@@ -217,7 +217,7 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             f.kv("Providers", format_provider_chain(settings));
             f.kv("Exa Search", exa_m);
             println!();
-            f.kv("Orchestrator", &settings.orchestrator_model);
+            f.kv("Companion", &settings.companion_model);
             f.kv("Specifier", &settings.specifier_model);
             f.kv("Executor", &settings.executor_model);
             f.kv("Decider", format!("{} ({:?})", settings.decider_model, settings.decider_kind));
@@ -253,13 +253,13 @@ pub fn run_clone_cmd(cfg: &MochiConfig, action: CloneCommands) -> Result<()> {
         CloneCommands::Status => {
             let bd = dataset_breakdown(&jsonl)?;
             println!("Clone Endpoint: {} | Model: {}\nDataset: {} ({} records: qa={}, escalation={}, contradiction={}, causal_think={})",
-                cfg.clone_url, cfg.clone_model, jsonl.display(), bd.total, bd.orchestrator_qa, bd.escalation_verdict, bd.contradiction_resolution, bd.with_causal_think);
+                cfg.clone_url, cfg.clone_model, jsonl.display(), bd.total, bd.companion_qa, bd.escalation_verdict, bd.contradiction_resolution, bd.with_causal_think);
             let _ = uv_py("serve_clone.py").args(["--status", "--pid-file"]).arg(&pid_file).args(["--model", &cfg.clone_model]).status();
         }
         CloneCommands::Dataset => {
             let bd = dataset_breakdown(&jsonl)?;
-            println!("Training JSONL: {}\n  Total records:           {}\n  Causal <think> chains:   {}\n  Orchestrator Q&A turns:  {}\n  Escalated Judge verdicts:{}\n  Contradiction resolves:  {}",
-                jsonl.display(), bd.total, bd.with_causal_think, bd.orchestrator_qa, bd.escalation_verdict, bd.contradiction_resolution);
+            println!("Training JSONL: {}\n  Total records:           {}\n  Causal <think> chains:   {}\n  Companion Q&A turns:  {}\n  Escalated Judge verdicts:{}\n  Contradiction resolves:  {}",
+                jsonl.display(), bd.total, bd.with_causal_think, bd.companion_qa, bd.escalation_verdict, bd.contradiction_resolution);
         }
         CloneCommands::Stop => if !uv_py("serve_clone.py").args(["--stop", "--pid-file"]).arg(&pid_file).status()?.success() { anyhow::bail!("serve_clone.py --stop exited non-zero"); },
         CloneCommands::Serve { dry_run, daemon, backend } => {
@@ -334,7 +334,7 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     let specifier = Arc::new(Specifier::from_session(Arc::clone(&spec_sess)));
     let spec_t0 = std::time::Instant::now();
     let loaded_res: Result<Vec<(Option<PathBuf>, _)>> = if specs_in.is_empty() {
-        spec_sess.lock().await.ingest_orchestrator_turn(task, &mut |_| {}).await.map(|(_, ps)| ps.into_iter().map(|(p, s)| (Some(p), s)).collect())
+        spec_sess.lock().await.ingest_companion_turn(task, &mut |_| {}).await.map(|(_, ps)| ps.into_iter().map(|(p, s)| (Some(p), s)).collect())
     } else {
         specs_in.iter().map(|p| load_rust_probe(p, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins")).map(|s| (Some(p.clone()), s))).collect()
     };
@@ -383,7 +383,7 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
 
 pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result<()> {
     let Some(client) = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)) else { println!("No enabled provider credentials configured; skipping live smoke call."); return Ok(()); };
-    for (role, model) in [("Orchestrator/Specifier", cfg.orchestrator_model.as_str()), ("Executor", cfg.executor_model.as_str())] {
+    for (role, model) in [("Companion/Specifier", cfg.companion_model.as_str()), ("Executor", cfg.executor_model.as_str())] {
         let sid = format!("mochi:cli:smoke:smoke:{}", role.to_ascii_lowercase().replace('/', "_"));
         let resp = client.respond(ResponseRequest::new(model, &[ResponseItem::user("Reply with OK")]).with_max_output_tokens(128).with_session_id(&sid)).await?;
         println!("[{role}] model={} tok={}/{} cached={} cost=${:.5} reply={}", resp.model, resp.input_tokens, resp.output_tokens, resp.cached_tokens, resp.cost_usd, resp.output_text().trim());

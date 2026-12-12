@@ -3,7 +3,7 @@ use mochi::bench_metrics::CountingLlmClient;
 use mochi::config::MochiConfig;
 use mochi::ledger::{LivingLedger, RequirementStatus, format_probe_inventory_with_ledger};
 use mochi::llm::{LlmClient, MockLlmClient, ResponseItem};
-use mochi::orchestrator::{ACK_ONLY_INSTRUCTION, Orchestrator, UserAnswer};
+use mochi::companion::{ACK_ONLY_INSTRUCTION, Companion, UserAnswer};
 use mochi::probe::{ProbeReport, RequestOutcome};
 use mochi::specifier::SpecifierSession;
 use serde_json::json;
@@ -111,7 +111,7 @@ async fn fast_path_is_forbidden_when_no_probes_exist_yet() -> Result<()> {
         ResponseItem::function_call("s2", "publish_probe", json!({"summary": "v1 calc"}).to_string()),
     ]));
     let mut sess = SpecifierSession::new(cfg, mock as Arc<dyn LlmClient>)?;
-    let (_, probes) = sess.ingest_orchestrator_turn("Check value.txt is 42", &mut |_| {}).await?;
+    let (_, probes) = sess.ingest_companion_turn("Check value.txt is 42", &mut |_| {}).await?;
     assert_eq!(probes.len(), 1);
     assert!(sess.take_fast_path_summary().is_none());
     Ok(())
@@ -137,7 +137,7 @@ async fn fast_path_clean_pass_merges_isolated_branch_and_skips_specifier() -> Re
     ]));
     let counting = Arc::new(CountingLlmClient::new(mock as Arc<dyn LlmClient>));
     let mut sess = SpecifierSession::new(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>)?;
-    let (summary, probes) = sess.ingest_orchestrator_turn("Add note.txt with hello", &mut |_| {}).await?;
+    let (summary, probes) = sess.ingest_companion_turn("Add note.txt with hello", &mut |_| {}).await?;
     assert!(summary.contains("FAST PATH COMPLETE"));
     assert!(sess.take_fast_path_summary().is_some());
     assert_eq!(probes.len(), 1);
@@ -190,7 +190,7 @@ async fn fast_path_reject_resumes_warm_executor_and_accept_launches_pure_specifi
     ]));
     let counting = Arc::new(CountingLlmClient::new(mock as Arc<dyn LlmClient>));
     let mut sess = SpecifierSession::new(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>)?;
-    let (summary, _) = sess.ingest_orchestrator_turn("Change value.txt from 42 to 100", &mut |_| {}).await?;
+    let (summary, _) = sess.ingest_companion_turn("Change value.txt from 42 to 100", &mut |_| {}).await?;
     assert!(summary.contains("FAST PATH COMPLETE after review"));
     assert_eq!(fs::read_to_string(ws.join("value.txt"))?.trim(), "100");
     assert!(fs::read_to_string(&probe_path)?.contains("100"));
@@ -206,7 +206,7 @@ async fn fast_path_reject_resumes_warm_executor_and_accept_launches_pure_specifi
 }
 
 #[tokio::test]
-async fn orchestrator_form2_acknowledge_only_and_form1_full_qa_pair() -> Result<()> {
+async fn companion_form2_acknowledge_only_and_form1_full_qa_pair() -> Result<()> {
     let tmp = tempdir()?;
     let cfg = MochiConfig::for_workspace(tmp.path());
     let mock = Arc::new(MockLlmClient::new([
@@ -214,14 +214,14 @@ async fn orchestrator_form2_acknowledge_only_and_form1_full_qa_pair() -> Result<
         ResponseItem::function_call("q1", "ask_question", r#"{"question":"Dark or light theme?","options":["Dark","Light"],"multi_select":false,"note_prompt":"Why?"}"#),
         ResponseItem::assistant("Acknowledged — added CSV export request to SpecifierOrchestrator."),
     ]));
-    let mut orch = Orchestrator::new(cfg, mock as Arc<dyn LlmClient>, None);
+    let mut orch = Companion::new(cfg, mock as Arc<dyn LlmClient>, None);
 
     // Form 2 (Turn #0): only acknowledges, appends ACK_ONLY_INSTRUCTION in history
     let ack1 = orch.acknowledge_user_request("Build a minimal dashboard").await?;
     assert!(ack1.contains("Got it"));
     assert!(orch.history().iter().any(|it| matches!(it, ResponseItem::Message { content, .. } if content.contains(ACK_ONLY_INSTRUCTION))));
 
-    // Orchestrator can freely ask proactive questions afterward
+    // Companion can freely ask proactive questions afterward
     let q1 = orch.draft_next_question().await?;
     assert_eq!(q1.question, "Dark or light theme?");
 

@@ -2,7 +2,7 @@ use anyhow::Result;
 use mochi::config::{MochiConfig, UserSettings};
 use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
 use mochi::llm::{LlmClient, MockLlmClient, ResponseItem};
-use mochi::orchestrator::{ClarifyingQuestion, Orchestrator};
+use mochi::companion::{ClarifyingQuestion, Companion};
 use mochi::theme::{ThemePalette, render_braille_chart};
 use mochi::tui::{MochiUi, mount_mochi_ui};
 use mochi::tui_state::{ActiveView, AppState, PendingEscalation, UiCommand, UiUpdate};
@@ -97,7 +97,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     let mut ext_store = mochi::ext_router::ExtensionsStore::default();
     ext_store.skills.insert("00-ux-review".into(), mochi::ext_router::ExtensionRoute {
         enabled: true,
-        agents: vec![mochi::ext_router::AgentRole::Orchestrator, mochi::ext_router::AgentRole::Specifier],
+        agents: vec![mochi::ext_router::AgentRole::Companion, mochi::ext_router::AgentRole::Specifier],
         rationale: "test".into(), locked: false, source: "user".into(),
     });
     ext_store.save_to(&mochi::ext_router::ExtensionsStore::path_in(dir.path()))?;
@@ -105,7 +105,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     ui.sync(&state);
     let ext_txt = app.render().text();
     assert!(ext_txt.contains("Extensions") && ext_txt.contains("installed"), "missing header:\n{ext_txt}");
-    assert!(ext_txt.contains("00-ux-review") && ext_txt.contains("[Orch][Spec]"), "missing skill row:\n{ext_txt}");
+    assert!(ext_txt.contains("00-ux-review") && ext_txt.contains("[Comp][Spec]"), "missing skill row:\n{ext_txt}");
     state.handle_key(KeyCode::Char(' '), Modifiers::NONE);
     ui.sync(&state);
     let ext_off = app.render().text();
@@ -304,8 +304,8 @@ fn opentui_setup_wizard_renders_all_steps_with_intuitive_shortcuts_and_zero_alt(
 
 #[test]
 fn agent_prompts_enforce_pragmatic_asd_ste100_without_constraining_think() {
-    let orch = mochi::prompts::orchestrator_system_prompt("concise");
-    let spec_orch = mochi::prompts::specifier_orchestrator_system_prompt("p", "/w", "/p", "/t", "/ps", "/cs", "/ca");
+    let orch = mochi::prompts::companion_system_prompt("concise");
+    let spec_orch = mochi::prompts::specifier_companion_system_prompt("p", "/w", "/p", "/t", "/ps", "/cs", "/ca");
     let spec = mochi::prompts::specifier_system_prompt("p", "/w", "demo", "/p/demo.rs", "/ps", "/cs", "/ca");
     let exp = mochi::prompts::exploiter_system_prompt("/w", "demo", "/p/demo.rs", "/cs", "/ps");
     let exec = mochi::prompts::executor_system_prompt("p", "[]", "/t", "/ps", "/cs", "/ca", "/a", 5);
@@ -352,7 +352,7 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
 
     let mut st = AppState::from_config_with_data_dir(&cfg, &settings, cfg_path, dir.path().join("data"));
     st.chat_history.push("User: Make a super clean habit tracker like Linear".into());
-    st.chat_history.push("Orch: Builders are already scaffolding the project. Let's align on your daily view.".into());
+    st.chat_history.push("Comp: Builders are already scaffolding the project. Let's align on your daily view.".into());
     st.apply_update(UiUpdate::QuestionReady(ClarifyingQuestion {
         question: "Which daily layout feels clearest to you?".into(),
         options: vec!["Single-screen daily grid".into(), "Split list + weekly analytics".into()],
@@ -424,6 +424,27 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     ui.sync(&st);
     save_cap("23_tui_help", &app.render())?;
     st.help_open = false;
+    st.sessions.open = true;
+    st.sessions.items = vec![
+        mochi::tui_sessions::SessionItem { project_id: "p1".into(), project_name: "mochi".into(), workspace_short: "~/Dev/mochi".into(), conv_id: "c1".into(), title: "TUI Polish".into(), updated_at_ms: 0, is_active: true },
+        mochi::tui_sessions::SessionItem { project_id: "p2".into(), project_name: "habit-tracker".into(), workspace_short: "~/Dev/habit".into(), conv_id: "c2".into(), title: "Daily Grid".into(), updated_at_ms: 0, is_active: false },
+    ];
+    ui.sync(&st);
+    save_cap("24_tui_sessions", &app.render())?;
+    st.sessions.open = false;
+    st.pending_escalation = Some(PendingEscalation {
+        kind: "judge".into(), probe_name: "layout_probe".into(), request_id: "hero".into(),
+        question: "Does the hero card feel airy enough?".into(), contradiction: "Linear minimalism".into(), cache_key: Some("k1".into()), media_paths: vec![],
+    });
+    ui.sync(&st);
+    save_cap("25_tui_escalation", &app.render())?;
+    st.pending_escalation = None;
+    st.pending_permission = Some(mochi::tui_modals::PendingPermissionView {
+        paths: vec![std::path::PathBuf::from("/etc/hosts")], command: "cat /etc/hosts".into(), reason: "Read file outside project workspace".into(),
+    });
+    ui.sync(&st);
+    save_cap("26_tui_permission", &app.render())?;
+    st.pending_permission = None;
     st.apply_update(UiUpdate::WorkerError(r#"OpenRouter failed (HTTP 429: {"error":{"message":"Rate limited"}})"#.into()));
     ui.sync(&st);
     save_cap("13_tui_toast", &app.render())?;
@@ -486,7 +507,7 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
 }
 
 #[tokio::test]
-async fn orchestrator_ask_project_fact_back_and_forth_jargon_stripping() -> Result<()> {
+async fn companion_ask_project_fact_back_and_forth_jargon_stripping() -> Result<()> {
     let dir = tempdir()?;
     fs::write(dir.path().join("db.rs"), "// Uses local SQLite in WAL mode for instant offline persistence\n")?;
     let cfg = MochiConfig::for_workspace(dir.path());
@@ -498,7 +519,7 @@ async fn orchestrator_ask_project_fact_back_and_forth_jargon_stripping() -> Resu
         ResponseItem::assistant("Your habits are saved directly on your own computer in a fast local file, so it opens instantly offline and never loses data."),
         ResponseItem::function_call("q0", "ask_question", r#"{"question":"Your habits are saved locally on your device so it opens instantly offline. Would you also want optional cloud backup later?","options":["Local-only is great","Keep cloud backup easy later"],"multi_select":false,"note_prompt":"Why does that storage setup feel right?"}"#),
     ]));
-    let mut orch = Orchestrator::new(cfg, Arc::clone(&llm) as Arc<dyn LlmClient>, None);
+    let mut orch = Companion::new(cfg, Arc::clone(&llm) as Arc<dyn LlmClient>, None);
     let q = orch.draft_personalized_question("Wait, what database are you using?").await?;
     assert!(q.question.contains("saved locally on your device"));
     assert!(!q.question.contains("WAL"), "jargon must be stripped before reaching user");

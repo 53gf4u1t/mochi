@@ -4,10 +4,10 @@ use crate::{
     freehand::{FreehandDriver, normalize_tool_calls}, ledger::{LivingLedger, format_probe_inventory_with_ledger},
     llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice}, openai_types::ToolDefinition,
     probe::ProbeSpec, probe_hub::{ProbeHub, ProbePlanItem},
-    prompts::{extract_json_value, specifier_adjudicate_prompt, specifier_orchestrator_system_prompt},
+    prompts::{extract_json_value, specifier_adjudicate_prompt, specifier_companion_system_prompt},
     rust_probe::{discover_probes_in_dir, readonly_adapter_paths_in}, sandbox::{PermissionApprover, SandboxPolicy},
     session::{SessionStore, sanitize_slug}, shell::default_cmd_timeout,
-    tools::{specifier_adjudicate_tools, specifier_orchestrator_tools}, transcript::Transcript,
+    tools::{specifier_adjudicate_tools, specifier_companion_tools}, transcript::Transcript,
     web_research::{WebResearchManager, WebToolkit, handle_web_research_call},
 };
 use anyhow::{Context, Result, anyhow};
@@ -47,7 +47,7 @@ impl SpecifierSession {
         let persona = load_persona(&config.persona_path);
         for d in [config.probes_dir(), config.project_scratchpad_dir(), config.conv_scratchpad_dir(), config.conv_assets_dir()] { let _ = std::fs::create_dir_all(d); }
         let spec_tpath = config.specifier_transcript_path();
-        let sys = specifier_orchestrator_system_prompt(
+        let sys = specifier_companion_system_prompt(
             &persona, &config.workspace_dir.display().to_string(), &config.probes_dir().display().to_string(), &spec_tpath.display().to_string(),
             &config.project_scratchpad_dir().display().to_string(), &config.conv_scratchpad_dir().display().to_string(), &config.conv_assets_dir().display().to_string(),
         );
@@ -113,10 +113,10 @@ impl SpecifierSession {
         Ok(true)
     }
 
-    pub async fn ingest_orchestrator_turn(&mut self, turn_summary: &str, on_event: &mut (dyn FnMut(SpecifierEvent) + Send)) -> Result<(String, Vec<(PathBuf, ProbeSpec)>)> {
+    pub async fn ingest_companion_turn(&mut self, turn_summary: &str, on_event: &mut (dyn FnMut(SpecifierEvent) + Send)) -> Result<(String, Vec<(PathBuf, ProbeSpec)>)> {
         let ws = self.config.workspace_dir.clone();
         let drv = self.prepare_driver(&ws, false).await;
-        let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), specifier_orchestrator_tools()).await;
+        let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), specifier_companion_tools()).await;
         let (sid, inv, max_steps) = (self.session_id(), format_probe_inventory_with_ledger(&self.config.probes_dir(), Some(&self.config.ledger_path())), if self.meter.max_turns == 0 { usize::MAX } else { self.meter.max_turns });
         self.fast_path_done = None; self.meter.context_tokens = self.transcript.estimated_tokens();
         self.transcript.push(ResponseItem::user(format!("[Requirement Turn — plan Probes via `commit_probe_plan`, or use `dispatch_direct_executor` ONLY for small localized changes when Probes already exist; never write `.rs` files or deliverables directly]\nWorkspace (read-only, cwd): {}\n{turn_summary}\n{inv}\n{}", ws.display(), self.meter.format())))?;

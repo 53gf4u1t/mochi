@@ -8,19 +8,19 @@ pub const DECIDER_ROUTE_THRESHOLD: f32 = 0.55;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AgentRole { Orchestrator, Specifier, Executor, FactAgent }
+pub enum AgentRole { #[serde(alias = "orchestrator")] Companion, Specifier, Executor, FactAgent }
 
 impl AgentRole {
-    pub const ALL: [AgentRole; 4] = [Self::Orchestrator, Self::Specifier, Self::Executor, Self::FactAgent];
+    pub const ALL: [AgentRole; 4] = [Self::Companion, Self::Specifier, Self::Executor, Self::FactAgent];
     pub fn key(self) -> &'static str {
-        match self { Self::Orchestrator => "orchestrator", Self::Specifier => "specifier", Self::Executor => "executor", Self::FactAgent => "fact_agent" }
+        match self { Self::Companion => "companion", Self::Specifier => "specifier", Self::Executor => "executor", Self::FactAgent => "fact_agent" }
     }
     pub fn badge(self) -> &'static str {
-        match self { Self::Orchestrator => "Orch", Self::Specifier => "Spec", Self::Executor => "Exec", Self::FactAgent => "Fact" }
+        match self { Self::Companion => "Comp", Self::Specifier => "Spec", Self::Executor => "Exec", Self::FactAgent => "Fact" }
     }
     pub fn parse_one(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "orchestrator" | "orch" => Some(Self::Orchestrator),
+            "companion" | "comp" | "orchestrator" | "orch" => Some(Self::Companion),
             "specifier" | "spec" => Some(Self::Specifier),
             "executor" | "exec" => Some(Self::Executor),
             "fact_agent" | "fact" | "project_fact" | "qa" => Some(Self::FactAgent),
@@ -31,7 +31,7 @@ impl AgentRole {
         let mut out = Vec::new();
         for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let role = Self::parse_one(tok)
-                .ok_or_else(|| anyhow::anyhow!("unknown agent role '{tok}' (use orchestrator,specifier,executor,fact_agent)"))?;
+                .ok_or_else(|| anyhow::anyhow!("unknown agent role '{tok}' (use companion,specifier,executor,fact_agent)"))?;
             if !out.contains(&role) { out.push(role); }
         }
         Ok(out)
@@ -107,12 +107,12 @@ pub struct RouteSubject {
     pub tool_summary: String,
 }
 
-/// Hard capability matrix (Tier 2): Orchestrator is strictly code-blind; FactAgent is strictly read-only.
+/// Hard capability matrix (Tier 2): Companion is strictly code-blind; FactAgent is strictly read-only.
 pub fn permitted_roles(s: &RouteSubject) -> Vec<AgentRole> {
     let mut roles = Vec::new();
     let mcp_ro = s.is_read_only_mcp.unwrap_or(!s.allows_write);
     if s.kind == ExtensionKind::Skill && !s.has_code_or_shell && !s.allows_write {
-        roles.push(AgentRole::Orchestrator);
+        roles.push(AgentRole::Companion);
     }
     if (s.kind == ExtensionKind::Skill && !s.allows_write) || (s.kind == ExtensionKind::Mcp && mcp_ro) {
         roles.push(AgentRole::FactAgent);
@@ -180,7 +180,7 @@ async fn classify_remote(s: &RouteSubject, allowed: &[AgentRole], settings: &Use
 
 fn role_prompt(r: AgentRole) -> &'static str {
     match r {
-        AgentRole::Orchestrator => "Should the code-blind user-facing Orchestrator (requirements, UX, design alignment) use this skill?",
+        AgentRole::Companion => "Should the code-blind user-facing Companion (requirements, UX, design alignment) use this skill?",
         AgentRole::FactAgent => "Should ProjectFactAgent (read-only workspace/probes analyst with scratchpad-only bash and web research) use this extension?",
         AgentRole::Specifier => "Should the Specifier (writing verification Probes, inspecting code/specs/issues) use this extension?",
         AgentRole::Executor => "Should the Executor (implementing code/deliverables, running builds/tools) use this extension?",
@@ -191,8 +191,8 @@ pub fn classify_heuristic(s: &RouteSubject, allowed: &[AgentRole]) -> (Vec<Agent
     let text = format!("{} {} {}", s.name, s.description, s.tool_summary).to_ascii_lowercase();
     let mut picked = Vec::new();
     let has = |ks: &[&str]| ks.iter().any(|k| text.contains(k));
-    if allowed.contains(&AgentRole::Orchestrator) && has(&["ux", "design", "interview", "product", "brainstorm", "writing", "copy", "align", "spec", "prompt"]) {
-        picked.push(AgentRole::Orchestrator);
+    if allowed.contains(&AgentRole::Companion) && has(&["ux", "design", "interview", "product", "brainstorm", "writing", "copy", "align", "spec", "prompt"]) {
+        picked.push(AgentRole::Companion);
     }
     if allowed.contains(&AgentRole::FactAgent) && (s.kind == ExtensionKind::Mcp || has(&["doc", "docs", "read", "search", "query", "lookup", "inspect", "status", "schema", "api", "issue", "repo"])) {
         picked.push(AgentRole::FactAgent);
@@ -200,7 +200,7 @@ pub fn classify_heuristic(s: &RouteSubject, allowed: &[AgentRole]) -> (Vec<Agent
     if allowed.contains(&AgentRole::Specifier) && has(&["test", "probe", "verify", "spec", "lint", "audit", "review", "issue", "linear", "jira", "github", "design", "schema", "doc", "api", "sql", "db"]) {
         picked.push(AgentRole::Specifier);
     }
-    if allowed.contains(&AgentRole::Executor) && (!picked.contains(&AgentRole::Orchestrator) || s.allows_write || s.has_code_or_shell || has(&["code", "build", "deploy", "git", "rust", "python", "ts", "js", "react", "sql", "db", "cli", "tool", "edit", "write", "refactor", "fix"])) {
+    if allowed.contains(&AgentRole::Executor) && (!picked.contains(&AgentRole::Companion) || s.allows_write || s.has_code_or_shell || has(&["code", "build", "deploy", "git", "rust", "python", "ts", "js", "react", "sql", "db", "cli", "tool", "edit", "write", "refactor", "fix"])) {
         picked.push(AgentRole::Executor);
     }
     if picked.is_empty() {

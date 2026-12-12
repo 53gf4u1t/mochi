@@ -1,7 +1,7 @@
 use crate::config::{
     DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_OPENCODE_URL, DEFAULT_OPENROUTER_URL,
-    DEFAULT_ORCHESTRATOR_MODEL, DEFAULT_RESEARCH_MODEL, OPENCODE_DECIDER_MODEL,
-    OPENCODE_EXECUTOR_MODEL, OPENCODE_ORCHESTRATOR_MODEL, OPENCODE_RESEARCH_MODEL, UserSettings,
+    DEFAULT_COMPANION_MODEL, DEFAULT_RESEARCH_MODEL, OPENCODE_DECIDER_MODEL,
+    OPENCODE_EXECUTOR_MODEL, OPENCODE_COMPANION_MODEL, OPENCODE_RESEARCH_MODEL, UserSettings,
 };
 use crate::llm::{LlmClient, ModelCaps, ModelResponse, ProviderClient, ResponseRequest};
 use anyhow::{Result, anyhow};
@@ -15,14 +15,14 @@ use std::sync::Arc;
 pub fn map_model_for_provider(model: &str, provider: &str) -> String {
     match provider {
         "opencode" => match model {
-            DEFAULT_ORCHESTRATOR_MODEL | "nvidia/nemotron-3.5-super-vl:free" => OPENCODE_ORCHESTRATOR_MODEL,
+            DEFAULT_COMPANION_MODEL | "nvidia/nemotron-3.5-super-vl:free" => OPENCODE_COMPANION_MODEL,
             DEFAULT_EXECUTOR_MODEL => OPENCODE_EXECUTOR_MODEL,
             DEFAULT_RESEARCH_MODEL => OPENCODE_RESEARCH_MODEL,
             DEFAULT_DECIDER_MODEL => OPENCODE_DECIDER_MODEL,
             other => other,
         },
         "openrouter" => match model {
-            OPENCODE_ORCHESTRATOR_MODEL => "nvidia/nemotron-3.5-super-vl:free",
+            OPENCODE_COMPANION_MODEL => "nvidia/nemotron-3.5-super-vl:free",
             OPENCODE_EXECUTOR_MODEL => DEFAULT_EXECUTOR_MODEL,
             OPENCODE_RESEARCH_MODEL => DEFAULT_RESEARCH_MODEL,
             OPENCODE_DECIDER_MODEL => DEFAULT_DECIDER_MODEL,

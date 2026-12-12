@@ -1,6 +1,6 @@
 use crate::{
     clone_trainer::{CloneTuneConfig, CloneTunePreset}, config::{DeciderKind, UserSettings, save_persona},
-    orchestrator::UserAnswer, sandbox::PermissionDecision, setup_wizard::WizardAction,
+    companion::UserAnswer, sandbox::PermissionDecision, setup_wizard::{ProviderSubView, WizardAction, WizardStep},
     tui_modals::{handle_wizard_key_mod, palette_entries}, tui_sessions::handle_sessions_key,
     tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, UiCommand},
     tui_toast::ToastItem,
@@ -147,16 +147,32 @@ impl AppState {
             KeyCode::Up | KeyCode::Char('k') if self.view == ActiveView::Probes => self.probe_cursor = self.probe_cursor.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') if self.view == ActiveView::Probes => self.probe_cursor = (self.probe_cursor + 1).min(self.ledger.requirements.len().saturating_sub(1)),
             KeyCode::Char('p') if self.view == ActiveView::Clone => self.toggle_clone_pause(),
+            KeyCode::Char('c') if self.view == ActiveView::Clone => self.cycle_clone_preset(),
             KeyCode::Char('f') if self.view == ActiveView::Clone => self.set_clone_preset(CloneTunePreset::Feather),
             KeyCode::Char('b') if self.view == ActiveView::Clone => self.set_clone_preset(CloneTunePreset::Balanced),
-            KeyCode::Up | KeyCode::Char('k') if self.view == ActiveView::Settings => self.settings_section = self.settings_section.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') if self.view == ActiveView::Settings => self.settings_section = (self.settings_section + 1).min(7),
+            KeyCode::Tab if self.view == ActiveView::Settings && self.settings_section == 7 => self.settings_focus_ext = !self.settings_focus_ext,
+            KeyCode::Up | KeyCode::Char('k') if self.view == ActiveView::Settings => {
+                if self.settings_section == 7 && self.settings_focus_ext { self.ext_cursor = self.ext_cursor.saturating_sub(1); }
+                else { self.settings_section = self.settings_section.saturating_sub(1); self.settings_focus_ext = false; }
+            }
+            KeyCode::Down | KeyCode::Char('j') if self.view == ActiveView::Settings => {
+                if self.settings_section == 7 && self.settings_focus_ext { self.ext_cursor = self.ext_cursor.saturating_add(1); }
+                else { self.settings_section = (self.settings_section + 1).min(7); self.settings_focus_ext = false; }
+            }
             KeyCode::Char('p') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_sub(1),
             KeyCode::Char('n') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_add(1),
+            KeyCode::Char('d') if self.view == ActiveView::Settings && self.settings_section == 1 => self.toggle_decider_kind(),
             KeyCode::Char('t') if self.view == ActiveView::Settings && self.settings_section == 1 => self.cycle_turn_budget(),
+            KeyCode::Char(' ') if self.view == ActiveView::Settings && self.settings_section == 1 => self.toggle_decider_kind(),
+            KeyCode::Char(' ') if self.view == ActiveView::Settings && self.settings_section == 2 => self.cycle_clone_preset(),
             KeyCode::Enter | KeyCode::Char(' ') if self.view == ActiveView::Settings => match self.settings_section {
-                0 | 6 => self.wizard.active = true, 1 => self.toggle_decider_kind(), 2 => self.cycle_clone_preset(),
-                4 => self.editing_persona = true, 7 => self.toggle_selected_extension(), _ => {}
+                0 => { self.wizard.step = WizardStep::ProviderKey; self.wizard.provider_view = ProviderSubView::List; self.wizard.active = true; }
+                1 => { self.wizard.step = WizardStep::Models; self.wizard.active = true; }
+                2 => { self.wizard.step = WizardStep::CloneTune; self.wizard.active = true; }
+                4 => self.editing_persona = true,
+                6 => { self.wizard.step = WizardStep::Install; self.wizard.active = true; }
+                7 => self.toggle_selected_extension(),
+                _ => {}
             },
             _ => {}
         }

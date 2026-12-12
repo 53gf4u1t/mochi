@@ -47,13 +47,13 @@ struct Cli {
 enum Commands {
     /// Launch the Catppuccin Mocha terminal UI (default when invoked bare)
     Tui,
-    /// Start or send a message to the stateful Orchestrator (and optionally run Specifier + Executors)
+    /// Start or send a message to the stateful Companion (and optionally run Specifier + Executors)
     Ask {
         message: String,
         #[arg(long)] wait: bool,
         #[arg(long)] json: bool,
     },
-    /// Answer the active conversation's pending Orchestrator question with optional reasoning note
+    /// Answer the active conversation's pending Companion question with optional reasoning note
     Answer {
         choice: String,
         #[arg(long)] note: Option<String>,
@@ -115,7 +115,7 @@ enum Commands {
         #[arg(long)] no_sandbox: bool,
         #[arg(long)] metrics_out: Option<PathBuf>,
     },
-    /// Send 1 small connectivity ping each to configured Orchestrator and Executor models
+    /// Send 1 small connectivity ping each to configured Companion and Executor models
     Smoke,
     /// Manage agentskills.io / openskills Skills (`list|add|remove|enable|disable|route`)
     Skill { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
@@ -183,7 +183,7 @@ fn main() -> Result<()> {
         Commands::Run { task, spec, parallel, auto_spec, max_turns, model, no_sandbox, metrics_out } => block_on_lean(async {
             let mut c = attach(cfg)?;
             if let Some(t) = max_turns { c.max_executor_turns = t; c.max_specifier_turns = t; }
-            if let Some(m) = model { c.orchestrator_model = m.clone(); c.specifier_model = m.clone(); c.executor_model = m; }
+            if let Some(m) = model { c.companion_model = m.clone(); c.specifier_model = m.clone(); c.executor_model = m; }
             if no_sandbox { c.sandbox_enabled = false; }
             run_headless_cmd(&c, &settings, &task, &spec, parallel, auto_spec, metrics_out.as_deref()).await
         }),

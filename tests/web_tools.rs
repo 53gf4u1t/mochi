@@ -275,7 +275,7 @@ fn canonical_session_ids_role_parsing_and_compact_cache_keys() {
     cfg.project_id = Some("proj-12345678".into());
     cfg.conversation_id = Some("conv-abcdef01".into());
 
-    let orch = cfg.session_id("orchestrator", "main");
+    let orch = cfg.session_id("companion", "main");
     let spec = cfg.session_id("specifier", "main");
     let exec = cfg.session_id("executor", "verify_audit");
     let wr1 = format!("{}-wr-1", cfg.session_id("web_research", "specifier"));
@@ -284,7 +284,7 @@ fn canonical_session_ids_role_parsing_and_compact_cache_keys() {
     let fact = cfg.session_id("project_fact", "main");
     let judge = cfg.session_id("clone_verdict", "judge");
 
-    assert_eq!(parse_session_role(&orch), "orchestrator");
+    assert_eq!(parse_session_role(&orch), "companion");
     assert_eq!(parse_session_role(&spec), "specifier");
     assert_eq!(parse_session_role(&exec), "executor");
     assert_eq!(parse_session_role(&wr1), "web_research");

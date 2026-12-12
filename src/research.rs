@@ -48,7 +48,7 @@ pub fn research_tools() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Factual Q&A subagent queried back-and-forth by the code-blind Orchestrator.
+/// Factual Q&A subagent queried back-and-forth by the code-blind Companion.
 /// Runs local inspection/analysis commands in a kernel sandbox where workspace & probes are strictly
 /// read-only and ONLY the hidden project/conversation scratchpads (and `/tmp`) are writable, plus async WebResearchAgent.
 pub struct ProjectFactAgent {
@@ -66,7 +66,7 @@ impl ProjectFactAgent {
         let policy = SandboxPolicy::from_config(config).with_workspace_readonly(true).with_scratchpad_only_writes(true);
         Self {
             workspace: config.workspace_dir.clone(), probes_dir: config.probes_dir(), ledger_path: config.ledger_path(),
-            model: config.orchestrator_model.clone(), session_id: config.session_id("project_fact", "main"),
+            model: config.companion_model.clone(), session_id: config.session_id("project_fact", "main"),
             max_timeout_sec: config.max_timeout_sec.min(120), policy, llm, history: Vec::new(), web, ext,
         }
     }
@@ -76,7 +76,7 @@ impl ProjectFactAgent {
             .map(|l| l.requirements.iter().map(|r| format!("- [{}] {} (stake={}): {}", r.status.badge(), r.id, r.stake, r.summary)).collect::<Vec<_>>().join("\n"))
             .unwrap_or_else(|| "(no requirements yet)".into());
         let instructions = format!(
-            "You are Mochi's factual project & web analyst talking to a code-blind Orchestrator.\n\
+            "You are Mochi's factual project & web analyst talking to a code-blind Companion.\n\
              Use `list_files`, `search_text`, `read_file_slice`, or `bash` (cwd=`{}`, probes=`{}`) to gather verified local facts, git state, counts, or run quick Python/CLI calculations—never guess numbers or facts. Workspace, probes, and project metadata are kernel-enforced READ-ONLY; only Mochi's hidden scratchpads (invisible to the user unless asked) are writable: `{}` for temporary files scoped to this conversation, `{}` for reusable project-wide analysis/notes across conversations, and `/tmp`.\n\
              Use `web_research_spawn`/`web_research_send`/`web_research_kill` for live external/docs/pricing lookups (split broad queries into small focused tasks; reports arrive automatically).\n\
              Explain findings in plain, friendly, non-technical human language—drop ALL internal code jargon and symbol names.\n\

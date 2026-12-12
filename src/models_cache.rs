@@ -154,7 +154,7 @@ pub fn builtin_model_catalog_for(provider: &str) -> Vec<ModelOption> {
     if provider == "opencode" {
         return vec![
             opt(OPENCODE_DECIDER_MODEL, "Jev 1.13", "opencode", "64K", true),
-            opt(OPENCODE_ORCHESTRATOR_MODEL, "Nemotron 3.5 Super VL", "opencode", "1M", true),
+            opt(OPENCODE_COMPANION_MODEL, "Nemotron 3.5 Super VL", "opencode", "1M", true),
             opt(OPENCODE_EXECUTOR_MODEL, "Muse Ember 1.1", "opencode", "1M", true),
             opt(OPENCODE_RESEARCH_MODEL, "Nemotron 3.5 Lightning", "opencode", "262K", true),
             opt("deepseek-v4.1-flash-free", "DeepSeek V4.1 Flash", "opencode", "256K", true),
@@ -165,7 +165,7 @@ pub fn builtin_model_catalog_for(provider: &str) -> Vec<ModelOption> {
     }
     vec![
         opt(DEFAULT_DECIDER_MODEL, "PPLX Decider v1.3", "openrouter", "S1", true),
-        opt(DEFAULT_ORCHESTRATOR_MODEL, "Nemotron 3.5 Super", "openrouter", "1M", true),
+        opt(DEFAULT_COMPANION_MODEL, "Nemotron 3.5 Super", "openrouter", "1M", true),
         opt(DEFAULT_EXECUTOR_MODEL, "Muse Ember 1.1", "openrouter", "1M", true),
         opt("nvidia/nemotron-3.5-lightning:free", "Nemotron 3.5 Lightning", "openrouter", "1M", true),
         opt("nvidia/nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL", "openrouter", "1M", true),

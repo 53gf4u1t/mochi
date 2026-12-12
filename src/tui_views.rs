@@ -17,7 +17,7 @@ pub struct MochiUi {
     q_box: View, q_title: Text, q_guess: Text, pub q_select: Select,
     ans_box: View, pub ans_input: Textarea, note_box: View, pub note_input: Input, whisper: Text,
     probes_page: View, probe_kpi_cards: [View; 4], probe_kpis: [Text; 4], pub probe_table: Table, probe_table_box: View,
-    feed_scroll: ScrollBox, feed_box: View, rendered_feed: Cell<usize>,
+    pub feed_scroll: ScrollBox, feed_box: View, rendered_feed: Cell<usize>,
     pub clone_view: CloneView, pub settings_view: SettingsView,
     footer_left: Text, footer_right: Text, pub modals: ModalsLayer, pub toasts: ToastHost, last_err_shown: Cell<u64>,
 }
@@ -49,13 +49,13 @@ impl MochiUi {
             .padding_x(3).padding_y(1).gap(0).visible(false).child(&q_title).child(&q_guess).child(&q_select);
 
         let ans_input = Textarea::new(app)
-            .placeholder("Tell Mochi what to build or research… (Enter sends · Shift+Enter newline · / commands)")
+            .placeholder("Message Mochi…")
             .wrap(WrapMode::Word).bind("enter", EditorAction::Submit).bind("shift+enter", EditorAction::Newline)
             .bind("ctrl+v", EditorAction::Paste).height(2);
         let ans_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.mantle)
             .padding_x(2).padding_y(1).child(&ans_input);
 
-        let note_input = Input::new(app).placeholder("Why does this feel better for you? (optional <think>)").bind("ctrl+v", EditorAction::Paste);
+        let note_input = Input::new(app).placeholder("Optional reasoning — why does this feel better?").bind("ctrl+v", EditorAction::Paste);
         let note_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.mantle)
             .padding_x(2).visible(false).child(&note_input);
 
@@ -166,7 +166,7 @@ impl MochiUi {
         let pq_text = s.pending_question.as_ref().map(|q| q.question.as_str());
         let mut target_len = s.chat_history.len();
         if let (Some(pq), Some(last)) = (pq_text, s.chat_history.last())
-            && (last.strip_prefix("Orch: ") == Some(pq) || last.strip_prefix("Orchestrator: ") == Some(pq))
+            && (last.strip_prefix("Comp: ") == Some(pq) || last.strip_prefix("Companion: ") == Some(pq) || last.strip_prefix("Orch: ") == Some(pq))
         { target_len = target_len.saturating_sub(1); }
 
         if target_len < self.rendered_chat.get() { self.chat_scroll.clear(); self.rendered_chat.set(0); }
@@ -186,15 +186,16 @@ impl MochiUi {
         } else { self.q_box.visible(false); }
 
         let (ans_f, note_f) = (s.chat_focus == ChatFocus::Answer, s.chat_focus == ChatFocus::Note);
-        self.ans_input.height(if th < 28 { 1 } else { 2 });
+        self.ans_input.height(if th < 28 { 1 } else { 2 })
+            .placeholder(if s.pending_question.is_some() { "Type a custom answer…" } else { "Message Mochi…" });
         self.ans_box.border_color(if ans_f { t.accent } else { t.surface1 }).padding_x(if tw < 96 { 2 } else { 3 }).padding_y(if th < 28 { 0 } else { 1 });
         if self.ans_input.text() != s.input { self.ans_input.set_text(&s.input); }
         let show_note = s.pending_question.is_some() || note_f || !s.note_input.is_empty();
         self.note_box.visible(show_note);
         if show_note {
-            let note_ph = s.pending_question.as_ref().map(|q| q.note_prompt.as_str()).unwrap_or("Why does this feel better for you? (optional <think>)");
+            let note_ph = s.pending_question.as_ref().map(|q| q.note_prompt.as_str()).unwrap_or("Why does this feel better for you?");
             self.note_box.border_color(if note_f { t.accent } else { t.surface1 }).padding_x(if tw < 96 { 2 } else { 3 });
-            self.note_input.placeholder(format!("Note [Tab]: {note_ph}"));
+            self.note_input.placeholder(format!("Reasoning: {note_ph}"));
             if self.note_input.value() != s.note_input { self.note_input.set_value(&s.note_input); }
         }
         self.whisper.set_text(vec!["● ".fg(t.green), s.status_whisper.clone().fg(t.subtext0)]);
@@ -208,7 +209,7 @@ impl MochiUi {
             let card = View::new(&self.app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.blue).padding_x(2)
                 .child(&Text::new(&self.app, sp).wrap(WrapMode::Word).selectable(true));
             self.chat_scroll.add(&card);
-        } else if let Some(rest) = line.strip_prefix("Orch: ").or_else(|| line.strip_prefix("Orchestrator: ")) {
+        } else if let Some(rest) = line.strip_prefix("Comp: ").or_else(|| line.strip_prefix("Companion: ")).or_else(|| line.strip_prefix("Orch: ")) {
             let card = View::new(&self.app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).padding_x(2)
                 .child(&Text::new(&self.app, "Mochi").fg(t.accent).bold())
                 .child(&Markdown::new(&self.app).colors(t.markdown_colors()).set_markdown(rest));
@@ -256,17 +257,19 @@ impl MochiUi {
             else if s.pending_escalation.is_some() && !s.esc_deferred { &[("tab", "field"), ("enter", "submit"), ("esc", "defer")] }
             else { match s.view {
                 ActiveView::Chat if s.chat_focus != ChatFocus::Nav => &[("↑/↓", "option"), ("tab", "note"), ("enter", "send"), ("esc", "nav")],
-                ActiveView::Chat => &[("i", "type"), ("s", "sessions"), ("/", "palette")],
-                ActiveView::Probes => &[("tab", "pane"), ("↑/↓", "select"), ("s", "sessions"), ("/", "palette")],
-                ActiveView::Clone => &[("p", "pause"), ("f", "feather"), ("b", "balanced"), ("s", "sessions")],
+                ActiveView::Chat => &[("enter", "type"), ("s", "sessions"), ("/", "palette")],
+                ActiveView::Probes if s.probes_focus_feed => &[("tab", "table"), ("↑/↓", "scroll"), ("s", "sessions"), ("/", "palette")],
+                ActiveView::Probes => &[("tab", "feed"), ("↑/↓", "select"), ("s", "sessions"), ("/", "palette")],
+                ActiveView::Clone => &[("p", "pause"), ("c", "cycle tier"), ("s", "sessions"), ("/", "palette")],
                 ActiveView::Settings if s.editing_persona => &[("esc", "save persona")],
+                ActiveView::Settings if s.settings_section == 7 && s.settings_focus_ext => &[("tab", "sections"), ("↑/↓", "item"), ("enter", "toggle"), ("/", "palette")],
                 ActiveView::Settings => match s.settings_section {
                     0 => &[("↑/↓", "section"), ("enter", "manage providers"), ("s", "sessions"), ("/", "palette")],
-                    1 => &[("↑/↓", "section"), ("enter", "toggle decider"), ("t", "turns"), ("/", "palette")],
-                    2 => &[("↑/↓", "section"), ("enter", "cycle tier"), ("s", "sessions"), ("/", "palette")],
+                    1 => &[("↑/↓", "section"), ("enter", "models"), ("d", "decider"), ("t", "turns")],
+                    2 => &[("↑/↓", "section"), ("enter", "clone tier"), ("space", "cycle"), ("/", "palette")],
                     4 => &[("↑/↓", "section"), ("enter", "edit persona"), ("s", "sessions"), ("/", "palette")],
-                    6 => &[("↑/↓", "section"), ("enter", "setup wizard"), ("s", "sessions"), ("/", "palette")],
-                    7 => &[("↑/↓", "section"), ("n/p", "item"), ("enter", "toggle"), ("/", "palette")],
+                    6 => &[("↑/↓", "section"), ("enter", "runtime setup"), ("s", "sessions"), ("/", "palette")],
+                    7 => &[("↑/↓", "section"), ("tab", "items"), ("enter", "toggle"), ("/", "palette")],
                     _ => &[("↑/↓", "section"), ("s", "sessions"), ("/", "palette")],
                 },
             }};

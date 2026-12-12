@@ -1,12 +1,12 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision};
-use mochi::config::{DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, MochiConfig, load_persona, save_persona};
+use mochi::config::{DEFAULT_EXECUTOR_MODEL, DEFAULT_COMPANION_MODEL, MochiConfig, load_persona, save_persona};
 use mochi::embedder::{DEFAULT_EMBED_DIM, default_model_cache_dir};
 use mochi::embedder_policy::open_configured_embedder;
 use mochi::executor::{ExecutorEvent, ExecutorLoop};
 use mochi::llm::{LlmClient, ProviderClient};
-use mochi::orchestrator::{Orchestrator, UserAnswer};
+use mochi::companion::{Companion, UserAnswer};
 use mochi::rag::RagStore;
 use mochi::rust_probe::load_rust_probe;
 use mochi::specifier::Specifier;
@@ -25,15 +25,15 @@ async fn live_full_system_eval() -> Result<()> {
     cfg_a.persona_path = dir_a.path().join("PERSONA.md");
     save_persona(&cfg_a.persona_path, "- Likes Linear minimalism\n- Zero code jargon\n- Show concrete trade-offs")?;
 
-    let mut orch = Orchestrator::new(cfg_a.clone(), Arc::clone(&llm), None);
+    let mut orch = Companion::new(cfg_a.clone(), Arc::clone(&llm), None);
     let q = orch.draft_personalized_question("yo make me a habit tracker app, keep it super clean and minimal, not ugly like Notion").await?;
-    println!("Orchestrator Q: {}", q.question);
+    println!("Companion Q: {}", q.question);
     let ans = UserAnswer::from_choice("CLI with SQLite persistence, zero login", Some("Fast and minimal".into()));
     let turn = orch.ingest_user_answer(&q, &ans, None, None, "habit-tracker", "live").await?;
 
     let mut spec_sess = mochi::specifier::SpecifierSession::new(cfg_a.clone(), Arc::clone(&llm))?;
-    let (_, probes) = spec_sess.ingest_orchestrator_turn(&turn.message_for_specifier, &mut |_| {}).await?;
-    println!("Specifier created {} probes (default orch={DEFAULT_ORCHESTRATOR_MODEL})", probes.len());
+    let (_, probes) = spec_sess.ingest_companion_turn(&turn.message_for_specifier, &mut |_| {}).await?;
+    println!("Specifier created {} probes (default orch={DEFAULT_COMPANION_MODEL})", probes.len());
     assert!(!probes.is_empty());
 
     let dir_b = tempdir()?;

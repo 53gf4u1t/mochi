@@ -107,12 +107,13 @@ pub fn handle_sessions_key(state: &mut SessionsModalState, code: KeyCode, fallba
     }
 }
 
-/// Prebuilt OpenTUI Sessions switcher modal (borderless tonal card + built-in `Select`).
+/// Prebuilt OpenTUI Sessions switcher modal (borderless tonal card + built-in `Input` & `Select`).
 pub struct SessionsModal {
     pub backdrop: View,
     title: Text,
     subtitle: Text,
-    filter_bar: Text,
+    filter_box: View,
+    pub filter_input: Input,
     pub list: Select,
     empty_hint: Text,
 }
@@ -122,21 +123,22 @@ impl SessionsModal {
         let title = Text::new(app, "Projects & Conversations").fg(t.text).bold();
         let subtitle = Text::new(app, "").fg(t.subtext0);
         let hdr = View::new(app).gap(0).padding_edge(Edge::Bottom, 1).child(&title).child(&subtitle);
-        let filter_bar = Text::new(app, "").fg(t.accent).visible(false);
+        let filter_input = Input::new(app).placeholder("Filter projects or conversations…").bind("ctrl+v", EditorAction::Paste);
+        let filter_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.base).padding_x(2).height(1).visible(false).child(&filter_input);
         let list = Select::new(app)
             .show_description(true).show_scroll_indicator(true)
-            .colors(t.subtext1, t.mantle).selected_colors(t.text, t.surface0).grow(1.0);
+            .colors(t.subtext1, t.mantle).selected_colors(t.text, t.surface0).height(8);
         let empty_hint = Text::new(app, "  No matching conversations.").fg(t.subtext0).visible(false);
         let hint = Text::new(app, t.keycap_spans(&[("↑/↓", "move"), ("enter", "open"), ("n", "new"), ("/", "filter"), ("esc", "close")])).margin_edge(Edge::Top, 1);
         let card = View::new(app)
             .bg(t.mantle).padding_x(4).padding_y(2).gap(1)
-            .width(Length::percent(82.0)).max_width(100).height(Length::percent(76.0)).max_height(28)
-            .child(&hdr).child(&filter_bar).child(&list).child(&empty_hint).child(&hint);
+            .width(Length::percent(82.0)).max_width(96)
+            .child(&hdr).child(&filter_box).child(&list).child(&empty_hint).child(&hint);
         let backdrop = View::new(app)
             .absolute().position(Edge::All, 0).bg(t.backdrop())
             .justify(Justify::Center).align_items(Align::Center).z_index(120)
             .visible(false).child(&card);
-        Self { backdrop, title, subtitle, filter_bar, list, empty_hint }
+        Self { backdrop, title, subtitle, filter_box, filter_input, list, empty_hint }
     }
 
     pub fn sync(&self, state: &SessionsModalState, t: &Theme) {
@@ -149,11 +151,8 @@ impl SessionsModal {
         self.title.set_text("Projects & Conversations".fg(t.text).bold());
         self.subtitle.set_text(format!("{proj_count} project(s) · {} conversation(s)", matches.len()).fg(t.subtext0));
         let show_f = state.filtering || !state.filter.is_empty();
-        self.filter_bar.visible(show_f);
-        if show_f {
-            let cur = if state.filtering { "█" } else { "" };
-            self.filter_bar.set_text(vec!["Filter: ".fg(t.accent).bold(), format!("{}{cur}", state.filter).fg(t.text)]);
-        }
+        self.filter_box.visible(show_f).border_color(if state.filtering { t.accent } else { t.surface1 });
+        if self.filter_input.value() != state.filter { self.filter_input.set_value(&state.filter); }
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         if matches.is_empty() {
             self.list.visible(false);
@@ -166,12 +165,13 @@ impl SessionsModal {
                 let tag = if it.is_active { "Active" } else { "Idle" };
                 let age = format_relative_age(it.updated_at_ms, now_ms);
                 SelectOption::new(
-                    format!("{dot} {}  [{tag} · {age}]", it.title),
+                    format!("{dot} {}   {tag} · {age}", it.title),
                     format!("{} · {}", it.project_name, it.workspace_short),
                 )
             }).collect();
+            let list_h = (opts.len() * 2).clamp(4, 14) as u32;
             let sel = state.cursor.min(opts.len().saturating_sub(1));
-            self.list.options(opts).select(sel);
+            self.list.height(list_h).options(opts).select(sel);
         }
     }
 }

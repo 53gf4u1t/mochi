@@ -96,13 +96,13 @@ async fn skills_parse_validation_install_and_jailed_read() -> Result<()> {
     let src_dir = write_skill(
         tmp.path(),
         "ux-interview",
-        "license: MIT\nmetadata:\n  mochi_agents: orchestrator, specifier\n",
+        "license: MIT\nmetadata:\n  mochi_agents: companion, specifier\n",
         "# UX Interview Guide\nAsk concrete questions.",
     )?;
     let parsed = parse_skill_md(&src_dir, "user")?;
     assert_eq!(parsed.name, "ux-interview");
     assert_eq!(parsed.license.as_deref(), Some("MIT"));
-    assert_eq!(parsed.mochi_agents, Some(vec![AgentRole::Orchestrator, AgentRole::Specifier]));
+    assert_eq!(parsed.mochi_agents, Some(vec![AgentRole::Companion, AgentRole::Specifier]));
 
     // Folder mismatch must fail strict agentskills.io validation
     let bad = tmp.path().join("wrong-folder");
@@ -185,11 +185,11 @@ async fn rmcp_stdio_client_annotations_resources_trust_and_fact_readonly_guard()
 #[tokio::test]
 async fn three_tier_multi_agent_router_safety_and_mock_decider() -> Result<()> {
     let tmp = tempdir()?;
-    // Code/write skill -> Orchestrator & FactAgent blocked by Tier 2 safety matrix
+    // Code/write skill -> Companion & FactAgent blocked by Tier 2 safety matrix
     let code_skill_dir = write_skill(tmp.path(), "rust-refactor", "allowed-tools: Bash Write\n", "Write Rust code")?;
     let code_subj = parse_skill_md(&code_skill_dir, "user")?.to_route_subject();
     let allowed = permitted_roles(&code_subj);
-    assert!(!allowed.contains(&AgentRole::Orchestrator));
+    assert!(!allowed.contains(&AgentRole::Companion));
     assert!(!allowed.contains(&AgentRole::FactAgent));
     assert!(allowed.contains(&AgentRole::Specifier) && allowed.contains(&AgentRole::Executor));
 
@@ -202,7 +202,7 @@ async fn three_tier_multi_agent_router_safety_and_mock_decider() -> Result<()> {
             let _ = sock.read(&mut buf).await;
             let body = serde_json::json!({
                 "results": {
-                    "orchestrator": { "probabilities": { "true": 0.89, "false": 0.11 } },
+                    "companion": { "probabilities": { "true": 0.89, "false": 0.11 } },
                     "fact_agent":   { "probabilities": { "true": 0.15, "false": 0.85 } },
                     "specifier":    { "probabilities": { "true": 0.72, "false": 0.28 } },
                     "executor":     { "probabilities": { "true": 0.20, "false": 0.80 } }
@@ -222,12 +222,12 @@ async fn three_tier_multi_agent_router_safety_and_mock_decider() -> Result<()> {
         ..Default::default()
     };
     let route = auto_route(&ux_subj, None, "user", &settings, Some(&format!("http://{addr}/decisions"))).await;
-    assert_eq!(route.agents, vec![AgentRole::Orchestrator, AgentRole::Specifier]);
+    assert_eq!(route.agents, vec![AgentRole::Companion, AgentRole::Specifier]);
     assert!(route.rationale.contains("decider("));
 
-    // Read-only MCP subject permits FactAgent + Specifier + Executor, NEVER Orchestrator
+    // Read-only MCP subject permits FactAgent + Specifier + Executor, NEVER Companion
     let mcp_subj = mcp_route_subject("docs", None);
-    assert!(!permitted_roles(&mcp_subj).contains(&AgentRole::Orchestrator));
+    assert!(!permitted_roles(&mcp_subj).contains(&AgentRole::Companion));
     Ok(())
 }
 
@@ -252,7 +252,7 @@ async fn plugin_marketplace_install_enable_disable_and_remove_atomic() -> Result
         plug_dir.join(".claude-plugin/plugin.json"),
         serde_json::json!({ "name": "acme-kit", "version": "1.2.0", "description": "UX & docs bundle" }).to_string(),
     )?;
-    write_skill(&plug_dir.join("skills"), "clean-copy", "metadata:\n  mochi_agents: orchestrator\n", "Write concise copy.")?;
+    write_skill(&plug_dir.join("skills"), "clean-copy", "metadata:\n  mochi_agents: companion\n", "Write concise copy.")?;
     let py_srv = tmp.path().join("plug_mcp.py");
     fs::write(&py_srv, MOCK_STDIO_MCP_PY)?;
     let mut mcp = McpConfigFile::default();
@@ -270,13 +270,13 @@ async fn plugin_marketplace_install_enable_disable_and_remove_atomic() -> Result
     assert_eq!(rec.mcps, vec!["acme-docs"]);
 
     let store = ExtensionsStore::load_from(&ExtensionsStore::path_in(&cfg_dir));
-    assert!(store.is_enabled_for(ExtensionKind::Skill, "clean-copy", AgentRole::Orchestrator));
+    assert!(store.is_enabled_for(ExtensionKind::Skill, "clean-copy", AgentRole::Companion));
     assert!(store.is_enabled_for(ExtensionKind::Mcp, "acme-docs", AgentRole::FactAgent));
 
     // Disable plugin -> atomically disables both bundled skill and MCP!
     set_plugin_enabled("acme-kit", false, &cfg_dir)?;
     let store = ExtensionsStore::load_from(&ExtensionsStore::path_in(&cfg_dir));
-    assert!(!store.is_enabled_for(ExtensionKind::Skill, "clean-copy", AgentRole::Orchestrator));
+    assert!(!store.is_enabled_for(ExtensionKind::Skill, "clean-copy", AgentRole::Companion));
     assert!(!store.is_enabled_for(ExtensionKind::Mcp, "acme-docs", AgentRole::FactAgent));
 
     // Remove plugin -> atomically removes files + routes

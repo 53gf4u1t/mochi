@@ -90,7 +90,7 @@ impl WizardPanel {
         let key_input = Input::new(app).placeholder("Paste or type API key…").bind("ctrl+v", EditorAction::Paste);
         let key_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.base).padding_x(2).padding_y(1).visible(false).child(&key_input);
 
-        let role_tabs = TabSelect::new(app).options(["Orchestrator", "Specifier", "Executor", "Decider", "Research"])
+        let role_tabs = TabSelect::new(app).options(["Companion", "Specifier", "Executor", "Decider", "Research"])
             .tab_width(14).show_description(false).show_underline(true).height(2).visible(false)
             .colors(t.subtext0, t.mantle).focused_colors(t.text, t.mantle).selected_colors(t.accent, t.mantle);
         let model_search_input = Input::new(app).placeholder("Type to filter models (e.g. free, nemotron, claude)…").bind("ctrl+v", EditorAction::Paste);
@@ -245,8 +245,8 @@ impl WizardPanel {
         let card_w = ((tw as usize * if tw < 96 { 96 } else { 88 }) / 100).min(98);
         let inner_w = card_w.saturating_sub(if tw < 96 { 4 } else { 8 });
         let tab_w = (inner_w / 5).clamp(10, 22) as u32;
-        if tab_w < 13 { self.role_tabs.options(["Orch", "Spec", "Exec", "Decider", "Research"]).tab_width(tab_w).select(w.role_idx.min(4)); }
-        else { self.role_tabs.options(["Orchestrator", "Specifier", "Executor", "Decider", "Research"]).tab_width(tab_w).select(w.role_idx.min(4)); }
+        if tab_w < 13 { self.role_tabs.options(["Comp", "Spec", "Exec", "Decider", "Research"]).tab_width(tab_w).select(w.role_idx.min(4)); }
+        else { self.role_tabs.options(["Companion", "Specifier", "Executor", "Decider", "Research"]).tab_width(tab_w).select(w.role_idx.min(4)); }
         if self.model_search_input.value() != w.model_search { self.model_search_input.set_value(&w.model_search); }
         // Columns: [✓ ] [Model Name]  [Provider]  [Tier]  [Context] — zero raw slugs, zero useless notes!
         let name_w = inner_w.saturating_sub(28).clamp(22, 58);
@@ -329,7 +329,7 @@ impl WizardPanel {
         }).collect::<Vec<_>>().join("  →  ");
         self.summary_text.set_text(vec![
             "  Providers     ".fg(t.subtext0), format!("{chain}\n").fg(t.green).bold(),
-            "  Orchestrator  ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.orchestrator_model)).fg(t.text),
+            "  Companion  ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.companion_model)).fg(t.text),
             "  Specifier     ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.specifier_model)).fg(t.text),
             "  Executor      ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.executor_model)).fg(t.text),
             "  Decider       ".fg(t.subtext0), format!("{} ({:?})\n", w.display_name_for_model(&w.decider_model), w.decider_kind).fg(t.blue),

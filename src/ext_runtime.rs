@@ -10,7 +10,7 @@ use crate::{
     skills::{SkillEntry, discover_skills, exec_read_skill, format_skills_index, read_skill_tool_def},
 };
 
-/// Unified per-agent runtime view over Skills + MCP (shared across Orchestrator, FactAgent, Specifier, Executor).
+/// Unified per-agent runtime view over Skills + MCP (shared across Companion, FactAgent, Specifier, Executor).
 #[derive(Clone)]
 pub struct AgentExtensions {
     pub role: AgentRole,

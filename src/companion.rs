@@ -4,8 +4,8 @@ use crate::{
     ext_router::AgentRole, ext_runtime::AgentExtensions,
     llm::{LlmClient, ModelResponse, ResponseItem, ResponseRequest, ToolChoice},
     media::{ingest_image_ref, resolve_media_to_base64},
-    prompts::{extract_json_value, orchestrator_system_prompt, strip_think_tags},
-    rag::RagStore, research::{FACT_TOOL_PREFIX, ProjectFactAgent}, tools::orchestrator_tools,
+    prompts::{extract_json_value, companion_system_prompt, strip_think_tags},
+    rag::RagStore, research::{FACT_TOOL_PREFIX, ProjectFactAgent}, tools::companion_tools,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -51,17 +51,17 @@ pub const CLONE_TOOL_PREFIX: &str = "[AskQuestion#";
 pub const USER_ANSWER_PREFIX: &str = "[AskQuestion -> User answer]: ";
 pub const ACK_ONLY_INSTRUCTION: &str = "[System: Only acknowledge this user request briefly (1-2 sentences); the system already sent it directly to SpecifierOrchestrator.]";
 
-pub struct Orchestrator {
+pub struct Companion {
     config: MochiConfig, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>,
     persona: String, history: Vec<ResponseItem>, turns_summarized: usize,
     ask_call_index: usize, pending_call_id: Option<String>, fact_agent: Option<ProjectFactAgent>,
 }
 
-impl Orchestrator {
+impl Companion {
     pub fn new(config: MochiConfig, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>) -> Self {
         let persona = load_persona(&config.persona_path);
         if config.conversation_id.is_some() { for d in [config.project_scratchpad_dir(), config.conv_scratchpad_dir(), config.conv_assets_dir()] { let _ = fs::create_dir_all(d); } }
-        let history = load_history_file(&config.orchestrator_transcript_path());
+        let history = load_history_file(&config.companion_transcript_path());
         let turns_summarized = history.iter().filter(|m| matches!(m, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(USER_ANSWER_PREFIX))).count();
         let mut ask_call_index = history.iter().filter(|m| matches!(m, ResponseItem::FunctionCall { name, .. } if name == "ask_question")).count();
         if !ask_call_index.is_multiple_of(2) { ask_call_index += 1; }
@@ -70,29 +70,29 @@ impl Orchestrator {
     }
     pub fn history(&self) -> &[ResponseItem] { &self.history }
     pub fn ask_call_index(&self) -> usize { self.ask_call_index }
-    fn session_id(&self) -> String { self.config.session_id("orchestrator", "main") }
+    fn session_id(&self) -> String { self.config.session_id("companion", "main") }
     pub fn save_history(&self) -> Result<()> {
         let mut buf = String::new();
         for item in &self.history { buf.push_str(&serde_json::to_string(item)?); buf.push('\n'); }
-        crate::fs_util::atomic_write(self.config.orchestrator_transcript_path(), buf)
+        crate::fs_util::atomic_write(self.config.companion_transcript_path(), buf)
     }
 
     /// Form 2 (User Request / Addition, including Turn #0): records the user's request with a short
-    /// automatic acknowledge-only instruction so Orchestrator acknowledges receipt (without calling
+    /// automatic acknowledge-only instruction so Companion acknowledges receipt (without calling
     /// `ask_question` on this turn) while keeping it in history to ask proactive questions anytime.
     pub async fn acknowledge_user_request(&mut self, user_message: &str) -> Result<String> {
-        validate_model_id(&self.config.orchestrator_model)?;
+        validate_model_id(&self.config.companion_model)?;
         if let Some(cid) = self.pending_call_id.take() {
             self.history.push(ResponseItem::function_call_output(cid, "[User sent a new request instead of answering]"));
         }
         self.history.push(ResponseItem::user(format!("{user_message}\n\n{ACK_ONLY_INSTRUCTION}")));
-        let model_ctx = self.llm.model_context_window(&self.config.orchestrator_model).await;
+        let model_ctx = self.llm.model_context_window(&self.config.companion_model).await;
         let budget = self.config.effective_context_budget(model_ctx);
-        let ext = AgentExtensions::load_for_config(&self.config, AgentRole::Orchestrator);
-        let (instructions, tools) = ext.augment(orchestrator_system_prompt(&self.persona), orchestrator_tools()).await;
+        let ext = AgentExtensions::load_for_config(&self.config, AgentRole::Companion);
+        let (instructions, tools) = ext.augment(companion_system_prompt(&self.persona), companion_tools()).await;
         let (input, sid) = (self.build_input_window(&instructions, budget), self.session_id());
         let resp = self.llm.respond(
-            ResponseRequest::new(&self.config.orchestrator_model, &input)
+            ResponseRequest::new(&self.config.companion_model, &input)
                 .with_instructions(&instructions).with_tools(&tools, ToolChoice::None).with_session_id(&sid),
         ).await?;
         let text = strip_think_tags(&resp.output_text());
@@ -111,11 +111,11 @@ impl Orchestrator {
     /// even calls (`#0,#2,...`) query User Clone (with formatted options matching SFT 1:1) and
     /// append a native `function_call_output`; odd calls (`#1,#3,...`) refine for the real User.
     pub async fn draft_next_question(&mut self) -> Result<ClarifyingQuestion> {
-        validate_model_id(&self.config.orchestrator_model)?;
-        let model_ctx = self.llm.model_context_window(&self.config.orchestrator_model).await;
+        validate_model_id(&self.config.companion_model)?;
+        let model_ctx = self.llm.model_context_window(&self.config.companion_model).await;
         let budget = self.config.effective_context_budget(model_ctx);
-        let ext = AgentExtensions::load_for_config(&self.config, AgentRole::Orchestrator);
-        let (instructions, tools) = ext.augment(orchestrator_system_prompt(&self.persona), orchestrator_tools()).await;
+        let ext = AgentExtensions::load_for_config(&self.config, AgentRole::Companion);
+        let (instructions, tools) = ext.augment(companion_system_prompt(&self.persona), companion_tools()).await;
         let sid = self.session_id();
         if !self.ask_call_index.is_multiple_of(2) { self.ask_call_index += 1; }
 
@@ -125,7 +125,7 @@ impl Orchestrator {
         for round in 0..5usize {
             let input = self.build_input_window(&instructions, budget);
             let choice = if round == 4 { ToolChoice::Named("ask_question".into()) } else { ToolChoice::Required };
-            let resp = self.llm.respond(ResponseRequest::new(&self.config.orchestrator_model, &input).with_instructions(&instructions).with_tools(&tools, choice).with_session_id(&sid)).await?;
+            let resp = self.llm.respond(ResponseRequest::new(&self.config.companion_model, &input).with_instructions(&instructions).with_tools(&tools, choice).with_session_id(&sid)).await?;
             let side_calls: Vec<(String, String, String)> = resp.function_calls().into_iter().filter(|(_, n, _)| *n == "ask_project_fact" || *n == "read_skill").map(|(id, n, a)| (id.to_string(), n.to_string(), a.to_string())).collect();
             if !side_calls.is_empty() && round < 4 {
                 self.history.extend(resp.output.iter().filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })).cloned());
@@ -144,7 +144,7 @@ impl Orchestrator {
             }
             draft_resp = Some(resp); break;
         }
-        let draft_resp = draft_resp.expect("orchestrator loop always yields a draft response");
+        let draft_resp = draft_resp.expect("companion loop always yields a draft response");
         let (call_id1, parsed_draft, out_items1) = decode_ask_response(&draft_resp, even_idx);
 
         let clone_prediction = if let Some(clone) = &self.clone {
@@ -161,7 +161,7 @@ impl Orchestrator {
             self.ask_call_index += 1;
             let odd_idx = self.ask_call_index;
             let input2 = self.build_input_window(&instructions, budget);
-            let refined = match self.llm.respond(ResponseRequest::new(&self.config.orchestrator_model, &input2).with_instructions(&instructions).with_tools(&tools, ToolChoice::Named("ask_question".into())).with_session_id(&sid)).await {
+            let refined = match self.llm.respond(ResponseRequest::new(&self.config.companion_model, &input2).with_instructions(&instructions).with_tools(&tools, ToolChoice::Named("ask_question".into())).with_session_id(&sid)).await {
                 Ok(r2) => { let (cid2, args2, out2) = decode_ask_response(&r2, odd_idx); self.history.extend(out2); self.pending_call_id = Some(cid2); args2 }
                 Err(_) => { let fid = format!("ask_{odd_idx}"); self.history.push(ResponseItem::function_call(&fid, "ask_question", serde_json::to_string(&parsed_draft).unwrap_or_default())); self.pending_call_id = Some(fid); parsed_draft }
             };
@@ -206,10 +206,10 @@ impl Orchestrator {
         if let Some(path) = jsonl_path { record_qa_turn_with_media(rag, path, project, chat_id, &question.question, &question.options, &response, thinking, &media_paths)?; }
         else if let Some((store, emb)) = rag {
             let b64s: Vec<String> = media_paths.iter().filter_map(|m| resolve_media_to_base64(&UserSettings::data_dir(), m)).collect();
-            store.add_message_multimodal(emb, project, chat_id, &question.question, &response, thinking, "orchestrator_qa", &media_paths, &b64s)?;
+            store.add_message_multimodal(emb, project, chat_id, &question.question, &response, thinking, "companion_qa", &media_paths, &b64s)?;
         }
         let note_line = answer.note.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("(none)");
-        let message_for_specifier = format!("Orchestrator-User Turn #{turn}:\n- Question: {}\n- User Choice/Response: {response}\n- User Reasoning (<think> Note): {note_line}", question.question, turn = self.turns_summarized);
+        let message_for_specifier = format!("Companion-User Turn #{turn}:\n- Question: {}\n- User Choice/Response: {response}\n- User Reasoning (<think> Note): {note_line}", question.question, turn = self.turns_summarized);
         Ok(TurnSummary { turn_no: self.turns_summarized, question: question.question.clone(), response, note: answer.note.clone(), message_for_specifier, media_paths })
     }
 }

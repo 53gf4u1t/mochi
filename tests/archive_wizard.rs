@@ -26,7 +26,7 @@ fn cold_conversations_archive_to_tar_zst_and_transparently_unpack_on_demand() ->
     let active = store.create_conversation(&proj.id, Some("Active Sprint"))?;
 
     // Populate nested transcripts, probes, and ledger in cold conversation (repetitive JSONL compresses strongly).
-    let orch_path = store.orchestrator_transcript_path(&proj.id, &cold.id);
+    let orch_path = store.companion_transcript_path(&proj.id, &cold.id);
     let spec_path = store.specifier_transcript_path(&proj.id, &cold.id);
     let probe_path = store.conv_probes_dir(&proj.id, &cold.id).join("layout.rs");
     let big_jsonl = "{\"type\":\"message\",\"role\":\"user\",\"content\":\"Linear minimalist habit tracker with crisp clicks\"}\n".repeat(120);
@@ -154,9 +154,9 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     for c in "claude".chars() { handle_wizard_key(&mut w, &mut log, KeyCode::Char(c)); }
     assert_eq!(w.filtered_models().len(), 1);
     assert_eq!(w.filtered_models()[0].id, "anthropic/claude-sonnet-4");
-    // Assign Orchestrator -> advances to role 1 and clears search
+    // Assign Companion -> advances to role 1 and clears search
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
-    assert_eq!(w.orchestrator_model, "anthropic/claude-sonnet-4");
+    assert_eq!(w.companion_model, "anthropic/claude-sonnet-4");
     assert_eq!(w.role_idx, 1);
     assert!(w.model_search.is_empty());
 
@@ -198,7 +198,7 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     let saved = UserSettings::load_from(&cfg_path)?;
     assert_eq!(saved.auth.api_key("openrouter").as_deref(), Some("sk-or-v1-testkey123456"));
     assert_eq!(saved.openrouter_api_key, None);
-    assert_eq!(saved.orchestrator_model, "anthropic/claude-sonnet-4");
+    assert_eq!(saved.companion_model, "anthropic/claude-sonnet-4");
     assert_eq!(saved.decider_kind, DeciderKind::Llm);
     assert_eq!(saved.clone_tune.preset, CloneTunePreset::Balanced);
     Ok(())

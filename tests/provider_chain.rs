@@ -4,7 +4,7 @@ use opentui::input::KeyCode;
 use mochi::config::{
     DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_OPENCODE_DECISIONS_URL,
     DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENCODE_URL, OPENCODE_DECIDER_MODEL,
-    OPENCODE_EXECUTOR_MODEL, OPENCODE_ORCHESTRATOR_MODEL, OPENCODE_RESEARCH_MODEL, UserSettings,
+    OPENCODE_EXECUTOR_MODEL, OPENCODE_COMPANION_MODEL, OPENCODE_RESEARCH_MODEL, UserSettings,
 };
 use mochi::llm::{LlmClient, MockLlmClient, ModelResponse, ProviderClient, ResponseItem, ResponseRequest};
 use mochi::models_cache::load_or_fetch_catalog;
@@ -167,7 +167,7 @@ fn setup_wizard_supports_opencode_keys_priority_and_disable_toggle() -> Result<(
     w.provider_cursor = 0;
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     assert_eq!(w.provider, "opencode");
-    assert_eq!(w.orchestrator_model, OPENCODE_ORCHESTRATOR_MODEL);
+    assert_eq!(w.companion_model, OPENCODE_COMPANION_MODEL);
     assert_eq!(w.executor_model, OPENCODE_EXECUTOR_MODEL);
     assert_eq!(w.decider_model, OPENCODE_DECIDER_MODEL);
     assert_eq!(w.research_model, OPENCODE_RESEARCH_MODEL);

@@ -101,7 +101,7 @@ impl SessionStore {
     pub fn conversations_dir(&self, pid: &str) -> PathBuf { self.project_dir(pid).join("conversations") }
     pub fn conversation_dir(&self, pid: &str, cid: &str) -> PathBuf { self.conversations_dir(pid).join(cid) }
     pub fn conversation_meta_path(&self, pid: &str, cid: &str) -> PathBuf { self.conversation_dir(pid, cid).join("conversation.json") }
-    pub fn orchestrator_transcript_path(&self, pid: &str, cid: &str) -> PathBuf { self.conversation_dir(pid, cid).join("orchestrator.jsonl") }
+    pub fn companion_transcript_path(&self, pid: &str, cid: &str) -> PathBuf { self.conversation_dir(pid, cid).join("companion.jsonl") }
     pub fn ledger_path(&self, pid: &str, cid: &str) -> PathBuf { self.conversation_dir(pid, cid).join("ledger.json") }
     pub fn conv_scratchpad_dir(&self, pid: &str, cid: &str) -> PathBuf { self.conversation_dir(pid, cid).join("scratchpad") }
     pub fn conv_assets_dir(&self, pid: &str, cid: &str) -> PathBuf { self.conversation_dir(pid, cid).join("assets") }

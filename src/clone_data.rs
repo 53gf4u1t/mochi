@@ -14,7 +14,7 @@ const SFT_SYSTEM_PROMPT: &str =
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DatasetBreakdown {
     pub total: usize,
-    pub orchestrator_qa: usize,
+    pub companion_qa: usize,
     pub escalation_verdict: usize,
     pub contradiction_resolution: usize,
     pub with_causal_think: usize,
@@ -100,11 +100,11 @@ pub fn record_qa_turn_with_media(
 ) -> Result<()> {
     let prompt = format_question_with_options(question, options);
     let target = format_causal_answer(note_or_rationale, response);
-    append_sft_record_with_media(jsonl_path, "orchestrator_qa", project, chat_id, &prompt, &target, media_paths)?;
+    append_sft_record_with_media(jsonl_path, "companion_qa", project, chat_id, &prompt, &target, media_paths)?;
     if let Some((store, embedder)) = rag {
         let data_dir = UserSettings::data_dir();
         let b64s: Vec<String> = media_paths.iter().filter_map(|m| resolve_media_to_base64(&data_dir, m)).collect();
-        store.add_message_multimodal(embedder, project, chat_id, question, response, note_or_rationale, "orchestrator_qa", media_paths, &b64s)?;
+        store.add_message_multimodal(embedder, project, chat_id, question, response, note_or_rationale, "companion_qa", media_paths, &b64s)?;
     }
     Ok(())
 }
@@ -157,7 +157,7 @@ pub fn dataset_breakdown(jsonl_path: &Path) -> Result<DatasetBreakdown> {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue; };
         bd.total += 1;
         match v.get("source").and_then(|s| s.as_str()).unwrap_or("") {
-            "orchestrator_qa" => bd.orchestrator_qa += 1,
+            "companion_qa" => bd.companion_qa += 1,
             "escalation_verdict" => bd.escalation_verdict += 1,
             "contradiction_resolution" => bd.contradiction_resolution += 1,
             _ => {}

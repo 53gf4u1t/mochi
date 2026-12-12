@@ -308,7 +308,7 @@ fn main() {
 
     let mut sess = SpecifierSession::new(cfg.clone(), Arc::clone(&mock) as Arc<dyn mochi::llm::LlmClient>)?;
     let mut events = Vec::new();
-    let (summary, probes) = sess.ingest_orchestrator_turn(
+    let (summary, probes) = sess.ingest_companion_turn(
         "Turn #1: User chose zero-dependency Rust probe checks (Note: fast compile).",
         &mut |e| events.push(e),
     ).await?;

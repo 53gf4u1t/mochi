@@ -2,7 +2,7 @@ use crate::openai_types::ToolDefinition;
 use crate::web_research::parent_web_research_tools;
 use serde_json::json;
 
-pub fn orchestrator_tools() -> Vec<ToolDefinition> {
+pub fn companion_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::function(
             "ask_question",
@@ -81,7 +81,7 @@ fn mark_prunable_tool() -> ToolDefinition {
     )
 }
 
-pub fn specifier_orchestrator_tools() -> Vec<ToolDefinition> {
+pub fn specifier_companion_tools() -> Vec<ToolDefinition> {
     let mut t = vec![
         bash_tool(),
         mark_prunable_tool(),
