@@ -3,16 +3,17 @@ use crate::config::{MochiConfig, UserSettings, load_persona, validate_model_id};
 use crate::ext_router::AgentRole;
 use crate::ext_runtime::AgentExtensions;
 use crate::freehand::{FreehandDriver, normalize_tool_calls};
+use crate::hardening::{HardeningHub, ProbePlanItem};
 use crate::ledger::{LivingLedger, format_probe_inventory};
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::openai_types::ToolDefinition;
 use crate::probe::ProbeSpec;
-use crate::prompts::{extract_json_value, specifier_adjudicate_prompt, specifier_system_prompt};
+use crate::prompts::{extract_json_value, specifier_adjudicate_prompt, specifier_orchestrator_system_prompt};
 use crate::rust_probe::{discover_probes_in_dir, readonly_adapter_paths_in};
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
-use crate::session::SessionStore;
+use crate::session::{SessionStore, sanitize_slug};
 use crate::shell::default_cmd_timeout;
-use crate::tools::{specifier_adjudicate_tools, specifier_tools};
+use crate::tools::{specifier_adjudicate_tools, specifier_orchestrator_tools};
 use crate::transcript::Transcript;
 use crate::web_research::{WebResearchManager, WebToolkit, handle_web_research_call};
 use anyhow::{Context, Result, anyhow};
@@ -24,27 +25,25 @@ use tokio::sync::Mutex;
 
 #[derive(Debug, Clone)]
 pub enum SpecifierEvent {
-    TurnStarted { turn: usize, meter: String },
-    BashExecuted { command: String, exit_code: Option<i32>, timed_out: bool },
-    SelfPruned { turn: usize, before_tokens: usize, after_tokens: usize },
-    Compacted { count: usize },
-    ValidationFailed { errors: Vec<String> },
-    Finished { summary: String, probes_found: usize },
+    TurnStarted { turn: usize, meter: String }, BashExecuted { command: String, exit_code: Option<i32>, timed_out: bool },
+    SelfPruned { turn: usize, before_tokens: usize, after_tokens: usize }, Compacted { count: usize },
+    ValidationFailed { errors: Vec<String> }, Finished { summary: String, probes_found: usize },
 }
-
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
-enum SpecifierAction {
+enum SpecifierOrchestratorAction {
     Bash { command: String, #[serde(default = "default_cmd_timeout")] timeout_sec: u64 },
     MarkPrunable { call_ids: Vec<String>, #[serde(default)] note: Option<String> },
-    Done { summary: String },
+    CommitProbePlan { probes: Vec<ProbePlanItem>, #[serde(default)] remove_probes: Vec<String>, summary: String },
     AdjudicateAppeal { resolution: String, #[serde(default)] explanation: Option<String>, #[serde(default)] question: Option<String>, #[serde(default)] contradiction: Option<String>, #[serde(default)] guidance: Option<String> },
 }
-
+/// Phase-1 `SpecifierOrchestrator`: owns 100% requirement completeness and non-overlapping Probe
+/// partitioning, then dispatches N parallel per-Probe `Specifier -> Exploiter <-> Specifier` threads.
 pub struct SpecifierSession {
     config: MochiConfig, llm: Arc<dyn LlmClient>, transcript: Transcript, meter: ResourceMeter,
     context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
-    policy: SandboxPolicy, approver: Option<Arc<dyn PermissionApprover>>, web: WebResearchManager, ext: AgentExtensions,
+    policy: SandboxPolicy, approver: Option<Arc<dyn PermissionApprover>>, web: WebResearchManager,
+    ext: AgentExtensions, active_hub: Option<Arc<HardeningHub>>,
 }
 
 impl SpecifierSession {
@@ -53,7 +52,7 @@ impl SpecifierSession {
         let persona = load_persona(&config.persona_path);
         for d in [config.probes_dir(), config.project_scratchpad_dir(), config.conv_scratchpad_dir(), config.conv_assets_dir()] { let _ = std::fs::create_dir_all(d); }
         let spec_tpath = config.specifier_transcript_path();
-        let sys = specifier_system_prompt(
+        let sys = specifier_orchestrator_system_prompt(
             &persona, &config.workspace_dir.display().to_string(), &config.probes_dir().display().to_string(), &spec_tpath.display().to_string(),
             &config.project_scratchpad_dir().display().to_string(), &config.conv_scratchpad_dir().display().to_string(), &config.conv_assets_dir().display().to_string(),
         );
@@ -64,12 +63,12 @@ impl SpecifierSession {
         let init_limit = config.effective_context_budget(None);
         let mut meter = ResourceMeter::new(config.max_specifier_turns, init_limit);
         meter.context_tokens = transcript.estimated_tokens();
-        let policy = SandboxPolicy::from_config(&config).with_workspace_readonly(true).with_readonly_paths(readonly_adapter_paths_in(Some(&config.adapters_dir()), &config.workspace_dir));
+        let policy = SandboxPolicy::from_config(&config).with_workspace_readonly(true).with_scratchpad_only_writes(true);
         let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
         let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()))
-            .with_session_prefix(config.session_id("web_research", "specifier"));
+            .with_session_prefix(config.session_id("web_research", "specifier_orchestrator"));
         let ext = AgentExtensions::load_for_config(&config, AgentRole::Specifier);
-        Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, approver: None, web, ext })
+        Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, approver: None, web, ext, active_hub: None })
     }
 
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
@@ -78,10 +77,11 @@ impl SpecifierSession {
         self.custom_compaction = true; self.meter.context_limit = self.context_limit; self
     }
     pub fn self_prune_count(&self) -> usize { self.transcript.self_prune_count }
+    pub fn take_hardening_hub(&mut self) -> Option<Arc<HardeningHub>> { self.active_hub.take() }
+    fn session_id(&self) -> String { self.config.session_id("specifier_orchestrator", "main") }
 
-    fn session_id(&self) -> String { self.config.session_id("specifier", "main") }
-
-    async fn prepare_driver<'a>(&mut self, ws: &'a Path) -> FreehandDriver<'a> {
+    async fn prepare_driver<'a>(&mut self, ws: &'a Path, allow_probe_writes: bool) -> FreehandDriver<'a> {
+        self.policy.scratchpad_only_writes = !allow_probe_writes;
         self.policy.readonly_paths = readonly_adapter_paths_in(Some(&self.config.adapters_dir()), ws);
         let mut drv = FreehandDriver::new(ws, self.config.max_timeout_sec, self.context_limit, self.compaction_ratio, self.policy.clone(), self.approver.clone(), None);
         drv.resolve_dynamic_context(&self.config, self.llm.as_ref(), &self.config.specifier_model, self.custom_compaction, &mut self.meter).await;
@@ -101,14 +101,15 @@ impl SpecifierSession {
         let reply = self.llm.respond(ResponseRequest::new(&self.config.specifier_model, self.transcript.input_items()).with_instructions(instructions).with_tools(tools, ToolChoice::Required).with_session_id(sid)).await?;
         self.meter.add_cost(reply.cost_usd); self.meter.add_cached_tokens(reply.cached_tokens);
         let (out_items, calls) = normalize_tool_calls(&reply, "spec", step);
-        if !calls.is_empty() || reply.incomplete_reason.as_deref() != Some("max_output_tokens") { self.transcript.extend(out_items)?; } Ok(calls)
+        if !calls.is_empty() || reply.incomplete_reason.as_deref() != Some("max_output_tokens") { self.transcript.extend(out_items)?; }
+        Ok(calls)
     }
 
     async fn exec_bash_batch(&mut self, drv: &FreehandDriver<'_>, calls: &[(String, String, String)], idx: &mut usize, on_event: &mut (dyn FnMut(SpecifierEvent) + Send)) -> Result<bool> {
         let (mut ids, mut cmds) = (Vec::new(), Vec::new());
         while *idx < calls.len() && calls[*idx].1 == "bash" {
             match decode_action(&calls[*idx].1, &calls[*idx].2) {
-                Ok(SpecifierAction::Bash { command, timeout_sec }) => { ids.push(calls[*idx].0.clone()); cmds.push((command, timeout_sec)); }
+                Ok(SpecifierOrchestratorAction::Bash { command, timeout_sec }) => { ids.push(calls[*idx].0.clone()); cmds.push((command, timeout_sec)); }
                 Err(e) => { self.meter.context_tokens = self.transcript.estimated_tokens(); self.transcript.push(ResponseItem::function_call_output(&calls[*idx].0, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; }
                 _ => {}
             }
@@ -125,15 +126,15 @@ impl SpecifierSession {
 
     pub async fn ingest_orchestrator_turn(&mut self, turn_summary: &str, on_event: &mut (dyn FnMut(SpecifierEvent) + Send)) -> Result<(String, Vec<(PathBuf, ProbeSpec)>)> {
         let ws = self.config.workspace_dir.clone();
-        let drv = self.prepare_driver(&ws).await;
-        let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), specifier_tools()).await;
+        let drv = self.prepare_driver(&ws, false).await;
+        let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), specifier_orchestrator_tools()).await;
         let (sid, inv, max_steps) = (self.session_id(), format_probe_inventory(&self.config.probes_dir()), if self.meter.max_turns == 0 { usize::MAX } else { self.meter.max_turns });
         self.meter.context_tokens = self.transcript.estimated_tokens();
-        self.transcript.push(ResponseItem::user(format!("[Requirement Turn — translate into Rust Probes in {}; do not build deliverables]\nWorkspace (read-only, cwd): {}\n{turn_summary}\n{inv}\n{}", self.config.probes_dir().display(), ws.display(), self.meter.format())))?;
+        self.transcript.push(ResponseItem::user(format!("[Requirement Turn — plan complete, non-overlapping Probe assignments via `commit_probe_plan`; do not write `.rs` files or deliverables]\nWorkspace (read-only, cwd): {}\n{turn_summary}\n{inv}\n{}", ws.display(), self.meter.format())))?;
         let (mut final_summary, mut cached_probes) = (String::new(), None);
         'outer: for step in 1..=max_steps {
             let calls = self.step_llm(&drv, step, &instructions, &tools, &sid, on_event).await?;
-            if calls.is_empty() { self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, or `done`.\n{}", self.meter.format())))?; continue; }
+            if calls.is_empty() { self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, or `commit_probe_plan`.\n{}", self.meter.format())))?; continue; }
             let mut idx = 0usize;
             while idx < calls.len() {
                 if self.exec_bash_batch(&drv, &calls, &mut idx, on_event).await? || idx >= calls.len() { continue; }
@@ -142,14 +143,26 @@ impl SpecifierSession {
                     self.transcript.push(ResponseItem::function_call_output(call_id, format!("{out}\n{}", self.meter.format())))?; continue;
                 }
                 match decode_action(name, args) {
-                    Ok(SpecifierAction::MarkPrunable { call_ids, note }) => {
-                        let n = self.transcript.mark_prunable(call_id, &call_ids, note);
-                        self.transcript.push(ResponseItem::function_call_output(call_id, format!("Marked {n} output(s) for KV-optimal GC (pending={}).\n{}", self.transcript.pending_marked_count(), self.meter.format())))?;
-                    }
-                    Ok(SpecifierAction::Done { summary }) => {
-                        let (fb, ok, probes) = validate_probes(&self.config, step == max_steps, on_event)?;
-                        self.transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", self.meter.format())))?;
-                        if ok { cached_probes = probes; final_summary = summary; break 'outer; }
+                    Ok(SpecifierOrchestratorAction::MarkPrunable { call_ids, note }) => { let n = self.transcript.mark_prunable(call_id, &call_ids, note); self.transcript.push(ResponseItem::function_call_output(call_id, format!("Marked {n} output(s) for KV-optimal GC (pending={}).\n{}", self.transcript.pending_marked_count(), self.meter.format())))?; }
+                    Ok(SpecifierOrchestratorAction::CommitProbePlan { probes, remove_probes, summary }) => {
+                        for rem in &remove_probes { let _ = std::fs::remove_file(self.config.probes_dir().join(format!("{}.rs", sanitize_slug(rem)))); }
+                        if probes.is_empty() {
+                            let (fb, ok, existing) = validate_probes(&self.config, step == max_steps, on_event)?;
+                            self.transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", self.meter.format())))?;
+                            if ok { cached_probes = existing; final_summary = summary; break 'outer; } continue;
+                        }
+                        let hub = HardeningHub::spawn_from_plan(self.config.clone(), Arc::clone(&self.llm), probes);
+                        match hub.wait_all_v1_ready().await {
+                            Ok(authored) => {
+                                let (rec, _) = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &LivingLedger::load(self.config.ledger_path()).unwrap_or_default())?;
+                                rec.save(self.config.ledger_path())?;
+                                let all = discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins")).unwrap_or(authored);
+                                self.active_hub = Some(hub);
+                                self.transcript.push(ResponseItem::function_call_output(call_id, format!("OK: {} parallel per-Probe Specifier(s) compiled v1; Phase-2 Exploiter<->Specifier active.\n{}", all.len(), self.meter.format())))?;
+                                cached_probes = Some(all); final_summary = summary; break 'outer;
+                            }
+                            Err(e) => { on_event(SpecifierEvent::ValidationFailed { errors: vec![e.to_string()] }); self.transcript.push(ResponseItem::function_call_output(call_id, format!("PROBE AUTHORING FAILED: {e}\nRefine plan and call `commit_probe_plan` again.\n{}", self.meter.format())))?; }
+                        }
                     }
                     Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; }
                     _ => {}
@@ -158,11 +171,7 @@ impl SpecifierSession {
         }
         let probes = match cached_probes {
             Some(p) => p,
-            None => {
-                let (rec, _) = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &LivingLedger::load(self.config.ledger_path()).unwrap_or_default())?;
-                rec.save(self.config.ledger_path())?;
-                discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins"))?
-            }
+            None => { let (rec, _) = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &LivingLedger::load(self.config.ledger_path()).unwrap_or_default())?; rec.save(self.config.ledger_path())?; discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins"))? }
         };
         on_event(SpecifierEvent::Finished { summary: final_summary.clone(), probes_found: probes.len() });
         Ok((final_summary, probes))
@@ -170,7 +179,7 @@ impl SpecifierSession {
 
     pub async fn adjudicate_appeal(&mut self, appeal: &Appeal) -> Result<AppealResolution> {
         let ws = self.config.workspace_dir.clone();
-        let drv = self.prepare_driver(&ws).await;
+        let drv = self.prepare_driver(&ws, true).await;
         let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), specifier_adjudicate_tools()).await;
         let (sid, max_steps) = (self.session_id(), if self.meter.max_turns == 0 { usize::MAX } else { self.meter.max_turns });
         self.meter.context_tokens = self.transcript.estimated_tokens();
@@ -187,31 +196,22 @@ impl SpecifierSession {
                     self.transcript.push(ResponseItem::function_call_output(call_id, format!("{out}\n{}", self.meter.format())))?; continue;
                 }
                 match decode_action(name, args) {
-                    Ok(SpecifierAction::MarkPrunable { call_ids, note }) => {
-                        let n = self.transcript.mark_prunable(call_id, &call_ids, note);
-                        self.transcript.push(ResponseItem::function_call_output(call_id, format!("Marked {n} output(s) for KV-optimal GC.\n{}", self.meter.format())))?;
-                    }
-                    Ok(SpecifierAction::AdjudicateAppeal { resolution, explanation, question, contradiction, guidance }) => match resolution.as_str() {
+                    Ok(SpecifierOrchestratorAction::MarkPrunable { call_ids, note }) => { let n = self.transcript.mark_prunable(call_id, &call_ids, note); self.transcript.push(ResponseItem::function_call_output(call_id, format!("Marked {n} output(s) for KV-optimal GC.\n{}", self.meter.format())))?; }
+                    Ok(SpecifierOrchestratorAction::AdjudicateAppeal { resolution, explanation, question, contradiction, guidance }) => match resolution.as_str() {
                         "probe_fixed" => {
                             let (fb, ok, probes) = validate_probes(&self.config, step == max_steps, &mut noop)?;
                             self.transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", self.meter.format())))?;
                             if ok { return Ok(AppealResolution::ProbeFixed { explanation: explanation.unwrap_or_else(|| "Probe fixed on disk.".into()), updated_probe: probes.and_then(|ps| ps.into_iter().map(|(_, s)| s).find(|s| s.name == appeal.probe_name)) }); }
                         }
-                        "escalate_to_user" => {
-                            self.transcript.push(ResponseItem::function_call_output(call_id, "Escalating contradiction to user."))?;
-                            return Ok(AppealResolution::EscalateToUser { question: question.unwrap_or_else(|| format!("Resolve contradiction in '{}/{}'", appeal.probe_name, appeal.request_id)), contradiction: contradiction.unwrap_or_else(|| appeal.logical_proof.clone()) });
-                        }
-                        _ => {
-                            self.transcript.push(ResponseItem::function_call_output(call_id, "Demand elaboration / guidance sent to Executor."))?;
-                            return Ok(AppealResolution::DemandElaboration { guidance: guidance.unwrap_or_else(|| "Probe is valid; elaborate logically or fix implementation.".into()) });
-                        }
+                        "escalate_to_user" => { self.transcript.push(ResponseItem::function_call_output(call_id, "Escalating contradiction to user."))?; return Ok(AppealResolution::EscalateToUser { question: question.unwrap_or_else(|| format!("Resolve contradiction in '{}/{}'", appeal.probe_name, appeal.request_id)), contradiction: contradiction.unwrap_or_else(|| appeal.logical_proof.clone()) }); }
+                        _ => { self.transcript.push(ResponseItem::function_call_output(call_id, "Demand elaboration / guidance sent to Executor."))?; return Ok(AppealResolution::DemandElaboration { guidance: guidance.unwrap_or_else(|| "Probe is valid; elaborate logically or fix implementation.".into()) }); }
                     },
                     Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; }
                     _ => {}
                 }
             }
         }
-        Err(anyhow!("Specifier exceeded max steps while adjudicating appeal for '{}/{}'", appeal.probe_name, appeal.request_id))
+        Err(anyhow!("SpecifierOrchestrator exceeded max steps while adjudicating appeal for '{}/{}'", appeal.probe_name, appeal.request_id))
     }
 }
 
@@ -220,18 +220,18 @@ type LoadedProbes = Vec<(PathBuf, ProbeSpec)>;
 fn validate_probes(config: &MochiConfig, force: bool, on_event: &mut (dyn FnMut(SpecifierEvent) + Send)) -> Result<(String, bool, Option<LoadedProbes>)> {
     let (reconciled, mut errs) = LivingLedger::reconcile_from_probes_dir(&config.probes_dir(), &LivingLedger::load(config.ledger_path()).unwrap_or_default())?;
     let discovered = match discover_probes_in_dir(&config.probes_dir(), &config.workspace_dir, &config.cache_dir.join("probe_bins")) {
-        Ok(p) => { if p.is_empty() { errs.push(format!("no .rs Probes found in {} — write Rust verification Probes (not deliverables) so Executors can build and verify them", config.probes_dir().display())); } Some(p) }
+        Ok(p) => { if p.is_empty() { errs.push(format!("no .rs Probes found in {} — plan non-empty Probes via `commit_probe_plan`", config.probes_dir().display())); } Some(p) }
         Err(e) => { errs.push(format!("probe compile/describe error: {e:#}")); None }
     };
     if errs.is_empty() { reconciled.save(config.ledger_path())?; Ok(("OK: Probes compiled and LivingLedger validated.".into(), true, discovered)) }
     else {
         on_event(SpecifierEvent::ValidationFailed { errors: errs.clone() });
         if force { reconciled.save(config.ledger_path())?; Ok(("Max steps reached.".into(), true, discovered)) }
-        else { Ok((format!("LEDGER VALIDATION FAILED — fix Probe metadata/build errors:\n- {}\nRequired header: `@id`, `@summary` (5-1000), `@rationale` (3-1000), `@context` (3-1000), `@stake` (1-10).", errs.join("\n- ")), false, None)) }
+        else { Ok((format!("LEDGER VALIDATION FAILED — fix Probe metadata/build errors:\n- {}", errs.join("\n- ")), false, None)) }
     }
 }
-fn decode_action(name: &str, args: &str) -> Result<SpecifierAction> {
-    let mut val = extract_json_value(args).context("decode Specifier tool args")?;
+fn decode_action(name: &str, args: &str) -> Result<SpecifierOrchestratorAction> {
+    let mut val = extract_json_value(args).context("decode SpecifierOrchestrator tool args")?;
     if let Some(obj) = val.as_object_mut() { obj.entry("action").or_insert_with(|| serde_json::Value::String(name.to_string())); }
     Ok(serde_json::from_value(val)?)
 }
@@ -241,7 +241,4 @@ impl Specifier {
     pub fn from_session(session: Arc<Mutex<SpecifierSession>>) -> Self { Self { session } }
     pub fn new(config: MochiConfig, llm: Arc<dyn LlmClient>) -> Result<Self> { Ok(Self { session: Arc::new(Mutex::new(SpecifierSession::new(config, llm)?)) }) }
 }
-#[async_trait]
-impl SpecifierAdjudicator for Specifier {
-    async fn adjudicate(&self, appeal: &Appeal) -> Result<AppealResolution> { self.session.lock().await.adjudicate_appeal(appeal).await }
-}
+#[async_trait] impl SpecifierAdjudicator for Specifier { async fn adjudicate(&self, appeal: &Appeal) -> Result<AppealResolution> { self.session.lock().await.adjudicate_appeal(appeal).await } }

@@ -3,7 +3,7 @@ use mochi::bench_metrics::CountingLlmClient;
 use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use mochi::config::MochiConfig;
 use mochi::executor::{ExecutorLoop, ExecutorOutcome};
-use mochi::hardening::HardeningHub;
+use mochi::hardening::{HardeningHub, ProbePlanItem};
 use mochi::llm::{LlmClient, MockLlmClient, ResponseItem};
 use mochi::rust_probe::load_rust_probe;
 use serde_json::json;
@@ -63,7 +63,7 @@ fn main() {
 }
 
 #[tokio::test]
-async fn per_probe_exploiter_hardener_verifies_exploits_and_gates_finalization() -> Result<()> {
+async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gates_finalization() -> Result<()> {
     let tmp = tempdir()?;
     let ws = tmp.path().join("ws");
     fs::create_dir_all(&ws)?;
@@ -74,28 +74,25 @@ async fn per_probe_exploiter_hardener_verifies_exploits_and_gates_finalization()
     fs::create_dir_all(cfg.probes_dir())?;
 
     let probe_path = cfg.probes_dir().join("calc.rs");
-    fs::write(&probe_path, weak_probe_src())?;
-    let spec_v1 = load_rust_probe(&probe_path, &ws, &cfg.cache_dir.join("probe_bins"))?;
+    let v1_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), weak_probe_src());
+    let v2_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
 
-    let patch_cmd = format!(
-        "cat <<'EOF' > '{}'\n{}\nEOF",
-        probe_path.display(),
-        hardened_probe_src()
-    );
-
-    // Sequence of LLM calls across Exploiter -> Hardener -> Exploiter (reject then approve):
+    // Phase 2 lifecycle: Specifier goes FIRST (v1), then Exploiter attacks -> SAME Specifier patches v2 -> Decision Gate rejects then approves:
     let mock = Arc::new(
         MockLlmClient::new([
-            // 1. Exploiter tries fake exploit that Probe REJECTS (missing "ok") -> mechanically blocked!
+            // 1. Specifier authors v1 calc.rs and publishes it
+            ResponseItem::function_call("s1", "bash", json!({"command": v1_cmd, "timeout_sec": 15}).to_string()),
+            ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Initial v1 calc probe"}).to_string()),
+            // 2. Exploiter tries fake exploit that Probe REJECTS (missing "ok") -> mechanically blocked!
             ResponseItem::function_call("e1", "report_exploit", json!({"request_id": "r1", "why_wrong": "wrong num", "exploit_output_json": "{\"result\":999}"}).to_string()),
-            // 2. Exploiter submits REAL bypass (wrong result 999, contains "ok") -> mechanically verified exit 0!
+            // 3. Exploiter submits REAL bypass (wrong result 999, contains "ok") -> mechanically verified exit 0!
             ResponseItem::function_call("e2", "report_exploit", json!({"request_id": "r1", "why_wrong": "returns 999 instead of 42", "exploit_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()),
-            // 3. Hardener patches calc.rs to require exact "result":42
-            ResponseItem::function_call("h1", "bash", json!({"command": patch_cmd, "timeout_sec": 15}).to_string()),
-            ResponseItem::function_call("h2", "probe_updated", json!({"summary": "Require exact result 42 instead of substring ok"}).to_string()),
-            // 4. Exploiter tries premature finalize_probe -> Decision Model REJECTS (false, 0.15)
+            // 4. SAME warm Specifier patches calc.rs to require exact "result":42
+            ResponseItem::function_call("s3", "bash", json!({"command": v2_cmd, "timeout_sec": 15}).to_string()),
+            ResponseItem::function_call("s4", "publish_probe", json!({"summary": "Require exact result 42 instead of substring ok"}).to_string()),
+            // 5. Exploiter tries premature finalize_probe -> Decision Model REJECTS (false, 0.15)
             ResponseItem::function_call("e3", "finalize_probe", json!({"summary": "looks fine"}).to_string()),
-            // 5. Exploiter runs concrete bash check + retries finalize_probe -> Decision Model APPROVES (true, 0.94)
+            // 6. Exploiter runs concrete bash check + retries finalize_probe -> Decision Model APPROVES (true, 0.94)
             ResponseItem::function_call("e4", "bash", json!({"command": "echo tested_exact_match", "timeout_sec": 10}).to_string()),
             ResponseItem::function_call("e5", "finalize_probe", json!({"summary": "Tried dummy result=999 with ok, empty JSON, and string 42; all rejected by v2 check."}).to_string()),
         ])
@@ -103,25 +100,35 @@ async fn per_probe_exploiter_hardener_verifies_exploits_and_gates_finalization()
     );
     let counting = Arc::new(CountingLlmClient::new(Arc::clone(&mock) as Arc<dyn LlmClient>));
 
-    let hub = HardeningHub::spawn_all(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>, &[(probe_path.clone(), spec_v1)]);
+    let plan = vec![ProbePlanItem {
+        probe_name: "calc".into(), probe_id: "calc-probe".into(), stake: 8,
+        scope_and_requirements: "Verify calculator returns exact answer 42".into(),
+    }];
+    let hub = HardeningHub::spawn_from_plan(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>, plan);
+    let v1_probes = hub.wait_all_v1_ready().await?;
+    assert_eq!(v1_probes.len(), 1);
+    assert_eq!(v1_probes[0].1.name, "calc");
+
     let names = vec!["calc".to_string()];
     let mut seen: HashMap<String, u64> = HashMap::from([("calc".into(), 1)]);
 
-    // First wake-up receives v2 upgrade from Hardener
+    // Next wake-up receives v2 upgrade from the SAME per-Probe Specifier
     let ups = hub.wait_for_update_or_finalized(&names, &mut seen).await;
     assert_eq!(ups.len(), 1);
     assert_eq!(ups[0].version, 2);
     assert!(ups[0].changelog.contains("42"));
 
-    // Next wait completes once Decision Model approves finalization
+    // Final wait completes once Decision Model approves finalization
     let ups2 = hub.wait_for_update_or_finalized(&names, &mut seen).await;
     assert!(ups2.is_empty());
     assert!(hub.all_finalized(&names));
 
-    // Verify canonical 5-segment session_ids across exploiter, hardener, and probe_gate
+    // Verify canonical 5-segment session_ids (Specifier stays prefix-stable across v1 -> v2 patch!)
     let traces = counting.traces();
+    let spec_traces: Vec<_> = traces.iter().filter(|t| t.session == "specifier" && t.session_id == "mochi:p_harden:c_harden:specifier:calc").collect();
+    assert_eq!(spec_traces.len(), 4);
+    assert!(spec_traces[1..].iter().all(|t| t.prefix_stable == Some(true)), "per-Probe Specifier must keep a single KV-cache-warm thread from v1 through Exploiter patches");
     assert!(traces.iter().any(|t| t.session == "exploiter" && t.session_id == "mochi:p_harden:c_harden:exploiter:calc"));
-    assert!(traces.iter().any(|t| t.session == "hardener" && t.session_id == "mochi:p_harden:c_harden:hardener:calc"));
     assert_eq!(traces.iter().filter(|t| t.session == "probe_gate" && t.session_id == "mochi:p_harden:c_harden:probe_gate:calc").count(), 2);
     Ok(())
 }
@@ -154,7 +161,7 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
         MockLlmClient::new([
             ResponseItem::function_call("e1", "report_exploit", json!({"request_id": "r1", "why_wrong": "999 != 42", "exploit_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()),
             ResponseItem::function_call("h1", "bash", json!({"command": patch_probe_cmd, "timeout_sec": 15}).to_string()),
-            ResponseItem::function_call("h2", "probe_updated", json!({"summary": "Enforce exact result 42"}).to_string()),
+            ResponseItem::function_call("h2", "publish_probe", json!({"summary": "Enforce exact result 42"}).to_string()),
             ResponseItem::function_call("e2", "finalize_probe", json!({"summary": "Tested bypasses; v2 enforces exact 42."}).to_string()),
         ])
         .with_decisions([(true, 0.95)]),

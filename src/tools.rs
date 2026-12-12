@@ -81,11 +81,62 @@ fn mark_prunable_tool() -> ToolDefinition {
     )
 }
 
-pub fn specifier_tools() -> Vec<ToolDefinition> {
+pub fn specifier_orchestrator_tools() -> Vec<ToolDefinition> {
     let mut t = vec![
         bash_tool(),
         mark_prunable_tool(),
-        done_tool("Finish this Specifier turn once all Rust Probes compile and pass strict metadata validation."),
+        ToolDefinition::function(
+            "commit_probe_plan",
+            "Commit the complete, non-overlapping Probe plan covering 100% of requirements and dispatch N parallel per-Probe Specifiers.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "probes": {
+                        "type": "array",
+                        "description": "Every Probe to create or update in parallel (non-overlapping scopes).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "probe_name": { "type": "string", "description": "Filename stem [a-z0-9_-] for `probes/<probe_name>.rs`." },
+                                "probe_id": { "type": "string", "description": "Stable `@id` slug (keep unchanged when refining an existing Probe)." },
+                                "stake": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Default importance stake (1-10)." },
+                                "scope_and_requirements": { "type": "string", "description": "Complete, self-contained assignment of every requirement, edge case, input file, and workspace boundary this Probe owns." }
+                            },
+                            "required": ["probe_name", "probe_id", "stake", "scope_and_requirements"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "remove_probes": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Probe names (stems) retracted by the user to delete from `probes/` (empty array if none)."
+                    },
+                    "summary": { "type": "string", "description": "Concise summary of the complete Probe partition." }
+                },
+                "required": ["probes", "remove_probes", "summary"],
+                "additionalProperties": false
+            }),
+        ),
+    ];
+    t.extend(parent_web_research_tools());
+    t
+}
+
+pub fn specifier_tools() -> Vec<ToolDefinition> {
+    let mut t = vec![
+        bash_tool(),
+        ToolDefinition::function(
+            "publish_probe",
+            "Compile, validate metadata, and publish this Probe `.rs` file (launches Executor on v1 or pushes live upgrade on v2+).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string", "description": "Concise 1-line summary of this Probe revision." }
+                },
+                "required": ["summary"],
+                "additionalProperties": false
+            }),
+        ),
     ];
     t.extend(parent_web_research_tools());
     t
@@ -167,7 +218,7 @@ pub fn exploiter_tools() -> Vec<ToolDefinition> {
         bash_tool(),
         ToolDefinition::function(
             "report_exploit",
-            "Submit a concrete, intentionally WRONG Adapter output JSON that you believe STILL passes the Probe's `--check <request_id>` (Mochi verifies it mechanically before forwarding to Hardener).",
+            "Submit a concrete, intentionally WRONG Adapter output JSON that you believe STILL passes the Probe's `--check <request_id>` (Mochi verifies it mechanically before forwarding to the Probe's Specifier).",
             json!({
                 "type": "object",
                 "properties": {
@@ -186,24 +237,6 @@ pub fn exploiter_tools() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "summary": { "type": "string", "description": "Concise summary (<=2000 chars) of concrete attacks you tried, why each failed, and why the Probe now holds." }
-                },
-                "required": ["summary"],
-                "additionalProperties": false
-            }),
-        ),
-    ]
-}
-
-pub fn hardener_tools() -> Vec<ToolDefinition> {
-    vec![
-        bash_tool(),
-        ToolDefinition::function(
-            "probe_updated",
-            "Compile, validate, and publish the hardened Probe `.rs` file so the matching Executor and Exploiter receive it immediately.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "summary": { "type": "string", "description": "Short 1-line summary of the loophole class closed in this Probe revision." }
                 },
                 "required": ["summary"],
                 "additionalProperties": false

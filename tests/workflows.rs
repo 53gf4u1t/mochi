@@ -257,7 +257,8 @@ async fn workflow_freehand_specifier_creates_rust_probe_and_self_prunes() -> Res
     use std::sync::Arc;
 
     let dir = tempdir()?;
-    let cfg = MochiConfig::for_workspace(dir.path());
+    let mut cfg = MochiConfig::for_workspace(dir.path());
+    cfg.max_hardening_rounds = 0; // focus this test on Phase-1 SpecifierOrchestrator -> Phase-2 Specifier v1 authoring & self-pruning
     let probe_src = dir.path().join(".mochi/probes/smoke_rs_probe.rs");
     let bad_rust_src = r####"//! @id: smoke-rust-probe
 //! @sumary: typo key
@@ -280,24 +281,29 @@ fn main() {
   }
 }
 "####;
-    let tmp_bin = dir.path().join(".mochi/probe_check_bin");
-    let bad_cmd = format!(
-        "mkdir -p {} && cat <<'EOF' > {}\n{bad_rust_src}EOF",
-        probe_src.parent().unwrap().display(), probe_src.display()
-    );
-    let fix_cmd = format!(
-        "cat <<'EOF' > {}\n{good_rust_src}EOF\nrustc --edition 2024 -O {} -o {} && rm -f {}",
-        probe_src.display(), probe_src.display(), tmp_bin.display(), tmp_bin.display()
-    );
+    let bad_cmd = format!("mkdir -p {} && cat <<'EOF' > {}\n{bad_rust_src}EOF", probe_src.parent().unwrap().display(), probe_src.display());
+    let fix_cmd = format!("cat <<'EOF' > {}\n{good_rust_src}EOF", probe_src.display());
+    let plan_args = serde_json::json!({
+        "probes": [{
+            "probe_name": "smoke_rs_probe", "probe_id": "smoke-rust-probe", "stake": 9,
+            "scope_and_requirements": "Verify zero-dependency Rust probe check"
+        }],
+        "remove_probes": [],
+        "summary": "Planned smoke_rs_probe covering all requirements"
+    }).to_string();
     let mock = Arc::new(MockLlmClient::new([
+        // SpecifierOrchestrator runs 2 parallel read-only bash calls, marks noisy output prunable, then commits probe plan:
         mochi::llm::MockReply(vec![
-            mochi::llm::ResponseItem::function_call("c_bad", "bash", serde_json::json!({"command": bad_cmd, "timeout_sec": 10}).to_string()),
-            mochi::llm::ResponseItem::function_call("c_ls", "bash", serde_json::json!({"command": "python3 -c \"print('parallel_ok ' + 'z'*4000)\"", "timeout_sec": 5}).to_string()),
+            mochi::llm::ResponseItem::function_call("c_ls1", "bash", serde_json::json!({"command": "echo inspect_ok", "timeout_sec": 5}).to_string()),
+            mochi::llm::ResponseItem::function_call("c_ls2", "bash", serde_json::json!({"command": "python3 -c \"print('parallel_ok ' + 'z'*4000)\"", "timeout_sec": 5}).to_string()),
         ]),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_done1", "done", r#"{"summary":"Premature done with bad metadata"}"#)),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_fix", "bash", serde_json::json!({"command": fix_cmd, "timeout_sec": 20}).to_string())),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_mark", "mark_prunable", r#"{"call_ids":["c_ls"],"note":"parallel check done"}"#)),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_done2", "done", r#"{"summary":"Fixed metadata and compiled smoke_rs_probe.rs"}"#)),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_mark", "mark_prunable", r#"{"call_ids":["c_ls2"],"note":"parallel check done"}"#)),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_plan", "commit_probe_plan", plan_args)),
+        // Phase-2 Per-Probe Specifier writes bad metadata -> rejected -> fixes -> publishes valid v1:
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_bad", "bash", serde_json::json!({"command": bad_cmd, "timeout_sec": 10}).to_string())),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_pub1", "publish_probe", r#"{"summary":"Premature v1 with bad metadata"}"#)),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_fix", "bash", serde_json::json!({"command": fix_cmd, "timeout_sec": 10}).to_string())),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_pub2", "publish_probe", r#"{"summary":"Fixed metadata and compiled smoke_rs_probe.rs"}"#)),
     ]));
 
     let mut sess = SpecifierSession::new(cfg.clone(), Arc::clone(&mock) as Arc<dyn mochi::llm::LlmClient>)?;
@@ -311,16 +317,14 @@ fn main() {
     assert_eq!(probes[0].1.name, "smoke_rs_probe");
     assert!(probes[0].1.probe_binary.is_some());
     assert_eq!(sess.self_prune_count(), 1);
-    assert!(events.iter().any(|e| matches!(e, SpecifierEvent::ValidationFailed { errors } if !errors.is_empty())));
     assert!(events.iter().any(|e| matches!(e, SpecifierEvent::SelfPruned { .. })));
     // Verify BOTH same-turn parallel bash calls produced matching function_call_output items!
     let turn2_in = &mock.recorded_calls()[1].input;
-    assert!(turn2_in.iter().any(|it| matches!(it, mochi::llm::ResponseItem::FunctionCallOutput { call_id, .. } if call_id == "c_bad")));
-    assert!(turn2_in.iter().any(|it| matches!(it, mochi::llm::ResponseItem::FunctionCallOutput { call_id, output } if call_id == "c_ls" && output.contains("parallel_ok"))));
-    // Verify Specifier received the Ledger validation diagnostics AND [Existing Probes] inventory!
+    assert!(turn2_in.iter().any(|it| matches!(it, mochi::llm::ResponseItem::FunctionCallOutput { call_id, .. } if call_id == "c_ls1")));
+    assert!(turn2_in.iter().any(|it| matches!(it, mochi::llm::ResponseItem::FunctionCallOutput { call_id, output } if call_id == "c_ls2" && output.contains("parallel_ok"))));
+    // Verify SpecifierOrchestrator saw [Existing Probes] inventory AND Per-Probe Specifier received LEDGER VALIDATION FAILED!
     assert!(mock.recorded_calls()[0].input[0].text().contains("[Existing Probes: none]"));
-    assert!(mock.recorded_calls()[2].input.last().unwrap().is_function_call_output());
-    assert!(mock.recorded_calls()[2].input.last().unwrap().text().contains("LEDGER VALIDATION FAILED"));
+    assert!(mock.recorded_calls()[5].input.last().unwrap().text().contains("LEDGER VALIDATION FAILED"));
     // Programmatic LivingLedger reconciliation from smoke_rs_probe.rs metadata comments
     let ledger = mochi::ledger::LivingLedger::load(cfg.ledger_path())?;
     assert_eq!(ledger.requirements.len(), 1);

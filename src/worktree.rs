@@ -98,14 +98,19 @@ pub(crate) fn stage_and_commit_if_dirty(wt: &Path, msg: &str) -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_probes_in_parallel_worktrees(
-    base_config: &MochiConfig,
-    llm: Arc<dyn LlmClient>,
-    probes: Vec<(Option<PathBuf>, ProbeSpec)>,
-    evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
-    specifier: Arc<dyn SpecifierAdjudicator>,
-    goal: &str,
-    max_parallel: usize,
-    approver: Option<Arc<dyn PermissionApprover>>,
+    base_config: &MochiConfig, llm: Arc<dyn LlmClient>, probes: Vec<(Option<PathBuf>, ProbeSpec)>,
+    evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: Arc<dyn SpecifierAdjudicator>,
+    goal: &str, max_parallel: usize, approver: Option<Arc<dyn PermissionApprover>>,
+) -> Result<Vec<ProbeWorktreeResult>> {
+    run_probes_in_parallel_worktrees_with_hub(base_config, llm, probes, evaluator, specifier, goal, max_parallel, approver, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_probes_in_parallel_worktrees_with_hub(
+    base_config: &MochiConfig, llm: Arc<dyn LlmClient>, probes: Vec<(Option<PathBuf>, ProbeSpec)>,
+    evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: Arc<dyn SpecifierAdjudicator>,
+    goal: &str, max_parallel: usize, approver: Option<Arc<dyn PermissionApprover>>,
+    existing_hub: Option<Arc<HardeningHub>>,
 ) -> Result<Vec<ProbeWorktreeResult>> {
     let git_top = run_git(&base_config.workspace_dir, &["rev-parse", "--show-toplevel"])
         .map(|s| PathBuf::from(s.trim()))
@@ -125,8 +130,8 @@ pub async fn run_probes_in_parallel_worktrees(
     let mut all_specs: Vec<ProbeSpec> = probes.iter().map(|(_, p)| p.clone()).collect();
     let all_ro_paths: Vec<PathBuf> = probes.iter().filter_map(|(p, _)| p.clone()).collect();
     let pairs: Vec<(PathBuf, ProbeSpec)> = probes.iter().filter_map(|(p, s)| p.as_ref().map(|pp| (pp.clone(), s.clone()))).collect();
-    let hardening = (!pairs.is_empty() && base_config.max_hardening_rounds > 0)
-        .then(|| HardeningHub::spawn_all(base_config.clone(), Arc::clone(&llm), &pairs));
+    let hardening = existing_hub.or_else(|| (!pairs.is_empty() && base_config.max_hardening_rounds > 0)
+        .then(|| HardeningHub::spawn_all(base_config.clone(), Arc::clone(&llm), &pairs)));
     let mut set: JoinSet<WorktreeJob> = JoinSet::new();
 
     for (idx, (ro_path, probe)) in probes.into_iter().enumerate() {

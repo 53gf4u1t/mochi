@@ -14,7 +14,7 @@ use crate::session::SessionStore;
 use crate::specifier::{Specifier, SpecifierSession};
 use crate::theme::ThemePalette;
 use crate::tui_state::PendingEscalation;
-use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees};
+use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_hub};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
@@ -118,7 +118,7 @@ pub async fn stateful_resolve(cfg: &MochiConfig, settings: &UserSettings, llm: A
     if wait {
         let (sum, next_esc) = if esc.kind == "judge" {
             let ppath = cfg.probes_dir().join(format!("{}.rs", esc.probe_name));
-            if ppath.exists() { run_loaded_probes(cfg, settings, llm, vec![(ppath.clone(), load_rust_probe(&ppath, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?)], &format!("User Judge reply: {resolution} ({why}). The verdict is cached in SpecCache — call `run_probes` FIRST before editing files; if all probes pass, call `done` immediately.")).await? }
+            if ppath.exists() { run_loaded_probes(cfg, settings, llm, vec![(ppath.clone(), load_rust_probe(&ppath, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?)], &format!("User Judge reply: {resolution} ({why}). The verdict is cached in SpecCache — call `run_probes` FIRST before editing files; if all probes pass, call `done` immediately."), None).await? }
             else { ("Probe file not found to resume.".into(), None) }
         } else {
             run_specifier_turn_and_executors(cfg, settings, llm, &format!("Contradiction Resolution ({}/{}):\nQuestion: {}\nResolution: {resolution}\n<think>\n{why}\n</think>", esc.probe_name, esc.request_id, esc.question)).await?
@@ -209,11 +209,12 @@ fn print_question(q: &ClarifyingQuestion) {
 async fn run_specifier_turn_and_executors(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, turn_msg: &str) -> Result<(String, Option<SavedEscalation>)> {
     let sess = Arc::new(tokio::sync::Mutex::new(SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(default_approver(cfg))));
     let (_, specs) = sess.lock().await.ingest_orchestrator_turn(turn_msg, &mut |_| {}).await?;
-    if specs.is_empty() { return Ok(("Specifier processed turn (no compiled probes yet).".into(), None)); }
-    run_loaded_probes(cfg, settings, llm, specs, turn_msg).await
+    let hub = sess.lock().await.take_hardening_hub();
+    if specs.is_empty() { return Ok(("SpecifierOrchestrator processed turn (no compiled probes yet).".into(), None)); }
+    run_loaded_probes(cfg, settings, llm, specs, turn_msg, hub).await
 }
 
-async fn run_loaded_probes(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, specs: Vec<(PathBuf, ProbeSpec)>, task: &str) -> Result<(String, Option<SavedEscalation>)> {
+async fn run_loaded_probes(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, specs: Vec<(PathBuf, ProbeSpec)>, task: &str, active_hub: Option<Arc<HardeningHub>>) -> Result<(String, Option<SavedEscalation>)> {
     let approver = default_approver(cfg);
     let sess = Arc::new(tokio::sync::Mutex::new(SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(Arc::clone(&approver))));
     let specifier = Arc::new(Specifier::from_session(sess));
@@ -221,7 +222,7 @@ async fn run_loaded_probes(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<
     if is_git_workspace(&cfg.workspace_dir) && specs.len() > 1 {
         let loaded: Vec<(Option<PathBuf>, ProbeSpec)> = specs.into_iter().map(|(p, s)| (Some(p), s)).collect();
         let (mut lines, mut esc) = (Vec::new(), None);
-        for r in run_probes_in_parallel_worktrees(cfg, llm, loaded, judge, specifier, task, 4, Some(approver)).await? {
+        for r in run_probes_in_parallel_worktrees_with_hub(cfg, llm, loaded, judge, specifier, task, 4, Some(approver), active_hub).await? {
             lines.push(format!("[{}] merged={} outcome={:?}", r.probe_name, r.merged, r.outcome));
             if let ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, media_paths, .. } = r.outcome {
                 esc = Some(SavedEscalation { kind, probe_name, request_id, question, contradiction, cache_key, media_paths });
@@ -231,7 +232,7 @@ async fn run_loaded_probes(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<
     }
     let (ro, probes): (Vec<_>, Vec<_>) = (specs.iter().map(|(p, _)| p.clone()).collect(), specs.iter().map(|(_, s)| s.clone()).collect());
     let mut exec = ExecutorLoop::new(cfg, llm.as_ref(), probes, judge, specifier.as_ref()).with_approver(approver).with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(ro);
-    if cfg.max_hardening_rounds > 0 { exec = exec.with_hardening(HardeningHub::spawn_all(cfg.clone(), Arc::clone(&llm), &specs)); }
+    if let Some(hub) = active_hub.or_else(|| (cfg.max_hardening_rounds > 0).then(|| HardeningHub::spawn_all(cfg.clone(), Arc::clone(&llm), &specs))) { exec = exec.with_hardening(hub); }
     let mut ledger = LivingLedger::load(cfg.ledger_path()).unwrap_or_default();
     let res = exec.run(task, &mut |ev| if let crate::executor::ExecutorEvent::ProbeFinished { probe_name, passed, .. } = ev { ledger.set_probe_status(&probe_name, if passed { RequirementStatus::Pass } else { RequirementStatus::Fail }); let _ = ledger.save(cfg.ledger_path()); }).await?;
     match res {

@@ -306,7 +306,7 @@ fn uninstall_flags_default_models_data_and_all() -> Result<()> {
 
 #[tokio::test]
 async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_workspace_writes() -> Result<()> {
-    use mochi::prompts::{executor_system_prompt, specifier_system_prompt};
+    use mochi::prompts::{executor_system_prompt, specifier_orchestrator_system_prompt, specifier_system_prompt};
     use mochi::sandbox::{SandboxBackend, SandboxPolicy, detect_sandbox_backend, run_caged_command};
 
     let tmp = tempdir()?;
@@ -321,15 +321,21 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     cfg.state_dir = cfg.conversation_dir.clone();
     fs::create_dir_all(cfg.probes_dir())?;
 
-    let prompt = specifier_system_prompt(
+    let orch_prompt = specifier_orchestrator_system_prompt(
         "concise", &ws.display().to_string(), &cfg.probes_dir().display().to_string(),
         "/tmp/spec.jsonl", "/tmp/ps", "/tmp/cs", "/tmp/ca",
     );
-    assert!(prompt.contains(&ws.display().to_string()));
-    assert!(prompt.contains("read-only"));
-    assert!(prompt.contains("specification oracle"));
-    assert!(prompt.contains("NEVER a task for you to execute directly"));
-    assert!(prompt.contains("hidden scratchpads"));
+    assert!(orch_prompt.contains(&ws.display().to_string()));
+    assert!(orch_prompt.contains("DO NOT MISS A SINGLE REQUIREMENT"));
+    assert!(orch_prompt.contains("NEVER write `.rs` Probe files yourself"));
+    assert!(orch_prompt.contains("hidden scratchpads"));
+
+    let probe_prompt = specifier_system_prompt(
+        "concise", &ws.display().to_string(), "orders", &cfg.probes_dir().join("orders.rs").display().to_string(),
+        "/tmp/ps", "/tmp/cs", "/tmp/ca",
+    );
+    assert!(probe_prompt.contains("true specification oracle"));
+    assert!(probe_prompt.contains("//! @deps:"));
 
     let exec_prompt = executor_system_prompt("concise", "[]", "/tmp/e.jsonl", "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ad", 3);
     assert!(exec_prompt.contains("Conversation scratchpad (`/tmp/cs`)"));

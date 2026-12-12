@@ -13,7 +13,7 @@ use mochi::http_retry::{UiError, is_retryable_status};
 use mochi::llm::{LlmClient, MockLlmClient, ModelResponse, OpenRouterClient, ResponseItem, ResponseRequest};
 use mochi::probe::{CheckKind, ProbeRequest, ProbeSpec};
 use mochi::research::research_tools;
-use mochi::tools::{executor_tools, exploiter_tools, hardener_tools, orchestrator_tools, specifier_adjudicate_tools, specifier_tools, verdict_decider_tools};
+use mochi::tools::{executor_tools, exploiter_tools, orchestrator_tools, specifier_adjudicate_tools, specifier_orchestrator_tools, specifier_tools, verdict_decider_tools};
 use mochi::tui_sessions::format_relative_age;
 use mochi::web_research::parent_web_research_tools;
 use mochi::worktree::run_probes_in_parallel_worktrees;
@@ -272,12 +272,12 @@ fn freehand_sanitizes_truncated_tool_json_and_all_tool_schemas_are_openai_strict
     // 2) Every registered agent toolset must satisfy OpenAI strict function-calling schema invariants
     let suites = [
         ("orchestrator", orchestrator_tools()),
+        ("specifier_orchestrator", specifier_orchestrator_tools()),
         ("specifier", specifier_tools()),
         ("verdict", verdict_decider_tools()),
         ("adjudicate", specifier_adjudicate_tools()),
         ("executor", executor_tools()),
         ("exploiter", exploiter_tools()),
-        ("hardener", hardener_tools()),
         ("research", research_tools()),
         ("web_parent", parent_web_research_tools()),
     ];
