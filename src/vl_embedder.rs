@@ -1,5 +1,5 @@
 use crate::embedder::{Embedder, format_vl_query_instruction, l2_normalize};
-use crate::fs_util::shared_http;
+use crate::fs_util::download_to_file_sync;
 use crate::setup::find_in_path;
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
@@ -156,21 +156,8 @@ fn download_hf_file(cache_dir: &Path, repo: &str, file: &str) -> Result<PathBuf>
     let dest = cache_dir.join(file);
     if dest.exists() && fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false) { return Ok(dest); }
     let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
-    let tmp = dest.with_extension(format!("part.{}", std::process::id()));
-    let fetch = async {
-        let mut req = shared_http().get(&url);
-        if let Ok(tok) = std::env::var("HF_TOKEN") && !tok.trim().is_empty() { req = req.bearer_auth(tok.trim()); }
-        let mut resp = req.send().await.with_context(|| format!("fetch {url}"))?.error_for_status()?;
-        let mut out = fs::File::create(&tmp)?;
-        while let Some(chunk) = resp.chunk().await? { out.write_all(&chunk)?; }
-        Ok::<(), anyhow::Error>(())
-    };
-    let res = match tokio::runtime::Handle::try_current() {
-        Ok(h) => tokio::task::block_in_place(|| h.block_on(fetch)),
-        Err(_) => tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(fetch),
-    };
-    if let Err(e) = res { let _ = fs::remove_file(&tmp); return Err(e); }
-    fs::rename(&tmp, &dest)?;
+    let tok = std::env::var("HF_TOKEN").ok().filter(|s| !s.trim().is_empty());
+    download_to_file_sync(&url, &dest, tok.as_deref())?;
     Ok(dest)
 }
 

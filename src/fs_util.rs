@@ -45,6 +45,29 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     Ok(())
 }
 
+/// Synchronously streams a URL into `dest` via an atomic temp file (safe from sync or any Tokio runtime).
+pub fn download_to_file_sync(url: &str, dest: &Path, bearer: Option<&str>) -> Result<()> {
+    if let Some(parent) = dest.parent() { fs::create_dir_all(parent)?; }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("part.{}.{seq}", std::process::id()));
+    let (url_s, tmp_c, tok) = (url.to_string(), tmp.clone(), bearer.map(str::to_string));
+    let res = std::thread::spawn(move || -> Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(async move {
+            use std::io::Write;
+            let mut req = shared_http().get(&url_s);
+            if let Some(t) = tok { req = req.bearer_auth(t); }
+            let mut resp = req.send().await.with_context(|| format!("fetch {url_s}"))?.error_for_status()?;
+            let mut out = fs::File::create(&tmp_c)?;
+            while let Some(chunk) = resp.chunk().await? { out.write_all(&chunk)?; }
+            Ok(())
+        })
+    }).join().map_err(|_| anyhow::anyhow!("download thread panicked"))?;
+    if let Err(e) = res { let _ = fs::remove_file(&tmp); return Err(e); }
+    fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
 /// Recursively computes total file size in bytes under `dir`.
 pub fn dir_size_bytes(dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else { return 0; };

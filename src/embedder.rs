@@ -77,6 +77,7 @@ impl NomicVlEmbedder {
     pub fn try_new(cache_dir: impl AsRef<Path>, output_dim: usize) -> Result<Self> {
         let cache_dir = cache_dir.as_ref().to_path_buf();
         fs::create_dir_all(&cache_dir)?;
+        ensure_onnxruntime_dylib(&cache_dir)?;
         let text = TextEmbedding::try_new(
             TextInitOptions::new(EmbeddingModel::NomicEmbedTextV15Q)
                 .with_cache_dir(cache_dir.clone())
@@ -140,4 +141,47 @@ impl Embedder for NomicVlEmbedder {
     fn embed_query(&self, query: &str) -> Result<Vec<f32>> { self.embed_mm(&format!("search_query: {query}"), &[]) }
     fn embed_multimodal_document(&self, text: &str, image_b64s: &[String]) -> Result<Vec<f32>> { self.embed_mm(&format!("search_document: {text}"), image_b64s) }
     fn embed_multimodal_query(&self, query: &str, image_b64s: &[String]) -> Result<Vec<f32>> { self.embed_mm(&format!("search_query: {query}"), image_b64s) }
+}
+
+const ORT_VERSION: &str = "1.24.4";
+
+/// Lazily locates or downloads the matching ONNX Runtime shared library (`v1.24.4`) into
+/// `<resources>/ort/` and sets `ORT_DYLIB_PATH` so Mochi never statically links C++ ORT.
+pub fn ensure_onnxruntime_dylib(models_cache_dir: &Path) -> Result<PathBuf> {
+    if let Ok(existing) = std::env::var("ORT_DYLIB_PATH") && !existing.trim().is_empty() && Path::new(&existing).exists() {
+        return Ok(PathBuf::from(existing));
+    }
+    let ort_dir = models_cache_dir.parent().unwrap_or(models_cache_dir).join("ort");
+    let lib_name = if cfg!(target_os = "macos") { "libonnxruntime.dylib" } else { "libonnxruntime.so" };
+    if let Some(found) = find_ort_lib(&ort_dir, lib_name) {
+        // SAFETY: called prior to `ort` dynamic load initialization.
+        unsafe { std::env::set_var("ORT_DYLIB_PATH", &found); }
+        return Ok(found);
+    }
+    fs::create_dir_all(&ort_dir)?;
+    let plat = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "osx-arm64",
+        ("linux", "x86_64") => "linux-x64",
+        ("linux", "aarch64") => "linux-aarch64",
+        (os, arch) => anyhow::bail!("unsupported platform {os}/{arch} for automatic ONNX Runtime download; set ORT_DYLIB_PATH manually"),
+    };
+    let url = format!("https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/onnxruntime-{plat}-{ORT_VERSION}.tgz");
+    let tgz = ort_dir.join(format!("ort-{ORT_VERSION}.tgz"));
+    crate::fs_util::download_to_file_sync(&url, &tgz, None)?;
+    let status = std::process::Command::new("tar").args(["-xzf"]).arg(&tgz).arg("-C").arg(&ort_dir).status().context("extract ONNX Runtime archive")?;
+    let _ = fs::remove_file(&tgz);
+    if !status.success() { anyhow::bail!("failed to extract ONNX Runtime archive from {url}"); }
+    let lib = find_ort_lib(&ort_dir, lib_name).ok_or_else(|| anyhow!("extracted ONNX Runtime archive did not contain {lib_name}"))?;
+    unsafe { std::env::set_var("ORT_DYLIB_PATH", &lib); }
+    Ok(lib)
+}
+
+fn find_ort_lib(dir: &Path, lib_name: &str) -> Option<PathBuf> {
+    let direct = dir.join(lib_name);
+    if direct.exists() { return Some(direct); }
+    for ent in fs::read_dir(dir).ok()?.flatten() {
+        let p = ent.path();
+        if p.is_dir() { let cand = p.join("lib").join(lib_name); if cand.exists() { return Some(cand); } }
+    }
+    None
 }
