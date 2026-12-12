@@ -154,9 +154,10 @@ impl UserSettings {
     pub fn has_credential_for(&self, provider: &str) -> bool { self.credential_for(provider).is_some() }
     pub fn has_enabled_credential(&self) -> bool { !self.active_providers().is_empty() }
     pub fn resolve_api_key_for(&self, provider: &str) -> Option<String> {
-        if let Some(k) = self.auth.api_key(provider) { return Some(k); }
-        let (legacy, env) = if provider == "opencode" { (self.opencode_api_key.as_deref(), "OPENCODE_API_KEY") } else { (self.openrouter_api_key.as_deref(), "OPENROUTER_API_KEY") };
-        legacy.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| std::env::var(env).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        match self.credential_for(provider) {
+            Some(ProviderCredential::ApiKey(k)) => Some(k),
+            _ => None,
+        }
     }
     pub fn resolve_api_key(&self) -> Option<String> { self.active_providers().into_iter().find_map(|(_, c)| match c { ProviderCredential::ApiKey(k) => Some(k), ProviderCredential::OAuth(_) => None }) }
     pub fn set_api_key_for(&mut self, provider: &str, key: String) { self.clear_legacy_key_for(provider); self.auth.set_api_key(provider, key); }

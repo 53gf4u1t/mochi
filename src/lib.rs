@@ -64,6 +64,7 @@ pub mod tui_modals;
 pub mod tui_runtime;
 pub mod tui_sessions;
 pub mod tui_state;
+pub mod tui_toast;
 pub mod tui_views;
 pub mod tui_views_extra;
 pub mod vl_embedder;

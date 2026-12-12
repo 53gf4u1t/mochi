@@ -2,6 +2,7 @@ use crate::ledger::RequirementStatus;
 use crate::theme::Theme;
 use crate::tui_modals::ModalsLayer;
 use crate::tui_state::{ActiveView, AppState, ChatFocus};
+use crate::tui_toast::{ToastHost, ToastItem};
 use crate::tui_views_extra::{CloneView, SettingsView};
 use opentui::prelude::*;
 use opentui::widget::MacOsScroll;
@@ -10,34 +11,14 @@ use std::cell::Cell;
 /// Retained OpenTUI widget tree for Mochi (OpenCode-grade tonal Catppuccin Mocha UI).
 pub struct MochiUi {
     app: App,
-    header_left: Text,
-    header_right: Text,
-    pub tabs: TabSelect,
-    esc_chip: Text,
-    chat_page: View,
-    chat_scroll: ScrollBox,
-    rendered_chat: Cell<usize>,
-    q_box: View,
-    q_title: Text,
-    q_guess: Text,
-    pub q_select: Select,
-    ans_box: View,
-    pub ans_input: Textarea,
-    note_box: View,
-    pub note_input: Input,
-    whisper: Text,
-    probes_page: View,
-    probe_kpis: [Text; 4],
-    pub probe_table: Table,
-    probe_table_box: View,
-    feed_scroll: ScrollBox,
-    feed_box: View,
-    rendered_feed: Cell<usize>,
-    pub clone_view: CloneView,
-    pub settings_view: SettingsView,
-    footer_left: Text,
-    footer_right: Text,
-    pub modals: ModalsLayer,
+    header_left: Text, header_right: Text, pub tabs: TabSelect, esc_chip: Text,
+    chat_page: View, pub chat_scroll: ScrollBox, pub jump_latest: Text, rendered_chat: Cell<usize>,
+    q_box: View, q_title: Text, q_guess: Text, pub q_select: Select,
+    ans_box: View, pub ans_input: Textarea, note_box: View, pub note_input: Input, whisper: Text,
+    probes_page: View, probe_kpis: [Text; 4], pub probe_table: Table, probe_table_box: View,
+    feed_scroll: ScrollBox, feed_box: View, rendered_feed: Cell<usize>,
+    pub clone_view: CloneView, pub settings_view: SettingsView,
+    footer_left: Text, footer_right: Text, pub modals: ModalsLayer, pub toasts: ToastHost, last_err_shown: Cell<usize>,
 }
 
 impl MochiUi {
@@ -52,7 +33,13 @@ impl MochiUi {
         let esc_chip = Text::new(app, " ● Pending Escalation [e] ").fg(t.red).bg(t.surface0).bold().visible(false);
         let tab_row = View::new(app).row().bg(t.base).padding_x(1).gap(2).height(1).align_items(Align::Center).child(&tabs).child(&esc_chip);
 
-        let chat_scroll = ScrollBox::new(app).sticky(true).scroll_acceleration(MacOsScroll::default()).content_padding(1).content_gap(1).grow(1.0);
+        let chat_scroll = ScrollBox::new(app).sticky(true).scrollbars(true)
+            .scrollbar_colors(t.surface1, t.mantle).scroll_acceleration(MacOsScroll::default())
+            .content_padding(1).content_gap(1).grow(1.0);
+        let jump_latest = Text::new(app, " ↓ Jump to latest ").fg(t.crust).bg(t.accent).bold()
+            .absolute().position(Edge::Bottom, 1).position(Edge::Right, 2).z_index(20).visible(false);
+        let chat_stream_wrap = View::new(app).grow(1.0).child(&chat_scroll).child(&jump_latest);
+
         let q_title = Text::new(app, "").fg(t.text).bold().wrap(WrapMode::Word);
         let q_guess = Text::new(app, "").fg(t.overlay0).visible(false);
         let q_select = Select::new(app).show_description(false).show_scroll_indicator(true).selected_colors(t.text, t.surface0).max_height(6);
@@ -62,7 +49,7 @@ impl MochiUi {
         let ans_input = Textarea::new(app)
             .placeholder("Tell Mochi what to build or research… (Enter sends · Shift+Enter newline · / commands)")
             .wrap(WrapMode::Word).bind("enter", EditorAction::Submit).bind("shift+enter", EditorAction::Newline)
-            .bind("alt+enter", EditorAction::Newline).bind("ctrl+j", EditorAction::Newline).bind("ctrl+v", EditorAction::Paste).height(2);
+            .bind("ctrl+v", EditorAction::Paste).height(2);
         let ans_box = View::new(app).border(BorderStyle::Rounded).border_color(t.accent).highlight_focus().bg(t.mantle)
             .title(" › Answer (typing · Esc: nav) ").title_color(t.accent).padding_x(1).child(&ans_input);
 
@@ -72,7 +59,7 @@ impl MochiUi {
 
         let whisper = Text::new(app, "").fg(t.subtext0);
         let chat_col = View::new(app).width(Length::percent(100.0)).max_width(106).align_self(Align::Center).grow(1.0).padding_x(1)
-            .child(&chat_scroll).child(&q_box).child(&ans_box).child(&note_box).child(&whisper);
+            .child(&chat_stream_wrap).child(&q_box).child(&ans_box).child(&note_box).child(&whisper);
         let chat_page = View::new(app).grow(1.0).child(&chat_col);
 
         let (pk0, pk1, pk2, pk3) = (Text::new(app, ""), Text::new(app, ""), Text::new(app, ""), Text::new(app, ""));
@@ -86,7 +73,8 @@ impl MochiUi {
         ]).striped(true).grow(1.0);
         let probe_table_box = View::new(app).border(BorderStyle::Rounded).border_color(t.accent).highlight_focus().bg(t.mantle)
             .title(" LivingLedger & Compiled Rust Probes ").title_color(t.subtext0).grow(1.2).child(&probe_table);
-        let feed_scroll = ScrollBox::new(app).sticky(true).scroll_acceleration(MacOsScroll::default()).grow(1.0);
+        let feed_scroll = ScrollBox::new(app).sticky(true).scrollbars(true).scrollbar_colors(t.surface1, t.mantle)
+            .scroll_acceleration(MacOsScroll::default()).grow(1.0);
         let feed_box = View::new(app).border(BorderStyle::Rounded).border_color(t.surface0).highlight_focus().bg(t.mantle)
             .title(" Executor Feed ").title_color(t.subtext0).padding_x(1).grow(1.0).child(&feed_scroll);
         let probes_page = View::new(app).gap(1).padding_x(1).grow(1.0).visible(false).child(&probe_kpi_row).child(&probe_table_box).child(&feed_box);
@@ -98,16 +86,18 @@ impl MochiUi {
             .justify(Justify::SpaceBetween).align_items(Align::Center).child(&footer_left).child(&footer_right);
 
         let modals = ModalsLayer::new(app, t);
+        let toasts = ToastHost::new(app, t);
         let root = app.root();
         root.bg(t.base).add(&header).add(&tab_row).add(&body).add(&footer);
         modals.attach_to(&root);
+        root.add(&toasts.container);
 
         Self {
             app: app.clone(), header_left, header_right, tabs, esc_chip,
-            chat_page, chat_scroll, rendered_chat: Cell::new(0), q_box, q_title, q_guess, q_select,
+            chat_page, chat_scroll, jump_latest, rendered_chat: Cell::new(0), q_box, q_title, q_guess, q_select,
             ans_box, ans_input, note_box, note_input, whisper,
             probes_page, probe_kpis: [pk0, pk1, pk2, pk3], probe_table, probe_table_box, feed_scroll, feed_box, rendered_feed: Cell::new(0),
-            clone_view, settings_view, footer_left, footer_right, modals,
+            clone_view, settings_view, footer_left, footer_right, modals, toasts, last_err_shown: Cell::new(0),
         }
     }
 
@@ -128,6 +118,16 @@ impl MochiUi {
         }
         self.sync_footer(s, t);
         self.modals.sync(s, t);
+        if let Some(err) = &s.active_error {
+            let sig = err.title.len() ^ (err.detail.len() << 8) ^ (err.badge.len() << 16);
+            if self.last_err_shown.get() != sig {
+                self.last_err_shown.set(sig);
+                self.toasts.show(ToastItem::error(format!("[{}] {}", err.badge, err.title), format!("{}\n{}", err.detail, err.hint)));
+            }
+        } else if self.last_err_shown.get() != 0 {
+            self.last_err_shown.set(0);
+            self.toasts.dismiss();
+        }
     }
 
     fn sync_header(&self, s: &AppState, t: &Theme) {

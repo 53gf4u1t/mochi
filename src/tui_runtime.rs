@@ -62,6 +62,12 @@ pub(crate) fn spawn_ui_command(
             }
             return;
         }
+        if let UiCommand::RunOAuthLogin { cancel } = cmd {
+            let px = proxy.clone();
+            let result = crate::auth::run_device_login(None, Some(&cancel), &move |url: &str, code: &str| { let _ = px.send(UiUpdate::OAuthCode(url.to_string(), code.to_string())); }).await.map_err(|e| e.to_string());
+            let _ = proxy.send(UiUpdate::OAuthDone(result));
+            return;
+        }
         if let UiCommand::ManageChat(act) = cmd {
             let _ = proxy.send(match handle_tui_chat_action(act, &config, &settings) { Ok(u) => u, Err(e) => UiUpdate::WorkerError(e.to_string()) });
             return;
@@ -112,7 +118,7 @@ pub(crate) fn spawn_ui_command(
                 let msg = resolve_user_escalation(&config, &settings, llm.as_ref(), &shared_rag, &conv_id, &escalation, &resolution, &reasoning, bg_spec_tx.as_ref()).await;
                 let _ = proxy.send(UiUpdate::ChatLine(msg));
             }
-            UiCommand::ManageChat(_) | UiCommand::ReplyPermission(_) | UiCommand::RunSetupBootstrap => {}
+            UiCommand::ManageChat(_) | UiCommand::ReplyPermission(_) | UiCommand::RunSetupBootstrap | UiCommand::RunOAuthLogin { .. } => {}
         }
     });
 }

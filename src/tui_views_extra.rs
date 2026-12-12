@@ -124,8 +124,8 @@ impl SettingsView {
     pub fn sync(&self, s: &AppState, t: &Theme) {
         self.rail.select(s.settings_section.min(7));
         self.detail_card.border_color(if s.editing_persona { t.accent } else { t.surface0 });
-        self.ext_table.visible(false);
-        self.persona_editor.visible(false);
+        if s.settings_section != 7 { self.ext_table.visible(false); }
+        self.persona_editor.visible(s.settings_section == 4);
         let pal = ThemePalette::load_or_default(&ThemePalette::file_path());
         match s.settings_section {
             0 => {
@@ -138,7 +138,8 @@ impl SettingsView {
                     sp.push(format!("  Credential: {k}\n").fg(t.subtext0));
                 }
                 sp.push(format!("\n  Config : {}\n  Auth   : {}\n\n", s.config_path.display(), UserSettings::auth_file_path_for(&s.config_path).display()).fg(t.subtext1));
-                sp.push("  p: swap priority · o/r: toggle OpenCode/OpenRouter · u: unset primary credential · Enter: Setup Wizard".fg(t.accent));
+                let oauth_hint = if crate::auth::opencode_oauth_enabled() { " · l: OpenCode OAuth sign-in" } else { "" };
+                sp.push(format!("  p: swap priority · o/r: toggle OpenCode/OpenRouter · u: logout primary{oauth_hint} · Enter: Setup Wizard").fg(t.accent));
                 self.detail_text.set_text(sp);
             }
             1 => {
@@ -175,7 +176,6 @@ impl SettingsView {
                 let st = if s.editing_persona { "EDITING · Esc saves" } else { "Enter to edit" };
                 self.detail_text.set_text(vec![format!("PERSONA.md ({}) — {st}\n", s.persona_path.display()).fg(t.accent).bold(), format!("{guide}\n").fg(t.overlay0)]);
                 if self.persona_editor.text() != s.persona_text { self.persona_editor.set_text(&s.persona_text); }
-                self.persona_editor.visible(true);
             }
             5 => {
                 self.detail_text.set_text(vec![
@@ -223,6 +223,6 @@ impl SettingsView {
             "Extensions — Plugins · Skills · MCP  ".fg(t.text).bold(), format!("({total} installed)\n").fg(t.overlay0),
             "n/p select · Space toggle ON/OFF · CLI: mochi plugin|skill|mcp".fg(t.overlay0),
         ]);
-        if total > 0 { self.ext_table.set_rows(rows).select(Some(s.ext_cursor.min(total - 1))).visible(true); }
+        if total > 0 { self.ext_table.set_rows(rows).select(Some(s.ext_cursor.min(total - 1))).visible(true); } else { self.ext_table.visible(false); }
     }
 }

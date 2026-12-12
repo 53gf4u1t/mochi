@@ -80,11 +80,11 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
             if oauth {
                 if !crate::auth::opencode_oauth_enabled() { anyhow::bail!("OpenCode OAuth is not available in this build. Set {}=1 to enable the dev preview.", crate::auth::OPENCODE_OAUTH_ENV); }
                 if target != "opencode" { anyhow::bail!("OAuth login is only supported for opencode (got '{target}')"); }
-                let login = block_on(crate::auth::start_device_login(server.as_deref()))?;
-                println!("Open this URL to sign in:\n  {}\nThen enter code: {}", login.verification_uri_complete, login.user_code);
-                if !no_browser { crate::auth::open_browser(&login.verification_uri_complete); }
                 let cancel = std::sync::atomic::AtomicBool::new(false);
-                let tokens = block_on(crate::auth::poll_device_login(&login, Some(&cancel)))?;
+                let tokens = block_on(crate::auth::run_device_login(server.as_deref(), Some(&cancel), &move |url: &str, code: &str| {
+                    println!("Open this URL to sign in:\n  {url}\nThen enter code: {code}");
+                    if !no_browser { crate::auth::open_browser(url); }
+                }))?;
                 let was_inactive = !next.has_enabled_credential();
                 next.auth.set_oauth("opencode", &tokens);
                 next.clear_legacy_key_for("opencode");

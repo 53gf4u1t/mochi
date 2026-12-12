@@ -140,11 +140,31 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
         let p = pbuf.trim().to_ascii_lowercase();
         if matches!(p.as_str(), "openrouter" | "opencode") && p != settings.provider { settings.apply_provider_defaults(&p); }
         let cur = settings.credential_for(&settings.provider.clone()).map(|c| c.summary()).unwrap_or_else(|| "(unset)".into());
-        print!("{} API key [current: {cur}] (hidden, Enter to keep): ", settings.provider_label());
-        io::stdout().flush()?;
-        let key = read_secret_line()?;
-        println!();
-        if !key.trim().is_empty() { settings.set_api_key(key.trim().to_string()); let prov = settings.provider.clone(); if settings.has_credential_for(&prov) { settings.set_provider_enabled(&prov, true); } }
+        let mut did_oauth = false;
+        if settings.provider == "opencode" && crate::auth::opencode_oauth_enabled() {
+            print!("OpenCode auth method (api-key / oauth) [current: {cur}] (Enter for api-key): ");
+            io::stdout().flush()?;
+            let mut mbuf = String::new(); io::stdin().read_line(&mut mbuf)?;
+            if matches!(mbuf.trim().to_ascii_lowercase().as_str(), "oauth" | "browser" | "login") {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let tokens = rt.block_on(crate::auth::run_device_login(None, Some(&cancel), &|url, code| {
+                    println!("Open this URL to sign in:\n  {url}\nThen enter code: {code}");
+                    crate::auth::open_browser(url);
+                }))?;
+                settings.auth.set_oauth("opencode", &tokens);
+                settings.clear_legacy_key_for("opencode");
+                settings.set_provider_enabled("opencode", true);
+                did_oauth = true;
+            }
+        }
+        if !did_oauth {
+            print!("{} API key [current: {cur}] (hidden, Enter to keep): ", settings.provider_label());
+            io::stdout().flush()?;
+            let key = read_secret_line()?;
+            println!();
+            if !key.trim().is_empty() { settings.set_api_key(key.trim().to_string()); let prov = settings.provider.clone(); if settings.has_credential_for(&prov) { settings.set_provider_enabled(&prov, true); } }
+        }
     }
     settings.save_to(cfg_path)?;
     let key_label = settings.credential_for(&settings.provider.clone()).map(|c| c.summary()).unwrap_or_else(|| "(unset)".into());

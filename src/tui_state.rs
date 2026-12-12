@@ -1,5 +1,6 @@
 use crate::clone_trainer::{CloneTuneMetrics, TrainerTelemetry};
 use crate::config::{MochiConfig, UserSettings, load_persona};
+use crate::auth::OauthTokens;
 use crate::executor::ExecutorEvent;
 use crate::ledger::LivingLedger;
 use crate::llm::ResourceMeter;
@@ -15,6 +16,7 @@ pub use crate::tui_modals::{
 };
 pub use crate::tui_sessions::SessionsModalState;
 use std::collections::BTreeMap;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +50,7 @@ pub enum UiUpdate {
     LedgerUpdated(LivingLedger), ProbesGenerated(Vec<ProbeSpec>), ExecEvent(ExecutorEvent),
     EscalationNeeded(PendingEscalation), PermissionNeeded(PendingPermissionView),
     ConversationLoaded { config: Box<MochiConfig>, chat_lines: Vec<String>, ledger: LivingLedger },
-    SetupProgress(String), SetupFinished(SetupReadiness), SetupCatalogLoaded(Vec<ModelOption>),
+    SetupProgress(String), SetupFinished(SetupReadiness), SetupCatalogLoaded(Vec<ModelOption>), OAuthCode(String, String), OAuthDone(std::result::Result<OauthTokens, String>),
     CloneTuneUpdate(TrainerTelemetry), ExecFinished(String), WorkerError(String),
 }
 
@@ -57,7 +59,7 @@ pub enum UiCommand {
     SendUserMessage { text: String },
     AnswerPendingQuestion { question: ClarifyingQuestion, answer: UserAnswer },
     ResolveEscalation { escalation: PendingEscalation, resolution: String, reasoning: String },
-    ManageChat(ChatUiAction), ReplyPermission(PermissionDecision), RunSetupBootstrap,
+    ManageChat(ChatUiAction), ReplyPermission(PermissionDecision), RunSetupBootstrap, RunOAuthLogin { cancel: Arc<AtomicBool> },
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +154,8 @@ impl AppState {
                 if self.wizard.readiness.is_complete() { self.status_whisper = "Setup complete — ready.".into(); }
             }
             UiUpdate::SetupCatalogLoaded(models) => self.wizard.apply_live_catalog(models),
+            UiUpdate::OAuthCode(url, code) => self.wizard.apply_oauth_code(&url, &code),
+            UiUpdate::OAuthDone(r) => { if let Ok(s) = self.wizard.apply_oauth_done(r) { self.settings = s; } }
             UiUpdate::CloneTuneUpdate(ev) => {
                 self.clone_metrics.ingest(&ev);
                 if let Some(loss) = self.clone_metrics.ema_loss.or(ev.loss) {

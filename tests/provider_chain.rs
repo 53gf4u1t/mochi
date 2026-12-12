@@ -9,9 +9,11 @@ use mochi::config::{
 use mochi::llm::{LlmClient, MockLlmClient, ModelResponse, ProviderClient, ResponseItem, ResponseRequest};
 use mochi::models_cache::load_or_fetch_catalog;
 use mochi::provider_chain::{ProviderChainClient, format_provider_chain, map_model_for_provider};
-use mochi::setup_wizard::{SetupWizardState, handle_wizard_key};
+use mochi::setup_wizard::{SetupWizardState, WizardAction, WizardStep, handle_wizard_key};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+static OAUTH_ENV_LOCK: Mutex<()> = Mutex::new(());
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -144,6 +146,7 @@ async fn opencode_models_catalog_and_systemone_noul_parsing() -> Result<()> {
 
 #[test]
 fn setup_wizard_supports_opencode_keys_priority_and_disable_toggle() -> Result<()> {
+    let _guard = OAUTH_ENV_LOCK.lock().unwrap();
     let dir = tempdir()?;
     let cfg_path = dir.path().join("config.json");
     let mut w = SetupWizardState::from_settings(&UserSettings::default(), cfg_path.clone(), dir.path().to_path_buf(), true);
@@ -157,14 +160,122 @@ fn setup_wizard_supports_opencode_keys_priority_and_disable_toggle() -> Result<(
     assert_eq!(w.decider_model, OPENCODE_DECIDER_MODEL);
     assert_eq!(w.research_model, OPENCODE_RESEARCH_MODEL);
 
-    // Type OpenCode key + Enter -> saved cleanly
+    // Press `k` to enter API key box -> type OpenCode key + Enter -> saved cleanly
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Char('k'));
+    assert!(w.editing_key);
     for c in "oc-live-key-987654321".chars() { handle_wizard_key(&mut w, &mut chat, KeyCode::Char(c)); }
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
+    assert_eq!(w.step, WizardStep::Models);
     let saved = UserSettings::load_from(&cfg_path)?;
     assert_eq!(saved.auth.api_key("opencode").as_deref(), Some("oc-live-key-987654321"));
     assert_eq!(saved.opencode_api_key, None);
     assert!(saved.is_provider_enabled("opencode"));
     assert_eq!(saved.provider, "opencode");
     assert_eq!(saved.normalized_priority(), vec!["opencode", "openrouter"]);
+
+    // Navigate back (`Left`), test Space toggle OFF/ON, `p` priority, and `u` logout/unset
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Left);
+    assert_eq!(w.step, WizardStep::ProviderKey);
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Char(' '));
+    assert!(!w.is_provider_enabled("opencode"));
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Char(' '));
+    assert!(w.is_provider_enabled("opencode"));
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Char('u'));
+    assert_eq!(w.opencode_key_mask, "unset");
+    let after_unset = UserSettings::load_from(&cfg_path)?;
+    assert_eq!(after_unset.auth.api_key("opencode"), None);
+    Ok(())
+}
+
+#[test]
+fn setup_wizard_all_three_auth_methods_and_oauth_cancel() -> Result<()> {
+    let _guard = OAUTH_ENV_LOCK.lock().unwrap();
+    struct EnvRestore(Option<String>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var(mochi::auth::OPENCODE_OAUTH_ENV, v),
+                    None => std::env::remove_var(mochi::auth::OPENCODE_OAUTH_ENV),
+                }
+            }
+        }
+    }
+    let _restore = EnvRestore(std::env::var(mochi::auth::OPENCODE_OAUTH_ENV).ok());
+    unsafe { std::env::set_var(mochi::auth::OPENCODE_OAUTH_ENV, "1"); }
+
+    let dir = tempdir()?;
+    let cfg_path = dir.path().join("config.json");
+    let mut w = SetupWizardState::from_settings(&UserSettings::default(), cfg_path.clone(), dir.path().to_path_buf(), true);
+    let mut chat = Vec::new();
+    assert_eq!(w.auth_method_count(), 3);
+
+    // Row 0: OpenCode OAuth -> Enter starts OAuth login, Esc cancels cleanly
+    w.select_auth_row(0);
+    assert!(w.is_oauth_row_selected());
+    assert_eq!(w.provider, "opencode");
+    assert_eq!(handle_wizard_key(&mut w, &mut chat, KeyCode::Enter), WizardAction::StartOAuthLogin);
+    assert!(w.oauth_in_progress);
+    let cancel_flag = w.oauth_cancel.clone().expect("cancel flag set");
+    assert!(!cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
+    w.apply_oauth_code("https://opencode.ai/device", "ABCD-1234");
+    assert!(w.status_msg.contains("ABCD-1234"));
+    assert_eq!(handle_wizard_key(&mut w, &mut chat, KeyCode::Escape), WizardAction::None);
+    assert!(cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
+    let _ = w.apply_oauth_done(Err("cancelled".into()));
+    assert!(!w.oauth_in_progress);
+
+    // Complete OAuth login -> persists to auth.json and builds a live ProviderChainClient
+    let tokens = mochi::auth::OauthTokens {
+        access: "oauth-access-token".into(), refresh: "oauth-refresh-token".into(), expires_at: 9_999_999_999_999,
+        server: "https://opencode.ai/console".into(), account_id: Some("acct-1".into()), email: Some("dev@example.com".into()),
+        org_id: Some("org-1".into()), org_name: Some("Dev Org".into()),
+    };
+    let saved_oauth = w.apply_oauth_done(Ok(tokens))?;
+    assert!(saved_oauth.is_provider_enabled("opencode"));
+    assert!(ProviderChainClient::from_settings(&saved_oauth, None).is_some());
+    assert!(saved_oauth.credential_for("opencode").expect("oauth cred").summary().contains("OAuth"));
+
+    // Row 1: OpenCode API Key (pressing `k` on OAuth row auto-switches to row 1)
+    w.select_auth_row(0);
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Char('k'));
+    assert!(!w.is_oauth_row_selected());
+    assert!(w.editing_key);
+    for c in "oc-key-direct-12345".chars() { handle_wizard_key(&mut w, &mut chat, KeyCode::Char(c)); }
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
+    let saved_oc_key = UserSettings::load_from(&cfg_path)?;
+    assert_eq!(saved_oc_key.auth.api_key("opencode").as_deref(), Some("oc-key-direct-12345"));
+
+    // Row 2: OpenRouter API Key
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Left);
+    w.select_auth_row(2);
+    assert_eq!(w.provider, "openrouter");
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Char('k'));
+    for c in "sk-or-v1-third-method".chars() { handle_wizard_key(&mut w, &mut chat, KeyCode::Char(c)); }
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
+    let saved_all = UserSettings::load_from(&cfg_path)?;
+    assert_eq!(saved_all.auth.api_key("openrouter").as_deref(), Some("sk-or-v1-third-method"));
+    assert_eq!(saved_all.active_providers().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn setup_wizard_oauth_done_persists_oauth_and_enables_opencode() -> Result<()> {
+    let _guard = OAUTH_ENV_LOCK.lock().unwrap();
+    let dir = tempdir()?;
+    let cfg_path = dir.path().join("config.json");
+    let mut w = SetupWizardState::from_settings(&UserSettings::default(), cfg_path.clone(), dir.path().to_path_buf(), true);
+    w.provider = "opencode".into();
+    let tokens = mochi::auth::OauthTokens {
+        access: "access-token".into(), refresh: "refresh-token".into(), expires_at: 9_999_999_999_999,
+        server: "https://opencode.ai/console".into(), account_id: Some("acct-1".into()), email: Some("dev@example.com".into()),
+        org_id: Some("org-1".into()), org_name: Some("Dev Org".into()),
+    };
+    let saved = w.apply_oauth_done(Ok(tokens))?;
+    assert!(saved.is_provider_enabled("opencode"));
+    let loaded = UserSettings::load_from(&cfg_path)?;
+    let stored = loaded.auth.oauth_tokens("opencode").expect("oauth tokens persisted to auth.json");
+    assert_eq!(stored.email.as_deref(), Some("dev@example.com"));
+    assert_eq!(loaded.opencode_api_key, None);
     Ok(())
 }

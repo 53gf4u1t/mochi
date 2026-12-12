@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
+    fmt,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -40,7 +41,69 @@ pub fn opencode_oauth_enabled() -> bool {
         .unwrap_or(false)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl fmt::Debug for OauthTokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OauthTokens")
+            .field("access", &"[redacted]")
+            .field("refresh", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .field("server", &self.server)
+            .field("account_id", &self.account_id)
+            .field("email", &self.email)
+            .field("org_id", &self.org_id)
+            .field("org_name", &self.org_name)
+            .finish()
+    }
+}
+
+impl fmt::Debug for StoredCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ApiKey { .. } => f.write_str("ApiKey([redacted])"),
+            Self::OAuth { expires_at, server, org_id, org_name, .. } => f
+                .debug_struct("OAuth")
+                .field("access", &"[redacted]")
+                .field("refresh", &"[redacted]")
+                .field("expires_at", expires_at)
+                .field("server", server)
+                .field("org_id", org_id)
+                .field("org_name", org_name)
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for AuthStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthStore")
+            .field("providers", &self.providers.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl fmt::Debug for AuthMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthMaterial")
+            .field("bearer", &"[redacted]")
+            .field("oauth_org_id", &self.oauth_org_id)
+            .finish()
+    }
+}
+
+impl fmt::Debug for DeviceLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceLogin")
+            .field("verification_uri_complete", &self.verification_uri_complete)
+            .field("user_code", &self.user_code)
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .field("device_code", &"[redacted]")
+            .field("server", &self.server)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OauthTokens {
     pub access: String,
     pub refresh: String,
@@ -62,7 +125,7 @@ fn default_server() -> String {
     DEFAULT_OPENCODE_AUTH_SERVER.into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StoredCredential {
     ApiKey {
@@ -143,7 +206,7 @@ impl StoredCredential {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AuthStore {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -238,7 +301,7 @@ impl AuthStore {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthMaterial {
     pub bearer: String,
     pub oauth_org_id: Option<String>,
@@ -263,7 +326,13 @@ impl ProviderCredential {
     pub fn summary(&self) -> String {
         match self {
             Self::ApiKey(key) => crate::config::mask_api_key(key),
-            Self::OAuth(session) => session.summary.clone(),
+            Self::OAuth(session) => match session.tokens.try_lock() {
+                Ok(t) => match t.email.clone().filter(|s| !s.is_empty()).or_else(|| t.org_name.clone()) {
+                    Some(label) => format!("OAuth ({label})"),
+                    None => session.summary.clone(),
+                },
+                Err(_) => session.summary.clone(),
+            },
         }
     }
 
@@ -394,7 +463,7 @@ struct TokenResponse {
     error: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct DeviceLogin {
     pub verification_uri_complete: String,
     pub user_code: String,
@@ -420,6 +489,9 @@ pub async fn start_device_login(server: Option<&str>) -> Result<DeviceLogin> {
         .unwrap_or(DEFAULT_OPENCODE_AUTH_SERVER)
         .trim_end_matches('/')
         .to_string();
+    if !server.starts_with("https://") && !server.starts_with("http://") {
+        bail!("invalid OpenCode server URL '{server}' (expected an http(s):// URL)");
+    }
     let http = shared_http();
     let response = http
         .post(format!("{server}/auth/device/code"))
@@ -591,6 +663,16 @@ async fn sleep_cancellable(duration: Duration, cancel: Option<&AtomicBool>) -> b
         remaining = remaining.saturating_sub(slice);
     }
     cancelled(cancel)
+}
+
+/// Run a full device-code sign-in: report the verification URL and code via
+/// `on_code`, then wait for approval and return the token set.
+pub async fn run_device_login(
+    server: Option<&str>, cancel: Option<&AtomicBool>, on_code: &(dyn Fn(&str, &str) + Sync),
+) -> Result<OauthTokens> {
+    let login = start_device_login(server).await?;
+    on_code(&login.verification_uri_complete, &login.user_code);
+    poll_device_login(&login, cancel).await
 }
 
 pub fn open_browser(url: &str) {

@@ -169,15 +169,18 @@ impl CloneTuneMetrics {
         let sps_s = self.ema_steps_per_sec.map(|s| format!(" | {s:.2} st/s")).unwrap_or_default();
         let mem_s = self.mem_mb.map(|m| format!(" | {m}MB")).unwrap_or_default();
         let st = self.state.to_ascii_uppercase();
-        format!("Clone [{} | {st} {pct:>3}% {bar}{loss_s}{sps_s}{mem_s} | {} ex, {} st] (F4: tune)", self.preset, self.examples, self.total_trained_steps)
+        format!("Clone [{} | {st} {pct:>3}% {bar}{loss_s}{sps_s}{mem_s} | {} ex, {} st] (3: Clone)", self.preset, self.examples, self.total_trained_steps)
     }
 }
 
-pub fn try_acquire_trainer_lock(data_dir: &Path) -> Option<fs::File> {
+pub struct TrainerLock(fs::File);
+impl Drop for TrainerLock { fn drop(&mut self) { let _ = self.0.unlock(); } }
+
+pub fn try_acquire_trainer_lock(data_dir: &Path) -> Option<TrainerLock> {
     let run_dir = data_dir.join("run");
     let _ = fs::create_dir_all(&run_dir);
     let file = fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(run_dir.join("clone_trainer.lock")).ok()?;
-    file.try_lock().ok().map(|()| file)
+    file.try_lock().ok().map(|()| TrainerLock(file))
 }
 
 /// Spawns one continuous background QLoRA trainer per `data_dir` (OS flock); secondary instances mirror telemetry.

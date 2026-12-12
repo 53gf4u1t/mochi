@@ -15,7 +15,7 @@ impl AppState {
         if self.wizard.active {
             let act = handle_wizard_key(&mut self.wizard, &mut self.chat_history, code);
             if act == WizardAction::Close && let Ok(s) = UserSettings::load_from(&self.config_path) { self.settings = s; }
-            return (act == WizardAction::StartBootstrap).then_some(UiCommand::RunSetupBootstrap);
+            return match act { WizardAction::StartBootstrap => Some(UiCommand::RunSetupBootstrap), WizardAction::StartOAuthLogin => Some(UiCommand::RunOAuthLogin { cancel: self.wizard.oauth_cancel.clone().unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))) }), _ => None };
         }
         if self.help_open { if matches!(code, KeyCode::Escape | KeyCode::Char('?') | KeyCode::Enter) { self.help_open = false; } return None; }
         if self.active_error.is_some() && code == KeyCode::Escape { self.active_error = None; self.status_whisper = "Ready.".into(); return None; }
@@ -26,10 +26,16 @@ impl AppState {
         if self.view == ActiveView::Settings && self.editing_persona { return self.handle_persona_edit_key(code); }
         self.handle_nav_key(code)
     }
-
     pub fn has_blocking_modal(&self) -> bool {
         self.pending_permission.is_some() || self.wizard.active || self.help_open || self.palette_open
-            || self.sessions.open || (self.pending_escalation.is_some() && !self.esc_deferred) || self.active_error.is_some()
+            || self.sessions.open || (self.pending_escalation.is_some() && !self.esc_deferred)
+    }
+    pub fn submit_palette_selection(&mut self) -> Option<UiCommand> {
+        let id = palette_entries(&self.palette_query).get(self.palette_cursor).map(|e| e.id);
+        let query = self.palette_query.trim().to_string();
+        self.palette_open = false; self.palette_query.clear();
+        if let Some(cmd) = parse_palette_slash(&query) { return Some(cmd); }
+        self.run_palette_action(id.unwrap_or(""))
     }
 
     fn handle_permission_key(&mut self, code: KeyCode) -> Option<UiCommand> {
@@ -68,13 +74,7 @@ impl AppState {
             KeyCode::Down => { if !matches.is_empty() { self.palette_cursor = (self.palette_cursor + 1).min(matches.len() - 1); } None }
             KeyCode::Backspace => { self.palette_query.pop(); self.palette_cursor = 0; None }
             KeyCode::Char(c) => { self.palette_query.push(c); self.palette_cursor = 0; None }
-            KeyCode::Enter => {
-                let query = self.palette_query.trim().to_string();
-                let id = matches.get(self.palette_cursor).map(|e| e.id);
-                self.palette_open = false; self.palette_query.clear();
-                if let Some(cmd) = parse_palette_slash(&query) { return Some(cmd); }
-                self.run_palette_action(id.unwrap_or(""))
-            }
+            KeyCode::Enter => self.submit_palette_selection(),
             _ => None,
         }
     }
@@ -149,6 +149,11 @@ impl AppState {
             KeyCode::Char('o') if self.view == ActiveView::Settings && self.settings_section == 0 => self.toggle_provider_enabled("opencode"),
             KeyCode::Char('r') if self.view == ActiveView::Settings && self.settings_section == 0 => self.toggle_provider_enabled("openrouter"),
             KeyCode::Char('u') if self.view == ActiveView::Settings && self.settings_section == 0 => self.unset_primary_credential(),
+            KeyCode::Char('l') if self.view == ActiveView::Settings && self.settings_section == 0 && crate::auth::opencode_oauth_enabled() => {
+                self.wizard.active = true; self.wizard.step = crate::setup_wizard::WizardStep::ProviderKey;
+                self.wizard.select_auth_row(0); self.wizard.begin_oauth_login();
+                return Some(UiCommand::RunOAuthLogin { cancel: self.wizard.oauth_cancel.clone().unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))) });
+            }
             KeyCode::Char('p') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_sub(1),
             KeyCode::Char('n') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_add(1),
             KeyCode::Char('t') if self.view == ActiveView::Settings && self.settings_section == 1 => self.cycle_turn_budget(),
@@ -182,29 +187,19 @@ impl AppState {
 
     fn toggle_clone_pause(&mut self) { self.settings.clone_tune.paused = !self.settings.clone_tune.paused; self.persist_clone_tune(); }
     fn set_clone_preset(&mut self, p: CloneTunePreset) { self.settings.clone_tune.apply_preset(p); self.persist_clone_tune(); }
-    fn cycle_clone_preset(&mut self) {
-        let next = match self.settings.clone_tune.preset { CloneTunePreset::Feather => CloneTunePreset::Balanced, CloneTunePreset::Balanced => CloneTunePreset::Fast, _ => CloneTunePreset::Feather };
-        self.set_clone_preset(next);
-    }
+    fn cycle_clone_preset(&mut self) { let next = match self.settings.clone_tune.preset { CloneTunePreset::Feather => CloneTunePreset::Balanced, CloneTunePreset::Balanced => CloneTunePreset::Fast, _ => CloneTunePreset::Feather }; self.set_clone_preset(next); }
     fn persist_clone_tune(&mut self) {
-        let _ = self.settings.save_to(&self.config_path);
-        let _ = self.settings.clone_tune.save_live_config(&CloneTuneConfig::live_config_path(&self.data_dir));
-        self.clone_metrics.preset = self.settings.clone_tune.preset.label().into();
-        self.clone_metrics.state = if self.settings.clone_tune.paused { "paused".into() } else { "idle".into() };
+        let _ = self.settings.save_to(&self.config_path); let _ = self.settings.clone_tune.save_live_config(&CloneTuneConfig::live_config_path(&self.data_dir));
+        self.clone_metrics.preset = self.settings.clone_tune.preset.label().into(); self.clone_metrics.state = if self.settings.clone_tune.paused { "paused".into() } else { "idle".into() };
         self.status_whisper = format!("Clone tune: {} (paused={})", self.clone_metrics.preset, self.settings.clone_tune.paused);
     }
     fn toggle_provider(&mut self) {
-        let mut prio = self.settings.normalized_priority(); prio.rotate_left(1);
-        let top = prio[0].clone(); self.settings.apply_provider_defaults(&top); self.settings.provider_priority = prio;
-        let _ = self.settings.save_to(&self.config_path);
+        let mut prio = self.settings.normalized_priority(); prio.rotate_left(1); let top = prio[0].clone();
+        self.settings.apply_provider_defaults(&top); self.settings.provider_priority = prio; let _ = self.settings.save_to(&self.config_path);
         self.wizard = crate::setup_wizard::SetupWizardState::from_settings(&self.settings, self.config_path.clone(), self.data_dir.clone(), false);
         self.status_whisper = format!("Priority -> {}", self.settings.provider_priority.join(" -> "));
     }
-    fn toggle_provider_enabled(&mut self, p: &str) {
-        let next = !self.settings.is_provider_enabled(p); self.settings.set_provider_enabled(p, next);
-        let _ = self.settings.save_to(&self.config_path);
-        self.status_whisper = format!("{} {}.", UserSettings::provider_label_for(p), if next { "enabled" } else { "disabled" });
-    }
+    fn toggle_provider_enabled(&mut self, p: &str) { let next = !self.settings.is_provider_enabled(p); self.settings.set_provider_enabled(p, next); let _ = self.settings.save_to(&self.config_path); self.status_whisper = format!("{} {}.", UserSettings::provider_label_for(p), if next { "enabled" } else { "disabled" }); }
     fn unset_primary_credential(&mut self) {
         let prov = self.settings.effective_primary_provider().to_string();
         self.settings.clear_credential_for(&prov);
@@ -212,7 +207,7 @@ impl AppState {
         if !env_left { self.settings.set_provider_enabled(&prov, false); }
         let _ = self.settings.save_to(&self.config_path);
         self.wizard = crate::setup_wizard::SetupWizardState::from_settings(&self.settings, self.config_path.clone(), self.data_dir.clone(), false);
-        self.status_whisper = if env_left { format!("{} credential unset; still enabled via env key.", UserSettings::provider_label_for(&prov)) } else { format!("{} logged out and disabled. Run `mochi auth login` or open the Setup Wizard.", UserSettings::provider_label_for(&prov)) };
+        self.status_whisper = if env_left { format!("{} credential unset; still enabled via env key.", UserSettings::provider_label_for(&prov)) } else { format!("{} logged out and disabled. Run `mochi auth login` or open Setup Wizard.", UserSettings::provider_label_for(&prov)) };
     }
     fn toggle_decider_kind(&mut self) { self.settings.decider_kind = if self.settings.decider_kind == DeciderKind::Decision { DeciderKind::Llm } else { DeciderKind::Decision }; let _ = self.settings.save_to(&self.config_path); self.status_whisper = format!("Judge Decider mode -> {:?}", self.settings.decider_kind); }
     fn cycle_turn_budget(&mut self) { let next = match self.settings.max_executor_turns { 512 => 0, 0 => 128, 128 => 256, _ => 512 }; self.settings.max_specifier_turns = next; self.settings.max_executor_turns = next; let _ = self.settings.save_to(&self.config_path); self.status_whisper = format!("Turn budget -> {}", if next == 0 { "Unlimited".into() } else { next.to_string() }); }
@@ -229,16 +224,13 @@ impl AppState {
         let idx = self.ext_cursor.min(total - 1); self.ext_cursor = idx;
         let def = |src: &str| crate::ext_router::ExtensionRoute { enabled: true, agents: vec![crate::ext_router::AgentRole::Specifier, crate::ext_router::AgentRole::Executor], rationale: "default".into(), locked: false, source: src.into() };
         if idx < plugins.len() {
-            let name = &plugins[idx]; let next = !store.plugins[name].enabled;
-            let _ = crate::plugins::set_plugin_enabled(name, next, cfg_dir);
+            let name = &plugins[idx]; let next = !store.plugins[name].enabled; let _ = crate::plugins::set_plugin_enabled(name, next, cfg_dir);
             self.status_whisper = format!("Plugin '{name}' {}.", if next { "enabled" } else { "disabled" });
         } else if idx < plugins.len() + skills.len() {
-            let sk = &skills[idx - plugins.len()];
-            let en = { let r = store.skills.entry(sk.name.clone()).or_insert_with(|| def(&sk.source)); r.enabled = !r.enabled; r.enabled };
+            let sk = &skills[idx - plugins.len()]; let en = { let r = store.skills.entry(sk.name.clone()).or_insert_with(|| def(&sk.source)); r.enabled = !r.enabled; r.enabled };
             let _ = store.save_to(&path); self.status_whisper = format!("Skill '{}' {}.", sk.name, if en { "enabled" } else { "disabled" });
         } else {
-            let m = &mcps[idx - plugins.len() - skills.len()];
-            let en = { let r = store.mcps.entry(m.name.clone()).or_insert_with(|| def(&m.source)); r.enabled = !r.enabled; r.enabled };
+            let m = &mcps[idx - plugins.len() - skills.len()]; let en = { let r = store.mcps.entry(m.name.clone()).or_insert_with(|| def(&m.source)); r.enabled = !r.enabled; r.enabled };
             let _ = store.save_to(&path); self.status_whisper = format!("MCP '{}' {}.", m.name, if en { "enabled" } else { "disabled" });
         }
     }
