@@ -43,6 +43,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Launch the Catppuccin Mocha terminal UI (default when invoked bare)
     Tui,

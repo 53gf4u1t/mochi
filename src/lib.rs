@@ -36,6 +36,7 @@ pub mod probe_hub;
 pub mod probe_workers;
 pub mod probe_runner;
 pub mod prompts;
+pub mod provider_chain;
 pub mod rag;
 pub mod rag_index;
 pub mod ragd;

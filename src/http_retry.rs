@@ -120,7 +120,7 @@ impl UiError {
                 hint: "Wait a moment and retry, or switch models in 4 Settings → Models.".into(),
             };
         }
-        if lo.contains("401") || lo.contains("403") || lo.contains("api key") || lo.contains("openrouter_api_key") {
+        if lo.contains("401") || lo.contains("403") || lo.contains("api key") || lo.contains("openrouter_api_key") || lo.contains("opencode_api_key") {
             return Self {
                 badge: "AUTH".into(),
                 title: "API key missing or rejected".into(),

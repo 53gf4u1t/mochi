@@ -80,15 +80,24 @@ pub fn render_settings_view(frame: &mut Frame<'_>, area: Rect, s: &AppState, t: 
     }).collect();
     frame.render_widget(Paragraph::new(rail).style(t.base_bg()).block(Block::default().title(" Sections ").borders(Borders::ALL).border_style(t.border(!s.editing_persona))), cols[0]);
 
-    let key = s.settings.resolve_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
     let pal = ThemePalette::load_or_default(&ThemePalette::file_path());
     let detail: Vec<Line<'_>> = match s.settings_section {
-        0 => vec![
-            Line::from(Span::styled("Provider & Credentials", Style::default().fg(t.text).add_modifier(Modifier::BOLD))), Line::from(""),
-            Line::from(format!("Provider : {}", s.settings.provider)), Line::from(format!("API Key  : {key}")),
-            Line::from(format!("Config   : {}", s.config_path.display())), Line::from(""),
-            Line::from(Span::styled("Press Enter to launch the 5-step Setup Wizard.", Style::default().fg(t.accent))),
-        ],
+        0 => {
+            let prio = s.settings.normalized_priority();
+            let mut ls = vec![Line::from(Span::styled("Providers, Priority & Fallback", Style::default().fg(t.text).add_modifier(Modifier::BOLD))), Line::from("")];
+            for (i, p) in prio.iter().enumerate() {
+                let on = s.settings.is_provider_enabled(p);
+                let k = s.settings.resolve_api_key_for(p).map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
+                ls.push(Line::from(vec![
+                    Span::styled(format!("  {}. {:<10} ", i + 1, crate::config::UserSettings::provider_label_for(p)), Style::default().fg(t.text).add_modifier(Modifier::BOLD)),
+                    Span::styled(if on { "[ON] " } else { "[OFF]" }, Style::default().fg(if on { t.green } else { t.red })),
+                    Span::styled(format!("  Key: {k}"), Style::default().fg(t.subtext0)),
+                ]));
+            }
+            ls.push(Line::from("")); ls.push(Line::from(format!("  Config : {}", s.config_path.display()))); ls.push(Line::from(""));
+            ls.push(Line::from(Span::styled("  p: swap priority · o/r: toggle OpenCode/OpenRouter · Enter: Setup Wizard", Style::default().fg(t.accent))));
+            ls
+        }
         1 => {
             let fmt_t = |n: usize| if n == 0 { "Unlimited".into() } else { n.to_string() };
             let turns = if s.settings.max_specifier_turns == s.settings.max_executor_turns {

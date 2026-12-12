@@ -1,11 +1,9 @@
-use crate::clone_trainer::{CloneTuneConfig, CloneTunePreset};
-use crate::config::{DeciderKind, save_persona};
-use crate::orchestrator::UserAnswer;
-use crate::sandbox::PermissionDecision;
-use crate::setup_wizard::WizardAction;
-use crate::tui_modals::{handle_wizard_key, palette_entries};
-use crate::tui_sessions::handle_sessions_key;
-use crate::tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, UiCommand};
+use crate::{
+    clone_trainer::{CloneTuneConfig, CloneTunePreset}, config::{DeciderKind, UserSettings, save_persona},
+    orchestrator::UserAnswer, sandbox::PermissionDecision, setup_wizard::WizardAction,
+    tui_modals::{handle_wizard_key, palette_entries}, tui_sessions::handle_sessions_key,
+    tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, UiCommand},
+};
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::path::PathBuf;
 
@@ -18,7 +16,9 @@ impl AppState {
         }
         if self.pending_permission.is_some() { return self.handle_permission_key(code); }
         if self.wizard.active {
-            return matches!(handle_wizard_key(&mut self.wizard, &mut self.chat_history, code), WizardAction::StartBootstrap).then_some(UiCommand::RunSetupBootstrap);
+            let act = handle_wizard_key(&mut self.wizard, &mut self.chat_history, code);
+            if act == WizardAction::Close && let Ok(s) = UserSettings::load_from(&self.config_path) { self.settings = s; }
+            return (act == WizardAction::StartBootstrap).then_some(UiCommand::RunSetupBootstrap);
         }
         if self.help_open { if matches!(code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter) { self.help_open = false; } return None; }
         if self.active_error.is_some() && code == KeyCode::Esc { self.active_error = None; self.status_whisper = "Ready.".into(); return None; }
@@ -31,15 +31,8 @@ impl AppState {
     }
 
     fn handle_permission_key(&mut self, code: KeyCode) -> Option<UiCommand> {
-        let dec = match code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => Some(PermissionDecision::AllowOnce),
-            KeyCode::Char('c') | KeyCode::Char('C') => Some(PermissionDecision::AllowForConversation),
-            KeyCode::Char('p') | KeyCode::Char('P') => Some(PermissionDecision::AllowForProject),
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(PermissionDecision::Deny),
-            _ => None,
-        };
-        if let Some(d) = dec { self.pending_permission = None; return Some(UiCommand::ReplyPermission(d)); }
-        None
+        let dec = match code { KeyCode::Char('y' | 'Y') => PermissionDecision::AllowOnce, KeyCode::Char('c' | 'C') => PermissionDecision::AllowForConversation, KeyCode::Char('p' | 'P') => PermissionDecision::AllowForProject, KeyCode::Char('n' | 'N') | KeyCode::Esc => PermissionDecision::Deny, _ => return None };
+        self.pending_permission = None; Some(UiCommand::ReplyPermission(dec))
     }
 
     fn handle_escalation_key(&mut self, code: KeyCode) -> Option<UiCommand> {
@@ -151,6 +144,9 @@ impl AppState {
             KeyCode::Char('b') if self.view == ActiveView::Clone => self.set_clone_preset(CloneTunePreset::Balanced),
             KeyCode::Up | KeyCode::Char('k') if self.view == ActiveView::Settings => self.settings_section = self.settings_section.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') if self.view == ActiveView::Settings => self.settings_section = (self.settings_section + 1).min(7),
+            KeyCode::Char('p') if self.view == ActiveView::Settings && self.settings_section == 0 => self.toggle_provider(),
+            KeyCode::Char('o') if self.view == ActiveView::Settings && self.settings_section == 0 => self.toggle_provider_enabled("opencode"),
+            KeyCode::Char('r') if self.view == ActiveView::Settings && self.settings_section == 0 => self.toggle_provider_enabled("openrouter"),
             KeyCode::Char('p') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_sub(1),
             KeyCode::Char('n') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_add(1),
             KeyCode::Char('t') if self.view == ActiveView::Settings && self.settings_section == 1 => self.cycle_turn_budget(),
@@ -199,17 +195,20 @@ impl AppState {
         self.clone_metrics.state = if self.settings.clone_tune.paused { "paused".into() } else { "idle".into() };
         self.status_whisper = format!("Clone tune: {} (paused={})", self.clone_metrics.preset, self.settings.clone_tune.paused);
     }
-    fn toggle_decider_kind(&mut self) {
-        self.settings.decider_kind = if self.settings.decider_kind == DeciderKind::Decision { DeciderKind::Llm } else { DeciderKind::Decision };
+    fn toggle_provider(&mut self) {
+        let mut prio = self.settings.normalized_priority(); prio.rotate_left(1);
+        let top = prio[0].clone(); self.settings.apply_provider_defaults(&top); self.settings.provider_priority = prio;
         let _ = self.settings.save_to(&self.config_path);
-        self.status_whisper = format!("Judge Decider mode -> {:?}", self.settings.decider_kind);
+        self.wizard = crate::setup_wizard::SetupWizardState::from_settings(&self.settings, self.config_path.clone(), self.data_dir.clone(), false);
+        self.status_whisper = format!("Priority -> {}", self.settings.provider_priority.join(" -> "));
     }
-    fn cycle_turn_budget(&mut self) {
-        let next = match self.settings.max_executor_turns { 512 => 0, 0 => 128, 128 => 256, _ => 512 };
-        self.settings.max_specifier_turns = next; self.settings.max_executor_turns = next;
+    fn toggle_provider_enabled(&mut self, p: &str) {
+        let next = !self.settings.is_provider_enabled(p); self.settings.set_provider_enabled(p, next);
         let _ = self.settings.save_to(&self.config_path);
-        self.status_whisper = format!("Turn budget -> {}", if next == 0 { "Unlimited".into() } else { next.to_string() });
+        self.status_whisper = format!("{} {}.", UserSettings::provider_label_for(p), if next { "enabled" } else { "disabled" });
     }
+    fn toggle_decider_kind(&mut self) { self.settings.decider_kind = if self.settings.decider_kind == DeciderKind::Decision { DeciderKind::Llm } else { DeciderKind::Decision }; let _ = self.settings.save_to(&self.config_path); self.status_whisper = format!("Judge Decider mode -> {:?}", self.settings.decider_kind); }
+    fn cycle_turn_budget(&mut self) { let next = match self.settings.max_executor_turns { 512 => 0, 0 => 128, 128 => 256, _ => 512 }; self.settings.max_specifier_turns = next; self.settings.max_executor_turns = next; let _ = self.settings.save_to(&self.config_path); self.status_whisper = format!("Turn budget -> {}", if next == 0 { "Unlimited".into() } else { next.to_string() }); }
     fn toggle_selected_extension(&mut self) {
         let Some(cfg_dir) = self.config_path.parent() else { return; };
         let path = crate::ext_router::ExtensionsStore::path_in(cfg_dir);

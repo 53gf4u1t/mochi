@@ -136,14 +136,17 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
     for line in initial.checklist_lines() { println!("  {line}"); }
 
     if io::stdin().is_terminal() {
+        print!("\nProvider (openrouter / opencode) [current: {}] (Enter to keep): ", settings.provider);
+        io::stdout().flush()?;
+        let mut pbuf = String::new(); io::stdin().read_line(&mut pbuf)?;
+        let p = pbuf.trim().to_ascii_lowercase();
+        if matches!(p.as_str(), "openrouter" | "opencode") && p != settings.provider { settings.apply_provider_defaults(&p); }
         let cur = settings.resolve_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
-        print!("\nOpenRouter API key [current: {cur}] (hidden, Enter to keep): ");
+        print!("{} API key [current: {cur}] (hidden, Enter to keep): ", settings.provider_label());
         io::stdout().flush()?;
         let key = read_secret_line()?;
         println!();
-        if !key.trim().is_empty() {
-            settings.openrouter_api_key = Some(key.trim().to_string());
-        }
+        if !key.trim().is_empty() { settings.set_api_key(key.trim().to_string()); }
     }
     settings.save_to(cfg_path)?;
     let key_label = settings.resolve_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());

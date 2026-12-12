@@ -3,8 +3,8 @@ use crate::{
     clone::{CloneJudge, OptiqCloneClient}, clone_data::{dataset_breakdown, record_contradiction_resolution},
     config::{DeciderKind, MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona},
     embedder::{DEFAULT_EMBED_DIM, Embedder},
-    executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome}, llm::{LlmClient, OpenRouterClient, ResponseItem, ResponseRequest},
-    probe::{CheckKind, SubjectiveEvaluator}, probe_hub::ProbeHub, probe_runner::ProbeRunner, rag::RagStore, ragd::SharedEmbedder, rust_probe::load_rust_probe,
+    executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome}, llm::{LlmClient, ResponseItem, ResponseRequest},
+    probe::{CheckKind, SubjectiveEvaluator}, probe_hub::ProbeHub, probe_runner::ProbeRunner, provider_chain::{ProviderChainClient, format_provider_chain}, rag::RagStore, ragd::SharedEmbedder, rust_probe::load_rust_probe,
     sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover}, session::SessionStore,
     setup::{check_readiness, ensure_clone_runtime_dir}, specifier::{Specifier, SpecifierSession},
     worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_hub},
@@ -18,6 +18,8 @@ use std::{fs, io::{self, IsTerminal, Write}, path::{Path, PathBuf}, process::Com
 pub enum ConfigCommands {
     Show, Path, Reset,
     Set {
+        #[arg(long)] provider: Option<String>, #[arg(long)] api_key: Option<String>,
+        #[arg(long)] provider_priority: Option<String>, #[arg(long)] enable_provider: Option<String>, #[arg(long)] disable_provider: Option<String>,
         #[arg(long)] orchestrator_model: Option<String>, #[arg(long)] specifier_model: Option<String>,
         #[arg(long)] executor_model: Option<String>, #[arg(long)] decider_model: Option<String>,
         #[arg(long)] decider_kind: Option<String>, #[arg(long)] research_model: Option<String>,
@@ -51,8 +53,7 @@ pub enum CloneCommands {
 
 pub fn run_persona_cmd(persona_path: &Path, action: Option<PersonaCommands>) -> Result<()> {
     match action.unwrap_or(PersonaCommands::Show) {
-        PersonaCommands::Path => println!("{}", persona_path.display()),
-        PersonaCommands::Guide => println!("{PERSONA_WRITING_GUIDE}"),
+        PersonaCommands::Path => println!("{}", persona_path.display()), PersonaCommands::Guide => println!("{PERSONA_WRITING_GUIDE}"),
         PersonaCommands::Show => {
             let content = load_persona(persona_path);
             println!("Persona path: {}", persona_path.display());
@@ -67,8 +68,13 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
     match action.unwrap_or(ConfigCommands::Show) {
         ConfigCommands::Path => println!("{}", cfg_path.display()),
         ConfigCommands::Reset => if cfg_path.exists() { fs::remove_file(cfg_path)?; println!("Removed {}", cfg_path.display()); } else { println!("No config file at {}", cfg_path.display()); },
-        ConfigCommands::Set { orchestrator_model, specifier_model, executor_model, decider_model, decider_kind, research_model, web_search_url, exa_api_key, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
+        ConfigCommands::Set { provider, api_key, provider_priority, enable_provider, disable_provider, orchestrator_model, specifier_model, executor_model, decider_model, decider_kind, research_model, web_search_url, exa_api_key, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
             let mut next = settings.clone();
+            if let Some(p) = &provider { let p = p.trim().to_ascii_lowercase(); if p != next.provider { next.apply_provider_defaults(&p); } }
+            if let Some(k) = api_key && !k.trim().is_empty() { let target = provider.as_deref().map(|s| s.trim().to_ascii_lowercase()).unwrap_or_else(|| next.provider.clone()); next.set_api_key_for(&target, k.trim().to_string()); }
+            if let Some(csv) = provider_priority { next.provider_priority = csv.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(); }
+            if let Some(p) = enable_provider { next.set_provider_enabled(&p.trim().to_ascii_lowercase(), true); }
+            if let Some(p) = disable_provider { next.set_provider_enabled(&p.trim().to_ascii_lowercase(), false); }
             for (dst, src) in [(&mut next.orchestrator_model, orchestrator_model), (&mut next.specifier_model, specifier_model), (&mut next.executor_model, executor_model), (&mut next.decider_model, decider_model), (&mut next.research_model, research_model), (&mut next.clone_model, clone_model)] { if let Some(m) = src { *dst = m; } }
             if let Some(u) = web_search_url { next.web_search_url = (!u.trim().is_empty()).then_some(u); }
             if let Some(k) = exa_api_key { next.exa_api_key = (!k.trim().is_empty()).then_some(k.trim().to_string()); }
@@ -79,26 +85,22 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             if let Some(t) = max_specifier_turns { next.max_specifier_turns = t; }
             if let Some(t) = max_executor_turns { next.max_executor_turns = t; }
             next.save_to(cfg_path)?;
-            println!("Updated {} (Orch={}, Spec={}, Exec={}, Decider={} [{:?}], Clone={})", cfg_path.display(), next.orchestrator_model, next.specifier_model, next.executor_model, next.decider_model, next.decider_kind, next.clone_model);
+            println!("Updated {} (Chain: {} | Orch={}, Spec={}, Exec={}, Decider={} [{:?}])", cfg_path.display(), format_provider_chain(&next), next.orchestrator_model, next.specifier_model, next.executor_model, next.decider_model, next.decider_kind);
         }
         ConfigCommands::Show => {
-            let data_dir = UserSettings::data_dir();
-            let r = check_readiness(cfg_path, &data_dir, settings);
+            let (data_dir, r) = (UserSettings::data_dir(), check_readiness(cfg_path, &UserSettings::data_dir(), settings));
             let setup_str = if r.is_complete() { "ready".into() } else { format!("incomplete ({})", r.missing_items().join(", ")) };
-            let ctx_str = settings.context_limit_override.map(|n| format!("override {n} tok")).unwrap_or_else(|| format!("auto ({:.0}% of OpenRouter model context)", settings.context_budget_ratio * 100.0));
-            let masked = settings.resolve_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
+            let ctx_str = settings.context_limit_override.map(|n| format!("override {n} tok")).unwrap_or_else(|| format!("auto ({:.0}% of {} model context)", settings.context_budget_ratio * 100.0, settings.provider_label()));
             let exa_m = settings.resolve_exa_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
             let ft = |n: usize| if n == 0 { "Unlimited".into() } else { n.to_string() };
-            println!("Config: {} | Data: {} | Setup: {setup_str}\nProvider: {} | Key: {masked} | Exa: {exa_m}\nOrch: {} | Spec: {} | Exec: {}\nDecider: {} ({:?}) | Research: {} | Web: {}\nClone: {} ({}, tune={}, paused={})\nTurns: spec={} exec={} | Context: {ctx_str} | Dim={} | Conf={:.2}",
-                cfg_path.display(), data_dir.display(), settings.provider, settings.orchestrator_model, settings.specifier_model, settings.executor_model, settings.decider_model, settings.decider_kind, settings.research_model, settings.web_search_url.as_deref().unwrap_or("managed RustXNG"), settings.clone_model, settings.clone_url, settings.clone_tune.preset.label(), settings.clone_tune.paused, ft(settings.max_specifier_turns), ft(settings.max_executor_turns), settings.embed_dim, settings.confidence_threshold);
+            println!("Config: {} | Data: {} | Setup: {setup_str}\nProviders: {} | Exa: {exa_m}\nOrch: {} | Spec: {} | Exec: {}\nDecider: {} ({:?}) | Research: {} | Web: {}\nClone: {} ({}, tune={}, paused={})\nTurns: spec={} exec={} | Context: {ctx_str} | Dim={} | Conf={:.2}",
+                cfg_path.display(), data_dir.display(), format_provider_chain(settings), settings.orchestrator_model, settings.specifier_model, settings.executor_model, settings.decider_model, settings.decider_kind, settings.research_model, settings.web_search_url.as_deref().unwrap_or("managed RustXNG"), settings.clone_model, settings.clone_url, settings.clone_tune.preset.label(), settings.clone_tune.paused, ft(settings.max_specifier_turns), ft(settings.max_executor_turns), settings.embed_dim, settings.confidence_threshold);
         }
     }
     Ok(())
 }
 
-pub fn run_update_cmd(_check_only: bool) -> Result<()> {
-    println!("Current version: mochi v{}\nRepository: https://github.com/53gf4u1t/mochi\nUpdate: cargo install --git https://github.com/53gf4u1t/mochi --force", env!("CARGO_PKG_VERSION")); Ok(())
-}
+pub fn run_update_cmd(_check_only: bool) -> Result<()> { println!("Current version: mochi v{}\nRepository: https://github.com/53gf4u1t/mochi\nUpdate: cargo install --git https://github.com/53gf4u1t/mochi --force", env!("CARGO_PKG_VERSION")); Ok(()) }
 
 pub fn run_clone_cmd(cfg: &MochiConfig, action: CloneCommands) -> Result<()> {
     let data_dir = UserSettings::data_dir();
@@ -116,9 +118,7 @@ pub fn run_clone_cmd(cfg: &MochiConfig, action: CloneCommands) -> Result<()> {
             println!("Training JSONL: {}\n  Total records:           {}\n  Causal <think> chains:   {}\n  Orchestrator Q&A turns:  {}\n  Escalated Judge verdicts:{}\n  Contradiction resolves:  {}",
                 jsonl.display(), bd.total, bd.with_causal_think, bd.orchestrator_qa, bd.escalation_verdict, bd.contradiction_resolution);
         }
-        CloneCommands::Stop => {
-            if !uv_py("serve_clone.py").args(["--stop", "--pid-file"]).arg(&pid_file).status()?.success() { anyhow::bail!("serve_clone.py --stop exited non-zero"); }
-        }
+        CloneCommands::Stop => if !uv_py("serve_clone.py").args(["--stop", "--pid-file"]).arg(&pid_file).status()?.success() { anyhow::bail!("serve_clone.py --stop exited non-zero"); },
         CloneCommands::Serve { dry_run, daemon, backend } => {
             let mut cmd = uv_py("serve_clone.py");
             cmd.args(["--backend", &backend, "--model", &cfg.clone_model, "--pid-file"]).arg(&pid_file);
@@ -144,8 +144,8 @@ pub async fn run_probe_cmd(cfg: &MochiConfig, settings: &UserSettings, spec_path
         let embedder = SharedEmbedder::default_shared(settings.embed_dim);
         let store = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), embedder.dim())?;
         let mut judge = CloneJudge::new(store, embedder, OptiqCloneClient::new(cfg.clone_url.clone(), cfg.clone_model.clone(), cfg.clone_adapter.clone()), load_persona(&cfg.persona_path), cfg.confidence_threshold);
-        if let Some(key) = settings.resolve_api_key() {
-            judge = judge.with_decider(Arc::new(OpenRouterClient::new(key)), cfg.decider_model.clone(), cfg.decider_kind, cfg.executor_model.clone()).with_session_id(cfg.session_id("clone_verdict", "probe_cli"));
+        if let Some(chain) = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)) {
+            judge = judge.with_decider(Arc::new(chain), cfg.decider_model.clone(), cfg.decider_kind, cfg.executor_model.clone()).with_session_id(cfg.session_id("clone_verdict", "probe_cli"));
         }
         runner.run(&spec, Some(&judge as &dyn SubjectiveEvaluator)).await?
     } else { runner.run(&spec, None).await? };
@@ -180,8 +180,8 @@ pub fn run_rag_cmd(cfg: &MochiConfig, settings: &UserSettings, action: RagComman
 
 pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: &str, specs_in: &[PathBuf], parallel: bool, auto_spec: bool, metrics_out: Option<&Path>) -> Result<()> {
     let started = std::time::Instant::now();
-    let api_key = settings.resolve_api_key().context("No OpenRouter API key found. Run `mochi setup` or export OPENROUTER_API_KEY.")?;
-    let c_raw = CountingLlmClient::new(Arc::new(OpenRouterClient::with_endpoint(api_key, &cfg.openrouter_url)));
+    let chain = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)).context("No enabled provider API key found. Run `mochi setup` or export OPENCODE_API_KEY / OPENROUTER_API_KEY.")?;
+    let c_raw = CountingLlmClient::new(Arc::new(chain));
     let counter = Arc::new(match metrics_out { Some(p) => c_raw.with_live_sink(p.to_path_buf(), started, cfg.executor_model.clone(), cfg.conversation_dir.clone()), None => c_raw });
     let llm: Arc<dyn LlmClient> = counter.clone();
     let approver: Arc<dyn PermissionApprover> = if !auto_spec && io::stdin().is_terminal() {
@@ -239,8 +239,7 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
 }
 
 pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result<()> {
-    let Some(api_key) = settings.resolve_api_key() else { println!("No OpenRouter API key configured; skipping live smoke call."); return Ok(()); };
-    let client = OpenRouterClient::with_endpoint(api_key, &cfg.openrouter_url);
+    let Some(client) = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)) else { println!("No enabled provider API key configured; skipping live smoke call."); return Ok(()); };
     for (role, model) in [("Orchestrator/Specifier", cfg.orchestrator_model.as_str()), ("Executor", cfg.executor_model.as_str())] {
         let sid = format!("mochi:cli:smoke:smoke:{}", role.to_ascii_lowercase().replace('/', "_"));
         let resp = client.respond(ResponseRequest::new(model, &[ResponseItem::user("Reply with OK")]).with_max_output_tokens(128).with_session_id(&sid)).await?;

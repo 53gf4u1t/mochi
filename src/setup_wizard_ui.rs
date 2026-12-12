@@ -106,28 +106,30 @@ fn render_step_panel(frame: &mut Frame<'_>, area: Rect, w: &SetupWizardState, t:
 }
 
 fn build_provider_lines(w: &SetupWizardState, t: &Theme) -> Vec<Line<'static>> {
-    let saved = UserSettings::load_from(&w.config_path).ok().and_then(|s| s.resolve_api_key());
-    let key_badge = match &saved {
-        Some(k) => Span::styled(format!("✓ Configured ({})", mask_api_key(k)), Style::default().fg(t.green)),
-        None => Span::styled("● Required", Style::default().fg(t.yellow)),
-    };
-    let masked_input = if w.api_key_input.is_empty() {
-        Span::styled("(leave blank to keep current, or paste sk-or-v1-...)", Style::default().fg(t.overlay0))
-    } else {
-        Span::styled(format!("{}_", "*".repeat(w.api_key_input.len())), Style::default().fg(t.accent).add_modifier(Modifier::BOLD))
-    };
-    vec![
-        Line::from(Span::styled("Provider & Credentials", Style::default().fg(t.text).add_modifier(Modifier::BOLD))),
+    let is_oc = w.provider == "opencode";
+    let loaded = UserSettings::load_from(&w.config_path).unwrap_or_default();
+    let chain = w.provider_priority.iter().enumerate().map(|(i, p)| {
+        let st = if w.is_provider_enabled(p) { "ON" } else { "OFF" };
+        let k = loaded.resolve_api_key_for(p).map(|k| mask_api_key(&k)).unwrap_or_else(|| "unset".into());
+        format!("{}. {} [{st}, {k}]", i + 1, UserSettings::provider_label_for(p))
+    }).collect::<Vec<_>>().join("  →  ");
+    let ph = if is_oc { "(blank keeps current, or paste OpenCode Console API key)" } else { "(blank keeps current, or paste sk-or-v1-...)" };
+    let masked_input = if w.api_key_input.is_empty() { Span::styled(ph, Style::default().fg(t.overlay0)) }
+        else { Span::styled(format!("{}_", "*".repeat(w.api_key_input.len())), Style::default().fg(t.accent).add_modifier(Modifier::BOLD)) };
+    let (or_st, oc_st) = if is_oc { (Style::default().fg(t.subtext0).bg(t.surface0), t.pill_accent()) } else { (t.pill_accent(), Style::default().fg(t.subtext0).bg(t.surface0)) };
+    let mut lines = vec![
+        Line::from(Span::styled("Providers, Priority & API Keys", Style::default().fg(t.text).add_modifier(Modifier::BOLD))), Line::from(""),
+        Line::from(vec![Span::styled("  Editing  : ", Style::default().fg(t.subtext0)), Span::styled(" OpenCode ", oc_st), Span::raw(" "), Span::styled(" OpenRouter ", or_st), Span::styled("  (Tab/←/→)", Style::default().fg(t.overlay0))]),
+        Line::from(vec![Span::styled("  Fallback : ", Style::default().fg(t.subtext0)), Span::styled(chain, Style::default().fg(t.green))]),
+        Line::from(vec![Span::styled("  Controls : ", Style::default().fg(t.subtext0)), Span::styled("↑ promote #1 · ↓ toggle ON/OFF · 0600 config.json", Style::default().fg(t.overlay0))]),
         Line::from(""),
-        Line::from(vec![Span::styled("  Provider : ", Style::default().fg(t.subtext0)), Span::styled("OpenRouter (Responses API)", Style::default().fg(t.accent).add_modifier(Modifier::BOLD))]),
-        Line::from(vec![Span::styled("  Key state: ", Style::default().fg(t.subtext0)), key_badge]),
-        Line::from(vec![Span::styled("  Storage  : ", Style::default().fg(t.subtext0)), Span::styled("0600 local config.json (never committed)", Style::default().fg(t.overlay0))]),
-        Line::from(""),
-        Line::from(Span::styled("  OpenRouter API Key:", Style::default().fg(t.yellow))),
+        Line::from(Span::styled(if is_oc { "  OpenCode API Key (OPENCODE_API_KEY):" } else { "  OpenRouter API Key (OPENROUTER_API_KEY):" }, Style::default().fg(t.yellow))),
         Line::from(vec![Span::styled("  ▸ ", Style::default().fg(t.accent)), masked_input]),
         Line::from(""),
         Line::from(Span::styled(format!("  {}", w.status_msg), Style::default().fg(t.yellow))),
-    ]
+    ];
+    if is_oc { lines.push(Line::from(Span::styled("  Note: OpenCode Console API -> Settings/API -> Create API key.", Style::default().fg(t.overlay0)))); }
+    lines
 }
 
 fn build_models_lines(w: &SetupWizardState, max_rows: usize, t: &Theme) -> Vec<Line<'static>> {
@@ -213,12 +215,12 @@ fn build_install_lines(w: &SetupWizardState, t: &Theme) -> Vec<Line<'static>> {
 }
 
 fn build_summary_lines(w: &SetupWizardState, t: &Theme) -> Vec<Line<'static>> {
-    let key = UserSettings::load_from(&w.config_path).ok().and_then(|s| s.resolve_api_key()).map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
+    let key = UserSettings::load_from(&w.config_path).ok().and_then(|s| s.resolve_api_key_for(&w.provider)).map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
     let ready = if w.readiness.is_complete() { ("✓ Ready — all components verified", t.green) } else { ("● Partial — some local items skipped", t.yellow) };
     vec![
         Line::from(Span::styled(ready.0, Style::default().fg(ready.1).add_modifier(Modifier::BOLD))),
         Line::from(""),
-        Line::from(vec![Span::styled("  API Key      : ", Style::default().fg(t.subtext0)), Span::styled(key, Style::default().fg(t.text))]),
+        Line::from(vec![Span::styled("  Provider     : ", Style::default().fg(t.subtext0)), Span::styled(format!("{} ({key})", w.provider), Style::default().fg(t.text))]),
         Line::from(vec![Span::styled("  Orchestrator : ", Style::default().fg(t.subtext0)), Span::styled(w.orchestrator_model.clone(), Style::default().fg(t.text))]),
         Line::from(vec![Span::styled("  Specifier    : ", Style::default().fg(t.subtext0)), Span::styled(w.specifier_model.clone(), Style::default().fg(t.text))]),
         Line::from(vec![Span::styled("  Executor     : ", Style::default().fg(t.subtext0)), Span::styled(w.executor_model.clone(), Style::default().fg(t.text))]),
@@ -233,7 +235,7 @@ fn build_summary_lines(w: &SetupWizardState, t: &Theme) -> Vec<Line<'static>> {
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, w: &SetupWizardState, t: &Theme) {
     let pairs: &[(&str, &str)] = match w.step {
-        WizardStep::ProviderKey => &[("Enter", "Save & Next"), ("Esc", "Exit")],
+        WizardStep::ProviderKey => &[("Tab/←/→", "Provider"), ("↑", "#1 Priority"), ("↓", "ON/OFF"), ("Enter", "Save & Next"), ("Esc", "Exit")],
         WizardStep::Models => &[("Type", "Search"), ("↑/↓", "Pick"), ("Tab", "Role"), ("→", "Decider API"), ("Enter", "Assign/Next"), ("Shift+Tab", "Back")],
         WizardStep::CloneTune => &[("↑/↓", "Preset"), ("1-4", "Pick"), ("Enter", "Next"), ("Shift+Tab", "Back"), ("Esc", "Exit")],
         WizardStep::Install => &[("Enter", "Install/Next"), ("S", "Skip"), ("Shift+Tab", "Back"), ("Esc", "Exit")],

@@ -1,5 +1,6 @@
 use crate::clone_trainer::CloneTunePreset;
-use crate::config::{DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, DeciderKind, UserSettings, mask_api_key};
+use crate::config::{DeciderKind, UserSettings, mask_api_key};
+pub use crate::models_cache::{ModelOption, builtin_model_catalog_for, fetch_provider_catalog};
 use crate::setup::{SetupReadiness, bootstrap_resources, check_readiness};
 use crate::setup_wizard_ui::render_standalone_wizard;
 use anyhow::Result;
@@ -26,16 +27,13 @@ impl WizardStep {
     pub fn prev(self) -> Self { Self::ALL[self.index().saturating_sub(1)] }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelOption { pub id: String, pub context_label: String, pub free: bool, pub tag: String }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WizardAction { None, StartBootstrap, Close }
+pub enum WizardAction { None, StartBootstrap, Close, FetchCatalog }
 
 #[derive(Debug, Clone)]
 pub struct SetupWizardState {
-    pub active: bool, pub step: WizardStep, pub api_key_input: String, pub status_msg: String,
-    pub config_path: PathBuf, pub data_dir: PathBuf,
+    pub active: bool, pub step: WizardStep, pub provider: String, pub provider_priority: Vec<String>, pub disabled_providers: Vec<String>,
+    pub api_key_input: String, pub status_msg: String, pub config_path: PathBuf, pub data_dir: PathBuf,
     pub orchestrator_model: String, pub specifier_model: String, pub executor_model: String,
     pub decider_model: String, pub decider_kind: DeciderKind, pub research_model: String,
     pub clone_model: String, pub clone_url: String, pub clone_preset: CloneTunePreset,
@@ -49,13 +47,38 @@ impl SetupWizardState {
         let readiness = check_readiness(&config_path, &data_dir, s);
         let status_msg = if readiness.is_complete() { "All mandatory components ready.".into() } else { format!("Missing: {}", readiness.missing_items().join(", ")) };
         Self {
-            active, step: WizardStep::ProviderKey, api_key_input: String::new(), status_msg, config_path, data_dir,
+            active, step: WizardStep::ProviderKey, provider: s.provider.clone(), provider_priority: s.normalized_priority(), disabled_providers: s.disabled_providers.clone(),
+            api_key_input: String::new(), status_msg, config_path, data_dir,
             orchestrator_model: s.orchestrator_model.clone(), specifier_model: s.specifier_model.clone(),
             executor_model: s.executor_model.clone(), decider_model: s.decider_model.clone(), decider_kind: s.decider_kind, research_model: s.research_model.clone(),
             clone_model: s.clone_model.clone(), clone_url: s.clone_url.clone(), clone_preset: s.clone_tune.preset,
-            role_idx: 0, model_search: String::new(), model_cursor: 0, catalog: builtin_model_catalog(), catalog_live: false,
+            role_idx: 0, model_search: String::new(), model_cursor: 0, catalog: builtin_model_catalog_for(&s.provider), catalog_live: false,
             readiness, bootstrapping: false, bootstrap_log: Vec::new(), spinner_tick: 0,
         }
+    }
+
+    pub fn is_provider_enabled(&self, p: &str) -> bool { !self.disabled_providers.iter().any(|d| d == p) }
+
+    pub fn toggle_provider(&mut self) {
+        self.provider = if self.provider == "opencode" { "openrouter".into() } else { "opencode".into() };
+        let (o, s, e, d, r) = UserSettings::default_models_for(&self.provider);
+        self.orchestrator_model = o.into(); self.specifier_model = s.into(); self.executor_model = e.into(); self.decider_model = d.into(); self.research_model = r.into();
+        self.catalog = builtin_model_catalog_for(&self.provider); self.catalog_live = false; self.model_cursor = 0;
+        self.status_msg = format!("Selected {} (Tab/←/→ switch · ↑ set #1 priority · ↓ toggle ON/OFF).", UserSettings::provider_label_for(&self.provider));
+    }
+
+    pub fn promote_selected_provider(&mut self) {
+        self.provider_priority.retain(|p| p != &self.provider);
+        self.provider_priority.insert(0, self.provider.clone());
+        let _ = self.persist_settings();
+        self.status_msg = format!("{} promoted to priority #1 ({}).", UserSettings::provider_label_for(&self.provider), self.provider_priority.join(" -> "));
+    }
+
+    pub fn toggle_selected_provider_enabled(&mut self) {
+        let p = self.provider.clone();
+        if self.is_provider_enabled(&p) { self.disabled_providers.push(p.clone()); } else { self.disabled_providers.retain(|d| d != &p); }
+        let _ = self.persist_settings();
+        self.status_msg = format!("{} {}.", UserSettings::provider_label_for(&p), if self.is_provider_enabled(&p) { "enabled" } else { "disabled" });
     }
 
     pub fn filtered_models(&self) -> Vec<&ModelOption> {
@@ -85,8 +108,9 @@ impl SetupWizardState {
 
     pub fn persist_settings(&mut self) -> Result<UserSettings> {
         let mut s = UserSettings::load_from(&self.config_path).unwrap_or_default();
+        s.provider = self.provider.clone(); s.provider_priority = self.provider_priority.clone(); s.disabled_providers = self.disabled_providers.clone();
         let typed = self.api_key_input.trim().to_string();
-        if !typed.is_empty() { s.openrouter_api_key = Some(typed); self.api_key_input.clear(); }
+        if !typed.is_empty() { s.set_api_key_for(&self.provider, typed); self.api_key_input.clear(); }
         s.orchestrator_model = self.orchestrator_model.clone(); s.specifier_model = self.specifier_model.clone();
         s.executor_model = self.executor_model.clone(); s.decider_model = self.decider_model.clone();
         s.decider_kind = self.decider_kind; s.research_model = self.research_model.clone(); s.clone_tune.apply_preset(self.clone_preset);
@@ -107,13 +131,16 @@ pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String
     if code == KeyCode::BackTab { w.step = w.step.prev(); return WizardAction::None; }
     match w.step {
         WizardStep::ProviderKey => match code {
+            KeyCode::Tab | KeyCode::Left | KeyCode::Right if w.api_key_input.is_empty() => { w.toggle_provider(); return WizardAction::FetchCatalog; }
+            KeyCode::Up if w.api_key_input.is_empty() => { w.promote_selected_provider(); }
+            KeyCode::Down if w.api_key_input.is_empty() => { w.toggle_selected_provider_enabled(); }
             KeyCode::Backspace => { w.api_key_input.pop(); }
             KeyCode::Char(c) => w.api_key_input.push(c),
             KeyCode::Enter => match w.persist_settings() {
                 Ok(s) => if let Some(k) = s.resolve_api_key() {
-                    chat_history.push(format!("Saved OpenRouter key ({}) 0600.", mask_api_key(&k)));
-                    w.status_msg = "API key saved. Choose or search models next.".into(); w.step = WizardStep::Models;
-                } else { w.status_msg = "OpenRouter API key required (paste key + Enter, or Esc for offline).".into(); },
+                    chat_history.push(format!("Saved {} config ({}) 0600.", UserSettings::provider_label_for(&w.provider), mask_api_key(&k)));
+                    w.status_msg = "Provider config saved. Choose or search models next.".into(); w.step = WizardStep::Models;
+                } else { w.status_msg = format!("{} API key required (paste key + Enter, or Esc for offline).", UserSettings::provider_label_for(&w.provider)); },
                 Err(e) => w.status_msg = format!("Save failed: {e}"),
             },
             _ => {}
@@ -163,38 +190,8 @@ pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String
     WizardAction::None
 }
 
-pub fn builtin_model_catalog() -> Vec<ModelOption> {
-    vec![
-        ModelOption { id: DEFAULT_DECIDER_MODEL.into(), context_label: "S1".into(), free: true, tag: "Default Decision API".into() },
-        ModelOption { id: DEFAULT_ORCHESTRATOR_MODEL.into(), context_label: "1M".into(), free: true, tag: "Default Orch/Spec".into() },
-        ModelOption { id: DEFAULT_EXECUTOR_MODEL.into(), context_label: "1M".into(), free: true, tag: "Default Executor".into() },
-        ModelOption { id: "liquid/lfm-3-1.7b:free".into(), context_label: "262K".into(), free: true, tag: "Fast LLM Decider".into() },
-        ModelOption { id: "nvidia/nemotron-3.5-lightning:free".into(), context_label: "1M".into(), free: true, tag: "Default Web Research".into() },
-        ModelOption { id: "nvidia/nemotron-3.5-super-vl:free".into(), context_label: "1M".into(), free: true, tag: "Vision + Tools".into() },
-        ModelOption { id: "google/gemma-4-31b-it:free".into(), context_label: "262K".into(), free: true, tag: "Multimodal".into() },
-        ModelOption { id: "anthropic/claude-sonnet-4".into(), context_label: "200K".into(), free: false, tag: "Paid Frontier".into() },
-        ModelOption { id: "openai/gpt-4.1".into(), context_label: "1M".into(), free: false, tag: "Paid Frontier".into() },
-        ModelOption { id: "qwen/qwen3-coder".into(), context_label: "262K".into(), free: false, tag: "Paid Coding".into() },
-    ]
-}
-
-pub async fn fetch_openrouter_catalog() -> Result<Vec<ModelOption>> {
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(6)).build()?;
-    let val: serde_json::Value = client.get("https://openrouter.ai/api/v1/models").send().await?.json().await?;
-    let mut out = vec![ModelOption { id: DEFAULT_DECIDER_MODEL.into(), context_label: "S1".into(), free: true, tag: "Decision API".into() }];
-    if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
-        for m in arr {
-            let Some(id) = m.get("id").and_then(|v| v.as_str()) else { continue; };
-            let ctx = m.get("context_length").and_then(|v| v.as_u64()).unwrap_or(0);
-            let context_label = if ctx >= 1_000_000 { format!("{}M", ctx / 1_000_000) } else if ctx >= 1000 { format!("{}K", ctx / 1000) } else { "-".into() };
-            let free = id.ends_with(":free") || m.pointer("/pricing/prompt").and_then(|v| v.as_str()).is_some_and(|p| p == "0");
-            let tag = m.get("name").and_then(|v| v.as_str()).unwrap_or("").chars().take(26).collect();
-            out.push(ModelOption { id: id.into(), context_label, free, tag });
-        }
-    }
-    out.sort_by(|a, b| b.free.cmp(&a.free).then_with(|| a.id.cmp(&b.id)));
-    Ok(out)
-}
+pub fn builtin_model_catalog() -> Vec<ModelOption> { builtin_model_catalog_for("openrouter") }
+pub async fn fetch_openrouter_catalog() -> Result<Vec<ModelOption>> { fetch_provider_catalog("openrouter").await }
 
 /// Runs the standalone full-screen interactive stepper setup wizard (`mochi setup`).
 pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool) -> Result<()> {
@@ -210,11 +207,10 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
 
     enum Ev { Catalog(Vec<ModelOption>), Log(String), Done(Result<SetupReadiness, String>) }
     let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
-    let tx_cat = tx.clone();
-    std::thread::spawn(move || {
-        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build()
-            && let Ok(list) = rt.block_on(fetch_openrouter_catalog()) { let _ = tx_cat.send(Ev::Catalog(list)); }
-    });
+    let spawn_cat = |prov: String, tx_c: mpsc::UnboundedSender<Ev>| {
+        std::thread::spawn(move || { if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() && let Ok(list) = rt.block_on(fetch_provider_catalog(&prov)) { let _ = tx_c.send(Ev::Catalog(list)); } });
+    };
+    spawn_cat(state.provider.clone(), tx.clone());
     while state.active {
         state.spinner_tick = state.spinner_tick.wrapping_add(1);
         while let Ok(ev) = rx.try_recv() {
@@ -226,15 +222,19 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
             }
         }
         g.0.draw(|f| render_standalone_wizard(f, &state))?;
-        if event::poll(Duration::from_millis(80))? && let Event::Key(k) = event::read()? && k.kind == KeyEventKind::Press
-            && let WizardAction::StartBootstrap = handle_wizard_key(&mut state, &mut chat_log, k.code)
-        {
-            let (cp, dd, tx_b) = (cfg_path.to_path_buf(), data_dir.to_path_buf(), tx.clone());
-            let cur_s = UserSettings::load_from(&cp).unwrap_or_default();
-            std::thread::spawn(move || {
-                let res = bootstrap_resources(&cp, &dd, &cur_s, skip_downloads, &mut |m| { let _ = tx_b.send(Ev::Log(m.into())); });
-                let _ = tx_b.send(Ev::Done(res.map_err(|e| e.to_string())));
-            });
+        if event::poll(Duration::from_millis(80))? && let Event::Key(k) = event::read()? && k.kind == KeyEventKind::Press {
+            match handle_wizard_key(&mut state, &mut chat_log, k.code) {
+                WizardAction::FetchCatalog => spawn_cat(state.provider.clone(), tx.clone()),
+                WizardAction::StartBootstrap => {
+                    let (cp, dd, tx_b) = (cfg_path.to_path_buf(), data_dir.to_path_buf(), tx.clone());
+                    let cur_s = UserSettings::load_from(&cp).unwrap_or_default();
+                    std::thread::spawn(move || {
+                        let res = bootstrap_resources(&cp, &dd, &cur_s, skip_downloads, &mut |m| { let _ = tx_b.send(Ev::Log(m.into())); });
+                        let _ = tx_b.send(Ev::Done(res.map_err(|e| e.to_string())));
+                    });
+                }
+                _ => {}
+            }
         }
     }
     Ok(())

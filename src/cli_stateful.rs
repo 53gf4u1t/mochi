@@ -2,8 +2,8 @@ use crate::{
     bg_worker::{RagRecord, build_subjective_judge, index_rag_realtime, resolve_user_escalation},
     clone::{CloneBackend, OptiqCloneClient}, clone_data::dataset_breakdown,
     config::{MochiConfig, UserSettings}, executor::{ExecutorLoop, ExecutorOutcome},
-    ledger::{LivingLedger, RequirementStatus}, llm::{LlmClient, OpenRouterClient},
-    orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer}, probe::ProbeSpec, probe_hub::ProbeHub,
+    ledger::{LivingLedger, RequirementStatus}, llm::LlmClient,
+    orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer}, probe::ProbeSpec, probe_hub::ProbeHub, provider_chain::ProviderChainClient,
     rust_probe::load_rust_probe, sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover},
     session::SessionStore, specifier::{Specifier, SpecifierSession}, theme::ThemePalette,
     tui_state::PendingEscalation, worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_hub},
@@ -175,8 +175,8 @@ pub async fn run_resolve_cmd(cfg: &MochiConfig, settings: &UserSettings, resolut
 }
 
 fn build_live_clients(cfg: &MochiConfig, settings: &UserSettings) -> Result<LiveClients> {
-    let key = settings.resolve_api_key().context("No OpenRouter API key found. Run `mochi setup` or export OPENROUTER_API_KEY.")?;
-    Ok((Arc::new(OpenRouterClient::with_endpoint(key, &cfg.openrouter_url)), Some(Arc::new(OptiqCloneClient::new(cfg.clone_url.clone(), cfg.clone_model.clone(), cfg.clone_adapter.clone())))))
+    let chain = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)).context("No enabled provider API key found. Run `mochi setup` or export OPENCODE_API_KEY / OPENROUTER_API_KEY.")?;
+    Ok((Arc::new(chain), Some(Arc::new(OptiqCloneClient::new(cfg.clone_url.clone(), cfg.clone_model.clone(), cfg.clone_adapter.clone())))))
 }
 
 fn parse_user_answer(pending: &ClarifyingQuestion, raw: &str, note: Option<String>) -> UserAnswer {

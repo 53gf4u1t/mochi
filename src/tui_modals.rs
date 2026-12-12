@@ -46,7 +46,7 @@ pub fn palette_entries(query: &str) -> Vec<PaletteEntry> {
 }
 
 pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings) -> Vec<String> {
-    let key_status = settings.resolve_api_key().map(|k| format!("OpenRouter ready ({})", mask_api_key(&k)))
+    let key_status = settings.resolve_api_key().map(|k| format!("{} ready ({})", settings.provider_label(), mask_api_key(&k)))
         .unwrap_or_else(|| "API key unset — press / then choose Setup Wizard".into());
     let mut lines = vec![
         format!("Project={} · Conv={} · {key_status}", config.project_name, config.conversation_title),

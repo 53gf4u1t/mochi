@@ -6,8 +6,6 @@ use serde_json::{Map, Value, json};
 use crate::config::{DeciderKind, UserSettings};
 
 pub const DECIDER_ROUTE_THRESHOLD: f32 = 0.55;
-const OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/decisions";
-const OPENROUTER_RESPONSES_URL: &str = "https://openrouter.ai/api/v1/responses";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -142,12 +140,12 @@ pub async fn auto_route(
             };
         }
     }
-    let (agents, rationale) = if let Some(key) = settings.resolve_api_key() {
-        classify_remote(subject, &allowed, settings, &key, decisions_endpoint)
-            .await.unwrap_or_else(|| classify_heuristic(subject, &allowed))
-    } else {
-        classify_heuristic(subject, &allowed)
-    };
+    let mut remote = None;
+    for (prov, key) in settings.active_providers() {
+        let ep = decisions_endpoint.or_else(|| Some(UserSettings::decisions_endpoint_for(&prov)));
+        if let Some(res) = classify_remote(subject, &allowed, settings, &prov, &key, ep).await { remote = Some(res); break; }
+    }
+    let (agents, rationale) = remote.unwrap_or_else(|| classify_heuristic(subject, &allowed));
     ExtensionRoute {
         enabled: existing.map(|r| r.enabled).unwrap_or(true),
         agents: if agents.is_empty() { vec![AgentRole::Executor] } else { agents },
@@ -156,12 +154,13 @@ pub async fn auto_route(
 }
 
 async fn classify_remote(
-    s: &RouteSubject, allowed: &[AgentRole], settings: &UserSettings, api_key: &str, endpoint: Option<&str>,
+    s: &RouteSubject, allowed: &[AgentRole], settings: &UserSettings, prov: &str, api_key: &str, endpoint: Option<&str>,
 ) -> Option<(Vec<AgentRole>, String)> {
     let http = Client::new();
     let slug: String = s.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' }).take(48).collect();
     let sid = format!("mochi:global:ext:ext_router:{}", if slug.is_empty() { "ext" } else { &slug });
     let ck = crate::llm::compact_cache_key(&sid);
+    let model = crate::provider_chain::map_model_for_provider(&settings.decider_model, prov);
     let state = format!("Extension: {} ({:?})\nDescription: {}\nTools/Notes: {}", s.name, s.kind, s.description, s.tool_summary);
     if settings.decider_kind == DeciderKind::Decision {
         let mut questions = Map::new();
@@ -171,9 +170,9 @@ async fn classify_remote(
                 "criteria": { "true": "Clearly useful for this agent's role", "false": "Not relevant or inappropriate for this agent" }
             }));
         }
-        let resp = http.post(endpoint.unwrap_or(OPENROUTER_DECISIONS_URL)).bearer_auth(api_key)
+        let resp = http.post(endpoint.unwrap_or_else(|| UserSettings::decisions_endpoint_for(prov))).bearer_auth(api_key)
             .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi").header("x-session-id", &sid)
-            .json(&json!({ "model": settings.decider_model, "state": state, "questions": questions }))
+            .json(&json!({ "model": model, "state": state, "questions": questions }))
             .send().await.ok()?;
         if resp.status().is_success() {
             let v: Value = resp.json().await.ok()?;
@@ -192,9 +191,9 @@ async fn classify_remote(
     }
     let role_list = allowed.iter().map(|r| r.key()).collect::<Vec<_>>().join(", ");
     let prompt = format!("Pick Mochi agent roles for this extension. Allowed: [{role_list}]. Return ONLY JSON {{\"agents\":[...],\"rationale\":\"...\"}}.\n{state}");
-    let resp = http.post(OPENROUTER_RESPONSES_URL).bearer_auth(api_key)
+    let resp = http.post(UserSettings::responses_endpoint_for(prov)).bearer_auth(api_key)
         .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi").header("x-session-id", &sid)
-        .json(&json!({ "model": settings.decider_model, "input": prompt, "max_output_tokens": 180, "prompt_cache_key": ck })).send().await.ok()?;
+        .json(&json!({ "model": model, "input": prompt, "max_output_tokens": 180, "prompt_cache_key": ck })).send().await.ok()?;
     if !resp.status().is_success() { return None; }
     let v: Value = resp.json().await.ok()?;
     let txt = v.pointer("/output/0/content/0/text").and_then(Value::as_str).unwrap_or("");

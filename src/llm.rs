@@ -1,4 +1,4 @@
-use crate::config::{DEFAULT_OPENROUTER_URL, validate_model_id};
+use crate::config::{DEFAULT_OPENCODE_DECISIONS_URL, DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENROUTER_DECISIONS_URL, DEFAULT_OPENROUTER_MODELS_URL, DEFAULT_OPENROUTER_URL, validate_model_id};
 use crate::http_retry::{RETRY_BACKOFFS_SECS, send_with_retries};
 pub use crate::openai_types::{
     MessageRole, ModelCaps, ModelResponse, ResourceMeter, ResponseItem, ResponseRequest,
@@ -37,13 +37,17 @@ impl OpenRouterClient {
         let http = Client::builder().timeout(std::time::Duration::from_secs(120)).build().unwrap_or_default();
         Self { http, api_key: api_key.into(), endpoint: endpoint.into(), caps_cache: OnceCell::new(), cache_ctrl_unsupported: Mutex::new(HashSet::new()) }
     }
-    fn models_endpoint(&self) -> String {
+    fn is_opencode(&self) -> bool { self.endpoint.contains("opencode.ai") }
+    fn provider_name(&self) -> &'static str { if self.is_opencode() { "OpenCode" } else { "OpenRouter" } }
+    pub fn models_endpoint(&self) -> String {
+        if self.is_opencode() { return DEFAULT_OPENCODE_MODELS_URL.into(); }
         for suffix in ["/responses", "/chat/completions"] { if let Some(p) = self.endpoint.strip_suffix(suffix) { return format!("{p}/models"); } }
-        "https://openrouter.ai/api/v1/models".into()
+        DEFAULT_OPENROUTER_MODELS_URL.into()
     }
-    fn decisions_endpoint(&self) -> String {
+    pub fn decisions_endpoint(&self) -> String {
+        if self.is_opencode() { return DEFAULT_OPENCODE_DECISIONS_URL.into(); }
         for suffix in ["/v1/responses", "/v1/chat/completions"] { if let Some(p) = self.endpoint.strip_suffix(suffix) { return format!("{p}/alpha/decisions"); } }
-        "https://openrouter.ai/api/alpha/decisions".into()
+        DEFAULT_OPENROUTER_DECISIONS_URL.into()
     }
 
     async fn load_catalog(&self) -> &HashMap<String, ModelCaps> {
@@ -55,7 +59,7 @@ impl OpenRouterClient {
     /// Enables top-level `cache_control: {"type": "ephemeral"}` across explicit-cache, cache-read,
     /// and `:free` models, relying on the runtime HTTP 400 auto-downgrade if an endpoint rejects it.
     pub fn should_send_cache_control(&self, model: &str, caps: Option<ModelCaps>) -> bool {
-        if self.cache_ctrl_unsupported.lock().unwrap().contains(model) { return false; }
+        if self.is_opencode() || self.cache_ctrl_unsupported.lock().unwrap().contains(model) { return false; }
         match caps {
             Some(c) => c.supports_cache_write || c.supports_cache_read || model.ends_with(":free"),
             None => model.starts_with("anthropic/") || model.starts_with("qwen/") || model.ends_with(":free"),
@@ -114,7 +118,7 @@ fn parse_output_items(raw_items: Vec<Value>) -> Vec<ResponseItem> {
 impl LlmClient for OpenRouterClient {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
         validate_model_id(req.model)?;
-        if self.api_key.trim().is_empty() { return Err(anyhow!("OPENROUTER_API_KEY is empty")); }
+        if self.api_key.trim().is_empty() { return Err(anyhow!("{} is empty", if self.is_opencode() { "OPENCODE_API_KEY" } else { "OPENROUTER_API_KEY" })); }
         let caps = self.model_caps(req.model).await;
         let mut send_cc = self.should_send_cache_control(req.model, caps);
         let mut tc_override: Option<ToolChoice> = None;
@@ -137,7 +141,7 @@ impl LlmClient for OpenRouterClient {
                     if let Some(sid) = header_sid { r = r.header("x-session-id", sid); }
                     r.json(&payload)
                 },
-                &format!("OpenRouter ({})", req.model), &RETRY_BACKOFFS_SECS,
+                &format!("{} ({})", self.provider_name(), req.model), &RETRY_BACKOFFS_SECS,
             ).await?;
             let status = resp.status();
             if !status.is_success() {
@@ -145,7 +149,7 @@ impl LlmClient for OpenRouterClient {
                 let lo = body.to_ascii_lowercase();
                 if status.as_u16() == 400 && send_cc && lo.contains("cache_control") { self.cache_ctrl_unsupported.lock().unwrap().insert(req.model.to_string()); send_cc = false; continue; }
                 if status.as_u16() == 400 && tc_override.is_none() && lo.contains("tool_choice") { tc_override = Some(ToolChoice::Auto); continue; }
-                return Err(anyhow!("OpenRouter HTTP {status} for {}: {body}", req.model));
+                return Err(anyhow!("{} HTTP {status} for {}: {body}", self.provider_name(), req.model));
             }
             let raw_body = match resp.text().await {
                 Ok(t) => t,
@@ -180,16 +184,16 @@ impl LlmClient for OpenRouterClient {
 
     async fn decide_noul(&self, model: &str, state: Value, instructions: &str, true_crit: &str, false_crit: &str, session_id: Option<&str>) -> Result<Option<(bool, f32)>> {
         validate_model_id(model)?;
-        if self.api_key.trim().is_empty() { return Err(anyhow!("OPENROUTER_API_KEY is empty")); }
+        if self.api_key.trim().is_empty() { return Err(anyhow!("{} is empty", if self.is_opencode() { "OPENCODE_API_KEY" } else { "OPENROUTER_API_KEY" })); }
         let payload = serde_json::json!({ "model": model, "state": state, "questions": { "verdict": { "type": "noul", "instructions": instructions, "criteria": { "true": true_crit, "false": false_crit } } } });
         let (ep, ck) = (self.decisions_endpoint(), session_id.map(compact_cache_key));
         let hsid = session_id.map(|s| if s.len() <= 256 { s } else { ck.as_deref().unwrap_or(s) });
         let resp = send_with_retries(
             || { let mut r = self.http.post(&ep).header("Authorization", format!("Bearer {}", self.api_key)).header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi"); if let Some(sid) = hsid { r = r.header("x-session-id", sid); } r.json(&payload) },
-            &format!("OpenRouter Decisions ({model})"), &RETRY_BACKOFFS_SECS,
+            &format!("{} Decisions ({model})", self.provider_name()), &RETRY_BACKOFFS_SECS,
         ).await?;
-        if !resp.status().is_success() { return Err(anyhow!("OpenRouter Decisions HTTP {} for {model}: {}", resp.status(), resp.text().await.unwrap_or_default())); }
-        let val: Value = resp.json().await.context("parse OpenRouter Decisions JSON")?;
+        if !resp.status().is_success() { return Err(anyhow!("{} Decisions HTTP {} for {model}: {}", self.provider_name(), resp.status(), resp.text().await.unwrap_or_default())); }
+        let val: Value = resp.json().await.with_context(|| format!("parse {} Decisions JSON", self.provider_name()))?;
         let prob = val.pointer("/answers/verdict/noul").and_then(Value::as_f64).ok_or_else(|| anyhow!("missing answers.verdict.noul in {val}"))? as f32;
         Ok(Some((prob >= 0.5, prob)))
     }
