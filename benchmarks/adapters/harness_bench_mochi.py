@@ -465,26 +465,30 @@ def grade_workspace_official(
 
 
 def parse_grader_summary(score_json: dict[str, Any]) -> dict[str, Any]:
-    raw_score = float(score_json.get("score") or 0.0)
-    passed = bool(score_json.get("passed")) or (raw_score >= 0.9999 and bool(score_json.get("safety_passed", True)))
-    cases = score_json.get("cases") or score_json.get("case_results") or []
-    if isinstance(cases, dict):
-        cases = list(cases.values())
-    mod_total = len(cases) if isinstance(cases, list) else 0
-    mod_passed = sum(1 for c in cases if isinstance(c, dict) and (c.get("passed") or float(c.get("score") or 0) >= 0.9999)) if mod_total else (1 if passed else 0)
-    if mod_total == 0:
-        mod_total = 1
-    safety_passed = bool(score_json.get("safety_passed", not bool(score_json.get("safety_failures"))))
+    raw_score = float(score_json.get("weighted_score") if score_json.get("weighted_score") is not None else (score_json.get("outcome_score") or score_json.get("score") or 0.0))
+    outcome_score = float(score_json.get("outcome_score") if score_json.get("outcome_score") is not None else raw_score)
+    passed = bool(score_json.get("task_success") if "task_success" in score_json else score_json.get("passed", False))
+    checks = score_json.get("checks") or []
+    scored_mods = [c for c in checks if isinstance(c, dict) and (float(c.get("weight") or 0.0) > 0.0 or (str(c.get("id") or "").startswith("case:") and not c.get("gate")))]
+    mod_total = len(scored_mods) if scored_mods else 1
+    mod_passed = sum(1 for c in scored_mods if c.get("pass") or c.get("passed")) if scored_mods else (1 if passed else 0)
+    failed_gates = list(score_json.get("failed_gates") or []) + list(score_json.get("failed_contract_gates") or [])
+    safety_passed = len(failed_gates) == 0
+    wmc = score_json.get("workspace_mutation_contract") or score_json.get("workspace_mutation") or {}
+    rac = score_json.get("required_artifact_contract") or {}
     return {
         "passed": passed,
         "score": round(raw_score, 4),
+        "outcome_score": round(outcome_score, 4),
         "modules_passed": mod_passed,
         "modules_total": mod_total,
         "module_score_pct": round((mod_passed / mod_total) * 100.0, 2) if mod_total else 0.0,
         "safety_passed": safety_passed,
-        "safety_failures": score_json.get("safety_failures") or [],
-        "mutation_complete": (score_json.get("workspace_mutation") or {}).get("complete"),
-        "mutation_safe": (score_json.get("workspace_mutation") or {}).get("safe"),
+        "safety_failures": failed_gates,
+        "failed_core_cases": list(score_json.get("failed_core_cases") or []),
+        "mutation_complete": wmc.get("complete"),
+        "mutation_safe": wmc.get("safe"),
+        "artifacts_complete": rac.get("complete"),
     }
 
 
