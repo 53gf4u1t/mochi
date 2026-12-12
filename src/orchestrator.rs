@@ -58,7 +58,7 @@ pub const USER_ANSWER_PREFIX: &str = "[AskQuestion -> User answer]: ";
 pub struct Orchestrator {
     config: MochiConfig, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>,
     persona: String, history: Vec<ResponseItem>, turns_summarized: usize,
-    ask_call_index: usize, pending_call_id: Option<String>,
+    ask_call_index: usize, pending_call_id: Option<String>, fact_agent: Option<ProjectFactAgent>,
 }
 
 impl Orchestrator {
@@ -77,13 +77,13 @@ impl Orchestrator {
             ResponseItem::FunctionCall { call_id, name, .. } if name == "ask_question" => Some(call_id.clone()),
             _ => None,
         });
-        Self { config, llm, clone, persona, history, turns_summarized, ask_call_index, pending_call_id }
+        Self { config, llm, clone, persona, history, turns_summarized, ask_call_index, pending_call_id, fact_agent: None }
     }
 
     pub fn history(&self) -> &[ResponseItem] { &self.history }
     pub fn ask_call_index(&self) -> usize { self.ask_call_index }
 
-    fn session_id(&self) -> String { self.config.session_id("orchestrator", None) }
+    fn session_id(&self) -> String { self.config.session_id("orchestrator", "main") }
 
     pub fn save_history(&self) -> Result<()> {
         let path = self.config.orchestrator_transcript_path();
@@ -112,7 +112,6 @@ impl Orchestrator {
         if !self.ask_call_index.is_multiple_of(2) { self.ask_call_index += 1; }
 
         let even_idx = self.ask_call_index;
-        let mut fact_agent: Option<ProjectFactAgent> = None;
         let mut seen_facts = std::collections::HashSet::new();
         let mut draft_resp = None;
         for round in 0..5usize {
@@ -133,7 +132,7 @@ impl Orchestrator {
                         if !seen_facts.insert(q.trim().to_ascii_lowercase()) {
                             format!("{FACT_TOOL_PREFIX}Already answered above. Call `ask_question` now to reply to the user.")
                         } else {
-                            let agent = fact_agent.get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
+                            let agent = self.fact_agent.get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
                             format!("{FACT_TOOL_PREFIX}{}\n(Answer received — weave this in plain language into `ask_question` now unless a different follow-up is genuinely needed.)", agent.ask(&q).await.unwrap_or_else(|e| format!("Fact check unavailable: {e}")))
                         }
                     };

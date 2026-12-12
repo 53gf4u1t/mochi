@@ -275,23 +275,29 @@ fn canonical_session_ids_role_parsing_and_compact_cache_keys() {
     cfg.project_id = Some("proj-12345678".into());
     cfg.conversation_id = Some("conv-abcdef01".into());
 
-    let orch = cfg.session_id("orchestrator", None);
-    let spec = cfg.session_id("specifier", None);
-    let exec = cfg.session_id("executor", Some("verify_audit"));
-    let wr1 = format!("{}-wr-1", cfg.session_id("web_research", Some("specifier")));
-    let fact = cfg.session_id("project_fact", None);
+    let orch = cfg.session_id("orchestrator", "main");
+    let spec = cfg.session_id("specifier", "main");
+    let exec = cfg.session_id("executor", "verify_audit");
+    let wr1 = format!("{}-wr-1", cfg.session_id("web_research", "specifier"));
+    let wr_exec_a = format!("{}-wr-1", cfg.session_id("web_research", "exec-probe_a"));
+    let wr_exec_b = format!("{}-wr-1", cfg.session_id("web_research", "exec-probe_b"));
+    let fact = cfg.session_id("project_fact", "main");
+    let judge = cfg.session_id("clone_verdict", "judge");
 
     assert_eq!(parse_session_role(&orch), "orchestrator");
     assert_eq!(parse_session_role(&spec), "specifier");
     assert_eq!(parse_session_role(&exec), "executor");
     assert_eq!(parse_session_role(&wr1), "web_research");
+    assert_eq!(parse_session_role(&wr_exec_a), "web_research");
+    assert_ne!(wr_exec_a, wr_exec_b, "parallel worktree Executors must not collide on web_research wr-1");
     assert_eq!(parse_session_role(&fact), "project_fact");
-    assert_eq!(parse_session_role("mochi:global:default:clone_verdict"), "clone_verdict");
+    assert_eq!(parse_session_role(&judge), "clone_verdict");
+    assert_eq!(parse_session_role("mochi:global:ext:ext_router:my-skill"), "ext_router");
 
     // <= 64-char keys pass through verbatim; > 64-char keys hash deterministically to <= 64 chars
     assert_eq!(compact_cache_key(&spec), spec);
-    let long_a = cfg.session_id("executor", Some("very_long_probe_name_exceeding_sixty_four_bytes_limit_a"));
-    let long_b = cfg.session_id("executor", Some("very_long_probe_name_exceeding_sixty_four_bytes_limit_b"));
+    let long_a = cfg.session_id("executor", "very_long_probe_name_exceeding_sixty_four_bytes_limit_a");
+    let long_b = cfg.session_id("executor", "very_long_probe_name_exceeding_sixty_four_bytes_limit_b");
     assert!(long_a.len() > 64);
     let ka = compact_cache_key(&long_a);
     let kb = compact_cache_key(&long_b);
@@ -334,7 +340,7 @@ async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_sta
         tk,
         Some(tmp.path().join("research")),
     )
-    .with_session_prefix(cfg.session_id("web_research", Some("specifier")));
+    .with_session_prefix(cfg.session_id("web_research", "specifier"));
 
     let id1 = mgr.spawn("step-budget plan", "bullets")?;
     let n1 = mgr.wait_for_next().await.expect("wr-1 notif");
@@ -377,10 +383,21 @@ async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_sta
 
     let fact_calls = mock_fact.recorded_calls();
     assert_eq!(fact_calls.len(), 2);
-    assert_eq!(fact_calls[0].session_id.as_deref(), Some("mochi:p1:c1:project_fact"));
+    assert_eq!(fact_calls[0].session_id.as_deref(), Some("mochi:p1:c1:project_fact:main"));
     assert_eq!(fact_calls[0].instructions, fact_calls[1].instructions, "LivingLedger updates must not mutate ProjectFactAgent instructions");
     let fact_traces = counting_fact.traces();
-    assert!(fact_traces.iter().all(|t| t.session == "project_fact"));
+    assert!(fact_traces.iter().all(|t| t.session == "project_fact" && t.session_id == "mochi:p1:c1:project_fact:main"));
     assert_eq!(fact_traces[1].prefix_stable, Some(true));
+
+    // 3. CountingLlmClient::decide_noul records canonical role + full session_id trace
+    let mock_dec = Arc::new(MockLlmClient::new(Vec::<ResponseItem>::new()).with_decisions([(true, 0.94)]));
+    let counting_dec = CountingLlmClient::new(mock_dec as Arc<dyn mochi::llm::LlmClient>);
+    let sid = cfg.session_id("clone_verdict", "esc-req_7");
+    let dec = counting_dec.decide_noul("perplexity/pplx-decider-v1.3:free", serde_json::json!("looks great"), "approve?", "yes", "no", Some(&sid)).await?;
+    assert_eq!(dec, Some((true, 0.94)));
+    let dec_traces = counting_dec.traces();
+    assert_eq!(dec_traces.len(), 1);
+    assert_eq!(dec_traces[0].session, "clone_verdict");
+    assert_eq!(dec_traces[0].session_id, "mochi:p1:c1:clone_verdict:esc-req_7");
     Ok(())
 }

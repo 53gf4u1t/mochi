@@ -539,8 +539,9 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     assert!(sys_sent.contains("Prefer crisp minimal UI"), "Persona must be injected on low-stake Judge");
     assert!(sys_sent.contains("Prefer subtle 6px radius over pill buttons"), "RAG few-shot memory must be injected on low-stake Judge");
 
-    let (user_ok, _) = decide_verdict(decider_llm.as_ref(), "liquid/lfm-3-1.7b:free", DeciderKind::Llm, DEFAULT_EXECUTOR_MODEL, "Hero layout", "Looks super crisp, ship it!", "user").await?;
+    let (user_ok, _) = decide_verdict(decider_llm.as_ref(), "liquid/lfm-3-1.7b:free", DeciderKind::Llm, DEFAULT_EXECUTOR_MODEL, "Hero layout", "Looks super crisp, ship it!", "user", Some("mochi:p1:c1:clone_verdict:esc-req_1")).await?;
     assert!(user_ok);
+    assert_eq!(decider_llm.recorded_calls().last().and_then(|c| c.session_id.as_deref()), Some("mochi:p1:c1:clone_verdict:esc-req_1"));
     Ok(())
 }
 

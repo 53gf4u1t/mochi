@@ -79,7 +79,7 @@ struct CloneVerdictJson { passed: bool, reasoning: String }
 
 struct RagInner<E: Embedder> { store: RagStore, embedder: E }
 
-struct DeciderCfg { llm: Arc<dyn LlmClient>, model: String, kind: DeciderKind, fallback_llm: String }
+struct DeciderCfg { llm: Arc<dyn LlmClient>, model: String, kind: DeciderKind, fallback_llm: String, session_id: String }
 
 pub struct CloneJudge<E: Embedder, B: CloneBackend> {
     rag: Mutex<RagInner<E>>, backend: B, persona: String,
@@ -92,11 +92,12 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
     }
     pub fn with_media_root(mut self, root: impl Into<PathBuf>) -> Self { self.media_root = root.into(); self }
     pub fn with_decider(mut self, llm: Arc<dyn LlmClient>, model: impl Into<String>, kind: DeciderKind, fallback_llm: impl Into<String>) -> Self {
-        self.decider = Some(DeciderCfg { llm, model: model.into(), kind, fallback_llm: fallback_llm.into() }); self
+        self.decider = Some(DeciderCfg { llm, model: model.into(), kind, fallback_llm: fallback_llm.into(), session_id: "mochi:global:default:clone_verdict:judge".into() }); self
     }
+    pub fn with_session_id(mut self, sid: impl Into<String>) -> Self { if let Some(d) = &mut self.decider { d.session_id = sid.into(); } self }
     async fn classify(&self, rubric: &str, raw: &str) -> (bool, String) {
         if let Some(d) = &self.decider
-            && let Ok(res) = decide_verdict(d.llm.as_ref(), &d.model, d.kind, &d.fallback_llm, rubric, raw, "clone").await
+            && let Ok(res) = decide_verdict(d.llm.as_ref(), &d.model, d.kind, &d.fallback_llm, rubric, raw, "clone", Some(&d.session_id)).await
         { return res; }
         parse_clone_verdict(raw)
     }
@@ -176,14 +177,16 @@ impl<E: Embedder + 'static, B: CloneBackend + 'static> SubjectiveEvaluator for C
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn decide_verdict(
     llm: &dyn LlmClient, model: &str, kind: DeciderKind, fallback_llm: &str,
-    rubric: &str, response_text: &str, respondent: &str,
+    rubric: &str, response_text: &str, respondent: &str, session_id: Option<&str>,
 ) -> Result<(bool, String)> {
+    let sid = session_id.unwrap_or("mochi:global:default:clone_verdict:default");
     let state_text = format!("Rubric: {rubric}\nRespondent ({respondent}) reply:\n{response_text}");
     if kind == DeciderKind::Decision && let Ok(Some((passed, prob))) = llm.decide_noul(
         model, Value::String(state_text.clone()), "Does the respondent approve (PASS) the deliverable against the rubric?",
-        "The respondent approves, passes, or accepts the deliverable", "The respondent rejects, fails, dislikes, or requests changes to the deliverable",
+        "The respondent approves, passes, or accepts the deliverable", "The respondent rejects, fails, dislikes, or requests changes to the deliverable", Some(sid),
     ).await {
         return Ok((passed, format!("p={prob:.2}: {}", response_text.trim().chars().take(180).collect::<String>())));
     }
@@ -191,7 +194,7 @@ pub async fn decide_verdict(
     let (tools, input) = (verdict_decider_tools(), [ResponseItem::user(state_text)]);
     let resp = llm.respond(ResponseRequest::new(llm_model, &input)
         .with_instructions("Classify whether the respondent's reply approves (PASS) or rejects/requests changes (FAIL) for the rubric. Call `decide_verdict`.")
-        .with_tools(&tools, ToolChoice::Named("decide_verdict".into())).with_max_output_tokens(256).with_session_id("mochi:global:default:clone_verdict")).await?;
+        .with_tools(&tools, ToolChoice::Named("decide_verdict".into())).with_max_output_tokens(256).with_session_id(sid)).await?;
     let text = resp.output_text();
     Ok(parse_clone_verdict(resp.function_calls().first().map(|(_, _, a)| *a).unwrap_or(&text)))
 }

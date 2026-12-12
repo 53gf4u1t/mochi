@@ -27,6 +27,7 @@ impl TokenUsageTotals {
 pub struct LlmCallTrace {
     pub seq: usize,
     pub session: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub session_id: String,
     pub model: String,
     pub latency_ms: u64,
     pub input_items: usize,
@@ -131,7 +132,7 @@ impl LlmClient for CountingLlmClient {
             Err(e) => {
                 let seq = { let mut t = self.totals.lock().unwrap(); t.failed_calls += 1; t.llm_wait_ms += latency_ms; t.llm_calls + t.failed_calls };
                 self.traces.lock().unwrap().push(LlmCallTrace {
-                    seq, session: role_tag, model: req_model, latency_ms, input_items,
+                    seq, session: role_tag, session_id: sid.to_string(), model: req_model, latency_ms, input_items,
                     input_tokens: 0, cached_tokens: 0, cache_hit_pct: 0.0, output_tokens: 0, reasoning_tokens: 0,
                     cost_usd: 0.0, prefix_stable, error: Some(e.to_string()),
                 });
@@ -148,7 +149,7 @@ impl LlmClient for CountingLlmClient {
             t.llm_calls
         };
         self.traces.lock().unwrap().push(LlmCallTrace {
-            seq, session: role_tag, model: resp.model.clone(), latency_ms, input_items,
+            seq, session: role_tag, session_id: sid.to_string(), model: resp.model.clone(), latency_ms, input_items,
             input_tokens: in_t, cached_tokens: cached_t, cache_hit_pct: (pct * 10.0).round() / 10.0,
             output_tokens: out_t, reasoning_tokens: reas_t, cost_usd: resp.cost_usd, prefix_stable, error: None,
         });
@@ -158,10 +159,17 @@ impl LlmClient for CountingLlmClient {
 
     async fn model_caps(&self, model: &str) -> Option<ModelCaps> { self.inner.model_caps(model).await }
 
-    async fn decide_noul(&self, model: &str, state: Value, instructions: &str, true_crit: &str, false_crit: &str) -> Result<Option<(bool, f32)>> {
+    async fn decide_noul(&self, model: &str, state: Value, instructions: &str, true_crit: &str, false_crit: &str, session_id: Option<&str>) -> Result<Option<(bool, f32)>> {
+        let sid = session_id.unwrap_or("anon");
         let t0 = Instant::now();
-        let out = self.inner.decide_noul(model, state, instructions, true_crit, false_crit).await;
-        { let mut t = self.totals.lock().unwrap(); t.llm_calls += 1; t.decider_calls += 1; t.llm_wait_ms += t0.elapsed().as_millis() as u64; }
+        let out = self.inner.decide_noul(model, state, instructions, true_crit, false_crit, session_id).await;
+        let latency_ms = t0.elapsed().as_millis() as u64;
+        let seq = { let mut t = self.totals.lock().unwrap(); t.llm_calls += 1; t.decider_calls += 1; t.llm_wait_ms += latency_ms; t.llm_calls };
+        self.traces.lock().unwrap().push(LlmCallTrace {
+            seq, session: parse_session_role(sid).to_string(), session_id: sid.to_string(), model: model.to_string(), latency_ms, input_items: 1,
+            input_tokens: 0, cached_tokens: 0, cache_hit_pct: 0.0, output_tokens: 0, reasoning_tokens: 0, cost_usd: 0.0,
+            prefix_stable: None, error: out.as_ref().err().map(|e| e.to_string()),
+        });
         self.flush_live();
         out
     }

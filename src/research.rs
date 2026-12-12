@@ -72,9 +72,9 @@ impl ProjectFactAgent {
     pub fn new(config: &MochiConfig, llm: Arc<dyn LlmClient>) -> Self {
         let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
         let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()))
-            .with_session_prefix(config.session_id("web_research", Some("fact")));
+            .with_session_prefix(config.session_id("web_research", "fact"));
         let ext = AgentExtensions::load_for_config(config, AgentRole::FactAgent);
-        Self { workspace: config.workspace_dir.clone(), probes_dir: config.probes_dir(), ledger_path: config.ledger_path(), model: config.orchestrator_model.clone(), session_id: config.session_id("project_fact", None), llm, history: Vec::new(), web, ext }
+        Self { workspace: config.workspace_dir.clone(), probes_dir: config.probes_dir(), ledger_path: config.ledger_path(), model: config.orchestrator_model.clone(), session_id: config.session_id("project_fact", "main"), llm, history: Vec::new(), web, ext }
     }
 
     pub async fn ask(&mut self, question: &str) -> Result<String> {

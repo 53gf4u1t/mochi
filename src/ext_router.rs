@@ -159,6 +159,9 @@ async fn classify_remote(
     s: &RouteSubject, allowed: &[AgentRole], settings: &UserSettings, api_key: &str, endpoint: Option<&str>,
 ) -> Option<(Vec<AgentRole>, String)> {
     let http = Client::new();
+    let slug: String = s.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' }).take(48).collect();
+    let sid = format!("mochi:global:ext:ext_router:{}", if slug.is_empty() { "ext" } else { &slug });
+    let ck = crate::llm::compact_cache_key(&sid);
     let state = format!("Extension: {} ({:?})\nDescription: {}\nTools/Notes: {}", s.name, s.kind, s.description, s.tool_summary);
     if settings.decider_kind == DeciderKind::Decision {
         let mut questions = Map::new();
@@ -169,7 +172,7 @@ async fn classify_remote(
             }));
         }
         let resp = http.post(endpoint.unwrap_or(OPENROUTER_DECISIONS_URL)).bearer_auth(api_key)
-            .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi")
+            .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi").header("x-session-id", &sid)
             .json(&json!({ "model": settings.decider_model, "state": state, "questions": questions }))
             .send().await.ok()?;
         if resp.status().is_success() {
@@ -190,8 +193,8 @@ async fn classify_remote(
     let role_list = allowed.iter().map(|r| r.key()).collect::<Vec<_>>().join(", ");
     let prompt = format!("Pick Mochi agent roles for this extension. Allowed: [{role_list}]. Return ONLY JSON {{\"agents\":[...],\"rationale\":\"...\"}}.\n{state}");
     let resp = http.post(OPENROUTER_RESPONSES_URL).bearer_auth(api_key)
-        .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi")
-        .json(&json!({ "model": settings.decider_model, "input": prompt, "max_output_tokens": 180 })).send().await.ok()?;
+        .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi").header("x-session-id", &sid)
+        .json(&json!({ "model": settings.decider_model, "input": prompt, "max_output_tokens": 180, "prompt_cache_key": ck })).send().await.ok()?;
     if !resp.status().is_success() { return None; }
     let v: Value = resp.json().await.ok()?;
     let txt = v.pointer("/output/0/content/0/text").and_then(Value::as_str).unwrap_or("");

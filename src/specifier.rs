@@ -67,7 +67,7 @@ impl SpecifierSession {
         let policy = SandboxPolicy::from_config(&config).with_workspace_readonly(true).with_readonly_paths(readonly_adapter_paths_in(Some(&config.adapters_dir()), &config.workspace_dir));
         let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
         let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()))
-            .with_session_prefix(config.session_id("web_research", Some("specifier")));
+            .with_session_prefix(config.session_id("web_research", "specifier"));
         let ext = AgentExtensions::load_for_config(&config, AgentRole::Specifier);
         Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, approver: None, web, ext })
     }
@@ -79,7 +79,7 @@ impl SpecifierSession {
     }
     pub fn self_prune_count(&self) -> usize { self.transcript.self_prune_count }
 
-    fn session_id(&self) -> String { self.config.session_id("specifier", None) }
+    fn session_id(&self) -> String { self.config.session_id("specifier", "main") }
 
     async fn prepare_driver<'a>(&mut self, ws: &'a Path) -> FreehandDriver<'a> {
         self.policy.readonly_paths = readonly_adapter_paths_in(Some(&self.config.adapters_dir()), ws);
@@ -129,7 +129,7 @@ impl SpecifierSession {
         let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), specifier_tools()).await;
         let (sid, inv, max_steps) = (self.session_id(), format_probe_inventory(&self.config.probes_dir()), if self.meter.max_turns == 0 { usize::MAX } else { self.meter.max_turns });
         self.meter.context_tokens = self.transcript.estimated_tokens();
-        self.transcript.push(ResponseItem::user(format!("Workspace (read-only, cwd): {}\n{turn_summary}\n{inv}\n{}", ws.display(), self.meter.format())))?;
+        self.transcript.push(ResponseItem::user(format!("[Requirement Turn — translate into Rust Probes in {}; do not build deliverables]\nWorkspace (read-only, cwd): {}\n{turn_summary}\n{inv}\n{}", self.config.probes_dir().display(), ws.display(), self.meter.format())))?;
         let (mut final_summary, mut cached_probes) = (String::new(), None);
         'outer: for step in 1..=max_steps {
             let calls = self.step_llm(&drv, step, &instructions, &tools, &sid, on_event).await?;

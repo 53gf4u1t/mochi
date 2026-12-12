@@ -21,7 +21,7 @@ pub trait LlmClient: Send + Sync {
     }
     /// Queries OpenRouter's System-One Decisions API (`POST /api/alpha/decisions`, `type: "noul"`).
     /// Returns `Ok(Some((passed, probability)))` when supported, or `Ok(None)` to use the LLM fallback.
-    async fn decide_noul(&self, _model: &str, _state: Value, _instructions: &str, _true_crit: &str, _false_crit: &str) -> Result<Option<(bool, f32)>> {
+    async fn decide_noul(&self, _model: &str, _state: Value, _instructions: &str, _true_crit: &str, _false_crit: &str, _session_id: Option<&str>) -> Result<Option<(bool, f32)>> {
         Ok(None)
     }
 }
@@ -178,21 +178,17 @@ impl LlmClient for OpenRouterClient {
 
     async fn model_caps(&self, model: &str) -> Option<ModelCaps> { self.load_catalog().await.get(model).copied() }
 
-    async fn decide_noul(&self, model: &str, state: Value, instructions: &str, true_crit: &str, false_crit: &str) -> Result<Option<(bool, f32)>> {
+    async fn decide_noul(&self, model: &str, state: Value, instructions: &str, true_crit: &str, false_crit: &str, session_id: Option<&str>) -> Result<Option<(bool, f32)>> {
         validate_model_id(model)?;
         if self.api_key.trim().is_empty() { return Err(anyhow!("OPENROUTER_API_KEY is empty")); }
-        let payload = serde_json::json!({
-            "model": model, "state": state,
-            "questions": { "verdict": { "type": "noul", "instructions": instructions, "criteria": { "true": true_crit, "false": false_crit } } }
-        });
-        let ep = self.decisions_endpoint();
+        let payload = serde_json::json!({ "model": model, "state": state, "questions": { "verdict": { "type": "noul", "instructions": instructions, "criteria": { "true": true_crit, "false": false_crit } } } });
+        let (ep, ck) = (self.decisions_endpoint(), session_id.map(compact_cache_key));
+        let hsid = session_id.map(|s| if s.len() <= 256 { s } else { ck.as_deref().unwrap_or(s) });
         let resp = send_with_retries(
-            || self.http.post(&ep).header("Authorization", format!("Bearer {}", self.api_key)).header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi").json(&payload),
+            || { let mut r = self.http.post(&ep).header("Authorization", format!("Bearer {}", self.api_key)).header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi"); if let Some(sid) = hsid { r = r.header("x-session-id", sid); } r.json(&payload) },
             &format!("OpenRouter Decisions ({model})"), &RETRY_BACKOFFS_SECS,
         ).await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("OpenRouter Decisions HTTP {} for {model}: {}", resp.status(), resp.text().await.unwrap_or_default()));
-        }
+        if !resp.status().is_success() { return Err(anyhow!("OpenRouter Decisions HTTP {} for {model}: {}", resp.status(), resp.text().await.unwrap_or_default())); }
         let val: Value = resp.json().await.context("parse OpenRouter Decisions JSON")?;
         let prob = val.pointer("/answers/verdict/noul").and_then(Value::as_f64).ok_or_else(|| anyhow!("missing answers.verdict.noul in {val}"))? as f32;
         Ok(Some((prob >= 0.5, prob)))
@@ -238,7 +234,7 @@ impl LlmClient for MockLlmClient {
         let output_tokens = next.0.iter().map(|m| m.estimated_tokens() as u32).sum();
         Ok(ModelResponse { output: next.0, input_tokens, cached_tokens: 0, output_tokens, reasoning_tokens: 0, cost_usd: 0.0, model: req.model.to_string(), incomplete_reason: None })
     }
-    async fn decide_noul(&self, _model: &str, _state: Value, _instructions: &str, _t: &str, _f: &str) -> Result<Option<(bool, f32)>> {
+    async fn decide_noul(&self, _model: &str, _state: Value, _instructions: &str, _t: &str, _f: &str, _session_id: Option<&str>) -> Result<Option<(bool, f32)>> {
         Ok(self.decisions.lock().unwrap().pop_front())
     }
 }

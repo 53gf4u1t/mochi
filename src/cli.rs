@@ -145,7 +145,7 @@ pub async fn run_probe_cmd(cfg: &MochiConfig, settings: &UserSettings, spec_path
         let store = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), embedder.dim())?;
         let mut judge = CloneJudge::new(store, embedder, OptiqCloneClient::new(cfg.clone_url.clone(), cfg.clone_model.clone(), cfg.clone_adapter.clone()), load_persona(&cfg.persona_path), cfg.confidence_threshold);
         if let Some(key) = settings.resolve_api_key() {
-            judge = judge.with_decider(Arc::new(OpenRouterClient::new(key)), cfg.decider_model.clone(), cfg.decider_kind, cfg.executor_model.clone());
+            judge = judge.with_decider(Arc::new(OpenRouterClient::new(key)), cfg.decider_model.clone(), cfg.decider_kind, cfg.executor_model.clone()).with_session_id(cfg.session_id("clone_verdict", "probe_cli"));
         }
         runner.run(&spec, Some(&judge as &dyn SubjectiveEvaluator)).await?
     } else { runner.run(&spec, None).await? };

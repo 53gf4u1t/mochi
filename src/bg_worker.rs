@@ -59,7 +59,8 @@ pub async fn resolve_user_escalation(
     let (cfg_r, set_r, rag_r) = (config.clone(), settings.clone(), Arc::clone(shared_rag));
     if esc.kind == "judge" {
         let combined = if reasoning == resolution { resolution.to_string() } else { format!("{resolution}\nReasoning: {reasoning}") };
-        let (passed, why) = decide_verdict(llm, &config.decider_model, config.decider_kind, &config.executor_model, &esc.contradiction, &combined, "user")
+        let esc_sid = config.session_id("clone_verdict", &format!("esc-{}", esc.request_id));
+        let (passed, why) = decide_verdict(llm, &config.decider_model, config.decider_kind, &config.executor_model, &esc.contradiction, &combined, "user", Some(&esc_sid))
             .await.unwrap_or_else(|_| parse_clone_verdict(&combined));
         let v = if passed { "PASS" } else { "FAIL" }.to_string();
         let _ = record_escalation_verdict_with_media(None, &config.training_jsonl_path(), &config.project_name, conv_id, &esc.contradiction, passed, &why, &esc.media_paths);
@@ -100,7 +101,8 @@ impl SubjectiveEvaluator for LazySubjectiveJudge {
             let client = OptiqCloneClient::new(self.cfg.clone_url.clone(), self.cfg.clone_model.clone(), self.cfg.clone_adapter.clone());
             Some(Arc::new(
                 CloneJudge::new(store, emb, client, load_persona(&self.cfg.persona_path), self.cfg.confidence_threshold)
-                    .with_decider(Arc::clone(&self.llm), self.cfg.decider_model.clone(), self.cfg.decider_kind, self.cfg.executor_model.clone()),
+                    .with_decider(Arc::clone(&self.llm), self.cfg.decider_model.clone(), self.cfg.decider_kind, self.cfg.executor_model.clone())
+                    .with_session_id(self.cfg.session_id("clone_verdict", "judge")),
             ) as Arc<dyn SubjectiveEvaluator>)
         }).await;
         match judge {

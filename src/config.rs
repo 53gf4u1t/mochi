@@ -226,9 +226,9 @@ impl MochiConfig {
     pub fn orchestrator_transcript_path(&self) -> PathBuf { self.conversation_dir.join("orchestrator.jsonl") } pub fn research_dir(&self) -> PathBuf { self.conversation_dir.join("subconversations/research") }
     pub fn project_scratchpad_dir(&self) -> PathBuf { self.project_data_dir.join("scratchpad") } pub fn conv_scratchpad_dir(&self) -> PathBuf { self.conversation_dir.join("scratchpad") } pub fn conv_assets_dir(&self) -> PathBuf { self.conversation_dir.join("assets") }
     pub fn probes_dir(&self) -> PathBuf { self.state_dir.join("probes") } pub fn adapters_dir(&self) -> PathBuf { self.state_dir.join("adapters") } pub fn worktrees_dir(&self) -> PathBuf { self.state_dir.join("worktrees") }
-    pub fn session_id(&self, role: &str, instance: Option<&str>) -> String {
+    pub fn session_id(&self, role: &str, instance: &str) -> String {
         let (p, c) = (self.project_id.as_deref().unwrap_or(&self.project_name), self.conversation_id.as_deref().unwrap_or("default"));
-        match instance { Some(i) => format!("mochi:{p}:{c}:{role}:{i}"), None => format!("mochi:{p}:{c}:{role}") }
+        format!("mochi:{p}:{c}:{role}:{instance}")
     }
     pub fn transcript_path(&self) -> PathBuf {
         if let Some(p) = &self.executor_transcript_override { return p.clone(); }
