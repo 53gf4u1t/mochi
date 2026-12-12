@@ -202,11 +202,11 @@ pub fn exploiter_tools() -> Vec<ToolDefinition> {
         ToolDefinition::function("report_output_exploit", "Fast bypass: submit a concrete, intentionally WRONG Adapter output JSON that STILL passes `--check <request_id>` (Mochi executes `<probe_bin> --check` mechanically before forwarding to Specifier).", json!({
             "type": "object",
             "properties": {
-                "request_id": { "type": "string", "description": "Probe request id to exploit." },
                 "why_wrong": { "type": "string", "description": "Concise explanation of why this output violates the Probe's @summary/@rationale/spec_code." },
+                "request_id": { "type": "string", "description": "Probe request id to exploit." },
                 "exploit_output_json": { "type": "string", "description": "Raw JSON string of the wrong Adapter output to pipe into `<probe_bin> --check <request_id>`." }
             },
-            "required": ["request_id", "why_wrong", "exploit_output_json"], "additionalProperties": false
+            "required": ["why_wrong", "request_id", "exploit_output_json"], "additionalProperties": false
         })),
         ToolDefinition::function("report_adapter_exploit", "End-to-end bypass: submit a fake/wrong NDJSON Adapter script written in your scratchpad (plus optional setup_command to stage wrong files or side effects in an isolated detached git worktree / CoW workspace). Mochi runs the real ProbeRunner across ALL requests and auto-cleans the throwaway workspace.", json!({
             "type": "object",

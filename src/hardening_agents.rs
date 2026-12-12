@@ -170,7 +170,7 @@ async fn run_exploiter_round(
                     hist.push(ResponseItem::function_call_output(cid, out));
                 }
                 "report_output_exploit" => {
-                    let (rid, why, raw_json) = (v.get("request_id").and_then(Value::as_str).unwrap_or(""), v.get("why_wrong").and_then(Value::as_str).unwrap_or(""), v.get("exploit_output_json").and_then(Value::as_str).unwrap_or("{}"));
+                    let (why, rid, raw_json) = (v.get("why_wrong").and_then(Value::as_str).unwrap_or(""), v.get("request_id").and_then(Value::as_str).unwrap_or(""), v.get("exploit_output_json").and_then(Value::as_str).unwrap_or("{}"));
                     let parsed: Value = match serde_json::from_str(raw_json) { Ok(val) => val, Err(e) => { hist.push(ResponseItem::function_call_output(cid, format!("Invalid exploit_output_json: {e}"))); continue; } };
                     let Some(bin) = &spec.probe_binary else { hist.push(ResponseItem::function_call_output(cid, "Probe binary unavailable.")); continue; };
                     match run_rust_check(bin, rid, &parsed, 15_000).await {

@@ -84,9 +84,9 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
             ResponseItem::function_call("s1", "bash", json!({"command": v1_cmd, "timeout_sec": 15}).to_string()),
             ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Initial v1 calc probe"}).to_string()),
             // 2. Exploiter tries fake exploit that Probe REJECTS (missing "ok") -> mechanically blocked!
-            ResponseItem::function_call("e1", "report_output_exploit", json!({"request_id": "r1", "why_wrong": "wrong num", "exploit_output_json": "{\"result\":999}"}).to_string()),
+            ResponseItem::function_call("e1", "report_output_exploit", json!({"why_wrong": "wrong num", "request_id": "r1", "exploit_output_json": "{\"result\":999}"}).to_string()),
             // 3. Exploiter submits REAL bypass (wrong result 999, contains "ok") -> mechanically verified exit 0!
-            ResponseItem::function_call("e2", "report_output_exploit", json!({"request_id": "r1", "why_wrong": "returns 999 instead of 42", "exploit_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()),
+            ResponseItem::function_call("e2", "report_output_exploit", json!({"why_wrong": "returns 999 instead of 42", "request_id": "r1", "exploit_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()),
             // 4. SAME warm Specifier patches calc.rs to require exact "result":42
             ResponseItem::function_call("s3", "bash", json!({"command": v2_cmd, "timeout_sec": 15}).to_string()),
             ResponseItem::function_call("s4", "publish_probe", json!({"summary": "Require exact result 42 instead of substring ok"}).to_string()),
@@ -159,7 +159,7 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
     let patch_probe_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
     let harden_llm = Arc::new(
         MockLlmClient::new([
-            ResponseItem::function_call("e1", "report_output_exploit", json!({"request_id": "r1", "why_wrong": "999 != 42", "exploit_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()),
+            ResponseItem::function_call("e1", "report_output_exploit", json!({"why_wrong": "999 != 42", "request_id": "r1", "exploit_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()),
             ResponseItem::function_call("h1", "bash", json!({"command": patch_probe_cmd, "timeout_sec": 15}).to_string()),
             ResponseItem::function_call("h2", "publish_probe", json!({"summary": "Enforce exact result 42"}).to_string()),
             ResponseItem::function_call("e2", "finalize_probe", json!({"summary": "Tested bypasses; v2 enforces exact 42."}).to_string()),
