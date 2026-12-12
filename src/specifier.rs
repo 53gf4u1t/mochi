@@ -54,7 +54,7 @@ impl SpecifierSession {
         for d in [config.probes_dir(), config.project_scratchpad_dir(), config.conv_scratchpad_dir(), config.conv_assets_dir()] { let _ = std::fs::create_dir_all(d); }
         let spec_tpath = config.specifier_transcript_path();
         let sys = specifier_system_prompt(
-            &persona, &config.probes_dir().display().to_string(), &spec_tpath.display().to_string(),
+            &persona, &config.workspace_dir.display().to_string(), &config.probes_dir().display().to_string(), &spec_tpath.display().to_string(),
             &config.project_scratchpad_dir().display().to_string(), &config.conv_scratchpad_dir().display().to_string(), &config.conv_assets_dir().display().to_string(),
         );
         let transcript = Transcript::load_or_new(sys, Some(spec_tpath))?;
@@ -64,9 +64,10 @@ impl SpecifierSession {
         let init_limit = config.effective_context_budget(None);
         let mut meter = ResourceMeter::new(config.max_specifier_turns, init_limit);
         meter.context_tokens = transcript.estimated_tokens();
-        let policy = SandboxPolicy::from_config(&config).with_readonly_paths(readonly_adapter_paths_in(Some(&config.adapters_dir()), &config.workspace_dir));
+        let policy = SandboxPolicy::from_config(&config).with_workspace_readonly(true).with_readonly_paths(readonly_adapter_paths_in(Some(&config.adapters_dir()), &config.workspace_dir));
         let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
-        let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()));
+        let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()))
+            .with_session_prefix(config.session_id("web_research", Some("specifier")));
         let ext = AgentExtensions::load_for_config(&config, AgentRole::Specifier);
         Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, approver: None, web, ext })
     }
@@ -78,11 +79,7 @@ impl SpecifierSession {
     }
     pub fn self_prune_count(&self) -> usize { self.transcript.self_prune_count }
 
-    fn session_id(&self) -> String {
-        let pid = self.config.project_id.as_deref().unwrap_or(&self.config.project_name);
-        let cid = self.config.conversation_id.as_deref().unwrap_or("default");
-        format!("mochi:{pid}:{cid}:specifier")
-    }
+    fn session_id(&self) -> String { self.config.session_id("specifier", None) }
 
     async fn prepare_driver<'a>(&mut self, ws: &'a Path) -> FreehandDriver<'a> {
         self.policy.readonly_paths = readonly_adapter_paths_in(Some(&self.config.adapters_dir()), ws);
@@ -132,7 +129,7 @@ impl SpecifierSession {
         let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), specifier_tools()).await;
         let (sid, inv, max_steps) = (self.session_id(), format_probe_inventory(&self.config.probes_dir()), if self.meter.max_turns == 0 { usize::MAX } else { self.meter.max_turns });
         self.meter.context_tokens = self.transcript.estimated_tokens();
-        self.transcript.push(ResponseItem::user(format!("{turn_summary}\n{inv}\n{}", self.meter.format())))?;
+        self.transcript.push(ResponseItem::user(format!("Workspace (read-only, cwd): {}\n{turn_summary}\n{inv}\n{}", ws.display(), self.meter.format())))?;
         let (mut final_summary, mut cached_probes) = (String::new(), None);
         'outer: for step in 1..=max_steps {
             let calls = self.step_llm(&drv, step, &instructions, &tools, &sid, on_event).await?;

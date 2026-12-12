@@ -43,7 +43,11 @@ pub fn build_procage_policy(policy: &SandboxPolicy, extra_once: &[PathBuf]) -> R
     for d in [&policy.project_root, &policy.project_data_dir, &policy.project_scratchpad, &policy.conv_scratchpad, &policy.conv_assets] {
         let _ = fs::create_dir_all(d);
     }
-    let mut p = presets::build::v3(&abs_path(&policy.project_root)?);
+    let mut p = if policy.workspace_readonly {
+        presets::agent_readonly::v3(&abs_path(&policy.project_root)?)
+    } else {
+        presets::build::v3(&abs_path(&policy.project_root)?)
+    };
     let mut rw_roots = vec![policy.project_data_dir.clone(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp")];
     if let Ok(guard) = policy.extra_allowed.read() { rw_roots.extend(guard.iter().cloned()); }
     rw_roots.extend(extra_once.iter().cloned());

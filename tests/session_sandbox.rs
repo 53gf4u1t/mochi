@@ -303,3 +303,63 @@ fn uninstall_flags_default_models_data_and_all() -> Result<()> {
     assert!(!rm_all.is_empty() && !app.exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_workspace_writes() -> Result<()> {
+    use mochi::prompts::specifier_system_prompt;
+    use mochi::sandbox::{SandboxBackend, SandboxPolicy, detect_sandbox_backend, run_caged_command};
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("mochi_data");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("orders_q3.csv"), "id,amount\n1,42.50\n")?;
+
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.project_data_dir = data.join("proj");
+    cfg.conversation_dir = data.join("proj/conv");
+    cfg.state_dir = cfg.conversation_dir.clone();
+    fs::create_dir_all(cfg.probes_dir())?;
+
+    let prompt = specifier_system_prompt(
+        "concise", &ws.display().to_string(), &cfg.probes_dir().display().to_string(),
+        "/tmp/spec.jsonl", "/tmp/ps", "/tmp/cs", "/tmp/ca",
+    );
+    assert!(prompt.contains(&ws.display().to_string()));
+    assert!(prompt.contains("read-only"));
+    assert!(prompt.contains("specification oracle"));
+
+    let policy = SandboxPolicy::from_config(&cfg).with_workspace_readonly(true);
+    assert!(policy.workspace_readonly);
+
+    // Reading workspace via relative path succeeds
+    let read_out = run_caged_command(&ws, "cat orders_q3.csv", 5_000, &policy, &[]).await?;
+    assert_eq!(read_out.exit_code, Some(0));
+    assert!(String::from_utf8_lossy(&read_out.stdout_bytes).contains("42.50"));
+
+    // Writing a Probe inside probes_dir succeeds
+    let probe_path = cfg.probes_dir().join("p.rs");
+    let write_probe = run_caged_command(&ws, &format!("printf '// probe\\n' > '{}'", probe_path.display()), 5_000, &policy, &[]).await?;
+    assert_eq!(write_probe.exit_code, Some(0));
+    assert!(probe_path.is_file());
+
+    // When OS sandbox (procage) is active, writing a deliverable into workspace is kernel-denied
+    if detect_sandbox_backend() == SandboxBackend::Procage {
+        let write_ws = run_caged_command(&ws, "echo cheated > deliverable.txt", 5_000, &policy, &[]).await?;
+        assert_ne!(write_ws.exit_code, Some(0), "workspace write must fail under Specifier read-only policy");
+        assert!(!ws.join("deliverable.txt").exists(), "deliverable must not be created in read-only workspace");
+        assert!(write_ws.denied_paths.is_empty(), "workspace is inside allowed_roots so it must not trigger outside-path approval prompts");
+    }
+
+    // Legacy layout edge case: project_data_dir (.mochi/) inside workspace still allows writing probes
+    let legacy_ws = tmp.path().join("legacy_ws");
+    fs::create_dir_all(&legacy_ws)?;
+    let legacy_cfg = MochiConfig::for_workspace(&legacy_ws);
+    fs::create_dir_all(legacy_cfg.probes_dir())?;
+    let legacy_pol = SandboxPolicy::from_config(&legacy_cfg).with_workspace_readonly(true);
+    let legacy_probe = legacy_cfg.probes_dir().join("ok.rs");
+    let lp_res = run_caged_command(&legacy_ws, &format!("printf '// ok\\n' > '{}'", legacy_probe.display()), 5_000, &legacy_pol, &[]).await?;
+    assert_eq!(lp_res.exit_code, Some(0));
+    assert!(legacy_probe.is_file());
+    Ok(())
+}
