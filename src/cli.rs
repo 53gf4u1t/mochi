@@ -3,7 +3,7 @@ use crate::{
     clone::{CloneJudge, OptiqCloneClient}, clone_data::{dataset_breakdown, record_contradiction_resolution},
     config::{DeciderKind, MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona},
     embedder::{DEFAULT_EMBED_DIM, Embedder},
-    executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome}, llm::{LlmClient, OpenRouterClient, ResponseItem, ResponseRequest},
+    executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome}, hardening::HardeningHub, llm::{LlmClient, OpenRouterClient, ResponseItem, ResponseRequest},
     probe::{CheckKind, SubjectiveEvaluator}, probe_runner::ProbeRunner, rag::RagStore, ragd::SharedEmbedder, rust_probe::load_rust_probe,
     sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover}, session::SessionStore,
     setup::{check_readiness, ensure_clone_runtime_dir}, specifier::{Specifier, SpecifierSession},
@@ -205,22 +205,22 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     let judge = build_subjective_judge(cfg, settings, Arc::clone(&llm));
     let exec_t0 = std::time::Instant::now();
     let (outcome_s, turns, self_prunes, probes_passed) = if (parallel || loaded.len() > 1) && is_git_workspace(&cfg.workspace_dir) {
-        let (mut tot_t, mut tot_p, mut passed) = (0usize, 0usize, 0usize);
-        for r in run_probes_in_parallel_worktrees(cfg, Arc::clone(&llm), loaded, judge, specifier, task, 4, Some(Arc::clone(&approver))).await? {
+        let (mut tot_t, mut tot_p, mut passed, mut wt_cfg) = (0usize, 0usize, 0usize, cfg.clone());
+        if !specs_in.is_empty() { wt_cfg.max_hardening_rounds = 0; }
+        for r in run_probes_in_parallel_worktrees(&wt_cfg, Arc::clone(&llm), loaded, judge, specifier, task, 4, Some(Arc::clone(&approver))).await? {
             println!("[worktree {}] branch={} merged={} outcome={:?} conflict={:?}", r.probe_name, r.branch, r.merged, r.outcome, r.merge_conflict);
             if let ExecutorOutcome::Done { turns, self_prunes, .. } = r.outcome { tot_t += turns; tot_p += self_prunes; if r.merged { passed += 1; } }
         }
         (if passed == probes_total { "done" } else { "partial" }.into(), tot_t, tot_p, passed)
     } else {
-        let ro: Vec<_> = loaded.iter().filter_map(|(p, _)| p.clone()).collect();
+        let (ro, pairs): (Vec<_>, Vec<_>) = (loaded.iter().filter_map(|(p, _)| p.clone()).collect(), loaded.iter().filter_map(|(p, s)| p.as_ref().map(|pp| (pp.clone(), s.clone()))).collect());
         let mut executor = ExecutorLoop::new(cfg, llm.as_ref(), probes_only, judge, specifier.as_ref()).with_approver(approver).with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(ro);
+        if specs_in.is_empty() && !pairs.is_empty() && cfg.max_hardening_rounds > 0 { executor = executor.with_hardening(HardeningHub::spawn_all(cfg.clone(), Arc::clone(&llm), &pairs)); }
         let conv_id = cfg.conversation_id.as_deref().unwrap_or("default");
         match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await {
             Ok(ExecutorOutcome::Done { summary, turns, self_prunes, .. }) => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); ("done".into(), turns, self_prunes, probes_total) }
             Ok(ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, media_paths, turns }) => {
-                let mut st = PendingCliState::load(cfg);
-                st.pending_escalation = Some(SavedEscalation { kind: kind.clone(), probe_name: probe_name.clone(), request_id: request_id.clone(), question: question.clone(), contradiction: contradiction.clone(), cache_key, media_paths });
-                let _ = st.save(cfg);
+                let mut st = PendingCliState::load(cfg); st.pending_escalation = Some(SavedEscalation { kind: kind.clone(), probe_name: probe_name.clone(), request_id: request_id.clone(), question: question.clone(), contradiction: contradiction.clone(), cache_key, media_paths }); let _ = st.save(cfg);
                 println!("ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}: {question}\nDetail: {contradiction}");
                 if !auto_spec && io::stdin().is_terminal() {
                     print!("Resolution/Verdict + reasoning (Enter to skip): "); io::stdout().flush()?;

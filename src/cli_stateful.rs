@@ -3,6 +3,7 @@ use crate::clone::{CloneBackend, OptiqCloneClient};
 use crate::clone_data::dataset_breakdown;
 use crate::config::{MochiConfig, UserSettings};
 use crate::executor::{ExecutorLoop, ExecutorOutcome};
+use crate::hardening::HardeningHub;
 use crate::ledger::{LivingLedger, RequirementStatus};
 use crate::llm::{LlmClient, OpenRouterClient};
 use crate::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
@@ -228,13 +229,11 @@ async fn run_loaded_probes(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<
         }
         return Ok((lines.join("\n"), esc));
     }
-    let ro: Vec<_> = specs.iter().map(|(p, _)| p.clone()).collect();
-    let probes: Vec<_> = specs.into_iter().map(|(_, s)| s).collect();
+    let (ro, probes): (Vec<_>, Vec<_>) = (specs.iter().map(|(p, _)| p.clone()).collect(), specs.iter().map(|(_, s)| s.clone()).collect());
     let mut exec = ExecutorLoop::new(cfg, llm.as_ref(), probes, judge, specifier.as_ref()).with_approver(approver).with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(ro);
+    if cfg.max_hardening_rounds > 0 { exec = exec.with_hardening(HardeningHub::spawn_all(cfg.clone(), Arc::clone(&llm), &specs)); }
     let mut ledger = LivingLedger::load(cfg.ledger_path()).unwrap_or_default();
-    let res = exec.run(task, &mut |ev| {
-        if let crate::executor::ExecutorEvent::ProbeFinished { probe_name, passed, .. } = ev { ledger.set_probe_status(&probe_name, if passed { RequirementStatus::Pass } else { RequirementStatus::Fail }); let _ = ledger.save(cfg.ledger_path()); }
-    }).await?;
+    let res = exec.run(task, &mut |ev| if let crate::executor::ExecutorEvent::ProbeFinished { probe_name, passed, .. } = ev { ledger.set_probe_status(&probe_name, if passed { RequirementStatus::Pass } else { RequirementStatus::Fail }); let _ = ledger.save(cfg.ledger_path()); }).await?;
     match res {
         ExecutorOutcome::Done { summary, turns, self_prunes, .. } => Ok((format!("Executor DONE in {turns} turns (prunes={self_prunes}): {summary}"), None)),
         ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, media_paths, turns } => {

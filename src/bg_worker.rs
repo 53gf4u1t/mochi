@@ -5,6 +5,7 @@ use crate::media::resolve_media_to_base64;
 use crate::config::{MochiConfig, UserSettings, load_persona};
 use crate::embedder::{DEFAULT_EMBED_DIM, Embedder};
 use crate::executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome};
+use crate::hardening::HardeningHub;
 use crate::ledger::{LivingLedger, RequirementStatus};
 use crate::llm::LlmClient;
 use crate::probe::SubjectiveEvaluator;
@@ -205,8 +206,9 @@ pub fn spawn_continuous_specifier_worker(
                     Err(e) => { let _ = ui_tx.send(UiUpdate::WorkerError(format!("Worktree exec error: {e}"))); }
                 }
             } else {
-                let ro: Vec<_> = loaded.into_iter().map(|(p, _)| p).collect();
+                let ro: Vec<_> = loaded.iter().map(|(p, _)| p.clone()).collect();
                 let mut exec = ExecutorLoop::new(&config, llm.as_ref(), probes, judge, spec.as_ref()).with_approver(Arc::clone(&approver)).with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(ro);
+                if resume_probe.is_none() && config.max_hardening_rounds > 0 { exec = exec.with_hardening(HardeningHub::spawn_all(config.clone(), Arc::clone(&llm), &loaded)); }
                 let ledger_path = config.ledger_path();
                 let mut forward = |ev: ExecutorEvent| {
                     match &ev {

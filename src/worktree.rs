@@ -1,6 +1,7 @@
 use crate::circuit::SpecifierAdjudicator;
 use crate::config::MochiConfig;
 use crate::executor::{ExecutorLoop, ExecutorOutcome};
+use crate::hardening::HardeningHub;
 use crate::llm::LlmClient;
 use crate::probe::{ProbeSpec, SubjectiveEvaluator};
 use crate::sandbox::PermissionApprover;
@@ -121,8 +122,11 @@ pub async fn run_probes_in_parallel_worktrees(
     let conv_tag = sanitize_branch(base_config.conversation_id.as_deref().unwrap_or("local"));
     let conv_short = &conv_tag[..conv_tag.len().min(12)];
     type WorktreeJob = (usize, Result<(WorktreeGuard, ProbeSpec, ExecutorOutcome)>);
-    let all_specs: Vec<ProbeSpec> = probes.iter().map(|(_, p)| p.clone()).collect();
+    let mut all_specs: Vec<ProbeSpec> = probes.iter().map(|(_, p)| p.clone()).collect();
     let all_ro_paths: Vec<PathBuf> = probes.iter().filter_map(|(p, _)| p.clone()).collect();
+    let pairs: Vec<(PathBuf, ProbeSpec)> = probes.iter().filter_map(|(p, s)| p.as_ref().map(|pp| (pp.clone(), s.clone()))).collect();
+    let hardening = (!pairs.is_empty() && base_config.max_hardening_rounds > 0)
+        .then(|| HardeningHub::spawn_all(base_config.clone(), Arc::clone(&llm), &pairs));
     let mut set: JoinSet<WorktreeJob> = JoinSet::new();
 
     for (idx, (ro_path, probe)) in probes.into_iter().enumerate() {
@@ -155,6 +159,7 @@ pub async fn run_probes_in_parallel_worktrees(
         let app_c = approver.clone();
         let goal_c = goal.to_string();
         let perm_sem = Arc::clone(&sem);
+        let harden_c = hardening.clone();
 
         set.spawn(async move {
             let _permit = perm_sem.acquire_owned().await.expect("semaphore open");
@@ -162,6 +167,7 @@ pub async fn run_probes_in_parallel_worktrees(
                 let mut exec = ExecutorLoop::new(&wt_cfg, llm_c.as_ref(), vec![probe.clone()], eval_c, spec_c.as_ref()).with_web_research(Arc::clone(&llm_c));
                 if let Some(app) = app_c { exec = exec.with_approver(app); }
                 if let Some(p) = ro_path { exec = exec.with_readonly_probe_paths(vec![p]); }
+                if let Some(h) = harden_c { exec = exec.with_hardening(h); }
                 let outcome = exec.run(&goal_c, &mut |_| {}).await?;
                 match &outcome {
                     ExecutorOutcome::Done { .. } => stage_and_commit_if_dirty(&guard.path, &format!("mochi: complete probe {}", probe.name))?,
@@ -204,6 +210,9 @@ pub async fn run_probes_in_parallel_worktrees(
             ExecutorOutcome::MaxTurnsReached { .. } => {}
         }
         results.push(ProbeWorktreeResult { probe_name: probe.name, branch: guard.branch.clone(), outcome, merged, merge_conflict });
+    }
+    if let Some(hub) = &hardening {
+        for s in &mut all_specs { if let Some(latest) = hub.latest_spec(&s.name) { *s = latest; } }
     }
     crate::worktree_merge::reconcile_merged_worktrees(
         base_config, &repo_root, llm, all_specs, all_ro_paths, evaluator, specifier, approver, goal, &mut results,
