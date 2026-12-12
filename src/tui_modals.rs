@@ -72,13 +72,14 @@ fn overlay(app: &App, t: &Theme, z: i32, card: &View) -> View {
         .justify(Justify::Center).align_items(Align::Center).z_index(z).visible(false).child(card)
 }
 
-fn card(app: &App, t: &Theme, title: &str, border: Color, w: u32, child: &Text) -> View {
+fn card(app: &App, t: &Theme, title: &str, border: Color, max_w: u32, child: &Text) -> View {
     View::new(app).border(BorderStyle::Rounded).border_color(border).bg(t.mantle)
-        .title(title).title_color(border).padding_x(2).padding_y(1).width(w).child(child)
+        .title(title).title_color(border).padding_x(2).padding_y(1).width(Length::percent(88.0)).max_width(max_w).child(child)
 }
 
-/// All floating OpenTUI dialogs (OpenCode-style borderless Command Palette + Sessions + Escalation + Wizard).
+/// All floating OpenTUI dialogs (responsive OpenCode-style Command Palette + Sessions + Escalation + Wizard).
 pub struct ModalsLayer {
+    app: App,
     pub wizard_backdrop: View,
     pub wizard_panel: WizardPanel,
     pub sessions: SessionsModal,
@@ -112,10 +113,11 @@ impl ModalsLayer {
         let pal_input_wrap = View::new(app).bg(t.base).padding_x(1).height(1).child(&palette_input);
         let palette_list = Select::new(app)
             .show_description(false).show_scroll_indicator(true)
-            .colors(t.text, t.mantle).selected_colors(t.crust, t.accent).height(14);
+            .colors(t.subtext1, t.mantle).selected_colors(t.accent, t.surface0).height(12);
         let palette_empty = Text::new(app, "  Press Enter to execute slash command directly").fg(t.subtext0).visible(false);
-        let pal_hint = Text::new(app, t.keycap_spans(&[("↑/↓", "Move"), ("Enter", "Run"), ("Esc", "Close")]));
-        let pal_card = View::new(app).bg(t.mantle).padding_x(2).padding_y(1).gap(1).width(74).max_width(84)
+        let pal_hint = Text::new(app, t.keycap_spans(&[("↑/↓", "move"), ("enter", "run"), ("esc", "close")]));
+        let pal_card = View::new(app).border(BorderStyle::Rounded).border_color(t.surface1).bg(t.mantle)
+            .padding_x(2).padding_y(1).gap(1).width(Length::percent(84.0)).max_width(78)
             .child(&pal_hdr).child(&pal_input_wrap).child(&palette_list).child(&palette_empty).child(&pal_hint);
         pal_card.on_mouse(|cx, _| cx.stop_propagation());
         let palette_backdrop = overlay(app, t, 130, &pal_card);
@@ -135,7 +137,7 @@ impl ModalsLayer {
         let help_backdrop = overlay(app, t, 135, &card(app, t, " Help ", t.accent, 74, &Text::new(app, help_sp)));
 
         Self {
-            wizard_backdrop, wizard_panel, sessions, palette_backdrop, palette_close, palette_input, palette_list, palette_empty,
+            app: app.clone(), wizard_backdrop, wizard_panel, sessions, palette_backdrop, palette_close, palette_input, palette_list, palette_empty,
             esc_backdrop, esc_card, esc_body, perm_backdrop, perm_body, help_backdrop,
         }
     }
@@ -179,13 +181,17 @@ impl ModalsLayer {
                 self.palette_list.visible(false);
                 self.palette_empty.visible(true);
             } else {
+                let (tw, th) = self.app.size();
+                let label_w = ((tw as usize * 80 / 100).min(74)).saturating_sub(22).clamp(24, 52);
                 self.palette_empty.visible(false);
                 let opts: Vec<String> = matches.iter().map(|e| {
                     let right = if e.hint.is_empty() { format!("[{}]", e.badge) } else { format!("[{} · {}]", e.badge, e.hint) };
-                    format!("{:<52} {right}", e.label)
+                    let lbl: String = e.label.chars().take(label_w).collect();
+                    format!("{lbl:<label_w$} {right}")
                 }).collect();
                 let sel = s.palette_cursor.min(opts.len().saturating_sub(1));
-                self.palette_list.options(opts).select(sel).visible(true);
+                let list_h = (th.saturating_sub(12)).clamp(4, 14) as u32;
+                self.palette_list.height(list_h).options(opts).select(sel).visible(true);
             }
         }
 

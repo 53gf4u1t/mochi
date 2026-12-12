@@ -25,14 +25,14 @@ pub struct MochiUi {
 impl MochiUi {
     pub fn build(app: &App, t: &Theme) -> Self {
         let (header_left, header_right) = (Text::new(app, "").fg(t.text), Text::new(app, "").fg(t.subtext0));
-        let header = View::new(app).row().bg(t.mantle).padding_x(1).height(1)
+        let header = View::new(app).row().bg(t.mantle).padding_x(2).height(1)
             .justify(Justify::SpaceBetween).align_items(Align::Center).child(&header_left).child(&header_right);
 
         let tabs = TabSelect::new(app).options(["1 Chat", "2 Probes", "3 Clone", "4 Settings"])
             .tab_width(13).show_description(false).show_underline(false).grow(1.0)
-            .colors(t.subtext0, t.base).focused_colors(t.text, t.base).selected_colors(t.crust, t.accent);
-        let esc_chip = Text::new(app, " ● Pending Escalation [e] ").fg(t.red).bg(t.surface0).bold().visible(false);
-        let tab_row = View::new(app).row().bg(t.base).padding_x(1).gap(2).height(1).align_items(Align::Center).child(&tabs).child(&esc_chip);
+            .colors(t.overlay0, t.base).focused_colors(t.text, t.base).selected_colors(t.accent, t.surface0);
+        let esc_chip = Text::new(app, "● Escalation [e]").fg(t.red).bold().visible(false);
+        let tab_row = View::new(app).row().bg(t.base).padding_x(2).gap(2).height(1).align_items(Align::Center).child(&tabs).child(&esc_chip);
 
         let chat_scroll = ScrollBox::new(app).sticky(true).scrollbars(true)
             .scrollbar_colors(t.surface1, t.mantle).scroll_acceleration(MacOsScroll::default())
@@ -43,47 +43,51 @@ impl MochiUi {
 
         let q_title = Text::new(app, "").fg(t.text).bold().wrap(WrapMode::Word);
         let q_guess = Text::new(app, "").fg(t.overlay0).visible(false);
-        let q_select = Select::new(app).show_description(false).show_scroll_indicator(true).selected_colors(t.text, t.surface0).max_height(6);
-        let q_box = View::new(app).border(BorderStyle::Rounded).border_color(t.surface1).bg(t.mantle).padding_x(1).visible(false)
-            .child(&q_title).child(&q_guess).child(&q_select);
+        let q_select = Select::new(app).show_description(false).show_scroll_indicator(true).colors(t.subtext1, t.mantle).selected_colors(t.text, t.surface0).max_height(6);
+        let q_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.mantle)
+            .padding_x(2).padding_y(1).gap(0).visible(false).child(&q_title).child(&q_guess).child(&q_select);
 
         let ans_input = Textarea::new(app)
             .placeholder("Tell Mochi what to build or research… (Enter sends · Shift+Enter newline · / commands)")
             .wrap(WrapMode::Word).bind("enter", EditorAction::Submit).bind("shift+enter", EditorAction::Newline)
             .bind("ctrl+v", EditorAction::Paste).height(2);
-        let ans_box = View::new(app).border(BorderStyle::Rounded).border_color(t.accent).highlight_focus().bg(t.mantle)
-            .title(" › Answer (typing · Esc: nav) ").title_color(t.accent).padding_x(1).child(&ans_input);
+        let ans_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.mantle)
+            .padding_x(2).padding_y(1).child(&ans_input);
 
         let note_input = Input::new(app).placeholder("Why does this feel better for you? (optional <think>)").bind("ctrl+v", EditorAction::Paste);
-        let note_box = View::new(app).border(BorderStyle::Rounded).border_color(t.surface0).highlight_focus().bg(t.mantle)
-            .title(" Reasoning Note [Tab] ").title_color(t.subtext0).padding_x(1).child(&note_input);
+        let note_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.mantle)
+            .padding_x(2).visible(false).child(&note_input);
 
         let whisper = Text::new(app, "").fg(t.subtext0);
-        let chat_col = View::new(app).width(Length::percent(100.0)).max_width(106).align_self(Align::Center).grow(1.0).padding_x(1)
-            .child(&chat_stream_wrap).child(&q_box).child(&ans_box).child(&note_box).child(&whisper);
-        let chat_page = View::new(app).grow(1.0).child(&chat_col);
+        let composer = View::new(app).gap(1).padding_edge(Edge::Top, 1).child(&q_box).child(&ans_box).child(&note_box).child(&whisper);
+        let chat_col = View::new(app).width(Length::percent(100.0)).max_width(106).align_self(Align::Center).grow(1.0).padding_x(2)
+            .child(&chat_stream_wrap).child(&composer);
+        let chat_page = View::new(app).padding_y(1).grow(1.0).child(&chat_col);
 
         let (pk0, pk1, pk2, pk3) = (Text::new(app, ""), Text::new(app, ""), Text::new(app, ""), Text::new(app, ""));
-        let kpi = |lbl: &str, v: &Text| View::new(app).border(BorderStyle::Rounded).border_color(t.surface0).bg(t.mantle).title(format!(" {lbl} ")).title_color(t.subtext0).padding_x(1).height(3).grow(1.0).child(v);
-        let probe_kpi_row = View::new(app).row().gap(1)
+        let kpi = |lbl: &str, v: &Text| View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.mantle)
+            .padding_x(2).grow(1.0).child(&Text::new(app, lbl).fg(t.overlay0)).child(v);
+        let probe_kpi_row = View::new(app).row().gap(2)
             .child(&kpi("Probes Passed", &pk0)).child(&kpi("Compiled Probes", &pk1))
             .child(&kpi("Circuit Breaker", &pk2)).child(&kpi("Resource Meter", &pk3));
         let probe_table = Table::new(app).set_columns([
             Column::new("Probe").width(ColumnWidth::Cells(18)), Column::new("@id").width(ColumnWidth::Cells(14)),
             Column::new("Stake").width(ColumnWidth::Cells(6)), Column::new("Status").width(ColumnWidth::Cells(10)), Column::new("Summary"),
         ]).striped(true).grow(1.0);
-        let probe_table_box = View::new(app).border(BorderStyle::Rounded).border_color(t.accent).highlight_focus().bg(t.mantle)
-            .title(" LivingLedger & Compiled Rust Probes ").title_color(t.subtext0).grow(1.2).child(&probe_table);
+        let probe_table_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.mantle)
+            .padding_x(2).padding_y(1).gap(1).grow(1.2)
+            .child(&Text::new(app, "LivingLedger & Compiled Rust Probes").fg(t.text).bold()).child(&probe_table);
         let feed_scroll = ScrollBox::new(app).sticky(true).scrollbars(true).scrollbar_colors(t.surface1, t.mantle)
             .scroll_acceleration(MacOsScroll::default()).grow(1.0);
-        let feed_box = View::new(app).border(BorderStyle::Rounded).border_color(t.surface0).highlight_focus().bg(t.mantle)
-            .title(" Executor Feed ").title_color(t.subtext0).padding_x(1).grow(1.0).child(&feed_scroll);
-        let probes_page = View::new(app).gap(1).padding_x(1).grow(1.0).visible(false).child(&probe_kpi_row).child(&probe_table_box).child(&feed_box);
+        let feed_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.mantle)
+            .padding_x(2).padding_y(1).gap(1).height(8)
+            .child(&Text::new(app, "Executor Feed").fg(t.subtext0).bold()).child(&feed_scroll);
+        let probes_page = View::new(app).gap(1).padding_x(2).padding_y(1).grow(1.0).visible(false).child(&probe_kpi_row).child(&probe_table_box).child(&feed_box);
 
         let (clone_view, settings_view) = (CloneView::new(app, t), SettingsView::new(app, t));
         let body = View::new(app).grow(1.0).child(&chat_page).child(&probes_page).child(&clone_view.root).child(&settings_view.root);
         let (footer_left, footer_right) = (Text::new(app, "").fg(t.subtext0), Text::new(app, "").fg(t.subtext0));
-        let footer = View::new(app).row().bg(t.mantle).padding_x(1).height(1)
+        let footer = View::new(app).row().bg(t.mantle).padding_x(2).height(1)
             .justify(Justify::SpaceBetween).align_items(Align::Center).child(&footer_left).child(&footer_right);
 
         let modals = ModalsLayer::new(app, t);
@@ -107,17 +111,23 @@ impl MochiUi {
         self.sync_header(s, t);
         self.tabs.select(s.view as usize);
         self.esc_chip.visible(s.pending_escalation.is_some() && s.esc_deferred);
+        let (tw, th) = self.app.size();
+        let (px, py) = (if tw < 92 { 1 } else if tw >= 150 { 3 } else { 2 }, if th < 28 { 0 } else { 1 });
+        self.chat_page.padding_y(py);
+        self.probes_page.padding_x(px).padding_y(py);
+        self.clone_view.root.padding_x(px).padding_y(py);
+        self.settings_view.root.padding_x(px).padding_y(py);
         self.chat_page.visible(s.view == ActiveView::Chat);
         self.probes_page.visible(s.view == ActiveView::Probes);
         self.clone_view.root.visible(s.view == ActiveView::Clone);
         self.settings_view.root.visible(s.view == ActiveView::Settings);
         match s.view {
-            ActiveView::Chat => self.sync_chat(s, t),
-            ActiveView::Probes => self.sync_probes(s, t),
+            ActiveView::Chat => self.sync_chat(s, t, th),
+            ActiveView::Probes => self.sync_probes(s, t, th),
             ActiveView::Clone => self.clone_view.sync(s, t),
             ActiveView::Settings => self.settings_view.sync(s, t),
         }
-        self.sync_footer(s, t);
+        self.sync_footer(s, t, tw);
         self.modals.sync(s, t);
         if let Some(err) = &s.active_error {
             let mut h = DefaultHasher::new();
@@ -136,20 +146,20 @@ impl MochiUi {
     fn sync_header(&self, s: &AppState, t: &Theme) {
         let pass = s.ledger.requirements.iter().filter(|r| r.status == RequirementStatus::Pass).count();
         let total = s.ledger.requirements.len();
-        let (st_lbl, st_fg) = if s.pending_escalation.is_some() { (" ESCALATION ", t.red) }
-            else if s.active_error.is_some() { (" ERROR ", t.red) }
-            else if s.busy { (" WORKING ", t.yellow) } else { (" READY ", t.green) };
-        let clone_chip = s.clone_metrics.ema_loss.map(|l| format!(" Clone {l:.2} ")).unwrap_or_else(|| format!(" Clone {} ", s.clone_metrics.preset));
+        let (st_lbl, st_fg) = if s.pending_escalation.is_some() { ("● ESCALATION", t.red) }
+            else if s.active_error.is_some() { ("● ERROR", t.red) }
+            else if s.busy { ("● WORKING", t.yellow) } else { ("● READY", t.green) };
+        let clone_chip = s.clone_metrics.ema_loss.map(|l| format!("Clone {l:.2}")).unwrap_or_else(|| format!("Clone {}", s.clone_metrics.preset));
         self.header_left.set_text(vec![
-            " MOCHI ".fg(t.crust).bg(t.accent).bold(), " ".into(),
-            st_lbl.fg(st_fg).bg(t.surface0).bold(), "  ".into(),
+            "◆ MOCHI".fg(t.accent).bold(), "   ".into(),
+            st_lbl.fg(st_fg).bold(), "   ".into(),
             format!("{} · {}", s.project_label, s.conv_label).fg(t.subtext0),
         ]);
         let p_fg = if pass == total && total > 0 { t.green } else { t.blue };
-        self.header_right.set_text(vec![format!(" Probes {pass}/{total} ").fg(p_fg).bg(t.surface0).bold(), " ".into(), clone_chip.fg(t.blue).bg(t.surface0).bold()]);
+        self.header_right.set_text(vec![format!("Probes {pass}/{total}").fg(p_fg).bold(), "   ".into(), clone_chip.fg(t.subtext0)]);
     }
 
-    fn sync_chat(&self, s: &AppState, t: &Theme) {
+    fn sync_chat(&self, s: &AppState, t: &Theme, th: u16) {
         let pq_text = s.pending_question.as_ref().map(|q| q.question.as_str());
         let mut target_len = s.chat_history.len();
         if let (Some(pq), Some(last)) = (pq_text, s.chat_history.last())
@@ -173,12 +183,17 @@ impl MochiUi {
         } else { self.q_box.visible(false); }
 
         let (ans_f, note_f) = (s.chat_focus == ChatFocus::Answer, s.chat_focus == ChatFocus::Note);
-        self.ans_box.title(if ans_f { " › Answer (typing · Esc: nav) " } else { " Answer (i: type) " }).border_color(if ans_f { t.accent } else { t.surface0 });
+        self.ans_input.height(if th < 28 { 1 } else { 2 });
+        self.ans_box.border_color(if ans_f { t.accent } else { t.surface1 }).padding_y(if th < 28 { 0 } else { 1 });
         if self.ans_input.text() != s.input { self.ans_input.set_text(&s.input); }
-        let note_ph = s.pending_question.as_ref().map(|q| q.note_prompt.as_str()).unwrap_or("Why does this feel better for you? (optional <think>)");
-        self.note_box.title(format!(" Reasoning Note [Tab] · {note_ph} ")).border_color(if note_f { t.accent } else { t.surface0 });
-        self.note_input.placeholder(note_ph);
-        if self.note_input.value() != s.note_input { self.note_input.set_value(&s.note_input); }
+        let show_note = s.pending_question.is_some() || note_f || !s.note_input.is_empty();
+        self.note_box.visible(show_note);
+        if show_note {
+            let note_ph = s.pending_question.as_ref().map(|q| q.note_prompt.as_str()).unwrap_or("Why does this feel better for you? (optional <think>)");
+            self.note_box.border_color(if note_f { t.accent } else { t.surface1 });
+            self.note_input.placeholder(format!("Note [Tab]: {note_ph}"));
+            if self.note_input.value() != s.note_input { self.note_input.set_value(&s.note_input); }
+        }
         self.whisper.set_text(vec!["● ".fg(t.green), s.status_whisper.clone().fg(t.subtext0)]);
     }
 
@@ -198,7 +213,7 @@ impl MochiUi {
         }
     }
 
-    fn sync_probes(&self, s: &AppState, t: &Theme) {
+    fn sync_probes(&self, s: &AppState, t: &Theme, th: u16) {
         let pass = s.ledger.requirements.iter().filter(|r| r.status == RequirementStatus::Pass).count();
         let total = s.ledger.requirements.len();
         self.probe_kpis[0].set_text(format!("{pass} / {total}").fg(t.green).bold());
@@ -206,7 +221,7 @@ impl MochiUi {
         self.probe_kpis[2].set_text(format!("{} consecutive", s.settings.circuit_breaker_threshold).fg(t.accent).bold());
         self.probe_kpis[3].set_text(compact_meter(&s.meter_line).fg(t.text).bold());
         self.probe_table_box.border_color(if !s.probes_focus_feed { t.accent } else { t.surface0 });
-        self.feed_box.border_color(if s.probes_focus_feed { t.accent } else { t.surface0 });
+        self.feed_box.height(if th < 28 { 5 } else if th >= 45 { 11 } else { 8 }).border_color(if s.probes_focus_feed { t.accent } else { t.surface0 });
         if s.ledger.requirements.is_empty() {
             self.probe_table.set_rows([["-", "-", "-", "IDLE", "No probes compiled yet — keep chatting in 1 Chat"]]).select(None);
         } else {
@@ -221,9 +236,9 @@ impl MochiUi {
         self.rendered_feed.set(s.executor_feed.len());
     }
 
-    fn sync_footer(&self, s: &AppState, t: &Theme) {
+    fn sync_footer(&self, s: &AppState, t: &Theme, tw: u16) {
         if s.quit_armed {
-            self.footer_left.set_text(vec![" q ".fg(t.red).bg(t.surface0).bold(), " Press q again to quit · any other key cancels".fg(t.red)]);
+            self.footer_left.set_text(vec![" q ".fg(t.red).bold(), " Press q again to quit · any other key cancels".fg(t.red)]);
             self.footer_right.set_text("");
             return;
         }
@@ -236,10 +251,11 @@ impl MochiUi {
                 ActiveView::Chat => &[("i", "Type"), ("s", "Sessions"), ("/", "Palette")],
                 ActiveView::Probes => &[("Tab", "Pane"), ("j/k", "Select"), ("s", "Sessions"), ("/", "Palette")],
                 ActiveView::Clone => &[("p", "Pause"), ("f", "Feather"), ("b", "Balanced"), ("s", "Sessions")],
-                ActiveView::Settings => &[("j/k", "Section"), ("Enter", "Edit/Toggle"), ("s", "Sessions")],
+                ActiveView::Settings => &[("j/k", "Section"), ("Enter", "Open"), ("s", "Sessions")],
             }};
         self.footer_left.set_text(t.keycap_spans(left));
-        self.footer_right.set_text(t.keycap_spans(&[("1-4", "Views"), ("?", "Help"), ("q×2", "Quit")]));
+        let right: &[(&str, &str)] = if tw < 90 { &[("1-4", "Views"), ("q×2", "Quit")] } else { &[("1-4", "Views"), ("?", "Help"), ("q×2", "Quit")] };
+        self.footer_right.set_text(t.keycap_spans(right));
     }
 }
 

@@ -8,7 +8,7 @@ use crate::llm::LlmClient;
 use crate::provider_chain::ProviderChainClient;
 use crate::sandbox::{PermissionApprover, PermissionDecision};
 use crate::session::SessionStore;
-use crate::setup_wizard::{WizardStep, fetch_provider_catalog};
+use crate::setup_wizard::{ProviderSubView, WizardStep, fetch_provider_catalog};
 use crate::tui_runtime::{TuiPermissionApprover, spawn_ui_command};
 use crate::tui_state::{ActiveView, AppState, ChatFocus, UiCommand, UiUpdate};
 use crate::tui_toast::ToastItem;
@@ -30,6 +30,7 @@ pub fn mount_mochi_ui(
 ) -> Rc<MochiUi> {
     let ui = Rc::new(MochiUi::build(app, &state.borrow().theme));
     ui.sync(&state.borrow());
+    app.on_resize({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, _, _| { ui2.sync(&st.borrow()); } });
 
     // OpenCode-style "Copied to clipboard" toast on mouse text selection!
     app.on_selection({
@@ -64,9 +65,11 @@ pub fn mount_mochi_ui(
     ui.modals.palette_backdrop.on_mouse(close_pal);
     ui.modals.wizard_panel.key_input.on_change({ let st = Rc::clone(&state); move |_cx, v| { st.borrow_mut().wizard.api_key_input = v.to_string(); } });
     ui.modals.wizard_panel.model_search_input.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, v| { let mut s = st.borrow_mut(); s.wizard.model_search = v.to_string(); s.wizard.model_cursor = 0; ui2.sync(&s); } });
-    ui.modals.wizard_panel.step_list.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, i, _| { let mut s = st.borrow_mut(); s.wizard.editing_key = false; s.wizard.editing_search = false; s.wizard.step = WizardStep::ALL[i.min(4)]; ui2.sync(&s); ui2.modals.wizard_panel.focus_active(&s.wizard); } });
+    for (idx, pill) in ui.modals.wizard_panel.step_pills.iter().enumerate() {
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        pill.on_mouse(move |_cx, ev| { if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) { let mut s = st.borrow_mut(); s.wizard.step = WizardStep::ALL[idx]; s.wizard.provider_view = ProviderSubView::List; ui2.sync(&s); ui2.modals.wizard_panel.focus_active(&s.wizard); } });
+    }
     ui.modals.wizard_panel.role_tabs.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, i, _| { let mut s = st.borrow_mut(); s.wizard.role_idx = i.min(4); s.wizard.model_cursor = 0; ui2.sync(&s); } });
-    ui.modals.wizard_panel.provider_list.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, i, _| { let mut s = st.borrow_mut(); s.wizard.select_auth_row(i); ui2.sync(&s); } });
     ui.modals.wizard_panel.close_btn.on_mouse({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, ev| { if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) { let mut s = st.borrow_mut(); s.wizard.active = false; ui2.sync(&s); sync_focus(&ui2, &s); } } });
     ui.settings_view.rail.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, idx, _| { let mut s = st.borrow_mut(); s.settings_section = idx.min(7); ui2.sync(&s); } });
     ui.settings_view.persona_editor.on_change({ let st = Rc::clone(&state); move |_cx, txt| { st.borrow_mut().persona_text = txt.to_string(); } });
@@ -88,22 +91,25 @@ pub fn mount_mochi_ui(
                     _ => {}
                 }
             }
-            let (in_chat_ed, in_persona_ed, in_pal_ed, in_wiz_key, in_wiz_search, slash_empty, q_arrow) = {
+            let (in_chat_ed, in_persona_ed, in_pal_ed, in_wiz_key, in_wiz_models, wiz_empty_q, slash_empty, q_arrow) = {
                 let s = st.borrow();
                 let clean = !s.has_blocking_modal() && !s.quit_armed;
                 (
                     clean && s.view == ActiveView::Chat && s.chat_focus != ChatFocus::Nav,
                     clean && s.view == ActiveView::Settings && s.editing_persona,
                     s.palette_open,
-                    s.wizard.active && s.wizard.step == WizardStep::ProviderKey && s.wizard.editing_key,
-                    s.wizard.active && s.wizard.step == WizardStep::Models && s.wizard.editing_search,
+                    s.wizard.active && s.wizard.is_editing_key(),
+                    s.wizard.active && s.wizard.is_filtering_models(),
+                    s.wizard.model_search.is_empty(),
                     key.code == KeyCode::Char('/') && s.chat_focus == ChatFocus::Answer && s.input.is_empty(),
                     matches!(key.code, KeyCode::Up | KeyCode::Down) && s.pending_question.is_some(),
                 )
             };
             if in_pal_ed && !key.matches("ctrl+c") && !matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Up | KeyCode::Down) { return; }
-            if in_wiz_key && !key.matches("ctrl+c") && !matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab) { return; }
-            if in_wiz_search && !key.matches("ctrl+c") && !matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::Up | KeyCode::Down) { return; }
+            if in_wiz_key && !key.matches("ctrl+c") && !matches!(key.code, KeyCode::Escape | KeyCode::Enter) { return; }
+            if in_wiz_models && !key.matches("ctrl+c") && !matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down)
+                && !(wiz_empty_q && matches!(key.code, KeyCode::Left | KeyCode::Right))
+            { return; }
             if in_chat_ed && !key.matches("ctrl+c") && !matches!(key.code, KeyCode::Escape | KeyCode::Tab) && !slash_empty && !q_arrow { return; }
             if in_persona_ed && !key.matches("ctrl+c") && key.code != KeyCode::Escape { return; }
 

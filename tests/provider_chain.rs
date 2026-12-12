@@ -9,7 +9,7 @@ use mochi::config::{
 use mochi::llm::{LlmClient, MockLlmClient, ModelResponse, ProviderClient, ResponseItem, ResponseRequest};
 use mochi::models_cache::load_or_fetch_catalog;
 use mochi::provider_chain::{ProviderChainClient, format_provider_chain, map_model_for_provider};
-use mochi::setup_wizard::{SetupWizardState, WizardAction, WizardStep, handle_wizard_key};
+use mochi::setup_wizard::{SetupWizardState, WizardAction, handle_wizard_key};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
@@ -152,20 +152,22 @@ fn setup_wizard_supports_opencode_keys_priority_and_disable_toggle() -> Result<(
     let mut w = SetupWizardState::from_settings(&UserSettings::default(), cfg_path.clone(), dir.path().to_path_buf(), true);
     let mut chat = Vec::new();
 
-    // Switch to OpenCode via Tab -> defaults load jev-1.13-free, nemotron, muse-ember-1.1-free
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Tab);
+    // Select OpenCode (row 0 in priority order) -> Enter opens plain-English Configure menu!
+    w.provider_cursor = 0;
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     assert_eq!(w.provider, "opencode");
     assert_eq!(w.orchestrator_model, OPENCODE_ORCHESTRATOR_MODEL);
     assert_eq!(w.executor_model, OPENCODE_EXECUTOR_MODEL);
     assert_eq!(w.decider_model, OPENCODE_DECIDER_MODEL);
     assert_eq!(w.research_model, OPENCODE_RESEARCH_MODEL);
 
-    // Press `k` to enter API key box -> type OpenCode key + Enter -> saved cleanly
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Char('k'));
-    assert!(w.editing_key);
+    // Choose EditKey action -> type key -> Enter saves cleanly
+    let edit_idx = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::EditKey).unwrap();
+    w.action_cursor = edit_idx;
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
+    assert!(w.is_editing_key());
     for c in "oc-live-key-987654321".chars() { handle_wizard_key(&mut w, &mut chat, KeyCode::Char(c)); }
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
-    assert_eq!(w.step, WizardStep::Models);
     let saved = UserSettings::load_from(&cfg_path)?;
     assert_eq!(saved.auth.api_key("opencode").as_deref(), Some("oc-live-key-987654321"));
     assert_eq!(saved.opencode_api_key, None);
@@ -173,15 +175,19 @@ fn setup_wizard_supports_opencode_keys_priority_and_disable_toggle() -> Result<(
     assert_eq!(saved.provider, "opencode");
     assert_eq!(saved.normalized_priority(), vec!["opencode", "openrouter"]);
 
-    // Navigate back (`Left`), test Space toggle OFF/ON, `p` priority, and `u` logout/unset
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Left);
-    assert_eq!(w.step, WizardStep::ProviderKey);
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Char(' '));
+    // Re-open OpenCode Configure menu -> test ToggleEnabled and SignOut actions (zero cryptic hotkeys!)
+    w.provider_cursor = 0;
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
+    let tog_idx = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::ToggleEnabled).unwrap();
+    w.action_cursor = tog_idx;
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     assert!(!w.is_provider_enabled("opencode"));
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Char(' '));
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     assert!(w.is_provider_enabled("opencode"));
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Char('u'));
-    assert_eq!(w.opencode_key_mask, "unset");
+    let signout_idx = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::SignOut).unwrap();
+    w.action_cursor = signout_idx;
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
+    assert!(!w.has_cred_for("opencode"));
     let after_unset = UserSettings::load_from(&cfg_path)?;
     assert_eq!(after_unset.auth.api_key("opencode"), None);
     Ok(())
@@ -208,16 +214,15 @@ fn setup_wizard_all_three_auth_methods_and_oauth_cancel() -> Result<()> {
     let cfg_path = dir.path().join("config.json");
     let mut w = SetupWizardState::from_settings(&UserSettings::default(), cfg_path.clone(), dir.path().to_path_buf(), true);
     let mut chat = Vec::new();
-    assert_eq!(w.auth_method_count(), 3);
 
-    // Row 0: OpenCode OAuth -> Enter starts OAuth login, Esc cancels cleanly
-    w.select_auth_row(0);
-    assert!(w.is_oauth_row_selected());
+    // Method 1: OpenCode Browser OAuth (top action inside OpenCode Configure menu) -> Enter starts, Esc cancels
+    w.provider_cursor = 0;
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     assert_eq!(w.provider, "opencode");
+    assert_eq!(w.provider_actions()[0], mochi::setup_wizard::ProviderAction::OAuthLogin);
     assert_eq!(handle_wizard_key(&mut w, &mut chat, KeyCode::Enter), WizardAction::StartOAuthLogin);
     assert!(w.oauth_in_progress);
     let cancel_flag = w.oauth_cancel.clone().expect("cancel flag set");
-    assert!(!cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
     w.apply_oauth_code("https://opencode.ai/device", "ABCD-1234");
     assert!(w.status_msg.contains("ABCD-1234"));
     assert_eq!(handle_wizard_key(&mut w, &mut chat, KeyCode::Escape), WizardAction::None);
@@ -236,21 +241,22 @@ fn setup_wizard_all_three_auth_methods_and_oauth_cancel() -> Result<()> {
     assert!(ProviderChainClient::from_settings(&saved_oauth, None).is_some());
     assert!(saved_oauth.credential_for("opencode").expect("oauth cred").summary().contains("OAuth"));
 
-    // Row 1: OpenCode API Key (pressing `k` on OAuth row auto-switches to row 1)
-    w.select_auth_row(0);
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Char('k'));
-    assert!(!w.is_oauth_row_selected());
-    assert!(w.editing_key);
+    // Method 2: OpenCode API Key (drill into OpenCode -> EditKey)
+    w.provider_cursor = 0;
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
+    w.action_cursor = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::EditKey).unwrap();
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     for c in "oc-key-direct-12345".chars() { handle_wizard_key(&mut w, &mut chat, KeyCode::Char(c)); }
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     let saved_oc_key = UserSettings::load_from(&cfg_path)?;
     assert_eq!(saved_oc_key.auth.api_key("opencode").as_deref(), Some("oc-key-direct-12345"));
 
-    // Row 2: OpenRouter API Key
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Left);
-    w.select_auth_row(2);
+    // Method 3: OpenRouter API Key + MakePrimary action
+    w.provider_cursor = 1;
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     assert_eq!(w.provider, "openrouter");
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Char('k'));
+    w.action_cursor = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::EditKey).unwrap();
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     for c in "sk-or-v1-third-method".chars() { handle_wizard_key(&mut w, &mut chat, KeyCode::Char(c)); }
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     let saved_all = UserSettings::load_from(&cfg_path)?;

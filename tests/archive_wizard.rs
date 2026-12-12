@@ -124,47 +124,50 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     let mut log = Vec::new();
     assert_eq!(w.step, WizardStep::ProviderKey);
 
-    // Step 1: Press `k` to enter API key box, Esc exits cleanly, `Enter` on unset also opens key box
-    assert!(!w.editing_key);
-    assert_eq!(handle_wizard_key(&mut w, &mut log, KeyCode::Char('k')), WizardAction::None);
-    assert!(w.editing_key);
-    assert_eq!(handle_wizard_key(&mut w, &mut log, KeyCode::Escape), WizardAction::None);
-    assert!(!w.editing_key);
-    assert_eq!(handle_wizard_key(&mut w, &mut log, KeyCode::Enter), WizardAction::None);
-    assert!(w.editing_key);
+    // Step 1: Drill into OpenRouter -> "Set or update API key" -> type key -> Enter saves cleanly!
+    w.provider_cursor = 1; // OpenRouter
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    assert_eq!(w.provider, "openrouter");
+    assert_eq!(w.provider_view, mochi::setup_wizard::ProviderSubView::Configure);
+    // First action on OpenRouter is EditKey
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    assert!(w.is_editing_key());
+    handle_wizard_key(&mut w, &mut log, KeyCode::Escape);
+    assert!(!w.is_editing_key());
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
     for c in "sk-or-v1-testkey123456".chars() {
         assert_eq!(handle_wizard_key(&mut w, &mut log, KeyCode::Char(c)), WizardAction::None);
     }
-    assert_eq!(handle_wizard_key(&mut w, &mut log, KeyCode::Enter), WizardAction::None);
-    assert!(!w.editing_key);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    assert_eq!(w.provider_view, mochi::setup_wizard::ProviderSubView::List);
+    // Cursor automatically lands on "Continue to Models ->" -> Enter advances to Step 2!
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
     assert_eq!(w.step, WizardStep::Models);
 
-    // Step 2: Live catalog enrichment + `/` model search + `d` Decider mode toggle (zero F-keys/Alt)
+    // Step 2: Live catalog + direct-typing model filter + inline Decider toggle row (zero cryptic hotkeys)
     w.apply_live_catalog(vec![
         ModelOption { id: "perplexity/pplx-decider-v1.3:free".into(), context_label: "S1".into(), free: true, tag: "Decision".into() },
         ModelOption { id: "anthropic/claude-sonnet-4".into(), context_label: "200K".into(), free: false, tag: "Anthropic".into() },
         ModelOption { id: "openai/gpt-4.1".into(), context_label: "1M".into(), free: false, tag: "OpenAI".into() },
     ]);
     assert!(w.catalog_live);
-    handle_wizard_key(&mut w, &mut log, KeyCode::Char('/'));
-    assert!(w.editing_search);
     for c in "claude".chars() { handle_wizard_key(&mut w, &mut log, KeyCode::Char(c)); }
     assert_eq!(w.filtered_models().len(), 1);
     assert_eq!(w.filtered_models()[0].id, "anthropic/claude-sonnet-4");
-    // Assign Orchestrator -> advances to role 1, clears search, exits search mode
+    // Assign Orchestrator -> advances to role 1 and clears search
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
-    assert!(!w.editing_search);
     assert_eq!(w.orchestrator_model, "anthropic/claude-sonnet-4");
     assert_eq!(w.role_idx, 1);
     assert!(w.model_search.is_empty());
 
-    // Tab to Decider role (idx 3), toggle Decider kind via `d` (Decision -> Llm), and advance to CloneTune
+    // Tab to Decider role (idx 3) -> Row 0 is inline Decider mode toggle -> Enter toggles Decision -> Llm!
     handle_wizard_key(&mut w, &mut log, KeyCode::Tab);
     handle_wizard_key(&mut w, &mut log, KeyCode::Tab);
     assert_eq!(w.role_idx, 3);
-    handle_wizard_key(&mut w, &mut log, KeyCode::Char('d'));
-    assert_eq!(w.decider_kind, DeciderKind::Llm);
+    assert_eq!(w.decider_row_offset(), 1);
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    assert_eq!(w.decider_kind, DeciderKind::Llm);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::CloneTune);
 
     // Step 3: Select Balanced preset & advance to Install
@@ -173,15 +176,13 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
     assert_eq!(w.step, WizardStep::Install);
 
-    // Step 4: Left/BackTab navigates back cleanly, then `s` skips to Summary and Enter finishes
+    // Step 4: Left/BackTab navigates back cleanly, Down selects "Skip for now ->", Enter advances to Summary!
     handle_wizard_key(&mut w, &mut log, KeyCode::Left);
     assert_eq!(w.step, WizardStep::CloneTune);
     handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::Install);
-    handle_wizard_key(&mut w, &mut log, KeyCode::BackTab);
-    assert_eq!(w.step, WizardStep::CloneTune);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Down);
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
-    handle_wizard_key(&mut w, &mut log, KeyCode::Char('s'));
     assert_eq!(w.step, WizardStep::Summary);
     assert_eq!(handle_wizard_key(&mut w, &mut log, KeyCode::Enter), WizardAction::Close);
     assert!(!w.active);

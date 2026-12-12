@@ -14,23 +14,26 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 const SETTINGS_SECTIONS: [&str; 8] = [
-    "1. Provider & Key", "2. Models & Decider", "3. Clone Fine-Tune", "4. Theme & Colors",
+    "1. Providers", "2. Models & Decider", "3. Clone Fine-Tune", "4. Theme & Colors",
     "5. PERSONA.md", "6. Cold Archives", "7. Web Search", "8. Extensions",
 ];
 
 fn kpi_card(app: &App, title: &str, t: &Theme) -> (View, Text) {
-    let val = Text::new(app, " —").fg(t.text).bold();
-    let card = View::new(app).border(BorderStyle::Rounded).border_color(t.surface0).bg(t.mantle)
-        .title(format!(" {title} ")).title_color(t.subtext0).padding_x(1).height(3).grow(1.0).child(&val);
+    let val = Text::new(app, "—").fg(t.text).bold();
+    let card = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.mantle)
+        .padding_x(2).grow(1.0).child(&Text::new(app, title).fg(t.overlay0)).child(&val);
     (card, val)
 }
 
-/// 3 Clone Lab & Telemetry (4 KPI cards + Y-axis Braille EMA loss sparkline + Config/Health).
+/// 3 Clone Lab & Telemetry (4 KPI cards + responsive Y-axis Braille EMA loss sparkline + Config/Health).
 pub struct CloneView {
+    app: App,
     pub root: View,
     kpi_vals: [Text; 4],
     chart_text: Text,
+    cfg_card: View,
     cfg_text: Text,
+    health_card: View,
     health_text: Text,
     readiness_cache: RefCell<Option<(Instant, SetupReadiness)>>,
 }
@@ -41,19 +44,21 @@ impl CloneView {
             kpi_card(app, "Clone Base", t), kpi_card(app, "Preset / State", t),
             kpi_card(app, "EMA Loss", t), kpi_card(app, "Steps / RAM", t),
         );
-        let kpi_row = View::new(app).row().gap(1).child(&c0).child(&c1).child(&c2).child(&c3);
+        let kpi_row = View::new(app).row().gap(2).child(&c0).child(&c1).child(&c2).child(&c3);
         let chart_text = Text::new(app, "").fg(t.blue);
-        let chart_panel = View::new(app).border(BorderStyle::Rounded).border_color(t.accent).bg(t.mantle)
-            .title(" Continuous QLoRA EMA Loss (Local MLX / llama-server) ").title_color(t.accent)
-            .padding_x(1).grow(1.0).child(&chart_text);
+        let chart_panel = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.mantle)
+            .padding_x(2).padding_y(1).gap(1).grow(1.0)
+            .child(&Text::new(app, "Continuous QLoRA EMA Loss (Local MLX / llama-server)").fg(t.text).bold().shrink(0.0)).child(&chart_text);
         let (cfg_text, health_text) = (Text::new(app, "").fg(t.text), Text::new(app, "").fg(t.text));
-        let cfg_card = View::new(app).border(BorderStyle::Rounded).border_color(t.surface0).bg(t.mantle)
-            .title(" Trainer Config ").title_color(t.subtext0).padding_x(1).height(7).grow(1.2).child(&cfg_text);
-        let health_card = View::new(app).border(BorderStyle::Rounded).border_color(t.surface0).bg(t.mantle)
-            .title(" Runtime Health ").title_color(t.subtext0).padding_x(1).height(7).grow(1.0).child(&health_text);
-        let bottom = View::new(app).row().gap(1).child(&cfg_card).child(&health_card);
-        let root = View::new(app).gap(1).padding_x(1).grow(1.0).visible(false).child(&kpi_row).child(&chart_panel).child(&bottom);
-        Self { root, kpi_vals: [v0, v1, v2, v3], chart_text, cfg_text, health_text, readiness_cache: RefCell::new(None) }
+        let cfg_card = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.mantle)
+            .padding_x(2).padding_y(1).gap(0).height(6).grow(1.2)
+            .child(&Text::new(app, "Trainer Config").fg(t.subtext0).bold()).child(&cfg_text);
+        let health_card = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.mantle)
+            .padding_x(2).padding_y(1).gap(0).height(6).grow(1.0)
+            .child(&Text::new(app, "Runtime Health").fg(t.subtext0).bold()).child(&health_text);
+        let bottom = View::new(app).row().gap(2).child(&cfg_card).child(&health_card);
+        let root = View::new(app).gap(1).padding_x(2).grow(1.0).visible(false).child(&kpi_row).child(&chart_panel).child(&bottom);
+        Self { app: app.clone(), root, kpi_vals: [v0, v1, v2, v3], chart_text, cfg_card, cfg_text, health_card, health_text, readiness_cache: RefCell::new(None) }
     }
 
     pub fn sync(&self, s: &AppState, t: &Theme) {
@@ -69,7 +74,14 @@ impl CloneView {
         let mut sp: Vec<Span<'static>> = vec![
             format!("{} · {} examples · {:.2} st/s\n", s.clone_metrics.message, s.clone_metrics.examples, s.clone_metrics.ema_steps_per_sec.unwrap_or(0.0)).fg(t.subtext0),
         ];
-        let rows = render_braille_chart(&s.loss_history, 68, 8);
+        let (tw, th) = self.app.size();
+        let compact = th < 28;
+        let bottom_h = if compact { 4 } else { 6 };
+        self.cfg_card.height(bottom_h).padding_y(if compact { 0 } else { 1 });
+        self.health_card.height(bottom_h).padding_y(if compact { 0 } else { 1 });
+        let chart_cols = (tw as usize).saturating_sub(20).clamp(20, 140);
+        let chart_rows = (th as usize).saturating_sub(if compact { 17 } else { 21 }).clamp(3, 18);
+        let rows = render_braille_chart(&s.loss_history, chart_cols, chart_rows);
         let total = rows.len().max(1);
         for (idx, row) in rows.into_iter().enumerate() {
             let axis = if idx == 0 { format!("{hi:>4.2} ┤ ") } else if idx + 1 == total { format!("{lo:>4.2} ┤ ") }
@@ -78,11 +90,11 @@ impl CloneView {
             sp.push(format!("{row}\n").fg(t.blue));
         }
         self.chart_text.set_text(sp);
+        let ep = if tw < 96 { s.settings.clone_url.trim_start_matches("http://").trim_start_matches("https://").split('/').next().unwrap_or(&s.settings.clone_url) } else { &s.settings.clone_url };
         self.cfg_text.set_text(vec![
-            format!("Endpoint : {}\nLoRA     : r={} · seq={} · bs={}\nCooldown : {}ms · MLX cache {}MB\n",
-                s.settings.clone_url, s.settings.clone_tune.rank, s.settings.clone_tune.max_seq_length,
+            format!("Endpoint : {ep}\nLoRA     : r={} · seq={} · bs={}\nCooldown : {}ms · MLX cache {}MB",
+                s.settings.clone_tune.rank, s.settings.clone_tune.max_seq_length,
                 s.settings.clone_tune.batch_size, s.settings.clone_tune.step_cooldown_ms, s.settings.clone_tune.mlx_cache_mb).fg(t.text),
-            "Keys: [p] Pause/Resume · [f] Feather · [b] Balanced".fg(t.subtext0),
         ]);
         let rd = {
             let mut cache = self.readiness_cache.borrow_mut();
@@ -102,8 +114,10 @@ impl CloneView {
 
 /// 4 Settings (prebuilt `Select` left sidebar + detail `ScrollBox` + `Table` for Extensions + `Textarea` for PERSONA.md).
 pub struct SettingsView {
+    app: App,
     pub root: View,
     pub rail: Select,
+    rail_box: View,
     detail_card: View,
     detail_text: Text,
     pub ext_table: Table,
@@ -113,9 +127,10 @@ pub struct SettingsView {
 
 impl SettingsView {
     pub fn new(app: &App, t: &Theme) -> Self {
-        let rail = Select::new(app).options(SETTINGS_SECTIONS).show_description(false).selected_colors(t.crust, t.accent).grow(1.0);
-        let rail_box = View::new(app).border(BorderStyle::Rounded).border_color(t.surface0).highlight_focus().bg(t.mantle)
-            .title(" Sections ").title_color(t.subtext0).width(26).child(&rail);
+        let rail = Select::new(app).options(SETTINGS_SECTIONS).show_description(false).colors(t.subtext0, t.mantle).selected_colors(t.accent, t.surface0).grow(1.0);
+        let rail_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::RIGHT).border_color(t.surface0).bg(t.mantle)
+            .padding_x(2).padding_y(1).gap(1).width(26)
+            .child(&Text::new(app, "Settings").fg(t.text).bold()).child(&rail);
         let detail_text = Text::new(app, "").fg(t.text).wrap(WrapMode::Word).selectable(true);
         let ext_table = Table::new(app).set_columns([
             Column::new("Kind").width(ColumnWidth::Cells(7)), Column::new("State").width(ColumnWidth::Cells(6)),
@@ -125,15 +140,17 @@ impl SettingsView {
             .wrap(WrapMode::Word).bind("ctrl+v", EditorAction::Paste).grow(1.0).visible(false);
         let scroll = ScrollBox::new(app).scroll_acceleration(MacOsScroll::default()).content_gap(1).grow(1.0);
         scroll.add(&detail_text).add(&ext_table).add(&persona_editor);
-        let detail_card = View::new(app).border(BorderStyle::Rounded).border_color(t.surface0).highlight_focus().bg(t.mantle)
-            .title(" Details ").title_color(t.subtext0).padding_x(1).grow(1.0).child(&scroll);
-        let root = View::new(app).row().gap(1).padding_x(1).grow(1.0).visible(false).child(&rail_box).child(&detail_card);
-        Self { root, rail, detail_card, detail_text, ext_table, persona_editor, palette_cache: RefCell::new(None) }
+        let detail_card = View::new(app).bg(t.mantle).padding_x(3).padding_y(1).grow(1.0).child(&scroll);
+        let root = View::new(app).row().gap(0).padding_x(2).grow(1.0).visible(false).child(&rail_box).child(&detail_card);
+        Self { app: app.clone(), root, rail, rail_box, detail_card, detail_text, ext_table, persona_editor, palette_cache: RefCell::new(None) }
     }
 
     pub fn sync(&self, s: &AppState, t: &Theme) {
+        let (tw, _) = self.app.size();
+        self.rail_box.width(if tw < 92 { 24 } else { 27 }).padding_x(if tw < 92 { 1 } else { 2 });
+        self.detail_card.padding_x(if tw < 92 { 2 } else { 3 });
         self.rail.select(s.settings_section.min(7));
-        self.detail_card.border_color(if s.editing_persona { t.accent } else { t.surface0 });
+        self.detail_card.border_color(if s.editing_persona { t.accent } else { t.mantle });
         if s.settings_section != 7 { self.ext_table.visible(false); }
         self.persona_editor.visible(s.settings_section == 4);
         match s.settings_section {
@@ -147,8 +164,7 @@ impl SettingsView {
                     sp.push(format!("  Credential: {k}\n").fg(t.subtext0));
                 }
                 sp.push(format!("\n  Config : {}\n  Auth   : {}\n\n", s.config_path.display(), UserSettings::auth_file_path_for(&s.config_path).display()).fg(t.subtext1));
-                let oauth_hint = if crate::auth::opencode_oauth_enabled() { " · l: OpenCode OAuth sign-in" } else { "" };
-                sp.push(format!("  p: swap priority · o/r: toggle OpenCode/OpenRouter · u: logout primary{oauth_hint} · Enter: Setup Wizard").fg(t.accent));
+                sp.push("  Press Enter to manage providers, credentials, OAuth & fallback order.".fg(t.accent));
                 self.detail_text.set_text(sp);
             }
             1 => {

@@ -146,7 +146,13 @@ impl Theme {
     pub fn backdrop(&self) -> Color { Color::rgba(self.crust.r, self.crust.g, self.crust.b, 190) }
     pub fn keycap_spans(&self, pairs: &[(&str, &str)]) -> Vec<opentui::style::Span<'static>> {
         use opentui::style::Stylize;
-        pairs.iter().flat_map(|(k, l)| [format!(" {k} ").fg(self.text).bg(self.surface0).bold(), format!(" {l}  ").fg(self.subtext0)]).collect()
+        let mut out = Vec::with_capacity(pairs.len() * 3);
+        for (i, (k, l)) in pairs.iter().enumerate() {
+            if i > 0 { out.push("   ".fg(self.surface1)); }
+            out.push(k.to_string().fg(self.text).bold());
+            out.push(format!(" {l}").fg(self.overlay0));
+        }
+        out
     }
 }
 

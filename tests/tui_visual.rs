@@ -183,14 +183,14 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     ui.toasts.dismiss();
     assert!(!ui.toasts.is_visible());
 
-    // Settings Section 0: Provider & Credentials shows auth.json and `u` logout clears credential
+    // Settings Section 0: Providers & Auth shows auth.json and Enter opens clean Providers Setup Wizard
     state.view = ActiveView::Settings;
     state.settings_section = 0;
     ui.sync(&state);
     let prov_buf = app.render().text();
-    assert!(prov_buf.contains("auth.json") && prov_buf.contains("u: logout primary"), "settings auth info missing:\n{prov_buf}");
-    state.handle_key(KeyCode::Char('u'), Modifiers::NONE);
-    assert!(state.status_whisper.contains("logged out") || state.status_whisper.contains("unset"));
+    assert!(prov_buf.contains("auth.json") && prov_buf.contains("Press Enter to manage providers"), "settings auth info missing:\n{prov_buf}");
+    state.handle_key(KeyCode::Enter, Modifiers::NONE);
+    assert!(state.wizard.active);
     Ok(())
 }
 
@@ -254,32 +254,46 @@ fn opentui_setup_wizard_renders_all_steps_with_intuitive_shortcuts_and_zero_alt(
     state.borrow_mut().wizard.active = true;
     let _ui = mount_mochi_ui(&app, Rc::clone(&state), Rc::new(RefCell::new(|_| {})));
 
-    for step in mochi::setup_wizard::WizardStep::ALL {
-        state.borrow_mut().wizard.step = step;
-        _ui.sync(&state.borrow());
-        let txt = app.render().text();
-        assert!(txt.contains("MOCHI SETUP"), "missing wizard header on {step:?}");
-        for forbidden in ["Alt+", "alt+", "F2", "F3", "F4", "F5", "Ctrl+A", "Ctrl+P", "Ctrl+U", "Ctrl+E", "Ctrl+D"] {
-            assert!(!txt.contains(forbidden), "forbidden shortcut '{forbidden}' leaked into wizard {step:?}:\n{txt}");
+    let st_base = state.borrow().clone();
+    for (w, h) in [(80u16, 24u16), (120, 36), (180, 48)] {
+        let app_r = TestApp::with_options(w, h, AppOptions::default().with_theme(st_base.theme.to_opentui_theme()));
+        let ui_r = MochiUi::build(&app_r, &st_base.theme);
+        let mut st_r = st_base.clone();
+        st_r.wizard.active = true;
+        for step in mochi::setup_wizard::WizardStep::ALL {
+            st_r.wizard.step = step;
+            ui_r.sync(&st_r);
+            let txt = app_r.render().text();
+            assert!(txt.contains("Done right, not just done.") && txt.contains("Providers") && txt.contains("Runtime"), "missing hero/stepper on {step:?} at {w}x{h}:\n{txt}");
+            assert!(!txt.contains("config.json"), "raw config path should not clutter wizard at {w}x{h}:\n{txt}");
+            for forbidden in ["Alt+", "alt+", "F2", "F3", "F4", "F5", "Ctrl+A", "Ctrl+P", "Ctrl+U", "Ctrl+E", "Ctrl+D", "p #1", "u Logout", "k Key", "Provider & Aut", "Install & Veri"] {
+                assert!(!txt.contains(forbidden), "forbidden/truncated text '{forbidden}' leaked into wizard {step:?} at {w}x{h}:\n{txt}");
+            }
         }
     }
 
-    // Interactive `k` focuses key Input, Esc returns to list; `/` on Models filters via real Input
+    // Interactive drill-down on Step 1: Enter on provider -> Configure menu -> Enter on EditKey -> Esc back
     state.borrow_mut().wizard.step = mochi::setup_wizard::WizardStep::ProviderKey;
+    state.borrow_mut().wizard.provider_cursor = 1; // OpenRouter
     _ui.sync(&state.borrow());
-    app.press("k");
-    assert!(state.borrow().wizard.editing_key);
+    app.press("enter");
+    assert_eq!(state.borrow().wizard.provider_view, mochi::setup_wizard::ProviderSubView::Configure);
+    if std::env::var("MOCHI_PRINT_WIZARD").is_ok() { eprintln!("=== WIZARD CONFIGURE ===\n{}", app.render().text()); }
+    app.press("enter");
+    assert!(state.borrow().wizard.is_editing_key());
+    if std::env::var("MOCHI_PRINT_WIZARD").is_ok() { eprintln!("=== WIZARD EDITKEY ===\n{}", app.render().text()); }
     app.press("escape");
-    assert!(!state.borrow().wizard.editing_key);
+    assert_eq!(state.borrow().wizard.provider_view, mochi::setup_wizard::ProviderSubView::Configure);
+    app.press("escape");
+    assert_eq!(state.borrow().wizard.provider_view, mochi::setup_wizard::ProviderSubView::List);
 
+    // Step 2 Models: immediate direct typing filters live (zero `/`), Esc clears
     state.borrow_mut().wizard.step = mochi::setup_wizard::WizardStep::Models;
     _ui.sync(&state.borrow());
-    app.press("/");
-    assert!(state.borrow().wizard.editing_search);
+    _ui.modals.wizard_panel.focus_active(&state.borrow().wizard);
     app.type_text("free");
     assert_eq!(state.borrow().wizard.model_search, "free");
     app.press("escape");
-    assert!(!state.borrow().wizard.editing_search);
     assert!(state.borrow().wizard.model_search.is_empty());
     Ok(())
 }
@@ -297,6 +311,147 @@ fn agent_prompts_enforce_pragmatic_asd_ste100_without_constraining_think() {
         assert!(p.contains("80% ASD-STE100"), "{name} missing 80% ASD-STE100 directive");
         assert!(p.contains("leave internal <think> reasoning unconstrained"), "{name} must not constrain <think>");
     }
+}
+
+#[test]
+#[ignore = "dumps full RGB cell buffers for visual PNG audit when MOCHI_DUMP_SCREENS_DIR is set"]
+fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
+    let out_dir = std::path::PathBuf::from(std::env::var("MOCHI_DUMP_SCREENS_DIR")?);
+    fs::create_dir_all(&out_dir)?;
+    let save_cap = |name: &str, cap: &opentui::testing::Capture| -> Result<()> {
+        let (w, h) = (cap.width, cap.height);
+        let mut rows = Vec::with_capacity(h as usize);
+        for y in 0..h {
+            let mut row = Vec::with_capacity(w as usize);
+            for x in 0..w {
+                if let Some(c) = cap.cell(x, y) {
+                    row.push(serde_json::json!({
+                        "ch": c.symbol, "fg": [c.fg.r, c.fg.g, c.fg.b], "bg": [c.bg.r, c.bg.g, c.bg.b], "b": c.attributes.contains(opentui::style::Attributes::BOLD)
+                    }));
+                }
+            }
+            rows.push(row);
+        }
+        fs::write(out_dir.join(format!("{name}.json")), serde_json::to_string(&serde_json::json!({"w": w, "h": h, "rows": rows}))?)?;
+        Ok(())
+    };
+
+    let dir = tempdir()?;
+    let cfg = MochiConfig::for_workspace(dir.path());
+    let mut settings = UserSettings::default();
+    settings.set_api_key_for("opencode", "oc_sk_8e13e176e1ec_aU_j".into());
+    settings.set_api_key_for("openrouter", "sk-or-v1-test123456df18".into());
+    settings.set_provider_enabled("opencode", true);
+    settings.set_provider_enabled("openrouter", true);
+    let cfg_path = dir.path().join("config.json");
+    settings.save_to(&cfg_path)?;
+
+    let mut st = AppState::from_config_with_data_dir(&cfg, &settings, cfg_path, dir.path().join("data"));
+    st.chat_history.push("User: Make a super clean habit tracker like Linear".into());
+    st.chat_history.push("Orch: Builders are already scaffolding the project. Let's align on your daily view.".into());
+    st.apply_update(UiUpdate::QuestionReady(ClarifyingQuestion {
+        question: "Which daily layout feels clearest to you?".into(),
+        options: vec!["Single-screen daily grid".into(), "Split list + weekly analytics".into()],
+        multi_select: false,
+        note_prompt: "Why does that layout feel better for you?".into(),
+        clone_prediction: Some("Single-screen grid".into()),
+    }));
+    let mut ledger = LivingLedger::new();
+    ledger.upsert(Requirement {
+        id: "linear-grid".into(), summary: "Single-screen crisp daily habit grid".into(),
+        rationale: "Zero Notion clutter".into(), context: "Main screen".into(),
+        stake: 9, status: RequirementStatus::Pass, probe_name: Some("layout_probe".into()),
+    });
+    ledger.upsert(Requirement {
+        id: "offline-sqlite".into(), summary: "Instant offline local SQLite persistence".into(),
+        rationale: "Zero latency".into(), context: "Storage".into(),
+        stake: 8, status: RequirementStatus::Pending, probe_name: Some("storage_probe".into()),
+    });
+    st.ledger = ledger;
+    st.executor_feed.push("✓ layout_probe compiled & passed (2/2 requests cached)".into());
+    st.executor_feed.push("▸ storage_probe hardening round 2 (Exploiter probing edge cases)".into());
+    st.loss_history = vec![1.8, 1.4, 1.1, 0.82, 0.61, 0.44, 0.39];
+
+    let app = TestApp::with_options(132, 38, AppOptions::default().with_theme(st.theme.to_opentui_theme()));
+    let ui = MochiUi::build(&app, &st.theme);
+
+    // 1. Setup Wizard screens (with OAuth env flag on so we see all 3 auth methods!)
+    unsafe { std::env::set_var(mochi::auth::OPENCODE_OAUTH_ENV, "1"); }
+    st.wizard.active = true;
+    for (fname, step) in [
+        ("01_wizard_providers", mochi::setup_wizard::WizardStep::ProviderKey),
+        ("04_wizard_models", mochi::setup_wizard::WizardStep::Models),
+        ("05_wizard_clone", mochi::setup_wizard::WizardStep::CloneTune),
+        ("06_wizard_runtime", mochi::setup_wizard::WizardStep::Install),
+        ("07_wizard_summary", mochi::setup_wizard::WizardStep::Summary),
+    ] {
+        st.wizard.step = step;
+        st.wizard.provider_view = mochi::setup_wizard::ProviderSubView::List;
+        ui.sync(&st);
+        save_cap(fname, &app.render())?;
+    }
+    st.wizard.step = mochi::setup_wizard::WizardStep::ProviderKey;
+    st.wizard.open_provider_config("opencode");
+    ui.sync(&st);
+    save_cap("02_wizard_configure", &app.render())?;
+    st.wizard.provider_view = mochi::setup_wizard::ProviderSubView::EditKey;
+    ui.sync(&st);
+    save_cap("03_wizard_editkey", &app.render())?;
+
+    // 2. Main TUI views + Command Palette + Error Toast
+    st.wizard.active = false;
+    for (fname, view) in [
+        ("08_tui_chat", ActiveView::Chat),
+        ("09_tui_probes", ActiveView::Probes),
+        ("10_tui_clone", ActiveView::Clone),
+        ("11_tui_settings", ActiveView::Settings),
+    ] {
+        st.view = view;
+        st.settings_section = 0;
+        ui.sync(&st);
+        save_cap(fname, &app.render())?;
+    }
+    st.view = ActiveView::Chat;
+    st.palette_open = true;
+    ui.sync(&st);
+    save_cap("12_tui_palette", &app.render())?;
+    st.palette_open = false;
+    st.apply_update(UiUpdate::WorkerError(r#"OpenRouter failed (HTTP 429: {"error":{"message":"Rate limited"}})"#.into()));
+    ui.sync(&st);
+    save_cap("13_tui_toast", &app.render())?;
+
+    // 3. Responsive Compact 80x24 + Ultra-Wide 180x48 verification captures
+    let app_sm = TestApp::with_options(80, 24, AppOptions::default().with_theme(st.theme.to_opentui_theme()));
+    let ui_sm = MochiUi::build(&app_sm, &st.theme);
+    st.active_error = None;
+    st.wizard.active = true;
+    st.wizard.step = mochi::setup_wizard::WizardStep::ProviderKey;
+    st.wizard.provider_view = mochi::setup_wizard::ProviderSubView::List;
+    ui_sm.sync(&st);
+    save_cap("14_compact80x24_wizard_providers", &app_sm.render())?;
+    st.wizard.step = mochi::setup_wizard::WizardStep::Models;
+    ui_sm.sync(&st);
+    save_cap("15_compact80x24_wizard_models", &app_sm.render())?;
+    st.wizard.active = false;
+    st.pending_question = None;
+    st.view = ActiveView::Chat;
+    ui_sm.sync(&st);
+    save_cap("16_compact80x24_chat", &app_sm.render())?;
+    st.view = ActiveView::Clone;
+    ui_sm.sync(&st);
+    save_cap("17_compact80x24_clone", &app_sm.render())?;
+
+    let app_wide = TestApp::with_options(180, 48, AppOptions::default().with_theme(st.theme.to_opentui_theme()));
+    let ui_wide = MochiUi::build(&app_wide, &st.theme);
+    st.wizard.active = true;
+    st.wizard.step = mochi::setup_wizard::WizardStep::ProviderKey;
+    ui_wide.sync(&st);
+    save_cap("18_wide180x48_wizard", &app_wide.render())?;
+    st.wizard.active = false;
+    st.view = ActiveView::Clone;
+    ui_wide.sync(&st);
+    save_cap("19_wide180x48_clone", &app_wide.render())?;
+    Ok(())
 }
 
 #[tokio::test]
