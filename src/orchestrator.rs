@@ -1,20 +1,15 @@
-use crate::clone::CloneBackend;
-use crate::clone_data::{format_question_with_options, record_qa_turn_with_media};
-use crate::config::{MochiConfig, UserSettings, load_persona, validate_model_id};
-use crate::embedder::Embedder;
-use crate::ext_router::AgentRole;
-use crate::ext_runtime::AgentExtensions;
-use crate::llm::{LlmClient, ModelResponse, ResponseItem, ResponseRequest, ToolChoice};
-use crate::media::{ingest_image_ref, resolve_media_to_base64};
-use crate::prompts::{extract_json_value, orchestrator_system_prompt, strip_think_tags};
-use crate::rag::RagStore;
-use crate::research::{FACT_TOOL_PREFIX, ProjectFactAgent};
-use crate::tools::orchestrator_tools;
+use crate::{
+    clone::CloneBackend, clone_data::{format_question_with_options, record_qa_turn_with_media},
+    config::{MochiConfig, UserSettings, load_persona, validate_model_id}, embedder::Embedder,
+    ext_router::AgentRole, ext_runtime::AgentExtensions,
+    llm::{LlmClient, ModelResponse, ResponseItem, ResponseRequest, ToolChoice},
+    media::{ingest_image_ref, resolve_media_to_base64},
+    prompts::{extract_json_value, orchestrator_system_prompt, strip_think_tags},
+    rag::RagStore, research::{FACT_TOOL_PREFIX, ProjectFactAgent}, tools::orchestrator_tools,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::Path;
-use std::sync::Arc;
+use std::{fs, path::Path, sync::Arc};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClarifyingQuestion {
@@ -54,6 +49,7 @@ struct AskQuestionArgs {
 fn default_note_prompt() -> String { "Why does that feel better to you? (optional reasoning for <think>)".into() }
 pub const CLONE_TOOL_PREFIX: &str = "[AskQuestion#";
 pub const USER_ANSWER_PREFIX: &str = "[AskQuestion -> User answer]: ";
+pub const ACK_ONLY_INSTRUCTION: &str = "[System: Only acknowledge this user request briefly (1-2 sentences); the system already sent it directly to SpecifierOrchestrator.]";
 
 pub struct Orchestrator {
     config: MochiConfig, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>,
@@ -64,34 +60,48 @@ pub struct Orchestrator {
 impl Orchestrator {
     pub fn new(config: MochiConfig, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>) -> Self {
         let persona = load_persona(&config.persona_path);
-        if config.conversation_id.is_some() {
-            for d in [config.project_scratchpad_dir(), config.conv_scratchpad_dir(), config.conv_assets_dir()] { let _ = fs::create_dir_all(d); }
-        }
+        if config.conversation_id.is_some() { for d in [config.project_scratchpad_dir(), config.conv_scratchpad_dir(), config.conv_assets_dir()] { let _ = fs::create_dir_all(d); } }
         let history = load_history_file(&config.orchestrator_transcript_path());
-        let turns_summarized = history.iter()
-            .filter(|m| matches!(m, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(USER_ANSWER_PREFIX)))
-            .count();
+        let turns_summarized = history.iter().filter(|m| matches!(m, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(USER_ANSWER_PREFIX))).count();
         let mut ask_call_index = history.iter().filter(|m| matches!(m, ResponseItem::FunctionCall { name, .. } if name == "ask_question")).count();
         if !ask_call_index.is_multiple_of(2) { ask_call_index += 1; }
-        let pending_call_id = history.last().and_then(|m| match m {
-            ResponseItem::FunctionCall { call_id, name, .. } if name == "ask_question" => Some(call_id.clone()),
-            _ => None,
-        });
+        let pending_call_id = history.last().and_then(|m| match m { ResponseItem::FunctionCall { call_id, name, .. } if name == "ask_question" => Some(call_id.clone()), _ => None });
         Self { config, llm, clone, persona, history, turns_summarized, ask_call_index, pending_call_id, fact_agent: None }
     }
-
     pub fn history(&self) -> &[ResponseItem] { &self.history }
     pub fn ask_call_index(&self) -> usize { self.ask_call_index }
-
     fn session_id(&self) -> String { self.config.session_id("orchestrator", "main") }
-
     pub fn save_history(&self) -> Result<()> {
         let path = self.config.orchestrator_transcript_path();
         if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
         let mut buf = String::new();
         for item in &self.history { buf.push_str(&serde_json::to_string(item)?); buf.push('\n'); }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, buf)?; fs::rename(&tmp, &path)?; Ok(())
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id())); fs::write(&tmp, buf)?; fs::rename(&tmp, &path)?; Ok(())
+    }
+
+    /// Form 2 (User Request / Addition, including Turn #0): records the user's request with a short
+    /// automatic acknowledge-only instruction so Orchestrator acknowledges receipt (without calling
+    /// `ask_question` on this turn) while keeping it in history to ask proactive questions anytime.
+    pub async fn acknowledge_user_request(&mut self, user_message: &str) -> Result<String> {
+        validate_model_id(&self.config.orchestrator_model)?;
+        if let Some(cid) = self.pending_call_id.take() {
+            self.history.push(ResponseItem::function_call_output(cid, "[User sent a new request instead of answering]"));
+        }
+        self.history.push(ResponseItem::user(format!("{user_message}\n\n{ACK_ONLY_INSTRUCTION}")));
+        let model_ctx = self.llm.model_context_window(&self.config.orchestrator_model).await;
+        let budget = self.config.effective_context_budget(model_ctx);
+        let ext = AgentExtensions::load_for_config(&self.config, AgentRole::Orchestrator);
+        let (instructions, tools) = ext.augment(orchestrator_system_prompt(&self.persona), orchestrator_tools()).await;
+        let (input, sid) = (self.build_input_window(&instructions, budget), self.session_id());
+        let resp = self.llm.respond(
+            ResponseRequest::new(&self.config.orchestrator_model, &input)
+                .with_instructions(&instructions).with_tools(&tools, ToolChoice::None).with_session_id(&sid),
+        ).await?;
+        let text = strip_think_tags(&resp.output_text());
+        let ack = if text.trim().is_empty() { "Acknowledged — forwarded to SpecifierOrchestrator.".to_string() } else { text.trim().to_string() };
+        self.history.push(ResponseItem::assistant(&ack));
+        let _ = self.save_history();
+        Ok(ack)
     }
 
     pub async fn draft_personalized_question(&mut self, user_message: &str) -> Result<ClarifyingQuestion> {
@@ -117,21 +127,15 @@ impl Orchestrator {
         for round in 0..5usize {
             let input = self.build_input_window(&instructions, budget);
             let choice = if round == 4 { ToolChoice::Named("ask_question".into()) } else { ToolChoice::Required };
-            let resp = self.llm.respond(
-                ResponseRequest::new(&self.config.orchestrator_model, &input).with_instructions(&instructions)
-                    .with_tools(&tools, choice).with_session_id(&sid),
-            ).await?;
-            let side_calls: Vec<(String, String, String)> = resp.function_calls().into_iter()
-                .filter(|(_, n, _)| *n == "ask_project_fact" || *n == "read_skill")
-                .map(|(id, n, a)| (id.to_string(), n.to_string(), a.to_string())).collect();
+            let resp = self.llm.respond(ResponseRequest::new(&self.config.orchestrator_model, &input).with_instructions(&instructions).with_tools(&tools, choice).with_session_id(&sid)).await?;
+            let side_calls: Vec<(String, String, String)> = resp.function_calls().into_iter().filter(|(_, n, _)| *n == "ask_project_fact" || *n == "read_skill").map(|(id, n, a)| (id.to_string(), n.to_string(), a.to_string())).collect();
             if !side_calls.is_empty() && round < 4 {
                 self.history.extend(resp.output.iter().filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })).cloned());
                 for (cid, name, raw_args) in side_calls {
                     let out = if let Some(ext_out) = ext.try_handle_call(&name, &raw_args).await { ext_out } else {
                         let q = extract_json_value(&raw_args).ok().and_then(|v| v.get("question").and_then(|s| s.as_str()).map(str::to_string)).unwrap_or(raw_args);
-                        if !seen_facts.insert(q.trim().to_ascii_lowercase()) {
-                            format!("{FACT_TOOL_PREFIX}Already answered above. Call `ask_question` now to reply to the user.")
-                        } else {
+                        if !seen_facts.insert(q.trim().to_ascii_lowercase()) { format!("{FACT_TOOL_PREFIX}Already answered above. Call `ask_question` now to reply to the user.") }
+                        else {
                             let agent = self.fact_agent.get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
                             format!("{FACT_TOOL_PREFIX}{}\n(Answer received — weave this in plain language into `ask_question` now unless a different follow-up is genuinely needed.)", agent.ask(&q).await.unwrap_or_else(|e| format!("Fact check unavailable: {e}")))
                         }
@@ -140,8 +144,7 @@ impl Orchestrator {
                 }
                 continue;
             }
-            draft_resp = Some(resp);
-            break;
+            draft_resp = Some(resp); break;
         }
         let draft_resp = draft_resp.expect("orchestrator loop always yields a draft response");
         let (call_id1, parsed_draft, out_items1) = decode_ask_response(&draft_resp, even_idx);
@@ -160,16 +163,9 @@ impl Orchestrator {
             self.ask_call_index += 1;
             let odd_idx = self.ask_call_index;
             let input2 = self.build_input_window(&instructions, budget);
-            let refined = match self.llm.respond(
-                ResponseRequest::new(&self.config.orchestrator_model, &input2).with_instructions(&instructions)
-                    .with_tools(&tools, ToolChoice::Named("ask_question".into())).with_session_id(&sid),
-            ).await {
+            let refined = match self.llm.respond(ResponseRequest::new(&self.config.orchestrator_model, &input2).with_instructions(&instructions).with_tools(&tools, ToolChoice::Named("ask_question".into())).with_session_id(&sid)).await {
                 Ok(r2) => { let (cid2, args2, out2) = decode_ask_response(&r2, odd_idx); self.history.extend(out2); self.pending_call_id = Some(cid2); args2 }
-                Err(_) => {
-                    let fid = format!("ask_{odd_idx}");
-                    self.history.push(ResponseItem::function_call(&fid, "ask_question", serde_json::to_string(&parsed_draft).unwrap_or_default()));
-                    self.pending_call_id = Some(fid); parsed_draft
-                }
+                Err(_) => { let fid = format!("ask_{odd_idx}"); self.history.push(ResponseItem::function_call(&fid, "ask_question", serde_json::to_string(&parsed_draft).unwrap_or_default())); self.pending_call_id = Some(fid); parsed_draft }
             };
             self.ask_call_index += 1;
             refined

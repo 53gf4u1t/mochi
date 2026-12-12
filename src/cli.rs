@@ -200,11 +200,11 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
         Ok(v) => v,
         Err(e) => { if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cfg.executor_model.clone(), 0, 0, 0, 0, &counter.snapshot(), counter.traces(), started, spec_ms, 0, &cfg.conversation_dir).write_json(p); } return Err(e); }
     };
-    let (active_hub, probes_only): (Option<Arc<ProbeHub>>, Vec<_>) = (spec_sess.lock().await.take_probe_hub(), loaded.iter().map(|(_, s)| s.clone()).collect());
-    let probes_total = probes_only.len();
-    let judge = build_subjective_judge(cfg, settings, Arc::clone(&llm));
-    let exec_t0 = std::time::Instant::now();
-    let (outcome_s, turns, self_prunes, probes_passed) = if (parallel || loaded.len() > 1) && is_git_workspace(&cfg.workspace_dir) {
+    let (active_hub, fast_done, probes_only): (Option<Arc<ProbeHub>>, Option<String>, Vec<_>) = {
+        let mut g = spec_sess.lock().await; (g.take_probe_hub(), g.take_fast_path_summary(), loaded.iter().map(|(_, s)| s.clone()).collect())
+    };
+    let (probes_total, judge, exec_t0) = (probes_only.len(), build_subjective_judge(cfg, settings, Arc::clone(&llm)), std::time::Instant::now());
+    let (outcome_s, turns, self_prunes, probes_passed) = if let Some(msg) = fast_done { println!("{msg}"); ("done".into(), 1, 0, probes_total) } else if (parallel || loaded.len() > 1) && is_git_workspace(&cfg.workspace_dir) {
         let (mut tot_t, mut tot_p, mut passed, mut wt_cfg) = (0usize, 0usize, 0usize, cfg.clone());
         if !specs_in.is_empty() { wt_cfg.max_hardening_rounds = 0; }
         for r in run_probes_in_parallel_worktrees_with_hub(&wt_cfg, Arc::clone(&llm), loaded, judge, specifier, task, 4, Some(Arc::clone(&approver)), active_hub).await? {

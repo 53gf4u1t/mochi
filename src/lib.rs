@@ -18,6 +18,7 @@ pub mod exploit_sandbox;
 pub mod ext_cli;
 pub mod ext_router;
 pub mod ext_runtime;
+pub mod fast_path;
 pub mod freehand;
 pub mod http_retry;
 pub mod ledger;

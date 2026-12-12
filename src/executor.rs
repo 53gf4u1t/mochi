@@ -206,11 +206,11 @@ impl<'a> ExecutorLoop<'a> {
 
     async fn execute_probes_turn(&self, runner: &ProbeRunner, cb: &mut CircuitBreaker, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> Result<(String, bool, Option<JudgeEscalation>)> {
         let reports: Vec<ProbeReport> = runner.run_many(&self.probes, self.evaluator.clone(), MAX_BATCH_CONCURRENCY).await?;
+        let _ = crate::ledger::LivingLedger::record_reports_to_file(&self.config.ledger_path(), &self.config.probes_dir(), &reports);
         let (mut all_text, mut tripped, mut judge_esc, mut all_ok) = (String::new(), Vec::new(), None, !reports.is_empty());
         for report in reports {
             let passed = report.all_passed(); all_ok &= passed;
-            on_event(ExecutorEvent::ProbeFinished { probe_name: report.probe_name.clone(), passed, cache_hits: report.cache_hits });
-            all_text.push_str(&report.format_summary());
+            on_event(ExecutorEvent::ProbeFinished { probe_name: report.probe_name.clone(), passed, cache_hits: report.cache_hits }); all_text.push_str(&report.format_summary());
             for o in &report.outcomes {
                 if o.escalated {
                     if judge_esc.is_none() {

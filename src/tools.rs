@@ -34,7 +34,7 @@ pub fn orchestrator_tools() -> Vec<ToolDefinition> {
     ]
 }
 
-fn bash_tool() -> ToolDefinition {
+pub(crate) fn bash_tool() -> ToolDefinition {
     ToolDefinition::function(
         "bash",
         "Execute a sandboxed bash command inside the workspace with a self-chosen timeout in seconds. You may invoke multiple `bash` calls in one turn to run independent commands in parallel (up to 4 concurrent).",
@@ -118,6 +118,7 @@ pub fn specifier_orchestrator_tools() -> Vec<ToolDefinition> {
             }),
         ),
     ];
+    t.extend(crate::fast_path::direct_executor_tools());
     t.extend(parent_web_research_tools());
     t
 }

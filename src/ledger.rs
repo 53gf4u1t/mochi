@@ -1,8 +1,9 @@
 pub use crate::probe::HIGH_STAKE_THRESHOLD;
+use crate::probe::ProbeReport;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,9 +36,17 @@ impl Requirement {
     pub fn is_high_stake(&self) -> bool { self.stake >= HIGH_STAKE_THRESHOLD }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequestSnapshot { pub passed: bool, pub summary: String }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProbeRunSnapshot { pub passed: bool, #[serde(default)] pub requests: BTreeMap<String, RequestSnapshot> }
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LivingLedger {
     pub requirements: Vec<Requirement>,
+    #[serde(default)]
+    pub probe_results: BTreeMap<String, ProbeRunSnapshot>,
 }
 
 impl LivingLedger {
@@ -52,6 +61,27 @@ impl LivingLedger {
         for req in &mut self.requirements {
             if req.probe_name.as_deref() == Some(probe_name) { req.status = status; }
         }
+    }
+
+    pub fn record_probe_report(&mut self, report: &ProbeReport) {
+        let escalated = report.outcomes.iter().any(|o| o.escalated);
+        let status = if escalated { RequirementStatus::Escalated } else if report.all_passed() { RequirementStatus::Pass } else { RequirementStatus::Fail };
+        self.set_probe_status(&report.probe_name, status);
+        let requests = report.outcomes.iter().map(|o| (o.request_id.clone(), RequestSnapshot { passed: o.passed && !o.escalated, summary: o.summary.chars().take(240).collect() })).collect();
+        self.probe_results.insert(report.probe_name.clone(), ProbeRunSnapshot { passed: report.all_passed() && !escalated, requests });
+    }
+
+    pub fn record_reports_to_file(ledger_path: &Path, probes_dir: &Path, reports: &[ProbeReport]) -> Result<()> {
+        if reports.is_empty() { return Ok(()); }
+        if let Some(parent) = ledger_path.parent() { fs::create_dir_all(parent)?; }
+        let lock_file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(ledger_path.with_extension("lock"))?;
+        lock_file.lock()?;
+        let prev = Self::load(ledger_path).unwrap_or_default();
+        let (mut ledger, _) = Self::reconcile_from_probes_dir(probes_dir, &prev).unwrap_or((prev, Vec::new()));
+        for r in reports { ledger.record_probe_report(r); }
+        let res = ledger.save(ledger_path);
+        let _ = lock_file.unlock();
+        res
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -84,9 +114,11 @@ impl LivingLedger {
 
         let mut entries: Vec<_> = fs::read_dir(probes_dir)?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
         entries.sort();
+        let mut active_probes: HashSet<String> = HashSet::new();
         for path in entries {
             if path.extension().and_then(|e| e.to_str()) != Some("rs") { continue; }
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
+            active_probes.insert(stem.to_string());
             let file_label = path.file_name().and_then(|s| s.to_str()).unwrap_or(stem);
             let src = fs::read_to_string(&path).with_context(|| format!("read probe {}", path.display()))?;
             let (parsed, file_errs) = parse_probe_metadata_comments(&src, stem);
@@ -100,6 +132,9 @@ impl LivingLedger {
                 next.upsert(req);
             }
         }
+        for (name, snap) in &existing.probe_results {
+            if active_probes.contains(name) { next.probe_results.insert(name.clone(), snap.clone()); }
+        }
         Ok((next, errors))
     }
 }
@@ -110,29 +145,24 @@ pub fn probe_header_stake(src: &str) -> Option<u8> {
     reqs.into_iter().map(|r| r.stake).max()
 }
 
-/// Formats existing Probes and their validated metadata for Specifier's per-turn inventory.
-pub fn format_probe_inventory(probes_dir: &Path) -> String {
-    let Ok((ledger, _)) = LivingLedger::reconcile_from_probes_dir(probes_dir, &LivingLedger::new()) else { return "[Existing Probes: none]".into(); };
+/// Formats existing Probes and their validated metadata + latest status for Specifier's per-turn inventory.
+pub fn format_probe_inventory(probes_dir: &Path) -> String { format_probe_inventory_with_ledger(probes_dir, None) }
+
+pub fn format_probe_inventory_with_ledger(probes_dir: &Path, ledger_path: Option<&Path>) -> String {
+    let prev = ledger_path.and_then(|p| LivingLedger::load(p).ok()).unwrap_or_default();
+    let Ok((ledger, _)) = LivingLedger::reconcile_from_probes_dir(probes_dir, &prev) else { return "[Existing Probes: none]".into(); };
     if ledger.requirements.is_empty() { return "[Existing Probes: none]".into(); }
     let mut lines = vec!["[Existing Probes]".to_string()];
     for r in &ledger.requirements {
-        lines.push(format!("- probes/{}.rs | @id: {} (stake={}) | {} [{}]",
-            r.probe_name.as_deref().unwrap_or("probe"), r.id, r.stake,
+        lines.push(format!("- [{}] probes/{}.rs | @id: {} (stake={}) | {} [{}]",
+            r.status.badge(), r.probe_name.as_deref().unwrap_or("probe"), r.id, r.stake,
             r.summary.chars().take(90).collect::<String>(), r.context.chars().take(60).collect::<String>()));
     }
     lines.join("\n")
 }
 
 #[derive(Default)]
-struct DraftBlock {
-    start_line: usize,
-    id: Option<String>,
-    summary: Option<String>,
-    rationale: Option<String>,
-    context: Option<String>,
-    stake_raw: Option<String>,
-    seen_keys: HashSet<String>,
-}
+struct DraftBlock { start_line: usize, id: Option<String>, summary: Option<String>, rationale: Option<String>, context: Option<String>, stake_raw: Option<String>, seen_keys: HashSet<String> }
 
 /// Strictly parses & validates `//! @id / @summary / @rationale / @context / @stake (1..=10)` headers.
 pub fn parse_probe_metadata_comments(source: &str, probe_name: &str) -> (Vec<Requirement>, Vec<String>) {
@@ -170,19 +200,10 @@ pub fn parse_probe_metadata_comments(source: &str, probe_name: &str) -> (Vec<Req
             errors.push(format!("probe '{probe_name}.rs' line {line_no}: duplicate '@{key}' in same block"));
             continue;
         }
-        match key.as_str() {
-            "summary" => slot.summary = Some(val.to_string()),
-            "rationale" => slot.rationale = Some(val.to_string()),
-            "context" => slot.context = Some(val.to_string()),
-            "stake" => slot.stake_raw = Some(val.to_string()),
-            _ => {}
-        }
+        match key.as_str() { "summary" => slot.summary = Some(val.into()), "rationale" => slot.rationale = Some(val.into()), "context" => slot.context = Some(val.into()), "stake" => slot.stake_raw = Some(val.into()), _ => {} }
     }
     if let Some(last) = current { blocks.push(last); }
-    if blocks.is_empty() {
-        errors.push(format!("probe '{probe_name}.rs': missing required //! metadata header (@id, @summary, @rationale, @context, @stake 1-10)"));
-        return (Vec::new(), errors);
-    }
+    if blocks.is_empty() { errors.push(format!("probe '{probe_name}.rs': missing required //! metadata header (@id, @summary, @rationale, @context, @stake 1-10)")); return (Vec::new(), errors); }
 
     let mut reqs = Vec::new();
     for b in blocks {
@@ -203,16 +224,12 @@ pub fn parse_probe_metadata_comments(source: &str, probe_name: &str) -> (Vec<Req
             },
             None => { errors.push(format!("probe '{probe_name}.rs' ({label}): missing required '@stake' (integer 1..=10)")); block_ok = false; 0 }
         };
-        if block_ok {
-            reqs.push(Requirement { id, summary, rationale, context, stake, status: RequirementStatus::Pending, probe_name: Some(probe_name.into()) });
-        }
+        if block_ok { reqs.push(Requirement { id, summary, rationale, context, stake, status: RequirementStatus::Pending, probe_name: Some(probe_name.into()) }); }
     }
     (reqs, errors)
 }
 
-fn valid_id(s: &str) -> bool {
-    (2..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
+fn valid_id(s: &str) -> bool { (2..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') }
 
 #[allow(clippy::too_many_arguments)]
 fn check_text(val: &Option<String>, key: &str, min: usize, max: usize, probe: &str, label: &str, errors: &mut Vec<String>, ok: &mut bool) -> String {

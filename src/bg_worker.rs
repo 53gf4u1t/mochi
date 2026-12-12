@@ -177,6 +177,7 @@ pub fn spawn_continuous_specifier_worker(
 
             let mut ledger = LivingLedger::load(config.ledger_path()).unwrap_or_default();
             let _ = ui_tx.send(UiUpdate::LedgerUpdated(ledger.clone()));
+            if let Some(msg) = sess_arc.lock().await.take_fast_path_summary() { let _ = ui_tx.send(UiUpdate::ExecFinished(msg)); continue; }
             if loaded.is_empty() { continue; }
             let probes: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
             let _ = ui_tx.send(UiUpdate::ProbesGenerated(probes.clone()));

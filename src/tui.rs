@@ -153,13 +153,20 @@ fn spawn_ui_command(
         let conv_id = config.conversation_id.clone().unwrap_or_else(|| "tui".into());
         match cmd {
             UiCommand::SendUserMessage { text } => {
+                // Form 2 (new user request / addition, including Turn #0): send directly to SpecifierOrchestrator,
+                // tell Orchestrator to only acknowledge, then let Orchestrator proactively ask follow-up questions.
+                let mut orch = Orchestrator::new(config.clone(), llm, clone_opt);
+                let is_first = orch.history().is_empty();
                 if let Some(btx) = bg_spec_tx {
-                    let turn0 = format!("User Request (Turn #0):\n{text}");
-                    let _ = tx.send(UiUpdate::TurnForwarded(turn0.clone()));
-                    let _ = btx.send(BgMsg::SpecifierTurn { config: config.clone(), turn_summary: turn0 });
+                    let msg = if is_first { format!("User Request (Turn #0):\n{text}") } else { format!("User Request Addition:\n{text}") };
+                    let _ = tx.send(UiUpdate::TurnForwarded(msg.clone()));
+                    let _ = btx.send(BgMsg::SpecifierTurn { config: config.clone(), turn_summary: msg });
                 }
-                let mut orch = Orchestrator::new(config, llm, clone_opt);
-                match orch.draft_personalized_question(&text).await {
+                match orch.acknowledge_user_request(&text).await {
+                    Ok(ack) => { let _ = tx.send(UiUpdate::ChatLine(format!("Orchestrator: {ack}"))); }
+                    Err(e) => { let _ = tx.send(UiUpdate::WorkerError(e.to_string())); return; }
+                }
+                match orch.draft_next_question().await {
                     Ok(q) => { let _ = tx.send(UiUpdate::QuestionReady(q)); }
                     Err(e) => { let _ = tx.send(UiUpdate::WorkerError(e.to_string())); }
                 }

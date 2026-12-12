@@ -1,27 +1,17 @@
-use crate::bg_worker::{RagRecord, build_subjective_judge, index_rag_realtime, resolve_user_escalation};
-use crate::clone::{CloneBackend, OptiqCloneClient};
-use crate::clone_data::dataset_breakdown;
-use crate::config::{MochiConfig, UserSettings};
-use crate::executor::{ExecutorLoop, ExecutorOutcome};
-use crate::probe_hub::ProbeHub;
-use crate::ledger::{LivingLedger, RequirementStatus};
-use crate::llm::{LlmClient, OpenRouterClient};
-use crate::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
-use crate::probe::ProbeSpec;
-use crate::rust_probe::load_rust_probe;
-use crate::sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover};
-use crate::session::SessionStore;
-use crate::specifier::{Specifier, SpecifierSession};
-use crate::theme::ThemePalette;
-use crate::tui_state::PendingEscalation;
-use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_hub};
+use crate::{
+    bg_worker::{RagRecord, build_subjective_judge, index_rag_realtime, resolve_user_escalation},
+    clone::{CloneBackend, OptiqCloneClient}, clone_data::dataset_breakdown,
+    config::{MochiConfig, UserSettings}, executor::{ExecutorLoop, ExecutorOutcome},
+    ledger::{LivingLedger, RequirementStatus}, llm::{LlmClient, OpenRouterClient},
+    orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer}, probe::ProbeSpec, probe_hub::ProbeHub,
+    rust_probe::load_rust_probe, sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover},
+    session::SessionStore, specifier::{Specifier, SpecifierSession}, theme::ThemePalette,
+    tui_state::PendingEscalation, worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_hub},
+};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::{self, IsTerminal};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::{fs, io::{self, IsTerminal}, path::PathBuf, sync::{Arc, Mutex}};
 
 type LiveClients = (Arc<dyn LlmClient>, Option<Arc<dyn CloneBackend>>);
 
@@ -54,6 +44,7 @@ impl PendingCliState {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatefulTurnReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub acknowledgement: Option<String>,
     pub question: Option<ClarifyingQuestion>, pub spec_summary: Option<String>, pub escalation: Option<SavedEscalation>,
 }
 
@@ -73,17 +64,20 @@ pub fn run_theme_cmd(action: Option<ThemeCommands>) -> Result<()> {
 
 pub async fn stateful_ask(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>, message: &str, wait: bool) -> Result<StatefulTurnReport> {
     let mut orch = Orchestrator::new(cfg.clone(), Arc::clone(&llm), clone);
-    let q = orch.draft_personalized_question(message).await?;
+    let is_first = orch.history().is_empty();
+    let ack = orch.acknowledge_user_request(message).await?;
+    let q = orch.draft_next_question().await?;
     let mut state = PendingCliState::load(cfg);
     state.pending_question = Some(q.clone());
-    state.pending_specifier_turns.push(format!("User Request (Turn #0):\n{message}"));
+    let spec_msg = if is_first { format!("User Request (Turn #0):\n{message}") } else { format!("User Request Addition:\n{message}") };
+    state.pending_specifier_turns.push(spec_msg);
     let spec_summary = if wait {
         let batch = std::mem::take(&mut state.pending_specifier_turns).join("\n\n---\n\n");
         let (sum, esc) = run_specifier_turn_and_executors(cfg, settings, Arc::clone(&llm), &batch).await?;
         state.pending_escalation = esc; Some(sum)
     } else { None };
     state.save(cfg)?;
-    Ok(StatefulTurnReport { question: Some(q), spec_summary, escalation: state.pending_escalation })
+    Ok(StatefulTurnReport { acknowledgement: Some(ack), question: Some(q), spec_summary, escalation: state.pending_escalation })
 }
 
 pub async fn stateful_answer(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>, choice_or_text: &str, note: Option<String>, wait: bool) -> Result<StatefulTurnReport> {
@@ -105,7 +99,7 @@ pub async fn stateful_answer(cfg: &MochiConfig, settings: &UserSettings, llm: Ar
     let next_q = orch.draft_next_question().await?;
     state.pending_question = Some(next_q.clone());
     state.save(cfg)?;
-    Ok(StatefulTurnReport { question: Some(next_q), spec_summary, escalation: state.pending_escalation })
+    Ok(StatefulTurnReport { acknowledgement: None, question: Some(next_q), spec_summary, escalation: state.pending_escalation })
 }
 
 pub async fn stateful_resolve(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, resolution: &str, note: Option<String>, wait: bool) -> Result<String> {
@@ -193,6 +187,7 @@ fn parse_user_answer(pending: &ClarifyingQuestion, raw: &str, note: Option<Strin
 
 fn print_turn_report(rep: &StatefulTurnReport, json_out: bool) -> Result<()> {
     if json_out { println!("{}", serde_json::to_string_pretty(rep)?); return Ok(()); }
+    if let Some(a) = &rep.acknowledgement { println!("Orchestrator: {a}"); }
     if let Some(s) = &rep.spec_summary { println!("{s}"); }
     if let Some(e) = &rep.escalation { println!("\n[ESCALATION {}/{}] {}\n  Resolve: mochi resolve \"<verdict>\" --note \"<why>\"", e.probe_name, e.request_id, e.question); }
     if let Some(q) = &rep.question { print_question(q); }
@@ -209,6 +204,7 @@ fn print_question(q: &ClarifyingQuestion) {
 async fn run_specifier_turn_and_executors(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, turn_msg: &str) -> Result<(String, Option<SavedEscalation>)> {
     let sess = Arc::new(tokio::sync::Mutex::new(SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(default_approver(cfg))));
     let (_, specs) = sess.lock().await.ingest_orchestrator_turn(turn_msg, &mut |_| {}).await?;
+    if let Some(msg) = sess.lock().await.take_fast_path_summary() { return Ok((msg, None)); }
     let hub = sess.lock().await.take_probe_hub();
     if specs.is_empty() { return Ok(("SpecifierOrchestrator processed turn (no compiled probes yet).".into(), None)); }
     run_loaded_probes(cfg, settings, llm, specs, turn_msg, hub).await

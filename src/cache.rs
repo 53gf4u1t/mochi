@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const CACHE_DOMAIN: &[u8] = b"mochi-spec-cache-v2";
+const CACHE_DOMAIN: &[u8] = b"mochi-spec-cache";
 const IN_MEM_CAP: usize = 512;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

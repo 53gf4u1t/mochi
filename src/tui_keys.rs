@@ -142,6 +142,7 @@ impl AppState {
             KeyCode::Char('q') => self.quit_armed = true,
             KeyCode::Char('e') if self.pending_escalation.is_some() => self.esc_deferred = false,
             KeyCode::Char('i') | KeyCode::Enter if self.view == ActiveView::Chat => self.chat_focus = ChatFocus::Answer,
+            KeyCode::Char('x') if self.view == ActiveView::Chat && self.pending_question.is_some() => { self.pending_question = None; self.chat_focus = ChatFocus::Answer; }
             KeyCode::Tab if self.view == ActiveView::Probes => self.probes_focus_feed = !self.probes_focus_feed,
             KeyCode::Up | KeyCode::Char('k') if self.view == ActiveView::Probes => self.probe_cursor = self.probe_cursor.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') if self.view == ActiveView::Probes => self.probe_cursor = (self.probe_cursor + 1).min(self.ledger.requirements.len().saturating_sub(1)),
