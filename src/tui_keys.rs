@@ -148,6 +148,7 @@ impl AppState {
             KeyCode::Char('p') if self.view == ActiveView::Settings && self.settings_section == 0 => self.toggle_provider(),
             KeyCode::Char('o') if self.view == ActiveView::Settings && self.settings_section == 0 => self.toggle_provider_enabled("opencode"),
             KeyCode::Char('r') if self.view == ActiveView::Settings && self.settings_section == 0 => self.toggle_provider_enabled("openrouter"),
+            KeyCode::Char('u') if self.view == ActiveView::Settings && self.settings_section == 0 => self.unset_primary_credential(),
             KeyCode::Char('p') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_sub(1),
             KeyCode::Char('n') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_add(1),
             KeyCode::Char('t') if self.view == ActiveView::Settings && self.settings_section == 1 => self.cycle_turn_budget(),
@@ -203,6 +204,15 @@ impl AppState {
         let next = !self.settings.is_provider_enabled(p); self.settings.set_provider_enabled(p, next);
         let _ = self.settings.save_to(&self.config_path);
         self.status_whisper = format!("{} {}.", UserSettings::provider_label_for(p), if next { "enabled" } else { "disabled" });
+    }
+    fn unset_primary_credential(&mut self) {
+        let prov = self.settings.effective_primary_provider().to_string();
+        self.settings.clear_credential_for(&prov);
+        let env_left = self.settings.has_credential_for(&prov);
+        if !env_left { self.settings.set_provider_enabled(&prov, false); }
+        let _ = self.settings.save_to(&self.config_path);
+        self.wizard = crate::setup_wizard::SetupWizardState::from_settings(&self.settings, self.config_path.clone(), self.data_dir.clone(), false);
+        self.status_whisper = if env_left { format!("{} credential unset; still enabled via env key.", UserSettings::provider_label_for(&prov)) } else { format!("{} logged out and disabled. Run `mochi auth login` or open the Setup Wizard.", UserSettings::provider_label_for(&prov)) };
     }
     fn toggle_decider_kind(&mut self) { self.settings.decider_kind = if self.settings.decider_kind == DeciderKind::Decision { DeciderKind::Llm } else { DeciderKind::Decision }; let _ = self.settings.save_to(&self.config_path); self.status_whisper = format!("Judge Decider mode -> {:?}", self.settings.decider_kind); }
     fn cycle_turn_budget(&mut self) { let next = match self.settings.max_executor_turns { 512 => 0, 0 => 128, 128 => 256, _ => 512 }; self.settings.max_specifier_turns = next; self.settings.max_executor_turns = next; let _ = self.settings.save_to(&self.config_path); self.status_whisper = format!("Turn budget -> {}", if next == 0 { "Unlimited".into() } else { next.to_string() }); }

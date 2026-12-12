@@ -61,7 +61,7 @@ fn config_global_user_store_and_workspace_isolation() -> Result<()> {
     let s = UserSettings { openrouter_api_key: Some("sk-or-v1-secretkey9876".into()), ..UserSettings::default() };
     s.save_to(&cfg_path)?;
     let loaded = UserSettings::load_from(&cfg_path)?;
-    assert_eq!(loaded.resolve_api_key().as_deref(), Some("sk-or-v1-secretkey9876"));
+    assert_eq!(loaded.resolve_api_key_for("openrouter").as_deref(), Some("sk-or-v1-secretkey9876"));
     assert_eq!(mask_api_key("sk-or-v1-secretkey9876"), "sk-or-v1...9876");
 
     save_persona(&persona_path, "- Minimalist\n- Show trade-offs")?;

@@ -217,6 +217,7 @@ async fn three_tier_multi_agent_router_safety_and_mock_decider() -> Result<()> {
     let ux_subj = parse_skill_md(&ux_dir, "user")?.to_route_subject();
     let settings = UserSettings {
         openrouter_api_key: Some("sk-or-v1-mock".into()),
+        disabled_providers: vec![],
         decider_kind: DeciderKind::Decision,
         ..Default::default()
     };

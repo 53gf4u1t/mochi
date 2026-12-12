@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod auth;
 pub mod banner;
 pub mod bench_metrics;
 pub mod bg_worker;

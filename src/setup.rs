@@ -1,4 +1,4 @@
-use crate::config::{DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, UserSettings, mask_api_key};
+use crate::config::{DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, UserSettings};
 use crate::embedder_policy::{install_single_embedder, is_embedder_installed, preferred_embedder_for_hardware};
 use crate::setup_wizard::run_interactive_setup_wizard;
 use crate::web_search::{ensure_rustxng_config, find_rustxng_binary, install_rustxng};
@@ -31,7 +31,7 @@ impl SetupReadiness {
     pub fn missing_items(&self) -> Vec<&'static str> {
         [
             (self.config_exists, "config.json missing"), (self.provider_valid, "invalid provider/model config"),
-            (self.api_key_set, "OpenRouter API key unset"), (self.has_rustc, "rustc not on PATH"),
+            (self.api_key_set, "provider credentials unset (run `mochi auth login`)"), (self.has_rustc, "rustc not on PATH"),
             (self.has_git, "git not on PATH"), (self.has_uv, "uv not on PATH"),
             (self.embedding_model_installed, "RAG embedding model not installed"),
             (self.clone_runtime_synced, "Clone runtime (.venv) not synced"),
@@ -41,7 +41,7 @@ impl SetupReadiness {
     pub fn checklist_lines(&self) -> Vec<String> {
         let mark = |ok: bool| if ok { "[x]" } else { "[ ]" };
         vec![
-            format!("{} Config & OpenRouter API key", mark(self.config_exists && self.provider_valid && self.api_key_set)),
+            format!("{} Config & provider credentials", mark(self.config_exists && self.provider_valid && self.api_key_set)),
             format!("{} Host tools (rustc={}, git={}, uv={})", mark(self.has_rustc && self.has_git && self.has_uv), mark(self.has_rustc), mark(self.has_git), mark(self.has_uv)),
             format!("{} RAG embedding model (resources/models/)", mark(self.embedding_model_installed)),
             format!("{} Local Clone runtime (resources/clone/.venv)", mark(self.clone_runtime_synced)),
@@ -64,7 +64,7 @@ pub fn check_readiness(cfg_path: &Path, data_dir: &Path, settings: &UserSettings
         && cdir.join(".venv").is_dir();
     SetupReadiness {
         config_exists: cfg_path.is_file(),
-        api_key_set: settings.resolve_api_key().is_some(),
+        api_key_set: settings.has_enabled_credential(),
         provider_valid: settings.validate().is_ok(),
         has_rustc: find_in_path("rustc"),
         has_git: find_in_path("git"),
@@ -139,16 +139,16 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
         let mut pbuf = String::new(); io::stdin().read_line(&mut pbuf)?;
         let p = pbuf.trim().to_ascii_lowercase();
         if matches!(p.as_str(), "openrouter" | "opencode") && p != settings.provider { settings.apply_provider_defaults(&p); }
-        let cur = settings.resolve_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
+        let cur = settings.credential_for(&settings.provider.clone()).map(|c| c.summary()).unwrap_or_else(|| "(unset)".into());
         print!("{} API key [current: {cur}] (hidden, Enter to keep): ", settings.provider_label());
         io::stdout().flush()?;
         let key = read_secret_line()?;
         println!();
-        if !key.trim().is_empty() { settings.set_api_key(key.trim().to_string()); }
+        if !key.trim().is_empty() { settings.set_api_key(key.trim().to_string()); let prov = settings.provider.clone(); if settings.has_credential_for(&prov) { settings.set_provider_enabled(&prov, true); } }
     }
     settings.save_to(cfg_path)?;
-    let key_label = settings.resolve_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
-    println!("Saved {} ({key_label}) with 0600 permissions.", cfg_path.display());
+    let key_label = settings.credential_for(&settings.provider.clone()).map(|c| c.summary()).unwrap_or_else(|| "(unset)".into());
+    println!("Saved {} ({key_label}) with 0600 permissions.\nCredentials: {} (0600)", cfg_path.display(), UserSettings::auth_file_path_for(cfg_path).display());
 
     let final_state = bootstrap_resources(cfg_path, data_dir, &settings, skip_downloads, &mut |msg| println!("-> {msg}"))?;
     println!("\nReadiness:");
@@ -158,7 +158,7 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
     Ok(())
 }
 
-fn read_secret_line() -> Result<String> {
+pub(crate) fn read_secret_line() -> Result<String> {
     #[cfg(unix)]
     let _guard = {
         struct EchoGuard(bool);

@@ -233,7 +233,11 @@ fn setup_readiness_embedded_clone_and_tui_wizard_auto_open() -> Result<()> {
     let cfg = MochiConfig::for_workspace(dir.path());
 
     // 1. Key set in memory but config.json, model, and Clone .venv missing -> wizard MUST auto-open
-    let settings = UserSettings { openrouter_api_key: Some("sk-or-v1-test1234567890".into()), ..UserSettings::default() };
+    let settings = UserSettings {
+        openrouter_api_key: Some("sk-or-v1-test1234567890".into()),
+        disabled_providers: vec![],
+        ..UserSettings::default()
+    };
     let r0 = check_readiness(&cfg_path, &data_dir, &settings);
     assert!(!r0.is_complete());
     assert!(!r0.config_exists && !r0.embedding_model_installed && !r0.clone_runtime_synced);

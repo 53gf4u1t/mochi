@@ -132,13 +132,13 @@ impl SettingsView {
                 let mut sp: Vec<Span<'static>> = vec!["Providers, Priority & Fallback\n\n".fg(t.text).bold()];
                 for (i, p) in s.settings.normalized_priority().iter().enumerate() {
                     let on = s.settings.is_provider_enabled(p);
-                    let k = s.settings.resolve_api_key_for(p).map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
+                    let k = s.settings.credential_for(p).map(|c| c.summary()).unwrap_or_else(|| "(unset)".into());
                     sp.push(format!("  {}. {:<10} ", i + 1, UserSettings::provider_label_for(p)).fg(t.text).bold());
                     sp.push((if on { "[ON] " } else { "[OFF]" }).fg(if on { t.green } else { t.red }));
-                    sp.push(format!("  Key: {k}\n").fg(t.subtext0));
+                    sp.push(format!("  Credential: {k}\n").fg(t.subtext0));
                 }
-                sp.push(format!("\n  Config : {}\n\n", s.config_path.display()).fg(t.subtext1));
-                sp.push("  p: swap priority · o/r: toggle OpenCode/OpenRouter · Enter: Setup Wizard".fg(t.accent));
+                sp.push(format!("\n  Config : {}\n  Auth   : {}\n\n", s.config_path.display(), UserSettings::auth_file_path_for(&s.config_path).display()).fg(t.subtext1));
+                sp.push("  p: swap priority · o/r: toggle OpenCode/OpenRouter · u: unset primary credential · Enter: Setup Wizard".fg(t.accent));
                 self.detail_text.set_text(sp);
             }
             1 => {

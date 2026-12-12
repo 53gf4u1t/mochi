@@ -171,7 +171,7 @@ pub async fn run_resolve_cmd(cfg: &MochiConfig, settings: &UserSettings, resolut
 }
 
 fn build_live_clients(cfg: &MochiConfig, settings: &UserSettings) -> Result<LiveClients> {
-    let chain = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)).context("No enabled provider API key found. Run `mochi setup` or export OPENCODE_API_KEY / OPENROUTER_API_KEY.")?;
+    let chain = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)).context("No enabled provider credentials found. Run `mochi auth login` or `mochi setup`.")?;
     Ok((Arc::new(chain), Some(Arc::new(OptiqCloneClient::new(cfg.clone_url.clone(), cfg.clone_model.clone(), cfg.clone_adapter.clone())))))
 }
 

@@ -96,16 +96,17 @@ impl WizardPanel {
             else { format!("{}_", "*".repeat(w.api_key_input.len())).fg(t.accent).bold() };
         let oc_sp = if is_oc { " OpenCode ".fg(t.crust).bg(t.accent).bold() } else { " OpenCode ".fg(t.subtext0).bg(t.surface0) };
         let or_sp = if !is_oc { " OpenRouter ".fg(t.crust).bg(t.accent).bold() } else { " OpenRouter ".fg(t.subtext0).bg(t.surface0) };
-        self.step_header.set_text("Providers, Priority & API Keys".fg(t.text).bold());
+        self.step_header.set_text("Providers, Priority & Credentials".fg(t.text).bold());
         let mut spans: Vec<Span<'static>> = vec![
             "Editing  : ".fg(t.subtext0), oc_sp, " ".into(), or_sp, "  (Tab/←/→)\n".fg(t.overlay0),
             "Fallback : ".fg(t.subtext0), format!("{chain}\n").fg(t.green),
-            "Controls : ".fg(t.subtext0), "↑ promote #1 · ↓ toggle ON/OFF · 0600 config.json\n\n".fg(t.overlay0),
+            "Controls : ".fg(t.subtext0), "↑ promote #1 · ↓ toggle ON/OFF · 0600 auth.json\n\n".fg(t.overlay0),
             (if is_oc { "OpenCode API Key (OPENCODE_API_KEY):\n" } else { "OpenRouter API Key (OPENROUTER_API_KEY):\n" }).fg(t.yellow),
             "▸ ".fg(t.accent), masked, "\n\n".into(),
             w.status_msg.clone().fg(t.yellow),
         ];
         if is_oc { spans.push("\nNote: OpenCode Console API -> Settings/API -> Create API key.".fg(t.overlay0)); }
+        if crate::auth::opencode_oauth_enabled() { spans.push("\nDev preview: `mochi auth login opencode --oauth` then reopen this wizard.".fg(t.overlay0)); }
         self.step_body.set_text(spans);
     }
 

@@ -120,12 +120,12 @@ impl UiError {
                 hint: "Wait a moment and retry, or switch models in 4 Settings → Models.".into(),
             };
         }
-        if lo.contains("401") || lo.contains("403") || lo.contains("api key") || lo.contains("openrouter_api_key") || lo.contains("opencode_api_key") {
+        if lo.contains("401") || lo.contains("403") || lo.contains("api key") || lo.contains("openrouter_api_key") || lo.contains("opencode_api_key") || lo.contains("credential") || lo.contains("signed out") || lo.contains("oauth") {
             return Self {
                 badge: "AUTH".into(),
-                title: "API key missing or rejected".into(),
+                title: "Provider credentials missing or rejected".into(),
                 detail: clean,
-                hint: "Press / → Setup Wizard (or run `mochi setup`) to update your OpenRouter key.".into(),
+                hint: "Run `mochi auth login` (or press / → Setup Wizard) to refresh your provider credentials.".into(),
             };
         }
         if lo.contains("404") || lo.contains("unavailable for free") || lo.contains("model") && lo.contains("not found") {

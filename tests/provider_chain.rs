@@ -43,6 +43,7 @@ fn default_priority_prefers_opencode_and_respects_enable_disable() {
     let mut s = UserSettings {
         opencode_api_key: Some("oc-key-1234567890".into()),
         openrouter_api_key: Some("sk-or-v1-1234567890".into()),
+        disabled_providers: vec![],
         ..UserSettings::default()
     };
     assert_eq!(s.normalized_priority(), vec!["opencode", "openrouter"]);
@@ -160,7 +161,9 @@ fn setup_wizard_supports_opencode_keys_priority_and_disable_toggle() -> Result<(
     for c in "oc-live-key-987654321".chars() { handle_wizard_key(&mut w, &mut chat, KeyCode::Char(c)); }
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     let saved = UserSettings::load_from(&cfg_path)?;
-    assert_eq!(saved.opencode_api_key.as_deref(), Some("oc-live-key-987654321"));
+    assert_eq!(saved.auth.api_key("opencode").as_deref(), Some("oc-live-key-987654321"));
+    assert_eq!(saved.opencode_api_key, None);
+    assert!(saved.is_provider_enabled("opencode"));
     assert_eq!(saved.provider, "opencode");
     assert_eq!(saved.normalized_priority(), vec!["opencode", "openrouter"]);
     Ok(())

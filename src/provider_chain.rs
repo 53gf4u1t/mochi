@@ -56,9 +56,9 @@ impl ProviderChainClient {
         let entries: Vec<(String, Arc<dyn LlmClient>)> = active
             .into_iter()
             .enumerate()
-            .map(|(idx, (prov, key))| {
+            .map(|(idx, (prov, credential))| {
                 let ep = if idx == 0 && let Some(u) = use_custom { u } else { UserSettings::responses_endpoint_for(&prov) };
-                let mut client = ProviderClient::with_endpoint(key, ep);
+                let mut client = ProviderClient::with_credential(credential, ep);
                 if idx == 0 && let Some(dec) = custom_decisions { client = client.with_decisions_endpoint(dec); }
                 (prov, Arc::new(client) as Arc<dyn LlmClient>)
             })
@@ -74,7 +74,7 @@ impl ProviderChainClient {
 pub fn format_provider_chain(s: &UserSettings) -> String {
     s.normalized_priority().iter().enumerate().map(|(i, p)| {
         let st = if s.is_provider_enabled(p) { "ON" } else { "OFF" };
-        let k = s.resolve_api_key_for(p).map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "unset".into());
+        let k = s.credential_for(p).map(|c| c.summary()).unwrap_or_else(|| "unset".into());
         format!("{}. {p} [{st}, {k}]", i + 1)
     }).collect::<Vec<_>>().join(" -> ")
 }
@@ -82,7 +82,7 @@ pub fn format_provider_chain(s: &UserSettings) -> String {
 #[async_trait]
 impl LlmClient for ProviderChainClient {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
-        if self.entries.is_empty() { return Err(anyhow!("No enabled LLM providers have an API key configured.")); }
+        if self.entries.is_empty() { return Err(anyhow!("No enabled LLM providers have credentials configured.")); }
         let mut errs = Vec::new();
         for (prov, client) in &self.entries {
             let mapped = map_model_for_provider(req.model, prov);
@@ -111,7 +111,7 @@ impl LlmClient for ProviderChainClient {
     async fn decide_noul_batch(
         &self, model: &str, state: Value, questions: &[(&str, &str, &str, &str)], session_id: Option<&str>,
     ) -> Result<Option<HashMap<String, f32>>> {
-        if self.entries.is_empty() { return Err(anyhow!("No enabled LLM providers have an API key configured.")); }
+        if self.entries.is_empty() { return Err(anyhow!("No enabled LLM providers have credentials configured.")); }
         let mut errs = Vec::new();
         for (prov, client) in &self.entries {
             let mapped = map_model_for_provider(model, prov);

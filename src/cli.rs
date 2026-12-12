@@ -30,6 +30,109 @@ pub enum ConfigCommands {
     },
 }
 #[derive(Subcommand)]
+pub enum AuthCommands {
+    Status,
+    Login {
+        #[arg(value_parser = ["opencode", "openrouter"])] provider: Option<String>,
+        #[arg(long)] api_key: Option<String>,
+        #[arg(long, hide = true)] oauth: bool,
+        #[arg(long, hide = true)] server: Option<String>,
+        #[arg(long, hide = true)] no_browser: bool,
+    },
+    Logout {
+        #[arg(value_parser = ["opencode", "openrouter"])] provider: Option<String>,
+        #[arg(long)] all: bool,
+    },
+}
+
+fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().expect("build runtime").block_on(fut)
+}
+
+fn credential_description(settings: &UserSettings, provider: &str) -> String {
+    if let Some(k) = settings.auth.api_key(provider) { return format!("API key {}", mask_api_key(&k)); }
+    if provider == "opencode" && crate::auth::opencode_oauth_enabled() && let Some(t) = settings.auth.oauth_tokens(provider) {
+            let label = t.email.clone().filter(|s| !s.is_empty()).or_else(|| t.org_name.clone()).unwrap_or_else(|| "account".into());
+            return format!("OAuth ({label})");
+    }
+    let legacy = if provider == "opencode" { settings.opencode_api_key.as_deref() } else { settings.openrouter_api_key.as_deref() };
+    if let Some(k) = legacy.filter(|s| !s.trim().is_empty()) { return format!("API key {} (config.json)", mask_api_key(k)); }
+    let env = if provider == "opencode" { "OPENCODE_API_KEY" } else { "OPENROUTER_API_KEY" };
+    match std::env::var(env) {
+        Ok(v) if !v.trim().is_empty() => format!("API key via env {env}"),
+        _ => "unset".into(),
+    }
+}
+
+pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthCommands) -> Result<()> {
+    let mut next = settings.clone();
+    match action {
+        AuthCommands::Status => {
+            println!("Credentials: {} (0600)", UserSettings::auth_file_path_for(cfg_path).display());
+            for p in ["opencode", "openrouter"] {
+                let st = if next.is_provider_enabled(p) { "ON" } else { "OFF" };
+                println!("{p} [{st}, {}]", credential_description(&next, p));
+            }
+            println!("Primary: {} | Chain: {}", next.effective_primary_provider(), format_provider_chain(&next));
+        }
+        AuthCommands::Login { provider, api_key, oauth, server, no_browser } => {
+            let target = provider.clone().unwrap_or_else(|| next.provider.clone());
+            if oauth {
+                if !crate::auth::opencode_oauth_enabled() { anyhow::bail!("OpenCode OAuth is not available in this build. Set {}=1 to enable the dev preview.", crate::auth::OPENCODE_OAUTH_ENV); }
+                if target != "opencode" { anyhow::bail!("OAuth login is only supported for opencode (got '{target}')"); }
+                let login = block_on(crate::auth::start_device_login(server.as_deref()))?;
+                println!("Open this URL to sign in:\n  {}\nThen enter code: {}", login.verification_uri_complete, login.user_code);
+                if !no_browser { crate::auth::open_browser(&login.verification_uri_complete); }
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let tokens = block_on(crate::auth::poll_device_login(&login, Some(&cancel)))?;
+                let was_inactive = !next.has_enabled_credential();
+                next.auth.set_oauth("opencode", &tokens);
+                next.clear_legacy_key_for("opencode");
+                next.set_provider_enabled("opencode", true);
+                if was_inactive { next.apply_provider_defaults("opencode"); }
+                next.save_to(cfg_path)?;
+                match &tokens.email {
+                    Some(e) if !e.is_empty() => println!("Signed in to OpenCode ({e})."),
+                    _ => println!("Signed in to OpenCode."),
+                }
+            } else {
+                let key = match api_key {
+                    Some(k) => k,
+                    None => {
+                        print!("{} API key (hidden): ", UserSettings::provider_label_for(&target));
+                        io::stdout().flush()?;
+                        crate::setup::read_secret_line()?
+                    }
+                };
+                let key = key.trim().to_string();
+                if key.is_empty() { anyhow::bail!("empty API key; login cancelled"); }
+                let was_inactive = !next.has_enabled_credential();
+                next.set_api_key_for(&target, key);
+                next.set_provider_enabled(&target, true);
+                if was_inactive { next.apply_provider_defaults(&target); }
+                next.save_to(cfg_path)?;
+                println!("Saved {} credentials in {} (0600).", UserSettings::provider_label_for(&target), UserSettings::auth_file_path_for(cfg_path).display());
+            }
+        }
+        AuthCommands::Logout { provider, all } => {
+            let targets: Vec<String> = if all { vec!["opencode".into(), "openrouter".into()] } else { vec![provider.clone().unwrap_or_else(|| next.effective_primary_provider().to_string())] };
+            for p in &targets {
+                next.clear_credential_for(p);
+                let env_name = if p == "opencode" { "OPENCODE_API_KEY" } else { "OPENROUTER_API_KEY" };
+                if next.has_credential_for(p) {
+                    println!("{p}: removed stored credential; still enabled via env {env_name}.");
+                } else {
+                    next.set_provider_enabled(p, false);
+                    println!("{p}: logged out and disabled (no credential remains).");
+                }
+            }
+            next.save_to(cfg_path)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Subcommand)]
 pub enum PersonaCommands { Show, Path, Guide, Set { #[arg(long, allow_hyphen_values = true)] text: String } }
 #[derive(Subcommand)]
 pub enum RagCommands {
@@ -71,7 +174,7 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
         ConfigCommands::Set { provider, api_key, provider_priority, enable_provider, disable_provider, orchestrator_model, specifier_model, executor_model, decider_model, decider_kind, research_model, web_search_url, exa_api_key, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
             let mut next = settings.clone();
             if let Some(p) = &provider { let p = p.trim().to_ascii_lowercase(); if p != next.provider { next.apply_provider_defaults(&p); } }
-            if let Some(k) = api_key && !k.trim().is_empty() { let target = provider.as_deref().map(|s| s.trim().to_ascii_lowercase()).unwrap_or_else(|| next.provider.clone()); next.set_api_key_for(&target, k.trim().to_string()); }
+            if let Some(k) = api_key && !k.trim().is_empty() { let target = provider.as_deref().map(|s| s.trim().to_ascii_lowercase()).unwrap_or_else(|| next.provider.clone()); next.set_api_key_for(&target, k.trim().to_string()); next.set_provider_enabled(&target, true); }
             if let Some(csv) = provider_priority { next.provider_priority = csv.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(); }
             if let Some(p) = enable_provider { next.set_provider_enabled(&p.trim().to_ascii_lowercase(), true); }
             if let Some(p) = disable_provider { next.set_provider_enabled(&p.trim().to_ascii_lowercase(), false); }
@@ -93,8 +196,8 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             let ctx_str = settings.context_limit_override.map(|n| format!("override {n} tok")).unwrap_or_else(|| format!("auto ({:.0}% of {} model context)", settings.context_budget_ratio * 100.0, settings.provider_label()));
             let exa_m = settings.resolve_exa_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
             let ft = |n: usize| if n == 0 { "Unlimited".into() } else { n.to_string() };
-            println!("Config: {} | Data: {} | Setup: {setup_str}\nProviders: {} | Exa: {exa_m}\nOrch: {} | Spec: {} | Exec: {}\nDecider: {} ({:?}) | Research: {} | Web: {}\nClone: {} ({}, tune={}, paused={})\nTurns: spec={} exec={} | Context: {ctx_str} | Dim={} | Conf={:.2}",
-                cfg_path.display(), data_dir.display(), format_provider_chain(settings), settings.orchestrator_model, settings.specifier_model, settings.executor_model, settings.decider_model, settings.decider_kind, settings.research_model, settings.web_search_url.as_deref().unwrap_or("managed RustXNG"), settings.clone_model, settings.clone_url, settings.clone_tune.preset.label(), settings.clone_tune.paused, ft(settings.max_specifier_turns), ft(settings.max_executor_turns), settings.embed_dim, settings.confidence_threshold);
+            println!("Config: {} | Data: {} | Auth: {} | Setup: {setup_str}\nProviders: {} | Exa: {exa_m}\nOrch: {} | Spec: {} | Exec: {}\nDecider: {} ({:?}) | Research: {} | Web: {}\nClone: {} ({}, tune={}, paused={})\nTurns: spec={} exec={} | Context: {ctx_str} | Dim={} | Conf={:.2}",
+                cfg_path.display(), data_dir.display(), UserSettings::auth_file_path_for(cfg_path).display(), format_provider_chain(settings), settings.orchestrator_model, settings.specifier_model, settings.executor_model, settings.decider_model, settings.decider_kind, settings.research_model, settings.web_search_url.as_deref().unwrap_or("managed RustXNG"), settings.clone_model, settings.clone_url, settings.clone_tune.preset.label(), settings.clone_tune.paused, ft(settings.max_specifier_turns), ft(settings.max_executor_turns), settings.embed_dim, settings.confidence_threshold);
         }
     }
     Ok(())
@@ -180,7 +283,7 @@ pub fn run_rag_cmd(cfg: &MochiConfig, settings: &UserSettings, action: RagComman
 
 pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: &str, specs_in: &[PathBuf], parallel: bool, auto_spec: bool, metrics_out: Option<&Path>) -> Result<()> {
     let started = std::time::Instant::now();
-    let chain = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)).context("No enabled provider API key found. Run `mochi setup` or export OPENCODE_API_KEY / OPENROUTER_API_KEY.")?;
+    let chain = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)).context("No enabled provider credentials found. Run `mochi auth login` or `mochi setup`.")?;
     let c_raw = CountingLlmClient::new(Arc::new(chain));
     let counter = Arc::new(match metrics_out { Some(p) => c_raw.with_live_sink(p.to_path_buf(), started, cfg.executor_model.clone(), cfg.conversation_dir.clone()), None => c_raw });
     let llm: Arc<dyn LlmClient> = counter.clone();
@@ -239,7 +342,7 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
 }
 
 pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result<()> {
-    let Some(client) = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)) else { println!("No enabled provider API key configured; skipping live smoke call."); return Ok(()); };
+    let Some(client) = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)) else { println!("No enabled provider credentials configured; skipping live smoke call."); return Ok(()); };
     for (role, model) in [("Orchestrator/Specifier", cfg.orchestrator_model.as_str()), ("Executor", cfg.executor_model.as_str())] {
         let sid = format!("mochi:cli:smoke:smoke:{}", role.to_ascii_lowercase().replace('/', "_"));
         let resp = client.respond(ResponseRequest::new(model, &[ResponseItem::user("Reply with OK")]).with_max_output_tokens(128).with_session_id(&sid)).await?;

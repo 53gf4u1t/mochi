@@ -67,7 +67,7 @@ pub(crate) fn spawn_ui_command(
             return;
         }
         let Some(chain) = ProviderChainClient::from_settings(&settings, None) else {
-            let _ = proxy.send(UiUpdate::WorkerError("No enabled provider API key set. Press / and pick Setup Wizard.".into())); return;
+            let _ = proxy.send(UiUpdate::WorkerError("No enabled provider credentials set. Run `mochi auth login` or press / and pick Setup Wizard.".into())); return;
         };
         let config = config.with_settings(&settings);
         let llm: Arc<dyn LlmClient> = Arc::new(CountingLlmClient::with_shared(Arc::new(chain), session_usage));

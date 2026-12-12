@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mochi::cli::{
-    CloneCommands, ConfigCommands, PersonaCommands, RagCommands, run_clone_cmd, run_config_cmd,
+    CloneCommands, AuthCommands, ConfigCommands, PersonaCommands, RagCommands, run_auth_cmd, run_clone_cmd, run_config_cmd,
     run_headless_cmd, run_persona_cmd, run_probe_cmd, run_rag_cmd, run_smoke_cmd, run_update_cmd,
 };
 use mochi::cli_stateful::{
@@ -80,6 +80,8 @@ enum Commands {
     },
     /// Inspect, update, or reset stored user configuration
     Config { #[command(subcommand)] action: Option<ConfigCommands> },
+    /// Log in to, inspect, or log out of provider credentials (stored in auth.json)
+    Auth { #[command(subcommand)] action: Option<AuthCommands> },
     /// View, guide, or update your global PERSONA.md
     Persona { #[command(subcommand)] action: Option<PersonaCommands> },
     /// Manage the User Clone model, causal-chain dataset, and optiq serving
@@ -155,7 +157,7 @@ fn main() -> Result<()> {
     };
 
     let cmd = cli.command.unwrap_or(Commands::Tui);
-    if !matches!(cmd, Commands::Ragd { .. } | Commands::Setup { .. } | Commands::Uninstall { .. } | Commands::Update { .. } | Commands::Config { .. } | Commands::Theme { .. }) {
+    if !matches!(cmd, Commands::Ragd { .. } | Commands::Setup { .. } | Commands::Uninstall { .. } | Commands::Update { .. } | Commands::Config { .. } | Commands::Auth { .. } | Commands::Theme { .. }) {
         prompt_hardware_embedder_mismatch(&UserSettings::data_dir(), settings.embed_dim);
     }
 
@@ -169,6 +171,7 @@ fn main() -> Result<()> {
         Commands::Theme { action } => run_theme_cmd(action),
         Commands::Setup { skip_downloads, non_interactive } => run_setup_wizard(&cfg_path, &UserSettings::data_dir(), skip_downloads, non_interactive),
         Commands::Config { action } => run_config_cmd(&cfg_path, &settings, action),
+        Commands::Auth { action } => run_auth_cmd(&cfg_path, &settings, action.unwrap_or(AuthCommands::Status)),
         Commands::Persona { action } => run_persona_cmd(&cfg.persona_path, action),
         Commands::Clone { action } => run_clone_cmd(&cfg, action),
         Commands::Chat { action } => run_chat_cmd(&store, &cli.workspace, action),

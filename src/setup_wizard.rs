@@ -1,5 +1,5 @@
 use crate::clone_trainer::CloneTunePreset;
-use crate::config::{DeciderKind, UserSettings, mask_api_key};
+use crate::config::{DeciderKind, UserSettings};
 pub use crate::models_cache::{ModelOption, builtin_model_catalog_for, fetch_provider_catalog};
 use crate::setup::{SetupReadiness, bootstrap_resources, check_readiness};
 use crate::setup_wizard_ui::WizardPanel;
@@ -44,7 +44,7 @@ impl SetupWizardState {
     pub fn from_settings(s: &UserSettings, config_path: PathBuf, data_dir: PathBuf, active: bool) -> Self {
         let readiness = check_readiness(&config_path, &data_dir, s);
         let status_msg = if readiness.is_complete() { "All mandatory components ready.".into() } else { format!("Missing: {}", readiness.missing_items().join(", ")) };
-        let mask_for = |p: &str| s.resolve_api_key_for(p).map(|k| mask_api_key(&k)).unwrap_or_else(|| "unset".into());
+        let mask_for = |p: &str| s.credential_for(p).map(|c| c.summary()).unwrap_or_else(|| "unset".into());
         Self {
             active, step: WizardStep::ProviderKey, provider: s.provider.clone(), provider_priority: s.normalized_priority(), disabled_providers: s.disabled_providers.clone(),
             opencode_key_mask: mask_for("opencode"), openrouter_key_mask: mask_for("openrouter"),
@@ -102,13 +102,13 @@ impl SetupWizardState {
         let mut s = UserSettings::load_from(&self.config_path).unwrap_or_default();
         s.provider = self.provider.clone(); s.provider_priority = self.provider_priority.clone(); s.disabled_providers = self.disabled_providers.clone();
         let typed = self.api_key_input.trim().to_string();
-        if !typed.is_empty() { s.set_api_key_for(&self.provider, typed); self.api_key_input.clear(); }
+        if !typed.is_empty() { let prov = self.provider.clone(); s.set_api_key_for(&prov, typed); s.set_provider_enabled(&prov, true); self.disabled_providers.retain(|d| d != &prov); self.api_key_input.clear(); }
         s.orchestrator_model = self.orchestrator_model.clone(); s.specifier_model = self.specifier_model.clone();
         s.executor_model = self.executor_model.clone(); s.decider_model = self.decider_model.clone();
         s.decider_kind = self.decider_kind; s.research_model = self.research_model.clone(); s.clone_tune.apply_preset(self.clone_preset);
         s.save_to(&self.config_path)?;
-        self.opencode_key_mask = s.resolve_api_key_for("opencode").map(|k| mask_api_key(&k)).unwrap_or_else(|| "unset".into());
-        self.openrouter_key_mask = s.resolve_api_key_for("openrouter").map(|k| mask_api_key(&k)).unwrap_or_else(|| "unset".into());
+        self.opencode_key_mask = s.credential_for("opencode").map(|c| c.summary()).unwrap_or_else(|| "unset".into());
+        self.openrouter_key_mask = s.credential_for("openrouter").map(|c| c.summary()).unwrap_or_else(|| "unset".into());
         self.readiness = check_readiness(&self.config_path, &self.data_dir, &s);
         Ok(s)
     }
@@ -128,8 +128,8 @@ pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String
             KeyCode::Backspace => { w.api_key_input.pop(); }
             KeyCode::Char(c) => w.api_key_input.push(c),
             KeyCode::Enter => match w.persist_settings() {
-                Ok(s) => if let Some(k) = s.resolve_api_key() {
-                    chat_history.push(format!("Saved {} config ({}) 0600.", UserSettings::provider_label_for(&w.provider), mask_api_key(&k)));
+                Ok(s) => if let Some(cred) = s.credential_for(&w.provider) {
+                    chat_history.push(format!("Saved {} config ({}) 0600.", UserSettings::provider_label_for(&w.provider), cred.summary()));
                     w.status_msg = "Provider config saved. Choose or search models next.".into(); w.step = WizardStep::Models;
                 } else { w.status_msg = format!("{} API key required (paste key + Enter, or Esc for offline).", UserSettings::provider_label_for(&w.provider)); },
                 Err(e) => w.status_msg = format!("Save failed: {e}"),

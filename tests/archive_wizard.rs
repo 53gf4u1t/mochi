@@ -173,7 +173,8 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
 
     // Verify everything persisted cleanly to config.json!
     let saved = UserSettings::load_from(&cfg_path)?;
-    assert_eq!(saved.openrouter_api_key.as_deref(), Some("sk-or-v1-testkey123456"));
+    assert_eq!(saved.auth.api_key("openrouter").as_deref(), Some("sk-or-v1-testkey123456"));
+    assert_eq!(saved.openrouter_api_key, None);
     assert_eq!(saved.orchestrator_model, "anthropic/claude-sonnet-4");
     assert_eq!(saved.decider_kind, DeciderKind::Llm);
     assert_eq!(saved.clone_tune.preset, CloneTunePreset::Balanced);

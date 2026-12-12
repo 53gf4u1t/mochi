@@ -1,3 +1,4 @@
+use crate::auth::{AuthMaterial, ProviderCredential};
 use crate::config::{DEFAULT_OPENCODE_DECISIONS_URL, DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENROUTER_DECISIONS_URL, DEFAULT_OPENROUTER_MODELS_URL, DEFAULT_OPENROUTER_URL, validate_model_id};
 use crate::http_retry::{RETRY_BACKOFFS_SECS, send_with_retries};
 pub use crate::openai_types::{
@@ -30,15 +31,17 @@ pub trait LlmClient: Send + Sync {
 }
 
 pub struct ProviderClient {
-    http: Client, api_key: String, endpoint: String, decisions_override: Option<String>,
+    http: Client, credential: ProviderCredential, endpoint: String, decisions_override: Option<String>,
     caps_cache: OnceCell<HashMap<String, ModelCaps>>, cache_ctrl_unsupported: Mutex<HashSet<String>>,
 }
 
 impl ProviderClient {
     pub fn new(api_key: impl Into<String>) -> Self { Self::with_endpoint(api_key, DEFAULT_OPENROUTER_URL) }
-    pub fn with_endpoint(api_key: impl Into<String>, endpoint: impl Into<String>) -> Self {
-        Self { http: crate::fs_util::shared_http().clone(), api_key: api_key.into(), endpoint: endpoint.into(), decisions_override: None, caps_cache: OnceCell::new(), cache_ctrl_unsupported: Mutex::new(HashSet::new()) }
+    pub fn with_endpoint(api_key: impl Into<String>, endpoint: impl Into<String>) -> Self { Self::with_credential(ProviderCredential::api_key(api_key), endpoint) }
+    pub fn with_credential(credential: ProviderCredential, endpoint: impl Into<String>) -> Self {
+        Self { http: crate::fs_util::shared_http().clone(), credential, endpoint: endpoint.into(), decisions_override: None, caps_cache: OnceCell::new(), cache_ctrl_unsupported: Mutex::new(HashSet::new()) }
     }
+    pub fn credential(&self) -> &ProviderCredential { &self.credential }
     pub fn with_decisions_endpoint(mut self, url: impl Into<String>) -> Self { self.decisions_override = Some(url.into()); self }
     fn is_opencode(&self) -> bool { self.endpoint.contains("opencode.ai") }
     fn provider_name(&self) -> &'static str { if self.is_opencode() { "OpenCode" } else { "OpenRouter" } }
@@ -54,13 +57,16 @@ impl ProviderClient {
         DEFAULT_OPENROUTER_DECISIONS_URL.into()
     }
 
-    fn post_req(&self, url: &str, session_id: Option<&str>) -> reqwest::RequestBuilder {
+    fn post_req(&self, url: &str, session_id: Option<&str>, auth: &AuthMaterial) -> reqwest::RequestBuilder {
         let ck = session_id.map(compact_cache_key);
         let hsid = session_id.map(|s| if s.len() <= 256 { s } else { ck.as_deref().unwrap_or(s) });
-        let mut r = self.http.post(url).header("Authorization", format!("Bearer {}", self.api_key)).header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi");
+        let mut r = self.http.post(url).header("Authorization", format!("Bearer {}", auth.bearer)).header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi");
+        if let Some(org) = &auth.oauth_org_id { r = r.header("x-opencode-org-id", org); }
         if let Some(sid) = hsid { r = r.header("x-session-id", sid); }
         r
     }
+    fn credential_is_empty(&self) -> bool { matches!(&self.credential, ProviderCredential::ApiKey(k) if k.trim().is_empty()) }
+    fn empty_key_error(&self) -> anyhow::Error { anyhow!("{} is empty", if self.is_opencode() { "OPENCODE_API_KEY" } else { "OPENROUTER_API_KEY" }) }
     async fn load_catalog(&self) -> &HashMap<String, ModelCaps> { self.caps_cache.get_or_init(|| async { crate::models_cache::load_or_fetch_catalog(&self.http, &self.models_endpoint()).await }).await }
 
     /// Enables top-level `cache_control: {"type": "ephemeral"}` across explicit-cache, cache-read,
@@ -125,12 +131,13 @@ fn parse_output_items(raw_items: Vec<Value>) -> Vec<ResponseItem> {
 impl LlmClient for ProviderClient {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
         validate_model_id(req.model)?;
-        if self.api_key.trim().is_empty() { return Err(anyhow!("{} is empty", if self.is_opencode() { "OPENCODE_API_KEY" } else { "OPENROUTER_API_KEY" })); }
+        if self.credential_is_empty() { return Err(self.empty_key_error()); }
         let caps = self.model_caps(req.model).await;
         let mut send_cc = self.should_send_cache_control(req.model, caps);
         let mut tc_override: Option<ToolChoice> = None;
         let mut body_retries = 0usize;
         let cache_key = req.session_id.map(compact_cache_key);
+        let mut oauth_refreshed = false;
         for _ in 0..6 {
             let payload = ResponsesApiReq {
                 model: req.model, instructions: req.instructions, input: req.input,
@@ -140,11 +147,13 @@ impl LlmClient for ProviderClient {
                 cache_control: send_cc.then_some(CacheControl { r#type: "ephemeral" }),
                 prompt_cache_key: cache_key.as_deref(),
             };
-            let resp = send_with_retries(|| self.post_req(&self.endpoint, req.session_id).json(&payload), &format!("{} ({})", self.provider_name(), req.model), &RETRY_BACKOFFS_SECS).await?;
+            let auth = self.credential.material().await?;
+            let resp = send_with_retries(|| self.post_req(&self.endpoint, req.session_id, &auth).json(&payload), &format!("{} ({})", self.provider_name(), req.model), &RETRY_BACKOFFS_SECS).await?;
             let status = resp.status();
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
                 let lo = body.to_ascii_lowercase();
+                if (status.as_u16() == 401 || status.as_u16() == 403) && self.credential.is_oauth() && !oauth_refreshed { oauth_refreshed = true; self.credential.force_refresh().await?; continue; }
                 if status.as_u16() == 400 && send_cc && lo.contains("cache_control") { self.cache_ctrl_unsupported.lock().unwrap().insert(req.model.to_string()); send_cc = false; continue; }
                 if status.as_u16() == 400 && tc_override.is_none() && lo.contains("tool_choice") { tc_override = Some(ToolChoice::Auto); continue; }
                 return Err(anyhow!("{} HTTP {status} for {}: {body}", self.provider_name(), req.model));
@@ -182,11 +191,17 @@ impl LlmClient for ProviderClient {
 
     async fn decide_noul_batch(&self, model: &str, state: Value, questions: &[(&str, &str, &str, &str)], session_id: Option<&str>) -> Result<Option<HashMap<String, f32>>> {
         validate_model_id(model)?;
-        if self.api_key.trim().is_empty() { return Err(anyhow!("{} is empty", if self.is_opencode() { "OPENCODE_API_KEY" } else { "OPENROUTER_API_KEY" })); }
+        if self.credential_is_empty() { return Err(self.empty_key_error()); }
         let qmap: serde_json::Map<String, Value> = questions.iter().map(|(k, ins, t, f)| ((*k).to_string(), serde_json::json!({ "type": "noul", "instructions": ins, "criteria": { "true": t, "false": f } }))).collect();
         let payload = serde_json::json!({ "model": model, "state": state, "questions": qmap });
         let ep = self.decisions_endpoint();
-        let resp = send_with_retries(|| self.post_req(&ep, session_id).json(&payload), &format!("{} Decisions ({model})", self.provider_name()), &RETRY_BACKOFFS_SECS).await?;
+        let auth = self.credential.material().await?;
+        let mut resp = send_with_retries(|| self.post_req(&ep, session_id, &auth).json(&payload), &format!("{} Decisions ({model})", self.provider_name()), &RETRY_BACKOFFS_SECS).await?;
+        if (resp.status().as_u16() == 401 || resp.status().as_u16() == 403) && self.credential.is_oauth() {
+            self.credential.force_refresh().await?;
+            let auth = self.credential.material().await?;
+            resp = send_with_retries(|| self.post_req(&ep, session_id, &auth).json(&payload), &format!("{} Decisions ({model})", self.provider_name()), &RETRY_BACKOFFS_SECS).await?;
+        }
         if !resp.status().is_success() { return Err(anyhow!("{} Decisions HTTP {} for {model}: {}", self.provider_name(), resp.status(), resp.text().await.unwrap_or_default())); }
         let val: Value = resp.json().await.with_context(|| format!("parse {} Decisions JSON", self.provider_name()))?;
         let mut out = HashMap::with_capacity(questions.len());

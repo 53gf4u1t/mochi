@@ -1,4 +1,5 @@
 use crate::fs_util::{atomic_write, atomic_write_private};
+use crate::auth::{AuthStore, ProviderCredential};
 use crate::session::{ConversationMeta, ProjectMeta, SessionStore, canonicalize_abs, sanitize_slug};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,7 @@ pub struct UserSettings {
     #[serde(default = "d_prov")] pub provider: String,
     #[serde(default = "d_prio")] pub provider_priority: Vec<String>, #[serde(default)] pub disabled_providers: Vec<String>,
     #[serde(default)] pub openrouter_api_key: Option<String>, #[serde(default)] pub opencode_api_key: Option<String>, #[serde(default)] pub exa_api_key: Option<String>,
+    #[serde(skip)] pub auth: AuthStore, #[serde(skip)] pub auth_path: Option<PathBuf>,
     #[serde(default = "d_orch")] pub orchestrator_model: String, #[serde(default = "d_spec")] pub specifier_model: String,
     #[serde(default = "d_exec")] pub executor_model: String, #[serde(default = "d_decider")] pub decider_model: String,
     #[serde(default)] pub decider_kind: DeciderKind, #[serde(default = "d_research")] pub research_model: String,
@@ -62,7 +64,7 @@ fn d_cb() -> usize { 5 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize 
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
-            provider: d_prov(), provider_priority: d_prio(), disabled_providers: Vec::new(), openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, orchestrator_model: d_orch(), specifier_model: d_spec(),
+            provider: d_prov(), provider_priority: d_prio(), disabled_providers: vec!["opencode".into(), "openrouter".into()], openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, auth: AuthStore::default(), auth_path: None, orchestrator_model: d_orch(), specifier_model: d_spec(),
             executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision, research_model: d_research(),
             web_search_port: d_ws_port(), web_search_url: None, clone_model: d_clone_model(), clone_adapter: None,
             clone_url: d_clone_url(), embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
@@ -82,6 +84,8 @@ impl UserSettings {
         env_dir("MOCHI_DATA_DIR").or_else(|| env_dir("MOCHI_CONFIG_DIR")).or_else(|| env_dir("XDG_DATA_HOME").map(|p| p.join("mochi"))).or_else(|| directories::ProjectDirs::from("", "", "mochi").map(|d| d.data_dir().to_path_buf())).or_else(|| env_dir("HOME").map(|p| p.join(".local").join("share").join("mochi"))).unwrap_or_else(|| PathBuf::from(".mochi"))
     }
     pub fn config_file_path() -> PathBuf { Self::config_dir().join("config.json") } pub fn persona_file_path() -> PathBuf { Self::config_dir().join("PERSONA.md") }
+    pub fn auth_file_path() -> PathBuf { Self::config_dir().join("auth.json") }
+    pub fn auth_file_path_for(config_path: &Path) -> PathBuf { config_path.parent().map(|p| p.join("auth.json")).unwrap_or_else(Self::auth_file_path) }
     pub fn rag_db_path() -> PathBuf { Self::data_dir().join("rag.db") } pub fn rag_index_path() -> PathBuf { Self::data_dir().join("rag.usearch") } pub fn training_jsonl_path() -> PathBuf { Self::data_dir().join("clone_training.jsonl") }
 
     pub fn is_opencode(&self) -> bool { self.effective_primary_provider() == "opencode" }
@@ -104,11 +108,11 @@ impl UserSettings {
         self.disabled_providers.retain(|d| d != p);
         if !enabled { self.disabled_providers.push(p.into()); }
     }
-    pub fn active_providers(&self) -> Vec<(String, String)> {
-        self.normalized_priority().into_iter().filter(|p| self.is_provider_enabled(p)).filter_map(|p| self.resolve_api_key_for(&p).map(|k| (p, k))).collect()
+    pub fn active_providers(&self) -> Vec<(String, ProviderCredential)> {
+        self.normalized_priority().into_iter().filter(|p| self.is_provider_enabled(p)).filter_map(|p| { let c = self.credential_for(&p)?; Some((p, c)) }).collect()
     }
     pub fn effective_primary_provider(&self) -> &str {
-        for p in &self.provider_priority { if matches!(p.as_str(), "opencode" | "openrouter") && self.is_provider_enabled(p) && self.resolve_api_key_for(p).is_some() { return p.as_str(); } }
+        for p in &self.provider_priority { if matches!(p.as_str(), "opencode" | "openrouter") && self.is_provider_enabled(p) && self.has_credential_for(p) { return p.as_str(); } }
         self.provider.as_str()
     }
     pub fn default_models_for(provider: &str) -> (&'static str, &'static str, &'static str, &'static str, &'static str) {
@@ -127,18 +131,38 @@ impl UserSettings {
         validate_model_id(&self.orchestrator_model)?; validate_model_id(&self.specifier_model)?; validate_model_id(&self.executor_model)?; validate_model_id(&self.clone_model)?; Ok(())
     }
     pub fn load_from(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref(); if !path.exists() { return Ok(Self::default()); }
-        let s: Self = serde_json::from_str(&fs::read_to_string(path).with_context(|| format!("read user config {}", path.display()))?).context("parse user config JSON")?;
+        let path = path.as_ref();
+        let auth = AuthStore::load(Self::auth_file_path_for(path))?;
+        let auth_path = Self::auth_file_path_for(path);
+        if !path.exists() { let s = UserSettings { auth, auth_path: Some(auth_path), ..Default::default() }; return Ok(s); }
+        let mut s: Self = serde_json::from_str(&fs::read_to_string(path).with_context(|| format!("read user config {}", path.display()))?).context("parse user config JSON")?;
+        s.auth = auth; s.auth_path = Some(auth_path);
         s.validate()?; Ok(s)
     }
-    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<()> { self.validate()?; atomic_write_private(path, serde_json::to_string_pretty(self)?) }
-    pub fn resolve_api_key_for(&self, provider: &str) -> Option<String> {
-        let (stored, env) = if provider == "opencode" { (self.opencode_api_key.as_deref(), "OPENCODE_API_KEY") } else { (self.openrouter_api_key.as_deref(), "OPENROUTER_API_KEY") };
-        stored.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| std::env::var(env).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.validate()?;
+        self.auth.save(Self::auth_file_path_for(path.as_ref()))?;
+        atomic_write_private(path, serde_json::to_string_pretty(self)?)
     }
-    pub fn resolve_api_key(&self) -> Option<String> { self.active_providers().into_iter().next().map(|(_, k)| k) }
-    pub fn set_api_key_for(&mut self, provider: &str, key: String) { if provider == "opencode" { self.opencode_api_key = Some(key); } else { self.openrouter_api_key = Some(key); } }
+    pub fn credential_for(&self, provider: &str) -> Option<ProviderCredential> {
+        let store_path = self.auth_path.clone().unwrap_or_else(Self::auth_file_path);
+        if let Some(c) = self.auth.runtime_credential(provider, &store_path) { return Some(c); }
+        let (legacy, env) = if provider == "opencode" { (self.opencode_api_key.as_deref(), "OPENCODE_API_KEY") } else { (self.openrouter_api_key.as_deref(), "OPENROUTER_API_KEY") };
+        legacy.map(str::trim).filter(|s| !s.is_empty()).map(|s| ProviderCredential::api_key(s.to_string()))
+            .or_else(|| std::env::var(env).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).map(ProviderCredential::api_key))
+    }
+    pub fn has_credential_for(&self, provider: &str) -> bool { self.credential_for(provider).is_some() }
+    pub fn has_enabled_credential(&self) -> bool { !self.active_providers().is_empty() }
+    pub fn resolve_api_key_for(&self, provider: &str) -> Option<String> {
+        if let Some(k) = self.auth.api_key(provider) { return Some(k); }
+        let (legacy, env) = if provider == "opencode" { (self.opencode_api_key.as_deref(), "OPENCODE_API_KEY") } else { (self.openrouter_api_key.as_deref(), "OPENROUTER_API_KEY") };
+        legacy.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| std::env::var(env).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+    }
+    pub fn resolve_api_key(&self) -> Option<String> { self.active_providers().into_iter().find_map(|(_, c)| match c { ProviderCredential::ApiKey(k) => Some(k), ProviderCredential::OAuth(_) => None }) }
+    pub fn set_api_key_for(&mut self, provider: &str, key: String) { self.clear_legacy_key_for(provider); self.auth.set_api_key(provider, key); }
     pub fn set_api_key(&mut self, key: String) { let p = self.provider.clone(); self.set_api_key_for(&p, key); }
+    pub fn clear_legacy_key_for(&mut self, provider: &str) { if provider == "opencode" { self.opencode_api_key = None; } else { self.openrouter_api_key = None; } }
+    pub fn clear_credential_for(&mut self, provider: &str) { self.auth.remove(provider); self.clear_legacy_key_for(provider); }
     pub fn resolve_exa_api_key(&self) -> Option<String> {
         self.exa_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| std::env::var("EXA_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
     }
