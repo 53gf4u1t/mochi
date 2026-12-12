@@ -19,24 +19,28 @@ pub trait LlmClient: Send + Sync {
     async fn model_context_window(&self, model: &str) -> Option<usize> {
         self.model_caps(model).await.map(|c| c.context_length).filter(|&n| n > 0)
     }
-    /// Queries OpenRouter's System-One Decisions API (`POST /api/alpha/decisions`, `type: "noul"`).
-    /// Returns `Ok(Some((passed, probability)))` when supported, or `Ok(None)` to use the LLM fallback.
-    async fn decide_noul(&self, _model: &str, _state: Value, _instructions: &str, _true_crit: &str, _false_crit: &str, _session_id: Option<&str>) -> Result<Option<(bool, f32)>> {
+    /// Queries System-One / Decisions API with one or more `noul` questions in a single request.
+    async fn decide_noul_batch(&self, _model: &str, _state: Value, _questions: &[(&str, &str, &str, &str)], _session_id: Option<&str>) -> Result<Option<HashMap<String, f32>>> {
         Ok(None)
+    }
+    /// Single-question convenience wrapper over `decide_noul_batch`.
+    async fn decide_noul(&self, model: &str, state: Value, instructions: &str, true_crit: &str, false_crit: &str, session_id: Option<&str>) -> Result<Option<(bool, f32)>> {
+        Ok(self.decide_noul_batch(model, state, &[("verdict", instructions, true_crit, false_crit)], session_id).await?.and_then(|m| m.get("verdict").copied()).map(|p| (p >= 0.5, p)))
     }
 }
 
-pub struct OpenRouterClient {
-    http: Client, api_key: String, endpoint: String,
+pub struct ProviderClient {
+    http: Client, api_key: String, endpoint: String, decisions_override: Option<String>,
     caps_cache: OnceCell<HashMap<String, ModelCaps>>, cache_ctrl_unsupported: Mutex<HashSet<String>>,
 }
 
-impl OpenRouterClient {
+impl ProviderClient {
     pub fn new(api_key: impl Into<String>) -> Self { Self::with_endpoint(api_key, DEFAULT_OPENROUTER_URL) }
     pub fn with_endpoint(api_key: impl Into<String>, endpoint: impl Into<String>) -> Self {
         let http = Client::builder().timeout(std::time::Duration::from_secs(120)).build().unwrap_or_default();
-        Self { http, api_key: api_key.into(), endpoint: endpoint.into(), caps_cache: OnceCell::new(), cache_ctrl_unsupported: Mutex::new(HashSet::new()) }
+        Self { http, api_key: api_key.into(), endpoint: endpoint.into(), decisions_override: None, caps_cache: OnceCell::new(), cache_ctrl_unsupported: Mutex::new(HashSet::new()) }
     }
+    pub fn with_decisions_endpoint(mut self, url: impl Into<String>) -> Self { self.decisions_override = Some(url.into()); self }
     fn is_opencode(&self) -> bool { self.endpoint.contains("opencode.ai") }
     fn provider_name(&self) -> &'static str { if self.is_opencode() { "OpenCode" } else { "OpenRouter" } }
     pub fn models_endpoint(&self) -> String {
@@ -45,16 +49,20 @@ impl OpenRouterClient {
         DEFAULT_OPENROUTER_MODELS_URL.into()
     }
     pub fn decisions_endpoint(&self) -> String {
+        if let Some(ov) = &self.decisions_override { return ov.clone(); }
         if self.is_opencode() { return DEFAULT_OPENCODE_DECISIONS_URL.into(); }
         for suffix in ["/v1/responses", "/v1/chat/completions"] { if let Some(p) = self.endpoint.strip_suffix(suffix) { return format!("{p}/alpha/decisions"); } }
         DEFAULT_OPENROUTER_DECISIONS_URL.into()
     }
 
-    async fn load_catalog(&self) -> &HashMap<String, ModelCaps> {
-        self.caps_cache.get_or_init(|| async {
-            crate::models_cache::load_or_fetch_catalog(&self.http, &self.models_endpoint()).await
-        }).await
+    fn post_req(&self, url: &str, session_id: Option<&str>) -> reqwest::RequestBuilder {
+        let ck = session_id.map(compact_cache_key);
+        let hsid = session_id.map(|s| if s.len() <= 256 { s } else { ck.as_deref().unwrap_or(s) });
+        let mut r = self.http.post(url).header("Authorization", format!("Bearer {}", self.api_key)).header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi");
+        if let Some(sid) = hsid { r = r.header("x-session-id", sid); }
+        r
     }
+    async fn load_catalog(&self) -> &HashMap<String, ModelCaps> { self.caps_cache.get_or_init(|| async { crate::models_cache::load_or_fetch_catalog(&self.http, &self.models_endpoint()).await }).await }
 
     /// Enables top-level `cache_control: {"type": "ephemeral"}` across explicit-cache, cache-read,
     /// and `:free` models, relying on the runtime HTTP 400 auto-downgrade if an endpoint rejects it.
@@ -115,7 +123,7 @@ fn parse_output_items(raw_items: Vec<Value>) -> Vec<ResponseItem> {
 }
 
 #[async_trait]
-impl LlmClient for OpenRouterClient {
+impl LlmClient for ProviderClient {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
         validate_model_id(req.model)?;
         if self.api_key.trim().is_empty() { return Err(anyhow!("{} is empty", if self.is_opencode() { "OPENCODE_API_KEY" } else { "OPENROUTER_API_KEY" })); }
@@ -124,7 +132,6 @@ impl LlmClient for OpenRouterClient {
         let mut tc_override: Option<ToolChoice> = None;
         let mut body_retries = 0usize;
         let cache_key = req.session_id.map(compact_cache_key);
-        let header_sid = req.session_id.map(|s| if s.len() <= 256 { s } else { cache_key.as_deref().unwrap_or(s) });
         for _ in 0..6 {
             let payload = ResponsesApiReq {
                 model: req.model, instructions: req.instructions, input: req.input,
@@ -134,15 +141,7 @@ impl LlmClient for OpenRouterClient {
                 cache_control: send_cc.then_some(CacheControl { r#type: "ephemeral" }),
                 prompt_cache_key: cache_key.as_deref(),
             };
-            let resp = send_with_retries(
-                || {
-                    let mut r = self.http.post(&self.endpoint).header("Authorization", format!("Bearer {}", self.api_key))
-                        .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi");
-                    if let Some(sid) = header_sid { r = r.header("x-session-id", sid); }
-                    r.json(&payload)
-                },
-                &format!("{} ({})", self.provider_name(), req.model), &RETRY_BACKOFFS_SECS,
-            ).await?;
+            let resp = send_with_retries(|| self.post_req(&self.endpoint, req.session_id).json(&payload), &format!("{} ({})", self.provider_name(), req.model), &RETRY_BACKOFFS_SECS).await?;
             let status = resp.status();
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
@@ -182,20 +181,22 @@ impl LlmClient for OpenRouterClient {
 
     async fn model_caps(&self, model: &str) -> Option<ModelCaps> { self.load_catalog().await.get(model).copied() }
 
-    async fn decide_noul(&self, model: &str, state: Value, instructions: &str, true_crit: &str, false_crit: &str, session_id: Option<&str>) -> Result<Option<(bool, f32)>> {
+    async fn decide_noul_batch(&self, model: &str, state: Value, questions: &[(&str, &str, &str, &str)], session_id: Option<&str>) -> Result<Option<HashMap<String, f32>>> {
         validate_model_id(model)?;
         if self.api_key.trim().is_empty() { return Err(anyhow!("{} is empty", if self.is_opencode() { "OPENCODE_API_KEY" } else { "OPENROUTER_API_KEY" })); }
-        let payload = serde_json::json!({ "model": model, "state": state, "questions": { "verdict": { "type": "noul", "instructions": instructions, "criteria": { "true": true_crit, "false": false_crit } } } });
-        let (ep, ck) = (self.decisions_endpoint(), session_id.map(compact_cache_key));
-        let hsid = session_id.map(|s| if s.len() <= 256 { s } else { ck.as_deref().unwrap_or(s) });
-        let resp = send_with_retries(
-            || { let mut r = self.http.post(&ep).header("Authorization", format!("Bearer {}", self.api_key)).header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi"); if let Some(sid) = hsid { r = r.header("x-session-id", sid); } r.json(&payload) },
-            &format!("{} Decisions ({model})", self.provider_name()), &RETRY_BACKOFFS_SECS,
-        ).await?;
+        let qmap: serde_json::Map<String, Value> = questions.iter().map(|(k, ins, t, f)| ((*k).to_string(), serde_json::json!({ "type": "noul", "instructions": ins, "criteria": { "true": t, "false": f } }))).collect();
+        let payload = serde_json::json!({ "model": model, "state": state, "questions": qmap });
+        let ep = self.decisions_endpoint();
+        let resp = send_with_retries(|| self.post_req(&ep, session_id).json(&payload), &format!("{} Decisions ({model})", self.provider_name()), &RETRY_BACKOFFS_SECS).await?;
         if !resp.status().is_success() { return Err(anyhow!("{} Decisions HTTP {} for {model}: {}", self.provider_name(), resp.status(), resp.text().await.unwrap_or_default())); }
         let val: Value = resp.json().await.with_context(|| format!("parse {} Decisions JSON", self.provider_name()))?;
-        let prob = val.pointer("/answers/verdict/noul").and_then(Value::as_f64).ok_or_else(|| anyhow!("missing answers.verdict.noul in {val}"))? as f32;
-        Ok(Some((prob >= 0.5, prob)))
+        let mut out = HashMap::with_capacity(questions.len());
+        for (k, _, _, _) in questions {
+            let p = val.pointer(&format!("/answers/{k}/noul")).or_else(|| val.pointer(&format!("/results/{k}/probabilities/true"))).or_else(|| val.pointer(&format!("/answers/{k}/probabilities/true"))).or_else(|| val.pointer(&format!("/questions/{k}/true"))).and_then(Value::as_f64);
+            if let Some(v) = p { out.insert((*k).to_string(), v as f32); }
+        }
+        if out.is_empty() { return Err(anyhow!("missing noul answers in {val}")); }
+        Ok(Some(out))
     }
 }
 

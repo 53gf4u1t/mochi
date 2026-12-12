@@ -1,9 +1,8 @@
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
 use anyhow::{Context, Result};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
-use crate::config::{DeciderKind, UserSettings};
+use serde_json::{Value, json};
+use crate::{config::{DeciderKind, UserSettings}, llm::{LlmClient, ResponseItem, ResponseRequest}, provider_chain::ProviderChainClient};
 
 pub const DECIDER_ROUTE_THRESHOLD: f32 = 0.55;
 
@@ -140,11 +139,10 @@ pub async fn auto_route(
             };
         }
     }
-    let mut remote = None;
-    for (prov, key) in settings.active_providers() {
-        let ep = decisions_endpoint.or_else(|| Some(UserSettings::decisions_endpoint_for(&prov)));
-        if let Some(res) = classify_remote(subject, &allowed, settings, &prov, &key, ep).await { remote = Some(res); break; }
-    }
+    let remote = match ProviderChainClient::from_settings_with_decisions(settings, None, decisions_endpoint) {
+        Some(chain) => classify_remote(subject, &allowed, settings, &chain).await,
+        None => None,
+    };
     let (agents, rationale) = remote.unwrap_or_else(|| classify_heuristic(subject, &allowed));
     ExtensionRoute {
         enabled: existing.map(|r| r.enabled).unwrap_or(true),
@@ -153,36 +151,16 @@ pub async fn auto_route(
     }
 }
 
-async fn classify_remote(
-    s: &RouteSubject, allowed: &[AgentRole], settings: &UserSettings, prov: &str, api_key: &str, endpoint: Option<&str>,
-) -> Option<(Vec<AgentRole>, String)> {
-    let http = Client::new();
+async fn classify_remote(s: &RouteSubject, allowed: &[AgentRole], settings: &UserSettings, chain: &ProviderChainClient) -> Option<(Vec<AgentRole>, String)> {
     let slug: String = s.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' }).take(48).collect();
     let sid = format!("mochi:global:ext:ext_router:{}", if slug.is_empty() { "ext" } else { &slug });
-    let ck = crate::llm::compact_cache_key(&sid);
-    let model = crate::provider_chain::map_model_for_provider(&settings.decider_model, prov);
     let state = format!("Extension: {} ({:?})\nDescription: {}\nTools/Notes: {}", s.name, s.kind, s.description, s.tool_summary);
     if settings.decider_kind == DeciderKind::Decision {
-        let mut questions = Map::new();
-        for &r in allowed {
-            questions.insert(r.key().into(), json!({
-                "type": "noul", "instructions": role_prompt(r),
-                "criteria": { "true": "Clearly useful for this agent's role", "false": "Not relevant or inappropriate for this agent" }
-            }));
-        }
-        let resp = http.post(endpoint.unwrap_or_else(|| UserSettings::decisions_endpoint_for(prov))).bearer_auth(api_key)
-            .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi").header("x-session-id", &sid)
-            .json(&json!({ "model": model, "state": state, "questions": questions }))
-            .send().await.ok()?;
-        if resp.status().is_success() {
-            let v: Value = resp.json().await.ok()?;
+        let qs: Vec<(&str, &str, &str, &str)> = allowed.iter().map(|&r| (r.key(), role_prompt(r), "Clearly useful for this agent's role", "Not relevant or inappropriate for this agent")).collect();
+        if let Ok(Some(map)) = chain.decide_noul_batch(&settings.decider_model, json!(state), &qs, Some(&sid)).await {
             let (mut picked, mut scores) = (Vec::new(), Vec::new());
             for &r in allowed {
-                let p = v.pointer(&format!("/answers/{}/noul", r.key()))
-                    .or_else(|| v.pointer(&format!("/results/{}/probabilities/true", r.key())))
-                    .or_else(|| v.pointer(&format!("/answers/{}/probabilities/true", r.key())))
-                    .or_else(|| v.pointer(&format!("/questions/{}/true", r.key())))
-                    .and_then(Value::as_f64).map(|x| x as f32).unwrap_or(0.0);
+                let p = map.get(r.key()).copied().unwrap_or(0.0);
                 scores.push(format!("{}={:.2}", r.badge(), p));
                 if p >= DECIDER_ROUTE_THRESHOLD { picked.push(r); }
             }
@@ -190,13 +168,9 @@ async fn classify_remote(
         }
     }
     let role_list = allowed.iter().map(|r| r.key()).collect::<Vec<_>>().join(", ");
-    let prompt = format!("Pick Mochi agent roles for this extension. Allowed: [{role_list}]. Return ONLY JSON {{\"agents\":[...],\"rationale\":\"...\"}}.\n{state}");
-    let resp = http.post(UserSettings::responses_endpoint_for(prov)).bearer_auth(api_key)
-        .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi").header("x-session-id", &sid)
-        .json(&json!({ "model": model, "input": prompt, "max_output_tokens": 180, "prompt_cache_key": ck })).send().await.ok()?;
-    if !resp.status().is_success() { return None; }
-    let v: Value = resp.json().await.ok()?;
-    let txt = v.pointer("/output/0/content/0/text").and_then(Value::as_str).unwrap_or("");
+    let input = [ResponseItem::user(format!("Pick Mochi agent roles for this extension. Allowed: [{role_list}]. Return ONLY JSON {{\"agents\":[...],\"rationale\":\"...\"}}.\n{state}"))];
+    let resp = chain.respond(ResponseRequest::new(&settings.decider_model, &input).with_max_output_tokens(180).with_session_id(&sid)).await.ok()?;
+    let txt = resp.output_text();
     let parsed: Value = serde_json::from_str(&txt[txt.find('{')?..=txt.rfind('}')?]).ok()?;
     let picked: Vec<AgentRole> = parsed.get("agents")?.as_array()?.iter()
         .filter_map(|x| x.as_str().and_then(AgentRole::parse_one)).filter(|r| allowed.contains(r)).collect();

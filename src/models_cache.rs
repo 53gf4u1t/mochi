@@ -45,38 +45,23 @@ pub fn write_catalog_atomic(path: &std::path::Path, map: &HashMap<String, ModelC
     }
 }
 
+async fn fetch_raw_models(http: &Client, endpoint: &str) -> anyhow::Result<Vec<ProviderModelInfo>> {
+    let resp = http.get(endpoint).timeout(Duration::from_secs(6)).send().await?.error_for_status()?;
+    Ok(resp.json::<ProviderModelsResp>().await?.data)
+}
+
 pub async fn load_or_fetch_catalog(http: &Client, endpoint: &str) -> HashMap<String, ModelCaps> {
     let is_public = endpoint.starts_with("https://openrouter.ai/") || endpoint.starts_with("https://opencode.ai/");
     let cache_path = catalog_cache_path_for(endpoint);
-    if is_public
-        && let Some(cached) = read_fresh_catalog(&cache_path, Duration::from_secs(CATALOG_TTL_SECS))
-    {
-        return cached;
-    }
+    if is_public && let Some(cached) = read_fresh_catalog(&cache_path, Duration::from_secs(CATALOG_TTL_SECS)) { return cached; }
     let mut out = HashMap::new();
-    if let Ok(resp) = http.get(endpoint).timeout(Duration::from_secs(5)).send().await
-        && resp.status().is_success()
-        && let Ok(parsed) = resp.json::<ProviderModelsResp>().await
-    {
-        for m in parsed.data {
-            let pricing = m.pricing.unwrap_or_default();
-            let oc_in = m.cost.as_ref().and_then(|c| c.text.as_ref()).and_then(|t| t.input.as_ref());
-            let p_in = parse_price(pricing.prompt.as_deref()).or_else(|| oc_in.and_then(|i| i.price));
-            let p_cr = parse_price(pricing.input_cache_read.as_deref()).or_else(|| oc_in.and_then(|i| i.cache.as_ref()).and_then(|c| c.read));
-            let p_cw = parse_price(pricing.input_cache_write.as_deref()).or_else(|| oc_in.and_then(|i| i.cache.as_ref()).and_then(|c| c.write));
-            let cache_read_ratio = match (p_in, p_cr) {
-                (Some(i), Some(c)) if i > 0.0 && c > 0.0 => ((c / i) as f32).clamp(0.05, 0.95),
-                _ => 0.15,
-            };
-            let ctx = m.context_length.or_else(|| m.limit.and_then(|l| l.context)).unwrap_or(0);
-            let tools_ok = m.supported_parameters.iter().any(|p| p == "tools")
-                || m.capabilities.and_then(|c| c.tools).is_some_and(|t| t.supported);
-            out.insert(m.id, ModelCaps {
-                context_length: ctx,
-                supports_cache_write: p_cw.is_some_and(|v| v > 0.0),
-                supports_cache_read: p_cr.is_some_and(|v| v > 0.0),
-                supports_tools: tools_ok,
-                cache_read_ratio,
+    if let Ok(models) = fetch_raw_models(http, endpoint).await {
+        for m in models {
+            let (p_in, p_cr, p_cw) = m.prices();
+            let cache_read_ratio = match (p_in, p_cr) { (Some(i), Some(c)) if i > 0.0 && c > 0.0 => ((c / i) as f32).clamp(0.05, 0.95), _ => 0.15 };
+            out.insert(m.id.clone(), ModelCaps {
+                context_length: m.context_len(), supports_cache_write: p_cw.is_some_and(|v| v > 0.0),
+                supports_cache_read: p_cr.is_some_and(|v| v > 0.0), supports_tools: m.tools_supported(), cache_read_ratio,
             });
         }
         if is_public { write_catalog_atomic(&cache_path, &out); }
@@ -89,9 +74,22 @@ fn parse_price(raw: Option<&str>) -> Option<f64> { raw.and_then(|s| s.parse::<f6
 #[derive(Deserialize)] struct ProviderModelsResp { #[serde(default)] data: Vec<ProviderModelInfo> }
 #[derive(Deserialize)]
 struct ProviderModelInfo {
-    id: String, #[serde(default)] context_length: Option<usize>, #[serde(default)] limit: Option<OcLimit>,
+    id: String, #[serde(default)] name: Option<String>, #[serde(default)] context_length: Option<usize>, #[serde(default)] limit: Option<OcLimit>,
     #[serde(default)] pricing: Option<OpenRouterPricing>, #[serde(default)] cost: Option<OcCost>,
     #[serde(default)] supported_parameters: Vec<String>, #[serde(default)] capabilities: Option<OcCaps>,
+}
+impl ProviderModelInfo {
+    fn context_len(&self) -> usize { self.context_length.or_else(|| self.limit.as_ref().and_then(|l| l.context)).unwrap_or(0) }
+    fn tools_supported(&self) -> bool { self.supported_parameters.iter().any(|p| p == "tools") || self.capabilities.as_ref().and_then(|c| c.tools.as_ref()).is_some_and(|t| t.supported) }
+    fn prices(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
+        let or = self.pricing.as_ref();
+        let oc = self.cost.as_ref().and_then(|c| c.text.as_ref()).and_then(|t| t.input.as_ref());
+        (
+            parse_price(or.and_then(|p| p.prompt.as_deref())).or_else(|| oc.and_then(|i| i.price)),
+            parse_price(or.and_then(|p| p.input_cache_read.as_deref())).or_else(|| oc.and_then(|i| i.cache.as_ref()).and_then(|c| c.read)),
+            parse_price(or.and_then(|p| p.input_cache_write.as_deref())).or_else(|| oc.and_then(|i| i.cache.as_ref()).and_then(|c| c.write)),
+        )
+    }
 }
 #[derive(Deserialize, Default)]
 struct OpenRouterPricing { #[serde(default)] prompt: Option<String>, #[serde(default)] input_cache_read: Option<String>, #[serde(default)] input_cache_write: Option<String> }
@@ -134,17 +132,14 @@ pub fn builtin_model_catalog_for(provider: &str) -> Vec<ModelOption> {
 pub async fn fetch_provider_catalog(provider: &str) -> anyhow::Result<Vec<ModelOption>> {
     use crate::config::{DEFAULT_DECIDER_MODEL, DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENROUTER_MODELS_URL};
     let url = if provider == "opencode" { DEFAULT_OPENCODE_MODELS_URL } else { DEFAULT_OPENROUTER_MODELS_URL };
-    let val: serde_json::Value = Client::builder().timeout(Duration::from_secs(6)).build()?.get(url).send().await?.json().await?;
+    let models = fetch_raw_models(&Client::new(), url).await?;
     let mut out = if provider == "opencode" { Vec::new() } else { vec![ModelOption { id: DEFAULT_DECIDER_MODEL.into(), context_label: "S1".into(), free: true, tag: "Decision API".into() }] };
-    if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
-        for m in arr {
-            let Some(id) = m.get("id").and_then(|v| v.as_str()) else { continue; };
-            let ctx = m.get("context_length").or_else(|| m.pointer("/limit/context")).and_then(|v| v.as_u64()).unwrap_or(0);
-            let context_label = if ctx >= 1_000_000 { format!("{}M", ctx / 1_000_000) } else if ctx >= 1000 { format!("{}K", ctx / 1000) } else { "-".into() };
-            let free = id.ends_with(":free") || id.ends_with("-free") || m.pointer("/pricing/prompt").and_then(|v| v.as_str()).is_some_and(|p| p == "0") || m.pointer("/cost/text/input/price").and_then(|v| v.as_f64()).is_some_and(|p| p == 0.0);
-            let tag = m.get("name").and_then(|v| v.as_str()).unwrap_or("").chars().take(26).collect();
-            out.push(ModelOption { id: id.into(), context_label, free, tag });
-        }
+    for m in models {
+        let ctx = m.context_len();
+        let context_label = if ctx >= 1_000_000 { format!("{}M", ctx / 1_000_000) } else if ctx >= 1000 { format!("{}K", ctx / 1000) } else { "-".into() };
+        let free = m.id.ends_with(":free") || m.id.ends_with("-free") || m.prices().0 == Some(0.0);
+        let tag = m.name.as_deref().unwrap_or("").chars().take(26).collect();
+        out.push(ModelOption { id: m.id, context_label, free, tag });
     }
     out.sort_by(|a, b| b.free.cmp(&a.free).then_with(|| a.id.cmp(&b.id)));
     Ok(out)

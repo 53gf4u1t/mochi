@@ -11,7 +11,7 @@ use mochi::clone_data::{dataset_breakdown, record_contradiction_resolution, reco
 use mochi::config::{DEFAULT_CLONE_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, DeciderKind, MochiConfig, UserSettings, load_persona, mask_api_key, save_persona, validate_model_id};
 use mochi::embedder::Embedder;
 use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
-use mochi::llm::{LlmClient, MockLlmClient, ModelCaps, OpenRouterClient, ResourceMeter, ResponseItem, ResponseRequest};
+use mochi::llm::{LlmClient, MockLlmClient, ModelCaps, ProviderClient, ResourceMeter, ResponseItem, ResponseRequest};
 use mochi::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
 use mochi::prompts::{executor_system_prompt, extract_json_value, orchestrator_system_prompt, strip_think_tags};
 use mochi::rag::RagStore;
@@ -78,7 +78,7 @@ async fn llm_resource_meter_tracks_cost_and_client_accepts_paid_models() -> Resu
     assert_eq!(mock.recorded_calls().len(), 1);
     assert_eq!(mock.recorded_calls()[0].session_id.as_deref(), Some("sess-1"));
 
-    let client = OpenRouterClient::new("");
+    let client = ProviderClient::new("");
     let err = client.respond(ResponseRequest::new("openai/gpt-4.1", &input).with_max_output_tokens(8)).await.unwrap_err();
     assert!(err.to_string().contains("OPENROUTER_API_KEY is empty"));
     // Dynamic prompt-cache detection from OpenRouter model caps (with runtime 400 auto-downgrade)

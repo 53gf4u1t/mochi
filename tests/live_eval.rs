@@ -5,7 +5,7 @@ use mochi::config::{DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, MochiCon
 use mochi::embedder::{DEFAULT_EMBED_DIM, default_model_cache_dir};
 use mochi::embedder_policy::open_configured_embedder;
 use mochi::executor::{ExecutorEvent, ExecutorLoop};
-use mochi::llm::{LlmClient, OpenRouterClient};
+use mochi::llm::{LlmClient, ProviderClient};
 use mochi::orchestrator::{Orchestrator, UserAnswer};
 use mochi::rag::RagStore;
 use mochi::rust_probe::load_rust_probe;
@@ -18,7 +18,7 @@ use tempfile::tempdir;
 #[ignore = "live OpenRouter :free system evaluation"]
 async fn live_full_system_eval() -> Result<()> {
     let api_key = std::env::var("OPENROUTER_API_KEY").expect("set OPENROUTER_API_KEY to run live_full_system_eval");
-    let llm: Arc<dyn LlmClient> = Arc::new(OpenRouterClient::new(api_key));
+    let llm: Arc<dyn LlmClient> = Arc::new(ProviderClient::new(api_key));
 
     let dir_a = tempdir()?;
     let mut cfg_a = MochiConfig::for_workspace(dir_a.path());

@@ -6,7 +6,7 @@ use mochi::config::{
     DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENCODE_URL, OPENCODE_DECIDER_MODEL,
     OPENCODE_EXECUTOR_MODEL, OPENCODE_ORCHESTRATOR_MODEL, OPENCODE_RESEARCH_MODEL, UserSettings,
 };
-use mochi::llm::{LlmClient, MockLlmClient, ModelResponse, OpenRouterClient, ResponseItem, ResponseRequest};
+use mochi::llm::{LlmClient, MockLlmClient, ModelResponse, ProviderClient, ResponseItem, ResponseRequest};
 use mochi::models_cache::load_or_fetch_catalog;
 use mochi::provider_chain::{ProviderChainClient, format_provider_chain, map_model_for_provider};
 use mochi::setup_wizard::{SetupWizardState, handle_wizard_key};
@@ -71,7 +71,7 @@ fn default_priority_prefers_opencode_and_respects_enable_disable() {
 
 #[test]
 fn opencode_client_endpoints_and_model_mapping() {
-    let oc = OpenRouterClient::with_endpoint("oc-test", DEFAULT_OPENCODE_URL);
+    let oc = ProviderClient::with_endpoint("oc-test", DEFAULT_OPENCODE_URL);
     assert_eq!(oc.models_endpoint(), DEFAULT_OPENCODE_MODELS_URL);
     assert_eq!(oc.decisions_endpoint(), DEFAULT_OPENCODE_DECISIONS_URL);
     assert!(!oc.should_send_cache_control(OPENCODE_EXECUTOR_MODEL, None));
@@ -135,7 +135,7 @@ async fn opencode_models_catalog_and_systemone_noul_parsing() -> Result<()> {
         "answers": { "verdict": { "type": "noul", "noul": 0.91 } }
     }).to_string();
     let base2 = spawn_http_once(dec_body).await;
-    let client = OpenRouterClient::with_endpoint("oc-key", format!("{base2}/api/v1/responses"));
+    let client = ProviderClient::with_endpoint("oc-key", format!("{base2}/api/v1/responses"));
     let dec = client.decide_noul(OPENCODE_DECIDER_MODEL, json!("ctx"), "Approve?", "yes", "no", Some("mochi:p:c:probe_gate:x")).await?;
     assert_eq!(dec, Some((true, 0.91)));
     Ok(())

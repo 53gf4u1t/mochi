@@ -3,10 +3,11 @@ use crate::config::{
     DEFAULT_ORCHESTRATOR_MODEL, DEFAULT_RESEARCH_MODEL, OPENCODE_DECIDER_MODEL,
     OPENCODE_EXECUTOR_MODEL, OPENCODE_ORCHESTRATOR_MODEL, OPENCODE_RESEARCH_MODEL, UserSettings,
 };
-use crate::llm::{LlmClient, ModelCaps, ModelResponse, OpenRouterClient, ResponseRequest};
+use crate::llm::{LlmClient, ModelCaps, ModelResponse, ProviderClient, ResponseRequest};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Maps built-in role default model IDs across providers when falling back from OpenCode <-> OpenRouter;
@@ -45,6 +46,10 @@ impl ProviderChainClient {
     }
 
     pub fn from_settings(settings: &UserSettings, custom_endpoint: Option<&str>) -> Option<Self> {
+        Self::from_settings_with_decisions(settings, custom_endpoint, None)
+    }
+
+    pub fn from_settings_with_decisions(settings: &UserSettings, custom_endpoint: Option<&str>, custom_decisions: Option<&str>) -> Option<Self> {
         let active = settings.active_providers();
         if active.is_empty() { return None; }
         let use_custom = custom_endpoint.filter(|u| !u.is_empty() && *u != DEFAULT_OPENROUTER_URL && *u != DEFAULT_OPENCODE_URL);
@@ -53,7 +58,9 @@ impl ProviderChainClient {
             .enumerate()
             .map(|(idx, (prov, key))| {
                 let ep = if idx == 0 && let Some(u) = use_custom { u } else { UserSettings::responses_endpoint_for(&prov) };
-                (prov, Arc::new(OpenRouterClient::with_endpoint(key, ep)) as Arc<dyn LlmClient>)
+                let mut client = ProviderClient::with_endpoint(key, ep);
+                if idx == 0 && let Some(dec) = custom_decisions { client = client.with_decisions_endpoint(dec); }
+                (prov, Arc::new(client) as Arc<dyn LlmClient>)
             })
             .collect();
         Some(Self { entries })
@@ -99,6 +106,22 @@ impl LlmClient for ProviderChainClient {
             if let Some(caps) = client.model_caps(&mapped).await { return Some(caps); }
         }
         None
+    }
+
+    async fn decide_noul_batch(
+        &self, model: &str, state: Value, questions: &[(&str, &str, &str, &str)], session_id: Option<&str>,
+    ) -> Result<Option<HashMap<String, f32>>> {
+        if self.entries.is_empty() { return Err(anyhow!("No enabled LLM providers have an API key configured.")); }
+        let mut errs = Vec::new();
+        for (prov, client) in &self.entries {
+            let mapped = map_model_for_provider(model, prov);
+            match client.decide_noul_batch(&mapped, state.clone(), questions, session_id).await {
+                Ok(Some(v)) => return Ok(Some(v)),
+                Ok(None) => errs.push(format!("{prov} ({mapped}): decisions unsupported")),
+                Err(e) => errs.push(format!("{prov} ({mapped}): {e}")),
+            }
+        }
+        Err(anyhow!("All configured decision providers failed ({}): {}", self.provider_names().join(" -> "), errs.join(" | ")))
     }
 
     async fn decide_noul(

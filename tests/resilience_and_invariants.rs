@@ -10,7 +10,7 @@ use mochi::executor::{ExecutorLoop, ExecutorOutcome};
 use mochi::ext_cli::{run_mcp_cli, run_plugin_cli, run_skill_cli};
 use mochi::freehand::normalize_tool_calls;
 use mochi::http_retry::{UiError, is_retryable_status};
-use mochi::llm::{LlmClient, MockLlmClient, ModelResponse, OpenRouterClient, ResponseItem, ResponseRequest};
+use mochi::llm::{LlmClient, MockLlmClient, ModelResponse, ProviderClient, ResponseItem, ResponseRequest};
 use mochi::probe::{CheckKind, ProbeRequest, ProbeSpec};
 use mochi::research::research_tools;
 use mochi::tools::{executor_tools, exploiter_tools, orchestrator_tools, specifier_adjudicate_tools, specifier_orchestrator_tools, specifier_tools, verdict_decider_tools};
@@ -106,7 +106,7 @@ async fn openrouter_retries_http200_error_body_and_truncated_json_and_fails_fast
         ("200 OK", "", r#"{"output":[{"type":"message""#.into()),
         ("200 OK", "", ok_json),
     ]).await;
-    let client = OpenRouterClient::with_endpoint("sk-test-key", format!("{base}/v1/responses"));
+    let client = ProviderClient::with_endpoint("sk-test-key", format!("{base}/v1/responses"));
     let input = [ResponseItem::user("hi")];
     let resp = client.respond(ResponseRequest::new("test/model:free", &input)).await?;
     assert_eq!(resp.output_text(), "recovered");
@@ -118,7 +118,7 @@ async fn openrouter_retries_http200_error_body_and_truncated_json_and_fails_fast
         ("401 Unauthorized", "", r#"{"error":{"message":"Invalid API key provided"}}"#.into()),
         ("200 OK", "", r#"{"output":[]}"#.into()),
     ]).await;
-    let client401 = OpenRouterClient::with_endpoint("sk-bad", format!("{base401}/v1/responses"));
+    let client401 = ProviderClient::with_endpoint("sk-bad", format!("{base401}/v1/responses"));
     let err = client401.respond(ResponseRequest::new("test/model", &input)).await.unwrap_err();
     assert_eq!(hits401.load(Ordering::SeqCst), 1, "401 must NEVER retry");
     let ui_err = UiError::from_raw(&err.to_string());
@@ -138,7 +138,7 @@ async fn openrouter_downgrades_unsupported_cache_control_and_caches_per_model() 
         ("200 OK", "", ok.clone()),
         ("200 OK", "", ok),
     ]).await;
-    let client = OpenRouterClient::with_endpoint("sk-test", format!("{base}/v1/responses"));
+    let client = ProviderClient::with_endpoint("sk-test", format!("{base}/v1/responses"));
     let input = [ResponseItem::user("hello")];
     let r1 = client.respond(ResponseRequest::new("anthropic/test", &input)).await?;
     assert_eq!(r1.output_text(), "ok");
@@ -163,7 +163,7 @@ async fn openrouter_parses_incomplete_max_output_tokens_and_executor_recovers_cl
         "usage": {"input_tokens": 500, "output_tokens": 16384}
     }).to_string();
     let (base, bodies, _) = spawn_scripted_http(vec![("200 OK", "", trunc_json)]).await;
-    let client = OpenRouterClient::with_endpoint("sk-test", format!("{base}/v1/responses"));
+    let client = ProviderClient::with_endpoint("sk-test", format!("{base}/v1/responses"));
     let resp = client.respond(ResponseRequest::new("reasoner:free", &[ResponseItem::user("solve")])).await?;
     assert_eq!(resp.incomplete_reason.as_deref(), Some("max_output_tokens"));
     assert!(!bodies.lock().unwrap()[0].contains("max_output_tokens"), "omitted cap must not serialize max_output_tokens");
