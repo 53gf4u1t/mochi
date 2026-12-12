@@ -358,7 +358,7 @@ def ensure_mochi_hb_image(hb_repo: Path, mochi_code_hash: str) -> str:
         shutil.copy2(ROOT / "Cargo.lock", ctx / "Cargo.lock")
         shutil.copytree(ROOT / "src", ctx / "src")
         shutil.copytree(ROOT / "clone", ctx / "clone", ignore=shutil.ignore_patterns(".venv", "__pycache__", "outputs"))
-        dockerfile = """FROM python:3.12-bookworm
+        dockerfile = """FROM python:3.12-slim-bookworm
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \\
       bash curl git build-essential pkg-config libssl-dev ripgrep sqlite3 libsqlite3-dev \\
@@ -375,7 +375,7 @@ WORKDIR /mochi-src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY clone ./clone
-RUN cargo install --path . --locked && rm -rf /mochi-src /root/.cargo/registry /root/.cargo/git
+RUN cargo install --path . --locked && rm -rf /mochi-src /root/.cargo/registry /root/.cargo/git /tmp/*
 WORKDIR /workspace
 """
         (ctx / "Dockerfile").write_text(dockerfile)
