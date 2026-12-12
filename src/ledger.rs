@@ -140,8 +140,6 @@ pub fn probe_header_stake(src: &str) -> Option<u8> {
 }
 
 /// Formats existing Probes and their validated metadata + latest status for Specifier's per-turn inventory.
-pub fn format_probe_inventory(probes_dir: &Path) -> String { format_probe_inventory_with_ledger(probes_dir, None) }
-
 pub fn format_probe_inventory_with_ledger(probes_dir: &Path, ledger_path: Option<&Path>) -> String {
     let prev = ledger_path.and_then(|p| LivingLedger::load(p).ok()).unwrap_or_default();
     let Ok((ledger, _)) = LivingLedger::reconcile_from_probes_dir(probes_dir, &prev) else { return "[Existing Probes: none]".into(); };

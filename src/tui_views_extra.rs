@@ -3,13 +3,15 @@ use crate::ext_cli::format_badges;
 use crate::ext_router::ExtensionsStore;
 use crate::mcp_config::discover_mcp_servers;
 use crate::session::SessionStore;
-use crate::setup::{check_readiness, resources_dir};
+use crate::setup::{SetupReadiness, check_readiness, resources_dir};
 use crate::skills::discover_skills;
 use crate::theme::{Theme, ThemePalette, render_braille_chart};
 use crate::tui_state::AppState;
 use crate::web_search::{VALID_CATEGORIES, find_rustxng_binary, rustxng_config_path};
 use opentui::prelude::*;
 use opentui::widget::MacOsScroll;
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 const SETTINGS_SECTIONS: [&str; 8] = [
     "1. Provider & Key", "2. Models & Decider", "3. Clone Fine-Tune", "4. Theme & Colors",
@@ -30,6 +32,7 @@ pub struct CloneView {
     chart_text: Text,
     cfg_text: Text,
     health_text: Text,
+    readiness_cache: RefCell<Option<(Instant, SetupReadiness)>>,
 }
 
 impl CloneView {
@@ -50,7 +53,7 @@ impl CloneView {
             .title(" Runtime Health ").title_color(t.subtext0).padding_x(1).height(7).grow(1.0).child(&health_text);
         let bottom = View::new(app).row().gap(1).child(&cfg_card).child(&health_card);
         let root = View::new(app).gap(1).padding_x(1).grow(1.0).visible(false).child(&kpi_row).child(&chart_panel).child(&bottom);
-        Self { root, kpi_vals: [v0, v1, v2, v3], chart_text, cfg_text, health_text }
+        Self { root, kpi_vals: [v0, v1, v2, v3], chart_text, cfg_text, health_text, readiness_cache: RefCell::new(None) }
     }
 
     pub fn sync(&self, s: &AppState, t: &Theme) {
@@ -81,7 +84,13 @@ impl CloneView {
                 s.settings.clone_tune.batch_size, s.settings.clone_tune.step_cooldown_ms, s.settings.clone_tune.mlx_cache_mb).fg(t.text),
             "Keys: [p] Pause/Resume · [f] Feather · [b] Balanced".fg(t.subtext0),
         ]);
-        let rd = check_readiness(&s.config_path, &s.data_dir, &s.settings);
+        let rd = {
+            let mut cache = self.readiness_cache.borrow_mut();
+            match cache.as_ref() {
+                Some((ts, r)) if ts.elapsed() < Duration::from_secs(5) => r.clone(),
+                _ => { let r = check_readiness(&s.config_path, &s.data_dir, &s.settings); *cache = Some((Instant::now(), r.clone())); r }
+            }
+        };
         let dec = s.settings.decider_model.rsplit('/').next().unwrap_or(&s.settings.decider_model);
         self.health_text.set_text(vec![
             "Embedder   ".fg(t.subtext0), (if rd.embedding_model_installed { "Ready\n" } else { "Missing\n" }).fg(if rd.embedding_model_installed { t.green } else { t.yellow }),
@@ -99,6 +108,7 @@ pub struct SettingsView {
     detail_text: Text,
     pub ext_table: Table,
     pub persona_editor: Textarea,
+    palette_cache: RefCell<Option<(Instant, ThemePalette)>>,
 }
 
 impl SettingsView {
@@ -118,7 +128,7 @@ impl SettingsView {
         let detail_card = View::new(app).border(BorderStyle::Rounded).border_color(t.surface0).highlight_focus().bg(t.mantle)
             .title(" Details ").title_color(t.subtext0).padding_x(1).grow(1.0).child(&scroll);
         let root = View::new(app).row().gap(1).padding_x(1).grow(1.0).visible(false).child(&rail_box).child(&detail_card);
-        Self { root, rail, detail_card, detail_text, ext_table, persona_editor }
+        Self { root, rail, detail_card, detail_text, ext_table, persona_editor, palette_cache: RefCell::new(None) }
     }
 
     pub fn sync(&self, s: &AppState, t: &Theme) {
@@ -126,7 +136,6 @@ impl SettingsView {
         self.detail_card.border_color(if s.editing_persona { t.accent } else { t.surface0 });
         if s.settings_section != 7 { self.ext_table.visible(false); }
         self.persona_editor.visible(s.settings_section == 4);
-        let pal = ThemePalette::load_or_default(&ThemePalette::file_path());
         match s.settings_section {
             0 => {
                 let mut sp: Vec<Span<'static>> = vec!["Providers, Priority & Fallback\n\n".fg(t.text).bold()];
@@ -162,6 +171,13 @@ impl SettingsView {
                 ]);
             }
             3 => {
+                let pal = {
+                    let mut cache = self.palette_cache.borrow_mut();
+                    match cache.as_ref() {
+                        Some((ts, p)) if ts.elapsed() < Duration::from_secs(2) => p.clone(),
+                        _ => { let p = ThemePalette::load_or_default(&ThemePalette::file_path()); *cache = Some((Instant::now(), p.clone())); p }
+                    }
+                };
                 self.detail_text.set_text(vec![
                     "Theme & Custom Palette\n\n".fg(t.text).bold(),
                     "Active Preset : ".fg(t.text), format!(" {} ", t.name).fg(t.crust).bg(t.accent).bold(), "  (default)\n".fg(t.subtext0),

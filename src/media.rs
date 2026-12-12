@@ -20,15 +20,6 @@ pub fn detect_image_ext(bytes: &[u8], hint: Option<&str>) -> (&'static str, &'st
     }
 }
 
-pub fn mime_for_path(path: &Path) -> &'static str {
-    match path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        _ => "image/png",
-    }
-}
-
 /// Content-addressed write: hashes raw bytes with BLAKE3 and writes `<data_dir>/media/<hash>.<ext>`
 /// ONLY if not already present. Pasting the same image N times stores exactly one file on disk.
 pub fn store_image_bytes(data_dir: &Path, bytes: &[u8], ext_hint: Option<&str>) -> Result<String> {

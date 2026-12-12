@@ -149,7 +149,8 @@ impl WizardPanel {
             let badge = if m.free { "[FREE]" } else { "[PAID]" };
             format!("{:<38} {badge} {:<4} {}", m.id, m.context_label, m.tag)
         }).collect();
-        self.models_list.options(opts.clone()).select(w.model_cursor.min(opts.len().saturating_sub(1))).visible(true);
+        let len = opts.len();
+        self.models_list.options(opts).select(w.model_cursor.min(len.saturating_sub(1))).visible(true);
     }
 
     fn sync_clone(&self, w: &SetupWizardState, t: &Theme) {

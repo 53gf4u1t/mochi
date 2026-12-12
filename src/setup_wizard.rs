@@ -77,7 +77,6 @@ impl SetupWizardState {
     pub fn is_oauth_row_selected(&self) -> bool { crate::auth::opencode_oauth_enabled() && self.auth_cursor == 0 }
     pub fn key_mask_for(&self, p: &str) -> &str { if p == "opencode" { &self.opencode_key_mask } else { &self.openrouter_key_mask } }
     pub fn is_provider_enabled(&self, p: &str) -> bool { !self.disabled_providers.iter().any(|d| d == p) }
-    pub fn oauth_login_available(&self) -> bool { self.provider == "opencode" && crate::auth::opencode_oauth_enabled() }
 
     pub fn select_auth_row(&mut self, idx: usize) {
         let oauth_on = crate::auth::opencode_oauth_enabled();
@@ -253,9 +252,6 @@ fn assign_model_or_advance(w: &mut SetupWizardState) {
     if w.role_idx < 4 && !w.model_search.is_empty() { w.role_idx += 1; w.model_search.clear(); w.model_cursor = 0; }
     else { let _ = w.persist_settings(); w.step = WizardStep::CloneTune; }
 }
-
-pub fn builtin_model_catalog() -> Vec<ModelOption> { builtin_model_catalog_for("openrouter") }
-pub async fn fetch_openrouter_catalog() -> Result<Vec<ModelOption>> { fetch_provider_catalog("openrouter").await }
 
 enum WizardEv { Catalog(Vec<ModelOption>), Log(String), OAuthCode(String, String), OAuthDone(std::result::Result<OauthTokens, String>), Done(std::result::Result<SetupReadiness, String>) }
 

@@ -197,13 +197,6 @@ impl StoredCredential {
             Self::ApiKey { .. } => None,
         }
     }
-
-    pub fn kind_label(&self) -> &'static str {
-        match self {
-            Self::ApiKey { .. } => "API key",
-            Self::OAuth { .. } => "OAuth",
-        }
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

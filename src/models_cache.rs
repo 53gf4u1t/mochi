@@ -22,8 +22,6 @@ pub fn catalog_cache_path_for(endpoint: &str) -> PathBuf {
     cache_dir().join(name)
 }
 
-pub fn catalog_cache_path() -> PathBuf { catalog_cache_path_for("https://openrouter.ai/api/v1/models") }
-
 pub fn read_fresh_catalog(path: &std::path::Path, ttl: Duration) -> Option<HashMap<String, ModelCaps>> {
     let meta = fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?;

@@ -206,16 +206,18 @@ impl Transcript {
         kept.push(self.original_developer.clone());
         if self.items.len() > 1 { kept.push(self.items[1].clone()); }
         let mut digest = String::from("[EMERGENCY COMPACTED HISTORY]\n");
+        fn clip(s: &str) -> &str { match s.char_indices().nth(100) { Some((idx, _)) => &s[..idx], None => s } }
         for item in self.items.iter().take(tail_start).skip(2) {
             let (tag, body) = match item {
-                ResponseItem::Message { role: MessageRole::Developer, content } => ("dev", content.chars().take(100).collect::<String>()),
-                ResponseItem::Message { role: MessageRole::User, content } => ("usr", content.chars().take(100).collect::<String>()),
-                ResponseItem::Message { role: MessageRole::Assistant, content } => ("asst", content.chars().take(100).collect::<String>()),
-                ResponseItem::FunctionCall { name, .. } => ("call", name.clone()),
-                ResponseItem::FunctionCallOutput { output, .. } => ("out", output.chars().take(100).collect::<String>()),
+                ResponseItem::Message { role: MessageRole::Developer, content } => ("dev", clip(content)),
+                ResponseItem::Message { role: MessageRole::User, content } => ("usr", clip(content)),
+                ResponseItem::Message { role: MessageRole::Assistant, content } => ("asst", clip(content)),
+                ResponseItem::FunctionCall { name, .. } => ("call", name.as_str()),
+                ResponseItem::FunctionCallOutput { output, .. } => ("out", clip(output)),
                 ResponseItem::Reasoning { .. } => continue,
             };
-            digest.push_str(&format!("- {tag}: {body}\n"));
+            use std::fmt::Write as _;
+            let _ = writeln!(digest, "- {tag}: {body}");
         }
         kept.push(ResponseItem::user(digest));
         kept.extend(self.items[tail_start..].iter().cloned());

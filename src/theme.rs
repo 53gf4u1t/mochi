@@ -1,6 +1,6 @@
 use crate::config::UserSettings;
 use anyhow::Result;
-use opentui::style::{Color, Style};
+use opentui::style::Color;
 use opentui::widget::MarkdownColors;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -144,13 +144,6 @@ impl Theme {
     }
 
     pub fn backdrop(&self) -> Color { Color::rgba(self.crust.r, self.crust.g, self.crust.b, 190) }
-    pub fn pill_accent(&self) -> Style { Style::new().fg(self.crust).bg(self.accent).bold() }
-    pub fn pill_green(&self) -> Style { Style::new().fg(self.green).bg(self.surface0).bold() }
-    pub fn pill_blue(&self) -> Style { Style::new().fg(self.blue).bg(self.surface0).bold() }
-    pub fn pill_yellow(&self) -> Style { Style::new().fg(self.yellow).bg(self.surface0).bold() }
-    pub fn pill_red(&self) -> Style { Style::new().fg(self.red).bg(self.surface0).bold() }
-    pub fn keycap(&self) -> Style { Style::new().fg(self.text).bg(self.surface0).bold() }
-    pub fn key_label(&self) -> Style { Style::new().fg(self.subtext0) }
     pub fn keycap_spans(&self, pairs: &[(&str, &str)]) -> Vec<opentui::style::Span<'static>> {
         use opentui::style::Stylize;
         pairs.iter().flat_map(|(k, l)| [format!(" {k} ").fg(self.text).bg(self.surface0).bold(), format!(" {l}  ").fg(self.subtext0)]).collect()

@@ -91,7 +91,6 @@ impl UserSettings {
     pub fn is_opencode(&self) -> bool { self.effective_primary_provider() == "opencode" }
     pub fn provider_label_for(p: &str) -> &'static str { if p == "opencode" { "OpenCode" } else { "OpenRouter" } }
     pub fn provider_label(&self) -> &'static str { Self::provider_label_for(self.effective_primary_provider()) }
-    pub fn api_key_env_var(&self) -> &'static str { if self.is_opencode() { "OPENCODE_API_KEY" } else { "OPENROUTER_API_KEY" } }
     pub fn responses_endpoint_for(p: &str) -> &'static str { if p == "opencode" { DEFAULT_OPENCODE_URL } else { DEFAULT_OPENROUTER_URL } }
     pub fn decisions_endpoint_for(p: &str) -> &'static str { if p == "opencode" { DEFAULT_OPENCODE_DECISIONS_URL } else { DEFAULT_OPENROUTER_DECISIONS_URL } }
     pub fn responses_endpoint(&self) -> &'static str { Self::responses_endpoint_for(self.effective_primary_provider()) }
@@ -132,8 +131,8 @@ impl UserSettings {
     }
     pub fn load_from(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let auth = AuthStore::load(Self::auth_file_path_for(path))?;
         let auth_path = Self::auth_file_path_for(path);
+        let auth = AuthStore::load(&auth_path)?;
         if !path.exists() { let s = UserSettings { auth, auth_path: Some(auth_path), ..Default::default() }; return Ok(s); }
         let mut s: Self = serde_json::from_str(&fs::read_to_string(path).with_context(|| format!("read user config {}", path.display()))?).context("parse user config JSON")?;
         s.auth = auth; s.auth_path = Some(auth_path);
@@ -159,7 +158,6 @@ impl UserSettings {
             _ => None,
         }
     }
-    pub fn resolve_api_key(&self) -> Option<String> { self.active_providers().into_iter().find_map(|(_, c)| match c { ProviderCredential::ApiKey(k) => Some(k), ProviderCredential::OAuth(_) => None }) }
     pub fn set_api_key_for(&mut self, provider: &str, key: String) { self.clear_legacy_key_for(provider); self.auth.set_api_key(provider, key); }
     pub fn set_api_key(&mut self, key: String) { let p = self.provider.clone(); self.set_api_key_for(&p, key); }
     pub fn clear_legacy_key_for(&mut self, provider: &str) { if provider == "opencode" { self.opencode_api_key = None; } else { self.openrouter_api_key = None; } }

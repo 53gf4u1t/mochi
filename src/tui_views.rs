@@ -7,6 +7,7 @@ use crate::tui_views_extra::{CloneView, SettingsView};
 use opentui::prelude::*;
 use opentui::widget::MacOsScroll;
 use std::cell::Cell;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Retained OpenTUI widget tree for Mochi (OpenCode-grade tonal Catppuccin Mocha UI).
 pub struct MochiUi {
@@ -18,7 +19,7 @@ pub struct MochiUi {
     probes_page: View, probe_kpis: [Text; 4], pub probe_table: Table, probe_table_box: View,
     feed_scroll: ScrollBox, feed_box: View, rendered_feed: Cell<usize>,
     pub clone_view: CloneView, pub settings_view: SettingsView,
-    footer_left: Text, footer_right: Text, pub modals: ModalsLayer, pub toasts: ToastHost, last_err_shown: Cell<usize>,
+    footer_left: Text, footer_right: Text, pub modals: ModalsLayer, pub toasts: ToastHost, last_err_shown: Cell<u64>,
 }
 
 impl MochiUi {
@@ -119,7 +120,9 @@ impl MochiUi {
         self.sync_footer(s, t);
         self.modals.sync(s, t);
         if let Some(err) = &s.active_error {
-            let sig = err.title.len() ^ (err.detail.len() << 8) ^ (err.badge.len() << 16);
+            let mut h = DefaultHasher::new();
+            (&err.badge, &err.title, &err.detail, &err.hint).hash(&mut h);
+            let sig = h.finish().max(1);
             if self.last_err_shown.get() != sig {
                 self.last_err_shown.set(sig);
                 self.toasts.show(ToastItem::error(format!("[{}] {}", err.badge, err.title), format!("{}\n{}", err.detail, err.hint)));
@@ -164,8 +167,9 @@ impl MochiUi {
             else { self.q_guess.visible(false); }
             let mut opts: Vec<String> = q.options.iter().enumerate().map(|(i, o)| format!("[{}] {o}", i + 1)).collect();
             opts.push("Custom answer (type below)".into());
-            let h = opts.len().clamp(1, 6) as u32;
-            self.q_select.height(h).options(opts.clone()).select(s.option_cursor.min(opts.len().saturating_sub(1)));
+            let len = opts.len();
+            let h = len.clamp(1, 6) as u32;
+            self.q_select.height(h).options(opts).select(s.option_cursor.min(len.saturating_sub(1)));
         } else { self.q_box.visible(false); }
 
         let (ans_f, note_f) = (s.chat_focus == ChatFocus::Answer, s.chat_focus == ChatFocus::Note);
@@ -209,7 +213,8 @@ impl MochiUi {
             let rows: Vec<[String; 5]> = s.ledger.requirements.iter().map(|r| [
                 r.probe_name.clone().unwrap_or_else(|| "-".into()), r.id.clone(), format!("{}/10", r.stake), r.status.badge().into(), r.summary.clone(),
             ]).collect();
-            self.probe_table.set_rows(rows.clone()).select(Some(s.probe_cursor.min(rows.len().saturating_sub(1))));
+            let len = rows.len();
+            self.probe_table.set_rows(rows).select(Some(s.probe_cursor.min(len.saturating_sub(1))));
         }
         if s.executor_feed.len() < self.rendered_feed.get() { self.feed_scroll.clear(); self.rendered_feed.set(0); }
         for ev in &s.executor_feed[self.rendered_feed.get()..] { self.feed_scroll.add(&Text::new(&self.app, ev.as_str()).fg(t.subtext1).wrap(WrapMode::Word)); }

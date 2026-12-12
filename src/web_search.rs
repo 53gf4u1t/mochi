@@ -64,11 +64,12 @@ pub struct SearchResponse {
 
 impl SearchResponse {
     pub fn format_compact(&self) -> String {
+        use std::fmt::Write as _;
         if self.hits.is_empty() { return format!("No results for \"{}\" (category={}).", self.query, self.category); }
         let tag = if self.cached { " [cached]" } else { "" };
         let mut out = format!("Search \"{}\" ({}){tag} — {} results:\n", self.query, self.category, self.hits.len());
         for (i, h) in self.hits.iter().enumerate() {
-            out.push_str(&format!("{}. {} [{}]\n   {}\n   {}\n", i + 1, h.title, h.engine, h.url, h.snippet));
+            let _ = writeln!(out, "{}. {} [{}]\n   {}\n   {}", i + 1, h.title, h.engine, h.url, h.snippet);
         }
         out
     }

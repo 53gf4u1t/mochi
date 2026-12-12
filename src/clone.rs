@@ -222,10 +222,11 @@ fn collect_image_urls(val: &Value, out: &mut Vec<String>) {
 }
 
 fn format_rag_few_shot(nearest: &[SimilarExample]) -> String {
+    use std::fmt::Write as _;
     let relevant: Vec<&SimilarExample> = nearest.iter().filter(|h| h.similarity >= 0.50).take(3).collect();
     if relevant.is_empty() { return String::new(); }
     let mut out = String::from("\nVerified User Precedents:\n");
-    for h in relevant { out.push_str(&format!("- (sim {:.2}) \"{}\" => {} ({})\n", h.similarity, h.example.prompt, h.example.verdict, h.example.reasoning)); }
+    for h in relevant { let _ = writeln!(out, "- (sim {:.2}) \"{}\" => {} ({})", h.similarity, h.example.prompt, h.example.verdict, h.example.reasoning); }
     out
 }
 

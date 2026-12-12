@@ -171,11 +171,18 @@ fn ledger_and_cache_canonical_and_in_ram() -> Result<()> {
     });
     assert_eq!(k1, k2);
 
-    let cache = SpecCache::open(dir.path().join(".spec_cache"))?;
+    let cache_dir = dir.path().join(".spec_cache");
+    let cache = SpecCache::open(&cache_dir)?;
+    assert!(cache.get("nonexistent_hash")?.is_none());
     cache.put(&CacheEntry { key_hash: k1.clone(), passed: true, summary: "ok".into(), judge_confidence: None, cached_at_unix: now_unix_secs() })?;
     let hit = cache.get(&k1)?.expect("cache hit");
     assert!(hit.passed);
     assert_eq!(cache.count()?, 1);
+    // Cold reload from disk + corrupted cache entry yields error cleanly
+    let cold = SpecCache::open(&cache_dir)?;
+    assert!(cold.get(&k1)?.expect("disk cache hit").passed);
+    std::fs::write(cold.path_for("corrupt_key"), b"{not valid json")?;
+    assert!(cold.get("corrupt_key").is_err());
     Ok(())
 }
 

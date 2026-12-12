@@ -153,6 +153,20 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     ui.sync(&state);
     let err_buf = app.render().text();
     assert!(err_buf.contains("RATE LIMIT") && err_buf.contains("Provider rate limit reached") && err_buf.contains("┃"), "error toast missing:\n{err_buf}");
+    // Regression: two distinct errors with identical field lengths must NOT collide on error signature
+    state.active_error = Some(mochi::http_retry::UiError {
+        badge: "ERR1".into(), title: "Title Alpha".into(), detail: "Detail one.".into(), hint: "Hint A.".into(),
+    });
+    ui.sync(&state);
+    state.active_error = Some(mochi::http_retry::UiError {
+        badge: "ERR2".into(), title: "Title Bravo".into(), detail: "Detail two.".into(), hint: "Hint B.".into(),
+    });
+    ui.sync(&state);
+    ui.toasts.dismiss(); // advances past RATE LIMIT -> Title Alpha
+    assert!(app.render().text().contains("Title Alpha"), "first equal-length error missing");
+    ui.toasts.dismiss(); // advances past Title Alpha -> Title Bravo
+    assert!(app.render().text().contains("Title Bravo"), "second equal-length error dropped by hash collision");
+    while ui.toasts.is_visible() { ui.toasts.dismiss(); }
     state.handle_key(KeyCode::Escape, Modifiers::NONE);
     assert!(state.active_error.is_none());
     ui.sync(&state);

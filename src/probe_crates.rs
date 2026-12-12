@@ -2,7 +2,8 @@ use crate::config::UserSettings;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -114,6 +115,14 @@ pub fn compile_probe_with_deps(rs_path: &Path, cache_bin_dir: &Path, deps: &[(St
     compile_probe_with_deps_in(rs_path, cache_bin_dir, &pool_dir, deps)
 }
 
+struct LockGuard(File);
+impl Drop for LockGuard { fn drop(&mut self) { let _ = self.0.unlock(); } }
+fn acquire_pool_lock(pool_dir: &Path) -> Result<LockGuard> {
+    let f = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(pool_dir.join("probe_crates.lock"))?;
+    f.lock().with_context(|| format!("lock {}", pool_dir.display()))?;
+    Ok(LockGuard(f))
+}
+
 pub fn compile_probe_with_deps_in(rs_path: &Path, cache_bin_dir: &Path, pool_dir: &Path, deps: &[(String, String)]) -> Result<(PathBuf, String)> {
     let bytes = fs::read(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
     let source_hash = blake3::hash(&bytes).to_hex().to_string();
@@ -126,8 +135,7 @@ pub fn compile_probe_with_deps_in(rs_path: &Path, cache_bin_dir: &Path, pool_dir
     }
 
     fs::create_dir_all(pool_dir.join("src"))?;
-    let lock_file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(pool_dir.join("probe_crates.lock"))?;
-    lock_file.lock().with_context(|| format!("lock {}", pool_dir.display()))?;
+    let _lock = acquire_pool_lock(pool_dir)?;
 
     let now = now_unix();
     let mut reg = load_usage(pool_dir);
@@ -171,8 +179,7 @@ pub fn compile_probe_with_deps_in(rs_path: &Path, cache_bin_dir: &Path, pool_dir
 
 pub fn prune_unused_crates(pool_dir: &Path, now: u64, max_age_secs: u64) -> Result<Vec<String>> {
     if !pool_dir.exists() { return Ok(Vec::new()); }
-    let lock_file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(pool_dir.join("probe_crates.lock"))?;
-    lock_file.lock()?;
+    let _lock = acquire_pool_lock(pool_dir)?;
     let mut reg = load_usage(pool_dir);
     let mut removed = Vec::new();
     reg.crates.retain(|k, v| {
@@ -194,7 +201,7 @@ pub fn prune_unused_crates(pool_dir: &Path, now: u64, max_age_secs: u64) -> Resu
 fn write_pool_manifest(pool_dir: &Path, reg: &UsageRegistry) -> Result<()> {
     let mut toml = String::from("[package]\nname = \"mochi_probe_bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.dev]\nopt-level = 0\ndebug = false\n\n[dependencies]\n");
     for (name, u) in &reg.crates {
-        toml.push_str(&format!("{name} = {}\n", u.spec));
+        let _ = writeln!(toml, "{name} = {}", u.spec);
     }
     fs::write(pool_dir.join("Cargo.toml"), toml)?;
     Ok(())

@@ -109,16 +109,16 @@ impl SpecCache {
     }
 
     pub fn get(&self, hash: &str) -> Result<Option<CacheEntry>> {
-        if let Some(hit) = self.mem.lock().unwrap().get(hash).cloned() {
+        if let Some(hit) = self.mem.lock().unwrap_or_else(|e| e.into_inner()).get(hash).cloned() {
             return Ok(Some(hit));
         }
         let path = self.path_for(hash);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("read cache entry {}", path.display()))?;
-        let mut entry: CacheEntry = serde_json::from_str(&raw)
+        let raw = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("read cache entry {}", path.display())),
+        };
+        let mut entry: CacheEntry = serde_json::from_slice(&raw)
             .with_context(|| format!("parse cache entry {}", path.display()))?;
         entry.key_hash = hash.to_string();
         self.insert_mem(hash, entry.clone());
@@ -132,7 +132,7 @@ impl SpecCache {
     }
 
     fn insert_mem(&self, hash: &str, entry: CacheEntry) {
-        let mut guard = self.mem.lock().unwrap();
+        let mut guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= IN_MEM_CAP {
             guard.clear();
         }
@@ -140,7 +140,7 @@ impl SpecCache {
     }
 
     pub fn clear(&self) -> Result<usize> {
-        self.mem.lock().unwrap().clear();
+        self.mem.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let mut removed = 0;
         if !self.dir.exists() {
             return Ok(0);

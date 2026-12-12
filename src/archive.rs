@@ -180,6 +180,10 @@ pub fn spawn_periodic_archive_sweeper(data_dir: PathBuf, active_pid: Option<Stri
             let (d, p, c) = (data_dir.clone(), active_pid.clone(), active_cid.clone());
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = sweep_cold_conversations(&d, p.as_deref(), c.as_deref(), DEFAULT_COLD_AGE_SECS, None);
+                let now = now_unix_ms() / 1000;
+                let _ = crate::probe_crates::prune_unused_crates(
+                    &crate::probe_crates::probe_crates_dir(&d), now, crate::probe_crates::PROBE_CRATE_PRUNE_SECS,
+                );
             }).await;
         }
     });

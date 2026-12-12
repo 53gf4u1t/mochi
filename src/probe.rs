@@ -116,6 +116,7 @@ impl ProbeReport {
     }
 
     pub fn format_summary(&self) -> String {
+        use std::fmt::Write as _;
         let mut out = format!(
             "Probe '{}' | all_passed={} | cleanup_ok={} | cache_hits={}/{}\n",
             self.probe_name, self.all_passed(), self.cleanup_ok, self.cache_hits, self.outcomes.len()
@@ -123,10 +124,10 @@ impl ProbeReport {
         for o in &self.outcomes {
             let tag = if o.escalated { "ESCALATED" } else if o.passed { "PASS" } else { "FAIL" };
             let cache = if o.from_cache { " [CACHED]" } else { "" };
-            out.push_str(&format!("  - [{}]{} {}: {}\n", tag, cache, o.request_id, o.summary));
+            let _ = writeln!(out, "  - [{}]{} {}: {}", tag, cache, o.request_id, o.summary);
         }
         if let Some(err) = &self.cleanup_error {
-            out.push_str(&format!("  - [CLEANUP ERROR] {err}\n"));
+            let _ = writeln!(out, "  - [CLEANUP ERROR] {err}");
         }
         out
     }

@@ -139,7 +139,7 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
         let mut pbuf = String::new(); io::stdin().read_line(&mut pbuf)?;
         let p = pbuf.trim().to_ascii_lowercase();
         if matches!(p.as_str(), "openrouter" | "opencode") && p != settings.provider { settings.apply_provider_defaults(&p); }
-        let cur = settings.credential_for(&settings.provider.clone()).map(|c| c.summary()).unwrap_or_else(|| "(unset)".into());
+        let cur = settings.credential_for(&settings.provider).map(|c| c.summary()).unwrap_or_else(|| "(unset)".into());
         let mut did_oauth = false;
         if settings.provider == "opencode" && crate::auth::opencode_oauth_enabled() {
             print!("OpenCode auth method (api-key / oauth) [current: {cur}] (Enter for api-key): ");
@@ -167,7 +167,7 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
         }
     }
     settings.save_to(cfg_path)?;
-    let key_label = settings.credential_for(&settings.provider.clone()).map(|c| c.summary()).unwrap_or_else(|| "(unset)".into());
+    let key_label = settings.credential_for(&settings.provider).map(|c| c.summary()).unwrap_or_else(|| "(unset)".into());
     println!("Saved {} ({key_label}) with 0600 permissions.\nCredentials: {} (0600)", cfg_path.display(), UserSettings::auth_file_path_for(cfg_path).display());
 
     let final_state = bootstrap_resources(cfg_path, data_dir, &settings, skip_downloads, &mut |msg| println!("-> {msg}"))?;
