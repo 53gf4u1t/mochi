@@ -13,10 +13,10 @@ clap = { version = "4.6", default-features = false, features = ["std", "derive",
 crossterm = "0.29"
 directories = "6"
 dom_smoothie = "0.20"
-fastembed = { version = "7.8", default-features = false, features = ["onnx", "ort-download-binaries-native-tls", "hf-hub-native-tls", "image-models", "fancy-regex"] }
+fastembed = { version = "7.8", default-features = false, features = ["onnx", "ort-download-binaries-rustls-tls", "hf-hub-rustls-tls", "image-models", "fancy-regex"] }
 ratatui = "0.30"
-reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "http2"] }
-rmcp = { version = "3.13", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-native-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2"] }
+rmcp = { version = "3.13", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 rusqlite = "0.43"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
