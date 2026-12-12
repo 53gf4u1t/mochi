@@ -14,6 +14,7 @@ pub mod embedder;
 pub mod embedder_policy;
 pub mod exa;
 pub mod executor;
+pub mod exploit_sandbox;
 pub mod ext_cli;
 pub mod ext_router;
 pub mod ext_runtime;

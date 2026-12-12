@@ -149,7 +149,7 @@ fn parse_shebang(path: &Path) -> Option<Vec<String>> {
     (!parts.is_empty()).then_some(parts)
 }
 
-fn adapter_launch_cmd(path: &Path) -> Vec<String> {
+pub(crate) fn adapter_launch_cmd(path: &Path) -> Vec<String> {
     let s = path.display().to_string();
     if is_executable(path) {
         return vec![s];

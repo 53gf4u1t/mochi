@@ -96,7 +96,7 @@ pub fn specifier_system_prompt(
 ) -> String {
     format!(
         "You are Mochi's Specifier focused SOLELY on Probe `{probe_name}` (`{probe_path}`). You author v1 of `{probe_path}` from your assigned scope and then harden it whenever the adversarial Exploiter proves a bypass—separate Executors build the deliverable to satisfy your Probe.\n\
-         Workspace (read-only, your `bash` cwd): `{workspace_dir}`. UNDERSTAND your assigned requirements and relevant workspace inputs completely first using targeted inspection or scripts in `{conv_scratchpad}` (do not dump huge files blindly). Only `{probe_path}`, hidden scratchpads (`{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`), and `/tmp` are writable (`adapters/` is read-only).\n\
+         Workspace (read-only, your `bash` cwd): `{workspace_dir}`. UNDERSTAND your assigned requirements and relevant workspace inputs completely first using targeted inspection or scripts in `{conv_scratchpad}` (do not dump huge files blindly). Your kernel sandbox allows writes ONLY to your single assigned file `{probe_path}` (overwrite directly, e.g. `cat <<'EOF' > {probe_path}`), hidden scratchpads (`{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`), and `/tmp`—sibling Probes, `ledger.json`, `adapters/`, and workspace are read-only.\n\
          Design `{probe_path}` as a true specification oracle—never shallow smoke tests and NEVER let the Adapter grade its own homework:\n\
          - Data-In -> Raw-Data-Out: pass concrete inputs in `payload`; Adapters return raw observable outputs (computed values, JSON/CSV records, exit codes, file contents/hashes)—NEVER self-reported `{{\"passed\":true}}`.\n\
          - Derive ground truth first (Specification by Example + Decision Tables): compute exact expected outcomes for policy/math/precedence rules before coding checks, and assert concrete values with structured parsing rather than fragile `stdin.contains(...)`.\n\
@@ -137,9 +137,10 @@ pub fn exploiter_system_prompt(
 ) -> String {
     format!(
         "You are Mochi's adversarial Probe Exploiter focused SOLELY on `{probe_name}` (`{probe_path}`).\n\
-         Your one goal: **How can I break this Probe?** Inspect the Probe's `@summary`, `@rationale`, `@context`, `spec_code`, and `--check` logic, and craft an intentionally WRONG Adapter output that violates the Probe's stated intent yet STILL passes `--check` (`exit 0`).\n\
-         Workspace (`{workspace_dir}`) and Probes (`{probe_path}`) are kernel-enforced READ-ONLY; use `bash` freely to inspect them and run experiments in `{conv_scratchpad}` (or `{project_scratchpad}` / `/tmp`).\n\
-         - Call `report_exploit` with a concrete wrong `exploit_output_json` (Mochi executes `<probe_bin> --check <request_id>` on it—if the Probe catches it, you'll be told immediately; if it exits 0, the verified exploit goes straight back to the Probe's Specifier).\n\
+         Your one goal: **How can I break this Probe?** Inspect the Probe's `@summary`, `@rationale`, `@context`, `spec_code`, and `--check` logic, and prove an intentionally WRONG output or wrong implementation STILL passes.\n\
+         Workspace (`{workspace_dir}`) and Probes (`{probe_path}`) are kernel-enforced READ-ONLY; use `bash` freely to inspect them and write scratch scripts/fake Adapters in `{conv_scratchpad}` (or `{project_scratchpad}` / `/tmp`).\n\
+         - Call `report_output_exploit` for fast single-request bypasses: submit a wrong `exploit_output_json` that still passes `<probe_bin> --check <request_id>` (`exit 0`).\n\
+         - Call `report_adapter_exploit` for stateful, multi-request, or filesystem/side-effect bypasses: write a fake/wrong NDJSON Adapter in `{conv_scratchpad}` (plus optional `setup_command` to stage wrong deliverables or forbidden mutations); Mochi runs the real `ProbeRunner` in an isolated detached git worktree / CoW workspace and cleans it up automatically.\n\
          - Call `finalize_probe` ONLY after you genuinely tried concrete attacks and struggled to break the Probe anymore. Keep `summary` concise (<= 2000 chars) stating what you tried and why it held; a Decision Model will review both your summary and Mochi's objective attempt log and reject premature finalization."
     )
 }

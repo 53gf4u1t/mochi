@@ -1,10 +1,11 @@
 use crate::config::{MochiConfig, UserSettings, load_persona};
+use crate::exploit_sandbox::verify_adapter_exploit;
 use crate::hardening::{ExploitAudit, ProbePlanItem, ProbeVersion, evaluate_finalize_gate};
 use crate::ledger::LivingLedger;
 use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::ProbeSpec;
 use crate::prompts::{exploiter_system_prompt, extract_json_value, specifier_system_prompt};
-use crate::rust_probe::{load_rust_probe, readonly_adapter_paths_in, run_rust_check};
+use crate::rust_probe::{load_rust_probe, run_rust_check};
 use crate::sandbox::SandboxPolicy;
 use crate::shell::{default_cmd_timeout, run_bash_sandboxed};
 use crate::tools::{exploiter_tools, specifier_tools};
@@ -22,8 +23,15 @@ const MAX_EXPLOITER_STEPS: usize = 8;
 
 enum ExploiterTurnResult {
     Finalized,
-    VerifiedExploit { request_id: String, why_wrong: String, exploit_json: String },
+    VerifiedExploit(String),
     Exhausted,
+}
+
+fn per_probe_specifier_policy(config: &MochiConfig, probe_path: &Path) -> SandboxPolicy {
+    SandboxPolicy::from_config(config)
+        .with_workspace_readonly(true)
+        .with_scratchpad_only_writes(true)
+        .with_writable_files(vec![probe_path.to_path_buf()])
 }
 
 /// Phase-2 per-Probe lifecycle: `Specifier` goes FIRST to author & publish v1, unlocks matching
@@ -40,8 +48,7 @@ pub async fn run_planned_probe_lifecycle(
         &config.project_scratchpad_dir().display().to_string(), &config.conv_scratchpad_dir().display().to_string(), &config.conv_assets_dir().display().to_string(),
     );
     let spec_sid = config.session_id("specifier", &item.probe_name);
-    let spec_policy = SandboxPolicy::from_config(&config).with_workspace_readonly(true)
-        .with_readonly_paths(readonly_adapter_paths_in(Some(&config.adapters_dir()), &config.workspace_dir));
+    let spec_policy = per_probe_specifier_policy(&config, &probe_path);
     let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
     let mut web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()))
         .with_session_prefix(config.session_id("web_research", &format!("spec-{}", item.probe_name)));
@@ -85,8 +92,7 @@ pub async fn run_probe_hardening_loop(
         &config.project_scratchpad_dir().display().to_string(), &config.conv_scratchpad_dir().display().to_string(), &config.conv_assets_dir().display().to_string(),
     );
     let spec_sid = config.session_id("specifier", &spec.name);
-    let spec_policy = SandboxPolicy::from_config(&config).with_workspace_readonly(true)
-        .with_readonly_paths(readonly_adapter_paths_in(Some(&config.adapters_dir()), &config.workspace_dir));
+    let spec_policy = per_probe_specifier_policy(&config, &probe_path);
     let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
     let mut web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()))
         .with_session_prefix(config.session_id("web_research", &format!("spec-{}", spec.name)));
@@ -116,12 +122,10 @@ async fn run_exploiter_vs_specifier(
     let (mut audit, mut version) = (ExploitAudit::default(), 1u64);
 
     for _round in 1..=config.max_hardening_rounds {
-        let outcome = run_exploiter_round(config, llm.as_ref(), &exp_sys, &exp_sid, &exp_policy, &spec, version, &mut exp_hist, &mut audit).await;
+        let outcome = run_exploiter_round(config, llm.as_ref(), &exp_sys, &exp_sid, &exp_policy, &exp_scratch, &spec, version, &mut exp_hist, &mut audit).await;
         let finding = match outcome {
-            Ok(ExploiterTurnResult::VerifiedExploit { request_id, why_wrong, exploit_json }) => format!(
-                "VERIFIED EXPLOIT on `{probe_name}` request `{request_id}` (Probe exited 0 on this WRONG output!):\n\
-                 Why wrong: {why_wrong}\nWrong Adapter JSON that passed `--check`: {exploit_json}\n\
-                 Patch `{}` to reject this entire loophole class and call `publish_probe`.",
+            Ok(ExploiterTurnResult::VerifiedExploit(proof)) => format!(
+                "{proof}\nPatch `{}` to reject this entire loophole class and call `publish_probe`.",
                 probe_path.display()
             ),
             _ => break,
@@ -147,7 +151,7 @@ fn mark_finalized(tx: &watch::Sender<ProbeVersion>) {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_exploiter_round(
-    config: &MochiConfig, llm: &dyn LlmClient, sys: &str, sid: &str, policy: &SandboxPolicy,
+    config: &MochiConfig, llm: &dyn LlmClient, sys: &str, sid: &str, policy: &SandboxPolicy, exp_scratch: &Path,
     spec: &ProbeSpec, version: u64, hist: &mut Vec<ResponseItem>, audit: &mut ExploitAudit,
 ) -> Result<ExploiterTurnResult> {
     let tools = exploiter_tools();
@@ -155,7 +159,7 @@ async fn run_exploiter_round(
         let resp = llm.respond(ResponseRequest::new(&config.specifier_model, hist).with_instructions(sys).with_tools(&tools, ToolChoice::Required).with_session_id(sid)).await?;
         hist.extend(resp.output.clone());
         let calls: Vec<(String, String, String)> = resp.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
-        if calls.is_empty() { hist.push(ResponseItem::user("Call `bash`, `report_exploit`, or `finalize_probe`.")); continue; }
+        if calls.is_empty() { hist.push(ResponseItem::user("Call `bash`, `report_output_exploit`, `report_adapter_exploit`, or `finalize_probe`.")); continue; }
         for (cid, name, args) in calls {
             let Ok(v) = extract_json_value(&args) else { hist.push(ResponseItem::function_call_output(cid, "Invalid JSON arguments.")); continue; };
             match name.as_str() {
@@ -165,17 +169,29 @@ async fn run_exploiter_round(
                     let out = run_bash_sandboxed(&config.workspace_dir, cmd, tsec, config.max_timeout_sec.min(120), policy, None).await.map(|r| r.format_compact()).unwrap_or_else(|e| format!("bash error: {e}"));
                     hist.push(ResponseItem::function_call_output(cid, out));
                 }
-                "report_exploit" => {
-                    let (rid, why, raw_json) = (v.get("request_id").and_then(Value::as_str).unwrap_or("").to_string(), v.get("why_wrong").and_then(Value::as_str).unwrap_or("").to_string(), v.get("exploit_output_json").and_then(Value::as_str).unwrap_or("{}").to_string());
-                    let parsed: Value = match serde_json::from_str(&raw_json) { Ok(val) => val, Err(e) => { hist.push(ResponseItem::function_call_output(cid, format!("Invalid exploit_output_json: {e}"))); continue; } };
+                "report_output_exploit" => {
+                    let (rid, why, raw_json) = (v.get("request_id").and_then(Value::as_str).unwrap_or(""), v.get("why_wrong").and_then(Value::as_str).unwrap_or(""), v.get("exploit_output_json").and_then(Value::as_str).unwrap_or("{}"));
+                    let parsed: Value = match serde_json::from_str(raw_json) { Ok(val) => val, Err(e) => { hist.push(ResponseItem::function_call_output(cid, format!("Invalid exploit_output_json: {e}"))); continue; } };
                     let Some(bin) = &spec.probe_binary else { hist.push(ResponseItem::function_call_output(cid, "Probe binary unavailable.")); continue; };
-                    match run_rust_check(bin, &rid, &parsed, 15_000).await {
+                    match run_rust_check(bin, rid, &parsed, 15_000).await {
                         Ok((true, msg)) => {
-                            hist.push(ResponseItem::function_call_output(cid, format!("EXPLOIT VERIFIED: Probe accepted wrong output ({msg}). Forwarding to Specifier.")));
-                            return Ok(ExploiterTurnResult::VerifiedExploit { request_id: rid, why_wrong: why, exploit_json: raw_json });
+                            hist.push(ResponseItem::function_call_output(cid, format!("OUTPUT EXPLOIT VERIFIED: Probe accepted wrong output ({msg}). Forwarding to Specifier.")));
+                            return Ok(ExploiterTurnResult::VerifiedExploit(format!("VERIFIED OUTPUT EXPLOIT on `{}` request `{rid}` (Probe exited 0 on this WRONG output!):\nWhy wrong: {why}\nWrong Adapter JSON: {raw_json}", spec.name)));
                         }
-                        Ok((false, msg)) => { audit.blocked_bypasses += 1; hist.push(ResponseItem::function_call_output(cid, format!("BLOCKED — Probe caught that output ({msg}). Try a different exploit or call `finalize_probe`."))); }
+                        Ok((false, msg)) => { audit.blocked_bypasses += 1; hist.push(ResponseItem::function_call_output(cid, format!("BLOCKED — Probe caught that output ({msg}). Try another exploit or call `finalize_probe`."))); }
                         Err(e) => hist.push(ResponseItem::function_call_output(cid, format!("Probe check error: {e}"))),
+                    }
+                }
+                "report_adapter_exploit" => {
+                    let (why, ad_path, setup) = (v.get("why_wrong").and_then(Value::as_str).unwrap_or(""), v.get("adapter_path").and_then(Value::as_str).unwrap_or(""), v.get("setup_command").and_then(Value::as_str).unwrap_or(""));
+                    match verify_adapter_exploit(config, spec, exp_scratch, ad_path, setup).await {
+                        Ok((true, summary)) => {
+                            let code = fs::read_to_string(ad_path).unwrap_or_default().chars().take(1500).collect::<String>();
+                            hist.push(ResponseItem::function_call_output(cid, format!("ADAPTER EXPLOIT VERIFIED: ProbeRunner passed 100% on wrong implementation!\n{summary}\nForwarding to Specifier.")));
+                            return Ok(ExploiterTurnResult::VerifiedExploit(format!("VERIFIED ADAPTER EXPLOIT on `{}` (full ProbeRunner passed on WRONG implementation!):\nWhy wrong: {why}\nSetup command: {setup}\nFake Adapter (`{ad_path}`):\n```\n{code}\n```\nProbeRunner output:\n{summary}", spec.name)));
+                        }
+                        Ok((false, summary)) => { audit.blocked_bypasses += 1; hist.push(ResponseItem::function_call_output(cid, format!("BLOCKED — ProbeRunner rejected your fake Adapter:\n{summary}\nTry another exploit or call `finalize_probe`."))); }
+                        Err(e) => hist.push(ResponseItem::function_call_output(cid, format!("Adapter exploit error: {e}"))),
                     }
                 }
                 "finalize_probe" => {
