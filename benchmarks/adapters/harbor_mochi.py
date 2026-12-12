@@ -1,12 +1,15 @@
-"""Thin Harbor (`harbor>=0.28`) adapter for running the compiled `mochi` binary on Terminal-Bench.
+"""Harbor (`harbor>=0.28`) adapter for running the compiled `mochi` Rust binary.
 
-Not a separate AI agent — this installs and invokes our real `mochi` Rust binary inside
-Harbor's container sandbox and exports Mochi's token/cache/cost metrics to `AgentContext`.
+Not a separate AI agent — installs and invokes our real `mochi` binary inside Harbor's
+container sandbox (uploading a prebuilt Linux binary when `MOCHI_BIN_PATH` is set for
+sub-second install, or falling back to `cargo install`), runs the full Mochi system
+unmodified (`--auto-spec`), and exports tokens/cache/cost/RSS metrics to `AgentContext`.
 
-Usage via Harbor CLI:
-    uvx --from harbor harbor run -d terminal-bench@2.0 \\
-        -a benchmarks.adapters.harbor_mochi:MochiHarborAdapter \\
-        -m openrouter/anthropic/claude-sonnet-4 -k 5 -n 4
+Supported benchmarks (via `benchmarks/run.py` or `harbor run` directly):
+  - Terminal-Bench 4.1 (`terminal-bench/terminal-bench@4.1.0`)
+  - FeatureBench Lite  (`featurebench/featurebench-lite`)
+  - SkillsBench        (`benchflow/skillsbench`)
+  - GAIA               (`gaia/gaia`)
 """
 
 from __future__ import annotations
@@ -22,8 +25,26 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
 
+def _load_mochi_config_keys() -> dict[str, str]:
+    """Read saved API keys from `~/.config/mochi/config.json` when not exported in env."""
+    cfg_dir = Path(os.environ.get("MOCHI_CONFIG_DIR", Path.home() / ".config" / "mochi"))
+    cfg_path = cfg_dir / "config.json"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    out: dict[str, str] = {}
+    if data.get("openrouter_api_key"):
+        out["OPENROUTER_API_KEY"] = str(data["openrouter_api_key"])
+    if data.get("exa_api_key"):
+        out["EXA_API_KEY"] = str(data["exa_api_key"])
+    return out
+
+
 class MochiHarborAdapter(BaseInstalledAgent):
-    """Harbor 0.28+ `BaseInstalledAgent` wrapper around the `mochi` Rust binary."""
+    """Harbor 0.28+ `BaseInstalledAgent` wrapper around the compiled `mochi` binary."""
 
     @staticmethod
     def name() -> str:
@@ -33,6 +54,26 @@ class MochiHarborAdapter(BaseInstalledAgent):
         return self._version or "0.1.0"
 
     async def install(self, environment: BaseEnvironment) -> None:
+        local_bin = os.environ.get("MOCHI_BIN_PATH")
+        if local_bin and Path(local_bin).is_file():
+            # Fast path (<0.3s): upload cached Linux release binary + ensure minimal rustc for Probes.
+            await self.ensure_system_dependencies(environment, ("curl", "git", "ca-certificates"))
+            await environment.upload_file(Path(local_bin), "/usr/local/bin/mochi")
+            await self.exec_as_root(environment, command="chmod +x /usr/local/bin/mochi")
+            await self.exec_as_agent(
+                environment,
+                command=(
+                    "set -euo pipefail; "
+                    "export PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\"; "
+                    "if ! command -v rustc >/dev/null 2>&1; then "
+                    "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; "
+                    "fi; "
+                    "mochi --version && rustc --version"
+                ),
+            )
+            return
+
+        # Cloud/standalone fallback: build from git inside the sandbox.
         await self.ensure_system_dependencies(
             environment, ("curl", "git", "ca-certificates", "build-essential", "pkg-config", "libssl-dev")
         )
@@ -58,19 +99,21 @@ class MochiHarborAdapter(BaseInstalledAgent):
         clean_model = self.model_name.removeprefix("openrouter/").strip()
         max_turns = os.environ.get("MOCHI_MAX_TURNS", "512")
         metrics_remote = "/logs/agent/mochi_metrics.json"
+
+        saved_keys = _load_mochi_config_keys()
         env: dict[str, str] = {
             "MOCHI_CONFIG_DIR": "/tmp/mochi-bench-cfg",
             "MOCHI_DATA_DIR": "/tmp/mochi-bench-data",
             "TMPDIR": "/tmp/mochi-bench-tmp",
         }
         for key in ("OPENROUTER_API_KEY", "EXA_API_KEY"):
-            val = os.environ.get(key)
+            val = os.environ.get(key) or saved_keys.get(key)
             if val:
                 env[key] = val
 
         cmd = (
             "set -euo pipefail; "
-            "export PATH=\"$HOME/.cargo/bin:$PATH\"; "
+            "export PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\"; "
             "rm -rf /tmp/mochi-bench-cfg /tmp/mochi-bench-data /tmp/mochi-bench-tmp; "
             "mkdir -p /logs/agent /tmp/mochi-bench-cfg /tmp/mochi-bench-data /tmp/mochi-bench-tmp; "
             f"mochi --workspace . --new run --auto-spec "
@@ -99,10 +142,19 @@ class MochiHarborAdapter(BaseInstalledAgent):
             **(context.metadata or {}),
             "mochi_outcome": data.get("outcome"),
             "mochi_turns": data.get("turns"),
+            "mochi_llm_calls": data.get("llm_calls"),
+            "mochi_failed_calls": data.get("failed_calls"),
+            "mochi_decider_calls": data.get("decider_calls"),
+            "mochi_reasoning_tokens": data.get("reasoning_tokens"),
             "mochi_cache_hit_pct": data.get("cache_hit_pct"),
             "mochi_prefix_breaks": data.get("prefix_breaks"),
             "mochi_self_prunes": data.get("self_prunes"),
             "mochi_probes_passed": data.get("probes_passed"),
             "mochi_probes_total": data.get("probes_total"),
+            "mochi_wall_ms": data.get("wall_ms"),
+            "mochi_specifier_ms": data.get("specifier_ms"),
+            "mochi_executor_ms": data.get("executor_ms"),
+            "mochi_llm_wait_ms": data.get("llm_wait_ms"),
+            "mochi_local_overhead_ms": data.get("local_overhead_ms"),
             "mochi_peak_rss_mb": (data.get("resources") or {}).get("self_peak_rss_mb"),
         }

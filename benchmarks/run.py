@@ -1,141 +1,354 @@
 #!/usr/bin/env python3
-"""Unified benchmark runner for Mochi (`--mode dev` vs `--mode release`).
+"""Unified Harbor benchmark runner for Mochi.
 
-- dev:     Real OpenBench (`groq/openbench`) Exercism subset via `uvx` (zero self-invented tasks).
-           Optionally appends a small Terminal-Bench sample slice via Harbor (`--include-tb-smoke`).
-- release: Public README release suite:
-           1) Terminal-Bench via Harbor (`uvx --from harbor harbor run ...`)
-           2) Qihoo360 Harness-Bench via its official Docker controller (`--harness-bench-dir`).
+All benchmarks run the exact same compiled `mochi` Rust binary on one unified engine
+(Harbor `>=0.28`) with cached Linux binary upload, code-hash-keyed cross-day resume,
+and full telemetry + paid-counterpart theoretical cost reporting.
+
+Benchmarks:
+  - tbench            Terminal-Bench 4.1 (`terminal-bench/terminal-bench@4.1.0`, 66 tasks)
+  - tbench-cpu        Terminal-Bench CPU-only (`terminal-bench/terminal-bench-cpu-only`, 63 tasks)
+  - featurebench-lite FeatureBench Lite (`featurebench/featurebench-lite`, 30 tasks)
+  - skillsbench       SkillsBench (`benchflow/skillsbench`, 87 tasks)
+  - gaia              GAIA (`gaia/gaia`, 165 tasks)
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
+import platform
+import re
 import shutil
 import subprocess
-import sys
+import urllib.request
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = ROOT / "benchmarks"
+CACHE_DIR = BENCH_DIR / "cache"
+BIN_CACHE_DIR = CACHE_DIR / "bin"
 RESULTS_DIR = BENCH_DIR / "results"
+ADAPTER_SPEC = "benchmarks.adapters.harbor_mochi:MochiHarborAdapter"
+
+BENCHMARKS: dict[str, tuple[str, str]] = {
+    "tbench": ("terminal-bench/terminal-bench@4.1.0", "Terminal-Bench 4.1 (66 tasks, RewardKit-hardened)"),
+    "tbench-cpu": ("terminal-bench/terminal-bench-cpu-only", "Terminal-Bench CPU-only subset (63 tasks)"),
+    "featurebench-lite": ("featurebench/featurebench-lite", "FeatureBench Lite (30 end-to-end feature tasks)"),
+    "skillsbench": ("benchflow/skillsbench", "SkillsBench (87 multi-domain workflow + skill tasks)"),
+    "gaia": ("gaia/gaia", "GAIA (165 web-research, file & multimodal tasks)"),
+}
 
 
-def build_openbench_cmd(model: str, limit: int, languages: str, concurrency: int, max_turns: int) -> list[str]:
-    return [
-        "uvx", "--python", "3.12", "--from", "openbench", "--with", "mcp<2",
-        "python", "-m", "benchmarks.adapters.openbench_mochi",
-        "--model", model,
-        "--limit", str(limit),
-        "--languages", languages,
-        "--concurrency", str(concurrency),
-        "--max-turns", str(max_turns),
-        "--log-dir", str(RESULTS_DIR / "openbench"),
+def compute_code_hash() -> str:
+    """Deterministic SHA-256 over Mochi Rust source + Cargo lock + Harbor adapter."""
+    h = hashlib.sha256()
+    paths: list[Path] = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", BENCH_DIR / "adapters" / "harbor_mochi.py"]
+    src_dir = ROOT / "src"
+    if src_dir.is_dir():
+        paths.extend(sorted(src_dir.rglob("*.rs")))
+    for p in paths:
+        if p.is_file():
+            h.update(str(p.relative_to(ROOT)).encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()
+
+
+def ensure_linux_binary(code_hash: str) -> Path:
+    """Build & cache ONE Linux release `mochi` binary via Docker for fast Harbor upload."""
+    arch = platform.machine().lower()
+    BIN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached = BIN_CACHE_DIR / f"mochi-linux-{arch}-{code_hash[:12]}"
+    if cached.is_file():
+        return cached
+
+    # Prune older cached binaries so only one lives on disk.
+    for old in BIN_CACHE_DIR.glob(f"mochi-linux-{arch}-*"):
+        if old != cached:
+            old.unlink(missing_ok=True)
+
+    print(f"Building cached Linux release binary `{cached.name}` via rust:1.93-slim-trixie...", flush=True)
+    cargo_vol = "mochi-bench-cargo-cache"
+    target_vol = "mochi-bench-target-cache"
+    build_cmd = [
+        "docker", "run", "--rm",
+        "-v", f"{ROOT}:/src:ro",
+        "-v", f"{BIN_CACHE_DIR}:/out",
+        "-v", f"{cargo_vol}:/usr/local/cargo/registry",
+        "-v", f"{target_vol}:/build/target",
+        "-e", "CARGO_TARGET_DIR=/build/target",
+        "rust:1.93-slim-trixie",
+        "bash", "-lc",
+        (
+            "set -euo pipefail; "
+            "apt-get update -qq && apt-get install -y -qq --no-install-recommends pkg-config libssl-dev g++ >/dev/null; "
+            "rm -rf /build/src && mkdir -p /build/src && cp -a /src/Cargo.toml /src/Cargo.lock /src/src /build/src/; "
+            "cd /build/src && cargo build --release --locked --bin mochi; "
+            f"cp /build/target/release/mochi /out/{cached.name}.tmp && chmod +x /out/{cached.name}.tmp "
+            f"&& mv /out/{cached.name}.tmp /out/{cached.name}"
+        ),
     ]
+    res = subprocess.run(build_cmd, cwd=str(ROOT))
+    if res.returncode != 0 or not cached.is_file():
+        raise RuntimeError("Failed to build cached Linux `mochi` binary via Docker.")
+    return cached
 
 
-def build_harbor_cmd(dataset: str, model: str, sandbox: str, k: int, concurrency: int, limit: int | None) -> list[str]:
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "-", text).strip("-")[:48] or "run"
+
+
+def find_completed_tasks(job_dir: Path) -> set[str]:
+    """Return task names in `job_dir` that already have a valid, non-error verifier result."""
+    done: set[str] = set()
+    if not job_dir.is_dir():
+        return done
+    for res_file in job_dir.rglob("result.json"):
+        if res_file.parent == job_dir:
+            continue
+        try:
+            d = json.loads(res_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        task_name = d.get("task_name")
+        exc = d.get("exception_info")
+        vr = d.get("verifier_result")
+        if task_name and not exc and vr is not None:
+            done.add(str(task_name))
+    return done
+
+
+def fetch_paid_pricing(models: set[str]) -> dict[str, dict[str, float]]:
+    """Fetch live OpenRouter pricing for models (mapping `:free` to paid counterpart)."""
+    out: dict[str, dict[str, float]] = {}
+    try:
+        req = urllib.request.Request("https://openrouter.ai/api/v1/models", headers={"User-Agent": "mochi-bench"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            catalog = {m["id"]: m.get("pricing") or {} for m in json.loads(r.read().decode("utf-8")).get("data", []) if "id" in m}
+    except Exception:
+        return out
+    for m in models:
+        paid = m[:-5] if m.endswith(":free") else m
+        p = catalog.get(paid) or catalog.get(m)
+        if not p:
+            continue
+        inp = float(p.get("prompt") or 0.0)
+        out_p = float(p.get("completion") or 0.0)
+        cache_p = float(p.get("input_cache_read") or (inp * 0.25))
+        out[m] = {"paid_model": paid, "input": inp, "cache_read": cache_p, "output": out_p}
+    return out
+
+
+def summarize_job(bench: str, dataset: str, job_dir: Path, code_hash: str) -> dict[str, Any]:
+    """Aggregate Harbor trial `result.json` + `agent/mochi_metrics.json` into summary JSON/MD."""
+    trials: list[dict[str, Any]] = []
+    models_seen: set[str] = set()
+    by_role: dict[str, dict[str, Any]] = {}
+
+    for res_file in sorted(job_dir.rglob("result.json")):
+        if res_file.parent == job_dir:
+            continue
+        try:
+            d = json.loads(res_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        vr = d.get("verifier_result") or {}
+        rewards = vr.get("rewards") or {}
+        reward = float(rewards.get("reward", 0.0)) if isinstance(rewards, dict) and "reward" in rewards else (
+            float(next(iter(rewards.values()), 0.0)) if isinstance(rewards, dict) and rewards else 0.0
+        )
+        mpath = res_file.parent / "agent" / "mochi_metrics.json"
+        m: dict[str, Any] = {}
+        if mpath.is_file():
+            try:
+                m = json.loads(mpath.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+        if m.get("model"):
+            models_seen.add(str(m["model"]))
+        for tr in m.get("traces") or []:
+            if tr.get("model"):
+                models_seen.add(str(tr["model"]))
+            role = str(tr.get("session") or "unknown")
+            e = by_role.setdefault(role, {"calls": 0, "failed": 0, "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "latency_ms": 0})
+            e["calls"] += 1
+            if tr.get("error"):
+                e["failed"] += 1
+            e["input_tokens"] += int(tr.get("input_tokens") or 0)
+            e["cached_tokens"] += int(tr.get("cached_tokens") or 0)
+            e["output_tokens"] += int(tr.get("output_tokens") or 0)
+            e["reasoning_tokens"] += int(tr.get("reasoning_tokens") or 0)
+            e["latency_ms"] += int(tr.get("latency_ms") or 0)
+        trials.append({
+            "task": d.get("task_name", res_file.parent.name),
+            "passed": reward >= 1.0 and not d.get("exception_info"),
+            "reward": reward,
+            "exception": (d.get("exception_info") or {}).get("exception_type") if isinstance(d.get("exception_info"), dict) else None,
+            "input_tokens": int(m.get("input_tokens") or 0),
+            "cached_tokens": int(m.get("cached_tokens") or 0),
+            "output_tokens": int(m.get("output_tokens") or 0),
+            "reasoning_tokens": int(m.get("reasoning_tokens") or 0),
+            "prefix_breaks": int(m.get("prefix_breaks") or 0),
+            "wall_ms": int(m.get("wall_ms") or 0),
+            "llm_wait_ms": int(m.get("llm_wait_ms") or 0),
+            "local_overhead_ms": int(m.get("local_overhead_ms") or 0),
+            "peak_rss_mb": float((m.get("resources") or {}).get("self_peak_rss_mb") or 0.0),
+            "traces": m.get("traces") or [],
+        })
+
+    pricing = fetch_paid_pricing(models_seen)
+    theo_cost = 0.0
+    nocache_cost = 0.0
+    for t in trials:
+        for tr in t["traces"]:
+            p = pricing.get(str(tr.get("model") or ""))
+            if not p:
+                continue
+            inp = int(tr.get("input_tokens") or 0)
+            cac = int(tr.get("cached_tokens") or 0)
+            out_t = int(tr.get("output_tokens") or 0)
+            theo_cost += max(0, inp - cac) * p["input"] + cac * p["cache_read"] + out_t * p["output"]
+            nocache_cost += inp * p["input"] + out_t * p["output"]
+
+    n = len(trials)
+    passed = sum(1 for t in trials if t["passed"])
+    tot_in = sum(t["input_tokens"] for t in trials)
+    tot_cac = sum(t["cached_tokens"] for t in trials)
+    tot_out = sum(t["output_tokens"] for t in trials)
+    tot_reas = sum(t["reasoning_tokens"] for t in trials)
+    avg_wall_s = (sum(t["wall_ms"] for t in trials) / n / 1000.0) if n else 0.0
+    avg_local_s = (sum(t["local_overhead_ms"] for t in trials) / n / 1000.0) if n else 0.0
+    peak_rss = max((t["peak_rss_mb"] for t in trials), default=0.0)
+    summary = {
+        "benchmark": bench, "dataset": dataset, "code_hash": code_hash[:12],
+        "tasks_total": n, "passed": passed, "pass_rate_pct": round(100.0 * passed / n, 1) if n else 0.0,
+        "mean_reward": round(sum(t["reward"] for t in trials) / n, 4) if n else 0.0,
+        "input_tokens": tot_in, "cached_tokens": tot_cac, "output_tokens": tot_out, "reasoning_tokens": tot_reas,
+        "cache_hit_pct": round(100.0 * tot_cac / tot_in, 2) if tot_in else 0.0,
+        "prefix_breaks": sum(t["prefix_breaks"] for t in trials),
+        "theoretical_paid_cost_usd": round(theo_cost, 4),
+        "no_cache_paid_cost_usd": round(nocache_cost, 4),
+        "avg_wall_s": round(avg_wall_s, 2), "avg_local_overhead_s": round(avg_local_s, 2),
+        "peak_mochi_rss_mb": round(peak_rss, 1),
+        "by_role": by_role,
+        "trials": [{k: v for k, v in t.items() if k != "traces"} for t in trials],
+    }
+    (job_dir / "mochi_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    md = [
+        f"# Mochi Benchmark Summary: `{bench}` ({dataset})",
+        f"- **Score:** `{passed}/{n}` passed (`{summary['pass_rate_pct']}%`, mean reward `{summary['mean_reward']}`)",
+        f"- **Tokens / Cache:** in=`{tot_in:,}` cached=`{tot_cac:,}` (`{summary['cache_hit_pct']}%`) out=`{tot_out:,}` reasoning=`{tot_reas:,}` prefix_breaks=`{summary['prefix_breaks']}`",
+        f"- **Theoretical Paid Cost:** `${summary['theoretical_paid_cost_usd']:.4f}` (vs `${summary['no_cache_paid_cost_usd']:.4f}` without cache)",
+        f"- **Speed & RAM:** avg wall `{avg_wall_s:.1f}s` | avg Mochi local overhead `{avg_local_s:.2f}s` | peak Mochi RSS `{peak_rss:.1f} MB`",
+    ]
+    (job_dir / "mochi_summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    print("\n" + "\n".join(md), flush=True)
+    return summary
+
+
+def build_harbor_cmd(
+    dataset: str, model: str, sandbox: str, k: int, concurrency: int,
+    limit: int | None, jobs_dir: Path, job_name: str, task: str | None, exclude: set[str],
+) -> list[str]:
     harbor_model = model if model.startswith("openrouter/") else f"openrouter/{model}"
     cmd = [
         "uvx", "--from", "harbor", "harbor", "run",
         "-d", dataset,
-        "-a", "benchmarks.adapters.harbor_mochi:MochiHarborAdapter",
+        "-a", ADAPTER_SPEC,
         "-m", harbor_model,
         "-k", str(k),
         "-n", str(concurrency),
         "--env", sandbox,
-        "-o", str(RESULTS_DIR / "harbor"),
+        "-o", str(jobs_dir),
+        "--job-name", job_name,
     ]
     if limit is not None:
         cmd.extend(["-l", str(limit)])
+    if task:
+        cmd.extend(["-t", task])
+    for ex in sorted(exclude):
+        cmd.extend(["-x", ex])
     return cmd
-
-
-def build_harnessbench_commands(hb_repo: Path, model: str, suite: str, limit: int | None, concurrency: int) -> list[list[str]]:
-    cmd = [
-        "uvx", "--python", "3.12", "--with", "pyyaml", "python",
-        str(BENCH_DIR / "adapters" / "harness_bench_mochi.py"),
-        "--hb-repo", str(hb_repo),
-        "-n", str(concurrency),
-    ]
-    if limit is not None:
-        cmd.extend(["--limit", str(limit)])
-    if model and model != "default":
-        cmd.extend(["--model", model])
-    return [cmd]
-
-
-def run_checked(cmd: list[str], extra_env: dict[str, str] | None = None) -> None:
-    print("+", " ".join(cmd), flush=True)
-    env = dict(os.environ)
-    env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
-    if extra_env:
-        env.update(extra_env)
-    res = subprocess.run(cmd, cwd=str(ROOT), env=env)
-    if res.returncode != 0:
-        raise RuntimeError(f"Command failed (exit {res.returncode}): {' '.join(cmd)}")
 
 
 def require_docker_if_local(sandbox: str) -> None:
     if sandbox != "docker":
         return
-    r = subprocess.run(["docker", "info"], capture_output=True)
-    if r.returncode != 0:
-        raise RuntimeError("Docker daemon is not running. Start Docker Desktop/OrbStack or use `--sandbox daytona|modal`.")
+    if subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
+        raise RuntimeError("Docker daemon is not running. Start Docker or pass `--sandbox modal|daytona`.")
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Mochi dev (OpenBench) / release (Terminal-Bench + Harness-Bench) runner")
-    p.add_argument("--mode", choices=["dev", "release"], required=True)
+    p = argparse.ArgumentParser(description="Unified Harbor benchmark runner for Mochi")
+    p.add_argument("--bench", choices=sorted(BENCHMARKS), default=None, help="Named benchmark to run")
+    p.add_argument("--dataset", default=None, help="Custom Harbor dataset@version override")
+    p.add_argument("--list", action="store_true", help="List available benchmarks and exit")
     p.add_argument("--model", default="nvidia/nemotron-3.5-super-vl:free", help="OpenRouter model slug")
-    p.add_argument("--limit", type=int, default=None, help="Task limit (dev default: 5; release default: full suite)")
-    p.add_argument("--languages", default="python,rust", help="OpenBench Exercism languages (dev mode)")
+    p.add_argument("--limit", type=int, default=None, help="Maximum number of tasks to run")
+    p.add_argument("--task", default=None, help="Run one specific task name")
     p.add_argument("--max-turns", type=int, default=512, help="Mochi per-agent turn budget (0 = unlimited)")
-    p.add_argument("-n", "--concurrency", type=int, default=3, help="Concurrent tasks")
-    p.add_argument("--include-tb-smoke", action="store_true", help="Also run 5-task Harbor terminal-bench-sample@2.0 in dev mode")
-    p.add_argument("--tb-dataset", default="terminal-bench@2.0", help="Harbor Terminal-Bench dataset slug (release mode)")
+    p.add_argument("-n", "--concurrency", type=int, default=4, help="Concurrent Harbor trials")
+    p.add_argument("-k", type=int, default=1, help="Harbor samples/trials per task (default 1; use 5 for leaderboard)")
     p.add_argument("--sandbox", default="docker", choices=["docker", "daytona", "modal"], help="Harbor sandbox backend")
-    p.add_argument("-k", type=int, default=5, help="Harbor trials per task in release mode (default 5)")
-    p.add_argument("--harness-bench-dir", default=None, help="Local checkout of Qihoo360/harness-bench (release mode)")
-    p.add_argument("--hb-suite", default="general", help="Qihoo360 Harness-Bench suite (general | multimodal26 | all)")
-    p.add_argument("--dry-run", action="store_true", help="Print resolved benchmark commands without executing")
+    p.add_argument("--job-name", default=None, help="Explicit Harbor job name (defaults to code-hash-keyed name for safe resume)")
+    p.add_argument("--no-resume", action="store_true", help="Do not skip tasks already completed in this code-hash job dir")
+    p.add_argument("--no-prebuilt", action="store_true", help="Skip local Docker binary build (build from git inside Harbor sandbox)")
+    p.add_argument("--report", action="store_true", help="Only regenerate summary report for the matching job dir")
+    p.add_argument("--dry-run", action="store_true", help="Print resolved Harbor command without executing")
     return p.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    if args.list:
+        print("Available Mochi benchmarks (all powered by Harbor):")
+        for k, (ds, desc) in BENCHMARKS.items():
+            print(f"  {k:18s} -> {ds:40s} | {desc}")
+        return 0
+    if not args.bench and not args.dataset:
+        raise SystemExit("Specify `--bench <name>` (see `--list`) or `--dataset <harbor-slug>`.")
     if not shutil.which("uvx"):
-        raise RuntimeError("`uvx` (from uv) is required to run OpenBench and Harbor in isolated cached environments.")
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    extra_env = {"MOCHI_MAX_TURNS": str(args.max_turns)}
+        raise RuntimeError("`uvx` (from uv) is required to run Harbor.")
 
-    if args.mode == "dev":
-        cmds = [build_openbench_cmd(args.model, args.limit or 5, args.languages, args.concurrency, args.max_turns)]
-        if args.include_tb_smoke:
-            cmds.append(build_harbor_cmd("terminal-bench-sample@2.0", args.model, args.sandbox, 1, args.concurrency, 5))
-        if args.dry_run:
-            for c in cmds:
-                print(" ", " ".join(c))
-            return 0
-        require_docker_if_local("docker")
-        for c in cmds:
-            run_checked(c, extra_env)
+    bench_name = args.bench or _slug(args.dataset)
+    dataset = args.dataset or BENCHMARKS[args.bench][0]
+    code_hash = compute_code_hash()
+    jobs_dir = RESULTS_DIR / bench_name
+    job_name = args.job_name or f"{bench_name}__{_slug(args.model)}__{code_hash[:10]}"
+    job_dir = jobs_dir / job_name
+
+    if args.report:
+        if not job_dir.is_dir():
+            raise SystemExit(f"Job directory not found: {job_dir}")
+        summarize_job(bench_name, dataset, job_dir, code_hash)
         return 0
 
-    harbor_cmd = build_harbor_cmd(args.tb_dataset, args.model, args.sandbox, args.k, args.concurrency, args.limit)
-    hb_repo = Path(args.harness_bench_dir).expanduser().resolve() if args.harness_bench_dir else None
-    hb_cmds = build_harnessbench_commands(hb_repo, args.model, args.hb_suite, args.limit, args.concurrency) if hb_repo else []
+    completed = set() if args.no_resume else find_completed_tasks(job_dir)
+    cmd = build_harbor_cmd(dataset, args.model, args.sandbox, args.k, args.concurrency, args.limit, jobs_dir, job_name, args.task, completed)
     if args.dry_run:
-        print("  1) Terminal-Bench (Harbor):", " ".join(harbor_cmd))
-        for c in hb_cmds:
-            print("  2) Harness-Bench:", " ".join(c))
+        print(f"Benchmark: {bench_name} ({dataset})")
+        print(f"Code hash: {code_hash[:12]} | Job dir: {job_dir} | Resuming past: {len(completed)} completed task(s)")
+        print("Command:  ", " ".join(cmd))
         return 0
+
+    jobs_dir.mkdir(parents=True, exist_ok=True)
     require_docker_if_local(args.sandbox)
-    run_checked(harbor_cmd, extra_env)
-    for c in hb_cmds:
-        run_checked(c, extra_env)
-    return 0
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+    env["MOCHI_MAX_TURNS"] = str(args.max_turns)
+    if not args.no_prebuilt and args.sandbox == "docker":
+        env["MOCHI_BIN_PATH"] = str(ensure_linux_binary(code_hash))
+
+    print(f"+ {' '.join(cmd)}", flush=True)
+    res = subprocess.run(cmd, cwd=str(ROOT), env=env)
+    if job_dir.is_dir():
+        summarize_job(bench_name, dataset, job_dir, code_hash)
+    return res.returncode
 
 
 if __name__ == "__main__":

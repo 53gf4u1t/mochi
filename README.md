@@ -76,7 +76,7 @@ Built in pure Rust (`~12.3K LOC`, every `src/*.rs <= 250` lines, sync `main()` w
 - **Active multi-agent Peak RSS (Mochi process):** `~16–20 MB` (shared `ragd` warm query: `~109 ms` at `~11 MB` client RSS)
 - **KV Prompt Cache:** `0` prefix breaks (`blake3`-verified) with suffix-optimal `mark_prunable` GC and spaced HTTP/body retries
 
-See [benchmarks/README.md](benchmarks/README.md) for dev (`OpenBench` in a single shared container) and release (`Terminal-Bench` via Harbor + `Qihoo360 Harness-Bench`) benchmark commands.
+See [benchmarks/README.md](benchmarks/README.md) for running Mochi on **Terminal-Bench 4.1**, **FeatureBench Lite**, **SkillsBench**, and **GAIA** through a single unified Harbor runner.
 
 ## CLI Reference
 

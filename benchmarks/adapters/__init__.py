@@ -1,1 +1,1 @@
-"""Benchmark adapters bridging Mochi's headless CLI to Harbor, OpenBench, and Harness-Bench."""
+"""Harbor benchmark adapter bridging Mochi's compiled Rust binary to Harbor datasets."""
