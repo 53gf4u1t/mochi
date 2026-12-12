@@ -3,7 +3,7 @@ use crate::clone::{CloneBackend, OptiqCloneClient};
 use crate::clone_data::dataset_breakdown;
 use crate::config::{MochiConfig, UserSettings};
 use crate::executor::{ExecutorLoop, ExecutorOutcome};
-use crate::hardening::HardeningHub;
+use crate::probe_hub::ProbeHub;
 use crate::ledger::{LivingLedger, RequirementStatus};
 use crate::llm::{LlmClient, OpenRouterClient};
 use crate::orchestrator::{ClarifyingQuestion, Orchestrator, UserAnswer};
@@ -209,12 +209,12 @@ fn print_question(q: &ClarifyingQuestion) {
 async fn run_specifier_turn_and_executors(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, turn_msg: &str) -> Result<(String, Option<SavedEscalation>)> {
     let sess = Arc::new(tokio::sync::Mutex::new(SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(default_approver(cfg))));
     let (_, specs) = sess.lock().await.ingest_orchestrator_turn(turn_msg, &mut |_| {}).await?;
-    let hub = sess.lock().await.take_hardening_hub();
+    let hub = sess.lock().await.take_probe_hub();
     if specs.is_empty() { return Ok(("SpecifierOrchestrator processed turn (no compiled probes yet).".into(), None)); }
     run_loaded_probes(cfg, settings, llm, specs, turn_msg, hub).await
 }
 
-async fn run_loaded_probes(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, specs: Vec<(PathBuf, ProbeSpec)>, task: &str, active_hub: Option<Arc<HardeningHub>>) -> Result<(String, Option<SavedEscalation>)> {
+async fn run_loaded_probes(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, specs: Vec<(PathBuf, ProbeSpec)>, task: &str, active_hub: Option<Arc<ProbeHub>>) -> Result<(String, Option<SavedEscalation>)> {
     let approver = default_approver(cfg);
     let sess = Arc::new(tokio::sync::Mutex::new(SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(Arc::clone(&approver))));
     let specifier = Arc::new(Specifier::from_session(sess));
@@ -232,7 +232,7 @@ async fn run_loaded_probes(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<
     }
     let (ro, probes): (Vec<_>, Vec<_>) = (specs.iter().map(|(p, _)| p.clone()).collect(), specs.iter().map(|(_, s)| s.clone()).collect());
     let mut exec = ExecutorLoop::new(cfg, llm.as_ref(), probes, judge, specifier.as_ref()).with_approver(approver).with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(ro);
-    if let Some(hub) = active_hub.or_else(|| (cfg.max_hardening_rounds > 0).then(|| HardeningHub::spawn_all(cfg.clone(), Arc::clone(&llm), &specs))) { exec = exec.with_hardening(hub); }
+    if let Some(hub) = active_hub.or_else(|| (cfg.max_hardening_rounds > 0).then(|| ProbeHub::spawn_all(cfg.clone(), Arc::clone(&llm), &specs))) { exec = exec.with_probe_hub(hub); }
     let mut ledger = LivingLedger::load(cfg.ledger_path()).unwrap_or_default();
     let res = exec.run(task, &mut |ev| if let crate::executor::ExecutorEvent::ProbeFinished { probe_name, passed, .. } = ev { ledger.set_probe_status(&probe_name, if passed { RequirementStatus::Pass } else { RequirementStatus::Fail }); let _ = ledger.save(cfg.ledger_path()); }).await?;
     match res {

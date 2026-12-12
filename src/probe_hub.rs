@@ -1,6 +1,6 @@
 use crate::clone::parse_clone_verdict;
 use crate::config::{DeciderKind, MochiConfig};
-use crate::hardening_agents::{run_planned_probe_lifecycle, run_probe_hardening_loop};
+use crate::probe_workers::{run_planned_probe_lifecycle, run_probe_hardening_loop};
 use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::ProbeSpec;
 use crate::session::sanitize_slug;
@@ -45,13 +45,13 @@ type V1Waiter = oneshot::Receiver<Result<(PathBuf, ProbeSpec)>>;
 /// Manages N parallel per-Probe `Specifier -> Exploiter <-> Specifier` sub-threads:
 /// Phase 2 starts with each Probe's `Specifier` authoring v1 in parallel, immediately unlocks
 /// matching Executors on v1, streams live v2+ upgrades, and gates finalization via the Decision Model.
-pub struct HardeningHub {
+pub struct ProbeHub {
     channels: HashMap<String, watch::Receiver<ProbeVersion>>,
     v1_waiters: Mutex<Vec<V1Waiter>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
-impl HardeningHub {
+impl ProbeHub {
     /// Spawns N parallel per-Probe sub-threads from `SpecifierOrchestrator`'s plan:
     /// each thread runs `Specifier` first (authoring v1), signals `wait_all_v1_ready()`,
     /// and immediately continues into `Exploiter <-> Specifier` hardening while Executors run.
@@ -174,7 +174,7 @@ impl HardeningHub {
     }
 }
 
-impl Drop for HardeningHub { fn drop(&mut self) { self.abort_all(); } }
+impl Drop for ProbeHub { fn drop(&mut self) { self.abort_all(); } }
 
 /// Concise Decision Model gate verifying the Exploiter genuinely tried & struggled before
 /// finalizing a Probe and releasing its matching Executor.

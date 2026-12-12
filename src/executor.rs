@@ -1,8 +1,8 @@
 use crate::{
     cache::SpecCache, circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator},
     config::{MochiConfig, UserSettings, load_persona}, ext_router::AgentRole, ext_runtime::AgentExtensions,
-    freehand::{FreehandDriver, normalize_tool_calls}, hardening::HardeningHub, llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice},
-    probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator}, probe_runner::ProbeRunner,
+    freehand::{FreehandDriver, normalize_tool_calls}, llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice},
+    probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator}, probe_hub::ProbeHub, probe_runner::ProbeRunner,
     prompts::{executor_system_prompt, extract_json_value}, rust_probe::discover_adapter_in,
     sandbox::{PermissionApprover, SandboxPolicy}, session::SessionStore,
     shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes}, tools::executor_tools,
@@ -38,15 +38,15 @@ enum DoneGate { Approved, Rejected(String), Escalated(JudgeEscalation, String) }
 pub struct ExecutorLoop<'a> {
     config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>, readonly_probe_paths: Vec<PathBuf>,
     evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: &'a dyn SpecifierAdjudicator,
-    approver: Option<Arc<dyn PermissionApprover>>, web: Option<WebResearchManager>, hardening: Option<Arc<HardeningHub>>,
+    approver: Option<Arc<dyn PermissionApprover>>, web: Option<WebResearchManager>, probe_hub: Option<Arc<ProbeHub>>,
     context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
 }
 impl<'a> ExecutorLoop<'a> {
     pub fn new(config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>, evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: &'a dyn SpecifierAdjudicator) -> Self {
-        Self { config, llm, probes, readonly_probe_paths: Vec::new(), evaluator, specifier, approver: None, web: None, hardening: None, context_limit: config.effective_context_budget(None), compaction_ratio: 0.75, custom_compaction: false }
+        Self { config, llm, probes, readonly_probe_paths: Vec::new(), evaluator, specifier, approver: None, web: None, probe_hub: None, context_limit: config.effective_context_budget(None), compaction_ratio: 0.75, custom_compaction: false }
     }
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
-    pub fn with_hardening(mut self, hub: Arc<HardeningHub>) -> Self { self.hardening = Some(hub); self }
+    pub fn with_probe_hub(mut self, hub: Arc<ProbeHub>) -> Self { self.probe_hub = Some(hub); self }
     pub fn with_web_research(mut self, llm: Arc<dyn LlmClient>) -> Self {
         let (tk, stem) = (WebToolkit::new(UserSettings::data_dir(), self.config.web_search_port, self.config.web_search_url.clone()), self.config.transcript_path().file_stem().and_then(|s| s.to_str()).unwrap_or("default").to_string());
         self.web = Some(WebResearchManager::new(llm, self.config.research_model.clone(), tk, Some(self.config.research_dir())).with_session_prefix(self.config.session_id("web_research", &format!("exec-{stem}")))); self
@@ -75,7 +75,7 @@ impl<'a> ExecutorLoop<'a> {
             precheck_note = format!("\nPre-check probe results (fix failing items only):\n{summary}");
         }
         let policy = SandboxPolicy::from_config(self.config).with_readonly_paths(self.readonly_probe_paths.clone());
-        let (mut meter, baseline) = (ResourceMeter::new(self.config.max_executor_turns, self.context_limit), if self.hardening.is_some() { None } else { Some(snapshot_probe_hashes(&self.readonly_probe_paths)?) });
+        let (mut meter, baseline) = (ResourceMeter::new(self.config.max_executor_turns, self.context_limit), if self.probe_hub.is_some() { None } else { Some(snapshot_probe_hashes(&self.readonly_probe_paths)?) });
         let mut drv = FreehandDriver::new(&self.config.workspace_dir, self.config.max_timeout_sec, self.context_limit, self.compaction_ratio, policy, self.approver.clone(), baseline);
         let probe_names: Vec<String> = self.probes.iter().map(|p| p.name.clone()).collect();
         let mut seen_vers: HashMap<String, u64> = probe_names.iter().map(|n| (n.clone(), 1)).collect();
@@ -90,7 +90,7 @@ impl<'a> ExecutorLoop<'a> {
         let max_turns = if self.config.max_executor_turns == 0 { usize::MAX } else { self.config.max_executor_turns };
         for turn in 1..=max_turns {
             if let Some(w) = &mut self.web { for n in w.drain_completed() { transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?; } }
-            if let Some(hub) = &self.hardening { let ups = hub.poll_updates(&probe_names, &mut seen_vers); if !ups.is_empty() { last_probes_passed = false; transcript.push(ResponseItem::user(HardeningHub::apply_updates(&mut self.probes, &ups)))?; } }
+            if let Some(hub) = &self.probe_hub { let ups = hub.poll_updates(&probe_names, &mut seen_vers); if !ups.is_empty() { last_probes_passed = false; transcript.push(ResponseItem::user(ProbeHub::apply_updates(&mut self.probes, &ups)))?; } }
             meter.turn = turn;
             let (pruned, compacted) = drv.maybe_gc_or_compact(&mut transcript, &meter)?;
             if let Some(st) = pruned { on_event(ExecutorEvent::SelfPruned { turn, before_tokens: st.before_tokens, after_tokens: st.after_tokens, edit_number: st.edit_number }); }
@@ -146,7 +146,7 @@ impl<'a> ExecutorLoop<'a> {
                     ExecutorAction::Bash { .. } => unreachable!(),
                     ExecutorAction::MarkPrunable { call_ids, note } => format!("Marked {} output(s) for KV-optimal GC (pending={}).", transcript.mark_prunable(call_id, &call_ids, note), transcript.pending_marked_count()),
                     ExecutorAction::RunProbes => {
-                        let pre = self.hardening.as_ref().map(|h| h.poll_updates(&probe_names, &mut seen_vers)).filter(|u| !u.is_empty()).map(|u| format!("{}\n", HardeningHub::apply_updates(&mut self.probes, &u))).unwrap_or_default();
+                        let pre = self.probe_hub.as_ref().map(|h| h.poll_updates(&probe_names, &mut seen_vers)).filter(|u| !u.is_empty()).map(|u| format!("{}\n", ProbeHub::apply_updates(&mut self.probes, &u))).unwrap_or_default();
                         match self.execute_probes_turn(&runner, &mut cb, on_event).await {
                             Ok((summary, all_ok, esc)) => {
                                 last_probes_passed = all_ok;
@@ -164,7 +164,7 @@ impl<'a> ExecutorLoop<'a> {
                             return Ok(ExecutorOutcome::EscalatedToUser { kind: "contradiction".into(), probe_name: appeal.probe_name, request_id: appeal.request_id, question: question.clone(), contradiction: contradiction.clone(), cache_key: None, media_paths: vec![], turns: turn });
                         }
                         let fb = format_appeal_feedback(&mut self.probes, &appeal, &res, on_event);
-                        if matches!(res, AppealResolution::ProbeFixed { .. }) { if self.hardening.is_none() { drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?); } last_probes_passed = false; }
+                        if matches!(res, AppealResolution::ProbeFixed { .. }) { if self.probe_hub.is_none() { drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?); } last_probes_passed = false; }
                         fb
                     }
                     ExecutorAction::Done { summary } => match self.try_finalize_done(&runner, &mut cb, &probe_names, &mut seen_vers, &mut last_probes_passed, on_event).await {
@@ -185,18 +185,18 @@ impl<'a> ExecutorLoop<'a> {
 
     async fn try_finalize_done(&mut self, runner: &ProbeRunner, cb: &mut CircuitBreaker, probe_names: &[String], seen_vers: &mut HashMap<String, u64>, last_passed: &mut bool, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> Result<DoneGate> {
         let mut need = self.probes.iter().any(|p| !p.requests.is_empty()) && !*last_passed;
-        if let Some(hub) = &self.hardening { let ups = hub.poll_updates(probe_names, seen_vers); if !ups.is_empty() { HardeningHub::apply_updates(&mut self.probes, &ups); need = true; } }
+        if let Some(hub) = &self.probe_hub { let ups = hub.poll_updates(probe_names, seen_vers); if !ups.is_empty() { ProbeHub::apply_updates(&mut self.probes, &ups); need = true; } }
         if need {
             if !self.all_adapters_ready() { return Ok(DoneGate::Rejected("DONE REJECTED — missing Adapter (`adapters/<probe_name>.*`). Build Adapter and run `run_probes`.".into())); }
             let (p_sum, ok, esc) = self.execute_probes_turn(runner, cb, on_event).await?; *last_passed = ok;
             if let Some(e) = esc { return Ok(DoneGate::Escalated(e, p_sum)); }
             if !ok { return Ok(DoneGate::Rejected(format!("DONE REJECTED — probes not passing yet:\n{p_sum}\nFix failing checks before `done`."))); }
         }
-        while let Some(hub) = self.hardening.clone() {
+        while let Some(hub) = self.probe_hub.clone() {
             if hub.all_finalized(probe_names) { break; }
             let ups = hub.wait_for_update_or_finalized(probe_names, seen_vers).await;
             if ups.is_empty() { break; }
-            let note = HardeningHub::apply_updates(&mut self.probes, &ups);
+            let note = ProbeHub::apply_updates(&mut self.probes, &ups);
             let (p_sum, ok, esc) = self.execute_probes_turn(runner, cb, on_event).await?; *last_passed = ok;
             if let Some(e) = esc { return Ok(DoneGate::Escalated(e, p_sum)); }
             if !ok { return Ok(DoneGate::Rejected(format!("DONE REJECTED — Probe hardened while you worked:\n{note}\n{p_sum}\nFix failing checks before `done`."))); }

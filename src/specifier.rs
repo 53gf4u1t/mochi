@@ -3,7 +3,7 @@ use crate::config::{MochiConfig, UserSettings, load_persona, validate_model_id};
 use crate::ext_router::AgentRole;
 use crate::ext_runtime::AgentExtensions;
 use crate::freehand::{FreehandDriver, normalize_tool_calls};
-use crate::hardening::{HardeningHub, ProbePlanItem};
+use crate::probe_hub::{ProbeHub, ProbePlanItem};
 use crate::ledger::{LivingLedger, format_probe_inventory};
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::openai_types::ToolDefinition;
@@ -34,7 +34,7 @@ pub enum SpecifierEvent {
 enum SpecifierOrchestratorAction {
     Bash { command: String, #[serde(default = "default_cmd_timeout")] timeout_sec: u64 },
     MarkPrunable { call_ids: Vec<String>, #[serde(default)] note: Option<String> },
-    CommitProbePlan { probes: Vec<ProbePlanItem>, #[serde(default)] remove_probes: Vec<String>, summary: String },
+    CommitProbePlan { #[serde(alias = "probes")] upsert_probes: Vec<ProbePlanItem>, #[serde(default)] remove_probes: Vec<String>, summary: String },
     AdjudicateAppeal { resolution: String, #[serde(default)] explanation: Option<String>, #[serde(default)] question: Option<String>, #[serde(default)] contradiction: Option<String>, #[serde(default)] guidance: Option<String> },
 }
 /// Phase-1 `SpecifierOrchestrator`: owns 100% requirement completeness and non-overlapping Probe
@@ -43,7 +43,7 @@ pub struct SpecifierSession {
     config: MochiConfig, llm: Arc<dyn LlmClient>, transcript: Transcript, meter: ResourceMeter,
     context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
     policy: SandboxPolicy, approver: Option<Arc<dyn PermissionApprover>>, web: WebResearchManager,
-    ext: AgentExtensions, active_hub: Option<Arc<HardeningHub>>,
+    ext: AgentExtensions, active_hub: Option<Arc<ProbeHub>>,
 }
 
 impl SpecifierSession {
@@ -77,7 +77,7 @@ impl SpecifierSession {
         self.custom_compaction = true; self.meter.context_limit = self.context_limit; self
     }
     pub fn self_prune_count(&self) -> usize { self.transcript.self_prune_count }
-    pub fn take_hardening_hub(&mut self) -> Option<Arc<HardeningHub>> { self.active_hub.take() }
+    pub fn take_probe_hub(&mut self) -> Option<Arc<ProbeHub>> { self.active_hub.take() }
     fn session_id(&self) -> String { self.config.session_id("specifier_orchestrator", "main") }
 
     async fn prepare_driver<'a>(&mut self, ws: &'a Path, allow_probe_writes: bool) -> FreehandDriver<'a> {
@@ -144,14 +144,14 @@ impl SpecifierSession {
                 }
                 match decode_action(name, args) {
                     Ok(SpecifierOrchestratorAction::MarkPrunable { call_ids, note }) => { let n = self.transcript.mark_prunable(call_id, &call_ids, note); self.transcript.push(ResponseItem::function_call_output(call_id, format!("Marked {n} output(s) for KV-optimal GC (pending={}).\n{}", self.transcript.pending_marked_count(), self.meter.format())))?; }
-                    Ok(SpecifierOrchestratorAction::CommitProbePlan { probes, remove_probes, summary }) => {
+                    Ok(SpecifierOrchestratorAction::CommitProbePlan { upsert_probes, remove_probes, summary }) => {
                         for rem in &remove_probes { let _ = std::fs::remove_file(self.config.probes_dir().join(format!("{}.rs", sanitize_slug(rem)))); }
-                        if probes.is_empty() {
+                        if upsert_probes.is_empty() {
                             let (fb, ok, existing) = validate_probes(&self.config, step == max_steps, on_event)?;
                             self.transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", self.meter.format())))?;
                             if ok { cached_probes = existing; final_summary = summary; break 'outer; } continue;
                         }
-                        let hub = HardeningHub::spawn_from_plan(self.config.clone(), Arc::clone(&self.llm), probes);
+                        let hub = ProbeHub::spawn_from_plan(self.config.clone(), Arc::clone(&self.llm), upsert_probes);
                         match hub.wait_all_v1_ready().await {
                             Ok(authored) => {
                                 let (rec, _) = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &LivingLedger::load(self.config.ledger_path()).unwrap_or_default())?;

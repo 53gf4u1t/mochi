@@ -5,7 +5,7 @@ use crate::media::resolve_media_to_base64;
 use crate::config::{MochiConfig, UserSettings, load_persona};
 use crate::embedder::{DEFAULT_EMBED_DIM, Embedder};
 use crate::executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome};
-use crate::hardening::HardeningHub;
+use crate::probe_hub::ProbeHub;
 use crate::ledger::{LivingLedger, RequirementStatus};
 use crate::llm::LlmClient;
 use crate::probe::SubjectiveEvaluator;
@@ -183,7 +183,7 @@ pub fn spawn_continuous_specifier_worker(
             let spec = Arc::new(Specifier::from_session(Arc::clone(sess_arc)));
             let judge = build_subjective_judge(&config, &settings, Arc::clone(&llm));
 
-            let active_hub = sess_arc.lock().await.take_hardening_hub();
+            let active_hub = sess_arc.lock().await.take_probe_hub();
             if (loaded.len() > 1 || resume_probe.is_some()) && is_git_workspace(&config.workspace_dir) {
                 let wrapped = loaded.into_iter().map(|(p, s)| (Some(p), s)).collect();
                 match run_probes_in_parallel_worktrees_with_hub(&config, Arc::clone(&llm), wrapped, judge, spec, &kickoff_note, 4, Some(Arc::clone(&approver)), active_hub).await {
@@ -209,7 +209,7 @@ pub fn spawn_continuous_specifier_worker(
             } else {
                 let ro: Vec<_> = loaded.iter().map(|(p, _)| p.clone()).collect();
                 let mut exec = ExecutorLoop::new(&config, llm.as_ref(), probes, judge, spec.as_ref()).with_approver(Arc::clone(&approver)).with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(ro);
-                if let Some(hub) = active_hub.or_else(|| (resume_probe.is_none() && config.max_hardening_rounds > 0).then(|| HardeningHub::spawn_all(config.clone(), Arc::clone(&llm), &loaded))) { exec = exec.with_hardening(hub); }
+                if let Some(hub) = active_hub.or_else(|| (resume_probe.is_none() && config.max_hardening_rounds > 0).then(|| ProbeHub::spawn_all(config.clone(), Arc::clone(&llm), &loaded))) { exec = exec.with_probe_hub(hub); }
                 let ledger_path = config.ledger_path();
                 let mut forward = |ev: ExecutorEvent| {
                     match &ev {

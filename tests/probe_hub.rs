@@ -3,7 +3,7 @@ use mochi::bench_metrics::CountingLlmClient;
 use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use mochi::config::MochiConfig;
 use mochi::executor::{ExecutorLoop, ExecutorOutcome};
-use mochi::hardening::{HardeningHub, ProbePlanItem};
+use mochi::probe_hub::{ProbeHub, ProbePlanItem};
 use mochi::llm::{LlmClient, MockLlmClient, ResponseItem};
 use mochi::rust_probe::load_rust_probe;
 use serde_json::json;
@@ -104,7 +104,7 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
         probe_name: "calc".into(), probe_id: "calc-probe".into(), stake: 8,
         scope_and_requirements: "Verify calculator returns exact answer 42".into(),
     }];
-    let hub = HardeningHub::spawn_from_plan(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>, plan);
+    let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>, plan);
     let v1_probes = hub.wait_all_v1_ready().await?;
     assert_eq!(v1_probes.len(), 1);
     assert_eq!(v1_probes[0].1.name, "calc");
@@ -166,7 +166,7 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
         ])
         .with_decisions([(true, 0.95)]),
     );
-    let hub = HardeningHub::spawn_all(cfg.clone(), harden_llm as Arc<dyn LlmClient>, &[(probe_path.clone(), spec_v1.clone())]);
+    let hub = ProbeHub::spawn_all(cfg.clone(), harden_llm as Arc<dyn LlmClient>, &[(probe_path.clone(), spec_v1.clone())]);
 
     let fix_adapter_cmd = format!(
         "cat <<'EOF' > '{}'\nimport json,sys\nfor line in sys.stdin:\n r=json.loads(line)\n print(json.dumps({{'id':r['id'],'ok':True,'output':{{'result':42}}}}),flush=True)\n if r.get('op')=='finalize': break\nEOF",
@@ -182,7 +182,7 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
     ]);
 
     let noop = NoopSpec;
-    let mut exec = ExecutorLoop::new(&cfg, &exec_llm, vec![spec_v1], None, &noop).with_hardening(hub);
+    let mut exec = ExecutorLoop::new(&cfg, &exec_llm, vec![spec_v1], None, &noop).with_probe_hub(hub);
     let out = exec.run("Return 42", &mut |_| {}).await?;
     match out {
         ExecutorOutcome::Done { summary, turns, .. } => {
@@ -240,7 +240,7 @@ async fn report_adapter_exploit_runs_in_detached_git_worktree_and_cleans_up_comp
         .with_decisions([(true, 0.96)]),
     );
 
-    let hub = HardeningHub::spawn_all(cfg.clone(), mock as Arc<dyn LlmClient>, &[(probe_path, spec_v1)]);
+    let hub = ProbeHub::spawn_all(cfg.clone(), mock as Arc<dyn LlmClient>, &[(probe_path, spec_v1)]);
     let names = vec!["calc".to_string()];
     let mut seen: HashMap<String, u64> = HashMap::from([("calc".into(), 1)]);
     let ups = hub.wait_for_update_or_finalized(&names, &mut seen).await;

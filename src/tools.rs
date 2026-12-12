@@ -91,14 +91,14 @@ pub fn specifier_orchestrator_tools() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "probes": {
+                    "upsert_probes": {
                         "type": "array",
-                        "description": "Every Probe to create or update in parallel (non-overlapping scopes).",
+                        "description": "Probes to create (new) or edit/refine (existing) in parallel (non-overlapping scopes); omit unchanged Probes.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "probe_name": { "type": "string", "description": "Filename stem [a-z0-9_-] for `probes/<probe_name>.rs`." },
-                                "probe_id": { "type": "string", "description": "Stable `@id` slug (keep unchanged when refining an existing Probe)." },
+                                "probe_id": { "type": "string", "description": "Stable `@id` slug (keep unchanged when editing an existing Probe)." },
                                 "stake": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Default importance stake (1-10)." },
                                 "scope_and_requirements": { "type": "string", "description": "Complete, self-contained assignment of every requirement, edge case, input file, and workspace boundary this Probe owns." }
                             },
@@ -113,7 +113,7 @@ pub fn specifier_orchestrator_tools() -> Vec<ToolDefinition> {
                     },
                     "summary": { "type": "string", "description": "Concise summary of the complete Probe partition." }
                 },
-                "required": ["probes", "remove_probes", "summary"],
+                "required": ["upsert_probes", "remove_probes", "summary"],
                 "additionalProperties": false
             }),
         ),

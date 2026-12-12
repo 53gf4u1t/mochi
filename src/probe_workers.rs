@@ -1,6 +1,6 @@
 use crate::config::{MochiConfig, UserSettings, load_persona};
 use crate::exploit_sandbox::verify_adapter_exploit;
-use crate::hardening::{ExploitAudit, ProbePlanItem, ProbeVersion, evaluate_finalize_gate};
+use crate::probe_hub::{ExploitAudit, ProbePlanItem, ProbeVersion, evaluate_finalize_gate};
 use crate::ledger::LivingLedger;
 use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::ProbeSpec;
@@ -53,7 +53,7 @@ pub async fn run_planned_probe_lifecycle(
     let mut web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()))
         .with_session_prefix(config.session_id("web_research", &format!("spec-{}", item.probe_name)));
 
-    let existing = fs::read_to_string(&probe_path).ok().map(|s| format!("\nExisting `{}`:\n```rust\n{s}\n```", probe_path.display())).unwrap_or_default();
+    let existing = fs::read_to_string(&probe_path).ok().map(|s| format!("\nNote: `{}` already exists ({} lines) — inspect it via `bash` before editing so you preserve `@id` and valid checks.", probe_path.display(), s.lines().count())).unwrap_or_default();
     let v1_prompt = format!(
         "Author v1 of Probe `{}` at `{}` (`@id: {}`, default `@stake: {}`).\n\
          Workspace (read-only, cwd): {}\nAssigned Scope & Requirements:\n{}{existing}\n\

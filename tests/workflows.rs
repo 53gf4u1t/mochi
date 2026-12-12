@@ -284,7 +284,7 @@ fn main() {
     let bad_cmd = format!("mkdir -p {} && cat <<'EOF' > {}\n{bad_rust_src}EOF", probe_src.parent().unwrap().display(), probe_src.display());
     let fix_cmd = format!("cat <<'EOF' > {}\n{good_rust_src}EOF", probe_src.display());
     let plan_args = serde_json::json!({
-        "probes": [{
+        "upsert_probes": [{
             "probe_name": "smoke_rs_probe", "probe_id": "smoke-rust-probe", "stake": 9,
             "scope_and_requirements": "Verify zero-dependency Rust probe check"
         }],

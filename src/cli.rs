@@ -3,8 +3,8 @@ use crate::{
     clone::{CloneJudge, OptiqCloneClient}, clone_data::{dataset_breakdown, record_contradiction_resolution},
     config::{DeciderKind, MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona},
     embedder::{DEFAULT_EMBED_DIM, Embedder},
-    executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome}, hardening::HardeningHub, llm::{LlmClient, OpenRouterClient, ResponseItem, ResponseRequest},
-    probe::{CheckKind, SubjectiveEvaluator}, probe_runner::ProbeRunner, rag::RagStore, ragd::SharedEmbedder, rust_probe::load_rust_probe,
+    executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome}, llm::{LlmClient, OpenRouterClient, ResponseItem, ResponseRequest},
+    probe::{CheckKind, SubjectiveEvaluator}, probe_hub::ProbeHub, probe_runner::ProbeRunner, rag::RagStore, ragd::SharedEmbedder, rust_probe::load_rust_probe,
     sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover}, session::SessionStore,
     setup::{check_readiness, ensure_clone_runtime_dir}, specifier::{Specifier, SpecifierSession},
     worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_hub},
@@ -200,7 +200,7 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
         Ok(v) => v,
         Err(e) => { if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cfg.executor_model.clone(), 0, 0, 0, 0, &counter.snapshot(), counter.traces(), started, spec_ms, 0, &cfg.conversation_dir).write_json(p); } return Err(e); }
     };
-    let (active_hub, probes_only): (Option<Arc<HardeningHub>>, Vec<_>) = (spec_sess.lock().await.take_hardening_hub(), loaded.iter().map(|(_, s)| s.clone()).collect());
+    let (active_hub, probes_only): (Option<Arc<ProbeHub>>, Vec<_>) = (spec_sess.lock().await.take_probe_hub(), loaded.iter().map(|(_, s)| s.clone()).collect());
     let probes_total = probes_only.len();
     let judge = build_subjective_judge(cfg, settings, Arc::clone(&llm));
     let exec_t0 = std::time::Instant::now();
@@ -215,7 +215,7 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     } else {
         let (ro, pairs): (Vec<_>, Vec<_>) = (loaded.iter().filter_map(|(p, _)| p.clone()).collect(), loaded.iter().filter_map(|(p, s)| p.as_ref().map(|pp| (pp.clone(), s.clone()))).collect());
         let mut executor = ExecutorLoop::new(cfg, llm.as_ref(), probes_only, judge, specifier.as_ref()).with_approver(approver).with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(ro);
-        if let Some(hub) = active_hub.or_else(|| (specs_in.is_empty() && !pairs.is_empty() && cfg.max_hardening_rounds > 0).then(|| HardeningHub::spawn_all(cfg.clone(), Arc::clone(&llm), &pairs))) { executor = executor.with_hardening(hub); }
+        if let Some(hub) = active_hub.or_else(|| (specs_in.is_empty() && !pairs.is_empty() && cfg.max_hardening_rounds > 0).then(|| ProbeHub::spawn_all(cfg.clone(), Arc::clone(&llm), &pairs))) { executor = executor.with_probe_hub(hub); }
         let conv_id = cfg.conversation_id.as_deref().unwrap_or("default");
         match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await {
             Ok(ExecutorOutcome::Done { summary, turns, self_prunes, .. }) => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); ("done".into(), turns, self_prunes, probes_total) }
