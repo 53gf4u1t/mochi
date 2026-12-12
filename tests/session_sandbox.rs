@@ -306,7 +306,7 @@ fn uninstall_flags_default_models_data_and_all() -> Result<()> {
 
 #[tokio::test]
 async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_workspace_writes() -> Result<()> {
-    use mochi::prompts::specifier_system_prompt;
+    use mochi::prompts::{executor_system_prompt, specifier_system_prompt};
     use mochi::sandbox::{SandboxBackend, SandboxPolicy, detect_sandbox_backend, run_caged_command};
 
     let tmp = tempdir()?;
@@ -328,6 +328,13 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     assert!(prompt.contains(&ws.display().to_string()));
     assert!(prompt.contains("read-only"));
     assert!(prompt.contains("specification oracle"));
+    assert!(prompt.contains("NEVER a task for you to execute directly"));
+    assert!(prompt.contains("hidden scratchpads"));
+
+    let exec_prompt = executor_system_prompt("concise", "[]", "/tmp/e.jsonl", "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ad", 3);
+    assert!(exec_prompt.contains("Conversation scratchpad (`/tmp/cs`)"));
+    assert!(exec_prompt.contains("Project scratchpad (`/tmp/ps`)"));
+    assert!(exec_prompt.contains("invisible to the user unless they explicitly ask"));
 
     let policy = SandboxPolicy::from_config(&cfg).with_workspace_readonly(true);
     assert!(policy.workspace_readonly);
