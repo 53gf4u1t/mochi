@@ -58,12 +58,12 @@ impl ToastHost {
         let msg_text = Text::new(app, "").fg(t.text).wrap(WrapMode::Word);
         let pending_text = Text::new(app, "").fg(t.overlay0).visible(false);
 
-        let inner = View::new(app).bg(t.surface0).padding_x(2).padding_y(1).gap(0)
+        let inner = View::new(app).bg(t.surface0).padding_x(3).padding_y(1).gap(0)
             .child(&header_row).child(&msg_text).child(&pending_text);
         let container = View::new(app)
             .absolute().position(Edge::Top, 1).position(Edge::Right, 2).z_index(200)
             .max_width(56)
-            .border(BorderStyle::Heavy).border_sides(Sides::LEFT | Sides::RIGHT)
+            .border(BorderStyle::Heavy).border_sides(Sides::LEFT)
             .border_chars(Some(SPLIT_BORDER)).border_color(t.accent)
             .visible(false).child(&inner);
 
@@ -98,6 +98,7 @@ impl ToastHost {
         {
             let mut st = self.state.borrow_mut();
             if let Some(cur) = &st.current
+                && matches!(cur.variant, ToastVariant::Error | ToastVariant::Warning)
                 && (cur.title != item.title || cur.message != item.message)
             {
                 st.queue.push_back(item);
@@ -173,11 +174,11 @@ impl ToastHost {
         self.container.border_color(col).visible(true);
         if let Some(title) = &cur.title {
             self.header_row.visible(true);
-            self.title_text.set_text(title.as_str()).fg(col).bold();
-            self.msg_text.set_text(cur.message.as_str()).fg(self.theme.text);
+            self.title_text.set_text(title.clone().fg(col).bold());
+            self.msg_text.set_text(cur.message.clone().fg(self.theme.text));
         } else {
             self.header_row.visible(true);
-            self.title_text.set_text(cur.message.as_str()).fg(self.theme.text);
+            self.title_text.set_text(cur.message.clone().fg(self.theme.text));
             self.msg_text.set_text("").visible(false);
         }
         self.msg_text.visible(cur.title.is_some());

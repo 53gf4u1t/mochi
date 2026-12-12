@@ -21,7 +21,7 @@ const SETTINGS_SECTIONS: [&str; 8] = [
 fn kpi_card(app: &App, title: &str, t: &Theme) -> (View, Text) {
     let val = Text::new(app, "—").fg(t.text).bold();
     let card = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.mantle)
-        .padding_x(2).grow(1.0).child(&Text::new(app, title).fg(t.overlay0)).child(&val);
+        .padding_x(3).padding_y(1).grow(1.0).child(&Text::new(app, title).fg(t.overlay0)).child(&val);
     (card, val)
 }
 
@@ -29,7 +29,9 @@ fn kpi_card(app: &App, title: &str, t: &Theme) -> (View, Text) {
 pub struct CloneView {
     app: App,
     pub root: View,
+    kpi_cards: [View; 4],
     kpi_vals: [Text; 4],
+    chart_panel: View,
     chart_text: Text,
     cfg_card: View,
     cfg_text: Text,
@@ -47,18 +49,18 @@ impl CloneView {
         let kpi_row = View::new(app).row().gap(2).child(&c0).child(&c1).child(&c2).child(&c3);
         let chart_text = Text::new(app, "").fg(t.blue);
         let chart_panel = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.mantle)
-            .padding_x(2).padding_y(1).gap(1).grow(1.0)
+            .padding_x(3).padding_y(1).gap(1).grow(1.0)
             .child(&Text::new(app, "Continuous QLoRA EMA Loss (Local MLX / llama-server)").fg(t.text).bold().shrink(0.0)).child(&chart_text);
         let (cfg_text, health_text) = (Text::new(app, "").fg(t.text), Text::new(app, "").fg(t.text));
         let cfg_card = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.mantle)
-            .padding_x(2).padding_y(1).gap(0).height(6).grow(1.2)
+            .padding_x(3).padding_y(1).gap(0).height(6).grow(1.2)
             .child(&Text::new(app, "Trainer Config").fg(t.subtext0).bold()).child(&cfg_text);
         let health_card = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.mantle)
-            .padding_x(2).padding_y(1).gap(0).height(6).grow(1.0)
+            .padding_x(3).padding_y(1).gap(0).height(6).grow(1.0)
             .child(&Text::new(app, "Runtime Health").fg(t.subtext0).bold()).child(&health_text);
         let bottom = View::new(app).row().gap(2).child(&cfg_card).child(&health_card);
         let root = View::new(app).gap(1).padding_x(2).grow(1.0).visible(false).child(&kpi_row).child(&chart_panel).child(&bottom);
-        Self { app: app.clone(), root, kpi_vals: [v0, v1, v2, v3], chart_text, cfg_card, cfg_text, health_card, health_text, readiness_cache: RefCell::new(None) }
+        Self { app: app.clone(), root, kpi_cards: [c0, c1, c2, c3], kpi_vals: [v0, v1, v2, v3], chart_panel, chart_text, cfg_card, cfg_text, health_card, health_text, readiness_cache: RefCell::new(None) }
     }
 
     pub fn sync(&self, s: &AppState, t: &Theme) {
@@ -75,12 +77,16 @@ impl CloneView {
             format!("{} · {} examples · {:.2} st/s\n", s.clone_metrics.message, s.clone_metrics.examples, s.clone_metrics.ema_steps_per_sec.unwrap_or(0.0)).fg(t.subtext0),
         ];
         let (tw, th) = self.app.size();
-        let compact = th < 28;
+        let compact = th < 30;
+        let box_px = if tw < 96 { 2 } else { 3 };
+        let kpi_py = u32::from(!compact);
+        for c in &self.kpi_cards { c.padding_x(box_px).padding_y(kpi_py); }
+        self.chart_panel.padding_x(box_px);
         let bottom_h = if compact { 4 } else { 6 };
-        self.cfg_card.height(bottom_h).padding_y(if compact { 0 } else { 1 });
-        self.health_card.height(bottom_h).padding_y(if compact { 0 } else { 1 });
-        let chart_cols = (tw as usize).saturating_sub(20).clamp(20, 140);
-        let chart_rows = (th as usize).saturating_sub(if compact { 17 } else { 21 }).clamp(3, 18);
+        self.cfg_card.height(bottom_h).padding_x(box_px).padding_y(if compact { 0 } else { 1 });
+        self.health_card.height(bottom_h).padding_x(box_px).padding_y(if compact { 0 } else { 1 });
+        let chart_cols = (tw as usize).saturating_sub(22).clamp(20, 140);
+        let chart_rows = (th as usize).saturating_sub(if compact { 17 } else { 23 }).clamp(3, 18);
         let rows = render_braille_chart(&s.loss_history, chart_cols, chart_rows);
         let total = rows.len().max(1);
         for (idx, row) in rows.into_iter().enumerate() {
@@ -146,25 +152,34 @@ impl SettingsView {
     }
 
     pub fn sync(&self, s: &AppState, t: &Theme) {
-        let (tw, _) = self.app.size();
-        self.rail_box.width(if tw < 92 { 24 } else { 27 }).padding_x(if tw < 92 { 1 } else { 2 });
-        self.detail_card.padding_x(if tw < 92 { 2 } else { 3 });
+        let (tw, th) = self.app.size();
+        let roomy = tw >= 100 && th >= 30;
+        self.rail_box.width(if tw < 92 { 24 } else { 28 }).padding_x(if tw < 92 { 1 } else { 2 }).padding_y(if roomy { 2 } else { 1 });
+        self.detail_card.padding_x(if roomy { 4 } else { 2 }).padding_y(if roomy { 2 } else { 1 });
         self.rail.select(s.settings_section.min(7));
         self.detail_card.border_color(if s.editing_persona { t.accent } else { t.mantle });
         if s.settings_section != 7 { self.ext_table.visible(false); }
         self.persona_editor.visible(s.settings_section == 4);
         match s.settings_section {
             0 => {
-                let mut sp: Vec<Span<'static>> = vec!["Providers, Priority & Fallback\n\n".fg(t.text).bold()];
+                let mut sp: Vec<Span<'static>> = vec![
+                    "Providers & Fallback Order\n".fg(t.text).bold(),
+                    "Active provider chain tried in order when sending requests.\n\n".fg(t.subtext0),
+                ];
                 for (i, p) in s.settings.normalized_priority().iter().enumerate() {
                     let on = s.settings.is_provider_enabled(p);
-                    let k = s.settings.credential_for(p).map(|c| c.summary()).unwrap_or_else(|| "(unset)".into());
-                    sp.push(format!("  {}. {:<10} ", i + 1, UserSettings::provider_label_for(p)).fg(t.text).bold());
-                    sp.push((if on { "[ON] " } else { "[OFF]" }).fg(if on { t.green } else { t.red }));
-                    sp.push(format!("  Credential: {k}\n").fg(t.subtext0));
+                    let role = if i == 0 { "Primary " } else { "Fallback" };
+                    let (cred_str, cred_col) = match s.settings.credential_for(p) {
+                        Some(c) if c.is_oauth() => (format!("Signed in via {}", c.summary()), t.subtext0),
+                        Some(c) => (format!("API key ({})", c.summary()), t.subtext0),
+                        None => ("Not signed in".into(), t.yellow),
+                    };
+                    sp.push(format!("  {}. {:<12}", i + 1, UserSettings::provider_label_for(p)).fg(t.text).bold());
+                    sp.push(format!("{role}   ").fg(t.overlay0));
+                    sp.push((if on { "● Enabled  " } else { "○ Disabled " }).fg(if on { t.green } else { t.overlay0 }));
+                    sp.push(format!("  {cred_str}\n").fg(cred_col));
                 }
-                sp.push(format!("\n  Config : {}\n  Auth   : {}\n\n", s.config_path.display(), UserSettings::auth_file_path_for(&s.config_path).display()).fg(t.subtext1));
-                sp.push("  Press Enter to manage providers, credentials, OAuth & fallback order.".fg(t.accent));
+                sp.push(format!("\n  Config  {}\n  Auth    {}", s.config_path.display(), UserSettings::auth_file_path_for(&s.config_path).display()).fg(t.overlay0));
                 self.detail_text.set_text(sp);
             }
             1 => {
@@ -172,18 +187,23 @@ impl SettingsView {
                 let turns = if s.settings.max_specifier_turns == s.settings.max_executor_turns { ft(s.settings.max_executor_turns) }
                     else { format!("Spec {} · Exec {}", ft(s.settings.max_specifier_turns), ft(s.settings.max_executor_turns)) };
                 self.detail_text.set_text(vec![
-                    "Models, Decider & Turn Budget\n\n".fg(t.text).bold(),
-                    format!("Orchestrator : {}\nSpecifier    : {}\nExecutor     : {}\nDecider      : {} ({:?})\nResearch     : {}\nTurn Budget  : {turns}\n\n",
-                        s.settings.orchestrator_model, s.settings.specifier_model, s.settings.executor_model,
-                        s.settings.decider_model, s.settings.decider_kind, s.settings.research_model).fg(t.text),
-                    "Space/Enter toggles Decider · t cycles Turn Budget (512 / Unlimited / 128 / 256).".fg(t.accent),
+                    "Models, Decider & Turn Budget\n".fg(t.text).bold(),
+                    "Assigned model per agent role and maximum autonomous turns.\n\n".fg(t.subtext0),
+                    "  Orchestrator  ".fg(t.overlay0), format!("{}\n", s.settings.orchestrator_model).fg(t.text),
+                    "  Specifier     ".fg(t.overlay0), format!("{}\n", s.settings.specifier_model).fg(t.text),
+                    "  Executor      ".fg(t.overlay0), format!("{}\n", s.settings.executor_model).fg(t.text),
+                    "  Decider       ".fg(t.overlay0), format!("{} ({:?})\n", s.settings.decider_model, s.settings.decider_kind).fg(t.blue),
+                    "  Research      ".fg(t.overlay0), format!("{}\n", s.settings.research_model).fg(t.text),
+                    "  Turn Budget   ".fg(t.overlay0), turns.fg(t.text),
                 ]);
             }
             2 => {
+                let paused = s.settings.clone_tune.paused;
                 self.detail_text.set_text(vec![
-                    "Continuous Background Clone Fine-Tuning\n\n".fg(t.text).bold(),
-                    format!("Active Preset : {}\nStatus        : {}\n\n", s.settings.clone_tune.preset.description(), if s.settings.clone_tune.paused { "Paused" } else { "Running" }).fg(t.text),
-                    "Press Space/Enter to cycle Feather / Balanced / Fast.".fg(t.accent),
+                    "Continuous Background Clone Fine-Tuning\n".fg(t.text).bold(),
+                    "Learns your engineering preferences locally without blocking work.\n\n".fg(t.subtext0),
+                    "  Tier    ".fg(t.overlay0), format!("{}\n", s.settings.clone_tune.preset.description()).fg(t.text),
+                    "  Status  ".fg(t.overlay0), (if paused { "○ Paused" } else { "● Running" }).fg(if paused { t.yellow } else { t.green }),
                 ]);
             }
             3 => {
@@ -195,38 +215,46 @@ impl SettingsView {
                     }
                 };
                 self.detail_text.set_text(vec![
-                    "Theme & Custom Palette\n\n".fg(t.text).bold(),
-                    "Active Preset : ".fg(t.text), format!(" {} ", t.name).fg(t.crust).bg(t.accent).bold(), "  (default)\n".fg(t.subtext0),
-                    format!("Override File : {}\n\n", ThemePalette::file_path().display()).fg(t.text),
-                    format!("■ Accent {}  ", pal.accent).fg(t.accent), format!("■ Pass {}  ", pal.green).fg(t.green),
-                    format!("■ Info {}  ", pal.blue).fg(t.blue), format!("■ Warn {}  ", pal.peach).fg(t.peach), format!("■ Fail {}\n\n", pal.red).fg(t.red),
-                    "Customize any hex token in theme.json, or run `mochi theme reset`.".fg(t.overlay0),
+                    "Theme & Custom Palette\n".fg(t.text).bold(),
+                    "Customize hex tokens in theme.json or reset via `mochi theme reset`.\n\n".fg(t.subtext0),
+                    "  Active  ".fg(t.overlay0), format!("{}\n", t.name).fg(t.accent).bold(),
+                    "  File    ".fg(t.overlay0), format!("{}\n\n", ThemePalette::file_path().display()).fg(t.subtext1),
+                    format!("  ● Accent {}   ", pal.accent).fg(t.accent), format!("● Pass {}   ", pal.green).fg(t.green),
+                    format!("● Info {}\n", pal.blue).fg(t.blue),
+                    format!("  ● Warn   {}   ", pal.peach).fg(t.peach), format!("● Fail {}", pal.red).fg(t.red),
                 ]);
             }
             4 => {
                 let guide: String = PERSONA_WRITING_GUIDE.lines().take(3).collect::<Vec<_>>().join("\n");
-                let st = if s.editing_persona { "EDITING · Esc saves" } else { "Enter to edit" };
-                self.detail_text.set_text(vec![format!("PERSONA.md ({}) — {st}\n", s.persona_path.display()).fg(t.accent).bold(), format!("{guide}\n").fg(t.overlay0)]);
+                let st = if s.editing_persona { "● Editing" } else { "Standing preferences" };
+                self.detail_text.set_text(vec![
+                    "PERSONA.md  ".fg(t.text).bold(), format!("· {st}\n").fg(if s.editing_persona { t.accent } else { t.overlay0 }),
+                    format!("{guide}\n").fg(t.overlay0),
+                ]);
                 if self.persona_editor.text() != s.persona_text { self.persona_editor.set_text(&s.persona_text); }
             }
             5 => {
                 self.detail_text.set_text(vec![
-                    "Cold Conversation Auto-Archive\n\n".fg(t.text).bold(),
-                    "Policy    : Compress conversations untouched >7 days into .tar.zst (zstd-19)\nRecovery  : Transparently decompressed on demand when resumed or switched\n".fg(t.text),
-                    format!("Resources : {}", resources_dir(&s.data_dir).display()).fg(t.subtext1),
+                    "Cold Conversation Auto-Archive\n".fg(t.text).bold(),
+                    "Keeps disk usage tiny by compressing idle conversations automatically.\n\n".fg(t.subtext0),
+                    "  Policy     ".fg(t.overlay0), "Compress conversations untouched >7 days into .tar.zst (zstd-19)\n".fg(t.text),
+                    "  Recovery   ".fg(t.overlay0), "Transparently decompressed on demand when resumed\n".fg(t.text),
+                    "  Resources  ".fg(t.overlay0), format!("{}", resources_dir(&s.data_dir).display()).fg(t.subtext1),
                 ]);
             }
             6 => {
                 let bin = find_rustxng_binary(&s.data_dir);
-                let st = if bin.is_some() { " READY ".fg(t.crust).bg(t.green).bold() } else { " MISSING ".fg(t.crust).bg(t.peach).bold() };
+                let st = if bin.is_some() { "● Ready".fg(t.green) } else { "○ Missing".fg(t.yellow) };
                 let ep = s.settings.web_search_url.clone().unwrap_or_else(|| format!("http://127.0.0.1:{}", s.settings.web_search_port));
-                let exa_s = s.settings.resolve_exa_api_key().map(|k| format!("{} (lite default · fresh->auto)", mask_api_key(&k))).unwrap_or_else(|| "(unset — mochi config set --exa-api-key <key>)".into());
+                let exa_s = s.settings.resolve_exa_api_key().map(|k| format!("{} (lite default)", mask_api_key(&k))).unwrap_or_else(|| "Unset (mochi config set --exa-api-key <key>)".into());
                 self.detail_text.set_text(vec![
-                    "Web Search (Bundled RustXNG)  ".fg(t.text).bold(), st, "\n\n".into(),
-                    format!("Research Model : {}\nExa Search API : {exa_s}\nEndpoint       : {ep} (lazy start · multi-instance reuse · 10m idle stop)\nBinary         : {}\nConfig         : {}\nCategories     : {}\n\n",
-                        s.settings.research_model, bin.map(|p| p.display().to_string()).unwrap_or_else(|| "not installed".into()),
-                        rustxng_config_path(&s.data_dir).display(), VALID_CATEGORIES.join(", ")).fg(t.text),
-                    "Press Enter to open Setup Wizard (installs RustXNG & picks Research model).".fg(t.accent),
+                    "Web Search (Bundled RustXNG)   ".fg(t.text).bold(), st, "\n".into(),
+                    "Lazy local metasearch reused across instances (10m idle stop).\n\n".fg(t.subtext0),
+                    "  Research Model  ".fg(t.overlay0), format!("{}\n", s.settings.research_model).fg(t.text),
+                    "  Exa Search API  ".fg(t.overlay0), format!("{exa_s}\n").fg(t.text),
+                    "  Endpoint        ".fg(t.overlay0), format!("{ep}\n").fg(t.text),
+                    "  Categories      ".fg(t.overlay0), format!("{}\n\n", VALID_CATEGORIES.join(", ")).fg(t.subtext1),
+                    format!("  Binary  {}\n  Config  {}", bin.map(|p| p.display().to_string()).unwrap_or_else(|| "not installed".into()), rustxng_config_path(&s.data_dir).display()).fg(t.overlay0),
                 ]);
             }
             _ => self.sync_extensions(s, t),
@@ -252,8 +280,8 @@ impl SettingsView {
         }
         let total = rows.len();
         self.detail_text.set_text(vec![
-            "Extensions — Plugins · Skills · MCP  ".fg(t.text).bold(), format!("({total} installed)\n").fg(t.overlay0),
-            "n/p select · Space toggle ON/OFF · CLI: mochi plugin|skill|mcp".fg(t.overlay0),
+            "Extensions  ".fg(t.text).bold(), format!("· {total} installed\n").fg(t.overlay0),
+            "Manage plugins, skills, and MCP servers via `mochi plugin|skill|mcp`.".fg(t.subtext0),
         ]);
         if total > 0 { self.ext_table.set_rows(rows).select(Some(s.ext_cursor.min(total - 1))).visible(true); } else { self.ext_table.visible(false); }
     }

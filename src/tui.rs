@@ -8,7 +8,7 @@ use crate::llm::LlmClient;
 use crate::provider_chain::ProviderChainClient;
 use crate::sandbox::{PermissionApprover, PermissionDecision};
 use crate::session::SessionStore;
-use crate::setup_wizard::{ProviderSubView, WizardStep, fetch_provider_catalog};
+use crate::setup_wizard::{ProviderSubView, WizardStep, fetch_catalogs_for_providers};
 use crate::tui_runtime::{TuiPermissionApprover, spawn_ui_command};
 use crate::tui_state::{ActiveView, AppState, ChatFocus, UiCommand, UiUpdate};
 use crate::tui_toast::ToastItem;
@@ -61,7 +61,6 @@ pub fn mount_mochi_ui(
     ui.modals.palette_input.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, txt| { let mut s = st.borrow_mut(); s.palette_query = txt.to_string(); s.palette_cursor = 0; ui2.sync(&s); } });
     ui.modals.palette_list.on_select({ let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd)); move |_cx, idx, _| { let cmd = { let mut s = st.borrow_mut(); s.palette_cursor = idx; s.submit_palette_selection() }; let s = st.borrow(); ui2.sync(&s); sync_focus(&ui2, &s); drop(s); if let Some(c) = cmd { (cb.borrow_mut())(c); } } });
     let close_pal = { let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx: &mut Cx<'_>, ev: &MouseEvent| { if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) { let mut s = st.borrow_mut(); s.palette_open = false; s.palette_query.clear(); ui2.sync(&s); sync_focus(&ui2, &s); } } };
-    ui.modals.palette_close.on_mouse(close_pal.clone());
     ui.modals.palette_backdrop.on_mouse(close_pal);
     ui.modals.wizard_panel.key_input.on_change({ let st = Rc::clone(&state); move |_cx, v| { st.borrow_mut().wizard.api_key_input = v.to_string(); } });
     ui.modals.wizard_panel.model_search_input.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, v| { let mut s = st.borrow_mut(); s.wizard.model_search = v.to_string(); s.wizard.model_cursor = 0; ui2.sync(&s); } });
@@ -70,7 +69,6 @@ pub fn mount_mochi_ui(
         pill.on_mouse(move |_cx, ev| { if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) { let mut s = st.borrow_mut(); s.wizard.step = WizardStep::ALL[idx]; s.wizard.provider_view = ProviderSubView::List; ui2.sync(&s); ui2.modals.wizard_panel.focus_active(&s.wizard); } });
     }
     ui.modals.wizard_panel.role_tabs.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, i, _| { let mut s = st.borrow_mut(); s.wizard.role_idx = i.min(4); s.wizard.model_cursor = 0; ui2.sync(&s); } });
-    ui.modals.wizard_panel.close_btn.on_mouse({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, ev| { if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) { let mut s = st.borrow_mut(); s.wizard.active = false; ui2.sync(&s); sync_focus(&ui2, &s); } } });
     ui.settings_view.rail.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, idx, _| { let mut s = st.borrow_mut(); s.settings_section = idx.min(7); ui2.sync(&s); } });
     ui.settings_view.persona_editor.on_change({ let st = Rc::clone(&state); move |_cx, txt| { st.borrow_mut().persona_text = txt.to_string(); } });
 
@@ -113,11 +111,15 @@ pub fn mount_mochi_ui(
             if in_chat_ed && !key.matches("ctrl+c") && !matches!(key.code, KeyCode::Escape | KeyCode::Tab) && !slash_empty && !q_arrow { return; }
             if in_persona_ed && !key.matches("ctrl+c") && key.code != KeyCode::Escape { return; }
 
-            let was_persona = st.borrow().editing_persona;
-            let cmd = st.borrow_mut().handle_key(key.code, key.modifiers);
+            let (cmd, toasts, should_quit) = {
+                let mut s = st.borrow_mut();
+                let cmd = s.handle_key(key.code, key.modifiers);
+                let toasts = s.drain_toasts();
+                (cmd, toasts, s.should_quit)
+            };
+            if should_quit { cx.quit(); return; }
+            for item in toasts { ui2.toasts.show(item); }
             let s = st.borrow();
-            if s.should_quit { cx.quit(); return; }
-            if was_persona && !s.editing_persona { ui2.toasts.show(ToastItem::success("Saved PERSONA.md")); }
             ui2.sync(&s); sync_focus(&ui2, &s); drop(s);
             if let Some(c) = cmd { (cb.borrow_mut())(c); }
             cx.stop_propagation();
@@ -160,8 +162,8 @@ fn run_tui_sync(config: MochiConfig, settings: UserSettings, config_path: PathBu
 
     let _guard_enter = rt.enter();
     spawn_periodic_archive_sweeper(UserSettings::data_dir(), config.project_id.clone(), config.conversation_id.clone());
-    let (cat_px, init_prov) = (proxy.clone(), settings.provider.clone());
-    rt.spawn(async move { if let Ok(models) = fetch_provider_catalog(&init_prov).await { let _ = cat_px.send(UiUpdate::SetupCatalogLoaded(models)); } });
+    let (cat_px, init_provs) = (proxy.clone(), state.borrow().wizard.catalog_providers());
+    rt.spawn(async move { let models = fetch_catalogs_for_providers(&init_provs).await; if !models.is_empty() { let _ = cat_px.send(UiUpdate::SetupCatalogLoaded(models)); } });
     let (tune_tx, mut tune_rx) = mpsc::unbounded_channel();
     let _clone_trainer = spawn_continuous_clone_trainer(UserSettings::data_dir(), config.training_jsonl_path(), config.clone_model.clone(), settings.clone_tune.clone(), tune_tx);
     let proxy_tune = proxy.clone();
@@ -197,10 +199,10 @@ fn run_tui_sync(config: MochiConfig, settings: UserSettings, config_path: PathBu
             if let UiUpdate::ConversationLoaded { config: new_cfg, .. } = upd { *cfg_rc.borrow_mut() = (**new_cfg).clone(); }
             if preply.borrow().is_none() && let Ok(tx) = perm_rx.try_recv() { *preply.borrow_mut() = Some(tx); }
             let mut s = st.borrow_mut();
-            let oauth_ok = matches!(upd, UiUpdate::OAuthDone(Ok(_)));
             s.apply_update(upd.clone());
             s.clone_metrics.tick_smooth();
-            if oauth_ok { ui2.toasts.show(ToastItem::success("Signed in to OpenCode")); }
+            let toasts = s.drain_toasts();
+            for item in toasts { ui2.toasts.show(item); }
             ui2.sync(&s);
             sync_focus(&ui2, &s);
         }

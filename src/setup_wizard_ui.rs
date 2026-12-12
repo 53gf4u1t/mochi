@@ -22,26 +22,30 @@ struct OptionRow { row: View, title: Text, right: Text, desc: Text }
 
 impl OptionRow {
     fn new(app: &App, t: &Theme) -> Self {
-        let title = Text::new(app, "").fg(t.text);
+        let title = Text::new(app, "").fg(t.text).shrink(0.0);
         let right = Text::new(app, "").fg(t.subtext0).shrink(0.0);
-        let top = View::new(app).row().justify(Justify::SpaceBetween).align_items(Align::Center).gap(2).child(&title).child(&right);
-        let desc = Text::new(app, "").fg(t.overlay0).wrap(WrapMode::Word);
+        let top = View::new(app).row().justify(Justify::SpaceBetween).align_items(Align::Center).gap(2).shrink(0.0).child(&title).child(&right);
+        let desc = Text::new(app, "").fg(t.overlay0).wrap(WrapMode::Word).shrink(0.0);
         let row = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.mantle)
-            .bg(t.mantle).padding_x(2).visible(false).child(&top).child(&desc);
+            .bg(t.mantle).padding_x(2).shrink(0.0).visible(false).child(&top).child(&desc);
         Self { row, title, right, desc }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn set(&self, t: &Theme, selected: bool, compact: bool, separated: bool, title: impl Into<String>, right: impl Into<String>, right_col: Color, desc: impl Into<String>) {
+    fn set(&self, t: &Theme, selected: bool, pad_x: u32, pad_y: u32, show_desc: bool, separated: bool, title: impl Into<String>, right: impl Into<String>, right_col: Color, desc: impl Into<String>) {
         let desc_s = desc.into();
         let bg = if selected { t.surface0 } else { t.mantle };
         self.row.bg(bg).border_color(if selected { t.accent } else { t.mantle })
-            .padding_x(if compact { 1 } else { 2 }).margin_edge(Edge::Top, if separated && !compact { 1 } else { 0 }).visible(true);
+            .padding_edge(Edge::Left, pad_x)
+            .padding_edge(Edge::Right, pad_x + 1)
+            .padding_y(pad_y)
+            .margin_edge(Edge::Top, if separated { 1 } else { 0 })
+            .visible(true);
         let title_s = title.into();
         if selected { self.title.set_text(title_s.fg(t.text).bold()); } else { self.title.set_text(title_s.fg(t.subtext1)); }
         let right_s = right.into();
         self.right.set_text(right_s.as_str().fg(right_col)).visible(!right_s.is_empty());
-        self.desc.set_text(desc_s.as_str().fg(if selected { t.subtext0 } else { t.overlay0 })).visible(!desc_s.is_empty() && (!compact || selected));
+        self.desc.set_text(desc_s.as_str().fg(if selected { t.subtext0 } else { t.overlay0 })).visible(!desc_s.is_empty() && show_desc);
     }
 
     fn hide(&self) { self.row.visible(false); }
@@ -49,11 +53,11 @@ impl OptionRow {
 
 /// Responsive centered-hero Setup Wizard: adapts smoothly from compact 80×24 to ultra-wide 200×60 terminals.
 pub struct WizardPanel {
-    app: App, pub root: View, hero_full: View, hero_compact: Text, pub close_btn: Text, pub step_pills: [Text; 5],
-    card: View, card_title: Text, card_sub: Text, options_box: View, option_rows: Vec<OptionRow>,
+    app: App, pub root: View, hero_wrap: View, hero_full: View, hero_compact: Text, pub step_pills: [Text; 5],
+    card: View, header_group: View, card_title: Text, card_sub: Text, options_box: View, option_rows: Vec<OptionRow>,
     pub key_input: Input, key_box: View,
     pub role_tabs: TabSelect, pub model_search_input: Input, search_box: View, pub models_list: Select,
-    install_scroll: ScrollBox, install_text: Text, summary_text: Text, status_line: Text, footer: Text,
+    install_scroll: ScrollBox, install_text: Text, summary_text: Text, footer: Text,
 }
 
 impl WizardPanel {
@@ -62,6 +66,7 @@ impl WizardPanel {
         let tagline = Text::new(app, "Done right, not just done.").fg(t.subtext0);
         let hero_full = View::new(app).align_items(Align::Center).gap(0).child(&logo).child(&tagline);
         let hero_compact = Text::new(app, vec!["◆ MOCHI".fg(t.accent).bold(), "  Done right, not just done.".fg(t.subtext0)]).visible(false);
+        let hero_wrap = View::new(app).align_items(Align::Center).child(&hero_full).child(&hero_compact);
 
         let step_pills = std::array::from_fn(|_| Text::new(app, "").fg(t.overlay0).shrink(0.0));
         let mut stepper = View::new(app).row().justify(Justify::Center).align_items(Align::Center).gap(2);
@@ -70,10 +75,8 @@ impl WizardPanel {
             stepper = stepper.child(pill);
         }
 
-        let card_title = Text::new(app, "").fg(t.text).bold().wrap(WrapMode::Word);
-        let close_btn = Text::new(app, "esc").fg(t.overlay0).shrink(0.0);
-        let card_hdr = View::new(app).row().justify(Justify::SpaceBetween).align_items(Align::Center).gap(2).child(&card_title).child(&close_btn);
-        let card_sub = Text::new(app, "").fg(t.subtext0).wrap(WrapMode::Word);
+        let card_title = Text::new(app, "").fg(t.text).bold().wrap(WrapMode::Word).shrink(0.0);
+        let card_sub = Text::new(app, "").fg(t.subtext0).wrap(WrapMode::Word).shrink(0.0);
 
         let install_text = Text::new(app, "").fg(t.text).wrap(WrapMode::Word);
         let install_scroll = ScrollBox::new(app).sticky(true).scrollbars(true)
@@ -96,37 +99,46 @@ impl WizardPanel {
             .colors(t.subtext1, t.mantle).selected_colors(t.text, t.surface0).height(9).visible(false);
 
         let summary_text = Text::new(app, "").fg(t.text).wrap(WrapMode::Word).visible(false);
-        let status_line = Text::new(app, "").fg(t.green).wrap(WrapMode::Word).visible(false);
 
-        let header_group = View::new(app).gap(0).padding_edge(Edge::Bottom, 1).child(&card_hdr).child(&card_sub);
+        let header_group = View::new(app).gap(0).padding_edge(Edge::Bottom, 1).shrink(0.0).child(&card_title).child(&card_sub);
         // OpenCode-style borderless tonal card with generous inner padding and clear hierarchy
         let card = View::new(app).bg(t.mantle)
             .width(Length::percent(88.0)).max_width(98).padding_x(4).padding_y(2).gap(1)
             .child(&header_group).child(&install_scroll).child(&options_box).child(&key_box)
-            .child(&role_tabs).child(&search_box).child(&models_list).child(&summary_text).child(&status_line);
+            .child(&role_tabs).child(&search_box).child(&models_list).child(&summary_text);
 
         let footer = Text::new(app, "").fg(t.overlay0);
         let root = View::new(app).bg(t.base).width(Length::percent(100.0)).height(Length::percent(100.0))
             .justify(Justify::Center).align_items(Align::Center).gap(1).padding_x(2).padding_y(1)
-            .child(&hero_full).child(&hero_compact).child(&stepper).child(&card).child(&footer);
+            .child(&hero_wrap).child(&stepper).child(&card).child(&footer);
 
         Self {
-            app: app.clone(), root, hero_full, hero_compact, close_btn, step_pills, card,
+            app: app.clone(), root, hero_wrap, hero_full, hero_compact, step_pills, card, header_group,
             card_title, card_sub, options_box, option_rows, key_input, key_box,
             role_tabs, model_search_input, search_box, models_list,
-            install_scroll, install_text, summary_text, status_line, footer,
+            install_scroll, install_text, summary_text, footer,
         }
     }
 
     pub fn sync(&self, w: &SetupWizardState, t: &Theme) {
         let (tw, th) = self.app.size();
-        let short = th < 32;
+        let micro = th < 20;
+        let full_hero = th >= 35;
         let narrow = tw < 96;
-        self.hero_full.visible(!short);
-        self.hero_compact.visible(short);
-        self.root.gap(if short { 0 } else if th >= 42 { 2 } else { 1 }).padding_y(if short { 0 } else { 1 }).padding_x(if narrow { 1 } else { 3 });
-        self.card.width(Length::percent(if narrow { 96.0 } else { 88.0 })).padding_x(if narrow { 2 } else { 4 }).padding_y(if short { 1 } else { 2 }).gap(if short { 0 } else { 1 });
-        self.options_box.gap(if short { 0 } else { 1 });
+        self.hero_full.visible(full_hero);
+        self.hero_compact.visible(!full_hero && !micro);
+        self.hero_wrap.visible(!micro);
+        // Non-uniform proximity hierarchy:
+        //   Hero --(2..3 rows)--> [Stepper --(1 row)--> Card --(1 row)--> Footer]
+        //   Inside card: Header --(2 rows)--> Group --(1 row siblings)--> Action Group (+2 rows)
+        let hero_gap_extra = if th >= 42 { 2 } else if th >= 22 { 1 } else { 0 };
+        self.hero_wrap.margin_edge(Edge::Bottom, hero_gap_extra);
+        let card_px = if narrow { 2 } else { 4 };
+        let card_py = if th >= 34 { 2 } else { 1 };
+        self.root.gap(1).padding_y(if th >= 30 { 1 } else { 0 }).padding_x(if narrow { 1 } else { 3 });
+        self.card.width(Length::percent(if narrow { 96.0 } else { 88.0 })).padding_x(card_px).padding_y(card_py).gap(if micro { 0 } else { 1 });
+        self.header_group.padding_edge(Edge::Bottom, if th >= 30 { 1 } else { 0 });
+        self.options_box.gap(if micro { 0 } else { 1 });
 
         let cur = w.step.index();
         for (i, step) in WizardStep::ALL.iter().enumerate() {
@@ -148,57 +160,75 @@ impl WizardPanel {
         if !show_opts { for r in &self.option_rows { r.hide(); } }
 
         match w.step {
-            WizardStep::ProviderKey => self.sync_provider(w, t, short),
+            WizardStep::ProviderKey => self.sync_provider(w, t, tw, th),
             WizardStep::Models => self.sync_models(w, t, tw, th),
-            WizardStep::CloneTune => self.sync_clone(w, t, short),
-            WizardStep::Install => self.sync_install(w, t, th, short),
+            WizardStep::CloneTune => self.sync_clone(w, t, tw, th),
+            WizardStep::Install => self.sync_install(w, t, tw, th),
             WizardStep::Summary => self.sync_summary(w, t),
         }
-        let show_status = !w.status_msg.is_empty() && w.step != WizardStep::Summary;
-        self.status_line.set_text(w.status_msg.as_str().fg(if w.oauth_in_progress || w.bootstrapping { t.yellow } else { t.green })).visible(show_status);
         self.sync_footer(w, t);
     }
 
-    fn sync_provider(&self, w: &SetupWizardState, t: &Theme, compact: bool) {
+    fn sync_provider(&self, w: &SetupWizardState, t: &Theme, tw: u16, th: u16) {
         for r in &self.option_rows { r.hide(); }
+        let pad_x = if tw < 86 { 2 } else { 3 };
         match w.provider_view {
             ProviderSubView::List => {
+                let pad_y = u32::from(th >= 24);
+                self.options_box.gap(u32::from(pad_y == 0 && th >= 20));
+                let show_desc = th >= 20;
                 self.card_title.set_text("Providers & Fallback Order".fg(t.text).bold());
-                self.card_sub.set_text("Select a provider to sign in, update keys, change priority, or toggle status.".fg(t.subtext0));
+                self.card_sub.set_text("Select a provider to sign in or configure, or reorder fallback priority.".fg(t.subtext0));
                 for (i, prov) in w.provider_priority.iter().enumerate() {
                     let role = if i == 0 { "Primary" } else { "Fallback" };
-                    let enabled = w.is_provider_enabled(prov);
-                    let status = if enabled && w.has_cred_for(prov) { format!("{role} · Enabled") } else if enabled { format!("{role} · No key") } else { format!("{role} · Disabled") };
-                    let col = if enabled && w.has_cred_for(prov) { t.green } else if enabled { t.yellow } else { t.overlay0 };
-                    self.option_rows[i].set(t, w.provider_cursor == i, compact, false,
-                        format!("{}. {}", i + 1, UserSettings::provider_label_for(prov)), status, col,
-                        format!("Credential: {}   ·   Enter to configure", w.key_mask_for(prov)));
+                    let (enabled, has_cred) = (w.is_provider_enabled(prov), w.has_cred_for(prov));
+                    let (status, col) = if has_cred && enabled { (format!("{role} · ● Enabled"), t.green) }
+                        else if has_cred { (format!("{role} · ○ Disabled"), t.overlay0) }
+                        else { (format!("{role} · ○ Not signed in"), t.yellow) };
+                    let desc = if has_cred { w.auth_summary_for(prov) } else { "Not signed in — select to sign in or add an API key".into() };
+                    self.option_rows[i].set(t, w.provider_cursor == i, pad_x, pad_y, show_desc, false,
+                        format!("{}. {}", i + 1, UserSettings::provider_label_for(prov)), status, col, desc);
                 }
-                let cont_i = w.provider_priority.len();
-                self.option_rows[cont_i].set(t, w.provider_cursor == cont_i, compact, true, "Continue to Models →", "", t.accent, "Keep current provider settings and choose models");
             }
             ProviderSubView::Configure => {
                 let lbl = UserSettings::provider_label_for(&w.provider);
                 let enabled = w.is_provider_enabled(&w.provider);
-                self.card_title.set_text(format!("Providers  ›  {lbl}").fg(t.text).bold());
-                self.card_sub.set_text(format!("Credential: {}   ·   Status: {}", w.key_mask_for(&w.provider), if enabled { "Enabled" } else { "Disabled" }).fg(t.subtext0));
+                let actions = w.provider_actions();
+                let dense_five = actions.len() >= 5;
+                // Keep full pad_y(1) inside every option card (tighten outer chrome slightly only if 5 items on short terminals).
+                let pad_y = u32::from(th >= 36 || (th >= 30 && !dense_five));
+                if pad_y > 0 && dense_five && th < 43 {
+                    self.root.padding_y(0);
+                    self.hero_wrap.margin_edge(Edge::Bottom, 0);
+                    self.card.padding_y(1);
+                    self.header_group.padding_edge(Edge::Bottom, 0);
+                }
+                self.options_box.gap(u32::from(pad_y == 0 && th >= 20));
+                let show_desc = th >= 26 || (th >= 22 && !dense_five);
+                let (has_cred, is_oauth, mask) = (w.has_cred_for(&w.provider), w.is_oauth_for(&w.provider), w.key_mask_for(&w.provider));
+                self.card_title.set_text(format!("Providers › {lbl}").fg(t.text).bold());
+                let auth_dot = if has_cred { format!("● {}", w.auth_summary_for(&w.provider)) } else { "○ Not signed in".into() };
+                self.card_sub.set_text(format!("{auth_dot}  ·  {}", if enabled { "Enabled" } else { "Disabled" }).fg(t.subtext0));
                 let spin = SPINNER[w.spinner_tick % SPINNER.len()];
-                for (i, act) in w.provider_actions().into_iter().enumerate().take(MAX_CARDS) {
-                    let sep = act == ProviderAction::Back;
-                    let (title, badge, col, desc) = match act {
-                        ProviderAction::OAuthLogin => (if w.oauth_in_progress { format!("{spin} Waiting for browser approval…") } else { "Sign in with browser (OAuth)".into() }, "Recommended", t.accent, "Authenticate via OpenCode Console (saved to 0600 auth.json)"),
-                        ProviderAction::EditKey => ("Set or update API key".into(), "0600 auth.json", t.subtext0, "Paste your API key directly — stored locally with 0600 permissions"),
-                        ProviderAction::MakePrimary => ("Set as primary provider".into(), "#1 priority", t.blue, "Use this provider first before falling back"),
-                        ProviderAction::ToggleEnabled => (if enabled { "Disable provider".into() } else { "Enable provider".into() }, if enabled { "Currently ON" } else { "Currently OFF" }, if enabled { t.green } else { t.yellow }, "Include or exclude this provider from the fallback chain"),
-                        ProviderAction::SignOut => ("Sign out / remove credential".into(), "", t.red, "Delete saved API key or OAuth tokens from auth.json"),
-                        ProviderAction::Back => ("← Back to providers".into(), "", t.overlay0, ""),
+                let oauth_prompt = w.oauth_prompt.as_deref().unwrap_or("Approve sign-in in your browser");
+                let oauth_acct = mask.strip_prefix("OAuth (").and_then(|s| s.strip_suffix(')')).unwrap_or(mask);
+                for (i, act) in actions.into_iter().enumerate().take(MAX_CARDS) {
+                    let (title, badge, col, desc): (String, &str, Color, String) = match act {
+                        ProviderAction::OAuthLogin if w.oauth_in_progress => (format!("{spin} Waiting for browser approval…"), "Waiting", t.yellow, oauth_prompt.into()),
+                        ProviderAction::OAuthLogin if is_oauth => ("Sign in with browser (OAuth)".into(), "● Signed in", t.green, format!("Account: {oauth_acct} · select to switch")),
+                        ProviderAction::OAuthLogin if has_cred => ("Sign in with browser (OAuth)".into(), "Not signed in", t.overlay0, "Switch from API key to browser sign-in".into()),
+                        ProviderAction::OAuthLogin => ("Sign in with browser (OAuth)".into(), "Recommended", t.accent, "Authenticate via OpenCode Console (saved 0600)".into()),
+                        ProviderAction::EditKey if has_cred && !is_oauth => ("Set or update API key".into(), "● Active", t.green, format!("Current key: {mask} (stored 0600)")),
+                        ProviderAction::EditKey => ("Set or update API key".into(), "Not set", t.overlay0, "Paste your API key directly (stored 0600)".into()),
+                        ProviderAction::ToggleEnabled => (if enabled { "Disable provider".into() } else { "Enable provider".into() }, if enabled { "● ON" } else { "○ OFF" }, if enabled { t.green } else { t.yellow }, "Include or exclude this provider from the fallback chain".into()),
+                        ProviderAction::SignOut => (if is_oauth { "Sign out (OAuth)".into() } else { "Remove API key".into() }, "", t.red, "Delete saved credential from local auth store".into()),
                     };
-                    self.option_rows[i].set(t, w.action_cursor == i, compact, sep, title, badge, col, desc);
+                    self.option_rows[i].set(t, w.action_cursor == i, pad_x, pad_y, show_desc, false, title, badge, col, desc);
                 }
             }
             ProviderSubView::EditKey => {
                 let lbl = UserSettings::provider_label_for(&w.provider);
-                self.card_title.set_text(format!("{lbl}  ›  API Key").fg(t.text).bold());
+                self.card_title.set_text(format!("{lbl} › API Key").fg(t.text).bold());
                 self.card_sub.set_text("Paste or type your API key below. Saved locally to 0600 auth.json.".fg(t.subtext0));
                 if self.key_input.value() != w.api_key_input { self.key_input.set_value(&w.api_key_input); }
             }
@@ -208,95 +238,119 @@ impl WizardPanel {
     fn sync_models(&self, w: &SetupWizardState, t: &Theme, tw: u16, th: u16) {
         let d_mode = if w.decider_kind == DeciderKind::Decision { "Decision API" } else { "LLM" };
         let filtered = w.filtered_models();
-        let cat = if w.catalog_live { format!("{} live", w.catalog.len()) } else { "curated".into() };
-        self.card_title.set_text(format!("Models  ·  {} ({cat})", UserSettings::provider_label_for(&w.provider)).fg(t.text).bold());
-        self.card_sub.set_text(vec!["Selected: ".fg(t.subtext0), w.current_role_model().to_string().fg(t.green).bold(), format!("   ·   Decider: {d_mode}").fg(t.overlay0)]);
-        if tw < 96 { self.role_tabs.options(["Orch", "Spec", "Exec", "Decider", "Research"]).tab_width(11).select(w.role_idx.min(4)); }
-        else { self.role_tabs.options(["Orchestrator", "Specifier", "Executor", "Decider", "Research"]).tab_width(14).select(w.role_idx.min(4)); }
+        let provs_lbl = w.catalog_providers().iter().map(|p| UserSettings::provider_label_for(p)).collect::<Vec<_>>().join(" + ");
+        let cat = if w.catalog_live { format!("{} live", w.catalog.len()) } else { format!("{} cached · loading…", w.catalog.len()) };
+        self.card_title.set_text(format!("Models · {provs_lbl} ({cat})").fg(t.text).bold());
+        self.card_sub.set_text(format!("Assigned: {}  ·  Decider: {d_mode}", w.display_name_for_model(w.current_role_model())).fg(t.subtext0));
+        let card_w = ((tw as usize * if tw < 96 { 96 } else { 88 }) / 100).min(98);
+        let inner_w = card_w.saturating_sub(if tw < 96 { 4 } else { 8 });
+        let tab_w = (inner_w / 5).clamp(10, 22) as u32;
+        if tab_w < 13 { self.role_tabs.options(["Orch", "Spec", "Exec", "Decider", "Research"]).tab_width(tab_w).select(w.role_idx.min(4)); }
+        else { self.role_tabs.options(["Orchestrator", "Specifier", "Executor", "Decider", "Research"]).tab_width(tab_w).select(w.role_idx.min(4)); }
         if self.model_search_input.value() != w.model_search { self.model_search_input.set_value(&w.model_search); }
-        let id_w = if tw < 96 { 28 } else { 40 };
+        // Columns: [✓ ] [Model Name]  [Provider]  [Tier]  [Context] — zero raw slugs, zero useless notes!
+        let name_w = inner_w.saturating_sub(28).clamp(22, 58);
         let mut opts: Vec<String> = Vec::with_capacity(filtered.len() + 1);
-        if w.decider_row_offset() == 1 { opts.push(format!("⇄  Switch Decider Mode  (current: {d_mode} — press Enter to toggle)")); }
+        if w.decider_row_offset() == 1 { opts.push(format!("⇄  Switch Decider Mode  (current: {d_mode})")); }
+        let cur_model = w.current_role_model();
         for m in filtered {
+            let mark = if m.id == cur_model { "✓" } else { " " };
             let badge = if m.free { "FREE" } else { "PAID" };
-            let id: String = m.id.chars().take(id_w).collect();
-            opts.push(format!("  {id:<id_w$} {badge:<5} {:<5} {}", m.context_label, m.tag));
+            let prov = UserSettings::provider_label_for(&m.provider);
+            let name: String = m.name.chars().take(name_w).collect();
+            opts.push(format!("{mark} {name:<name_w$}  {prov:<11}  {badge:<4}  {:>4}", m.context_label));
         }
         let len = opts.len();
-        let list_h = (th.saturating_sub(if th < 32 { 13 } else { 21 })).clamp(4, 15) as u32;
+        let overhead = if th >= 44 { 26 } else if th >= 35 { 23 } else { 16 };
+        let list_h = (th.saturating_sub(overhead)).clamp(4, 15) as u32;
         self.models_list.height(list_h).options(opts).select(w.model_cursor.min(len.saturating_sub(1)));
     }
 
-    fn sync_clone(&self, w: &SetupWizardState, t: &Theme, compact: bool) {
-        self.card_title.set_text("Local User Clone & Fine-Tuning Preset".fg(t.text).bold());
-        let base = w.clone_model.rsplit('/').next().unwrap_or(&w.clone_model);
-        let ep = w.clone_url.trim_start_matches("http://").trim_start_matches("https://").split('/').next().unwrap_or(&w.clone_url);
-        self.card_sub.set_text(format!("Base model: {base}   ·   Endpoint: {ep}").fg(t.subtext0));
+    fn sync_clone(&self, w: &SetupWizardState, t: &Theme, tw: u16, th: u16) {
+        let pad_x = if tw < 86 { 2 } else { 3 };
+        let show_desc = th >= 25;
+        let pad_y = u32::from(th >= 34);
+        self.options_box.gap(u32::from(pad_y == 0 && th >= 20));
+        self.card_title.set_text("Local User Clone".fg(t.text).bold());
+        self.card_sub.set_text("Learns your style privately on-device — pick the tier matching your machine.".fg(t.subtext0));
         for r in &self.option_rows { r.hide(); }
         let presets = [CloneTunePreset::Feather, CloneTunePreset::Balanced, CloneTunePreset::Fast, CloneTunePreset::Custom];
         for (i, p) in presets.iter().enumerate() {
-            let tag = if *p == CloneTunePreset::Feather { "Recommended" } else { "" };
-            self.option_rows[i].set(t, *p == w.clone_preset, compact, false, cap_first(p.label()), tag, t.green, strip_preset_prefix(p.description(), p.label()));
+            let active = *p == w.clone_preset;
+            let (tag, col) = if active { ("● Active", t.green) } else if *p == CloneTunePreset::Feather { ("Recommended", t.accent) } else { ("", t.overlay0) };
+            self.option_rows[i].set(t, i == w.clone_cursor, pad_x, pad_y, show_desc, false, cap_first(p.label()), tag, col, strip_preset_prefix(p.description(), p.label()));
         }
     }
 
-    fn sync_install(&self, w: &SetupWizardState, t: &Theme, th: u16, compact: bool) {
+    fn sync_install(&self, w: &SetupWizardState, t: &Theme, tw: u16, th: u16) {
+        let pad_x = if tw < 86 { 2 } else { 3 };
+        let pad_y = u32::from(th >= 34);
+        self.options_box.gap(u32::from(pad_y == 0 && th >= 20));
+        let show_desc = th >= 25;
+        let sep = th >= 28;
         let spin = SPINNER[w.spinner_tick % SPINNER.len()];
         self.card_title.set_text("Local Runtime & Dependencies".fg(t.text).bold());
         self.card_sub.set_text("Verify host tools and optional local runtime components.".fg(t.subtext0));
         let mut sp: Vec<Span<'static>> = Vec::new();
-        for item in w.readiness.checklist_lines() {
+        let items = w.readiness.checklist_lines();
+        for (idx, item) in items.iter().enumerate() {
             let ok = item.starts_with("[x]");
             let (sym, col) = if ok { ("✓", t.green) } else if w.bootstrapping { (spin, t.accent) } else { ("○", t.yellow) };
-            sp.push(format!("  {sym} {}\n", item.trim_start_matches("[x] ").trim_start_matches("[ ] ")).fg(col));
+            let nl = if idx + 1 < items.len() || !w.bootstrap_log.is_empty() { "\n" } else { "" };
+            sp.push(format!("  {sym} {}{nl}", item.trim_start_matches("[x] ").trim_start_matches("[ ] ")).fg(col));
         }
-        if !w.bootstrap_log.is_empty() { sp.push("\n".into()); for l in &w.bootstrap_log { sp.push(format!("  › {l}\n").fg(t.overlay0)); } }
-        let max_h = (th.saturating_sub(if compact { 14 } else { 23 })).clamp(6, 12) as usize;
-        let content_lines = w.readiness.checklist_lines().len() + 1 + if w.bootstrap_log.is_empty() { 0 } else { w.bootstrap_log.len() + 1 };
-        let scroll_h = content_lines.clamp(6, max_h) as u32;
+        if !w.bootstrap_log.is_empty() {
+            sp.push("\n".into());
+            for (idx, l) in w.bootstrap_log.iter().enumerate() {
+                let nl = if idx + 1 < w.bootstrap_log.len() { "\n" } else { "" };
+                sp.push(format!("  › {l}{nl}").fg(t.overlay0));
+            }
+        }
+        let max_h = (th.saturating_sub(if th < 35 { 14 } else { 25 })).clamp(5, 11) as usize;
+        let content_lines = items.len() + if w.bootstrap_log.is_empty() { 0 } else { w.bootstrap_log.len() + 1 };
+        let scroll_h = content_lines.clamp(5, max_h) as u32;
         self.install_scroll.height(scroll_h);
         self.install_text.set_text(sp);
         for r in &self.option_rows { r.hide(); }
         if w.bootstrapping {
-            self.option_rows[0].set(t, true, compact, true, format!("{spin} Installing local dependencies & RAG model…"), "Running", t.yellow, "Press Esc to close and continue later");
-        } else if w.readiness.is_complete() {
-            self.option_rows[0].set(t, true, compact, true, "Continue to Summary →", "Ready", t.green, "All local runtime components are verified");
-        } else {
-            self.option_rows[0].set(t, w.install_cursor == 0, compact, true, "Install missing components", "Recommended", t.accent, "Downloads local RAG embedder, RustXNG search, and clone runtime");
-            self.option_rows[1].set(t, w.install_cursor == 1, compact, false, "Skip for now →", "", t.overlay0, "Proceed to summary and install later with `mochi setup`");
+            self.option_rows[0].set(t, true, pad_x, pad_y, show_desc, sep, format!("{spin} Installing local dependencies & RAG model…"), "Running", t.yellow, "Running in background — safe to close and continue later");
+        } else if !w.readiness.is_complete() {
+            self.option_rows[0].set(t, true, pad_x, pad_y, show_desc, sep, "Install missing components", "Recommended", t.accent, "Downloads local RAG embedder, RustXNG search, and clone runtime");
         }
     }
 
     fn sync_summary(&self, w: &SetupWizardState, t: &Theme) {
         let (lbl, col) = if w.readiness.is_complete() { ("Ready to Launch Mochi", t.green) } else { ("Setup Saved — Ready to Launch", t.accent) };
         self.card_title.set_text(lbl.fg(col).bold());
-        self.card_sub.set_text("Review your setup below and press Enter to start.".fg(t.subtext0));
+        self.card_sub.set_text("Review your active configuration below.".fg(t.subtext0));
         let chain = w.provider_priority.iter().map(|p| {
             let st = if w.is_provider_enabled(p) && w.has_cred_for(p) { "ON" } else { "OFF" };
             format!("{} ({st})", UserSettings::provider_label_for(p))
         }).collect::<Vec<_>>().join("  →  ");
         self.summary_text.set_text(vec![
             "  Providers     ".fg(t.subtext0), format!("{chain}\n").fg(t.green).bold(),
-            "  Orchestrator  ".fg(t.subtext0), format!("{}\n", w.orchestrator_model).fg(t.text),
-            "  Specifier     ".fg(t.subtext0), format!("{}\n", w.specifier_model).fg(t.text),
-            "  Executor      ".fg(t.subtext0), format!("{}\n", w.executor_model).fg(t.text),
-            "  Decider       ".fg(t.subtext0), format!("{} ({:?})\n", w.decider_model, w.decider_kind).fg(t.blue),
-            "  Web Research  ".fg(t.subtext0), format!("{}\n", w.research_model).fg(t.text),
-            "  Clone Preset  ".fg(t.subtext0), format!("{} ({})\n\n", cap_first(w.clone_preset.label()), w.clone_model.rsplit('/').next().unwrap_or(&w.clone_model)).fg(t.accent),
-            "  Press Enter to launch Mochi →".fg(t.accent).bold(),
+            "  Orchestrator  ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.orchestrator_model)).fg(t.text),
+            "  Specifier     ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.specifier_model)).fg(t.text),
+            "  Executor      ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.executor_model)).fg(t.text),
+            "  Decider       ".fg(t.subtext0), format!("{} ({:?})\n", w.display_name_for_model(&w.decider_model), w.decider_kind).fg(t.blue),
+            "  Web Research  ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.research_model)).fg(t.text),
+            "  Clone Tier    ".fg(t.subtext0), cap_first(w.clone_preset.label()).fg(t.accent),
         ]);
     }
 
     fn sync_footer(&self, w: &SetupWizardState, t: &Theme) {
         let pairs: &[(&str, &str)] = match w.step {
-            WizardStep::ProviderKey if w.is_editing_key() => &[("enter", "save key"), ("esc", "cancel")],
+            WizardStep::ProviderKey if w.is_editing_key() => &[("enter", "save"), ("esc", "back")],
             WizardStep::ProviderKey if w.oauth_in_progress => &[("esc", "cancel sign-in")],
             WizardStep::ProviderKey if w.provider_view == ProviderSubView::Configure => &[("↑/↓", "move"), ("enter", "select"), ("esc", "back")],
-            WizardStep::ProviderKey => &[("↑/↓", "move"), ("enter", "configure / continue"), ("esc", "close")],
-            WizardStep::Models => &[("type", "filter"), ("↑/↓", "select"), ("enter", "assign"), ("tab", "role"), ("←/→", "steps")],
-            WizardStep::CloneTune => &[("↑/↓", "move"), ("enter", "select & continue"), ("←", "back"), ("esc", "close")],
-            WizardStep::Install => &[("↑/↓", "move"), ("enter", "select"), ("←", "back"), ("esc", "close")],
-            WizardStep::Summary => &[("enter", "launch mochi"), ("←", "back"), ("esc", "close")],
+            WizardStep::ProviderKey => &[("↑/↓", "move"), ("shift+↑/↓", "reorder"), ("enter", "select"), ("→", "next"), ("esc", "close")],
+            WizardStep::Models if !w.model_search.is_empty() => &[("type", "filter"), ("↑/↓", "select"), ("tab", "role"), ("enter", "assign"), ("esc", "clear")],
+            WizardStep::Models => &[("type", "filter"), ("↑/↓", "select"), ("tab", "role"), ("enter", "assign"), ("←/→", "step"), ("esc", "close")],
+            WizardStep::CloneTune => &[("↑/↓", "move"), ("enter", "select"), ("←/→", "step"), ("esc", "close")],
+            WizardStep::Install if w.bootstrapping => &[("esc", "close")],
+            WizardStep::Install if w.readiness.is_complete() => &[("←/→", "step"), ("esc", "close")],
+            WizardStep::Install => &[("enter", "install"), ("←/→", "step"), ("esc", "close")],
+            WizardStep::Summary => &[("enter", "launch"), ("←", "prev"), ("esc", "close")],
         };
         self.footer.set_text(t.keycap_spans(pairs));
     }

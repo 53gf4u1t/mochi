@@ -1,4 +1,5 @@
 use crate::{
+    banner::CliFmt,
     bg_worker::{RagRecord, build_subjective_judge, index_rag_realtime, resolve_user_escalation},
     clone::{CloneBackend, OptiqCloneClient}, clone_data::dataset_breakdown,
     config::{MochiConfig, UserSettings}, executor::{ExecutorLoop, ExecutorOutcome},
@@ -48,11 +49,14 @@ pub fn run_theme_cmd(action: Option<ThemeCommands>) -> Result<()> {
     let path = ThemePalette::file_path();
     match action.unwrap_or(ThemeCommands::Show) {
         ThemeCommands::Path => println!("{}", path.display()),
-        ThemeCommands::Reset => { ThemePalette::catppuccin_mocha().save_to(&path)?; println!("Reset theme to Catppuccin Mocha at {}", path.display()); }
+        ThemeCommands::Reset => { ThemePalette::catppuccin_mocha().save_to(&path)?; CliFmt::auto().ok(format!("Reset theme to Catppuccin Mocha ({})", path.display())); }
         ThemeCommands::Show => {
-            let p = ThemePalette::load_or_default(&path);
-            println!("Theme: {} ({})\n  base={} mantle={} surface0={} text={}\n  accent={} green={} blue={} peach={} red={}",
-                p.name, path.display(), p.base, p.mantle, p.surface0, p.text, p.accent, p.green, p.blue, p.peach, p.red);
+            let (f, p) = (CliFmt::auto(), ThemePalette::load_or_default(&path));
+            f.heading(&format!("Theme · {}", p.name));
+            f.kv("File", path.display());
+            f.kv("Surfaces", format!("base {} · mantle {} · surface0 {} · text {}", p.base, p.mantle, p.surface0, p.text));
+            f.kv("Accents", format!("accent {} · green {} · blue {} · peach {} · red {}", p.accent, p.green, p.blue, p.peach, p.red));
+            println!();
         }
     }
     Ok(())
@@ -132,12 +136,19 @@ pub fn run_status_cmd(cfg: &MochiConfig, json_out: bool) -> Result<()> {
         }))?);
         return Ok(());
     }
+    let f = CliFmt::auto();
     let pass = ledger.requirements.iter().filter(|r| r.status == RequirementStatus::Pass).count();
-    println!("Project: {} · Conv: {} ({})\nProbes:  {pass}/{} passed · Clone dataset: {} examples ({} <think>)",
-        cfg.project_name, cfg.conversation_title, cfg.conversation_id.as_deref().unwrap_or("local"), ledger.requirements.len(), bd.total, bd.with_causal_think);
-    for r in &ledger.requirements { println!("  [{:<9}] {:<18} @{:<14} stake={}/10  {}", r.status.badge(), r.probe_name.as_deref().unwrap_or("-"), r.id, r.stake, r.summary); }
+    f.heading(&format!("{} · {}", cfg.project_name, cfg.conversation_title));
+    f.kv("Conversation", cfg.conversation_id.as_deref().unwrap_or("local"));
+    f.kv("Probes", format!("{pass}/{} passed", ledger.requirements.len()));
+    f.kv("Clone Data", format!("{} examples ({} <think>)", bd.total, bd.with_causal_think));
+    if !ledger.requirements.is_empty() {
+        println!();
+        for r in &ledger.requirements { println!("  {:<10} {:<18} @{:<14} {}/10  {}", r.status.badge(), r.probe_name.as_deref().unwrap_or("-"), r.id, r.stake, r.summary); }
+    }
     if let Some(q) = &pending.pending_question { print_question(q); }
-    if let Some(e) = &pending.pending_escalation { println!("\nPending {} Escalation ({}/{}): {}\n  Resolve: mochi resolve \"<verdict>\" --note \"<why>\"", e.kind, e.probe_name, e.request_id, e.question); }
+    if let Some(e) = &pending.pending_escalation { f.warn(format!("Pending {} escalation ({}/{}): {}", e.kind, e.probe_name, e.request_id, e.question)); f.kv("Resolve", "mochi resolve \"<verdict>\" --note \"<why>\""); }
+    println!();
     Ok(())
 }
 
@@ -148,8 +159,12 @@ pub fn run_probes_cmd(cfg: &MochiConfig, json_out: bool) -> Result<()> {
         .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).collect();
     files.sort();
     if json_out { println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "probes_dir": cfg.probes_dir(), "files": files, "requirements": ledger.requirements }))?); return Ok(()); }
-    println!("Probes dir: {} ({} .rs files)", cfg.probes_dir().display(), files.len());
-    for r in &ledger.requirements { println!("  {:<18} @{:<14} stake={}/10  {:<9}  {}", r.probe_name.as_deref().unwrap_or("-"), r.id, r.stake, r.status.badge(), r.summary); }
+    let f = CliFmt::auto();
+    f.heading(&format!("Probes ({} compiled)", files.len()));
+    f.kv("Directory", cfg.probes_dir().display());
+    if !ledger.requirements.is_empty() { println!(); }
+    for r in &ledger.requirements { println!("  {:<18} @{:<14} {}/10  {:<10} {}", r.probe_name.as_deref().unwrap_or("-"), r.id, r.stake, r.status.badge(), r.summary); }
+    println!();
     Ok(())
 }
 

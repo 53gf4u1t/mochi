@@ -1,4 +1,5 @@
 use crate::archive::is_conversation_archived;
+use crate::banner::CliFmt;
 use crate::config::{MochiConfig, UserSettings};
 use crate::ledger::LivingLedger;
 use crate::session::{ConversationMeta, ProjectMeta, SessionStore};
@@ -66,54 +67,51 @@ pub fn resolve_session_for_run(
 }
 
 pub fn run_chat_cmd(store: &SessionStore, workspace: &Path, action: ChatCommands) -> Result<()> {
+    let f = CliFmt::auto();
     let proj = store.ensure_project(workspace)?;
     match action {
         ChatCommands::List => {
             let convs = store.list_conversations(&proj.id)?;
-            println!("Project: {} ({}) [{}]", proj.name, proj.id, proj.root_path.display());
-            if convs.is_empty() {
-                println!("  (no conversations yet — run `mochi chat new` or launch `mochi`)");
-            }
+            f.heading(&format!("Conversations · {}", proj.name));
+            if convs.is_empty() { f.info("No conversations yet — run `mochi chat new` or launch `mochi`."); }
             for c in convs {
-                let mark = if proj.active_conversation_id.as_deref() == Some(&c.id) { "*" } else { " " };
-                let arch = if is_conversation_archived(store, &proj.id, &c.id) { " [archived]" } else { "" };
-                println!(" {mark} {} | {} | subconvs={}{arch}", c.id, c.title, c.subconversations.len());
+                let active = proj.active_conversation_id.as_deref() == Some(&c.id);
+                let mark = if active { format!("{}●{}", f.green, f.reset) } else { format!("{}○{}", f.dim, f.reset) };
+                let arch = if is_conversation_archived(store, &proj.id, &c.id) { format!(" {}[archived]{}", f.dim, f.reset) } else { String::new() };
+                println!("  {mark} {:<16} {}{}{} {}({} sub){}{arch}", c.id, f.bold, c.title, f.reset, f.dim, c.subconversations.len(), f.reset);
             }
+            println!();
         }
         ChatCommands::New { title } => {
             let c = store.create_conversation(&proj.id, title.as_deref())?;
-            println!("Created & switched to {} ({}) -> {}", c.id, c.title, store.conversation_dir(&proj.id, &c.id).display());
+            f.ok(format!("Created conversation {} ({})", c.id, c.title));
         }
         ChatCommands::Switch { query } => {
             let c = store.switch_conversation(&proj.id, &query)?;
-            println!("Switched active conversation to {} ({})", c.id, c.title);
+            f.ok(format!("Switched to {} ({})", c.id, c.title));
         }
         ChatCommands::Rename { query, title } => {
             let c = store.rename_conversation(&proj.id, &query, &title)?;
-            println!("Renamed {} -> {}", c.id, c.title);
+            f.ok(format!("Renamed {} → {}", c.id, c.title));
         }
         ChatCommands::Delete { query } => {
             let c = store.delete_conversation(&proj.id, &query)?;
             let updated = store.load_project(&proj.id)?;
-            println!(
-                "Deleted conversation {} ({}) & child sub-conversations. Active now: {}",
-                c.id, c.title, updated.active_conversation_id.as_deref().unwrap_or("(none)")
-            );
+            f.ok(format!("Deleted {} ({}) · active: {}", c.id, c.title, updated.active_conversation_id.as_deref().unwrap_or("none")));
         }
         ChatCommands::Show { query } => {
             let conv = match query {
                 Some(q) => store.resolve_conversation(&proj.id, &q)?,
                 None => store.get_or_create_active_conversation(&proj.id)?,
             };
-            println!(
-                "Conversation: {} ({})\nProject:      {} ({})\nDir:          {}\nScratchpad:   {}\nAssets:       {}",
-                conv.id, conv.title, proj.name, proj.id,
-                store.conversation_dir(&proj.id, &conv.id).display(),
-                store.conv_scratchpad_dir(&proj.id, &conv.id).display(),
-                store.conv_assets_dir(&proj.id, &conv.id).display()
-            );
-            for p in &conv.allowed_paths { println!("  allowed (conv): {}", p.display()); }
-            for s in &conv.subconversations { println!("  subconv [{}] {}: {}", s.kind, s.id, s.rel_path); }
+            f.heading(&format!("{} ({})", conv.title, conv.id));
+            f.kv("Project", format!("{} ({})", proj.name, proj.id));
+            f.kv("Directory", store.conversation_dir(&proj.id, &conv.id).display());
+            f.kv("Scratchpad", store.conv_scratchpad_dir(&proj.id, &conv.id).display());
+            f.kv("Assets", store.conv_assets_dir(&proj.id, &conv.id).display());
+            for p in &conv.allowed_paths { f.kv("Allowed", p.display()); }
+            for s in &conv.subconversations { f.kv(&s.kind, format!("{} ({})", s.id, s.rel_path)); }
+            println!();
         }
         ChatCommands::Attach { file, conv } => {
             let target = match conv {
@@ -121,19 +119,19 @@ pub fn run_chat_cmd(store: &SessionStore, workspace: &Path, action: ChatCommands
                 None => store.get_or_create_active_conversation(&proj.id)?,
             };
             let dst = store.attach_asset(&proj.id, &target.id, &file)?;
-            println!("Attached {} -> {}", file.display(), dst.display());
+            f.ok(format!("Attached {} → {}", file.display(), dst.display()));
         }
         ChatCommands::Allow { path, project, conv } => {
             if project {
                 let p = store.add_project_allowed_path(&proj.id, path.clone())?;
-                println!("Allowed {} for project {} ({} paths total)", path.display(), p.id, p.allowed_paths.len());
+                f.ok(format!("Allowed {} for project {} ({} total)", path.display(), p.id, p.allowed_paths.len()));
             } else {
                 let target = match conv {
                     Some(q) => store.resolve_conversation(&proj.id, &q)?,
                     None => store.get_or_create_active_conversation(&proj.id)?,
                 };
                 let c = store.add_conversation_allowed_path(&proj.id, &target.id, path.clone())?;
-                println!("Allowed {} for conversation {} ({} paths total)", path.display(), c.id, c.allowed_paths.len());
+                f.ok(format!("Allowed {} for conversation {} ({} total)", path.display(), c.id, c.allowed_paths.len()));
             }
         }
     }
@@ -141,36 +139,37 @@ pub fn run_chat_cmd(store: &SessionStore, workspace: &Path, action: ChatCommands
 }
 
 pub fn run_project_cmd(store: &SessionStore, workspace: &Path, action: ProjectCommands) -> Result<()> {
+    let f = CliFmt::auto();
     match action {
         ProjectCommands::List => {
             let list = store.list_projects()?;
-            if list.is_empty() { println!("No projects stored in {}", store.projects_root().display()); }
+            f.heading("Projects");
+            if list.is_empty() { f.info("No projects stored yet."); }
             for p in list {
-                println!(
-                    "{} | {} | root={} | active={}",
-                    p.id, p.name, p.root_path.display(), p.active_conversation_id.as_deref().unwrap_or("-")
-                );
+                println!("  {}{:<16}{} {:<18} {}{}{}", f.bold, p.name, f.reset, p.id, f.dim, p.root_path.display(), f.reset);
             }
+            println!();
         }
         ProjectCommands::Show => {
             let p = store.ensure_project(workspace)?;
             let convs = store.list_conversations(&p.id)?;
-            println!(
-                "Project:    {} ({})\nRoot path:  {}\nData dir:   {}\nScratchpad: {}\nConvs:      {}\nActive:     {}",
-                p.name, p.id, p.root_path.display(), store.project_dir(&p.id).display(),
-                store.project_scratchpad_dir(&p.id).display(), convs.len(),
-                p.active_conversation_id.as_deref().unwrap_or("(none)")
-            );
-            for a in &p.allowed_paths { println!("  allowed: {}", a.display()); }
+            f.heading(&format!("{} ({})", p.name, p.id));
+            f.kv("Root", p.root_path.display());
+            f.kv("Data", store.project_dir(&p.id).display());
+            f.kv("Scratchpad", store.project_scratchpad_dir(&p.id).display());
+            f.kv("Conversations", convs.len());
+            f.kv("Active", p.active_conversation_id.as_deref().unwrap_or("none"));
+            for a in &p.allowed_paths { f.kv("Allowed", a.display()); }
+            println!();
         }
         ProjectCommands::Rename { name } => {
             let p = store.ensure_project(workspace)?;
             let u = store.rename_project(&p.id, &name)?;
-            println!("Renamed project {} -> {}", u.id, u.name);
+            f.ok(format!("Renamed project {} → {}", u.id, u.name));
         }
         ProjectCommands::Delete { project_id } => {
             store.delete_project(&project_id).context("delete project data")?;
-            println!("Deleted project data for '{project_id}' (source files untouched)");
+            f.ok(format!("Deleted project data for '{project_id}' (source files untouched)"));
         }
     }
     Ok(())

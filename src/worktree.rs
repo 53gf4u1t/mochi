@@ -94,7 +94,9 @@ fn branch_exists(repo: &Path, branch: &str) -> bool {
 
 pub(crate) fn stage_and_commit_if_dirty(wt: &Path, msg: &str) -> Result<()> {
     run_git(wt, &["add", "-A", "--", ".", ":(exclude).mochi", ":(exclude).spec_cache"])?;
-    let dirty = !Command::new("git").arg("-C").arg(wt).args(["diff", "--cached", "--quiet"]).status()?.success();
+    let dirty = !Command::new("git").arg("-C").arg(wt).args(["diff", "--cached", "--quiet"])
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .status()?.success();
     if dirty { run_git(wt, &["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "commit", "-m", msg])?; }
     Ok(())
 }

@@ -10,6 +10,7 @@ use crate::sandbox::PermissionDecision;
 use crate::setup::{SetupReadiness, check_readiness};
 use crate::setup_wizard::{ModelOption, WizardStep};
 use crate::theme::Theme;
+use crate::tui_toast::ToastItem;
 pub use crate::tui_modals::{
     PaletteEntry, PendingPermissionView, SetupWizardState, handle_wizard_key, hydrate_chat_lines,
     palette_entries,
@@ -59,7 +60,7 @@ pub enum UiCommand {
     SendUserMessage { text: String },
     AnswerPendingQuestion { question: ClarifyingQuestion, answer: UserAnswer },
     ResolveEscalation { escalation: PendingEscalation, resolution: String, reasoning: String },
-    ManageChat(ChatUiAction), ReplyPermission(PermissionDecision), RunSetupBootstrap, RunOAuthLogin { cancel: Arc<AtomicBool> },
+    ManageChat(ChatUiAction), ReplyPermission(PermissionDecision), RunSetupBootstrap, RunOAuthLogin { cancel: Arc<AtomicBool> }, FetchCatalog(Vec<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -74,7 +75,7 @@ pub struct AppState {
     pub esc_verdict: String, pub esc_note: String, pub esc_focus_note: bool, pub esc_deferred: bool,
     pub pending_permission: Option<PendingPermissionView>,
     pub executor_feed: Vec<String>, pub meter_line: String, pub busy: bool, pub status_whisper: String,
-    pub active_error: Option<crate::http_retry::UiError>,
+    pub active_error: Option<crate::http_retry::UiError>, pub pending_toasts: Vec<ToastItem>,
     pub wizard: SetupWizardState, pub clone_metrics: CloneTuneMetrics, pub loss_history: Vec<f32>,
     pub palette_open: bool, pub palette_query: String, pub palette_cursor: usize, pub sessions: SessionsModalState,
     pub settings_section: usize, pub ext_cursor: usize, pub editing_persona: bool, pub help_open: bool,
@@ -106,12 +107,19 @@ impl AppState {
             executor_feed: vec!["Idle — Specifier & parallel worktrees run automatically as you steer.".into()],
             meter_line: ResourceMeter::new(config.max_executor_turns, 200_000).format(),
             busy: false, status_whisper: "Ready — tell Mochi what you want to build or research.".into(),
-            active_error: None,
+            active_error: None, pending_toasts: Vec::new(),
             wizard: SetupWizardState::from_settings(settings, config_path, data_dir, !readiness.is_complete()),
             clone_metrics: CloneTuneMetrics::new(&settings.clone_tune), loss_history: Vec::new(),
             palette_open: false, palette_query: String::new(), palette_cursor: 0, sessions: SessionsModalState::default(),
             settings_section: 0, ext_cursor: 0, editing_persona: false, help_open: false, quit_armed: false, should_quit: false,
         }
+    }
+
+    pub fn push_toast(&mut self, item: ToastItem) { self.pending_toasts.push(item); }
+    pub fn drain_toasts(&mut self) -> Vec<ToastItem> {
+        let mut out = std::mem::take(&mut self.pending_toasts);
+        out.extend(self.wizard.drain_toasts());
+        out
     }
 
     pub fn apply_update(&mut self, upd: UiUpdate) {
@@ -151,6 +159,7 @@ impl AppState {
             UiUpdate::SetupProgress(msg) => self.wizard.push_log(msg),
             UiUpdate::SetupFinished(r) => {
                 self.wizard.bootstrapping = false; self.wizard.readiness = r; self.wizard.step = WizardStep::Summary;
+                self.push_toast(ToastItem::success("Runtime setup complete"));
                 if self.wizard.readiness.is_complete() { self.status_whisper = "Setup complete — ready.".into(); }
             }
             UiUpdate::SetupCatalogLoaded(models) => self.wizard.apply_live_catalog(models),

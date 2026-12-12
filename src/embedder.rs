@@ -168,7 +168,9 @@ pub fn ensure_onnxruntime_dylib(models_cache_dir: &Path) -> Result<PathBuf> {
     let url = format!("https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/onnxruntime-{plat}-{ORT_VERSION}.tgz");
     let tgz = ort_dir.join(format!("ort-{ORT_VERSION}.tgz"));
     crate::fs_util::download_to_file_sync(&url, &tgz, None)?;
-    let status = std::process::Command::new("tar").args(["-xzf"]).arg(&tgz).arg("-C").arg(&ort_dir).status().context("extract ONNX Runtime archive")?;
+    let status = std::process::Command::new("tar").args(["-xzf"]).arg(&tgz).arg("-C").arg(&ort_dir)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .status().context("extract ONNX Runtime archive")?;
     let _ = fs::remove_file(&tgz);
     if !status.success() { anyhow::bail!("failed to extract ONNX Runtime archive from {url}"); }
     let lib = find_ort_lib(&ort_dir, lib_name).ok_or_else(|| anyhow!("extracted ONNX Runtime archive did not contain {lib_name}"))?;

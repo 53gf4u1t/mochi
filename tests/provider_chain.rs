@@ -119,12 +119,23 @@ async fn provider_chain_falls_back_with_mapped_models_and_reports_when_all_fail(
 #[tokio::test]
 async fn opencode_models_catalog_and_systemone_noul_parsing() -> Result<()> {
     let models_body = json!({
-        "data": [{
-            "id": OPENCODE_EXECUTOR_MODEL,
-            "limit": { "context": 1048576 },
-            "capabilities": { "tools": { "supported": true } },
-            "cost": { "text": { "input": { "price": 0.1, "cache": { "read": 0.004, "write": 0.0 } } } }
-        }]
+        "data": [
+            {
+                "id": OPENCODE_EXECUTOR_MODEL,
+                "name": "Muse Ember 1.1 Free",
+                "limit": { "context": 1048576 },
+                "capabilities": { "tools": { "supported": true } },
+                "cost": { "text": { "input": { "price": 0.1, "cache": { "read": 0.004, "write": 0.0 } } } }
+            },
+            {
+                "id": "weird-null-model",
+                "name": null,
+                "limit": null,
+                "capabilities": { "tools": false },
+                "supported_parameters": null,
+                "cost": { "text": { "input": { "price": null } } }
+            }
+        ]
     }).to_string();
     let base1 = spawn_http_once(models_body).await;
     let map = load_or_fetch_catalog(&reqwest::Client::new(), &format!("{base1}/inference/v1/models")).await;
@@ -224,7 +235,7 @@ fn setup_wizard_all_three_auth_methods_and_oauth_cancel() -> Result<()> {
     assert!(w.oauth_in_progress);
     let cancel_flag = w.oauth_cancel.clone().expect("cancel flag set");
     w.apply_oauth_code("https://opencode.ai/device", "ABCD-1234");
-    assert!(w.status_msg.contains("ABCD-1234"));
+    assert!(w.oauth_prompt.as_deref().unwrap_or("").contains("ABCD-1234"));
     assert_eq!(handle_wizard_key(&mut w, &mut chat, KeyCode::Escape), WizardAction::None);
     assert!(cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
     let _ = w.apply_oauth_done(Err("cancelled".into()));
@@ -262,6 +273,16 @@ fn setup_wizard_all_three_auth_methods_and_oauth_cancel() -> Result<()> {
     let saved_all = UserSettings::load_from(&cfg_path)?;
     assert_eq!(saved_all.auth.api_key("openrouter").as_deref(), Some("sk-or-v1-third-method"));
     assert_eq!(saved_all.active_providers().len(), 2);
+
+    // Direct list reordering via Shift+Up / Shift+Down (no nested MakePrimary menu item!)
+    assert_eq!(w.provider_priority, vec!["opencode", "openrouter"]);
+    w.provider_cursor = 1;
+    mochi::setup_wizard::handle_wizard_key_mod(&mut w, &mut chat, KeyCode::Up, opentui::input::Modifiers::SHIFT);
+    assert_eq!(w.provider_priority, vec!["openrouter", "opencode"]);
+    assert_eq!(w.provider_cursor, 0);
+    mochi::setup_wizard::handle_wizard_key_mod(&mut w, &mut chat, KeyCode::Down, opentui::input::Modifiers::SHIFT);
+    assert_eq!(w.provider_priority, vec!["opencode", "openrouter"]);
+    assert_eq!(w.provider_cursor, 1);
     Ok(())
 }
 
@@ -283,5 +304,65 @@ fn setup_wizard_oauth_done_persists_oauth_and_enables_opencode() -> Result<()> {
     let stored = loaded.auth.oauth_tokens("opencode").expect("oauth tokens persisted to auth.json");
     assert_eq!(stored.email.as_deref(), Some("dev@example.com"));
     assert_eq!(loaded.opencode_api_key, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn opencode_device_login_end_to_end_deserializes_device_code_and_resolves_relative_url() -> Result<()> {
+    use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let token_polls = Arc::new(AtomicUsize::new(0));
+    let polls_srv = Arc::clone(&token_polls);
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..5 {
+            let Ok((mut sock, _)) = listener.accept().await else { break; };
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let (status, body) = if first.starts_with("POST /auth/device/code ") {
+                ("200 OK", r#"{"device_code":"dev-secret-123","user_code":"WXYZ-9999","verification_uri_complete":"/auth/device?user_code=WXYZ-9999","expires_in":120,"interval":1}"#.to_string())
+            } else if first.starts_with("POST /auth/device/token ") {
+                assert!(req.contains("dev-secret-123"), "token poll must include deserialized device_code");
+                let count = polls_srv.fetch_add(1, Ordering::SeqCst);
+                if count == 0 {
+                    ("400 Bad Request", r#"{"error":"authorization_pending"}"#.to_string())
+                } else {
+                    ("200 OK", r#"{"access_token":"tok-acc","refresh_token":"tok-ref","expires_in":3600,"org_id":"org-42"}"#.to_string())
+                }
+            } else if first.starts_with("GET /api/user ") {
+                ("200 OK", r#"{"id":"usr-1","email":"dev@mochi.dev"}"#.to_string())
+            } else if first.starts_with("GET /api/orgs ") {
+                ("200 OK", r#"[{"id":"org-42","name":"Mochi Lab"}]"#.to_string())
+            } else {
+                ("404 Not Found", r#"{"error":"not_found"}"#.to_string())
+            };
+            let resp = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let seen_code: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+    let seen_cb = Arc::clone(&seen_code);
+    let server_url = format!("http://{addr}");
+    let tokens = mochi::auth::run_device_login(Some(&server_url), None, &move |url, code| {
+        *seen_cb.lock().unwrap() = Some((url.to_string(), code.to_string()));
+    }).await?;
+    let _ = srv.await;
+
+    let (seen_url, seen_user_code) = seen_code.lock().unwrap().clone().expect("on_code invoked");
+    assert_eq!(seen_url, format!("http://{addr}/auth/device?user_code=WXYZ-9999"));
+    assert_eq!(seen_user_code, "WXYZ-9999");
+    assert_eq!(token_polls.load(Ordering::SeqCst), 2);
+    assert_eq!(tokens.access, "tok-acc");
+    assert_eq!(tokens.refresh, "tok-ref");
+    assert_eq!(tokens.email.as_deref(), Some("dev@mochi.dev"));
+    assert_eq!(tokens.org_id.as_deref(), Some("org-42"));
+    assert_eq!(tokens.org_name.as_deref(), Some("Mochi Lab"));
     Ok(())
 }

@@ -104,7 +104,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     state.settings_section = 7;
     ui.sync(&state);
     let ext_txt = app.render().text();
-    assert!(ext_txt.contains("Extensions — Plugins · Skills · MCP"), "missing header:\n{ext_txt}");
+    assert!(ext_txt.contains("Extensions") && ext_txt.contains("installed"), "missing header:\n{ext_txt}");
     assert!(ext_txt.contains("00-ux-review") && ext_txt.contains("[Orch][Spec]"), "missing skill row:\n{ext_txt}");
     state.handle_key(KeyCode::Char(' '), Modifiers::NONE);
     ui.sync(&state);
@@ -172,11 +172,15 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     ui.sync(&state);
     assert!(!ui.toasts.is_visible());
 
-    // OpenCode-style "Copied to clipboard" toast + queue badge (+1 more) + sequential dismiss
+    // Info/Success toasts replace immediately (snappy rapid toggle); Warning/Error toasts queue (+1 more)
     ui.toasts.show(mochi::tui_toast::ToastItem::info("Copied to clipboard"));
     ui.toasts.show(mochi::tui_toast::ToastItem::success("Saved PERSONA.md"));
+    assert!(app.render().text().contains("Saved PERSONA.md"), "latest success toast must replace prior info toast immediately");
+    ui.toasts.dismiss();
+    ui.toasts.show(mochi::tui_toast::ToastItem::warning("Heads up", "Check credentials"));
+    ui.toasts.show(mochi::tui_toast::ToastItem::success("Saved PERSONA.md"));
     let queued_buf = app.render().text();
-    assert!(queued_buf.contains("Copied to clipboard") && queued_buf.contains("+1 more"), "toast queue missing:\n{queued_buf}");
+    assert!(queued_buf.contains("Heads up") && queued_buf.contains("+1 more"), "warning toast must queue follow-up:\n{queued_buf}");
     ui.toasts.dismiss();
     let second_buf = app.render().text();
     assert!(second_buf.contains("Saved PERSONA.md"), "queued toast did not advance:\n{second_buf}");
@@ -188,7 +192,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     state.settings_section = 0;
     ui.sync(&state);
     let prov_buf = app.render().text();
-    assert!(prov_buf.contains("auth.json") && prov_buf.contains("Press Enter to manage providers"), "settings auth info missing:\n{prov_buf}");
+    assert!(prov_buf.contains("auth.json") && prov_buf.contains("manage providers"), "settings auth info missing:\n{prov_buf}");
     state.handle_key(KeyCode::Enter, Modifiers::NONE);
     assert!(state.wizard.active);
     Ok(())
@@ -255,7 +259,7 @@ fn opentui_setup_wizard_renders_all_steps_with_intuitive_shortcuts_and_zero_alt(
     let _ui = mount_mochi_ui(&app, Rc::clone(&state), Rc::new(RefCell::new(|_| {})));
 
     let st_base = state.borrow().clone();
-    for (w, h) in [(80u16, 24u16), (120, 36), (180, 48)] {
+    for (w, h) in [(80u16, 24u16), (160, 22), (120, 36), (160, 44), (180, 48)] {
         let app_r = TestApp::with_options(w, h, AppOptions::default().with_theme(st_base.theme.to_opentui_theme()));
         let ui_r = MochiUi::build(&app_r, &st_base.theme);
         let mut st_r = st_base.clone();
@@ -416,11 +420,38 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     ui.sync(&st);
     save_cap("12_tui_palette", &app.render())?;
     st.palette_open = false;
+    st.help_open = true;
+    ui.sync(&st);
+    save_cap("23_tui_help", &app.render())?;
+    st.help_open = false;
     st.apply_update(UiUpdate::WorkerError(r#"OpenRouter failed (HTTP 429: {"error":{"message":"Rate limited"}})"#.into()));
     ui.sync(&st);
     save_cap("13_tui_toast", &app.render())?;
 
-    // 3. Responsive Compact 80x24 + Ultra-Wide 180x48 verification captures
+    // 3. Responsive Split-Pane 160x22 + Compact 80x24 + Fullscreen 160x44 verification captures
+    let app_split = TestApp::with_options(160, 22, AppOptions::default().with_theme(st.theme.to_opentui_theme()));
+    let ui_split = MochiUi::build(&app_split, &st.theme);
+    st.active_error = None;
+    st.wizard.active = true;
+    st.wizard.step = mochi::setup_wizard::WizardStep::ProviderKey;
+    st.wizard.provider_view = mochi::setup_wizard::ProviderSubView::List;
+    st.wizard.provider_cursor = 1;
+    ui_split.sync(&st);
+    save_cap("20_split160x22_wizard", &app_split.render())?;
+
+    let app_full = TestApp::with_options(160, 44, AppOptions::default().with_theme(st.theme.to_opentui_theme()));
+    let ui_full = MochiUi::build(&app_full, &st.theme);
+    ui_full.sync(&st);
+    save_cap("21_full160x44_wizard", &app_full.render())?;
+    st.wizard.open_provider_config("opencode");
+    st.wizard.action_cursor = 2;
+    st.wizard.toggle_selected_provider_enabled();
+    for item in st.drain_toasts() { ui_full.toasts.show(item); }
+    ui_full.sync(&st);
+    save_cap("22_full160x44_configure", &app_full.render())?;
+    ui_full.toasts.dismiss();
+    st.wizard.provider_view = mochi::setup_wizard::ProviderSubView::List;
+
     let app_sm = TestApp::with_options(80, 24, AppOptions::default().with_theme(st.theme.to_opentui_theme()));
     let ui_sm = MochiUi::build(&app_sm, &st.theme);
     st.active_error = None;
@@ -511,8 +542,9 @@ fn tui_sessions_switcher_renders_cleanly_and_switches_archived() -> Result<()> {
     assert!(rendered.contains("Minimal habit grid"));
     assert!(rendered.contains("Cold archive compression"));
     assert!(rendered.contains("Active") && rendered.contains("Idle"));
-    assert!(!rendered.to_ascii_lowercase().contains("archived"), "must not show archived label in switcher UI");
-    assert!(rendered.contains("Enter") && rendered.contains("Open") && rendered.contains("Filter"));
+    let low = rendered.to_ascii_lowercase();
+    assert!(!low.contains("archived"), "must not show archived label in switcher UI");
+    assert!(low.contains("enter") && low.contains("open") && low.contains("filter"));
 
     state.handle_key(KeyCode::Char('/'), Modifiers::NONE);
     for ch in "archive".chars() { state.handle_key(KeyCode::Char(ch), Modifiers::NONE); }

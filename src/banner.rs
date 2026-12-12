@@ -75,3 +75,38 @@ pub fn format_exit_receipt(r: &ExitReceipt<'_>, color: bool) -> String {
 pub fn print_exit_receipt(r: &ExitReceipt<'_>) {
     print!("{}", format_exit_receipt(r, std::io::stdout().is_terminal()));
 }
+
+/// Minimal TTY-aware Catppuccin Mocha CLI formatter shared across all subcommands.
+#[derive(Clone, Copy)]
+pub struct CliFmt {
+    pub accent: &'static str,
+    pub dim: &'static str,
+    pub bold: &'static str,
+    pub green: &'static str,
+    pub yellow: &'static str,
+    pub red: &'static str,
+    pub reset: &'static str,
+}
+
+impl CliFmt {
+    pub fn auto() -> Self { Self::new(std::io::stdout().is_terminal()) }
+    pub fn new(color: bool) -> Self {
+        if color {
+            Self {
+                accent: "\x1b[38;2;203;166;247m", dim: "\x1b[38;2;166;173;200m", bold: "\x1b[1m",
+                green: "\x1b[38;2;166;227;161m", yellow: "\x1b[38;2;249;226;175m", red: "\x1b[38;2;243;139;168m",
+                reset: "\x1b[0m",
+            }
+        } else {
+            Self { accent: "", dim: "", bold: "", green: "", yellow: "", red: "", reset: "" }
+        }
+    }
+    pub fn heading(&self, title: &str) { println!("\n  {}{}{title}{}", self.accent, self.bold, self.reset); }
+    pub fn kv(&self, key: &str, val: impl std::fmt::Display) { println!("  {}{key:<14}{} {val}", self.dim, self.reset); }
+    pub fn ok(&self, msg: impl std::fmt::Display) { println!("  {}✓{} {msg}", self.green, self.reset); }
+    pub fn warn(&self, msg: impl std::fmt::Display) { println!("  {}!{} {msg}", self.yellow, self.reset); }
+    pub fn info(&self, msg: impl std::fmt::Display) { println!("  {}●{} {msg}", self.accent, self.reset); }
+    pub fn state_dot(&self, on: bool) -> String {
+        if on { format!("{}● Enabled {}", self.green, self.reset) } else { format!("{}○ Disabled{}", self.dim, self.reset) }
+    }
+}

@@ -140,15 +140,15 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     }
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
     assert_eq!(w.provider_view, mochi::setup_wizard::ProviderSubView::List);
-    // Cursor automatically lands on "Continue to Models ->" -> Enter advances to Step 2!
-    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    // Right arrow advances cleanly from Providers to Models (no redundant fake navigation row!)
+    handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::Models);
 
     // Step 2: Live catalog + direct-typing model filter + inline Decider toggle row (zero cryptic hotkeys)
     w.apply_live_catalog(vec![
-        ModelOption { id: "perplexity/pplx-decider-v1.3:free".into(), context_label: "S1".into(), free: true, tag: "Decision".into() },
-        ModelOption { id: "anthropic/claude-sonnet-4".into(), context_label: "200K".into(), free: false, tag: "Anthropic".into() },
-        ModelOption { id: "openai/gpt-4.1".into(), context_label: "1M".into(), free: false, tag: "OpenAI".into() },
+        ModelOption { id: "perplexity/pplx-decider-v1.3:free".into(), name: "PPLX Decider v1.3".into(), provider: "openrouter".into(), context_label: "S1".into(), free: true },
+        ModelOption { id: "anthropic/claude-sonnet-4".into(), name: "Claude Sonnet 4".into(), provider: "openrouter".into(), context_label: "200K".into(), free: false },
+        ModelOption { id: "openai/gpt-4.1".into(), name: "GPT-4.1".into(), provider: "openrouter".into(), context_label: "1M".into(), free: false },
     ]);
     assert!(w.catalog_live);
     for c in "claude".chars() { handle_wizard_key(&mut w, &mut log, KeyCode::Char(c)); }
@@ -160,8 +160,13 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     assert_eq!(w.role_idx, 1);
     assert!(w.model_search.is_empty());
 
-    // Tab to Decider role (idx 3) -> Row 0 is inline Decider mode toggle -> Enter toggles Decision -> Llm!
+    // Tab advances role tabs, Shift+Tab (BackTab) moves to previous role tab (never jumps steps!)
     handle_wizard_key(&mut w, &mut log, KeyCode::Tab);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Tab);
+    assert_eq!(w.role_idx, 3);
+    handle_wizard_key(&mut w, &mut log, KeyCode::BackTab);
+    assert_eq!(w.role_idx, 2);
+    assert_eq!(w.step, WizardStep::Models);
     handle_wizard_key(&mut w, &mut log, KeyCode::Tab);
     assert_eq!(w.role_idx, 3);
     assert_eq!(w.decider_row_offset(), 1);
@@ -170,19 +175,21 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::CloneTune);
 
-    // Step 3: Select Balanced preset & advance to Install
-    handle_wizard_key(&mut w, &mut log, KeyCode::Char('2'));
-    assert_eq!(w.clone_preset, CloneTunePreset::Balanced);
+    // Step 3: Up/Down moves cursor, Enter selects & saves without jumping steps; Right advances to Install
+    handle_wizard_key(&mut w, &mut log, KeyCode::Down);
+    assert_eq!(w.clone_preset, CloneTunePreset::Feather);
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    assert_eq!(w.clone_preset, CloneTunePreset::Balanced);
+    assert_eq!(w.step, WizardStep::CloneTune);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::Install);
 
-    // Step 4: Left/BackTab navigates back cleanly, Down selects "Skip for now ->", Enter advances to Summary!
+    // Step 4: Left/Right navigates steps cleanly without redundant Skip/Continue rows
     handle_wizard_key(&mut w, &mut log, KeyCode::Left);
     assert_eq!(w.step, WizardStep::CloneTune);
     handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::Install);
-    handle_wizard_key(&mut w, &mut log, KeyCode::Down);
-    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::Summary);
     assert_eq!(handle_wizard_key(&mut w, &mut log, KeyCode::Enter), WizardAction::Close);
     assert!(!w.active);

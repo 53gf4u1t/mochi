@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, path::Path};
 use anyhow::{Result, bail};
 use crate::{
+    banner::CliFmt,
     config::UserSettings,
     ext_router::{AgentRole, ExtensionRoute, ExtensionsStore, auto_route},
     mcp_client::McpManager,
@@ -24,14 +25,17 @@ pub async fn run_skill_cli(args: &[String], ws: &Path, cfg_dir: &Path, data_dir:
     let settings = UserSettings::load_from(cfg_dir.join("config.json")).unwrap_or_default();
     match sub {
         "list" | "ls" => {
+            let f = CliFmt::auto();
             let skills = discover_skills(ws, data_dir, &store);
-            if skills.is_empty() { println!("No skills installed. Use `mochi skill add <path|git-url>`."); return Ok(()); }
+            if skills.is_empty() { f.info("No skills installed. Use `mochi skill add <path|git-url>`."); return Ok(()); }
+            f.heading("Skills");
             for s in skills {
                 let r = store.skills.get(&s.name);
-                let st = if r.map(|x| x.enabled).unwrap_or(true) { "ON " } else { "OFF" };
+                let on = r.map(|x| x.enabled).unwrap_or(true);
                 let ag = r.map(|x| format_badges(&x.agents)).unwrap_or_else(|| "[Spec][Exec]".into());
-                println!("  [{st}] {:<22} {:<24} ({}) — {}", s.name, ag, s.source, s.description.chars().take(60).collect::<String>());
+                println!("  {}  {:<22} {:<20} {}{} · {}{}", f.state_dot(on), s.name, ag, f.dim, s.source, s.description.chars().take(54).collect::<String>(), f.reset);
             }
+            println!();
         }
         "add" | "install" => {
             let src = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi skill add <path|git-url>"))?;
@@ -88,14 +92,17 @@ pub async fn run_mcp_cli(args: &[String], ws: &Path, cfg_dir: &Path, data_dir: &
     let proj = sess.ensure_project(ws)?;
     match sub {
         "list" | "ls" => {
+            let f = CliFmt::auto();
             let list = discover_mcp_servers(ws, cfg_dir, data_dir, &store, &proj.trusted_mcp_servers);
-            if list.is_empty() { println!("No MCP servers configured. Use `mochi mcp add <name> --cmd <bin> | --url <url>`."); return Ok(()); }
+            if list.is_empty() { f.info("No MCP servers configured. Use `mochi mcp add <name> --cmd <bin> | --url <url>`."); return Ok(()); }
+            f.heading("MCP Servers");
             for m in list {
                 let r = store.mcps.get(&m.name);
-                let st = if !m.trusted { "UNTRUSTED" } else if r.map(|x| x.enabled).unwrap_or(true) { "ON " } else { "OFF" };
+                let st = if !m.trusted { format!("{}! Untrust {}", f.yellow, f.reset) } else { f.state_dot(r.map(|x| x.enabled).unwrap_or(true)) };
                 let ag = r.map(|x| format_badges(&x.agents)).unwrap_or_else(|| "[Spec][Exec]".into());
-                println!("  [{st:<9}] {:<20} {:<24} ({}) {}", m.name, ag, m.source, m.spec.url.as_deref().or(m.spec.command.as_deref()).unwrap_or("-"));
+                println!("  {st}  {:<20} {:<20} {}{} · {}{}", m.name, ag, f.dim, m.source, m.spec.url.as_deref().or(m.spec.command.as_deref()).unwrap_or("-"), f.reset);
             }
+            println!();
         }
         "add" => {
             let name = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi mcp add <name> (--cmd <bin> [--arg <a>]... | --url <url>)"))?;
@@ -180,10 +187,13 @@ pub async fn run_plugin_cli(args: &[String], ws: &Path, cfg_dir: &Path, data_dir
     let settings = UserSettings::load_from(cfg_dir.join("config.json")).unwrap_or_default();
     match sub {
         "list" | "ls" => {
-            if store.plugins.is_empty() { println!("No plugins installed. Use `mochi plugin install <path|git-url|name@marketplace>`."); return Ok(()); }
+            let f = CliFmt::auto();
+            if store.plugins.is_empty() { f.info("No plugins installed. Use `mochi plugin install <path|git-url|name@marketplace>`."); return Ok(()); }
+            f.heading("Plugins");
             for p in store.plugins.values() {
-                println!("  [{}] {} v{} — skills:{} mcps:{} ({})", if p.enabled { "ON " } else { "OFF" }, p.name, p.version, p.skills.len(), p.mcps.len(), p.description);
+                println!("  {}  {:<20} v{:<8} {}skills:{} mcps:{} · {}{}", f.state_dot(p.enabled), p.name, p.version, f.dim, p.skills.len(), p.mcps.len(), p.description, f.reset);
             }
+            println!();
         }
         "install" | "add" => {
             let src = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi plugin install <path|git-url|name@marketplace>"))?;

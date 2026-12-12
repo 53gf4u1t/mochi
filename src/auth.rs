@@ -456,13 +456,25 @@ struct TokenResponse {
     error: Option<String>,
 }
 
+fn default_device_expires_in() -> u64 {
+    900
+}
+
+fn default_device_interval() -> u64 {
+    5
+}
+
 #[derive(Clone, Deserialize)]
 pub struct DeviceLogin {
+    #[serde(default)]
     pub verification_uri_complete: String,
+    #[serde(default)]
     pub user_code: String,
+    #[serde(default = "default_device_expires_in")]
     pub expires_in: u64,
+    #[serde(default = "default_device_interval")]
     pub interval: u64,
-    #[serde(skip)]
+    #[serde(default)]
     device_code: String,
     #[serde(skip)]
     server: String,
@@ -512,6 +524,15 @@ pub async fn start_device_login(server: Option<&str>) -> Result<DeviceLogin> {
     {
         bail!("OpenCode Console returned an incomplete device authorization response");
     }
+    let base = reqwest::Url::parse(&format!("{server}/"))
+        .context("parse OpenCode auth server base URL")?;
+    let resolved = base
+        .join(device.verification_uri_complete.trim())
+        .context("resolve OpenCode verification URL")?;
+    if !matches!(resolved.scheme(), "http" | "https") {
+        bail!("OpenCode Console returned a non-HTTP verification URL");
+    }
+    device.verification_uri_complete = resolved.to_string();
     device.server = server;
     Ok(device)
 }

@@ -1,4 +1,5 @@
 use crate::{
+    banner::CliFmt,
     bench_metrics::{BenchMetrics, CountingLlmClient}, bg_worker::build_subjective_judge, cache::SpecCache, cli_stateful::{PendingCliState, SavedEscalation},
     clone::{CloneJudge, OptiqCloneClient}, clone_data::{dataset_breakdown, record_contradiction_resolution},
     config::{DeciderKind, MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona},
@@ -65,15 +66,20 @@ fn credential_description(settings: &UserSettings, provider: &str) -> String {
 }
 
 pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthCommands) -> Result<()> {
+    let f = CliFmt::auto();
     let mut next = settings.clone();
     match action {
         AuthCommands::Status => {
-            println!("Credentials: {} (0600)", UserSettings::auth_file_path_for(cfg_path).display());
+            f.heading("Provider Credentials");
             for p in ["opencode", "openrouter"] {
-                let st = if next.is_provider_enabled(p) { "ON" } else { "OFF" };
-                println!("{p} [{st}, {}]", credential_description(&next, p));
+                let lbl = UserSettings::provider_label_for(p);
+                println!("  {}{lbl:<12}{} {}   {}{}{}", f.bold, f.reset, f.state_dot(next.is_provider_enabled(p)), f.dim, credential_description(&next, p), f.reset);
             }
-            println!("Primary: {} | Chain: {}", next.effective_primary_provider(), format_provider_chain(&next));
+            println!();
+            f.kv("Primary", UserSettings::provider_label_for(next.effective_primary_provider()));
+            f.kv("Chain", format_provider_chain(&next));
+            f.kv("Store", format!("{} (0600)", UserSettings::auth_file_path_for(cfg_path).display()));
+            println!();
         }
         AuthCommands::Login { provider, api_key, oauth, server, no_browser } => {
             let target = provider.clone().unwrap_or_else(|| next.provider.clone());
@@ -82,7 +88,10 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
                 if target != "opencode" { anyhow::bail!("OAuth login is only supported for opencode (got '{target}')"); }
                 let cancel = std::sync::atomic::AtomicBool::new(false);
                 let tokens = block_on(crate::auth::run_device_login(server.as_deref(), Some(&cancel), &move |url: &str, code: &str| {
-                    println!("Open this URL to sign in:\n  {url}\nThen enter code: {code}");
+                    f.heading("OpenCode Sign-In");
+                    f.kv("URL", url);
+                    f.kv("Code", format!("{}{code}{}", f.bold, f.reset));
+                    println!();
                     if !no_browser { crate::auth::open_browser(url); }
                 }))?;
                 let was_inactive = !next.has_enabled_credential();
@@ -92,16 +101,18 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
                 if was_inactive { next.apply_provider_defaults("opencode"); }
                 next.save_to(cfg_path)?;
                 match &tokens.email {
-                    Some(e) if !e.is_empty() => println!("Signed in to OpenCode ({e})."),
-                    _ => println!("Signed in to OpenCode."),
+                    Some(e) if !e.is_empty() => f.ok(format!("Signed in to OpenCode ({e})")),
+                    _ => f.ok("Signed in to OpenCode"),
                 }
             } else {
                 let key = match api_key {
                     Some(k) => k,
                     None => {
-                        print!("{} API key (hidden): ", UserSettings::provider_label_for(&target));
+                        print!("  {} API key (hidden): ", UserSettings::provider_label_for(&target));
                         io::stdout().flush()?;
-                        crate::setup::read_secret_line()?
+                        let k = crate::setup::read_secret_line()?;
+                        println!();
+                        k
                     }
                 };
                 let key = key.trim().to_string();
@@ -111,7 +122,7 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
                 next.set_provider_enabled(&target, true);
                 if was_inactive { next.apply_provider_defaults(&target); }
                 next.save_to(cfg_path)?;
-                println!("Saved {} credentials in {} (0600).", UserSettings::provider_label_for(&target), UserSettings::auth_file_path_for(cfg_path).display());
+                f.ok(format!("Saved {} API key in {} (0600)", UserSettings::provider_label_for(&target), UserSettings::auth_file_path_for(cfg_path).display()));
             }
         }
         AuthCommands::Logout { provider, all } => {
@@ -119,11 +130,12 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
             for p in &targets {
                 next.clear_credential_for(p);
                 let env_name = if p == "opencode" { "OPENCODE_API_KEY" } else { "OPENROUTER_API_KEY" };
+                let lbl = UserSettings::provider_label_for(p);
                 if next.has_credential_for(p) {
-                    println!("{p}: removed stored credential; still enabled via env {env_name}.");
+                    f.warn(format!("{lbl}: removed stored credential (still enabled via env {env_name})"));
                 } else {
                     next.set_provider_enabled(p, false);
-                    println!("{p}: logged out and disabled (no credential remains).");
+                    f.ok(format!("{lbl}: signed out and disabled"));
                 }
             }
             next.save_to(cfg_path)?;
@@ -188,22 +200,50 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             if let Some(t) = max_specifier_turns { next.max_specifier_turns = t; }
             if let Some(t) = max_executor_turns { next.max_executor_turns = t; }
             next.save_to(cfg_path)?;
-            println!("Updated {} (Chain: {} | Orch={}, Spec={}, Exec={}, Decider={} [{:?}])", cfg_path.display(), format_provider_chain(&next), next.orchestrator_model, next.specifier_model, next.executor_model, next.decider_model, next.decider_kind);
+            let f = CliFmt::auto();
+            f.ok(format!("Updated {}", cfg_path.display()));
+            f.kv("Providers", format_provider_chain(&next));
+            f.kv("Models", format!("{} · {} · {}", next.orchestrator_model, next.specifier_model, next.executor_model));
         }
         ConfigCommands::Show => {
+            let f = CliFmt::auto();
             let (data_dir, r) = (UserSettings::data_dir(), check_readiness(cfg_path, &UserSettings::data_dir(), settings));
-            let setup_str = if r.is_complete() { "ready".into() } else { format!("incomplete ({})", r.missing_items().join(", ")) };
-            let ctx_str = settings.context_limit_override.map(|n| format!("override {n} tok")).unwrap_or_else(|| format!("auto ({:.0}% of {} model context)", settings.context_budget_ratio * 100.0, settings.provider_label()));
-            let exa_m = settings.resolve_exa_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "(unset)".into());
+            let setup_str = if r.is_complete() { format!("{}● Ready{}", f.green, f.reset) } else { format!("{}○ Incomplete{} ({})", f.yellow, f.reset, r.missing_items().join(", ")) };
+            let ctx_str = settings.context_limit_override.map(|n| format!("override {n} tok")).unwrap_or_else(|| format!("auto ({:.0}% of {} context)", settings.context_budget_ratio * 100.0, settings.provider_label()));
+            let exa_m = settings.resolve_exa_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "unset".into());
             let ft = |n: usize| if n == 0 { "Unlimited".into() } else { n.to_string() };
-            println!("Config: {} | Data: {} | Auth: {} | Setup: {setup_str}\nProviders: {} | Exa: {exa_m}\nOrch: {} | Spec: {} | Exec: {}\nDecider: {} ({:?}) | Research: {} | Web: {}\nClone: {} ({}, tune={}, paused={})\nTurns: spec={} exec={} | Context: {ctx_str} | Dim={} | Conf={:.2}",
-                cfg_path.display(), data_dir.display(), UserSettings::auth_file_path_for(cfg_path).display(), format_provider_chain(settings), settings.orchestrator_model, settings.specifier_model, settings.executor_model, settings.decider_model, settings.decider_kind, settings.research_model, settings.web_search_url.as_deref().unwrap_or("managed RustXNG"), settings.clone_model, settings.clone_url, settings.clone_tune.preset.label(), settings.clone_tune.paused, ft(settings.max_specifier_turns), ft(settings.max_executor_turns), settings.embed_dim, settings.confidence_threshold);
+            f.heading("Mochi Configuration");
+            f.kv("Setup", setup_str);
+            f.kv("Providers", format_provider_chain(settings));
+            f.kv("Exa Search", exa_m);
+            println!();
+            f.kv("Orchestrator", &settings.orchestrator_model);
+            f.kv("Specifier", &settings.specifier_model);
+            f.kv("Executor", &settings.executor_model);
+            f.kv("Decider", format!("{} ({:?})", settings.decider_model, settings.decider_kind));
+            f.kv("Research", format!("{} · {}", settings.research_model, settings.web_search_url.as_deref().unwrap_or("managed RustXNG")));
+            f.kv("Clone", format!("{} ({} · {})", settings.clone_model, settings.clone_tune.preset.label(), if settings.clone_tune.paused { "paused" } else { "active" }));
+            println!();
+            f.kv("Turn Budget", format!("spec {} · exec {}", ft(settings.max_specifier_turns), ft(settings.max_executor_turns)));
+            f.kv("Context", format!("{ctx_str} · dim {} · conf {:.2}", settings.embed_dim, settings.confidence_threshold));
+            f.kv("Config", cfg_path.display());
+            f.kv("Auth", UserSettings::auth_file_path_for(cfg_path).display());
+            f.kv("Data", data_dir.display());
+            println!();
         }
     }
     Ok(())
 }
 
-pub fn run_update_cmd(_check_only: bool) -> Result<()> { println!("Current version: mochi v{}\nRepository: https://github.com/53gf4u1t/mochi\nUpdate: cargo install --git https://github.com/53gf4u1t/mochi --force", env!("CARGO_PKG_VERSION")); Ok(()) }
+pub fn run_update_cmd(_check_only: bool) -> Result<()> {
+    let f = CliFmt::auto();
+    f.heading("Mochi");
+    f.kv("Version", format!("v{}", env!("CARGO_PKG_VERSION")));
+    f.kv("Repository", "https://github.com/53gf4u1t/mochi");
+    f.kv("Upgrade", "cargo install --git https://github.com/53gf4u1t/mochi --force");
+    println!();
+    Ok(())
+}
 
 pub fn run_clone_cmd(cfg: &MochiConfig, action: CloneCommands) -> Result<()> {
     let data_dir = UserSettings::data_dir();

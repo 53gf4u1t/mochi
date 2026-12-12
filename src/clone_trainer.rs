@@ -24,10 +24,10 @@ impl CloneTunePreset {
     }
     pub fn description(self) -> &'static str {
         match self {
-            Self::Feather => "Feather (bare min: r=4 q/v, seq=384, bs=1, 800ms cooldown, 256MB cap)",
-            Self::Balanced => "Balanced (r=8 q/k/v/o, seq=512, bs=1, 200ms cooldown, 512MB cap)",
-            Self::Fast => "Fast (strong Mac: r=16 all-proj, seq=1024, bs=2, 0ms cooldown, 1.5GB cap)",
-            Self::Custom => "Custom (user-configured rank, seq, batch, steps, cooldown, cache cap)",
+            Self::Feather => "Feather (8–16 GB RAM · Base M-series or 6–8 GB GPU — cool & quiet, ~256 MB VRAM)",
+            Self::Balanced => "Balanced (24–32 GB RAM · M-series Pro or 12 GB GPU — faster learning, ~512 MB VRAM)",
+            Self::Fast => "Fast (36 GB+ RAM · M-series Max/Ultra or 16 GB+ GPU — full speed, ~1.5 GB VRAM)",
+            Self::Custom => "Custom (Manual rank, sequence length, cooldown & memory cap)",
         }
     }
 }

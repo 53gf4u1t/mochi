@@ -1,12 +1,13 @@
+use crate::banner::CliFmt;
 use crate::config::{DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_ORCHESTRATOR_MODEL, UserSettings};
 use crate::embedder_policy::{install_single_embedder, is_embedder_installed, preferred_embedder_for_hardware};
 use crate::setup_wizard::run_interactive_setup_wizard;
 use crate::web_search::{ensure_rustxng_config, find_rustxng_binary, install_rustxng};
 use anyhow::{Context, Result};
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const CLONE_PYPROJECT: &str = include_str!("../clone/pyproject.toml");
 const CLONE_SERVE_PY: &str = include_str!("../clone/serve_clone.py");
@@ -40,12 +41,20 @@ impl SetupReadiness {
     }
     pub fn checklist_lines(&self) -> Vec<String> {
         let mark = |ok: bool| if ok { "[x]" } else { "[ ]" };
+        let tools_ok = self.has_rustc && self.has_git && self.has_uv;
+        let tools_detail = if tools_ok {
+            "rustc, git, uv".into()
+        } else {
+            let missing: Vec<&str> = [(!self.has_rustc, "rustc"), (!self.has_git, "git"), (!self.has_uv, "uv")]
+                .into_iter().filter_map(|(m, n)| m.then_some(n)).collect();
+            format!("missing: {}", missing.join(", "))
+        };
         vec![
             format!("{} Config & provider credentials", mark(self.config_exists && self.provider_valid && self.api_key_set)),
-            format!("{} Host tools (rustc={}, git={}, uv={})", mark(self.has_rustc && self.has_git && self.has_uv), mark(self.has_rustc), mark(self.has_git), mark(self.has_uv)),
-            format!("{} RAG embedding model (resources/models/)", mark(self.embedding_model_installed)),
-            format!("{} Local Clone runtime (resources/clone/.venv)", mark(self.clone_runtime_synced)),
-            format!("{} RustXNG metasearch engine (resources/bin/rustxng)", mark(self.rustxng_installed)),
+            format!("{} Host tools ({tools_detail})", mark(tools_ok)),
+            format!("{} Local memory embedder", mark(self.embedding_model_installed)),
+            format!("{} Local Clone runtime", mark(self.clone_runtime_synced)),
+            format!("{} Built-in web search (RustXNG)", mark(self.rustxng_installed)),
         ]
     }
 }
@@ -88,15 +97,93 @@ pub fn ensure_clone_runtime_dir(data_dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub fn sync_clone_venv(clone_dir: &Path) -> Result<()> {
-    let mut cmd = Command::new("uv");
-    cmd.args(["sync", "--project"]).arg(clone_dir);
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) { cmd.args(["--extra", "mlx"]); }
-    else if find_in_path("nvidia-smi") { cmd.args(["--extra", "cuda"]); }
-    if !cmd.status().context("run `uv sync` for Clone runtime")?.success() {
-        anyhow::bail!("`uv sync` failed for Clone runtime in {}", clone_dir.display());
+/// Runs a child process with stdio fully captured (never leaking into an active TUI),
+/// forwarding concise progress lines to `on_line` and surfacing stderr context on failure.
+pub(crate) fn run_command_streaming(
+    cmd: &mut Command,
+    label: &str,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawn {label}"))?;
+    let stdout = child.stdout.take();
+    let out_drain = std::thread::spawn(move || {
+        if let Some(s) = stdout {
+            let mut r = BufReader::new(s);
+            let mut sink = Vec::new();
+            let _ = io::Read::read_to_end(&mut r, &mut sink);
+        }
+    });
+    let mut tail: Vec<String> = Vec::new();
+    if let Some(err) = child.stderr.take() {
+        let mut r = BufReader::new(err);
+        let mut line = String::new();
+        while r.read_line(&mut line).unwrap_or(0) > 0 {
+            for seg in line.split('\r') {
+                let clean = seg.trim();
+                if clean.is_empty() || clean.starts_with("Building [") { continue; }
+                let clipped: String = clean.chars().take(120).collect();
+                tail.push(clipped.clone());
+                if tail.len() > 6 { tail.remove(0); }
+                if clean.starts_with("Updating ") || clean.starts_with("Downloading ")
+                    || clean.starts_with("Compiling ") || clean.starts_with("Installing ")
+                    || clean.starts_with("Installed ") || clean.starts_with("Resolved ")
+                    || clean.starts_with("Prepared ") || clean.starts_with("Audited ")
+                    || clean.starts_with("error")
+                {
+                    on_line(&clipped);
+                }
+            }
+            line.clear();
+        }
+    }
+    let _ = out_drain.join();
+    let status = child.wait().with_context(|| format!("wait for {label}"))?;
+    if !status.success() {
+        let detail = tail.join(" | ");
+        anyhow::bail!("{label} failed: {}", if detail.is_empty() { format!("exit {status}") } else { detail });
     }
     Ok(())
+}
+
+pub fn sync_clone_venv(clone_dir: &Path, on_step: &mut dyn FnMut(&str)) -> Result<()> {
+    let mut cmd = Command::new("uv");
+    cmd.args(["sync", "--no-progress", "--project"]).arg(clone_dir);
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) { cmd.args(["--extra", "mlx"]); }
+    else if find_in_path("nvidia-smi") { cmd.args(["--extra", "cuda"]); }
+    run_command_streaming(&mut cmd, &format!("`uv sync` in {}", clone_dir.display()), on_step)
+}
+
+/// Ensures `~/.local/bin/mochi` symlinks to the running release/installed binary (Unix, XDG user-bin standard, zero sudo).
+pub fn ensure_user_bin_symlink() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        if std::env::var("MOCHI_DATA_DIR").is_ok() || std::env::var("MOCHI_CONFIG_DIR").is_ok() { return None; }
+        let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+        let name = exe.file_name()?.to_str()?;
+        if name != "mochi" { return None; }
+        let home = std::env::var_os("HOME")?;
+        let bin_dir = PathBuf::from(home).join(".local/bin");
+        let link = bin_dir.join("mochi");
+        if link == exe { return Some(link); }
+        fs::create_dir_all(&bin_dir).ok()?;
+        if let Ok(meta) = fs::symlink_metadata(&link) {
+            if meta.file_type().is_symlink() {
+                if fs::read_link(&link).ok().as_ref() == Some(&exe) { return Some(link); }
+                let _ = fs::remove_file(&link);
+            } else {
+                return Some(link);
+            }
+        }
+        std::os::unix::fs::symlink(&exe, &link).ok()?;
+        Some(link)
+    }
+    #[cfg(not(unix))]
+    { None }
 }
 
 pub fn bootstrap_resources(
@@ -106,15 +193,18 @@ pub fn bootstrap_resources(
     skip_downloads: bool,
     on_step: &mut dyn FnMut(&str),
 ) -> Result<SetupReadiness> {
-    on_step("Materializing Clone runtime scripts & RustXNG config into app data resources...");
+    if let Some(link) = ensure_user_bin_symlink() {
+        on_step(&format!("Linked CLI command at {}", link.display()));
+    }
+    on_step("Preparing local Clone runtime and web search configuration...");
     let cdir = ensure_clone_runtime_dir(data_dir)?;
     let _ = ensure_rustxng_config(data_dir, settings.web_search_port);
     let r0 = check_readiness(cfg_path, data_dir, settings);
     if !skip_downloads {
-        if r0.has_uv && !r0.clone_runtime_synced { on_step("Syncing local Clone Python environment via uv..."); sync_clone_venv(&cdir)?; }
+        if r0.has_uv && !r0.clone_runtime_synced { on_step("Syncing local Clone Python environment via uv..."); sync_clone_venv(&cdir, on_step)?; }
         if !r0.embedding_model_installed {
             let target = preferred_embedder_for_hardware();
-            on_step(&format!("Installing single multimodal RAG embedder: {}...", target.label()));
+            on_step(&format!("Installing local memory embedder: {}...", target.label()));
             let _ = install_single_embedder(&models_dir(data_dir), target, settings.embed_dim)?;
         }
         if !r0.rustxng_installed { let _ = install_rustxng(data_dir, settings.web_search_port, on_step)?; }
@@ -126,12 +216,16 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
     if !non_interactive && io::stdin().is_terminal() && io::stdout().is_terminal() {
         return run_interactive_setup_wizard(cfg_path, data_dir, skip_downloads);
     }
+    let f = CliFmt::auto();
     let mut settings = UserSettings::load_from(cfg_path).unwrap_or_default();
     let initial = check_readiness(cfg_path, data_dir, &settings);
-    println!("Mochi Setup Wizard\n------------------");
-    println!("Config:    {}\nResources: {}", cfg_path.display(), resources_dir(data_dir).display());
-    println!("Defaults:  Orch/Spec={DEFAULT_ORCHESTRATOR_MODEL} | Exec={DEFAULT_EXECUTOR_MODEL} | Decider={DEFAULT_DECIDER_MODEL}");
-    for line in initial.checklist_lines() { println!("  {line}"); }
+    f.heading("Mochi Setup");
+    f.kv("Defaults", format!("Orch/Spec {DEFAULT_ORCHESTRATOR_MODEL} · Exec {DEFAULT_EXECUTOR_MODEL} · Decider {DEFAULT_DECIDER_MODEL}"));
+    println!();
+    for line in initial.checklist_lines() {
+        if let Some(rest) = line.strip_prefix("[x] ") { f.ok(rest); }
+        else { f.warn(line.trim_start_matches("[ ] ")); }
+    }
 
     if io::stdin().is_terminal() {
         print!("\nProvider (openrouter / opencode) [current: {}] (Enter to keep): ", settings.provider);
@@ -167,14 +261,19 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
         }
     }
     settings.save_to(cfg_path)?;
-    let key_label = settings.credential_for(&settings.provider).map(|c| c.summary()).unwrap_or_else(|| "(unset)".into());
-    println!("Saved {} ({key_label}) with 0600 permissions.\nCredentials: {} (0600)", cfg_path.display(), UserSettings::auth_file_path_for(cfg_path).display());
+    let key_label = settings.credential_for(&settings.provider).map(|c| c.summary()).unwrap_or_else(|| "unset".into());
+    f.ok(format!("Saved configuration ({key_label}) with 0600 permissions"));
 
-    let final_state = bootstrap_resources(cfg_path, data_dir, &settings, skip_downloads, &mut |msg| println!("-> {msg}"))?;
-    println!("\nReadiness:");
-    for line in final_state.checklist_lines() { println!("  {line}"); }
-    if final_state.is_complete() { println!("\nMochi is fully configured. Launch with `mochi`."); }
-    else { println!("\nRemaining items: {}", final_state.missing_items().join(", ")); }
+    let final_state = bootstrap_resources(cfg_path, data_dir, &settings, skip_downloads, &mut |msg| f.info(msg))?;
+    f.heading("Readiness");
+    for line in final_state.checklist_lines() {
+        if let Some(rest) = line.strip_prefix("[x] ") { f.ok(rest); }
+        else { f.warn(line.trim_start_matches("[ ] ")); }
+    }
+    println!();
+    if final_state.is_complete() { f.ok("Mochi is ready. Launch with `mochi`."); }
+    else { f.warn(format!("Remaining: {}", final_state.missing_items().join(", "))); }
+    println!();
     Ok(())
 }
 
@@ -251,7 +350,7 @@ pub fn run_uninstall_cmd(yes: bool, all: bool, delete_models: bool, delete_data:
     for p in uninstall_dirs(&cfg_dir, &data_dir, !custom_env, del_m, del_d)? { println!("Removed {}", p.display()); }
     if !custom_env && let Ok(home) = std::env::var("HOME") {
         for bin in [PathBuf::from(&home).join(".cargo/bin/mochi"), PathBuf::from(&home).join(".local/bin/mochi")] {
-            if bin.is_file() { let _ = fs::remove_file(&bin); println!("Removed {}", bin.display()); }
+            if bin.symlink_metadata().is_ok() { let _ = fs::remove_file(&bin); println!("Removed {}", bin.display()); }
         }
     }
     println!("Mochi uninstall complete.");

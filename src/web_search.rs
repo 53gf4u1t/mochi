@@ -29,10 +29,11 @@ pub const RUSTXNG_REPO_URL: &str = "https://github.com/kuboes/RustXNG.git";
 pub fn install_rustxng(data_dir: &Path, port: u16, on_step: &mut dyn FnMut(&str)) -> Result<PathBuf> {
     let cfg_path = ensure_rustxng_config(data_dir, port)?;
     if let Some(bin) = find_rustxng_binary(data_dir) { verify_rustxng_config(&bin, &cfg_path)?; return Ok(bin); }
-    on_step("Installing RustXNG metasearch engine into resources/bin/rustxng via cargo...");
+    on_step("Building RustXNG metasearch engine via cargo...");
     let root = resources_dir(data_dir); fs::create_dir_all(&root)?;
-    let status = std::process::Command::new("cargo").args(["install", "--git", RUSTXNG_REPO_URL, "--locked", "--root"]).arg(&root).arg("rustxng").status().context("run `cargo install` for RustXNG")?;
-    if !status.success() { return Err(anyhow!("`cargo install` for RustXNG exited non-zero")); }
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args(["install", "--color", "never", "--git", RUSTXNG_REPO_URL, "--locked", "--root"]).arg(&root).arg("rustxng");
+    crate::setup::run_command_streaming(&mut cmd, "cargo install rustxng", on_step)?;
     let bin = find_rustxng_binary(data_dir).ok_or_else(|| anyhow!("rustxng binary missing after install"))?;
     verify_rustxng_config(&bin, &cfg_path)?; Ok(bin)
 }

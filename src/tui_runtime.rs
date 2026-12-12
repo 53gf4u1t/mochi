@@ -64,8 +64,16 @@ pub(crate) fn spawn_ui_command(
         }
         if let UiCommand::RunOAuthLogin { cancel } = cmd {
             let px = proxy.clone();
-            let result = crate::auth::run_device_login(None, Some(&cancel), &move |url: &str, code: &str| { let _ = px.send(UiUpdate::OAuthCode(url.to_string(), code.to_string())); }).await.map_err(|e| e.to_string());
+            let result = crate::auth::run_device_login(None, Some(&cancel), &move |url: &str, code: &str| {
+                crate::auth::open_browser(url);
+                let _ = px.send(UiUpdate::OAuthCode(url.to_string(), code.to_string()));
+            }).await.map_err(|e| e.to_string());
             let _ = proxy.send(UiUpdate::OAuthDone(result));
+            return;
+        }
+        if let UiCommand::FetchCatalog(provs) = cmd {
+            let models = crate::models_cache::fetch_catalogs_for_providers(&provs).await;
+            if !models.is_empty() { let _ = proxy.send(UiUpdate::SetupCatalogLoaded(models)); }
             return;
         }
         if let UiCommand::ManageChat(act) = cmd {
@@ -118,7 +126,7 @@ pub(crate) fn spawn_ui_command(
                 let msg = resolve_user_escalation(&config, &settings, llm.as_ref(), &shared_rag, &conv_id, &escalation, &resolution, &reasoning, bg_spec_tx.as_ref()).await;
                 let _ = proxy.send(UiUpdate::ChatLine(msg));
             }
-            UiCommand::ManageChat(_) | UiCommand::ReplyPermission(_) | UiCommand::RunSetupBootstrap | UiCommand::RunOAuthLogin { .. } => {}
+            UiCommand::ManageChat(_) | UiCommand::ReplyPermission(_) | UiCommand::RunSetupBootstrap | UiCommand::RunOAuthLogin { .. } | UiCommand::FetchCatalog(_) => {}
         }
     });
 }

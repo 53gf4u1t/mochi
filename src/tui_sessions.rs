@@ -107,10 +107,11 @@ pub fn handle_sessions_key(state: &mut SessionsModalState, code: KeyCode, fallba
     }
 }
 
-/// Prebuilt OpenTUI Sessions switcher modal (uses built-in `Select`).
+/// Prebuilt OpenTUI Sessions switcher modal (borderless tonal card + built-in `Select`).
 pub struct SessionsModal {
     pub backdrop: View,
-    card: View,
+    title: Text,
+    subtitle: Text,
     filter_bar: Text,
     pub list: Select,
     empty_hint: Text,
@@ -118,31 +119,24 @@ pub struct SessionsModal {
 
 impl SessionsModal {
     pub fn new(app: &App, t: &Theme) -> Self {
+        let title = Text::new(app, "Projects & Conversations").fg(t.text).bold();
+        let subtitle = Text::new(app, "").fg(t.subtext0);
+        let hdr = View::new(app).gap(0).padding_edge(Edge::Bottom, 1).child(&title).child(&subtitle);
         let filter_bar = Text::new(app, "").fg(t.accent).visible(false);
         let list = Select::new(app)
-            .show_description(true)
-            .show_scroll_indicator(true)
-            .selected_colors(t.text, t.surface0)
-            .grow(1.0);
-        let empty_hint = Text::new(app, "  No matching conversations. Press n to start a new chat.").fg(t.subtext0).visible(false);
-        let hint = Text::new(app, vec![
-            " ↑/↓ ".fg(t.text).bg(t.surface0).bold(), " Move  ".fg(t.subtext0),
-            " Enter ".fg(t.text).bg(t.surface0).bold(), " Open  ".fg(t.subtext0),
-            " n ".fg(t.text).bg(t.surface0).bold(), " New  ".fg(t.subtext0),
-            " / ".fg(t.text).bg(t.surface0).bold(), " Filter  ".fg(t.subtext0),
-            " Esc ".fg(t.text).bg(t.surface0).bold(), " Close".fg(t.subtext0),
-        ]);
+            .show_description(true).show_scroll_indicator(true)
+            .colors(t.subtext1, t.mantle).selected_colors(t.text, t.surface0).grow(1.0);
+        let empty_hint = Text::new(app, "  No matching conversations.").fg(t.subtext0).visible(false);
+        let hint = Text::new(app, t.keycap_spans(&[("↑/↓", "move"), ("enter", "open"), ("n", "new"), ("/", "filter"), ("esc", "close")])).margin_edge(Edge::Top, 1);
         let card = View::new(app)
-            .border(BorderStyle::Rounded).border_color(t.accent).bg(t.mantle)
-            .title(" Projects & Conversations ").title_color(t.accent)
-            .padding_x(1).padding_y(1).gap(1)
+            .bg(t.mantle).padding_x(4).padding_y(2).gap(1)
             .width(Length::percent(82.0)).max_width(100).height(Length::percent(76.0)).max_height(28)
-            .child(&filter_bar).child(&list).child(&empty_hint).child(&hint);
+            .child(&hdr).child(&filter_bar).child(&list).child(&empty_hint).child(&hint);
         let backdrop = View::new(app)
             .absolute().position(Edge::All, 0).bg(t.backdrop())
             .justify(Justify::Center).align_items(Align::Center).z_index(120)
             .visible(false).child(&card);
-        Self { backdrop, card, filter_bar, list, empty_hint }
+        Self { backdrop, title, subtitle, filter_bar, list, empty_hint }
     }
 
     pub fn sync(&self, state: &SessionsModalState, t: &Theme) {
@@ -152,7 +146,8 @@ impl SessionsModal {
         let mut proj_count = 0usize;
         let mut last_pid = "";
         for it in &matches { if it.project_id != last_pid { proj_count += 1; last_pid = &it.project_id; } }
-        self.card.title(format!(" Projects & Conversations ({proj_count} projects · {} chats) ", matches.len()));
+        self.title.set_text("Projects & Conversations".fg(t.text).bold());
+        self.subtitle.set_text(format!("{proj_count} project(s) · {} conversation(s)", matches.len()).fg(t.subtext0));
         let show_f = state.filtering || !state.filter.is_empty();
         self.filter_bar.visible(show_f);
         if show_f {

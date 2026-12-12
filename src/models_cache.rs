@@ -1,7 +1,7 @@
 use crate::config::UserSettings;
 use crate::openai_types::ModelCaps;
 use reqwest::Client;
-use serde::Deserialize;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -37,9 +37,79 @@ pub fn write_catalog_atomic(path: &std::path::Path, map: &HashMap<String, ModelC
     if let Ok(bytes) = serde_json::to_vec(map) { let _ = crate::fs_util::atomic_write(path, bytes); }
 }
 
-async fn fetch_raw_models(http: &Client, endpoint: &str) -> anyhow::Result<Vec<ProviderModelInfo>> {
-    let resp = http.get(endpoint).timeout(Duration::from_secs(6)).send().await?.error_for_status()?;
-    Ok(resp.json::<ProviderModelsResp>().await?.data)
+struct ParsedModel {
+    id: String,
+    name: String,
+    context_length: usize,
+    supports_tools: bool,
+    price_in: Option<f64>,
+    price_cache_read: Option<f64>,
+    price_cache_write: Option<f64>,
+}
+
+fn val_f64(v: Option<&Value>) -> Option<f64> {
+    let v = v?;
+    v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+}
+
+fn val_usize(v: Option<&Value>) -> Option<usize> {
+    let v = v?;
+    v.as_u64().map(|n| n as usize).or_else(|| v.as_str().and_then(|s| s.parse::<usize>().ok()))
+}
+
+fn prettify_model_id(id: &str) -> String {
+    let base = id.rsplit('/').next().unwrap_or(id);
+    let base = base.strip_suffix(":free").or_else(|| base.strip_suffix("-free")).unwrap_or(base);
+    base.split(['-', '_']).filter(|s| !s.is_empty()).map(|part| {
+        let mut c = part.chars();
+        match c.next() {
+            Some(_) if part.len() <= 3 && part.chars().all(|ch| ch.is_ascii_alphabetic()) => part.to_ascii_uppercase(),
+            Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+            None => String::new(),
+        }
+    }).collect::<Vec<_>>().join(" ")
+}
+
+fn clean_display_name(raw_name: Option<&str>, id: &str) -> String {
+    let trimmed = raw_name.map(str::trim).filter(|s| !s.is_empty());
+    let Some(name) = trimmed else { return prettify_model_id(id); };
+    // OpenRouter often prefixes "Anthropic: Claude Sonnet 4" — strip redundant vendor prefix when clear
+    let cleaned = name.split_once(": ").map(|(_, rest)| rest.trim()).filter(|r| !r.is_empty()).unwrap_or(name);
+    cleaned.strip_suffix(" (free)").or_else(|| cleaned.strip_suffix(" Free")).unwrap_or(cleaned).trim().to_string()
+}
+
+fn parse_raw_model(item: &Value) -> Option<ParsedModel> {
+    let id = item.get("id")?.as_str()?.trim();
+    if id.is_empty() { return None; }
+    let name = clean_display_name(item.get("name").and_then(Value::as_str), id);
+    let context_length = val_usize(item.get("context_length"))
+        .or_else(|| val_usize(item.pointer("/limit/context")))
+        .or_else(|| val_usize(item.pointer("/top_provider/context_length")))
+        .unwrap_or(0);
+    let supports_tools = item.get("supported_parameters")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|p| p.as_str() == Some("tools")))
+        || item.pointer("/capabilities/tools/supported").and_then(Value::as_bool).unwrap_or(false)
+        || item.pointer("/capabilities/tools").and_then(Value::as_bool).unwrap_or(false);
+    let price_in = val_f64(item.pointer("/pricing/prompt"))
+        .or_else(|| val_f64(item.pointer("/cost/text/input/price")))
+        .or_else(|| val_f64(item.pointer("/cost/input")));
+    let price_cache_read = val_f64(item.pointer("/pricing/input_cache_read"))
+        .or_else(|| val_f64(item.pointer("/cost/text/input/cache/read")))
+        .or_else(|| val_f64(item.pointer("/cost/cache_read")));
+    let price_cache_write = val_f64(item.pointer("/pricing/input_cache_write"))
+        .or_else(|| val_f64(item.pointer("/cost/text/input/cache/write")))
+        .or_else(|| val_f64(item.pointer("/cost/cache_write")));
+    Some(ParsedModel { id: id.to_string(), name, context_length, supports_tools, price_in, price_cache_read, price_cache_write })
+}
+
+async fn fetch_raw_models(http: &Client, endpoint: &str) -> anyhow::Result<Vec<ParsedModel>> {
+    let resp = http.get(endpoint).timeout(Duration::from_secs(10)).send().await?.error_for_status()?;
+    let root: Value = resp.json().await?;
+    let arr = root.get("data").and_then(Value::as_array)
+        .or_else(|| root.as_array())
+        .ok_or_else(|| anyhow::anyhow!("unexpected models payload from {endpoint}"))?;
+    Ok(arr.iter().filter_map(parse_raw_model).collect())
 }
 
 pub async fn load_or_fetch_catalog(http: &Client, endpoint: &str) -> HashMap<String, ModelCaps> {
@@ -49,11 +119,16 @@ pub async fn load_or_fetch_catalog(http: &Client, endpoint: &str) -> HashMap<Str
     let mut out = HashMap::new();
     if let Ok(models) = fetch_raw_models(http, endpoint).await {
         for m in models {
-            let (p_in, p_cr, p_cw) = m.prices();
-            let cache_read_ratio = match (p_in, p_cr) { (Some(i), Some(c)) if i > 0.0 && c > 0.0 => ((c / i) as f32).clamp(0.05, 0.95), _ => 0.15 };
-            out.insert(m.id.clone(), ModelCaps {
-                context_length: m.context_len(), supports_cache_write: p_cw.is_some_and(|v| v > 0.0),
-                supports_cache_read: p_cr.is_some_and(|v| v > 0.0), supports_tools: m.tools_supported(), cache_read_ratio,
+            let cache_read_ratio = match (m.price_in, m.price_cache_read) {
+                (Some(i), Some(c)) if i > 0.0 && c > 0.0 => ((c / i) as f32).clamp(0.05, 0.95),
+                _ => 0.15,
+            };
+            out.insert(m.id, ModelCaps {
+                context_length: m.context_length,
+                supports_cache_write: m.price_cache_write.is_some_and(|v| v > 0.0),
+                supports_cache_read: m.price_cache_read.is_some_and(|v| v > 0.0),
+                supports_tools: m.supports_tools,
+                cache_read_ratio,
             });
         }
         if is_public { write_catalog_atomic(&cache_path, &out); }
@@ -61,78 +136,97 @@ pub async fn load_or_fetch_catalog(http: &Client, endpoint: &str) -> HashMap<Str
     out
 }
 
-fn parse_price(raw: Option<&str>) -> Option<f64> { raw.and_then(|s| s.parse::<f64>().ok()) }
-
-#[derive(Deserialize)] struct ProviderModelsResp { #[serde(default)] data: Vec<ProviderModelInfo> }
-#[derive(Deserialize)]
-struct ProviderModelInfo {
-    id: String, #[serde(default)] name: Option<String>, #[serde(default)] context_length: Option<usize>, #[serde(default)] limit: Option<OcLimit>,
-    #[serde(default)] pricing: Option<OpenRouterPricing>, #[serde(default)] cost: Option<OcCost>,
-    #[serde(default)] supported_parameters: Vec<String>, #[serde(default)] capabilities: Option<OcCaps>,
-}
-impl ProviderModelInfo {
-    fn context_len(&self) -> usize { self.context_length.or_else(|| self.limit.as_ref().and_then(|l| l.context)).unwrap_or(0) }
-    fn tools_supported(&self) -> bool { self.supported_parameters.iter().any(|p| p == "tools") || self.capabilities.as_ref().and_then(|c| c.tools.as_ref()).is_some_and(|t| t.supported) }
-    fn prices(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
-        let or = self.pricing.as_ref();
-        let oc = self.cost.as_ref().and_then(|c| c.text.as_ref()).and_then(|t| t.input.as_ref());
-        (
-            parse_price(or.and_then(|p| p.prompt.as_deref())).or_else(|| oc.and_then(|i| i.price)),
-            parse_price(or.and_then(|p| p.input_cache_read.as_deref())).or_else(|| oc.and_then(|i| i.cache.as_ref()).and_then(|c| c.read)),
-            parse_price(or.and_then(|p| p.input_cache_write.as_deref())).or_else(|| oc.and_then(|i| i.cache.as_ref()).and_then(|c| c.write)),
-        )
-    }
-}
-#[derive(Deserialize, Default)]
-struct OpenRouterPricing { #[serde(default)] prompt: Option<String>, #[serde(default)] input_cache_read: Option<String>, #[serde(default)] input_cache_write: Option<String> }
-#[derive(Deserialize)] struct OcLimit { #[serde(default)] context: Option<usize> }
-#[derive(Deserialize)] struct OcCost { #[serde(default)] text: Option<OcCostText> }
-#[derive(Deserialize)] struct OcCostText { #[serde(default)] input: Option<OcCostInput> }
-#[derive(Deserialize)] struct OcCostInput { #[serde(default)] price: Option<f64>, #[serde(default)] cache: Option<OcCacheCost> }
-#[derive(Deserialize)] struct OcCacheCost { #[serde(default)] read: Option<f64>, #[serde(default)] write: Option<f64> }
-#[derive(Deserialize)] struct OcCaps { #[serde(default)] tools: Option<OcToolsCap> }
-#[derive(Deserialize)] struct OcToolsCap { #[serde(default)] supported: bool }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelOption { pub id: String, pub context_label: String, pub free: bool, pub tag: String }
+pub struct ModelOption {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub context_label: String,
+    pub free: bool,
+}
+
+fn opt(id: &str, name: &str, provider: &str, ctx: &str, free: bool) -> ModelOption {
+    ModelOption { id: id.into(), name: name.into(), provider: provider.into(), context_label: ctx.into(), free }
+}
 
 pub fn builtin_model_catalog_for(provider: &str) -> Vec<ModelOption> {
     use crate::config::*;
     if provider == "opencode" {
         return vec![
-            ModelOption { id: OPENCODE_DECIDER_MODEL.into(), context_label: "64K".into(), free: true, tag: "Default Decision API".into() },
-            ModelOption { id: OPENCODE_ORCHESTRATOR_MODEL.into(), context_label: "1M".into(), free: true, tag: "Default Orch/Spec VL".into() },
-            ModelOption { id: OPENCODE_EXECUTOR_MODEL.into(), context_label: "1M".into(), free: true, tag: "Default Executor".into() },
-            ModelOption { id: OPENCODE_RESEARCH_MODEL.into(), context_label: "262K".into(), free: true, tag: "Default Web Research".into() },
-            ModelOption { id: "deepseek-v4.1-flash-free".into(), context_label: "256K".into(), free: true, tag: "Fast Chat Free".into() },
-            ModelOption { id: "jev-1.14".into(), context_label: "64K".into(), free: false, tag: "Paid Decision API".into() },
-            ModelOption { id: "muse-ember-1.0".into(), context_label: "1M".into(), free: false, tag: "Paid Responses API".into() },
-            ModelOption { id: "gpt-6.1-sol".into(), context_label: "1M".into(), free: false, tag: "Paid Frontier".into() },
+            opt(OPENCODE_DECIDER_MODEL, "Jev 1.13", "opencode", "64K", true),
+            opt(OPENCODE_ORCHESTRATOR_MODEL, "Nemotron 3.5 Super VL", "opencode", "1M", true),
+            opt(OPENCODE_EXECUTOR_MODEL, "Muse Ember 1.1", "opencode", "1M", true),
+            opt(OPENCODE_RESEARCH_MODEL, "Nemotron 3.5 Lightning", "opencode", "262K", true),
+            opt("deepseek-v4.1-flash-free", "DeepSeek V4.1 Flash", "opencode", "256K", true),
+            opt("jev-1.14", "Jev 1.14", "opencode", "64K", false),
+            opt("muse-ember-1.0", "Muse Ember 1.0", "opencode", "1M", false),
+            opt("gpt-6.1-sol", "GPT-6.1 Sol", "opencode", "1M", false),
         ];
     }
     vec![
-        ModelOption { id: DEFAULT_DECIDER_MODEL.into(), context_label: "S1".into(), free: true, tag: "Default Decision API".into() },
-        ModelOption { id: DEFAULT_ORCHESTRATOR_MODEL.into(), context_label: "1M".into(), free: true, tag: "Default Orch/Spec".into() },
-        ModelOption { id: DEFAULT_EXECUTOR_MODEL.into(), context_label: "1M".into(), free: true, tag: "Default Executor".into() },
-        ModelOption { id: "nvidia/nemotron-3.5-lightning:free".into(), context_label: "1M".into(), free: true, tag: "Default Web Research".into() },
-        ModelOption { id: "nvidia/nemotron-3.5-super-vl:free".into(), context_label: "1M".into(), free: true, tag: "Vision + Tools".into() },
-        ModelOption { id: "anthropic/claude-sonnet-4".into(), context_label: "200K".into(), free: false, tag: "Paid Frontier".into() },
-        ModelOption { id: "openai/gpt-4.1".into(), context_label: "1M".into(), free: false, tag: "Paid Frontier".into() },
+        opt(DEFAULT_DECIDER_MODEL, "PPLX Decider v1.3", "openrouter", "S1", true),
+        opt(DEFAULT_ORCHESTRATOR_MODEL, "Nemotron 3.5 Super", "openrouter", "1M", true),
+        opt(DEFAULT_EXECUTOR_MODEL, "Muse Ember 1.1", "openrouter", "1M", true),
+        opt("nvidia/nemotron-3.5-lightning:free", "Nemotron 3.5 Lightning", "openrouter", "1M", true),
+        opt("nvidia/nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL", "openrouter", "1M", true),
+        opt("anthropic/claude-sonnet-4", "Claude Sonnet 4", "openrouter", "200K", false),
+        opt("openai/gpt-4.1", "GPT-4.1", "openrouter", "1M", false),
     ]
+}
+
+pub fn builtin_model_catalog_for_providers(providers: &[String]) -> Vec<ModelOption> {
+    let mut out = Vec::new();
+    for p in providers { out.extend(builtin_model_catalog_for(p)); }
+    sort_catalog(&mut out, providers);
+    out
+}
+
+fn sort_catalog(list: &mut [ModelOption], priority: &[String]) {
+    let rank = |p: &str| priority.iter().position(|x| x == p).unwrap_or(99);
+    list.sort_by(|a, b| {
+        b.free.cmp(&a.free)
+            .then_with(|| rank(&a.provider).cmp(&rank(&b.provider)))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 pub async fn fetch_provider_catalog(provider: &str) -> anyhow::Result<Vec<ModelOption>> {
     use crate::config::{DEFAULT_DECIDER_MODEL, DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENROUTER_MODELS_URL};
     let url = if provider == "opencode" { DEFAULT_OPENCODE_MODELS_URL } else { DEFAULT_OPENROUTER_MODELS_URL };
     let models = fetch_raw_models(crate::fs_util::shared_http(), url).await?;
-    let mut out = if provider == "opencode" { Vec::new() } else { vec![ModelOption { id: DEFAULT_DECIDER_MODEL.into(), context_label: "S1".into(), free: true, tag: "Decision API".into() }] };
+    let mut out = if provider == "opencode" { Vec::new() } else { vec![opt(DEFAULT_DECIDER_MODEL, "PPLX Decider v1.3", "openrouter", "S1", true)] };
     for m in models {
-        let ctx = m.context_len();
+        let ctx = m.context_length;
         let context_label = if ctx >= 1_000_000 { format!("{}M", ctx / 1_000_000) } else if ctx >= 1000 { format!("{}K", ctx / 1000) } else { "-".into() };
-        let free = m.id.ends_with(":free") || m.id.ends_with("-free") || m.prices().0 == Some(0.0);
-        let tag = m.name.as_deref().unwrap_or("").chars().take(26).collect();
-        out.push(ModelOption { id: m.id, context_label, free, tag });
+        let free = m.id.ends_with(":free") || m.id.ends_with("-free") || m.price_in == Some(0.0);
+        out.push(ModelOption { id: m.id, name: m.name, provider: provider.to_string(), context_label, free });
     }
-    out.sort_by(|a, b| b.free.cmp(&a.free).then_with(|| a.id.cmp(&b.id)));
+    sort_catalog(&mut out, &[provider.to_string()]);
     Ok(out)
+}
+
+/// Fetches live catalogs for all enabled providers concurrently, preserving provider priority order.
+pub async fn fetch_catalogs_for_providers(providers: &[String]) -> Vec<ModelOption> {
+    let mut handles = Vec::with_capacity(providers.len());
+    for p in providers {
+        let p_owned = p.clone();
+        handles.push(tokio::spawn(async move {
+            match fetch_provider_catalog(&p_owned).await {
+                Ok(list) if !list.is_empty() => (true, list),
+                _ => (false, builtin_model_catalog_for(&p_owned)),
+            }
+        }));
+    }
+    let mut merged = Vec::new();
+    let mut any_live = false;
+    for h in handles {
+        if let Ok((live, list)) = h.await {
+            any_live |= live;
+            merged.extend(list);
+        }
+    }
+    if !any_live { return Vec::new(); }
+    sort_catalog(&mut merged, providers);
+    merged
 }

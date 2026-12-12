@@ -1,8 +1,9 @@
 use crate::{
     clone_trainer::{CloneTuneConfig, CloneTunePreset}, config::{DeciderKind, UserSettings, save_persona},
     orchestrator::UserAnswer, sandbox::PermissionDecision, setup_wizard::WizardAction,
-    tui_modals::{handle_wizard_key, palette_entries}, tui_sessions::handle_sessions_key,
+    tui_modals::{handle_wizard_key_mod, palette_entries}, tui_sessions::handle_sessions_key,
     tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, UiCommand},
+    tui_toast::ToastItem,
 };
 use opentui::input::{KeyCode, Modifiers};
 use std::path::PathBuf;
@@ -13,9 +14,14 @@ impl AppState {
         if self.quit_armed { if code == KeyCode::Char('q') { self.should_quit = true; } else { self.quit_armed = false; } return None; }
         if self.pending_permission.is_some() { return self.handle_permission_key(code); }
         if self.wizard.active {
-            let act = handle_wizard_key(&mut self.wizard, &mut self.chat_history, code);
+            let act = handle_wizard_key_mod(&mut self.wizard, &mut self.chat_history, code, modifiers);
             if act == WizardAction::Close && let Ok(s) = UserSettings::load_from(&self.config_path) { self.settings = s; }
-            return match act { WizardAction::StartBootstrap => Some(UiCommand::RunSetupBootstrap), WizardAction::StartOAuthLogin => Some(UiCommand::RunOAuthLogin { cancel: self.wizard.oauth_cancel.clone().unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))) }), _ => None };
+            return match act {
+                WizardAction::StartBootstrap => Some(UiCommand::RunSetupBootstrap),
+                WizardAction::StartOAuthLogin => Some(UiCommand::RunOAuthLogin { cancel: self.wizard.oauth_cancel.clone().unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))) }),
+                WizardAction::FetchCatalog => Some(UiCommand::FetchCatalog(self.wizard.catalog_providers())),
+                _ => None,
+            };
         }
         if self.help_open { if matches!(code, KeyCode::Escape | KeyCode::Char('?') | KeyCode::Enter) { self.help_open = false; } return None; }
         if self.active_error.is_some() && code == KeyCode::Escape { self.active_error = None; self.status_whisper = "Ready.".into(); return None; }
@@ -118,7 +124,7 @@ impl AppState {
 
     fn handle_persona_edit_key(&mut self, code: KeyCode) -> Option<UiCommand> {
         match code {
-            KeyCode::Escape => { let _ = save_persona(&self.persona_path, &self.persona_text); self.editing_persona = false; self.status_whisper = "Saved PERSONA.md.".into(); }
+            KeyCode::Escape => { let _ = save_persona(&self.persona_path, &self.persona_text); self.editing_persona = false; self.status_whisper = "Saved PERSONA.md.".into(); self.push_toast(ToastItem::success("Saved PERSONA.md")); }
             KeyCode::Enter => self.persona_text.push('\n'),
             KeyCode::Backspace => { self.persona_text.pop(); }
             KeyCode::Char(c) => self.persona_text.push(c),
@@ -182,10 +188,25 @@ impl AppState {
     fn persist_clone_tune(&mut self) {
         let _ = self.settings.save_to(&self.config_path); let _ = self.settings.clone_tune.save_live_config(&CloneTuneConfig::live_config_path(&self.data_dir));
         self.clone_metrics.preset = self.settings.clone_tune.preset.label().into(); self.clone_metrics.state = if self.settings.clone_tune.paused { "paused".into() } else { "idle".into() };
-        self.status_whisper = format!("Clone tune: {} (paused={})", self.clone_metrics.preset, self.settings.clone_tune.paused);
+        let msg = format!("Clone tune: {} ({})", self.clone_metrics.preset, self.clone_metrics.state);
+        self.status_whisper = msg.clone();
+        self.push_toast(ToastItem::info(msg));
     }
-    fn toggle_decider_kind(&mut self) { self.settings.decider_kind = if self.settings.decider_kind == DeciderKind::Decision { DeciderKind::Llm } else { DeciderKind::Decision }; let _ = self.settings.save_to(&self.config_path); self.status_whisper = format!("Judge Decider mode -> {:?}", self.settings.decider_kind); }
-    fn cycle_turn_budget(&mut self) { let next = match self.settings.max_executor_turns { 512 => 0, 0 => 128, 128 => 256, _ => 512 }; self.settings.max_specifier_turns = next; self.settings.max_executor_turns = next; let _ = self.settings.save_to(&self.config_path); self.status_whisper = format!("Turn budget -> {}", if next == 0 { "Unlimited".into() } else { next.to_string() }); }
+    fn toggle_decider_kind(&mut self) {
+        self.settings.decider_kind = if self.settings.decider_kind == DeciderKind::Decision { DeciderKind::Llm } else { DeciderKind::Decision };
+        let _ = self.settings.save_to(&self.config_path);
+        let msg = format!("Decider: {}", if self.settings.decider_kind == DeciderKind::Decision { "Decision API" } else { "LLM" });
+        self.status_whisper = msg.clone();
+        self.push_toast(ToastItem::info(msg));
+    }
+    fn cycle_turn_budget(&mut self) {
+        let next = match self.settings.max_executor_turns { 512 => 0, 0 => 128, 128 => 256, _ => 512 };
+        self.settings.max_specifier_turns = next; self.settings.max_executor_turns = next;
+        let _ = self.settings.save_to(&self.config_path);
+        let msg = format!("Turn budget: {}", if next == 0 { "Unlimited".into() } else { next.to_string() });
+        self.status_whisper = msg.clone();
+        self.push_toast(ToastItem::info(msg));
+    }
     fn toggle_selected_extension(&mut self) {
         let Some(cfg_dir) = self.config_path.parent() else { return; };
         let path = crate::ext_router::ExtensionsStore::path_in(cfg_dir);
@@ -198,16 +219,20 @@ impl AppState {
         if total == 0 { return; }
         let idx = self.ext_cursor.min(total - 1); self.ext_cursor = idx;
         let def = |src: &str| crate::ext_router::ExtensionRoute { enabled: true, agents: vec![crate::ext_router::AgentRole::Specifier, crate::ext_router::AgentRole::Executor], rationale: "default".into(), locked: false, source: src.into() };
-        if idx < plugins.len() {
+        let msg = if idx < plugins.len() {
             let name = &plugins[idx]; let next = !store.plugins[name].enabled; let _ = crate::plugins::set_plugin_enabled(name, next, cfg_dir);
-            self.status_whisper = format!("Plugin '{name}' {}.", if next { "enabled" } else { "disabled" });
+            format!("Plugin '{name}' {}", if next { "enabled" } else { "disabled" })
         } else if idx < plugins.len() + skills.len() {
             let sk = &skills[idx - plugins.len()]; let en = { let r = store.skills.entry(sk.name.clone()).or_insert_with(|| def(&sk.source)); r.enabled = !r.enabled; r.enabled };
-            let _ = store.save_to(&path); self.status_whisper = format!("Skill '{}' {}.", sk.name, if en { "enabled" } else { "disabled" });
+            let _ = store.save_to(&path);
+            format!("Skill '{}' {}", sk.name, if en { "enabled" } else { "disabled" })
         } else {
             let m = &mcps[idx - plugins.len() - skills.len()]; let en = { let r = store.mcps.entry(m.name.clone()).or_insert_with(|| def(&m.source)); r.enabled = !r.enabled; r.enabled };
-            let _ = store.save_to(&path); self.status_whisper = format!("MCP '{}' {}.", m.name, if en { "enabled" } else { "disabled" });
-        }
+            let _ = store.save_to(&path);
+            format!("MCP '{}' {}", m.name, if en { "enabled" } else { "disabled" })
+        };
+        self.status_whisper = msg.clone();
+        self.push_toast(ToastItem::info(msg));
     }
 }
 

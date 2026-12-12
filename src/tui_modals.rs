@@ -3,7 +3,7 @@ use crate::llm::{MessageRole, ResponseItem};
 use crate::orchestrator::{CLONE_TOOL_PREFIX, USER_ANSWER_PREFIX, load_history_file};
 use crate::prompts::extract_json_value;
 use crate::research::FACT_TOOL_PREFIX;
-pub use crate::setup_wizard::{SetupWizardState, WizardAction, handle_wizard_key};
+pub use crate::setup_wizard::{SetupWizardState, WizardAction, handle_wizard_key, handle_wizard_key_mod};
 use crate::setup_wizard_ui::WizardPanel;
 use crate::theme::Theme;
 use crate::tui_sessions::SessionsModal;
@@ -72,9 +72,16 @@ fn overlay(app: &App, t: &Theme, z: i32, card: &View) -> View {
         .justify(Justify::Center).align_items(Align::Center).z_index(z).visible(false).child(card)
 }
 
-fn card(app: &App, t: &Theme, title: &str, border: Color, max_w: u32, child: &Text) -> View {
-    View::new(app).border(BorderStyle::Rounded).border_color(border).bg(t.mantle)
-        .title(title).title_color(border).padding_x(2).padding_y(1).width(Length::percent(88.0)).max_width(max_w).child(child)
+fn tonal_card(app: &App, t: &Theme, stripe: Option<Color>, max_w: u32) -> View {
+    let v = View::new(app).bg(t.mantle).padding_x(4).padding_y(2).gap(1).width(Length::percent(86.0)).max_width(max_w);
+    match stripe { Some(c) => v.border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(c), None => v }
+}
+
+fn modal_header(app: &App, t: &Theme, title: &str, subtitle: &str, col: Color) -> (View, Text) {
+    let title_t = Text::new(app, title).fg(col).bold();
+    let sub_t = Text::new(app, subtitle).fg(t.subtext0).wrap(WrapMode::Word);
+    let hdr = View::new(app).gap(0).padding_edge(Edge::Bottom, 1).child(&title_t).child(&sub_t);
+    (hdr, title_t)
 }
 
 /// All floating OpenTUI dialogs (responsive OpenCode-style Command Palette + Sessions + Escalation + Wizard).
@@ -84,12 +91,11 @@ pub struct ModalsLayer {
     pub wizard_panel: WizardPanel,
     pub sessions: SessionsModal,
     pub palette_backdrop: View,
-    pub palette_close: Text,
     pub palette_input: Input,
     pub palette_list: Select,
     palette_empty: Text,
     esc_backdrop: View,
-    esc_card: View,
+    esc_title: Text,
     esc_body: Text,
     perm_backdrop: View,
     perm_body: Text,
@@ -102,43 +108,48 @@ impl ModalsLayer {
         let wizard_backdrop = overlay(app, t, 140, &wizard_panel.root);
         let sessions = SessionsModal::new(app, t);
 
-        // OpenCode-style borderless raised Command Palette with real Input + Select
-        let palette_close = Text::new(app, "esc").fg(t.overlay0).shrink(0.0);
-        let pal_hdr = View::new(app).row().justify(Justify::SpaceBetween).align_items(Align::Center)
-            .child(&Text::new(app, "Command Palette").fg(t.text).bold())
-            .child(&palette_close);
-        let palette_input = Input::new(app)
-            .placeholder("Search commands or type /new, /chats, /attach…")
-            .bind("ctrl+v", EditorAction::Paste);
-        let pal_input_wrap = View::new(app).bg(t.base).padding_x(1).height(1).child(&palette_input);
-        let palette_list = Select::new(app)
-            .show_description(false).show_scroll_indicator(true)
+        // Unified borderless tonal Command Palette (OpenTUI Input + Select, zero duplicate corner chrome)
+        let (pal_hdr, _) = modal_header(app, t, "Command Palette", "Search actions or run /new, /chats, /attach directly.", t.text);
+        let palette_input = Input::new(app).placeholder("Type to filter commands…").bind("ctrl+v", EditorAction::Paste);
+        let pal_input_wrap = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.base).padding_x(2).height(1).child(&palette_input);
+        let palette_list = Select::new(app).show_description(false).show_scroll_indicator(true)
             .colors(t.subtext1, t.mantle).selected_colors(t.accent, t.surface0).height(12);
-        let palette_empty = Text::new(app, "  Press Enter to execute slash command directly").fg(t.subtext0).visible(false);
-        let pal_hint = Text::new(app, t.keycap_spans(&[("↑/↓", "move"), ("enter", "run"), ("esc", "close")]));
-        let pal_card = View::new(app).border(BorderStyle::Rounded).border_color(t.surface1).bg(t.mantle)
-            .padding_x(2).padding_y(1).gap(1).width(Length::percent(84.0)).max_width(78)
+        let palette_empty = Text::new(app, "  No matching commands — runs as slash command").fg(t.subtext0).visible(false);
+        let pal_hint = Text::new(app, t.keycap_spans(&[("↑/↓", "move"), ("enter", "run"), ("esc", "close")])).margin_edge(Edge::Top, 1);
+        let pal_card = tonal_card(app, t, None, 78)
             .child(&pal_hdr).child(&pal_input_wrap).child(&palette_list).child(&palette_empty).child(&pal_hint);
         pal_card.on_mouse(|cx, _| cx.stop_propagation());
         let palette_backdrop = overlay(app, t, 130, &pal_card);
 
+        let (esc_hdr, esc_title) = modal_header(app, t, "Escalation", "Resolve to cache verdict, log to RAG + Clone, and resume worktree.", t.accent);
         let esc_body = Text::new(app, "").fg(t.text).wrap(WrapMode::Word);
-        let esc_card = card(app, t, " Escalation ", t.accent, 88, &esc_body);
+        let esc_hint = Text::new(app, t.keycap_spans(&[("tab", "field"), ("enter", "submit"), ("esc", "defer")])).margin_edge(Edge::Top, 1);
+        let esc_card = tonal_card(app, t, Some(t.accent), 88).child(&esc_hdr).child(&esc_body).child(&esc_hint);
         let esc_backdrop = overlay(app, t, 115, &esc_card);
 
+        let (perm_hdr, _) = modal_header(app, t, "Sandbox Allowance", "Command requested access outside the project workspace.", t.red);
         let perm_body = Text::new(app, "").fg(t.text).wrap(WrapMode::Word);
-        let perm_backdrop = overlay(app, t, 150, &card(app, t, " Sandbox Allowance Prompt ", t.red, 84, &perm_body));
+        let perm_hint = Text::new(app, t.keycap_spans(&[("y", "once"), ("c", "conv"), ("p", "project"), ("n/esc", "deny")])).margin_edge(Edge::Top, 1);
+        let perm_backdrop = overlay(app, t, 150, &tonal_card(app, t, Some(t.red), 84).child(&perm_hdr).child(&perm_body).child(&perm_hint));
 
-        let mut help_sp = vec![
-            "Mochi Keyboard Guide (Zero F-Keys · Safe Quit)\n\n".fg(t.accent).bold(),
-            "  1 / 2 / 3 / 4  Switch views (Chat · Probes · Clone · Settings)\n  /              Open floating Command Palette\n  s              Open Projects & Conversations switcher\n  PgUp / PgDn    Scroll conversation stream (End jumps to latest)\n  Mouse drag     Select & copy text to clipboard automatically\n  Esc / i        Toggle typing vs quick navigation in Chat\n  Tab            Switch Answer ↔ Reasoning Note (or pane focus)\n  Shift+Enter    Insert newline in multi-line Chat composer\n  q twice (q×2)  Safe quit (prevents accidental misclicks)\n\n".fg(t.text),
-        ];
-        help_sp.extend(t.keycap_spans(&[("Esc / ?", "Close Help")]));
-        let help_backdrop = overlay(app, t, 135, &card(app, t, " Help ", t.accent, 74, &Text::new(app, help_sp)));
+        let (help_hdr, _) = modal_header(app, t, "Keyboard Guide", "Consistent zero-F-key shortcuts across every view.", t.accent);
+        let help_body = Text::new(app,
+            "  1 – 4          Switch views (Chat · Probes · Clone · Settings)\n\
+             \x20 /              Open Command Palette\n\
+             \x20 s              Open Projects & Conversations\n\
+             \x20 PgUp / PgDn    Scroll stream (Home / End jump to top / latest)\n\
+             \x20 Mouse drag     Select & copy text to clipboard\n\
+             \x20 Esc / i        Toggle typing vs navigation in Chat\n\
+             \x20 Tab            Switch Answer ↔ Reasoning Note (or pane focus)\n\
+             \x20 Shift+Enter    Insert newline in Chat composer\n\
+             \x20 q twice (q×2)  Safe quit"
+        ).fg(t.text);
+        let help_hint = Text::new(app, t.keycap_spans(&[("esc", "close")])).margin_edge(Edge::Top, 1);
+        let help_backdrop = overlay(app, t, 135, &tonal_card(app, t, None, 74).child(&help_hdr).child(&help_body).child(&help_hint));
 
         Self {
-            app: app.clone(), wizard_backdrop, wizard_panel, sessions, palette_backdrop, palette_close, palette_input, palette_list, palette_empty,
-            esc_backdrop, esc_card, esc_body, perm_backdrop, perm_body, help_backdrop,
+            app: app.clone(), wizard_backdrop, wizard_panel, sessions, palette_backdrop, palette_input, palette_list, palette_empty,
+            esc_backdrop, esc_title, esc_body, perm_backdrop, perm_body, help_backdrop,
         }
     }
 
@@ -154,12 +165,10 @@ impl ModalsLayer {
         if let Some(perm) = &s.pending_permission {
             shown = true;
             let mut sp: Vec<Span<'static>> = vec![
-                "Sandbox blocked access outside Project / App Data / tmp\n".fg(t.red).bold(),
-                format!("Reason: {} | Cmd: {}\n", perm.reason, perm.command).fg(t.text),
+                "  Reason   ".fg(t.overlay0), format!("{}\n", perm.reason).fg(t.text),
+                "  Command  ".fg(t.overlay0), format!("{}\n\n", perm.command).fg(t.text),
             ];
-            for p in &perm.paths { sp.push(format!("  - {}\n", p.display()).fg(t.subtext1)); }
-            sp.push("\n".into());
-            sp.extend(t.keycap_spans(&[("y", "Once"), ("c", "Conv"), ("p", "Project"), ("n/Esc", "Deny")]));
+            for p in &perm.paths { sp.push(format!("  · {}\n", p.display()).fg(t.subtext1)); }
             self.perm_body.set_text(sp);
         }
 
@@ -204,18 +213,15 @@ impl ModalsLayer {
 
     fn sync_escalation(&self, esc: &PendingEscalation, s: &AppState, t: &Theme) {
         let kind = if esc.kind == "judge" { "Judge" } else { "Contradiction" };
-        self.esc_card.title(format!(" {kind} Escalation · {}/{} ", esc.probe_name, esc.request_id));
+        self.esc_title.set_text(format!("{kind} Escalation · {}/{}", esc.probe_name, esc.request_id).fg(t.accent).bold());
         let v_line = if !s.esc_focus_note { format!("{}_", s.esc_verdict) } else { s.esc_verdict.clone() };
         let n_line = if s.esc_focus_note { format!("{}_", s.esc_note) } else { s.esc_note.clone() };
-        let mut sp = vec![
-            "Question  : ".fg(t.subtext0), format!("{}\n", esc.question).fg(t.text).bold(),
-            "Context   : ".fg(t.subtext0), format!("{}\n", esc.contradiction).fg(t.subtext1),
-            "Decider   : ".fg(t.subtext0), format!("{} ({:?})\n", s.settings.decider_model, s.settings.decider_kind).fg(t.blue),
-            "On reply  : Logs to RAG + QLoRA, caches verdict, resumes WIP worktree directly.\n\n".fg(t.overlay0),
-            "Verdict   › ".fg(if !s.esc_focus_note { t.accent } else { t.subtext0 }).bold(), format!("{v_line}\n").fg(t.text),
-            "Reasoning › ".fg(if s.esc_focus_note { t.accent } else { t.subtext0 }).bold(), format!("{n_line}\n\n").fg(t.text),
-        ];
-        sp.extend(t.keycap_spans(&[("Tab", "Field"), ("Enter", "Submit"), ("Esc", "Defer")]));
-        self.esc_body.set_text(sp);
+        self.esc_body.set_text(vec![
+            "  Question   ".fg(t.overlay0), format!("{}\n", esc.question).fg(t.text).bold(),
+            "  Context    ".fg(t.overlay0), format!("{}\n", esc.contradiction).fg(t.subtext1),
+            "  Decider    ".fg(t.overlay0), format!("{} ({:?})\n\n", s.settings.decider_model, s.settings.decider_kind).fg(t.blue),
+            "  Verdict  › ".fg(if !s.esc_focus_note { t.accent } else { t.overlay0 }).bold(), format!("{v_line}\n").fg(t.text),
+            "  Reason   › ".fg(if s.esc_focus_note { t.accent } else { t.overlay0 }).bold(), n_line.fg(t.text),
+        ]);
     }
 }
