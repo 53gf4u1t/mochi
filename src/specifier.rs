@@ -8,7 +8,7 @@ use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolCh
 use crate::openai_types::ToolDefinition;
 use crate::probe::ProbeSpec;
 use crate::prompts::{extract_json_value, specifier_adjudicate_prompt, specifier_system_prompt};
-use crate::rust_probe::{discover_probes_in_dir, readonly_adapter_paths};
+use crate::rust_probe::{discover_probes_in_dir, readonly_adapter_paths_in};
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
 use crate::session::SessionStore;
 use crate::shell::default_cmd_timeout;
@@ -64,7 +64,7 @@ impl SpecifierSession {
         let init_limit = config.effective_context_budget(None);
         let mut meter = ResourceMeter::new(config.max_specifier_turns, init_limit);
         meter.context_tokens = transcript.estimated_tokens();
-        let policy = SandboxPolicy::from_config(&config).with_readonly_paths(readonly_adapter_paths(&config.workspace_dir));
+        let policy = SandboxPolicy::from_config(&config).with_readonly_paths(readonly_adapter_paths_in(Some(&config.adapters_dir()), &config.workspace_dir));
         let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
         let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()));
         let ext = AgentExtensions::load_for_config(&config, AgentRole::Specifier);
@@ -85,7 +85,7 @@ impl SpecifierSession {
     }
 
     async fn prepare_driver<'a>(&mut self, ws: &'a Path) -> FreehandDriver<'a> {
-        self.policy.readonly_paths = readonly_adapter_paths(ws);
+        self.policy.readonly_paths = readonly_adapter_paths_in(Some(&self.config.adapters_dir()), ws);
         let mut drv = FreehandDriver::new(ws, self.config.max_timeout_sec, self.context_limit, self.compaction_ratio, self.policy.clone(), self.approver.clone(), None);
         drv.resolve_dynamic_context(&self.config, self.llm.as_ref(), &self.config.specifier_model, self.custom_compaction, &mut self.meter).await;
         self.context_limit = drv.context_limit;

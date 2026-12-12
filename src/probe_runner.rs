@@ -6,7 +6,7 @@ use crate::probe::{
     AdapterRequest, CheckKind, CleanupCommand, ProbeReport, ProbeRequest, ProbeSpec,
     RequestOutcome, SubjectiveEvaluator, send_and_recv,
 };
-use crate::rust_probe::{discover_adapter, run_rust_check};
+use crate::rust_probe::{discover_adapter_in, run_rust_check};
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -21,12 +21,13 @@ use tokio::task::JoinSet;
 const STDERR_CAP_BYTES: usize = 8 * 1024;
 
 #[derive(Clone)]
-pub struct ProbeRunner { cache: SpecCache, workspace: PathBuf }
+pub struct ProbeRunner { cache: SpecCache, workspace: PathBuf, adapters_dir: Option<PathBuf> }
 
 impl ProbeRunner {
     pub fn new(cache: SpecCache, workspace: impl Into<PathBuf>) -> Self {
-        Self { cache, workspace: workspace.into() }
+        Self { cache, workspace: workspace.into(), adapters_dir: None }
     }
+    pub fn with_adapters_dir(mut self, dir: impl Into<PathBuf>) -> Self { self.adapters_dir = Some(dir.into()); self }
 
     pub async fn run_many(&self, specs: &[ProbeSpec], evaluator: Option<Arc<dyn SubjectiveEvaluator>>, max_concurrency: usize) -> Result<Vec<ProbeReport>> {
         if specs.len() <= 1 {
@@ -53,12 +54,13 @@ impl ProbeRunner {
 
     pub async fn run(&self, spec: &ProbeSpec, evaluator: Option<&dyn SubjectiveEvaluator>) -> Result<ProbeReport> {
         let adapter_cmd = if spec.adapter_cmd.is_empty() {
-            discover_adapter(&self.workspace, &spec.name)
+            discover_adapter_in(self.adapters_dir.as_deref(), &self.workspace, &spec.name)
         } else {
             spec.adapter_cmd.clone()
         };
         let (program, args) = adapter_cmd.split_first().ok_or_else(|| {
-            anyhow!("Probe '{}' has no adapter in {} (expected adapters/{} or adapters/{}.*)", spec.name, self.workspace.display(), spec.name, spec.name)
+            let loc = self.adapters_dir.as_deref().unwrap_or(&self.workspace);
+            anyhow!("Probe '{}' has no adapter in {} (expected {}/{}.*)", spec.name, loc.display(), loc.display(), spec.name)
         })?;
         let mut child: Child = Command::new(program).args(args).current_dir(&self.workspace)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)

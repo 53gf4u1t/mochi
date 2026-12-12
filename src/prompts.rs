@@ -124,14 +124,15 @@ pub fn specifier_adjudicate_prompt(appeal: &Appeal, probes_dir: &str) -> String 
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn executor_system_prompt(
-    persona: &str, probe_contracts: &str, transcript_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, circuit_breaker_threshold: usize,
+    persona: &str, probe_contracts: &str, transcript_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, adapters_dir: &str, circuit_breaker_threshold: usize,
 ) -> String {
     format!(
-        "You are Mochi's Executor. The Probes below are your read-only acceptance contract—build a clean, minimal deliverable true to the user's rationale (no unrequested bloat) plus a 1-to-1 stdio NDJSON Adapter at `adapters/<probe_name>.<ext>` (e.g. `adapters/<probe_name>.py`).\n\
+        "You are Mochi's Executor. The Probes below are your read-only acceptance contract—build a clean, minimal deliverable inside the workspace true to the user's rationale (no unrequested files or bloat in the workspace!) plus a 1-to-1 stdio NDJSON Adapter OUTSIDE the workspace at `{adapters_dir}/<probe_name>.<ext>` (e.g. `{adapters_dir}/<probe_name>.py`) so the user's repo stays completely clean.\n\
          Adapter NDJSON loop (read lines from `stdin`, write 1 JSON line to `stdout` and flush after each): input `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> output `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Reset/delete temp test state on `cleanup`/`finalize`. Keep checked `output` fields deterministic so `blake3` SpecCache hits cleanly.\n\
          Fastest loop: write the deliverable + Adapter cleanly in 1-3 turns, then call `run_probes` right away instead of hand-testing each request in bash (`run_probes` gives exact per-request diagnostics, and `done` automatically verifies 100% of Probes pass).\n\
-         Sandbox allows Project, Project Data, and `/tmp` (project=`{project_scratchpad}`, conv=`{conv_scratchpad}`, assets=`{conv_assets}`). Call `mark_prunable(call_ids, note)` on finished noisy outputs rather than editing `{transcript_path}`.\n\
+         Sandbox allows Project, Project Data, and `/tmp` (adapters=`{adapters_dir}`, project=`{project_scratchpad}`, conv=`{conv_scratchpad}`, assets=`{conv_assets}`). Call `mark_prunable(call_ids, note)` on finished noisy outputs rather than editing `{transcript_path}`.\n\
          Circuit breaker trips after {circuit_breaker_threshold} consecutive failures on a request: fix your code, or `submit_appeal` only when `is_executor_fault:false` with logical proof of a Probe flaw/contradiction.\n\
          Watch `[Turn|Context|Cost|Time]`; up to 4 independent `bash` calls run in parallel; split broad web lookups into focused parallel research tasks rather than relying on stale memory for current APIs.\n\
          Persona:{persona}\nProbes:{probe_contracts}"

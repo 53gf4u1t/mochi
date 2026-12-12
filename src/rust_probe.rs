@@ -88,15 +88,17 @@ pub fn discover_probes_in_dir(probes_dir: &Path, workspace: &Path, cache_bin_dir
 }
 
 pub fn discover_adapter(workspace: &Path, probe_name: &str) -> Vec<String> {
+    discover_adapter_in(None, workspace, probe_name)
+}
+
+pub fn discover_adapter_in(adapters_dir: Option<&Path>, workspace: &Path, probe_name: &str) -> Vec<String> {
     let exact_dir = workspace.join("adapters");
     let stem_alt = format!("adapter_{probe_name}");
-    if let Some(p) = find_matching_file(&exact_dir, probe_name)
+    let found = adapters_dir.and_then(|d| find_matching_file(d, probe_name))
+        .or_else(|| find_matching_file(&exact_dir, probe_name))
         .or_else(|| find_matching_file(workspace, &stem_alt))
-        .or_else(|| find_matching_file(workspace, "adapter"))
-    {
-        return adapter_launch_cmd(&p);
-    }
-    Vec::new()
+        .or_else(|| find_matching_file(workspace, "adapter"));
+    found.map(|p| adapter_launch_cmd(&p)).unwrap_or_default()
 }
 
 fn find_matching_file(dir: &Path, expected_stem: &str) -> Option<PathBuf> {
@@ -173,9 +175,12 @@ fn ts_runner_cmd(script: String) -> Vec<String> {
     vec!["npx".into(), "--yes".into(), "tsx".into(), script]
 }
 
-/// Returns adapter paths that must remain read-only for Specifier (`adapters/` and top-level `adapter*`).
-pub fn readonly_adapter_paths(workspace: &Path) -> Vec<PathBuf> {
+/// Returns adapter paths that must remain read-only for Specifier (`<adapters_dir>`, `workspace/adapters/`, and top-level `adapter*`).
+pub fn readonly_adapter_paths(workspace: &Path) -> Vec<PathBuf> { readonly_adapter_paths_in(None, workspace) }
+
+pub fn readonly_adapter_paths_in(adapters_dir: Option<&Path>, workspace: &Path) -> Vec<PathBuf> {
     let mut paths = vec![workspace.join("adapters")];
+    if let Some(ad) = adapters_dir { paths.push(ad.to_path_buf()); }
     if let Ok(entries) = fs::read_dir(workspace) {
         for p in entries.flatten().map(|e| e.path()) {
             if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == "adapter" || n.starts_with("adapter.") || n.starts_with("adapter_")) {

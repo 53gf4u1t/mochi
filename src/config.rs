@@ -228,7 +228,7 @@ impl MochiConfig {
     pub fn conv_scratchpad_dir(&self) -> PathBuf { self.conversation_dir.join("scratchpad") }
     pub fn conv_assets_dir(&self) -> PathBuf { self.conversation_dir.join("assets") }
     pub fn research_dir(&self) -> PathBuf { self.conversation_dir.join("subconversations").join("research") }
-    pub fn probes_dir(&self) -> PathBuf { self.state_dir.join("probes") } pub fn worktrees_dir(&self) -> PathBuf { self.state_dir.join("worktrees") }
+    pub fn probes_dir(&self) -> PathBuf { self.state_dir.join("probes") } pub fn adapters_dir(&self) -> PathBuf { self.state_dir.join("adapters") } pub fn worktrees_dir(&self) -> PathBuf { self.state_dir.join("worktrees") }
     pub fn transcript_path(&self) -> PathBuf {
         if let Some(p) = &self.executor_transcript_override { return p.clone(); }
         if self.conversation_id.is_some() { self.conversation_dir.join("subconversations").join("executors").join("default.jsonl") } else { self.state_dir.join("transcript.jsonl") }

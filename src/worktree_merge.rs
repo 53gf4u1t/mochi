@@ -42,7 +42,7 @@ pub async fn reconcile_merged_worktrees(
             return Ok(());
         }
         if let Ok(cache) = SpecCache::open(&base_config.cache_dir) {
-            let runner = ProbeRunner::new(cache, &base_config.workspace_dir);
+            let runner = ProbeRunner::new(cache, &base_config.workspace_dir).with_adapters_dir(base_config.adapters_dir());
             match runner.run_many(&all_specs, evaluator.clone(), 4).await {
                 Ok(reports) => {
                     for rep in reports {

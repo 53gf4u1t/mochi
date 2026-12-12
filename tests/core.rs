@@ -186,7 +186,7 @@ fn prompts_strip_think_and_format_contracts() -> Result<()> {
     assert_eq!(v.as_array().map(|a| a.len()), Some(2));
     let orch_p = orchestrator_system_prompt("Linear");
     assert!(orch_p.contains("trade-offs") && orch_p.contains("Funnel") && orch_p.contains("Laddering") && orch_p.contains("Saturation"));
-    let exec_p = executor_system_prompt("Linear", "[]", ".mochi/transcript.jsonl", ".mochi/sp", ".mochi/csp", ".mochi/a", 5);
+    let exec_p = executor_system_prompt("Linear", "[]", ".mochi/transcript.jsonl", ".mochi/sp", ".mochi/csp", ".mochi/a", ".mochi/adapters", 5);
     assert!(exec_p.contains("transcript.jsonl") && exec_p.contains("5 consecutive failures"));
     Ok(())
 }

@@ -3,7 +3,7 @@ use crate::{
     config::{MochiConfig, UserSettings, load_persona}, ext_router::AgentRole, ext_runtime::AgentExtensions,
     freehand::{FreehandDriver, normalize_tool_calls}, llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice},
     probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator}, probe_runner::ProbeRunner,
-    prompts::{executor_system_prompt, extract_json_value}, rust_probe::discover_adapter,
+    prompts::{executor_system_prompt, extract_json_value}, rust_probe::discover_adapter_in,
     sandbox::{PermissionApprover, SandboxPolicy}, session::SessionStore,
     shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes}, tools::executor_tools,
     transcript::Transcript, web_research::{WebResearchManager, WebToolkit, handle_web_research_call},
@@ -68,11 +68,11 @@ impl<'a> ExecutorLoop<'a> {
                 && let Some(store) = SessionStore::from_project_data_dir(&self.config.project_data_dir)
             { let _ = store.register_subconversation(pid, cid, "executor:default", "executor", "subconversations/executors/default.jsonl"); }
         }
-        let sys = executor_system_prompt(&persona, &contracts, &exec_tpath.display().to_string(),
-            &self.config.project_scratchpad_dir().display().to_string(), &self.config.conv_scratchpad_dir().display().to_string(),
-            &self.config.conv_assets_dir().display().to_string(), self.config.circuit_breaker_threshold);
+        let adapters_dir = self.config.adapters_dir();
+        let _ = std::fs::create_dir_all(&adapters_dir);
+        let sys = executor_system_prompt(&persona, &contracts, &exec_tpath.display().to_string(), &self.config.project_scratchpad_dir().display().to_string(), &self.config.conv_scratchpad_dir().display().to_string(), &self.config.conv_assets_dir().display().to_string(), &adapters_dir.display().to_string(), self.config.circuit_breaker_threshold);
         let mut transcript = Transcript::load_or_new(sys, Some(exec_tpath.clone()))?;
-        let runner = ProbeRunner::new(SpecCache::open(&self.config.cache_dir)?, &self.config.workspace_dir);
+        let runner = ProbeRunner::new(SpecCache::open(&self.config.cache_dir)?, &self.config.workspace_dir).with_adapters_dir(&adapters_dir);
         let (mut cb, mut parse_errs, mut last_probes_passed) = (CircuitBreaker::new(self.config.circuit_breaker_threshold), 0usize, false);
         let mut precheck_note = String::new();
         if !transcript.input_items().is_empty() && !self.probes.is_empty() && self.all_adapters_ready()
@@ -192,9 +192,7 @@ impl<'a> ExecutorLoop<'a> {
         Ok(ExecutorOutcome::MaxTurnsReached { turns: self.config.max_executor_turns })
     }
 
-    fn all_adapters_ready(&self) -> bool {
-        self.probes.iter().all(|p| !p.adapter_cmd.is_empty() || !discover_adapter(&self.config.workspace_dir, &p.name).is_empty())
-    }
+    fn all_adapters_ready(&self) -> bool { let ad = self.config.adapters_dir(); self.probes.iter().all(|p| !p.adapter_cmd.is_empty() || !discover_adapter_in(Some(&ad), &self.config.workspace_dir, &p.name).is_empty()) }
 
     async fn execute_probes_turn(&self, runner: &ProbeRunner, cb: &mut CircuitBreaker, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> Result<(String, bool, Option<JudgeEscalation>)> {
         let reports: Vec<ProbeReport> = runner.run_many(&self.probes, self.evaluator.clone(), MAX_BATCH_CONCURRENCY).await?;
