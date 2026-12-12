@@ -60,6 +60,13 @@ pub fn build_procage_policy(policy: &SandboxPolicy, extra_once: &[PathBuf]) -> R
     {
         p.fs.push(FsRule::new(Access::Read, FsTarget::Subpath(ap)));
     }
+    for wf in &policy.writable_files {
+        if let Some(par) = wf.parent() { let _ = fs::create_dir_all(par); }
+        if !wf.exists() { let _ = fs::OpenOptions::new().create(true).write(true).truncate(false).open(wf); }
+        if let Ok(ap) = abs_path(&canonicalize_best_effort(wf)) {
+            p.fs.push(FsRule::new(Access::Write, FsTarget::Literal(ap)));
+        }
+    }
     for root in rw_roots {
         let c = canonicalize_best_effort(&root);
         let target = if c.exists() { c } else if let Some(par) = c.parent().filter(|pp| pp.exists()) { par.to_path_buf() } else { continue; };

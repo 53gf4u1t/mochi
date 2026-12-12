@@ -438,3 +438,54 @@ async fn fact_agent_bash_reads_workspace_writes_only_scratchpads_blocks_workspac
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn per_probe_specifier_sandbox_locks_writes_to_single_assigned_probe_and_scratchpads() -> Result<()> {
+    use mochi::sandbox::{SandboxBackend, SandboxPolicy, detect_sandbox_backend, run_caged_command};
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("mochi_data");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("app.py"), "x = 1\n")?;
+
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.project_data_dir = data.join("proj");
+    cfg.conversation_dir = data.join("proj/conversations/c1");
+    cfg.state_dir = cfg.conversation_dir.clone();
+    fs::create_dir_all(cfg.probes_dir())?;
+    let probe_a = cfg.probes_dir().join("a.rs");
+    let probe_b = cfg.probes_dir().join("b.rs");
+    fs::write(&probe_b, "// sibling probe b\n")?;
+    let ledger = cfg.ledger_path();
+    fs::write(&ledger, "{}")?;
+
+    let policy = SandboxPolicy::from_config(&cfg)
+        .with_workspace_readonly(true)
+        .with_scratchpad_only_writes(true)
+        .with_writable_files(vec![probe_a.clone()]);
+
+    // Writing to assigned probe_a.rs and conv_scratchpad succeeds
+    let ok_a = run_caged_command(&ws, &format!("printf '// updated a\\n' > '{}'", probe_a.display()), 5_000, &policy, &[]).await?;
+    assert_eq!(ok_a.exit_code, Some(0));
+    assert_eq!(fs::read_to_string(&probe_a)?, "// updated a\n");
+
+    let ok_s = run_caged_command(&ws, &format!("printf 'note' > '{}/n.txt'", cfg.conv_scratchpad_dir().display()), 5_000, &policy, &[]).await?;
+    assert_eq!(ok_s.exit_code, Some(0));
+
+    // When OS kernel sandbox (procage) is active, sibling probe_b.rs, ledger.json, and workspace are ALL kernel-denied
+    if detect_sandbox_backend() == SandboxBackend::Procage {
+        let bad_b = run_caged_command(&ws, &format!("printf 'tamper' > '{}'", probe_b.display()), 5_000, &policy, &[]).await?;
+        assert_ne!(bad_b.exit_code, Some(0), "Specifier(a) must NOT be able to overwrite sibling probe b.rs");
+        assert_eq!(fs::read_to_string(&probe_b)?, "// sibling probe b\n");
+
+        let bad_l = run_caged_command(&ws, &format!("printf 'tamper' > '{}'", ledger.display()), 5_000, &policy, &[]).await?;
+        assert_ne!(bad_l.exit_code, Some(0), "Specifier(a) must NOT be able to overwrite ledger.json");
+        assert_eq!(fs::read_to_string(&ledger)?, "{}");
+
+        let bad_w = run_caged_command(&ws, "printf 'tamper' > app.py", 5_000, &policy, &[]).await?;
+        assert_ne!(bad_w.exit_code, Some(0), "Specifier(a) must NOT be able to edit workspace");
+        assert_eq!(fs::read_to_string(ws.join("app.py"))?, "x = 1\n");
+    }
+    Ok(())
+}

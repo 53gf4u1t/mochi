@@ -81,6 +81,7 @@ pub struct SandboxPolicy {
     pub conv_scratchpad: PathBuf,
     pub conv_assets: PathBuf,
     pub readonly_paths: Vec<PathBuf>,
+    pub writable_files: Vec<PathBuf>,
     pub workspace_readonly: bool,
     pub scratchpad_only_writes: bool,
     pub(crate) extra_allowed: Arc<RwLock<Vec<PathBuf>>>,
@@ -98,6 +99,7 @@ impl SandboxPolicy {
             conv_scratchpad: canonicalize_best_effort(&cfg.conv_scratchpad_dir()),
             conv_assets: canonicalize_best_effort(&cfg.conv_assets_dir()),
             readonly_paths: Vec::new(),
+            writable_files: Vec::new(),
             workspace_readonly: false,
             scratchpad_only_writes: false,
             extra_allowed: Arc::new(RwLock::new(extra)),
@@ -122,6 +124,11 @@ impl SandboxPolicy {
 
     pub fn with_scratchpad_only_writes(mut self, scratchpad_only: bool) -> Self {
         self.scratchpad_only_writes = scratchpad_only;
+        self
+    }
+
+    pub fn with_writable_files(mut self, files: Vec<PathBuf>) -> Self {
+        self.writable_files = files.into_iter().map(|p| canonicalize_best_effort(&p)).collect();
         self
     }
 
