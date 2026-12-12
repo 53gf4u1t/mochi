@@ -139,7 +139,7 @@ pub fn run_clone_cmd(cfg: &MochiConfig, action: CloneCommands) -> Result<()> {
 
 pub async fn run_probe_cmd(cfg: &MochiConfig, settings: &UserSettings, spec_path: &Path) -> Result<()> {
     let spec = load_rust_probe(spec_path, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?;
-    let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &cfg.workspace_dir);
+    let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &cfg.workspace_dir).with_adapters_dir(cfg.adapters_dir());
     let report = if spec.requests.iter().any(|r| matches!(r.check, CheckKind::Subjective { .. })) {
         let embedder = SharedEmbedder::default_shared(settings.embed_dim);
         let store = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), embedder.dim())?;
@@ -181,7 +181,8 @@ pub fn run_rag_cmd(cfg: &MochiConfig, settings: &UserSettings, action: RagComman
 pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: &str, specs_in: &[PathBuf], parallel: bool, auto_spec: bool, metrics_out: Option<&Path>) -> Result<()> {
     let started = std::time::Instant::now();
     let api_key = settings.resolve_api_key().context("No OpenRouter API key found. Run `mochi setup` or export OPENROUTER_API_KEY.")?;
-    let counter = Arc::new(CountingLlmClient::new(Arc::new(OpenRouterClient::with_endpoint(api_key, &cfg.openrouter_url))));
+    let c_raw = CountingLlmClient::new(Arc::new(OpenRouterClient::with_endpoint(api_key, &cfg.openrouter_url)));
+    let counter = Arc::new(match metrics_out { Some(p) => c_raw.with_live_sink(p.to_path_buf(), started, cfg.executor_model.clone(), cfg.conversation_dir.clone()), None => c_raw });
     let llm: Arc<dyn LlmClient> = counter.clone();
     let approver: Arc<dyn PermissionApprover> = if !auto_spec && io::stdin().is_terminal() {
         Arc::new(TerminalApprover { store: SessionStore::from_project_data_dir(&cfg.project_data_dir), project_id: cfg.project_id.clone(), conversation_id: cfg.conversation_id.clone() })
@@ -233,9 +234,7 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
         }
     };
     let exec_ms = exec_t0.elapsed().as_millis() as u64;
-    if let Some(out_path) = metrics_out {
-        BenchMetrics::build(outcome_s, cfg.executor_model.clone(), turns, self_prunes, probes_total, probes_passed, &counter.snapshot(), counter.traces(), started, spec_ms, exec_ms, &cfg.conversation_dir).write_json(out_path)?;
-    }
+    if let Some(out_path) = metrics_out { BenchMetrics::build(outcome_s, cfg.executor_model.clone(), turns, self_prunes, probes_total, probes_passed, &counter.snapshot(), counter.traces(), started, spec_ms, exec_ms, &cfg.conversation_dir).write_json(out_path)?; }
     Ok(())
 }
 

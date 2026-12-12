@@ -142,7 +142,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
 
     // Compact ASCII banner + TUI exit summary receipt (Claude Code / OpenCode style)
     let usage = mochi::bench_metrics::TokenUsageTotals {
-        llm_calls: 6, input_tokens: 18_400, cached_tokens: 15_088, output_tokens: 2_100, cost_usd: 0.0042, llm_wait_ms: 4200,
+        llm_calls: 6, input_tokens: 18_400, cached_tokens: 15_088, output_tokens: 2_100, cost_usd: 0.0042, llm_wait_ms: 4200, ..Default::default()
     };
     let receipt = mochi::banner::format_exit_receipt(&mochi::banner::ExitReceipt {
         project_name: "habit-tracker", conv_title: "linear-habits", conv_id: Some("conv-1234-ab"),

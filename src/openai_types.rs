@@ -136,6 +136,8 @@ pub struct ModelResponse {
     #[serde(default)]
     pub cached_tokens: u32,
     pub output_tokens: u32,
+    #[serde(default)]
+    pub reasoning_tokens: u32,
     pub cost_usd: f64,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

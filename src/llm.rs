@@ -75,8 +75,9 @@ struct ResponsesApiReq<'a> {
 }
 #[derive(Deserialize)] struct ResponsesApiResp { #[serde(default)] output: Vec<Value>, #[serde(default)] usage: Option<ResponsesUsage>, #[serde(default)] model: Option<String>, #[serde(default)] status: Option<String>, #[serde(default)] incomplete_details: Option<IncompleteDetails>, #[serde(default)] error: Option<Value> }
 #[derive(Deserialize, Default)] struct IncompleteDetails { #[serde(default)] reason: Option<String> }
-#[derive(Deserialize, Default)] struct ResponsesUsage { #[serde(default)] input_tokens: u32, #[serde(default)] output_tokens: u32, #[serde(default)] input_tokens_details: Option<InputTokensDetails>, #[serde(default)] cost: Option<f64> }
+#[derive(Deserialize, Default)] struct ResponsesUsage { #[serde(default)] input_tokens: u32, #[serde(default)] output_tokens: u32, #[serde(default)] input_tokens_details: Option<InputTokensDetails>, #[serde(default)] output_tokens_details: Option<OutputTokensDetails>, #[serde(default)] cost: Option<f64> }
 #[derive(Deserialize, Default)] struct InputTokensDetails { #[serde(default)] cached_tokens: u32 }
+#[derive(Deserialize, Default)] struct OutputTokensDetails { #[serde(default)] reasoning_tokens: u32 }
 
 fn parse_output_items(raw_items: Vec<Value>) -> Vec<ResponseItem> {
     let mut out = Vec::with_capacity(raw_items.len());
@@ -164,7 +165,9 @@ impl LlmClient for OpenRouterClient {
             return Ok(ModelResponse {
                 output: parse_output_items(parsed.output), input_tokens: usage.input_tokens,
                 cached_tokens: usage.input_tokens_details.map(|d| d.cached_tokens).unwrap_or(0),
-                output_tokens: usage.output_tokens, cost_usd: usage.cost.unwrap_or(0.0),
+                output_tokens: usage.output_tokens,
+                reasoning_tokens: usage.output_tokens_details.map(|d| d.reasoning_tokens).unwrap_or(0),
+                cost_usd: usage.cost.unwrap_or(0.0),
                 model: parsed.model.unwrap_or_else(|| req.model.to_string()), incomplete_reason,
             });
         }
@@ -231,7 +234,7 @@ impl LlmClient for MockLlmClient {
         let next = self.responses.lock().unwrap().pop_front().ok_or_else(|| anyhow!("MockLlmClient queue exhausted"))?;
         let input_tokens = req.input.iter().map(|m| m.estimated_tokens() as u32).sum();
         let output_tokens = next.0.iter().map(|m| m.estimated_tokens() as u32).sum();
-        Ok(ModelResponse { output: next.0, input_tokens, cached_tokens: 0, output_tokens, cost_usd: 0.0, model: req.model.to_string(), incomplete_reason: None })
+        Ok(ModelResponse { output: next.0, input_tokens, cached_tokens: 0, output_tokens, reasoning_tokens: 0, cost_usd: 0.0, model: req.model.to_string(), incomplete_reason: None })
     }
     async fn decide_noul(&self, _model: &str, _state: Value, _instructions: &str, _t: &str, _f: &str) -> Result<Option<(bool, f32)>> {
         Ok(self.decisions.lock().unwrap().pop_front())

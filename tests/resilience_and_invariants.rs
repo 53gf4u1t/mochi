@@ -177,13 +177,13 @@ async fn openrouter_parses_incomplete_max_output_tokens_and_executor_recovers_cl
             if self.n.fetch_add(1, Ordering::SeqCst) == 0 {
                 Ok(ModelResponse {
                     output: vec![ResponseItem::Reasoning { id: Some("dead_stub".into()), summary: vec![], content: None, encrypted_content: None }],
-                    input_tokens: 200, cached_tokens: 0, output_tokens: 16384, cost_usd: 0.0,
+                    input_tokens: 200, cached_tokens: 0, output_tokens: 16384, reasoning_tokens: 16384, cost_usd: 0.0,
                     model: req.model.into(), incomplete_reason: Some("max_output_tokens".into()),
                 })
             } else {
                 Ok(ModelResponse {
                     output: vec![ResponseItem::function_call("c1", "done", r#"{"summary":"done cleanly"}"#)],
-                    input_tokens: 220, cached_tokens: 180, output_tokens: 20, cost_usd: 0.0,
+                    input_tokens: 220, cached_tokens: 180, output_tokens: 20, reasoning_tokens: 0, cost_usd: 0.0,
                     model: req.model.into(), incomplete_reason: None,
                 })
             }
@@ -217,12 +217,15 @@ async fn bench_metrics_detects_prefix_breaks_and_accounts_failed_llm_wait() -> R
             let cached = if k == 0 { 0 } else if k == 1 { 800 } else { 0 };
             Ok(ModelResponse {
                 output: vec![ResponseItem::assistant("ok")],
-                input_tokens: 1000, cached_tokens: cached, output_tokens: 10, cost_usd: 0.001,
+                input_tokens: 1000, cached_tokens: cached, output_tokens: 10, reasoning_tokens: 4, cost_usd: 0.001,
                 model: req.model.into(), incomplete_reason: None,
             })
         }
     }
-    let counter = CountingLlmClient::new(Arc::new(FailOn4thLlm { n: AtomicUsize::new(0) }));
+    let tmp_sink = tempdir()?;
+    let live_path = tmp_sink.path().join("live_metrics.json");
+    let counter = CountingLlmClient::new(Arc::new(FailOn4thLlm { n: AtomicUsize::new(0) }))
+        .with_live_sink(live_path.clone(), std::time::Instant::now(), "m".into(), tmp_sink.path().to_path_buf());
     let i1 = [ResponseItem::user("a")];
     let i2 = [ResponseItem::user("a"), ResponseItem::assistant("ok"), ResponseItem::user("b")];
     let i3 = [ResponseItem::user("MUTATED_PREFIX"), ResponseItem::assistant("ok"), ResponseItem::user("b")];
@@ -233,12 +236,20 @@ async fn bench_metrics_detects_prefix_breaks_and_accounts_failed_llm_wait() -> R
     assert!(counter.respond(ResponseRequest::new("m", &i3).with_instructions("sys").with_session_id("s:exec")).await.is_err());
 
     let traces = counter.traces();
-    assert_eq!(traces.len(), 3);
+    assert_eq!(traces.len(), 4, "3 ok calls + 1 failed call trace");
     assert_eq!(traces[0].prefix_stable, None, "call 1 is cold");
     assert_eq!(traces[1].prefix_stable, Some(true), "append-only call 2 must be prefix-stable");
     assert_eq!(traces[2].prefix_stable, Some(false), "mutated prefix on call 3 must trip prefix_breaks");
+    assert!(traces[3].error.as_deref().unwrap_or("").contains("simulated upstream timeout"));
     let snap = counter.snapshot();
+    assert_eq!(snap.reasoning_tokens, 12);
+    assert_eq!(snap.failed_calls, 1);
     assert!(snap.llm_wait_ms >= 35, "failed call wait time must count toward llm_wait_ms, got {}", snap.llm_wait_ms);
+    let live_json: Value = serde_json::from_str(&fs::read_to_string(&live_path)?)?;
+    assert_eq!(live_json["outcome"], "in_progress");
+    assert_eq!(live_json["llm_calls"], 3);
+    assert_eq!(live_json["failed_calls"], 1);
+    assert_eq!(live_json["reasoning_tokens"], 12);
     Ok(())
 }
 
@@ -419,7 +430,7 @@ async fn probe_defaults_banner_receipt_relative_age_and_ext_cli_contracts() -> R
     assert!(!low.is_high_stake());
 
     // 2) ExitReceipt MUST include resume command + tokens/cache, and NEVER show "Probes "
-    let usage = TokenUsageTotals { llm_calls: 4, input_tokens: 12_500, cached_tokens: 10_000, output_tokens: 600, cost_usd: 0.0123, llm_wait_ms: 3000 };
+    let usage = TokenUsageTotals { llm_calls: 4, input_tokens: 12_500, cached_tokens: 10_000, output_tokens: 600, cost_usd: 0.0123, llm_wait_ms: 3000, ..Default::default() };
     let receipt = format_exit_receipt(&ExitReceipt {
         project_name: "mochi", conv_title: "perf", conv_id: Some("conv-abc123"),
         elapsed: Duration::from_secs(75), turns: 3, usage: &usage,
