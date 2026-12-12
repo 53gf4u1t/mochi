@@ -119,6 +119,8 @@ impl LlmClient for OpenRouterClient {
         let mut send_cc = self.should_send_cache_control(req.model, caps);
         let mut tc_override: Option<ToolChoice> = None;
         let mut body_retries = 0usize;
+        let cache_key = req.session_id.map(compact_cache_key);
+        let header_sid = req.session_id.map(|s| if s.len() <= 256 { s } else { cache_key.as_deref().unwrap_or(s) });
         for _ in 0..6 {
             let payload = ResponsesApiReq {
                 model: req.model, instructions: req.instructions, input: req.input,
@@ -126,13 +128,13 @@ impl LlmClient for OpenRouterClient {
                 tool_choice: (!req.tools.is_empty()).then_some(tc_override.as_ref().or(req.tool_choice.as_ref())).flatten(),
                 max_output_tokens: req.max_output_tokens, temperature: 0.2, store: false,
                 cache_control: send_cc.then_some(CacheControl { r#type: "ephemeral" }),
-                prompt_cache_key: req.session_id,
+                prompt_cache_key: cache_key.as_deref(),
             };
             let resp = send_with_retries(
                 || {
                     let mut r = self.http.post(&self.endpoint).header("Authorization", format!("Bearer {}", self.api_key))
                         .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi").header("X-Title", "Mochi");
-                    if let Some(sid) = req.session_id { r = r.header("x-session-id", sid); }
+                    if let Some(sid) = header_sid { r = r.header("x-session-id", sid); }
                     r.json(&payload)
                 },
                 &format!("OpenRouter ({})", req.model), &RETRY_BACKOFFS_SECS,
@@ -239,4 +241,8 @@ impl LlmClient for MockLlmClient {
     async fn decide_noul(&self, _model: &str, _state: Value, _instructions: &str, _t: &str, _f: &str) -> Result<Option<(bool, f32)>> {
         Ok(self.decisions.lock().unwrap().pop_front())
     }
+}
+
+pub fn compact_cache_key(session_id: &str) -> String {
+    if session_id.len() <= 64 { session_id.to_string() } else { format!("mochi-{}", &blake3::hash(session_id.as_bytes()).to_hex()[..32]) }
 }

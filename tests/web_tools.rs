@@ -264,3 +264,123 @@ async fn http_retry_recovers_after_transient_503_and_formats_friendly_ui_error()
     assert_eq!(UiError::from_raw("OpenRouter timed out after 6 attempts").badge, "TIMEOUT");
     Ok(())
 }
+
+#[test]
+fn canonical_session_ids_role_parsing_and_compact_cache_keys() {
+    use mochi::bench_metrics::parse_session_role;
+    use mochi::config::MochiConfig;
+    use mochi::llm::compact_cache_key;
+
+    let mut cfg = MochiConfig::for_workspace("/tmp/ws");
+    cfg.project_id = Some("proj-12345678".into());
+    cfg.conversation_id = Some("conv-abcdef01".into());
+
+    let orch = cfg.session_id("orchestrator", None);
+    let spec = cfg.session_id("specifier", None);
+    let exec = cfg.session_id("executor", Some("verify_audit"));
+    let wr1 = format!("{}-wr-1", cfg.session_id("web_research", Some("specifier")));
+    let fact = cfg.session_id("project_fact", None);
+
+    assert_eq!(parse_session_role(&orch), "orchestrator");
+    assert_eq!(parse_session_role(&spec), "specifier");
+    assert_eq!(parse_session_role(&exec), "executor");
+    assert_eq!(parse_session_role(&wr1), "web_research");
+    assert_eq!(parse_session_role(&fact), "project_fact");
+    assert_eq!(parse_session_role("mochi:global:default:clone_verdict"), "clone_verdict");
+
+    // <= 64-char keys pass through verbatim; > 64-char keys hash deterministically to <= 64 chars
+    assert_eq!(compact_cache_key(&spec), spec);
+    let long_a = cfg.session_id("executor", Some("very_long_probe_name_exceeding_sixty_four_bytes_limit_a"));
+    let long_b = cfg.session_id("executor", Some("very_long_probe_name_exceeding_sixty_four_bytes_limit_b"));
+    assert!(long_a.len() > 64);
+    let ka = compact_cache_key(&long_a);
+    let kb = compact_cache_key(&long_b);
+    assert!(ka.len() <= 64 && kb.len() <= 64);
+    assert_eq!(ka, compact_cache_key(&long_a));
+    assert_ne!(ka, kb);
+}
+
+#[tokio::test]
+async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_stable_kv_prefix() -> Result<()> {
+    use mochi::bench_metrics::CountingLlmClient;
+    use mochi::config::MochiConfig;
+    use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
+    use mochi::openai_types::ToolChoice;
+    use mochi::research::ProjectFactAgent;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws)?;
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.project_id = Some("p1".into());
+    cfg.conversation_id = Some("c1".into());
+
+    // 1. Parallel WebResearchAgent workers: distinct session_ids, role="web_research", stable prefix on budget synthesis
+    let mut replies: Vec<ResponseItem> = Vec::new();
+    // Worker 1 exhausts all 6 steps (unknown tool -> fast local echo) + 1 final synthesis turn
+    for i in 0..6 {
+        replies.push(ResponseItem::function_call(format!("c{i}"), "unknown_noop", "{}"));
+    }
+    replies.push(ResponseItem::assistant("Final synthesized report from wr-1."));
+    // Worker 2 finishes in 1 turn
+    replies.push(ResponseItem::assistant("Quick report from wr-2."));
+
+    let mock_wr = Arc::new(MockLlmClient::new(replies));
+    let counting_wr = Arc::new(CountingLlmClient::new(Arc::clone(&mock_wr) as Arc<dyn mochi::llm::LlmClient>));
+    let tk = WebToolkit::new(tmp.path().join("data"), 19991, None);
+    let mut mgr = WebResearchManager::new(
+        Arc::clone(&counting_wr) as Arc<dyn mochi::llm::LlmClient>,
+        "nvidia/nemotron-3.5-lightning:free".into(),
+        tk,
+        Some(tmp.path().join("research")),
+    )
+    .with_session_prefix(cfg.session_id("web_research", Some("specifier")));
+
+    let id1 = mgr.spawn("step-budget plan", "bullets")?;
+    let n1 = mgr.wait_for_next().await.expect("wr-1 notif");
+    assert!(n1.ok && n1.research_id == id1 && n1.report.contains("wr-1"));
+
+    let id2 = mgr.spawn("quick plan", "bullets")?;
+    let n2 = mgr.wait_for_next().await.expect("wr-2 notif");
+    assert!(n2.ok && n2.research_id == id2 && n2.report.contains("wr-2"));
+
+    let wr_calls = mock_wr.recorded_calls();
+    assert_eq!(wr_calls.len(), 8);
+    // Distinct per-worker session_ids
+    assert_eq!(wr_calls[0].session_id.as_deref(), Some("mochi:p1:c1:web_research:specifier-wr-1"));
+    assert_eq!(wr_calls[6].session_id.as_deref(), Some("mochi:p1:c1:web_research:specifier-wr-1"));
+    assert_eq!(wr_calls[7].session_id.as_deref(), Some("mochi:p1:c1:web_research:specifier-wr-2"));
+    // Step-budget synthesis turn keeps exact same instructions + tools with ToolChoice::None (zero KV cache bust!)
+    assert_eq!(wr_calls[6].instructions, wr_calls[0].instructions);
+    assert_eq!(wr_calls[6].tools.len(), wr_calls[0].tools.len());
+    assert_eq!(wr_calls[6].tool_choice, Some(ToolChoice::None));
+    // BenchMetrics attributes every call to "web_research" (zero "anon") and reports prefix_stable == Some(true)
+    let wr_traces = counting_wr.traces();
+    assert!(wr_traces.iter().all(|t| t.session == "web_research"));
+    assert!(wr_traces[1..7].iter().all(|t| t.prefix_stable == Some(true)), "all warm wr-1 turns including final synthesis must stay prefix-stable");
+
+    // 2. ProjectFactAgent: static instructions across mutating LivingLedger + session_id="...:project_fact"
+    let mock_fact = Arc::new(MockLlmClient::new(vec![
+        ResponseItem::assistant("Answer one."),
+        ResponseItem::assistant("Answer two."),
+    ]));
+    let counting_fact = Arc::new(CountingLlmClient::new(Arc::clone(&mock_fact) as Arc<dyn mochi::llm::LlmClient>));
+    let mut fact_agent = ProjectFactAgent::new(&cfg, Arc::clone(&counting_fact) as Arc<dyn mochi::llm::LlmClient>);
+    let _ = fact_agent.ask("What files exist?").await?;
+    let mut ledger = LivingLedger::default();
+    ledger.requirements.push(Requirement {
+        id: "r1".into(), summary: "New requirement".into(), rationale: "Need it".into(),
+        context: "Core".into(), stake: 8, status: RequirementStatus::Pending, probe_name: Some("p".into()),
+    });
+    ledger.save(cfg.ledger_path())?;
+    let _ = fact_agent.ask("What changed?").await?;
+
+    let fact_calls = mock_fact.recorded_calls();
+    assert_eq!(fact_calls.len(), 2);
+    assert_eq!(fact_calls[0].session_id.as_deref(), Some("mochi:p1:c1:project_fact"));
+    assert_eq!(fact_calls[0].instructions, fact_calls[1].instructions, "LivingLedger updates must not mutate ProjectFactAgent instructions");
+    let fact_traces = counting_fact.traces();
+    assert!(fact_traces.iter().all(|t| t.session == "project_fact"));
+    assert_eq!(fact_traces[1].prefix_stable, Some(true));
+    Ok(())
+}

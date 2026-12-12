@@ -83,11 +83,7 @@ impl Orchestrator {
     pub fn history(&self) -> &[ResponseItem] { &self.history }
     pub fn ask_call_index(&self) -> usize { self.ask_call_index }
 
-    fn session_id(&self) -> String {
-        let pid = self.config.project_id.as_deref().unwrap_or(&self.config.project_name);
-        let cid = self.config.conversation_id.as_deref().unwrap_or("default");
-        format!("mochi:{pid}:{cid}:orchestrator")
-    }
+    fn session_id(&self) -> String { self.config.session_id("orchestrator", None) }
 
     pub fn save_history(&self) -> Result<()> {
         let path = self.config.orchestrator_transcript_path();

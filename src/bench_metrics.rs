@@ -105,11 +105,21 @@ impl CountingLlmClient {
     }
 }
 
+pub fn parse_session_role(sid: &str) -> &str {
+    if sid.starts_with("mochi:")
+        && let Some(role) = sid.split(':').nth(3)
+        && !role.is_empty()
+    {
+        return role;
+    }
+    sid.rsplit(':').next().unwrap_or(sid)
+}
+
 #[async_trait::async_trait]
 impl LlmClient for CountingLlmClient {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
         let sid = req.session_id.unwrap_or("anon");
-        let role_tag = sid.rsplit(':').next().unwrap_or(sid).to_string();
+        let role_tag = parse_session_role(sid).to_string();
         let req_model = req.model.to_string();
         let prefix_stable = self.check_and_record_prefix(sid, &req);
         let input_items = req.input.len();

@@ -191,7 +191,7 @@ pub async fn decide_verdict(
     let (tools, input) = (verdict_decider_tools(), [ResponseItem::user(state_text)]);
     let resp = llm.respond(ResponseRequest::new(llm_model, &input)
         .with_instructions("Classify whether the respondent's reply approves (PASS) or rejects/requests changes (FAIL) for the rubric. Call `decide_verdict`.")
-        .with_tools(&tools, ToolChoice::Named("decide_verdict".into())).with_max_output_tokens(256)).await?;
+        .with_tools(&tools, ToolChoice::Named("decide_verdict".into())).with_max_output_tokens(256).with_session_id("mochi:global:default:clone_verdict")).await?;
     let text = resp.output_text();
     Ok(parse_clone_verdict(resp.function_calls().first().map(|(_, _, a)| *a).unwrap_or(&text)))
 }

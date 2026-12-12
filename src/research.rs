@@ -64,29 +64,27 @@ pub fn research_tools() -> Vec<ToolDefinition> {
 /// Strictly read-only factual Q&A subagent queried back-and-forth by the code-blind Orchestrator.
 /// Can inspect local workspace/probes (read-only) AND dispatch cheap async WebResearchAgent tasks.
 pub struct ProjectFactAgent {
-    workspace: PathBuf, probes_dir: PathBuf, ledger_path: PathBuf, model: String,
+    workspace: PathBuf, probes_dir: PathBuf, ledger_path: PathBuf, model: String, session_id: String,
     llm: Arc<dyn LlmClient>, history: Vec<ResponseItem>, web: WebResearchManager, ext: AgentExtensions,
 }
 
 impl ProjectFactAgent {
     pub fn new(config: &MochiConfig, llm: Arc<dyn LlmClient>) -> Self {
         let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
-        let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()));
+        let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()))
+            .with_session_prefix(config.session_id("web_research", Some("fact")));
         let ext = AgentExtensions::load_for_config(config, AgentRole::FactAgent);
-        Self { workspace: config.workspace_dir.clone(), probes_dir: config.probes_dir(), ledger_path: config.ledger_path(), model: config.orchestrator_model.clone(), llm, history: Vec::new(), web, ext }
+        Self { workspace: config.workspace_dir.clone(), probes_dir: config.probes_dir(), ledger_path: config.ledger_path(), model: config.orchestrator_model.clone(), session_id: config.session_id("project_fact", None), llm, history: Vec::new(), web, ext }
     }
 
     pub async fn ask(&mut self, question: &str) -> Result<String> {
         let ledger_hint = LivingLedger::load(&self.ledger_path).ok().filter(|l| !l.requirements.is_empty())
             .map(|l| l.requirements.iter().map(|r| format!("- [{}] {} (stake={}): {}", r.status.badge(), r.id, r.stake, r.summary)).collect::<Vec<_>>().join("\n"))
             .unwrap_or_else(|| "(no requirements yet)".into());
-        let instructions = format!(
-            "You are Mochi's strictly READ-ONLY project & web fact subagent talking to a code-blind Orchestrator.\n\
+        let instructions = "You are Mochi's strictly READ-ONLY project & web fact subagent talking to a code-blind Orchestrator.\n\
              Use `list_files`, `search_text`, `read_file_slice` for local workspace/probes facts, and `web_research_spawn`/`web_research_send`/`web_research_kill` for live external/docs facts (split broad queries into small focused tasks; reports arrive automatically).\n\
-             Explain findings in plain, friendly, non-technical human language—drop ALL internal code jargon and symbol names.\n\
-             LivingLedger snapshot:\n{ledger_hint}"
-        );
-        self.history.push(ResponseItem::user(question));
+             Explain findings in plain, friendly, non-technical human language—drop ALL internal code jargon and symbol names.".to_string();
+        self.history.push(ResponseItem::user(format!("LivingLedger snapshot:\n{ledger_hint}\n\nQuestion: {question}")));
         let mut base_tools = research_tools();
         base_tools.extend(parent_web_research_tools());
         let (instructions, tools) = self.ext.augment(instructions, base_tools).await;
@@ -96,7 +94,7 @@ impl ProjectFactAgent {
                 self.history.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)));
             }
             let resp = self.llm.respond(
-                ResponseRequest::new(&self.model, &self.history).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto),
+                ResponseRequest::new(&self.model, &self.history).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto).with_session_id(&self.session_id),
             ).await?;
             self.history.extend(resp.output.clone());
             let calls: Vec<(String, String, String)> = resp.function_calls().into_iter()

@@ -38,7 +38,7 @@ struct WorkerSlot {
 
 /// Parent-owned async manager for spawning, messaging, killing, and auto-receiving cheap WebResearchAgent tasks.
 pub struct WebResearchManager {
-    llm: Arc<dyn LlmClient>, model: String, toolkit: WebToolkit, spill_dir: Option<PathBuf>,
+    llm: Arc<dyn LlmClient>, model: String, toolkit: WebToolkit, spill_dir: Option<PathBuf>, session_prefix: String,
     sem: Arc<Semaphore>, next_id: AtomicUsize, slots: HashMap<String, WorkerSlot>,
     lru_order: VecDeque<String>, tx: mpsc::UnboundedSender<ResearchNotification>, rx: mpsc::UnboundedReceiver<ResearchNotification>,
 }
@@ -46,8 +46,9 @@ pub struct WebResearchManager {
 impl WebResearchManager {
     pub fn new(llm: Arc<dyn LlmClient>, model: String, toolkit: WebToolkit, spill_dir: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        Self { llm, model, toolkit, spill_dir, sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WORKERS)), next_id: AtomicUsize::new(1), slots: HashMap::new(), lru_order: VecDeque::new(), tx, rx }
+        Self { llm, model, toolkit, spill_dir, session_prefix: "mochi:global:default:web_research:worker".into(), sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WORKERS)), next_id: AtomicUsize::new(1), slots: HashMap::new(), lru_order: VecDeque::new(), tx, rx }
     }
+    pub fn with_session_prefix(mut self, prefix: impl Into<String>) -> Self { self.session_prefix = prefix.into(); self }
     pub fn active_count(&self) -> usize { self.slots.values().filter(|s| s.running.load(Ordering::Relaxed)).count() }
 
     pub fn spawn(&mut self, plan: &str, report_format: &str) -> Result<String> {
@@ -67,7 +68,7 @@ impl WebResearchManager {
             return Err(anyhow!("research '{research_id}' is still running; wait for its report or kill it first"));
         }
         let ctx = WorkerCtx {
-            rid: research_id.to_string(), llm: Arc::clone(&self.llm), model: self.model.clone(),
+            rid: research_id.to_string(), session_id: format!("{}-{research_id}", self.session_prefix), llm: Arc::clone(&self.llm), model: self.model.clone(),
             tk: self.toolkit.clone(), sem: Arc::clone(&self.sem), history: Arc::clone(&slot.history),
             running: Arc::clone(&slot.running), tx: self.tx.clone(), spill_dir: self.spill_dir.clone(),
         };
@@ -124,7 +125,8 @@ impl WebResearchManager {
     }
 
     fn launch_worker(&self, rid: String, history: Arc<Mutex<Vec<ResponseItem>>>, running: Arc<std::sync::atomic::AtomicBool>) -> JoinHandle<()> {
-        let ctx = WorkerCtx { rid, llm: Arc::clone(&self.llm), model: self.model.clone(), tk: self.toolkit.clone(), sem: Arc::clone(&self.sem), history, running, tx: self.tx.clone(), spill_dir: self.spill_dir.clone() };
+        let session_id = format!("{}-{rid}", self.session_prefix);
+        let ctx = WorkerCtx { rid, session_id, llm: Arc::clone(&self.llm), model: self.model.clone(), tk: self.toolkit.clone(), sem: Arc::clone(&self.sem), history, running, tx: self.tx.clone(), spill_dir: self.spill_dir.clone() };
         tokio::spawn(async move { run_worker_task(ctx).await; })
     }
 }
@@ -132,14 +134,14 @@ impl WebResearchManager {
 impl Drop for WebResearchManager { fn drop(&mut self) { self.kill_all(); } }
 
 struct WorkerCtx {
-    rid: String, llm: Arc<dyn LlmClient>, model: String, tk: WebToolkit, sem: Arc<Semaphore>,
+    rid: String, session_id: String, llm: Arc<dyn LlmClient>, model: String, tk: WebToolkit, sem: Arc<Semaphore>,
     history: Arc<Mutex<Vec<ResponseItem>>>, running: Arc<std::sync::atomic::AtomicBool>,
     tx: mpsc::UnboundedSender<ResearchNotification>, spill_dir: Option<PathBuf>,
 }
 
 async fn run_worker_task(ctx: WorkerCtx) {
     let _permit = match ctx.sem.acquire_owned().await { Ok(p) => p, Err(_) => return };
-    let res = execute_worker_loop(&ctx.llm, &ctx.model, &ctx.tk, &ctx.history).await;
+    let res = execute_worker_loop(&ctx.llm, &ctx.model, &ctx.session_id, &ctx.tk, &ctx.history).await;
     if let Some(dir) = &ctx.spill_dir { let _ = spill_history_to_disk(dir, &ctx.rid, &ctx.history.lock().await); }
     ctx.running.store(false, Ordering::Relaxed);
     let notif = match res {
@@ -149,7 +151,7 @@ async fn run_worker_task(ctx: WorkerCtx) {
     let _ = ctx.tx.send(notif);
 }
 
-async fn execute_worker_loop(llm: &Arc<dyn LlmClient>, model: &str, tk: &WebToolkit, history: &Arc<Mutex<Vec<ResponseItem>>>) -> Result<String> {
+async fn execute_worker_loop(llm: &Arc<dyn LlmClient>, model: &str, session_id: &str, tk: &WebToolkit, history: &Arc<Mutex<Vec<ResponseItem>>>) -> Result<String> {
     let tools = worker_web_tools();
     let instructions = "You are a lightweight web extraction worker. Follow the SEARCH PLAN and output ONLY facts, quotes, numbers, and source URLs directly observed in fetched results matching REQUIRED REPORT FORMAT. Do NOT speculate or add training memory.\n\
 Search decision rules (balance free local engines with Exa):\n\
@@ -160,7 +162,7 @@ Search decision rules (balance free local engines with Exa):\n\
     for _ in 0..MAX_WORKER_STEPS {
         let snap = history.lock().await.clone();
         let resp = llm.respond(
-            ResponseRequest::new(model, &snap).with_instructions(instructions).with_tools(&tools, ToolChoice::Auto),
+            ResponseRequest::new(model, &snap).with_instructions(instructions).with_tools(&tools, ToolChoice::Auto).with_session_id(session_id),
         ).await?;
         history.lock().await.extend(resp.output.clone());
         let calls: Vec<(String, String, String)> = resp.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
@@ -173,10 +175,9 @@ Search decision rules (balance free local engines with Exa):\n\
             history.lock().await.push(ResponseItem::function_call_output(cid, out));
         }
     }
-    let snap = history.lock().await.clone();
-    let final_resp = llm.respond(
-        ResponseRequest::new(model, &snap).with_instructions("Step budget reached. Synthesize ONLY the facts & source URLs already fetched above."),
-    ).await?;
+    let mut snap = history.lock().await.clone();
+    snap.push(ResponseItem::user("Step budget reached. Synthesize ONLY the facts & source URLs already fetched above."));
+    let final_resp = llm.respond(ResponseRequest::new(model, &snap).with_instructions(instructions).with_tools(&tools, ToolChoice::None).with_session_id(session_id)).await?;
     Ok(final_resp.output_text().trim().to_string())
 }
 
@@ -234,7 +235,7 @@ pub fn handle_web_research_call(mgr: &mut WebResearchManager, name: &str, args: 
 
 pub fn parent_web_research_tools() -> Vec<ToolDefinition> {
     vec![
-        ToolDefinition::function("web_research_spawn", "Spawn a cheap, fast background web-research worker (non-reasoning extraction model). Split broad research into multiple small focused parallel calls. Output is delivered automatically when done.", json!({
+        ToolDefinition::function("web_research_spawn", "Spawn a cheap, fast background INTERNET web-research worker (non-reasoning extraction model) for live external web/docs lookups ONLY—never for reading local workspace files (use bash/local tools). Split broad research into small focused parallel calls; output arrives automatically.", json!({
             "type": "object", "properties": { "plan": { "type": "string", "description": "Exact search/fetch plan (single query or branching steps). Explicitly state if live freshness (`fresh=true`: breaking news, live pricing, brand-new issues) or a specific source type (repos/packages, papers, companies, news) is required." }, "report_format": { "type": "string", "description": "Exact facts needed, purpose, and desired report format." } },
             "required": ["plan", "report_format"], "additionalProperties": false
         })),

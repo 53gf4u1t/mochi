@@ -242,7 +242,8 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
     let Some(api_key) = settings.resolve_api_key() else { println!("No OpenRouter API key configured; skipping live smoke call."); return Ok(()); };
     let client = OpenRouterClient::with_endpoint(api_key, &cfg.openrouter_url);
     for (role, model) in [("Orchestrator/Specifier", cfg.orchestrator_model.as_str()), ("Executor", cfg.executor_model.as_str())] {
-        let resp = client.respond(ResponseRequest::new(model, &[ResponseItem::user("Reply with OK")]).with_max_output_tokens(128)).await?;
+        let sid = format!("mochi:cli:smoke:smoke:{}", role.to_ascii_lowercase().replace('/', "_"));
+        let resp = client.respond(ResponseRequest::new(model, &[ResponseItem::user("Reply with OK")]).with_max_output_tokens(128).with_session_id(&sid)).await?;
         println!("[{role}] model={} tok={}/{} cached={} cost=${:.5} reply={}", resp.model, resp.input_tokens, resp.output_tokens, resp.cached_tokens, resp.cost_usd, resp.output_text().trim());
     }
     Ok(())

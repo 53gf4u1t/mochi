@@ -54,7 +54,8 @@ impl<'a> ExecutorLoop<'a> {
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
     pub fn with_web_research(mut self, llm: Arc<dyn LlmClient>) -> Self {
         let tk = WebToolkit::new(UserSettings::data_dir(), self.config.web_search_port, self.config.web_search_url.clone());
-        self.web = Some(WebResearchManager::new(llm, self.config.research_model.clone(), tk, Some(self.config.research_dir()))); self
+        self.web = Some(WebResearchManager::new(llm, self.config.research_model.clone(), tk, Some(self.config.research_dir()))
+            .with_session_prefix(self.config.session_id("web_research", Some("executor")))); self
     }
     pub fn with_readonly_probe_paths(mut self, paths: Vec<PathBuf>) -> Self { self.readonly_probe_paths = paths; self }
     pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self { self.context_limit = context_limit.max(64); self.compaction_ratio = compaction_ratio; self.custom_compaction = true; self }
@@ -88,7 +89,7 @@ impl<'a> ExecutorLoop<'a> {
         self.context_limit = drv.context_limit;
         let ext = AgentExtensions::load_for_config(self.config, AgentRole::Executor);
         let (instructions, tools) = ext.augment(transcript.instructions().to_string(), executor_tools()).await;
-        let sid = format!("mochi:{}:{}:executor:{}", self.config.project_id.as_deref().unwrap_or(&self.config.project_name), self.config.conversation_id.as_deref().unwrap_or("default"), exec_tpath.file_stem().and_then(|s| s.to_str()).unwrap_or("default"));
+        let sid = self.config.session_id("executor", Some(exec_tpath.file_stem().and_then(|s| s.to_str()).unwrap_or("default")));
         meter.context_tokens = transcript.estimated_tokens();
         let kickoff = if initial_prompt.trim().is_empty() { format!("Workspace: {}\nImplement deliverable + stdio Adapter(s) to pass all read-only Probes.{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format()) }
             else { format!("{initial_prompt}\nWorkspace: {}{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format()) };

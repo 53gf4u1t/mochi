@@ -223,28 +223,28 @@ impl MochiConfig {
 
     pub fn rag_db_path(&self) -> PathBuf { self.rag_db_path.clone() } pub fn rag_index_path(&self) -> PathBuf { self.rag_index_path.clone() }
     pub fn training_jsonl_path(&self) -> PathBuf { self.training_jsonl_path.clone() } pub fn ledger_path(&self) -> PathBuf { self.conversation_dir.join("ledger.json") }
-    pub fn orchestrator_transcript_path(&self) -> PathBuf { self.conversation_dir.join("orchestrator.jsonl") }
-    pub fn project_scratchpad_dir(&self) -> PathBuf { self.project_data_dir.join("scratchpad") }
-    pub fn conv_scratchpad_dir(&self) -> PathBuf { self.conversation_dir.join("scratchpad") }
-    pub fn conv_assets_dir(&self) -> PathBuf { self.conversation_dir.join("assets") }
-    pub fn research_dir(&self) -> PathBuf { self.conversation_dir.join("subconversations").join("research") }
+    pub fn orchestrator_transcript_path(&self) -> PathBuf { self.conversation_dir.join("orchestrator.jsonl") } pub fn research_dir(&self) -> PathBuf { self.conversation_dir.join("subconversations/research") }
+    pub fn project_scratchpad_dir(&self) -> PathBuf { self.project_data_dir.join("scratchpad") } pub fn conv_scratchpad_dir(&self) -> PathBuf { self.conversation_dir.join("scratchpad") } pub fn conv_assets_dir(&self) -> PathBuf { self.conversation_dir.join("assets") }
     pub fn probes_dir(&self) -> PathBuf { self.state_dir.join("probes") } pub fn adapters_dir(&self) -> PathBuf { self.state_dir.join("adapters") } pub fn worktrees_dir(&self) -> PathBuf { self.state_dir.join("worktrees") }
+    pub fn session_id(&self, role: &str, instance: Option<&str>) -> String {
+        let (p, c) = (self.project_id.as_deref().unwrap_or(&self.project_name), self.conversation_id.as_deref().unwrap_or("default"));
+        match instance { Some(i) => format!("mochi:{p}:{c}:{role}:{i}"), None => format!("mochi:{p}:{c}:{role}") }
+    }
     pub fn transcript_path(&self) -> PathBuf {
         if let Some(p) = &self.executor_transcript_override { return p.clone(); }
-        if self.conversation_id.is_some() { self.conversation_dir.join("subconversations").join("executors").join("default.jsonl") } else { self.state_dir.join("transcript.jsonl") }
+        if self.conversation_id.is_some() { self.conversation_dir.join("subconversations/executors/default.jsonl") } else { self.state_dir.join("transcript.jsonl") }
     }
     pub fn executor_thread_transcript_path(&self, thread: &str) -> PathBuf {
         let slug = sanitize_slug(thread);
-        if self.conversation_id.is_some() { self.conversation_dir.join("subconversations").join("executors").join(format!("{slug}.jsonl")) } else { self.state_dir.join(format!("transcript-{slug}.jsonl")) }
+        if self.conversation_id.is_some() { self.conversation_dir.join(format!("subconversations/executors/{slug}.jsonl")) } else { self.state_dir.join(format!("transcript-{slug}.jsonl")) }
     }
     pub fn specifier_transcript_path(&self) -> PathBuf {
-        if self.conversation_id.is_some() { self.conversation_dir.join("subconversations").join("specifier.jsonl") } else { self.state_dir.join("specifier_transcript.jsonl") }
+        if self.conversation_id.is_some() { self.conversation_dir.join("subconversations/specifier.jsonl") } else { self.state_dir.join("specifier_transcript.jsonl") }
     }
 }
 
 pub fn load_persona(path: impl AsRef<Path>) -> String { fs::read_to_string(path).unwrap_or_default() }
 pub fn save_persona(path: impl AsRef<Path>, content: &str) -> Result<()> {
-    let path = path.as_ref(); if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, content)?; fs::rename(&tmp, path)?; Ok(())
+    let p = path.as_ref(); if let Some(par) = p.parent() { fs::create_dir_all(par)?; }
+    let tmp = p.with_extension(format!("tmp.{}", std::process::id())); fs::write(&tmp, content)?; fs::rename(&tmp, p)?; Ok(())
 }
