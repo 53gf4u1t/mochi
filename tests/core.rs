@@ -3,7 +3,7 @@ mod common;
 use anyhow::Result;
 use async_trait::async_trait;
 use common::BasisEmbedder;
-use crossterm::event::{KeyCode, KeyModifiers};
+use opentui::input::{KeyCode, Modifiers as KeyModifiers};
 use mochi::cache::{CacheEntry, CacheKeyInput, SpecCache, canonicalize_json, compute_hash, normalize_spec_code, now_unix_secs};
 use mochi::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator};
 use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision, decide_verdict, extract_image_urls, parse_clone_verdict};
@@ -464,9 +464,9 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     let cfg = MochiConfig::for_workspace(dir.path());
     let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));
     assert!(ui.wizard.active);
-    ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+    ui.handle_key(KeyCode::Escape, KeyModifiers::NONE);
     assert!(!ui.wizard.active);
-    ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+    ui.handle_key(KeyCode::Escape, KeyModifiers::NONE);
     assert_eq!(ui.chat_focus, ChatFocus::Nav);
     ui.handle_key(KeyCode::Char('2'), KeyModifiers::NONE);
     assert_eq!(ui.view, ActiveView::Probes);
@@ -475,7 +475,7 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     ui.handle_key(KeyCode::Char('i'), KeyModifiers::NONE);
     for c in "Build app".chars() { ui.handle_key(KeyCode::Char(c), KeyModifiers::NONE); }
     assert!(matches!(ui.handle_key(KeyCode::Enter, KeyModifiers::NONE), Some(UiCommand::SendUserMessage { .. })));
-    ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+    ui.handle_key(KeyCode::Escape, KeyModifiers::NONE);
     ui.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
     assert!(ui.quit_armed && !ui.should_quit);
     ui.handle_key(KeyCode::Char('x'), KeyModifiers::NONE);
@@ -588,8 +588,8 @@ fn continuous_clone_trainer_presets_ema_smoothing_and_tui_modal() -> Result<()> 
     let cfg_path = dir.path().join("config.json");
     let data_dir = dir.path().join("data");
     let mut ui = AppState::from_config_with_data_dir(&cfg, &UserSettings::default(), cfg_path.clone(), data_dir.clone());
-    ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
-    ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+    ui.handle_key(KeyCode::Escape, KeyModifiers::NONE);
+    ui.handle_key(KeyCode::Escape, KeyModifiers::NONE);
     ui.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
     assert_eq!(ui.view, ActiveView::Clone);
     ui.handle_key(KeyCode::Char('b'), KeyModifiers::NONE);

@@ -1,6 +1,7 @@
 use crate::config::UserSettings;
 use anyhow::Result;
-use ratatui::style::{Color, Modifier, Style};
+use opentui::style::{Color, Style};
+use opentui::widget::MarkdownColors;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -108,17 +109,52 @@ impl Default for Theme {
 
 impl Theme {
     pub fn load_global() -> Self { ThemePalette::load_or_default(&ThemePalette::file_path()).to_theme() }
-    pub fn pill_accent(&self) -> Style { Style::default().fg(self.crust).bg(self.accent).add_modifier(Modifier::BOLD) }
-    pub fn pill_green(&self) -> Style { Style::default().fg(self.green).bg(self.surface0).add_modifier(Modifier::BOLD) }
-    pub fn pill_blue(&self) -> Style { Style::default().fg(self.blue).bg(self.surface0).add_modifier(Modifier::BOLD) }
-    pub fn pill_yellow(&self) -> Style { Style::default().fg(self.yellow).bg(self.surface0).add_modifier(Modifier::BOLD) }
-    pub fn pill_red(&self) -> Style { Style::default().fg(self.red).bg(self.surface0).add_modifier(Modifier::BOLD) }
-    pub fn keycap(&self) -> Style { Style::default().fg(self.text).bg(self.surface0).add_modifier(Modifier::BOLD) }
-    pub fn key_label(&self) -> Style { Style::default().fg(self.subtext0) }
-    pub fn border(&self, focused: bool) -> Style { Style::default().fg(if focused { self.accent } else { self.surface0 }) }
-    pub fn row_selected(&self) -> Style { Style::default().fg(self.text).bg(self.surface0).add_modifier(Modifier::BOLD) }
-    pub fn base_bg(&self) -> Style { Style::default().fg(self.text).bg(self.base) }
-    pub fn mantle_bg(&self) -> Style { Style::default().fg(self.text).bg(self.mantle) }
+
+    /// Converts Catppuccin Mocha / user `theme.json` tokens into OpenTUI's built-in widget theme.
+    pub fn to_opentui_theme(&self) -> opentui::theme::Theme {
+        opentui::theme::Theme {
+            background: self.base,
+            surface: self.mantle,
+            foreground: self.text,
+            muted: self.subtext0,
+            accent: self.accent,
+            border: self.surface0,
+            focus: self.accent,
+            selection_bg: self.surface1,
+            selection_fg: self.text,
+            highlight_bg: self.surface0,
+            highlight_fg: self.text,
+            input_bg: self.mantle,
+            input_focused_bg: self.crust,
+            cursor: self.accent,
+            track: self.mantle,
+            thumb: self.surface1,
+            success: self.green,
+            warning: self.yellow,
+            error: self.red,
+        }
+    }
+
+    pub fn markdown_colors(&self) -> MarkdownColors {
+        MarkdownColors {
+            text: self.text, heading: self.accent, emphasis: self.lavender,
+            code: self.yellow, code_bg: self.mantle, link: self.blue,
+            quote: self.subtext0, marker: self.accent, rule: self.surface1,
+        }
+    }
+
+    pub fn backdrop(&self) -> Color { Color::rgba(self.crust.r, self.crust.g, self.crust.b, 190) }
+    pub fn pill_accent(&self) -> Style { Style::new().fg(self.crust).bg(self.accent).bold() }
+    pub fn pill_green(&self) -> Style { Style::new().fg(self.green).bg(self.surface0).bold() }
+    pub fn pill_blue(&self) -> Style { Style::new().fg(self.blue).bg(self.surface0).bold() }
+    pub fn pill_yellow(&self) -> Style { Style::new().fg(self.yellow).bg(self.surface0).bold() }
+    pub fn pill_red(&self) -> Style { Style::new().fg(self.red).bg(self.surface0).bold() }
+    pub fn keycap(&self) -> Style { Style::new().fg(self.text).bg(self.surface0).bold() }
+    pub fn key_label(&self) -> Style { Style::new().fg(self.subtext0) }
+    pub fn keycap_spans(&self, pairs: &[(&str, &str)]) -> Vec<opentui::style::Span<'static>> {
+        use opentui::style::Stylize;
+        pairs.iter().flat_map(|(k, l)| [format!(" {k} ").fg(self.text).bg(self.surface0).bold(), format!(" {l}  ").fg(self.subtext0)]).collect()
+    }
 }
 
 pub fn parse_hex(raw: &str, fallback: &str) -> Color {
@@ -128,9 +164,9 @@ pub fn parse_hex(raw: &str, fallback: &str) -> Color {
         let r = u8::from_str_radix(&h[0..2], 16).ok()?;
         let g = u8::from_str_radix(&h[2..4], 16).ok()?;
         let b = u8::from_str_radix(&h[4..6], 16).ok()?;
-        Some(Color::Rgb(r, g, b))
+        Some(Color::rgb(r, g, b))
     };
-    parse(raw).or_else(|| parse(fallback)).unwrap_or(Color::White)
+    parse(raw).or_else(|| parse(fallback)).unwrap_or(Color::WHITE)
 }
 
 /// Renders a real Unicode Braille dot sparkline (`⠀..⣿`) for a series of floats (e.g. Clone EMA loss).

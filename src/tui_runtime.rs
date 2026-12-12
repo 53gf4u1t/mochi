@@ -1,0 +1,118 @@
+use crate::bench_metrics::{CountingLlmClient, TokenUsageTotals};
+use crate::bg_worker::{BgMsg, RagRecord, SharedRag, index_rag_realtime, resolve_user_escalation};
+use crate::clone::{CloneBackend, OptiqCloneClient};
+use crate::config::{MochiConfig, UserSettings};
+use crate::llm::LlmClient;
+use crate::orchestrator::Orchestrator;
+use crate::provider_chain::ProviderChainClient;
+use crate::sandbox::{PermissionApprover, PermissionDecision, PermissionRequest};
+use crate::session::SessionStore;
+use crate::session_cli::handle_tui_chat_action;
+use crate::setup::bootstrap_resources;
+use crate::tui_modals::PendingPermissionView;
+use crate::tui_state::{UiCommand, UiUpdate};
+use async_trait::async_trait;
+use opentui::prelude::AppProxy;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
+
+pub(crate) struct TuiPermissionApprover {
+    pub proxy: AppProxy,
+    pub prompt_tx: mpsc::UnboundedSender<oneshot::Sender<PermissionDecision>>,
+    pub store: Option<SessionStore>,
+    pub project_id: Option<String>,
+    pub conversation_id: Option<String>,
+}
+
+#[async_trait]
+impl PermissionApprover for TuiPermissionApprover {
+    async fn approve(&self, req: &PermissionRequest) -> PermissionDecision {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.proxy.send(UiUpdate::PermissionNeeded(PendingPermissionView {
+            paths: req.outside_paths.clone(), command: req.command.clone(), reason: req.reason.clone(),
+        }));
+        if self.prompt_tx.send(tx).is_err() { return PermissionDecision::Deny; }
+        let dec = rx.await.unwrap_or(PermissionDecision::Deny);
+        if let Some(store) = &self.store && let Some(pid) = &self.project_id {
+            match dec {
+                PermissionDecision::AllowForProject => { for p in &req.outside_paths { let _ = store.add_project_allowed_path(pid, p.clone()); } }
+                PermissionDecision::AllowForConversation => if let Some(cid) = &self.conversation_id { for p in &req.outside_paths { let _ = store.add_conversation_allowed_path(pid, cid, p.clone()); } },
+                _ => {}
+            }
+        }
+        dec
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_ui_command(
+    rt: &tokio::runtime::Handle, cmd: UiCommand, config: MochiConfig, config_path: PathBuf,
+    proxy: AppProxy, shared_rag: SharedRag, bg_spec_tx: Option<mpsc::UnboundedSender<BgMsg>>,
+    session_usage: Arc<Mutex<TokenUsageTotals>>,
+) {
+    rt.spawn(async move {
+        let settings = UserSettings::load_from(&config_path).unwrap_or_default();
+        if let UiCommand::RunSetupBootstrap = cmd {
+            let (data_dir, px) = (UserSettings::data_dir(), proxy.clone());
+            match tokio::task::spawn_blocking(move || bootstrap_resources(&config_path, &data_dir, &settings, false, &mut |m| { let _ = px.send(UiUpdate::SetupProgress(m.into())); })).await {
+                Ok(Ok(r)) => { let _ = proxy.send(UiUpdate::SetupFinished(r)); }
+                Ok(Err(e)) => { let _ = proxy.send(UiUpdate::SetupProgress(format!("Bootstrap failed: {e}"))); }
+                Err(e) => { let _ = proxy.send(UiUpdate::SetupProgress(format!("Bootstrap panicked: {e}"))); }
+            }
+            return;
+        }
+        if let UiCommand::ManageChat(act) = cmd {
+            let _ = proxy.send(match handle_tui_chat_action(act, &config, &settings) { Ok(u) => u, Err(e) => UiUpdate::WorkerError(e.to_string()) });
+            return;
+        }
+        let Some(chain) = ProviderChainClient::from_settings(&settings, None) else {
+            let _ = proxy.send(UiUpdate::WorkerError("No enabled provider API key set. Press / and pick Setup Wizard.".into())); return;
+        };
+        let config = config.with_settings(&settings);
+        let llm: Arc<dyn LlmClient> = Arc::new(CountingLlmClient::with_shared(Arc::new(chain), session_usage));
+        let clone_opt: Option<Arc<dyn CloneBackend>> = Some(Arc::new(OptiqCloneClient::new(config.clone_url.clone(), config.clone_model.clone(), config.clone_adapter.clone())));
+        let conv_id = config.conversation_id.clone().unwrap_or_else(|| "tui".into());
+        match cmd {
+            UiCommand::SendUserMessage { text } => {
+                let mut orch = Orchestrator::new(config.clone(), llm, clone_opt);
+                let is_first = orch.history().is_empty();
+                if let Some(btx) = bg_spec_tx {
+                    let msg = if is_first { format!("User Request (Turn #0):\n{text}") } else { format!("User Request Addition:\n{text}") };
+                    let _ = proxy.send(UiUpdate::TurnForwarded(msg.clone()));
+                    let _ = btx.send(BgMsg::SpecifierTurn { config: config.clone(), turn_summary: msg });
+                }
+                match orch.acknowledge_user_request(&text).await {
+                    Ok(ack) => { let _ = proxy.send(UiUpdate::ChatLine(format!("Orchestrator: {ack}"))); }
+                    Err(e) => { let _ = proxy.send(UiUpdate::WorkerError(e.to_string())); return; }
+                }
+                match orch.draft_next_question().await {
+                    Ok(q) => { let _ = proxy.send(UiUpdate::QuestionReady(q)); }
+                    Err(e) => { let _ = proxy.send(UiUpdate::WorkerError(e.to_string())); }
+                }
+            }
+            UiCommand::AnswerPendingQuestion { question, answer } => {
+                let mut orch = Orchestrator::new(config.clone(), llm, clone_opt);
+                match orch.ingest_user_answer(&question, &answer, None, Some(&config.training_jsonl_path()), &config.project_name, &conv_id).await {
+                    Ok(ts) => {
+                        let (cfg_r, set_r, rag_r) = (config.clone(), settings.clone(), Arc::clone(&shared_rag));
+                        let rec = RagRecord { project: config.project_name.clone(), chat_id: conv_id.clone(), prompt: ts.question.clone(), verdict: ts.response.clone(), reasoning: ts.note.clone().unwrap_or_default(), source: "orchestrator_qa".into(), media_paths: ts.media_paths.clone() };
+                        tokio::task::spawn_blocking(move || { index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec); });
+                        let _ = proxy.send(UiUpdate::TurnForwarded(ts.message_for_specifier.clone()));
+                        if let Some(btx) = bg_spec_tx { let _ = btx.send(BgMsg::SpecifierTurn { config: config.clone(), turn_summary: ts.message_for_specifier }); }
+                        match orch.draft_next_question().await {
+                            Ok(next_q) => { let _ = proxy.send(UiUpdate::QuestionReady(next_q)); }
+                            Err(e) => { let _ = proxy.send(UiUpdate::WorkerError(e.to_string())); }
+                        }
+                    }
+                    Err(e) => { let _ = proxy.send(UiUpdate::WorkerError(e.to_string())); }
+                }
+            }
+            UiCommand::ResolveEscalation { escalation, resolution, reasoning } => {
+                let msg = resolve_user_escalation(&config, &settings, llm.as_ref(), &shared_rag, &conv_id, &escalation, &resolution, &reasoning, bg_spec_tx.as_ref()).await;
+                let _ = proxy.send(UiUpdate::ChatLine(msg));
+            }
+            UiCommand::ManageChat(_) | UiCommand::ReplyPermission(_) | UiCommand::RunSetupBootstrap => {}
+        }
+    });
+}

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use crossterm::event::{KeyCode, KeyModifiers};
+use opentui::input::{KeyCode, Modifiers as KeyModifiers};
 use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use mochi::config::{MochiConfig, UserSettings};
 use mochi::llm::MockLlmClient;
@@ -200,7 +200,7 @@ fn tui_slash_commands_and_permission_modal_state() -> Result<()> {
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));
-    ui.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+    ui.handle_key(KeyCode::Escape, KeyModifiers::NONE);
 
     let type_line = |ui: &mut AppState, s: &str| -> Option<UiCommand> {
         for c in s.chars() { ui.handle_key(KeyCode::Char(c), KeyModifiers::NONE); }

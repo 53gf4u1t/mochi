@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use crossterm::event::KeyCode;
+use opentui::input::KeyCode;
 use mochi::config::{
     DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_OPENCODE_DECISIONS_URL,
     DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENCODE_URL, OPENCODE_DECIDER_MODEL,

@@ -3,8 +3,6 @@ use crate::embedder_policy::{install_single_embedder, is_embedder_installed, pre
 use crate::setup_wizard::run_interactive_setup_wizard;
 use crate::web_search::{ensure_rustxng_config, find_rustxng_binary, install_rustxng};
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -161,16 +159,18 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
 }
 
 fn read_secret_line() -> Result<String> {
-    if enable_raw_mode().is_err() { let mut b = String::new(); io::stdin().read_line(&mut b)?; return Ok(b); }
-    struct RawGuard;
-    impl Drop for RawGuard { fn drop(&mut self) { let _ = disable_raw_mode(); } }
-    let _g = RawGuard;
+    #[cfg(unix)]
+    let _guard = {
+        struct EchoGuard(bool);
+        impl Drop for EchoGuard {
+            fn drop(&mut self) { if self.0 { let _ = Command::new("stty").arg("echo").status(); } }
+        }
+        let ok = Command::new("stty").arg("-echo").status().is_ok_and(|s| s.success());
+        EchoGuard(ok)
+    };
     let mut out = String::new();
-    while let Event::Key(k) = event::read()? {
-        if k.kind != KeyEventKind::Press { continue; }
-        match k.code { KeyCode::Enter => break, KeyCode::Backspace => { out.pop(); } KeyCode::Esc => { out.clear(); break; } KeyCode::Char(c) => out.push(c), _ => {} }
-    }
-    Ok(out)
+    io::stdin().read_line(&mut out)?;
+    Ok(out.trim_end_matches(['\r', '\n']).to_string())
 }
 
 pub fn uninstall_dirs(cfg_dir: &Path, data_dir: &Path, include_legacy: bool, delete_models: bool, delete_data: bool) -> Result<Vec<PathBuf>> {

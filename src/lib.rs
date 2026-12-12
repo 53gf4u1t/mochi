@@ -60,6 +60,7 @@ pub mod transcript;
 pub mod tui;
 pub mod tui_keys;
 pub mod tui_modals;
+pub mod tui_runtime;
 pub mod tui_sessions;
 pub mod tui_state;
 pub mod tui_views;

@@ -4,24 +4,21 @@ use crate::{
     tui_modals::{handle_wizard_key, palette_entries}, tui_sessions::handle_sessions_key,
     tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, UiCommand},
 };
-use crossterm::event::{KeyCode, KeyModifiers};
+use opentui::input::{KeyCode, Modifiers};
 use std::path::PathBuf;
 
 impl AppState {
-    pub fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Option<UiCommand> {
-        if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) { self.should_quit = true; return None; }
-        if self.quit_armed {
-            if code == KeyCode::Char('q') { self.should_quit = true; } else { self.quit_armed = false; }
-            return None;
-        }
+    pub fn handle_key(&mut self, code: KeyCode, modifiers: Modifiers) -> Option<UiCommand> {
+        if code == KeyCode::Char('c') && modifiers.contains(Modifiers::CTRL) { self.should_quit = true; return None; }
+        if self.quit_armed { if code == KeyCode::Char('q') { self.should_quit = true; } else { self.quit_armed = false; } return None; }
         if self.pending_permission.is_some() { return self.handle_permission_key(code); }
         if self.wizard.active {
             let act = handle_wizard_key(&mut self.wizard, &mut self.chat_history, code);
             if act == WizardAction::Close && let Ok(s) = UserSettings::load_from(&self.config_path) { self.settings = s; }
             return (act == WizardAction::StartBootstrap).then_some(UiCommand::RunSetupBootstrap);
         }
-        if self.help_open { if matches!(code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter) { self.help_open = false; } return None; }
-        if self.active_error.is_some() && code == KeyCode::Esc { self.active_error = None; self.status_whisper = "Ready.".into(); return None; }
+        if self.help_open { if matches!(code, KeyCode::Escape | KeyCode::Char('?') | KeyCode::Enter) { self.help_open = false; } return None; }
+        if self.active_error.is_some() && code == KeyCode::Escape { self.active_error = None; self.status_whisper = "Ready.".into(); return None; }
         if self.palette_open { return self.handle_palette_key(code); }
         if self.sessions.open { return handle_sessions_key(&mut self.sessions, code, self.project_id.as_deref()); }
         if self.pending_escalation.is_some() && !self.esc_deferred { return self.handle_escalation_key(code); }
@@ -30,14 +27,24 @@ impl AppState {
         self.handle_nav_key(code)
     }
 
+    pub fn has_blocking_modal(&self) -> bool {
+        self.pending_permission.is_some() || self.wizard.active || self.help_open || self.palette_open
+            || self.sessions.open || (self.pending_escalation.is_some() && !self.esc_deferred) || self.active_error.is_some()
+    }
+
     fn handle_permission_key(&mut self, code: KeyCode) -> Option<UiCommand> {
-        let dec = match code { KeyCode::Char('y' | 'Y') => PermissionDecision::AllowOnce, KeyCode::Char('c' | 'C') => PermissionDecision::AllowForConversation, KeyCode::Char('p' | 'P') => PermissionDecision::AllowForProject, KeyCode::Char('n' | 'N') | KeyCode::Esc => PermissionDecision::Deny, _ => return None };
-        self.pending_permission = None; Some(UiCommand::ReplyPermission(dec))
+        let dec = match code {
+            KeyCode::Char('y' | 'Y') => PermissionDecision::AllowOnce, KeyCode::Char('c' | 'C') => PermissionDecision::AllowForConversation,
+            KeyCode::Char('p' | 'P') => PermissionDecision::AllowForProject, KeyCode::Char('n' | 'N') | KeyCode::Escape => PermissionDecision::Deny,
+            _ => return None,
+        };
+        self.pending_permission = None;
+        Some(UiCommand::ReplyPermission(dec))
     }
 
     fn handle_escalation_key(&mut self, code: KeyCode) -> Option<UiCommand> {
         match code {
-            KeyCode::Esc => { self.esc_deferred = true; None }
+            KeyCode::Escape => { self.esc_deferred = true; None }
             KeyCode::Tab => { self.esc_focus_note = !self.esc_focus_note; None }
             KeyCode::Backspace => { if self.esc_focus_note { self.esc_note.pop(); } else { self.esc_verdict.pop(); } None }
             KeyCode::Char(c) => { if self.esc_focus_note { self.esc_note.push(c); } else { self.esc_verdict.push(c); } None }
@@ -56,7 +63,7 @@ impl AppState {
     fn handle_palette_key(&mut self, code: KeyCode) -> Option<UiCommand> {
         let matches = palette_entries(&self.palette_query);
         match code {
-            KeyCode::Esc => { self.palette_open = false; self.palette_query.clear(); None }
+            KeyCode::Escape => { self.palette_open = false; self.palette_query.clear(); None }
             KeyCode::Up => { self.palette_cursor = self.palette_cursor.saturating_sub(1); None }
             KeyCode::Down => { if !matches.is_empty() { self.palette_cursor = (self.palette_cursor + 1).min(matches.len() - 1); } None }
             KeyCode::Backspace => { self.palette_query.pop(); self.palette_cursor = 0; None }
@@ -74,16 +81,13 @@ impl AppState {
 
     fn run_palette_action(&mut self, id: &str) -> Option<UiCommand> {
         match id {
-            "view_chat" => self.view = ActiveView::Chat,
-            "view_probes" => self.view = ActiveView::Probes,
-            "view_clone" => self.view = ActiveView::Clone,
-            "view_settings" => self.view = ActiveView::Settings,
+            "view_chat" => self.view = ActiveView::Chat, "view_probes" => self.view = ActiveView::Probes,
+            "view_clone" => self.view = ActiveView::Clone, "view_settings" => self.view = ActiveView::Settings,
             "setup" => self.wizard.active = true,
             "persona" => { self.view = ActiveView::Settings; self.settings_section = 4; self.editing_persona = true; }
             "web_search" => { self.view = ActiveView::Settings; self.settings_section = 6; }
             "extensions" => { self.view = ActiveView::Settings; self.settings_section = 7; }
-            "toggle_pause" => self.toggle_clone_pause(),
-            "toggle_decider" => self.toggle_decider_kind(),
+            "toggle_pause" => self.toggle_clone_pause(), "toggle_decider" => self.toggle_decider_kind(),
             "preset_feather" => self.set_clone_preset(CloneTunePreset::Feather),
             "preset_balanced" => self.set_clone_preset(CloneTunePreset::Balanced),
             "preset_fast" => self.set_clone_preset(CloneTunePreset::Fast),
@@ -97,7 +101,7 @@ impl AppState {
 
     fn handle_chat_typing_key(&mut self, code: KeyCode) -> Option<UiCommand> {
         match code {
-            KeyCode::Esc => { self.chat_focus = ChatFocus::Nav; None }
+            KeyCode::Escape => { self.chat_focus = ChatFocus::Nav; None }
             KeyCode::Tab => { self.chat_focus = if self.chat_focus == ChatFocus::Answer { ChatFocus::Note } else { ChatFocus::Answer }; None }
             KeyCode::Up if self.pending_question.is_some() => { self.option_cursor = self.option_cursor.saturating_sub(1); None }
             KeyCode::Down if self.pending_question.is_some() => {
@@ -114,7 +118,7 @@ impl AppState {
 
     fn handle_persona_edit_key(&mut self, code: KeyCode) -> Option<UiCommand> {
         match code {
-            KeyCode::Esc => { let _ = save_persona(&self.persona_path, &self.persona_text); self.editing_persona = false; self.status_whisper = "Saved PERSONA.md.".into(); }
+            KeyCode::Escape => { let _ = save_persona(&self.persona_path, &self.persona_text); self.editing_persona = false; self.status_whisper = "Saved PERSONA.md.".into(); }
             KeyCode::Enter => self.persona_text.push('\n'),
             KeyCode::Backspace => { self.persona_text.pop(); }
             KeyCode::Char(c) => self.persona_text.push(c),
@@ -125,14 +129,11 @@ impl AppState {
 
     fn handle_nav_key(&mut self, code: KeyCode) -> Option<UiCommand> {
         match code {
-            KeyCode::Char('1') => self.view = ActiveView::Chat,
-            KeyCode::Char('2') => self.view = ActiveView::Probes,
-            KeyCode::Char('3') => self.view = ActiveView::Clone,
-            KeyCode::Char('4') => self.view = ActiveView::Settings,
+            KeyCode::Char('1') => self.view = ActiveView::Chat, KeyCode::Char('2') => self.view = ActiveView::Probes,
+            KeyCode::Char('3') => self.view = ActiveView::Clone, KeyCode::Char('4') => self.view = ActiveView::Settings,
             KeyCode::Char('/') => { self.palette_open = true; self.palette_query.clear(); self.palette_cursor = 0; }
             KeyCode::Char('s') => self.sessions.open_and_refresh(&self.data_dir, self.project_id.as_deref(), self.conv_id.as_deref()),
-            KeyCode::Char('?') => self.help_open = true,
-            KeyCode::Char('q') => self.quit_armed = true,
+            KeyCode::Char('?') => self.help_open = true, KeyCode::Char('q') => self.quit_armed = true,
             KeyCode::Char('e') if self.pending_escalation.is_some() => self.esc_deferred = false,
             KeyCode::Char('i') | KeyCode::Enter if self.view == ActiveView::Chat => self.chat_focus = ChatFocus::Answer,
             KeyCode::Char('x') if self.view == ActiveView::Chat && self.pending_question.is_some() => { self.pending_question = None; self.chat_focus = ChatFocus::Answer; }
@@ -151,19 +152,15 @@ impl AppState {
             KeyCode::Char('n') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_add(1),
             KeyCode::Char('t') if self.view == ActiveView::Settings && self.settings_section == 1 => self.cycle_turn_budget(),
             KeyCode::Enter | KeyCode::Char(' ') if self.view == ActiveView::Settings => match self.settings_section {
-                0 | 6 => self.wizard.active = true,
-                1 => self.toggle_decider_kind(),
-                2 => self.cycle_clone_preset(),
-                4 => self.editing_persona = true,
-                7 => self.toggle_selected_extension(),
-                _ => {}
+                0 | 6 => self.wizard.active = true, 1 => self.toggle_decider_kind(), 2 => self.cycle_clone_preset(),
+                4 => self.editing_persona = true, 7 => self.toggle_selected_extension(), _ => {}
             },
             _ => {}
         }
         None
     }
 
-    fn submit_chat_input(&mut self) -> Option<UiCommand> {
+    pub fn submit_chat_input(&mut self) -> Option<UiCommand> {
         let raw = self.input.trim().to_string();
         let note = (!self.note_input.trim().is_empty()).then(|| self.note_input.trim().to_string());
         self.input.clear(); self.note_input.clear(); self.chat_focus = ChatFocus::Answer;

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use crossterm::event::KeyCode;
+use opentui::input::KeyCode;
 use mochi::archive::{
     DEFAULT_COLD_AGE_SECS, ZSTD_ARCHIVE_LEVEL, archive_conversation_dir, conversation_archive_path,
     is_conversation_archived, read_archived_conversation_meta, sweep_cold_conversations,

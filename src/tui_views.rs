@@ -1,224 +1,241 @@
 use crate::ledger::RequirementStatus;
 use crate::theme::Theme;
-use crate::tui_modals::{render_error_card, render_escalation_modal, render_help_modal, render_palette_modal, render_permission_modal, render_setup_wizard};
-use crate::tui_sessions::render_sessions_modal;
+use crate::tui_modals::ModalsLayer;
 use crate::tui_state::{ActiveView, AppState, ChatFocus};
-use crate::tui_views_extra::{render_clone_lab, render_settings_view};
-use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
+use crate::tui_views_extra::{CloneView, SettingsView};
+use opentui::prelude::*;
+use opentui::widget::MacOsScroll;
+use std::cell::Cell;
 
-pub fn render_ui(frame: &mut Frame<'_>, state: &AppState) {
-    let t = &state.theme;
-    frame.render_widget(Block::default().style(t.base_bg()), frame.area());
-    let rows = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(10), Constraint::Length(1)]).split(frame.area());
-    render_top_strip(frame, rows[0], state, t);
-    render_tab_bar(frame, rows[1], state, t);
-    match state.view {
-        ActiveView::Chat => render_chat_zen(frame, rows[2], state, t),
-        ActiveView::Probes => render_probes_view(frame, rows[2], state, t),
-        ActiveView::Clone => render_clone_lab(frame, rows[2], state, t),
-        ActiveView::Settings => render_settings_view(frame, rows[2], state, t),
-    }
-    render_keycap_footer(frame, rows[3], state, t);
-
-    if let Some(perm) = &state.pending_permission { render_permission_modal(frame, perm, t); }
-    else if state.wizard.active { render_setup_wizard(frame, &state.wizard); }
-    else if state.help_open { render_help_modal(frame, t); }
-    else if state.palette_open { render_palette_modal(frame, state, t); }
-    else if state.sessions.open { render_sessions_modal(frame, &state.sessions, t); }
-    else if let Some(esc) = &state.pending_escalation && !state.esc_deferred { render_escalation_modal(frame, esc, state, t); }
-    else if let Some(err) = &state.active_error { render_error_card(frame, err, t); }
+/// Retained OpenTUI widget tree for Mochi (OpenCode-grade tonal Catppuccin Mocha UI).
+pub struct MochiUi {
+    app: App,
+    header_left: Text,
+    header_right: Text,
+    pub tabs: TabSelect,
+    esc_chip: Text,
+    chat_page: View,
+    chat_scroll: ScrollBox,
+    rendered_chat: Cell<usize>,
+    q_box: View,
+    q_title: Text,
+    q_guess: Text,
+    pub q_select: Select,
+    ans_box: View,
+    pub ans_input: Textarea,
+    note_box: View,
+    pub note_input: Input,
+    whisper: Text,
+    probes_page: View,
+    probe_kpis: [Text; 4],
+    pub probe_table: Table,
+    probe_table_box: View,
+    feed_scroll: ScrollBox,
+    feed_box: View,
+    rendered_feed: Cell<usize>,
+    pub clone_view: CloneView,
+    pub settings_view: SettingsView,
+    footer_left: Text,
+    footer_right: Text,
+    pub modals: ModalsLayer,
 }
 
-fn render_top_strip(frame: &mut Frame<'_>, area: Rect, s: &AppState, t: &Theme) {
-    let pass = s.ledger.requirements.iter().filter(|r| r.status == RequirementStatus::Pass).count();
-    let total = s.ledger.requirements.len();
-    let (status_lbl, status_st) = if s.pending_escalation.is_some() { (" ESCALATION ", t.pill_red()) }
-        else if s.active_error.is_some() { (" ERROR ", t.pill_red()) }
-        else if s.busy { (" WORKING ", t.pill_yellow()) } else { (" READY ", t.pill_green()) };
-    let clone_chip = match s.clone_metrics.ema_loss {
-        Some(l) => format!(" Clone {:.2} ", l),
-        None => format!(" Clone {} ", s.clone_metrics.preset),
-    };
-    let line = Line::from(vec![
-        Span::raw(" "), Span::styled(" MOCHI ", t.pill_accent()), Span::raw(" "),
-        Span::styled(status_lbl, status_st), Span::raw("  "),
-        Span::styled(format!("{} · {}", s.project_label, s.conv_label), Style::default().fg(t.subtext0)),
-        Span::raw("   "),
-        Span::styled(format!(" Probes {pass}/{total} "), if pass == total && total > 0 { t.pill_green() } else { t.pill_blue() }),
-        Span::raw(" "), Span::styled(clone_chip, t.pill_blue()),
-    ]);
-    frame.render_widget(Paragraph::new(line).style(t.base_bg()), area);
-}
+impl MochiUi {
+    pub fn build(app: &App, t: &Theme) -> Self {
+        let (header_left, header_right) = (Text::new(app, "").fg(t.text), Text::new(app, "").fg(t.subtext0));
+        let header = View::new(app).row().bg(t.mantle).padding_x(1).height(1)
+            .justify(Justify::SpaceBetween).align_items(Align::Center).child(&header_left).child(&header_right);
 
-fn render_tab_bar(frame: &mut Frame<'_>, area: Rect, s: &AppState, t: &Theme) {
-    let mut spans = vec![Span::raw(" ")];
-    for v in ActiveView::ALL {
-        let st = if s.view == v { t.pill_accent() } else { Style::default().fg(t.subtext0) };
-        spans.push(Span::styled(format!(" {} ", v.label()), st));
-        spans.push(Span::raw("  "));
-    }
-    if s.pending_escalation.is_some() && s.esc_deferred {
-        spans.push(Span::styled(" ● Pending Escalation [e] ", t.pill_red()));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(t.base_bg()), area);
-}
+        let tabs = TabSelect::new(app).options(["1 Chat", "2 Probes", "3 Clone", "4 Settings"])
+            .tab_width(13).show_description(false).show_underline(false).grow(1.0)
+            .colors(t.subtext0, t.base).focused_colors(t.text, t.base).selected_colors(t.crust, t.accent);
+        let esc_chip = Text::new(app, " ● Pending Escalation [e] ").fg(t.red).bg(t.surface0).bold().visible(false);
+        let tab_row = View::new(app).row().bg(t.base).padding_x(1).gap(2).height(1).align_items(Align::Center).child(&tabs).child(&esc_chip);
 
-/// C1 · Zen Chat Stream (minimal chrome, centered measure, inline AskQuestion + Note box).
-fn render_chat_zen(frame: &mut Frame<'_>, area: Rect, s: &AppState, t: &Theme) {
-    let margin = area.width.saturating_sub(106) / 2;
-    let col = Rect { x: area.x + margin, y: area.y, width: area.width.saturating_sub(margin * 2), height: area.height };
-    let q_height = s.pending_question.as_ref().map(|q| (q.options.len() as u16 + 5).min(11)).unwrap_or(0);
-    let chunks = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Min(4), Constraint::Length(q_height), Constraint::Length(3), Constraint::Length(3), Constraint::Length(1)]).split(col);
+        let chat_scroll = ScrollBox::new(app).sticky(true).scroll_acceleration(MacOsScroll::default()).content_padding(1).content_gap(1).grow(1.0);
+        let q_title = Text::new(app, "").fg(t.text).bold().wrap(WrapMode::Word);
+        let q_guess = Text::new(app, "").fg(t.overlay0).visible(false);
+        let q_select = Select::new(app).show_description(false).show_scroll_indicator(true).selected_colors(t.text, t.surface0).max_height(6);
+        let q_box = View::new(app).border(BorderStyle::Rounded).border_color(t.surface1).bg(t.mantle).padding_x(1).visible(false)
+            .child(&q_title).child(&q_guess).child(&q_select);
 
-    let pending_q_text = s.pending_question.as_ref().map(|q| q.question.as_str());
-    let mut visible: Vec<&String> = s.chat_history.iter().collect();
-    if let (Some(pq), Some(last)) = (pending_q_text, visible.last())
-        && (last.strip_prefix("Orch: ") == Some(pq) || last.strip_prefix("Orchestrator: ") == Some(pq)) {
-        visible.pop();
-    }
-    let start = visible.len().saturating_sub(chunks[0].height as usize);
-    let mut msgs: Vec<Line<'_>> = vec![Line::from("")];
-    for l in &visible[start..] {
-        if let Some(rest) = l.strip_prefix("User: ") {
-            if let Some((ans, note)) = rest.split_once(" [Note: ") {
-                msgs.push(Line::from(vec![
-                    Span::styled("▎ ", Style::default().fg(t.blue)), Span::styled("You  ", Style::default().fg(t.blue).add_modifier(Modifier::BOLD)),
-                    Span::styled(ans, Style::default().fg(t.text)), Span::styled(format!("  [Note: {note}"), Style::default().fg(t.overlay0)),
-                ]));
-            } else {
-                msgs.push(Line::from(vec![Span::styled("▎ ", Style::default().fg(t.blue)), Span::styled("You  ", Style::default().fg(t.blue).add_modifier(Modifier::BOLD)), Span::styled(rest, Style::default().fg(t.text))]));
-            }
-        } else if let Some(rest) = l.strip_prefix("Orch: ").or_else(|| l.strip_prefix("Orchestrator: ")) {
-            msgs.push(Line::from(vec![Span::styled("▎ ", Style::default().fg(t.accent)), Span::styled("Mochi  ", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)), Span::styled(rest, Style::default().fg(t.text))]));
-        } else {
-            msgs.push(Line::from(Span::styled(format!("  {l}"), Style::default().fg(t.subtext0))));
+        let ans_input = Textarea::new(app)
+            .placeholder("Tell Mochi what to build or research… (Enter sends · Shift+Enter newline · / commands)")
+            .wrap(WrapMode::Word).bind("enter", EditorAction::Submit).bind("shift+enter", EditorAction::Newline)
+            .bind("alt+enter", EditorAction::Newline).bind("ctrl+j", EditorAction::Newline).bind("ctrl+v", EditorAction::Paste).height(2);
+        let ans_box = View::new(app).border(BorderStyle::Rounded).border_color(t.accent).highlight_focus().bg(t.mantle)
+            .title(" › Answer (typing · Esc: nav) ").title_color(t.accent).padding_x(1).child(&ans_input);
+
+        let note_input = Input::new(app).placeholder("Why does this feel better for you? (optional <think>)").bind("ctrl+v", EditorAction::Paste);
+        let note_box = View::new(app).border(BorderStyle::Rounded).border_color(t.surface0).highlight_focus().bg(t.mantle)
+            .title(" Reasoning Note [Tab] ").title_color(t.subtext0).padding_x(1).child(&note_input);
+
+        let whisper = Text::new(app, "").fg(t.subtext0);
+        let chat_col = View::new(app).width(Length::percent(100.0)).max_width(106).align_self(Align::Center).grow(1.0).padding_x(1)
+            .child(&chat_scroll).child(&q_box).child(&ans_box).child(&note_box).child(&whisper);
+        let chat_page = View::new(app).grow(1.0).child(&chat_col);
+
+        let (pk0, pk1, pk2, pk3) = (Text::new(app, ""), Text::new(app, ""), Text::new(app, ""), Text::new(app, ""));
+        let kpi = |lbl: &str, v: &Text| View::new(app).border(BorderStyle::Rounded).border_color(t.surface0).bg(t.mantle).title(format!(" {lbl} ")).title_color(t.subtext0).padding_x(1).height(3).grow(1.0).child(v);
+        let probe_kpi_row = View::new(app).row().gap(1)
+            .child(&kpi("Probes Passed", &pk0)).child(&kpi("Compiled Probes", &pk1))
+            .child(&kpi("Circuit Breaker", &pk2)).child(&kpi("Resource Meter", &pk3));
+        let probe_table = Table::new(app).set_columns([
+            Column::new("Probe").width(ColumnWidth::Cells(18)), Column::new("@id").width(ColumnWidth::Cells(14)),
+            Column::new("Stake").width(ColumnWidth::Cells(6)), Column::new("Status").width(ColumnWidth::Cells(10)), Column::new("Summary"),
+        ]).striped(true).grow(1.0);
+        let probe_table_box = View::new(app).border(BorderStyle::Rounded).border_color(t.accent).highlight_focus().bg(t.mantle)
+            .title(" LivingLedger & Compiled Rust Probes ").title_color(t.subtext0).grow(1.2).child(&probe_table);
+        let feed_scroll = ScrollBox::new(app).sticky(true).scroll_acceleration(MacOsScroll::default()).grow(1.0);
+        let feed_box = View::new(app).border(BorderStyle::Rounded).border_color(t.surface0).highlight_focus().bg(t.mantle)
+            .title(" Executor Feed ").title_color(t.subtext0).padding_x(1).grow(1.0).child(&feed_scroll);
+        let probes_page = View::new(app).gap(1).padding_x(1).grow(1.0).visible(false).child(&probe_kpi_row).child(&probe_table_box).child(&feed_box);
+
+        let (clone_view, settings_view) = (CloneView::new(app, t), SettingsView::new(app, t));
+        let body = View::new(app).grow(1.0).child(&chat_page).child(&probes_page).child(&clone_view.root).child(&settings_view.root);
+        let (footer_left, footer_right) = (Text::new(app, "").fg(t.subtext0), Text::new(app, "").fg(t.subtext0));
+        let footer = View::new(app).row().bg(t.mantle).padding_x(1).height(1)
+            .justify(Justify::SpaceBetween).align_items(Align::Center).child(&footer_left).child(&footer_right);
+
+        let modals = ModalsLayer::new(app, t);
+        let root = app.root();
+        root.bg(t.base).add(&header).add(&tab_row).add(&body).add(&footer);
+        modals.attach_to(&root);
+
+        Self {
+            app: app.clone(), header_left, header_right, tabs, esc_chip,
+            chat_page, chat_scroll, rendered_chat: Cell::new(0), q_box, q_title, q_guess, q_select,
+            ans_box, ans_input, note_box, note_input, whisper,
+            probes_page, probe_kpis: [pk0, pk1, pk2, pk3], probe_table, probe_table_box, feed_scroll, feed_box, rendered_feed: Cell::new(0),
+            clone_view, settings_view, footer_left, footer_right, modals,
         }
-        msgs.push(Line::from(""));
-    }
-    frame.render_widget(Paragraph::new(msgs).wrap(Wrap { trim: false }).style(t.base_bg()), chunks[0]);
-
-    if let Some(q) = &s.pending_question {
-        let rule = "─".repeat(col.width.saturating_sub(2) as usize);
-        let mut qlines = vec![
-            Line::from(Span::styled(rule, Style::default().fg(t.surface0))),
-            Line::from(vec![Span::styled("▎ ", Style::default().fg(t.accent)), Span::styled(&q.question, Style::default().fg(t.text).add_modifier(Modifier::BOLD))]),
-        ];
-        if let Some(pred) = &q.clone_prediction {
-            qlines.push(Line::from(Span::styled(format!("  Clone guess (unconfirmed): {}", pred.lines().next().unwrap_or("")), Style::default().fg(t.overlay0))));
-        }
-        for (i, opt) in q.options.iter().enumerate() {
-            let sel = i == s.option_cursor;
-            let st = if sel { t.row_selected() } else { Style::default().fg(t.subtext1) };
-            qlines.push(Line::from(Span::styled(format!("  {} [{}] {opt} ", if sel { "▸" } else { " " }, i + 1), st)));
-        }
-        let custom_sel = s.option_cursor >= q.options.len();
-        qlines.push(Line::from(Span::styled(format!("  {} Custom answer (type below) ", if custom_sel { "▸" } else { " " }), if custom_sel { t.row_selected() } else { Style::default().fg(t.overlay0) })));
-        frame.render_widget(Paragraph::new(qlines).wrap(Wrap { trim: false }).style(t.base_bg()), chunks[1]);
     }
 
-    let ans_focus = s.chat_focus == ChatFocus::Answer;
-    let ans_title = if ans_focus { " › Answer (typing · Esc: nav) " } else { " Answer (i: type) " };
-    let ans_body = if ans_focus { format!("{}_", s.input) } else { s.input.clone() };
-    frame.render_widget(Paragraph::new(ans_body).style(t.mantle_bg())
-        .block(Block::default().title(ans_title).borders(Borders::ALL).padding(Padding::horizontal(1)).border_style(t.border(ans_focus))), chunks[2]);
-
-    let note_focus = s.chat_focus == ChatFocus::Note;
-    let note_ph = s.pending_question.as_ref().map(|q| q.note_prompt.as_str()).unwrap_or("Why does this feel better for you? (optional <think>)");
-    let note_title = format!(" Reasoning Note [Tab] · {} ", clip_text(note_ph, col.width.saturating_sub(30) as usize));
-    let note_body = if s.note_input.is_empty() && !note_focus { note_ph.to_string() } else if note_focus { format!("{}_", s.note_input) } else { s.note_input.clone() };
-    let note_style = if s.note_input.is_empty() && !note_focus { Style::default().fg(t.overlay0).bg(t.mantle) } else { t.mantle_bg() };
-    frame.render_widget(Paragraph::new(note_body).style(note_style)
-        .block(Block::default().title(note_title).borders(Borders::ALL).padding(Padding::horizontal(1)).border_style(t.border(note_focus))), chunks[3]);
-
-    let whisper = Line::from(vec![Span::styled("● ", Style::default().fg(t.green)), Span::styled(&s.status_whisper, Style::default().fg(t.subtext0))]);
-    frame.render_widget(Paragraph::new(whisper).style(t.base_bg()), chunks[4]);
-}
-
-/// A2 · Probes & Parallel Worktrees (KPI row + LivingLedger table + Executor feed).
-fn render_probes_view(frame: &mut Frame<'_>, area: Rect, s: &AppState, t: &Theme) {
-    let chunks = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Percentage(52), Constraint::Min(6)]).split(area);
-    let kpis = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Ratio(1, 4); 4]).split(chunks[0]);
-    let pass = s.ledger.requirements.iter().filter(|r| r.status == RequirementStatus::Pass).count();
-    let total = s.ledger.requirements.len();
-    for (i, (k, v, col)) in [
-        ("Probes Passed", format!("{pass} / {total}"), t.green),
-        ("Compiled Probes", format!("{} active", s.probes.len().max(total)), t.blue),
-        ("Circuit Breaker", format!("{} consecutive", s.settings.circuit_breaker_threshold), t.accent),
-        ("Resource Meter", compact_meter(&s.meter_line), t.text),
-    ].into_iter().enumerate() {
-        frame.render_widget(Paragraph::new(Line::from(Span::styled(format!(" {v}"), Style::default().fg(col).add_modifier(Modifier::BOLD))))
-            .style(t.base_bg()).block(Block::default().title(format!(" {k} ")).borders(Borders::ALL).border_style(t.border(false))), kpis[i]);
-    }
-
-    let sum_w = (chunks[1].width as usize).saturating_sub(56).max(16);
-    let mut rows = vec![Line::from(Span::styled(format!(" {:<18} {:<14} {:<6} {:<10} {}", "Probe", "@id", "Stake", "Status", "Summary"), Style::default().fg(t.subtext0)))];
-    if s.ledger.requirements.is_empty() {
-        rows.push(Line::from(Span::styled("  (No probes compiled yet — keep chatting in 1 Chat)", Style::default().fg(t.overlay0))));
-    }
-    for (idx, r) in s.ledger.requirements.iter().enumerate() {
-        let sel = idx == s.probe_cursor && !s.probes_focus_feed;
-        let st_col = match r.status { RequirementStatus::Pass => t.green, RequirementStatus::Fail | RequirementStatus::Escalated => t.red, RequirementStatus::Appeal => t.yellow, RequirementStatus::Pending => t.subtext0 };
-        let base_st = if sel { t.row_selected() } else { Style::default().fg(t.text) };
-        rows.push(Line::from(vec![
-            Span::styled(format!(" {:<18} {:<14} {:<6} ", clip_text(r.probe_name.as_deref().unwrap_or("-"), 18), clip_text(&r.id, 14), format!("{}/10", r.stake)), base_st),
-            Span::styled(format!("{:<10} ", r.status.badge()), Style::default().fg(st_col).add_modifier(Modifier::BOLD)),
-            Span::styled(clip_text(&r.summary, sum_w), base_st),
-        ]));
-    }
-    frame.render_widget(Paragraph::new(rows).style(t.base_bg())
-        .block(Block::default().title(" LivingLedger & Compiled Rust Probes ").borders(Borders::ALL).border_style(t.border(!s.probes_focus_feed))), chunks[1]);
-
-    let max_ev = chunks[2].height.saturating_sub(2) as usize;
-    let start = s.executor_feed.len().saturating_sub(max_ev);
-    let evs: Vec<Line<'_>> = s.executor_feed[start..].iter().map(|e| Line::from(Span::styled(format!(" {e}"), Style::default().fg(t.subtext1)))).collect();
-    frame.render_widget(Paragraph::new(evs).wrap(Wrap { trim: false }).style(t.base_bg())
-        .block(Block::default().title(" Executor Feed ").borders(Borders::ALL).border_style(t.border(s.probes_focus_feed))), chunks[2]);
-}
-
-/// Signature Catppuccin Mocha bottom keyboard shortcut keycap bar (zero F-keys, zero Ctrl shortcuts).
-fn render_keycap_footer(frame: &mut Frame<'_>, area: Rect, s: &AppState, t: &Theme) {
-    if s.quit_armed {
-        frame.render_widget(Paragraph::new(Line::from(vec![Span::raw(" "), Span::styled(" q ", t.pill_red()), Span::styled(" Press q again to quit · any other key cancels", Style::default().fg(t.red))])).style(t.mantle_bg()), area);
-        return;
-    }
-    let left: &[(&str, &str)] = if s.pending_permission.is_some() {
-        &[("y", "Once"), ("c", "Conv"), ("p", "Project"), ("n/Esc", "Deny")]
-    } else if s.palette_open {
-        &[("↑/↓", "Move"), ("Enter", "Run"), ("Esc", "Close")]
-    } else if s.sessions.open {
-        if s.sessions.filtering { &[("Type", "Filter"), ("Enter", "Apply"), ("Esc", "Clear")] }
-        else { &[("↑/↓", "Move"), ("Enter", "Open"), ("n", "New"), ("/", "Filter"), ("Esc", "Close")] }
-    } else if s.pending_escalation.is_some() && !s.esc_deferred {
-        &[("Tab", "Field"), ("Enter", "Submit"), ("Esc", "Defer")]
-    } else {
+    pub fn sync(&self, s: &AppState) {
+        let t = &s.theme;
+        self.sync_header(s, t);
+        self.tabs.select(s.view as usize);
+        self.esc_chip.visible(s.pending_escalation.is_some() && s.esc_deferred);
+        self.chat_page.visible(s.view == ActiveView::Chat);
+        self.probes_page.visible(s.view == ActiveView::Probes);
+        self.clone_view.root.visible(s.view == ActiveView::Clone);
+        self.settings_view.root.visible(s.view == ActiveView::Settings);
         match s.view {
-            ActiveView::Chat if s.chat_focus != ChatFocus::Nav => &[("↑/↓", "Option"), ("Tab", "Note"), ("Enter", "Send"), ("Esc", "Nav")],
-            ActiveView::Chat => &[("i", "Type"), ("s", "Sessions"), ("/", "Palette")],
-            ActiveView::Probes => &[("Tab", "Pane"), ("j/k", "Select"), ("s", "Sessions"), ("/", "Palette")],
-            ActiveView::Clone => &[("p", "Pause"), ("f", "Feather"), ("b", "Balanced"), ("s", "Sessions")],
-            ActiveView::Settings => &[("j/k", "Section"), ("Enter", "Edit/Toggle"), ("s", "Sessions")],
+            ActiveView::Chat => self.sync_chat(s, t),
+            ActiveView::Probes => self.sync_probes(s, t),
+            ActiveView::Clone => self.clone_view.sync(s, t),
+            ActiveView::Settings => self.settings_view.sync(s, t),
         }
-    };
-    let right: &[(&str, &str)] = &[("1-4", "Views"), ("?", "Help"), ("q×2", "Quit")];
-    let fmt = |items: &[(&str, &str)]| -> Vec<Span<'_>> {
-        let mut out = Vec::new();
-        for (k, l) in items { out.push(Span::styled(format!(" {k} "), t.keycap())); out.push(Span::styled(format!(" {l}  "), t.key_label())); }
-        out
-    };
-    let (ls, rs) = (fmt(left), fmt(right));
-    let lw: usize = ls.iter().map(|sp| sp.content.chars().count()).sum();
-    let rw: usize = rs.iter().map(|sp| sp.content.chars().count()).sum();
-    let gap = (area.width as usize).saturating_sub(lw + rw + 2);
-    let mut all = vec![Span::raw(" ")];
-    all.extend(ls); all.push(Span::raw(" ".repeat(gap))); all.extend(rs);
-    frame.render_widget(Paragraph::new(Line::from(all)).style(t.mantle_bg()), area);
+        self.sync_footer(s, t);
+        self.modals.sync(s, t);
+    }
+
+    fn sync_header(&self, s: &AppState, t: &Theme) {
+        let pass = s.ledger.requirements.iter().filter(|r| r.status == RequirementStatus::Pass).count();
+        let total = s.ledger.requirements.len();
+        let (st_lbl, st_fg) = if s.pending_escalation.is_some() { (" ESCALATION ", t.red) }
+            else if s.active_error.is_some() { (" ERROR ", t.red) }
+            else if s.busy { (" WORKING ", t.yellow) } else { (" READY ", t.green) };
+        let clone_chip = s.clone_metrics.ema_loss.map(|l| format!(" Clone {l:.2} ")).unwrap_or_else(|| format!(" Clone {} ", s.clone_metrics.preset));
+        self.header_left.set_text(vec![
+            " MOCHI ".fg(t.crust).bg(t.accent).bold(), " ".into(),
+            st_lbl.fg(st_fg).bg(t.surface0).bold(), "  ".into(),
+            format!("{} · {}", s.project_label, s.conv_label).fg(t.subtext0),
+        ]);
+        let p_fg = if pass == total && total > 0 { t.green } else { t.blue };
+        self.header_right.set_text(vec![format!(" Probes {pass}/{total} ").fg(p_fg).bg(t.surface0).bold(), " ".into(), clone_chip.fg(t.blue).bg(t.surface0).bold()]);
+    }
+
+    fn sync_chat(&self, s: &AppState, t: &Theme) {
+        let pq_text = s.pending_question.as_ref().map(|q| q.question.as_str());
+        let mut target_len = s.chat_history.len();
+        if let (Some(pq), Some(last)) = (pq_text, s.chat_history.last())
+            && (last.strip_prefix("Orch: ") == Some(pq) || last.strip_prefix("Orchestrator: ") == Some(pq))
+        { target_len = target_len.saturating_sub(1); }
+
+        if target_len < self.rendered_chat.get() { self.chat_scroll.clear(); self.rendered_chat.set(0); }
+        for line in &s.chat_history[self.rendered_chat.get()..target_len] { self.push_chat_message(line, t); }
+        self.rendered_chat.set(target_len);
+
+        if let Some(q) = &s.pending_question {
+            self.q_box.visible(true);
+            self.q_title.set_text(vec!["▎ ".fg(t.accent), q.question.clone().fg(t.text).bold()]);
+            if let Some(pred) = &q.clone_prediction { self.q_guess.set_text(format!("  Clone guess (unconfirmed): {}", pred.lines().next().unwrap_or(""))).visible(true); }
+            else { self.q_guess.visible(false); }
+            let mut opts: Vec<String> = q.options.iter().enumerate().map(|(i, o)| format!("[{}] {o}", i + 1)).collect();
+            opts.push("Custom answer (type below)".into());
+            let h = opts.len().clamp(1, 6) as u32;
+            self.q_select.height(h).options(opts.clone()).select(s.option_cursor.min(opts.len().saturating_sub(1)));
+        } else { self.q_box.visible(false); }
+
+        let (ans_f, note_f) = (s.chat_focus == ChatFocus::Answer, s.chat_focus == ChatFocus::Note);
+        self.ans_box.title(if ans_f { " › Answer (typing · Esc: nav) " } else { " Answer (i: type) " }).border_color(if ans_f { t.accent } else { t.surface0 });
+        if self.ans_input.text() != s.input { self.ans_input.set_text(&s.input); }
+        let note_ph = s.pending_question.as_ref().map(|q| q.note_prompt.as_str()).unwrap_or("Why does this feel better for you? (optional <think>)");
+        self.note_box.title(format!(" Reasoning Note [Tab] · {note_ph} ")).border_color(if note_f { t.accent } else { t.surface0 });
+        self.note_input.placeholder(note_ph);
+        if self.note_input.value() != s.note_input { self.note_input.set_value(&s.note_input); }
+        self.whisper.set_text(vec!["● ".fg(t.green), s.status_whisper.clone().fg(t.subtext0)]);
+    }
+
+    fn push_chat_message(&self, line: &str, t: &Theme) {
+        if let Some(rest) = line.strip_prefix("User: ") {
+            let mut sp: Vec<Span<'static>> = vec!["▎ ".fg(t.blue), "You  ".fg(t.blue).bold()];
+            if let Some((ans, note)) = rest.split_once(" [Note: ") { sp.push(ans.to_string().fg(t.text)); sp.push(format!("  [Note: {note}").fg(t.overlay0)); }
+            else { sp.push(rest.to_string().fg(t.text)); }
+            self.chat_scroll.add(&Text::new(&self.app, sp).wrap(WrapMode::Word).selectable(true));
+        } else if let Some(rest) = line.strip_prefix("Orch: ").or_else(|| line.strip_prefix("Orchestrator: ")) {
+            let card = View::new(&self.app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).padding_x(1)
+                .child(&Text::new(&self.app, "Mochi").fg(t.accent).bold())
+                .child(&Markdown::new(&self.app).colors(t.markdown_colors()).set_markdown(rest));
+            self.chat_scroll.add(&card);
+        } else {
+            self.chat_scroll.add(&Text::new(&self.app, format!("  {line}")).fg(t.subtext0).wrap(WrapMode::Word));
+        }
+    }
+
+    fn sync_probes(&self, s: &AppState, t: &Theme) {
+        let pass = s.ledger.requirements.iter().filter(|r| r.status == RequirementStatus::Pass).count();
+        let total = s.ledger.requirements.len();
+        self.probe_kpis[0].set_text(format!("{pass} / {total}").fg(t.green).bold());
+        self.probe_kpis[1].set_text(format!("{} active", s.probes.len().max(total)).fg(t.blue).bold());
+        self.probe_kpis[2].set_text(format!("{} consecutive", s.settings.circuit_breaker_threshold).fg(t.accent).bold());
+        self.probe_kpis[3].set_text(compact_meter(&s.meter_line).fg(t.text).bold());
+        self.probe_table_box.border_color(if !s.probes_focus_feed { t.accent } else { t.surface0 });
+        self.feed_box.border_color(if s.probes_focus_feed { t.accent } else { t.surface0 });
+        if s.ledger.requirements.is_empty() {
+            self.probe_table.set_rows([["-", "-", "-", "IDLE", "No probes compiled yet — keep chatting in 1 Chat"]]).select(None);
+        } else {
+            let rows: Vec<[String; 5]> = s.ledger.requirements.iter().map(|r| [
+                r.probe_name.clone().unwrap_or_else(|| "-".into()), r.id.clone(), format!("{}/10", r.stake), r.status.badge().into(), r.summary.clone(),
+            ]).collect();
+            self.probe_table.set_rows(rows.clone()).select(Some(s.probe_cursor.min(rows.len().saturating_sub(1))));
+        }
+        if s.executor_feed.len() < self.rendered_feed.get() { self.feed_scroll.clear(); self.rendered_feed.set(0); }
+        for ev in &s.executor_feed[self.rendered_feed.get()..] { self.feed_scroll.add(&Text::new(&self.app, ev.as_str()).fg(t.subtext1).wrap(WrapMode::Word)); }
+        self.rendered_feed.set(s.executor_feed.len());
+    }
+
+    fn sync_footer(&self, s: &AppState, t: &Theme) {
+        if s.quit_armed {
+            self.footer_left.set_text(vec![" q ".fg(t.red).bg(t.surface0).bold(), " Press q again to quit · any other key cancels".fg(t.red)]);
+            self.footer_right.set_text("");
+            return;
+        }
+        let left: &[(&str, &str)] = if s.pending_permission.is_some() { &[("y", "Once"), ("c", "Conv"), ("p", "Project"), ("n/Esc", "Deny")] }
+            else if s.palette_open { &[("↑/↓", "Move"), ("Enter", "Run"), ("Esc", "Close")] }
+            else if s.sessions.open { if s.sessions.filtering { &[("Type", "Filter"), ("Enter", "Apply"), ("Esc", "Clear")] } else { &[("↑/↓", "Move"), ("Enter", "Open"), ("n", "New"), ("/", "Filter"), ("Esc", "Close")] } }
+            else if s.pending_escalation.is_some() && !s.esc_deferred { &[("Tab", "Field"), ("Enter", "Submit"), ("Esc", "Defer")] }
+            else { match s.view {
+                ActiveView::Chat if s.chat_focus != ChatFocus::Nav => &[("↑/↓", "Option"), ("Tab", "Note"), ("Enter", "Send"), ("Esc", "Nav")],
+                ActiveView::Chat => &[("i", "Type"), ("s", "Sessions"), ("/", "Palette")],
+                ActiveView::Probes => &[("Tab", "Pane"), ("j/k", "Select"), ("s", "Sessions"), ("/", "Palette")],
+                ActiveView::Clone => &[("p", "Pause"), ("f", "Feather"), ("b", "Balanced"), ("s", "Sessions")],
+                ActiveView::Settings => &[("j/k", "Section"), ("Enter", "Edit/Toggle"), ("s", "Sessions")],
+            }};
+        self.footer_left.set_text(t.keycap_spans(left));
+        self.footer_right.set_text(t.keycap_spans(&[("1-4", "Views"), ("?", "Help"), ("q×2", "Quit")]));
+    }
 }
 
 fn compact_meter(raw: &str) -> String {
@@ -226,10 +243,4 @@ fn compact_meter(raw: &str) -> String {
     let turn = trimmed.split('|').next().unwrap_or("Turn 0").trim();
     let pct = trimmed.split('(').nth(1).and_then(|s| s.split(')').next()).unwrap_or("0%");
     format!("{turn} · {pct} ctx")
-}
-
-fn clip_text(s: &str, max: usize) -> String {
-    let count = s.chars().count();
-    if count <= max || max < 2 { return s.chars().take(max).collect(); }
-    format!("{}…", s.chars().take(max - 1).collect::<String>())
 }

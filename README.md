@@ -51,7 +51,9 @@ curl -fsSL https://raw.githubusercontent.com/53gf4u1t/mochi/main/install.sh | sh
 Or with Rust 1.99+ and [`uv`](https://docs.astral.sh/uv/) already installed:
 
 ```bash
-cargo install --git https://github.com/53gf4u1t/mochi && mochi setup
+git clone https://github.com/53gf4u1t/mochi && cd mochi
+./scripts/setup-opentui.sh   # builds lean video-free libopentui.a (or fetches prebuilt)
+cargo install --path . && mochi setup
 ```
 
 `mochi setup` (and the TUI wizard, which auto-opens whenever mandatory config, host tools, Clone `.venv`, or RAG embedding weights are missing) handles everything in one place—saving `config.json` (`0600`), materializing the embedded Clone scripts into `<app_data>/resources/clone/` (`uv sync`), and installing the hardware-matched multimodal embedder (`Qwen3-VL-Embedding-2B` on GPU or `nomic-embed-vision-v1.5` + `nomic-embed-text-v1.5` on CPU) into `<app_data>/resources/models/`. Supports **OpenCode Console** and **OpenRouter** with configurable provider priority, per-provider enable/disable, and automatic fallback (`opencode -> openrouter` by default).
@@ -131,7 +133,7 @@ mochi uninstall --all --yes
 
 Items planned for later (contributions welcome):
 
-- [x] **Polish TUI:** Catppuccin Mocha hybrid TUI (`1 Chat` Zen Stream, `2 Probes` LivingLedger & Worktrees, `3 Clone` Braille QLoRA Loss Lab, `4 Settings` & inline `PERSONA.md`, `s` Projects & Conversations switcher with Active/Idle state, floating `/` Command Palette, styled Error Card, Judge Escalation modal, customizable `theme.json`, zero F-keys / zero `Ctrl+` shortcuts, safe `q×2` quit, exit receipt with resume command, and signature bottom keycap bar).
+- [x] **Polish TUI (OpenTUI):** Catppuccin Mocha hybrid TUI powered by OpenTUI's native Zig/Yoga renderer (`1 Chat` Zen Stream with built-in Markdown, sticky ScrollBox & multi-line Textarea composer, `2 Probes` LivingLedger Table & Executor Feed, `3 Clone` Braille QLoRA Loss Lab, `4 Settings` with Select rail, Extensions Table & inline `PERSONA.md` editor, `s` Sessions switcher, floating `/` Command Palette, styled Error Card, Judge Escalation modal, customizable `theme.json`, zero F-keys, safe `q×2` quit, and exit receipt).
 - [ ] **Additional TUI Themes:** Add more built-in color theme presets (e.g., Catppuccin Latte/Macchiato, Tokyo Night, Gruvbox, Rose Pine, Nord) on top of the customizable theme engine (Catppuccin Mocha default).
 - [ ] **Prebuilt Releases & `mochi update`:** Add GitHub Actions release builds (macOS arm64/x86_64, Linux) so `install.sh` can fetch prebuilt binaries instead of compiling from source, and implement version checking + self-updating in `mochi update`.
 - [x] **Polish Setup Wizard:** Interactive 5-step timeline wizard (`mochi setup` & `/` Command Palette) with banner, live searchable OpenRouter model picker, Clone fine-tuning preset selector, Decider mode toggle (`Decision API` / `LLM`), and animated runtime verification.

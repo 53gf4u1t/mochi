@@ -1,200 +1,205 @@
 use crate::archive::spawn_periodic_archive_sweeper;
 use crate::banner::{ExitReceipt, print_exit_receipt};
 use crate::bench_metrics::{CountingLlmClient, TokenUsageTotals};
-use crate::bg_worker::{BgMsg, RagRecord, SharedRag, index_rag_realtime, resolve_user_escalation, spawn_continuous_specifier_worker};
-use crate::clone::{CloneBackend, OptiqCloneClient};
+use crate::bg_worker::{BgMsg, SharedRag, spawn_continuous_specifier_worker};
 use crate::clone_trainer::spawn_continuous_clone_trainer;
 use crate::config::{MochiConfig, UserSettings};
 use crate::llm::LlmClient;
 use crate::provider_chain::ProviderChainClient;
-use crate::orchestrator::Orchestrator;
-use crate::sandbox::{PermissionApprover, PermissionDecision, PermissionRequest};
+use crate::sandbox::{PermissionApprover, PermissionDecision};
 use crate::session::SessionStore;
-use crate::session_cli::handle_tui_chat_action;
-use crate::setup::bootstrap_resources;
 use crate::setup_wizard::fetch_provider_catalog;
-use crate::tui_modals::PendingPermissionView;
-use crate::tui_state::{AppState, UiCommand, UiUpdate};
-pub use crate::tui_views::render_ui;
+use crate::tui_runtime::{TuiPermissionApprover, spawn_ui_command};
+use crate::tui_state::{ActiveView, AppState, ChatFocus, UiCommand, UiUpdate};
+pub use crate::tui_views::MochiUi;
 use anyhow::Result;
-use async_trait::async_trait;
-use crossterm::event::{self, Event, KeyEventKind};
-use crossterm::execute;
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
-use std::io::{self, Stdout};
+use opentui::prelude::*;
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-struct TuiPermissionApprover {
-    ui_tx: mpsc::UnboundedSender<UiUpdate>,
-    prompt_tx: mpsc::UnboundedSender<oneshot::Sender<PermissionDecision>>,
-    store: Option<SessionStore>, project_id: Option<String>, conversation_id: Option<String>,
-}
-#[async_trait]
-impl PermissionApprover for TuiPermissionApprover {
-    async fn approve(&self, req: &PermissionRequest) -> PermissionDecision {
-        let (tx, rx) = oneshot::channel();
-        let _ = self.ui_tx.send(UiUpdate::PermissionNeeded(PendingPermissionView {
-            paths: req.outside_paths.clone(), command: req.command.clone(), reason: req.reason.clone(),
-        }));
-        if self.prompt_tx.send(tx).is_err() { return PermissionDecision::Deny; }
-        let dec = rx.await.unwrap_or(PermissionDecision::Deny);
-        if let Some(store) = &self.store && let Some(pid) = &self.project_id {
-            match dec {
-                PermissionDecision::AllowForProject => { for p in &req.outside_paths { let _ = store.add_project_allowed_path(pid, p.clone()); } }
-                PermissionDecision::AllowForConversation => if let Some(cid) = &self.conversation_id { for p in &req.outside_paths { let _ = store.add_conversation_allowed_path(pid, cid, p.clone()); } },
-                _ => {}
-            }
+/// Mounts the full Mochi OpenTUI interface onto `app` (used by both live `run_tui` and headless `TestApp`).
+pub fn mount_mochi_ui(
+    app: &App,
+    state: Rc<RefCell<AppState>>,
+    on_cmd: Rc<RefCell<dyn FnMut(UiCommand)>>,
+) -> Rc<MochiUi> {
+    let ui = Rc::new(MochiUi::build(app, &state.borrow().theme));
+    ui.sync(&state.borrow());
+
+    ui.tabs.on_change({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, idx, _| { let mut s = st.borrow_mut(); s.view = ActiveView::ALL[idx.min(3)]; ui2.sync(&s); }
+    });
+    ui.ans_input.on_change({
+        let st = Rc::clone(&state);
+        move |_cx, txt| { st.borrow_mut().input = txt.to_string(); }
+    });
+    ui.ans_input.on_submit({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |_cx, txt| {
+            let cmd = { let mut s = st.borrow_mut(); s.input = txt.to_string(); s.submit_chat_input() };
+            ui2.sync(&st.borrow());
+            if let Some(c) = cmd { (cb.borrow_mut())(c); }
         }
-        dec
+    });
+    ui.note_input.on_change({
+        let st = Rc::clone(&state);
+        move |_cx, txt| { st.borrow_mut().note_input = txt.to_string(); }
+    });
+    ui.note_input.on_submit({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |_cx, txt| {
+            let cmd = { let mut s = st.borrow_mut(); s.note_input = txt.to_string(); s.submit_chat_input() };
+            ui2.sync(&st.borrow());
+            if let Some(c) = cmd { (cb.borrow_mut())(c); }
+        }
+    });
+    ui.settings_view.rail.on_change({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, idx, _| { let mut s = st.borrow_mut(); s.settings_section = idx.min(7); ui2.sync(&s); }
+    });
+    ui.settings_view.persona_editor.on_change({
+        let st = Rc::clone(&state);
+        move |_cx, txt| { st.borrow_mut().persona_text = txt.to_string(); }
+    });
+
+    app.on_key_capture({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |cx, key| {
+            let (in_chat_ed, in_persona_ed, slash_empty, q_arrow) = {
+                let s = st.borrow();
+                let clean = !s.has_blocking_modal() && !s.quit_armed;
+                (
+                    clean && s.view == ActiveView::Chat && s.chat_focus != ChatFocus::Nav,
+                    clean && s.view == ActiveView::Settings && s.editing_persona,
+                    key.code == KeyCode::Char('/') && s.chat_focus == ChatFocus::Answer && s.input.is_empty(),
+                    matches!(key.code, KeyCode::Up | KeyCode::Down) && s.pending_question.is_some(),
+                )
+            };
+            if in_chat_ed && !key.matches("ctrl+c") && !matches!(key.code, KeyCode::Escape | KeyCode::Tab) && !slash_empty && !q_arrow { return; }
+            if in_persona_ed && !key.matches("ctrl+c") && key.code != KeyCode::Escape { return; }
+
+            let cmd = st.borrow_mut().handle_key(key.code, key.modifiers);
+            let s = st.borrow();
+            if s.should_quit { cx.quit(); return; }
+            sync_focus(&ui2, &s);
+            ui2.sync(&s);
+            drop(s);
+            if let Some(c) = cmd { (cb.borrow_mut())(c); }
+            cx.stop_propagation();
+        }
+    });
+    sync_focus(&ui, &state.borrow());
+    ui
+}
+
+fn sync_focus(ui: &MochiUi, s: &AppState) {
+    if s.has_blocking_modal() { return; }
+    if s.view == ActiveView::Chat {
+        match s.chat_focus {
+            ChatFocus::Answer => { ui.ans_input.focus(); }
+            ChatFocus::Note => { ui.note_input.focus(); }
+            ChatFocus::Nav => { ui.tabs.focus(); }
+        }
+    } else if s.view == ActiveView::Settings && s.editing_persona {
+        ui.settings_view.persona_editor.focus();
     }
 }
 
-pub async fn run_tui(mut config: MochiConfig, settings: UserSettings, config_path: PathBuf) -> Result<()> {
+pub async fn run_tui(config: MochiConfig, settings: UserSettings, config_path: PathBuf) -> Result<()> {
+    let rt = tokio::runtime::Handle::current();
+    tokio::task::block_in_place(move || run_tui_sync(config, settings, config_path, rt))
+}
+
+fn run_tui_sync(config: MochiConfig, settings: UserSettings, config_path: PathBuf, rt: tokio::runtime::Handle) -> Result<()> {
     let session_started = std::time::Instant::now();
     let session_usage = Arc::new(Mutex::new(TokenUsageTotals::default()));
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let mut state = AppState::from_config(&config, &settings, config_path.clone());
-    struct Guard(Terminal<CrosstermBackend<Stdout>>);
-    impl Drop for Guard { fn drop(&mut self) { let _ = disable_raw_mode(); let _ = execute!(self.0.backend_mut(), LeaveAlternateScreen); let _ = self.0.show_cursor(); } }
-    let mut guard = Guard(Terminal::new(CrosstermBackend::new(stdout))?);
+    let state = Rc::new(RefCell::new(AppState::from_config(&config, &settings, config_path.clone())));
+    let cur_cfg = Rc::new(RefCell::new(config.clone()));
+
+    let app = App::new(AppOptions::default().with_title("Mochi").with_theme(state.borrow().theme.to_opentui_theme()))
+        .map_err(|e| anyhow::anyhow!("OpenTUI init failed: {e}"))?;
+    let proxy = app.proxy();
+
+    let (perm_tx, mut perm_rx) = mpsc::unbounded_channel::<oneshot::Sender<PermissionDecision>>();
+    let pending_reply: Rc<RefCell<Option<oneshot::Sender<PermissionDecision>>>> = Rc::new(RefCell::new(None));
+    let shared_rag: SharedRag = Arc::new(Mutex::new(None));
+    let bg_spec_tx: Rc<RefCell<Option<mpsc::UnboundedSender<BgMsg>>>> = Rc::new(RefCell::new(None));
 
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiUpdate>();
-    let (perm_tx, mut perm_rx) = mpsc::unbounded_channel::<oneshot::Sender<PermissionDecision>>();
-    let mut pending_reply: Option<oneshot::Sender<PermissionDecision>> = None;
-    let shared_rag: SharedRag = Arc::new(Mutex::new(None));
-    let mut bg_spec_tx: Option<mpsc::UnboundedSender<BgMsg>> = None;
+    let proxy_ui = proxy.clone();
+    rt.spawn(async move { while let Some(u) = ui_rx.recv().await { if proxy_ui.send(u).is_err() { break; } } });
+
+    let _guard_enter = rt.enter();
     spawn_periodic_archive_sweeper(UserSettings::data_dir(), config.project_id.clone(), config.conversation_id.clone());
-    let (cat_tx, init_prov) = (ui_tx.clone(), settings.provider.clone());
-    tokio::spawn(async move { if let Ok(models) = fetch_provider_catalog(&init_prov).await { let _ = cat_tx.send(UiUpdate::SetupCatalogLoaded(models)); } });
+    let (cat_px, init_prov) = (proxy.clone(), settings.provider.clone());
+    rt.spawn(async move { if let Ok(models) = fetch_provider_catalog(&init_prov).await { let _ = cat_px.send(UiUpdate::SetupCatalogLoaded(models)); } });
 
     let (tune_tx, mut tune_rx) = mpsc::unbounded_channel();
     let _clone_trainer = spawn_continuous_clone_trainer(UserSettings::data_dir(), config.training_jsonl_path(), config.clone_model.clone(), settings.clone_tune.clone(), tune_tx);
+    let proxy_tune = proxy.clone();
+    rt.spawn(async move { while let Some(ev) = tune_rx.recv().await { if proxy_tune.send(UiUpdate::CloneTuneUpdate(ev)).is_err() { break; } } });
 
-    while !state.should_quit {
-        while let Ok(ev) = tune_rx.try_recv() { state.apply_update(UiUpdate::CloneTuneUpdate(ev)); }
-        state.clone_metrics.tick_smooth();
-        state.wizard.spinner_tick = state.wizard.spinner_tick.wrapping_add(1);
-        while let Ok(upd) = ui_rx.try_recv() {
-            if let UiUpdate::ConversationLoaded { config: ref new_cfg, .. } = upd { config = (**new_cfg).clone(); }
-            state.apply_update(upd);
-        }
-        if pending_reply.is_none() && let Ok(tx) = perm_rx.try_recv() { pending_reply = Some(tx); }
-        guard.0.draw(|f| render_ui(f, &state))?;
-        if event::poll(Duration::from_millis(60))? && let Event::Key(key) = event::read()? && key.kind == KeyEventKind::Press
-            && let Some(cmd) = state.handle_key(key.code, key.modifiers)
-        {
-            match cmd {
-                UiCommand::ReplyPermission(dec) => { if let Some(tx) = pending_reply.take() { let _ = tx.send(dec); } }
-                other => {
-                    if bg_spec_tx.is_none()
-                        && let Ok(s) = UserSettings::load_from(&config_path)
-                        && let Some(chain) = ProviderChainClient::from_settings(&s, None)
-                    {
-                        let (btx, brx) = mpsc::unbounded_channel();
-                        let llm: Arc<dyn LlmClient> = Arc::new(CountingLlmClient::with_shared(Arc::new(chain), Arc::clone(&session_usage)));
-                        let app: Arc<dyn PermissionApprover> = Arc::new(TuiPermissionApprover {
-                            ui_tx: ui_tx.clone(), prompt_tx: perm_tx.clone(),
-                            store: SessionStore::from_project_data_dir(&config.project_data_dir),
-                            project_id: config.project_id.clone(), conversation_id: config.conversation_id.clone(),
-                        });
-                        spawn_continuous_specifier_worker(brx, llm, s, app, ui_tx.clone());
-                        bg_spec_tx = Some(btx);
-                    }
-                    spawn_ui_command(other, config.clone(), config_path.clone(), ui_tx.clone(), Arc::clone(&shared_rag), bg_spec_tx.clone(), Arc::clone(&session_usage));
-                }
+    let on_cmd: Rc<RefCell<dyn FnMut(UiCommand)>> = Rc::new(RefCell::new({
+        let (cfg_rc, cp, ui_tx2, prx, ptx, srag, btx_rc, usage, rt2) = (
+            Rc::clone(&cur_cfg), config_path.clone(), ui_tx.clone(), proxy.clone(), perm_tx.clone(),
+            Arc::clone(&shared_rag), Rc::clone(&bg_spec_tx), Arc::clone(&session_usage), rt.clone(),
+        );
+        let preply = Rc::clone(&pending_reply);
+        move |cmd: UiCommand| {
+            if let UiCommand::ReplyPermission(dec) = cmd { if let Some(tx) = preply.borrow_mut().take() { let _ = tx.send(dec); } return; }
+            let cfg_now = cfg_rc.borrow().clone();
+            if btx_rc.borrow().is_none()
+                && let Ok(s) = UserSettings::load_from(&cp)
+                && let Some(chain) = ProviderChainClient::from_settings(&s, None)
+            {
+                let (btx, brx) = mpsc::unbounded_channel();
+                let llm: Arc<dyn LlmClient> = Arc::new(CountingLlmClient::with_shared(Arc::new(chain), Arc::clone(&usage)));
+                let approver: Arc<dyn PermissionApprover> = Arc::new(TuiPermissionApprover {
+                    proxy: prx.clone(), prompt_tx: ptx.clone(),
+                    store: SessionStore::from_project_data_dir(&cfg_now.project_data_dir),
+                    project_id: cfg_now.project_id.clone(), conversation_id: cfg_now.conversation_id.clone(),
+                });
+                let _e = rt2.enter();
+                spawn_continuous_specifier_worker(brx, llm, s, approver, ui_tx2.clone());
+                *btx_rc.borrow_mut() = Some(btx);
             }
+            spawn_ui_command(&rt2, cmd, cfg_now, cp.clone(), prx.clone(), Arc::clone(&srag), btx_rc.borrow().clone(), Arc::clone(&usage));
         }
-    }
-    drop(guard);
+    }));
+
+    let ui = mount_mochi_ui(&app, Rc::clone(&state), on_cmd);
+    app.on_message({
+        let (st, ui2, cfg_rc, preply) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&cur_cfg), Rc::clone(&pending_reply));
+        move |_cx, upd: &UiUpdate| {
+            if let UiUpdate::ConversationLoaded { config: new_cfg, .. } = upd { *cfg_rc.borrow_mut() = (**new_cfg).clone(); }
+            if preply.borrow().is_none() && let Ok(tx) = perm_rx.try_recv() { *preply.borrow_mut() = Some(tx); }
+            let mut s = st.borrow_mut();
+            s.apply_update(upd.clone());
+            s.clone_metrics.tick_smooth();
+            sync_focus(&ui2, &s);
+            ui2.sync(&s);
+        }
+    });
+    app.set_interval(Duration::from_millis(120), {
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx| {
+            let mut s = st.borrow_mut();
+            if s.wizard.bootstrapping { s.wizard.spinner_tick = s.wizard.spinner_tick.wrapping_add(1); ui2.sync(&s); }
+        }
+    });
+
+    app.run().map_err(|e| anyhow::anyhow!("OpenTUI error: {e}"))?;
     let usage = session_usage.lock().map(|u| u.clone()).unwrap_or_default();
-    let turns = state.chat_history.iter().filter(|l| l.starts_with("User:")).count();
+    let cfg_end = cur_cfg.borrow();
+    let turns = state.borrow().chat_history.iter().filter(|l| l.starts_with("User:")).count();
     print_exit_receipt(&ExitReceipt {
-        project_name: &config.project_name, conv_title: &config.conversation_title,
-        conv_id: config.conversation_id.as_deref(), elapsed: session_started.elapsed(),
-        turns, usage: &usage,
+        project_name: &cfg_end.project_name, conv_title: &cfg_end.conversation_title,
+        conv_id: cfg_end.conversation_id.as_deref(), elapsed: session_started.elapsed(), turns, usage: &usage,
     });
     Ok(())
-}
-
-fn spawn_ui_command(
-    cmd: UiCommand, config: MochiConfig, config_path: PathBuf,
-    tx: mpsc::UnboundedSender<UiUpdate>, shared_rag: SharedRag, bg_spec_tx: Option<mpsc::UnboundedSender<BgMsg>>,
-    session_usage: Arc<Mutex<TokenUsageTotals>>,
-) {
-    tokio::spawn(async move {
-        let settings = UserSettings::load_from(&config_path).unwrap_or_default();
-        if let UiCommand::RunSetupBootstrap = cmd {
-            let (data_dir, tx_c) = (UserSettings::data_dir(), tx.clone());
-            match tokio::task::spawn_blocking(move || bootstrap_resources(&config_path, &data_dir, &settings, false, &mut |m| { let _ = tx_c.send(UiUpdate::SetupProgress(m.into())); })).await {
-                Ok(Ok(r)) => { let _ = tx.send(UiUpdate::SetupFinished(r)); }
-                Ok(Err(e)) => { let _ = tx.send(UiUpdate::SetupProgress(format!("Bootstrap failed: {e}"))); }
-                Err(e) => { let _ = tx.send(UiUpdate::SetupProgress(format!("Bootstrap panicked: {e}"))); }
-            }
-            return;
-        }
-        if let UiCommand::ManageChat(act) = cmd {
-            match handle_tui_chat_action(act, &config, &settings) {
-                Ok(upd) => { let _ = tx.send(upd); }
-                Err(e) => { let _ = tx.send(UiUpdate::WorkerError(e.to_string())); }
-            }
-            return;
-        }
-        let Some(chain) = ProviderChainClient::from_settings(&settings, None) else {
-            let _ = tx.send(UiUpdate::WorkerError("No enabled provider API key set. Press / and pick Setup Wizard.".into())); return;
-        };
-        let config = config.with_settings(&settings);
-        let llm: Arc<dyn LlmClient> = Arc::new(CountingLlmClient::with_shared(Arc::new(chain), session_usage));
-        let clone_opt: Option<Arc<dyn CloneBackend>> = Some(Arc::new(OptiqCloneClient::new(config.clone_url.clone(), config.clone_model.clone(), config.clone_adapter.clone())));
-        let conv_id = config.conversation_id.clone().unwrap_or_else(|| "tui".into());
-        match cmd {
-            UiCommand::SendUserMessage { text } => {
-                // Form 2 (new user request / addition, including Turn #0): send directly to SpecifierOrchestrator,
-                // tell Orchestrator to only acknowledge, then let Orchestrator proactively ask follow-up questions.
-                let mut orch = Orchestrator::new(config.clone(), llm, clone_opt);
-                let is_first = orch.history().is_empty();
-                if let Some(btx) = bg_spec_tx {
-                    let msg = if is_first { format!("User Request (Turn #0):\n{text}") } else { format!("User Request Addition:\n{text}") };
-                    let _ = tx.send(UiUpdate::TurnForwarded(msg.clone()));
-                    let _ = btx.send(BgMsg::SpecifierTurn { config: config.clone(), turn_summary: msg });
-                }
-                match orch.acknowledge_user_request(&text).await {
-                    Ok(ack) => { let _ = tx.send(UiUpdate::ChatLine(format!("Orchestrator: {ack}"))); }
-                    Err(e) => { let _ = tx.send(UiUpdate::WorkerError(e.to_string())); return; }
-                }
-                match orch.draft_next_question().await {
-                    Ok(q) => { let _ = tx.send(UiUpdate::QuestionReady(q)); }
-                    Err(e) => { let _ = tx.send(UiUpdate::WorkerError(e.to_string())); }
-                }
-            }
-            UiCommand::AnswerPendingQuestion { question, answer } => {
-                let mut orch = Orchestrator::new(config.clone(), llm, clone_opt);
-                match orch.ingest_user_answer(&question, &answer, None, Some(&config.training_jsonl_path()), &config.project_name, &conv_id).await {
-                    Ok(ts) => {
-                        let (cfg_r, set_r, rag_r) = (config.clone(), settings.clone(), Arc::clone(&shared_rag));
-                        let rec = RagRecord { project: config.project_name.clone(), chat_id: conv_id.clone(), prompt: ts.question.clone(), verdict: ts.response.clone(), reasoning: ts.note.clone().unwrap_or_default(), source: "orchestrator_qa".into(), media_paths: ts.media_paths.clone() };
-                        tokio::task::spawn_blocking(move || { index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec); });
-                        let _ = tx.send(UiUpdate::TurnForwarded(ts.message_for_specifier.clone()));
-                        if let Some(btx) = bg_spec_tx { let _ = btx.send(BgMsg::SpecifierTurn { config: config.clone(), turn_summary: ts.message_for_specifier }); }
-                        match orch.draft_next_question().await {
-                            Ok(next_q) => { let _ = tx.send(UiUpdate::QuestionReady(next_q)); }
-                            Err(e) => { let _ = tx.send(UiUpdate::WorkerError(e.to_string())); }
-                        }
-                    }
-                    Err(e) => { let _ = tx.send(UiUpdate::WorkerError(e.to_string())); }
-                }
-            }
-            UiCommand::ResolveEscalation { escalation, resolution, reasoning } => {
-                let msg = resolve_user_escalation(&config, &settings, llm.as_ref(), &shared_rag, &conv_id, &escalation, &resolution, &reasoning, bg_spec_tx.as_ref()).await;
-                let _ = tx.send(UiUpdate::ChatLine(msg));
-            }
-            UiCommand::ManageChat(_) | UiCommand::ReplyPermission(_) | UiCommand::RunSetupBootstrap => {}
-        }
-    });
 }

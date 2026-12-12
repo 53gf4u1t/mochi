@@ -2,17 +2,14 @@ use crate::clone_trainer::CloneTunePreset;
 use crate::config::{DeciderKind, UserSettings, mask_api_key};
 pub use crate::models_cache::{ModelOption, builtin_model_catalog_for, fetch_provider_catalog};
 use crate::setup::{SetupReadiness, bootstrap_resources, check_readiness};
-use crate::setup_wizard_ui::render_standalone_wizard;
+use crate::setup_wizard_ui::WizardPanel;
+use crate::theme::Theme;
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use crossterm::execute;
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
-use std::io::{self, Stdout};
+use opentui::prelude::*;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
-use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WizardStep { ProviderKey = 0, Models = 1, CloneTune = 2, Install = 3, Summary = 4 }
@@ -61,7 +58,6 @@ impl SetupWizardState {
     }
 
     pub fn key_mask_for(&self, p: &str) -> &str { if p == "opencode" { &self.opencode_key_mask } else { &self.openrouter_key_mask } }
-
     pub fn is_provider_enabled(&self, p: &str) -> bool { !self.disabled_providers.iter().any(|d| d == p) }
 
     pub fn toggle_provider(&mut self) {
@@ -85,7 +81,6 @@ impl SetupWizardState {
         let _ = self.persist_settings();
         self.status_msg = format!("{} {}.", UserSettings::provider_label_for(&p), if self.is_provider_enabled(&p) { "enabled" } else { "disabled" });
     }
-
     pub fn filtered_models(&self) -> Vec<&ModelOption> {
         let q = self.model_search.trim().to_ascii_lowercase();
         if q.is_empty() { return self.catalog.iter().collect(); }
@@ -95,22 +90,14 @@ impl SetupWizardState {
             tokens.iter().all(|t| hay.contains(t))
         }).collect()
     }
-
-    pub fn current_role_model(&self) -> &str {
-        match self.role_idx { 0 => &self.orchestrator_model, 1 => &self.specifier_model, 2 => &self.executor_model, 3 => &self.decider_model, _ => &self.research_model }
-    }
-
-    fn set_current_role_model(&mut self, id: String) {
-        match self.role_idx { 0 => self.orchestrator_model = id, 1 => self.specifier_model = id, 2 => self.executor_model = id, 3 => self.decider_model = id, _ => self.research_model = id }
-    }
-
+    pub fn current_role_model(&self) -> &str { match self.role_idx { 0 => &self.orchestrator_model, 1 => &self.specifier_model, 2 => &self.executor_model, 3 => &self.decider_model, _ => &self.research_model } }
+    fn set_current_role_model(&mut self, id: String) { match self.role_idx { 0 => self.orchestrator_model = id, 1 => self.specifier_model = id, 2 => self.executor_model = id, 3 => self.decider_model = id, _ => self.research_model = id } }
     pub fn apply_live_catalog(&mut self, models: Vec<ModelOption>) {
         if models.is_empty() { return; }
         self.catalog = models; self.catalog_live = true;
         let len = self.filtered_models().len();
         self.model_cursor = if len == 0 { 0 } else { self.model_cursor.min(len - 1) };
     }
-
     pub fn persist_settings(&mut self) -> Result<UserSettings> {
         let mut s = UserSettings::load_from(&self.config_path).unwrap_or_default();
         s.provider = self.provider.clone(); s.provider_priority = self.provider_priority.clone(); s.disabled_providers = self.disabled_providers.clone();
@@ -126,21 +113,18 @@ impl SetupWizardState {
         Ok(s)
     }
 
-    pub fn push_log(&mut self, line: String) {
-        self.status_msg = line.clone(); self.bootstrap_log.push(line);
-        if self.bootstrap_log.len() > 8 { self.bootstrap_log.remove(0); }
-    }
+    pub fn push_log(&mut self, line: String) { self.status_msg = line.clone(); self.bootstrap_log.push(line); if self.bootstrap_log.len() > 8 { self.bootstrap_log.remove(0); } }
 }
 
 pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String>, code: KeyCode) -> WizardAction {
-    if w.bootstrapping { return if code == KeyCode::Esc { w.active = false; WizardAction::Close } else { WizardAction::None }; }
-    if code == KeyCode::Esc { w.active = false; return WizardAction::Close; }
+    if w.bootstrapping { return if code == KeyCode::Escape { w.active = false; WizardAction::Close } else { WizardAction::None }; }
+    if code == KeyCode::Escape { w.active = false; return WizardAction::Close; }
     if code == KeyCode::BackTab { w.step = w.step.prev(); return WizardAction::None; }
     match w.step {
         WizardStep::ProviderKey => match code {
             KeyCode::Tab | KeyCode::Left | KeyCode::Right if w.api_key_input.is_empty() => { w.toggle_provider(); return WizardAction::FetchCatalog; }
-            KeyCode::Up if w.api_key_input.is_empty() => { w.promote_selected_provider(); }
-            KeyCode::Down if w.api_key_input.is_empty() => { w.toggle_selected_provider_enabled(); }
+            KeyCode::Up if w.api_key_input.is_empty() => w.promote_selected_provider(),
+            KeyCode::Down if w.api_key_input.is_empty() => w.toggle_selected_provider_enabled(),
             KeyCode::Backspace => { w.api_key_input.pop(); }
             KeyCode::Char(c) => w.api_key_input.push(c),
             KeyCode::Enter => match w.persist_settings() {
@@ -154,18 +138,13 @@ pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String
         },
         WizardStep::Models => match code {
             KeyCode::Tab => { w.role_idx = (w.role_idx + 1) % 5; w.model_cursor = 0; }
-            KeyCode::Right if w.role_idx == 3 && w.model_search.is_empty() => {
-                w.decider_kind = if w.decider_kind == DeciderKind::Decision { DeciderKind::Llm } else { DeciderKind::Decision };
-                w.status_msg = format!("Decider mode: {:?}", w.decider_kind);
-            }
-            KeyCode::Up => { w.model_cursor = w.model_cursor.saturating_sub(1); }
+            KeyCode::Right if w.role_idx == 3 && w.model_search.is_empty() => { w.decider_kind = if w.decider_kind == DeciderKind::Decision { DeciderKind::Llm } else { DeciderKind::Decision }; w.status_msg = format!("Decider mode: {:?}", w.decider_kind); }
+            KeyCode::Up => w.model_cursor = w.model_cursor.saturating_sub(1),
             KeyCode::Down => { let len = w.filtered_models().len(); if len > 0 { w.model_cursor = (w.model_cursor + 1).min(len - 1); } }
             KeyCode::Backspace => { w.model_search.pop(); w.model_cursor = 0; }
             KeyCode::Char(c) => { w.model_search.push(c); w.model_cursor = 0; }
             KeyCode::Enter => {
-                if let Some(sel) = w.filtered_models().get(w.model_cursor).map(|m| m.id.clone()) {
-                    w.set_current_role_model(sel.clone()); w.status_msg = format!("Assigned {sel}");
-                }
+                if let Some(sel) = w.filtered_models().get(w.model_cursor).map(|m| m.id.clone()) { w.set_current_role_model(sel.clone()); w.status_msg = format!("Assigned {sel}"); }
                 if w.role_idx < 4 && !w.model_search.is_empty() { w.role_idx += 1; w.model_search.clear(); w.model_cursor = 0; }
                 else { let _ = w.persist_settings(); w.step = WizardStep::CloneTune; }
             }
@@ -177,10 +156,8 @@ pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String
             match code {
                 KeyCode::Up => w.clone_preset = presets[idx.saturating_sub(1)],
                 KeyCode::Down => w.clone_preset = presets[(idx + 1).min(presets.len() - 1)],
-                KeyCode::Char('1') => w.clone_preset = CloneTunePreset::Feather,
-                KeyCode::Char('2') => w.clone_preset = CloneTunePreset::Balanced,
-                KeyCode::Char('3') => w.clone_preset = CloneTunePreset::Fast,
-                KeyCode::Char('4') => w.clone_preset = CloneTunePreset::Custom,
+                KeyCode::Char('1') => w.clone_preset = CloneTunePreset::Feather, KeyCode::Char('2') => w.clone_preset = CloneTunePreset::Balanced,
+                KeyCode::Char('3') => w.clone_preset = CloneTunePreset::Fast, KeyCode::Char('4') => w.clone_preset = CloneTunePreset::Custom,
                 KeyCode::Enter => { let _ = w.persist_settings(); w.step = WizardStep::Install; }
                 _ => {}
             }
@@ -188,7 +165,7 @@ pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String
         WizardStep::Install => match code {
             KeyCode::Enter if w.readiness.is_complete() => w.step = WizardStep::Summary,
             KeyCode::Enter => { w.bootstrapping = true; w.push_log("Starting local runtime & RAG model bootstrap...".into()); return WizardAction::StartBootstrap; }
-            KeyCode::Char('s') | KeyCode::Char('S') => w.step = WizardStep::Summary,
+            KeyCode::Char('s' | 'S') => w.step = WizardStep::Summary,
             _ => {}
         },
         WizardStep::Summary if code == KeyCode::Enter => { w.active = false; return WizardAction::Close; }
@@ -200,49 +177,70 @@ pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String
 pub fn builtin_model_catalog() -> Vec<ModelOption> { builtin_model_catalog_for("openrouter") }
 pub async fn fetch_openrouter_catalog() -> Result<Vec<ModelOption>> { fetch_provider_catalog("openrouter").await }
 
-/// Runs the standalone full-screen interactive stepper setup wizard (`mochi setup`).
-pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool) -> Result<()> {
-    let settings = UserSettings::load_from(cfg_path).unwrap_or_default();
-    let mut state = SetupWizardState::from_settings(&settings, cfg_path.to_path_buf(), data_dir.to_path_buf(), true);
-    let mut chat_log = Vec::new();
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    struct Guard(Terminal<CrosstermBackend<Stdout>>);
-    impl Drop for Guard { fn drop(&mut self) { let _ = disable_raw_mode(); let _ = execute!(self.0.backend_mut(), LeaveAlternateScreen); let _ = self.0.show_cursor(); } }
-    let mut g = Guard(Terminal::new(CrosstermBackend::new(stdout))?);
+enum WizardEv { Catalog(Vec<ModelOption>), Log(String), Done(std::result::Result<SetupReadiness, String>) }
 
-    enum Ev { Catalog(Vec<ModelOption>), Log(String), Done(Result<SetupReadiness, String>) }
-    let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
-    let spawn_cat = |prov: String, tx_c: mpsc::UnboundedSender<Ev>| {
-        std::thread::spawn(move || { if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() && let Ok(list) = rt.block_on(fetch_provider_catalog(&prov)) { let _ = tx_c.send(Ev::Catalog(list)); } });
+/// Runs the standalone full-screen interactive OpenTUI setup wizard (`mochi setup`).
+pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool) -> Result<()> {
+    let theme = Theme::load_global();
+    let settings = UserSettings::load_from(cfg_path).unwrap_or_default();
+    let state = Rc::new(RefCell::new(SetupWizardState::from_settings(&settings, cfg_path.to_path_buf(), data_dir.to_path_buf(), true)));
+    let chat_log = Rc::new(RefCell::new(Vec::<String>::new()));
+
+    let app = App::new(AppOptions::default().with_title("Mochi Setup").with_theme(theme.to_opentui_theme()))
+        .map_err(|e| anyhow::anyhow!("OpenTUI init failed: {e}"))?;
+    let panel = Rc::new(WizardPanel::new(&app, &theme, true));
+    app.root().bg(theme.base).justify(Justify::Center).align_items(Align::Center).add(&panel.root);
+    panel.sync(&state.borrow(), &theme);
+
+    let spawn_cat = |prov: String, proxy: AppProxy| {
+        std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                && let Ok(list) = rt.block_on(fetch_provider_catalog(&prov))
+            { let _ = proxy.send(WizardEv::Catalog(list)); }
+        });
     };
-    spawn_cat(state.provider.clone(), tx.clone());
-    while state.active {
-        state.spinner_tick = state.spinner_tick.wrapping_add(1);
-        while let Ok(ev) = rx.try_recv() {
+    spawn_cat(state.borrow().provider.clone(), app.proxy());
+
+    app.on_message({
+        let (st, pnl, th) = (Rc::clone(&state), Rc::clone(&panel), theme.clone());
+        move |_cx, ev: &WizardEv| {
+            let mut w = st.borrow_mut();
             match ev {
-                Ev::Catalog(list) => state.apply_live_catalog(list),
-                Ev::Log(line) => state.push_log(line),
-                Ev::Done(Ok(r)) => { state.bootstrapping = false; state.readiness = r; state.step = WizardStep::Summary; state.push_log("Setup verification complete.".into()); }
-                Ev::Done(Err(e)) => { state.bootstrapping = false; state.push_log(format!("Error: {e}")); }
+                WizardEv::Catalog(list) => w.apply_live_catalog(list.clone()),
+                WizardEv::Log(line) => w.push_log(line.clone()),
+                WizardEv::Done(Ok(r)) => { w.bootstrapping = false; w.readiness = r.clone(); w.step = WizardStep::Summary; w.push_log("Setup verification complete.".into()); }
+                WizardEv::Done(Err(e)) => { w.bootstrapping = false; w.push_log(format!("Error: {e}")); }
             }
+            pnl.sync(&w, &th);
         }
-        g.0.draw(|f| render_standalone_wizard(f, &state))?;
-        if event::poll(Duration::from_millis(80))? && let Event::Key(k) = event::read()? && k.kind == KeyEventKind::Press {
-            match handle_wizard_key(&mut state, &mut chat_log, k.code) {
-                WizardAction::FetchCatalog => spawn_cat(state.provider.clone(), tx.clone()),
+    });
+    app.set_interval(Duration::from_millis(100), {
+        let (st, pnl, th) = (Rc::clone(&state), Rc::clone(&panel), theme.clone());
+        move |_cx| { let mut w = st.borrow_mut(); if w.bootstrapping { w.spinner_tick = w.spinner_tick.wrapping_add(1); pnl.sync(&w, &th); } }
+    });
+    let (cp, dd, proxy) = (cfg_path.to_path_buf(), data_dir.to_path_buf(), app.proxy());
+    app.on_key_capture({
+        let (st, cl, pnl, th) = (Rc::clone(&state), Rc::clone(&chat_log), Rc::clone(&panel), theme.clone());
+        move |cx, key| {
+            if key.matches("ctrl+c") { cx.quit(); return; }
+            let mut w = st.borrow_mut();
+            match handle_wizard_key(&mut w, &mut cl.borrow_mut(), key.code) {
+                WizardAction::Close => { cx.quit(); return; }
+                WizardAction::FetchCatalog => spawn_cat(w.provider.clone(), proxy.clone()),
                 WizardAction::StartBootstrap => {
-                    let (cp, dd, tx_b) = (cfg_path.to_path_buf(), data_dir.to_path_buf(), tx.clone());
-                    let cur_s = UserSettings::load_from(&cp).unwrap_or_default();
+                    let (cp2, dd2, prx) = (cp.clone(), dd.clone(), proxy.clone());
+                    let cur_s = UserSettings::load_from(&cp2).unwrap_or_default();
                     std::thread::spawn(move || {
-                        let res = bootstrap_resources(&cp, &dd, &cur_s, skip_downloads, &mut |m| { let _ = tx_b.send(Ev::Log(m.into())); });
-                        let _ = tx_b.send(Ev::Done(res.map_err(|e| e.to_string())));
+                        let res = bootstrap_resources(&cp2, &dd2, &cur_s, skip_downloads, &mut |m| { let _ = prx.send(WizardEv::Log(m.into())); });
+                        let _ = prx.send(WizardEv::Done(res.map_err(|e| e.to_string())));
                     });
                 }
-                _ => {}
+                WizardAction::None => {}
             }
+            if !w.active { cx.quit(); return; }
+            pnl.sync(&w, &th);
+            cx.stop_propagation();
         }
-    }
-    Ok(())
+    });
+    app.run().map_err(|e| anyhow::anyhow!("OpenTUI setup error: {e}"))
 }
