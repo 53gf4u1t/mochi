@@ -5,7 +5,9 @@ use crate::ledger::LivingLedger;
 use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
 use crate::openai_types::ToolDefinition;
 use crate::prompts::extract_json_value;
-use crate::web_research::{WebResearchManager, WebToolkit, parent_web_research_tools};
+use crate::sandbox::SandboxPolicy;
+use crate::shell::{default_cmd_timeout, run_bash_sandboxed};
+use crate::web_research::{WebResearchManager, WebToolkit, handle_web_research_call, parent_web_research_tools};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use std::fs;
@@ -19,52 +21,39 @@ const SKIP_DIRS: [&str; 7] = [".git", "target", "node_modules", ".venv", "__pyca
 pub fn research_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::function(
-            "list_files",
-            "List project files (read-only) under a relative directory.",
+            "bash",
+            "Run a sandboxed local shell command (cwd = project workspace) for inspecting files, git status/log, counts, or running quick Python/CLI analysis. Workspace, probes, and project data are kernel-enforced READ-ONLY; only the hidden project/conversation scratchpads and `/tmp` are writable (no network—use `web_research_spawn` for web lookups).",
             json!({
                 "type": "object",
                 "properties": {
-                    "dir": { "type": "string", "description": "Relative directory ('.' for project root)." },
-                    "max_depth": { "type": "integer", "minimum": 1, "maximum": 6 }
+                    "command": { "type": "string", "description": "Shell command to execute (read-only over workspace/probes; writable only in scratchpads & /tmp)." },
+                    "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 120, "description": "Command timeout in seconds (typically 10-30)." }
                 },
-                "required": ["dir", "max_depth"],
+                "required": ["command", "timeout_sec"],
                 "additionalProperties": false
             }),
         ),
-        ToolDefinition::function(
-            "search_text",
-            "Case-insensitive read-only text search across project files.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "pattern": { "type": "string" },
-                    "dir": { "type": "string", "description": "Relative directory ('.' for root)." }
-                },
-                "required": ["pattern", "dir"],
-                "additionalProperties": false
-            }),
-        ),
-        ToolDefinition::function(
-            "read_file_slice",
-            "Read a bounded line range (max 120 lines) from a project file (read-only).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "start_line": { "type": "integer", "minimum": 1 },
-                    "end_line": { "type": "integer", "minimum": 1 }
-                },
-                "required": ["path", "start_line", "end_line"],
-                "additionalProperties": false
-            }),
-        ),
+        ToolDefinition::function("list_files", "List project files (read-only) under a relative directory.", json!({
+            "type": "object", "properties": { "dir": { "type": "string", "description": "Relative directory ('.' for project root)." }, "max_depth": { "type": "integer", "minimum": 1, "maximum": 6 } },
+            "required": ["dir", "max_depth"], "additionalProperties": false
+        })),
+        ToolDefinition::function("search_text", "Case-insensitive read-only text search across project files.", json!({
+            "type": "object", "properties": { "pattern": { "type": "string" }, "dir": { "type": "string", "description": "Relative directory ('.' for root)." } },
+            "required": ["pattern", "dir"], "additionalProperties": false
+        })),
+        ToolDefinition::function("read_file_slice", "Read a bounded line range (max 120 lines) from a project file (read-only).", json!({
+            "type": "object", "properties": { "path": { "type": "string" }, "start_line": { "type": "integer", "minimum": 1 }, "end_line": { "type": "integer", "minimum": 1 } },
+            "required": ["path", "start_line", "end_line"], "additionalProperties": false
+        })),
     ]
 }
 
-/// Strictly read-only factual Q&A subagent queried back-and-forth by the code-blind Orchestrator.
-/// Can inspect local workspace/probes (read-only) AND dispatch cheap async WebResearchAgent tasks.
+/// Factual Q&A subagent queried back-and-forth by the code-blind Orchestrator.
+/// Runs local inspection/analysis commands in a kernel sandbox where workspace & probes are strictly
+/// read-only and ONLY the hidden project/conversation scratchpads (and `/tmp`) are writable, plus async WebResearchAgent.
 pub struct ProjectFactAgent {
     workspace: PathBuf, probes_dir: PathBuf, ledger_path: PathBuf, model: String, session_id: String,
+    max_timeout_sec: u64, policy: SandboxPolicy,
     llm: Arc<dyn LlmClient>, history: Vec<ResponseItem>, web: WebResearchManager, ext: AgentExtensions,
 }
 
@@ -74,16 +63,25 @@ impl ProjectFactAgent {
         let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()))
             .with_session_prefix(config.session_id("web_research", "fact"));
         let ext = AgentExtensions::load_for_config(config, AgentRole::FactAgent);
-        Self { workspace: config.workspace_dir.clone(), probes_dir: config.probes_dir(), ledger_path: config.ledger_path(), model: config.orchestrator_model.clone(), session_id: config.session_id("project_fact", "main"), llm, history: Vec::new(), web, ext }
+        let policy = SandboxPolicy::from_config(config).with_workspace_readonly(true).with_scratchpad_only_writes(true);
+        Self {
+            workspace: config.workspace_dir.clone(), probes_dir: config.probes_dir(), ledger_path: config.ledger_path(),
+            model: config.orchestrator_model.clone(), session_id: config.session_id("project_fact", "main"),
+            max_timeout_sec: config.max_timeout_sec.min(120), policy, llm, history: Vec::new(), web, ext,
+        }
     }
 
     pub async fn ask(&mut self, question: &str) -> Result<String> {
         let ledger_hint = LivingLedger::load(&self.ledger_path).ok().filter(|l| !l.requirements.is_empty())
             .map(|l| l.requirements.iter().map(|r| format!("- [{}] {} (stake={}): {}", r.status.badge(), r.id, r.stake, r.summary)).collect::<Vec<_>>().join("\n"))
             .unwrap_or_else(|| "(no requirements yet)".into());
-        let instructions = "You are Mochi's strictly READ-ONLY project & web fact subagent talking to a code-blind Orchestrator.\n\
-             Use `list_files`, `search_text`, `read_file_slice` for local workspace/probes facts, and `web_research_spawn`/`web_research_send`/`web_research_kill` for live external/docs facts (split broad queries into small focused tasks; reports arrive automatically).\n\
-             Explain findings in plain, friendly, non-technical human language—drop ALL internal code jargon and symbol names.".to_string();
+        let instructions = format!(
+            "You are Mochi's factual project & web analyst talking to a code-blind Orchestrator.\n\
+             Use `list_files`, `search_text`, `read_file_slice`, or `bash` (cwd=`{}`, probes=`{}`) to gather verified local facts, git state, counts, or run quick Python/CLI calculations—never guess numbers or facts. Workspace, probes, and project metadata are kernel-enforced READ-ONLY; only Mochi's hidden scratchpads (invisible to the user unless asked) are writable: `{}` for temporary files scoped to this conversation, `{}` for reusable project-wide analysis/notes across conversations, and `/tmp`.\n\
+             Use `web_research_spawn`/`web_research_send`/`web_research_kill` for live external/docs/pricing lookups (split broad queries into small focused tasks; reports arrive automatically).\n\
+             Explain findings in plain, friendly, non-technical human language—drop ALL internal code jargon and symbol names.",
+            self.workspace.display(), self.probes_dir.display(), self.policy.conv_scratchpad.display(), self.policy.project_scratchpad.display(),
+        );
         self.history.push(ResponseItem::user(format!("LivingLedger snapshot:\n{ledger_hint}\n\nQuestion: {question}")));
         let mut base_tools = research_tools();
         base_tools.extend(parent_web_research_tools());
@@ -108,29 +106,25 @@ impl ProjectFactAgent {
                 return Ok(if ans.is_empty() { "No matching facts found in the project yet.".into() } else { ans });
             }
             for (cid, name, args) in calls {
-                let out = match self.ext.try_handle_call(&name, &args).await { Some(o) => o, None => self.exec_tool(&name, &args) };
+                let out = match self.ext.try_handle_call(&name, &args).await { Some(o) => o, None => self.exec_tool(&name, &args).await };
                 self.history.push(ResponseItem::function_call_output(cid, out));
             }
         }
-        Ok("Reached read-only inspection step limit; summarize what is known so far.".into())
+        Ok("Reached inspection step limit; summarize what is known so far.".into())
     }
 
-    fn exec_tool(&mut self, name: &str, args: &str) -> String {
+    async fn exec_tool(&mut self, name: &str, args: &str) -> String {
+        if let Some(out) = handle_web_research_call(&mut self.web, name, args) { return out; }
         let val = match extract_json_value(args) { Ok(v) => v, Err(e) => return format!("Invalid tool args: {e}") };
-        match name {
-            "web_research_spawn" => {
-                let plan = val.get("plan").and_then(Value::as_str).unwrap_or("");
-                let fmt = val.get("report_format").and_then(Value::as_str).unwrap_or("Concise factual bullets with source URLs.");
-                match self.web.spawn(plan, fmt) { Ok(id) => format!("Spawned background web research '{id}'. Report will be delivered automatically when done."), Err(e) => format!("spawn error: {e}") }
-            }
-            "web_research_send" => {
-                let id = val.get("research_id").and_then(Value::as_str).unwrap_or("");
-                let msg = val.get("message").and_then(Value::as_str).unwrap_or("");
-                self.web.send(id, msg).unwrap_or_else(|e| format!("send error: {e}"))
-            }
-            "web_research_kill" => self.web.kill(val.get("research_id").and_then(Value::as_str).unwrap_or("")),
-            _ => self.exec_readonly_tool(name, &val),
+        if name == "bash" {
+            let cmd = val.get("command").and_then(Value::as_str).unwrap_or("");
+            let tsec = val.get("timeout_sec").and_then(Value::as_u64).unwrap_or_else(default_cmd_timeout);
+            return match run_bash_sandboxed(&self.workspace, cmd, tsec, self.max_timeout_sec, &self.policy, None).await {
+                Ok(r) => r.format_compact(),
+                Err(e) => format!("bash error: {e}"),
+            };
         }
+        self.exec_readonly_tool(name, &val)
     }
 
     fn exec_readonly_tool(&self, name: &str, val: &Value) -> String {

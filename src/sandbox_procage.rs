@@ -48,9 +48,18 @@ pub fn build_procage_policy(policy: &SandboxPolicy, extra_once: &[PathBuf]) -> R
     } else {
         presets::build::v3(&abs_path(&policy.project_root)?)
     };
-    let mut rw_roots = vec![policy.project_data_dir.clone(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp")];
+    let mut rw_roots = if policy.scratchpad_only_writes {
+        vec![policy.project_scratchpad.clone(), policy.conv_scratchpad.clone(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp")]
+    } else {
+        vec![policy.project_data_dir.clone(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp")]
+    };
     if let Ok(guard) = policy.extra_allowed.read() { rw_roots.extend(guard.iter().cloned()); }
     rw_roots.extend(extra_once.iter().cloned());
+    if policy.scratchpad_only_writes
+        && let Ok(ap) = abs_path(&canonicalize_best_effort(&policy.project_data_dir))
+    {
+        p.fs.push(FsRule::new(Access::Read, FsTarget::Subpath(ap)));
+    }
     for root in rw_roots {
         let c = canonicalize_best_effort(&root);
         let target = if c.exists() { c } else if let Some(par) = c.parent().filter(|pp| pp.exists()) { par.to_path_buf() } else { continue; };

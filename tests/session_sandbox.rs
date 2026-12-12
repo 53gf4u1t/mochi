@@ -370,3 +370,65 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     assert!(legacy_probe.is_file());
     Ok(())
 }
+
+#[tokio::test]
+async fn fact_agent_bash_reads_workspace_writes_only_scratchpads_blocks_workspace_and_probes() -> Result<()> {
+    use mochi::llm::{LlmClient, MockLlmClient, ResponseItem};
+    use mochi::research::ProjectFactAgent;
+    use mochi::sandbox::{SandboxBackend, detect_sandbox_backend};
+    use std::sync::Arc;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("mochi_data");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("numbers.txt"), "10\n20\n12\n")?;
+
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.project_id = Some("p_fact".into());
+    cfg.conversation_id = Some("c_fact".into());
+    cfg.project_data_dir = data.join("proj");
+    cfg.conversation_dir = data.join("proj/conversations/c_fact");
+    cfg.state_dir = cfg.conversation_dir.clone();
+    fs::create_dir_all(cfg.probes_dir())?;
+    fs::write(cfg.probes_dir().join("sample.rs"), "// existing probe\n")?;
+
+    let conv_scratch = cfg.conv_scratchpad_dir();
+    let proj_scratch = cfg.project_scratchpad_dir();
+    let bad_ws_file = ws.join("polluted.txt");
+    let bad_probe_file = cfg.probes_dir().join("tampered.rs");
+
+    let cmd_ok = format!(
+        "total=$(awk '{{s+=$1}} END {{print s}}' numbers.txt); \
+         head -n1 '{}' >/dev/null; \
+         printf '%s' \"$total\" > '{}/calc.txt'; \
+         printf 'reusable' > '{}/proj_note.txt'; \
+         echo TOTAL=$total",
+        cfg.probes_dir().join("sample.rs").display(),
+        conv_scratch.display(),
+        proj_scratch.display(),
+    );
+    let cmd_bad_ws = format!("echo nope > '{}'", bad_ws_file.display());
+    let cmd_bad_probe = format!("echo nope > '{}'", bad_probe_file.display());
+
+    let mock = Arc::new(MockLlmClient::new([
+        ResponseItem::function_call("b1", "bash", serde_json::json!({"command": cmd_ok, "timeout_sec": 15}).to_string()),
+        ResponseItem::function_call("b2", "bash", serde_json::json!({"command": cmd_bad_ws, "timeout_sec": 15}).to_string()),
+        ResponseItem::function_call("b3", "bash", serde_json::json!({"command": cmd_bad_probe, "timeout_sec": 15}).to_string()),
+        ResponseItem::assistant("The numbers add up to 42."),
+    ]));
+    let mut fact = ProjectFactAgent::new(&cfg, Arc::clone(&mock) as Arc<dyn LlmClient>);
+    let answer = fact.ask("What do the numbers add up to?").await?;
+    assert!(answer.contains("42"));
+
+    // Scratchpad writes succeeded and workspace/probe reads worked
+    assert_eq!(fs::read_to_string(conv_scratch.join("calc.txt"))?, "42");
+    assert_eq!(fs::read_to_string(proj_scratch.join("proj_note.txt"))?, "reusable");
+
+    // When OS kernel sandbox (procage) is active, writes to BOTH workspace AND probes_dir are blocked
+    if detect_sandbox_backend() == SandboxBackend::Procage {
+        assert!(!bad_ws_file.exists(), "FactAgent must never be able to write to workspace");
+        assert!(!bad_probe_file.exists(), "FactAgent must never be able to write to probes_dir");
+    }
+    Ok(())
+}

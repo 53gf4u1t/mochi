@@ -82,6 +82,7 @@ pub struct SandboxPolicy {
     pub conv_assets: PathBuf,
     pub readonly_paths: Vec<PathBuf>,
     pub workspace_readonly: bool,
+    pub scratchpad_only_writes: bool,
     pub(crate) extra_allowed: Arc<RwLock<Vec<PathBuf>>>,
 }
 
@@ -98,6 +99,7 @@ impl SandboxPolicy {
             conv_assets: canonicalize_best_effort(&cfg.conv_assets_dir()),
             readonly_paths: Vec::new(),
             workspace_readonly: false,
+            scratchpad_only_writes: false,
             extra_allowed: Arc::new(RwLock::new(extra)),
         }
     }
@@ -115,6 +117,11 @@ impl SandboxPolicy {
 
     pub fn with_workspace_readonly(mut self, ro: bool) -> Self {
         self.workspace_readonly = ro;
+        self
+    }
+
+    pub fn with_scratchpad_only_writes(mut self, scratchpad_only: bool) -> Self {
+        self.scratchpad_only_writes = scratchpad_only;
         self
     }
 

@@ -208,7 +208,7 @@ async fn classify_remote(
 fn role_prompt(r: AgentRole) -> &'static str {
     match r {
         AgentRole::Orchestrator => "Should the code-blind user-facing Orchestrator (requirements, UX, design alignment) use this skill?",
-        AgentRole::FactAgent => "Should the read-only ProjectFactAgent (answering factual project/docs/status questions) use this extension?",
+        AgentRole::FactAgent => "Should ProjectFactAgent (read-only workspace/probes analyst with scratchpad-only bash and web research) use this extension?",
         AgentRole::Specifier => "Should the Specifier (writing verification Probes, inspecting code/specs/issues) use this extension?",
         AgentRole::Executor => "Should the Executor (implementing code/deliverables, running builds/tools) use this extension?",
     }
