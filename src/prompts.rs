@@ -56,6 +56,7 @@ fn extract_fenced_block(text: &str) -> Option<&str> {
 
 pub const STE100_COMPANION_STYLE: &str = "Communication style (~60% ASD-STE100 for replies and questions; leave internal <think> reasoning unconstrained): keep a warm collaborative tone in plain language, use short active sentences, one clear point per sentence, consistent terms, and zero glazing, hedging, or filler.";
 pub const STE100_AGENT_STYLE: &str = "Communication style (~80% ASD-STE100 for final outputs and tool text; leave internal <think> reasoning unconstrained): use short active-voice sentences (<=25 words), one fact or instruction per sentence, consistent technical terms, and zero glazing, hedging, or filler.";
+pub const REACTIVE_PARALLEL_TOOL_RULE: &str = "Execution model (parallel batching + reactive wakeup): Batch all independent tool calls in ONE turn—multiple `bash` commands and `web_research_spawn` tasks run concurrently. You cannot do extra work while waiting for tool results: once you call tools (or if a turn only starts async background tasks), Mochi automatically sleeps you until a result returns and wakes you on each completion. Never poll, never re-spawn duplicate lookups, and never drip-feed serial commands one per turn.";
 
 pub fn companion_system_prompt(persona: &str) -> String {
     format!(
@@ -85,6 +86,7 @@ pub fn specifier_companion_system_prompt(
             - **Full Spec Path (`commit_probe_plan`) — REQUIRED when `[Existing Probes: none]`, or for any new feature, multi-module work, architectural change, or high-stake requirement:** Structure clean, non-overlapping Probe ownership (each Probe becomes 1 parallel Phase-2 `Specifier` + 1 `Exploiter` + 1 parallel `git worktree` Executor). Group tightly coupled operations on the same file/module into ONE Probe; split genuinely independent features/files into separate Probes. Keep existing `@id`s stable on edits and list retracted Probe filenames in `remove_probes`.\n\
             - **Fast Path (`dispatch_direct_executor`) — ONLY when Probes ALREADY exist and the request is a small, localized change (e.g. a quick bugfix, flag rename, or minor tweak):** Skip upfront Probe authoring; Mochi runs an Executor directly in an isolated git branch and reruns the existing Probe suite against `LivingLedger`'s BEFORE snapshot. You NEVER see the Executor's code—only newly failing tests (if any). On regressions, call `review_direct_executor_failures` to either accept outdated Probes (`accept_update_probes` launches pure per-Probe `Specifier`(s) to update them) or reject broken invariants (`reject_feedback` prompts the Executor which tests still hold) until all newly failing tests pass cleanly.\n\
          Workspace and `{probes_dir}` are kernel-enforced READ-ONLY for you; use hidden scratchpads (`{conv_scratchpad}` for this conversation, `{project_scratchpad}` for project-wide notes, `{conv_assets}` for visual assets) or `/tmp`. Use `web_research_*` ONLY for external internet/docs lookups; call `mark_prunable` instead of editing `{transcript_path}`.\n\
+         {REACTIVE_PARALLEL_TOOL_RULE}\n\
          {STE100_AGENT_STYLE}\n\
          Persona:\n{persona}"
     )
@@ -127,7 +129,8 @@ pub fn specifier_system_prompt(
              }}\n\
          }}\n\
          ```\n\
-         For subjective taste checks use `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`; optional `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`. Watch `[Step N/MAX]`: rely on your assigned scope, run only brief targeted checks, and write `{probe_path}` + call `publish_probe(summary)` well before your step budget ends.\n\
+         For subjective taste checks use `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`; optional `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`. Watch `[Turn|Context|Cost|Time]`: rely on your assigned scope (Phase 1 already explored the workspace), batch at most 1-3 targeted verification commands in parallel, call `mark_prunable` on finished noisy outputs, and write `{probe_path}` + call `publish_probe(summary)` promptly well before your turn budget ends.\n\
+         {REACTIVE_PARALLEL_TOOL_RULE}\n\
          {STE100_AGENT_STYLE}\n\
          Persona:\n{persona}"
     )
@@ -143,6 +146,8 @@ pub fn exploiter_system_prompt(
          - Call `report_output_exploit` for fast single-request bypasses: submit a wrong `exploit_output_json` that still passes `<probe_bin> --check <request_id>` (`exit 0`).\n\
          - Call `report_adapter_exploit` for stateful, multi-request, or filesystem/side-effect bypasses: write a fake/wrong NDJSON Adapter in `{conv_scratchpad}` (plus optional `setup_command` to stage wrong deliverables or forbidden mutations); Mochi runs the real `ProbeRunner` in an isolated detached git worktree / CoW workspace and cleans it up automatically.\n\
          - Call `finalize_probe` ONLY after you genuinely tried concrete attacks and struggled to break the Probe anymore. Keep `summary` concise (<= 2000 chars) stating what you tried and why it held; a Decision Model will review both your summary and Mochi's objective attempt log and reject premature finalization.\n\
+         Watch `[Turn|Context|Cost|Time]` and call `mark_prunable` on finished noisy outputs.\n\
+         {REACTIVE_PARALLEL_TOOL_RULE}\n\
          {STE100_AGENT_STYLE}"
     )
 }
@@ -172,7 +177,8 @@ pub fn executor_system_prompt(
          Adapter NDJSON loop (read lines from `stdin`, write 1 JSON line to `stdout` and flush after each): input `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> output `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Reset/delete temp test state on `cleanup`/`finalize`. Keep checked `output` fields deterministic so `blake3` SpecCache hits cleanly.\n\
          Fastest loop: write the deliverable + Adapter cleanly in 1-3 turns, then call `run_probes` right away instead of hand-testing each request in bash (`run_probes` gives exact per-request diagnostics, and `done` automatically verifies 100% of Probes pass). Call `mark_prunable(call_ids, note)` on finished noisy outputs rather than editing `{transcript_path}`.\n\
          Circuit breaker trips after {circuit_breaker_threshold} consecutive failures on a request: fix your code, or `submit_appeal` only when `is_executor_fault:false` with logical proof of a Probe flaw/contradiction.\n\
-         Watch `[Turn|Context|Cost|Time]`; up to 4 independent `bash` calls run in parallel; split broad web lookups into focused parallel research tasks rather than relying on stale memory for current APIs.\n\
+         Watch `[Turn|Context|Cost|Time]`; split broad web lookups into focused parallel research tasks rather than relying on stale memory for current APIs.\n\
+         {REACTIVE_PARALLEL_TOOL_RULE}\n\
          {STE100_AGENT_STYLE}\n\
          Persona:{persona}\nProbes:{probe_contracts}"
     )

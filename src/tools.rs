@@ -145,6 +145,7 @@ pub fn specifier_tools() -> Vec<ToolDefinition> {
     CACHE.get_or_init(|| {
         let mut t = vec![
             bash_tool(),
+            mark_prunable_tool(),
             ToolDefinition::function(
                 "publish_probe",
                 "Compile, validate metadata, and publish this Probe `.rs` file (launches Executor on v1 or pushes live upgrade on v2+).",
@@ -226,6 +227,7 @@ pub fn exploiter_tools() -> Vec<ToolDefinition> {
     static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
     CACHE.get_or_init(|| vec![
         bash_tool(),
+        mark_prunable_tool(),
         ToolDefinition::function("report_output_exploit", "Fast bypass: submit a concrete, intentionally WRONG Adapter output JSON that STILL passes `--check <request_id>` (Mochi executes `<probe_bin> --check` mechanically before forwarding to Specifier).", json!({
             "type": "object",
             "properties": {

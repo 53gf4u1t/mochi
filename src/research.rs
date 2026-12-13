@@ -5,12 +5,15 @@ use crate::freehand::{FreehandDriver, normalize_tool_calls};
 use crate::ledger::LivingLedger;
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::openai_types::ToolDefinition;
-use crate::prompts::extract_json_value;
+use crate::prompts::{REACTIVE_PARALLEL_TOOL_RULE, extract_json_value};
 use crate::sandbox::SandboxPolicy;
 use crate::shell::default_cmd_timeout;
 use crate::tools::mark_prunable_tool;
 use crate::transcript::Transcript;
-use crate::web_research::{WebResearchManager, WebToolkit, handle_web_research_call, parent_web_research_tools};
+use crate::web_research::{
+    WebResearchManager, WebToolkit, handle_web_research_call, is_web_research_tool,
+    parent_web_research_tools, sleep_until_next_result,
+};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use std::fs;
@@ -101,6 +104,7 @@ impl ProjectFactAgent {
              Use `web_research_spawn`/`web_research_send`/`web_research_kill` for live external/docs/pricing lookups (split broad queries into small focused tasks; reports arrive automatically).\n\
              Manage your own persistent context in Freehand style by calling `mark_prunable(call_ids, note)` on finished noisy outputs rather than editing `{}`.\n\
              Explain findings in plain, friendly, non-technical human language—drop ALL internal code jargon and symbol names.\n\
+             {REACTIVE_PARALLEL_TOOL_RULE}\n\
              {}",
             config.workspace_dir.display(),
             config.probes_dir().display(),
@@ -197,6 +201,7 @@ impl ProjectFactAgent {
                 return Ok(if ans.is_empty() { "No matching facts found in the project yet.".into() } else { ans });
             }
 
+            let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name));
             let mut idx = 0usize;
             while idx < calls.len() {
                 if calls[idx].1 == "bash" {
@@ -255,6 +260,17 @@ impl ProjectFactAgent {
                 };
                 self.transcript.push(ResponseItem::function_call_output(cid, out))?;
                 idx += 1;
+            }
+            if only_async_calls
+                && self.web.active_count() > 0
+                && let Some(n) = sleep_until_next_result(&mut self.web).await
+            {
+                self.transcript.push(ResponseItem::user(format!(
+                    "[WebResearch {} {}]:\n{}",
+                    n.research_id,
+                    if n.ok { "done" } else { "error" },
+                    n.report
+                )))?;
             }
         }
         Ok("Reached inspection step limit; summarize what is known so far.".into())

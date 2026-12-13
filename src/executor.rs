@@ -6,7 +6,11 @@ use crate::{
     prompts::{executor_system_prompt, extract_json_value}, rust_probe::discover_adapter_in,
     sandbox::{PermissionApprover, SandboxPolicy}, session::SessionStore,
     shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes}, tools::executor_tools,
-    transcript::Transcript, web_research::{WebResearchManager, WebToolkit, handle_web_research_call},
+    transcript::Transcript,
+    web_research::{
+        WebResearchManager, WebToolkit, handle_web_research_call, is_web_research_tool,
+        sleep_until_next_result,
+    },
 };
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
@@ -110,6 +114,14 @@ impl<'a> ExecutorLoop<'a> {
             meter.add_cost(reply.cost_usd); meter.add_cached_tokens(reply.cached_tokens);
             let (out_items, calls) = normalize_tool_calls(&reply, "exec", turn);
             if calls.is_empty() {
+                if let Some(w) = &mut self.web
+                    && w.active_count() > 0
+                    && let Some(n) = sleep_until_next_result(w).await
+                {
+                    if reply.incomplete_reason.as_deref() != Some("max_output_tokens") { transcript.extend(out_items)?; }
+                    transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?;
+                    continue;
+                }
                 parse_errs += 1; on_event(ExecutorEvent::ParseError { turn, error: reply.incomplete_reason.clone().unwrap_or_else(|| "no tool call returned".into()) });
                 if parse_errs > 5 { return Err(anyhow!("Executor exceeded parse retry limit: no tool call")); }
                 if reply.incomplete_reason.as_deref() != Some("max_output_tokens") { transcript.extend(out_items)?; }
@@ -122,6 +134,7 @@ impl<'a> ExecutorLoop<'a> {
             transcript.extend(out_items)?;
             parse_errs = 0;
 
+            let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name));
             let mut idx = 0usize;
             while idx < calls.len() {
                 let (mut bash_ids, mut bash_cmds) = (Vec::new(), Vec::new());
@@ -191,6 +204,13 @@ impl<'a> ExecutorLoop<'a> {
                 };
                 meter.context_tokens = transcript.estimated_tokens();
                 transcript.push(ResponseItem::function_call_output(call_id, format!("{feedback}\n{}", meter.format())))?;
+            }
+            if only_async_calls
+                && let Some(w) = &mut self.web
+                && w.active_count() > 0
+                && let Some(n) = sleep_until_next_result(w).await
+            {
+                transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?;
             }
         }
         Ok(ExecutorOutcome::MaxTurnsReached { turns: self.config.max_executor_turns })

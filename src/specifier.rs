@@ -8,7 +8,10 @@ use crate::{
     rust_probe::{discover_probes_in_dir, readonly_adapter_paths_in}, sandbox::{PermissionApprover, SandboxPolicy},
     session::{SessionStore, sanitize_slug}, shell::default_cmd_timeout,
     tools::{specifier_adjudicate_tools, specifier_companion_tools}, transcript::Transcript,
-    web_research::{WebResearchManager, WebToolkit, handle_web_research_call},
+    web_research::{
+        WebResearchManager, WebToolkit, handle_web_research_call, is_web_research_tool,
+        sleep_until_next_result,
+    },
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -130,7 +133,17 @@ impl SpecifierSession {
         let mut author_failures = 0usize;
         'outer: for step in 1..=max_steps {
             let calls = self.step_llm(&drv, step, &instructions, &tools, &sid, on_event).await?;
-            if calls.is_empty() { self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, `commit_probe_plan`, or `dispatch_direct_executor`.\n{}", self.meter.format())))?; continue; }
+            if calls.is_empty() {
+                if self.web.active_count() > 0
+                    && let Some(n) = sleep_until_next_result(&mut self.web).await
+                {
+                    self.transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?;
+                } else {
+                    self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, `commit_probe_plan`, or `dispatch_direct_executor`.\n{}", self.meter.format())))?;
+                }
+                continue;
+            }
+            let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name));
             let mut idx = 0usize;
             while idx < calls.len() {
                 if self.exec_bash_batch(&drv, &calls, &mut idx, on_event).await? || idx >= calls.len() { continue; }
@@ -195,6 +208,12 @@ impl SpecifierSession {
                     Ok(_) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Tool `{name}` is not valid during Probe planning.\n{}", self.meter.format())))?; }
                 }
             }
+            if only_async_calls
+                && self.web.active_count() > 0
+                && let Some(n) = sleep_until_next_result(&mut self.web).await
+            {
+                self.transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?;
+            }
         }
         let probes = match cached_probes {
             Some(p) => p,
@@ -221,7 +240,17 @@ impl SpecifierSession {
         let mut noop = |_: SpecifierEvent| {};
         for step in 1..=max_steps {
             let calls = self.step_llm(&drv, step, &instructions, &tools, &sid, &mut noop).await?;
-            if calls.is_empty() { self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, or `adjudicate_appeal`.\n{}", self.meter.format())))?; continue; }
+            if calls.is_empty() {
+                if self.web.active_count() > 0
+                    && let Some(n) = sleep_until_next_result(&mut self.web).await
+                {
+                    self.transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?;
+                } else {
+                    self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, or `adjudicate_appeal`.\n{}", self.meter.format())))?;
+                }
+                continue;
+            }
+            let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name));
             let mut idx = 0usize;
             while idx < calls.len() {
                 if self.exec_bash_batch(&drv, &calls, &mut idx, &mut noop).await? || idx >= calls.len() { continue; }
@@ -243,6 +272,12 @@ impl SpecifierSession {
                     Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; }
                     Ok(_) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Tool `{name}` is not valid during appeal adjudication.\n{}", self.meter.format())))?; }
                 }
+            }
+            if only_async_calls
+                && self.web.active_count() > 0
+                && let Some(n) = sleep_until_next_result(&mut self.web).await
+            {
+                self.transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?;
             }
         }
         Err(anyhow!("SpecifierOrchestrator exceeded max steps while adjudicating appeal for '{}/{}'", appeal.probe_name, appeal.request_id))

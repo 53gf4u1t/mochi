@@ -2,9 +2,9 @@ use crate::{
     cache::SpecCache, config::MochiConfig, freehand::normalize_tool_calls,
     ledger::{LivingLedger, ProbeRunSnapshot}, llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice},
     openai_types::ToolDefinition, probe::{ProbeReport, ProbeSpec, SubjectiveEvaluator}, probe_hub::{ProbeHub, ProbePlanItem},
-    probe_runner::ProbeRunner, prompts::extract_json_value, rust_probe::discover_probes_in_dir,
+    probe_runner::ProbeRunner, prompts::{REACTIVE_PARALLEL_TOOL_RULE, extract_json_value}, rust_probe::discover_probes_in_dir,
     sandbox::{PermissionApprover, SandboxPolicy}, session::sanitize_slug,
-    shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, run_bash_sandboxed}, tools::bash_tool,
+    shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, run_bash_parallel_sandboxed, run_bash_sandboxed}, tools::bash_tool,
     worktree::{WorktreeGuard, is_git_workspace, resolve_repo_root, run_git, stage_and_commit_if_dirty},
 };
 use anyhow::{Context, Result, anyhow};
@@ -126,7 +126,7 @@ impl FastPathSession {
         wt_cfg.workspace_dir = self.work_dir.clone();
         let policy = SandboxPolicy::from_config(&wt_cfg).with_readonly_paths(probe_paths);
         let sys = format!(
-            "You are Mochi's Fast-Path Executor in an isolated git branch (`{}`). Make the requested localized code change cleanly and call `done(summary)` when finished. Probes in `{}` are read-only; the full Probe suite will be re-verified automatically after `done`.",
+            "You are Mochi's Fast-Path Executor in an isolated git branch (`{}`). Make the requested localized code change cleanly and call `done(summary)` when finished. Probes in `{}` are read-only; the full Probe suite will be re-verified automatically after `done`.\n{REACTIVE_PARALLEL_TOOL_RULE}",
             self.work_dir.display(), self.base_config.probes_dir().display()
         );
         let tools = fast_executor_tools();
@@ -138,15 +138,36 @@ impl FastPathSession {
             let (out_items, calls) = normalize_tool_calls(&reply, "fast_exec", step);
             self.exec_hist.extend(out_items);
             if calls.is_empty() { self.exec_hist.push(ResponseItem::user("Call `bash` or `done`.")); continue; }
-            for (cid, name, args) in calls {
-                let v = extract_json_value(&args).unwrap_or_else(|_| json!({}));
-                match name.as_str() {
-                    "bash" => {
-                        let cmd = v.get("command").and_then(|x| x.as_str()).unwrap_or("");
+            let mut idx = 0usize;
+            while idx < calls.len() {
+                if calls[idx].1 == "bash" {
+                    let mut ids = Vec::new();
+                    let mut cmds = Vec::new();
+                    while idx < calls.len() && calls[idx].1 == "bash" {
+                        let v = extract_json_value(&calls[idx].2).unwrap_or_else(|_| json!({}));
+                        let cmd = v.get("command").and_then(|x| x.as_str()).unwrap_or("").to_string();
                         let tsec = v.get("timeout_sec").and_then(|x| x.as_u64()).unwrap_or_else(default_cmd_timeout);
-                        let out = run_bash_sandboxed(&self.work_dir, cmd, tsec, self.base_config.max_timeout_sec, &policy, self.approver.as_deref()).await.map(|r| r.format_compact()).unwrap_or_else(|e| format!("bash error: {e}"));
+                        ids.push(calls[idx].0.clone());
+                        cmds.push((cmd, tsec));
+                        idx += 1;
+                    }
+                    let outs = if cmds.len() == 1 {
+                        vec![run_bash_sandboxed(&self.work_dir, &cmds[0].0, cmds[0].1, self.base_config.max_timeout_sec, &policy, self.approver.as_deref()).await.map(|r| r.format_compact()).unwrap_or_else(|e| format!("bash error: {e}"))]
+                    } else {
+                        match run_bash_parallel_sandboxed(&self.work_dir, &cmds, self.base_config.max_timeout_sec, &policy, self.approver.clone()).await {
+                            Ok(rs) => rs.into_iter().map(|r| r.format_compact()).collect(),
+                            Err(e) => vec![format!("bash error: {e}"); cmds.len()],
+                        }
+                    };
+                    for (cid, out) in ids.into_iter().zip(outs) {
                         self.exec_hist.push(ResponseItem::function_call_output(cid, out));
                     }
+                    continue;
+                }
+                let (cid, name, args) = &calls[idx];
+                idx += 1;
+                let v = extract_json_value(args).unwrap_or_else(|_| json!({}));
+                match name.as_str() {
                     "done" => {
                         self.last_exec_summary = v.get("summary").and_then(|x| x.as_str()).unwrap_or("Applied localized change.").to_string();
                         self.exec_hist.push(ResponseItem::function_call_output(cid, "Recorded; running Probe suite verification."));

@@ -302,11 +302,15 @@ async fn phase2_specifier_receives_step_budget_warning_and_publishes_past_old_16
     let calls = mock.recorded_calls();
     assert!(calls.len() >= 29);
     let step2_input = serde_json::to_string(&calls[1].input)?;
-    assert!(step2_input.contains("[Step 1/32 — 31 remaining]"), "step 1 output must include budget meter: {step2_input}");
+    assert!(
+        step2_input.contains("[Turn 1/32 | Context "),
+        "step 1 output must include Freehand Turn/Context/Cost/Time meter: {step2_input}"
+    );
     let step28_input = serde_json::to_string(&calls[27].input)?;
     assert!(
-        step28_input.contains("[Step 27/32 — 5 remaining] WARNING: Only 5 step(s) left"),
-        "step 27 output must warn explicitly to publish_probe: {step28_input}"
+        step28_input.contains("WARNING: Only 5 turn(s) left")
+            && step28_input.contains("URGENT BUDGET NOTICE: Only 5 turn(s) remaining"),
+        "step 27 output must include both meter warning and explicit user-role urgent notice: {step28_input}"
     );
 
     // Adversarial check: duplicate in-flight web_research_spawn plan is rejected cleanly
@@ -319,6 +323,8 @@ async fn phase2_specifier_receives_step_budget_warning_and_publishes_past_old_16
         dup.as_ref().is_err_and(|e| e.to_string().contains(&first) && e.to_string().contains("already running")),
         "duplicate in-flight research plan must be rejected, got {dup:?}"
     );
+    let woken = mochi::web_research::sleep_until_next_result(&mut mgr).await;
+    assert!(woken.is_some_and(|n| n.research_id == first && n.ok && n.report.contains("done")));
     mgr.kill_all();
     Ok(())
 }

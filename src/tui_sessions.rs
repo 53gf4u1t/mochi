@@ -350,13 +350,13 @@ impl SessionsModal {
             };
             row.top_left.set_text(vec![dot, title_span]);
 
-            let age = format_relative_age(it.updated_at_ms, now_ms);
             let mut tr = if it.is_active {
                 t.pill_spans("Active", t.crust, t.green, row_bg)
             } else {
                 t.pill_spans("Idle", t.subtext1, t.surface1, row_bg)
             };
-            if !age.is_empty() {
+            if it.updated_at_ms > 0 {
+                let age = format_relative_age(it.updated_at_ms, now_ms);
                 tr.push(format!("  {age}").fg(t.overlay1));
             }
             row.top_right.set_text(tr);
@@ -379,7 +379,6 @@ impl SessionsModal {
 }
 
 pub fn format_relative_age(updated_ms: u64, now_ms: u64) -> String {
-    if updated_ms == 0 { return String::new(); }
     let secs = now_ms.saturating_sub(updated_ms) / 1000;
     if secs < 60 { "just now".into() }
     else if secs < 3600 { format!("{}m ago", secs / 60) }

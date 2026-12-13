@@ -1,17 +1,35 @@
 use crate::{
     exa::ALL_SEARCH_CATEGORIES, llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice},
-    openai_types::ToolDefinition, prompts::extract_json_value, tinyfish::TinyFetchFormat,
+    openai_types::ToolDefinition, prompts::{REACTIVE_PARALLEL_TOOL_RULE, extract_json_value},
+    tinyfish::TinyFetchFormat,
     web_fetch::{FetchOptions, WebFetcher},
     web_search::{RustXngClient, SearchOptions},
 };
 use anyhow::{Result, anyhow};
 use serde_json::json;
-use std::{collections::{HashMap, VecDeque}, fs::{self, OpenOptions}, io::Write, path::PathBuf, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
+use std::{collections::{HashMap, VecDeque}, fs::{self, OpenOptions}, io::Write, path::PathBuf, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
 use tokio::{sync::{Mutex, Semaphore, mpsc}, task::JoinHandle};
 
 const MAX_CONCURRENT_WORKERS: usize = 6;
 const MAX_WORKER_STEPS: usize = 6;
 const MAX_THREADS_IN_RAM: usize = 16;
+pub const WEB_WAIT_TIMEOUT_SECS: u64 = 45;
+
+pub fn is_web_research_tool(name: &str) -> bool {
+    matches!(name, "web_research_spawn" | "web_research_send" | "web_research_kill")
+}
+
+/// Puts the calling agent to sleep until the next in-flight background web research completes
+/// (bounded by `WEB_WAIT_TIMEOUT_SECS`), waking immediately on first result.
+pub async fn sleep_until_next_result(mgr: &mut WebResearchManager) -> Option<ResearchNotification> {
+    if mgr.active_count() == 0 {
+        return mgr.drain_completed().into_iter().next();
+    }
+    tokio::time::timeout(Duration::from_secs(WEB_WAIT_TIMEOUT_SECS), mgr.wait_for_next())
+        .await
+        .ok()
+        .flatten()
+}
 
 /// Shared low-RAM web toolkit (RustXNG search + local Readability fetch) shared across all agents.
 #[derive(Clone)]
@@ -175,15 +193,18 @@ async fn run_worker_task(ctx: WorkerCtx) {
 
 async fn execute_worker_loop(llm: &Arc<dyn LlmClient>, model: &str, session_id: &str, tk: &WebToolkit, history: &Arc<Mutex<Vec<ResponseItem>>>) -> Result<String> {
     let tools = worker_web_tools();
-    let instructions = "You are a lightweight web extraction worker. Follow the SEARCH PLAN and output ONLY facts, quotes, numbers, and source URLs directly observed in fetched results matching REQUIRED REPORT FORMAT. Do NOT speculate or add training memory.\n\
+    let instructions = format!(
+        "You are a lightweight web extraction worker. Follow the SEARCH PLAN and output ONLY facts, quotes, numbers, and source URLs directly observed in fetched results matching REQUIRED REPORT FORMAT. Do NOT speculate or add training memory.\n\
 Search & Fetch decision rules:\n\
 1. Use `web_search` with optional `category`, `location` (e.g. `US`), `language` (e.g. `en`), `page` (`0..=10`), and `fresh=true` (ONLY for live/breaking/just-released info or after a stale miss).\n\
 2. Once snippets point to authoritative doc/page URLs, use `web_fetch` instead of running more searches. You can pass a single `url` OR batch up to 10 `urls` in one call. Default `format=\"markdown\"` + `render=false` tries fast local fetch first and auto-escalates JS SPAs / Cloudflare pages to cloud browser fetch; set `render=true` explicitly for known JS-heavy SPAs or `format=\"json\"`/`\"html\"` when structured DOM trees/tables are needed.\n\
-3. If a fact is absent from fetched sources, state 'Not found in fetched sources.'";
+3. If a fact is absent from fetched sources, state 'Not found in fetched sources.'\n\
+{REACTIVE_PARALLEL_TOOL_RULE}"
+    );
     for _ in 0..MAX_WORKER_STEPS {
         let snap = history.lock().await.clone();
         let resp = llm.respond(
-            ResponseRequest::new(model, &snap).with_instructions(instructions).with_tools(&tools, ToolChoice::Auto).with_session_id(session_id),
+            ResponseRequest::new(model, &snap).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto).with_session_id(session_id),
         ).await?;
         history.lock().await.extend(resp.output.clone());
         let calls: Vec<(String, String, String)> = resp.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
@@ -191,14 +212,25 @@ Search & Fetch decision rules:\n\
             let txt = resp.output_text().trim().to_string();
             return Ok(if txt.is_empty() { "No facts extracted.".into() } else { txt });
         }
+        // Execute all batched web_search / web_fetch calls concurrently while preserving call order.
+        let mut handles = Vec::with_capacity(calls.len());
         for (cid, name, args) in calls {
-            let out = run_worker_tool(tk, &name, &args).await;
-            history.lock().await.push(ResponseItem::function_call_output(cid, out));
+            let tk_c = tk.clone();
+            handles.push(tokio::spawn(async move {
+                let out = run_worker_tool(&tk_c, &name, &args).await;
+                (cid, out)
+            }));
+        }
+        let mut h_guard = history.lock().await;
+        for h in handles {
+            if let Ok((cid, out)) = h.await {
+                h_guard.push(ResponseItem::function_call_output(cid, out));
+            }
         }
     }
     let mut snap = history.lock().await.clone();
     snap.push(ResponseItem::user("Step budget reached. Synthesize ONLY the facts & source URLs already fetched above."));
-    let final_resp = llm.respond(ResponseRequest::new(model, &snap).with_instructions(instructions).with_tools(&tools, ToolChoice::None).with_session_id(session_id)).await?;
+    let final_resp = llm.respond(ResponseRequest::new(model, &snap).with_instructions(&instructions).with_tools(&tools, ToolChoice::None).with_session_id(session_id)).await?;
     Ok(final_resp.output_text().trim().to_string())
 }
 
