@@ -37,8 +37,8 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 say "Cloning $REPO_URL..."
 git clone --depth 1 "$REPO_URL" "$TMP_DIR/mochi"
 say "Preparing OpenTUI native library..."
-bash "$TMP_DIR/mochi/scripts/setup-opentui.sh"
 export OPENTUI_LIB_DIR="$TMP_DIR/mochi/.opentui-lib"
+bash "$TMP_DIR/mochi/scripts/setup-opentui.sh"
 say "Building & installing mochi..."
 cargo install --path "$TMP_DIR/mochi" --locked --force
 
