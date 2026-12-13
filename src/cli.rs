@@ -2,9 +2,10 @@ use crate::{
     banner::CliFmt,
     bench_metrics::{BenchMetrics, CountingLlmClient}, bg_worker::build_subjective_judge, cache::SpecCache, cli_stateful::{PendingCliState, SavedEscalation},
     clone::{CloneJudge, OptiqCloneClient}, clone_data::{dataset_breakdown, record_contradiction_resolution},
-    config::{DeciderKind, MochiConfig, PERSONA_WRITING_GUIDE, UserSettings, load_persona, mask_api_key, save_persona},
+    config::{DeciderKind, MochiConfig, ModelRole, PERSONA_WRITING_GUIDE, UserSettings, format_model_ref, load_persona, mask_api_key, parse_model_ref, save_persona},
     embedder::{DEFAULT_EMBED_DIM, Embedder},
     executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome}, llm::{LlmClient, ResponseItem, ResponseRequest},
+    model_picker::format_role_model_badge,
     probe::{CheckKind, SubjectiveEvaluator}, probe_hub::ProbeHub, probe_runner::ProbeRunner, provider_chain::{ProviderChainClient, format_provider_chain}, rag::RagStore, ragd::SharedEmbedder, rust_probe::load_rust_probe,
     sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover}, session::SessionStore,
     setup::{check_readiness, ensure_clone_runtime_dir}, specifier::{Specifier, SpecifierEvent, SpecifierSession},
@@ -15,10 +16,23 @@ use clap::Subcommand;
 use std::{fs, io::{self, IsTerminal, Write}, path::{Path, PathBuf}, process::Command, sync::Arc};
 
 #[derive(Subcommand)]
+pub enum ProfileCommands {
+    /// List available built-in and saved Model Profiles
+    List,
+    /// Switch all 5 role models at once to a Profile
+    Use { name: String },
+    /// Save the current 5 role models + decider kind as a named Profile
+    Save { name: String },
+    /// Delete a user-saved Profile
+    Delete { name: String },
+}
+
+#[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum ConfigCommands {
     Show, Path, Reset,
     Set {
+        #[arg(long)] profile: Option<String>,
         #[arg(long)] provider: Option<String>, #[arg(long)] api_key: Option<String>,
         #[arg(long, alias = "orchestrator-model")] companion_model: Option<String>, #[arg(long)] specifier_model: Option<String>,
         #[arg(long)] executor_model: Option<String>, #[arg(long)] decider_model: Option<String>,
@@ -67,20 +81,69 @@ fn credential_description(settings: &UserSettings, provider: &str) -> String {
     }
 }
 
+pub fn run_profile_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<ProfileCommands>) -> Result<()> {
+    let f = CliFmt::auto();
+    let mut next = settings.clone();
+    match action.unwrap_or(ProfileCommands::List) {
+        ProfileCommands::List => {
+            f.heading("Model Profiles");
+            let fb = next.active_provider();
+            let active = next.active_profile.as_deref().unwrap_or("");
+            for (name, prof) in next.available_profiles() {
+                let is_cur = active.eq_ignore_ascii_case(&name);
+                let dot = if is_cur { format!("{}● Active{}", f.green, f.reset) } else { format!("{}○       {}", f.dim, f.reset) };
+                let provs = prof.providers_used(fb).into_iter().map(UserSettings::provider_label_for).collect::<Vec<_>>().join(" + ");
+                println!("  {}{name:<14}{} {dot}  {}({provs}){}", f.bold, f.reset, f.dim, f.reset);
+                println!("    {}Comp: {} · Spec: {} · Exec: {}{}", f.dim,
+                    format_role_model_badge(&prof.companion_model, fb),
+                    format_role_model_badge(&prof.specifier_model, fb),
+                    format_role_model_badge(&prof.executor_model, fb),
+                    f.reset);
+            }
+            println!();
+        }
+        ProfileCommands::Use { name } => {
+            let applied = next.apply_profile(&name)
+                .map_err(|e| anyhow::anyhow!("{e}. Run `mochi profile list` to inspect available profiles."))?;
+            next.save_to(cfg_path)?;
+            f.ok(format!("Switched to profile '{applied}'"));
+            let fb = next.active_provider();
+            f.kv("Companion", format_role_model_badge(&next.companion_model, fb));
+            f.kv("Specifier", format_role_model_badge(&next.specifier_model, fb));
+            f.kv("Executor", format_role_model_badge(&next.executor_model, fb));
+        }
+        ProfileCommands::Save { name } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() { anyhow::bail!("profile name cannot be empty"); }
+            next.save_current_as_profile(trimmed)?;
+            next.save_to(cfg_path)?;
+            f.ok(format!("Saved current role models as profile '{trimmed}'"));
+        }
+        ProfileCommands::Delete { name } => {
+            if !next.delete_profile(&name) {
+                anyhow::bail!("saved profile '{name}' not found (built-in provider presets cannot be deleted)");
+            }
+            next.save_to(cfg_path)?;
+            f.ok(format!("Deleted saved profile '{name}'"));
+        }
+    }
+    Ok(())
+}
+
 pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthCommands) -> Result<()> {
     let f = CliFmt::auto();
     let mut next = settings.clone();
     match action {
         AuthCommands::Status => {
-            f.heading("Provider Credentials");
+            f.heading("Provider Credentials (Multi-Auth · Zero Auto-Fallback)");
             for p in UserSettings::ALL_PROVIDERS {
                 let lbl = UserSettings::provider_label_for(p);
-                let active = next.is_active_provider(p);
-                let role = if active { format!("{}● Active {}", f.green, f.reset) } else { format!("{}○ Standby{}", f.dim, f.reset) };
-                println!("  {}{lbl:<12}{} {role}   {}{}{}", f.bold, f.reset, f.dim, credential_description(&next, p), f.reset);
+                let connected = next.has_credential_for(p);
+                let state = if connected { format!("{}● Connected{}", f.green, f.reset) } else { format!("{}○ Not set  {}", f.dim, f.reset) };
+                println!("  {}{lbl:<12}{} {state}   {}{}{}", f.bold, f.reset, f.dim, credential_description(&next, p), f.reset);
             }
             println!();
-            f.kv("Active", next.provider_label());
+            f.kv("Profile", next.active_profile.as_deref().unwrap_or("Custom"));
             f.kv("Store", format!("{} (0600)", UserSettings::auth_file_path_for(cfg_path).display()));
             println!();
         }
@@ -97,14 +160,13 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
                     println!();
                     if !no_browser { crate::auth::open_browser(url); }
                 }))?;
-                let was_inactive = !next.has_enabled_credential();
-                next.auth.set_oauth("opencode", &tokens);
-                next.clear_legacy_key_for("opencode");
-                if was_inactive { next.apply_provider_defaults("opencode"); }
+                let was_empty = !next.has_any_credential();
+                next.set_oauth_for("opencode", &tokens);
+                if was_empty { let _ = next.apply_profile("opencode"); }
                 next.save_to(cfg_path)?;
                 match &tokens.email {
-                    Some(e) if !e.is_empty() => f.ok(format!("Signed in to OpenCode ({e})")),
-                    _ => f.ok("Signed in to OpenCode"),
+                    Some(e) if !e.is_empty() => f.ok(format!("Signed in to OpenCode ({e}) — API key cleared for single-method consistency")),
+                    _ => f.ok("Signed in to OpenCode (OAuth)"),
                 }
             } else {
                 let key = match api_key {
@@ -119,9 +181,9 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
                 };
                 let key = key.trim().to_string();
                 if key.is_empty() { anyhow::bail!("empty API key; login cancelled"); }
-                let was_inactive = !next.has_enabled_credential();
+                let was_empty = !next.has_any_credential();
                 next.set_api_key_for(&target, key);
-                if was_inactive { next.apply_provider_defaults(&target); }
+                if was_empty { let _ = next.apply_profile(&target); }
                 next.save_to(cfg_path)?;
                 f.ok(format!("Saved {} API key in {} (0600)", UserSettings::provider_label_for(&target), UserSettings::auth_file_path_for(cfg_path).display()));
             }
@@ -192,11 +254,25 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
     match action.unwrap_or(ConfigCommands::Show) {
         ConfigCommands::Path => println!("{}", cfg_path.display()),
         ConfigCommands::Reset => if cfg_path.exists() { fs::remove_file(cfg_path)?; println!("Removed {}", cfg_path.display()); } else { println!("No config file at {}", cfg_path.display()); },
-        ConfigCommands::Set { provider, api_key, companion_model, specifier_model, executor_model, decider_model, decider_kind, research_model, web_search_url, tinyfish_api_key, enable_tinyfish, disable_tinyfish, exa_api_key, enable_exa, disable_exa, enable_rustxng, disable_rustxng, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
+        ConfigCommands::Set { profile, provider, api_key, companion_model, specifier_model, executor_model, decider_model, decider_kind, research_model, web_search_url, tinyfish_api_key, enable_tinyfish, disable_tinyfish, exa_api_key, enable_exa, disable_exa, enable_rustxng, disable_rustxng, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
             let mut next = settings.clone();
-            if let Some(p) = &provider { let p = p.trim().to_ascii_lowercase(); if p != next.provider { next.apply_provider_defaults(&p); } }
+            if let Some(p) = &provider {
+                let p = p.trim().to_ascii_lowercase();
+                if !UserSettings::ALL_PROVIDERS.contains(&p.as_str()) {
+                    anyhow::bail!("invalid --provider '{p}' (expected 'openrouter' or 'opencode')");
+                }
+                next.apply_provider_defaults(&p);
+            }
+            if let Some(prof) = &profile {
+                next.apply_profile(prof).map_err(|e| anyhow::anyhow!("{e} (run `mochi profile list`)"))?;
+            }
             if let Some(k) = api_key && !k.trim().is_empty() { let target = provider.as_deref().map(|s| s.trim().to_ascii_lowercase()).unwrap_or_else(|| next.provider.clone()); next.set_api_key_for(&target, k.trim().to_string()); }
-            for (dst, src) in [(&mut next.companion_model, companion_model), (&mut next.specifier_model, specifier_model), (&mut next.executor_model, executor_model), (&mut next.decider_model, decider_model), (&mut next.research_model, research_model), (&mut next.clone_model, clone_model)] { if let Some(m) = src { *dst = m; } }
+            let mut customized_role = false;
+            for (dst, src) in [(&mut next.companion_model, companion_model), (&mut next.specifier_model, specifier_model), (&mut next.executor_model, executor_model), (&mut next.decider_model, decider_model), (&mut next.research_model, research_model)] {
+                if let Some(m) = src { *dst = m; customized_role = true; }
+            }
+            if customized_role && profile.is_none() { next.active_profile = None; }
+            if let Some(m) = clone_model { next.clone_model = m; }
             if let Some(u) = web_search_url { next.web_search_url = (!u.trim().is_empty()).then_some(u); }
             if let Some(k) = tinyfish_api_key { next.tinyfish_api_key = (!k.trim().is_empty()).then_some(k.trim().to_string()); if next.tinyfish_api_key.is_some() { next.tinyfish_enabled = true; } }
             if enable_tinyfish { next.tinyfish_enabled = true; }
@@ -214,29 +290,36 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             if let Some(t) = max_executor_turns { next.max_executor_turns = t; }
             next.save_to(cfg_path)?;
             let f = CliFmt::auto();
+            let fb = next.active_provider();
             f.ok(format!("Updated {}", cfg_path.display()));
-            f.kv("Provider", format_provider_chain(&next));
-            f.kv("Models", format!("{} · {} · {}", next.companion_model, next.specifier_model, next.executor_model));
+            f.kv("Providers", format_provider_chain(&next));
+            f.kv("Profile", next.active_profile.as_deref().unwrap_or("Custom"));
+            f.kv("Models", format!("{} · {} · {}",
+                format_role_model_badge(&next.companion_model, fb),
+                format_role_model_badge(&next.specifier_model, fb),
+                format_role_model_badge(&next.executor_model, fb)));
         }
         ConfigCommands::Show => {
             let f = CliFmt::auto();
             let (data_dir, r) = (UserSettings::data_dir(), check_readiness(cfg_path, &UserSettings::data_dir(), settings));
             let setup_str = if r.is_complete() { format!("{}● Ready{}", f.green, f.reset) } else { format!("{}○ Incomplete{} ({})", f.yellow, f.reset, r.missing_items().join(", ")) };
-            let ctx_str = settings.context_limit_override.map(|n| format!("override {n} tok")).unwrap_or_else(|| format!("auto ({:.0}% of {} context)", settings.context_budget_ratio * 100.0, settings.provider_label()));
+            let fb = settings.active_provider();
+            let ctx_str = settings.context_limit_override.map(|n| format!("override {n} tok")).unwrap_or_else(|| format!("auto ({:.0}% of model context)", settings.context_budget_ratio * 100.0));
             let tf_m = settings.resolve_tinyfish_api_key().map(|k| format!("{} ({})", mask_api_key(&k), if settings.tinyfish_enabled { "on" } else { "off" })).unwrap_or_else(|| "unset".into());
             let exa_m = settings.resolve_exa_api_key().map(|k| format!("{} ({})", mask_api_key(&k), if settings.exa_enabled { "on" } else { "off" })).unwrap_or_else(|| "unset".into());
             let rx_m = if settings.rustxng_enabled { "enabled (lazy local)" } else if settings.web_search_url.is_some() { "external URL" } else { "off (default)" };
             let ft = |n: usize| if n == 0 { "Unlimited".into() } else { n.to_string() };
             f.heading("Mochi Configuration");
             f.kv("Setup", setup_str);
-            f.kv("Provider", format_provider_chain(settings));
+            f.kv("Providers", format_provider_chain(settings));
+            f.kv("Profile", settings.active_profile.as_deref().unwrap_or("Custom"));
             f.kv("Web Search", format!("{}  (TinyFish: {tf_m} · Exa: {exa_m} · RustXNG: {rx_m})", settings.active_search_summary()));
             println!();
-            f.kv("Companion", &settings.companion_model);
-            f.kv("Specifier", &settings.specifier_model);
-            f.kv("Executor", &settings.executor_model);
-            f.kv("Decider", format!("{} ({:?})", settings.decider_model, settings.decider_kind));
-            f.kv("Research", format!("{} · {}", settings.research_model, settings.active_search_summary()));
+            f.kv("Companion", format_role_model_badge(&settings.companion_model, fb));
+            f.kv("Specifier", format_role_model_badge(&settings.specifier_model, fb));
+            f.kv("Executor", format_role_model_badge(&settings.executor_model, fb));
+            f.kv("Decider", format!("{} ({:?})", format_role_model_badge(&settings.decider_model, fb), settings.decider_kind));
+            f.kv("Research", format!("{} · {}", format_role_model_badge(&settings.research_model, fb), settings.active_search_summary()));
             f.kv("Clone", format!("{} ({} · {})", settings.clone_model, settings.clone_tune.preset.label(), if settings.clone_tune.paused { "paused" } else { "active" }));
             println!();
             f.kv("Turn Budget", format!("spec {} · exec {}", ft(settings.max_specifier_turns), ft(settings.max_executor_turns)));
@@ -255,7 +338,7 @@ pub fn run_update_cmd(_check_only: bool) -> Result<()> {
     f.heading("Mochi");
     f.kv("Version", format!("v{}", env!("CARGO_PKG_VERSION")));
     f.kv("Repository", "https://github.com/53gf4u1t/mochi");
-    f.kv("Upgrade", "cargo install --git https://github.com/53gf4u1t/mochi --force");
+    f.kv("Upgrade", "curl -fsSL https://raw.githubusercontent.com/53gf4u1t/mochi/main/install.sh | sh");
     println!();
     Ok(())
 }
@@ -319,7 +402,7 @@ pub async fn run_probe_cmd(cfg: &MochiConfig, settings: &UserSettings, spec_path
         runner.run(&spec, Some(&judge as &dyn SubjectiveEvaluator)).await?
     } else { runner.run(&spec, None).await? };
     print!("{}", report.format_summary());
-    if !report.all_passed() { std::process::exit(1); }
+    if !report.all_passed() { anyhow::bail!("One or more probes failed"); }
     Ok(())
 }
 
@@ -368,112 +451,178 @@ pub fn run_rag_cmd(cfg: &MochiConfig, settings: &UserSettings, action: RagComman
 }
 
 pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: &str, specs_in: &[PathBuf], parallel: bool, auto_spec: bool, metrics_out: Option<&Path>) -> Result<()> {
-    let started = std::time::Instant::now();
-    let chain = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)).context("No enabled provider credentials found. Run `mochi auth login` or `mochi setup`.")?;
-    let c_raw = CountingLlmClient::new(Arc::new(chain));
-    let counter = Arc::new(match metrics_out { Some(p) => c_raw.with_live_sink(p.to_path_buf(), started, cfg.executor_model.clone(), cfg.conversation_dir.clone()), None => c_raw });
-    let llm: Arc<dyn LlmClient> = counter.clone();
-    let approver: Arc<dyn PermissionApprover> = if !auto_spec && io::stdin().is_terminal() {
-        Arc::new(TerminalApprover { store: SessionStore::from_project_data_dir(&cfg.project_data_dir), project_id: cfg.project_id.clone(), conversation_id: cfg.conversation_id.clone() })
-    } else { Arc::new(DenyAllApprover) };
-    let spec_sess = Arc::new(tokio::sync::Mutex::new(SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(Arc::clone(&approver))));
-    let specifier = Arc::new(Specifier::from_session(Arc::clone(&spec_sess)));
-    let spec_t0 = std::time::Instant::now();
-    let loaded_res: Result<Vec<(Option<PathBuf>, _)>> = if specs_in.is_empty() {
-        spec_sess.lock().await.ingest_companion_turn(task, &mut |ev| {
-            match ev {
-                SpecifierEvent::TurnStarted { turn, meter } => println!("[spec] Turn {turn}: {meter}"),
-                SpecifierEvent::HardeningStarted { probes } => println!("[spec] Authoring {} probe(s): {}", probes.len(), probes.join(", ")),
-                SpecifierEvent::FastPathStarted { summary } => println!("[spec] Fast path: {summary}"),
-                SpecifierEvent::FastPathReviewing { failing_count } => println!("[spec] Fast path reviewing {failing_count} regression(s)"),
-                SpecifierEvent::ValidationFailed { errors } => println!("[spec] Validation failed: {}", errors.join(" | ")),
-                SpecifierEvent::Finished { summary, probes_found } => println!("[spec] Done ({probes_found} probe(s)): {summary}"),
-                _ => {}
-            }
-            let _ = io::stdout().flush();
-        }).await.map(|(_, ps)| ps.into_iter().map(|(p, s)| (Some(p), s)).collect())
-    } else {
-        specs_in.iter().map(|p| load_rust_probe(p, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins")).map(|s| (Some(p.clone()), s))).collect()
-    };
-    let spec_ms = spec_t0.elapsed().as_millis() as u64;
-    let loaded = match loaded_res {
-        Ok(v) => v,
-        Err(e) => {
-            if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cfg.executor_model.clone(), 0, 0, 0, 0, &counter.snapshot(), counter.traces(), started, spec_ms, 0, &cfg.conversation_dir).write_json(p); }
-            let _ = prompt_switch_provider_on_error(settings, &e);
-            return Err(e);
-        }
-    };
-    let (active_hub, fast_done, probes_only): (Option<Arc<ProbeHub>>, Option<String>, Vec<_>) = {
-        let mut g = spec_sess.lock().await; (g.take_probe_hub(), g.take_fast_path_summary(), loaded.iter().map(|(_, s)| s.clone()).collect())
-    };
-    let (probes_total, judge, exec_t0) = (probes_only.len(), build_subjective_judge(cfg, settings, Arc::clone(&llm)), std::time::Instant::now());
-    let (outcome_s, turns, self_prunes, probes_passed) = if let Some(msg) = fast_done { println!("{msg}"); ("done".into(), 1, 0, probes_total) } else if (parallel || loaded.len() > 1) && is_git_workspace(&cfg.workspace_dir) {
-        let (mut tot_t, mut tot_p, mut passed, mut wt_cfg) = (0usize, 0usize, 0usize, cfg.clone());
-        if !specs_in.is_empty() { wt_cfg.max_hardening_rounds = 0; }
-        for r in run_probes_in_parallel_worktrees_with_hub(&wt_cfg, Arc::clone(&llm), loaded, judge, specifier, task, 4, Some(Arc::clone(&approver)), active_hub).await? {
-            println!("[worktree {}] branch={} merged={} outcome={:?} conflict={:?}", r.probe_name, r.branch, r.merged, r.outcome, r.merge_conflict);
-            if let ExecutorOutcome::Done { turns, self_prunes, .. } = r.outcome { tot_t += turns; tot_p += self_prunes; if r.merged { passed += 1; } }
-        }
-        (if passed == probes_total { "done" } else { "partial" }.into(), tot_t, tot_p, passed)
-    } else {
-        let (ro, pairs): (Vec<_>, Vec<_>) = (loaded.iter().filter_map(|(p, _)| p.clone()).collect(), loaded.iter().filter_map(|(p, s)| p.as_ref().map(|pp| (pp.clone(), s.clone()))).collect());
-        let mut executor = ExecutorLoop::new(cfg, llm.as_ref(), probes_only, judge, specifier.as_ref()).with_approver(approver).with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(ro);
-        if let Some(hub) = active_hub.or_else(|| (specs_in.is_empty() && !pairs.is_empty() && cfg.max_hardening_rounds > 0).then(|| ProbeHub::spawn_all(cfg.clone(), Arc::clone(&llm), &pairs))) { executor = executor.with_probe_hub(hub); }
-        let conv_id = cfg.conversation_id.as_deref().unwrap_or("default");
-        match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await {
-            Ok(ExecutorOutcome::Done { summary, turns, self_prunes, .. }) => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); ("done".into(), turns, self_prunes, probes_total) }
-            Ok(ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, media_paths, turns }) => {
-                let mut st = PendingCliState::load(cfg); st.pending_escalation = Some(SavedEscalation { kind: kind.clone(), probe_name: probe_name.clone(), request_id: request_id.clone(), question: question.clone(), contradiction: contradiction.clone(), cache_key, media_paths }); let _ = st.save(cfg);
-                println!("ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}: {question}\nDetail: {contradiction}");
-                if !auto_spec && io::stdin().is_terminal() {
-                    print!("Resolution/Verdict + reasoning (Enter to skip): "); io::stdout().flush()?;
-                    let mut line = String::new(); io::stdin().read_line(&mut line)?;
-                    if !line.trim().is_empty() { record_contradiction_resolution(None, &cfg.training_jsonl_path(), &cfg.project_name, conv_id, &question, &contradiction, line.trim(), line.trim())?; }
+    let mut cur_settings = settings.clone();
+    let mut cur_cfg = cfg.clone();
+    loop {
+        let started = std::time::Instant::now();
+        let chain = ProviderChainClient::from_settings(&cur_settings, Some(&cur_cfg.openrouter_url)).context("No provider credentials found. Run `mochi auth login` or `mochi setup`.")?;
+        let c_raw = CountingLlmClient::new(Arc::new(chain));
+        let counter = Arc::new(match metrics_out { Some(p) => c_raw.with_live_sink(p.to_path_buf(), started, cur_cfg.executor_model.clone(), cur_cfg.conversation_dir.clone()), None => c_raw });
+        let llm: Arc<dyn LlmClient> = counter.clone();
+        let approver: Arc<dyn PermissionApprover> = if !auto_spec && io::stdin().is_terminal() {
+            Arc::new(TerminalApprover { store: SessionStore::from_project_data_dir(&cur_cfg.project_data_dir), project_id: cur_cfg.project_id.clone(), conversation_id: cur_cfg.conversation_id.clone() })
+        } else { Arc::new(DenyAllApprover) };
+        let spec_sess = Arc::new(tokio::sync::Mutex::new(SpecifierSession::new(cur_cfg.clone(), Arc::clone(&llm))?.with_approver(Arc::clone(&approver))));
+        let specifier = Arc::new(Specifier::from_session(Arc::clone(&spec_sess)));
+        let spec_t0 = std::time::Instant::now();
+        let loaded_res: Result<Vec<(Option<PathBuf>, _)>> = if specs_in.is_empty() {
+            spec_sess.lock().await.ingest_companion_turn(task, &mut |ev| {
+                match ev {
+                    SpecifierEvent::TurnStarted { turn, meter } => println!("[spec] Turn {turn}: {meter}"),
+                    SpecifierEvent::HardeningStarted { probes } => println!("[spec] Authoring {} probe(s): {}", probes.len(), probes.join(", ")),
+                    SpecifierEvent::FastPathStarted { summary } => println!("[spec] Fast path: {summary}"),
+                    SpecifierEvent::FastPathReviewing { failing_count } => println!("[spec] Fast path reviewing {failing_count} regression(s)"),
+                    SpecifierEvent::ValidationFailed { errors } => println!("[spec] Validation failed: {}", errors.join(" | ")),
+                    SpecifierEvent::Finished { summary, probes_found } => println!("[spec] Done ({probes_found} probe(s)): {summary}"),
+                    _ => {}
                 }
-                ("escalated".into(), turns, 0, 0)
-            }
-            Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { println!("Stopped at max_turns={turns}"); ("max_turns".into(), turns, 0, 0) }
+                let _ = io::stdout().flush();
+            }).await.map(|(_, ps)| ps.into_iter().map(|(p, s)| (Some(p), s)).collect())
+        } else {
+            specs_in.iter().map(|p| load_rust_probe(p, &cur_cfg.workspace_dir, &cur_cfg.cache_dir.join("probe_bins")).map(|s| (Some(p.clone()), s))).collect()
+        };
+        let spec_ms = spec_t0.elapsed().as_millis() as u64;
+        let loaded = match loaded_res {
+            Ok(v) => v,
             Err(e) => {
-                if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cfg.executor_model.clone(), 0, 0, probes_total, 0, &counter.snapshot(), counter.traces(), started, spec_ms, exec_t0.elapsed().as_millis() as u64, &cfg.conversation_dir).write_json(p); }
-                let _ = prompt_switch_provider_on_error(settings, &e);
+                if !auto_spec && let Some(next_settings) = prompt_model_error_recovery(&cur_settings, ModelRole::Specifier, &e) {
+                    cur_cfg = cur_cfg.with_settings(&next_settings);
+                    cur_settings = next_settings;
+                    continue;
+                }
+                if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cur_cfg.executor_model.clone(), 0, 0, 0, 0, &counter.snapshot(), counter.traces(), started, spec_ms, 0, &cur_cfg.conversation_dir).write_json(p); }
                 return Err(e);
             }
-        }
-    };
-    let exec_ms = exec_t0.elapsed().as_millis() as u64;
-    if let Some(out_path) = metrics_out { BenchMetrics::build(outcome_s, cfg.executor_model.clone(), turns, self_prunes, probes_total, probes_passed, &counter.snapshot(), counter.traces(), started, spec_ms, exec_ms, &cfg.conversation_dir).write_json(out_path)?; }
-    Ok(())
+        };
+        let (active_hub, fast_done, probes_only): (Option<Arc<ProbeHub>>, Option<String>, Vec<_>) = {
+            let mut g = spec_sess.lock().await; (g.take_probe_hub(), g.take_fast_path_summary(), loaded.iter().map(|(_, s)| s.clone()).collect())
+        };
+        let (probes_total, judge, exec_t0) = (probes_only.len(), build_subjective_judge(&cur_cfg, &cur_settings, Arc::clone(&llm)), std::time::Instant::now());
+        let (outcome_s, turns, self_prunes, probes_passed) = if let Some(msg) = fast_done { println!("{msg}"); ("done".into(), 1, 0, probes_total) } else if (parallel || loaded.len() > 1) && is_git_workspace(&cur_cfg.workspace_dir) {
+            let (mut tot_t, mut tot_p, mut passed, mut wt_cfg) = (0usize, 0usize, 0usize, cur_cfg.clone());
+            if !specs_in.is_empty() { wt_cfg.max_hardening_rounds = 0; }
+            match run_probes_in_parallel_worktrees_with_hub(&wt_cfg, Arc::clone(&llm), loaded, judge, specifier, task, 4, Some(Arc::clone(&approver)), active_hub).await {
+                Ok(results) => {
+                    for r in results {
+                        println!("[worktree {}] branch={} merged={} outcome={:?} conflict={:?}", r.probe_name, r.branch, r.merged, r.outcome, r.merge_conflict);
+                        if let ExecutorOutcome::Done { turns, self_prunes, .. } = r.outcome { tot_t += turns; tot_p += self_prunes; if r.merged { passed += 1; } }
+                    }
+                    (if passed == probes_total { "done" } else { "partial" }.into(), tot_t, tot_p, passed)
+                }
+                Err(e) => {
+                    if !auto_spec && let Some(next_settings) = prompt_model_error_recovery(&cur_settings, ModelRole::Executor, &e) {
+                        cur_cfg = cur_cfg.with_settings(&next_settings);
+                        cur_settings = next_settings;
+                        continue;
+                    }
+                    if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cur_cfg.executor_model.clone(), 0, 0, probes_total, 0, &counter.snapshot(), counter.traces(), started, spec_ms, exec_t0.elapsed().as_millis() as u64, &cur_cfg.conversation_dir).write_json(p); }
+                    return Err(e);
+                }
+            }
+        } else {
+            let (ro, pairs): (Vec<_>, Vec<_>) = (loaded.iter().filter_map(|(p, _)| p.clone()).collect(), loaded.iter().filter_map(|(p, s)| p.as_ref().map(|pp| (pp.clone(), s.clone()))).collect());
+            let mut executor = ExecutorLoop::new(&cur_cfg, llm.as_ref(), probes_only, judge, specifier.as_ref()).with_approver(approver).with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(ro);
+            if let Some(hub) = active_hub.or_else(|| (specs_in.is_empty() && !pairs.is_empty() && cur_cfg.max_hardening_rounds > 0).then(|| ProbeHub::spawn_all(cur_cfg.clone(), Arc::clone(&llm), &pairs))) { executor = executor.with_probe_hub(hub); }
+            let conv_id = cur_cfg.conversation_id.as_deref().unwrap_or("default");
+            match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await {
+                Ok(ExecutorOutcome::Done { summary, turns, self_prunes, .. }) => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); ("done".into(), turns, self_prunes, probes_total) }
+                Ok(ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, media_paths, turns }) => {
+                    let mut st = PendingCliState::load(&cur_cfg); st.pending_escalation = Some(SavedEscalation { kind: kind.clone(), probe_name: probe_name.clone(), request_id: request_id.clone(), question: question.clone(), contradiction: contradiction.clone(), cache_key, media_paths }); let _ = st.save(&cur_cfg);
+                    println!("ESCALATED ({kind} {probe_name}/{request_id}) at turn {turns}: {question}\nDetail: {contradiction}");
+                    if !auto_spec && io::stdin().is_terminal() {
+                        print!("Resolution/Verdict + reasoning (Enter to skip): "); io::stdout().flush()?;
+                        let mut line = String::new(); io::stdin().read_line(&mut line)?;
+                        if !line.trim().is_empty() { record_contradiction_resolution(None, &cur_cfg.training_jsonl_path(), &cur_cfg.project_name, conv_id, &question, &contradiction, line.trim(), line.trim())?; }
+                    }
+                    ("escalated".into(), turns, 0, 0)
+                }
+                Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { println!("Stopped at max_turns={turns}"); ("max_turns".into(), turns, 0, 0) }
+                Err(e) => {
+                    if !auto_spec && let Some(next_settings) = prompt_model_error_recovery(&cur_settings, ModelRole::Executor, &e) {
+                        cur_cfg = cur_cfg.with_settings(&next_settings);
+                        cur_settings = next_settings;
+                        continue;
+                    }
+                    if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cur_cfg.executor_model.clone(), 0, 0, probes_total, 0, &counter.snapshot(), counter.traces(), started, spec_ms, exec_t0.elapsed().as_millis() as u64, &cur_cfg.conversation_dir).write_json(p); }
+                    return Err(e);
+                }
+            }
+        };
+        let exec_ms = exec_t0.elapsed().as_millis() as u64;
+        if let Some(out_path) = metrics_out { BenchMetrics::build(outcome_s, cur_cfg.executor_model.clone(), turns, self_prunes, probes_total, probes_passed, &counter.snapshot(), counter.traces(), started, spec_ms, exec_ms, &cur_cfg.conversation_dir).write_json(out_path)?; }
+        return Ok(());
+    }
 }
 
-/// Surfaces the exact active-provider error and, when interactive and another provider is configured,
-/// asks whether to switch providers and retry or stop. Never auto-falls back silently.
-pub fn prompt_switch_provider_on_error(settings: &UserSettings, err: &anyhow::Error) -> Option<UserSettings> {
-    let f = CliFmt::auto();
-    let cur = settings.provider_label();
+/// Surfaces the exact failing `(role, provider, model)` error and, when interactive, offers:
+/// `[1] Change <role> model`, `[2] Switch Profile`, `[3] Retry same model`, `[4] Stop`.
+/// Never falls back silently between providers.
+pub fn prompt_model_error_recovery(settings: &UserSettings, role: ModelRole, err: &anyhow::Error) -> Option<UserSettings> {
+    let f = CliFmt::stderr();
+    let (prov, bare) = parse_model_ref(settings.model_for_role(role), settings.active_provider());
+    let prov_lbl = UserSettings::provider_label_for(prov);
     eprintln!();
-    f.err(format!("Provider error ({cur}): {err}"));
-    let alt = settings.other_provider();
-    let alt_lbl = UserSettings::provider_label_for(alt);
-    if settings.has_credential_for(alt) && io::stdin().is_terminal() {
-        eprint!("  Switch active provider to {alt_lbl} and retry, or stop? [s] switch & retry / [N] stop: ");
-        let _ = io::stderr().flush();
-        let mut line = String::new();
-        if io::stdin().read_line(&mut line).is_ok() && matches!(line.trim().to_ascii_lowercase().as_str(), "s" | "y" | "yes" | "switch") {
-            let mut next = settings.clone();
-            next.switch_provider(alt);
-            let _ = next.save_to(UserSettings::config_file_path());
-            f.ok(format!("Switched active provider to {alt_lbl}"));
-            return Some(next);
-        }
+    f.err(format!("{} error ({bare} on {prov_lbl}): {err}", role.label()));
+    if !io::stdin().is_terminal() {
+        eprintln!("  To switch profile: mochi profile use <name>  (or `mochi config set --{}-model <provider>:<model>`)", role.label().to_ascii_lowercase());
         return None;
     }
-    if settings.has_credential_for(alt) {
-        f.info(format!("To switch provider, run: mochi config set --provider {alt}"));
-    } else {
-        f.info("Configure another provider with: mochi setup");
+    eprintln!("  [1] Change {} model only   [2] Switch Profile   [3] Retry same model   [4] Stop", role.label());
+    eprint!("  Choose [1/2/3/4]: ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_err() { return None; }
+    match line.trim().to_ascii_lowercase().as_str() {
+        "1" | "m" | "model" => {
+            eprint!("  New {} model (<provider>:<model>, e.g. openrouter:z-ai/glm-5.1 or opencode:muse-ember-1.1): ", role.label());
+            let _ = io::stderr().flush();
+            let mut m = String::new();
+            if io::stdin().read_line(&mut m).is_ok() && !m.trim().is_empty() {
+                let mut next = settings.clone();
+                let raw = m.trim();
+                let normalized = if raw.contains(':') { raw.to_string() } else { format_model_ref(prov, raw) };
+                next.set_model_for_role(role, normalized.clone());
+                if let Err(se) = next.save_to(UserSettings::config_file_path()) {
+                    f.err(format!("Failed to save config: {se}"));
+                    return None;
+                }
+                eprintln!("  Updated {} model to {normalized}.", role.label());
+                return Some(next);
+            }
+            None
+        }
+        "2" | "p" | "profile" => {
+            let profiles = settings.available_profiles();
+            for (i, (name, _)) in profiles.iter().enumerate() {
+                eprintln!("    {}. {name}", i + 1);
+            }
+            eprint!("  Profile name or number: ");
+            let _ = io::stderr().flush();
+            let mut pbuf = String::new();
+            if io::stdin().read_line(&mut pbuf).is_ok() {
+                let raw = pbuf.trim();
+                let picked = raw.parse::<usize>().ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|i| profiles.get(i).map(|(n, _)| n.clone()))
+                    .unwrap_or_else(|| raw.to_string());
+                let mut next = settings.clone();
+                match next.apply_profile(&picked) {
+                    Ok(applied) => {
+                        if let Err(se) = next.save_to(UserSettings::config_file_path()) {
+                            f.err(format!("Failed to save config: {se}"));
+                            return None;
+                        }
+                        eprintln!("  Switched to profile '{applied}'.");
+                        return Some(next);
+                    }
+                    Err(e) => f.err(e.to_string()),
+                }
+            }
+            None
+        }
+        "3" | "r" | "retry" => Some(settings.clone()),
+        _ => None,
     }
-    None
 }
 
 pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result<()> {
@@ -482,22 +631,22 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
     loop {
         let cur_cfg = cfg.clone().with_settings(&cur_settings);
         let Some(client) = ProviderChainClient::from_settings(&cur_settings, Some(&cur_cfg.openrouter_url)) else {
-            f.warn(format!("No credentials configured for active provider {}. Run `mochi setup` or `mochi auth login`.", cur_settings.provider_label()));
+            f.warn("No provider credentials configured. Run `mochi setup` or `mochi auth login`.");
             return Ok(());
         };
-        f.heading(&format!("Provider Smoke Test · {}", cur_settings.provider_label()));
-        let mut failed: Option<anyhow::Error> = None;
-        for (role, model) in [("Companion", cur_cfg.companion_model.as_str()), ("Executor", cur_cfg.executor_model.as_str())] {
-            let sid = format!("mochi:cli:smoke:smoke:{}", role.to_ascii_lowercase());
+        f.heading(&format!("Provider Smoke Test · {}", cur_settings.active_profile.as_deref().unwrap_or("Custom")));
+        let mut failed: Option<(ModelRole, anyhow::Error)> = None;
+        for (role, model) in [(ModelRole::Companion, cur_cfg.companion_model.as_str()), (ModelRole::Executor, cur_cfg.executor_model.as_str())] {
+            let sid = format!("mochi:cli:smoke:smoke:{}", role.label().to_ascii_lowercase());
             match client.respond(ResponseRequest::new(model, &[ResponseItem::user("Reply with OK")]).with_max_output_tokens(128).with_session_id(&sid)).await {
-                Ok(resp) => f.ok(format!("{}{role:<10}{} {}{:<36}{} {}tok={}/{} cached={} ${:.5}{}  →  {}",
-                    f.bold, f.reset, f.blue, resp.model, f.reset, f.dim, resp.input_tokens, resp.output_tokens, resp.cached_tokens, resp.cost_usd, f.reset, resp.output_text().trim())),
-                Err(e) => { failed = Some(e); break; }
+                Ok(resp) => f.ok(format!("{}{:<10}{} {}{:<36}{} {}tok={}/{} cached={} ${:.5}{}  →  {}",
+                    f.bold, role.label(), f.reset, f.blue, resp.model, f.reset, f.dim, resp.input_tokens, resp.output_tokens, resp.cached_tokens, resp.cost_usd, f.reset, resp.output_text().trim())),
+                Err(e) => { failed = Some((role, e)); break; }
             }
         }
-        if let Some(err) = failed {
-            if let Some(switched) = prompt_switch_provider_on_error(&cur_settings, &err) {
-                cur_settings = switched;
+        if let Some((role, err)) = failed {
+            if let Some(next_settings) = prompt_model_error_recovery(&cur_settings, role, &err) {
+                cur_settings = next_settings;
                 continue;
             }
             return Err(err);

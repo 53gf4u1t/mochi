@@ -4,9 +4,19 @@ set -euo pipefail
 OPENTUI_VERSION="0.9.17"
 ROOT_DIR="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 OUT_DIR="${OPENTUI_LIB_DIR:-$ROOT_DIR/.opentui-lib}"
-FORCE_PREBUILT="${1:-}"
+FORCE=0
+PREBUILT=0
 
-if [ -f "$OUT_DIR/opentui.h" ] && { [ -f "$OUT_DIR/libopentui.a" ] || [ -f "$OUT_DIR/opentui-static.lib" ]; } && [ "$FORCE_PREBUILT" != "--force" ]; then
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force) FORCE=1 ;;
+    --prebuilt) PREBUILT=1 ;;
+    *) echo "Unknown argument: $1 (supported: --force, --prebuilt)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+if [ "$FORCE" -eq 0 ] && [ -s "$OUT_DIR/opentui.h" ] && { [ -s "$OUT_DIR/libopentui.a" ] || [ -s "$OUT_DIR/opentui-static.lib" ]; }; then
   echo "OpenTUI native library already prepared in $OUT_DIR"
   exit 0
 fi
@@ -23,11 +33,12 @@ case "${OS}-${ARCH}" in
   *) echo "Unsupported platform: ${OS}-${ARCH}" >&2; exit 1 ;;
 esac
 
-if [ "$FORCE_PREBUILT" != "--prebuilt" ] && command -v zig >/dev/null 2>&1; then
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+if [ "$PREBUILT" -eq 0 ] && command -v zig >/dev/null 2>&1; then
   ZIG_VER="$(zig version 2>/dev/null || true)"
   if [[ "$ZIG_VER" == 0.17.* ]]; then
-    TMP="$(mktemp -d)"
-    trap 'rm -rf "$TMP"' EXIT
     echo "Building lean OpenTUI v${OPENTUI_VERSION} (-Dvideo=false -Doptimize=ReleaseSmall) with Zig ${ZIG_VER}..."
     git clone --depth 1 --branch "v${OPENTUI_VERSION}" https://github.com/anomalyco/opentui.git "$TMP/opentui"
     (
@@ -43,10 +54,9 @@ if [ "$FORCE_PREBUILT" != "--prebuilt" ] && command -v zig >/dev/null 2>&1; then
 fi
 
 echo "Zig 0.17.x not found (or --prebuilt requested); downloading official OpenTUI v${OPENTUI_VERSION} archive for ${RELEASE}..."
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
 URL="https://github.com/anomalyco/opentui/releases/download/v${OPENTUI_VERSION}/opentui-native-v${OPENTUI_VERSION}-${RELEASE}.zip"
 curl -fsSL "$URL" -o "$TMP/opentui.zip"
 unzip -qo "$TMP/opentui.zip" -d "$OUT_DIR"
 rm -f "$OUT_DIR/libopentui.dylib" "$OUT_DIR/libopentui.so"
+[ -s "$OUT_DIR/opentui.h" ] && [ -s "$OUT_DIR/libopentui.a" ]
 ls -lh "$OUT_DIR/libopentui.a" "$OUT_DIR/opentui.h"

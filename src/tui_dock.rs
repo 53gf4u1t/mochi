@@ -381,25 +381,29 @@ impl SlashPopover {
     }
 }
 
-/// Inline Provider Error Card showing the EXACT verbatim error and letting the user Switch Provider, Retry, or Stop.
+/// Inline Role-Aware Model Error Card showing the EXACT verbatim error and letting the user:
+/// 1. Change just the failing role's model (via shared ModelPicker)
+/// 2. Switch to another Profile (e.g. OpenRouter -> OpenCode preset)
+/// 3. Retry the same model
+/// 4. Stop
 pub struct ProviderErrorCard {
     pub root: View,
     title: Text,
     body: Text,
-    pub choice_rows: [View; 3],
-    choice_left: [Text; 3],
-    choice_right: [Text; 3],
+    pub choice_rows: [View; 4],
+    choice_left: [Text; 4],
+    choice_right: [Text; 4],
 }
 
 impl ProviderErrorCard {
     pub fn new(app: &App, t: &Theme) -> Self {
-        let title = Text::new(app, "Provider Error").fg(t.red).bold().shrink(0.0);
+        let title = Text::new(app, "Model Error").fg(t.red).bold().shrink(0.0);
         let body = Text::new(app, "").fg(t.text).wrap(WrapMode::Word).margin_edge(Edge::Top, 1).shrink(0.0);
-        let mut choice_rows = Vec::with_capacity(3);
-        let mut choice_left = Vec::with_capacity(3);
-        let mut choice_right = Vec::with_capacity(3);
+        let mut choice_rows = Vec::with_capacity(4);
+        let mut choice_left = Vec::with_capacity(4);
+        let mut choice_right = Vec::with_capacity(4);
         let mut list = View::new(app).gap(0).margin_edge(Edge::Top, 1).shrink(0.0);
-        for _ in 0..3 {
+        for _ in 0..4 {
             let l = Text::new(app, "").fg(t.subtext1);
             let r = Text::new(app, "").fg(t.overlay0).shrink(0.0);
             let row = View::new(app).row().justify(Justify::SpaceBetween).align_items(Align::Center)
@@ -425,19 +429,25 @@ impl ProviderErrorCard {
         if s.pending_permission.is_some() { self.root.visible(false); return; }
         self.root.visible(true).padding_x(if tw < 96 { 2 } else { 3 });
         let cur_lbl = crate::config::UserSettings::provider_label_for(&err.provider);
-        self.title.set_text(format!("Provider Error · {cur_lbl}").fg(t.red).bold());
+        let bare = crate::config::bare_model_id(&err.model);
+        self.title.set_text(format!("Model Error · {} · {cur_lbl} ({bare})", err.role.label()).fg(t.red).bold());
         self.body.set_text(err.error.clone().fg(t.text));
-        let alt = s.settings.other_configured_provider();
-        let opt0 = match alt {
-            Some(p) => format!("1. Switch to {} & retry", crate::config::UserSettings::provider_label_for(p)),
-            None => "1. Open Provider Setup to switch".into(),
+        let other_profiles: Vec<String> = s.settings.available_profiles().into_iter()
+            .map(|(k, _)| k)
+            .filter(|k| s.settings.active_profile.as_deref().is_none_or(|ap| !ap.eq_ignore_ascii_case(k)))
+            .collect();
+        let prof_opt = match other_profiles.as_slice() {
+            [only] => format!("2. Switch to '{only}' profile & retry"),
+            [] => "2. Switch Profile".into(),
+            _ => format!("2. Switch Profile ({} available) & retry", other_profiles.len()),
         };
         let opts = [
-            (opt0, "s", t.accent),
-            (format!("2. Retry with {cur_lbl}"), "r", t.blue),
-            ("3. Stop".into(), "esc", t.red),
+            (format!("1. Change {} model only", err.role.label()), "m", t.accent),
+            (prof_opt, "p", t.green),
+            (format!("3. Retry with {cur_lbl} ({bare})"), "r", t.blue),
+            ("4. Stop".into(), "esc", t.red),
         ];
-        let cur = s.error_cursor.min(2);
+        let cur = s.error_cursor.min(3);
         for (i, (lbl, key, col)) in opts.into_iter().enumerate() {
             let sel = cur == i;
             self.choice_rows[i].bg(if sel { t.surface0 } else { t.mantle });

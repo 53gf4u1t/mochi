@@ -65,7 +65,7 @@ impl SetupReadiness {
 }
 
 pub fn find_in_path(bin: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file() || d.join(format!("{bin}.exe")).is_file()))
+    which::which(bin).is_ok()
 }
 
 pub fn check_readiness(cfg_path: &Path, data_dir: &Path, settings: &UserSettings) -> SetupReadiness {
@@ -78,7 +78,7 @@ pub fn check_readiness(cfg_path: &Path, data_dir: &Path, settings: &UserSettings
         && cdir.join(".venv").is_dir();
     SetupReadiness {
         config_exists: cfg_path.is_file(),
-        api_key_set: settings.has_enabled_credential(),
+        api_key_set: settings.has_any_credential(),
         provider_valid: settings.validate().is_ok(),
         has_rustc: find_in_path("rustc"),
         has_git: find_in_path("git"),
@@ -118,10 +118,8 @@ pub(crate) fn run_command_streaming(
         .with_context(|| format!("spawn {label}"))?;
     let stdout = child.stdout.take();
     let out_drain = std::thread::spawn(move || {
-        if let Some(s) = stdout {
-            let mut r = BufReader::new(s);
-            let mut sink = Vec::new();
-            let _ = io::Read::read_to_end(&mut r, &mut sink);
+        if let Some(mut s) = stdout {
+            let _ = io::copy(&mut s, &mut io::sink());
         }
     });
     let mut tail: Vec<String> = Vec::new();
@@ -254,8 +252,7 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
                     println!("Open this URL to sign in:\n  {url}\nThen enter code: {code}");
                     crate::auth::open_browser(url);
                 }))?;
-                settings.auth.set_oauth("opencode", &tokens);
-                settings.clear_legacy_key_for("opencode");
+                settings.set_oauth_for("opencode", &tokens);
                 did_oauth = true;
             }
         }
@@ -285,15 +282,9 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
 }
 
 pub(crate) fn read_secret_line() -> Result<String> {
-    #[cfg(unix)]
-    let _guard = {
-        struct EchoGuard(bool);
-        impl Drop for EchoGuard {
-            fn drop(&mut self) { if self.0 { let _ = Command::new("stty").arg("echo").status(); } }
-        }
-        let ok = Command::new("stty").arg("-echo").status().is_ok_and(|s| s.success());
-        EchoGuard(ok)
-    };
+    if io::stdin().is_terminal() && io::stderr().is_terminal() {
+        return Ok(console::Term::stderr().read_secure_line()?);
+    }
     let mut out = String::new();
     io::stdin().read_line(&mut out)?;
     Ok(out.trim_end_matches(['\r', '\n']).to_string())
@@ -310,10 +301,13 @@ pub fn uninstall_dirs(cfg_dir: &Path, data_dir: &Path, include_legacy: bool, del
     if include_legacy {
         let mut cache_legacy = Vec::new();
         if let Some(pd) = directories::ProjectDirs::from("", "", "mochi") { cache_legacy.push(pd.cache_dir().to_path_buf()); }
-        if let Ok(home) = std::env::var("HOME") {
-            let h = PathBuf::from(home);
-            for p in [h.join(".cache/mochi"), h.join(".config/mochi"), h.join(".local/share/mochi")] {
-                if p != cfg_dir && p != data_dir { cache_legacy.push(p); }
+        if let Some(bd) = directories::BaseDirs::new() {
+            let h = bd.home_dir();
+            cache_legacy.push(h.join(".cache/mochi"));
+            if delete_data {
+                for p in [h.join(".config/mochi"), h.join(".local/share/mochi")] {
+                    if p != cfg_dir && p != data_dir { cache_legacy.push(p); }
+                }
             }
         }
         cache_legacy.sort(); cache_legacy.dedup();

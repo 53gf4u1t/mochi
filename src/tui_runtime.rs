@@ -1,7 +1,7 @@
 use crate::bench_metrics::{CountingLlmClient, TokenUsageTotals};
 use crate::bg_worker::{BgMsg, RagRecord, SharedRag, index_rag_realtime, resolve_user_escalation};
 use crate::clone::{CloneBackend, OptiqCloneClient};
-use crate::config::{MochiConfig, UserSettings};
+use crate::config::{MochiConfig, ModelRole, UserSettings, parse_model_ref};
 use crate::llm::LlmClient;
 use crate::companion::Companion;
 use crate::provider_chain::ProviderChainClient;
@@ -15,7 +15,15 @@ use async_trait::async_trait;
 use opentui::prelude::AppProxy;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+
+fn send_scoped(proxy: &AppProxy, conv_id: Option<&str>, upd: UiUpdate) {
+    let wrapped = match conv_id {
+        Some(id) => UiUpdate::Scoped { conv_id: id.to_string(), inner: Box::new(upd) },
+        None => upd,
+    };
+    let _ = proxy.send(wrapped);
+}
 
 pub(crate) struct TuiPermissionApprover {
     pub proxy: AppProxy,
@@ -49,7 +57,7 @@ impl PermissionApprover for TuiPermissionApprover {
 pub(crate) fn spawn_ui_command(
     rt: &tokio::runtime::Handle, cmd: UiCommand, config: MochiConfig, config_path: PathBuf,
     proxy: AppProxy, shared_rag: SharedRag, bg_spec_tx: Option<mpsc::UnboundedSender<BgMsg>>,
-    session_usage: Arc<Mutex<TokenUsageTotals>>,
+    session_usage: Arc<Mutex<TokenUsageTotals>>, companion_lock: Arc<AsyncMutex<()>>,
 ) {
     rt.spawn(async move {
         let settings = UserSettings::load_from(&config_path).unwrap_or_default();
@@ -91,11 +99,15 @@ pub(crate) fn spawn_ui_command(
             }
             return;
         }
-        let active_prov = settings.active_provider().to_string();
+        let (comp_prov, comp_bare) = parse_model_ref(&settings.companion_model, settings.active_provider());
+        let (comp_prov, comp_bare) = (comp_prov.to_string(), comp_bare.to_string());
+        let scoped_conv = config.conversation_id.clone();
         let Some(chain) = ProviderChainClient::from_settings(&settings, None) else {
             let _ = proxy.send(UiUpdate::ProviderError(PendingProviderError {
-                provider: active_prov,
-                error: format!("No credentials configured for {}. Sign in or switch providers.", settings.provider_label()),
+                role: ModelRole::Companion,
+                provider: comp_prov.clone(),
+                model: comp_bare,
+                error: format!("No credentials configured for {}. Sign in or switch model/profile.", UserSettings::provider_label_for(&comp_prov)),
                 retry_action: match cmd {
                     UiCommand::SendUserMessage { text } => Some(RetryableAction::SendUserMessage(text)),
                     UiCommand::AnswerPendingQuestion { question, answer } => Some(RetryableAction::AnswerPendingQuestion { question, answer }),
@@ -110,56 +122,58 @@ pub(crate) fn spawn_ui_command(
         let conv_id = config.conversation_id.clone().unwrap_or_else(|| "tui".into());
         match cmd {
             UiCommand::SendUserMessage { text } => {
+                let _turn_guard = companion_lock.lock().await;
                 let mut orch = Companion::new(config.clone(), llm, clone_opt);
                 let is_first = orch.history().is_empty();
                 if let Some(btx) = bg_spec_tx {
                     let msg = if is_first { format!("User Request (Turn #0):\n{text}") } else { format!("User Request Addition:\n{text}") };
-                    let _ = proxy.send(UiUpdate::TurnForwarded(msg.clone()));
+                    send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::TurnForwarded(msg.clone()));
                     let _ = btx.send(BgMsg::SpecifierTurn { config: config.clone(), turn_summary: msg });
                 }
-                let _ = proxy.send(UiUpdate::CompanionPhase(CompanionPhase::Acknowledging));
+                send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::CompanionPhase(CompanionPhase::Acknowledging));
                 match orch.acknowledge_user_request(&text).await {
-                    Ok(ack) => { let _ = proxy.send(UiUpdate::ChatLine(format!("Companion: {ack}"))); }
+                    Ok(ack) => { send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::ChatLine(format!("Companion: {ack}"))); }
                     Err(e) => {
-                        let _ = proxy.send(UiUpdate::ProviderError(PendingProviderError {
-                            provider: active_prov, error: e.to_string(),
+                        send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::ProviderError(PendingProviderError {
+                            role: ModelRole::Companion, provider: comp_prov, model: comp_bare, error: e.to_string(),
                             retry_action: Some(RetryableAction::SendUserMessage(text)),
                         }));
                         return;
                     }
                 }
-                let _ = proxy.send(UiUpdate::CompanionPhase(CompanionPhase::DraftingQuestion));
+                send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::CompanionPhase(CompanionPhase::DraftingQuestion));
                 match orch.draft_next_question().await {
-                    Ok(q) => { let _ = proxy.send(UiUpdate::QuestionReady(q)); }
+                    Ok(q) => { send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::QuestionReady(q)); }
                     Err(e) => {
-                        let _ = proxy.send(UiUpdate::ProviderError(PendingProviderError {
-                            provider: active_prov, error: e.to_string(), retry_action: None,
+                        send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::ProviderError(PendingProviderError {
+                            role: ModelRole::Companion, provider: comp_prov, model: comp_bare, error: e.to_string(), retry_action: None,
                         }));
                     }
                 }
             }
             UiCommand::AnswerPendingQuestion { question, answer } => {
+                let _turn_guard = companion_lock.lock().await;
                 let mut orch = Companion::new(config.clone(), llm, clone_opt);
-                let _ = proxy.send(UiUpdate::CompanionPhase(CompanionPhase::DraftingQuestion));
+                send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::CompanionPhase(CompanionPhase::DraftingQuestion));
                 match orch.ingest_user_answer(&question, &answer, None, Some(&config.training_jsonl_path()), &config.project_name, &conv_id).await {
                     Ok(ts) => {
                         let (cfg_r, set_r, rag_r) = (config.clone(), settings.clone(), Arc::clone(&shared_rag));
                         let rec = RagRecord { project: config.project_name.clone(), chat_id: conv_id.clone(), prompt: ts.question.clone(), verdict: ts.response.clone(), reasoning: ts.note.clone().unwrap_or_default(), source: "companion_qa".into(), media_paths: ts.media_paths.clone() };
                         tokio::task::spawn_blocking(move || { index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec); });
-                        let _ = proxy.send(UiUpdate::TurnForwarded(ts.message_for_specifier.clone()));
+                        send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::TurnForwarded(ts.message_for_specifier.clone()));
                         if let Some(btx) = bg_spec_tx { let _ = btx.send(BgMsg::SpecifierTurn { config: config.clone(), turn_summary: ts.message_for_specifier }); }
                         match orch.draft_next_question().await {
-                            Ok(next_q) => { let _ = proxy.send(UiUpdate::QuestionReady(next_q)); }
+                            Ok(next_q) => { send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::QuestionReady(next_q)); }
                             Err(e) => {
-                                let _ = proxy.send(UiUpdate::ProviderError(PendingProviderError {
-                                    provider: active_prov, error: e.to_string(), retry_action: None,
+                                send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::ProviderError(PendingProviderError {
+                                    role: ModelRole::Companion, provider: comp_prov, model: comp_bare, error: e.to_string(), retry_action: None,
                                 }));
                             }
                         }
                     }
                     Err(e) => {
-                        let _ = proxy.send(UiUpdate::ProviderError(PendingProviderError {
-                            provider: active_prov, error: e.to_string(),
+                        send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::ProviderError(PendingProviderError {
+                            role: ModelRole::Companion, provider: comp_prov, model: comp_bare, error: e.to_string(),
                             retry_action: Some(RetryableAction::AnswerPendingQuestion { question, answer }),
                         }));
                     }
@@ -167,7 +181,7 @@ pub(crate) fn spawn_ui_command(
             }
             UiCommand::ResolveEscalation { escalation, resolution, reasoning } => {
                 let msg = resolve_user_escalation(&config, &settings, llm.as_ref(), &shared_rag, &conv_id, &escalation, &resolution, &reasoning, bg_spec_tx.as_ref()).await;
-                let _ = proxy.send(UiUpdate::PhaseMilestone(format!("⚠ {msg}")));
+                send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::PhaseMilestone(format!("⚠ {msg}")));
             }
             UiCommand::ManageChat(_) | UiCommand::ReplyPermission(_) | UiCommand::RunSetupBootstrap | UiCommand::RunOAuthLogin { .. } | UiCommand::FetchCatalog(_) | UiCommand::ProviderSwitched | UiCommand::RetrySpecifierTurn { .. } => {}
         }

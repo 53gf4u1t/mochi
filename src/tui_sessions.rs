@@ -187,6 +187,9 @@ pub fn format_relative_age(updated_ms: u64, now_ms: u64) -> String {
 
 fn shorten_home(p: &Path) -> String {
     let s = p.display().to_string();
-    if let Ok(home) = std::env::var("HOME") && let Some(rest) = s.strip_prefix(&home) { return format!("~{rest}"); }
+    if let Some(base) = directories::BaseDirs::new() {
+        let home = base.home_dir().display().to_string();
+        if let Some(rest) = s.strip_prefix(&home) { return format!("~{rest}"); }
+    }
     s
 }

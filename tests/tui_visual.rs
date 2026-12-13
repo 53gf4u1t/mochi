@@ -395,9 +395,9 @@ fn opentui_setup_wizard_renders_all_steps_with_intuitive_shortcuts_and_zero_alt(
     _ui.sync(&state.borrow());
     _ui.modals.wizard_panel.focus_active(&state.borrow().wizard);
     app.type_text("free");
-    assert_eq!(state.borrow().wizard.model_search, "free");
+    assert_eq!(state.borrow().wizard.picker.search, "free");
     app.press("escape");
-    assert!(state.borrow().wizard.model_search.is_empty());
+    assert!(state.borrow().wizard.picker.search.is_empty());
     Ok(())
 }
 
@@ -563,7 +563,6 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     save_cap("21_full160x44_wizard", &app_full.render())?;
     st.wizard.open_provider_config("openrouter");
     st.wizard.action_cursor = 0;
-    st.wizard.activate_editing_provider();
     for item in st.drain_toasts() { ui_full.toasts.show(item); }
     ui_full.sync(&st);
     save_cap("22_full160x44_configure", &app_full.render())?;

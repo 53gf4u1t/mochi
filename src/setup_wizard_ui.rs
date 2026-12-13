@@ -1,5 +1,6 @@
 use crate::{
-    banner::ASCII_LINES, clone_trainer::CloneTunePreset, config::{DeciderKind, UserSettings},
+    banner::ASCII_LINES, clone_trainer::CloneTunePreset, config::{DeciderKind, ModelRole, UserSettings},
+    model_picker::ModelPickerWidget,
     setup_wizard::{ProviderAction, ProviderSubView, SetupWizardState, WizardStep}, theme::Theme,
 };
 use opentui::prelude::*;
@@ -51,12 +52,12 @@ impl OptionRow {
     fn hide(&self) { self.row.visible(false); }
 }
 
-/// Responsive centered-hero Setup Wizard: adapts smoothly from compact 80×24 to ultra-wide 200×60 terminals.
+/// Responsive centered-hero Setup Wizard: embeds the single shared `ModelPickerWidget`.
 pub struct WizardPanel {
     app: App, pub root: View, hero_wrap: View, hero_full: View, hero_compact: Text, pub step_pills: [Text; 6],
     card: View, header_group: View, card_title: Text, card_sub: Text, options_box: View, option_rows: Vec<OptionRow>,
     pub key_input: Input, key_box: View,
-    pub role_tabs: TabSelect, pub model_search_input: Input, search_box: View, pub models_list: Select,
+    pub picker: ModelPickerWidget,
     install_scroll: ScrollBox, install_text: Text, summary_text: Text, footer: Text,
 }
 
@@ -90,22 +91,16 @@ impl WizardPanel {
         let key_input = Input::new(app).placeholder("Paste or type API key…").bind("ctrl+v", EditorAction::Paste);
         let key_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.mantle).padding_x(2).padding_y(1).visible(false).child(&key_input);
 
-        let role_tabs = TabSelect::new(app).options(["Companion", "Specifier", "Executor", "Decider", "Research"])
-            .tab_width(14).show_description(false).show_underline(true).height(2).visible(false)
-            .colors(t.subtext0, t.mantle).focused_colors(t.text, t.mantle).selected_colors(t.accent, t.mantle);
-        let model_search_input = Input::new(app).placeholder("Type to filter models (e.g. free, nemotron, claude)…").bind("ctrl+v", EditorAction::Paste);
-        let search_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.mantle).padding_x(2).height(1).visible(false).child(&model_search_input);
-        let models_list = Select::new(app).show_description(false).show_scroll_indicator(true)
-            .colors(t.subtext1, t.mantle).selected_colors(t.text, t.surface0).height(9).visible(false);
+        let picker = ModelPickerWidget::new(app, t);
+        picker.root.visible(false);
 
         let summary_text = Text::new(app, "").fg(t.text).wrap(WrapMode::Word).visible(false);
 
         let header_group = View::new(app).gap(0).padding_edge(Edge::Bottom, 1).shrink(0.0).child(&card_title).child(&card_sub);
-        // OpenCode-style borderless tonal card with generous inner padding and clear hierarchy
         let card = View::new(app).bg(t.mantle)
             .width(Length::percent(88.0)).max_width(98).padding_x(4).padding_y(2).gap(1)
             .child(&header_group).child(&install_scroll).child(&options_box).child(&key_box)
-            .child(&role_tabs).child(&search_box).child(&models_list).child(&summary_text);
+            .child(&picker.root).child(&summary_text);
 
         let footer = Text::new(app, "").fg(t.overlay0);
         let root = View::new(app).bg(t.base).width(Length::percent(100.0)).height(Length::percent(100.0))
@@ -114,8 +109,7 @@ impl WizardPanel {
 
         Self {
             app: app.clone(), root, hero_wrap, hero_full, hero_compact, step_pills, card, header_group,
-            card_title, card_sub, options_box, option_rows, key_input, key_box,
-            role_tabs, model_search_input, search_box, models_list,
+            card_title, card_sub, options_box, option_rows, key_input, key_box, picker,
             install_scroll, install_text, summary_text, footer,
         }
     }
@@ -128,9 +122,6 @@ impl WizardPanel {
         self.hero_full.visible(full_hero);
         self.hero_compact.visible(!full_hero && !micro);
         self.hero_wrap.visible(!micro);
-        // Non-uniform proximity hierarchy:
-        //   Hero --(2..3 rows)--> [Stepper --(1 row)--> Card --(1 row)--> Footer]
-        //   Inside card: Header --(2 rows)--> Group --(1 row siblings)--> Action Group (+2 rows)
         let hero_gap_extra = if th >= 42 { 2 } else if th >= 22 { 1 } else { 0 };
         self.hero_wrap.margin_edge(Edge::Bottom, hero_gap_extra);
         let card_px = if narrow { 2 } else { 4 };
@@ -153,9 +144,7 @@ impl WizardPanel {
             || matches!(w.step, WizardStep::CloneTune | WizardStep::Install);
         self.options_box.visible(show_opts);
         self.key_box.visible(w.is_editing_key());
-        self.role_tabs.visible(w.step == WizardStep::Models);
-        self.search_box.visible(w.step == WizardStep::Models);
-        self.models_list.visible(w.step == WizardStep::Models);
+        self.picker.root.visible(w.step == WizardStep::Models);
         self.install_scroll.visible(w.step == WizardStep::Install);
         self.summary_text.visible(w.step == WizardStep::Summary);
         if !show_opts { for r in &self.option_rows { r.hide(); } }
@@ -179,15 +168,18 @@ impl WizardPanel {
                 let pad_y = u32::from(th >= 24);
                 self.options_box.gap(u32::from(pad_y == 0 && th >= 20));
                 let show_desc = th >= 20;
-                self.card_title.set_text("Provider".fg(t.text).bold());
-                self.card_sub.set_text("Only one provider is active at a time. Select a provider to sign in or switch.".fg(t.subtext0));
+                self.card_title.set_text("Providers".fg(t.text).bold());
+                self.card_sub.set_text("Connect OpenCode, OpenRouter, or BOTH at once. Each model picks its own provider directly (no auto-fallback).".fg(t.subtext0));
                 for (i, prov) in UserSettings::ALL_PROVIDERS.iter().enumerate() {
-                    let (active, has_cred) = (w.is_active_provider(prov), w.has_cred_for(prov));
-                    let (status, col) = if active && has_cred { ("● Active", t.green) }
-                        else if active { ("● Active · Not signed in", t.yellow) }
-                        else if has_cred { ("○ Standby", t.blue) }
-                        else { ("○ Not signed in", t.overlay0) };
-                    let desc = if has_cred { w.auth_summary_for(prov) } else { "Not signed in — select to sign in or add an API key".into() };
+                    let has_cred = w.has_cred_for(prov);
+                    let (status, col) = if has_cred { ("● Connected", t.green) } else { ("○ Not signed in", t.overlay0) };
+                    let desc = if has_cred {
+                        w.auth_summary_for(prov)
+                    } else if *prov == "opencode" {
+                        "Not signed in — choose ONE method: Browser OAuth or API key".into()
+                    } else {
+                        "Not signed in — select to add your OpenRouter API key".into()
+                    };
                     self.option_rows[i].set(t, w.provider_cursor == i, pad_x, pad_y, show_desc, false,
                         format!("{}. {}", i + 1, UserSettings::provider_label_for(prov)), status, col, desc);
                 }
@@ -195,33 +187,32 @@ impl WizardPanel {
             ProviderSubView::Configure => {
                 let prov = w.editing_provider.as_str();
                 let lbl = UserSettings::provider_label_for(prov);
-                let active = w.is_active_provider(prov);
                 let actions = w.provider_actions();
-                let dense_five = actions.len() >= 5;
-                let pad_y = u32::from(th >= 36 || (th >= 30 && !dense_five));
-                if pad_y > 0 && dense_five && th < 43 {
-                    self.root.padding_y(0);
-                    self.hero_wrap.margin_edge(Edge::Bottom, 0);
-                    self.card.padding_y(1);
-                    self.header_group.padding_edge(Edge::Bottom, 0);
-                }
+                let pad_y = u32::from(th >= 30);
                 self.options_box.gap(u32::from(pad_y == 0 && th >= 20));
-                let show_desc = th >= 26 || (th >= 22 && !dense_five);
+                let show_desc = th >= 22;
                 let (has_cred, is_oauth, mask) = (w.has_cred_for(prov), w.is_oauth_for(prov), w.key_mask_for(prov));
-                self.card_title.set_text(format!("Provider › {lbl}").fg(t.text).bold());
-                let auth_dot = if has_cred { format!("● {}", w.auth_summary_for(prov)) } else { "○ Not signed in".into() };
-                self.card_sub.set_text(format!("{auth_dot}  ·  {}", if active { "Active provider" } else { "Standby" }).fg(t.subtext0));
+                self.card_title.set_text(format!("Providers › {lbl}").fg(t.text).bold());
+                let sub = if prov == "opencode" {
+                    format!("{}  ·  Choose ONE method (OAuth or API key — setting one replaces the other)",
+                        if has_cred { format!("● {}", w.auth_summary_for(prov)) } else { "○ Not signed in".into() })
+                } else if has_cred {
+                    format!("● {}", w.auth_summary_for(prov))
+                } else {
+                    "○ Not signed in".into()
+                };
+                self.card_sub.set_text(sub.fg(t.subtext0));
                 let spin = SPINNER[w.spinner_tick % SPINNER.len()];
                 let oauth_prompt = w.oauth_prompt.as_deref().unwrap_or("Approve sign-in in your browser");
                 let oauth_acct = mask.strip_prefix("OAuth (").and_then(|s| s.strip_suffix(')')).unwrap_or(mask);
                 for (i, act) in actions.into_iter().enumerate().take(MAX_CARDS) {
                     let (title, badge, col, desc): (String, &str, Color, String) = match act {
-                        ProviderAction::SetActive => (format!("Switch active provider to {lbl}"), "Switch", t.accent, format!("Use {lbl} for all requests (no auto-fallback)")),
                         ProviderAction::OAuthLogin if w.oauth_in_progress => (format!("{spin} Waiting for browser approval…"), "Waiting", t.yellow, oauth_prompt.into()),
-                        ProviderAction::OAuthLogin if is_oauth => ("Sign in with browser (OAuth)".into(), "● Signed in", t.green, format!("Account: {oauth_acct} · select to switch")),
-                        ProviderAction::OAuthLogin if has_cred => ("Sign in with browser (OAuth)".into(), "Not signed in", t.overlay0, "Switch from API key to browser sign-in".into()),
+                        ProviderAction::OAuthLogin if is_oauth => ("Sign in with browser (OAuth)".into(), "● Active method", t.green, format!("Account: {oauth_acct} · select to re-authenticate")),
+                        ProviderAction::OAuthLogin if has_cred => ("Sign in with browser (OAuth)".into(), "Switch method", t.accent, "Replaces your OpenCode API key with browser OAuth".into()),
                         ProviderAction::OAuthLogin => ("Sign in with browser (OAuth)".into(), "Recommended", t.accent, "Authenticate via OpenCode Console (saved 0600)".into()),
-                        ProviderAction::EditKey if has_cred && !is_oauth => ("Set or update API key".into(), "● Saved", t.green, format!("Current key: {mask} (stored 0600)")),
+                        ProviderAction::EditKey if has_cred && !is_oauth => ("Set or update API key".into(), "● Active method", t.green, format!("Current key: {mask} (stored 0600)")),
+                        ProviderAction::EditKey if prov == "opencode" && is_oauth => ("Use API key instead".into(), "Switch method", t.yellow, "Replaces browser OAuth with an OpenCode API key".into()),
                         ProviderAction::EditKey => ("Set or update API key".into(), "Not set", t.overlay0, "Paste your API key directly (stored 0600)".into()),
                         ProviderAction::SignOut => (if is_oauth { "Sign out (OAuth)".into() } else { "Remove API key".into() }, "", t.red, "Delete saved credential from local auth store".into()),
                         ProviderAction::ToggleEnabled => continue,
@@ -239,34 +230,17 @@ impl WizardPanel {
     }
 
     fn sync_models(&self, w: &SetupWizardState, t: &Theme, tw: u16, th: u16) {
-        let d_mode = if w.decider_kind == DeciderKind::Decision { "Decision API" } else { "LLM" };
-        let filtered = w.filtered_models();
+        let d_mode = if w.picker.decider_kind == DeciderKind::Decision { "Decision API" } else { "LLM" };
         let provs_lbl = w.catalog_providers().iter().map(|p| UserSettings::provider_label_for(p)).collect::<Vec<_>>().join(" + ");
-        let cat = if w.catalog_live { format!("{} live", w.catalog.len()) } else { format!("{} cached · loading…", w.catalog.len()) };
-        self.card_title.set_text(format!("Models · {provs_lbl} ({cat})").fg(t.text).bold());
-        self.card_sub.set_text(format!("Assigned: {}  ·  Decider: {d_mode}", w.display_name_for_model(w.current_role_model())).fg(t.subtext0));
+        let prof_lbl = w.picker.active_profile.as_deref().map(cap_first).unwrap_or_else(|| "Custom".into());
+        let cat = if w.picker.catalog_live { format!("{} live", w.picker.catalog.len()) } else { format!("{} cached · loading…", w.picker.catalog.len()) };
+        self.card_title.set_text(format!("Models & Profiles · {provs_lbl} ({cat})").fg(t.text).bold());
+        self.card_sub.set_text(format!("Profile: {prof_lbl}  ·  {}: {}  ·  Decider: {d_mode}", w.picker.role.label(), w.display_name_for_model(w.picker.current_role_model())).fg(t.subtext0));
         let card_w = ((tw as usize * if tw < 96 { 96 } else { 88 }) / 100).min(98);
         let inner_w = card_w.saturating_sub(if tw < 96 { 4 } else { 8 });
-        let tab_w = (inner_w / 5).clamp(10, 22) as u32;
-        if tab_w < 13 { self.role_tabs.options(["Comp", "Spec", "Exec", "Decider", "Research"]).tab_width(tab_w).select(w.role_idx.min(4)); }
-        else { self.role_tabs.options(["Companion", "Specifier", "Executor", "Decider", "Research"]).tab_width(tab_w).select(w.role_idx.min(4)); }
-        if self.model_search_input.value() != w.model_search { self.model_search_input.set_value(&w.model_search); }
-        // Columns: [✓ ] [Model Name]  [Provider]  [Tier]  [Context] — zero raw slugs, zero useless notes!
-        let name_w = inner_w.saturating_sub(28).clamp(22, 58);
-        let mut opts: Vec<String> = Vec::with_capacity(filtered.len() + 1);
-        if w.decider_row_offset() == 1 { opts.push(format!("⇄  Switch Decider Mode  (current: {d_mode})")); }
-        let cur_model = w.current_role_model();
-        for m in filtered {
-            let mark = if m.id == cur_model { "✓" } else { " " };
-            let badge = if m.free { "FREE" } else { "PAID" };
-            let prov = UserSettings::provider_label_for(&m.provider);
-            let name: String = m.name.chars().take(name_w).collect();
-            opts.push(format!("{mark} {name:<name_w$}  {prov:<11}  {badge:<4}  {:>4}", m.context_label));
-        }
-        let len = opts.len();
         let overhead = if th >= 44 { 26 } else if th >= 35 { 23 } else { 16 };
         let list_h = (th.saturating_sub(overhead)).clamp(4, 15) as u32;
-        self.models_list.height(list_h).options(opts).select(w.model_cursor.min(len.saturating_sub(1)));
+        self.picker.sync(&w.picker, t, inner_w, list_h);
     }
 
     fn sync_search(&self, w: &SetupWizardState, t: &Theme, tw: u16, th: u16) {
@@ -386,21 +360,22 @@ impl WizardPanel {
     fn sync_summary(&self, w: &SetupWizardState, t: &Theme) {
         let (lbl, col) = if w.readiness.is_complete() { ("Ready to Launch Mochi", t.green) } else { ("Setup Saved — Ready to Launch", t.accent) };
         self.card_title.set_text(lbl.fg(col).bold());
-        self.card_sub.set_text("Review your active configuration below.".fg(t.subtext0));
-        let active_lbl = UserSettings::provider_label_for(&w.provider);
-        let other = if w.provider == "opencode" { "openrouter" } else { "opencode" };
-        let prov_summary = if w.has_cred_for(other) {
-            format!("{active_lbl} (Active)  ·  {} (Standby)", UserSettings::provider_label_for(other))
+        self.card_sub.set_text("Review your connected providers, profile, and role models below.".fg(t.subtext0));
+        let conn = w.connected_providers();
+        let prov_summary = if conn.is_empty() {
+            "None signed in".into()
         } else {
-            format!("{active_lbl} (Active)")
+            conn.iter().map(|p| format!("{} ({})", UserSettings::provider_label_for(p), w.key_mask_for(p))).collect::<Vec<_>>().join("  ·  ")
         };
+        let prof = w.picker.active_profile.as_deref().map(cap_first).unwrap_or_else(|| "Custom".into());
         self.summary_text.set_text(vec![
-            "  Provider      ".fg(t.subtext0), format!("{prov_summary}\n").fg(t.green).bold(),
-            "  Companion  ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.companion_model)).fg(t.text),
-            "  Specifier     ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.specifier_model)).fg(t.text),
-            "  Executor      ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.executor_model)).fg(t.text),
-            "  Decider       ".fg(t.subtext0), format!("{} ({:?})\n", w.display_name_for_model(&w.decider_model), w.decider_kind).fg(t.blue),
-            "  Web Research  ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.research_model)).fg(t.text),
+            "  Providers     ".fg(t.subtext0), format!("{prov_summary}\n").fg(t.green).bold(),
+            "  Profile       ".fg(t.subtext0), format!("{prof}\n").fg(t.accent).bold(),
+            "  Companion     ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(w.model_for(ModelRole::Companion))).fg(t.text),
+            "  Specifier     ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(w.model_for(ModelRole::Specifier))).fg(t.text),
+            "  Executor      ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(w.model_for(ModelRole::Executor))).fg(t.text),
+            "  Decider       ".fg(t.subtext0), format!("{} ({:?})\n", w.display_name_for_model(w.model_for(ModelRole::Decider)), w.decider_kind()).fg(t.blue),
+            "  Web Research  ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(w.model_for(ModelRole::Research))).fg(t.text),
             "  Web Search    ".fg(t.subtext0), format!("{}\n", w.active_search_summary()).fg(t.blue),
             "  Clone Tier    ".fg(t.subtext0), cap_first(w.clone_preset.label()).fg(t.accent),
         ]);
@@ -411,9 +386,9 @@ impl WizardPanel {
             WizardStep::ProviderKey if w.is_editing_key() => &[("enter", "save"), ("esc", "back")],
             WizardStep::ProviderKey if w.oauth_in_progress => &[("esc", "cancel sign-in")],
             WizardStep::ProviderKey if w.provider_view == ProviderSubView::Configure => &[("↑/↓", "move"), ("enter", "select"), ("esc", "back")],
-            WizardStep::ProviderKey => &[("↑/↓", "move"), ("enter", "configure / switch"), ("→", "next"), ("esc", "close")],
-            WizardStep::Models if !w.model_search.is_empty() => &[("type", "filter"), ("↑/↓", "select"), ("tab", "role"), ("enter", "assign"), ("esc", "clear")],
-            WizardStep::Models => &[("type", "filter"), ("↑/↓", "select"), ("tab", "role"), ("enter", "assign"), ("←/→", "step"), ("esc", "close")],
+            WizardStep::ProviderKey => &[("↑/↓", "move"), ("enter", "sign in / configure"), ("→", "next"), ("esc", "close")],
+            WizardStep::Models if !w.picker.search.is_empty() => &[("type", "filter"), ("↑/↓", "select"), ("tab", "role"), ("enter", "assign"), ("esc", "clear")],
+            WizardStep::Models => &[("type", "filter"), ("tab", "role"), ("ctrl+g", "profile"), ("enter", "assign"), ("←/→", "step")],
             WizardStep::Search if w.is_editing_key() => &[("enter", "save"), ("esc", "back")],
             WizardStep::Search if w.search_view == ProviderSubView::Configure => &[("↑/↓", "move"), ("enter", "select"), ("esc", "back")],
             WizardStep::Search => &[("↑/↓", "move"), ("enter", "configure / toggle"), ("←/→", "step"), ("esc", "close")],
@@ -432,6 +407,6 @@ impl WizardPanel {
 
     pub fn focus_active(&self, w: &SetupWizardState) {
         if w.is_editing_key() { self.key_input.focus(); }
-        else if w.is_filtering_models() { self.model_search_input.focus(); }
+        else if w.is_filtering_models() { self.picker.search_input.focus(); }
     }
 }

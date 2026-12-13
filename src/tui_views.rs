@@ -29,6 +29,7 @@ pub struct MochiUi {
     pub chat_scroll: ScrollBox,
     pub jump_latest: Text,
     rendered_chat: Cell<usize>,
+    rendered_chat_epoch: Cell<u64>,
     pub dock: ChatDock,
     pub ans_box: View,
     pub ans_input: Textarea,
@@ -42,7 +43,8 @@ pub struct MochiUi {
     probe_detail: Text,
     pub feed_scroll: ScrollBox,
     pub feed_box: View,
-    rendered_feed: Cell<usize>,
+    rendered_feed_seq: Cell<u64>,
+    rendered_feed_len: Cell<usize>,
     pub clone_view: CloneView,
     pub settings_view: SettingsView,
     pub global_perm_wrap: View,
@@ -154,10 +156,10 @@ impl MochiUi {
         Self {
             app: app.clone(), brand, tabs, perm_chip, esc_chip, header_session, header_probes,
             chat_page, chat_col, home_hero, home_logo, home_compact,
-            chat_stream_wrap, chat_scroll, jump_latest, rendered_chat: Cell::new(0),
+            chat_stream_wrap, chat_scroll, jump_latest, rendered_chat: Cell::new(0), rendered_chat_epoch: Cell::new(u64::MAX),
             dock, ans_box, ans_input, composer_meta_left, composer_meta_right,
             probes_page, probe_kpi_cards: [kc0, kc1, kc2, kc3], probe_kpis: [pk0, pk1, pk2, pk3],
-            probe_table, probe_table_box, probe_detail, feed_scroll, feed_box, rendered_feed: Cell::new(0),
+            probe_table, probe_table_box, probe_detail, feed_scroll, feed_box, rendered_feed_seq: Cell::new(0), rendered_feed_len: Cell::new(0),
             clone_view, settings_view, global_perm_wrap, global_perm, footer_left, footer_right,
             modals, toasts, last_err_shown: Cell::new(0),
         }
@@ -222,7 +224,11 @@ impl MochiUi {
 
     fn sync_chat(&self, s: &AppState, t: &Theme, tw: u16, th: u16) {
         let target_len = s.chat_history.len();
-        if target_len < self.rendered_chat.get() { self.chat_scroll.clear(); self.rendered_chat.set(0); }
+        if s.chat_epoch != self.rendered_chat_epoch.get() || target_len < self.rendered_chat.get() {
+            self.chat_scroll.clear();
+            self.rendered_chat.set(0);
+            self.rendered_chat_epoch.set(s.chat_epoch);
+        }
         for line in &s.chat_history[self.rendered_chat.get()..target_len] { self.push_chat_message(line, t); }
         self.rendered_chat.set(target_len);
 
@@ -253,16 +259,21 @@ impl MochiUi {
             .padding_y(if th < 24 || s.has_inline_urgent_dock() { 0 } else { 1 });
         if self.ans_input.text() != s.input { self.ans_input.set_text(&s.input); }
 
-        // Integrated model + provider + live status bar inside Bottom Composer
-        let prov_lbl = s.settings.provider_label();
+        // Integrated model + provider + profile + live status bar inside Bottom Composer
+        let (comp_prov, _) = crate::config::parse_model_ref(&s.settings.companion_model, s.settings.active_provider());
+        let prov_lbl = crate::config::UserSettings::provider_label_for(comp_prov);
         let model_name = s.wizard.display_name_for_model(&s.settings.companion_model);
         let (clean_model, effective_prov) = if let Some((base, rest)) = model_name.rsplit_once(" (")
             && let Some(tag) = rest.strip_suffix(')')
         { (base.to_string(), tag.to_string()) } else { (model_name, prov_lbl.to_string()) };
-        self.composer_meta_left.set_text(vec![
+        let mut meta_spans = vec![
             "Companion".fg(t.accent).bold(), "  ".into(),
             clean_model.fg(t.subtext1), format!("  ·  {effective_prov}").fg(t.overlay0),
-        ]);
+        ];
+        if let Some(prof) = s.settings.active_profile.as_deref() {
+            meta_spans.push(format!("  ·  {prof}").fg(t.subtext0));
+        }
+        self.composer_meta_left.set_text(meta_spans);
         let (st_dot, st_lbl, st_col) = if s.pending_permission.is_some() { ("● ", "Permission", t.red) }
             else if s.pending_escalation.is_some() { ("● ", "Escalation", t.peach) }
             else if s.active_error.is_some() { ("● ", "Error", t.red) }
@@ -330,9 +341,25 @@ impl MochiUi {
                 ]);
             }
         }
-        if s.executor_feed.len() < self.rendered_feed.get() { self.feed_scroll.clear(); self.rendered_feed.set(0); }
-        for ev in &s.executor_feed[self.rendered_feed.get()..] { self.feed_scroll.add(&Text::new(&self.app, ev.as_str()).fg(t.subtext1).wrap(WrapMode::Word)); }
-        self.rendered_feed.set(s.executor_feed.len());
+        if s.feed_seq != self.rendered_feed_seq.get() {
+            let prev_seq = self.rendered_feed_seq.get();
+            let delta = s.feed_seq.saturating_sub(prev_seq) as usize;
+            let len = s.executor_feed.len();
+            let cur_len = self.rendered_feed_len.get();
+            if prev_seq == 0 || delta == 0 || cur_len + delta > 200 || len < cur_len {
+                self.feed_scroll.clear();
+                for ev in &s.executor_feed {
+                    self.feed_scroll.add(&Text::new(&self.app, ev.as_str()).fg(t.subtext1).wrap(WrapMode::Word));
+                }
+            } else {
+                let start = len.saturating_sub(delta);
+                for ev in &s.executor_feed[start..] {
+                    self.feed_scroll.add(&Text::new(&self.app, ev.as_str()).fg(t.subtext1).wrap(WrapMode::Word));
+                }
+            }
+            self.rendered_feed_seq.set(s.feed_seq);
+            self.rendered_feed_len.set(len);
+        }
     }
 
     fn sync_footer(&self, s: &AppState, t: &Theme, tw: u16) {
@@ -345,6 +372,16 @@ impl MochiUi {
             && matches!(s.chat_focus, ChatFocus::Composer | ChatFocus::QuestionCustom | ChatFocus::QuestionNote | ChatFocus::EscalationVerdict | ChatFocus::EscalationNote);
         let left: &[(&str, &str)] = if s.pending_permission.is_some() {
             &[("↑/↓", "choose"), ("y/c/p/n", "decide"), ("enter", "confirm")]
+        } else if s.quick_picker_open {
+            if s.quick_picker.locked_role.is_some() {
+                &[("type", "filter"), ("↑/↓", "move"), ("enter", "assign & retry"), ("esc", "cancel")]
+            } else {
+                &[("type", "filter"), ("tab", "role"), ("↑/↓", "move"), ("enter", "assign"), ("esc", "done")]
+            }
+        } else if s.profile_modal_open {
+            &[("↑/↓", "move"), ("enter", "apply profile"), ("esc", "close")]
+        } else if s.pending_provider_error.is_some() {
+            &[("↑/↓", "choose"), ("m", "change model"), ("p", "profile"), ("r", "retry"), ("esc", "stop")]
         } else if s.palette_open {
             &[("↑/↓", "move"), ("enter", "run"), ("esc", "close")]
         } else if s.sessions.open {
@@ -376,7 +413,7 @@ impl MochiUi {
                 ActiveView::Settings if s.settings_section == 7 && s.settings_focus_ext => &[("tab", "sections"), ("↑/↓", "item"), ("enter", "toggle"), ("ctrl+p", "palette")],
                 ActiveView::Settings => match s.settings_section {
                     0 => &[("↑/↓", "section"), ("enter", "manage providers"), ("s", "sessions"), ("ctrl+p", "palette")],
-                    1 => &[("↑/↓", "section"), ("enter", "models"), ("d", "decider"), ("t", "turns")],
+                    1 => &[("↑/↓", "section"), ("enter", "models"), ("p", "profiles"), ("d", "decider"), ("t", "turns")],
                     2 => &[("↑/↓", "section"), ("enter", "clone tier"), ("space", "cycle"), ("ctrl+p", "palette")],
                     4 => &[("↑/↓", "section"), ("enter", "edit persona"), ("s", "sessions"), ("ctrl+p", "palette")],
                     6 => &[("↑/↓", "section"), ("enter", "configure search"), ("s", "sessions"), ("ctrl+p", "palette")],

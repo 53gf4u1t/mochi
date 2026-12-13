@@ -146,6 +146,8 @@ pub struct SettingsView {
     pub ext_table: Table,
     pub persona_editor: Textarea,
     palette_cache: RefCell<Option<(Instant, ThemePalette)>>,
+    ext_rows_cache: RefCell<Option<(Instant, u64, Vec<[String; 5]>)>>,
+    rustxng_bin_cache: RefCell<Option<(Instant, bool)>>,
 }
 
 impl SettingsView {
@@ -165,7 +167,10 @@ impl SettingsView {
         scroll.add(&detail_text).add(&ext_table).add(&persona_editor);
         let detail_card = View::new(app).bg(t.mantle).padding_x(3).padding_y(1).grow(1.0).child(&scroll);
         let root = View::new(app).row().gap(0).padding_x(2).grow(1.0).visible(false).child(&rail_box).child(&detail_card);
-        Self { app: app.clone(), root, rail, rail_box, detail_card, detail_text, ext_table, persona_editor, palette_cache: RefCell::new(None) }
+        Self {
+            app: app.clone(), root, rail, rail_box, detail_card, detail_text, ext_table, persona_editor,
+            palette_cache: RefCell::new(None), ext_rows_cache: RefCell::new(None), rustxng_bin_cache: RefCell::new(None),
+        }
     }
 
     pub fn sync(&self, s: &AppState, t: &Theme) {
@@ -180,21 +185,22 @@ impl SettingsView {
         match s.settings_section {
             0 => {
                 let mut sp: Vec<Span<'static>> = vec![
-                    "Provider\n".fg(t.text).bold(),
-                    "Only one provider is active at a time (no auto-fallback).\n\n".fg(t.subtext0),
+                    "Providers\n".fg(t.text).bold(),
+                    "Connect OpenCode, OpenRouter, or BOTH simultaneously. Each role model routes directly to its own provider (zero auto-fallback).\n\n".fg(t.subtext0),
                 ];
                 for p in UserSettings::ALL_PROVIDERS {
-                    let active = s.settings.is_active_provider(p);
-                    let (cred_str, cred_col) = match s.settings.credential_for(p) {
+                    let cred = s.settings.credential_for(p);
+                    let connected = cred.is_some();
+                    let (cred_str, cred_col) = match cred {
                         Some(c) if c.is_oauth() => (format!("Signed in via {}", c.summary()), t.subtext0),
                         Some(c) => (format!("API key ({})", c.summary()), t.subtext0),
-                        None => ("Not signed in".into(), t.yellow),
+                        None => (if p == "opencode" { "Not signed in (choose OAuth OR API key)".into() } else { "Not signed in".into() }, t.yellow),
                     };
                     sp.push(format!("  {:<12}", UserSettings::provider_label_for(p)).fg(t.text).bold());
-                    sp.push((if active { "● Active   " } else { "○ Standby  " }).fg(if active { t.green } else { t.overlay0 }));
+                    sp.push((if connected { "● Connected  " } else { "○ Unset      " }).fg(if connected { t.green } else { t.overlay0 }));
                     sp.push(format!("  {cred_str}\n").fg(cred_col));
                 }
-                sp.push("\n  Press s to switch active provider · e to open Setup Wizard\n".fg(t.accent));
+                sp.push("\n  Press Enter to manage providers in Setup Wizard\n".fg(t.accent));
                 sp.push(format!("  Config  {}\n  Auth    {}", s.config_path.display(), UserSettings::auth_file_path_for(&s.config_path).display()).fg(t.overlay0));
                 self.detail_text.set_text(sp);
             }
@@ -202,15 +208,19 @@ impl SettingsView {
                 let ft = |n: usize| if n == 0 { "Unlimited".into() } else { n.to_string() };
                 let turns = if s.settings.max_specifier_turns == s.settings.max_executor_turns { ft(s.settings.max_executor_turns) }
                     else { format!("Spec {} · Exec {}", ft(s.settings.max_specifier_turns), ft(s.settings.max_executor_turns)) };
+                let prof = s.settings.active_profile.as_deref().unwrap_or("Custom");
+                let profiles_n = s.settings.available_profiles().len();
                 self.detail_text.set_text(vec![
-                    "Models, Decider & Turn Budget\n".fg(t.text).bold(),
-                    "Assigned model per agent role and maximum autonomous turns.\n\n".fg(t.subtext0),
-                    "  Companion  ".fg(t.overlay0), format!("{}\n", s.settings.companion_model).fg(t.text),
-                    "  Specifier     ".fg(t.overlay0), format!("{}\n", s.settings.specifier_model).fg(t.text),
-                    "  Executor      ".fg(t.overlay0), format!("{}\n", s.settings.executor_model).fg(t.text),
-                    "  Decider       ".fg(t.overlay0), format!("{} ({:?})\n", s.settings.decider_model, s.settings.decider_kind).fg(t.blue),
-                    "  Research      ".fg(t.overlay0), format!("{}\n", s.settings.research_model).fg(t.text),
-                    "  Turn Budget   ".fg(t.overlay0), turns.fg(t.text),
+                    "Models, Profiles & Turn Budget\n".fg(t.text).bold(),
+                    "Each role picks its own (provider, model). Switch fast with Profiles.\n\n".fg(t.subtext0),
+                    "  Profile       ".fg(t.overlay0), format!("{prof}  ({profiles_n} available · press p to switch)\n").fg(t.accent).bold(),
+                    "  Companion     ".fg(t.overlay0), format!("{}\n", s.wizard.display_name_for_model(&s.settings.companion_model)).fg(t.text),
+                    "  Specifier     ".fg(t.overlay0), format!("{}\n", s.wizard.display_name_for_model(&s.settings.specifier_model)).fg(t.text),
+                    "  Executor      ".fg(t.overlay0), format!("{}\n", s.wizard.display_name_for_model(&s.settings.executor_model)).fg(t.text),
+                    "  Decider       ".fg(t.overlay0), format!("{} ({:?})\n", s.wizard.display_name_for_model(&s.settings.decider_model), s.settings.decider_kind).fg(t.blue),
+                    "  Research      ".fg(t.overlay0), format!("{}\n", s.wizard.display_name_for_model(&s.settings.research_model)).fg(t.text),
+                    "  Turn Budget   ".fg(t.overlay0), format!("{turns}\n\n").fg(t.text),
+                    "  Press Enter to open Model Picker · p to switch Profile · d decider mode · t turn budget".fg(t.accent),
                 ]);
             }
             2 => {
@@ -253,13 +263,19 @@ impl SettingsView {
                 self.detail_text.set_text(vec![
                     "Cold Conversation Auto-Archive\n".fg(t.text).bold(),
                     "Keeps disk usage tiny by compressing idle conversations automatically.\n\n".fg(t.subtext0),
-                    "  Policy     ".fg(t.overlay0), "Compress conversations untouched >7 days into .tar.zst (zstd-19)\n".fg(t.text),
+                    "  Policy     ".fg(t.overlay0), "Compress conversations untouched >7 days into .tar.zst (zstd-6)\n".fg(t.text),
                     "  Recovery   ".fg(t.overlay0), "Transparently decompressed on demand when resumed\n".fg(t.text),
                     "  Resources  ".fg(t.overlay0), format!("{}", resources_dir(&s.data_dir).display()).fg(t.subtext1),
                 ]);
             }
             6 => {
-                let bin = find_rustxng_binary(&s.data_dir);
+                let has_rx_bin = {
+                    let mut cache = self.rustxng_bin_cache.borrow_mut();
+                    match *cache {
+                        Some((ts, v)) if ts.elapsed() < Duration::from_secs(3) => v,
+                        _ => { let v = find_rustxng_binary(&s.data_dir).is_some(); *cache = Some((Instant::now(), v)); v }
+                    }
+                };
                 let tf_s = match s.settings.resolve_tinyfish_api_key() {
                     Some(k) if s.settings.tinyfish_enabled => format!("● Enabled ({} · 12k search + 1k fetch/day)", mask_api_key(&k)).fg(t.green),
                     Some(k) => format!("○ Disabled ({})", mask_api_key(&k)).fg(t.overlay0),
@@ -270,7 +286,7 @@ impl SettingsView {
                     Some(k) => format!("○ Disabled ({})", mask_api_key(&k)).fg(t.overlay0),
                     None => "○ Optional (mochi config set --exa-api-key <key>)".fg(t.overlay0),
                 };
-                let rx_s = if s.settings.rustxng_enabled && bin.is_some() { "● Enabled · Ready (local)".fg(t.green) }
+                let rx_s = if s.settings.rustxng_enabled && has_rx_bin { "● Enabled · Ready (local)".fg(t.green) }
                     else if s.settings.rustxng_enabled { "● Enabled · Installs lazily on first use".fg(t.yellow) }
                     else { "○ Off by default (enable in Setup → Search)".fg(t.overlay0) };
                 let ep = s.settings.web_search_url.clone().unwrap_or_else(|| format!("http://127.0.0.1:{}", s.settings.web_search_port));
@@ -290,22 +306,32 @@ impl SettingsView {
     }
 
     fn sync_extensions(&self, s: &AppState, t: &Theme) {
-        let cfg_dir = s.config_path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
-        let store = ExtensionsStore::load_from(&ExtensionsStore::path_in(&cfg_dir));
-        let trusted = SessionStore::new(s.data_dir.clone()).ensure_project(&s.workspace_dir).map(|p| p.trusted_mcp_servers).unwrap_or_default();
-        let skills = discover_skills(&s.workspace_dir, &s.data_dir, &store);
-        let mcps = discover_mcp_servers(&s.workspace_dir, &cfg_dir, &s.data_dir, &store, &trusted);
-        let mut rows: Vec<[String; 5]> = store.plugins.values()
-            .map(|p| ["PLUGIN".into(), if p.enabled { "ON".into() } else { "OFF".into() }, p.name.clone(), format!("{}sk/{}mcp", p.skills.len(), p.mcps.len()), p.version.clone()]).collect();
-        for sk in &skills {
-            let r = store.skills.get(&sk.name);
-            rows.push(["SKILL".into(), if r.map(|x| x.enabled).unwrap_or(true) { "ON".into() } else { "OFF".into() }, sk.name.clone(), r.map(|x| format_badges(&x.agents)).unwrap_or_else(|| "[Spec][Exec]".into()), sk.source.clone()]);
-        }
-        for m in &mcps {
-            let r = store.mcps.get(&m.name);
-            let on = m.trusted && r.map(|x| x.enabled).unwrap_or(true);
-            rows.push(["MCP".into(), if on { "ON".into() } else { "OFF".into() }, m.name.clone(), r.map(|x| format_badges(&x.agents)).unwrap_or_else(|| "[Spec][Exec]".into()), if m.trusted { m.source.clone() } else { "UNTRUSTED · mochi mcp trust".into() }]);
-        }
+        let rows = {
+            let mut cache = self.ext_rows_cache.borrow_mut();
+            match cache.as_ref() {
+                Some((ts, rev, cached)) if *rev == s.ext_rev && ts.elapsed() < Duration::from_secs(3) => cached.clone(),
+                _ => {
+                    let cfg_dir = s.config_path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+                    let store = ExtensionsStore::load_from(&ExtensionsStore::path_in(&cfg_dir));
+                    let trusted = SessionStore::new(s.data_dir.clone()).ensure_project(&s.workspace_dir).map(|p| p.trusted_mcp_servers).unwrap_or_default();
+                    let skills = discover_skills(&s.workspace_dir, &s.data_dir, &store);
+                    let mcps = discover_mcp_servers(&s.workspace_dir, &cfg_dir, &s.data_dir, &store, &trusted);
+                    let mut rows: Vec<[String; 5]> = store.plugins.values()
+                        .map(|p| ["PLUGIN".into(), if p.enabled { "ON".into() } else { "OFF".into() }, p.name.clone(), format!("{}sk/{}mcp", p.skills.len(), p.mcps.len()), p.version.clone()]).collect();
+                    for sk in &skills {
+                        let r = store.skills.get(&sk.name);
+                        rows.push(["SKILL".into(), if r.map(|x| x.enabled).unwrap_or(true) { "ON".into() } else { "OFF".into() }, sk.name.clone(), r.map(|x| format_badges(&x.agents)).unwrap_or_else(|| "[Spec][Exec]".into()), sk.source.clone()]);
+                    }
+                    for m in &mcps {
+                        let r = store.mcps.get(&m.name);
+                        let on = m.trusted && r.map(|x| x.enabled).unwrap_or(true);
+                        rows.push(["MCP".into(), if on { "ON".into() } else { "OFF".into() }, m.name.clone(), r.map(|x| format_badges(&x.agents)).unwrap_or_else(|| "[Spec][Exec]".into()), if m.trusted { m.source.clone() } else { "UNTRUSTED · mochi mcp trust".into() }]);
+                    }
+                    *cache = Some((Instant::now(), s.ext_rev, rows.clone()));
+                    rows
+                }
+            }
+        };
         let total = rows.len();
         self.detail_text.set_text(vec![
             "Extensions  ".fg(t.text).bold(), format!("· {total} installed\n").fg(t.overlay0),

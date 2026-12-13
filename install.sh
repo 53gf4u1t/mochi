@@ -5,7 +5,7 @@ REPO_URL="${MOCHI_REPO_URL:-https://github.com/53gf4u1t/mochi}"
 
 say() { printf '[mochi-install] %s\n' "$*"; }
 
-# 1. Ensure Rust toolchain (1.99+ / edition 2024)
+# 1. Ensure Rust toolchain (1.85+ / edition 2024)
 if ! command -v cargo >/dev/null 2>&1; then
     say "Installing Rust via rustup..."
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
@@ -25,14 +25,22 @@ if ! command -v uv >/dev/null 2>&1; then
     export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 fi
 
-# 3. Check git (required for parallel worktree Executors)
+# 3. Require git (for cloning Mochi & parallel worktree Executors)
 if ! command -v git >/dev/null 2>&1; then
-    say "WARNING: git not found on PATH; install git for parallel worktree Executors."
+    say "ERROR: git is required to install Mochi and run parallel worktree Executors." >&2
+    exit 1
 fi
 
-# 4. Build & install self-contained mochi binary (Clone scripts are embedded)
-say "Installing mochi from $REPO_URL..."
-cargo install --git "$REPO_URL" --force
+# 4. Clone repo, prepare OpenTUI native library, and build self-contained mochi binary
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+say "Cloning $REPO_URL..."
+git clone --depth 1 "$REPO_URL" "$TMP_DIR/mochi"
+say "Preparing OpenTUI native library..."
+bash "$TMP_DIR/mochi/scripts/setup-opentui.sh"
+export OPENTUI_LIB_DIR="$TMP_DIR/mochi/.opentui-lib"
+say "Building & installing mochi..."
+cargo install --path "$TMP_DIR/mochi" --locked --force
 
 # 5. Expose `mochi` in XDG ~/.local/bin (no sudo required, matches uv/pipx/modern CLIs)
 mkdir -p "$HOME/.local/bin"
@@ -42,7 +50,7 @@ if [ -x "$HOME/.cargo/bin/mochi" ]; then
 fi
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
-# 6. Launch unified setup wizard (API key, Clone venv, RAG embedding model -> app data resources/)
+# 6. Launch unified setup wizard (providers, models, search, Clone venv, RAG embedding model)
 if [ -r /dev/tty ] && [ -w /dev/tty ]; then
     say "Starting unified Mochi setup wizard..."
     mochi setup </dev/tty

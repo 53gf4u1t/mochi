@@ -448,14 +448,14 @@ async fn probe_defaults_banner_receipt_relative_age_and_ext_cli_contracts() -> R
     assert_eq!(format_relative_age(0, 3_600_000), "1h ago");
     assert_eq!(format_relative_age(0, 86_400_000 * 3), "3d ago");
 
-    // 4) ext_cli subcommands (`skill list`, `mcp list`, `plugin list`, unknown cmd error) in isolated tempdir
+    // 4) ext_cli typed clap subcommands (`skill list`, `mcp list`, `plugin list`, unknown skill enable error) in isolated tempdir
     let tmp = tempdir()?;
     let (ws, cfg_d, data_d) = (tmp.path().join("ws"), tmp.path().join("cfg"), tmp.path().join("data"));
     fs::create_dir_all(&ws)?;
-    run_skill_cli(&["list".into()], &ws, &cfg_d, &data_d).await?;
-    run_mcp_cli(&["list".into()], &ws, &cfg_d, &data_d).await?;
-    run_plugin_cli(&["list".into()], &ws, &cfg_d, &data_d).await?;
-    assert!(run_skill_cli(&["unknown_subcmd".into()], &ws, &cfg_d, &data_d).await.is_err());
+    run_skill_cli(Some(mochi::ext_cli::SkillCommands::List), &ws, &cfg_d, &data_d).await?;
+    run_mcp_cli(Some(mochi::ext_cli::McpCommands::List), &ws, &cfg_d, &data_d).await?;
+    run_plugin_cli(Some(mochi::ext_cli::PluginCommands::List), &ws, &cfg_d, &data_d).await?;
+    assert!(run_skill_cli(Some(mochi::ext_cli::SkillCommands::Enable { name: "nonexistent-skill".into() }), &ws, &cfg_d, &data_d).await.is_err());
     Ok(())
 }
 

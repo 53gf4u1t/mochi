@@ -3,7 +3,7 @@ use crate::banner::{ExitReceipt, print_exit_receipt};
 use crate::bench_metrics::{CountingLlmClient, TokenUsageTotals};
 use crate::bg_worker::{BgMsg, SharedRag, spawn_continuous_specifier_worker};
 use crate::clone_trainer::spawn_continuous_clone_trainer;
-use crate::config::{MochiConfig, UserSettings};
+use crate::config::{MochiConfig, ModelRole, UserSettings};
 use crate::llm::LlmClient;
 use crate::provider_chain::ProviderChainClient;
 use crate::sandbox::{PermissionApprover, PermissionDecision};
@@ -17,11 +17,12 @@ pub use crate::tui_views::MochiUi;
 use anyhow::Result;
 use opentui::prelude::*;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 const PERM_DECISIONS: [PermissionDecision; 4] = [
     PermissionDecision::AllowOnce,
@@ -369,11 +370,72 @@ pub fn mount_mochi_ui(
         }
     });
 
+    // Shared Quick Model Picker modal bindings (Settings -> Models & Error Recovery -> Change <Role> model)
+    ui.modals.quick_picker.search_input.on_change({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, v| {
+            let mut s = st.borrow_mut();
+            s.quick_picker.search = v.to_string();
+            s.quick_picker.cursor = 0;
+            ui2.sync(&s);
+        }
+    });
+    ui.modals.quick_picker.role_tabs.on_change({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, i, _| {
+            let mut s = st.borrow_mut();
+            if s.quick_picker.locked_role.is_none() {
+                s.quick_picker.role = ModelRole::from_index(i);
+                s.quick_picker.cursor = 0;
+                ui2.sync(&s);
+            }
+        }
+    });
+    ui.modals.quick_picker.list.on_select({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |_cx, idx, _| {
+            let cmd = {
+                let mut s = st.borrow_mut();
+                s.quick_picker.cursor = idx;
+                let act = s.quick_picker.confirm_selection();
+                s.finish_quick_picker_action(act)
+            };
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        }
+    });
+    ui.modals.quick_picker_backdrop.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut();
+            s.quick_picker_open = false;
+            s.quick_picker_retry = None;
+            ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+
+    // Profile Switcher modal bindings
+    ui.modals.profile_list.on_select({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |_cx, idx, _| {
+            let cmd = st.borrow_mut().apply_profile_at(idx);
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        }
+    });
+    ui.modals.profile_backdrop.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut();
+            s.profile_modal_open = false;
+            s.profile_retry = None;
+            ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+
     // Setup Wizard mouse & input bindings
     ui.modals.wizard_panel.key_input.on_change({ let st = Rc::clone(&state); move |_cx, v| { st.borrow_mut().wizard.api_key_input = v.to_string(); } });
-    ui.modals.wizard_panel.model_search_input.on_change({
+    ui.modals.wizard_panel.picker.search_input.on_change({
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
-        move |_cx, v| { let mut s = st.borrow_mut(); s.wizard.model_search = v.to_string(); s.wizard.model_cursor = 0; ui2.sync(&s); }
+        move |_cx, v| { let mut s = st.borrow_mut(); s.wizard.picker.search = v.to_string(); s.wizard.picker.cursor = 0; ui2.sync(&s); }
     });
     for (idx, pill) in ui.modals.wizard_panel.step_pills.iter().enumerate() {
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
@@ -382,16 +444,16 @@ pub fn mount_mochi_ui(
             ui2.sync(&s); ui2.modals.wizard_panel.focus_active(&s.wizard);
         });
     }
-    ui.modals.wizard_panel.role_tabs.on_change({
+    ui.modals.wizard_panel.picker.role_tabs.on_change({
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
-        move |_cx, i, _| { let mut s = st.borrow_mut(); s.wizard.role_idx = i.min(4); s.wizard.model_cursor = 0; ui2.sync(&s); }
+        move |_cx, i, _| { let mut s = st.borrow_mut(); s.wizard.picker.role = ModelRole::from_index(i); s.wizard.picker.cursor = 0; ui2.sync(&s); }
     });
-    ui.modals.wizard_panel.models_list.on_select({
+    ui.modals.wizard_panel.picker.list.on_select({
         let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
         move |_cx, idx, _| {
             let cmd = {
                 let mut s = st.borrow_mut();
-                s.wizard.model_cursor = idx;
+                s.wizard.picker.cursor = idx;
                 let mut hist = std::mem::take(&mut s.chat_history);
                 let act = handle_wizard_key_mod(&mut s.wizard, &mut hist, KeyCode::Enter, Modifiers::NONE);
                 s.chat_history = hist;
@@ -472,8 +534,10 @@ pub fn mount_mochi_ui(
                 } else if s.wizard.active && s.wizard.is_editing_key() {
                     (true, is_ctrl_c || matches!(key.code, KeyCode::Escape | KeyCode::Enter))
                 } else if s.wizard.active && s.wizard.is_filtering_models() {
-                    (true, is_ctrl_c || matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down)
-                        || (s.wizard.model_search.is_empty() && matches!(key.code, KeyCode::Left | KeyCode::Right)))
+                    (true, is_ctrl_c || key.matches("ctrl+g") || matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down)
+                        || (s.wizard.picker.search.is_empty() && matches!(key.code, KeyCode::Left | KeyCode::Right)))
+                } else if s.quick_picker_open {
+                    (true, is_ctrl_c || matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down))
                 } else if clean && s.view == ActiveView::Chat && s.pending_escalation.is_some() && !s.esc_deferred {
                     (true, is_ctrl_c || is_ctrl_p || matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab))
                 } else if clean && s.view == ActiveView::Chat && matches!(s.chat_focus, ChatFocus::QuestionCustom | ChatFocus::QuestionNote) {
@@ -513,6 +577,8 @@ pub fn mount_mochi_ui(
 
 fn sync_focus(ui: &MochiUi, s: &AppState) {
     if s.wizard.active { ui.modals.wizard_panel.focus_active(&s.wizard); return; }
+    if s.quick_picker_open { ui.modals.quick_picker.search_input.focus(); return; }
+    if s.profile_modal_open { ui.modals.profile_list.focus(); return; }
     if s.palette_open { ui.modals.palette_input.focus(); return; }
     if s.sessions.open && s.sessions.filtering { ui.modals.sessions.filter_input.focus(); return; }
     if s.has_blocking_modal() || s.pending_permission.is_some() { return; }
@@ -549,7 +615,8 @@ fn run_tui_sync(config: MochiConfig, settings: UserSettings, config_path: PathBu
     let proxy = app.proxy();
 
     let (perm_tx, mut perm_rx) = mpsc::unbounded_channel::<oneshot::Sender<PermissionDecision>>();
-    let pending_reply: Rc<RefCell<Option<oneshot::Sender<PermissionDecision>>>> = Rc::new(RefCell::new(None));
+    let pending_replies: Rc<RefCell<VecDeque<oneshot::Sender<PermissionDecision>>>> = Rc::new(RefCell::new(VecDeque::new()));
+    let companion_lock: Arc<AsyncMutex<()>> = Arc::new(AsyncMutex::new(()));
     let shared_rag: SharedRag = Arc::new(Mutex::new(None));
     let bg_spec_tx: Rc<RefCell<Option<mpsc::UnboundedSender<BgMsg>>>> = Rc::new(RefCell::new(None));
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiUpdate>();
@@ -566,12 +633,16 @@ fn run_tui_sync(config: MochiConfig, settings: UserSettings, config_path: PathBu
     rt.spawn(async move { while let Some(ev) = tune_rx.recv().await { if proxy_tune.send(UiUpdate::CloneTuneUpdate(ev)).is_err() { break; } } });
 
     let on_cmd: Rc<RefCell<dyn FnMut(UiCommand)>> = Rc::new(RefCell::new({
-        let (cfg_rc, cp, ui_tx2, prx, ptx, srag, btx_rc, usage, rt2, preply) = (
+        let (cfg_rc, cp, ui_tx2, prx, ptx, srag, btx_rc, usage, rt2, preplies, comp_lock) = (
             Rc::clone(&cur_cfg), config_path.clone(), ui_tx.clone(), proxy.clone(), perm_tx.clone(),
-            Arc::clone(&shared_rag), Rc::clone(&bg_spec_tx), Arc::clone(&session_usage), rt.clone(), Rc::clone(&pending_reply),
+            Arc::clone(&shared_rag), Rc::clone(&bg_spec_tx), Arc::clone(&session_usage), rt.clone(),
+            Rc::clone(&pending_replies), Arc::clone(&companion_lock),
         );
         move |cmd: UiCommand| {
-            if let UiCommand::ReplyPermission(dec) = cmd { if let Some(tx) = preply.borrow_mut().take() { let _ = tx.send(dec); } return; }
+            if let UiCommand::ReplyPermission(dec) = cmd {
+                if let Some(tx) = preplies.borrow_mut().pop_front() { let _ = tx.send(dec); }
+                return;
+            }
             let cfg_now = cfg_rc.borrow().clone();
             if btx_rc.borrow().is_none() && let Ok(s) = UserSettings::load_from(&cp) && let Some(chain) = ProviderChainClient::from_settings(&s, None) {
                 let (btx, brx) = mpsc::unbounded_channel();
@@ -584,16 +655,16 @@ fn run_tui_sync(config: MochiConfig, settings: UserSettings, config_path: PathBu
                 spawn_continuous_specifier_worker(brx, llm, s, cp.clone(), Arc::clone(&usage), approver, ui_tx2.clone());
                 *btx_rc.borrow_mut() = Some(btx);
             }
-            spawn_ui_command(&rt2, cmd, cfg_now, cp.clone(), prx.clone(), Arc::clone(&srag), btx_rc.borrow().clone(), Arc::clone(&usage));
+            spawn_ui_command(&rt2, cmd, cfg_now, cp.clone(), prx.clone(), Arc::clone(&srag), btx_rc.borrow().clone(), Arc::clone(&usage), Arc::clone(&comp_lock));
         }
     }));
 
     let ui = mount_mochi_ui(&app, Rc::clone(&state), on_cmd);
     app.on_message({
-        let (st, ui2, cfg_rc, preply) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&cur_cfg), Rc::clone(&pending_reply));
+        let (st, ui2, cfg_rc, preplies) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&cur_cfg), Rc::clone(&pending_replies));
         move |_cx, upd: &UiUpdate| {
             if let UiUpdate::ConversationLoaded { config: new_cfg, .. } = upd { *cfg_rc.borrow_mut() = (**new_cfg).clone(); }
-            if preply.borrow().is_none() && let Ok(tx) = perm_rx.try_recv() { *preply.borrow_mut() = Some(tx); }
+            while let Ok(tx) = perm_rx.try_recv() { preplies.borrow_mut().push_back(tx); }
             let mut s = st.borrow_mut();
             s.apply_update(upd.clone());
             s.clone_metrics.tick_smooth();

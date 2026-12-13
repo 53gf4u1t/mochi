@@ -2,10 +2,11 @@ use crate::theme::Theme;
 use opentui::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 const SPLIT_BORDER: [char; 11] = [' ', ' ', ' ', ' ', ' ', '┃', ' ', ' ', ' ', ' ', ' '];
+const MAX_TOAST_QUEUE: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastVariant { Info, Success, Warning, Error }
@@ -76,16 +77,23 @@ impl ToastHost {
         };
 
         // Hover pauses timer and highlights close glyph; click dismisses (unless selecting text).
-        let h_hover = host.clone();
+        // Use Weak<RefCell<ToastQueueState>> to avoid Rc reference cycles with container callbacks.
+        let (close_h, theme_h, hovered_h) = (host.close_btn.clone(), host.theme.clone(), Rc::clone(&host.hovered));
+        let h_hover_host = ToastHostWeak::from_host(&host);
         host.container.on_hover(move |_cx, hovered| {
-            h_hover.hovered.set(hovered);
-            h_hover.close_btn.fg(if hovered { h_hover.theme.accent } else { h_hover.theme.overlay0 });
-            if hovered { h_hover.pause(); } else { h_hover.resume(); }
+            hovered_h.set(hovered);
+            close_h.fg(if hovered { theme_h.accent } else { theme_h.overlay0 });
+            if let Some(h) = h_hover_host.upgrade() {
+                if hovered { h.pause(); } else { h.resume(); }
+            }
         });
-        let h_click = host.clone();
+        let h_click_host = ToastHostWeak::from_host(&host);
         host.container.on_mouse(move |_cx, ev| {
-            if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) && h_click.app.selected_text().is_none() {
-                h_click.dismiss();
+            if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left))
+                && let Some(h) = h_click_host.upgrade()
+                && h.app.selected_text().is_none()
+            {
+                h.dismiss();
             }
         });
         host
@@ -101,6 +109,7 @@ impl ToastHost {
                 && matches!(cur.variant, ToastVariant::Error | ToastVariant::Warning)
                 && (cur.title != item.title || cur.message != item.message)
             {
+                if st.queue.len() >= MAX_TOAST_QUEUE { st.queue.pop_front(); }
                 st.queue.push_back(item);
                 drop(st);
                 self.render_current();
@@ -157,8 +166,10 @@ impl ToastHost {
     }
 
     fn schedule_dismiss(&self, ms: u64) {
-        let h = self.clone();
-        let tid = self.app.set_timeout(Duration::from_millis(ms), move |_cx| h.dismiss());
+        let hw = ToastHostWeak::from_host(self);
+        let tid = self.app.set_timeout(Duration::from_millis(ms), move |_cx| {
+            if let Some(h) = hw.upgrade() { h.dismiss(); }
+        });
         self.state.borrow_mut().timer = Some(tid);
     }
 
@@ -187,5 +198,37 @@ impl ToastHost {
         } else {
             self.pending_text.set_text(format!("+{} more", st.queue.len())).visible(true);
         }
+    }
+}
+
+struct ToastHostWeak {
+    app: App,
+    theme: Theme,
+    container: View,
+    header_row: View,
+    title_text: Text,
+    close_btn: Text,
+    msg_text: Text,
+    pending_text: Text,
+    hovered: Weak<Cell<bool>>,
+    state: Weak<RefCell<ToastQueueState>>,
+}
+
+impl ToastHostWeak {
+    fn from_host(h: &ToastHost) -> Self {
+        Self {
+            app: h.app.clone(), theme: h.theme.clone(), container: h.container.clone(),
+            header_row: h.header_row.clone(), title_text: h.title_text.clone(), close_btn: h.close_btn.clone(),
+            msg_text: h.msg_text.clone(), pending_text: h.pending_text.clone(),
+            hovered: Rc::downgrade(&h.hovered), state: Rc::downgrade(&h.state),
+        }
+    }
+    fn upgrade(&self) -> Option<ToastHost> {
+        Some(ToastHost {
+            app: self.app.clone(), theme: self.theme.clone(), container: self.container.clone(),
+            header_row: self.header_row.clone(), title_text: self.title_text.clone(), close_btn: self.close_btn.clone(),
+            msg_text: self.msg_text.clone(), pending_text: self.pending_text.clone(),
+            hovered: self.hovered.upgrade()?, state: self.state.upgrade()?,
+        })
     }
 }

@@ -1,10 +1,11 @@
 use crate::auth::OauthTokens;
 use crate::clone_trainer::{CloneTuneMetrics, TrainerTelemetry};
 use crate::companion::{ClarifyingQuestion, UserAnswer};
-use crate::config::{MochiConfig, UserSettings, load_persona};
+use crate::config::{MochiConfig, ModelRole, UserSettings, load_persona};
 use crate::executor::ExecutorEvent;
 use crate::ledger::LivingLedger;
 use crate::llm::ResourceMeter;
+use crate::model_picker::ModelPickerState;
 use crate::probe::ProbeSpec;
 use crate::sandbox::PermissionDecision;
 use crate::setup::{SetupReadiness, check_readiness};
@@ -16,7 +17,7 @@ pub use crate::tui_modals::{
 };
 pub use crate::tui_sessions::SessionsModalState;
 use crate::tui_toast::ToastItem;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Instant;
@@ -112,11 +113,13 @@ impl PipelinePhase {
 pub struct SlashEntry { pub cmd: &'static str, pub desc: &'static str, pub takes_arg: bool }
 
 pub const SLASH_COMMANDS: &[SlashEntry] = &[
+    SlashEntry { cmd: "/models", desc: "Assign per-role (provider, model) across connected providers", takes_arg: false },
+    SlashEntry { cmd: "/profile", desc: "Switch all 5 role models at once with a Model Profile", takes_arg: false },
     SlashEntry { cmd: "/settings", desc: "Open Settings (Providers, Models, Clone, PERSONA, Extensions)", takes_arg: false },
     SlashEntry { cmd: "/probes", desc: "Open Probes (LivingLedger, Hardening & Worktrees)", takes_arg: false },
     SlashEntry { cmd: "/clone", desc: "Open Clone (Local QLoRA EMA Loss & Telemetry)", takes_arg: false },
     SlashEntry { cmd: "/chat", desc: "Return to Chat stream", takes_arg: false },
-    SlashEntry { cmd: "/setup", desc: "Open 5-step Setup Wizard", takes_arg: false },
+    SlashEntry { cmd: "/setup", desc: "Open 6-step Setup Wizard", takes_arg: false },
     SlashEntry { cmd: "/sessions", desc: "Browse & switch projects or conversations", takes_arg: false },
     SlashEntry { cmd: "/new", desc: "Start a new conversation (optional title)", takes_arg: true },
     SlashEntry { cmd: "/rename", desc: "Rename current conversation", takes_arg: true },
@@ -154,13 +157,17 @@ pub enum RetryableAction {
 
 #[derive(Debug, Clone)]
 pub struct PendingProviderError {
+    pub role: ModelRole,
     pub provider: String,
+    pub model: String,
     pub error: String,
     pub retry_action: Option<RetryableAction>,
 }
 
 #[derive(Debug, Clone)]
 pub enum UiUpdate {
+    /// Conversation-scoped wrapper: discarded automatically if the user switched conversations.
+    Scoped { conv_id: String, inner: Box<UiUpdate> },
     ChatLine(String),
     PhaseMilestone(String),
     CompanionPhase(CompanionPhase),
@@ -206,6 +213,7 @@ pub struct AppState {
     pub pre_perm_focus: ChatFocus,
     pub theme: Theme,
     pub chat_history: Vec<String>,
+    pub chat_epoch: u64,
     pub input: String,
     pub note_input: String,
     pub question_custom: String,
@@ -238,9 +246,11 @@ pub struct AppState {
     pub esc_focus_note: bool,
     pub esc_deferred: bool,
     pub pending_permission: Option<PendingPermissionView>,
+    pub pending_permissions: VecDeque<PendingPermissionView>,
     pub pending_provider_error: Option<PendingProviderError>,
     pub error_cursor: usize,
     pub executor_feed: Vec<String>,
+    pub feed_seq: u64,
     pub meter_line: String,
     pub busy: bool,
     pub companion_phase: CompanionPhase,
@@ -251,6 +261,12 @@ pub struct AppState {
     pub active_error: Option<crate::http_retry::UiError>,
     pub pending_toasts: Vec<ToastItem>,
     pub wizard: SetupWizardState,
+    pub quick_picker_open: bool,
+    pub quick_picker: ModelPickerState,
+    pub quick_picker_retry: Option<RetryableAction>,
+    pub profile_modal_open: bool,
+    pub profile_cursor: usize,
+    pub profile_retry: Option<RetryableAction>,
     pub clone_metrics: CloneTuneMetrics,
     pub loss_history: Vec<f32>,
     pub palette_open: bool,
@@ -260,6 +276,7 @@ pub struct AppState {
     pub settings_section: usize,
     pub settings_focus_ext: bool,
     pub ext_cursor: usize,
+    pub ext_rev: u64,
     pub editing_persona: bool,
     pub help_open: bool,
     pub quit_armed: bool,
@@ -276,9 +293,10 @@ impl AppState {
         let chat_history = hydrate_chat_lines(config, settings);
         let short_id = config.conversation_id.as_deref().map(|s| &s[..s.len().min(12)]).unwrap_or("local");
         let readiness = check_readiness(&config_path, &data_dir, settings);
+        let quick_picker = ModelPickerState::from_settings(settings, None);
         Self {
             view: ActiveView::Chat, chat_focus: ChatFocus::Composer, pre_perm_focus: ChatFocus::Composer,
-            theme: Theme::load_global(), chat_history,
+            theme: Theme::load_global(), chat_history, chat_epoch: 0,
             input: String::new(), note_input: String::new(), question_custom: String::new(),
             option_cursor: 0, question_selected: BTreeSet::new(), question_minimized: false,
             perm_cursor: 0, slash_cursor: 0, slash_dismissed: false,
@@ -291,17 +309,21 @@ impl AppState {
             probe_cursor: 0, probes_focus_feed: false,
             pending_question: None, pending_escalation: None,
             esc_verdict: String::new(), esc_note: String::new(), esc_focus_note: false, esc_deferred: false,
-            pending_permission: None, pending_provider_error: None, error_cursor: 0,
+            pending_permission: None, pending_permissions: VecDeque::new(),
+            pending_provider_error: None, error_cursor: 0,
             executor_feed: vec!["Idle — Specifier & parallel worktrees run automatically as you steer.".into()],
+            feed_seq: 1,
             meter_line: ResourceMeter::new(config.max_executor_turns, 200_000).format(),
             busy: false, companion_phase: CompanionPhase::Idle, pipeline_phase: PipelinePhase::Idle,
             phase_started_at: None, spinner_tick: 0,
             status_whisper: "Ready — tell Mochi what you want to build or research.".into(),
             active_error: None, pending_toasts: Vec::new(),
             wizard: SetupWizardState::from_settings(settings, config_path, data_dir, !readiness.is_complete()),
+            quick_picker_open: false, quick_picker, quick_picker_retry: None,
+            profile_modal_open: false, profile_cursor: 0, profile_retry: None,
             clone_metrics: CloneTuneMetrics::new(&settings.clone_tune), loss_history: Vec::new(),
             palette_open: false, palette_query: String::new(), palette_cursor: 0, sessions: SessionsModalState::default(),
-            settings_section: 0, settings_focus_ext: false, ext_cursor: 0, editing_persona: false, help_open: false,
+            settings_section: 0, settings_focus_ext: false, ext_cursor: 0, ext_rev: 0, editing_persona: false, help_open: false,
             quit_armed: false, should_quit: false,
         }
     }
@@ -358,8 +380,24 @@ impl AppState {
         self.busy = active;
     }
 
+    pub fn push_feed_line(&mut self, line: String) {
+        self.executor_feed.push(line);
+        if self.executor_feed.len() > 200 {
+            self.executor_feed.drain(..self.executor_feed.len() - 200);
+        }
+        self.feed_seq = self.feed_seq.wrapping_add(1);
+    }
+
     pub fn apply_update(&mut self, upd: UiUpdate) {
         match upd {
+            UiUpdate::Scoped { conv_id, inner } => {
+                if let Some(cur) = self.conv_id.as_deref()
+                    && cur != conv_id
+                {
+                    return;
+                }
+                self.apply_update(*inner);
+            }
             UiUpdate::ChatLine(line) => self.chat_history.push(line),
             UiUpdate::PhaseMilestone(msg) => self.chat_history.push(format!("Milestone: {msg}")),
             UiUpdate::CompanionPhase(ph) => { self.companion_phase = ph; self.sync_phase_clock(); }
@@ -384,7 +422,7 @@ impl AppState {
             UiUpdate::TurnForwarded(s) => {
                 let first = s.lines().next().unwrap_or("turn forwarded");
                 self.status_whisper = format!("Specifier synced: {first}");
-                self.executor_feed.push(format!("Specifier<-Comp: {first}"));
+                self.push_feed_line(format!("Specifier<-Comp: {first}"));
             }
             UiUpdate::LedgerUpdated(l) => self.ledger = l,
             UiUpdate::ProbesGenerated(ps) => {
@@ -406,18 +444,23 @@ impl AppState {
                 self.sync_phase_clock();
             }
             UiUpdate::PermissionNeeded(v) => {
-                self.pre_perm_focus = if self.chat_focus == ChatFocus::Permission { ChatFocus::Composer } else { self.chat_focus };
-                self.perm_cursor = 0;
-                self.pipeline_phase = PipelinePhase::WaitingPermission { command: v.command.chars().take(48).collect() };
-                self.pending_permission = Some(v);
-                self.chat_focus = ChatFocus::Permission;
-                self.sync_phase_clock();
+                if self.pending_permission.is_some() {
+                    self.pending_permissions.push_back(v);
+                } else {
+                    self.pre_perm_focus = if self.chat_focus == ChatFocus::Permission { ChatFocus::Composer } else { self.chat_focus };
+                    self.perm_cursor = 0;
+                    self.pipeline_phase = PipelinePhase::WaitingPermission { command: v.command.chars().take(48).collect() };
+                    self.pending_permission = Some(v);
+                    self.chat_focus = ChatFocus::Permission;
+                    self.sync_phase_clock();
+                }
             }
             UiUpdate::ProviderError(err) => {
                 self.companion_phase = CompanionPhase::Idle;
                 self.pipeline_phase = PipelinePhase::Idle;
-                self.chat_history.push(format!("Sys: Provider error ({}): {}", UserSettings::provider_label_for(&err.provider), err.error));
-                self.status_whisper = format!("{} error — switch provider or stop", UserSettings::provider_label_for(&err.provider));
+                let prov_lbl = UserSettings::provider_label_for(&err.provider);
+                self.chat_history.push(format!("Sys: {} error ({} on {prov_lbl}): {}", err.role.label(), err.model, err.error));
+                self.status_whisper = format!("{} failed on {prov_lbl} — change model, switch profile, or stop", err.role.label());
                 self.active_error = None;
                 self.error_cursor = 0;
                 self.pending_provider_error = Some(err);
@@ -430,10 +473,15 @@ impl AppState {
                 let sid = config.conversation_id.as_deref().map(|s| &s[..s.len().min(12)]).unwrap_or("local");
                 self.conv_label = format!("{} ({sid})", config.conversation_title);
                 self.project_id = config.project_id; self.conv_id = config.conversation_id; self.workspace_dir = config.workspace_dir;
-                self.chat_history = chat_lines; self.ledger = ledger; self.view = ActiveView::Chat;
+                self.chat_history = chat_lines;
+                self.chat_epoch = self.chat_epoch.wrapping_add(1);
+                self.ledger = ledger; self.view = ActiveView::Chat;
                 self.chat_focus = ChatFocus::Composer;
                 self.probes.clear(); self.probe_badges.clear(); self.probe_stages.clear();
+                self.executor_feed = vec!["Idle — Specifier & parallel worktrees run automatically as you steer.".into()];
+                self.feed_seq = self.feed_seq.wrapping_add(1);
                 self.pending_question = None; self.pending_escalation = None; self.question_minimized = false;
+                self.pending_provider_error = None; self.active_error = None;
                 self.sync_phase_clock();
             }
             UiUpdate::SetupProgress(msg) => self.wizard.push_log(msg),
@@ -442,9 +490,17 @@ impl AppState {
                 self.push_toast(ToastItem::success("Runtime setup complete"));
                 if self.wizard.readiness.is_complete() { self.status_whisper = "Setup complete — ready.".into(); }
             }
-            UiUpdate::SetupCatalogLoaded(models) => self.wizard.apply_live_catalog(models),
+            UiUpdate::SetupCatalogLoaded(models) => {
+                self.wizard.apply_live_catalog(models.clone());
+                self.quick_picker.apply_live_catalog(models);
+            }
             UiUpdate::OAuthCode(url, code) => self.wizard.apply_oauth_code(&url, &code),
-            UiUpdate::OAuthDone(r) => { if let Ok(s) = self.wizard.apply_oauth_done(r) { self.settings = s; } }
+            UiUpdate::OAuthDone(r) => {
+                if let Ok(s) = self.wizard.apply_oauth_done(r) {
+                    self.quick_picker.sync_from_settings(&s);
+                    self.settings = s;
+                }
+            }
             UiUpdate::CloneTuneUpdate(ev) => {
                 self.clone_metrics.ingest(&ev);
                 if let Some(loss) = self.clone_metrics.ema_loss.or(ev.loss) {
@@ -455,7 +511,7 @@ impl AppState {
             UiUpdate::ExecFinished(msg) => {
                 self.pipeline_phase = PipelinePhase::Idle;
                 self.status_whisper = msg.clone();
-                self.executor_feed.push(msg.clone());
+                self.push_feed_line(msg.clone());
                 self.chat_history.push(format!("Milestone: ✓ {msg}"));
                 if self.view != ActiveView::Chat { self.push_toast(ToastItem::success(msg)); }
                 self.sync_phase_clock();
@@ -503,7 +559,7 @@ impl AppState {
             ExecutorEvent::Compacted { count } => format!("emergency compacted (#{count})"),
             ExecutorEvent::ParseError { turn, error } => format!("turn {turn} retry: {error}"),
         };
-        self.status_whisper = line.clone(); self.executor_feed.push(line);
-        if self.executor_feed.len() > 200 { self.executor_feed.drain(..self.executor_feed.len() - 200); }
+        self.status_whisper = line.clone();
+        self.push_feed_line(line);
     }
 }

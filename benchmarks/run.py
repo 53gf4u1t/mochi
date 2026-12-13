@@ -44,12 +44,18 @@ BENCHMARKS: dict[str, tuple[str, str]] = {
 
 
 def compute_code_hash() -> str:
-    """Deterministic SHA-256 over Mochi Rust source + Cargo lock + Harbor adapter."""
+    """Deterministic SHA-256 over Mochi Rust source, Cargo lock, embedded Clone scripts, OpenTUI setup, and Harbor adapter."""
     h = hashlib.sha256()
-    paths: list[Path] = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", BENCH_DIR / "adapters" / "harbor_mochi.py"]
-    src_dir = ROOT / "src"
-    if src_dir.is_dir():
-        paths.extend(sorted(src_dir.rglob("*.rs")))
+    paths: list[Path] = [
+        ROOT / "Cargo.toml",
+        ROOT / "Cargo.lock",
+        ROOT / "scripts" / "setup-opentui.sh",
+        BENCH_DIR / "adapters" / "harbor_mochi.py",
+    ]
+    for sub, pattern in [("src", "*.rs"), ("clone", "*")]:
+        sub_dir = ROOT / sub
+        if sub_dir.is_dir():
+            paths.extend(sorted(p for p in sub_dir.rglob(pattern) if p.is_file() and ".venv" not in p.parts))
     for p in paths:
         if p.is_file():
             h.update(str(p.relative_to(ROOT)).encode("utf-8"))
@@ -72,7 +78,7 @@ def ensure_linux_binary(code_hash: str) -> Path:
         if old != cached:
             old.unlink(missing_ok=True)
 
-    print(f"Building cached Linux release binary `{cached.name}` via rust:1.93-slim-trixie...", flush=True)
+    print(f"Building cached Linux release binary `{cached.name}` via rust:1.85-slim-bookworm...", flush=True)
     cargo_vol = "mochi-bench-cargo-cache"
     target_vol = "mochi-bench-target-cache"
     build_cmd = [
@@ -82,12 +88,14 @@ def ensure_linux_binary(code_hash: str) -> Path:
         "-v", f"{cargo_vol}:/usr/local/cargo/registry",
         "-v", f"{target_vol}:/build/target",
         "-e", "CARGO_TARGET_DIR=/build/target",
-        "rust:1.93-slim-trixie",
+        "rust:1.85-slim-bookworm",
         "bash", "-lc",
         (
             "set -euo pipefail; "
-            "apt-get update -qq && apt-get install -y -qq --no-install-recommends pkg-config libssl-dev g++ >/dev/null; "
-            "rm -rf /build/src && mkdir -p /build/src && cp -a /src/Cargo.toml /src/Cargo.lock /src/src /build/src/; "
+            "apt-get update -qq && apt-get install -y -qq --no-install-recommends pkg-config libssl-dev g++ curl unzip >/dev/null; "
+            "rm -rf /build/src && mkdir -p /build/src && cp -a /src/Cargo.toml /src/Cargo.lock /src/src /src/clone /src/scripts /build/src/; "
+            "bash /build/src/scripts/setup-opentui.sh --prebuilt; "
+            "export OPENTUI_LIB_DIR=/build/src/.opentui-lib; "
             "cd /build/src && cargo build --release --locked --bin mochi; "
             f"cp /build/target/release/mochi /out/{cached.name}.tmp && chmod +x /out/{cached.name}.tmp "
             f"&& mv /out/{cached.name}.tmp /out/{cached.name}"
@@ -103,11 +111,11 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", text).strip("-")[:48] or "run"
 
 
-def find_completed_tasks(job_dir: Path) -> set[str]:
-    """Return task names in `job_dir` that already have a valid, non-error verifier result."""
-    done: set[str] = set()
+def find_completed_tasks(job_dir: Path, required_trials: int = 1) -> set[str]:
+    """Return task names in `job_dir` that already have at least `required_trials` valid, non-error verifier results."""
+    counts: dict[str, int] = {}
     if not job_dir.is_dir():
-        return done
+        return set()
     for res_file in job_dir.rglob("result.json"):
         if res_file.parent == job_dir:
             continue
@@ -119,8 +127,9 @@ def find_completed_tasks(job_dir: Path) -> set[str]:
         exc = d.get("exception_info")
         vr = d.get("verifier_result")
         if task_name and not exc and vr is not None:
-            done.add(str(task_name))
-    return done
+            key = str(task_name)
+            counts[key] = counts.get(key, 0) + 1
+    return {t for t, c in counts.items() if c >= max(1, required_trials)}
 
 
 def fetch_paid_pricing(models: set[str]) -> dict[str, dict[str, float]]:
@@ -255,7 +264,10 @@ def build_harbor_cmd(
     dataset: str, model: str, sandbox: str, k: int, concurrency: int,
     limit: int | None, jobs_dir: Path, job_name: str, task: str | None, exclude: set[str],
 ) -> list[str]:
-    harbor_model = model if model.startswith("openrouter/") else f"openrouter/{model}"
+    if model.startswith(("openrouter/", "opencode/", "openrouter:", "opencode:")):
+        harbor_model = model
+    else:
+        harbor_model = f"openrouter/{model}"
     cmd = [
         "uvx", "--from", "harbor", "harbor", "run",
         "-d", dataset,
@@ -328,7 +340,7 @@ def main() -> int:
         summarize_job(bench_name, dataset, job_dir, code_hash)
         return 0
 
-    completed = set() if args.no_resume else find_completed_tasks(job_dir)
+    completed = set() if args.no_resume else find_completed_tasks(job_dir, args.k)
     cmd = build_harbor_cmd(dataset, args.model, args.sandbox, args.k, args.concurrency, args.limit, jobs_dir, job_name, args.task, completed)
     if args.dry_run:
         print(f"Benchmark: {bench_name} ({dataset})")

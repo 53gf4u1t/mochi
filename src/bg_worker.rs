@@ -3,7 +3,7 @@ use crate::cache::{CacheEntry, SpecCache, now_unix_secs};
 use crate::clone::{CloneJudge, OptiqCloneClient, decide_verdict, parse_clone_verdict};
 use crate::clone_data::{record_contradiction_resolution, record_escalation_verdict_with_media};
 use crate::media::resolve_media_to_base64;
-use crate::config::{MochiConfig, UserSettings, load_persona};
+use crate::config::{MochiConfig, ModelRole, UserSettings, load_persona, parse_model_ref};
 use crate::embedder::{DEFAULT_EMBED_DIM, Embedder};
 use crate::executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome};
 use crate::probe_hub::ProbeHub;
@@ -125,6 +125,19 @@ pub fn build_subjective_judge(cfg: &MochiConfig, settings: &UserSettings, llm: A
     }))
 }
 
+fn emit_scoped(ui_tx: &mpsc::UnboundedSender<UiUpdate>, conv_id: Option<&str>, upd: UiUpdate) {
+    let wrapped = match conv_id {
+        Some(id) => UiUpdate::Scoped { conv_id: id.to_string(), inner: Box::new(upd) },
+        None => upd,
+    };
+    let _ = ui_tx.send(wrapped);
+}
+
+fn role_error(settings: &UserSettings, role: ModelRole, error: String, retry_action: Option<RetryableAction>) -> PendingProviderError {
+    let (prov, bare) = parse_model_ref(settings.model_for_role(role), settings.active_provider());
+    PendingProviderError { role, provider: prov.to_string(), model: bare.to_string(), error, retry_action }
+}
+
 /// Persistent continuous background System->Specifier->Executor worker for TUI.
 /// Handles both Specifier turns and direct Executor resumes after User Judge verdicts.
 pub fn spawn_continuous_specifier_worker(
@@ -156,36 +169,37 @@ pub fn spawn_continuous_specifier_worker(
                 BgMsg::ReloadSettings => unreachable!(),
             };
             config = config.with_settings(&settings);
-            let conv_key = config.conversation_id.clone().unwrap_or_else(|| config.conversation_dir.display().to_string());
+            let scoped_conv = config.conversation_id.clone();
+            let conv_key = scoped_conv.clone().unwrap_or_else(|| config.conversation_dir.display().to_string());
             if active_conv.as_deref() != Some(conv_key.as_str()) || session.is_none() {
                 match SpecifierSession::new(config.clone(), Arc::clone(&llm)) {
                     Ok(s) => { session = Some(Arc::new(AsyncMutex::new(s.with_approver(Arc::clone(&approver))))); active_conv = Some(conv_key); }
-                    Err(e) => { let _ = ui_tx.send(UiUpdate::WorkerError(format!("Specifier init: {e}"))); continue; }
+                    Err(e) => { emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::WorkerError(format!("Specifier init: {e}"))); continue; }
                 }
             }
             let Some(sess_arc) = session.as_ref() else { continue; };
             let loaded = if let Some(turn_summary) = maybe_turn {
-                let _ = ui_tx.send(UiUpdate::PipelinePhase(PipelinePhase::PlanningProbes));
+                emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::PipelinePhase(PipelinePhase::PlanningProbes));
                 let mut sess = sess_arc.lock().await;
                 match sess.ingest_companion_turn(&turn_summary, &mut |ev| match ev {
                     SpecifierEvent::FastPathStarted { summary } => {
-                        let _ = ui_tx.send(UiUpdate::PipelinePhase(PipelinePhase::FastPathExecuting { summary }));
+                        emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::PipelinePhase(PipelinePhase::FastPathExecuting { summary }));
                     }
                     SpecifierEvent::FastPathReviewing { failing_count } => {
-                        let _ = ui_tx.send(UiUpdate::PipelinePhase(PipelinePhase::FastPathReviewing { failing_count }));
+                        emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::PipelinePhase(PipelinePhase::FastPathReviewing { failing_count }));
                     }
                     SpecifierEvent::HardeningStarted { probes } => {
                         let total = probes.len();
-                        for name in probes { let _ = ui_tx.send(UiUpdate::ProbeStageUpdated { probe_name: name, stage: "HARDENING".into() }); }
-                        let _ = ui_tx.send(UiUpdate::PipelinePhase(PipelinePhase::HardeningProbes { total, hardened: 0 }));
+                        for name in probes { emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ProbeStageUpdated { probe_name: name, stage: "HARDENING".into() }); }
+                        emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::PipelinePhase(PipelinePhase::HardeningProbes { total, hardened: 0 }));
                     }
                     SpecifierEvent::ValidationFailed { errors } => {
-                        let _ = ui_tx.send(UiUpdate::ExecEvent(ExecutorEvent::AppealResolved {
+                        emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ExecEvent(ExecutorEvent::AppealResolved {
                             summary: format!("Specifier fixing {} Probe metadata error(s): {}", errors.len(), errors.first().map(String::as_str).unwrap_or("")),
                         }));
                     }
                     SpecifierEvent::Finished { summary, probes_found } => {
-                        let _ = ui_tx.send(UiUpdate::ExecEvent(ExecutorEvent::AppealResolved {
+                        emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ExecEvent(ExecutorEvent::AppealResolved {
                             summary: format!("Specifier updated ({probes_found} probes): {summary}"),
                         }));
                     }
@@ -193,18 +207,17 @@ pub fn spawn_continuous_specifier_worker(
                 }).await {
                     Ok((_, probes)) => probes,
                     Err(e) => {
-                        let _ = ui_tx.send(UiUpdate::ProviderError(PendingProviderError {
-                            provider: settings.active_provider().to_string(),
-                            error: format!("Specifier error: {e}"),
-                            retry_action: Some(RetryableAction::SpecifierTurn { turn_summary }),
-                        }));
+                        emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ProviderError(role_error(
+                            &settings, ModelRole::Specifier, format!("Specifier error: {e}"),
+                            Some(RetryableAction::SpecifierTurn { turn_summary }),
+                        )));
                         continue;
                     }
                 }
             } else {
                 let all = match discover_probes_in_dir(&config.probes_dir(), &config.workspace_dir, &config.cache_dir.join("probe_bins")) {
                     Ok(p) => p,
-                    Err(e) => { let _ = ui_tx.send(UiUpdate::WorkerError(format!("Reload probes: {e}"))); continue; }
+                    Err(e) => { emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::WorkerError(format!("Reload probes: {e}"))); continue; }
                 };
                 match &resume_probe {
                     Some(target) => all.into_iter().filter(|(_, s)| &s.name == target).collect(),
@@ -213,15 +226,15 @@ pub fn spawn_continuous_specifier_worker(
             };
 
             let mut ledger = LivingLedger::load(config.ledger_path()).unwrap_or_default();
-            let _ = ui_tx.send(UiUpdate::LedgerUpdated(ledger.clone()));
-            if let Some(msg) = sess_arc.lock().await.take_fast_path_summary() { let _ = ui_tx.send(UiUpdate::ExecFinished(msg)); continue; }
-            if loaded.is_empty() { let _ = ui_tx.send(UiUpdate::PipelinePhase(PipelinePhase::Idle)); continue; }
+            emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::LedgerUpdated(ledger.clone()));
+            if let Some(msg) = sess_arc.lock().await.take_fast_path_summary() { emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ExecFinished(msg)); continue; }
+            if loaded.is_empty() { emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::PipelinePhase(PipelinePhase::Idle)); continue; }
             let probes: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
             let names: Vec<&str> = probes.iter().map(|p| p.name.as_str()).collect();
-            let _ = ui_tx.send(UiUpdate::PhaseMilestone(format!("✓ {} probe(s) compiled ({})", probes.len(), names.join(", "))));
-            let _ = ui_tx.send(UiUpdate::ProbesGenerated(probes.clone()));
-            for p in &probes { let _ = ui_tx.send(UiUpdate::ProbeStageUpdated { probe_name: p.name.clone(), stage: "EXECUTING".into() }); }
-            let _ = ui_tx.send(UiUpdate::PipelinePhase(PipelinePhase::ExecutingWorktrees { total: probes.len(), completed: 0, active_detail: String::new() }));
+            emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::PhaseMilestone(format!("✓ {} probe(s) compiled ({})", probes.len(), names.join(", "))));
+            emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ProbesGenerated(probes.clone()));
+            for p in &probes { emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ProbeStageUpdated { probe_name: p.name.clone(), stage: "EXECUTING".into() }); }
+            emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::PipelinePhase(PipelinePhase::ExecutingWorktrees { total: probes.len(), completed: 0, active_detail: String::new() }));
             let spec = Arc::new(Specifier::from_session(Arc::clone(sess_arc)));
             let judge = build_subjective_judge(&config, &settings, Arc::clone(&llm));
 
@@ -233,7 +246,7 @@ pub fn spawn_continuous_specifier_worker(
                         for r in &rs {
                             if let ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, media_paths, .. } = &r.outcome {
                                 ledger.set_probe_status(&r.probe_name, RequirementStatus::Escalated);
-                                let _ = ui_tx.send(UiUpdate::EscalationNeeded(PendingEscalation {
+                                emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::EscalationNeeded(PendingEscalation {
                                     kind: kind.clone(), probe_name: probe_name.clone(), request_id: request_id.clone(),
                                     question: question.clone(), contradiction: contradiction.clone(), cache_key: cache_key.clone(), media_paths: media_paths.clone(),
                                 }));
@@ -243,15 +256,13 @@ pub fn spawn_continuous_specifier_worker(
                             }
                         }
                         let _ = ledger.save(config.ledger_path());
-                        let _ = ui_tx.send(UiUpdate::LedgerUpdated(ledger));
-                        let _ = ui_tx.send(UiUpdate::ExecFinished(format!("Background worktrees done: {} probe(s)", rs.len())));
+                        emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::LedgerUpdated(ledger));
+                        emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ExecFinished(format!("Background worktrees done: {} probe(s)", rs.len())));
                     }
                     Err(e) => {
-                        let _ = ui_tx.send(UiUpdate::ProviderError(PendingProviderError {
-                            provider: settings.active_provider().to_string(),
-                            error: format!("Worktree exec error: {e}"),
-                            retry_action: None,
-                        }));
+                        emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ProviderError(role_error(
+                            &settings, ModelRole::Executor, format!("Worktree exec error: {e}"), None,
+                        )));
                     }
                 }
             } else {
@@ -263,30 +274,28 @@ pub fn spawn_continuous_specifier_worker(
                     match &ev {
                         ExecutorEvent::ProbeFinished { probe_name, passed, .. } => {
                             ledger.set_probe_status(probe_name, if *passed { RequirementStatus::Pass } else { RequirementStatus::Fail });
-                            let _ = ledger.save(&ledger_path); let _ = ui_tx.send(UiUpdate::LedgerUpdated(ledger.clone()));
+                            let _ = ledger.save(&ledger_path); emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::LedgerUpdated(ledger.clone()));
                         }
                         ExecutorEvent::CircuitTripped { probe_name, .. } => {
                             ledger.set_probe_status(probe_name, RequirementStatus::Appeal);
-                            let _ = ledger.save(&ledger_path); let _ = ui_tx.send(UiUpdate::LedgerUpdated(ledger.clone()));
+                            let _ = ledger.save(&ledger_path); emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::LedgerUpdated(ledger.clone()));
                         }
                         _ => {}
                     }
-                    let _ = ui_tx.send(UiUpdate::ExecEvent(ev));
+                    emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ExecEvent(ev));
                 };
                 match exec.run(&kickoff_note, &mut forward).await {
-                    Ok(ExecutorOutcome::Done { summary, turns, .. }) => { let _ = ui_tx.send(UiUpdate::ExecFinished(format!("Completed in {turns} turns: {summary}"))); }
+                    Ok(ExecutorOutcome::Done { summary, turns, .. }) => { emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ExecFinished(format!("Completed in {turns} turns: {summary}"))); }
                     Ok(ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, media_paths, .. }) => {
                         ledger.set_probe_status(&probe_name, RequirementStatus::Escalated);
-                        let _ = ledger.save(&ledger_path); let _ = ui_tx.send(UiUpdate::LedgerUpdated(ledger));
-                        let _ = ui_tx.send(UiUpdate::EscalationNeeded(PendingEscalation { kind, probe_name, request_id, question, contradiction, cache_key, media_paths }));
+                        let _ = ledger.save(&ledger_path); emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::LedgerUpdated(ledger));
+                        emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::EscalationNeeded(PendingEscalation { kind, probe_name, request_id, question, contradiction, cache_key, media_paths }));
                     }
-                    Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { let _ = ui_tx.send(UiUpdate::ExecFinished(format!("Background executor paused at max_turns={turns}"))); }
+                    Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ExecFinished(format!("Background executor paused at max_turns={turns}"))); }
                     Err(e) => {
-                        let _ = ui_tx.send(UiUpdate::ProviderError(PendingProviderError {
-                            provider: settings.active_provider().to_string(),
-                            error: format!("Executor error: {e}"),
-                            retry_action: None,
-                        }));
+                        emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ProviderError(role_error(
+                            &settings, ModelRole::Executor, format!("Executor error: {e}"), None,
+                        )));
                     }
                 }
             }

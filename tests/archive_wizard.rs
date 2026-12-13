@@ -127,7 +127,7 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     // Step 1: Drill into OpenRouter -> "Set or update API key" -> type key -> Enter saves cleanly!
     w.provider_cursor = 1; // OpenRouter
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
-    assert_eq!(w.provider, "openrouter");
+    assert_eq!(w.editing_provider, "openrouter");
     assert_eq!(w.provider_view, mochi::setup_wizard::ProviderSubView::Configure);
     // First action on OpenRouter is EditKey
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
@@ -150,28 +150,28 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
         ModelOption { id: "anthropic/claude-sonnet-4".into(), name: "Claude Sonnet 4".into(), provider: "openrouter".into(), context_label: "200K".into(), free: false },
         ModelOption { id: "openai/gpt-4.1".into(), name: "GPT-4.1".into(), provider: "openrouter".into(), context_label: "1M".into(), free: false },
     ]);
-    assert!(w.catalog_live);
+    assert!(w.picker.catalog_live);
     for c in "claude".chars() { handle_wizard_key(&mut w, &mut log, KeyCode::Char(c)); }
-    assert_eq!(w.filtered_models().len(), 1);
-    assert_eq!(w.filtered_models()[0].id, "anthropic/claude-sonnet-4");
-    // Assign Companion -> advances to role 1 and clears search
+    assert_eq!(w.picker.filtered_models().len(), 1);
+    assert_eq!(w.picker.filtered_models()[0].id, "anthropic/claude-sonnet-4");
+    // Assign Companion -> stores explicit `provider:model`, advances to role 1 and clears search
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
-    assert_eq!(w.companion_model, "anthropic/claude-sonnet-4");
-    assert_eq!(w.role_idx, 1);
-    assert!(w.model_search.is_empty());
+    assert_eq!(w.picker.models[0], "openrouter:anthropic/claude-sonnet-4");
+    assert_eq!(w.picker.role.index(), 1);
+    assert!(w.picker.search.is_empty());
 
     // Tab advances role tabs, Shift+Tab (BackTab) moves to previous role tab (never jumps steps!)
     handle_wizard_key(&mut w, &mut log, KeyCode::Tab);
     handle_wizard_key(&mut w, &mut log, KeyCode::Tab);
-    assert_eq!(w.role_idx, 3);
+    assert_eq!(w.picker.role.index(), 3);
     handle_wizard_key(&mut w, &mut log, KeyCode::BackTab);
-    assert_eq!(w.role_idx, 2);
+    assert_eq!(w.picker.role.index(), 2);
     assert_eq!(w.step, WizardStep::Models);
     handle_wizard_key(&mut w, &mut log, KeyCode::Tab);
-    assert_eq!(w.role_idx, 3);
-    assert_eq!(w.decider_row_offset(), 1);
+    assert_eq!(w.picker.role.index(), 3);
+    assert_eq!(w.picker.decider_row_offset(), 1);
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
-    assert_eq!(w.decider_kind, DeciderKind::Llm);
+    assert_eq!(w.picker.decider_kind, DeciderKind::Llm);
     handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::Search);
 
@@ -210,7 +210,7 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     assert_eq!(saved.openrouter_api_key, None);
     assert_eq!(saved.tinyfish_api_key.as_deref(), Some("tf_test_key_987654"));
     assert!(saved.tinyfish_enabled && !saved.rustxng_enabled);
-    assert_eq!(saved.companion_model, "anthropic/claude-sonnet-4");
+    assert_eq!(saved.companion_model, "openrouter:anthropic/claude-sonnet-4");
     assert_eq!(saved.decider_kind, DeciderKind::Llm);
     assert_eq!(saved.clone_tune.preset, CloneTunePreset::Balanced);
     Ok(())

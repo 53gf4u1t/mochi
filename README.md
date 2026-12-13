@@ -37,8 +37,8 @@ Most AI tools rush ahead on your first vague prompt, forget your preferences the
    - Clean branches merge back automatically and run a fast cross-Probe `ProbeRunner` verification; if any branch hits a git merge conflict or post-merge regression, a **Merger Executor** holding all read-only Probes reconciles the branches and verifies 100% of Probes pass together.
    - After repeated consecutive failures on a Probe request, the Circuit Breaker stops brute-force retries and accepts a logical **Appeal** (`ProbeFixed`, `EscalateToUser`, or `RejectedBySpecifier`).
 
-5. **Async Web Research Pool (`RustXNG` + Exa) & Ecosystem Extensions (Skills · MCP · Plugins)**
-   - **Balanced Web Research:** Specifier, Executor, and `ProjectFactAgent` can spawn parallel, low-RAM non-reasoning `WebResearchAgent` workers (`web_research_spawn` / `send` / `kill`, default `nvidia/nemotron-3.5-lightning:free`) backed by a shared local `RustXNG` metasearch daemon (reused across Mochi instances; `$0` free `it`/`science` engines) paired with optional cost-controlled Exa (`lite` default, `auto` + `maxAgeHours=0` only when `fresh=true`, `highlights` only, `<=10` results) and SSRF-guarded Readability Markdown `web_fetch`.
+5. **Async Web Research Pool (TinyFish + Exa + Optional `RustXNG`) & Ecosystem Extensions (Skills · MCP · Plugins)**
+   - **Balanced Web Research:** Specifier, Executor, and `ProjectFactAgent` can spawn parallel, low-RAM non-reasoning `WebResearchAgent` workers (`web_research_spawn` / `send` / `kill`) backed by TinyFish (free-tier Search + Markdown/HTML/JSON Fetch with optional JS rendering), optional cost-controlled Exa (`lite` default, `auto` + `maxAgeHours=0` only when `fresh=true`, `highlights` only, `<=10` results), and opt-in local `RustXNG` metasearch (installed lazily only if enabled in Setup/Settings), paired with SSRF-guarded Readability Markdown `web_fetch`.
    - **Skills, MCP (`rmcp`), & Plugins:** Compatible with `agentskills.io` / `openskills` `SKILL.md` directories, standard `.mcp.json` (`stdio` + Streamable HTTP with `ToolAnnotations`, `Roots`, and `Resources`), and `.claude-plugin` / `.mochi-plugin` bundles + marketplaces. A 3-tier automatic multi-agent router (manifest hint → capability safety matrix keeping Companion code-blind and `ProjectFactAgent` strictly read-only → single multi-`noul` Decider call) routes each extension to the right agents with zero nag, manageable via CLI or `4 Settings` sections 7–8.
 
 ## Quickstart (One-Command Install)
@@ -48,23 +48,26 @@ Most AI tools rush ahead on your first vague prompt, forget your preferences the
 curl -fsSL https://raw.githubusercontent.com/53gf4u1t/mochi/main/install.sh | sh
 ```
 
-Or with Rust 1.99+ and [`uv`](https://docs.astral.sh/uv/) already installed:
+Or with Rust 1.85+ (edition 2024) and [`uv`](https://docs.astral.sh/uv/) already installed:
 
 ```bash
 git clone https://github.com/53gf4u1t/mochi && cd mochi
 ./scripts/setup-opentui.sh   # builds lean video-free libopentui.a (or fetches prebuilt)
-cargo install --path . && mochi setup
+OPENTUI_LIB_DIR="$PWD/.opentui-lib" cargo install --path . && mochi setup
 ```
 
-`mochi setup` (and the TUI wizard, which auto-opens whenever mandatory config, host tools, Clone `.venv`, or RAG embedding weights are missing) handles everything in one place—saving `config.json` (`0600`), materializing the embedded Clone scripts into `<app_data>/resources/clone/` (`uv sync`), and installing the hardware-matched multimodal embedder (`Qwen3-VL-Embedding-2B` on GPU or `nomic-embed-vision-v1.5` + `nomic-embed-text-v1.5` on CPU) into `<app_data>/resources/models/`. Supports **OpenCode Console** and **OpenRouter** with configurable provider priority, per-provider enable/disable, and automatic fallback (`opencode -> openrouter` by default).
+`mochi setup` (and the TUI wizard, which auto-opens whenever mandatory config, host tools, Clone `.venv`, or RAG embedding weights are missing) handles everything in one place—saving `config.json` & `auth.json` (`0600`), materializing the embedded Clone scripts into `<app_data>/resources/clone/` (`uv sync`), and installing the hardware-matched multimodal embedder (`Qwen3-VL-Embedding-2B` on GPU or `nomic-embed-vision-v1.5` + `nomic-embed-text-v1.5` on CPU) into `<app_data>/resources/models/`. Supports authenticating **OpenCode Console** (Browser OAuth *or* API key — strictly one method at a time) and **OpenRouter** simultaneously, assigning each role its own exact `(provider, model)` pair, and switching fast with named **Model Profiles** (`mochi profile` / `/profile`) with **zero silent auto-fallback** between providers.
 
-> **Model Requirements:** Mochi's multi-agent architecture (Companion alignment, standalone Rust 2024 Probe synthesis, and verification-gated Executor loops) is designed for **large / frontier reasoning models** (e.g., Claude Sonnet/Opus, GPT-5, Gemini Pro, Nemotron-3-Ultra-550B). Small or weak models are not recommended for Companion/Specifier/Executor roles (the local 2B Qwen3.5 model is used exclusively as your fine-tuned 1st-person User Clone).
+> **Model Requirements:** Mochi's multi-agent architecture (Companion alignment, standalone Rust 2024 Probe synthesis, and verification-gated Executor loops) is designed for **large / frontier reasoning models** (e.g., Claude Sonnet/Opus, GPT-5, Gemini Pro, GLM-5.1, Muse Ember 1.1). Small or weak models are not recommended for Companion/Specifier/Executor roles (the local 2B Qwen3.5 model is used exclusively as your fine-tuned 1st-person User Clone).
 
 ```bash
-# Optionally customize models
-mochi config set --companion-model anthropic/claude-sonnet-4 --clone-model mlx-community/Qwen3.5-2B-OptiQ-4bit
+# Authenticate one or both providers, switch Profiles, or customize per-role models
+mochi auth login opencode --oauth
+mochi auth login openrouter
+mochi profile list | use <name> | save <name> | delete <name>
+mochi config set --companion-model openrouter:anthropic/claude-sonnet-4 --executor-model opencode:muse-ember-1.1
 
-# Launch the Catppuccin Mocha TUI (1-4: Views, s: Projects & Conversations, Tab: Reasoning Note, /: Palette, ?: Help, q×2: Safe Quit)
+# Launch the Catppuccin Mocha TUI (Ctrl+P: Palette, /models & /profile, 1-4: Views, s: Sessions, Tab: Reasoning Note, ?: Help, q×2: Safe Quit)
 mochi              # continues active conversation (or use -c / --resume <id|title> / --new)
 ```
 
@@ -107,6 +110,12 @@ mochi probes [--json]
 mochi resolve "PASS — clean rhythm" --note "Spacing breathes well" [--wait]
 mochi theme [show | path | reset]
 
+# Providers, Model Profiles, Config & Theme
+mochi auth status | login [opencode|openrouter] [--oauth] | logout [opencode|openrouter|--all]
+mochi profile list | use <name> | save <name> | delete <name>
+mochi config show | set [--profile <name>] [--companion-model <provider>:<model>] ...
+mochi theme [show | path | reset]
+
 # Edit PERSONA.md, check connectivity, run compiled Rust (.rs) Probes, or run parallel worktree Executors
 mochi persona guide
 mochi smoke
@@ -134,11 +143,16 @@ mochi uninstall --all --yes
 Items planned for later (contributions welcome):
 
 - [x] **Polish TUI (OpenTUI):** Catppuccin Mocha TUI powered by OpenTUI's native Zig/Yoga renderer (`1 Chat`, `2 Probes`, `3 Clone`, `4 Settings`), featuring built-in Markdown & multi-line composer, smooth ScrollBox with jump-to-latest, OpenCode-style floating toasts (errors & copy-on-select), `/` Command Palette, `s` Sessions switcher, Judge Escalation modal, customizable `theme.json`, zero `Alt`/`F`-key shortcuts, safe `q×2` quit, and exit receipt.
+- [ ] **Shareable Usage Statistics (TUI & CLI — `mochi stats` / `/stats`):** Add an interactive TUI stats modal/view and CLI command inspired by Codex (`/status` token & prompt-cache breakdown), Claude Code (`/cost` & `/stats` daily activity heatmap, streaks, favorite models, cost/token totals), and OpenCode (per-session & aggregate cost/token summaries), plus Mochi-native metrics:
+  - **Activity & Streaks:** 52-week / 90-day GitHub-style Braille/block activity heatmap, active days, current & longest coding streaks, peak hours, and sessions/turns completed across projects.
+  - **Tokens, Cost & Prompt Cache:** Total input/output/reasoning/cached tokens, dollar spend, **KV prompt-cache hit rate (%) & estimated dollars saved**, broken down by time window (`today`, `7d`, `30d`, `all`), provider (`OpenCode`, `OpenRouter`), model, and agent role (`Companion`, `Specifier`, `Exploiter`, `Executor`, `Decider`, `Research`).
+  - **Mochi Quality & Taste Metrics:** Probes compiled vs. first-pass / final pass rate, Exploiter loopholes caught before delivery, fast-path vs. full-probe ratio, and **User Clone impact** (decisions auto-judged locally, escalations avoided, QLoRA training steps & dataset size).
+  - **One-Command Shareable Export:** Copy clean plain-text/Markdown summary to clipboard, output `--json` for scripts, or render a crisp Catppuccin Mocha shareable card (`SVG` / `PNG`) with privacy toggle (strips project names & dollar costs if desired) for posting to X/GitHub/Discord.
 - [ ] **Additional TUI Themes:** Add more built-in color theme presets (e.g., Catppuccin Latte/Macchiato, Tokyo Night, Gruvbox, Rose Pine, Nord) on top of the customizable theme engine (Catppuccin Mocha default).
 - [ ] **Prebuilt Releases & `mochi update`:** Add GitHub Actions release builds (macOS arm64/x86_64, Linux) so `install.sh` can fetch prebuilt binaries instead of compiling from source, and implement version checking + self-updating in `mochi update`.
-- [x] **Polish Setup Wizard:** Interactive 5-step timeline wizard (`mochi setup` & `/` Command Palette) with banner, live searchable OpenRouter model picker, Clone fine-tuning preset selector, Decider mode toggle (`Decision API` / `LLM`), and animated runtime verification.
+- [x] **Polish Setup Wizard:** Interactive 6-step timeline wizard (`mochi setup` & `Ctrl+P` Command Palette) with banner, simultaneous OpenCode + OpenRouter sign-in, shared live searchable multi-provider model picker & Profiles, Web Search configuration (TinyFish / Exa / opt-in RustXNG), Clone fine-tuning preset selector, Decider mode toggle (`Decision API` / `LLM`), and animated runtime verification.
 - [x] **Cross-Platform Local Clone Runtime:** Auto-detects Apple Silicon MLX (`mlx-optiq` / `mlx-tune`), NVIDIA CUDA (`llama-server -ngl 99` / CUDA 4-bit NF4 `bitsandbytes` + `peft` QLoRA), and `llama-server` GGUF inference for CPU/Vulkan/ROCm (no slow CPU PyTorch training — CPU-only machines continue learning via RAG), with managed background daemon lifecycle (`mochi clone serve --daemon`, `mochi clone stop`, `mochi clone status`).
-- [x] **Auto-Archive Cold Conversations (`.tar.zst`):** On startup and periodically in the background, compress conversation folders untouched for >7 days into verified high-ratio `.tar.zst` archives (`zstd` level 19 with ~1 GB/s instant decompression), and transparently decompress on demand when resumed/switched.
+- [x] **Auto-Archive Cold Conversations (`.tar.zst`):** On startup and periodically in the background, compress conversation folders untouched for >7 days into verified high-ratio `.tar.zst` archives (`zstd` level 6 with fast compression & ~1 GB/s instant decompression), and transparently decompress on demand when resumed/switched.
 - [x] **Factual Q&A Subagent for Companion (`ask_project_fact`):** Native Rust analyst (`list_files`, `search_text`, `read_file_slice`, kernel-sandboxed scratchpad-only `bash`, plus async `WebResearchAgent` & read-only MCP/Skills) invoked by Companion for multi-turn back-and-forth jargon stripping so implementation answers reach the user in plain human language.
 - [ ] **MCP OAuth 2.0 (`rmcp` `auth` feature):** Enable browser-based OAuth 2.0 / PKCE authorization and token refresh for authenticated remote Streamable HTTP MCP servers via `rmcp`'s `auth` feature.
 - [ ] **MCP Elicitation (`rmcp` `elicitation` feature):** Support MCP server-initiated structured user prompts (elicitation) routed cleanly through Mochi's TUI / CLI modal prompt flow.

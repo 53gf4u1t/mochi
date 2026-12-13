@@ -25,21 +25,46 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
 
+def _candidate_config_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    if env_dir := os.environ.get("MOCHI_CONFIG_DIR"):
+        dirs.append(Path(env_dir))
+    dirs.append(Path.home() / "Library" / "Application Support" / "mochi")
+    dirs.append(Path.home() / ".config" / "mochi")
+    return dirs
+
+
 def _load_mochi_config_keys() -> dict[str, str]:
-    """Read saved API keys from `~/.config/mochi/config.json` when not exported in env."""
-    cfg_dir = Path(os.environ.get("MOCHI_CONFIG_DIR", Path.home() / ".config" / "mochi"))
-    cfg_path = cfg_dir / "config.json"
-    if not cfg_path.is_file():
-        return {}
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    """Read saved API keys from `auth.json` and `config.json` across macOS and XDG paths."""
     out: dict[str, str] = {}
-    if data.get("openrouter_api_key"):
-        out["OPENROUTER_API_KEY"] = str(data["openrouter_api_key"])
-    if data.get("exa_api_key"):
-        out["EXA_API_KEY"] = str(data["exa_api_key"])
+    for cfg_dir in _candidate_config_dirs():
+        auth_path = cfg_dir / "auth.json"
+        if auth_path.is_file():
+            try:
+                auth = json.loads(auth_path.read_text(encoding="utf-8"))
+                provs = auth.get("providers") if isinstance(auth, dict) else {}
+                if isinstance(provs, dict):
+                    for pname, env_key in (("openrouter", "OPENROUTER_API_KEY"), ("opencode", "OPENCODE_API_KEY")):
+                        entry = provs.get(pname)
+                        if isinstance(entry, dict) and entry.get("key") and env_key not in out:
+                            out[env_key] = str(entry["key"])
+            except (OSError, json.JSONDecodeError):
+                pass
+        cfg_path = cfg_dir / "config.json"
+        if cfg_path.is_file():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    for field, env_key in (
+                        ("openrouter_api_key", "OPENROUTER_API_KEY"),
+                        ("opencode_api_key", "OPENCODE_API_KEY"),
+                        ("exa_api_key", "EXA_API_KEY"),
+                        ("tinyfish_api_key", "TINYFISH_API_KEY"),
+                    ):
+                        if data.get(field) and env_key not in out:
+                            out[env_key] = str(data[field])
+            except (OSError, json.JSONDecodeError):
+                pass
     return out
 
 
@@ -75,7 +100,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
 
         # Cloud/standalone fallback: build from git inside the sandbox.
         await self.ensure_system_dependencies(
-            environment, ("curl", "git", "ca-certificates", "build-essential", "pkg-config", "libssl-dev")
+            environment, ("curl", "git", "ca-certificates", "build-essential", "pkg-config", "libssl-dev", "unzip")
         )
         repo = os.environ.get("MOCHI_REPO_URL", "https://github.com/53gf4u1t/mochi.git")
         await self.exec_as_agent(
@@ -87,7 +112,10 @@ class MochiHarborAdapter(BaseInstalledAgent):
                 "    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; "
                 "  fi; "
                 "  export PATH=\"$HOME/.cargo/bin:$PATH\"; "
-                f"  cargo install --git {shlex.quote(repo)} --locked mochi; "
+                "  TMP_MOCHI=\"$(mktemp -d)\"; trap 'rm -rf \"$TMP_MOCHI\"' EXIT; "
+                f"  git clone --depth 1 {shlex.quote(repo)} \"$TMP_MOCHI/mochi\"; "
+                "  bash \"$TMP_MOCHI/mochi/scripts/setup-opentui.sh\" --prebuilt; "
+                "  OPENTUI_LIB_DIR=\"$TMP_MOCHI/mochi/.opentui-lib\" cargo install --path \"$TMP_MOCHI/mochi\" --locked; "
                 "fi; "
                 "mochi --version"
             ),
@@ -95,8 +123,14 @@ class MochiHarborAdapter(BaseInstalledAgent):
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         if not self.model_name:
-            raise ValueError("Model name is required (pass -m openrouter/<slug>)")
-        clean_model = self.model_name.removeprefix("openrouter/").strip()
+            raise ValueError("Model name is required (pass -m openrouter/<slug> or -m opencode/<slug>)")
+        raw_model = self.model_name.strip()
+        if raw_model.startswith("opencode/"):
+            clean_model = f"opencode:{raw_model.removeprefix('opencode/')}"
+        elif raw_model.startswith("openrouter/"):
+            clean_model = f"openrouter:{raw_model.removeprefix('openrouter/')}"
+        else:
+            clean_model = raw_model
         max_turns = os.environ.get("MOCHI_MAX_TURNS", "512")
         metrics_remote = "/logs/agent/mochi_metrics.json"
 
@@ -106,7 +140,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
             "MOCHI_DATA_DIR": "/tmp/mochi-bench-data",
             "TMPDIR": "/tmp/mochi-bench-tmp",
         }
-        for key in ("OPENROUTER_API_KEY", "EXA_API_KEY"):
+        for key in ("OPENROUTER_API_KEY", "OPENCODE_API_KEY", "EXA_API_KEY", "TINYFISH_API_KEY"):
             val = os.environ.get(key) or saved_keys.get(key)
             if val:
                 env[key] = val
@@ -123,8 +157,10 @@ class MochiHarborAdapter(BaseInstalledAgent):
             f"--task {shlex.quote(instruction)} "
             "2>&1 | tee /logs/agent/mochi_stdout.log"
         )
-        await self.exec_as_agent(environment, command=cmd, env=env)
-        self.populate_context_post_run(context)
+        try:
+            await self.exec_as_agent(environment, command=cmd, env=env)
+        finally:
+            self.populate_context_post_run(context)
 
     def populate_context_post_run(self, context: AgentContext) -> None:
         metrics_path = Path(self.logs_dir) / "mochi_metrics.json"

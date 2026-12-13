@@ -3,7 +3,7 @@ use crate::auth::{AuthStore, ProviderCredential};
 use crate::session::{ConversationMeta, ProjectMeta, SessionStore, canonicalize_abs, sanitize_slug};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fmt, fs, path::{Path, PathBuf}};
+use std::{collections::BTreeMap, fmt, fs, path::{Path, PathBuf}};
 
 pub const DEFAULT_COMPANION_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
 pub const DEFAULT_SPECIFIER_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
@@ -21,6 +21,123 @@ pub const DEFAULT_WEB_SEARCH_PORT: u16 = 18991;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeciderKind { #[default] Decision, Llm }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRole {
+    Companion = 0,
+    Specifier = 1,
+    Executor = 2,
+    Decider = 3,
+    Research = 4,
+}
+
+impl ModelRole {
+    pub const ALL: [ModelRole; 5] = [Self::Companion, Self::Specifier, Self::Executor, Self::Decider, Self::Research];
+    pub fn index(self) -> usize { self as usize }
+    pub fn from_index(idx: usize) -> Self { Self::ALL[idx.min(4)] }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Companion => "Companion",
+            Self::Specifier => "Specifier",
+            Self::Executor => "Executor",
+            Self::Decider => "Decider",
+            Self::Research => "Research",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Companion => "companion",
+            Self::Specifier => "specifier",
+            Self::Executor => "executor",
+            Self::Decider => "decider",
+            Self::Research => "research",
+        }
+    }
+}
+
+/// Formats an explicit `(provider, model_id)` reference (`"opencode:..."` or `"openrouter:..."`).
+pub fn format_model_ref(provider: &str, model_id: &str) -> String {
+    let bare = bare_model_id(model_id);
+    let prov = if provider.eq_ignore_ascii_case("opencode") { "opencode" } else { "openrouter" };
+    format!("{prov}:{bare}")
+}
+
+/// Strips any explicit `"opencode:"` or `"openrouter:"` provider prefix to return the bare wire model ID.
+pub fn bare_model_id(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix("opencode:")
+        .or_else(|| t.strip_prefix("openrouter:"))
+        .unwrap_or(t)
+}
+
+/// Parses a stored model reference into `(provider, bare_model_id)`.
+/// Explicit prefixes (`opencode:...`, `openrouter:...`) always take precedence; legacy unqualified IDs
+/// infer `"openrouter"` when containing `/` (other than `opencode/...`), otherwise `fallback_provider`.
+pub fn parse_model_ref<'a>(raw: &'a str, fallback_provider: &'a str) -> (&'a str, &'a str) {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix("opencode:") { return ("opencode", rest); }
+    if let Some(rest) = t.strip_prefix("openrouter:") { return ("openrouter", rest); }
+    if t.contains('/') && !t.starts_with("opencode/") { return ("openrouter", t); }
+    let fb = if fallback_provider.eq_ignore_ascii_case("opencode") { "opencode" } else { "openrouter" };
+    (fb, t)
+}
+
+/// Named preset set of per-role `(provider, model)` assignments for 1-step switching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProfile {
+    pub companion_model: String,
+    pub specifier_model: String,
+    pub executor_model: String,
+    pub decider_model: String,
+    #[serde(default)]
+    pub decider_kind: DeciderKind,
+    pub research_model: String,
+}
+
+impl ModelProfile {
+    pub fn openrouter_default() -> Self {
+        Self {
+            companion_model: format_model_ref("openrouter", DEFAULT_COMPANION_MODEL),
+            specifier_model: format_model_ref("openrouter", DEFAULT_SPECIFIER_MODEL),
+            executor_model: format_model_ref("openrouter", DEFAULT_EXECUTOR_MODEL),
+            decider_model: format_model_ref("openrouter", DEFAULT_DECIDER_MODEL),
+            decider_kind: DeciderKind::Decision,
+            research_model: format_model_ref("openrouter", DEFAULT_RESEARCH_MODEL),
+        }
+    }
+    pub fn opencode_default() -> Self {
+        Self {
+            companion_model: format_model_ref("opencode", OPENCODE_COMPANION_MODEL),
+            specifier_model: format_model_ref("opencode", OPENCODE_SPECIFIER_MODEL),
+            executor_model: format_model_ref("opencode", OPENCODE_EXECUTOR_MODEL),
+            decider_model: format_model_ref("opencode", OPENCODE_DECIDER_MODEL),
+            decider_kind: DeciderKind::Decision,
+            research_model: format_model_ref("opencode", OPENCODE_RESEARCH_MODEL),
+        }
+    }
+    pub fn for_provider(provider: &str) -> Self {
+        if provider == "opencode" { Self::opencode_default() } else { Self::openrouter_default() }
+    }
+    pub fn model_for(&self, role: ModelRole) -> &str {
+        match role {
+            ModelRole::Companion => &self.companion_model,
+            ModelRole::Specifier => &self.specifier_model,
+            ModelRole::Executor => &self.executor_model,
+            ModelRole::Decider => &self.decider_model,
+            ModelRole::Research => &self.research_model,
+        }
+    }
+    pub fn providers_used(&self, fallback: &str) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for r in ModelRole::ALL {
+            let (p, _) = parse_model_ref(self.model_for(r), fallback);
+            let s = if p == "opencode" { "opencode" } else { "openrouter" };
+            if !out.contains(&s) { out.push(s); }
+        }
+        out
+    }
+}
 pub const DEFAULT_CLONE_URL: &str = "http://127.0.0.1:8000/v1/chat/completions"; pub const DEFAULT_CONFIDENCE_THRESHOLD: f32 = 0.65;
 pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/responses"; pub const DEFAULT_OPENCODE_URL: &str = "https://opencode.ai/inference/openai/v1/responses";
 pub const DEFAULT_OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/decisions"; pub const DEFAULT_OPENCODE_DECISIONS_URL: &str = "https://opencode.ai/inference/systemone/v1/systemone";
@@ -55,6 +172,8 @@ pub struct UserSettings {
     #[serde(default = "d_orch", alias = "orchestrator_model")] pub companion_model: String, #[serde(default = "d_spec")] pub specifier_model: String,
     #[serde(default = "d_exec")] pub executor_model: String, #[serde(default = "d_decider")] pub decider_model: String,
     #[serde(default)] pub decider_kind: DeciderKind, #[serde(default = "d_research")] pub research_model: String,
+    #[serde(default)] pub active_profile: Option<String>,
+    #[serde(default)] pub profiles: BTreeMap<String, ModelProfile>,
     #[serde(default = "d_ws_port")] pub web_search_port: u16, #[serde(default)] pub web_search_url: Option<String>,
     #[serde(default = "d_clone_model")] pub clone_model: String,
     #[serde(default)] pub clone_adapter: Option<String>, #[serde(default = "d_clone_url")] pub clone_url: String,
@@ -90,6 +209,7 @@ impl Default for UserSettings {
         Self {
             provider: d_prov(), openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, exa_enabled: true, tinyfish_api_key: None, tinyfish_enabled: true, rustxng_enabled: false, auth: AuthStore::default(), auth_path: None, companion_model: d_orch(), specifier_model: d_spec(),
             executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision, research_model: d_research(),
+            active_profile: None, profiles: BTreeMap::new(),
             web_search_port: d_ws_port(), web_search_url: None, clone_model: d_clone_model(), clone_adapter: None,
             clone_url: d_clone_url(), embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
             context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
@@ -126,9 +246,88 @@ impl UserSettings {
     pub fn decisions_endpoint(&self) -> &'static str { Self::decisions_endpoint_for(&self.provider) }
     pub fn models_endpoint(&self) -> &'static str { if self.is_opencode() { DEFAULT_OPENCODE_MODELS_URL } else { DEFAULT_OPENROUTER_MODELS_URL } }
     pub fn active_credential(&self) -> Option<ProviderCredential> { self.credential_for(&self.provider) }
+    pub fn authenticated_providers(&self) -> Vec<String> {
+        Self::ALL_PROVIDERS.iter().filter(|p| self.has_credential_for(p)).map(|p| (*p).to_string()).collect()
+    }
     pub fn other_configured_provider(&self) -> Option<&'static str> {
         let other = self.other_provider();
         self.has_credential_for(other).then_some(other)
+    }
+    pub fn model_for_role(&self, role: ModelRole) -> &str {
+        match role {
+            ModelRole::Companion => &self.companion_model,
+            ModelRole::Specifier => &self.specifier_model,
+            ModelRole::Executor => &self.executor_model,
+            ModelRole::Decider => &self.decider_model,
+            ModelRole::Research => &self.research_model,
+        }
+    }
+    pub fn set_model_for_role(&mut self, role: ModelRole, model_ref: String) {
+        match role {
+            ModelRole::Companion => self.companion_model = model_ref,
+            ModelRole::Specifier => self.specifier_model = model_ref,
+            ModelRole::Executor => self.executor_model = model_ref,
+            ModelRole::Decider => self.decider_model = model_ref,
+            ModelRole::Research => self.research_model = model_ref,
+        }
+    }
+    pub fn current_as_profile(&self) -> ModelProfile {
+        ModelProfile {
+            companion_model: self.companion_model.clone(),
+            specifier_model: self.specifier_model.clone(),
+            executor_model: self.executor_model.clone(),
+            decider_model: self.decider_model.clone(),
+            decider_kind: self.decider_kind,
+            research_model: self.research_model.clone(),
+        }
+    }
+    /// Returns all available profiles: user-saved profiles plus built-in provider presets for
+    /// authenticated providers (and OpenRouter/OpenCode defaults so users can switch cleanly).
+    pub fn available_profiles(&self) -> Vec<(String, ModelProfile)> {
+        let mut out: BTreeMap<String, ModelProfile> = self.profiles.clone();
+        if self.has_credential_for("opencode") || out.is_empty() {
+            out.entry("opencode".into()).or_insert_with(ModelProfile::opencode_default);
+        }
+        if self.has_credential_for("openrouter") || out.is_empty() {
+            out.entry("openrouter".into()).or_insert_with(ModelProfile::openrouter_default);
+        }
+        out.into_iter().collect()
+    }
+    pub fn resolve_profile(&self, name: &str) -> Option<(String, ModelProfile)> {
+        let key = name.trim().to_ascii_lowercase();
+        self.available_profiles().into_iter().find(|(k, _)| k.to_ascii_lowercase() == key)
+    }
+    pub fn apply_profile(&mut self, name: &str) -> Result<String, ConfigError> {
+        let Some((canon, prof)) = self.resolve_profile(name) else {
+            return Err(ConfigError::Invalid(format!("unknown profile '{name}'")));
+        };
+        self.companion_model = prof.companion_model;
+        self.specifier_model = prof.specifier_model;
+        self.executor_model = prof.executor_model;
+        self.decider_model = prof.decider_model;
+        self.decider_kind = prof.decider_kind;
+        self.research_model = prof.research_model;
+        // Keep legacy `provider` aligned with the profile's primary provider for display/defaults.
+        let (p, _) = parse_model_ref(&self.executor_model, &self.provider);
+        self.provider = p.to_string();
+        self.active_profile = Some(canon.clone());
+        Ok(canon)
+    }
+    pub fn save_current_as_profile(&mut self, name: &str) -> Result<String, ConfigError> {
+        let clean = sanitize_slug(name.trim());
+        if clean.is_empty() {
+            return Err(ConfigError::Invalid("profile name cannot be empty".into()));
+        }
+        self.profiles.insert(clean.clone(), self.current_as_profile());
+        self.active_profile = Some(clean.clone());
+        Ok(clean)
+    }
+    pub fn delete_profile(&mut self, name: &str) -> bool {
+        let removed = self.profiles.remove(name.trim()).is_some();
+        if removed && self.active_profile.as_deref() == Some(name.trim()) {
+            self.active_profile = None;
+        }
+        removed
     }
     pub fn default_models_for(provider: &str) -> (&'static str, &'static str, &'static str, &'static str, &'static str) {
         if provider == "opencode" { (OPENCODE_COMPANION_MODEL, OPENCODE_SPECIFIER_MODEL, OPENCODE_EXECUTOR_MODEL, OPENCODE_DECIDER_MODEL, OPENCODE_RESEARCH_MODEL) }
@@ -137,10 +336,14 @@ impl UserSettings {
     pub fn apply_provider_defaults(&mut self, provider: &str) {
         self.provider = provider.to_string();
         let (o, s, e, d, r) = Self::default_models_for(provider);
-        self.companion_model = o.into(); self.specifier_model = s.into(); self.executor_model = e.into(); self.decider_model = d.into(); self.research_model = r.into();
+        self.companion_model = format_model_ref(provider, o);
+        self.specifier_model = format_model_ref(provider, s);
+        self.executor_model = format_model_ref(provider, e);
+        self.decider_model = format_model_ref(provider, d);
+        self.research_model = format_model_ref(provider, r);
+        self.active_profile = Some(provider.to_string());
     }
     pub fn switch_provider(&mut self, provider: &str) {
-        if self.provider == provider { return; }
         self.apply_provider_defaults(provider);
     }
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -173,14 +376,21 @@ impl UserSettings {
             .or_else(|| std::env::var(env).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).map(ProviderCredential::api_key))
     }
     pub fn has_credential_for(&self, provider: &str) -> bool { self.credential_for(provider).is_some() }
-    pub fn has_enabled_credential(&self) -> bool { self.active_credential().is_some() }
+    /// Returns true if at least one provider (OpenCode or OpenRouter) is authenticated.
+    pub fn has_any_credential(&self) -> bool { Self::ALL_PROVIDERS.iter().any(|p| self.has_credential_for(p)) }
+    pub fn has_enabled_credential(&self) -> bool { self.has_any_credential() }
     pub fn resolve_api_key_for(&self, provider: &str) -> Option<String> {
         match self.credential_for(provider) {
             Some(ProviderCredential::ApiKey(k)) => Some(k),
             _ => None,
         }
     }
+    /// Stores an API key for `provider`, strictly replacing any previous OAuth/API-key credential
+    /// (ensures OpenCode has ONLY OAuth OR API key, never both).
     pub fn set_api_key_for(&mut self, provider: &str, key: String) { self.clear_legacy_key_for(provider); self.auth.set_api_key(provider, key); }
+    /// Stores OAuth tokens for `provider`, strictly replacing any previous API-key/legacy credential
+    /// (ensures OpenCode has ONLY OAuth OR API key, never both).
+    pub fn set_oauth_for(&mut self, provider: &str, tokens: &crate::auth::OauthTokens) { self.clear_legacy_key_for(provider); self.auth.set_oauth(provider, tokens); }
     pub fn set_api_key(&mut self, key: String) { let p = self.provider.clone(); self.set_api_key_for(&p, key); }
     pub fn clear_legacy_key_for(&mut self, provider: &str) { if provider == "opencode" { self.opencode_api_key = None; } else { self.openrouter_api_key = None; } }
     pub fn clear_credential_for(&mut self, provider: &str) { self.auth.remove(provider); self.clear_legacy_key_for(provider); }

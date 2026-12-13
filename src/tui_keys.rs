@@ -1,7 +1,8 @@
 use crate::{
     clone_trainer::{CloneTuneConfig, CloneTunePreset},
     companion::UserAnswer,
-    config::{DeciderKind, UserSettings, save_persona},
+    config::{DeciderKind, ModelRole, UserSettings, save_persona},
+    model_picker::ModelPickerAction,
     sandbox::PermissionDecision,
     setup_wizard::{ProviderSubView, WizardAction, WizardStep},
     tui_dock::MAX_Q_OPTS,
@@ -37,24 +38,26 @@ impl AppState {
             return None;
         }
         if self.wizard.active {
-            let prev_prov = self.settings.provider.clone();
             let act = handle_wizard_key_mod(&mut self.wizard, &mut self.chat_history, code, modifiers);
-            let mut switched = false;
+            let mut reloaded = false;
             if matches!(act, WizardAction::Close | WizardAction::Launch) && let Ok(s) = UserSettings::load_from(&self.config_path) {
-                switched = s.provider != prev_prov;
+                reloaded = true;
+                self.quick_picker.sync_from_settings(&s);
                 self.settings = s;
-                if self.settings.has_enabled_credential() {
-                    self.chat_history.retain(|l| !l.starts_with("No active provider credentials") && !l.starts_with("No enabled provider credentials"));
+                if self.settings.has_any_credential() {
+                    self.chat_history.retain(|l| !l.starts_with("No active provider credentials") && !l.starts_with("No enabled provider credentials") && !l.starts_with("No provider credentials"));
                 }
             }
             return match act {
                 WizardAction::StartBootstrap => Some(UiCommand::RunSetupBootstrap),
                 WizardAction::StartOAuthLogin => Some(UiCommand::RunOAuthLogin { cancel: self.wizard.oauth_cancel.clone().unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))) }),
                 WizardAction::FetchCatalog => Some(UiCommand::FetchCatalog(self.wizard.catalog_providers())),
-                _ if switched => Some(UiCommand::ProviderSwitched),
+                _ if reloaded => Some(UiCommand::ProviderSwitched),
                 _ => None,
             };
         }
+        if self.quick_picker_open { return self.handle_quick_picker_key(code); }
+        if self.profile_modal_open { return self.handle_profile_modal_key(code); }
         if self.help_open { if matches!(code, KeyCode::Escape | KeyCode::Char('?') | KeyCode::Enter) { self.help_open = false; } return None; }
         if self.palette_open { return self.handle_palette_key(code); }
         if self.sessions.open { return handle_sessions_key(&mut self.sessions, code, self.project_id.as_deref()); }
@@ -82,7 +85,146 @@ impl AppState {
     }
 
     pub fn has_blocking_modal(&self) -> bool {
-        self.wizard.active || self.help_open || self.palette_open || self.sessions.open
+        self.wizard.active || self.quick_picker_open || self.profile_modal_open || self.help_open || self.palette_open || self.sessions.open
+    }
+
+    pub fn open_quick_picker(&mut self, locked_role: Option<ModelRole>, retry: Option<RetryableAction>) -> Option<UiCommand> {
+        self.quick_picker.sync_from_settings(&self.settings);
+        self.quick_picker.locked_role = locked_role;
+        self.quick_picker.role = locked_role.unwrap_or(ModelRole::Companion);
+        self.quick_picker.search.clear();
+        self.quick_picker.cursor = 0;
+        self.quick_picker_retry = retry;
+        self.quick_picker_open = true;
+        if !self.quick_picker.catalog_live {
+            Some(UiCommand::FetchCatalog(self.quick_picker.providers.clone()))
+        } else {
+            None
+        }
+    }
+
+    pub fn open_profile_modal(&mut self, retry: Option<RetryableAction>) {
+        let profiles = self.settings.available_profiles();
+        let alt_idx = self.settings.active_profile.as_deref()
+            .and_then(|ap| profiles.iter().position(|(n, _)| !n.eq_ignore_ascii_case(ap)))
+            .unwrap_or(0);
+        self.profile_cursor = if retry.is_some() {
+            alt_idx
+        } else {
+            self.settings.active_profile.as_deref()
+                .and_then(|ap| profiles.iter().position(|(n, _)| n.eq_ignore_ascii_case(ap)))
+                .unwrap_or(0)
+        };
+        self.profile_retry = retry;
+        self.profile_modal_open = true;
+    }
+
+    pub fn handle_quick_picker_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+        let act = self.quick_picker.handle_key(code, false);
+        self.finish_quick_picker_action(act)
+    }
+
+    pub fn finish_quick_picker_action(&mut self, act: ModelPickerAction) -> Option<UiCommand> {
+        match act {
+            ModelPickerAction::None | ModelPickerAction::StepPrev | ModelPickerAction::StepNext => None,
+            ModelPickerAction::Close => {
+                self.quick_picker_open = false;
+                self.quick_picker_retry = None;
+                None
+            }
+            ModelPickerAction::Assigned { role, label, .. } => {
+                self.quick_picker.active_profile = None;
+                let mut next = UserSettings::load_from(&self.config_path).unwrap_or_else(|_| self.settings.clone());
+                self.quick_picker.apply_to_settings(&mut next);
+                if let Err(e) = next.save_to(&self.config_path) {
+                    self.push_toast(ToastItem::error("Failed to save model", e.to_string()));
+                    return None;
+                }
+                self.settings = next.clone();
+                self.wizard.picker.sync_from_settings(&next);
+                let msg = format!("{} -> {label}", role.label());
+                self.status_whisper = msg.clone();
+                self.push_toast(ToastItem::success(msg));
+                if self.quick_picker.locked_role.is_some() {
+                    self.quick_picker_open = false;
+                    let retry = self.quick_picker_retry.take();
+                    self.dispatch_retry_action(retry).or(Some(UiCommand::ProviderSwitched))
+                } else {
+                    Some(UiCommand::ProviderSwitched)
+                }
+            }
+            ModelPickerAction::ToggledDecider(k) => {
+                let mut next = UserSettings::load_from(&self.config_path).unwrap_or_else(|_| self.settings.clone());
+                self.quick_picker.apply_to_settings(&mut next);
+                if let Err(e) = next.save_to(&self.config_path) {
+                    self.push_toast(ToastItem::error("Failed to save decider", e.to_string()));
+                    return None;
+                }
+                self.settings = next.clone();
+                self.wizard.picker.sync_from_settings(&next);
+                let lbl = if k == DeciderKind::Decision { "Decision API" } else { "LLM" };
+                self.push_toast(ToastItem::info(format!("Decider: {lbl}")));
+                Some(UiCommand::ProviderSwitched)
+            }
+            ModelPickerAction::AppliedProfile(name) => {
+                self.apply_profile_named(&name);
+                Some(UiCommand::ProviderSwitched)
+            }
+        }
+    }
+
+    pub fn handle_profile_modal_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+        let len = self.settings.available_profiles().len();
+        match code {
+            KeyCode::Escape => {
+                self.profile_modal_open = false;
+                self.profile_retry = None;
+                None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.profile_cursor = self.profile_cursor.saturating_sub(1);
+                None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 { self.profile_cursor = (self.profile_cursor + 1).min(len - 1); }
+                None
+            }
+            KeyCode::Enter => self.apply_profile_at(self.profile_cursor),
+            _ => None,
+        }
+    }
+
+    pub fn apply_profile_at(&mut self, idx: usize) -> Option<UiCommand> {
+        let profiles = self.settings.available_profiles();
+        let Some((name, _)) = profiles.get(idx).cloned() else {
+            self.profile_modal_open = false;
+            self.profile_retry = None;
+            return None;
+        };
+        if !self.apply_profile_named(&name) {
+            return None;
+        }
+        self.profile_modal_open = false;
+        let retry = self.profile_retry.take();
+        self.dispatch_retry_action(retry).or(Some(UiCommand::ProviderSwitched))
+    }
+
+    pub fn apply_profile_named(&mut self, name: &str) -> bool {
+        let mut s = UserSettings::load_from(&self.config_path).unwrap_or_else(|_| self.settings.clone());
+        if let Err(e) = s.apply_profile(name) {
+            self.push_toast(ToastItem::error("Unknown profile", e.to_string()));
+            return false;
+        }
+        if let Err(e) = s.save_to(&self.config_path) {
+            self.push_toast(ToastItem::error("Failed to save profile", e.to_string()));
+            return false;
+        }
+        self.settings = s.clone();
+        self.quick_picker.sync_from_settings(&s);
+        self.wizard.picker.sync_from_settings(&s);
+        self.status_whisper = format!("Switched to profile '{name}'.");
+        self.push_toast(ToastItem::success(format!("Profile: {name}")));
+        true
     }
 
     pub fn resolve_provider_error(&mut self, choice: usize) -> Option<UiCommand> {
@@ -90,20 +232,14 @@ impl AppState {
         self.error_cursor = 0;
         self.chat_focus = ChatFocus::Composer;
         match choice {
-            0 => {
-                if let Some(alt) = self.settings.other_configured_provider() {
-                    self.switch_active_provider_to(alt);
-                    self.dispatch_retry_action(err.retry_action).or(Some(UiCommand::ProviderSwitched))
-                } else {
-                    self.wizard.step = WizardStep::ProviderKey;
-                    self.wizard.provider_view = ProviderSubView::List;
-                    self.wizard.active = true;
-                    None
-                }
+            0 => self.open_quick_picker(Some(err.role), err.retry_action),
+            1 => {
+                self.open_profile_modal(err.retry_action);
+                None
             }
-            1 => self.dispatch_retry_action(err.retry_action),
+            2 => self.dispatch_retry_action(err.retry_action),
             _ => {
-                self.status_whisper = "Stopped after provider error.".into();
+                self.status_whisper = "Stopped after model error.".into();
                 None
             }
         }
@@ -129,40 +265,35 @@ impl AppState {
     fn handle_provider_error_key(&mut self, code: KeyCode) -> Option<UiCommand> {
         match code {
             KeyCode::Up | KeyCode::Char('k') => { self.error_cursor = self.error_cursor.saturating_sub(1); None }
-            KeyCode::Down | KeyCode::Char('j') => { self.error_cursor = (self.error_cursor + 1).min(2); None }
-            KeyCode::Char('1') | KeyCode::Char('s') => self.resolve_provider_error(0),
-            KeyCode::Char('2') | KeyCode::Char('r') => self.resolve_provider_error(1),
-            KeyCode::Char('3') | KeyCode::Escape => self.resolve_provider_error(2),
+            KeyCode::Down | KeyCode::Char('j') => { self.error_cursor = (self.error_cursor + 1).min(3); None }
+            KeyCode::Char('1') | KeyCode::Char('m') => self.resolve_provider_error(0),
+            KeyCode::Char('2') | KeyCode::Char('p') => self.resolve_provider_error(1),
+            KeyCode::Char('3') | KeyCode::Char('r') => self.resolve_provider_error(2),
+            KeyCode::Char('4') | KeyCode::Escape => self.resolve_provider_error(3),
             KeyCode::Enter => self.resolve_provider_error(self.error_cursor),
             _ => None,
         }
     }
 
-    pub fn switch_active_provider_to(&mut self, target: &str) {
-        let mut s = UserSettings::load_from(&self.config_path).unwrap_or_else(|_| self.settings.clone());
-        s.switch_provider(target);
-        if s.save_to(&self.config_path).is_ok() {
-            self.settings = s.clone();
-            self.wizard = crate::setup_wizard::SetupWizardState::from_settings(&s, self.config_path.clone(), self.data_dir.clone(), self.wizard.active);
-            let lbl = UserSettings::provider_label_for(target);
-            self.status_whisper = format!("Switched active provider to {lbl}.");
-            self.push_toast(ToastItem::success(format!("Switched active provider to {lbl}")));
-        }
-    }
-
     pub fn decide_permission(&mut self, dec: PermissionDecision) -> UiCommand {
-        self.pending_permission = None;
         self.perm_cursor = 0;
-        if matches!(self.pipeline_phase, PipelinePhase::WaitingPermission { .. }) {
-            self.pipeline_phase = PipelinePhase::ExecutingWorktrees { total: self.probes.len().max(1), completed: 0, active_detail: "resumed".into() };
-        }
-        self.chat_focus = if self.pending_escalation.is_some() && !self.esc_deferred {
-            ChatFocus::EscalationVerdict
-        } else if self.active_question_expanded() && self.pre_perm_focus == ChatFocus::QuestionOptions {
-            ChatFocus::QuestionOptions
+        if let Some(next) = self.pending_permissions.pop_front() {
+            self.pipeline_phase = PipelinePhase::WaitingPermission { command: next.command.chars().take(48).collect() };
+            self.pending_permission = Some(next);
+            self.chat_focus = ChatFocus::Permission;
         } else {
-            self.pre_perm_focus
-        };
+            self.pending_permission = None;
+            if matches!(self.pipeline_phase, PipelinePhase::WaitingPermission { .. }) {
+                self.pipeline_phase = PipelinePhase::ExecutingWorktrees { total: self.probes.len().max(1), completed: 0, active_detail: "resumed".into() };
+            }
+            self.chat_focus = if self.pending_escalation.is_some() && !self.esc_deferred {
+                ChatFocus::EscalationVerdict
+            } else if self.active_question_expanded() && self.pre_perm_focus == ChatFocus::QuestionOptions {
+                ChatFocus::QuestionOptions
+            } else {
+                self.pre_perm_focus
+            };
+        }
         UiCommand::ReplyPermission(dec)
     }
 
@@ -459,6 +590,8 @@ impl AppState {
             "view_probes" => self.view = ActiveView::Probes,
             "view_clone" => self.view = ActiveView::Clone,
             "view_settings" => self.view = ActiveView::Settings,
+            "models" => return self.open_quick_picker(None, None),
+            "profile" => self.open_profile_modal(None),
             "setup" => self.wizard.active = true,
             "persona" => { self.view = ActiveView::Settings; self.settings_section = 4; self.editing_persona = true; }
             "web_search" => { self.view = ActiveView::Settings; self.settings_section = 6; }
@@ -479,10 +612,17 @@ impl AppState {
     fn handle_persona_edit_key(&mut self, code: KeyCode) -> Option<UiCommand> {
         match code {
             KeyCode::Escape => {
-                let _ = save_persona(&self.persona_path, &self.persona_text);
                 self.editing_persona = false;
-                self.status_whisper = "Saved PERSONA.md.".into();
-                self.push_toast(ToastItem::success("Saved PERSONA.md"));
+                match save_persona(&self.persona_path, &self.persona_text) {
+                    Ok(()) => {
+                        self.status_whisper = "Saved PERSONA.md.".into();
+                        self.push_toast(ToastItem::success("Saved PERSONA.md"));
+                    }
+                    Err(e) => {
+                        self.status_whisper = format!("Failed to save PERSONA.md: {e}");
+                        self.push_toast(ToastItem::error("Failed to save PERSONA.md", e.to_string()));
+                    }
+                }
             }
             KeyCode::Enter => self.persona_text.push('\n'),
             KeyCode::Backspace => { self.persona_text.pop(); }
@@ -499,14 +639,12 @@ impl AppState {
             KeyCode::Char('3') => self.view = ActiveView::Clone,
             KeyCode::Char('4') => self.view = ActiveView::Settings,
             KeyCode::Char('/') => { self.palette_open = true; self.palette_query.clear(); self.palette_cursor = 0; }
-            KeyCode::Char('s') if self.view == ActiveView::Settings && self.settings_section == 0 => {
-                let target = self.settings.other_provider();
-                self.switch_active_provider_to(target);
-                return Some(UiCommand::ProviderSwitched);
-            }
             KeyCode::Char('s') => self.sessions.open_and_refresh(&self.data_dir, self.project_id.as_deref(), self.conv_id.as_deref()),
             KeyCode::Char('e') if self.view == ActiveView::Settings && self.settings_section == 0 => {
                 self.wizard.step = WizardStep::ProviderKey; self.wizard.provider_view = ProviderSubView::List; self.wizard.active = true;
+            }
+            KeyCode::Char('p') if self.view == ActiveView::Settings && self.settings_section == 1 => {
+                self.open_profile_modal(None);
             }
             KeyCode::Char('?') => self.help_open = true,
             KeyCode::Char('q') => self.quit_armed = true,
@@ -544,7 +682,7 @@ impl AppState {
             KeyCode::Char(' ') if self.view == ActiveView::Settings && self.settings_section == 2 => self.cycle_clone_preset(),
             KeyCode::Enter | KeyCode::Char(' ') if self.view == ActiveView::Settings => match self.settings_section {
                 0 => { self.wizard.step = WizardStep::ProviderKey; self.wizard.provider_view = ProviderSubView::List; self.wizard.active = true; }
-                1 => { self.wizard.step = WizardStep::Models; self.wizard.active = true; }
+                1 => return self.open_quick_picker(None, None),
                 2 => { self.wizard.step = WizardStep::CloneTune; self.wizard.active = true; }
                 4 => self.editing_persona = true,
                 6 => { self.wizard.step = WizardStep::Search; self.wizard.search_view = ProviderSubView::List; self.wizard.active = true; }
@@ -580,12 +718,16 @@ impl AppState {
             "/probes" | "/ledger" => { self.view = ActiveView::Probes; None }
             "/clone" => { self.view = ActiveView::Clone; None }
             "/chat" => { self.view = ActiveView::Chat; self.chat_focus = ChatFocus::Composer; None }
-            "/setup" | "/providers" | "/models" => { self.wizard.active = true; None }
+            "/setup" | "/providers" => { self.wizard.active = true; None }
+            "/models" => self.open_quick_picker(None, None),
+            "/profile" | "/profiles" => { self.open_profile_modal(None); None }
             "/sessions" => { self.sessions.open_and_refresh(&self.data_dir, self.project_id.as_deref(), self.conv_id.as_deref()); None }
             "/help" => { self.help_open = true; None }
             "/quit" | "/exit" => { self.should_quit = true; None }
             _ => {
-                if let Some(cmd) = parse_palette_slash(trimmed) { Some(cmd) }
+                if let Some(name) = trimmed.strip_prefix("/profile ").map(str::trim).filter(|s| !s.is_empty()) {
+                    if self.apply_profile_named(name) { Some(UiCommand::ProviderSwitched) } else { None }
+                } else if let Some(cmd) = parse_palette_slash(trimmed) { Some(cmd) }
                 else {
                     self.push_toast(ToastItem::info(format!("Unknown command: {trimmed}")));
                     None
@@ -598,23 +740,42 @@ impl AppState {
     fn set_clone_preset(&mut self, p: CloneTunePreset) { self.settings.clone_tune.apply_preset(p); self.persist_clone_tune(); }
     fn cycle_clone_preset(&mut self) { let next = match self.settings.clone_tune.preset { CloneTunePreset::Feather => CloneTunePreset::Balanced, CloneTunePreset::Balanced => CloneTunePreset::Fast, _ => CloneTunePreset::Feather }; self.set_clone_preset(next); }
     fn persist_clone_tune(&mut self) {
-        let _ = self.settings.save_to(&self.config_path); let _ = self.settings.clone_tune.save_live_config(&CloneTuneConfig::live_config_path(&self.data_dir));
-        self.clone_metrics.preset = self.settings.clone_tune.preset.label().into(); self.clone_metrics.state = if self.settings.clone_tune.paused { "paused".into() } else { "idle".into() };
+        if let Err(e) = self.settings.save_to(&self.config_path) {
+            self.push_toast(ToastItem::error("Failed to save clone settings", e.to_string()));
+            return;
+        }
+        if let Err(e) = self.settings.clone_tune.save_live_config(&CloneTuneConfig::live_config_path(&self.data_dir)) {
+            self.push_toast(ToastItem::error("Failed to update live trainer config", e.to_string()));
+            return;
+        }
+        self.clone_metrics.preset = self.settings.clone_tune.preset.label().into();
+        self.clone_metrics.state = if self.settings.clone_tune.paused { "paused".into() } else { "idle".into() };
         let msg = format!("Clone tune: {} ({})", self.clone_metrics.preset, self.clone_metrics.state);
         self.status_whisper = msg.clone();
         self.push_toast(ToastItem::info(msg));
     }
     fn toggle_decider_kind(&mut self) {
-        self.settings.decider_kind = if self.settings.decider_kind == DeciderKind::Decision { DeciderKind::Llm } else { DeciderKind::Decision };
-        let _ = self.settings.save_to(&self.config_path);
+        let prev = self.settings.decider_kind;
+        self.settings.decider_kind = if prev == DeciderKind::Decision { DeciderKind::Llm } else { DeciderKind::Decision };
+        if let Err(e) = self.settings.save_to(&self.config_path) {
+            self.settings.decider_kind = prev;
+            self.push_toast(ToastItem::error("Failed to save decider setting", e.to_string()));
+            return;
+        }
+        self.quick_picker.sync_from_settings(&self.settings);
         let msg = format!("Decider: {}", if self.settings.decider_kind == DeciderKind::Decision { "Decision API" } else { "LLM" });
         self.status_whisper = msg.clone();
         self.push_toast(ToastItem::info(msg));
     }
     fn cycle_turn_budget(&mut self) {
-        let next = match self.settings.max_executor_turns { 512 => 0, 0 => 128, 128 => 256, _ => 512 };
+        let (prev_s, prev_e) = (self.settings.max_specifier_turns, self.settings.max_executor_turns);
+        let next = match prev_e { 512 => 0, 0 => 128, 128 => 256, _ => 512 };
         self.settings.max_specifier_turns = next; self.settings.max_executor_turns = next;
-        let _ = self.settings.save_to(&self.config_path);
+        if let Err(e) = self.settings.save_to(&self.config_path) {
+            self.settings.max_specifier_turns = prev_s; self.settings.max_executor_turns = prev_e;
+            self.push_toast(ToastItem::error("Failed to save turn budget", e.to_string()));
+            return;
+        }
         let msg = format!("Turn budget: {}", if next == 0 { "Unlimited".into() } else { next.to_string() });
         self.status_whisper = msg.clone();
         self.push_toast(ToastItem::info(msg));
@@ -633,20 +794,27 @@ impl AppState {
         let idx = self.ext_cursor.min(total - 1);
         self.ext_cursor = idx;
         let def = |src: &str| crate::ext_router::ExtensionRoute { enabled: true, agents: vec![crate::ext_router::AgentRole::Specifier, crate::ext_router::AgentRole::Executor], rationale: "default".into(), locked: false, source: src.into() };
-        let msg = if idx < plugins.len() {
-            let name = &plugins[idx]; let next = !store.plugins[name].enabled; let _ = crate::plugins::set_plugin_enabled(name, next, cfg_dir);
-            format!("Plugin '{name}' {}", if next { "enabled" } else { "disabled" })
+        let res: anyhow::Result<String> = if idx < plugins.len() {
+            let name = &plugins[idx]; let next = !store.plugins[name].enabled;
+            crate::plugins::set_plugin_enabled(name, next, cfg_dir)
+                .map(|()| format!("Plugin '{name}' {}", if next { "enabled" } else { "disabled" }))
         } else if idx < plugins.len() + skills.len() {
             let sk = &skills[idx - plugins.len()]; let en = { let r = store.skills.entry(sk.name.clone()).or_insert_with(|| def(&sk.source)); r.enabled = !r.enabled; r.enabled };
-            let _ = store.save_to(&path);
-            format!("Skill '{}' {}", sk.name, if en { "enabled" } else { "disabled" })
+            store.save_to(&path).map(|()| format!("Skill '{}' {}", sk.name, if en { "enabled" } else { "disabled" }))
         } else {
             let m = &mcps[idx - plugins.len() - skills.len()]; let en = { let r = store.mcps.entry(m.name.clone()).or_insert_with(|| def(&m.source)); r.enabled = !r.enabled; r.enabled };
-            let _ = store.save_to(&path);
-            format!("MCP '{}' {}", m.name, if en { "enabled" } else { "disabled" })
+            store.save_to(&path).map(|()| format!("MCP '{}' {}", m.name, if en { "enabled" } else { "disabled" }))
         };
-        self.status_whisper = msg.clone();
-        self.push_toast(ToastItem::info(msg));
+        match res {
+            Ok(msg) => {
+                self.ext_rev = self.ext_rev.wrapping_add(1);
+                self.status_whisper = msg.clone();
+                self.push_toast(ToastItem::info(msg));
+            }
+            Err(e) => {
+                self.push_toast(ToastItem::error("Failed to save extension state", e.to_string()));
+            }
+        }
     }
 }
 

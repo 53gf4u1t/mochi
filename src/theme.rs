@@ -171,7 +171,12 @@ pub fn parse_hex(raw: &str, fallback: &str) -> Color {
 /// Renders a real Unicode Braille dot sparkline (`⠀..⣿`) for a series of floats (e.g. Clone EMA loss).
 pub fn render_braille_chart(values: &[f32], cols: usize, rows: usize) -> Vec<String> {
     if cols == 0 || rows == 0 { return Vec::new(); }
-    let data: Vec<f32> = if values.len() >= 2 { values.to_vec() } else { vec![1.5, 1.2, 0.9, 0.7] };
+    let finite: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    let data: Vec<f32> = match finite.len() {
+        0 => vec![1.5, 1.2, 0.9, 0.7],
+        1 => vec![finite[0], finite[0]],
+        _ => finite,
+    };
     let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
     for &v in &data { lo = lo.min(v); hi = hi.max(v); }
     let span = (hi - lo).max(0.05);

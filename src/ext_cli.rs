@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, path::Path};
 use anyhow::{Result, bail};
+use clap::Subcommand;
 use crate::{
     banner::CliFmt,
     config::UserSettings,
@@ -13,19 +14,100 @@ use crate::{
     web_search::RustXngClient,
 };
 
+#[derive(Subcommand)]
+pub enum SkillCommands {
+    #[command(visible_alias = "ls")]
+    List,
+    #[command(visible_alias = "install")]
+    Add { source: String },
+    #[command(visible_alias = "rm")]
+    Remove { name: String },
+    Enable { name: String },
+    Disable { name: String },
+    Route {
+        name: String,
+        #[arg(long, default_value = "auto")]
+        agents: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum McpCommands {
+    #[command(visible_alias = "ls")]
+    List,
+    Add {
+        name: String,
+        #[arg(long)] cmd: Option<String>,
+        #[arg(long = "arg")] args: Vec<String>,
+        #[arg(long)] url: Option<String>,
+        #[arg(long = "env")] envs: Vec<String>,
+        #[arg(long = "header")] headers: Vec<String>,
+    },
+    #[command(visible_alias = "rm")]
+    Remove { name: String },
+    Enable { name: String },
+    Disable { name: String },
+    Trust,
+    Test { name: String },
+    Route {
+        name: String,
+        #[arg(long, default_value = "auto")]
+        agents: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum MarketplaceCommands {
+    #[command(visible_alias = "ls")]
+    List,
+    Add { source: String },
+    #[command(visible_alias = "rm")]
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+pub enum PluginCommands {
+    #[command(visible_alias = "ls")]
+    List,
+    #[command(visible_alias = "add")]
+    Install { source: String },
+    Enable { name: String },
+    Disable { name: String },
+    #[command(visible_alias = "rm")]
+    Remove { name: String },
+    Marketplace { #[command(subcommand)] action: Option<MarketplaceCommands> },
+}
+
+#[derive(Subcommand)]
+pub enum WebCommands {
+    Search {
+        query: String,
+        #[arg(long)] category: Option<String>,
+        #[arg(long)] location: Option<String>,
+        #[arg(long)] language: Option<String>,
+        #[arg(long)] page: Option<usize>,
+        #[arg(long)] fresh: bool,
+        #[arg(long, default_value_t = 6)] limit: usize,
+    },
+    Fetch {
+        #[arg(required = true)] urls: Vec<String>,
+        #[arg(long)] format: Option<String>,
+        #[arg(long)] render: bool,
+    },
+}
+
 pub fn format_badges(agents: &[AgentRole]) -> String {
     if agents.is_empty() { return "(none)".into(); }
     agents.iter().map(|a| format!("[{}]", a.badge())).collect::<Vec<_>>().join("")
 }
 
-pub async fn run_skill_cli(args: &[String], ws: &Path, cfg_dir: &Path, data_dir: &Path) -> Result<()> {
-    let sub = args.first().map(String::as_str).unwrap_or("list");
+pub async fn run_skill_cli(action: Option<SkillCommands>, ws: &Path, cfg_dir: &Path, data_dir: &Path) -> Result<()> {
     let store_path = ExtensionsStore::path_in(cfg_dir);
     let mut store = ExtensionsStore::load_from(&store_path);
     let settings = UserSettings::load_from(cfg_dir.join("config.json")).unwrap_or_default();
-    match sub {
-        "list" | "ls" => {
-            let f = CliFmt::auto();
+    let f = CliFmt::auto();
+    match action.unwrap_or(SkillCommands::List) {
+        SkillCommands::List => {
             let skills = discover_skills(ws, data_dir, &store);
             if skills.is_empty() { f.info("No skills installed. Use `mochi skill add <path|git-url>`."); return Ok(()); }
             f.heading("Skills");
@@ -37,62 +119,60 @@ pub async fn run_skill_cli(args: &[String], ws: &Path, cfg_dir: &Path, data_dir:
             }
             println!();
         }
-        "add" | "install" => {
-            let src = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi skill add <path|git-url>"))?;
-            for s in install_skill(src, data_dir)? {
+        SkillCommands::Add { source } => {
+            for s in install_skill(&source, data_dir)? {
                 let route = auto_route(&s.to_route_subject(), store.skills.get(&s.name), "user", &settings, None).await;
-                println!("Installed skill '{}' -> {} ({})", s.name, format_badges(&route.agents), route.rationale);
+                f.ok(format!("Installed skill '{}' -> {} ({})", s.name, format_badges(&route.agents), route.rationale));
                 store.skills.insert(s.name, route);
             }
             store.save_to(&store_path)?;
         }
-        "remove" | "rm" => {
-            let name = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi skill remove <name>"))?;
-            let ok = remove_skill(name, data_dir)?;
-            store.skills.remove(name);
+        SkillCommands::Remove { name } => {
+            let ok = remove_skill(&name, data_dir)?;
+            store.skills.remove(&name);
             store.save_to(&store_path)?;
-            println!("{}", if ok { format!("Removed skill '{name}'.") } else { format!("Skill '{name}' not found.") });
+            if ok { f.ok(format!("Removed skill '{name}'.")); } else { f.warn(format!("Skill '{name}' not found.")); }
         }
-        "enable" | "disable" => {
-            let name = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi skill {sub} <name>"))?;
-            let en = sub == "enable";
-            if let Some(r) = store.skills.get_mut(name) { r.enabled = en; } else {
-                let skills = discover_skills(ws, data_dir, &store);
-                let s = skills.iter().find(|x| x.name == *name).ok_or_else(|| anyhow::anyhow!("skill '{name}' not found"))?;
-                let mut r = auto_route(&s.to_route_subject(), None, &s.source, &settings, None).await;
-                r.enabled = en;
-                store.skills.insert(name.clone(), r);
-            }
-            store.save_to(&store_path)?;
-            println!("Skill '{name}' {}.", if en { "enabled" } else { "disabled" });
-        }
-        "route" => {
-            let name = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi skill route <name> --agents <csv|auto>"))?;
-            let spec = flag_val(args, "--agents").unwrap_or("auto");
+        SkillCommands::Enable { name } => set_skill_enabled(&mut store, &store_path, ws, data_dir, &settings, &name, true).await?,
+        SkillCommands::Disable { name } => set_skill_enabled(&mut store, &store_path, ws, data_dir, &settings, &name, false).await?,
+        SkillCommands::Route { name, agents } => {
             let skills = discover_skills(ws, data_dir, &store);
-            let s = skills.iter().find(|x| x.name == *name).ok_or_else(|| anyhow::anyhow!("skill '{name}' not found"))?;
-            let route = if spec == "auto" { auto_route(&s.to_route_subject(), None, &s.source, &settings, None).await } else {
-                ExtensionRoute { enabled: store.skills.get(name).map(|p| p.enabled).unwrap_or(true), agents: AgentRole::parse_csv(spec)?, rationale: "user override".into(), locked: true, source: s.source.clone() }
+            let s = skills.iter().find(|x| x.name == name).ok_or_else(|| anyhow::anyhow!("skill '{name}' not found"))?;
+            let route = if agents == "auto" { auto_route(&s.to_route_subject(), None, &s.source, &settings, None).await } else {
+                ExtensionRoute { enabled: store.skills.get(&name).map(|p| p.enabled).unwrap_or(true), agents: AgentRole::parse_csv(&agents)?, rationale: "user override".into(), locked: true, source: s.source.clone() }
             };
-            println!("Routed skill '{name}' -> {} ({})", format_badges(&route.agents), route.rationale);
-            store.skills.insert(name.clone(), route);
+            f.ok(format!("Routed skill '{name}' -> {} ({})", format_badges(&route.agents), route.rationale));
+            store.skills.insert(name, route);
             store.save_to(&store_path)?;
         }
-        _ => bail!("unknown skill subcommand '{sub}' (use list|add|remove|enable|disable|route)"),
     }
     Ok(())
 }
 
-pub async fn run_mcp_cli(args: &[String], ws: &Path, cfg_dir: &Path, data_dir: &Path) -> Result<()> {
-    let sub = args.first().map(String::as_str).unwrap_or("list");
+async fn set_skill_enabled(store: &mut ExtensionsStore, store_path: &Path, ws: &Path, data_dir: &Path, settings: &UserSettings, name: &str, en: bool) -> Result<()> {
+    if let Some(r) = store.skills.get_mut(name) {
+        r.enabled = en;
+    } else {
+        let skills = discover_skills(ws, data_dir, store);
+        let s = skills.iter().find(|x| x.name == name).ok_or_else(|| anyhow::anyhow!("skill '{name}' not found"))?;
+        let mut r = auto_route(&s.to_route_subject(), None, &s.source, settings, None).await;
+        r.enabled = en;
+        store.skills.insert(name.to_string(), r);
+    }
+    store.save_to(store_path)?;
+    CliFmt::auto().ok(format!("Skill '{name}' {}.", if en { "enabled" } else { "disabled" }));
+    Ok(())
+}
+
+pub async fn run_mcp_cli(action: Option<McpCommands>, ws: &Path, cfg_dir: &Path, data_dir: &Path) -> Result<()> {
     let store_path = ExtensionsStore::path_in(cfg_dir);
     let mut store = ExtensionsStore::load_from(&store_path);
     let settings = UserSettings::load_from(cfg_dir.join("config.json")).unwrap_or_default();
     let sess = SessionStore::new(data_dir.to_path_buf());
     let proj = sess.ensure_project(ws)?;
-    match sub {
-        "list" | "ls" => {
-            let f = CliFmt::auto();
+    let f = CliFmt::auto();
+    match action.unwrap_or(McpCommands::List) {
+        McpCommands::List => {
             let list = discover_mcp_servers(ws, cfg_dir, data_dir, &store, &proj.trusted_mcp_servers);
             if list.is_empty() { f.info("No MCP servers configured. Use `mochi mcp add <name> --cmd <bin> | --url <url>`."); return Ok(()); }
             f.heading("MCP Servers");
@@ -104,90 +184,85 @@ pub async fn run_mcp_cli(args: &[String], ws: &Path, cfg_dir: &Path, data_dir: &
             }
             println!();
         }
-        "add" => {
-            let name = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi mcp add <name> (--cmd <bin> [--arg <a>]... | --url <url>)"))?;
-            let mut spec = McpServerSpec { command: None, args: Vec::new(), env: BTreeMap::new(), url: None, headers: BTreeMap::new() };
-            let mut i = 2;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--cmd" => { spec.command = args.get(i + 1).cloned(); i += 2; }
-                    "--arg" => { if let Some(a) = args.get(i + 1) { spec.args.push(a.clone()); } i += 2; }
-                    "--url" => { spec.url = args.get(i + 1).cloned(); i += 2; }
-                    "--env" => { if let Some((k, v)) = args.get(i + 1).and_then(|s| s.split_once('=')) { spec.env.insert(k.into(), v.into()); } i += 2; }
-                    "--header" => { if let Some((k, v)) = args.get(i + 1).and_then(|s| s.split_once(':')) { spec.headers.insert(k.trim().into(), v.trim().into()); } i += 2; }
-                    _ => { if spec.command.is_some() { spec.args.push(args[i].clone()); } i += 1; }
-                }
+        McpCommands::Add { name, cmd, args, url, envs, headers } => {
+            if cmd.is_none() && url.is_none() { bail!("provide --cmd <bin> or --url <url>"); }
+            let mut env_map = BTreeMap::new();
+            for kv in envs {
+                if let Some((k, v)) = kv.split_once('=') { env_map.insert(k.to_string(), v.to_string()); }
             }
-            if spec.command.is_none() && spec.url.is_none() { bail!("provide --cmd <bin> or --url <url>"); }
+            let mut header_map = BTreeMap::new();
+            for kv in headers {
+                if let Some((k, v)) = kv.split_once(':') { header_map.insert(k.trim().to_string(), v.trim().to_string()); }
+            }
+            let spec = McpServerSpec { command: cmd, args, env: env_map, url, headers: header_map };
             let mcp_path = cfg_dir.join("mcp.json");
             let mut cfg = load_mcp_file(&mcp_path);
             cfg.mcp_servers.insert(name.clone(), spec);
             save_mcp_file(&mcp_path, &cfg)?;
             let mgr = McpManager::new(ws.to_path_buf(), cfg_dir.to_path_buf(), data_dir.to_path_buf(), store.clone(), &proj.trusted_mcp_servers);
-            let cached = mgr.probe_server(name).await.ok();
-            let route = auto_route(&mcp_route_subject(name, cached.as_ref()), store.mcps.get(name), "user", &settings, None).await;
-            println!("Added MCP '{name}' ({} tools) -> {} ({})", cached.as_ref().map(|c| c.tools.len()).unwrap_or(0), format_badges(&route.agents), route.rationale);
-            store.mcps.insert(name.clone(), route);
+            let cached = mgr.probe_server(&name).await.ok();
+            let route = auto_route(&mcp_route_subject(&name, cached.as_ref()), store.mcps.get(&name), "user", &settings, None).await;
+            f.ok(format!("Added MCP '{name}' ({} tools) -> {} ({})", cached.as_ref().map(|c| c.tools.len()).unwrap_or(0), format_badges(&route.agents), route.rationale));
+            store.mcps.insert(name, route);
             store.save_to(&store_path)?;
         }
-        "remove" | "rm" => {
-            let name = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi mcp remove <name>"))?;
+        McpCommands::Remove { name } => {
             let mcp_path = cfg_dir.join("mcp.json");
             let mut cfg = load_mcp_file(&mcp_path);
-            cfg.mcp_servers.remove(name);
+            cfg.mcp_servers.remove(&name);
             save_mcp_file(&mcp_path, &cfg)?;
-            store.mcps.remove(name);
+            store.mcps.remove(&name);
             store.save_to(&store_path)?;
-            println!("Removed MCP server '{name}'.");
+            f.ok(format!("Removed MCP server '{name}'."));
         }
-        "enable" | "disable" => {
-            let name = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi mcp {sub} <name>"))?;
-            let r = store.mcps.get_mut(name).ok_or_else(|| anyhow::anyhow!("MCP '{name}' has no route entry; run `mochi mcp test {name}` first"))?;
-            r.enabled = sub == "enable";
+        McpCommands::Enable { name } => {
+            let r = store.mcps.get_mut(&name).ok_or_else(|| anyhow::anyhow!("MCP '{name}' has no route entry; run `mochi mcp test {name}` first"))?;
+            r.enabled = true;
             store.save_to(&store_path)?;
-            println!("MCP '{name}' {}.", if sub == "enable" { "enabled" } else { "disabled" });
+            f.ok(format!("MCP '{name}' enabled."));
         }
-        "trust" => {
+        McpCommands::Disable { name } => {
+            let r = store.mcps.get_mut(&name).ok_or_else(|| anyhow::anyhow!("MCP '{name}' has no route entry; run `mochi mcp test {name}` first"))?;
+            r.enabled = false;
+            store.save_to(&store_path)?;
+            f.ok(format!("MCP '{name}' disabled."));
+        }
+        McpCommands::Trust => {
             let names: Vec<String> = load_mcp_file(&ws.join(".mcp.json")).mcp_servers.keys().cloned().collect();
-            if names.is_empty() { println!("No project .mcp.json servers to trust."); return Ok(()); }
+            if names.is_empty() { f.info("No project .mcp.json servers to trust."); return Ok(()); }
             sess.trust_project_mcp(&proj.id, &names)?;
-            println!("Trusted project MCP servers: {}", names.join(", "));
+            f.ok(format!("Trusted project MCP servers: {}", names.join(", ")));
         }
-        "test" => {
-            let name = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi mcp test <name>"))?;
+        McpCommands::Test { name } => {
             let mgr = McpManager::new(ws.to_path_buf(), cfg_dir.to_path_buf(), data_dir.to_path_buf(), store.clone(), &proj.trusted_mcp_servers);
-            let cached = mgr.probe_server(name).await?;
-            println!("MCP '{name}' OK: {} tool(s), {} resource(s)", cached.tools.len(), cached.resources.len());
+            let cached = mgr.probe_server(&name).await?;
+            f.ok(format!("MCP '{name}' OK: {} tool(s), {} resource(s)", cached.tools.len(), cached.resources.len()));
             for t in &cached.tools { println!("  [{}] {}: {}", if is_tool_read_only(t) { "RO" } else { "RW" }, t.name, t.description); }
-            if !store.mcps.contains_key(name) {
-                let route = auto_route(&mcp_route_subject(name, Some(&cached)), None, "user", &settings, None).await;
-                store.mcps.insert(name.clone(), route);
+            if let std::collections::btree_map::Entry::Vacant(e) = store.mcps.entry(name) {
+                let route = auto_route(&mcp_route_subject(e.key(), Some(&cached)), None, "user", &settings, None).await;
+                e.insert(route);
                 store.save_to(&store_path)?;
             }
         }
-        "route" => {
-            let name = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi mcp route <name> --agents <csv|auto>"))?;
-            let spec = flag_val(args, "--agents").unwrap_or("auto");
+        McpCommands::Route { name, agents } => {
             let cache = McpSchemaCache::load(data_dir);
-            let route = if spec == "auto" { auto_route(&mcp_route_subject(name, cache.servers.get(name)), None, "user", &settings, None).await } else {
-                ExtensionRoute { enabled: store.mcps.get(name).map(|p| p.enabled).unwrap_or(true), agents: AgentRole::parse_csv(spec)?, rationale: "user override".into(), locked: true, source: "user".into() }
+            let route = if agents == "auto" { auto_route(&mcp_route_subject(&name, cache.servers.get(&name)), None, "user", &settings, None).await } else {
+                ExtensionRoute { enabled: store.mcps.get(&name).map(|p| p.enabled).unwrap_or(true), agents: AgentRole::parse_csv(&agents)?, rationale: "user override".into(), locked: true, source: "user".into() }
             };
-            println!("Routed MCP '{name}' -> {} ({})", format_badges(&route.agents), route.rationale);
-            store.mcps.insert(name.clone(), route);
+            f.ok(format!("Routed MCP '{name}' -> {} ({})", format_badges(&route.agents), route.rationale));
+            store.mcps.insert(name, route);
             store.save_to(&store_path)?;
         }
-        _ => bail!("unknown mcp subcommand '{sub}' (use list|add|remove|enable|disable|trust|test|route)"),
     }
     Ok(())
 }
 
-pub async fn run_plugin_cli(args: &[String], ws: &Path, cfg_dir: &Path, data_dir: &Path) -> Result<()> {
-    let sub = args.first().map(String::as_str).unwrap_or("list");
+pub async fn run_plugin_cli(action: Option<PluginCommands>, ws: &Path, cfg_dir: &Path, data_dir: &Path) -> Result<()> {
     let store = ExtensionsStore::load_from(&ExtensionsStore::path_in(cfg_dir));
     let settings = UserSettings::load_from(cfg_dir.join("config.json")).unwrap_or_default();
-    match sub {
-        "list" | "ls" => {
-            let f = CliFmt::auto();
+    let f = CliFmt::auto();
+    match action.unwrap_or(PluginCommands::List) {
+        PluginCommands::List => {
             if store.plugins.is_empty() { f.info("No plugins installed. Use `mochi plugin install <path|git-url|name@marketplace>`."); return Ok(()); }
             f.heading("Plugins");
             for p in store.plugins.values() {
@@ -195,65 +270,61 @@ pub async fn run_plugin_cli(args: &[String], ws: &Path, cfg_dir: &Path, data_dir
             }
             println!();
         }
-        "install" | "add" => {
-            let src = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi plugin install <path|git-url|name@marketplace>"))?;
-            let rec = install_plugin(src, ws, cfg_dir, data_dir, &settings, None).await?;
-            println!("Installed plugin '{}' ({} skill(s), {} MCP server(s)).", rec.name, rec.skills.len(), rec.mcps.len());
+        PluginCommands::Install { source } => {
+            let rec = install_plugin(&source, ws, cfg_dir, data_dir, &settings, None).await?;
+            f.ok(format!("Installed plugin '{}' ({} skill(s), {} MCP server(s)).", rec.name, rec.skills.len(), rec.mcps.len()));
         }
-        "enable" | "disable" => {
-            let name = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi plugin {sub} <name>"))?;
-            set_plugin_enabled(name, sub == "enable", cfg_dir)?;
-            println!("Plugin '{name}' {} (along with bundled skills & MCPs).", if sub == "enable" { "enabled" } else { "disabled" });
+        PluginCommands::Enable { name } => {
+            set_plugin_enabled(&name, true, cfg_dir)?;
+            f.ok(format!("Plugin '{name}' enabled (along with bundled skills & MCPs)."));
         }
-        "remove" | "rm" => {
-            let name = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi plugin remove <name>"))?;
-            let ok = remove_plugin(name, cfg_dir, data_dir)?;
-            println!("{}", if ok { format!("Removed plugin '{name}'.") } else { format!("Plugin '{name}' not installed.") });
+        PluginCommands::Disable { name } => {
+            set_plugin_enabled(&name, false, cfg_dir)?;
+            f.ok(format!("Plugin '{name}' disabled (along with bundled skills & MCPs)."));
         }
-        "marketplace" => match args.get(1).map(String::as_str).unwrap_or("list") {
-            "list" | "ls" => { if store.marketplaces.is_empty() { println!("No marketplaces configured."); } for m in &store.marketplaces { println!("  {:<20} {}", m.name, m.source); } }
-            "add" => { let src = args.get(2).ok_or_else(|| anyhow::anyhow!("usage: mochi plugin marketplace add <path|git-url>"))?; let e = add_marketplace(src, cfg_dir)?; println!("Added marketplace '{}' ({}).", e.name, e.source); }
-            "remove" | "rm" => { let name = args.get(2).ok_or_else(|| anyhow::anyhow!("usage: mochi plugin marketplace remove <name>"))?; println!("{}", if remove_marketplace(name, cfg_dir)? { format!("Removed marketplace '{name}'.") } else { format!("Marketplace '{name}' not found.") }); }
-            other => bail!("unknown marketplace subcommand '{other}'"),
+        PluginCommands::Remove { name } => {
+            let ok = remove_plugin(&name, cfg_dir, data_dir)?;
+            if ok { f.ok(format!("Removed plugin '{name}'.")); } else { f.warn(format!("Plugin '{name}' not installed.")); }
+        }
+        PluginCommands::Marketplace { action } => match action.unwrap_or(MarketplaceCommands::List) {
+            MarketplaceCommands::List => {
+                if store.marketplaces.is_empty() { f.info("No marketplaces configured."); }
+                for m in &store.marketplaces { println!("  {:<20} {}", m.name, m.source); }
+            }
+            MarketplaceCommands::Add { source } => {
+                let e = add_marketplace(&source, cfg_dir)?;
+                f.ok(format!("Added marketplace '{}' ({}).", e.name, e.source));
+            }
+            MarketplaceCommands::Remove { name } => {
+                if remove_marketplace(&name, cfg_dir)? { f.ok(format!("Removed marketplace '{name}'.")); }
+                else { f.warn(format!("Marketplace '{name}' not found.")); }
+            }
         },
-        _ => bail!("unknown plugin subcommand '{sub}' (use list|install|enable|disable|remove|marketplace)"),
     }
     Ok(())
 }
 
-pub async fn run_web_cli(args: &[String], cfg_dir: &Path, data_dir: &Path) -> Result<()> {
-    let sub = args.first().map(String::as_str).unwrap_or("");
+pub async fn run_web_cli(action: WebCommands, cfg_dir: &Path, data_dir: &Path) -> Result<()> {
     let settings = UserSettings::load_from(cfg_dir.join("config.json")).unwrap_or_default();
-    match sub {
-        "search" => {
-            let query = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi web search <query> [--category <cat>] [--location <US>] [--language <en>] [--page <0-10>] [--fresh] [--limit <n>]"))?;
+    match action {
+        WebCommands::Search { query, category, location, language, page, fresh, limit } => {
             let opts = crate::web_search::SearchOptions {
-                category: flag_val(args, "--category"),
-                limit: flag_val(args, "--limit").and_then(|s| s.parse().ok()).unwrap_or(6),
-                fresh: args.iter().any(|a| a == "--fresh"),
-                location: flag_val(args, "--location"),
-                language: flag_val(args, "--language"),
-                page: flag_val(args, "--page").and_then(|s| s.parse().ok()),
+                category: category.as_deref(),
+                limit,
+                fresh,
+                location: location.as_deref(),
+                language: language.as_deref(),
+                page,
             };
             let client = RustXngClient::new(data_dir.to_path_buf(), settings.web_search_port, settings.web_search_url.clone())
                 .with_exa(settings.is_exa_active().then(|| settings.resolve_exa_api_key()).flatten(), None)
                 .with_tinyfish(settings.is_tinyfish_active().then(|| settings.resolve_tinyfish_api_key()).flatten(), None)
                 .with_rustxng_enabled(settings.rustxng_enabled);
-            let resp = client.search_full(query, opts).await?;
+            let resp = client.search_full(&query, opts).await?;
             println!("{}", resp.format_compact());
         }
-        "fetch" => {
-            let format = crate::tinyfish::TinyFetchFormat::parse(flag_val(args, "--format"));
-            let render = args.iter().any(|a| a == "--render");
-            let mut urls = Vec::new();
-            let mut i = 1;
-            while i < args.len() {
-                if args[i] == "--format" { i += 2; continue; }
-                if args[i] == "--render" { i += 1; continue; }
-                urls.push(args[i].clone());
-                i += 1;
-            }
-            if urls.is_empty() { bail!("usage: mochi web fetch <url>... [--format markdown|html|json] [--render]"); }
+        WebCommands::Fetch { urls, format, render } => {
+            let format = crate::tinyfish::TinyFetchFormat::parse(format.as_deref());
             let tf_key = settings.is_tinyfish_active().then(|| settings.resolve_tinyfish_api_key()).flatten();
             let fetcher = WebFetcher::new(DEFAULT_MAX_CHARS, false).with_tinyfish(tf_key, None);
             let opts = crate::web_fetch::FetchOptions { format, render };
@@ -261,13 +332,10 @@ pub async fn run_web_cli(args: &[String], cfg_dir: &Path, data_dir: &Path) -> Re
                 if idx > 0 { println!("\n---\n"); }
                 match res {
                     Ok(page) => println!("{}", page.format_compact()),
-                    Err(e) => eprintln!("Error fetching {}: {e}", urls[idx]),
+                    Err(e) => CliFmt::stderr().err(format!("Error fetching {}: {e}", urls[idx])),
                 }
             }
         }
-        _ => bail!("usage: mochi web <search <query> [opts] | fetch <url>... [--format markdown|html|json] [--render]>"),
     }
     Ok(())
 }
-
-fn flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> { args.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str()) }

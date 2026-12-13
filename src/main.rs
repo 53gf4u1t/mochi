@@ -1,15 +1,19 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mochi::cli::{
-    CloneCommands, AuthCommands, ConfigCommands, PersonaCommands, RagCommands, run_auth_cmd, run_clone_cmd, run_config_cmd,
-    run_headless_cmd, run_persona_cmd, run_probe_cmd, run_rag_cmd, run_smoke_cmd, run_update_cmd,
+    AuthCommands, CloneCommands, ConfigCommands, PersonaCommands, ProfileCommands, RagCommands,
+    run_auth_cmd, run_clone_cmd, run_config_cmd, run_headless_cmd, run_persona_cmd, run_probe_cmd,
+    run_profile_cmd, run_rag_cmd, run_smoke_cmd, run_update_cmd,
 };
 use mochi::cli_stateful::{
     ThemeCommands, run_answer_cmd, run_ask_cmd, run_probes_cmd, run_resolve_cmd, run_status_cmd,
     run_theme_cmd,
 };
 use mochi::config::{MochiConfig, UserSettings};
-use mochi::ext_cli::{run_mcp_cli, run_plugin_cli, run_skill_cli, run_web_cli};
+use mochi::ext_cli::{
+    McpCommands, PluginCommands, SkillCommands, WebCommands, run_mcp_cli, run_plugin_cli,
+    run_skill_cli, run_web_cli,
+};
 use mochi::session::SessionStore;
 use mochi::session_cli::{
     ChatCommands, ProjectCommands, resolve_session_for_run, run_chat_cmd, run_project_cmd,
@@ -32,7 +36,7 @@ struct Cli {
     #[arg(long, default_value = ".")]
     workspace: PathBuf,
     /// Continue the most recent active conversation in this project (default)
-    #[arg(short = 'c', long = "continue")]
+    #[arg(short = 'c', long = "continue", conflicts_with = "new")]
     continue_conv: bool,
     /// Resume a specific conversation by ID, unique prefix, or title
     #[arg(long)]
@@ -84,6 +88,8 @@ enum Commands {
     Config { #[command(subcommand)] action: Option<ConfigCommands> },
     /// Log in to, inspect, or log out of provider credentials (stored in auth.json)
     Auth { #[command(subcommand)] action: Option<AuthCommands> },
+    /// List, switch, save, or delete preset Model Profiles
+    Profile { #[command(subcommand)] action: Option<ProfileCommands> },
     /// View, guide, or update your global PERSONA.md
     Persona { #[command(subcommand)] action: Option<PersonaCommands> },
     /// Manage the User Clone model, causal-chain dataset, and optiq serving
@@ -119,14 +125,14 @@ enum Commands {
     },
     /// Send 1 small connectivity ping each to configured Companion and Executor models
     Smoke,
-    /// Manage agentskills.io / openskills Skills (`list|add|remove|enable|disable|route`)
-    Skill { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
-    /// Manage MCP servers (`list|add|remove|enable|disable|trust|test|route`)
-    Mcp { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
-    /// Manage Plugins & Marketplaces (`list|install|enable|disable|remove|marketplace`)
-    Plugin { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
-    /// Query bundled RustXNG web search or fetch clean Markdown (`search|fetch`)
-    Web { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
+    /// Manage agentskills.io / openskills Skills
+    Skill { #[command(subcommand)] action: Option<SkillCommands> },
+    /// Manage MCP servers
+    Mcp { #[command(subcommand)] action: Option<McpCommands> },
+    /// Manage Plugins & Marketplaces
+    Plugin { #[command(subcommand)] action: Option<PluginCommands> },
+    /// Query web search (TinyFish / Exa / RustXNG) or fetch clean Markdown
+    Web { #[command(subcommand)] action: WebCommands },
     /// Internal shared Unix-socket RAG embedding daemon (auto-spawned lazily)
     #[command(hide = true)]
     Ragd {
@@ -162,12 +168,29 @@ fn run_main() -> Result<()> {
     cfg.validate()?;
 
     let attach = |cfg: MochiConfig| -> Result<MochiConfig> {
-        let (proj, conv) = resolve_session_for_run(&store, &cli.workspace, cli.new, cli.resume.as_deref())?;
+        let start_new = cli.new && !cli.continue_conv;
+        let (proj, conv) = resolve_session_for_run(&store, &cli.workspace, start_new, cli.resume.as_deref())?;
         Ok(cfg.with_conversation(&store, &proj, &conv))
     };
 
     let cmd = cli.command.unwrap_or(Commands::Tui);
-    if !matches!(cmd, Commands::Ragd { .. } | Commands::Setup { .. } | Commands::Uninstall { .. } | Commands::Update { .. } | Commands::Config { .. } | Commands::Auth { .. } | Commands::Theme { .. }) {
+    let skip_hw_prompt = matches!(
+        cmd,
+        Commands::Ragd { .. }
+            | Commands::Setup { .. }
+            | Commands::Uninstall { .. }
+            | Commands::Update { .. }
+            | Commands::Config { .. }
+            | Commands::Auth { .. }
+            | Commands::Profile { .. }
+            | Commands::Theme { .. }
+            | Commands::Ask { json: true, .. }
+            | Commands::Answer { json: true, .. }
+            | Commands::Status { json: true }
+            | Commands::Probes { json: true }
+            | Commands::Resolve { json: true, .. }
+    );
+    if !skip_hw_prompt {
         prompt_hardware_embedder_mismatch(&UserSettings::data_dir(), settings.embed_dim);
     }
 
@@ -190,6 +213,7 @@ fn run_main() -> Result<()> {
         }
         Commands::Config { action } => run_config_cmd(&cfg_path, &settings, action),
         Commands::Auth { action } => run_auth_cmd(&cfg_path, &settings, action.unwrap_or(AuthCommands::Status)),
+        Commands::Profile { action } => run_profile_cmd(&cfg_path, &settings, action),
         Commands::Persona { action } => run_persona_cmd(&cfg.persona_path, action),
         Commands::Clone { action } => run_clone_cmd(&cfg, action),
         Commands::Chat { action } => run_chat_cmd(&store, &cli.workspace, action),
@@ -206,10 +230,10 @@ fn run_main() -> Result<()> {
             run_headless_cmd(&c, &settings, &task, &spec, parallel, auto_spec, metrics_out.as_deref()).await
         }),
         Commands::Smoke => block_on_lean(run_smoke_cmd(&cfg, &settings)),
-        Commands::Skill { args } => block_on_lean(async { run_skill_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
-        Commands::Mcp { args } => block_on_lean(async { run_mcp_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
-        Commands::Plugin { args } => block_on_lean(async { run_plugin_cli(&args, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
-        Commands::Web { args } => block_on_lean(async { run_web_cli(&args, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
+        Commands::Skill { action } => block_on_lean(async { run_skill_cli(action, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
+        Commands::Mcp { action } => block_on_lean(async { run_mcp_cli(action, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
+        Commands::Plugin { action } => block_on_lean(async { run_plugin_cli(action, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
+        Commands::Web { action } => block_on_lean(async { run_web_cli(action, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
         Commands::Ragd { dim, idle_secs } => {
             mochi::ragd::run_ragd_server(&UserSettings::data_dir(), &mochi::embedder::default_model_cache_dir(), dim, idle_secs)
         }
