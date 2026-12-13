@@ -1,5 +1,5 @@
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use crate::{config::{DeciderKind, UserSettings}, llm::{LlmClient, ResponseItem, ResponseRequest}, provider_chain::ProviderChainClient};
@@ -81,10 +81,7 @@ impl ExtensionsStore {
         fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        fs::rename(&tmp, path).with_context(|| format!("saving {}", path.display()))
+        crate::fs_util::atomic_write(path, serde_json::to_string_pretty(self)?)
     }
     pub fn is_enabled_for(&self, kind: ExtensionKind, name: &str, role: AgentRole) -> bool {
         let map = match kind { ExtensionKind::Skill => &self.skills, ExtensionKind::Mcp => &self.mcps };
@@ -171,7 +168,9 @@ async fn classify_remote(s: &RouteSubject, allowed: &[AgentRole], settings: &Use
     let input = [ResponseItem::user(format!("Pick Mochi agent roles for this extension. Allowed: [{role_list}]. Return ONLY JSON {{\"agents\":[...],\"rationale\":\"...\"}}.\n{state}"))];
     let resp = chain.respond(ResponseRequest::new(&settings.decider_model, &input).with_max_output_tokens(180).with_session_id(&sid)).await.ok()?;
     let txt = resp.output_text();
-    let parsed: Value = serde_json::from_str(&txt[txt.find('{')?..=txt.rfind('}')?]).ok()?;
+    let (s_idx, e_idx) = (txt.find('{')?, txt.rfind('}')?);
+    if s_idx >= e_idx { return None; }
+    let parsed: Value = serde_json::from_str(&txt[s_idx..=e_idx]).ok()?;
     let picked: Vec<AgentRole> = parsed.get("agents")?.as_array()?.iter()
         .filter_map(|x| x.as_str().and_then(AgentRole::parse_one)).filter(|r| allowed.contains(r)).collect();
     if picked.is_empty() { return None; }
@@ -190,7 +189,7 @@ fn role_prompt(r: AgentRole) -> &'static str {
 pub fn classify_heuristic(s: &RouteSubject, allowed: &[AgentRole]) -> (Vec<AgentRole>, String) {
     let text = format!("{} {} {}", s.name, s.description, s.tool_summary).to_ascii_lowercase();
     let mut picked = Vec::new();
-    let has = |ks: &[&str]| ks.iter().any(|k| text.contains(k));
+    let has = |ks: &[&str]| ks.iter().any(|k| has_word_boundary(&text, k));
     if allowed.contains(&AgentRole::Companion) && has(&["ux", "design", "interview", "product", "brainstorm", "writing", "copy", "align", "spec", "prompt"]) {
         picked.push(AgentRole::Companion);
     }
@@ -208,4 +207,20 @@ pub fn classify_heuristic(s: &RouteSubject, allowed: &[AgentRole]) -> (Vec<Agent
         else if let Some(&first) = allowed.first() { picked.push(first); }
     }
     (picked, "heuristic-router".into())
+}
+
+fn has_word_boundary(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        if (abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric())
+            && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric())
+        {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
 }

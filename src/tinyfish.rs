@@ -171,12 +171,12 @@ pub async fn fetch_tinyfish_batch(
     if urls.is_empty() { return Ok(TinyFetchBatch::default()); }
     let mut batch = TinyFetchBatch::default();
     for chunk in urls.chunks(MAX_TINYFISH_BATCH_URLS) {
-        let resp = http.post(endpoint)
-            .header("X-API-Key", api_key)
-            .header("Accept", "application/json")
-            .timeout(Duration::from_secs(120))
-            .json(&json!({ "urls": chunk, "format": format.as_str() }))
-            .send().await.with_context(|| format!("TinyFish fetch request to {endpoint}"))?;
+        let body_json = json!({ "urls": chunk, "format": format.as_str() });
+        let resp = crate::http_retry::send_with_retries(
+            || http.post(endpoint).header("X-API-Key", api_key).header("Accept", "application/json").timeout(Duration::from_secs(120)).json(&body_json),
+            "TinyFish fetch",
+            &[1, 2],
+        ).await.with_context(|| format!("TinyFish fetch request to {endpoint}"))?;
         if !resp.status().is_success() {
             let code = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -218,19 +218,28 @@ pub async fn fetch_tinyfish_batch(
     Ok(batch)
 }
 
-/// Heuristic detecting when a fast local HTTP fetch hit Cloudflare/anti-bot blocks or an unrendered JS SPA shell.
+/// Detects when a fast local HTTP fetch hit Cloudflare/anti-bot blocks or an unrendered JS SPA shell
+/// using zero-allocation `aho_corasick` matching (no 1.5 MB lowercased copy).
 pub fn should_escalate_to_tinyfish(status: Option<u16>, raw_html: &str, extracted_md: &str) -> bool {
     if let Some(code) = status && matches!(code, 403 | 429 | 503) {
         return true;
     }
     if extracted_md.trim().len() >= 200 { return false; }
-    let low = raw_html.to_ascii_lowercase();
-    low.contains("just a moment")
-        || low.contains("enable javascript")
-        || low.contains("cf-browser-verification")
-        || low.contains("attention required")
-        || low.contains("id=\"root\"")
-        || low.contains("id=\"app\"")
-        || low.contains("__next_data__")
-        || low.contains("<noscript>")
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    let ac = AC.get_or_init(|| {
+        aho_corasick::AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build([
+                "just a moment",
+                "enable javascript",
+                "cf-browser-verification",
+                "attention required",
+                "id=\"root\"",
+                "id=\"app\"",
+                "__next_data__",
+                "<noscript>",
+            ])
+            .expect("valid static patterns")
+    });
+    ac.is_match(raw_html)
 }

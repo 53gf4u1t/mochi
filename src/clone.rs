@@ -2,7 +2,7 @@ use crate::clone_data::record_escalation_verdict;
 use crate::config::{DeciderKind, UserSettings};
 use crate::embedder::Embedder;
 use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
-use crate::media::{ingest_images_from_json, resolve_media_to_base64, resolve_media_to_data_url};
+use crate::media::{ingest_images_from_json, read_verified_local_image_data_url, resolve_media_to_base64, resolve_media_to_data_url};
 use crate::probe::{JudgeOutcome, SubjectiveEvaluator};
 use crate::prompts::extract_json_value;
 use crate::rag::{RagStore, SimilarExample};
@@ -214,6 +214,9 @@ fn collect_image_urls(val: &Value, out: &mut Vec<String>) {
             else if let Some(u) = resolve_media_to_data_url(&UserSettings::data_dir(), t)
                 && (u.starts_with("data:image/") || u.starts_with("http"))
             { out.push(u); }
+            else if let Some(u) = read_verified_local_image_data_url(t) {
+                out.push(u);
+            }
         }
         Value::Array(arr) => for item in arr { collect_image_urls(item, out); },
         Value::Object(map) => for v in map.values() { collect_image_urls(v, out); },

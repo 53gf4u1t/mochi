@@ -10,7 +10,7 @@ use crate::session::SessionStore;
 use crate::session_cli::handle_tui_chat_action;
 use crate::setup::bootstrap_resources;
 use crate::tui_modals::PendingPermissionView;
-use crate::tui_state::{CompanionPhase, UiCommand, UiUpdate};
+use crate::tui_state::{CompanionPhase, PendingProviderError, RetryableAction, UiCommand, UiUpdate};
 use async_trait::async_trait;
 use opentui::prelude::AppProxy;
 use std::path::PathBuf;
@@ -80,8 +80,29 @@ pub(crate) fn spawn_ui_command(
             let _ = proxy.send(match handle_tui_chat_action(act, &config, &settings) { Ok(u) => u, Err(e) => UiUpdate::WorkerError(e.to_string()) });
             return;
         }
+        if let UiCommand::ProviderSwitched = cmd {
+            if let Some(btx) = bg_spec_tx { let _ = btx.send(BgMsg::ReloadSettings); }
+            return;
+        }
+        if let UiCommand::RetrySpecifierTurn { turn_summary } = cmd {
+            if let Some(btx) = bg_spec_tx {
+                let _ = btx.send(BgMsg::ReloadSettings);
+                let _ = btx.send(BgMsg::SpecifierTurn { config: config.with_settings(&settings), turn_summary });
+            }
+            return;
+        }
+        let active_prov = settings.active_provider().to_string();
         let Some(chain) = ProviderChainClient::from_settings(&settings, None) else {
-            let _ = proxy.send(UiUpdate::WorkerError("No enabled provider credentials set. Run `mochi auth login`, type `/setup`, or press Ctrl+P.".into())); return;
+            let _ = proxy.send(UiUpdate::ProviderError(PendingProviderError {
+                provider: active_prov,
+                error: format!("No credentials configured for {}. Sign in or switch providers.", settings.provider_label()),
+                retry_action: match cmd {
+                    UiCommand::SendUserMessage { text } => Some(RetryableAction::SendUserMessage(text)),
+                    UiCommand::AnswerPendingQuestion { question, answer } => Some(RetryableAction::AnswerPendingQuestion { question, answer }),
+                    _ => None,
+                },
+            }));
+            return;
         };
         let config = config.with_settings(&settings);
         let llm: Arc<dyn LlmClient> = Arc::new(CountingLlmClient::with_shared(Arc::new(chain), session_usage));
@@ -99,12 +120,22 @@ pub(crate) fn spawn_ui_command(
                 let _ = proxy.send(UiUpdate::CompanionPhase(CompanionPhase::Acknowledging));
                 match orch.acknowledge_user_request(&text).await {
                     Ok(ack) => { let _ = proxy.send(UiUpdate::ChatLine(format!("Companion: {ack}"))); }
-                    Err(e) => { let _ = proxy.send(UiUpdate::WorkerError(e.to_string())); return; }
+                    Err(e) => {
+                        let _ = proxy.send(UiUpdate::ProviderError(PendingProviderError {
+                            provider: active_prov, error: e.to_string(),
+                            retry_action: Some(RetryableAction::SendUserMessage(text)),
+                        }));
+                        return;
+                    }
                 }
                 let _ = proxy.send(UiUpdate::CompanionPhase(CompanionPhase::DraftingQuestion));
                 match orch.draft_next_question().await {
                     Ok(q) => { let _ = proxy.send(UiUpdate::QuestionReady(q)); }
-                    Err(e) => { let _ = proxy.send(UiUpdate::WorkerError(e.to_string())); }
+                    Err(e) => {
+                        let _ = proxy.send(UiUpdate::ProviderError(PendingProviderError {
+                            provider: active_prov, error: e.to_string(), retry_action: None,
+                        }));
+                    }
                 }
             }
             UiCommand::AnswerPendingQuestion { question, answer } => {
@@ -119,17 +150,26 @@ pub(crate) fn spawn_ui_command(
                         if let Some(btx) = bg_spec_tx { let _ = btx.send(BgMsg::SpecifierTurn { config: config.clone(), turn_summary: ts.message_for_specifier }); }
                         match orch.draft_next_question().await {
                             Ok(next_q) => { let _ = proxy.send(UiUpdate::QuestionReady(next_q)); }
-                            Err(e) => { let _ = proxy.send(UiUpdate::WorkerError(e.to_string())); }
+                            Err(e) => {
+                                let _ = proxy.send(UiUpdate::ProviderError(PendingProviderError {
+                                    provider: active_prov, error: e.to_string(), retry_action: None,
+                                }));
+                            }
                         }
                     }
-                    Err(e) => { let _ = proxy.send(UiUpdate::WorkerError(e.to_string())); }
+                    Err(e) => {
+                        let _ = proxy.send(UiUpdate::ProviderError(PendingProviderError {
+                            provider: active_prov, error: e.to_string(),
+                            retry_action: Some(RetryableAction::AnswerPendingQuestion { question, answer }),
+                        }));
+                    }
                 }
             }
             UiCommand::ResolveEscalation { escalation, resolution, reasoning } => {
                 let msg = resolve_user_escalation(&config, &settings, llm.as_ref(), &shared_rag, &conv_id, &escalation, &resolution, &reasoning, bg_spec_tx.as_ref()).await;
                 let _ = proxy.send(UiUpdate::PhaseMilestone(format!("⚠ {msg}")));
             }
-            UiCommand::ManageChat(_) | UiCommand::ReplyPermission(_) | UiCommand::RunSetupBootstrap | UiCommand::RunOAuthLogin { .. } | UiCommand::FetchCatalog(_) => {}
+            UiCommand::ManageChat(_) | UiCommand::ReplyPermission(_) | UiCommand::RunSetupBootstrap | UiCommand::RunOAuthLogin { .. } | UiCommand::FetchCatalog(_) | UiCommand::ProviderSwitched | UiCommand::RetrySpecifierTurn { .. } => {}
         }
     });
 }

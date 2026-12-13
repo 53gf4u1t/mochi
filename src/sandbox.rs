@@ -1,7 +1,6 @@
 use crate::config::MochiConfig;
 use crate::session::SessionStore;
 use async_trait::async_trait;
-use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
@@ -177,86 +176,4 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
         }
     }
     clean
-}
-
-/// Shell-aware word splitter preserving spaces inside `'...'`, `"..."`, and `\ ` escapes,
-/// while splitting on unquoted whitespace and shell operators (`;`, `|`, `&`, `(`, `)`).
-fn split_shell_tokens(line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut chars = line.chars().peekable();
-    let mut quote: Option<char> = None;
-
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some('\'') => if ch == '\'' { quote = None; } else { cur.push(ch); },
-            Some(_) => {
-                if ch == '"' {
-                    quote = None;
-                } else if ch == '\\' {
-                    if let Some(&next) = chars.peek()
-                        && matches!(next, '"' | '\\' | '$' | '`' | ' ')
-                    {
-                        cur.push(chars.next().unwrap());
-                    } else {
-                        cur.push(ch);
-                    }
-                } else {
-                    cur.push(ch);
-                }
-            }
-            None => match ch {
-                '\'' | '"' => { quote = Some(ch); }
-                '\\' => if let Some(next) = chars.next() { cur.push(next); },
-                c if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')') => {
-                    if !cur.is_empty() { tokens.push(std::mem::take(&mut cur)); }
-                }
-                _ => cur.push(ch),
-            },
-        }
-    }
-    if !cur.is_empty() { tokens.push(cur); }
-    tokens
-}
-
-pub fn detect_outside_paths(command: &str, workspace: &Path, policy: &SandboxPolicy) -> Vec<PathBuf> {
-    let sys_ro = ["/dev", "/usr", "/bin", "/sbin", "/opt/homebrew", "/System", "/Library", "/etc", "/private/etc", "/tmp", "/private/tmp", "/proc", "/sys"];
-    let user_roots = ["/Users", "/home", "/Volumes", "/var", "/private/var", "/root", "/mnt", "/media"];
-    let (mut out, mut seen, ws, mut heredoc_end) = (Vec::new(), HashSet::new(), canonicalize_best_effort(workspace), None::<String>);
-
-    for raw_line in command.lines() {
-        let line = raw_line.trim();
-        if let Some(end) = &heredoc_end {
-            if line == end { heredoc_end = None; }
-            continue;
-        }
-        if let Some(idx) = line.find("<<") {
-            let tag = line[idx + 2..].trim_start_matches('-').split_whitespace().next().unwrap_or("").trim_matches(|c| c == '\'' || c == '"');
-            if !tag.is_empty() { heredoc_end = Some(tag.to_string()); }
-        }
-        let mut prev_redirect = false;
-        for raw_tok in split_shell_tokens(line) {
-            if matches!(raw_tok.as_str(), ">" | ">>" | "1>" | "1>>" | "2>" | "2>>" | "<") { prev_redirect = true; continue; }
-            let mut tok = raw_tok.trim_matches(|c| matches!(c, '\'' | '"' | ';' | ')' | '(' | ','));
-            let is_write = prev_redirect || tok.starts_with('>') || tok.starts_with(">>");
-            prev_redirect = false;
-            tok = tok.trim_start_matches('>').trim_start_matches('<');
-            if let Some((_, rhs)) = tok.split_once('=') && tok.starts_with('-') { tok = rhs.trim_matches(|c| c == '\'' || c == '"'); }
-            if tok.is_empty() || tok.contains("://") { continue; }
-            let candidate = if tok == "~" || tok.starts_with("~/") {
-                let Ok(home) = std::env::var("HOME") else { continue; };
-                if tok == "~" { PathBuf::from(home) } else { PathBuf::from(home).join(&tok[2..]) }
-            } else if tok.starts_with('/') {
-                let p = PathBuf::from(tok);
-                let in_sys = sys_ro.iter().any(|s| tok == *s || tok.starts_with(&format!("{s}/")));
-                if in_sys && !(is_write && !tok.starts_with("/dev") && !tok.starts_with("/tmp") && !tok.starts_with("/private/tmp")) { continue; }
-                let in_user = user_roots.iter().any(|r| tok.starts_with(&format!("{r}/")));
-                if !in_user && !is_write && !p.exists() && !p.parent().is_some_and(Path::exists) { continue; }
-                p
-            } else if tok.contains("..") { ws.join(tok) } else { continue; };
-            let canon = canonicalize_best_effort(&candidate);
-            if !policy.is_path_allowed(&canon, &[]) && seen.insert(canon.clone()) { out.push(canon); }
-        }
-    }
-    out
 }

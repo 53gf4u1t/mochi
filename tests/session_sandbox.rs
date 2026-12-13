@@ -152,12 +152,13 @@ async fn procage_sandbox_restricts_bash_and_supports_user_allowance() -> Result<
     assert_eq!(ok.exit_code, Some(0), "stderr: {}", ok.stderr);
     assert!(ok.stdout.contains("hi"));
 
-    // Denied outside read & write by pre-flight + DenyAllApprover
+    // Denied outside read & write by OS kernel procage sandbox + DenyAllApprover
     let d1 = run_bash_sandboxed(&ws, &format!("cat {}", secret.display()), 10, 30, &pol1, Some(&DenyAllApprover)).await?;
-    assert_eq!(d1.exit_code, Some(126));
-    assert!(d1.stderr.contains("SANDBOX DENIED"));
+    assert_ne!(d1.exit_code, Some(0), "outside read must be blocked by sandbox");
+    assert!(!d1.stdout.contains("TOP_SECRET"));
+    assert!(d1.stderr.contains("SANDBOX DENIED") || d1.stderr.contains("Operation not permitted"), "stderr: {}", d1.stderr);
     let d2 = run_bash_sandboxed(&ws, &format!("echo x > {}/hack.txt", outside.display()), 10, 30, &pol1, Some(&DenyAllApprover)).await?;
-    assert_eq!(d2.exit_code, Some(126));
+    assert_ne!(d2.exit_code, Some(0), "outside write must be blocked by sandbox");
 
     // Obfuscated escape + secret env scrubbing when OS procage kernel sandbox is active
     if detect_sandbox_backend() == SandboxBackend::Procage {
@@ -177,7 +178,8 @@ async fn procage_sandbox_restricts_bash_and_supports_user_allowance() -> Result<
     assert_eq!(once.exit_code, Some(0), "stderr: {}", once.stderr);
     assert!(once.stdout.contains("TOP_SECRET"));
     let again_denied = run_bash_sandboxed(&ws, &format!("cat {}", secret.display()), 10, 30, &pol1, Some(&DenyAllApprover)).await?;
-    assert_eq!(again_denied.exit_code, Some(126));
+    assert_ne!(again_denied.exit_code, Some(0));
+    assert!(!again_denied.stdout.contains("TOP_SECRET"));
 
     // AllowForConversation persists in conversation.json; unlocks conv1 while conv2 stays blocked
     let app_conv = GrantConvApprover { store: store.clone(), pid: proj.id.clone(), cid: conv1.id.clone() };
@@ -186,7 +188,7 @@ async fn procage_sandbox_restricts_bash_and_supports_user_allowance() -> Result<
     let pol1_reloaded = SandboxPolicy::from_config(&MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &store.load_conversation(&proj.id, &conv1.id)?));
     assert_eq!(run_bash_sandboxed(&ws, &format!("cat {}", secret.display()), 10, 30, &pol1_reloaded, Some(&DenyAllApprover)).await?.exit_code, Some(0));
     let pol2 = SandboxPolicy::from_config(&MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &store.load_conversation(&proj.id, &conv2.id)?));
-    assert_eq!(run_bash_sandboxed(&ws, &format!("cat {}", secret.display()), 10, 30, &pol2, Some(&DenyAllApprover)).await?.exit_code, Some(126));
+    assert_ne!(run_bash_sandboxed(&ws, &format!("cat {}", secret.display()), 10, 30, &pol2, Some(&DenyAllApprover)).await?.exit_code, Some(0));
 
     // AllowForProject unlocks all conversations in project
     let proj_upd = store.add_project_allowed_path(&proj.id, outside.clone())?;
@@ -235,7 +237,6 @@ fn setup_readiness_embedded_clone_and_tui_wizard_auto_open() -> Result<()> {
     // 1. Key set in memory but config.json, model, and Clone .venv missing -> wizard MUST auto-open
     let settings = UserSettings {
         openrouter_api_key: Some("sk-or-v1-test1234567890".into()),
-        disabled_providers: vec![],
         ..UserSettings::default()
     };
     let r0 = check_readiness(&cfg_path, &data_dir, &settings);

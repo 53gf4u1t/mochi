@@ -174,9 +174,18 @@ impl SessionStore {
     }
 
     pub fn delete_project(&self, pid: &str) -> Result<()> {
+        if pid.is_empty() || pid.contains('/') || pid.contains('\\') || pid.contains("..") {
+            anyhow::bail!("invalid project id '{pid}'");
+        }
+        let root = self.projects_root();
         let dir = self.project_dir(pid);
         if !dir.exists() { anyhow::bail!("project '{pid}' not found"); }
-        fs::remove_dir_all(&dir)?;
+        let canon_root = fs::canonicalize(&root)?;
+        let canon_dir = fs::canonicalize(&dir)?;
+        if !canon_dir.starts_with(&canon_root) || canon_dir == canon_root {
+            anyhow::bail!("project '{pid}' escapes projects directory");
+        }
+        fs::remove_dir_all(&canon_dir)?;
         Ok(())
     }
 }

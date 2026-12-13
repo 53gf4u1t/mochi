@@ -197,6 +197,14 @@ pub fn mount_mochi_ui(
             dispatch_and_sync(&st, &ui2, &cb, cmd);
         });
     }
+    // Inline Provider Error Card rows (Switch provider & retry / Retry / Stop)
+    for (idx, row) in ui.dock.provider_error.choice_rows.iter().enumerate() {
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        row.on_mouse(move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let cmd = st.borrow_mut().resolve_provider_error(idx);
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        });
+    }
 
     // Inline Escalation Card bindings
     ui.dock.escalation.verdict_box.on_mouse({
@@ -519,7 +527,7 @@ fn sync_focus(ui: &MochiUi, s: &AppState) {
             ChatFocus::QuestionNote => { ui.dock.question.note_input.focus(); }
             ChatFocus::EscalationVerdict => { ui.dock.escalation.verdict_input.focus(); }
             ChatFocus::EscalationNote => { ui.dock.escalation.note_input.focus(); }
-            ChatFocus::QuestionOptions | ChatFocus::Permission | ChatFocus::Nav => { ui.tabs.focus(); }
+            ChatFocus::QuestionOptions | ChatFocus::Permission | ChatFocus::ProviderError | ChatFocus::Nav => { ui.tabs.focus(); }
         }
     } else if s.view == ActiveView::Settings && s.editing_persona {
         ui.settings_view.persona_editor.focus();
@@ -573,7 +581,7 @@ fn run_tui_sync(config: MochiConfig, settings: UserSettings, config_path: PathBu
                     project_id: cfg_now.project_id.clone(), conversation_id: cfg_now.conversation_id.clone(),
                 });
                 let _e = rt2.enter();
-                spawn_continuous_specifier_worker(brx, llm, s, approver, ui_tx2.clone());
+                spawn_continuous_specifier_worker(brx, llm, s, cp.clone(), Arc::clone(&usage), approver, ui_tx2.clone());
                 *btx_rc.borrow_mut() = Some(btx);
             }
             spawn_ui_command(&rt2, cmd, cfg_now, cp.clone(), prx.clone(), Arc::clone(&srag), btx_rc.borrow().clone(), Arc::clone(&usage));

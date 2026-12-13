@@ -1,3 +1,4 @@
+use crate::bench_metrics::{CountingLlmClient, TokenUsageTotals};
 use crate::cache::{CacheEntry, SpecCache, now_unix_secs};
 use crate::clone::{CloneJudge, OptiqCloneClient, decide_verdict, parse_clone_verdict};
 use crate::clone_data::{record_contradiction_resolution, record_escalation_verdict_with_media};
@@ -9,13 +10,15 @@ use crate::probe_hub::ProbeHub;
 use crate::ledger::{LivingLedger, RequirementStatus};
 use crate::llm::LlmClient;
 use crate::probe::SubjectiveEvaluator;
+use crate::provider_chain::ProviderChainClient;
 use crate::rag::RagStore;
 use crate::ragd::SharedEmbedder;
 use crate::rust_probe::discover_probes_in_dir;
 use crate::sandbox::PermissionApprover;
 use crate::specifier::{Specifier, SpecifierEvent, SpecifierSession};
-use crate::tui_state::{PendingEscalation, PipelinePhase, UiUpdate};
+use crate::tui_state::{PendingEscalation, PendingProviderError, PipelinePhase, RetryableAction, UiUpdate};
 use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_hub};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
@@ -24,6 +27,7 @@ pub type SharedRag = Arc<Mutex<Option<(RagStore, SharedEmbedder)>>>;
 pub enum BgMsg {
     SpecifierTurn { config: MochiConfig, turn_summary: String },
     ResumeExecutor { config: MochiConfig, probe_name: String, note: String },
+    ReloadSettings,
 }
 
 pub struct RagRecord {
@@ -125,8 +129,10 @@ pub fn build_subjective_judge(cfg: &MochiConfig, settings: &UserSettings, llm: A
 /// Handles both Specifier turns and direct Executor resumes after User Judge verdicts.
 pub fn spawn_continuous_specifier_worker(
     mut rx: mpsc::UnboundedReceiver<BgMsg>,
-    llm: Arc<dyn LlmClient>,
-    settings: UserSettings,
+    mut llm: Arc<dyn LlmClient>,
+    mut settings: UserSettings,
+    config_path: PathBuf,
+    session_usage: Arc<Mutex<TokenUsageTotals>>,
     approver: Arc<dyn PermissionApprover>,
     ui_tx: mpsc::UnboundedSender<UiUpdate>,
 ) {
@@ -134,10 +140,22 @@ pub fn spawn_continuous_specifier_worker(
         let mut active_conv: Option<String> = None;
         let mut session: Option<Arc<AsyncMutex<SpecifierSession>>> = None;
         while let Some(msg) = rx.recv().await {
-            let (config, maybe_turn, resume_probe, kickoff_note) = match msg {
+            if matches!(msg, BgMsg::ReloadSettings) {
+                if let Ok(fresh) = UserSettings::load_from(&config_path)
+                    && let Some(chain) = ProviderChainClient::from_settings(&fresh, None)
+                {
+                    llm = Arc::new(CountingLlmClient::with_shared(Arc::new(chain), Arc::clone(&session_usage)));
+                    settings = fresh;
+                    session = None;
+                }
+                continue;
+            }
+            let (mut config, maybe_turn, resume_probe, kickoff_note) = match msg {
                 BgMsg::SpecifierTurn { config, turn_summary } => (config, Some(turn_summary), None, String::new()),
                 BgMsg::ResumeExecutor { config, probe_name, note } => (config, None, Some(probe_name), note),
+                BgMsg::ReloadSettings => unreachable!(),
             };
+            config = config.with_settings(&settings);
             let conv_key = config.conversation_id.clone().unwrap_or_else(|| config.conversation_dir.display().to_string());
             if active_conv.as_deref() != Some(conv_key.as_str()) || session.is_none() {
                 match SpecifierSession::new(config.clone(), Arc::clone(&llm)) {
@@ -174,7 +192,14 @@ pub fn spawn_continuous_specifier_worker(
                     _ => {}
                 }).await {
                     Ok((_, probes)) => probes,
-                    Err(e) => { let _ = ui_tx.send(UiUpdate::WorkerError(format!("Specifier error: {e}"))); continue; }
+                    Err(e) => {
+                        let _ = ui_tx.send(UiUpdate::ProviderError(PendingProviderError {
+                            provider: settings.active_provider().to_string(),
+                            error: format!("Specifier error: {e}"),
+                            retry_action: Some(RetryableAction::SpecifierTurn { turn_summary }),
+                        }));
+                        continue;
+                    }
                 }
             } else {
                 let all = match discover_probes_in_dir(&config.probes_dir(), &config.workspace_dir, &config.cache_dir.join("probe_bins")) {
@@ -221,7 +246,13 @@ pub fn spawn_continuous_specifier_worker(
                         let _ = ui_tx.send(UiUpdate::LedgerUpdated(ledger));
                         let _ = ui_tx.send(UiUpdate::ExecFinished(format!("Background worktrees done: {} probe(s)", rs.len())));
                     }
-                    Err(e) => { let _ = ui_tx.send(UiUpdate::WorkerError(format!("Worktree exec error: {e}"))); }
+                    Err(e) => {
+                        let _ = ui_tx.send(UiUpdate::ProviderError(PendingProviderError {
+                            provider: settings.active_provider().to_string(),
+                            error: format!("Worktree exec error: {e}"),
+                            retry_action: None,
+                        }));
+                    }
                 }
             } else {
                 let ro: Vec<_> = loaded.iter().map(|(p, _)| p.clone()).collect();
@@ -250,7 +281,13 @@ pub fn spawn_continuous_specifier_worker(
                         let _ = ui_tx.send(UiUpdate::EscalationNeeded(PendingEscalation { kind, probe_name, request_id, question, contradiction, cache_key, media_paths }));
                     }
                     Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { let _ = ui_tx.send(UiUpdate::ExecFinished(format!("Background executor paused at max_turns={turns}"))); }
-                    Err(e) => { let _ = ui_tx.send(UiUpdate::WorkerError(format!("Executor error: {e}"))); }
+                    Err(e) => {
+                        let _ = ui_tx.send(UiUpdate::ProviderError(PendingProviderError {
+                            provider: settings.active_provider().to_string(),
+                            error: format!("Executor error: {e}"),
+                            retry_action: None,
+                        }));
+                    }
                 }
             }
         }

@@ -21,6 +21,7 @@ use crate::{
 };
 
 const MAX_MCP_OUT_CHARS: usize = 12_000;
+const MCP_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Clone)]
 struct MochiMcpHandler { workspace_dir: PathBuf }
@@ -34,7 +35,10 @@ impl ClientHandler for MochiMcpHandler {
     }
 
     async fn list_roots(&self, _ctx: RequestContext<RoleClient>) -> Result<rmcp::model::ListRootsResult, McpError> {
-        let mut root = rmcp::model::Root::new(format!("file://{}", self.workspace_dir.display()));
+        let uri = url::Url::from_file_path(&self.workspace_dir)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| format!("file://{}", self.workspace_dir.display()));
+        let mut root = rmcp::model::Root::new(uri);
         root.name = self.workspace_dir.file_name().and_then(|s| s.to_str()).map(String::from);
         let mut res = rmcp::model::ListRootsResult::default();
         res.roots = vec![root];
@@ -76,7 +80,11 @@ impl McpManager {
                     hm.insert(hn, hv);
                 }
             }
-            let client = reqwest::Client::builder().default_headers(hm).build()?;
+            let client = reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .timeout(MCP_RPC_TIMEOUT)
+                .default_headers(hm)
+                .build()?;
             let cfg = StreamableHttpClientTransportConfig::with_uri(expand_env(url));
             handler.serve(StreamableHttpClientTransport::with_client(client, cfg)).await
                 .map_err(|e| anyhow::anyhow!("MCP HTTP handshake failed for '{name}': {e}"))
@@ -111,6 +119,16 @@ impl McpManager {
         Ok(cached)
     }
 
+    async fn get_or_connect_peer(&self, server: &str) -> Result<rmcp::Peer<RoleClient>> {
+        if let Some(peer) = self.sessions.lock().await.get(server).map(|s| s.peer().clone()) {
+            return Ok(peer);
+        }
+        let svc = self.connect(server).await?;
+        let peer = svc.peer().clone();
+        self.sessions.lock().await.insert(server.into(), svc);
+        Ok(peer)
+    }
+
     pub async fn call_tool(&self, server: &str, tool: &str, args: Value, role: AgentRole) -> String {
         if !self.store.is_enabled_for(ExtensionKind::Mcp, server, role) {
             return format!("Error: MCP server '{server}' is not enabled for agent role {}.", role.key());
@@ -122,20 +140,24 @@ impl McpManager {
                 return format!("Error: FactAgent is read-only and cannot invoke mutating MCP tool '{server}/{tool}'.");
             }
         }
-        let mut guard = self.sessions.lock().await;
-        if !guard.contains_key(server) {
-            match self.connect(server).await {
-                Ok(s) => { guard.insert(server.into(), s); }
-                Err(e) => return format!("Error connecting to MCP '{server}': {e}"),
-            }
-        }
+        let peer = match self.get_or_connect_peer(server).await {
+            Ok(p) => p,
+            Err(e) => return format!("Error connecting to MCP '{server}': {e}"),
+        };
         let mut params = CallToolRequestParams::new(tool.to_string());
         if let Value::Object(map) = args { params.arguments = Some(map); } else if !args.is_null() {
             let mut m = Map::new(); m.insert("value".into(), args); params.arguments = Some(m);
         }
-        match guard[server].peer().call_tool(params).await {
-            Ok(res) => clip_out(format_tool_result(&res)),
-            Err(e) => format!("Error calling MCP tool '{server}/{tool}': {e}"),
+        match tokio::time::timeout(MCP_RPC_TIMEOUT, peer.call_tool(params)).await {
+            Ok(Ok(res)) => clip_out(format_tool_result(&res)),
+            Ok(Err(e)) => {
+                self.sessions.lock().await.remove(server);
+                format!("Error calling MCP tool '{server}/{tool}': {e}")
+            }
+            Err(_) => {
+                self.sessions.lock().await.remove(server);
+                format!("Error calling MCP tool '{server}/{tool}': timed out after {}s", MCP_RPC_TIMEOUT.as_secs())
+            }
         }
     }
 
@@ -143,21 +165,25 @@ impl McpManager {
         if !self.store.is_enabled_for(ExtensionKind::Mcp, server, role) {
             return format!("Error: MCP server '{server}' is not enabled for agent role {}.", role.key());
         }
-        let mut guard = self.sessions.lock().await;
-        if !guard.contains_key(server) {
-            match self.connect(server).await {
-                Ok(s) => { guard.insert(server.into(), s); }
-                Err(e) => return format!("Error connecting to MCP '{server}': {e}"),
-            }
-        }
-        match guard[server].peer().read_resource(ReadResourceRequestParams::new(uri)).await {
-            Ok(res) => clip_out(res.contents.into_iter().map(|c| match c {
+        let peer = match self.get_or_connect_peer(server).await {
+            Ok(p) => p,
+            Err(e) => return format!("Error connecting to MCP '{server}': {e}"),
+        };
+        match tokio::time::timeout(MCP_RPC_TIMEOUT, peer.read_resource(ReadResourceRequestParams::new(uri))).await {
+            Ok(Ok(res)) => clip_out(res.contents.into_iter().map(|c| match c {
                 ResourceContents::TextResourceContents { text, .. } => text,
                 ResourceContents::BlobResourceContents { uri, mime_type, blob, .. } =>
                     format!("[binary resource {uri} ({}) {} bytes]", mime_type.unwrap_or_default(), blob.len()),
                 _ => String::new(),
             }).collect::<Vec<_>>().join("\n")),
-            Err(e) => format!("Error reading MCP resource '{uri}' on '{server}': {e}"),
+            Ok(Err(e)) => {
+                self.sessions.lock().await.remove(server);
+                format!("Error reading MCP resource '{uri}' on '{server}': {e}")
+            }
+            Err(_) => {
+                self.sessions.lock().await.remove(server);
+                format!("Error reading MCP resource '{uri}' on '{server}': timed out after {}s", MCP_RPC_TIMEOUT.as_secs())
+            }
         }
     }
 
@@ -196,7 +222,8 @@ fn format_tool_result(res: &rmcp::model::CallToolResult) -> String {
 }
 
 fn clip_out(s: String) -> String {
-    if s.chars().count() > MAX_MCP_OUT_CHARS {
-        format!("{}\n...[truncated at {MAX_MCP_OUT_CHARS} chars]", s.chars().take(MAX_MCP_OUT_CHARS).collect::<String>())
-    } else { s }
+    match s.char_indices().nth(MAX_MCP_OUT_CHARS) {
+        Some((idx, _)) => format!("{}\n...[truncated at {MAX_MCP_OUT_CHARS} chars]", &s[..idx]),
+        None => s,
+    }
 }

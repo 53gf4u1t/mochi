@@ -100,11 +100,16 @@ impl WebResearchManager {
     }
 
     pub async fn wait_for_next(&mut self) -> Option<ResearchNotification> {
-        if self.active_count() == 0 {
-            let drained = self.drain_completed();
-            return drained.into_iter().next();
+        if let Ok(n) = self.rx.try_recv() {
+            self.evict_old_completed();
+            return Some(n);
         }
-        self.rx.recv().await
+        if self.active_count() == 0 {
+            return None;
+        }
+        let n = self.rx.recv().await;
+        self.evict_old_completed();
+        n
     }
 
     pub fn kill_all(&mut self) {

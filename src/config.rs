@@ -26,21 +26,27 @@ pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/responses
 pub const DEFAULT_OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/decisions"; pub const DEFAULT_OPENCODE_DECISIONS_URL: &str = "https://opencode.ai/inference/systemone/v1/systemone";
 pub const DEFAULT_OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models"; pub const DEFAULT_OPENCODE_MODELS_URL: &str = "https://opencode.ai/inference/v1/models";
 pub const PERSONA_WRITING_GUIDE: &str = "How to write PERSONA.md (things hard to infer from Q&A):\n- Communication style: verbosity, directness, zero code jargon in high-level UX\n- Decision protocol: always show concrete trade-offs and catches instead of free lunches\n- Visual & UX taste: minimalism, motion, layout density, reference apps liked/disliked\n- Architecture & performance priorities: speed, low memory, implementation control";
-#[derive(Debug)] pub enum ConfigError { Invalid(String) }
-impl fmt::Display for ConfigError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self { Self::Invalid(m) => write!(f, "Invalid configuration value: {m}") } } }
-impl std::error::Error for ConfigError {}
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("Invalid configuration value: {0}")]
+    Invalid(String),
+}
 pub fn validate_model_id(model: &str) -> Result<(), ConfigError> {
     if model.trim().is_empty() || model.trim().chars().any(char::is_whitespace) { return Err(ConfigError::Invalid(format!("invalid model ID '{model}' (must be non-empty without whitespace)"))); } Ok(())
 }
 pub fn mask_api_key(key: &str) -> String {
-    let t = key.trim(); if t.is_empty() { return "(unset)".into(); } else if t.len() <= 12 { return "****".into(); }
-    let (p, s): (String, String) = (t.chars().take(8).collect(), t.chars().rev().take(4).collect::<String>().chars().rev().collect()); format!("{p}...{s}")
+    let t = key.trim();
+    let chars: Vec<char> = t.chars().collect();
+    if chars.is_empty() { return "(unset)".into(); }
+    if chars.len() <= 12 { return "****".into(); }
+    let p: String = chars[..8].iter().collect();
+    let s: String = chars[chars.len() - 4..].iter().collect();
+    format!("{p}...{s}")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct UserSettings {
     #[serde(default = "d_prov")] pub provider: String,
-    #[serde(default = "d_prio")] pub provider_priority: Vec<String>, #[serde(default)] pub disabled_providers: Vec<String>,
     #[serde(default)] pub openrouter_api_key: Option<String>, #[serde(default)] pub opencode_api_key: Option<String>,
     #[serde(default)] pub exa_api_key: Option<String>, #[serde(default = "d_true")] pub exa_enabled: bool,
     #[serde(default)] pub tinyfish_api_key: Option<String>, #[serde(default = "d_true")] pub tinyfish_enabled: bool,
@@ -58,8 +64,22 @@ pub struct UserSettings {
     #[serde(default = "d_turns")] pub max_specifier_turns: usize, #[serde(default = "d_turns")] pub max_executor_turns: usize, #[serde(default = "d_harden")] pub max_hardening_rounds: usize,
     #[serde(default)] pub clone_tune: crate::clone_trainer::CloneTuneConfig,
 }
+
+impl fmt::Debug for UserSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserSettings")
+            .field("provider", &self.provider)
+            .field("companion_model", &self.companion_model)
+            .field("specifier_model", &self.specifier_model)
+            .field("executor_model", &self.executor_model)
+            .field("decider_model", &self.decider_model)
+            .field("research_model", &self.research_model)
+            .field("keys", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
 fn d_true() -> bool { true }
-fn d_prov() -> String { "openrouter".into() } fn d_prio() -> Vec<String> { vec!["opencode".into(), "openrouter".into()] }
+fn d_prov() -> String { "openrouter".into() }
 fn d_orch() -> String { DEFAULT_COMPANION_MODEL.into() } fn d_spec() -> String { DEFAULT_SPECIFIER_MODEL.into() } fn d_exec() -> String { DEFAULT_EXECUTOR_MODEL.into() }
 fn d_decider() -> String { DEFAULT_DECIDER_MODEL.into() } fn d_research() -> String { DEFAULT_RESEARCH_MODEL.into() }
 fn d_ws_port() -> u16 { DEFAULT_WEB_SEARCH_PORT } fn d_clone_model() -> String { DEFAULT_CLONE_MODEL.into() }
@@ -68,7 +88,7 @@ fn d_cb() -> usize { 5 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize 
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
-            provider: d_prov(), provider_priority: d_prio(), disabled_providers: vec!["opencode".into(), "openrouter".into()], openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, exa_enabled: true, tinyfish_api_key: None, tinyfish_enabled: true, rustxng_enabled: false, auth: AuthStore::default(), auth_path: None, companion_model: d_orch(), specifier_model: d_spec(),
+            provider: d_prov(), openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, exa_enabled: true, tinyfish_api_key: None, tinyfish_enabled: true, rustxng_enabled: false, auth: AuthStore::default(), auth_path: None, companion_model: d_orch(), specifier_model: d_spec(),
             executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision, research_model: d_research(),
             web_search_port: d_ws_port(), web_search_url: None, clone_model: d_clone_model(), clone_adapter: None,
             clone_url: d_clone_url(), embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
@@ -92,31 +112,23 @@ impl UserSettings {
     pub fn auth_file_path_for(config_path: &Path) -> PathBuf { config_path.parent().map(|p| p.join("auth.json")).unwrap_or_else(Self::auth_file_path) }
     pub fn rag_db_path() -> PathBuf { Self::data_dir().join("rag.db") } pub fn rag_index_path() -> PathBuf { Self::data_dir().join("rag.usearch") } pub fn training_jsonl_path() -> PathBuf { Self::data_dir().join("clone_training.jsonl") }
 
-    pub fn is_opencode(&self) -> bool { self.effective_primary_provider() == "opencode" }
+    pub const ALL_PROVIDERS: [&'static str; 2] = ["opencode", "openrouter"];
+
+    pub fn active_provider(&self) -> &str { self.provider.as_str() }
+    pub fn other_provider(&self) -> &'static str { if self.provider == "opencode" { "openrouter" } else { "opencode" } }
+    pub fn is_active_provider(&self, p: &str) -> bool { self.provider == p }
+    pub fn is_opencode(&self) -> bool { self.provider == "opencode" }
     pub fn provider_label_for(p: &str) -> &'static str { if p == "opencode" { "OpenCode" } else { "OpenRouter" } }
-    pub fn provider_label(&self) -> &'static str { Self::provider_label_for(self.effective_primary_provider()) }
+    pub fn provider_label(&self) -> &'static str { Self::provider_label_for(&self.provider) }
     pub fn responses_endpoint_for(p: &str) -> &'static str { if p == "opencode" { DEFAULT_OPENCODE_URL } else { DEFAULT_OPENROUTER_URL } }
     pub fn decisions_endpoint_for(p: &str) -> &'static str { if p == "opencode" { DEFAULT_OPENCODE_DECISIONS_URL } else { DEFAULT_OPENROUTER_DECISIONS_URL } }
-    pub fn responses_endpoint(&self) -> &'static str { Self::responses_endpoint_for(self.effective_primary_provider()) }
-    pub fn decisions_endpoint(&self) -> &'static str { Self::decisions_endpoint_for(self.effective_primary_provider()) }
+    pub fn responses_endpoint(&self) -> &'static str { Self::responses_endpoint_for(&self.provider) }
+    pub fn decisions_endpoint(&self) -> &'static str { Self::decisions_endpoint_for(&self.provider) }
     pub fn models_endpoint(&self) -> &'static str { if self.is_opencode() { DEFAULT_OPENCODE_MODELS_URL } else { DEFAULT_OPENROUTER_MODELS_URL } }
-    pub fn normalized_priority(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for p in &self.provider_priority { if matches!(p.as_str(), "opencode" | "openrouter") && !out.contains(p) { out.push(p.clone()); } }
-        for p in ["opencode", "openrouter"] { if !out.iter().any(|x| x == p) { out.push(p.into()); } }
-        out
-    }
-    pub fn is_provider_enabled(&self, p: &str) -> bool { !self.disabled_providers.iter().any(|d| d == p) }
-    pub fn set_provider_enabled(&mut self, p: &str, enabled: bool) {
-        self.disabled_providers.retain(|d| d != p);
-        if !enabled { self.disabled_providers.push(p.into()); }
-    }
-    pub fn active_providers(&self) -> Vec<(String, ProviderCredential)> {
-        self.normalized_priority().into_iter().filter(|p| self.is_provider_enabled(p)).filter_map(|p| { let c = self.credential_for(&p)?; Some((p, c)) }).collect()
-    }
-    pub fn effective_primary_provider(&self) -> &str {
-        for p in &self.provider_priority { if matches!(p.as_str(), "opencode" | "openrouter") && self.is_provider_enabled(p) && self.has_credential_for(p) { return p.as_str(); } }
-        self.provider.as_str()
+    pub fn active_credential(&self) -> Option<ProviderCredential> { self.credential_for(&self.provider) }
+    pub fn other_configured_provider(&self) -> Option<&'static str> {
+        let other = self.other_provider();
+        self.has_credential_for(other).then_some(other)
     }
     pub fn default_models_for(provider: &str) -> (&'static str, &'static str, &'static str, &'static str, &'static str) {
         if provider == "opencode" { (OPENCODE_COMPANION_MODEL, OPENCODE_SPECIFIER_MODEL, OPENCODE_EXECUTOR_MODEL, OPENCODE_DECIDER_MODEL, OPENCODE_RESEARCH_MODEL) }
@@ -124,14 +136,20 @@ impl UserSettings {
     }
     pub fn apply_provider_defaults(&mut self, provider: &str) {
         self.provider = provider.to_string();
-        let mut prio = self.normalized_priority(); prio.retain(|p| p != provider); prio.insert(0, provider.into()); self.provider_priority = prio;
         let (o, s, e, d, r) = Self::default_models_for(provider);
         self.companion_model = o.into(); self.specifier_model = s.into(); self.executor_model = e.into(); self.decider_model = d.into(); self.research_model = r.into();
     }
+    pub fn switch_provider(&mut self, provider: &str) {
+        if self.provider == provider { return; }
+        self.apply_provider_defaults(provider);
+    }
     pub fn validate(&self) -> Result<(), ConfigError> {
         if !matches!(self.provider.as_str(), "openrouter" | "opencode") { return Err(ConfigError::Invalid(format!("unsupported provider '{}' (supported: 'openrouter', 'opencode')", self.provider))); }
-        if self.provider_priority.iter().any(|p| !matches!(p.as_str(), "openrouter" | "opencode")) { return Err(ConfigError::Invalid("provider_priority entries must be 'opencode' or 'openrouter'".into())); }
-        validate_model_id(&self.companion_model)?; validate_model_id(&self.specifier_model)?; validate_model_id(&self.executor_model)?; validate_model_id(&self.clone_model)?; Ok(())
+        validate_model_id(&self.companion_model)?; validate_model_id(&self.specifier_model)?; validate_model_id(&self.executor_model)?;
+        validate_model_id(&self.decider_model)?; validate_model_id(&self.research_model)?; validate_model_id(&self.clone_model)?;
+        if !(0.0..=1.0).contains(&self.confidence_threshold) { return Err(ConfigError::Invalid(format!("confidence_threshold must be 0.0..=1.0, got {}", self.confidence_threshold))); }
+        if self.embed_dim < 32 { return Err(ConfigError::Invalid(format!("embed_dim must be >= 32, got {}", self.embed_dim))); }
+        Ok(())
     }
     pub fn load_from(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -155,7 +173,7 @@ impl UserSettings {
             .or_else(|| std::env::var(env).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).map(ProviderCredential::api_key))
     }
     pub fn has_credential_for(&self, provider: &str) -> bool { self.credential_for(provider).is_some() }
-    pub fn has_enabled_credential(&self) -> bool { !self.active_providers().is_empty() }
+    pub fn has_enabled_credential(&self) -> bool { self.active_credential().is_some() }
     pub fn resolve_api_key_for(&self, provider: &str) -> Option<String> {
         match self.credential_for(provider) {
             Some(ProviderCredential::ApiKey(k)) => Some(k),

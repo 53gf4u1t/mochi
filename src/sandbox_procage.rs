@@ -1,12 +1,16 @@
 use crate::sandbox::{SandboxBackend, SandboxPolicy, canonicalize_best_effort};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+
+const MAX_STREAM_HEAD: usize = 8 * 1024;
+const MAX_STREAM_TAIL: usize = 16 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CagedRunOutput {
@@ -32,9 +36,49 @@ pub fn detect_sandbox_backend() -> SandboxBackend {
     })
 }
 
+/// Streams an async pipe keeping at most `head + tail` bytes in memory (prevents OOM on noisy commands).
+async fn read_bounded_stream<R: AsyncRead + Unpin>(mut reader: R, head_cap: usize, tail_cap: usize) -> Result<Vec<u8>> {
+    let mut head = Vec::with_capacity(head_cap.min(4096));
+    let mut tail: VecDeque<u8> = VecDeque::new();
+    let mut dropped = 0usize;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 { break; }
+        let mut slice = &buf[..n];
+        if head.len() < head_cap {
+            let take = (head_cap - head.len()).min(slice.len());
+            head.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+        }
+        if !slice.is_empty() && tail_cap > 0 {
+            if slice.len() >= tail_cap {
+                dropped += tail.len() + (slice.len() - tail_cap);
+                tail.clear();
+                tail.extend(&slice[slice.len() - tail_cap..]);
+            } else {
+                let overflow = (tail.len() + slice.len()).saturating_sub(tail_cap);
+                if overflow > 0 {
+                    tail.drain(..overflow);
+                    dropped += overflow;
+                }
+                tail.extend(slice);
+            }
+        } else {
+            dropped += slice.len();
+        }
+    }
+    if dropped > 0 {
+        let marker = format!("\n... [stream truncated {dropped} bytes] ...\n");
+        head.extend_from_slice(marker.as_bytes());
+    }
+    head.extend(tail);
+    Ok(head)
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn abs_path(p: &Path) -> Result<procage::policy::AbsPath> {
-    procage::policy::AbsPath::new(p.as_os_str().as_encoded_bytes()).map_err(|e| anyhow::anyhow!("abs path {}: {e}", p.display()))
+    procage::policy::AbsPath::new(p.as_os_str().as_encoded_bytes()).map_err(|e| anyhow!("abs path {}: {e}", p.display()))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -67,12 +111,21 @@ pub fn build_procage_policy(policy: &SandboxPolicy, extra_once: &[PathBuf]) -> R
             p.fs.push(FsRule::new(Access::Write, FsTarget::Literal(ap)));
         }
     }
+    // Security invariant: NEVER widen a nonexistent path to its parent directory (prevents $HOME escalation).
     for root in rw_roots {
         let c = canonicalize_best_effort(&root);
-        let target = if c.exists() { c } else if let Some(par) = c.parent().filter(|pp| pp.exists()) { par.to_path_buf() } else { continue; };
-        if let Ok(ap) = abs_path(&target) {
-            p.fs.push(FsRule::new(Access::Write, FsTarget::Subpath(ap.clone())));
-            p.fs.push(FsRule::new(Access::Exec, FsTarget::Subpath(ap)));
+        let target_rule = if c.is_file() {
+            abs_path(&c).ok().map(FsTarget::Literal)
+        } else if c.is_dir() {
+            abs_path(&c).ok().map(FsTarget::Subpath)
+        } else {
+            // Nonexistent path: allow only the exact literal path (never parent Subpath).
+            abs_path(&c).ok().map(FsTarget::Literal)
+        };
+        if let Some(tgt) = target_rule {
+            p.fs.push(FsRule::new(Access::Read, tgt.clone()));
+            p.fs.push(FsRule::new(Access::Write, tgt.clone()));
+            p.fs.push(FsRule::new(Access::Exec, tgt));
         }
     }
     let mut ro_dirs = vec![PathBuf::from("/Library/Developer/CommandLineTools"), PathBuf::from("/Applications/Xcode.app/Contents/Developer")];
@@ -101,42 +154,49 @@ pub fn build_procage_policy(policy: &SandboxPolicy, extra_once: &[PathBuf]) -> R
 }
 
 pub async fn run_caged_command(workspace: &Path, command: &str, timeout_ms: u64, policy: &SandboxPolicy, extra_once: &[PathBuf]) -> Result<CagedRunOutput> {
-    let mut cmd = Command::new("bash");
-    cmd.arg("-c").arg(command).current_dir(workspace).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("MOCHI_PROJECT_DIR", &policy.project_root).env("MOCHI_PROJECT_SCRATCHPAD", &policy.project_scratchpad)
-        .env("MOCHI_CONV_DIR", &policy.conv_dir).env("MOCHI_CONV_SCRATCHPAD", &policy.conv_scratchpad).env("MOCHI_CONV_ASSETS", &policy.conv_assets);
+    if !policy.enabled {
+        return run_uncaged(workspace, command, timeout_ms, policy).await;
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if policy.enabled && detect_sandbox_backend() == SandboxBackend::Procage {
-        use procage::native::{Cage, CageOptions, Grants, SpawnError};
+    {
+        if detect_sandbox_backend() != SandboxBackend::Procage {
+            return Err(anyhow!(
+                "OS kernel sandbox (procage) is unavailable in this environment (already sandboxed or unsupported). Pass `--no-sandbox` explicitly if you want to run commands uncaged."
+            ));
+        }
+        use procage::native::{Cage, CageOptions, Grants};
         use procage::policy::Relax;
+        let mut cmd = Command::new("bash");
+        cmd.arg("-c").arg(command).current_dir(workspace).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("MOCHI_PROJECT_DIR", &policy.project_root).env("MOCHI_PROJECT_SCRATCHPAD", &policy.project_scratchpad)
+            .env("MOCHI_CONV_DIR", &policy.conv_dir).env("MOCHI_CONV_SCRATCHPAD", &policy.conv_scratchpad).env("MOCHI_CONV_ASSETS", &policy.conv_assets);
         let procage_pol = build_procage_policy(policy, extra_once)?;
         let mut opts = CageOptions::default();
         opts.violations = true;
         opts.lower = opts.lower.accept_spawn_snapshot();
-        let relax = Relax::new().leave_out_protect().leave_out_hide().signals_same_user();
-        let cage = match Cage::fit(&procage_pol, &opts, &relax) {
-            Ok((c, _)) => c,
-            #[cfg(target_os = "macos")]
-            Err(SpawnError::AlreadySandboxed) => return run_uncaged(cmd, timeout_ms).await,
-            Err(SpawnError::Unsupported(_)) | Err(SpawnError::Lower(_)) => return run_uncaged(cmd, timeout_ms).await,
-            Err(e) => return Err(anyhow::anyhow!("procage policy init failed: {e}")),
+        // Only relax Protect when no explicit readonly_paths were requested (fail closed on probe protection!).
+        let relax = if policy.readonly_paths.is_empty() {
+            Relax::new().leave_out_protect().leave_out_hide().signals_same_user()
+        } else {
+            Relax::new().leave_out_hide().signals_same_user()
         };
-        let mut child = match cage.spawn_async(&mut cmd, &Grants::new()) {
-            Ok(c) => c,
-            #[cfg(target_os = "macos")]
-            Err(SpawnError::AlreadySandboxed) => return run_uncaged(cmd, timeout_ms).await,
-            Err(SpawnError::Unsupported(_)) | Err(SpawnError::Lower(_)) => return run_uncaged(cmd, timeout_ms).await,
-            Err(e) => return Err(anyhow::anyhow!("procage spawn failed: {e}")),
+        let (cage, _) = Cage::fit(&procage_pol, &opts, &relax)
+            .map_err(|e| anyhow!("OS kernel sandbox refused to initialize ({e}). Pass `--no-sandbox` explicitly to run uncaged."))?;
+        let mut child = cage.spawn_async(&mut cmd, &Grants::new())
+            .map_err(|e| anyhow!("OS kernel sandbox failed to spawn command ({e}). Pass `--no-sandbox` explicitly to run uncaged."))?;
+        let out_rx = child.stdout.take().expect("piped");
+        let err_rx = child.stderr.take().expect("piped");
+        let io_fut = async {
+            tokio::try_join!(
+                read_bounded_stream(out_rx, MAX_STREAM_HEAD, MAX_STREAM_TAIL),
+                read_bounded_stream(err_rx, MAX_STREAM_HEAD, MAX_STREAM_TAIL),
+            )
         };
-        let mut out_rx = child.stdout.take().expect("piped");
-        let mut err_rx = child.stderr.take().expect("piped");
-        let (mut stdout_bytes, mut stderr_bytes) = (Vec::new(), Vec::new());
-        let io_fut = async { tokio::try_join!(out_rx.read_to_end(&mut stdout_bytes), err_rx.read_to_end(&mut stderr_bytes)) };
         let res = tokio::time::timeout(Duration::from_millis(timeout_ms), async { tokio::join!(io_fut, child.wait()) }).await;
-        return match res {
+        match res {
             Ok((io_res, wait_res)) => {
-                io_res?;
+                let (stdout_bytes, stderr_bytes) = io_res?;
                 let status = wait_res?;
                 let (mut denied_paths, mut violation_notes) = (Vec::new(), Vec::new());
                 for v in child.violations().iter() {
@@ -155,9 +215,12 @@ pub async fn run_caged_command(workspace: &Path, command: &str, timeout_ms: u64,
                 let _ = child.kill_all().await;
                 Ok(CagedRunOutput { exit_code: None, timed_out: true, stdout_bytes: Vec::new(), stderr_bytes: format!("command timed out after {timeout_ms}ms and was killed").into_bytes(), denied_paths: Vec::new(), violation_notes: Vec::new() })
             }
-        };
+        }
     }
-    run_uncaged(cmd, timeout_ms).await
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err(anyhow!("OS kernel sandboxing is not supported on this platform; pass `--no-sandbox` explicitly to run uncaged."))
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -169,11 +232,36 @@ fn is_benign_os_metadata(raw: &str) -> bool {
         || raw.contains("/Library/Preferences/ByHost/.GlobalPreferences")
 }
 
-async fn run_uncaged(mut cmd: Command, timeout_ms: u64) -> Result<CagedRunOutput> {
-    cmd.kill_on_drop(true);
-    let child = cmd.spawn()?;
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output()).await {
-        Ok(res) => { let o = res?; Ok(CagedRunOutput { exit_code: o.status.code(), timed_out: false, stdout_bytes: o.stdout, stderr_bytes: o.stderr, denied_paths: Vec::new(), violation_notes: Vec::new() }) }
-        Err(_) => Ok(CagedRunOutput { exit_code: None, timed_out: true, stdout_bytes: Vec::new(), stderr_bytes: format!("command timed out after {timeout_ms}ms and was killed").into_bytes(), denied_paths: Vec::new(), violation_notes: Vec::new() }),
+/// Explicitly uncaged execution (only called when `policy.enabled == false`), with process-group cleanup & bounded streams.
+async fn run_uncaged(workspace: &Path, command: &str, timeout_ms: u64, policy: &SandboxPolicy) -> Result<CagedRunOutput> {
+    use process_wrap::tokio::{CommandWrap, KillOnDrop, ProcessGroup};
+    let mut wrap = CommandWrap::with_new("bash", |cmd| {
+        cmd.arg("-c").arg(command).current_dir(workspace).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("MOCHI_PROJECT_DIR", &policy.project_root).env("MOCHI_PROJECT_SCRATCHPAD", &policy.project_scratchpad)
+            .env("MOCHI_CONV_DIR", &policy.conv_dir).env("MOCHI_CONV_SCRATCHPAD", &policy.conv_scratchpad).env("MOCHI_CONV_ASSETS", &policy.conv_assets);
+    });
+    #[cfg(unix)]
+    wrap.wrap(ProcessGroup::leader());
+    wrap.wrap(KillOnDrop);
+    let mut child = wrap.spawn()?;
+    let out_rx = child.stdout().take().expect("piped");
+    let err_rx = child.stderr().take().expect("piped");
+    let io_fut = async {
+        tokio::try_join!(
+            read_bounded_stream(out_rx, MAX_STREAM_HEAD, MAX_STREAM_TAIL),
+            read_bounded_stream(err_rx, MAX_STREAM_HEAD, MAX_STREAM_TAIL),
+        )
+    };
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), async { tokio::join!(io_fut, child.wait()) }).await {
+        Ok((io_res, wait_res)) => {
+            let (stdout_bytes, stderr_bytes) = io_res?;
+            let status = wait_res?;
+            Ok(CagedRunOutput { exit_code: status.code(), timed_out: false, stdout_bytes, stderr_bytes, denied_paths: Vec::new(), violation_notes: Vec::new() })
+        }
+        Err(_) => {
+            let _ = Box::into_pin(child.kill()).await;
+            Ok(CagedRunOutput { exit_code: None, timed_out: true, stdout_bytes: Vec::new(), stderr_bytes: format!("command timed out after {timeout_ms}ms and was killed").into_bytes(), denied_paths: Vec::new(), violation_notes: Vec::new() })
+        }
     }
 }

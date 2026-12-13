@@ -164,10 +164,13 @@ impl ProjectFactAgent {
     fn resolve_safe(&self, rel: &str) -> Result<PathBuf> {
         let trimmed = rel.trim();
         if let Some(rest) = trimmed.strip_prefix("probes/") {
+            let probes_canon = fs::canonicalize(&self.probes_dir).unwrap_or_else(|_| self.probes_dir.clone());
             let p = self.probes_dir.join(clean_rel(rest)?);
-            if p.starts_with(&self.probes_dir) { return Ok(p); }
+            let cand = fs::canonicalize(&p).unwrap_or(p);
+            if !cand.starts_with(&probes_canon) { return Err(anyhow!("path escapes probes directory")); }
+            return Ok(cand);
         }
-        if trimmed == "probes" { return Ok(self.probes_dir.clone()); }
+        if trimmed == "probes" { return Ok(fs::canonicalize(&self.probes_dir).unwrap_or_else(|_| self.probes_dir.clone())); }
         let p = self.workspace.join(clean_rel(trimmed)?);
         let ws = fs::canonicalize(&self.workspace).unwrap_or_else(|_| self.workspace.clone());
         let cand = fs::canonicalize(&p).unwrap_or(p);
@@ -195,24 +198,31 @@ fn list_files_bounded(ws: &Path, root: &Path, max_depth: usize, limit: usize) ->
 }
 
 fn walk_files(ws: &Path, dir: &Path, depth: usize, out: &mut Vec<String>, limit: usize) {
-    if depth == 0 || out.len() >= limit || !dir.is_dir() { return; }
-    let Ok(rd) = fs::read_dir(dir) else { return; };
-    let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort();
-    for p in entries {
+    if depth == 0 || !dir.is_dir() { return; }
+    for ent in walkdir::WalkDir::new(dir)
+        .max_depth(depth)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !e.file_type().is_dir()
+                || e.file_name().to_str().is_none_or(|n| !SKIP_DIRS.contains(&n))
+        })
+        .flatten()
+    {
         if out.len() >= limit { break; }
-        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if p.is_dir() {
-            if !SKIP_DIRS.contains(&name) { walk_files(ws, &p, depth - 1, out, limit); }
-        } else {
-            let rel = p.strip_prefix(ws).unwrap_or(&p);
+        if ent.file_type().is_file() {
+            let rel = ent.path().strip_prefix(ws).unwrap_or(ent.path());
             out.push(rel.display().to_string());
         }
     }
 }
 
 fn search_text_bounded(ws: &Path, root: &Path, pattern: &str, limit: usize) -> String {
-    let needle = pattern.to_ascii_lowercase();
+    let Ok(ac) = aho_corasick::AhoCorasickBuilder::new().ascii_case_insensitive(true).build([pattern]) else {
+        return format!("No matches for '{pattern}'.");
+    };
     let mut files = Vec::new();
     walk_files(ws, root, 5, &mut files, 300);
     let mut hits = Vec::new();
@@ -220,9 +230,10 @@ fn search_text_bounded(ws: &Path, root: &Path, pattern: &str, limit: usize) -> S
         if hits.len() >= limit { break; }
         let full = ws.join(&rel);
         if fs::metadata(&full).map(|m| m.len()).unwrap_or(u64::MAX) > 256 * 1024 { continue; }
-        let Ok(txt) = fs::read_to_string(&full) else { continue; };
-        for (i, line) in txt.lines().enumerate() {
-            if line.to_ascii_lowercase().contains(&needle) {
+        let Ok(file) = fs::File::open(&full) else { continue; };
+        for (i, line_res) in std::io::BufRead::lines(std::io::BufReader::new(file)).enumerate() {
+            let Ok(line) = line_res else { break; };
+            if ac.is_match(&line) {
                 hits.push(format!("{rel}:{}: {}", i + 1, line.trim().chars().take(120).collect::<String>()));
                 if hits.len() >= limit { break; }
             }
@@ -232,8 +243,12 @@ fn search_text_bounded(ws: &Path, root: &Path, pattern: &str, limit: usize) -> S
 }
 
 fn read_slice_bounded(path: &Path, start: usize, end: usize) -> String {
-    let Ok(txt) = fs::read_to_string(path) else { return format!("Cannot read {}", path.display()); };
-    let lines: Vec<String> = txt.lines().enumerate().skip(start - 1).take(end - start + 1)
-        .map(|(i, l)| format!("{}: {l}", i + 1)).collect();
+    let Ok(file) = fs::File::open(path) else { return format!("Cannot read {}", path.display()); };
+    let lines: Vec<String> = std::io::BufRead::lines(std::io::BufReader::new(file))
+        .enumerate()
+        .skip(start.saturating_sub(1))
+        .take(end.saturating_sub(start) + 1)
+        .filter_map(|(i, l)| l.ok().map(|s| format!("{}: {s}", i + 1)))
+        .collect();
     if lines.is_empty() { "(empty range)".into() } else { lines.join("\n") }
 }

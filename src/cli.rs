@@ -20,7 +20,6 @@ pub enum ConfigCommands {
     Show, Path, Reset,
     Set {
         #[arg(long)] provider: Option<String>, #[arg(long)] api_key: Option<String>,
-        #[arg(long)] provider_priority: Option<String>, #[arg(long)] enable_provider: Option<String>, #[arg(long)] disable_provider: Option<String>,
         #[arg(long, alias = "orchestrator-model")] companion_model: Option<String>, #[arg(long)] specifier_model: Option<String>,
         #[arg(long)] executor_model: Option<String>, #[arg(long)] decider_model: Option<String>,
         #[arg(long)] decider_kind: Option<String>, #[arg(long)] research_model: Option<String>,
@@ -74,13 +73,14 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
     match action {
         AuthCommands::Status => {
             f.heading("Provider Credentials");
-            for p in ["opencode", "openrouter"] {
+            for p in UserSettings::ALL_PROVIDERS {
                 let lbl = UserSettings::provider_label_for(p);
-                println!("  {}{lbl:<12}{} {}   {}{}{}", f.bold, f.reset, f.state_dot(next.is_provider_enabled(p)), f.dim, credential_description(&next, p), f.reset);
+                let active = next.is_active_provider(p);
+                let role = if active { format!("{}● Active {}", f.green, f.reset) } else { format!("{}○ Standby{}", f.dim, f.reset) };
+                println!("  {}{lbl:<12}{} {role}   {}{}{}", f.bold, f.reset, f.dim, credential_description(&next, p), f.reset);
             }
             println!();
-            f.kv("Primary", UserSettings::provider_label_for(next.effective_primary_provider()));
-            f.kv("Chain", format_provider_chain(&next));
+            f.kv("Active", next.provider_label());
             f.kv("Store", format!("{} (0600)", UserSettings::auth_file_path_for(cfg_path).display()));
             println!();
         }
@@ -100,7 +100,6 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
                 let was_inactive = !next.has_enabled_credential();
                 next.auth.set_oauth("opencode", &tokens);
                 next.clear_legacy_key_for("opencode");
-                next.set_provider_enabled("opencode", true);
                 if was_inactive { next.apply_provider_defaults("opencode"); }
                 next.save_to(cfg_path)?;
                 match &tokens.email {
@@ -122,23 +121,21 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
                 if key.is_empty() { anyhow::bail!("empty API key; login cancelled"); }
                 let was_inactive = !next.has_enabled_credential();
                 next.set_api_key_for(&target, key);
-                next.set_provider_enabled(&target, true);
                 if was_inactive { next.apply_provider_defaults(&target); }
                 next.save_to(cfg_path)?;
                 f.ok(format!("Saved {} API key in {} (0600)", UserSettings::provider_label_for(&target), UserSettings::auth_file_path_for(cfg_path).display()));
             }
         }
         AuthCommands::Logout { provider, all } => {
-            let targets: Vec<String> = if all { vec!["opencode".into(), "openrouter".into()] } else { vec![provider.clone().unwrap_or_else(|| next.effective_primary_provider().to_string())] };
+            let targets: Vec<String> = if all { vec!["opencode".into(), "openrouter".into()] } else { vec![provider.clone().unwrap_or_else(|| next.active_provider().to_string())] };
             for p in &targets {
                 next.clear_credential_for(p);
                 let env_name = if p == "opencode" { "OPENCODE_API_KEY" } else { "OPENROUTER_API_KEY" };
                 let lbl = UserSettings::provider_label_for(p);
                 if next.has_credential_for(p) {
-                    f.warn(format!("{lbl}: removed stored credential (still enabled via env {env_name})"));
+                    f.warn(format!("{lbl}: removed stored credential (still available via env {env_name})"));
                 } else {
-                    next.set_provider_enabled(p, false);
-                    f.ok(format!("{lbl}: signed out and disabled"));
+                    f.ok(format!("{lbl}: signed out"));
                 }
             }
             next.save_to(cfg_path)?;
@@ -195,13 +192,10 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
     match action.unwrap_or(ConfigCommands::Show) {
         ConfigCommands::Path => println!("{}", cfg_path.display()),
         ConfigCommands::Reset => if cfg_path.exists() { fs::remove_file(cfg_path)?; println!("Removed {}", cfg_path.display()); } else { println!("No config file at {}", cfg_path.display()); },
-        ConfigCommands::Set { provider, api_key, provider_priority, enable_provider, disable_provider, companion_model, specifier_model, executor_model, decider_model, decider_kind, research_model, web_search_url, tinyfish_api_key, enable_tinyfish, disable_tinyfish, exa_api_key, enable_exa, disable_exa, enable_rustxng, disable_rustxng, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
+        ConfigCommands::Set { provider, api_key, companion_model, specifier_model, executor_model, decider_model, decider_kind, research_model, web_search_url, tinyfish_api_key, enable_tinyfish, disable_tinyfish, exa_api_key, enable_exa, disable_exa, enable_rustxng, disable_rustxng, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
             let mut next = settings.clone();
             if let Some(p) = &provider { let p = p.trim().to_ascii_lowercase(); if p != next.provider { next.apply_provider_defaults(&p); } }
-            if let Some(k) = api_key && !k.trim().is_empty() { let target = provider.as_deref().map(|s| s.trim().to_ascii_lowercase()).unwrap_or_else(|| next.provider.clone()); next.set_api_key_for(&target, k.trim().to_string()); next.set_provider_enabled(&target, true); }
-            if let Some(csv) = provider_priority { next.provider_priority = csv.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(); }
-            if let Some(p) = enable_provider { next.set_provider_enabled(&p.trim().to_ascii_lowercase(), true); }
-            if let Some(p) = disable_provider { next.set_provider_enabled(&p.trim().to_ascii_lowercase(), false); }
+            if let Some(k) = api_key && !k.trim().is_empty() { let target = provider.as_deref().map(|s| s.trim().to_ascii_lowercase()).unwrap_or_else(|| next.provider.clone()); next.set_api_key_for(&target, k.trim().to_string()); }
             for (dst, src) in [(&mut next.companion_model, companion_model), (&mut next.specifier_model, specifier_model), (&mut next.executor_model, executor_model), (&mut next.decider_model, decider_model), (&mut next.research_model, research_model), (&mut next.clone_model, clone_model)] { if let Some(m) = src { *dst = m; } }
             if let Some(u) = web_search_url { next.web_search_url = (!u.trim().is_empty()).then_some(u); }
             if let Some(k) = tinyfish_api_key { next.tinyfish_api_key = (!k.trim().is_empty()).then_some(k.trim().to_string()); if next.tinyfish_api_key.is_some() { next.tinyfish_enabled = true; } }
@@ -221,7 +215,7 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             next.save_to(cfg_path)?;
             let f = CliFmt::auto();
             f.ok(format!("Updated {}", cfg_path.display()));
-            f.kv("Providers", format_provider_chain(&next));
+            f.kv("Provider", format_provider_chain(&next));
             f.kv("Models", format!("{} · {} · {}", next.companion_model, next.specifier_model, next.executor_model));
         }
         ConfigCommands::Show => {
@@ -235,7 +229,7 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             let ft = |n: usize| if n == 0 { "Unlimited".into() } else { n.to_string() };
             f.heading("Mochi Configuration");
             f.kv("Setup", setup_str);
-            f.kv("Providers", format_provider_chain(settings));
+            f.kv("Provider", format_provider_chain(settings));
             f.kv("Web Search", format!("{}  (TinyFish: {tf_m} · Exa: {exa_m} · RustXNG: {rx_m})", settings.active_search_summary()));
             println!();
             f.kv("Companion", &settings.companion_model);
@@ -404,7 +398,11 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     let spec_ms = spec_t0.elapsed().as_millis() as u64;
     let loaded = match loaded_res {
         Ok(v) => v,
-        Err(e) => { if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cfg.executor_model.clone(), 0, 0, 0, 0, &counter.snapshot(), counter.traces(), started, spec_ms, 0, &cfg.conversation_dir).write_json(p); } return Err(e); }
+        Err(e) => {
+            if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cfg.executor_model.clone(), 0, 0, 0, 0, &counter.snapshot(), counter.traces(), started, spec_ms, 0, &cfg.conversation_dir).write_json(p); }
+            let _ = prompt_switch_provider_on_error(settings, &e);
+            return Err(e);
+        }
     };
     let (active_hub, fast_done, probes_only): (Option<Arc<ProbeHub>>, Option<String>, Vec<_>) = {
         let mut g = spec_sess.lock().await; (g.take_probe_hub(), g.take_fast_path_summary(), loaded.iter().map(|(_, s)| s.clone()).collect())
@@ -436,7 +434,11 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
                 ("escalated".into(), turns, 0, 0)
             }
             Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { println!("Stopped at max_turns={turns}"); ("max_turns".into(), turns, 0, 0) }
-            Err(e) => { if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cfg.executor_model.clone(), 0, 0, probes_total, 0, &counter.snapshot(), counter.traces(), started, spec_ms, exec_t0.elapsed().as_millis() as u64, &cfg.conversation_dir).write_json(p); } return Err(e); }
+            Err(e) => {
+                if let Some(p) = metrics_out { let _ = BenchMetrics::build(format!("error: {e}"), cfg.executor_model.clone(), 0, 0, probes_total, 0, &counter.snapshot(), counter.traces(), started, spec_ms, exec_t0.elapsed().as_millis() as u64, &cfg.conversation_dir).write_json(p); }
+                let _ = prompt_switch_provider_on_error(settings, &e);
+                return Err(e);
+            }
         }
     };
     let exec_ms = exec_t0.elapsed().as_millis() as u64;
@@ -444,19 +446,63 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     Ok(())
 }
 
+/// Surfaces the exact active-provider error and, when interactive and another provider is configured,
+/// asks whether to switch providers and retry or stop. Never auto-falls back silently.
+pub fn prompt_switch_provider_on_error(settings: &UserSettings, err: &anyhow::Error) -> Option<UserSettings> {
+    let f = CliFmt::auto();
+    let cur = settings.provider_label();
+    eprintln!();
+    f.err(format!("Provider error ({cur}): {err}"));
+    let alt = settings.other_provider();
+    let alt_lbl = UserSettings::provider_label_for(alt);
+    if settings.has_credential_for(alt) && io::stdin().is_terminal() {
+        eprint!("  Switch active provider to {alt_lbl} and retry, or stop? [s] switch & retry / [N] stop: ");
+        let _ = io::stderr().flush();
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line).is_ok() && matches!(line.trim().to_ascii_lowercase().as_str(), "s" | "y" | "yes" | "switch") {
+            let mut next = settings.clone();
+            next.switch_provider(alt);
+            let _ = next.save_to(UserSettings::config_file_path());
+            f.ok(format!("Switched active provider to {alt_lbl}"));
+            return Some(next);
+        }
+        return None;
+    }
+    if settings.has_credential_for(alt) {
+        f.info(format!("To switch provider, run: mochi config set --provider {alt}"));
+    } else {
+        f.info("Configure another provider with: mochi setup");
+    }
+    None
+}
+
 pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result<()> {
     let f = CliFmt::auto();
-    let Some(client) = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)) else {
-        f.warn("No enabled provider credentials configured; run `mochi setup` or `mochi auth login`.");
+    let mut cur_settings = settings.clone();
+    loop {
+        let cur_cfg = cfg.clone().with_settings(&cur_settings);
+        let Some(client) = ProviderChainClient::from_settings(&cur_settings, Some(&cur_cfg.openrouter_url)) else {
+            f.warn(format!("No credentials configured for active provider {}. Run `mochi setup` or `mochi auth login`.", cur_settings.provider_label()));
+            return Ok(());
+        };
+        f.heading(&format!("Provider Smoke Test · {}", cur_settings.provider_label()));
+        let mut failed: Option<anyhow::Error> = None;
+        for (role, model) in [("Companion", cur_cfg.companion_model.as_str()), ("Executor", cur_cfg.executor_model.as_str())] {
+            let sid = format!("mochi:cli:smoke:smoke:{}", role.to_ascii_lowercase());
+            match client.respond(ResponseRequest::new(model, &[ResponseItem::user("Reply with OK")]).with_max_output_tokens(128).with_session_id(&sid)).await {
+                Ok(resp) => f.ok(format!("{}{role:<10}{} {}{:<36}{} {}tok={}/{} cached={} ${:.5}{}  →  {}",
+                    f.bold, f.reset, f.blue, resp.model, f.reset, f.dim, resp.input_tokens, resp.output_tokens, resp.cached_tokens, resp.cost_usd, f.reset, resp.output_text().trim())),
+                Err(e) => { failed = Some(e); break; }
+            }
+        }
+        if let Some(err) = failed {
+            if let Some(switched) = prompt_switch_provider_on_error(&cur_settings, &err) {
+                cur_settings = switched;
+                continue;
+            }
+            return Err(err);
+        }
+        println!();
         return Ok(());
-    };
-    f.heading("Provider Smoke Test");
-    for (role, model) in [("Companion", cfg.companion_model.as_str()), ("Executor", cfg.executor_model.as_str())] {
-        let sid = format!("mochi:cli:smoke:smoke:{}", role.to_ascii_lowercase());
-        let resp = client.respond(ResponseRequest::new(model, &[ResponseItem::user("Reply with OK")]).with_max_output_tokens(128).with_session_id(&sid)).await?;
-        f.ok(format!("{}{role:<10}{} {}{:<36}{} {}tok={}/{} cached={} ${:.5}{}  →  {}",
-            f.bold, f.reset, f.blue, resp.model, f.reset, f.dim, resp.input_tokens, resp.output_tokens, resp.cached_tokens, resp.cost_usd, f.reset, resp.output_text().trim()));
     }
-    println!();
-    Ok(())
 }

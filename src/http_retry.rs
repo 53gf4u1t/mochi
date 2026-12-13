@@ -11,18 +11,23 @@ pub fn is_retryable_status(code: u16) -> bool {
     matches!(code, 408 | 429 | 500 | 502 | 503 | 504 | 520..=529)
 }
 
-/// Detects non-transient quota/plan refusals returned as HTTP 429 so we fail over
-/// to the next configured provider immediately instead of sleeping through 5 retries.
-pub fn is_hard_quota_refusal(code: u16, msg: &str) -> bool {
-    if code != 429 { return false; }
-    let lo = msg.to_ascii_lowercase();
-    lo.contains("usage limit")
-        || lo.contains("free usage")
-        || lo.contains("subscribe")
-        || lo.contains("insufficient credits")
-        || lo.contains("allowance_exhausted")
-        || lo.contains("quota exceeded")
-        || lo.contains("upgrade your plan")
+fn jittered(d: Duration) -> Duration {
+    let ms = d.as_millis() as u64;
+    if ms <= 100 { return d; }
+    // +/- 20% jitter via `fastrand` to avoid synchronized retry storms across parallel workers.
+    let spread = (ms / 5).max(1);
+    let offset = fastrand::u64(0..=spread * 2);
+    Duration::from_millis(ms.saturating_sub(spread).saturating_add(offset))
+}
+
+async fn read_bounded_error_text(mut resp: Response) -> String {
+    let mut raw = Vec::with_capacity(2048);
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let take = chunk.len().min(8192usize.saturating_sub(raw.len()));
+        raw.extend_from_slice(&chunk[..take]);
+        if raw.len() >= 8192 { break; }
+    }
+    String::from_utf8_lossy(&raw).into_owned()
 }
 
 fn retry_delay(resp: Option<&Response>, fallback_secs: u64) -> Duration {
@@ -57,14 +62,11 @@ where
                     return Ok(resp);
                 }
                 let delay = retry_delay(Some(&resp), backoffs.get(attempt).copied().unwrap_or(1));
-                let snippet = resp.text().await.unwrap_or_default();
+                let snippet = read_bounded_error_text(resp).await;
                 let msg = extract_provider_message(&snippet);
                 last_err = format!("HTTP {code}: {msg}");
-                if is_hard_quota_refusal(code, &msg) {
-                    return Err(anyhow!("{label} quota/plan refusal ({last_err})"));
-                }
                 if attempt < backoffs.len() {
-                    tokio::time::sleep(delay).await;
+                    tokio::time::sleep(jittered(delay)).await;
                     continue;
                 }
                 return Err(anyhow!(
@@ -75,7 +77,7 @@ where
                 let kind = if e.is_timeout() { "timed out" } else if e.is_connect() { "connection failed" } else { "network error" };
                 last_err = format!("{kind}: {e}");
                 if attempt < backoffs.len() {
-                    tokio::time::sleep(Duration::from_secs(backoffs[attempt])).await;
+                    tokio::time::sleep(jittered(Duration::from_secs(backoffs[attempt]))).await;
                     continue;
                 }
                 return Err(anyhow!(
@@ -114,6 +116,19 @@ impl UiError {
     pub fn from_raw(raw: &str) -> Self {
         let lo = raw.to_ascii_lowercase();
         let clean = extract_provider_message(raw);
+        let has_code = |code: &str| {
+            let bytes = lo.as_bytes();
+            let mut start = 0;
+            while let Some(pos) = lo[start..].find(code) {
+                let abs = start + pos;
+                let end = abs + code.len();
+                let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+                let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+                if before_ok && after_ok { return true; }
+                start = abs + 1;
+            }
+            false
+        };
         if lo.contains("timed out") || lo.contains("timeout") {
             return Self {
                 badge: "TIMEOUT".into(),
@@ -130,7 +145,7 @@ impl UiError {
                 hint: "Check internet/proxy access, then resend your message.".into(),
             };
         }
-        if lo.contains("429") || lo.contains("rate-limit") || lo.contains("rate limit") || lo.contains("too many requests") {
+        if has_code("429") || lo.contains("rate-limit") || lo.contains("rate limit") || lo.contains("too many requests") {
             return Self {
                 badge: "RATE LIMIT".into(),
                 title: "Provider rate limit reached".into(),
@@ -138,7 +153,7 @@ impl UiError {
                 hint: "Wait a moment and retry, or switch models in 4 Settings → Models.".into(),
             };
         }
-        if lo.contains("401") || lo.contains("403") || lo.contains("api key") || lo.contains("openrouter_api_key") || lo.contains("opencode_api_key") || lo.contains("credential") || lo.contains("signed out") || lo.contains("oauth") {
+        if has_code("401") || has_code("403") || lo.contains("api key") || lo.contains("openrouter_api_key") || lo.contains("opencode_api_key") || lo.contains("credential") || lo.contains("signed out") || lo.contains("oauth") {
             return Self {
                 badge: "AUTH".into(),
                 title: "Provider credentials missing or rejected".into(),
@@ -146,7 +161,7 @@ impl UiError {
                 hint: "Run `mochi auth login` (or press / → Setup Wizard) to refresh your provider credentials.".into(),
             };
         }
-        if lo.contains("404") || lo.contains("unavailable for free") || lo.contains("model") && lo.contains("not found") {
+        if has_code("404") || lo.contains("unavailable for free") || (lo.contains("model") && lo.contains("not found")) {
             return Self {
                 badge: "MODEL".into(),
                 title: "Configured model is unavailable".into(),
@@ -154,7 +169,7 @@ impl UiError {
                 hint: "Pick an active model in 4 Settings → Models or press / → Setup Wizard.".into(),
             };
         }
-        if lo.contains("500") || lo.contains("502") || lo.contains("503") || lo.contains("504") {
+        if has_code("500") || has_code("502") || has_code("503") || has_code("504") {
             return Self {
                 badge: "UPSTREAM".into(),
                 title: "Provider temporarily unavailable".into(),

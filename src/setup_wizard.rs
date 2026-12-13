@@ -31,14 +31,14 @@ impl WizardStep {
 pub enum ProviderSubView { List, Configure, EditKey }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderAction { OAuthLogin, EditKey, ToggleEnabled, SignOut }
+pub enum ProviderAction { SetActive, OAuthLogin, EditKey, ToggleEnabled, SignOut }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WizardAction { None, StartBootstrap, Close, Launch, FetchCatalog, StartOAuthLogin }
 
 #[derive(Clone)]
 pub struct SetupWizardState {
-    pub active: bool, pub step: WizardStep, pub provider: String, pub provider_priority: Vec<String>, pub disabled_providers: Vec<String>,
+    pub active: bool, pub step: WizardStep, pub provider: String, pub editing_provider: String,
     pub opencode_key_mask: String, pub opencode_is_oauth: bool, pub openrouter_key_mask: String,
     pub provider_view: ProviderSubView, pub provider_cursor: usize, pub action_cursor: usize, pub clone_cursor: usize,
     pub search_view: ProviderSubView, pub search_cursor: usize, pub search_action_cursor: usize,
@@ -70,19 +70,13 @@ impl SetupWizardState {
         let readiness = check_readiness(&config_path, &data_dir, s);
         let mask_for = |p: &str| s.credential_for(p).map(|c| c.summary()).unwrap_or_else(|| "Not signed in".into());
         let opencode_is_oauth = s.credential_for("opencode").is_some_and(|c| c.is_oauth());
-        let prio = s.normalized_priority();
-        let provider = s.effective_primary_provider().to_string();
-        let provider_cursor = prio.iter().position(|p| p == &provider).unwrap_or(0);
-        let map_m = |m: &str| if s.provider == provider { m.to_string() } else { crate::provider_chain::map_model_for_provider(m, &provider) };
+        let provider = s.active_provider().to_string();
+        let provider_cursor = UserSettings::ALL_PROVIDERS.iter().position(|p| *p == provider).unwrap_or(0);
         let clone_cursor = [CloneTunePreset::Feather, CloneTunePreset::Balanced, CloneTunePreset::Fast, CloneTunePreset::Custom]
             .iter().position(|p| *p == s.clone_tune.preset).unwrap_or(0);
-        let enabled_provs: Vec<String> = {
-            let v: Vec<String> = prio.iter().filter(|p| !s.disabled_providers.iter().any(|d| d == *p)).cloned().collect();
-            if v.is_empty() { prio.clone() } else { v }
-        };
-        let init_catalog = builtin_model_catalog_for_providers(&enabled_provs);
+        let init_catalog = builtin_model_catalog_for_providers(std::slice::from_ref(&provider));
         Self {
-            active, step: WizardStep::ProviderKey, provider: provider.clone(), provider_priority: prio, disabled_providers: s.disabled_providers.clone(),
+            active, step: WizardStep::ProviderKey, provider: provider.clone(), editing_provider: provider.clone(),
             opencode_key_mask: mask_for("opencode"), opencode_is_oauth, openrouter_key_mask: mask_for("openrouter"),
             provider_view: ProviderSubView::List, provider_cursor, action_cursor: 0, clone_cursor,
             search_view: ProviderSubView::List, search_cursor: 0, search_action_cursor: 0,
@@ -92,8 +86,8 @@ impl SetupWizardState {
             exa_key_mask: s.resolve_exa_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into()),
             rustxng_enabled: s.rustxng_enabled,
             api_key_input: String::new(), oauth_prompt: None, pending_toasts: Vec::new(), config_path, data_dir,
-            companion_model: map_m(&s.companion_model), specifier_model: map_m(&s.specifier_model),
-            executor_model: map_m(&s.executor_model), decider_model: map_m(&s.decider_model), decider_kind: s.decider_kind, research_model: map_m(&s.research_model),
+            companion_model: s.companion_model.clone(), specifier_model: s.specifier_model.clone(),
+            executor_model: s.executor_model.clone(), decider_model: s.decider_model.clone(), decider_kind: s.decider_kind, research_model: s.research_model.clone(),
             clone_model: s.clone_model.clone(), clone_url: s.clone_url.clone(), clone_preset: s.clone_tune.preset,
             role_idx: 0, model_search: String::new(), model_cursor: 0, catalog: init_catalog, catalog_live: false,
             readiness, bootstrapping: false, bootstrap_log: Vec::new(), spinner_tick: 0, oauth_in_progress: false, oauth_cancel: None,
@@ -108,7 +102,7 @@ impl SetupWizardState {
         else if self.has_cred_for(p) { format!("Signed in via API key ({})", self.key_mask_for(p)) }
         else { "Not signed in".into() }
     }
-    pub fn is_provider_enabled(&self, p: &str) -> bool { !self.disabled_providers.iter().any(|d| d == p) }
+    pub fn is_active_provider(&self, p: &str) -> bool { self.provider == p }
     pub fn is_editing_key(&self) -> bool {
         (self.step == WizardStep::ProviderKey && self.provider_view == ProviderSubView::EditKey)
             || (self.step == WizardStep::Search && self.search_view == ProviderSubView::EditKey)
@@ -129,24 +123,21 @@ impl SetupWizardState {
         if parts.is_empty() { "None configured".into() } else { parts.join(" · ") }
     }
     pub fn is_filtering_models(&self) -> bool { self.step == WizardStep::Models }
-    pub fn provider_at(&self, idx: usize) -> Option<&str> { self.provider_priority.get(idx).map(String::as_str) }
+    pub fn provider_at(&self, idx: usize) -> Option<&'static str> { UserSettings::ALL_PROVIDERS.get(idx).copied() }
 
     pub fn provider_actions(&self) -> Vec<ProviderAction> {
         let mut out = Vec::new();
-        if self.provider == "opencode" && crate::auth::opencode_oauth_enabled() { out.push(ProviderAction::OAuthLogin); }
+        if self.editing_provider != self.provider { out.push(ProviderAction::SetActive); }
+        if self.editing_provider == "opencode" && crate::auth::opencode_oauth_enabled() { out.push(ProviderAction::OAuthLogin); }
         out.push(ProviderAction::EditKey);
-        out.push(ProviderAction::ToggleEnabled);
-        if self.has_cred_for(&self.provider) { out.push(ProviderAction::SignOut); }
+        if self.has_cred_for(&self.editing_provider) { out.push(ProviderAction::SignOut); }
         out
     }
 
     pub fn push_toast(&mut self, item: ToastItem) { self.pending_toasts.push(item); }
     pub fn drain_toasts(&mut self) -> Vec<ToastItem> { std::mem::take(&mut self.pending_toasts) }
 
-    pub fn catalog_providers(&self) -> Vec<String> {
-        let enabled: Vec<String> = self.provider_priority.iter().filter(|p| self.is_provider_enabled(p)).cloned().collect();
-        if enabled.is_empty() { self.provider_priority.clone() } else { enabled }
-    }
+    pub fn catalog_providers(&self) -> Vec<String> { vec![self.provider.clone()] }
 
     pub fn display_name_for_model(&self, id: &str) -> String {
         if let Some(m) = self.catalog.iter().find(|m| m.id == id) {
@@ -165,37 +156,22 @@ impl SetupWizardState {
     }
 
     pub fn open_provider_config(&mut self, prov: &str) {
-        self.select_provider(prov);
+        self.editing_provider = prov.into();
         self.provider_view = ProviderSubView::Configure;
         self.action_cursor = 0;
     }
 
-    pub fn move_selected_provider(&mut self, delta: isize) {
-        let len = self.provider_priority.len();
-        if len < 2 || self.provider_cursor >= len { return; }
-        let target = (self.provider_cursor as isize + delta).clamp(0, (len - 1) as isize) as usize;
-        if target == self.provider_cursor { return; }
-        self.provider_priority.swap(self.provider_cursor, target);
-        self.provider_cursor = target;
-        let moved = self.provider_priority[target].clone();
-        self.select_provider(&self.provider_priority[0].clone());
+    pub fn activate_editing_provider(&mut self) {
+        let p = self.editing_provider.clone();
+        self.select_provider(&p);
         let _ = self.persist_settings();
-        self.push_toast(ToastItem::info(format!("{} moved to #{}", UserSettings::provider_label_for(&moved), target + 1)));
-    }
-
-    pub fn toggle_selected_provider_enabled(&mut self) {
-        let p = self.provider.clone();
-        if self.is_provider_enabled(&p) { self.disabled_providers.push(p.clone()); } else { self.disabled_providers.retain(|d| d != &p); }
-        let _ = self.persist_settings();
-        let state = if self.is_provider_enabled(&p) { "enabled" } else { "disabled" };
-        self.push_toast(ToastItem::info(format!("{} {state}", UserSettings::provider_label_for(&p))));
+        self.push_toast(ToastItem::success(format!("Active provider switched to {}", UserSettings::provider_label_for(&p))));
     }
 
     pub fn unset_selected_credential(&mut self) {
         let mut s = UserSettings::load_from(&self.config_path).unwrap_or_default();
-        let p = self.provider.clone();
+        let p = self.editing_provider.clone();
         s.clear_credential_for(&p);
-        if !s.has_credential_for(&p) { self.disabled_providers.push(p.clone()); self.disabled_providers.sort(); self.disabled_providers.dedup(); }
         let _ = self.finish_persist(s);
         self.push_toast(ToastItem::info(format!("Removed {} credential", UserSettings::provider_label_for(&p))));
     }
@@ -224,7 +200,9 @@ impl SetupWizardState {
                 if self.search_cursor == 0 { s.tinyfish_api_key = Some(typed); s.tinyfish_enabled = true; self.tinyfish_enabled = true; }
                 else if self.search_cursor == 1 { s.exa_api_key = Some(typed); s.exa_enabled = true; self.exa_enabled = true; }
             } else {
-                let prov = self.provider.clone(); s.set_api_key_for(&prov, typed); s.set_provider_enabled(&prov, true); self.disabled_providers.retain(|d| d != &prov);
+                let prov = self.editing_provider.clone();
+                s.set_api_key_for(&prov, typed);
+                if !self.has_cred_for(&self.provider) { self.select_provider(&prov); }
             }
             self.api_key_input.clear();
         }
@@ -240,7 +218,7 @@ impl SetupWizardState {
     }
 
     fn finish_persist(&mut self, mut s: UserSettings) -> Result<UserSettings> {
-        s.provider = self.provider.clone(); s.provider_priority = self.provider_priority.clone(); s.disabled_providers = self.disabled_providers.clone();
+        s.provider = self.provider.clone();
         s.companion_model = self.companion_model.clone(); s.specifier_model = self.specifier_model.clone();
         s.executor_model = self.executor_model.clone(); s.decider_model = self.decider_model.clone();
         s.decider_kind = self.decider_kind; s.research_model = self.research_model.clone(); s.clone_tune.apply_preset(self.clone_preset);
@@ -264,7 +242,7 @@ impl SetupWizardState {
             Ok(tokens) => {
                 let mut s = UserSettings::load_from(&self.config_path).unwrap_or_default();
                 s.auth.set_oauth("opencode", &tokens); s.clear_legacy_key_for("opencode");
-                self.disabled_providers.retain(|d| d != "opencode");
+                if !self.has_cred_for(&self.provider) { self.select_provider("opencode"); }
                 let saved = self.finish_persist(s)?;
                 let label = saved.credential_for("opencode").map(|c| c.summary()).unwrap_or_else(|| "OAuth".into());
                 self.push_toast(ToastItem::success(format!("Signed in to OpenCode ({label})")));
@@ -338,16 +316,14 @@ pub fn handle_wizard_key_mod(w: &mut SetupWizardState, chat_history: &mut Vec<St
     }
 }
 
-fn handle_provider_step(w: &mut SetupWizardState, code: KeyCode, mods: Modifiers) -> WizardAction {
+fn handle_provider_step(w: &mut SetupWizardState, code: KeyCode, _mods: Modifiers) -> WizardAction {
     match w.provider_view {
         ProviderSubView::List => match code {
-            KeyCode::Up if mods.contains(Modifiers::SHIFT) => { w.move_selected_provider(-1); WizardAction::FetchCatalog }
-            KeyCode::Down if mods.contains(Modifiers::SHIFT) => { w.move_selected_provider(1); WizardAction::FetchCatalog }
             KeyCode::Up => { w.provider_cursor = w.provider_cursor.saturating_sub(1); WizardAction::None }
-            KeyCode::Down => { w.provider_cursor = (w.provider_cursor + 1).min(w.provider_priority.len().saturating_sub(1)); WizardAction::None }
+            KeyCode::Down => { w.provider_cursor = (w.provider_cursor + 1).min(UserSettings::ALL_PROVIDERS.len().saturating_sub(1)); WizardAction::None }
             KeyCode::Right => { let _ = w.persist_settings(); w.step = WizardStep::Models; WizardAction::FetchCatalog }
             KeyCode::Enter => {
-                if let Some(p) = w.provider_at(w.provider_cursor).map(str::to_string) { w.open_provider_config(&p); WizardAction::FetchCatalog }
+                if let Some(p) = w.provider_at(w.provider_cursor) { w.open_provider_config(p); WizardAction::None }
                 else { WizardAction::None }
             }
             _ => WizardAction::None,
@@ -358,11 +334,11 @@ fn handle_provider_step(w: &mut SetupWizardState, code: KeyCode, mods: Modifiers
                 KeyCode::Up => { w.action_cursor = w.action_cursor.saturating_sub(1); WizardAction::None }
                 KeyCode::Down => { w.action_cursor = (w.action_cursor + 1).min(actions.len().saturating_sub(1)); WizardAction::None }
                 KeyCode::Enter => match actions.get(w.action_cursor).copied() {
+                    Some(ProviderAction::SetActive) => { w.activate_editing_provider(); w.action_cursor = 0; WizardAction::FetchCatalog }
                     Some(ProviderAction::OAuthLogin) => { w.begin_oauth_login(); WizardAction::StartOAuthLogin }
                     Some(ProviderAction::EditKey) => { w.provider_view = ProviderSubView::EditKey; w.api_key_input.clear(); WizardAction::None }
-                    Some(ProviderAction::ToggleEnabled) => { w.toggle_selected_provider_enabled(); WizardAction::FetchCatalog }
                     Some(ProviderAction::SignOut) => { w.unset_selected_credential(); w.action_cursor = 0; WizardAction::None }
-                    None => WizardAction::None,
+                    Some(ProviderAction::ToggleEnabled) | None => WizardAction::None,
                 },
                 _ => WizardAction::None,
             }
@@ -435,9 +411,10 @@ fn handle_key_edit(w: &mut SetupWizardState, chat_history: &mut Vec<String>, cod
                         w.push_toast(ToastItem::success(format!("Saved {lbl} API key")));
                         w.search_view = ProviderSubView::List;
                     } else {
-                        if let Some(cred) = s.credential_for(&w.provider) {
-                            chat_history.push(format!("Saved {} credential ({}) 0600.", UserSettings::provider_label_for(&w.provider), cred.summary()));
-                            w.push_toast(ToastItem::success(format!("Saved {} API key", UserSettings::provider_label_for(&w.provider))));
+                        let prov = w.editing_provider.clone();
+                        if let Some(cred) = s.credential_for(&prov) {
+                            chat_history.push(format!("Saved {} credential ({}) 0600.", UserSettings::provider_label_for(&prov), cred.summary()));
+                            w.push_toast(ToastItem::success(format!("Saved {} API key", UserSettings::provider_label_for(&prov))));
                         }
                         w.provider_view = ProviderSubView::List;
                     }

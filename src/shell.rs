@@ -1,6 +1,5 @@
 use crate::sandbox::{
-    PermissionApprover, PermissionDecision, PermissionRequest, SandboxPolicy,
-    detect_outside_paths, run_caged_command,
+    PermissionApprover, PermissionDecision, PermissionRequest, SandboxPolicy, run_caged_command,
 };
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -76,19 +75,23 @@ pub async fn run_bash_sandboxed_ms(
     let clamped_ms = timeout_ms.clamp(50, max_timeout_sec.max(1).saturating_mul(1000));
     let started = Instant::now();
     let mut extra_once = Vec::new();
-    if policy.enabled {
-        let outside = detect_outside_paths(command, workspace.as_ref(), policy);
-        if let Err(msg) = resolve_outside_access(policy, approver, command, outside, "pre-flight path outside sandbox", &mut extra_once).await {
-            return Ok(BashToolResult { command: command.into(), timeout_ms: clamped_ms, exit_code: Some(126), timed_out: false, stdout: String::new(), stderr: msg, elapsed_ms: started.elapsed().as_millis() });
+    let mut out = run_caged_command(workspace.as_ref(), command, clamped_ms, policy, &extra_once).await?;
+    let mut denied_banner: Option<String> = None;
+    if policy.enabled && !out.timed_out && out.exit_code != Some(0) && !out.denied_paths.is_empty() {
+        match resolve_outside_access(policy, approver, command, out.denied_paths.clone(), "OS kernel sandbox denied outside path", &mut extra_once).await {
+            Ok(()) => {
+                out = run_caged_command(workspace.as_ref(), command, clamped_ms, policy, &extra_once).await?;
+            }
+            Err(msg) => {
+                denied_banner = Some(msg);
+            }
         }
     }
-    let mut out = run_caged_command(workspace.as_ref(), command, clamped_ms, policy, &extra_once).await?;
-    if policy.enabled && !out.timed_out && out.exit_code != Some(0) && !out.denied_paths.is_empty() && approver.is_some()
-        && resolve_outside_access(policy, approver, command, out.denied_paths.clone(), "OS kernel sandbox denied outside path", &mut extra_once).await.is_ok()
-    {
-        out = run_caged_command(workspace.as_ref(), command, clamped_ms, policy, &extra_once).await?;
-    }
     let mut stderr = truncate_head_tail(&String::from_utf8_lossy(&out.stderr_bytes), BASH_HEAD_BYTES, BASH_TAIL_BYTES);
+    if let Some(msg) = denied_banner {
+        if !stderr.is_empty() { stderr.push('\n'); }
+        stderr.push_str(&msg);
+    }
     if !out.timed_out && out.exit_code != Some(0) && !out.violation_notes.is_empty() {
         stderr.push_str(&format!("\n[procage sandbox denials: {}]", out.violation_notes.join("; ")));
     }

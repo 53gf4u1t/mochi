@@ -7,7 +7,7 @@ use crate::{
     tui_dock::MAX_Q_OPTS,
     tui_modals::{handle_wizard_key_mod, palette_entries},
     tui_sessions::handle_sessions_key,
-    tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, CompanionPhase, PipelinePhase, UiCommand},
+    tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, CompanionPhase, PipelinePhase, RetryableAction, UiCommand},
     tui_toast::ToastItem,
 };
 use opentui::input::{KeyCode, Modifiers};
@@ -37,17 +37,21 @@ impl AppState {
             return None;
         }
         if self.wizard.active {
+            let prev_prov = self.settings.provider.clone();
             let act = handle_wizard_key_mod(&mut self.wizard, &mut self.chat_history, code, modifiers);
+            let mut switched = false;
             if matches!(act, WizardAction::Close | WizardAction::Launch) && let Ok(s) = UserSettings::load_from(&self.config_path) {
+                switched = s.provider != prev_prov;
                 self.settings = s;
                 if self.settings.has_enabled_credential() {
-                    self.chat_history.retain(|l| !l.starts_with("No enabled provider credentials"));
+                    self.chat_history.retain(|l| !l.starts_with("No active provider credentials") && !l.starts_with("No enabled provider credentials"));
                 }
             }
             return match act {
                 WizardAction::StartBootstrap => Some(UiCommand::RunSetupBootstrap),
                 WizardAction::StartOAuthLogin => Some(UiCommand::RunOAuthLogin { cancel: self.wizard.oauth_cancel.clone().unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))) }),
                 WizardAction::FetchCatalog => Some(UiCommand::FetchCatalog(self.wizard.catalog_providers())),
+                _ if switched => Some(UiCommand::ProviderSwitched),
                 _ => None,
             };
         }
@@ -56,6 +60,7 @@ impl AppState {
         if self.sessions.open { return handle_sessions_key(&mut self.sessions, code, self.project_id.as_deref()); }
         // Inline Permission Card works from ANY view (Chat, Probes, Clone, Settings)
         if self.pending_permission.is_some() { return self.handle_permission_key(code); }
+        if self.pending_provider_error.is_some() { return self.handle_provider_error_key(code); }
         if self.active_error.is_some() && code == KeyCode::Escape { self.active_error = None; self.status_whisper = "Ready.".into(); return None; }
         if self.view == ActiveView::Chat && self.pending_escalation.is_some() && !self.esc_deferred {
             return self.handle_escalation_key(code);
@@ -68,6 +73,7 @@ impl AppState {
                 ChatFocus::Composer => self.handle_composer_key(code),
                 ChatFocus::EscalationVerdict | ChatFocus::EscalationNote => self.handle_escalation_key(code),
                 ChatFocus::Permission => self.handle_permission_key(code),
+                ChatFocus::ProviderError => self.handle_provider_error_key(code),
                 ChatFocus::Nav => None,
             };
         }
@@ -77,6 +83,71 @@ impl AppState {
 
     pub fn has_blocking_modal(&self) -> bool {
         self.wizard.active || self.help_open || self.palette_open || self.sessions.open
+    }
+
+    pub fn resolve_provider_error(&mut self, choice: usize) -> Option<UiCommand> {
+        let err = self.pending_provider_error.take()?;
+        self.error_cursor = 0;
+        self.chat_focus = ChatFocus::Composer;
+        match choice {
+            0 => {
+                if let Some(alt) = self.settings.other_configured_provider() {
+                    self.switch_active_provider_to(alt);
+                    self.dispatch_retry_action(err.retry_action).or(Some(UiCommand::ProviderSwitched))
+                } else {
+                    self.wizard.step = WizardStep::ProviderKey;
+                    self.wizard.provider_view = ProviderSubView::List;
+                    self.wizard.active = true;
+                    None
+                }
+            }
+            1 => self.dispatch_retry_action(err.retry_action),
+            _ => {
+                self.status_whisper = "Stopped after provider error.".into();
+                None
+            }
+        }
+    }
+
+    fn dispatch_retry_action(&mut self, action: Option<RetryableAction>) -> Option<UiCommand> {
+        match action? {
+            RetryableAction::SendUserMessage(text) => {
+                self.companion_phase = CompanionPhase::Acknowledging;
+                Some(UiCommand::SendUserMessage { text })
+            }
+            RetryableAction::AnswerPendingQuestion { question, answer } => {
+                self.companion_phase = CompanionPhase::DraftingQuestion;
+                Some(UiCommand::AnswerPendingQuestion { question, answer })
+            }
+            RetryableAction::SpecifierTurn { turn_summary } => {
+                self.pipeline_phase = PipelinePhase::PlanningProbes;
+                Some(UiCommand::RetrySpecifierTurn { turn_summary })
+            }
+        }
+    }
+
+    fn handle_provider_error_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => { self.error_cursor = self.error_cursor.saturating_sub(1); None }
+            KeyCode::Down | KeyCode::Char('j') => { self.error_cursor = (self.error_cursor + 1).min(2); None }
+            KeyCode::Char('1') | KeyCode::Char('s') => self.resolve_provider_error(0),
+            KeyCode::Char('2') | KeyCode::Char('r') => self.resolve_provider_error(1),
+            KeyCode::Char('3') | KeyCode::Escape => self.resolve_provider_error(2),
+            KeyCode::Enter => self.resolve_provider_error(self.error_cursor),
+            _ => None,
+        }
+    }
+
+    pub fn switch_active_provider_to(&mut self, target: &str) {
+        let mut s = UserSettings::load_from(&self.config_path).unwrap_or_else(|_| self.settings.clone());
+        s.switch_provider(target);
+        if s.save_to(&self.config_path).is_ok() {
+            self.settings = s.clone();
+            self.wizard = crate::setup_wizard::SetupWizardState::from_settings(&s, self.config_path.clone(), self.data_dir.clone(), self.wizard.active);
+            let lbl = UserSettings::provider_label_for(target);
+            self.status_whisper = format!("Switched active provider to {lbl}.");
+            self.push_toast(ToastItem::success(format!("Switched active provider to {lbl}")));
+        }
     }
 
     pub fn decide_permission(&mut self, dec: PermissionDecision) -> UiCommand {
@@ -428,7 +499,15 @@ impl AppState {
             KeyCode::Char('3') => self.view = ActiveView::Clone,
             KeyCode::Char('4') => self.view = ActiveView::Settings,
             KeyCode::Char('/') => { self.palette_open = true; self.palette_query.clear(); self.palette_cursor = 0; }
+            KeyCode::Char('s') if self.view == ActiveView::Settings && self.settings_section == 0 => {
+                let target = self.settings.other_provider();
+                self.switch_active_provider_to(target);
+                return Some(UiCommand::ProviderSwitched);
+            }
             KeyCode::Char('s') => self.sessions.open_and_refresh(&self.data_dir, self.project_id.as_deref(), self.conv_id.as_deref()),
+            KeyCode::Char('e') if self.view == ActiveView::Settings && self.settings_section == 0 => {
+                self.wizard.step = WizardStep::ProviderKey; self.wizard.provider_view = ProviderSubView::List; self.wizard.active = true;
+            }
             KeyCode::Char('?') => self.help_open = true,
             KeyCode::Char('q') => self.quit_armed = true,
             KeyCode::Char('e') if self.pending_escalation.is_some() => {

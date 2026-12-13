@@ -65,10 +65,7 @@ impl McpSchemaCache {
         fs::read_to_string(Self::path_in(data_dir)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
     pub fn save(&self, data_dir: &Path) -> Result<()> {
-        let path = Self::path_in(data_dir);
-        if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
-        fs::write(&path, serde_json::to_string_pretty(self)?)?;
-        Ok(())
+        crate::fs_util::atomic_write(Self::path_in(data_dir), serde_json::to_string_pretty(self)?)
     }
 }
 
@@ -77,9 +74,7 @@ pub fn load_mcp_file(path: &Path) -> McpConfigFile {
 }
 
 pub fn save_mcp_file(path: &Path, cfg: &McpConfigFile) -> Result<()> {
-    if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
-    fs::write(path, serde_json::to_string_pretty(cfg)?)?;
-    Ok(())
+    crate::fs_util::atomic_write(path, serde_json::to_string_pretty(cfg)?)
 }
 
 pub fn discover_mcp_servers(
@@ -117,12 +112,11 @@ pub fn expand_env(raw: &str) -> String {
     out
 }
 
+/// Fail-closed read-only check for `FactAgent`: an MCP tool is considered read-only ONLY when
+/// explicitly annotated `readOnlyHint: true` (and not `destructiveHint: true`). Unannotated tools
+/// default to potentially mutating so tools like `bash`, `sql`, or `send_email` cannot bypass the guard.
 pub fn is_tool_read_only(t: &CachedMcpTool) -> bool {
-    if let Some(ro) = t.read_only_hint { return ro; }
-    if t.destructive_hint == Some(true) { return false; }
-    let s = format!("{} {}", t.name, t.description).to_ascii_lowercase();
-    let write_kw = ["write", "create", "delete", "remove", "update", "edit", "set_", "put_", "post_", "insert", "drop", "exec", "run_", "mutate", "apply", "commit", "push"];
-    !write_kw.iter().any(|k| s.contains(k))
+    t.read_only_hint == Some(true) && t.destructive_hint != Some(true)
 }
 
 pub fn mcp_route_subject(name: &str, cached: Option<&CachedMcpServer>) -> RouteSubject {

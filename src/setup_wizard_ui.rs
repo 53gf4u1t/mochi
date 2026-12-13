@@ -179,25 +179,25 @@ impl WizardPanel {
                 let pad_y = u32::from(th >= 24);
                 self.options_box.gap(u32::from(pad_y == 0 && th >= 20));
                 let show_desc = th >= 20;
-                self.card_title.set_text("Providers & Fallback Order".fg(t.text).bold());
-                self.card_sub.set_text("Select a provider to sign in or configure, or reorder fallback priority.".fg(t.subtext0));
-                for (i, prov) in w.provider_priority.iter().enumerate() {
-                    let role = if i == 0 { "Primary" } else { "Fallback" };
-                    let (enabled, has_cred) = (w.is_provider_enabled(prov), w.has_cred_for(prov));
-                    let (status, col) = if has_cred && enabled { (format!("{role} · ● Enabled"), t.green) }
-                        else if has_cred { (format!("{role} · ○ Disabled"), t.overlay0) }
-                        else { (format!("{role} · ○ Not signed in"), t.yellow) };
+                self.card_title.set_text("Provider".fg(t.text).bold());
+                self.card_sub.set_text("Only one provider is active at a time. Select a provider to sign in or switch.".fg(t.subtext0));
+                for (i, prov) in UserSettings::ALL_PROVIDERS.iter().enumerate() {
+                    let (active, has_cred) = (w.is_active_provider(prov), w.has_cred_for(prov));
+                    let (status, col) = if active && has_cred { ("● Active", t.green) }
+                        else if active { ("● Active · Not signed in", t.yellow) }
+                        else if has_cred { ("○ Standby", t.blue) }
+                        else { ("○ Not signed in", t.overlay0) };
                     let desc = if has_cred { w.auth_summary_for(prov) } else { "Not signed in — select to sign in or add an API key".into() };
                     self.option_rows[i].set(t, w.provider_cursor == i, pad_x, pad_y, show_desc, false,
                         format!("{}. {}", i + 1, UserSettings::provider_label_for(prov)), status, col, desc);
                 }
             }
             ProviderSubView::Configure => {
-                let lbl = UserSettings::provider_label_for(&w.provider);
-                let enabled = w.is_provider_enabled(&w.provider);
+                let prov = w.editing_provider.as_str();
+                let lbl = UserSettings::provider_label_for(prov);
+                let active = w.is_active_provider(prov);
                 let actions = w.provider_actions();
                 let dense_five = actions.len() >= 5;
-                // Keep full pad_y(1) inside every option card (tighten outer chrome slightly only if 5 items on short terminals).
                 let pad_y = u32::from(th >= 36 || (th >= 30 && !dense_five));
                 if pad_y > 0 && dense_five && th < 43 {
                     self.root.padding_y(0);
@@ -207,29 +207,30 @@ impl WizardPanel {
                 }
                 self.options_box.gap(u32::from(pad_y == 0 && th >= 20));
                 let show_desc = th >= 26 || (th >= 22 && !dense_five);
-                let (has_cred, is_oauth, mask) = (w.has_cred_for(&w.provider), w.is_oauth_for(&w.provider), w.key_mask_for(&w.provider));
-                self.card_title.set_text(format!("Providers › {lbl}").fg(t.text).bold());
-                let auth_dot = if has_cred { format!("● {}", w.auth_summary_for(&w.provider)) } else { "○ Not signed in".into() };
-                self.card_sub.set_text(format!("{auth_dot}  ·  {}", if enabled { "Enabled" } else { "Disabled" }).fg(t.subtext0));
+                let (has_cred, is_oauth, mask) = (w.has_cred_for(prov), w.is_oauth_for(prov), w.key_mask_for(prov));
+                self.card_title.set_text(format!("Provider › {lbl}").fg(t.text).bold());
+                let auth_dot = if has_cred { format!("● {}", w.auth_summary_for(prov)) } else { "○ Not signed in".into() };
+                self.card_sub.set_text(format!("{auth_dot}  ·  {}", if active { "Active provider" } else { "Standby" }).fg(t.subtext0));
                 let spin = SPINNER[w.spinner_tick % SPINNER.len()];
                 let oauth_prompt = w.oauth_prompt.as_deref().unwrap_or("Approve sign-in in your browser");
                 let oauth_acct = mask.strip_prefix("OAuth (").and_then(|s| s.strip_suffix(')')).unwrap_or(mask);
                 for (i, act) in actions.into_iter().enumerate().take(MAX_CARDS) {
                     let (title, badge, col, desc): (String, &str, Color, String) = match act {
+                        ProviderAction::SetActive => (format!("Switch active provider to {lbl}"), "Switch", t.accent, format!("Use {lbl} for all requests (no auto-fallback)")),
                         ProviderAction::OAuthLogin if w.oauth_in_progress => (format!("{spin} Waiting for browser approval…"), "Waiting", t.yellow, oauth_prompt.into()),
                         ProviderAction::OAuthLogin if is_oauth => ("Sign in with browser (OAuth)".into(), "● Signed in", t.green, format!("Account: {oauth_acct} · select to switch")),
                         ProviderAction::OAuthLogin if has_cred => ("Sign in with browser (OAuth)".into(), "Not signed in", t.overlay0, "Switch from API key to browser sign-in".into()),
                         ProviderAction::OAuthLogin => ("Sign in with browser (OAuth)".into(), "Recommended", t.accent, "Authenticate via OpenCode Console (saved 0600)".into()),
-                        ProviderAction::EditKey if has_cred && !is_oauth => ("Set or update API key".into(), "● Active", t.green, format!("Current key: {mask} (stored 0600)")),
+                        ProviderAction::EditKey if has_cred && !is_oauth => ("Set or update API key".into(), "● Saved", t.green, format!("Current key: {mask} (stored 0600)")),
                         ProviderAction::EditKey => ("Set or update API key".into(), "Not set", t.overlay0, "Paste your API key directly (stored 0600)".into()),
-                        ProviderAction::ToggleEnabled => (if enabled { "Disable provider".into() } else { "Enable provider".into() }, if enabled { "● ON" } else { "○ OFF" }, if enabled { t.green } else { t.yellow }, "Include or exclude this provider from the fallback chain".into()),
                         ProviderAction::SignOut => (if is_oauth { "Sign out (OAuth)".into() } else { "Remove API key".into() }, "", t.red, "Delete saved credential from local auth store".into()),
+                        ProviderAction::ToggleEnabled => continue,
                     };
                     self.option_rows[i].set(t, w.action_cursor == i, pad_x, pad_y, show_desc, false, title, badge, col, desc);
                 }
             }
             ProviderSubView::EditKey => {
-                let lbl = UserSettings::provider_label_for(&w.provider);
+                let lbl = UserSettings::provider_label_for(&w.editing_provider);
                 self.card_title.set_text(format!("{lbl} › API Key").fg(t.text).bold());
                 self.card_sub.set_text("Paste or type your API key below. Saved locally to 0600 auth.json.".fg(t.subtext0));
                 if self.key_input.value() != w.api_key_input { self.key_input.set_value(&w.api_key_input); }
@@ -386,12 +387,15 @@ impl WizardPanel {
         let (lbl, col) = if w.readiness.is_complete() { ("Ready to Launch Mochi", t.green) } else { ("Setup Saved — Ready to Launch", t.accent) };
         self.card_title.set_text(lbl.fg(col).bold());
         self.card_sub.set_text("Review your active configuration below.".fg(t.subtext0));
-        let chain = w.provider_priority.iter().map(|p| {
-            let st = if w.is_provider_enabled(p) && w.has_cred_for(p) { "ON" } else { "OFF" };
-            format!("{} ({st})", UserSettings::provider_label_for(p))
-        }).collect::<Vec<_>>().join("  →  ");
+        let active_lbl = UserSettings::provider_label_for(&w.provider);
+        let other = if w.provider == "opencode" { "openrouter" } else { "opencode" };
+        let prov_summary = if w.has_cred_for(other) {
+            format!("{active_lbl} (Active)  ·  {} (Standby)", UserSettings::provider_label_for(other))
+        } else {
+            format!("{active_lbl} (Active)")
+        };
         self.summary_text.set_text(vec![
-            "  Providers     ".fg(t.subtext0), format!("{chain}\n").fg(t.green).bold(),
+            "  Provider      ".fg(t.subtext0), format!("{prov_summary}\n").fg(t.green).bold(),
             "  Companion  ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.companion_model)).fg(t.text),
             "  Specifier     ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.specifier_model)).fg(t.text),
             "  Executor      ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.executor_model)).fg(t.text),
@@ -407,7 +411,7 @@ impl WizardPanel {
             WizardStep::ProviderKey if w.is_editing_key() => &[("enter", "save"), ("esc", "back")],
             WizardStep::ProviderKey if w.oauth_in_progress => &[("esc", "cancel sign-in")],
             WizardStep::ProviderKey if w.provider_view == ProviderSubView::Configure => &[("↑/↓", "move"), ("enter", "select"), ("esc", "back")],
-            WizardStep::ProviderKey => &[("↑/↓", "move"), ("shift+↑/↓", "reorder"), ("enter", "select"), ("→", "next"), ("esc", "close")],
+            WizardStep::ProviderKey => &[("↑/↓", "move"), ("enter", "configure / switch"), ("→", "next"), ("esc", "close")],
             WizardStep::Models if !w.model_search.is_empty() => &[("type", "filter"), ("↑/↓", "select"), ("tab", "role"), ("enter", "assign"), ("esc", "clear")],
             WizardStep::Models => &[("type", "filter"), ("↑/↓", "select"), ("tab", "role"), ("enter", "assign"), ("←/→", "step"), ("esc", "close")],
             WizardStep::Search if w.is_editing_key() => &[("enter", "save"), ("esc", "back")],

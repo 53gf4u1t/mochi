@@ -256,7 +256,6 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
                 }))?;
                 settings.auth.set_oauth("opencode", &tokens);
                 settings.clear_legacy_key_for("opencode");
-                settings.set_provider_enabled("opencode", true);
                 did_oauth = true;
             }
         }
@@ -265,7 +264,7 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
             io::stdout().flush()?;
             let key = read_secret_line()?;
             println!();
-            if !key.trim().is_empty() { settings.set_api_key(key.trim().to_string()); let prov = settings.provider.clone(); if settings.has_credential_for(&prov) { settings.set_provider_enabled(&prov, true); } }
+            if !key.trim().is_empty() { settings.set_api_key(key.trim().to_string()); }
         }
     }
     settings.save_to(cfg_path)?;

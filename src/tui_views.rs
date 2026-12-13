@@ -1,5 +1,4 @@
 use crate::banner::ASCII_LINES;
-use crate::config::UserSettings;
 use crate::ledger::RequirementStatus;
 use crate::theme::Theme;
 use crate::tui_dock::{ChatDock, PermissionCard};
@@ -255,7 +254,7 @@ impl MochiUi {
         if self.ans_input.text() != s.input { self.ans_input.set_text(&s.input); }
 
         // Integrated model + provider + live status bar inside Bottom Composer
-        let prov_lbl = UserSettings::provider_label_for(s.settings.effective_primary_provider());
+        let prov_lbl = s.settings.provider_label();
         let model_name = s.wizard.display_name_for_model(&s.settings.companion_model);
         let (clean_model, effective_prov) = if let Some((base, rest)) = model_name.rsplit_once(" (")
             && let Some(tag) = rest.strip_suffix(')')

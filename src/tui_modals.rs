@@ -44,8 +44,8 @@ pub fn palette_entries(query: &str) -> Vec<PaletteEntry> {
 
 pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings) -> Vec<String> {
     let mut lines = Vec::new();
-    if settings.credential_for(settings.effective_primary_provider()).is_none() {
-        lines.push("No enabled provider credentials — press Ctrl+P (or type /setup) to open Setup Wizard.".into());
+    if settings.active_credential().is_none() {
+        lines.push("No active provider credentials — press Ctrl+P (or type /setup) to open Setup Wizard.".into());
     }
     let items = load_history_file(&config.companion_transcript_path());
     for (i, item) in items.iter().enumerate() {

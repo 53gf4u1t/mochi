@@ -18,7 +18,11 @@ pub fn cache_dir() -> PathBuf {
 }
 
 pub fn catalog_cache_path_for(endpoint: &str) -> PathBuf {
-    let name = if endpoint.contains("opencode.ai") { "opencode_models.json" } else { "openrouter_models.json" };
+    let is_oc = url::Url::parse(endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("opencode.ai") || h.to_ascii_lowercase().ends_with(".opencode.ai")))
+        .unwrap_or(false);
+    let name = if is_oc { "opencode_models.json" } else { "openrouter_models.json" };
     cache_dir().join(name)
 }
 

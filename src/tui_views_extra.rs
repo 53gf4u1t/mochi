@@ -180,23 +180,22 @@ impl SettingsView {
         match s.settings_section {
             0 => {
                 let mut sp: Vec<Span<'static>> = vec![
-                    "Providers & Fallback Order\n".fg(t.text).bold(),
-                    "Active provider chain tried in order when sending requests.\n\n".fg(t.subtext0),
+                    "Provider\n".fg(t.text).bold(),
+                    "Only one provider is active at a time (no auto-fallback).\n\n".fg(t.subtext0),
                 ];
-                for (i, p) in s.settings.normalized_priority().iter().enumerate() {
-                    let on = s.settings.is_provider_enabled(p);
-                    let role = if i == 0 { "Primary " } else { "Fallback" };
+                for p in UserSettings::ALL_PROVIDERS {
+                    let active = s.settings.is_active_provider(p);
                     let (cred_str, cred_col) = match s.settings.credential_for(p) {
                         Some(c) if c.is_oauth() => (format!("Signed in via {}", c.summary()), t.subtext0),
                         Some(c) => (format!("API key ({})", c.summary()), t.subtext0),
                         None => ("Not signed in".into(), t.yellow),
                     };
-                    sp.push(format!("  {}. {:<12}", i + 1, UserSettings::provider_label_for(p)).fg(t.text).bold());
-                    sp.push(format!("{role}   ").fg(t.overlay0));
-                    sp.push((if on { "● Enabled  " } else { "○ Disabled " }).fg(if on { t.green } else { t.overlay0 }));
+                    sp.push(format!("  {:<12}", UserSettings::provider_label_for(p)).fg(t.text).bold());
+                    sp.push((if active { "● Active   " } else { "○ Standby  " }).fg(if active { t.green } else { t.overlay0 }));
                     sp.push(format!("  {cred_str}\n").fg(cred_col));
                 }
-                sp.push(format!("\n  Config  {}\n  Auth    {}", s.config_path.display(), UserSettings::auth_file_path_for(&s.config_path).display()).fg(t.overlay0));
+                sp.push("\n  Press s to switch active provider · e to open Setup Wizard\n".fg(t.accent));
+                sp.push(format!("  Config  {}\n  Auth    {}", s.config_path.display(), UserSettings::auth_file_path_for(&s.config_path).display()).fg(t.overlay0));
                 self.detail_text.set_text(sp);
             }
             1 => {

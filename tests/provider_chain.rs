@@ -41,34 +41,30 @@ impl LlmClient for FailingClient {
 }
 
 #[test]
-fn default_priority_prefers_opencode_and_respects_enable_disable() {
+fn single_active_provider_switches_cleanly_without_auto_fallback() {
     let mut s = UserSettings {
+        provider: "opencode".into(),
         opencode_api_key: Some("oc-key-1234567890".into()),
         openrouter_api_key: Some("sk-or-v1-1234567890".into()),
-        disabled_providers: vec![],
         ..UserSettings::default()
     };
-    assert_eq!(s.normalized_priority(), vec!["opencode", "openrouter"]);
-    let active: Vec<String> = s.active_providers().into_iter().map(|(p, _)| p).collect();
-    assert_eq!(active, vec!["opencode", "openrouter"]);
-    assert_eq!(s.effective_primary_provider(), "opencode");
+    assert_eq!(s.active_provider(), "opencode");
+    assert!(s.is_active_provider("opencode"));
+    assert!(!s.is_active_provider("openrouter"));
+    assert_eq!(s.other_configured_provider(), Some("openrouter"));
     assert_eq!(s.responses_endpoint(), DEFAULT_OPENCODE_URL);
     assert_eq!(s.decisions_endpoint(), DEFAULT_OPENCODE_DECISIONS_URL);
-    assert!(format_provider_chain(&s).contains("1. opencode [ON"));
+    assert!(format_provider_chain(&s).contains("OpenCode [Active"));
+    assert!(format_provider_chain(&s).contains("OpenRouter [Standby"));
 
-    // Disabling opencode leaves openrouter active
-    s.set_provider_enabled("opencode", false);
-    assert_eq!(s.active_providers().into_iter().map(|(p, _)| p).collect::<Vec<_>>(), vec!["openrouter"]);
-    assert_eq!(s.effective_primary_provider(), "openrouter");
+    // Switching active provider swaps models & endpoints cleanly
+    s.switch_provider("openrouter");
+    assert_eq!(s.active_provider(), "openrouter");
+    assert_eq!(s.other_configured_provider(), Some("opencode"));
+    assert_eq!(s.executor_model, DEFAULT_EXECUTOR_MODEL);
 
-    // Re-enabling and reversing priority puts openrouter first
-    s.set_provider_enabled("opencode", true);
-    s.provider_priority = vec!["openrouter".into(), "opencode".into()];
-    assert_eq!(s.active_providers().into_iter().map(|(p, _)| p).collect::<Vec<_>>(), vec!["openrouter", "opencode"]);
-
-    // Disabling all providers yields empty chain
-    s.set_provider_enabled("openrouter", false);
-    s.set_provider_enabled("opencode", false);
+    // Clearing active provider credential yields None (never silently falls back to standby!)
+    s.clear_credential_for("openrouter");
     assert!(ProviderChainClient::from_settings(&s, None).is_none());
 }
 
@@ -87,32 +83,23 @@ fn opencode_client_endpoints_and_model_mapping() {
 }
 
 #[tokio::test]
-async fn provider_chain_falls_back_with_mapped_models_and_reports_when_all_fail() -> Result<()> {
-    let fallback_mock = Arc::new(MockLlmClient::new([ResponseItem::assistant("ok from openrouter")]).with_decisions([(true, 0.92)]));
-    let chain = ProviderChainClient::from_clients(vec![
-        ("opencode".into(), Arc::new(FailingClient("OpenCode HTTP 403 FreeTierError")) as Arc<dyn LlmClient>),
-        ("openrouter".into(), Arc::clone(&fallback_mock) as Arc<dyn LlmClient>),
-    ]);
+async fn active_provider_client_surfaces_exact_error_without_silent_fallback() -> Result<()> {
+    let ok_mock = Arc::new(MockLlmClient::new([ResponseItem::assistant("ok from openrouter")]).with_decisions([(true, 0.92)]));
+    let client = ProviderChainClient::new("openrouter", Arc::clone(&ok_mock) as Arc<dyn LlmClient>);
 
-    // Respond falls back from opencode -> openrouter and remaps muse-ember-1.1-free -> meta/muse-ember-1.1:free
     let input = [ResponseItem::user("hi")];
-    let resp = chain.respond(ResponseRequest::new(OPENCODE_EXECUTOR_MODEL, &input)).await?;
+    let resp = client.respond(ResponseRequest::new(OPENCODE_EXECUTOR_MODEL, &input)).await?;
     assert_eq!(resp.output_text(), "ok from openrouter");
-    assert_eq!(fallback_mock.recorded_calls()[0].model, DEFAULT_EXECUTOR_MODEL);
+    assert_eq!(ok_mock.recorded_calls()[0].model, DEFAULT_EXECUTOR_MODEL);
 
-    // Decision falls back from opencode (jev-1.13-free) -> openrouter (pplx-decider)
-    let dec = chain.decide_noul(OPENCODE_DECIDER_MODEL, json!("state"), "ok?", "yes", "no", None).await?;
+    let dec = client.decide_noul(OPENCODE_DECIDER_MODEL, json!("state"), "ok?", "yes", "no", None).await?;
     assert_eq!(dec, Some((true, 0.92)));
 
-    // When ALL configured providers fail, returns combined error naming every provider tried
-    let dead_chain = ProviderChainClient::from_clients(vec![
-        ("opencode".into(), Arc::new(FailingClient("403 blocked")) as Arc<dyn LlmClient>),
-        ("openrouter".into(), Arc::new(FailingClient("429 quota exhausted")) as Arc<dyn LlmClient>),
-    ]);
-    let err = dead_chain.respond(ResponseRequest::new(OPENCODE_EXECUTOR_MODEL, &input)).await.unwrap_err().to_string();
-    assert!(err.contains("All configured providers failed"));
-    assert!(err.contains("opencode") && err.contains("403 blocked"));
-    assert!(err.contains("openrouter") && err.contains("429 quota exhausted"));
+    // Failure returns exact verbatim provider error — no silent fallback!
+    let dead = ProviderChainClient::new("opencode", Arc::new(FailingClient("HTTP 429: Free usage limit reached")));
+    let err = dead.respond(ResponseRequest::new(OPENCODE_EXECUTOR_MODEL, &input)).await.unwrap_err().to_string();
+    assert!(err.contains("OpenCode"));
+    assert!(err.contains("HTTP 429: Free usage limit reached"));
     Ok(())
 }
 
@@ -156,15 +143,19 @@ async fn opencode_models_catalog_and_systemone_noul_parsing() -> Result<()> {
 }
 
 #[test]
-fn setup_wizard_supports_opencode_keys_priority_and_disable_toggle() -> Result<()> {
+fn setup_wizard_supports_opencode_keys_switching_and_signout() -> Result<()> {
     let _guard = OAUTH_ENV_LOCK.lock().unwrap();
     let dir = tempdir()?;
     let cfg_path = dir.path().join("config.json");
     let mut w = SetupWizardState::from_settings(&UserSettings::default(), cfg_path.clone(), dir.path().to_path_buf(), true);
     let mut chat = Vec::new();
 
-    // Select OpenCode (row 0 in priority order) -> Enter opens plain-English Configure menu!
+    // Select OpenCode (row 0) -> Enter opens Configure menu -> SetActive switches to OpenCode
     w.provider_cursor = 0;
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
+    assert_eq!(w.editing_provider, "opencode");
+    let act_idx = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::SetActive).unwrap();
+    w.action_cursor = act_idx;
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     assert_eq!(w.provider, "opencode");
     assert_eq!(w.companion_model, OPENCODE_COMPANION_MODEL);
@@ -172,7 +163,7 @@ fn setup_wizard_supports_opencode_keys_priority_and_disable_toggle() -> Result<(
     assert_eq!(w.decider_model, OPENCODE_DECIDER_MODEL);
     assert_eq!(w.research_model, OPENCODE_RESEARCH_MODEL);
 
-    // Choose EditKey action -> type key -> Enter saves cleanly
+    // Choose EditKey -> type key -> Enter saves cleanly
     let edit_idx = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::EditKey).unwrap();
     w.action_cursor = edit_idx;
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
@@ -182,19 +173,11 @@ fn setup_wizard_supports_opencode_keys_priority_and_disable_toggle() -> Result<(
     let saved = UserSettings::load_from(&cfg_path)?;
     assert_eq!(saved.auth.api_key("opencode").as_deref(), Some("oc-live-key-987654321"));
     assert_eq!(saved.opencode_api_key, None);
-    assert!(saved.is_provider_enabled("opencode"));
     assert_eq!(saved.provider, "opencode");
-    assert_eq!(saved.normalized_priority(), vec!["opencode", "openrouter"]);
 
-    // Re-open OpenCode Configure menu -> test ToggleEnabled and SignOut actions (zero cryptic hotkeys!)
+    // Re-open OpenCode Configure menu -> SignOut removes credential
     w.provider_cursor = 0;
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
-    let tog_idx = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::ToggleEnabled).unwrap();
-    w.action_cursor = tog_idx;
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
-    assert!(!w.is_provider_enabled("opencode"));
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
-    assert!(w.is_provider_enabled("opencode"));
     let signout_idx = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::SignOut).unwrap();
     w.action_cursor = signout_idx;
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
@@ -226,11 +209,12 @@ fn setup_wizard_all_three_auth_methods_and_oauth_cancel() -> Result<()> {
     let mut w = SetupWizardState::from_settings(&UserSettings::default(), cfg_path.clone(), dir.path().to_path_buf(), true);
     let mut chat = Vec::new();
 
-    // Method 1: OpenCode Browser OAuth (top action inside OpenCode Configure menu) -> Enter starts, Esc cancels
+    // Method 1: OpenCode Browser OAuth -> Enter starts, Esc cancels
     w.provider_cursor = 0;
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
-    assert_eq!(w.provider, "opencode");
-    assert_eq!(w.provider_actions()[0], mochi::setup_wizard::ProviderAction::OAuthLogin);
+    assert_eq!(w.editing_provider, "opencode");
+    let oauth_idx = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::OAuthLogin).unwrap();
+    w.action_cursor = oauth_idx;
     assert_eq!(handle_wizard_key(&mut w, &mut chat, KeyCode::Enter), WizardAction::StartOAuthLogin);
     assert!(w.oauth_in_progress);
     let cancel_flag = w.oauth_cancel.clone().expect("cancel flag set");
@@ -241,14 +225,14 @@ fn setup_wizard_all_three_auth_methods_and_oauth_cancel() -> Result<()> {
     let _ = w.apply_oauth_done(Err("cancelled".into()));
     assert!(!w.oauth_in_progress);
 
-    // Complete OAuth login -> persists to auth.json and builds a live ProviderChainClient
+    // Complete OAuth login -> persists to auth.json and activates OpenCode since no provider had credentials yet
     let tokens = mochi::auth::OauthTokens {
         access: "oauth-access-token".into(), refresh: "oauth-refresh-token".into(), expires_at: 9_999_999_999_999,
         server: "https://opencode.ai/console".into(), account_id: Some("acct-1".into()), email: Some("dev@example.com".into()),
         org_id: Some("org-1".into()), org_name: Some("Dev Org".into()),
     };
     let saved_oauth = w.apply_oauth_done(Ok(tokens))?;
-    assert!(saved_oauth.is_provider_enabled("opencode"));
+    assert_eq!(saved_oauth.active_provider(), "opencode");
     assert!(ProviderChainClient::from_settings(&saved_oauth, None).is_some());
     assert!(saved_oauth.credential_for("opencode").expect("oauth cred").summary().contains("OAuth"));
 
@@ -262,32 +246,32 @@ fn setup_wizard_all_three_auth_methods_and_oauth_cancel() -> Result<()> {
     let saved_oc_key = UserSettings::load_from(&cfg_path)?;
     assert_eq!(saved_oc_key.auth.api_key("opencode").as_deref(), Some("oc-key-direct-12345"));
 
-    // Method 3: OpenRouter API Key + MakePrimary action
+    // Method 3: OpenRouter API Key (standby) + explicit SetActive switch!
     w.provider_cursor = 1;
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
-    assert_eq!(w.provider, "openrouter");
+    assert_eq!(w.editing_provider, "openrouter");
+    assert_eq!(w.provider, "opencode"); // opening OpenRouter does NOT silently switch active provider
     w.action_cursor = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::EditKey).unwrap();
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     for c in "sk-or-v1-third-method".chars() { handle_wizard_key(&mut w, &mut chat, KeyCode::Char(c)); }
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     let saved_all = UserSettings::load_from(&cfg_path)?;
     assert_eq!(saved_all.auth.api_key("openrouter").as_deref(), Some("sk-or-v1-third-method"));
-    assert_eq!(saved_all.active_providers().len(), 2);
+    assert_eq!(saved_all.active_provider(), "opencode");
+    assert_eq!(saved_all.other_configured_provider(), Some("openrouter"));
 
-    // Direct list reordering via Shift+Up / Shift+Down (no nested MakePrimary menu item!)
-    assert_eq!(w.provider_priority, vec!["opencode", "openrouter"]);
+    // Explicit switch to OpenRouter via SetActive
     w.provider_cursor = 1;
-    mochi::setup_wizard::handle_wizard_key_mod(&mut w, &mut chat, KeyCode::Up, opentui::input::Modifiers::SHIFT);
-    assert_eq!(w.provider_priority, vec!["openrouter", "opencode"]);
-    assert_eq!(w.provider_cursor, 0);
-    mochi::setup_wizard::handle_wizard_key_mod(&mut w, &mut chat, KeyCode::Down, opentui::input::Modifiers::SHIFT);
-    assert_eq!(w.provider_priority, vec!["opencode", "openrouter"]);
-    assert_eq!(w.provider_cursor, 1);
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
+    w.action_cursor = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::SetActive).unwrap();
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
+    assert_eq!(w.provider, "openrouter");
+    assert_eq!(UserSettings::load_from(&cfg_path)?.active_provider(), "openrouter");
     Ok(())
 }
 
 #[test]
-fn setup_wizard_oauth_done_persists_oauth_and_enables_opencode() -> Result<()> {
+fn setup_wizard_oauth_done_persists_oauth_and_activates_opencode() -> Result<()> {
     let _guard = OAUTH_ENV_LOCK.lock().unwrap();
     let dir = tempdir()?;
     let cfg_path = dir.path().join("config.json");
@@ -299,7 +283,7 @@ fn setup_wizard_oauth_done_persists_oauth_and_enables_opencode() -> Result<()> {
         org_id: Some("org-1".into()), org_name: Some("Dev Org".into()),
     };
     let saved = w.apply_oauth_done(Ok(tokens))?;
-    assert!(saved.is_provider_enabled("opencode"));
+    assert_eq!(saved.active_provider(), "opencode");
     let loaded = UserSettings::load_from(&cfg_path)?;
     let stored = loaded.auth.oauth_tokens("opencode").expect("oauth tokens persisted to auth.json");
     assert_eq!(stored.email.as_deref(), Some("dev@example.com"));
@@ -368,99 +352,47 @@ async fn opencode_device_login_end_to_end_deserializes_device_code_and_resolves_
 }
 
 #[test]
-fn sandbox_detect_outside_paths_handles_spaces_in_quoted_and_escaped_paths() -> Result<()> {
+fn tui_provider_error_card_surfaces_exact_error_and_switches_or_stops() -> Result<()> {
+    use mochi::config::MochiConfig;
+    use mochi::tui_state::{AppState, ChatFocus, PendingProviderError, RetryableAction, UiCommand, UiUpdate};
+    use opentui::input::Modifiers;
+
     let dir = tempdir()?;
-    let ws = dir.path().join("workspace");
-    let data = dir.path().join("Application Support/mochi/projects/proj1");
-    let conv = data.join("conversations/conv-1");
-    let probes = conv.join("probes");
-    std::fs::create_dir_all(&ws)?;
-    std::fs::create_dir_all(&probes)?;
+    let cfg_path = dir.path().join("config.json");
+    let mut s = UserSettings { provider: "opencode".into(), ..UserSettings::default() };
+    s.set_api_key_for("opencode", "oc-key-1111111111".into());
+    s.set_api_key_for("openrouter", "sk-or-2222222222".into());
+    s.save_to(&cfg_path)?;
 
-    let mut cfg = mochi::config::MochiConfig::for_workspace(&ws);
-    cfg.project_data_dir = data.clone();
-    cfg.conversation_dir = conv.clone();
-    let policy = mochi::sandbox::SandboxPolicy::from_config(&cfg);
+    let cfg = MochiConfig::for_workspace(dir.path());
+    let mut app = AppState::from_config_with_data_dir(&cfg, &s, cfg_path.clone(), dir.path().to_path_buf());
+    app.wizard.active = false;
 
-    let probe_file = probes.join("cronnext.rs");
-    let p_str = probe_file.display().to_string();
-    let escaped = p_str.replace(' ', r"\ ");
+    // Receive exact provider error -> opens ProviderError dock with verbatim message
+    app.apply_update(UiUpdate::ProviderError(PendingProviderError {
+        provider: "opencode".into(),
+        error: "OpenCode HTTP 429: Free usage limit reached".into(),
+        retry_action: Some(RetryableAction::SendUserMessage("build cronnext".into())),
+    }));
+    assert_eq!(app.chat_focus, ChatFocus::ProviderError);
+    assert!(app.pending_provider_error.as_ref().unwrap().error.contains("Free usage limit reached"));
 
-    // Quoted (double & single) and backslash-escaped allowed paths with spaces must NOT trigger denial.
-    assert!(mochi::sandbox::detect_outside_paths(&format!(r#"cat "{p_str}""#), &ws, &policy).is_empty());
-    assert!(mochi::sandbox::detect_outside_paths(&format!("ls -la '{p_str}'"), &ws, &policy).is_empty());
-    assert!(mochi::sandbox::detect_outside_paths(&format!("cat <<'EOF' > \"{p_str}\"\nfn main() {{}}\nEOF"), &ws, &policy).is_empty());
-    assert!(mochi::sandbox::detect_outside_paths(&format!("cat {escaped}"), &ws, &policy).is_empty());
+    // Pressing 's' switches active provider to openrouter, persists to disk, and retries the message!
+    let cmd = app.handle_key(KeyCode::Char('s'), Modifiers::NONE);
+    assert!(matches!(cmd, Some(UiCommand::SendUserMessage { ref text }) if text == "build cronnext"));
+    assert!(app.pending_provider_error.is_none());
+    assert_eq!(app.settings.active_provider(), "openrouter");
+    assert_eq!(UserSettings::load_from(&cfg_path)?.active_provider(), "openrouter");
 
-    // Outside paths containing spaces MUST still be caught and reported intact.
-    let outside = mochi::sandbox::detect_outside_paths(r#"cat "/Users/alice/My Secret Folder/key.txt""#, &ws, &policy);
-    assert_eq!(outside.len(), 1);
-    assert!(outside[0].display().to_string().ends_with("My Secret Folder/key.txt"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn provider_chain_cools_down_hard_quota_429_without_retry_storm() -> Result<()> {
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    // Server 1: returns hard-quota 429 refusal with Retry-After: 20 (must fail fast on attempt 1 + enter cooldown)
-    let l1 = TcpListener::bind("127.0.0.1:0").await?;
-    let a1 = l1.local_addr()?;
-    let hits1 = Arc::new(AtomicUsize::new(0));
-    let h1 = Arc::clone(&hits1);
-    let s1 = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = l1.accept().await {
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let (status, body) = if req.starts_with("POST ") {
-                h1.fetch_add(1, Ordering::SeqCst);
-                ("429 Too Many Requests", r#"{"error":{"message":"Free usage limit reached. Subscribe to keep going."}}"#)
-            } else {
-                ("200 OK", r#"{"data":[]}"#)
-            };
-            let resp = format!("HTTP/1.1 {status}\r\nRetry-After: 20\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            let _ = sock.write_all(resp.as_bytes()).await;
-        }
-    });
-
-    // Server 2: healthy fallback returns 200 OK
-    let l2 = TcpListener::bind("127.0.0.1:0").await?;
-    let a2 = l2.local_addr()?;
-    let hits2 = Arc::new(AtomicUsize::new(0));
-    let h2 = Arc::clone(&hits2);
-    let s2 = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = l2.accept().await {
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let body = if req.starts_with("POST ") {
-                h2.fetch_add(1, Ordering::SeqCst);
-                r#"{"id":"r1","model":"fallback-m","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],"usage":{"input_tokens":5,"output_tokens":2}}"#
-            } else {
-                r#"{"data":[]}"#
-            };
-            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            let _ = sock.write_all(resp.as_bytes()).await;
-        }
-    });
-
-    let chain = ProviderChainClient::from_clients(vec![
-        ("opencode".into(), Arc::new(ProviderClient::with_endpoint("k1", format!("http://{a1}/responses"))) as Arc<dyn LlmClient>),
-        ("openrouter".into(), Arc::new(ProviderClient::with_endpoint("k2", format!("http://{a2}/responses"))) as Arc<dyn LlmClient>),
-    ]);
-
-    let t0 = std::time::Instant::now();
-    let r1 = chain.respond(ResponseRequest::new("test-m", &[ResponseItem::user("hi")])).await?;
-    let r2 = chain.respond(ResponseRequest::new("test-m", &[ResponseItem::user("hi2")])).await?;
-    assert!(t0.elapsed().as_secs() < 5, "hard-quota 429 must fail fast without sleeping Retry-After");
-    assert_eq!(r1.output_text(), "OK");
-    assert_eq!(r2.output_text(), "OK");
-    assert_eq!(hits1.load(Ordering::SeqCst), 1, "provider 1 should be hit once then skipped during cooldown");
-    assert_eq!(hits2.load(Ordering::SeqCst), 2, "fallback provider should serve both calls");
-    s1.abort();
-    s2.abort();
+    // Pressing Esc on a provider error stops cleanly without switching
+    app.apply_update(UiUpdate::ProviderError(PendingProviderError {
+        provider: "openrouter".into(),
+        error: "OpenRouter HTTP 503: upstream unavailable".into(),
+        retry_action: Some(RetryableAction::SendUserMessage("build cronnext".into())),
+    }));
+    let stop_cmd = app.handle_key(KeyCode::Escape, Modifiers::NONE);
+    assert!(stop_cmd.is_none());
+    assert!(app.pending_provider_error.is_none());
+    assert_eq!(app.settings.active_provider(), "openrouter");
     Ok(())
 }

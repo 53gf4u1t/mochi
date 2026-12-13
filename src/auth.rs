@@ -13,7 +13,6 @@ use std::{
     collections::BTreeMap,
     fmt,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -432,9 +431,17 @@ impl OAuthSession {
 
     fn persist(&self, tokens: &OauthTokens) {
         let result = (|| -> Result<()> {
-            let mut store = AuthStore::load(&self.store_path)?;
-            store.set_oauth("opencode", tokens);
-            store.save(&self.store_path)
+            if let Some(parent) = self.store_path.parent() { std::fs::create_dir_all(parent)?; }
+            let lock_file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false)
+                .open(self.store_path.with_extension("lock"))?;
+            lock_file.lock()?;
+            let res = (|| -> Result<()> {
+                let mut store = AuthStore::load(&self.store_path)?;
+                store.set_oauth("opencode", tokens);
+                store.save(&self.store_path)
+            })();
+            let _ = lock_file.unlock();
+            res
         })();
         if let Err(err) = result {
             eprintln!("warning: could not persist refreshed OpenCode credentials: {err}");
@@ -689,33 +696,16 @@ pub async fn run_device_login(
     poll_device_login(&login, cancel).await
 }
 
-pub fn open_browser(url: &str) {
-    if url.trim().is_empty() {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = Command::new("open");
-        c.arg(url);
-        c
+pub fn open_browser(raw_url: &str) {
+    let trimmed = raw_url.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else { return; };
+    let safe_scheme = match parsed.scheme() {
+        "https" => true,
+        "http" => matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1")),
+        _ => false,
     };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", url]);
-        c
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let mut cmd = {
-        let mut c = Command::new("xdg-open");
-        c.arg(url);
-        c
-    };
-    let _ = cmd
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    if !safe_scheme { return; }
+    let _ = open::that_detached(parsed.as_str());
 }
 
 pub fn now_ms() -> u64 {

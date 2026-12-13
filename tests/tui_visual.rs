@@ -441,11 +441,9 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
 
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
-    let mut settings = UserSettings::default();
+    let mut settings = UserSettings { provider: "opencode".into(), ..UserSettings::default() };
     settings.set_api_key_for("opencode", "oc_sk_8e13e176e1ec_aU_j".into());
     settings.set_api_key_for("openrouter", "sk-or-v1-test123456df18".into());
-    settings.set_provider_enabled("opencode", true);
-    settings.set_provider_enabled("openrouter", true);
     let cfg_path = dir.path().join("config.json");
     settings.save_to(&cfg_path)?;
 
@@ -563,9 +561,9 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     let ui_full = MochiUi::build(&app_full, &st.theme);
     ui_full.sync(&st);
     save_cap("21_full160x44_wizard", &app_full.render())?;
-    st.wizard.open_provider_config("opencode");
-    st.wizard.action_cursor = 2;
-    st.wizard.toggle_selected_provider_enabled();
+    st.wizard.open_provider_config("openrouter");
+    st.wizard.action_cursor = 0;
+    st.wizard.activate_editing_provider();
     for item in st.drain_toasts() { ui_full.toasts.show(item); }
     ui_full.sync(&st);
     save_cap("22_full160x44_configure", &app_full.render())?;

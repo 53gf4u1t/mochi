@@ -65,11 +65,11 @@ pub async fn search_exa(
     if let Some(cat) = normalize_exa_category(exa_category) {
         body["category"] = json!(cat);
     }
-    let resp = http.post(endpoint)
-        .header("x-api-key", api_key)
-        .header("Accept", "application/json")
-        .json(&body)
-        .send().await.with_context(|| format!("Exa search request to {endpoint}"))?;
+    let resp = crate::http_retry::send_with_retries(
+        || http.post(endpoint).header("x-api-key", api_key).header("Accept", "application/json").json(&body),
+        "Exa search",
+        &[1, 2],
+    ).await.with_context(|| format!("Exa search request to {endpoint}"))?;
     if !resp.status().is_success() {
         let code = resp.status();
         let err_txt = resp.text().await.unwrap_or_default();
@@ -78,16 +78,19 @@ pub async fn search_exa(
     let val: Value = resp.json().await.context("parse Exa search JSON")?;
     let engine_tag = if fresh { "exa:auto" } else { "exa:lite" };
     let mut hits = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     if let Some(arr) = val.get("results").and_then(Value::as_array) {
         for item in arr {
-            let Some(url) = item.get("url").and_then(Value::as_str) else { continue; };
-            let title = item.get("title").and_then(Value::as_str).unwrap_or(url).trim().to_string();
+            let Some(raw_url) = item.get("url").and_then(Value::as_str) else { continue; };
+            let clean_url = crate::web_search::strip_tracking_params(raw_url);
+            if !seen.insert(clean_url.clone()) { continue; }
+            let title = item.get("title").and_then(Value::as_str).unwrap_or(&clean_url).trim().to_string();
             let snippet = item.get("highlights").and_then(Value::as_array)
                 .map(|hs| hs.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
                 .or_else(|| item.get("text").and_then(Value::as_str).map(String::from))
                 .unwrap_or_default();
             let snippet: String = snippet.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(360).collect();
-            hits.push(SearchHit { title, url: url.to_string(), snippet, engine: engine_tag.into() });
+            hits.push(SearchHit { title, url: clean_url, snippet, engine: engine_tag.into() });
         }
     }
     Ok(hits)

@@ -1,9 +1,12 @@
-use std::{collections::{BTreeMap, HashSet}, fs, path::{Component, Path, PathBuf}, process::Command};
+use std::{collections::{BTreeMap, HashSet}, fs, io::Read, path::{Component, Path, PathBuf}, process::Command};
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use serde_json::json;
+use walkdir::WalkDir;
 use crate::{ext_router::{AgentRole, ExtensionKind, ExtensionsStore, RouteSubject}, openai_types::ToolDefinition};
 
 const MAX_READ_SKILL_CHARS: usize = 12_000;
+const MAX_READ_SKILL_BYTES: u64 = 128 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct SkillEntry {
@@ -24,9 +27,9 @@ impl SkillEntry {
         let write_tools = ["write", "edit", "bash", "shell", "run", "exec", "create", "delete", "commit", "deploy", "apply"];
         let code_words = ["rust", "python", "typescript", "javascript", "cargo", "npm", "git", "docker", "bash", "shell", "code", "refactor", "compile", "sql", "migration"];
         let allows_write = self.has_scripts
-            || self.allowed_tools.iter().any(|t| write_tools.iter().any(|w| t.to_ascii_lowercase().contains(w)))
-            || ["implement", "refactor", "write code", "edit file", "run command", "commit", "deploy"].iter().any(|w| lower.contains(w));
-        let has_code_or_shell = allows_write || !self.allowed_tools.is_empty() || code_words.iter().any(|w| lower.contains(w));
+            || self.allowed_tools.iter().any(|t| write_tools.iter().any(|w| has_word(&t.to_ascii_lowercase(), w)))
+            || ["implement", "refactor", "write code", "edit file", "run command", "commit", "deploy"].iter().any(|w| has_word(&lower, w));
+        let has_code_or_shell = allows_write || !self.allowed_tools.is_empty() || code_words.iter().any(|w| has_word(&lower, w));
         RouteSubject {
             name: self.name.clone(), description: self.description.clone(), kind: ExtensionKind::Skill,
             manifest_agents: self.mochi_agents.clone(), allows_write, has_code_or_shell, is_read_only_mcp: None,
@@ -36,6 +39,20 @@ impl SkillEntry {
     }
 }
 
+fn has_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok { return true; }
+        start = abs + 1;
+    }
+    false
+}
+
 pub fn validate_skill_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 64 { bail!("skill name must be 1..=64 chars: '{name}'"); }
     if name.starts_with('-') || name.ends_with('-') || name.contains("--") { bail!("invalid hyphen placement in skill name '{name}'"); }
@@ -43,75 +60,79 @@ pub fn validate_skill_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Parses an agentskills.io / openskills `SKILL.md` file (strict YAML frontmatter).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum AllowedToolsField {
+    List(Vec<String>),
+    Str(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct SkillFrontmatter {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    license: Option<String>,
+    #[serde(default)]
+    compatibility: Option<String>,
+    #[serde(default, rename = "allowed-tools")]
+    allowed_tools: Option<AllowedToolsField>,
+    #[serde(default)]
+    metadata: BTreeMap<String, serde_yml::Value>,
+}
+
+/// Parses an agentskills.io / openskills `SKILL.md` file via `serde_yml` (full YAML frontmatter).
 pub fn parse_skill_md(skill_dir: &Path, source: &str) -> Result<SkillEntry> {
     let md_path = skill_dir.join("SKILL.md");
     let raw = fs::read_to_string(&md_path).with_context(|| format!("reading {}", md_path.display()))?;
     let (fm, _) = split_frontmatter(&raw).ok_or_else(|| anyhow::anyhow!("{} missing YAML frontmatter (---)", md_path.display()))?;
-    let (top, meta) = parse_yaml_frontmatter(fm);
-    let name = top.get("name").cloned().unwrap_or_default();
-    let description = top.get("description").cloned().unwrap_or_default();
+    let parsed: SkillFrontmatter = serde_yml::from_str(fm)
+        .with_context(|| format!("invalid YAML frontmatter in {}", md_path.display()))?;
+    let name = parsed.name.trim().to_string();
+    let description = parsed.description.trim().to_string();
     validate_skill_name(&name)?;
     if let Some(folder) = skill_dir.file_name().and_then(|s| s.to_str()) && folder != name {
         bail!("skill name '{name}' must match folder '{folder}'");
     }
     if description.is_empty() || description.len() > 1024 { bail!("skill '{name}' description must be 1..=1024 chars"); }
-    let allowed_tools = top.get("allowed-tools").map(|s| {
-        s.split(|c: char| c.is_whitespace() || c == ',')
+    let allowed_tools = match parsed.allowed_tools {
+        Some(AllowedToolsField::List(v)) => v.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        Some(AllowedToolsField::Str(s)) => s.split(|c: char| c.is_whitespace() || c == ',')
             .map(|t| t.trim_matches(|c| matches!(c, '[' | ']' | '"' | '\'')))
-            .filter(|t| !t.is_empty()).map(String::from).collect()
-    }).unwrap_or_default();
-    let mochi_agents = meta.get("mochi_agents").and_then(|v| AgentRole::parse_csv(v).ok()).filter(|v| !v.is_empty());
+            .filter(|t| !t.is_empty()).map(String::from).collect(),
+        None => Vec::new(),
+    };
+    let mochi_agents = parsed.metadata.get("mochi_agents").and_then(|v| match v {
+        serde_yml::Value::String(s) => AgentRole::parse_csv(s).ok(),
+        serde_yml::Value::Sequence(seq) => {
+            let csv = seq.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(",");
+            AgentRole::parse_csv(&csv).ok()
+        }
+        _ => None,
+    }).filter(|v| !v.is_empty());
     let has_scripts = skill_dir.join("scripts").is_dir() && fs::read_dir(skill_dir.join("scripts")).ok().is_some_and(|mut d| d.next().is_some());
     Ok(SkillEntry {
-        name, description, license: top.get("license").cloned(), compatibility: top.get("compatibility").cloned(),
+        name, description, license: parsed.license, compatibility: parsed.compatibility,
         allowed_tools, mochi_agents, dir: skill_dir.to_path_buf(), source: source.into(), has_scripts,
     })
 }
 
 fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let rest = raw.strip_prefix("---\n").or_else(|| raw.strip_prefix("---\r\n"))?;
-    let end = rest.find("\n---")?;
-    Some((&rest[..end], rest.get(end + 4..).unwrap_or("").trim_start_matches(['\r', '\n'])))
-}
-
-fn parse_yaml_frontmatter(fm: &str) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-    let (mut top, mut meta): (BTreeMap<String, String>, BTreeMap<String, String>) = (BTreeMap::new(), BTreeMap::new());
-    let (mut in_meta, mut block_key): (bool, Option<String>) = (false, None);
-    for line in fm.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
-        let indented = line.starts_with(' ') || line.starts_with('\t');
-        if let Some(ref k) = block_key {
-            if indented {
-                let entry = top.entry(k.clone()).or_default();
-                if !entry.is_empty() { entry.push(' '); }
-                entry.push_str(trimmed);
-                continue;
-            }
-            block_key = None;
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed == "---" || trimmed == "..." {
+            let fm = &rest[..offset];
+            let body = rest.get(offset + line.len()..).unwrap_or("").trim_start_matches(['\r', '\n']);
+            return Some((fm, body));
         }
-        if indented && in_meta {
-            if let Some((k, v)) = trimmed.split_once(':') { meta.insert(k.trim().into(), unquote(v)); }
-            continue;
-        }
-        in_meta = false;
-        if let Some((k, v)) = line.split_once(':') {
-            let (key, val) = (k.trim().to_string(), v.trim());
-            if key == "metadata" && val.is_empty() { in_meta = true; continue; }
-            if matches!(val, ">" | "|" | ">-" | "|-") { top.insert(key.clone(), String::new()); block_key = Some(key); }
-            else { top.insert(key, unquote(val)); }
-        }
+        offset += line.len();
     }
-    (top, meta)
-}
-
-fn unquote(v: &str) -> String {
-    let s = v.trim();
-    if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
-        return s[1..s.len() - 1].to_string();
-    }
-    s.to_string()
+    None
 }
 
 pub fn discover_skills(workspace: &Path, data_dir: &Path, store: &ExtensionsStore) -> Vec<SkillEntry> {
@@ -121,11 +142,15 @@ pub fn discover_skills(workspace: &Path, data_dir: &Path, store: &ExtensionsStor
         (workspace.join(".claude/skills"), "project".into()),
         (data_dir.join("skills"), "user".into()),
     ];
-    if std::env::var_os("MOCHI_DATA_DIR").is_none() && let Ok(home) = std::env::var("HOME") {
-        dirs.push((PathBuf::from(home).join(".agents/skills"), "user".into()));
+    if std::env::var_os("MOCHI_DATA_DIR").is_none()
+        && let Some(base) = directories::BaseDirs::new()
+    {
+        dirs.push((base.home_dir().join(".agents/skills"), "user".into()));
     }
     for p in store.plugins.values().filter(|p| p.enabled) {
-        dirs.push((data_dir.join("plugins").join(&p.name).join("skills"), format!("plugin:{}", p.name)));
+        if validate_skill_name(&p.name).is_ok() {
+            dirs.push((data_dir.join("plugins").join(&p.name).join("skills"), format!("plugin:{}", p.name)));
+        }
     }
     let (mut seen, mut out) = (HashSet::new(), Vec::new());
     for (root, source) in dirs {
@@ -144,19 +169,18 @@ pub fn discover_skills(workspace: &Path, data_dir: &Path, store: &ExtensionsStor
 
 pub fn install_skill(source: &str, data_dir: &Path) -> Result<Vec<SkillEntry>> {
     let src_path = PathBuf::from(source);
-    let (search_root, tmp_guard) = if src_path.exists() {
+    let (search_root, _tmp_guard) = if src_path.exists() {
         (src_path, None)
     } else if source.starts_with("http://") || source.starts_with("https://") || source.starts_with("git@") {
-        let tmp = std::env::temp_dir().join(format!("mochi-skill-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let status = Command::new("git").args(["clone", "--depth", "1", source]).arg(&tmp).status().context("git clone skill")?;
+        let tmp = tempfile::tempdir().context("create temp dir for skill clone")?;
+        let status = Command::new("git").args(["clone", "--depth", "1", source]).arg(tmp.path()).status().context("git clone skill")?;
         if !status.success() { bail!("git clone failed for {source}"); }
-        (tmp.clone(), Some(tmp))
+        let p = tmp.path().to_path_buf();
+        (p, Some(tmp))
     } else { bail!("skill source not found: {source}"); };
     let mut found = Vec::new();
-    collect_skill_dirs(&search_root, &mut found, 0);
+    collect_skill_dirs(&search_root, &mut found);
     if found.is_empty() {
-        if let Some(t) = tmp_guard { let _ = fs::remove_dir_all(t); }
         bail!("no valid SKILL.md found in {source}");
     }
     let dest_root = data_dir.join("skills");
@@ -169,27 +193,44 @@ pub fn install_skill(source: &str, data_dir: &Path) -> Result<Vec<SkillEntry>> {
         copy_dir_all(&dir, &target)?;
         installed.push(parse_skill_md(&target, "user")?);
     }
-    if let Some(t) = tmp_guard { let _ = fs::remove_dir_all(t); }
     Ok(installed)
 }
 
-fn collect_skill_dirs(root: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-    if depth > 4 { return; }
-    if root.join("SKILL.md").is_file() { out.push(root.to_path_buf()); return; }
-    let Ok(entries) = fs::read_dir(root) else { return; };
-    for ent in entries.flatten() {
-        let p = ent.path();
-        if p.is_dir() && ent.file_name().to_str().is_none_or(|n| !n.starts_with('.')) { collect_skill_dirs(&p, out, depth + 1); }
+fn collect_skill_dirs(root: &Path, out: &mut Vec<PathBuf>) {
+    for entry in WalkDir::new(root)
+        .max_depth(5)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+        .flatten()
+    {
+        if entry.file_type().is_dir() && entry.path().join("SKILL.md").is_file() {
+            out.push(entry.path().to_path_buf());
+        }
     }
 }
 
+/// Recursively copies regular files and directories via `WalkDir` without following symlinks (prevents symlink escape/loops).
 pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
-    for ent in fs::read_dir(src)? {
-        let ent = ent?;
-        if ent.file_name() == ".git" { continue; }
-        let (sp, dp) = (ent.path(), dst.join(ent.file_name()));
-        if sp.is_dir() { copy_dir_all(&sp, &dp)?; } else { fs::copy(&sp, &dp)?; }
+    for entry in WalkDir::new(src)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
+    {
+        let entry = entry?;
+        if entry.file_type().is_symlink() {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(src).unwrap_or(Path::new(""));
+        if rel.as_os_str().is_empty() { continue; }
+        let target = dst.join(rel);
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&target)?;
+        } else if entry.file_type().is_file() {
+            if let Some(p) = target.parent() { fs::create_dir_all(p)?; }
+            fs::copy(entry.path(), &target)?;
+        }
     }
     Ok(())
 }
@@ -224,11 +265,26 @@ pub fn exec_read_skill(skills: &[SkillEntry], name: &str, file: Option<&str>) ->
     if rel_path.is_absolute() || rel_path.components().any(|c| matches!(c, Component::ParentDir)) {
         return "Error: path must stay inside the skill directory.".into();
     }
-    match fs::read_to_string(skill.dir.join(rel_path)) {
-        Ok(text) if text.chars().count() > MAX_READ_SKILL_CHARS =>
-            format!("{}\n...[truncated at {MAX_READ_SKILL_CHARS} chars]", text.chars().take(MAX_READ_SKILL_CHARS).collect::<String>()),
-        Ok(text) => text,
-        Err(e) => format!("Error reading {rel} in skill '{name}': {e}"),
+    let Ok(canon_root) = fs::canonicalize(&skill.dir) else {
+        return format!("Error: skill directory unavailable for '{name}'.");
+    };
+    let candidate = skill.dir.join(rel_path);
+    let Ok(canon_target) = fs::canonicalize(&candidate) else {
+        return format!("Error reading {rel} in skill '{name}': file not found");
+    };
+    if !canon_target.starts_with(&canon_root) {
+        return "Error: path must stay inside the skill directory (symlink escape blocked).".into();
+    }
+    let Ok(f) = fs::File::open(&canon_target) else {
+        return format!("Error reading {rel} in skill '{name}': failed to open file");
+    };
+    let mut buf = String::new();
+    if let Err(e) = f.take(MAX_READ_SKILL_BYTES).read_to_string(&mut buf) {
+        return format!("Error reading {rel} in skill '{name}': {e}");
+    }
+    match buf.char_indices().nth(MAX_READ_SKILL_CHARS) {
+        Some((idx, _)) => format!("{}\n...[truncated at {MAX_READ_SKILL_CHARS} chars]", &buf[..idx]),
+        None => buf,
     }
 }
 

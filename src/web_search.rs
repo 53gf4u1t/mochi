@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
-use std::{collections::{HashSet, VecDeque}, fs, path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{collections::HashSet, fs, path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex}, time::{Duration, Instant}};
 use tokio::{net::TcpStream, process::{Child, Command}, sync::Semaphore};
 
 pub const VALID_CATEGORIES: [&str; 10] = [
@@ -52,10 +52,7 @@ fn verify_rustxng_config(bin: &Path, cfg_path: &Path) -> Result<()> {
 pub fn find_rustxng_binary(data_dir: &Path) -> Option<PathBuf> {
     let managed = rustxng_bin_path(data_dir);
     if managed.is_file() { return Some(managed); }
-    let name = if cfg!(windows) { "rustxng.exe" } else { "rustxng" };
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths).map(|d| d.join(name)).find(|p| p.is_file())
-    })
+    which::which("rustxng").ok()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,25 +93,31 @@ impl SearchResponse {
     }
 }
 
-pub struct BoundedLru<K, V> { cap: usize, ttl: Duration, items: VecDeque<(K, V, Instant)> }
-impl<K: PartialEq, V: Clone> BoundedLru<K, V> {
-    pub fn new(cap: usize, ttl: Duration) -> Self { Self { cap: cap.max(1), ttl, items: VecDeque::with_capacity(cap.min(256)) } }
+/// O(1) bounded TTL-LRU cache backed by `hashlink::LruCache`.
+pub struct BoundedLru<K, V> {
+    ttl: Duration,
+    inner: hashlink::LruCache<K, (V, Instant)>,
+}
+
+impl<K: Eq + std::hash::Hash, V: Clone> BoundedLru<K, V> {
+    pub fn new(cap: usize, ttl: Duration) -> Self {
+        Self { ttl, inner: hashlink::LruCache::new(cap.max(1)) }
+    }
     pub fn get(&mut self, key: &K) -> Option<V> {
         let now = Instant::now();
-        self.items.retain(|(_, _, ts)| now.duration_since(*ts) < self.ttl);
-        let pos = self.items.iter().position(|(k, _, _)| k == key)?;
-        let entry = self.items.remove(pos)?;
-        let val = entry.1.clone();
-        self.items.push_back(entry);
-        Some(val)
+        if let Some((val, ts)) = self.inner.get(key) {
+            if now.duration_since(*ts) < self.ttl {
+                return Some(val.clone());
+            }
+            self.inner.remove(key);
+        }
+        None
     }
     pub fn put(&mut self, key: K, val: V) {
-        self.items.retain(|(k, _, _)| k != &key);
-        if self.items.len() >= self.cap { self.items.pop_front(); }
-        self.items.push_back((key, val, Instant::now()));
+        self.inner.insert(key, (val, Instant::now()));
     }
-    pub fn len(&self) -> usize { self.items.len() }
-    pub fn is_empty(&self) -> bool { self.items.is_empty() }
+    pub fn len(&self) -> usize { self.inner.len() }
+    pub fn is_empty(&self) -> bool { self.inner.is_empty() }
 }
 
 struct DaemonState { child: Option<Child> }

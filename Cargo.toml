@@ -5,23 +5,60 @@ edition = "2024"
 license = "AGPL-3.0-only"
 description = "Done right, not just done. Spec-driven AI agent harness with compiled Rust Probes, local User Clone, RustXNG research, and Skills/MCP/Plugins"
 
+[features]
+default = []
+test-support = []
+
 [dependencies]
+aho-corasick = "1.1"
 anyhow = "1.0"
 async-trait = "0.1"
+base64 = "0.22"
 blake3 = "1.8"
+bytemuck = "1.25"
+bytes = "1.12"
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "color"] }
+console = { version = "0.16", default-features = false }
 directories = "6"
+dom_query = "0.30"
 dom_smoothie = "0.20"
 fastembed = { version = "7.8", default-features = false, features = ["onnx", "ort-load-dynamic", "hf-hub-rustls-tls", "image-models", "fancy-regex"] }
+fastrand = "2.5"
+flate2 = "1.1"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+hashlink = "0.12"
+hf-hub = { version = "0.5", default-features = false, features = ["ureq", "rustls-tls"] }
+html-escape = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+ipnet = "2.12"
+libc = "0.2"
+open = "5"
 opentui = { version = "0.9.17", default-features = false, features = ["static", "tokio"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
+parking_lot = "0.12"
+process-wrap = { version = "11.1", features = ["tokio1", "process-group"] }
+regex = "1.13"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2"] }
 rmcp = { version = "3.13", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 rusqlite = "0.43"
+semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yml = "0.0.12"
+sha2 = "0.11"
+shlex = "2.0"
 tar = "0.4"
+tempfile = "3.27"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "process", "time", "io-util", "sync"] }
+tokio-util = "0.7"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls", "json"] }
+url = "2.5"
 usearch = { version = "2.26", default-features = false }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process", "time", "io-util", "sync"] }
+walkdir = "2.5"
+which = "7"
+zeroize = "1.9"
 zstd = "0.13"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
@@ -31,7 +68,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 procage = { version = "0.8", features = ["tokio"] }
 
 [dev-dependencies]
-tempfile = "3.27"
+mochi = { path = ".", features = ["test-support"] }
 
 [profile.release]
 opt-level = "z"

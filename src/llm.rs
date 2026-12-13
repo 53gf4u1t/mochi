@@ -43,7 +43,12 @@ impl ProviderClient {
     }
     pub fn credential(&self) -> &ProviderCredential { &self.credential }
     pub fn with_decisions_endpoint(mut self, url: impl Into<String>) -> Self { self.decisions_override = Some(url.into()); self }
-    fn is_opencode(&self) -> bool { self.endpoint.contains("opencode.ai") }
+    fn is_opencode(&self) -> bool {
+        url::Url::parse(&self.endpoint)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("opencode.ai") || h.to_ascii_lowercase().ends_with(".opencode.ai")))
+            .unwrap_or(false)
+    }
     fn provider_name(&self) -> &'static str { if self.is_opencode() { "OpenCode" } else { "OpenRouter" } }
     pub fn models_endpoint(&self) -> String {
         if self.is_opencode() { return DEFAULT_OPENCODE_MODELS_URL.into(); }
@@ -161,16 +166,19 @@ impl LlmClient for ProviderClient {
             let raw_body = match resp.text().await {
                 Ok(t) => t,
                 Err(_) if body_retries < 3 => { body_retries += 1; tokio::time::sleep(std::time::Duration::from_secs(body_retries as u64 * 2)).await; continue; }
-                Err(e) => return Err(anyhow!("read OpenRouter response body: {e}")),
+                Err(e) => return Err(anyhow!("read {} response body: {e}", self.provider_name())),
             };
             let parsed: ResponsesApiResp = match serde_json::from_str(&raw_body) {
                 Ok(p) => p,
                 Err(_) if body_retries < 3 => { body_retries += 1; tokio::time::sleep(std::time::Duration::from_secs(body_retries as u64 * 2)).await; continue; }
-                Err(e) => return Err(anyhow!("parse OpenRouter Responses JSON: {e} (body: {})", &raw_body[..raw_body.len().min(200)])),
+                Err(e) => {
+                    let preview: String = raw_body.chars().take(200).collect();
+                    return Err(anyhow!("parse {} Responses JSON: {e} (body: {preview})", self.provider_name()));
+                }
             };
             if let Some(err_val) = parsed.error {
                 if body_retries < 3 { body_retries += 1; tokio::time::sleep(std::time::Duration::from_secs(body_retries as u64 * 2)).await; continue; }
-                return Err(anyhow!("OpenRouter 200 error body for {}: {err_val}", req.model));
+                return Err(anyhow!("{} 200 error body for {}: {err_val}", self.provider_name(), req.model));
             }
             let usage = parsed.usage.unwrap_or_default();
             let incomplete_reason = parsed.incomplete_details.and_then(|d| d.reason)
@@ -184,7 +192,7 @@ impl LlmClient for ProviderClient {
                 model: parsed.model.unwrap_or_else(|| req.model.to_string()), incomplete_reason,
             });
         }
-        Err(anyhow!("OpenRouter request to {} failed after schema fallback", req.model))
+        Err(anyhow!("{} request to {} failed after schema fallback", self.provider_name(), req.model))
     }
 
     async fn model_caps(&self, model: &str) -> Option<ModelCaps> { self.load_catalog().await.get(model).copied() }
@@ -214,6 +222,7 @@ impl LlmClient for ProviderClient {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone)]
 pub struct RecordedCall {
     pub model: String, pub instructions: Option<String>, pub input: Vec<ResponseItem>,
@@ -221,14 +230,21 @@ pub struct RecordedCall {
     pub max_output_tokens: Option<u32>, pub session_id: Option<String>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone)] pub struct MockReply(pub Vec<ResponseItem>);
+#[cfg(any(test, feature = "test-support"))]
 impl From<&str> for MockReply { fn from(s: &str) -> Self { Self(vec![ResponseItem::assistant(s)]) } }
+#[cfg(any(test, feature = "test-support"))]
 impl From<String> for MockReply { fn from(s: String) -> Self { Self(vec![ResponseItem::assistant(s)]) } }
+#[cfg(any(test, feature = "test-support"))]
 impl From<ResponseItem> for MockReply { fn from(it: ResponseItem) -> Self { Self(vec![it]) } }
+#[cfg(any(test, feature = "test-support"))]
 impl From<Vec<ResponseItem>> for MockReply { fn from(its: Vec<ResponseItem>) -> Self { Self(its) } }
 
+#[cfg(any(test, feature = "test-support"))]
 pub struct MockLlmClient { responses: Mutex<VecDeque<MockReply>>, decisions: Mutex<VecDeque<(bool, f32)>>, calls: Mutex<Vec<RecordedCall>> }
 
+#[cfg(any(test, feature = "test-support"))]
 impl MockLlmClient {
     pub fn new<I, R>(responses: I) -> Self where I: IntoIterator<Item = R>, R: Into<MockReply> {
         Self { responses: Mutex::new(responses.into_iter().map(Into::into).collect()), decisions: Mutex::new(VecDeque::new()), calls: Mutex::new(Vec::new()) }
@@ -239,6 +255,7 @@ impl MockLlmClient {
     pub fn recorded_calls(&self) -> Vec<RecordedCall> { self.calls.lock().unwrap().clone() }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait]
 impl LlmClient for MockLlmClient {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {

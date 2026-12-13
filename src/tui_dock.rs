@@ -381,11 +381,81 @@ impl SlashPopover {
     }
 }
 
-/// Complete Chat Interactive Dock (Activity Strip + Question/Permission/Escalation + Inline Slash Popover).
+/// Inline Provider Error Card showing the EXACT verbatim error and letting the user Switch Provider, Retry, or Stop.
+pub struct ProviderErrorCard {
+    pub root: View,
+    title: Text,
+    body: Text,
+    pub choice_rows: [View; 3],
+    choice_left: [Text; 3],
+    choice_right: [Text; 3],
+}
+
+impl ProviderErrorCard {
+    pub fn new(app: &App, t: &Theme) -> Self {
+        let title = Text::new(app, "Provider Error").fg(t.red).bold().shrink(0.0);
+        let body = Text::new(app, "").fg(t.text).wrap(WrapMode::Word).margin_edge(Edge::Top, 1).shrink(0.0);
+        let mut choice_rows = Vec::with_capacity(3);
+        let mut choice_left = Vec::with_capacity(3);
+        let mut choice_right = Vec::with_capacity(3);
+        let mut list = View::new(app).gap(0).margin_edge(Edge::Top, 1).shrink(0.0);
+        for _ in 0..3 {
+            let l = Text::new(app, "").fg(t.subtext1);
+            let r = Text::new(app, "").fg(t.overlay0).shrink(0.0);
+            let row = View::new(app).row().justify(Justify::SpaceBetween).align_items(Align::Center)
+                .bg(t.mantle).padding_x(2).shrink(0.0).child(&l).child(&r);
+            list = list.child(&row);
+            choice_rows.push(row);
+            choice_left.push(l);
+            choice_right.push(r);
+        }
+        let root = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.red)
+            .bg(t.mantle).padding_x(3).padding_y(1).gap(0).shrink(0.0).visible(false)
+            .child(&title).child(&body).child(&list);
+        Self {
+            root, title, body,
+            choice_rows: choice_rows.try_into().ok().unwrap(),
+            choice_left: choice_left.try_into().ok().unwrap(),
+            choice_right: choice_right.try_into().ok().unwrap(),
+        }
+    }
+
+    pub fn sync(&self, s: &AppState, t: &Theme, tw: u16) {
+        let Some(err) = &s.pending_provider_error else { self.root.visible(false); return; };
+        if s.pending_permission.is_some() { self.root.visible(false); return; }
+        self.root.visible(true).padding_x(if tw < 96 { 2 } else { 3 });
+        let cur_lbl = crate::config::UserSettings::provider_label_for(&err.provider);
+        self.title.set_text(format!("Provider Error · {cur_lbl}").fg(t.red).bold());
+        self.body.set_text(err.error.clone().fg(t.text));
+        let alt = s.settings.other_configured_provider();
+        let opt0 = match alt {
+            Some(p) => format!("1. Switch to {} & retry", crate::config::UserSettings::provider_label_for(p)),
+            None => "1. Open Provider Setup to switch".into(),
+        };
+        let opts = [
+            (opt0, "s", t.accent),
+            (format!("2. Retry with {cur_lbl}"), "r", t.blue),
+            ("3. Stop".into(), "esc", t.red),
+        ];
+        let cur = s.error_cursor.min(2);
+        for (i, (lbl, key, col)) in opts.into_iter().enumerate() {
+            let sel = cur == i;
+            self.choice_rows[i].bg(if sel { t.surface0 } else { t.mantle });
+            self.choice_left[i].set_text(vec![
+                (if sel { "▸ " } else { "  " }).fg(if sel { col } else { t.overlay0 }).bold(),
+                lbl.fg(if sel { t.text } else { t.subtext1 }),
+            ]);
+            self.choice_right[i].set_text(key.fg(if sel { t.accent } else { t.overlay0 }));
+        }
+    }
+}
+
+/// Complete Chat Interactive Dock (Activity Strip + Permission/ProviderError/Escalation/Question + Inline Slash Popover).
 pub struct ChatDock {
     pub root: View,
     pub activity: ActivityStrip,
     pub permission: PermissionCard,
+    pub provider_error: ProviderErrorCard,
     pub escalation: EscalationCard,
     pub question: QuestionCard,
     pub slash: SlashPopover,
@@ -395,17 +465,19 @@ impl ChatDock {
     pub fn new(app: &App, t: &Theme) -> Self {
         let activity = ActivityStrip::new(app, t);
         let permission = PermissionCard::new(app, t);
+        let provider_error = ProviderErrorCard::new(app, t);
         let escalation = EscalationCard::new(app, t);
         let question = QuestionCard::new(app, t);
         let slash = SlashPopover::new(app, t);
         let root = View::new(app).gap(1).shrink(0.0)
-            .child(&activity.root).child(&permission.root).child(&escalation.root).child(&question.root).child(&slash.root);
-        Self { root, activity, permission, escalation, question, slash }
+            .child(&activity.root).child(&permission.root).child(&provider_error.root).child(&escalation.root).child(&question.root).child(&slash.root);
+        Self { root, activity, permission, provider_error, escalation, question, slash }
     }
 
     pub fn sync(&self, s: &AppState, t: &Theme, tw: u16, th: u16) {
         self.activity.sync(s, t, tw);
         self.permission.sync(s, t, tw, true);
+        self.provider_error.sync(s, t, tw);
         self.escalation.sync(s, t, tw);
         self.question.sync(s, t, tw, th);
         self.slash.sync(s, t);

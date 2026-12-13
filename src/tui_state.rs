@@ -38,6 +38,7 @@ pub enum ChatFocus {
     QuestionCustom,
     QuestionNote,
     Permission,
+    ProviderError,
     EscalationVerdict,
     EscalationNote,
     Nav,
@@ -145,6 +146,20 @@ pub enum ChatUiAction {
 }
 
 #[derive(Debug, Clone)]
+pub enum RetryableAction {
+    SendUserMessage(String),
+    AnswerPendingQuestion { question: ClarifyingQuestion, answer: UserAnswer },
+    SpecifierTurn { turn_summary: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingProviderError {
+    pub provider: String,
+    pub error: String,
+    pub retry_action: Option<RetryableAction>,
+}
+
+#[derive(Debug, Clone)]
 pub enum UiUpdate {
     ChatLine(String),
     PhaseMilestone(String),
@@ -158,6 +173,7 @@ pub enum UiUpdate {
     ExecEvent(ExecutorEvent),
     EscalationNeeded(PendingEscalation),
     PermissionNeeded(PendingPermissionView),
+    ProviderError(PendingProviderError),
     ConversationLoaded { config: Box<MochiConfig>, chat_lines: Vec<String>, ledger: LivingLedger },
     SetupProgress(String),
     SetupFinished(SetupReadiness),
@@ -174,6 +190,8 @@ pub enum UiCommand {
     SendUserMessage { text: String },
     AnswerPendingQuestion { question: ClarifyingQuestion, answer: UserAnswer },
     ResolveEscalation { escalation: PendingEscalation, resolution: String, reasoning: String },
+    RetrySpecifierTurn { turn_summary: String },
+    ProviderSwitched,
     ManageChat(ChatUiAction),
     ReplyPermission(PermissionDecision),
     RunSetupBootstrap,
@@ -220,6 +238,8 @@ pub struct AppState {
     pub esc_focus_note: bool,
     pub esc_deferred: bool,
     pub pending_permission: Option<PendingPermissionView>,
+    pub pending_provider_error: Option<PendingProviderError>,
+    pub error_cursor: usize,
     pub executor_feed: Vec<String>,
     pub meter_line: String,
     pub busy: bool,
@@ -271,7 +291,7 @@ impl AppState {
             probe_cursor: 0, probes_focus_feed: false,
             pending_question: None, pending_escalation: None,
             esc_verdict: String::new(), esc_note: String::new(), esc_focus_note: false, esc_deferred: false,
-            pending_permission: None,
+            pending_permission: None, pending_provider_error: None, error_cursor: 0,
             executor_feed: vec!["Idle — Specifier & parallel worktrees run automatically as you steer.".into()],
             meter_line: ResourceMeter::new(config.max_executor_turns, 200_000).format(),
             busy: false, companion_phase: CompanionPhase::Idle, pipeline_phase: PipelinePhase::Idle,
@@ -309,7 +329,9 @@ impl AppState {
     pub fn slash_matches(&self) -> Vec<SlashEntry> { slash_entries(&self.input) }
 
     pub fn has_inline_urgent_dock(&self) -> bool {
-        self.pending_permission.is_some() || (self.pending_escalation.is_some() && !self.esc_deferred)
+        self.pending_permission.is_some()
+            || self.pending_provider_error.is_some()
+            || (self.pending_escalation.is_some() && !self.esc_deferred)
     }
 
     pub fn active_question_expanded(&self) -> bool {
@@ -389,6 +411,17 @@ impl AppState {
                 self.pipeline_phase = PipelinePhase::WaitingPermission { command: v.command.chars().take(48).collect() };
                 self.pending_permission = Some(v);
                 self.chat_focus = ChatFocus::Permission;
+                self.sync_phase_clock();
+            }
+            UiUpdate::ProviderError(err) => {
+                self.companion_phase = CompanionPhase::Idle;
+                self.pipeline_phase = PipelinePhase::Idle;
+                self.chat_history.push(format!("Sys: Provider error ({}): {}", UserSettings::provider_label_for(&err.provider), err.error));
+                self.status_whisper = format!("{} error — switch provider or stop", UserSettings::provider_label_for(&err.provider));
+                self.active_error = None;
+                self.error_cursor = 0;
+                self.pending_provider_error = Some(err);
+                if self.pending_permission.is_none() { self.chat_focus = ChatFocus::ProviderError; }
                 self.sync_phase_clock();
             }
             UiUpdate::ConversationLoaded { config, chat_lines, ledger } => {
