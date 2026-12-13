@@ -186,6 +186,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
         context.n_cache_tokens = int(data.get("cached_tokens", 0))
         context.n_output_tokens = int(data.get("output_tokens", 0))
         context.cost_usd = float(data.get("cost_usd", 0.0))
+        timings = data.get("timings") or {}
         context.metadata = {
             **(context.metadata or {}),
             "mochi_outcome": data.get("outcome"),
@@ -199,10 +200,10 @@ class MochiHarborAdapter(BaseInstalledAgent):
             "mochi_self_prunes": data.get("self_prunes"),
             "mochi_probes_passed": data.get("probes_passed"),
             "mochi_probes_total": data.get("probes_total"),
-            "mochi_wall_ms": data.get("wall_ms"),
-            "mochi_specifier_ms": data.get("specifier_ms"),
-            "mochi_executor_ms": data.get("executor_ms"),
-            "mochi_llm_wait_ms": data.get("llm_wait_ms"),
-            "mochi_local_overhead_ms": data.get("local_overhead_ms"),
+            "mochi_wall_ms": timings.get("wall_ms", data.get("wall_ms")),
+            "mochi_specifier_ms": timings.get("specifier_ms", data.get("specifier_ms")),
+            "mochi_executor_ms": timings.get("executor_ms", data.get("executor_ms")),
+            "mochi_llm_wait_ms": timings.get("llm_wait_ms", data.get("llm_wait_ms")),
+            "mochi_local_overhead_ms": timings.get("local_overhead_ms", data.get("local_overhead_ms")),
             "mochi_peak_rss_mb": (data.get("resources") or {}).get("self_peak_rss_mb"),
         }

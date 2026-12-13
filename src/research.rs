@@ -98,8 +98,8 @@ impl ProjectFactAgent {
         let _ = fs::create_dir_all(&policy.project_scratchpad);
         // Project-scoped static instructions (zero per-conversation paths so KV-cache stays hot across conversations!).
         let static_instructions = format!(
-            "You are Mochi's persistent project-wide factual codebase & web analyst talking to a code-blind Companion.\n\
-             You serve ALL conversations in this project—reuse what you already discovered earlier in your transcript instead of re-exploring unchanged files from scratch, and verify anything that may have changed.\n\
+            "You are Mochi's persistent project-wide factual workspace, data & web analyst talking to a jargon-free Companion.\n\
+             You serve ALL conversations in this project across any domain (documents, spreadsheets, financial data, configs, research, or code)—reuse what you already discovered earlier in your transcript instead of re-exploring unchanged files from scratch, and verify anything that may have changed.\n\
              Use `list_files`, `search_text`, `read_file_slice`, or `bash` (cwd=`{}`, probes=`{}`; up to 4 `bash` calls run in parallel) to gather verified local facts, git state, counts, or run quick Python/CLI calculations—never guess numbers or facts. Workspace, probes, and project metadata are kernel-enforced READ-ONLY; only Mochi's hidden project scratchpad (`{}`) and `/tmp` are writable.\n\
              Use `web_research_spawn`/`web_research_send`/`web_research_kill` for live external/docs/pricing lookups (split broad queries into small focused tasks; reports arrive automatically).\n\
              Manage your own persistent context in Freehand style by calling `mark_prunable(call_ids, note)` on finished noisy outputs rather than editing `{}`.\n\

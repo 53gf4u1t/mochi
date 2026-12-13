@@ -23,7 +23,7 @@ pub fn companion_tools() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "ask_project_fact",
-            "Ask Mochi's persistent, strictly read-only ProjectFactAgent a factual question about the current codebase, probes, progress, or live web docs/info. Call again to ask follow-up clarifications until all code jargon is removed.",
+            "Ask Mochi's persistent, strictly read-only ProjectFactAgent a factual question about workspace files, spreadsheets, documents, data, probes, progress, or live web info. Call again to ask follow-up clarifications until all internal jargon is removed.",
             json!({
                 "type": "object",
                 "properties": {
@@ -35,7 +35,7 @@ pub fn companion_tools() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "forward_to_specifier",
-            "Forward a concrete engineering requirement, feature request, bugfix, or build steering instruction from the user to Mochi's background Specifier & Executor builders. Do NOT call this for casual greetings, simple chat, or purely factual/codebase questions.",
+            "Forward a concrete deliverable requirement, task request, fix, revision, or steering instruction from the user to Mochi's background Specifier & Executor builders. Do NOT call this for casual greetings, simple chat, or purely factual questions.",
             json!({
                 "type": "object",
                 "properties": {
@@ -113,12 +113,13 @@ pub fn specifier_companion_tools() -> Vec<ToolDefinition> {
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "probe_name": { "type": "string", "description": "Filename stem [a-z0-9_-] for `probes/<probe_name>.rs`." },
+                                    "probe_name": { "type": "string", "description": "Filename stem [a-z0-9_-] for `probes/<probe_name>.rs`. Reuse an existing name to route an update to that Probe's live Specifier; use a new name to spawn a new Specifier." },
                                     "probe_id": { "type": "string", "description": "Stable `@id` slug (keep unchanged when editing an existing Probe)." },
                                     "stake": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Default importance stake (1-10)." },
-                                    "scope_and_requirements": { "type": "string", "description": "Complete, self-contained assignment of every requirement, edge case, input file, and workspace boundary this Probe owns." }
+                                    "scope_and_requirements": { "type": "string", "description": "Complete statement of WHAT must be delivered or fixed for this slice (requirements, constraints, boundaries). Do not pre-solve." },
+                                    "suggested_context": { "type": "string", "description": "Optional non-exhaustive leads Phase 1 happened to notice (relevant files, sheets, tables, commands, or clues); empty string if none. Phase 2 explores freely on its own." }
                                 },
-                                "required": ["probe_name", "probe_id", "stake", "scope_and_requirements"],
+                                "required": ["probe_name", "probe_id", "stake", "scope_and_requirements", "suggested_context"],
                                 "additionalProperties": false
                             }
                         },

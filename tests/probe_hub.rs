@@ -103,6 +103,7 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
     let plan = vec![ProbePlanItem {
         probe_name: "calc".into(), probe_id: "calc-probe".into(), stake: 8,
         scope_and_requirements: "Verify calculator returns exact answer 42".into(),
+        suggested_context: String::new(),
     }];
     let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>, plan);
     let v1_probes = hub.wait_all_v1_ready().await?;
@@ -294,6 +295,7 @@ async fn phase2_specifier_receives_step_budget_warning_and_publishes_past_old_16
         probe_id: "calc-exact".into(),
         stake: 8,
         scope_and_requirements: "Return exact 42".into(),
+        suggested_context: String::new(),
     }];
     let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&mock) as Arc<dyn LlmClient>, plan);
     let specs = hub.wait_all_v1_ready().await?;
@@ -326,5 +328,184 @@ async fn phase2_specifier_receives_step_budget_warning_and_publishes_past_old_16
     let woken = mochi::web_research::sleep_until_next_result(&mut mgr).await;
     assert!(woken.is_some_and(|n| n.research_id == first && n.ok && n.report.contains("done")));
     mgr.kill_all();
+    Ok(())
+}
+
+fn beta_probe_src() -> &'static str {
+    r##"//! @id: beta-probe
+//! @summary: Verify reconciliation report totals balance to zero
+//! @rationale: Financial ledger integrity
+//! @context: Must return {"balanced": true}
+//! @stake: 9
+use std::io::Read;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"beta","requests":[{"id":"b1","spec_code":"Return {\"balanced\": true}","action":"reconcile","payload":{},"stake":9,"check":{"kind":"rust_check"}}]}"#);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap();
+        if s.contains("\"balanced\":true") { println!("ok"); } else { eprintln!("not balanced"); std::process::exit(1); }
+    }
+}
+"##
+}
+
+#[tokio::test]
+async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retracts_removed() -> Result<()> {
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.project_id = Some("p_route".into());
+    cfg.conversation_id = Some("c_route".into());
+    cfg.max_hardening_rounds = 0; // deterministic routing without Exploiter turns interleaving
+    fs::create_dir_all(cfg.probes_dir())?;
+
+    let alpha_path = cfg.probes_dir().join("alpha.rs");
+    let beta_path = cfg.probes_dir().join("beta.rs");
+    let write_alpha_v1 = format!("cat <<'EOF' > '{}'\n{}\nEOF", alpha_path.display(), weak_probe_src().replace("\"name\":\"calc\"", "\"name\":\"alpha\""));
+    let write_alpha_v2 = format!("cat <<'EOF' > '{}'\n{}\nEOF", alpha_path.display(), hardened_probe_src().replace("\"name\":\"calc\"", "\"name\":\"alpha\""));
+    let write_beta_v1 = format!("cat <<'EOF' > '{}'\n{}\nEOF", beta_path.display(), beta_probe_src());
+
+    // Step 1: Commit alpha v1 into persistent ProbeHub (with suggested_context leads).
+    let mock1 = Arc::new(MockLlmClient::new([
+        ResponseItem::function_call("a1", "bash", json!({"command": write_alpha_v1, "timeout_sec": 15}).to_string()),
+        ResponseItem::function_call("a2", "publish_probe", json!({"summary": "Initial alpha v1"}).to_string()),
+        // Step 2 (same warm alpha worker receives live edit via update_rx!):
+        ResponseItem::function_call("a3", "bash", json!({"command": write_alpha_v2, "timeout_sec": 15}).to_string()),
+        ResponseItem::function_call("a4", "publish_probe", json!({"summary": "Tightened alpha v2 for new requirement"}).to_string()),
+    ]));
+    let counting1 = Arc::new(CountingLlmClient::new(Arc::clone(&mock1) as Arc<dyn LlmClient>));
+    let hub = ProbeHub::new();
+
+    let w1 = hub.apply_plan(
+        cfg.clone(),
+        Arc::clone(&counting1) as Arc<dyn LlmClient>,
+        vec![ProbePlanItem {
+            probe_name: "alpha".into(),
+            probe_id: "alpha-probe".into(),
+            stake: 8,
+            scope_and_requirements: "Verify Q3 revenue rollup matches ledger".into(),
+            suggested_context: "See data/q3_ledger.csv and config/rules.toml".into(),
+        }],
+        &[],
+    );
+    let r1 = ProbeHub::wait_ready(w1).await?;
+    assert_eq!(r1.len(), 1);
+    assert_eq!(r1[0].1.name, "alpha");
+
+    // Step 2: Concurrently edit existing `alpha` (routes to warm worker on mock1) AND spawn brand-new `beta` (clean start on mock2).
+    // Note: apply_plan passes llm to NEW workers; existing live `alpha` continues using its warm worker!
+    let mock2 = Arc::new(MockLlmClient::new([
+        ResponseItem::function_call("b1", "bash", json!({"command": write_beta_v1, "timeout_sec": 15}).to_string()),
+        ResponseItem::function_call("b2", "publish_probe", json!({"summary": "Initial beta v1"}).to_string()),
+    ]));
+    let w2 = hub.apply_plan(
+        cfg.clone(),
+        Arc::clone(&mock2) as Arc<dyn LlmClient>,
+        vec![
+            ProbePlanItem {
+                probe_name: "alpha".into(),
+                probe_id: "alpha-probe".into(),
+                stake: 9,
+                scope_and_requirements: "Also reject non-exact totals (must equal 42)".into(),
+                suggested_context: "Check data/q3_adjustments.csv".into(),
+            },
+            ProbePlanItem {
+                probe_name: "beta".into(),
+                probe_id: "beta-probe".into(),
+                stake: 9,
+                scope_and_requirements: "Verify balance sheet reconciliation equals zero".into(),
+                suggested_context: String::new(),
+            },
+        ],
+        &[],
+    );
+    let r2 = ProbeHub::wait_ready(w2).await?;
+    assert_eq!(r2.len(), 2);
+
+    // Verify alpha advanced to v2 on its SAME warm KV-cache-stable worker thread!
+    let mut seen = HashMap::from([("alpha".to_string(), 1u64), ("beta".to_string(), 0u64)]);
+    let updates = hub.poll_updates(&["alpha".into(), "beta".into()], &mut seen);
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[0].spec.name, "alpha");
+    assert_eq!(updates[0].version, 2);
+    assert_eq!(updates[1].spec.name, "beta");
+    assert_eq!(updates[1].version, 1);
+
+    let alpha_traces: Vec<_> = counting1
+        .traces()
+        .into_iter()
+        .filter(|t| t.session_id == "mochi:p_route:c_route:specifier:alpha")
+        .collect();
+    assert_eq!(alpha_traces.len(), 4, "warm alpha worker should handle both v1 (2 calls) and live v2 edit (2 calls)");
+    assert!(
+        alpha_traces[1..].iter().all(|t| t.prefix_stable == Some(true)),
+        "warm alpha worker must preserve KV-cache prefix across live Phase-1 edits"
+    );
+
+    // Verify transcripts: alpha has BOTH original leads + live update; beta started clean without alpha clutter.
+    let alpha_log = fs::read_to_string(cfg.conversation_dir.join("subconversations/specifier_alpha.jsonl"))?;
+    assert!(alpha_log.contains("Suggested starting points") && alpha_log.contains("data/q3_ledger.csv"));
+    assert!(alpha_log.contains("[REQUIREMENT UPDATE FROM PHASE 1]") && alpha_log.contains("data/q3_adjustments.csv"));
+
+    let beta_log = fs::read_to_string(cfg.conversation_dir.join("subconversations/specifier_beta.jsonl"))?;
+    assert!(beta_log.contains("Verify balance sheet reconciliation equals zero"));
+    assert!(!beta_log.contains("q3_ledger.csv"), "clean-start beta worker must not inherit alpha context");
+    assert!(!beta_log.contains("Suggested starting points"), "empty suggested_context should omit leads header");
+
+    // Step 3: Retract beta via remove_probes -> worker aborted, file removed, alpha stays intact!
+    assert!(beta_path.exists());
+    let w3 = hub.apply_plan(cfg.clone(), Arc::clone(&mock2) as Arc<dyn LlmClient>, vec![], &["beta".into()]);
+    assert!(w3.is_empty());
+    assert!(!beta_path.exists(), "removed probe file must be deleted from disk");
+    assert!(hub.latest_spec("beta").is_none(), "removed probe must be evicted from ProbeHub");
+    assert!(hub.latest_spec("alpha").is_some(), "untouched probe must remain live in ProbeHub");
+    assert!(alpha_path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn probe_plan_item_serde_defaults_and_wait_ready_fails_closed_on_unpublished_probe() -> Result<()> {
+    // 1. Backward-compatible serde default for suggested_context
+    let minimal: ProbePlanItem = serde_json::from_value(json!({
+        "probe_name": "budget_check",
+        "probe_id": "budget-01",
+        "stake": 7,
+        "scope_and_requirements": "Total departmental spend must not exceed cap"
+    }))?;
+    assert_eq!(minimal.suggested_context, "");
+
+    let populated: ProbePlanItem = serde_json::from_value(json!({
+        "probe_name": "budget_check",
+        "probe_id": "budget-01",
+        "stake": 7,
+        "scope_and_requirements": "Total departmental spend must not exceed cap",
+        "suggested_context": "Workbook budget_fy26.xlsx sheet Summary"
+    }))?;
+    assert_eq!(populated.suggested_context, "Workbook budget_fy26.xlsx sheet Summary");
+
+    // 2. Adversarial fail-closed check: worker emits plain text without publishing -> wait_ready MUST Err!
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.project_id = Some("p_fail".into());
+    cfg.conversation_id = Some("c_fail".into());
+    cfg.max_hardening_rounds = 0;
+    fs::create_dir_all(cfg.probes_dir())?;
+
+    let broken_llm = Arc::new(MockLlmClient::new(
+        (0..40).map(|_| ResponseItem::assistant("I forgot to write or publish the probe.")),
+    ));
+    let hub = ProbeHub::new();
+    let waiters = hub.apply_plan(cfg, broken_llm as Arc<dyn LlmClient>, vec![populated], &[]);
+    let err = ProbeHub::wait_ready(waiters).await.expect_err("unpublished probe must fail closed");
+    assert!(
+        err.to_string().contains("Parallel per-Probe Specifier failure"),
+        "expected explicit failure message, got: {err:#}"
+    );
     Ok(())
 }

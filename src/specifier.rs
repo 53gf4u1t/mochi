@@ -6,7 +6,7 @@ use crate::{
     probe::{ProbeSpec, SubjectiveEvaluator}, probe_hub::{ProbeHub, ProbePlanItem},
     prompts::{extract_json_value, specifier_adjudicate_prompt, specifier_companion_system_prompt},
     rust_probe::{discover_probes_in_dir, readonly_adapter_paths_in}, sandbox::{PermissionApprover, SandboxPolicy},
-    session::{SessionStore, sanitize_slug}, shell::default_cmd_timeout,
+    session::SessionStore, shell::default_cmd_timeout,
     tools::{specifier_adjudicate_tools, specifier_companion_tools}, transcript::Transcript,
     web_research::{
         WebResearchManager, WebToolkit, handle_web_research_call, is_web_research_tool,
@@ -42,7 +42,7 @@ pub struct SpecifierSession {
     config: MochiConfig, llm: Arc<dyn LlmClient>, transcript: Transcript, meter: ResourceMeter,
     context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
     policy: SandboxPolicy, evaluator: Option<Arc<dyn SubjectiveEvaluator>>, approver: Option<Arc<dyn PermissionApprover>>, web: WebResearchManager,
-    ext: AgentExtensions, active_hub: Option<Arc<ProbeHub>>, fast_path_done: Option<String>,
+    ext: AgentExtensions, active_hub: Arc<ProbeHub>, fast_path_done: Option<String>,
 }
 
 impl SpecifierSession {
@@ -65,14 +65,15 @@ impl SpecifierSession {
         let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
         let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir())).with_session_prefix(config.session_id("web_research", "specifier_orchestrator"));
         let ext = AgentExtensions::load_for_config(&config, AgentRole::Specifier);
-        Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, evaluator: None, approver: None, web, ext, active_hub: None, fast_path_done: None })
+        Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, evaluator: None, approver: None, web, ext, active_hub: ProbeHub::new(), fast_path_done: None })
     }
 
     pub fn with_evaluator(mut self, evaluator: Arc<dyn SubjectiveEvaluator>) -> Self { self.evaluator = Some(evaluator); self }
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
     pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self { self.context_limit = context_limit.max(64); self.compaction_ratio = compaction_ratio; self.custom_compaction = true; self.meter.context_limit = self.context_limit; self }
     pub fn self_prune_count(&self) -> usize { self.transcript.self_prune_count }
-    pub fn take_probe_hub(&mut self) -> Option<Arc<ProbeHub>> { self.active_hub.take() }
+    pub fn take_probe_hub(&mut self) -> Option<Arc<ProbeHub>> { self.active_hub.has_workers().then(|| Arc::clone(&self.active_hub)) }
+    pub fn probe_hub(&self) -> Arc<ProbeHub> { Arc::clone(&self.active_hub) }
     pub fn take_fast_path_summary(&mut self) -> Option<String> { self.fast_path_done.take() }
     fn session_id(&self) -> String { self.config.session_id("specifier_orchestrator", "main") }
 
@@ -170,16 +171,16 @@ impl SpecifierSession {
                     }
                     Ok(SpecifierOrchestratorAction::CommitProbePlan { upsert_probes, remove_probes, summary }) => {
                         fast_sess = None;
-                        for rem in &remove_probes { let _ = std::fs::remove_file(self.config.probes_dir().join(format!("{}.rs", sanitize_slug(rem)))); }
                         if upsert_probes.is_empty() {
+                            let _ = self.active_hub.apply_plan(self.config.clone(), Arc::clone(&self.llm), Vec::new(), &remove_probes);
                             let (fb, ok, existing) = validate_probes(&self.config, step == max_steps, on_event).await?;
                             self.transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", self.meter.format())))?;
                             if ok { cached_probes = existing; final_summary = summary; break 'outer; } continue;
                         }
                         let planned_names: Vec<String> = upsert_probes.iter().map(|p| p.probe_name.clone()).collect();
                         on_event(SpecifierEvent::HardeningStarted { probes: planned_names });
-                        let hub = ProbeHub::spawn_from_plan(self.config.clone(), Arc::clone(&self.llm), upsert_probes);
-                        match hub.wait_all_v1_ready().await {
+                        let waiters = self.active_hub.apply_plan(self.config.clone(), Arc::clone(&self.llm), upsert_probes, &remove_probes);
+                        match ProbeHub::wait_ready(waiters).await {
                             Ok(authored) => {
                                 let pdir = self.config.probes_dir();
                                 LivingLedger::update_locked(&self.config.ledger_path(), |prev| {
@@ -188,8 +189,7 @@ impl SpecifierSession {
                                 let (pdir2, wdir2, cdir2) = (self.config.probes_dir(), self.config.workspace_dir.clone(), self.config.cache_dir.join("probe_bins"));
                                 let all = tokio::task::spawn_blocking(move || discover_probes_in_dir(&pdir2, &wdir2, &cdir2))
                                     .await.ok().and_then(|r| r.ok()).unwrap_or(authored);
-                                self.active_hub = Some(hub);
-                                self.transcript.push(ResponseItem::function_call_output(call_id, format!("OK: {} parallel per-Probe Specifier(s) compiled v1; Phase-2 Exploiter<->Specifier active.\n{}", all.len(), self.meter.format())))?;
+                                self.transcript.push(ResponseItem::function_call_output(call_id, format!("OK: {} per-Probe Specifier(s) compiled/updated; Phase-2 Exploiter<->Specifier active.\n{}", all.len(), self.meter.format())))?;
                                 cached_probes = Some(all); final_summary = summary; break 'outer;
                             }
                             Err(e) => {

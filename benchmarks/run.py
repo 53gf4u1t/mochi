@@ -194,43 +194,49 @@ def summarize_job(bench: str, dataset: str, job_dir: Path, code_hash: str) -> di
                 m = json.loads(mpath.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 pass
+        calls = m.get("calls") or m.get("traces") or []
+        timings = m.get("timings") or {}
         if m.get("model"):
             models_seen.add(str(m["model"]))
-        for tr in m.get("traces") or []:
+        for tr in calls:
             if tr.get("model"):
                 models_seen.add(str(tr["model"]))
             role = str(tr.get("session") or "unknown")
             e = by_role.setdefault(role, {"calls": 0, "failed": 0, "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "latency_ms": 0})
             e["calls"] += 1
-            if tr.get("error"):
+            if tr.get("ok") is False or tr.get("error"):
                 e["failed"] += 1
             e["input_tokens"] += int(tr.get("input_tokens") or 0)
             e["cached_tokens"] += int(tr.get("cached_tokens") or 0)
             e["output_tokens"] += int(tr.get("output_tokens") or 0)
             e["reasoning_tokens"] += int(tr.get("reasoning_tokens") or 0)
             e["latency_ms"] += int(tr.get("latency_ms") or 0)
+        wall_ms = int(timings.get("wall_ms") or m.get("wall_ms") or round(float(m.get("wall_sec") or 0.0) * 1000))
+        llm_wait_ms = int(timings.get("llm_wait_ms") or m.get("llm_wait_ms") or 0)
+        local_overhead_ms = int(timings.get("local_overhead_ms") or m.get("local_overhead_ms") or 0)
         trials.append({
             "task": d.get("task_name", res_file.parent.name),
             "passed": reward >= 1.0 and not d.get("exception_info"),
             "reward": reward,
             "exception": (d.get("exception_info") or {}).get("exception_type") if isinstance(d.get("exception_info"), dict) else None,
+            "outcome": m.get("outcome"),
             "input_tokens": int(m.get("input_tokens") or 0),
             "cached_tokens": int(m.get("cached_tokens") or 0),
             "output_tokens": int(m.get("output_tokens") or 0),
             "reasoning_tokens": int(m.get("reasoning_tokens") or 0),
             "prefix_breaks": int(m.get("prefix_breaks") or 0),
-            "wall_ms": int(m.get("wall_ms") or 0),
-            "llm_wait_ms": int(m.get("llm_wait_ms") or 0),
-            "local_overhead_ms": int(m.get("local_overhead_ms") or 0),
+            "wall_ms": wall_ms,
+            "llm_wait_ms": llm_wait_ms,
+            "local_overhead_ms": local_overhead_ms,
             "peak_rss_mb": float((m.get("resources") or {}).get("self_peak_rss_mb") or 0.0),
-            "traces": m.get("traces") or [],
+            "calls": calls,
         })
 
     pricing = fetch_paid_pricing(models_seen)
     theo_cost = 0.0
     nocache_cost = 0.0
     for t in trials:
-        for tr in t["traces"]:
+        for tr in t["calls"]:
             p = pricing.get(str(tr.get("model") or ""))
             if not p:
                 continue
@@ -261,7 +267,7 @@ def summarize_job(bench: str, dataset: str, job_dir: Path, code_hash: str) -> di
         "avg_wall_s": round(avg_wall_s, 2), "avg_local_overhead_s": round(avg_local_s, 2),
         "peak_mochi_rss_mb": round(peak_rss, 1),
         "by_role": by_role,
-        "trials": [{k: v for k, v in t.items() if k != "traces"} for t in trials],
+        "trials": [{k: v for k, v in t.items() if k != "calls"} for t in trials],
     }
     (job_dir / "mochi_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     md = [
@@ -271,6 +277,17 @@ def summarize_job(bench: str, dataset: str, job_dir: Path, code_hash: str) -> di
         f"- **Theoretical Paid Cost:** `${summary['theoretical_paid_cost_usd']:.4f}` (vs `${summary['no_cache_paid_cost_usd']:.4f}` without cache)",
         f"- **Speed & RAM:** avg wall `{avg_wall_s:.1f}s` | avg Mochi local overhead `{avg_local_s:.2f}s` | peak Mochi RSS `{peak_rss:.1f} MB`",
     ]
+    if by_role:
+        md.append("")
+        md.append("| Role | Calls | Failed | Input | Cached | Cache % | Output | Latency |")
+        md.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+        for role, stats in sorted(by_role.items()):
+            r_in = stats["input_tokens"]
+            r_cac = stats["cached_tokens"]
+            r_pct = (100.0 * r_cac / r_in) if r_in else 0.0
+            md.append(
+                f"| `{role}` | {stats['calls']} | {stats['failed']} | {r_in:,} | {r_cac:,} | {r_pct:.1f}% | {stats['output_tokens']:,} | {stats['latency_ms']/1000.0:.1f}s |"
+            )
     (job_dir / "mochi_summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     print("\n" + "\n".join(md), flush=True)
     return summary

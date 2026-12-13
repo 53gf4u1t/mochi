@@ -4,7 +4,9 @@ use crate::freehand::{FreehandDriver, normalize_tool_calls};
 use crate::ledger::{LivingLedger, parse_probe_metadata_comments};
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::ProbeSpec;
-use crate::probe_hub::{ExploitAudit, ProbePlanItem, ProbeVersion, evaluate_finalize_gate};
+use crate::probe_hub::{
+    ExploitAudit, ProbePlanItem, ProbeUpdateRequest, ProbeVersion, evaluate_finalize_gate,
+};
 use crate::prompts::{exploiter_system_prompt, extract_json_value, specifier_system_prompt};
 use crate::rust_probe::{load_rust_probe_async, run_rust_check};
 use crate::sandbox::SandboxPolicy;
@@ -20,7 +22,7 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{Notify, Semaphore, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
 const MAX_SPECIFIER_V1_STEPS: usize = 32;
 const MAX_SPECIFIER_PATCH_STEPS: usize = 16;
@@ -51,18 +53,75 @@ fn format_worker_meter(meter: &ResourceMeter, final_action: &str) -> String {
     }
 }
 
-/// Phase-2 per-Probe lifecycle: `Specifier` goes FIRST to author & publish v1, unlocks matching
-/// Executor immediately via `v1_tx`, then stays warm on the SAME Freehand transcript fighting
-/// `Exploiter` until the Decision Model approves `finalize_probe`.
+fn format_probe_assignment(
+    item: &ProbePlanItem,
+    probe_path: &Path,
+    workspace_dir: &Path,
+    is_update: bool,
+) -> String {
+    let existing = fs::read_to_string(probe_path)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            format!(
+                "\nNote: `{}` already exists ({} lines) — inspect it via `bash` before editing so you preserve `@id` and valid checks.",
+                probe_path.display(),
+                s.lines().count()
+            )
+        })
+        .unwrap_or_default();
+    let leads = if item.suggested_context.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nSuggested starting points (non-exhaustive leads Phase 1 happened to notice — explore freely for any other files, data, or context you need):\n{}",
+            item.suggested_context.trim()
+        )
+    };
+    if is_update {
+        format!(
+            "[REQUIREMENT UPDATE FROM PHASE 1] Update Probe `{}` at `{}` (keep `@id: {}`, default `@stake: {}`).\n\
+             Workspace (read-only, cwd): {}\nUpdated Scope & Requirements (WHAT changed / is now required):\n{}{leads}{existing}\n\
+             Investigate the exact WHY as needed, update `{}`, and call `publish_probe(summary)`.",
+            item.probe_name,
+            probe_path.display(),
+            item.probe_id,
+            item.stake,
+            workspace_dir.display(),
+            item.scope_and_requirements,
+            probe_path.display()
+        )
+    } else {
+        format!(
+            "Author v1 of Probe `{}` at `{}` (`@id: {}`, default `@stake: {}`).\n\
+             Workspace (read-only, cwd): {}\nAssigned Scope & Requirements (WHAT is needed / broken):\n{}{leads}{existing}\n\
+             Investigate deeply to prove the exact WHY, write `{}`, and call `publish_probe(summary)`.",
+            item.probe_name,
+            probe_path.display(),
+            item.probe_id,
+            item.stake,
+            workspace_dir.display(),
+            item.scope_and_requirements,
+            probe_path.display()
+        )
+    }
+}
+
+/// Phase-2 per-Probe lifecycle: `Specifier` starts clean, authors & publishes v1, unlocks matching
+/// Executor immediately via `v1_tx`, continues fighting `Exploiter` on the SAME warm Freehand
+/// transcript until finalized, AND stays listening on `update_rx` so Phase-1 edits route straight
+/// into this warm worker (`vN+1`) without re-spawning from scratch.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_planned_probe_lifecycle(
     config: MochiConfig,
     llm: Arc<dyn LlmClient>,
     item: ProbePlanItem,
     probe_path: PathBuf,
+    prev_version: u64,
     author_sem: Arc<Semaphore>,
     v1_tx: oneshot::Sender<Result<(PathBuf, ProbeSpec)>>,
     tx: watch::Sender<ProbeVersion>,
+    mut update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
     notify: Arc<Notify>,
 ) {
     let persona = load_persona(&config.persona_path);
@@ -90,37 +149,17 @@ pub async fn run_planned_probe_lifecycle(
     )
     .with_session_prefix(config.session_id("web_research", &format!("spec-{}", item.probe_name)));
 
-    let existing = fs::read_to_string(&probe_path)
-        .ok()
-        .map(|s| {
-            format!(
-                "\nNote: `{}` already exists ({} lines) — inspect it via `bash` before editing so you preserve `@id` and valid checks.",
-                probe_path.display(),
-                s.lines().count()
-            )
-        })
-        .unwrap_or_default();
-    let v1_prompt = format!(
-        "Author v1 of Probe `{}` at `{}` (`@id: {}`, default `@stake: {}`).\n\
-         Workspace (read-only, cwd): {}\nAssigned Scope & Requirements:\n{}{existing}\n\
-         Write `{}` and call `publish_probe(summary)`.",
-        item.probe_name,
-        probe_path.display(),
-        item.probe_id,
-        item.stake,
-        config.workspace_dir.display(),
-        item.scope_and_requirements,
-        probe_path.display()
-    );
     let spec_log = config
         .conversation_dir
         .join("subconversations")
         .join(format!("specifier_{}.jsonl", item.probe_name));
+    let resuming_existing = spec_log.exists() && prev_version > 0;
     let Ok(mut spec_tx) = Transcript::load_or_new(spec_sys.clone(), Some(spec_log)) else {
         let _ = v1_tx.send(Err(anyhow!("failed to open specifier transcript")));
         mark_finalized(&tx, &notify);
         return;
     };
+    let v1_prompt = format_probe_assignment(&item, &probe_path, &config.workspace_dir, resuming_existing);
     let v1_res = {
         let _permit = author_sem.acquire().await;
         run_specifier_turn(
@@ -137,7 +176,7 @@ pub async fn run_planned_probe_lifecycle(
         )
         .await
     };
-    let (spec_v1, changelog) = match v1_res {
+    let (mut cur_spec, changelog) = match v1_res {
         Ok(pair) => pair,
         Err(e) => {
             let _ = v1_tx.send(Err(e));
@@ -146,30 +185,84 @@ pub async fn run_planned_probe_lifecycle(
             return;
         }
     };
-    let finalized = config.max_hardening_rounds == 0;
+    let mut version = prev_version + 1;
+    let mut needs_hardening = config.max_hardening_rounds > 0;
     let _ = tx.send(ProbeVersion {
-        version: 1,
-        spec: spec_v1.clone(),
+        version,
+        spec: cur_spec.clone(),
         changelog,
-        finalized,
+        finalized: !needs_hardening,
     });
     notify.notify_waiters();
-    let _ = v1_tx.send(Ok((probe_path.clone(), spec_v1.clone())));
-    if !finalized {
-        run_exploiter_vs_specifier(
-            &config,
-            llm,
-            &spec_sys,
-            &spec_sid,
-            &spec_policy,
-            &mut web,
-            &probe_path,
-            spec_v1,
-            &mut spec_tx,
-            tx,
-            notify,
-        )
-        .await;
+    let _ = v1_tx.send(Ok((probe_path.clone(), cur_spec.clone())));
+
+    let mut pending_update: Option<ProbeUpdateRequest> = None;
+    loop {
+        if needs_hardening && pending_update.is_none() {
+            let (new_ver, new_spec, interrupted) = run_exploiter_vs_specifier(
+                &config,
+                Arc::clone(&llm),
+                &spec_sys,
+                &spec_sid,
+                &spec_policy,
+                &mut web,
+                &probe_path,
+                cur_spec,
+                version,
+                &mut spec_tx,
+                &tx,
+                &mut update_rx,
+                &notify,
+            )
+            .await;
+            version = new_ver;
+            cur_spec = new_spec;
+            pending_update = interrupted;
+        }
+        let next_req = match pending_update.take() {
+            Some(req) => Some(req),
+            None => update_rx.recv().await,
+        };
+        let Some(req) = next_req else {
+            break;
+        };
+        let update_prompt = format_probe_assignment(&req.item, &probe_path, &config.workspace_dir, true);
+        let upd_res = {
+            let _permit = author_sem.acquire().await;
+            run_specifier_turn(
+                &config,
+                llm.as_ref(),
+                &spec_sys,
+                &spec_sid,
+                &spec_policy,
+                &mut web,
+                &probe_path,
+                &update_prompt,
+                MAX_SPECIFIER_PATCH_STEPS,
+                &mut spec_tx,
+            )
+            .await
+        };
+        match upd_res {
+            Ok((updated_spec, upd_changelog)) => {
+                version += 1;
+                cur_spec = updated_spec;
+                needs_hardening = config.max_hardening_rounds > 0;
+                let _ = tx.send(ProbeVersion {
+                    version,
+                    spec: cur_spec.clone(),
+                    changelog: upd_changelog,
+                    finalized: !needs_hardening,
+                });
+                notify.notify_waiters();
+                let _ = req.ready_tx.send(Ok((probe_path.clone(), cur_spec.clone())));
+            }
+            Err(e) => {
+                needs_hardening = false;
+                let _ = req.ready_tx.send(Err(e));
+                mark_finalized(&tx, &notify);
+            }
+        }
     }
     web.kill_all();
 }
@@ -181,6 +274,7 @@ pub async fn run_probe_hardening_loop(
     probe_path: PathBuf,
     spec: ProbeSpec,
     tx: watch::Sender<ProbeVersion>,
+    mut update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
     notify: Arc<Notify>,
 ) {
     let persona = load_persona(&config.persona_path);
@@ -215,7 +309,7 @@ pub async fn run_probe_hardening_loop(
         mark_finalized(&tx, &notify);
         return;
     };
-    run_exploiter_vs_specifier(
+    let _ = run_exploiter_vs_specifier(
         &config,
         llm,
         &spec_sys,
@@ -224,9 +318,11 @@ pub async fn run_probe_hardening_loop(
         &mut web,
         &probe_path,
         spec,
+        1,
         &mut spec_tx,
-        tx,
-        notify,
+        &tx,
+        &mut update_rx,
+        &notify,
     )
     .await;
     web.kill_all();
@@ -242,10 +338,12 @@ async fn run_exploiter_vs_specifier(
     web: &mut WebResearchManager,
     probe_path: &Path,
     mut spec: ProbeSpec,
+    mut version: u64,
     spec_tx: &mut Transcript,
-    tx: watch::Sender<ProbeVersion>,
-    notify: Arc<Notify>,
-) {
+    tx: &watch::Sender<ProbeVersion>,
+    update_rx: &mut mpsc::UnboundedReceiver<ProbeUpdateRequest>,
+    notify: &Arc<Notify>,
+) -> (u64, ProbeSpec, Option<ProbeUpdateRequest>) {
     let probe_name = spec.name.clone();
     let exp_scratch = config.conv_scratchpad_dir().join("exploit").join(&probe_name);
     let _ = fs::create_dir_all(&exp_scratch);
@@ -265,30 +363,41 @@ async fn run_exploiter_vs_specifier(
         .join("subconversations")
         .join(format!("exploiter_{probe_name}.jsonl"));
     let Ok(mut exp_tx) = Transcript::load_or_new(exp_sys.clone(), Some(exp_log)) else {
-        mark_finalized(&tx, &notify);
-        return;
+        mark_finalized(tx, notify);
+        return (version, spec, None);
     };
     let _ = exp_tx.push(ResponseItem::user(format!(
-        "Target Probe `{probe_name}` v1 (`{}`):\n```rust\n{}\n```\nBreak this Probe by submitting a wrong Adapter output that still passes `--check`.",
+        "Target Probe `{probe_name}` v{version} (`{}`):\n```rust\n{}\n```\nBreak this Probe by submitting a wrong Adapter output that still passes `--check`.",
         probe_path.display(),
         fs::read_to_string(probe_path).unwrap_or_default()
     )));
-    let (mut audit, mut version) = (ExploitAudit::default(), 1u64);
+    let mut audit = ExploitAudit::default();
 
     for _round in 1..=config.max_hardening_rounds {
-        let outcome = run_exploiter_round(
-            config,
-            llm.as_ref(),
-            &exp_sys,
-            &exp_sid,
-            &exp_policy,
-            &exp_scratch,
-            &spec,
-            version,
-            &mut exp_tx,
-            &mut audit,
-        )
-        .await;
+        if let Ok(req) = update_rx.try_recv() {
+            return (version, spec, Some(req));
+        }
+        let outcome = tokio::select! {
+            biased;
+            maybe_req = update_rx.recv() => {
+                if let Some(req) = maybe_req {
+                    return (version, spec, Some(req));
+                }
+                break;
+            }
+            res = run_exploiter_round(
+                config,
+                llm.as_ref(),
+                &exp_sys,
+                &exp_sid,
+                &exp_policy,
+                &exp_scratch,
+                &spec,
+                version,
+                &mut exp_tx,
+                &mut audit,
+            ) => res,
+        };
         let finding = match outcome {
             Ok(ExploiterTurnResult::VerifiedExploit(proof)) => format!(
                 "{proof}\nPatch `{}` to reject this entire loophole class and call `publish_probe`.",
@@ -328,7 +437,8 @@ async fn run_exploiter_vs_specifier(
             break;
         }
     }
-    mark_finalized(&tx, &notify);
+    mark_finalized(tx, notify);
+    (version, spec, None)
 }
 
 fn mark_finalized(tx: &watch::Sender<ProbeVersion>, notify: &Notify) {
