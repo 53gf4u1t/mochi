@@ -105,6 +105,7 @@ impl QuestionCard {
         let custom_input = Input::new(app)
             .placeholder("Type your custom answer…")
             .bind("ctrl+v", EditorAction::Paste)
+            .margin_edge(Edge::Left, 4)
             .visible(false);
         let other_row = View::new(app)
             .border(BorderStyle::Single)
@@ -121,7 +122,7 @@ impl QuestionCard {
         let note_label = Text::new(app, "Note (optional)").fg(t.overlay1).margin_edge(Edge::Top, 1).shrink(0.0);
         let note_input = Input::new(app).placeholder("Why does this feel better?").bind("ctrl+v", EditorAction::Paste);
         let note_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1)
-            .bg(t.mantle).padding_x(2).height(1).shrink(0.0).child(&note_input);
+            .bg(t.mantle).padding_x(2).padding_y(1).shrink(0.0).child(&note_input);
 
         let footer_hint = Text::new(app, "").fg(t.overlay1);
         let submit_btn = Text::new(app, t.pill_spans("Submit", t.crust, t.accent, t.mantle)).shrink(0.0);
@@ -245,7 +246,8 @@ impl QuestionCard {
             .placeholder(note_ph);
         self.note_box
             .bg(note_bg)
-            .border_color(if note_focused { t.accent } else { t.surface1 });
+            .border_color(if note_focused { t.accent } else { t.surface1 })
+            .padding_y(u32::from(th >= 28));
         if self.note_input.value() != s.note_input { self.note_input.set_value(&s.note_input); }
 
         self.footer_hint.visible(false);

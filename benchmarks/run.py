@@ -43,14 +43,13 @@ BENCHMARKS: dict[str, tuple[str, str]] = {
 }
 
 
-def compute_code_hash() -> str:
-    """Deterministic SHA-256 over Mochi Rust source, Cargo lock, embedded Clone scripts, OpenTUI setup, and Harbor adapter."""
+def compute_binary_hash() -> str:
+    """Deterministic SHA-256 over compiled `mochi` Rust binary inputs (excludes Python Harbor adapter)."""
     h = hashlib.sha256()
     paths: list[Path] = [
         ROOT / "Cargo.toml",
         ROOT / "Cargo.lock",
         ROOT / "scripts" / "setup-opentui.sh",
-        BENCH_DIR / "adapters" / "harbor_mochi.py",
     ]
     for sub, pattern in [("src", "*.rs"), ("clone", "*")]:
         sub_dir = ROOT / sub
@@ -62,6 +61,17 @@ def compute_code_hash() -> str:
             h.update(b"\0")
             h.update(p.read_bytes())
             h.update(b"\0")
+    return h.hexdigest()
+
+
+def compute_code_hash() -> str:
+    """Deterministic SHA-256 over Mochi Rust source, Cargo lock, embedded Clone scripts, OpenTUI setup, and Harbor adapter."""
+    h = hashlib.sha256()
+    h.update(compute_binary_hash().encode("utf-8"))
+    adapter = BENCH_DIR / "adapters" / "harbor_mochi.py"
+    if adapter.is_file():
+        h.update(b"\0harbor_mochi.py\0")
+        h.update(adapter.read_bytes())
     return h.hexdigest()
 
 
@@ -360,7 +370,8 @@ def main() -> int:
     env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
     env["MOCHI_MAX_TURNS"] = str(args.max_turns)
     if not args.no_prebuilt and args.sandbox == "docker":
-        env["MOCHI_BIN_PATH"] = str(ensure_linux_binary(code_hash))
+        if not env.get("MOCHI_BIN_PATH"):
+            env["MOCHI_BIN_PATH"] = str(ensure_linux_binary(compute_binary_hash()))
 
     print(f"+ {' '.join(cmd)}", flush=True)
     res = subprocess.run(cmd, cwd=str(ROOT), env=env)
