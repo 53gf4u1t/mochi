@@ -3,8 +3,7 @@
 
 use crate::config::{PERSONA_WRITING_GUIDE, UserSettings};
 use crate::config_panes::{ConfigPaneKind, ConfigPaneWidget, InlineExtras};
-use crate::ext_cli::format_badges;
-use crate::ext_router::ExtensionsStore;
+use crate::ext_router::{AgentRole, ExtensionsStore};
 use crate::mcp_config::discover_mcp_servers;
 use crate::session::SessionStore;
 use crate::setup::{SetupReadiness, check_readiness};
@@ -15,6 +14,7 @@ use crate::tui_state::{AppState, SettingsFocus};
 use opentui::prelude::*;
 use opentui::widget::MacOsScroll;
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Pure typographic section labels — zero numbers, zero decorative icons, ample right breathing room.
@@ -158,19 +158,19 @@ impl CloneView {
         let (tw, th) = self.app.size();
         let compact = th < 30;
         let box_px = if tw < 96 { 2 } else { 3 };
-        let kpi_px = if tw < 96 { 1 } else { 2 };
+        let kpi_px = if tw < 96 { 2 } else { 3 };
 
         let short_base = if tw < 96 {
             base.split('-').take(2).collect::<Vec<_>>().join("-")
         } else {
             base
         };
-        self.kpis[0].sync(t, t.surface1, short_base, t.accent, kpi_px);
+        self.kpis[0].sync(t, t.accent, short_base, t.accent, kpi_px);
         self.kpis[1].sync(t, state_col, format!("{preset_lbl} · {state_lbl}"), state_col, kpi_px);
-        self.kpis[2].sync(t, t.surface1, loss_s, t.teal, kpi_px);
+        self.kpis[2].sync(t, t.teal, loss_s, t.teal, kpi_px);
         self.kpis[3].sync(
             t,
-            t.surface1,
+            t.blue,
             format!("{} st · {} MB", s.clone_metrics.total_trained_steps, s.clone_metrics.mem_mb.unwrap_or(0)),
             t.blue,
             kpi_px,
@@ -195,15 +195,15 @@ impl CloneView {
 
         let mut sp: Vec<Span<'static>> = Vec::new();
         if s.loss_history.is_empty() {
-            sp.push(format!("{}\n\n", s.clone_metrics.message).fg(t.subtext0));
-            sp.push("  No training steps yet — your Clone learns automatically as you answer questions and review verdicts.".fg(t.overlay1));
+            sp.push(format!("{}\n\n", s.clone_metrics.message).fg(t.overlay1));
+            sp.push("No training steps yet — your Clone learns automatically as you answer questions and review verdicts.".fg(t.overlay1));
         } else {
             let (lo, hi) = s.loss_history.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
             let (lo, hi) = if lo.is_finite() { (lo, hi) } else { (0.70, 1.50) };
             let root_px = if tw < 92 { 1 } else if tw >= 150 { 3 } else { 2 };
             let root_py = usize::from(th >= 26);
             let overhead_x = 2 * root_px + 2 + 2 * (box_px as usize) + 7;
-            let overhead_y = 2 + 2 * root_py + 4 + (bottom_h as usize) + 8;
+            let overhead_y = 2 + 2 * root_py + 6 + (bottom_h as usize) + 8;
             let chart_cols = (tw as usize).saturating_sub(overhead_x).max(20);
             let chart_rows = (th as usize).saturating_sub(overhead_y).max(4);
             let rows = render_braille_chart(&s.loss_history, chart_cols, chart_rows);
@@ -260,7 +260,26 @@ impl CloneView {
     }
 }
 
-type ExtRowsCache = RefCell<Option<(Instant, u64, Vec<[String; 5]>)>>;
+#[derive(Clone)]
+struct ExtRowData {
+    kind: &'static str,
+    enabled: bool,
+    untrusted: bool,
+    name: String,
+    agents: Vec<AgentRole>,
+    plugin_counts: Option<(usize, usize)>,
+    source: String,
+    description: String,
+}
+
+struct ExtRowWidget {
+    row: View,
+    left: Text,
+    right: Text,
+}
+
+type ExtRowsCache = RefCell<Option<(Instant, u64, Vec<ExtRowData>)>>;
+type ExtClickCb = Rc<RefCell<Option<Box<dyn Fn(usize)>>>>;
 
 /// Spacious Settings view: pure typographic left sidebar (`mantle`) + inline interactive detail canvas (`base`).
 /// Mounts the exact same `ConfigPaneWidget` as Setup Wizard — zero detouring into the Wizard!
@@ -289,9 +308,13 @@ pub struct SettingsView {
     ext_hdr: Text,
     ext_sub: Text,
     ext_card: View,
-    pub ext_table: Table,
+    ext_scroll: ScrollBox,
+    ext_row_widgets: RefCell<Vec<ExtRowWidget>>,
+    ext_detail_box: View,
+    ext_detail_text: Text,
     ext_empty: Text,
     ext_rows_cache: ExtRowsCache,
+    ext_on_click: ExtClickCb,
 }
 
 impl SettingsView {
@@ -394,21 +417,17 @@ impl SettingsView {
             .child(&persona_guide_box)
             .child(&persona_editor_box);
 
-        // Extensions
+        // Extensions (Playful colorful Catppuccin pills + flush tonal interactive rows + detail strip)
         let ext_hdr = Text::new(app, "").shrink(0.0);
         let ext_sub = Text::new(app, "Toggle plugins, skills, and trusted MCP servers inline.")
             .fg(t.subtext0)
             .margin_edge(Edge::Bottom, 1)
             .shrink(0.0);
-        let ext_table = Table::new(app)
-            .set_columns([
-                Column::new("Kind").width(ColumnWidth::Cells(8)),
-                Column::new("State").width(ColumnWidth::Cells(7)),
-                Column::new("Name").width(ColumnWidth::Cells(22)),
-                Column::new("Agents").width(ColumnWidth::Cells(20)),
-                Column::new("Source"),
-            ])
-            .striped(true)
+        let ext_scroll = ScrollBox::new(app)
+            .scroll_acceleration(MacOsScroll::default())
+            .scrollbars(true)
+            .scrollbar_colors(t.surface2, t.mantle)
+            .content_gap(1)
             .grow(1.0);
         let ext_empty = Text::new(app, "No plugins, skills, or MCP servers installed yet.\nAdd them anytime via `mochi plugin`, `mochi skill`, or `mochi mcp`.")
             .fg(t.overlay1)
@@ -416,18 +435,31 @@ impl SettingsView {
             .visible(false);
         let ext_card = View::new(app)
             .bg(t.mantle)
-            .padding_x(2)
+            .padding_x(1)
             .padding_y(1)
             .grow(1.0)
-            .child(&ext_table)
+            .child(&ext_scroll)
             .child(&ext_empty);
+        let ext_detail_text = Text::new(app, "").fg(t.subtext1).wrap(WrapMode::Word);
+        let ext_detail_box = View::new(app)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
+            .border_color(t.teal)
+            .bg(t.mantle)
+            .padding_x(3)
+            .padding_y(1)
+            .margin_edge(Edge::Top, 1)
+            .shrink(0.0)
+            .visible(false)
+            .child(&ext_detail_text);
         let ext_wrap = View::new(app)
             .gap(0)
             .grow(1.0)
             .visible(false)
             .child(&ext_hdr)
             .child(&ext_sub)
-            .child(&ext_card);
+            .child(&ext_card)
+            .child(&ext_detail_box);
 
         let detail_scroll = ScrollBox::new(app)
             .scroll_acceleration(MacOsScroll::default())
@@ -481,10 +513,18 @@ impl SettingsView {
             ext_hdr,
             ext_sub,
             ext_card,
-            ext_table,
+            ext_scroll,
+            ext_row_widgets: RefCell::new(Vec::new()),
+            ext_detail_box,
+            ext_detail_text,
             ext_empty,
             ext_rows_cache: RefCell::new(None),
+            ext_on_click: Rc::new(RefCell::new(None)),
         }
+    }
+
+    pub fn on_ext_click(&self, handler: impl Fn(usize) + 'static) {
+        *self.ext_on_click.borrow_mut() = Some(Box::new(handler));
     }
 
     pub fn theme_row_views(&self) -> Vec<View> {
@@ -552,7 +592,7 @@ impl SettingsView {
         } else if s.settings_section == 5 {
             self.sync_persona(s, t, detail_focused);
         } else if s.settings_section == 6 {
-            self.sync_extensions(s, t);
+            self.sync_extensions(s, t, detail_focused, avail_h);
         }
     }
 
@@ -593,7 +633,7 @@ impl SettingsView {
         }
     }
 
-    fn sync_extensions(&self, s: &AppState, t: &Theme) {
+    fn sync_extensions(&self, s: &AppState, t: &Theme, focused: bool, avail_h: u16) {
         let rows = {
             let mut cache = self.ext_rows_cache.borrow_mut();
             match cache.as_ref() {
@@ -607,55 +647,232 @@ impl SettingsView {
                         .unwrap_or_default();
                     let skills = discover_skills(&s.workspace_dir, &s.data_dir, &store);
                     let mcps = discover_mcp_servers(&s.workspace_dir, &cfg_dir, &s.data_dir, &store, &trusted);
-                    let mut rows: Vec<[String; 5]> = store
+                    let mut rows: Vec<ExtRowData> = store
                         .plugins
                         .values()
-                        .map(|p| [
-                            "PLUGIN".into(),
-                            if p.enabled { "ON".into() } else { "OFF".into() },
-                            p.name.clone(),
-                            format!("{}sk/{}mcp", p.skills.len(), p.mcps.len()),
-                            p.version.clone(),
-                        ])
+                        .map(|p| ExtRowData {
+                            kind: "PLUGIN",
+                            enabled: p.enabled,
+                            untrusted: false,
+                            name: p.name.clone(),
+                            agents: Vec::new(),
+                            plugin_counts: Some((p.skills.len(), p.mcps.len())),
+                            source: if p.version.is_empty() { p.source.clone() } else { format!("v{}", p.version) },
+                            description: p.description.clone(),
+                        })
                         .collect();
                     for sk in &skills {
                         let r = store.skills.get(&sk.name);
-                        rows.push([
-                            "SKILL".into(),
-                            if r.map(|x| x.enabled).unwrap_or(true) { "ON".into() } else { "OFF".into() },
-                            sk.name.clone(),
-                            r.map(|x| format_badges(&x.agents)).unwrap_or_else(|| "[Spec][Exec]".into()),
-                            sk.source.clone(),
-                        ]);
+                        rows.push(ExtRowData {
+                            kind: "SKILL",
+                            enabled: r.map(|x| x.enabled).unwrap_or(true),
+                            untrusted: false,
+                            name: sk.name.clone(),
+                            agents: r
+                                .map(|x| x.agents.clone())
+                                .filter(|a| !a.is_empty())
+                                .unwrap_or_else(|| vec![AgentRole::Specifier, AgentRole::Executor]),
+                            plugin_counts: None,
+                            source: sk.source.clone(),
+                            description: sk.description.clone(),
+                        });
                     }
                     for m in &mcps {
                         let r = store.mcps.get(&m.name);
                         let on = m.trusted && r.map(|x| x.enabled).unwrap_or(true);
-                        rows.push([
-                            "MCP".into(),
-                            if on { "ON".into() } else { "OFF".into() },
-                            m.name.clone(),
-                            r.map(|x| format_badges(&x.agents)).unwrap_or_else(|| "[Spec][Exec]".into()),
-                            if m.trusted { m.source.clone() } else { "UNTRUSTED · mochi mcp trust".into() },
-                        ]);
+                        rows.push(ExtRowData {
+                            kind: "MCP",
+                            enabled: on,
+                            untrusted: !m.trusted,
+                            name: m.name.clone(),
+                            agents: r
+                                .map(|x| x.agents.clone())
+                                .filter(|a| !a.is_empty())
+                                .unwrap_or_else(|| vec![AgentRole::Specifier, AgentRole::Executor]),
+                            plugin_counts: None,
+                            source: m.source.clone(),
+                            description: if m.trusted {
+                                format!("Trusted MCP server ({})", m.source)
+                            } else {
+                                "Untrusted MCP server — run `mochi mcp trust <name>` to enable.".into()
+                            },
+                        });
                     }
                     *cache = Some((Instant::now(), s.ext_rev, rows.clone()));
                     rows
                 }
             }
         };
+
         let total = rows.len();
+        let active_n = rows.iter().filter(|r| r.enabled).count();
+        let skills_n = rows.iter().filter(|r| r.kind == "SKILL").count();
+        let mcps_n = rows.iter().filter(|r| r.kind == "MCP").count();
+        let plugins_n = rows.iter().filter(|r| r.kind == "PLUGIN").count();
+
         let mut hdr = vec!["Extensions  ".fg(t.text).bold()];
         hdr.extend(t.pill_spans(format!("{total} installed"), t.crust, t.teal, t.base));
+        hdr.push(" ".into());
+        if active_n > 0 {
+            hdr.extend(t.pill_spans(format!("{active_n} active"), t.crust, t.green, t.base));
+        } else {
+            hdr.extend(t.pill_spans("0 active", t.overlay1, t.surface0, t.base));
+        }
+        if skills_n > 0 {
+            hdr.push(" ".into());
+            hdr.extend(t.pill_spans(format!("{skills_n} skills"), t.crust, t.accent, t.base));
+        }
+        if mcps_n > 0 {
+            hdr.push(" ".into());
+            hdr.extend(t.pill_spans(format!("{mcps_n} mcp"), t.crust, t.blue, t.base));
+        }
+        if plugins_n > 0 {
+            hdr.push(" ".into());
+            hdr.extend(t.pill_spans(format!("{plugins_n} plugins"), t.crust, t.peach, t.base));
+        }
         self.ext_hdr.set_text(hdr);
         self.ext_sub.fg(t.subtext0);
         self.ext_card.bg(t.mantle);
-        if total > 0 {
-            self.ext_table.set_rows(rows).select(Some(s.ext_cursor.min(total - 1))).visible(true);
-            self.ext_empty.visible(false);
-        } else {
-            self.ext_table.visible(false);
+        self.ext_scroll.scrollbar_colors(t.surface2, t.mantle);
+
+        if total == 0 {
+            self.ext_scroll.visible(false);
+            self.ext_detail_box.visible(false);
             self.ext_empty.fg(t.overlay1).visible(true);
+            return;
+        }
+
+        self.ext_empty.visible(false);
+        let list_h = (avail_h.saturating_sub(12) as usize).clamp(6, 26).min((total * 2).max(6)) as u32;
+        self.ext_scroll.height(list_h).visible(true);
+
+        // Ensure widget pool matches row count (rebuilt only when total changes).
+        {
+            let mut pool = self.ext_row_widgets.borrow_mut();
+            if pool.len() != total {
+                self.ext_scroll.clear();
+                pool.clear();
+                for idx in 0..total {
+                    let left = Text::new(&self.app, "").wrap(WrapMode::None).shrink(0.0);
+                    let right = Text::new(&self.app, "").wrap(WrapMode::None).shrink(0.0);
+                    let row = View::new(&self.app)
+                        .row()
+                        .justify(Justify::SpaceBetween)
+                        .align_items(Align::Center)
+                        .gap(2)
+                        .border(BorderStyle::Single)
+                        .border_sides(Sides::LEFT)
+                        .border_color(t.mantle)
+                        .bg(t.mantle)
+                        .padding_x(2)
+                        .height(1)
+                        .shrink(0.0)
+                        .child(&left)
+                        .child(&right);
+                    let cb = Rc::clone(&self.ext_on_click);
+                    row.on_mouse(move |_cx, ev| {
+                        if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left))
+                            && let Some(f) = cb.borrow().as_ref()
+                        {
+                            f(idx);
+                        }
+                    });
+                    self.ext_scroll.add(&row);
+                    pool.push(ExtRowWidget { row, left, right });
+                }
+            }
+
+            let cur = s.ext_cursor.min(total - 1);
+            for (i, (item, w)) in rows.iter().zip(pool.iter()).enumerate() {
+                let sel = i == cur;
+                let fill = if sel { t.surface0 } else { t.mantle };
+                let border = if sel && focused {
+                    t.accent
+                } else if sel {
+                    t.surface2
+                } else {
+                    fill
+                };
+                w.row.bg(fill).border_color(border);
+
+                let (kind_lbl, kind_col) = match item.kind {
+                    "PLUGIN" => ("PLUGIN", t.peach),
+                    "MCP" => ("MCP", t.blue),
+                    _ => ("SKILL", t.accent),
+                };
+                let mut lsp = t.pill_spans(kind_lbl, t.crust, kind_col, fill);
+                lsp.push(" ".into());
+                if item.untrusted {
+                    lsp.extend(t.pill_spans("LOCK", t.crust, t.red, fill));
+                } else if item.enabled {
+                    lsp.extend(t.pill_spans("ON", t.crust, t.green, fill));
+                } else {
+                    lsp.extend(t.pill_spans("OFF", t.overlay1, t.surface1, fill));
+                }
+                lsp.push("  ".into());
+                if sel {
+                    lsp.push(item.name.clone().fg(t.text).bold());
+                } else if item.enabled {
+                    lsp.push(item.name.clone().fg(t.text));
+                } else {
+                    lsp.push(item.name.clone().fg(t.subtext0));
+                }
+                w.left.set_text(lsp);
+
+                let mut rsp: Vec<Span<'static>> = Vec::new();
+                if let Some((sk_n, mcp_n)) = item.plugin_counts {
+                    rsp.push(format!("{sk_n}sk · {mcp_n}mcp").fg(t.peach));
+                } else {
+                    for (ai, role) in item.agents.iter().enumerate() {
+                        if ai > 0 {
+                            rsp.push("·".fg(t.surface2));
+                        }
+                        let (lbl, col) = match role {
+                            AgentRole::Companion => ("Comp", t.pink),
+                            AgentRole::Specifier => ("Spec", t.lavender),
+                            AgentRole::Executor => ("Exec", t.blue),
+                            AgentRole::FactAgent => ("Fact", t.teal),
+                        };
+                        rsp.push(lbl.fg(if item.enabled || sel { col } else { t.overlay0 }));
+                    }
+                }
+                rsp.push("  ".into());
+                if item.untrusted {
+                    rsp.push("untrusted".fg(t.red));
+                } else {
+                    rsp.push(item.source.clone().fg(if sel { t.subtext0 } else { t.overlay1 }));
+                }
+                w.right.set_text(rsp);
+            }
+
+            if let Some(sel_w) = pool.get(cur) {
+                self.ext_scroll.scroll_into_view(&sel_w.row);
+            }
+            if let Some(sel_item) = rows.get(cur) {
+                let kind_col = match sel_item.kind {
+                    "PLUGIN" => t.peach,
+                    "MCP" => t.blue,
+                    _ => t.accent,
+                };
+                let mut dsp = t.pill_spans(sel_item.name.clone(), t.crust, kind_col, t.mantle);
+                dsp.push("  ".into());
+                if sel_item.enabled {
+                    dsp.extend(t.pill_spans("Enabled", t.crust, t.green, t.mantle));
+                } else if sel_item.untrusted {
+                    dsp.extend(t.pill_spans("Untrusted", t.crust, t.red, t.mantle));
+                } else {
+                    dsp.extend(t.pill_spans("Disabled", t.overlay1, t.surface1, t.mantle));
+                }
+                dsp.push("  ·  ".fg(t.surface2));
+                let desc = sel_item.description.trim();
+                if desc.is_empty() {
+                    dsp.push(format!("Source: {} · press Enter or click to toggle.", sel_item.source).fg(t.overlay1));
+                } else {
+                    dsp.push(desc.to_string().fg(t.subtext1));
+                }
+                self.ext_detail_box.bg(t.mantle).border_color(kind_col).visible(true);
+                self.ext_detail_text.set_text(dsp);
+            }
         }
     }
 }

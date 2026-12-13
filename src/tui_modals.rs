@@ -1,4 +1,7 @@
-use crate::companion::{CLONE_TOOL_PREFIX, USER_ANSWER_PREFIX, load_history_file};
+use crate::companion::{
+    ACK_ONLY_INSTRUCTION, CLONE_TOOL_PREFIX, ClarifyingQuestion, FORWARD_TOOL_PREFIX,
+    SKIPPED_QUESTION_PREFIX, USER_ANSWER_PREFIX, load_history_file, parse_clarifying_question,
+};
 use crate::config::{MochiConfig, UserSettings};
 use crate::llm::{MessageRole, ResponseItem};
 use crate::model_picker::ModelPickerWidget;
@@ -45,30 +48,117 @@ pub fn palette_entries(query: &str) -> Vec<PaletteEntry> {
     ALL_PALETTE.iter().copied().filter(|e| e.label.to_ascii_lowercase().contains(&q) || e.badge.to_ascii_lowercase().contains(&q)).collect()
 }
 
-pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings) -> Vec<String> {
+pub fn hydrate_companion_session(
+    config: &MochiConfig,
+    settings: &UserSettings,
+) -> (Vec<String>, Option<ClarifyingQuestion>) {
     let mut lines = Vec::new();
     if !settings.has_any_credential() {
         lines.push("No provider credentials — press Ctrl+4 (Settings) or type /setup to sign in to OpenCode or OpenRouter.".into());
     }
     let items = load_history_file(&config.companion_transcript_path());
+    // Collect call_ids that already have a matching FunctionCallOutput so any trailing unanswered
+    // `ask_question` restores cleanly as an interactive QuestionCard instead of a plain text bubble.
+    let answered_ids: std::collections::HashSet<&str> = items
+        .iter()
+        .filter_map(|it| match it {
+            ResponseItem::FunctionCallOutput { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let mut pending_question: Option<ClarifyingQuestion> = None;
+    let mut last_clone_pred: Option<String> = None;
+
     for (i, item) in items.iter().enumerate() {
         match item {
             ResponseItem::Reasoning { .. } => continue,
-            ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX) || output.starts_with(FACT_TOOL_PREFIX) => continue,
-            ResponseItem::FunctionCall { name, .. } if name == "ask_project_fact" => continue,
+            ResponseItem::FunctionCallOutput { output, .. }
+                if output.starts_with(CLONE_TOOL_PREFIX) =>
+            {
+                if let Some((_, rest)) = output.split_once("]: ") {
+                    let pred = rest.lines().next().unwrap_or("").trim();
+                    if !pred.is_empty() {
+                        last_clone_pred = Some(pred.to_string());
+                    }
+                }
+                continue;
+            }
+            ResponseItem::FunctionCallOutput { output, .. }
+                if output.starts_with(FACT_TOOL_PREFIX)
+                    || output.starts_with(FORWARD_TOOL_PREFIX)
+                    || output.starts_with(SKIPPED_QUESTION_PREFIX) =>
+            {
+                continue;
+            }
+            ResponseItem::FunctionCall { name, .. }
+                if matches!(
+                    name.as_str(),
+                    "ask_project_fact" | "forward_to_specifier" | "read_skill"
+                ) =>
+            {
+                continue;
+            }
             ResponseItem::FunctionCall { .. }
-                if items.get(i + 1).is_some_and(|n| matches!(n, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX))) => continue,
-            ResponseItem::Message { role: MessageRole::User, content } => lines.push(format!("User: {content}")),
-            ResponseItem::Message { role: MessageRole::Assistant, content } => lines.push(format!("Comp: {content}")),
-            ResponseItem::Message { role: MessageRole::Developer, content } => lines.push(format!("Sys: {content}")),
-            ResponseItem::FunctionCallOutput { output, .. } => lines.push(format!("User: {}", output.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(output))),
+                if items.get(i + 1).is_some_and(|n| {
+                    matches!(n, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX))
+                }) =>
+            {
+                continue;
+            }
+            ResponseItem::Message {
+                role: MessageRole::User,
+                content,
+            } => {
+                let cleaned = content
+                    .strip_suffix(&format!("\n\n{ACK_ONLY_INSTRUCTION}"))
+                    .or_else(|| content.strip_suffix(ACK_ONLY_INSTRUCTION))
+                    .unwrap_or(content)
+                    .trim();
+                if !cleaned.is_empty() {
+                    lines.push(format!("User: {cleaned}"));
+                }
+            }
+            ResponseItem::Message {
+                role: MessageRole::Assistant,
+                content,
+            } => lines.push(format!("Comp: {content}")),
+            ResponseItem::Message {
+                role: MessageRole::Developer,
+                content,
+            } => lines.push(format!("Sys: {content}")),
+            ResponseItem::FunctionCallOutput { output, .. } => {
+                last_clone_pred = None;
+                let cleaned = output.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(output);
+                if let Some((ans, note)) = cleaned.split_once("\n[User Reasoning (<think>)]: ") {
+                    lines.push(format!("User: {ans} [Note: {note}]"));
+                } else {
+                    lines.push(format!("User: {cleaned}"));
+                }
+            }
+            ResponseItem::FunctionCall {
+                call_id,
+                name,
+                arguments,
+            } if name == "ask_question" && !answered_ids.contains(call_id.as_str()) => {
+                if let Some(q) = parse_clarifying_question(arguments, last_clone_pred.take()) {
+                    pending_question = Some(q);
+                }
+            }
             ResponseItem::FunctionCall { arguments, .. } => {
-                let q = extract_json_value(arguments).ok().and_then(|v| v.get("question").and_then(|q| q.as_str()).map(str::to_string)).unwrap_or_else(|| arguments.clone());
+                let q = extract_json_value(arguments)
+                    .ok()
+                    .and_then(|v| v.get("question").and_then(|q| q.as_str()).map(str::to_string))
+                    .unwrap_or_else(|| arguments.clone());
                 lines.push(format!("Comp: {q}"));
             }
         }
     }
-    lines
+    (lines, pending_question)
+}
+
+pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings) -> Vec<String> {
+    hydrate_companion_session(config, settings).0
 }
 
 fn overlay(app: &App, t: &Theme, z: i32, card: &View) -> View {
@@ -223,7 +313,7 @@ impl ModalsLayer {
         let help_hdr = View::new(app).gap(0).margin_edge(Edge::Bottom, 1).child(&help_title).child(&help_sub);
 
         let sec_nav = help_section(app, t, "Navigation", t.accent, &[
-            ("Ctrl+1–4", "Switch view (Chat, Probes, Clone, Settings)"),
+            ("Ctrl/Alt+1–4", "Switch view (Chat, Probes, Clone, Settings)"),
             ("Ctrl+P", "Open Command Palette"),
             ("Ctrl+S", "Open Sessions switcher"),
             ("Tab / S-Tab", "Cycle focus within the current view or card"),
@@ -231,7 +321,7 @@ impl ModalsLayer {
         ]);
         let sec_chat = help_section(app, t, "Chat & Composer", t.blue, &[
             ("Enter", "Send message"),
-            ("Shift+Enter", "Insert newline"),
+            ("Shift+Enter", "Insert newline (also Alt+Enter / Ctrl+J)"),
             ("/", "Inline slash commands (/models, /profile, /new)"),
             ("PgUp / PgDn", "Scroll conversation (or use mouse wheel)"),
         ]);

@@ -82,11 +82,12 @@ impl AppState {
                 }
                 return None;
             }
-            if (ctrl && code == KeyCode::Char('/')) || code == KeyCode::F(1) {
+            if (ctrl && matches!(code, KeyCode::Char('/' | '_'))) || code == KeyCode::F(1) {
                 self.help_open = !self.help_open;
                 return None;
             }
-            if ctrl && matches!(code, KeyCode::Char('1' | '2' | '3' | '4')) {
+            let alt = modifiers.contains(Modifiers::ALT);
+            if (ctrl || alt) && matches!(code, KeyCode::Char('1' | '2' | '3' | '4')) {
                 self.close_non_wizard_modals();
                 self.switch_view(match code {
                     KeyCode::Char('1') => ActiveView::Chat,

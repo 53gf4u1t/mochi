@@ -23,13 +23,25 @@ pub fn companion_tools() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "ask_project_fact",
-            "Ask Mochi's strictly read-only project inspector a factual question about the current codebase, probes, or progress. Call again to ask follow-up clarifications until all code jargon is removed.",
+            "Ask Mochi's persistent, strictly read-only ProjectFactAgent a factual question about the current codebase, probes, progress, or live web docs/info. Call again to ask follow-up clarifications until all code jargon is removed.",
             json!({
                 "type": "object",
                 "properties": {
-                    "question": { "type": "string", "description": "Factual question or jargon-simplification follow-up for the read-only subagent." }
+                    "question": { "type": "string", "description": "Factual question or jargon-simplification follow-up for the persistent ProjectFactAgent." }
                 },
                 "required": ["question"],
+                "additionalProperties": false
+            }),
+        ),
+        ToolDefinition::function(
+            "forward_to_specifier",
+            "Forward a concrete engineering requirement, feature request, bugfix, or build steering instruction from the user to Mochi's background Specifier & Executor builders. Do NOT call this for casual greetings, simple chat, or purely factual/codebase questions.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "requirement": { "type": "string", "description": "Clear, complete summary of the user's requirement, addition, or steering change for Specifier." }
+                },
+                "required": ["requirement"],
                 "additionalProperties": false
             }),
         ),
@@ -67,7 +79,7 @@ fn done_tool(description: &str) -> ToolDefinition {
     )
 }
 
-fn mark_prunable_tool() -> ToolDefinition {
+pub(crate) fn mark_prunable_tool() -> ToolDefinition {
     ToolDefinition::function(
         "mark_prunable",
         "Mark past tool call_ids whose verbose outputs are no longer needed so Mochi automatically prunes them at the optimal KV-cache break-even point. May be called alongside `bash`.",

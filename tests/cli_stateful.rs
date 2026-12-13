@@ -15,7 +15,8 @@ async fn stateful_cli_ask_answer_and_judge_resolve_roundtrip() -> Result<()> {
     let settings = UserSettings { decider_kind: DeciderKind::Llm, ..Default::default() };
 
     let llm = Arc::new(MockLlmClient::new([
-        // 1. stateful_ask (Form 2) -> Companion acknowledges briefly, then proactively drafts Q1
+        // 1. stateful_ask -> Companion calls forward_to_specifier, acknowledges briefly, then drafts Q1
+        ResponseItem::function_call("fwd1", "forward_to_specifier", r#"{"requirement":"Build a minimal habit tracker"}"#),
         ResponseItem::assistant("Got it — sent directly to SpecifierOrchestrator."),
         ResponseItem::function_call("q1", "ask_question", r#"{"question":"Which layout feels cleanest?","options":["Single-screen grid","Split dashboard"],"multi_select":false,"note_prompt":"Why does that layout feel right?"}"#),
         // 2. stateful_answer (Form 1) -> Companion drafts Q2 after packing Q1+A1+<think>

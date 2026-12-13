@@ -219,7 +219,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     ui.sync(&state);
     let ext_txt = app.render().text();
     assert!(ext_txt.contains("Extensions") && ext_txt.contains("installed"), "missing header:\n{ext_txt}");
-    assert!(ext_txt.contains("00-ux-review") && ext_txt.contains("[Comp][Spec]"), "missing skill row:\n{ext_txt}");
+    assert!(ext_txt.contains("00-ux-review") && ext_txt.contains("Comp·Spec"), "missing skill row:\n{ext_txt}");
     state.handle_key(KeyCode::Enter, Modifiers::NONE);
     ui.sync(&state);
     let ext_off = app.render().text();
@@ -741,6 +741,21 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     live.wizard.provider_view = mochi::setup_wizard::ProviderSubView::List;
     live.wizard.profile_view = mochi::setup_wizard::ProfileSubView::List;
     live.wizard.search_view = mochi::setup_wizard::ProviderSubView::List;
+    // Seed sample skills in temp data dir so Extensions screenshot exercises the full colorful pill layout
+    for (name, desc) in [
+        ("brainstorm", "Refine rough ideas into clear designs through collaborative questioning."),
+        ("context-engineering", "Optimize prompts, context budgets, and KV-cache prefix stability."),
+        ("test-driven-development", "Write failing tests first, then implement minimal code to pass."),
+        ("worktrees", "Parallel git worktree workflows for isolated multi-branch development."),
+    ] {
+        let sk_dir = live.data_dir.join("skills").join(name);
+        let _ = std::fs::create_dir_all(&sk_dir);
+        let _ = std::fs::write(
+            sk_dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\nBody"),
+        );
+    }
+    live.ext_rev = live.ext_rev.wrapping_add(1);
     for (fname, sec) in [
         ("30_settings_providers_132x38", 0usize),
         ("31_settings_profiles_132x38", 1),
@@ -770,7 +785,8 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
 
     fresh.view = ActiveView::Probes;
     fresh.ledger = LivingLedger::new();
-    fresh.executor_feed.clear();
+    fresh.executor_feed = vec!["Idle — Specifier & parallel worktrees run automatically as you steer.".into()];
+    fresh.feed_seq = fresh.feed_seq.wrapping_add(1);
     u132.sync(&fresh);
     save_cap("41_probes_empty_132x38", &a132.render())?;
 
@@ -906,5 +922,85 @@ fn tui_sessions_switcher_renders_cleanly_and_switches_archived() -> Result<()> {
     assert_eq!(state.project_label, "mochi-cli");
     assert!(state.conv_label.contains("Cold archive compression"));
     assert!(!mochi::archive::is_conversation_archived(&store, &p2.id, &c3.id), "must transparently decompress on open");
+    Ok(())
+}
+
+#[test]
+fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_work() -> Result<()> {
+    use mochi::companion::{ACK_ONLY_INSTRUCTION, CLONE_TOOL_PREFIX, FORWARD_TOOL_PREFIX};
+    use mochi::llm::ResponseItem;
+    use mochi::tui_state::{ActiveView, ChatFocus};
+
+    let tmp = tempdir()?;
+    let cfg = MochiConfig::for_workspace(tmp.path());
+    let settings = UserSettings { openrouter_api_key: Some("sk-or-test".into()), ..Default::default() };
+    std::fs::create_dir_all(&cfg.conversation_dir)?;
+
+    // Write a realistic transcript with:
+    // - a legacy user message polluted with ACK_ONLY_INSTRUCTION
+    // - an internal forward_to_specifier call + output (must stay hidden)
+    // - a Companion reply
+    // - a two-beat ask_question where the final odd call is UNANSWERED
+    let items = vec![
+        ResponseItem::user(format!("Build a habit tracker\n\n{ACK_ONLY_INSTRUCTION}")),
+        ResponseItem::function_call("fwd1", "forward_to_specifier", r#"{"requirement":"Build a habit tracker"}"#),
+        ResponseItem::function_call_output("fwd1", format!("{FORWARD_TOOL_PREFIX}Forwarded")),
+        ResponseItem::assistant("Got it — builders are starting."),
+        ResponseItem::function_call("ask_0", "ask_question", r#"{"question":"Draft?","options":["A","B"],"multi_select":false,"note_prompt":"Why?"}"#),
+        ResponseItem::function_call_output("ask_0", format!("{CLONE_TOOL_PREFIX}0 -> Clone prediction (PROBABLE guess)]: Single-screen daily grid\nRefine.")),
+        ResponseItem::function_call("ask_1", "ask_question", r#"{"question":"Which daily layout feels clearest?","options":["Single-screen daily grid","Split list + analytics"],"multi_select":false,"note_prompt":"What makes that better?"}"#),
+    ];
+    let mut raw = String::new();
+    for it in &items {
+        raw.push_str(&serde_json::to_string(it)?);
+        raw.push('\n');
+    }
+    std::fs::write(cfg.companion_transcript_path(), raw)?;
+
+    let mut st = AppState::from_config_with_data_dir(&cfg, &settings, tmp.path().join("cfg.json"), tmp.path().join("data"));
+    st.wizard.active = false;
+    assert!(
+        !st.chat_history.iter().any(|l| l.contains("[System:") || l.contains("SpecifierOrchestrator") || l.contains("Which daily layout feels clearest?")),
+        "system notes, internal forward tool calls, and pending unanswered questions must NOT leak into plain chat history: {:?}",
+        st.chat_history
+    );
+    assert!(st.chat_history.iter().any(|l| l == "User: Build a habit tracker"));
+    let restored_q = st.pending_question.as_ref().expect("unanswered question must restore as interactive QuestionCard");
+    assert_eq!(restored_q.question, "Which daily layout feels clearest?");
+    assert_eq!(restored_q.options, vec!["Single-screen daily grid", "Split list + analytics"]);
+    assert_eq!(restored_q.clone_prediction.as_deref(), Some("Single-screen daily grid"));
+    assert_eq!(st.chat_focus, ChatFocus::QuestionOptions);
+
+    // Ctrl+_ (ASCII 0x1F sent by tmux/legacy terminals for Ctrl+/) toggles Help
+    assert!(!st.help_open);
+    st.handle_key(KeyCode::Char('_'), Modifiers::CTRL);
+    assert!(st.help_open, "Ctrl+_ (legacy Ctrl+/) must open Help");
+    st.handle_key(KeyCode::Char('_'), Modifiers::CTRL);
+    assert!(!st.help_open, "Ctrl+_ again must close Help");
+
+    // Alt+1..4 works alongside Ctrl+1..4 (legacy terminals & tmux without extended-keys)
+    st.handle_key(KeyCode::Char('2'), Modifiers::ALT);
+    assert_eq!(st.view, ActiveView::Probes);
+    st.handle_key(KeyCode::Char('4'), Modifiers::ALT);
+    assert_eq!(st.view, ActiveView::Settings);
+    st.handle_key(KeyCode::Char('1'), Modifiers::CTRL);
+    assert_eq!(st.view, ActiveView::Chat);
+
+    // Verify Extensions view renders with real skills without panic and shows colorful pills
+    let skills_dir = tmp.path().join("data/skills/00-demo-skill");
+    std::fs::create_dir_all(&skills_dir)?;
+    std::fs::write(
+        skills_dir.join("SKILL.md"),
+        "---\nname: 00-demo-skill\ndescription: Playful Catppuccin extension check.\n---\nBody",
+    )?;
+    st.switch_view(ActiveView::Settings);
+    st.settings_section = 6;
+    st.ext_rev = st.ext_rev.wrapping_add(1);
+    let app = TestApp::with_options(132, 38, AppOptions::default().with_theme(st.theme.to_opentui_theme()));
+    let ui = MochiUi::build(app.app(), &st.theme);
+    ui.sync(&st);
+    let rendered = app.render().text();
+    assert!(rendered.contains("Extensions") && rendered.contains("00-demo-skill") && rendered.contains("SKILL"));
+    assert!(rendered.contains("Playful Catppuccin extension check."));
     Ok(())
 }

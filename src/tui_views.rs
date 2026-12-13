@@ -162,6 +162,9 @@ impl MochiUi {
             .wrap(WrapMode::Word)
             .bind("enter", EditorAction::Submit)
             .bind("shift+enter", EditorAction::Newline)
+            .bind("alt+enter", EditorAction::Newline)
+            .bind("ctrl+j", EditorAction::Newline)
+            .bind("linefeed", EditorAction::Newline)
             .bind("ctrl+v", EditorAction::Paste)
             .height(2);
         let ans_box = View::new(app)
@@ -560,7 +563,12 @@ impl MochiUi {
         // Two-zone rounded bubble Composer (elevated surface0 input box + tucked Catppuccin pill bar below)
         let comp_focused = s.chat_focus == ChatFocus::Composer && !s.has_blocking_modal();
         let compact_comp = th < 24 || s.active_question_expanded() || s.has_inline_urgent_dock();
-        let input_h = if compact_comp { 1 } else { 2 };
+        let draft_lines = s.input.split('\n').count().clamp(1, 6) as u32;
+        let input_h = if compact_comp {
+            draft_lines.min(3)
+        } else {
+            draft_lines.max(2)
+        };
         self.ans_input.height(input_h).placeholder(if is_home {
             "Ask Mochi anything…  (type / for commands)"
         } else {
@@ -575,7 +583,7 @@ impl MochiUi {
             self.ans_input.set_text(&s.input);
         }
 
-        // Left group: [Model Name (accent) | Provider (surface0)] — no redundant "Companion" label
+        // Left group: 2 distinct pills — [Model Name (accent)] [Provider (surface0)]
         let (comp_prov, _) = crate::config::parse_model_ref(&s.settings.companion_model, s.settings.active_provider());
         let prov_lbl = crate::config::UserSettings::provider_label_for(comp_prov);
         let model_name = s.wizard.display_name_for_model(&s.settings.companion_model);
@@ -586,15 +594,10 @@ impl MochiUi {
         } else {
             (model_name, prov_lbl.to_string())
         };
-        self.composer_meta_left.set_text(t.split_pill_spans(
-            clean_model,
-            t.crust,
-            t.accent,
-            effective_prov,
-            t.subtext1,
-            t.surface0,
-            t.base,
-        ));
+        let mut left_spans = t.pill_spans(clean_model, t.crust, t.accent, t.base);
+        left_spans.push(" ".into());
+        left_spans.extend(t.pill_spans(effective_prov, t.subtext1, t.surface0, t.base));
+        self.composer_meta_left.set_text(left_spans);
 
         // Right group: [optional spinner-only or urgent alert pill] + clickable teal profile pill
         let prof = s.settings.active_profile_name();
@@ -634,13 +637,12 @@ impl MochiUi {
                 .wrap(WrapMode::Word);
             self.chat_scroll.add(&row);
         } else if let Some(rest) = line.strip_prefix("User: ") {
-            let mut sp: Vec<Span<'static>> = t.pill_spans("You", t.crust, t.blue, t.mantle);
-            sp.push("  ".into());
+            let mut body_sp: Vec<Span<'static>> = Vec::new();
             if let Some((ans, note)) = rest.split_once(" [Note: ") {
-                sp.push(ans.to_string().fg(t.text));
-                sp.push(format!("\n  Note: {}", note.trim_end_matches(']')).fg(t.overlay1));
+                body_sp.push(ans.to_string().fg(t.text));
+                body_sp.push(format!("\nNote: {}", note.trim_end_matches(']')).fg(t.overlay1));
             } else {
-                sp.push(rest.to_string().fg(t.text));
+                body_sp.push(rest.to_string().fg(t.text));
             }
             let card = View::new(&self.app)
                 .border(BorderStyle::Single)
@@ -649,7 +651,9 @@ impl MochiUi {
                 .bg(t.mantle)
                 .padding_x(2)
                 .padding_y(0)
-                .child(&Text::new(&self.app, sp).wrap(WrapMode::Word).selectable(true));
+                .gap(0)
+                .child(&Text::new(&self.app, t.pill_spans("You", t.crust, t.blue, t.mantle)))
+                .child(&Text::new(&self.app, body_sp).wrap(WrapMode::Word).selectable(true));
             self.chat_scroll.add(&card);
         } else if let Some(rest) = line
             .strip_prefix("Comp: ")
@@ -680,27 +684,27 @@ impl MochiUi {
 
     fn sync_probes(&self, s: &AppState, t: &Theme, tw: u16, th: u16) {
         let box_px = if tw < 96 { 2 } else { 3 };
-        let kpi_px = if tw < 96 { 1 } else { 2 };
+        let kpi_px = if tw < 96 { 2 } else { 3 };
         let pass = s.ledger.requirements.iter().filter(|r| r.status == RequirementStatus::Pass).count();
         let total = s.ledger.requirements.len();
         let (pass_col, pass_border) = if total > 0 && pass == total {
             (t.green, t.green)
         } else if total > 0 {
-            (t.blue, t.surface1)
+            (t.blue, t.blue)
         } else {
-            (t.overlay1, t.surface1)
+            (t.overlay1, t.surface2)
         };
         self.probe_kpis[0].sync(t, pass_border, format!("{pass} / {total}"), pass_col, kpi_px);
         let stage_lbl = s.pipeline_phase.short_label();
         self.probe_kpis[1].sync(
             t,
-            if s.pipeline_phase.is_active() { t.accent } else { t.surface1 },
+            if s.pipeline_phase.is_active() { t.accent } else { t.lavender },
             stage_lbl,
             if s.pipeline_phase.is_active() { t.accent } else { t.subtext1 },
             kpi_px,
         );
-        self.probe_kpis[2].sync(t, t.surface1, format!("{} consecutive", s.settings.circuit_breaker_threshold), t.peach, kpi_px);
-        self.probe_kpis[3].sync(t, t.surface1, compact_meter(&s.meter_line), t.teal, kpi_px);
+        self.probe_kpis[2].sync(t, t.peach, format!("{} consecutive", s.settings.circuit_breaker_threshold), t.peach, kpi_px);
+        self.probe_kpis[3].sync(t, t.teal, compact_meter(&s.meter_line), t.teal, kpi_px);
 
         let perm_docked = s.pending_permission.is_some();
         self.probe_table_title.fg(t.text);
@@ -760,7 +764,9 @@ impl MochiUi {
             let len = s.executor_feed.len();
             let cur_len = self.rendered_feed_len.get();
             let push_ev = |ev: &str| {
-                let col = if ev.starts_with('✓') || ev.contains("passed") {
+                let col = if ev.starts_with("Idle ") || ev.starts_with("Idle —") {
+                    t.overlay1
+                } else if ev.starts_with('✓') || ev.contains("passed") {
                     t.green
                 } else if ev.starts_with('▸') || ev.starts_with('→') {
                     t.teal

@@ -92,9 +92,83 @@ struct AskQuestionArgs {
 fn default_note_prompt() -> String {
     "Why does that feel better to you? (optional reasoning for <think>)".into()
 }
+#[derive(Debug, Clone, Default)]
+pub struct CompanionTurnOutcome {
+    pub reply: Option<String>,
+    pub forwarded_requirements: Vec<String>,
+    pub question: Option<ClarifyingQuestion>,
+}
+
 pub const CLONE_TOOL_PREFIX: &str = "[AskQuestion#";
 pub const USER_ANSWER_PREFIX: &str = "[AskQuestion -> User answer]: ";
+pub const FORWARD_TOOL_PREFIX: &str = "[SpecifierForward]: ";
+pub const SKIPPED_QUESTION_PREFIX: &str = "[User sent a new ";
 pub const ACK_ONLY_INSTRUCTION: &str = "[System: Only acknowledge this user request briefly (1-2 sentences); the system already sent it directly to SpecifierOrchestrator.]";
+
+pub(crate) fn parse_clarifying_question(
+    arguments: &str,
+    clone_prediction: Option<String>,
+) -> Option<ClarifyingQuestion> {
+    let val = extract_json_value(arguments).ok()?;
+    let args = serde_json::from_value::<AskQuestionArgs>(val).ok()?;
+    if args.question.trim().is_empty() {
+        return None;
+    }
+    Some(ClarifyingQuestion {
+        question: args.question,
+        options: args.options,
+        multi_select: args.multi_select,
+        note_prompt: args.note_prompt,
+        clone_prediction,
+    })
+}
+
+fn wrap_think_stripping_delta(
+    cb: crate::llm::TextDeltaCallback,
+) -> crate::llm::TextDeltaCallback {
+    let filter_state = std::sync::Mutex::new((false, String::new()));
+    Arc::new(move |chunk: &str| {
+        let Ok(mut st) = filter_state.lock() else {
+            return;
+        };
+        let (in_think, pending) = &mut *st;
+        pending.push_str(chunk);
+        loop {
+            if *in_think {
+                if let Some(end) = pending.find("</think>") {
+                    pending.drain(..end + "</think>".len());
+                    *in_think = false;
+                } else {
+                    let keep = pending.len().min("</think>".len());
+                    let drain_to = pending.len() - keep;
+                    if drain_to > 0 && pending.is_char_boundary(drain_to) {
+                        pending.drain(..drain_to);
+                    }
+                    break;
+                }
+            } else if let Some(start) = pending.find("<think>") {
+                let visible: String = pending.drain(..start).collect();
+                if !visible.is_empty() {
+                    cb(&visible);
+                }
+                pending.drain(..("<think>".len()));
+                *in_think = true;
+            } else if pending.len() > "<think>".len() {
+                let mut cut = pending.len() - "<think>".len();
+                while cut > 0 && !pending.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                if cut > 0 {
+                    let visible: String = pending.drain(..cut).collect();
+                    cb(&visible);
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+    })
+}
 
 pub struct Companion {
     config: MochiConfig,
@@ -173,9 +247,339 @@ impl Companion {
         crate::fs_util::atomic_write(self.config.companion_transcript_path(), buf)
     }
 
-    /// Form 2 (User Request / Addition, including Turn #0): records the user's request with a short
-    /// automatic acknowledge-only instruction so Companion acknowledges receipt (without calling
-    /// `ask_question` on this turn) while keeping it in history to ask proactive questions anytime.
+    /// Routes a free-form user message cleanly:
+    /// - Simple interactions (greetings, thanks, quick chat) -> direct plain-language reply, zero tools.
+    /// - Codebase/project/web questions -> queries persistent Freehand `ProjectFactAgent` and replies directly.
+    /// - Engineering requirements/steering -> calls `forward_to_specifier` (triggering `on_forward` immediately),
+    ///   then either replies briefly or emits an `ask_question` refined through the two-beat Clone loop.
+    pub async fn handle_user_message(&mut self, user_message: &str) -> Result<CompanionTurnOutcome> {
+        self.handle_user_message_streaming(user_message, None, None)
+            .await
+    }
+
+    pub async fn handle_user_message_streaming(
+        &mut self,
+        user_message: &str,
+        on_delta: Option<crate::llm::TextDeltaCallback>,
+        on_forward: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    ) -> Result<CompanionTurnOutcome> {
+        validate_model_id(&self.config.companion_model)?;
+        let had_prior_spec_forward = self.history.iter().any(|it| {
+            matches!(it, ResponseItem::FunctionCall { name, .. } if name == "forward_to_specifier")
+        });
+        if let Some(cid) = self.pending_call_id.take() {
+            self.history.push(ResponseItem::function_call_output(
+                cid,
+                "[User sent a new message before answering]",
+            ));
+        }
+        self.history.push(ResponseItem::user(user_message));
+        let _ = self.save_history();
+
+        let model_ctx = self
+            .llm
+            .model_context_window(&self.config.companion_model)
+            .await;
+        let budget = self.config.effective_context_budget(model_ctx);
+        let ext = AgentExtensions::load_for_config(&self.config, AgentRole::Companion);
+        let (instructions, tools) = ext
+            .augment(companion_system_prompt(&self.persona), companion_tools())
+            .await;
+        let sid = self.session_id();
+        let mut seen_facts = HashSet::new();
+        let mut forwarded_requirements = Vec::new();
+
+        for _round in 0..6usize {
+            let input = self.build_input_window(&instructions, budget);
+            let mut req = ResponseRequest::new(&self.config.companion_model, &input)
+                .with_instructions(&instructions)
+                .with_tools(&tools, ToolChoice::Auto)
+                .with_session_id(&sid);
+            if let Some(cb) = &on_delta {
+                req = req.with_on_text_delta(wrap_think_stripping_delta(Arc::clone(cb)));
+            }
+            let resp = self.llm.respond(req).await?;
+            let calls: Vec<(String, String, String)> = resp
+                .function_calls()
+                .into_iter()
+                .map(|(id, n, a)| (id.to_string(), n.to_string(), a.to_string()))
+                .collect();
+
+            if calls.is_empty() {
+                let cleaned = strip_think_tags(&resp.output_text()).trim().to_string();
+                let reply = if cleaned.is_empty() {
+                    if !forwarded_requirements.is_empty() {
+                        Some("Got it — builders are on it.".into())
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(cleaned)
+                };
+                if let Some(r) = &reply {
+                    self.history.push(ResponseItem::assistant(r));
+                }
+                let _ = self.save_history();
+                return Ok(CompanionTurnOutcome {
+                    reply,
+                    forwarded_requirements,
+                    question: None,
+                });
+            }
+
+            let ask_call = calls.iter().find(|(_, n, _)| n == "ask_question").cloned();
+            let non_ask_calls: Vec<(String, String, String)> = calls
+                .into_iter()
+                .filter(|(_, n, _)| n != "ask_question")
+                .collect();
+
+            if !non_ask_calls.is_empty() {
+                // Preserve Reasoning + FunctionCall items from this turn once.
+                self.history.extend(
+                    resp.output
+                        .iter()
+                        .filter(|it| {
+                            matches!(
+                                it,
+                                ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. }
+                            )
+                        })
+                        .cloned(),
+                );
+                for (cid, name, raw_args) in non_ask_calls {
+                    let out = self
+                        .exec_companion_side_call(
+                            &ext,
+                            &name,
+                            &raw_args,
+                            user_message,
+                            &mut seen_facts,
+                            &mut forwarded_requirements,
+                            had_prior_spec_forward,
+                            on_forward.as_ref(),
+                        )
+                        .await;
+                    self.history
+                        .push(ResponseItem::function_call_output(cid, out));
+                }
+                if let Some((ask_cid, _, ask_raw)) = ask_call {
+                    if !self.ask_call_index.is_multiple_of(2) {
+                        self.ask_call_index += 1;
+                    }
+                    let even_idx = self.ask_call_index;
+                    let parsed_draft = parse_ask_args(&ask_raw);
+                    let q = self
+                        .complete_ask_question_two_beat(
+                            ask_cid,
+                            parsed_draft,
+                            Vec::new(),
+                            even_idx,
+                            &instructions,
+                            &tools,
+                            budget,
+                            &sid,
+                        )
+                        .await;
+                    return Ok(CompanionTurnOutcome {
+                        reply: None,
+                        forwarded_requirements,
+                        question: Some(q),
+                    });
+                }
+                let _ = self.save_history();
+                continue;
+            }
+
+            // Pure `ask_question` call on this round.
+            if !self.ask_call_index.is_multiple_of(2) {
+                self.ask_call_index += 1;
+            }
+            let even_idx = self.ask_call_index;
+            let (call_id1, parsed_draft, out_items1) = decode_ask_response(&resp, even_idx);
+            let q = self
+                .complete_ask_question_two_beat(
+                    call_id1,
+                    parsed_draft,
+                    out_items1,
+                    even_idx,
+                    &instructions,
+                    &tools,
+                    budget,
+                    &sid,
+                )
+                .await;
+            return Ok(CompanionTurnOutcome {
+                reply: None,
+                forwarded_requirements,
+                question: Some(q),
+            });
+        }
+
+        let fallback = if !forwarded_requirements.is_empty() {
+            "Got it — builders are on it.".to_string()
+        } else {
+            "I finished checking that—let me know what you'd like to do next.".to_string()
+        };
+        self.history.push(ResponseItem::assistant(&fallback));
+        let _ = self.save_history();
+        Ok(CompanionTurnOutcome {
+            reply: Some(fallback),
+            forwarded_requirements,
+            question: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_companion_side_call(
+        &mut self,
+        ext: &AgentExtensions,
+        name: &str,
+        raw_args: &str,
+        user_message: &str,
+        seen_facts: &mut HashSet<String>,
+        forwarded_requirements: &mut Vec<String>,
+        had_prior_spec_forward: bool,
+        on_forward: Option<&Arc<dyn Fn(String) + Send + Sync>>,
+    ) -> String {
+        if let Some(ext_out) = ext.try_handle_call(name, raw_args).await {
+            return ext_out;
+        }
+        if name == "forward_to_specifier" {
+            let req = extract_json_value(raw_args)
+                .ok()
+                .and_then(|v| {
+                    v.get("requirement")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| user_message.trim().to_string());
+            let is_first_req = !had_prior_spec_forward && forwarded_requirements.is_empty();
+            let formatted = if is_first_req {
+                format!("User Request (Turn #0):\n{req}")
+            } else {
+                format!("User Request Addition:\n{req}")
+            };
+            forwarded_requirements.push(formatted.clone());
+            if let Some(cb) = on_forward {
+                cb(formatted);
+            }
+            return format!(
+                "{FORWARD_TOOL_PREFIX}Forwarded to Specifier: {req}\n(Builders are now working on this in the background. Reply briefly in 1-2 sentences or call `ask_question` to clarify.)"
+            );
+        }
+        let q = extract_json_value(raw_args)
+            .ok()
+            .and_then(|v| {
+                v.get("question")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| raw_args.to_string());
+        if !seen_facts.insert(q.trim().to_ascii_lowercase()) {
+            format!(
+                "{FACT_TOOL_PREFIX}Already answered above. Reply directly to the user in plain language now."
+            )
+        } else {
+            let agent = self
+                .fact_agent
+                .get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
+            format!(
+                "{FACT_TOOL_PREFIX}{}\n(Answer received — share this in plain, jargon-free language unless a different follow-up is genuinely needed.)",
+                agent
+                    .ask(&q)
+                    .await
+                    .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_ask_question_two_beat(
+        &mut self,
+        call_id1: String,
+        parsed_draft: AskQuestionArgs,
+        out_items1: Vec<ResponseItem>,
+        even_idx: usize,
+        instructions: &str,
+        tools: &[crate::openai_types::ToolDefinition],
+        budget: usize,
+        sid: &str,
+    ) -> ClarifyingQuestion {
+        let clone_prediction = if let Some(clone) = &self.clone {
+            let sys = format!(
+                "Answer in 1st person as the user based on their preferences.\nPersona:\n{}",
+                self.persona
+            );
+            clone
+                .predict(
+                    &sys,
+                    &format_question_with_options(&parsed_draft.question, &parsed_draft.options),
+                )
+                .await
+                .ok()
+        } else {
+            None
+        };
+
+        let final_reply = if let Some(pred) = &clone_prediction {
+            self.history.extend(out_items1);
+            self.history.push(ResponseItem::function_call_output(&call_id1, format!(
+                "{CLONE_TOOL_PREFIX}{even_idx} -> Clone prediction (PROBABLE guess, NEVER ground truth)]: {pred}\n\
+                 Refine your question, recommended options, and reasoning `note_prompt` for the real user and call `ask_question` again."
+            )));
+            self.ask_call_index += 1;
+            let odd_idx = self.ask_call_index;
+            let input2 = self.build_input_window(instructions, budget);
+            let refined = match self
+                .llm
+                .respond(
+                    ResponseRequest::new(&self.config.companion_model, &input2)
+                        .with_instructions(instructions)
+                        .with_tools(tools, ToolChoice::Named("ask_question".into()))
+                        .with_session_id(sid),
+                )
+                .await
+            {
+                Ok(r2) => {
+                    let (cid2, args2, out2) = decode_ask_response(&r2, odd_idx);
+                    self.history.extend(out2);
+                    self.pending_call_id = Some(cid2);
+                    args2
+                }
+                Err(_) => {
+                    let fid = format!("ask_{odd_idx}");
+                    self.history.push(ResponseItem::function_call(
+                        &fid,
+                        "ask_question",
+                        serde_json::to_string(&parsed_draft).unwrap_or_default(),
+                    ));
+                    self.pending_call_id = Some(fid);
+                    parsed_draft
+                }
+            };
+            self.ask_call_index += 1;
+            refined
+        } else {
+            self.history.extend(out_items1);
+            self.pending_call_id = Some(call_id1);
+            self.ask_call_index += 2;
+            parsed_draft
+        };
+
+        let _ = self.save_history();
+        ClarifyingQuestion {
+            question: final_reply.question,
+            options: final_reply.options,
+            multi_select: final_reply.multi_select,
+            note_prompt: final_reply.note_prompt,
+            clone_prediction,
+        }
+    }
+
+    /// Form 2 (Direct Acknowledgment helper kept for backward-compatible callers/tests):
+    /// stores the clean user message (NEVER injecting system notes into persisted history).
     pub async fn acknowledge_user_request(&mut self, user_message: &str) -> Result<String> {
         self.acknowledge_user_request_streaming(user_message, None)
             .await
@@ -193,18 +597,17 @@ impl Companion {
                 "[User sent a new request instead of answering]",
             ));
         }
-        self.history.push(ResponseItem::user(format!(
-            "{user_message}\n\n{ACK_ONLY_INSTRUCTION}"
-        )));
+        self.history.push(ResponseItem::user(user_message));
         let model_ctx = self
             .llm
             .model_context_window(&self.config.companion_model)
             .await;
         let budget = self.config.effective_context_budget(model_ctx);
         let ext = AgentExtensions::load_for_config(&self.config, AgentRole::Companion);
-        let (instructions, tools) = ext
+        let (base_instructions, tools) = ext
             .augment(companion_system_prompt(&self.persona), companion_tools())
             .await;
+        let instructions = format!("{base_instructions}\n\n{ACK_ONLY_INSTRUCTION}");
         let (input, sid) = (
             self.build_input_window(&instructions, budget),
             self.session_id(),
@@ -214,49 +617,7 @@ impl Companion {
             .with_tools(&tools, ToolChoice::None)
             .with_session_id(&sid);
         if let Some(cb) = on_delta {
-            // Filter any inline `<think>...</think>` blocks on the fly so users only see clean prose streaming.
-            let filter_state = std::sync::Mutex::new((false, String::new()));
-            req = req.with_on_text_delta(Arc::new(move |chunk: &str| {
-                let Ok(mut st) = filter_state.lock() else {
-                    return;
-                };
-                let (in_think, pending) = &mut *st;
-                pending.push_str(chunk);
-                loop {
-                    if *in_think {
-                        if let Some(end) = pending.find("</think>") {
-                            pending.drain(..end + "</think>".len());
-                            *in_think = false;
-                        } else {
-                            let keep = pending.len().min("</think>".len());
-                            let drain_to = pending.len() - keep;
-                            if drain_to > 0 && pending.is_char_boundary(drain_to) {
-                                pending.drain(..drain_to);
-                            }
-                            break;
-                        }
-                    } else if let Some(start) = pending.find("<think>") {
-                        let visible: String = pending.drain(..start).collect();
-                        if !visible.is_empty() {
-                            cb(&visible);
-                        }
-                        pending.drain(..("<think>".len()));
-                        *in_think = true;
-                    } else if pending.len() > "<think>".len() {
-                        let mut cut = pending.len() - "<think>".len();
-                        while cut > 0 && !pending.is_char_boundary(cut) {
-                            cut -= 1;
-                        }
-                        if cut > 0 {
-                            let visible: String = pending.drain(..cut).collect();
-                            cb(&visible);
-                        }
-                        break;
-                    } else {
-                        break;
-                    }
-                }
-            }));
+            req = req.with_on_text_delta(wrap_think_stripping_delta(cb));
         }
         let resp = self.llm.respond(req).await?;
         let text = strip_think_tags(&resp.output_text());
@@ -373,76 +734,18 @@ impl Companion {
         }
         let draft_resp = draft_resp.expect("companion loop always yields a draft response");
         let (call_id1, parsed_draft, out_items1) = decode_ask_response(&draft_resp, even_idx);
-
-        let clone_prediction = if let Some(clone) = &self.clone {
-            let sys = format!(
-                "Answer in 1st person as the user based on their preferences.\nPersona:\n{}",
-                self.persona
-            );
-            clone
-                .predict(
-                    &sys,
-                    &format_question_with_options(&parsed_draft.question, &parsed_draft.options),
-                )
-                .await
-                .ok()
-        } else {
-            None
-        };
-
-        let final_reply = if let Some(pred) = &clone_prediction {
-            self.history.extend(out_items1);
-            self.history.push(ResponseItem::function_call_output(&call_id1, format!(
-                "{CLONE_TOOL_PREFIX}{even_idx} -> Clone prediction (PROBABLE guess, NEVER ground truth)]: {pred}\n\
-                 Refine your question, recommended options, and reasoning `note_prompt` for the real user and call `ask_question` again."
-            )));
-            self.ask_call_index += 1;
-            let odd_idx = self.ask_call_index;
-            let input2 = self.build_input_window(&instructions, budget);
-            let refined = match self
-                .llm
-                .respond(
-                    ResponseRequest::new(&self.config.companion_model, &input2)
-                        .with_instructions(&instructions)
-                        .with_tools(&tools, ToolChoice::Named("ask_question".into()))
-                        .with_session_id(&sid),
-                )
-                .await
-            {
-                Ok(r2) => {
-                    let (cid2, args2, out2) = decode_ask_response(&r2, odd_idx);
-                    self.history.extend(out2);
-                    self.pending_call_id = Some(cid2);
-                    args2
-                }
-                Err(_) => {
-                    let fid = format!("ask_{odd_idx}");
-                    self.history.push(ResponseItem::function_call(
-                        &fid,
-                        "ask_question",
-                        serde_json::to_string(&parsed_draft).unwrap_or_default(),
-                    ));
-                    self.pending_call_id = Some(fid);
-                    parsed_draft
-                }
-            };
-            self.ask_call_index += 1;
-            refined
-        } else {
-            self.history.extend(out_items1);
-            self.pending_call_id = Some(call_id1);
-            self.ask_call_index += 2;
-            parsed_draft
-        };
-
-        let _ = self.save_history();
-        Ok(ClarifyingQuestion {
-            question: final_reply.question,
-            options: final_reply.options,
-            multi_select: final_reply.multi_select,
-            note_prompt: final_reply.note_prompt,
-            clone_prediction,
-        })
+        Ok(self
+            .complete_ask_question_two_beat(
+                call_id1,
+                parsed_draft,
+                out_items1,
+                even_idx,
+                &instructions,
+                &tools,
+                budget,
+                &sid,
+            )
+            .await)
     }
 
     fn build_input_window(&self, instructions: &str, budget: usize) -> Vec<ResponseItem> {
@@ -549,20 +852,24 @@ impl Companion {
     }
 }
 
+fn parse_ask_args(args_str: &str) -> AskQuestionArgs {
+    extract_json_value(args_str)
+        .ok()
+        .and_then(|v| serde_json::from_value::<AskQuestionArgs>(v).ok())
+        .unwrap_or_else(|| AskQuestionArgs {
+            question: args_str.trim().to_string(),
+            options: Vec::new(),
+            multi_select: false,
+            note_prompt: default_note_prompt(),
+        })
+}
+
 fn decode_ask_response(
     resp: &ModelResponse,
     idx: usize,
 ) -> (String, AskQuestionArgs, Vec<ResponseItem>) {
     if let Some((cid, _, args_str)) = resp.function_calls().first() {
-        let args = extract_json_value(args_str)
-            .ok()
-            .and_then(|v| serde_json::from_value::<AskQuestionArgs>(v).ok())
-            .unwrap_or_else(|| AskQuestionArgs {
-                question: args_str.trim().to_string(),
-                options: Vec::new(),
-                multi_select: false,
-                note_prompt: default_note_prompt(),
-            });
+        let args = parse_ask_args(args_str);
         let preserved: Vec<ResponseItem> = resp
             .output
             .iter()

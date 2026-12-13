@@ -385,10 +385,10 @@ async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_sta
 
     let fact_calls = mock_fact.recorded_calls();
     assert_eq!(fact_calls.len(), 2);
-    assert_eq!(fact_calls[0].session_id.as_deref(), Some("mochi:p1:c1:project_fact:main"));
+    assert_eq!(fact_calls[0].session_id.as_deref(), Some("mochi:p1:project:project_fact:main"));
     assert_eq!(fact_calls[0].instructions, fact_calls[1].instructions, "LivingLedger updates must not mutate ProjectFactAgent instructions");
     let fact_traces = counting_fact.traces();
-    assert!(fact_traces.iter().all(|t| t.session == "project_fact" && t.session_id == "mochi:p1:c1:project_fact:main"));
+    assert!(fact_traces.iter().all(|t| t.session == "project_fact" && t.session_id == "mochi:p1:project:project_fact:main"));
     assert_eq!(fact_traces[1].prefix_stable, Some(true));
 
     // 3. CountingLlmClient::decide_noul records canonical role + full session_id trace

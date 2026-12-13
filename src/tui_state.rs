@@ -14,6 +14,7 @@ use crate::setup_wizard::{ModelOption, ProfileSubView, ProviderSubView, WizardSt
 use crate::theme::{Theme, ThemePalette};
 pub use crate::tui_modals::{
     PaletteEntry, PendingPermissionView, SetupWizardState, handle_wizard_key, hydrate_chat_lines,
+    hydrate_companion_session,
     palette_entries,
 };
 pub use crate::tui_sessions::SessionsModalState;
@@ -337,6 +338,7 @@ pub enum UiUpdate {
     ConversationLoaded {
         config: Box<MochiConfig>,
         chat_lines: Vec<String>,
+        pending_question: Option<ClarifyingQuestion>,
         ledger: LivingLedger,
     },
     SetupProgress(String),
@@ -473,7 +475,12 @@ impl AppState {
         data_dir: PathBuf,
     ) -> Self {
         let ledger = LivingLedger::load(config.ledger_path()).unwrap_or_default();
-        let chat_history = hydrate_chat_lines(config, settings);
+        let (chat_history, pending_question) = hydrate_companion_session(config, settings);
+        let initial_chat_focus = if pending_question.is_some() {
+            ChatFocus::QuestionOptions
+        } else {
+            ChatFocus::Composer
+        };
         let short_id = config
             .conversation_id
             .as_deref()
@@ -493,8 +500,8 @@ impl AppState {
             .unwrap_or(0);
         Self {
             view: ActiveView::Chat,
-            chat_focus: ChatFocus::Composer,
-            pre_perm_focus: ChatFocus::Composer,
+            chat_focus: initial_chat_focus,
+            pre_perm_focus: initial_chat_focus,
             theme,
             theme_palette,
             theme_path,
@@ -527,7 +534,7 @@ impl AppState {
             probes: Vec::new(),
             probe_cursor: 0,
             probes_focus_feed: false,
-            pending_question: None,
+            pending_question,
             pending_escalation: None,
             esc_verdict: String::new(),
             esc_note: String::new(),
@@ -844,6 +851,7 @@ impl AppState {
             UiUpdate::ConversationLoaded {
                 config,
                 chat_lines,
+                pending_question,
                 ledger,
             } => {
                 self.streaming_reply.clear();
@@ -863,7 +871,6 @@ impl AppState {
                 self.chat_epoch = self.chat_epoch.wrapping_add(1);
                 self.ledger = ledger;
                 self.view = ActiveView::Chat;
-                self.chat_focus = ChatFocus::Composer;
                 self.probes.clear();
                 self.probe_badges.clear();
                 self.probe_stages.clear();
@@ -871,7 +878,16 @@ impl AppState {
                     "Idle — Specifier & parallel worktrees run automatically as you steer.".into(),
                 ];
                 self.feed_seq = self.feed_seq.wrapping_add(1);
-                self.pending_question = None;
+                self.option_cursor = 0;
+                self.question_selected.clear();
+                self.question_custom.clear();
+                self.note_input.clear();
+                self.chat_focus = if pending_question.is_some() {
+                    ChatFocus::QuestionOptions
+                } else {
+                    ChatFocus::Composer
+                };
+                self.pending_question = pending_question;
                 self.pending_escalation = None;
                 self.question_minimized = false;
                 self.pending_provider_error = None;

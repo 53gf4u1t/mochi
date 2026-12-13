@@ -617,9 +617,9 @@ pub fn mount_mochi_ui(
             st.borrow_mut().persona_text = txt.to_string();
         }
     });
-    ui.settings_view.ext_table.on_select({
+    ui.settings_view.on_ext_click({
         let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
-        move |_cx, idx| {
+        move |idx| {
             {
                 let mut s = st.borrow_mut();
                 s.settings_focus = SettingsFocus::Detail;
@@ -1002,12 +1002,12 @@ pub fn mount_mochi_ui(
                     || key.matches("ctrl+d")
                     || key.matches("ctrl+p")
                     || key.matches("ctrl+s")
-                    || key.matches("ctrl+/")
+                    || (key.modifiers.contains(Modifiers::CTRL)
+                        && matches!(key.code, KeyCode::Char('/' | '_')))
                     || key.code == KeyCode::F(1)
-                    || key.matches("ctrl+1")
-                    || key.matches("ctrl+2")
-                    || key.matches("ctrl+3")
-                    || key.matches("ctrl+4");
+                    || ((key.modifiers.contains(Modifiers::CTRL)
+                        || key.modifiers.contains(Modifiers::ALT))
+                        && matches!(key.code, KeyCode::Char('1' | '2' | '3' | '4')));
                 let clean = !s.has_blocking_modal() && s.pending_permission.is_none();
                 if s.palette_open {
                     (

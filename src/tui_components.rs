@@ -152,8 +152,8 @@ impl KpiCard {
             .border_sides(Sides::LEFT)
             .border_color(t.surface2)
             .bg(t.mantle)
-            .padding_x(2)
-            .padding_y(0)
+            .padding_x(3)
+            .padding_y(1)
             .grow(1.0)
             .child(&label)
             .child(&val);
@@ -161,7 +161,11 @@ impl KpiCard {
     }
 
     pub fn sync(&self, t: &Theme, border_col: Color, value: impl Into<String>, value_col: Color, pad_x: u32) {
-        self.card.bg(t.mantle).border_color(border_col).padding_x(pad_x);
+        self.card
+            .bg(t.mantle)
+            .border_color(border_col)
+            .padding_x(pad_x.max(2))
+            .padding_y(1);
         self.label.fg(t.overlay1);
         self.val.set_text(value.into().fg(value_col).bold());
     }

@@ -600,6 +600,15 @@ impl MochiConfig {
     pub fn rag_db_path(&self) -> PathBuf { self.rag_db_path.clone() } pub fn rag_index_path(&self) -> PathBuf { self.rag_index_path.clone() }
     pub fn training_jsonl_path(&self) -> PathBuf { self.training_jsonl_path.clone() } pub fn ledger_path(&self) -> PathBuf { self.conversation_dir.join("ledger.json") }
     pub fn companion_transcript_path(&self) -> PathBuf { self.conversation_dir.join("companion.jsonl") } pub fn research_dir(&self) -> PathBuf { self.conversation_dir.join("subconversations/research") }
+    /// Project-scoped persistent transcript for `ProjectFactAgent` (shared across all conversations
+    /// in the same project so codebase knowledge is reused instead of re-explored every chat).
+    pub fn fact_agent_transcript_path(&self) -> PathBuf {
+        if self.project_id.is_some() { self.project_data_dir.join("project_fact.jsonl") } else { self.state_dir.join("project_fact.jsonl") }
+    }
+    pub fn project_session_id(&self, role: &str, instance: &str) -> String {
+        let p = self.project_id.as_deref().unwrap_or(&self.project_name);
+        format!("mochi:{p}:project:{role}:{instance}")
+    }
     pub fn project_scratchpad_dir(&self) -> PathBuf { self.project_data_dir.join("scratchpad") } pub fn conv_scratchpad_dir(&self) -> PathBuf { self.conversation_dir.join("scratchpad") } pub fn conv_assets_dir(&self) -> PathBuf { self.conversation_dir.join("assets") }
     pub fn probes_dir(&self) -> PathBuf { self.state_dir.join("probes") } pub fn adapters_dir(&self) -> PathBuf { self.state_dir.join("adapters") } pub fn worktrees_dir(&self) -> PathBuf { self.state_dir.join("worktrees") }
     pub fn session_id(&self, role: &str, instance: &str) -> String {

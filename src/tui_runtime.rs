@@ -201,23 +201,6 @@ pub(crate) fn spawn_ui_command(
             UiCommand::SendUserMessage { text } => {
                 let _turn_guard = companion_lock.lock().await;
                 let mut orch = Companion::new(config.clone(), llm, clone_opt);
-                let is_first = orch.history().is_empty();
-                if let Some(btx) = bg_spec_tx {
-                    let msg = if is_first {
-                        format!("User Request (Turn #0):\n{text}")
-                    } else {
-                        format!("User Request Addition:\n{text}")
-                    };
-                    send_scoped(
-                        &proxy,
-                        scoped_conv.as_deref(),
-                        UiUpdate::TurnForwarded(msg.clone()),
-                    );
-                    let _ = btx.send(BgMsg::SpecifierTurn {
-                        config: config.clone(),
-                        turn_summary: msg,
-                    });
-                }
                 send_scoped(
                     &proxy,
                     scoped_conv.as_deref(),
@@ -231,16 +214,70 @@ pub(crate) fn spawn_ui_command(
                         UiUpdate::ChatStreamDelta(delta.to_string()),
                     );
                 });
+                let on_forward: Option<Arc<dyn Fn(String) + Send + Sync>> = bg_spec_tx.map(|btx| {
+                    let (fwd_px, fwd_conv, fwd_cfg) =
+                        (proxy.clone(), scoped_conv.clone(), config.clone());
+                    Arc::new(move |msg: String| {
+                        send_scoped(
+                            &fwd_px,
+                            fwd_conv.as_deref(),
+                            UiUpdate::TurnForwarded(msg.clone()),
+                        );
+                        let _ = btx.send(BgMsg::SpecifierTurn {
+                            config: fwd_cfg.clone(),
+                            turn_summary: msg,
+                        });
+                    }) as Arc<dyn Fn(String) + Send + Sync>
+                });
                 match orch
-                    .acknowledge_user_request_streaming(&text, Some(on_delta))
+                    .handle_user_message_streaming(&text, Some(on_delta), on_forward)
                     .await
                 {
-                    Ok(ack) => {
-                        send_scoped(
-                            &proxy,
-                            scoped_conv.as_deref(),
-                            UiUpdate::ChatLine(format!("Companion: {ack}")),
-                        );
+                    Ok(outcome) => {
+                        if let Some(reply) = outcome.reply {
+                            send_scoped(
+                                &proxy,
+                                scoped_conv.as_deref(),
+                                UiUpdate::ChatLine(format!("Companion: {reply}")),
+                            );
+                        }
+                        if let Some(q) = outcome.question {
+                            send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::QuestionReady(q));
+                        } else if !outcome.forwarded_requirements.is_empty() {
+                            send_scoped(
+                                &proxy,
+                                scoped_conv.as_deref(),
+                                UiUpdate::CompanionPhase(CompanionPhase::DraftingQuestion),
+                            );
+                            match orch.draft_next_question().await {
+                                Ok(q) => {
+                                    send_scoped(
+                                        &proxy,
+                                        scoped_conv.as_deref(),
+                                        UiUpdate::QuestionReady(q),
+                                    );
+                                }
+                                Err(e) => {
+                                    send_scoped(
+                                        &proxy,
+                                        scoped_conv.as_deref(),
+                                        UiUpdate::ProviderError(PendingProviderError {
+                                            role: ModelRole::Companion,
+                                            provider: comp_prov,
+                                            model: comp_bare,
+                                            error: e.to_string(),
+                                            retry_action: None,
+                                        }),
+                                    );
+                                }
+                            }
+                        } else {
+                            send_scoped(
+                                &proxy,
+                                scoped_conv.as_deref(),
+                                UiUpdate::CompanionPhase(CompanionPhase::Idle),
+                            );
+                        }
                     }
                     Err(e) => {
                         send_scoped(
@@ -252,30 +289,6 @@ pub(crate) fn spawn_ui_command(
                                 model: comp_bare,
                                 error: e.to_string(),
                                 retry_action: Some(RetryableAction::SendUserMessage(text)),
-                            }),
-                        );
-                        return;
-                    }
-                }
-                send_scoped(
-                    &proxy,
-                    scoped_conv.as_deref(),
-                    UiUpdate::CompanionPhase(CompanionPhase::DraftingQuestion),
-                );
-                match orch.draft_next_question().await {
-                    Ok(q) => {
-                        send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::QuestionReady(q));
-                    }
-                    Err(e) => {
-                        send_scoped(
-                            &proxy,
-                            scoped_conv.as_deref(),
-                            UiUpdate::ProviderError(PendingProviderError {
-                                role: ModelRole::Companion,
-                                provider: comp_prov,
-                                model: comp_bare,
-                                error: e.to_string(),
-                                retry_action: None,
                             }),
                         );
                     }

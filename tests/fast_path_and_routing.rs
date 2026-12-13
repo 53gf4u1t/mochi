@@ -216,10 +216,13 @@ async fn companion_form2_acknowledge_only_and_form1_full_qa_pair() -> Result<()>
     ]));
     let mut orch = Companion::new(cfg, mock as Arc<dyn LlmClient>, None);
 
-    // Form 2 (Turn #0): only acknowledges, appends ACK_ONLY_INSTRUCTION in history
+    // Form 2 (Turn #0): only acknowledges, NEVER pollutes persisted user message with ACK_ONLY_INSTRUCTION
     let ack1 = orch.acknowledge_user_request("Build a minimal dashboard").await?;
     assert!(ack1.contains("Got it"));
-    assert!(orch.history().iter().any(|it| matches!(it, ResponseItem::Message { content, .. } if content.contains(ACK_ONLY_INSTRUCTION))));
+    assert!(
+        !orch.history().iter().any(|it| matches!(it, ResponseItem::Message { content, .. } if content.contains(ACK_ONLY_INSTRUCTION))),
+        "ACK_ONLY_INSTRUCTION must never be persisted into user chat history"
+    );
 
     // Companion can freely ask proactive questions afterward
     let q1 = orch.draft_next_question().await?;
@@ -234,5 +237,91 @@ async fn companion_form2_acknowledge_only_and_form1_full_qa_pair() -> Result<()>
     assert!(ts.message_for_specifier.contains("Dark or light theme?"));
     assert!(ts.message_for_specifier.contains("Dark"));
     assert!(ts.message_for_specifier.contains("Easier on eyes"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn companion_routes_simple_chat_questions_and_requirements_with_project_persistent_fact_agent() -> Result<()> {
+    use mochi::research::ProjectFactAgent;
+    use mochi::session::SessionStore;
+    use std::sync::Mutex;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("repo");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("Cargo.toml"), "[dependencies]\nrusqlite = \"0.43\"\n")?;
+
+    let store = SessionStore::new(tmp.path().join("data"));
+    let proj = store.ensure_project(&ws)?;
+    let conv1 = store.create_conversation(&proj.id, Some("Chat 1"))?;
+    let conv2 = store.create_conversation(&proj.id, Some("Chat 2"))?;
+    let cfg1 = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv1);
+    let cfg2 = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv2);
+    assert_eq!(
+        cfg1.fact_agent_transcript_path(),
+        cfg2.fact_agent_transcript_path(),
+        "ProjectFactAgent transcript must be unique per project, shared across conversations"
+    );
+
+    // 1. Simple greeting -> handled directly by Companion, ZERO tool calls, ZERO Specifier forwards
+    let forwarded = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fwd_cb = {
+        let f = Arc::clone(&forwarded);
+        Arc::new(move |m: String| f.lock().unwrap().push(m)) as Arc<dyn Fn(String) + Send + Sync>
+    };
+    let mock1 = Arc::new(MockLlmClient::new([
+        ResponseItem::assistant("Hi! What would you like to build or explore today?"),
+    ]));
+    let mut comp1 = Companion::new(cfg1.clone(), Arc::clone(&mock1) as Arc<dyn LlmClient>, None);
+    let out_hi = comp1.handle_user_message_streaming("hi", None, Some(Arc::clone(&fwd_cb))).await?;
+    assert_eq!(out_hi.reply.as_deref(), Some("Hi! What would you like to build or explore today?"));
+    assert!(out_hi.forwarded_requirements.is_empty());
+    assert!(out_hi.question.is_none());
+    assert!(forwarded.lock().unwrap().is_empty(), "greeting must NOT wake Specifier");
+
+    // 2. Codebase question -> routes to persistent ProjectFactAgent (which uses read-only tools + mark_prunable), NOT Specifier
+    let mock2 = Arc::new(MockLlmClient::new([
+        // Companion calls ask_project_fact
+        ResponseItem::function_call("cf1", "ask_project_fact", r#"{"question":"What database are we using?"}"#),
+        // ProjectFactAgent inspects Cargo.toml via read_file_slice
+        ResponseItem::function_call("pf1", "read_file_slice", r#"{"path":"Cargo.toml","start_line":1,"end_line":10}"#),
+        // ProjectFactAgent prunes noisy output in Freehand style and answers
+        ResponseItem::function_call("pf_prune", "mark_prunable", r#"{"call_ids":["pf1"],"note":"Cargo.toml uses rusqlite"}"#),
+        ResponseItem::assistant("The project uses a local SQLite database via rusqlite."),
+        // Companion relays plain-language answer to user
+        ResponseItem::assistant("This project stores data locally in SQLite."),
+    ]));
+    let mut comp2 = Companion::new(cfg1.clone(), Arc::clone(&mock2) as Arc<dyn LlmClient>, None);
+    let out_q = comp2.handle_user_message_streaming("what database are we using?", None, Some(Arc::clone(&fwd_cb))).await?;
+    assert_eq!(out_q.reply.as_deref(), Some("This project stores data locally in SQLite."));
+    assert!(out_q.forwarded_requirements.is_empty());
+    assert!(forwarded.lock().unwrap().is_empty(), "codebase question must NOT wake Specifier");
+    assert!(cfg1.fact_agent_transcript_path().exists(), "ProjectFactAgent must persist transcript to disk");
+
+    // 3. Second conversation in SAME project reloads the EXACT same ProjectFactAgent transcript (reuses knowledge!)
+    let mock_c2_fact = Arc::new(MockLlmClient::new([
+        ResponseItem::assistant("Still SQLite, as checked earlier."),
+    ]));
+    let mut fact_c2 = ProjectFactAgent::new(&cfg2, Arc::clone(&mock_c2_fact) as Arc<dyn LlmClient>);
+    assert!(fact_c2.transcript_len() >= 4, "conversation 2 must reload conversation 1's ProjectFactAgent history");
+    let reused = fact_c2.ask("Remind me which DB we use?").await?;
+    assert!(reused.contains("SQLite"));
+    let c2_calls = mock_c2_fact.recorded_calls();
+    assert!(
+        c2_calls[0].input.iter().any(|it| format!("{it:?}").contains("rusqlite")),
+        "reloaded ProjectFactAgent must carry prior project findings into conversation 2"
+    );
+
+    // 4. Concrete requirement -> Companion calls forward_to_specifier -> live callback fires immediately!
+    let mock3 = Arc::new(MockLlmClient::new([
+        ResponseItem::function_call("fwd1", "forward_to_specifier", r#"{"requirement":"Build a clean habit tracker like Linear"}"#),
+        ResponseItem::assistant("Got it — builders are starting on your habit tracker now."),
+    ]));
+    let mut comp3 = Companion::new(cfg1.clone(), Arc::clone(&mock3) as Arc<dyn LlmClient>, None);
+    let out_req = comp3.handle_user_message_streaming("Build a clean habit tracker like Linear", None, Some(Arc::clone(&fwd_cb))).await?;
+    assert_eq!(out_req.forwarded_requirements.len(), 1);
+    assert_eq!(forwarded.lock().unwrap().len(), 1);
+    assert!(forwarded.lock().unwrap()[0].contains("Build a clean habit tracker like Linear"));
+    assert_eq!(out_req.reply.as_deref(), Some("Got it — builders are starting on your habit tracker now."));
     Ok(())
 }

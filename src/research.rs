@@ -1,12 +1,15 @@
 use crate::config::{MochiConfig, UserSettings};
 use crate::ext_router::AgentRole;
 use crate::ext_runtime::AgentExtensions;
+use crate::freehand::{FreehandDriver, normalize_tool_calls};
 use crate::ledger::LivingLedger;
-use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
+use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::openai_types::ToolDefinition;
 use crate::prompts::extract_json_value;
 use crate::sandbox::SandboxPolicy;
-use crate::shell::{default_cmd_timeout, run_bash_sandboxed};
+use crate::shell::default_cmd_timeout;
+use crate::tools::mark_prunable_tool;
+use crate::transcript::Transcript;
 use crate::web_research::{WebResearchManager, WebToolkit, handle_web_research_call, parent_web_research_tools};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -15,14 +18,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 pub const FACT_TOOL_PREFIX: &str = "[ProjectFact]: ";
-const MAX_FACT_STEPS: usize = 5;
+const MAX_FACT_STEPS: usize = 12;
 const SKIP_DIRS: [&str; 7] = [".git", "target", "node_modules", ".venv", "__pycache__", ".spec_cache", "worktrees"];
 
 pub fn research_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::function(
             "bash",
-            "Run a sandboxed local shell command (cwd = project workspace) for inspecting files, git status/log, counts, or running quick Python/CLI analysis. Workspace, probes, and project data are kernel-enforced READ-ONLY; only the hidden project/conversation scratchpads and `/tmp` are writable (no network—use `web_research_spawn` for web lookups).",
+            "Run a sandboxed local shell command (cwd = project workspace) for inspecting files, git status/log, counts, or running quick Python/CLI analysis. Multiple `bash` calls in one turn run in parallel (up to 4). Workspace, probes, and project data are kernel-enforced READ-ONLY; only the hidden project/conversation scratchpads and `/tmp` are writable (no network—use `web_research_spawn` for web lookups).",
             json!({
                 "type": "object",
                 "properties": {
@@ -33,6 +36,7 @@ pub fn research_tools() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         ),
+        mark_prunable_tool(),
         ToolDefinition::function("list_files", "List project files (read-only) under a relative directory.", json!({
             "type": "object", "properties": { "dir": { "type": "string", "description": "Relative directory ('.' for project root)." }, "max_depth": { "type": "integer", "minimum": 1, "maximum": 6 } },
             "required": ["dir", "max_depth"], "additionalProperties": false
@@ -48,85 +52,212 @@ pub fn research_tools() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Factual Q&A subagent queried back-and-forth by the code-blind Companion.
-/// Runs local inspection/analysis commands in a kernel sandbox where workspace & probes are strictly
-/// read-only and ONLY the hidden project/conversation scratchpads (and `/tmp`) are writable, plus async WebResearchAgent.
+/// Persistent Freehand factual Q&A subagent queried by the code-blind Companion.
+/// Persists its transcript to disk (`project_fact.jsonl`), manages its own context via
+/// `FreehandDriver` (`mark_prunable` + KV-cache-optimal GC + emergency compaction), runs
+/// parallel sandboxed local inspection commands where workspace & probes are strictly read-only,
+/// and spawns async `WebResearchAgent`s for live external lookups.
 pub struct ProjectFactAgent {
-    workspace: PathBuf, probes_dir: PathBuf, ledger_path: PathBuf, model: String, session_id: String,
-    max_timeout_sec: u64, policy: SandboxPolicy,
-    llm: Arc<dyn LlmClient>, history: Vec<ResponseItem>, web: WebResearchManager, ext: AgentExtensions,
+    config: MochiConfig,
+    workspace: PathBuf,
+    probes_dir: PathBuf,
+    ledger_path: PathBuf,
+    model: String,
+    session_id: String,
+    max_timeout_sec: u64,
+    context_limit: usize,
+    compaction_ratio: f32,
+    custom_compaction: bool,
+    policy: SandboxPolicy,
+    llm: Arc<dyn LlmClient>,
+    transcript: Transcript,
+    meter: ResourceMeter,
+    web: WebResearchManager,
+    ext: AgentExtensions,
 }
 
 impl ProjectFactAgent {
     pub fn new(config: &MochiConfig, llm: Arc<dyn LlmClient>) -> Self {
         let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
-        let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()))
-            .with_session_prefix(config.session_id("web_research", "fact"));
+        let project_research_dir = if config.project_id.is_some() {
+            config.project_data_dir.join("research")
+        } else {
+            config.research_dir()
+        };
+        let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(project_research_dir))
+            .with_session_prefix(config.project_session_id("web_research", "fact"));
         let ext = AgentExtensions::load_for_config(config, AgentRole::FactAgent);
         let policy = SandboxPolicy::from_config(config).with_workspace_readonly(true).with_scratchpad_only_writes(true);
-        Self {
-            workspace: config.workspace_dir.clone(), probes_dir: config.probes_dir(), ledger_path: config.ledger_path(),
-            model: config.companion_model.clone(), session_id: config.session_id("project_fact", "main"),
-            max_timeout_sec: config.max_timeout_sec.min(120), policy, llm, history: Vec::new(), web, ext,
+        let transcript_path = config.fact_agent_transcript_path();
+        if let Some(parent) = transcript_path.parent() {
+            let _ = fs::create_dir_all(parent);
         }
+        let _ = fs::create_dir_all(&policy.project_scratchpad);
+        // Project-scoped static instructions (zero per-conversation paths so KV-cache stays hot across conversations!).
+        let static_instructions = format!(
+            "You are Mochi's persistent project-wide factual codebase & web analyst talking to a code-blind Companion.\n\
+             You serve ALL conversations in this project—reuse what you already discovered earlier in your transcript instead of re-exploring unchanged files from scratch, and verify anything that may have changed.\n\
+             Use `list_files`, `search_text`, `read_file_slice`, or `bash` (cwd=`{}`, probes=`{}`; up to 4 `bash` calls run in parallel) to gather verified local facts, git state, counts, or run quick Python/CLI calculations—never guess numbers or facts. Workspace, probes, and project metadata are kernel-enforced READ-ONLY; only Mochi's hidden project scratchpad (`{}`) and `/tmp` are writable.\n\
+             Use `web_research_spawn`/`web_research_send`/`web_research_kill` for live external/docs/pricing lookups (split broad queries into small focused tasks; reports arrive automatically).\n\
+             Manage your own persistent context in Freehand style by calling `mark_prunable(call_ids, note)` on finished noisy outputs rather than editing `{}`.\n\
+             Explain findings in plain, friendly, non-technical human language—drop ALL internal code jargon and symbol names.\n\
+             {}",
+            config.workspace_dir.display(),
+            config.probes_dir().display(),
+            policy.project_scratchpad.display(),
+            transcript_path.display(),
+            crate::prompts::STE100_AGENT_STYLE,
+        );
+        let transcript = Transcript::load_or_new(static_instructions.clone(), Some(transcript_path))
+            .unwrap_or_else(|_| Transcript::new(static_instructions, None).expect("in-memory transcript"));
+        let context_limit = config.effective_context_budget(None);
+        let mut meter = ResourceMeter::new(256, context_limit);
+        meter.context_tokens = transcript.estimated_tokens();
+        Self {
+            workspace: config.workspace_dir.clone(),
+            probes_dir: config.probes_dir(),
+            ledger_path: config.ledger_path(),
+            model: config.companion_model.clone(),
+            session_id: config.project_session_id("project_fact", "main"),
+            max_timeout_sec: config.max_timeout_sec.min(120),
+            context_limit,
+            compaction_ratio: 0.75,
+            custom_compaction: false,
+            policy,
+            llm,
+            transcript,
+            meter,
+            web,
+            ext,
+            config: config.clone(),
+        }
+    }
+
+    pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self {
+        self.context_limit = context_limit.max(64);
+        self.compaction_ratio = compaction_ratio;
+        self.custom_compaction = true;
+        self.meter.context_limit = self.context_limit;
+        self
+    }
+
+    pub fn self_prune_count(&self) -> usize {
+        self.transcript.self_prune_count
+    }
+
+    pub fn transcript_len(&self) -> usize {
+        self.transcript.input_items().len()
     }
 
     pub async fn ask(&mut self, question: &str) -> Result<String> {
         let ledger_hint = LivingLedger::load(&self.ledger_path).ok().filter(|l| !l.requirements.is_empty())
             .map(|l| l.requirements.iter().map(|r| format!("- [{}] {} (stake={}): {}", r.status.badge(), r.id, r.stake, r.summary)).collect::<Vec<_>>().join("\n"))
             .unwrap_or_else(|| "(no requirements yet)".into());
-        let instructions = format!(
-            "You are Mochi's factual project & web analyst talking to a code-blind Companion.\n\
-             Use `list_files`, `search_text`, `read_file_slice`, or `bash` (cwd=`{}`, probes=`{}`) to gather verified local facts, git state, counts, or run quick Python/CLI calculations—never guess numbers or facts. Workspace, probes, and project metadata are kernel-enforced READ-ONLY; only Mochi's hidden scratchpads (invisible to the user unless asked) are writable: `{}` for temporary files scoped to this conversation, `{}` for reusable project-wide analysis/notes across conversations, and `/tmp`.\n\
-             Use `web_research_spawn`/`web_research_send`/`web_research_kill` for live external/docs/pricing lookups (split broad queries into small focused tasks; reports arrive automatically).\n\
-             Explain findings in plain, friendly, non-technical human language—drop ALL internal code jargon and symbol names.\n\
-             {}",
-            self.workspace.display(), self.probes_dir.display(), self.policy.conv_scratchpad.display(), self.policy.project_scratchpad.display(),
-            crate::prompts::STE100_AGENT_STYLE,
+        let mut drv = FreehandDriver::new(
+            &self.workspace,
+            self.max_timeout_sec,
+            self.context_limit,
+            self.compaction_ratio,
+            self.policy.clone(),
+            None,
+            None,
         );
-        self.history.push(ResponseItem::user(format!("LivingLedger snapshot:\n{ledger_hint}\n\nQuestion: {question}")));
+        drv.resolve_dynamic_context(&self.config, self.llm.as_ref(), &self.model, self.custom_compaction, &mut self.meter).await;
+        self.context_limit = drv.context_limit;
+
         let mut base_tools = research_tools();
         base_tools.extend(parent_web_research_tools());
-        let (instructions, tools) = self.ext.augment(instructions, base_tools).await;
+        let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), base_tools).await;
 
-        for _ in 0..(MAX_FACT_STEPS + 3) {
+        self.transcript.push(ResponseItem::user(format!("LivingLedger snapshot:\n{ledger_hint}\n\nQuestion: {question}")))?;
+
+        for step in 0..MAX_FACT_STEPS {
             for n in self.web.drain_completed() {
-                self.history.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)));
+                self.transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?;
             }
+            self.meter.turn = self.meter.turn.saturating_add(1);
+            let _ = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter)?;
+            self.meter.context_tokens = self.transcript.estimated_tokens();
             let resp = self.llm.respond(
-                ResponseRequest::new(&self.model, &self.history).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto).with_session_id(&self.session_id),
+                ResponseRequest::new(&self.model, self.transcript.input_items())
+                    .with_instructions(&instructions)
+                    .with_tools(&tools, ToolChoice::Auto)
+                    .with_session_id(&self.session_id),
             ).await?;
-            self.history.extend(resp.output.clone());
-            let calls: Vec<(String, String, String)> = resp.function_calls().into_iter()
-                .map(|(id, name, args)| (id.to_string(), name.to_string(), args.to_string())).collect();
+            self.meter.add_cost(resp.cost_usd);
+            self.meter.add_cached_tokens(resp.cached_tokens);
+            let (out_items, calls) = normalize_tool_calls(&resp, "fact", step);
+            self.transcript.extend(out_items)?;
             if calls.is_empty() {
                 if self.web.active_count() > 0 && let Some(n) = self.web.wait_for_next().await {
-                    self.history.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)));
+                    self.transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?;
                     continue;
                 }
                 let ans = resp.output_text().trim().to_string();
                 return Ok(if ans.is_empty() { "No matching facts found in the project yet.".into() } else { ans });
             }
-            for (cid, name, args) in calls {
-                let out = match self.ext.try_handle_call(&name, &args).await { Some(o) => o, None => self.exec_tool(&name, &args).await };
-                self.history.push(ResponseItem::function_call_output(cid, out));
+
+            let mut idx = 0usize;
+            while idx < calls.len() {
+                if calls[idx].1 == "bash" {
+                    let start = idx;
+                    let mut cmds = Vec::new();
+                    while idx < calls.len() && calls[idx].1 == "bash" {
+                        let val = extract_json_value(&calls[idx].2).unwrap_or_else(|_| json!({}));
+                        let cmd = val.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+                        let tsec = val.get("timeout_sec").and_then(Value::as_u64).unwrap_or_else(default_cmd_timeout);
+                        cmds.push((cmd, tsec));
+                        idx += 1;
+                    }
+                    match drv.exec_bash_parallel(&cmds).await {
+                        Ok(results) => {
+                            for ((cid, _, _), (_, formatted)) in calls[start..idx].iter().zip(results) {
+                                self.transcript.push(ResponseItem::function_call_output(
+                                    cid,
+                                    format!("{formatted}\n{}", self.meter.format()),
+                                ))?;
+                            }
+                        }
+                        Err(e) => {
+                            for (cid, _, _) in &calls[start..idx] {
+                                self.transcript.push(ResponseItem::function_call_output(
+                                    cid,
+                                    format!("bash error: {e}\n{}", self.meter.format()),
+                                ))?;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let (cid, name, args) = &calls[idx];
+                let out = if name == "mark_prunable" {
+                    let val = extract_json_value(args).unwrap_or_else(|_| json!({}));
+                    let call_ids: Vec<String> = val.get("call_ids").and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    let note = val.get("note").and_then(Value::as_str).map(str::to_string);
+                    let n = self.transcript.mark_prunable(cid, &call_ids, note);
+                    format!("Marked {n} output(s) for KV-optimal GC (pending={}).\n{}", self.transcript.pending_marked_count(), self.meter.format())
+                } else if let Some(ext_out) = self.ext.try_handle_call(name, args).await {
+                    format!("{ext_out}\n{}", self.meter.format())
+                } else if let Some(web_out) = handle_web_research_call(&mut self.web, name, args) {
+                    format!("{web_out}\n{}", self.meter.format())
+                } else {
+                    let val = match extract_json_value(args) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.transcript.push(ResponseItem::function_call_output(cid, format!("Invalid tool args: {e}")))?;
+                            idx += 1;
+                            continue;
+                        }
+                    };
+                    format!("{}\n{}", self.exec_readonly_tool(name, &val), self.meter.format())
+                };
+                self.transcript.push(ResponseItem::function_call_output(cid, out))?;
+                idx += 1;
             }
         }
         Ok("Reached inspection step limit; summarize what is known so far.".into())
-    }
-
-    async fn exec_tool(&mut self, name: &str, args: &str) -> String {
-        if let Some(out) = handle_web_research_call(&mut self.web, name, args) { return out; }
-        let val = match extract_json_value(args) { Ok(v) => v, Err(e) => return format!("Invalid tool args: {e}") };
-        if name == "bash" {
-            let cmd = val.get("command").and_then(Value::as_str).unwrap_or("");
-            let tsec = val.get("timeout_sec").and_then(Value::as_u64).unwrap_or_else(default_cmd_timeout);
-            return match run_bash_sandboxed(&self.workspace, cmd, tsec, self.max_timeout_sec, &self.policy, None).await {
-                Ok(r) => r.format_compact(),
-                Err(e) => format!("bash error: {e}"),
-            };
-        }
-        self.exec_readonly_tool(name, &val)
     }
 
     fn exec_readonly_tool(&self, name: &str, val: &Value) -> String {

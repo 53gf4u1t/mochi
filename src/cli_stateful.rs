@@ -152,20 +152,22 @@ pub async fn stateful_ask_streaming(
     on_delta: Option<crate::llm::TextDeltaCallback>,
 ) -> Result<StatefulTurnReport> {
     let mut orch = Companion::new(cfg.clone(), Arc::clone(&llm), clone);
-    let is_first = orch.history().is_empty();
-    let ack = orch
-        .acknowledge_user_request_streaming(message, on_delta)
+    let outcome = orch
+        .handle_user_message_streaming(message, on_delta, None)
         .await?;
-    let q = orch.draft_next_question().await?;
     let mut state = PendingCliState::load(cfg);
-    state.pending_question = Some(q.clone());
-    let spec_msg = if is_first {
-        format!("User Request (Turn #0):\n{message}")
+    let question = if let Some(q) = outcome.question {
+        Some(q)
+    } else if !outcome.forwarded_requirements.is_empty() {
+        Some(orch.draft_next_question().await?)
     } else {
-        format!("User Request Addition:\n{message}")
+        None
     };
-    state.pending_specifier_turns.push(spec_msg);
-    let spec_summary = if wait {
+    state.pending_question = question.clone();
+    state
+        .pending_specifier_turns
+        .extend(outcome.forwarded_requirements);
+    let spec_summary = if wait && !state.pending_specifier_turns.is_empty() {
         let batch = std::mem::take(&mut state.pending_specifier_turns).join("\n\n---\n\n");
         let (sum, esc) =
             run_specifier_turn_and_executors(cfg, settings, Arc::clone(&llm), &batch).await?;
@@ -176,8 +178,8 @@ pub async fn stateful_ask_streaming(
     };
     state.save(cfg)?;
     Ok(StatefulTurnReport {
-        acknowledgement: Some(ack),
-        question: Some(q),
+        acknowledgement: outcome.reply,
+        question,
         spec_summary,
         escalation: state.pending_escalation,
     })
