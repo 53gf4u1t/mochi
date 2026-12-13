@@ -1,10 +1,12 @@
 use anyhow::{Context, Result};
+use hashlink::LruCache;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CACHE_DOMAIN: &[u8] = b"mochi-spec-cache";
@@ -29,39 +31,37 @@ pub struct CacheEntry {
     pub cached_at_unix: u64,
 }
 
+/// Deterministic canonical JSON stringification with recursively sorted object keys.
 pub fn canonicalize_json(val: &Value) -> String {
+    let mut out = String::new();
+    write_canonical(val, &mut out);
+    out
+}
+
+fn write_canonical(val: &Value, out: &mut String) {
     match val {
         Value::Object(map) => {
-            let sorted: BTreeMap<&str, Value> = map
-                .iter()
-                .map(|(k, v)| (k.as_str(), Value::String(canonicalize_json(v))))
-                .collect();
-            let mut out = String::from("{");
-            for (idx, (k, v)) in sorted.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                let k_json = serde_json::to_string(k).unwrap_or_default();
-                let v_raw = v.as_str().unwrap_or("null");
-                out.push_str(&k_json);
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            out.push('{');
+            for (idx, (k, v)) in sorted.into_iter().enumerate() {
+                if idx > 0 { out.push(','); }
+                if let Ok(ks) = serde_json::to_string(k) { out.push_str(&ks); }
                 out.push(':');
-                out.push_str(v_raw);
+                write_canonical(v, out);
             }
             out.push('}');
-            out
         }
         Value::Array(arr) => {
-            let mut out = String::from("[");
+            out.push('[');
             for (idx, item) in arr.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                out.push_str(&canonicalize_json(item));
+                if idx > 0 { out.push(','); }
+                write_canonical(item, out);
             }
             out.push(']');
-            out
         }
-        other => serde_json::to_string(other).unwrap_or_default(),
+        other => {
+            if let Ok(s) = serde_json::to_string(other) { out.push_str(&s); }
+        }
     }
 }
 
@@ -81,27 +81,26 @@ pub fn compute_hash(input: &CacheKeyInput<'_>) -> String {
 }
 
 pub fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SpecCache {
     dir: PathBuf,
-    mem: Arc<Mutex<HashMap<String, CacheEntry>>>,
+    mem: Arc<Mutex<LruCache<String, CacheEntry>>>,
+}
+
+impl std::fmt::Debug for SpecCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpecCache").field("dir", &self.dir).finish()
+    }
 }
 
 impl SpecCache {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("create spec cache dir {}", dir.display()))?;
-        Ok(Self {
-            dir,
-            mem: Arc::new(Mutex::new(HashMap::new())),
-        })
+        fs::create_dir_all(&dir).with_context(|| format!("create spec cache dir {}", dir.display()))?;
+        Ok(Self { dir, mem: Arc::new(Mutex::new(LruCache::new(IN_MEM_CAP))) })
     }
 
     pub fn path_for(&self, hash: &str) -> PathBuf {
@@ -109,7 +108,7 @@ impl SpecCache {
     }
 
     pub fn get(&self, hash: &str) -> Result<Option<CacheEntry>> {
-        if let Some(hit) = self.mem.lock().unwrap_or_else(|e| e.into_inner()).get(hash).cloned() {
+        if let Some(hit) = self.mem.lock().get(hash).cloned() {
             return Ok(Some(hit));
         }
         let path = self.path_for(hash);
@@ -121,30 +120,20 @@ impl SpecCache {
         let mut entry: CacheEntry = serde_json::from_slice(&raw)
             .with_context(|| format!("parse cache entry {}", path.display()))?;
         entry.key_hash = hash.to_string();
-        self.insert_mem(hash, entry.clone());
+        self.mem.lock().insert(hash.to_string(), entry.clone());
         Ok(Some(entry))
     }
 
     pub fn put(&self, entry: &CacheEntry) -> Result<()> {
         crate::fs_util::atomic_write(self.path_for(&entry.key_hash), serde_json::to_string(entry)?)?;
-        self.insert_mem(&entry.key_hash, entry.clone());
+        self.mem.lock().insert(entry.key_hash.clone(), entry.clone());
         Ok(())
     }
 
-    fn insert_mem(&self, hash: &str, entry: CacheEntry) {
-        let mut guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= IN_MEM_CAP {
-            guard.clear();
-        }
-        guard.insert(hash.to_string(), entry);
-    }
-
     pub fn clear(&self) -> Result<usize> {
-        self.mem.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.mem.lock().clear();
         let mut removed = 0;
-        if !self.dir.exists() {
-            return Ok(0);
-        }
+        if !self.dir.exists() { return Ok(0); }
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
@@ -156,14 +145,10 @@ impl SpecCache {
     }
 
     pub fn count(&self) -> Result<usize> {
-        if !self.dir.exists() {
-            return Ok(0);
-        }
+        if !self.dir.exists() { return Ok(0); }
         let mut count = 0;
         for entry in fs::read_dir(&self.dir)? {
-            if entry?.path().extension().and_then(|e| e.to_str()) == Some("json") {
-                count += 1;
-            }
+            if entry?.path().extension().and_then(|e| e.to_str()) == Some("json") { count += 1; }
         }
         Ok(count)
     }

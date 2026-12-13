@@ -3,7 +3,7 @@ use crate::{
     ext_router::AgentRole, ext_runtime::AgentExtensions, fast_path::{FastPathOutcome, FastPathSession},
     freehand::{FreehandDriver, normalize_tool_calls}, ledger::{LivingLedger, format_probe_inventory_with_ledger},
     llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice}, openai_types::ToolDefinition,
-    probe::ProbeSpec, probe_hub::{ProbeHub, ProbePlanItem},
+    probe::{ProbeSpec, SubjectiveEvaluator}, probe_hub::{ProbeHub, ProbePlanItem},
     prompts::{extract_json_value, specifier_adjudicate_prompt, specifier_companion_system_prompt},
     rust_probe::{discover_probes_in_dir, readonly_adapter_paths_in}, sandbox::{PermissionApprover, SandboxPolicy},
     session::{SessionStore, sanitize_slug}, shell::default_cmd_timeout,
@@ -38,7 +38,7 @@ enum SpecifierOrchestratorAction {
 pub struct SpecifierSession {
     config: MochiConfig, llm: Arc<dyn LlmClient>, transcript: Transcript, meter: ResourceMeter,
     context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
-    policy: SandboxPolicy, approver: Option<Arc<dyn PermissionApprover>>, web: WebResearchManager,
+    policy: SandboxPolicy, evaluator: Option<Arc<dyn SubjectiveEvaluator>>, approver: Option<Arc<dyn PermissionApprover>>, web: WebResearchManager,
     ext: AgentExtensions, active_hub: Option<Arc<ProbeHub>>, fast_path_done: Option<String>,
 }
 
@@ -62,9 +62,10 @@ impl SpecifierSession {
         let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
         let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir())).with_session_prefix(config.session_id("web_research", "specifier_orchestrator"));
         let ext = AgentExtensions::load_for_config(&config, AgentRole::Specifier);
-        Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, approver: None, web, ext, active_hub: None, fast_path_done: None })
+        Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, evaluator: None, approver: None, web, ext, active_hub: None, fast_path_done: None })
     }
 
+    pub fn with_evaluator(mut self, evaluator: Arc<dyn SubjectiveEvaluator>) -> Self { self.evaluator = Some(evaluator); self }
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
     pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self { self.context_limit = context_limit.max(64); self.compaction_ratio = compaction_ratio; self.custom_compaction = true; self.meter.context_limit = self.context_limit; self }
     pub fn self_prune_count(&self) -> usize { self.transcript.self_prune_count }
@@ -100,8 +101,11 @@ impl SpecifierSession {
         while *idx < calls.len() && calls[*idx].1 == "bash" {
             match decode_action(&calls[*idx].1, &calls[*idx].2) {
                 Ok(SpecifierOrchestratorAction::Bash { command, timeout_sec }) => { ids.push(calls[*idx].0.clone()); cmds.push((command, timeout_sec)); }
+                Ok(_) => {
+                    self.meter.context_tokens = self.transcript.estimated_tokens();
+                    self.transcript.push(ResponseItem::function_call_output(&calls[*idx].0, format!("Unexpected action payload for `bash`.\n{}", self.meter.format())))?;
+                }
                 Err(e) => { self.meter.context_tokens = self.transcript.estimated_tokens(); self.transcript.push(ResponseItem::function_call_output(&calls[*idx].0, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; }
-                _ => {}
             }
             *idx += 1;
         }
@@ -136,7 +140,7 @@ impl SpecifierSession {
                     Ok(SpecifierOrchestratorAction::MarkPrunable { call_ids, note }) => { let n = self.transcript.mark_prunable(call_id, &call_ids, note); self.transcript.push(ResponseItem::function_call_output(call_id, format!("Marked {n} output(s) for KV-optimal GC (pending={}).\n{}", self.transcript.pending_marked_count(), self.meter.format())))?; }
                     Ok(SpecifierOrchestratorAction::DispatchDirectExecutor { instructions: instr, summary }) => {
                         on_event(SpecifierEvent::FastPathStarted { summary: summary.clone() });
-                        match FastPathSession::start(self.config.clone(), Arc::clone(&self.llm), self.approver.clone(), &instr).await {
+                        match FastPathSession::start_with_evaluator(self.config.clone(), Arc::clone(&self.llm), self.evaluator.clone(), self.approver.clone(), &instr).await {
                             Ok((_s, FastPathOutcome::CleanPass { summary: es, probes })) => { let msg = format!("FAST PATH COMPLETE (0 regressions): {summary} ({es})"); self.fast_path_done = Some(msg.clone()); self.transcript.push(ResponseItem::function_call_output(call_id, format!("{msg}\n{}", self.meter.format())))?; cached_probes = Some(probes); final_summary = msg; break 'outer; }
                             Ok((s, FastPathOutcome::Regressions { blackbox_report, failing_probes, .. })) => { on_event(SpecifierEvent::FastPathReviewing { failing_count: failing_probes.len().max(1) }); fast_sess = Some(s); self.transcript.push(ResponseItem::function_call_output(call_id, format!("{blackbox_report}\n{}", self.meter.format())))?; }
                             Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("FAST PATH UNAVAILABLE: {e}\nUse `commit_probe_plan` instead.\n{}", self.meter.format())))?; }
@@ -155,7 +159,7 @@ impl SpecifierSession {
                         fast_sess = None;
                         for rem in &remove_probes { let _ = std::fs::remove_file(self.config.probes_dir().join(format!("{}.rs", sanitize_slug(rem)))); }
                         if upsert_probes.is_empty() {
-                            let (fb, ok, existing) = validate_probes(&self.config, step == max_steps, on_event)?;
+                            let (fb, ok, existing) = validate_probes(&self.config, step == max_steps, on_event).await?;
                             self.transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", self.meter.format())))?;
                             if ok { cached_probes = existing; final_summary = summary; break 'outer; } continue;
                         }
@@ -164,9 +168,13 @@ impl SpecifierSession {
                         let hub = ProbeHub::spawn_from_plan(self.config.clone(), Arc::clone(&self.llm), upsert_probes);
                         match hub.wait_all_v1_ready().await {
                             Ok(authored) => {
-                                let (rec, _) = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &LivingLedger::load(self.config.ledger_path()).unwrap_or_default())?;
-                                rec.save(self.config.ledger_path())?;
-                                let all = discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins")).unwrap_or(authored);
+                                let pdir = self.config.probes_dir();
+                                LivingLedger::update_locked(&self.config.ledger_path(), |prev| {
+                                    Ok(LivingLedger::reconcile_from_probes_dir(&pdir, &prev)?.0)
+                                })?;
+                                let (pdir2, wdir2, cdir2) = (self.config.probes_dir(), self.config.workspace_dir.clone(), self.config.cache_dir.join("probe_bins"));
+                                let all = tokio::task::spawn_blocking(move || discover_probes_in_dir(&pdir2, &wdir2, &cdir2))
+                                    .await.ok().and_then(|r| r.ok()).unwrap_or(authored);
                                 self.active_hub = Some(hub);
                                 self.transcript.push(ResponseItem::function_call_output(call_id, format!("OK: {} parallel per-Probe Specifier(s) compiled v1; Phase-2 Exploiter<->Specifier active.\n{}", all.len(), self.meter.format())))?;
                                 cached_probes = Some(all); final_summary = summary; break 'outer;
@@ -184,13 +192,20 @@ impl SpecifierSession {
                         }
                     }
                     Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; }
-                    _ => {}
+                    Ok(_) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Tool `{name}` is not valid during Probe planning.\n{}", self.meter.format())))?; }
                 }
             }
         }
         let probes = match cached_probes {
             Some(p) => p,
-            None => { let (rec, _) = LivingLedger::reconcile_from_probes_dir(&self.config.probes_dir(), &LivingLedger::load(self.config.ledger_path()).unwrap_or_default())?; rec.save(self.config.ledger_path())?; discover_probes_in_dir(&self.config.probes_dir(), &self.config.workspace_dir, &self.config.cache_dir.join("probe_bins"))? }
+            None => {
+                let pdir = self.config.probes_dir();
+                LivingLedger::update_locked(&self.config.ledger_path(), |prev| {
+                    Ok(LivingLedger::reconcile_from_probes_dir(&pdir, &prev)?.0)
+                })?;
+                let (pdir2, wdir2, cdir2) = (self.config.probes_dir(), self.config.workspace_dir.clone(), self.config.cache_dir.join("probe_bins"));
+                tokio::task::spawn_blocking(move || discover_probes_in_dir(&pdir2, &wdir2, &cdir2)).await.context("discover probes panicked")??
+            }
         };
         on_event(SpecifierEvent::Finished { summary: final_summary.clone(), probes_found: probes.len() });
         Ok((final_summary, probes))
@@ -218,7 +233,7 @@ impl SpecifierSession {
                     Ok(SpecifierOrchestratorAction::MarkPrunable { call_ids, note }) => { let n = self.transcript.mark_prunable(call_id, &call_ids, note); self.transcript.push(ResponseItem::function_call_output(call_id, format!("Marked {n} output(s) for KV-optimal GC.\n{}", self.meter.format())))?; }
                     Ok(SpecifierOrchestratorAction::AdjudicateAppeal { resolution, explanation, question, contradiction, guidance }) => match resolution.as_str() {
                         "probe_fixed" => {
-                            let (fb, ok, probes) = validate_probes(&self.config, step == max_steps, &mut noop)?;
+                            let (fb, ok, probes) = validate_probes(&self.config, step == max_steps, &mut noop).await?;
                             self.transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", self.meter.format())))?;
                             if ok { return Ok(AppealResolution::ProbeFixed { explanation: explanation.unwrap_or_else(|| "Probe fixed on disk.".into()), updated_probe: probes.and_then(|ps| ps.into_iter().map(|(_, s)| s).find(|s| s.name == appeal.probe_name)) }); }
                         }
@@ -226,7 +241,7 @@ impl SpecifierSession {
                         _ => { self.transcript.push(ResponseItem::function_call_output(call_id, "Demand elaboration / guidance sent to Executor."))?; return Ok(AppealResolution::DemandElaboration { guidance: guidance.unwrap_or_else(|| "Probe is valid; elaborate logically or fix implementation.".into()) }); }
                     },
                     Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; }
-                    _ => {}
+                    Ok(_) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Tool `{name}` is not valid during appeal adjudication.\n{}", self.meter.format())))?; }
                 }
             }
         }
@@ -236,14 +251,19 @@ impl SpecifierSession {
 
 type LoadedProbes = Vec<(PathBuf, ProbeSpec)>;
 
-fn validate_probes(config: &MochiConfig, force: bool, on_event: &mut (dyn FnMut(SpecifierEvent) + Send)) -> Result<(String, bool, Option<LoadedProbes>)> {
-    let (reconciled, mut errs) = LivingLedger::reconcile_from_probes_dir(&config.probes_dir(), &LivingLedger::load(config.ledger_path()).unwrap_or_default())?;
-    let discovered = match discover_probes_in_dir(&config.probes_dir(), &config.workspace_dir, &config.cache_dir.join("probe_bins")) {
+async fn validate_probes(config: &MochiConfig, force: bool, on_event: &mut (dyn FnMut(SpecifierEvent) + Send)) -> Result<(String, bool, Option<LoadedProbes>)> {
+    let (_, mut errs) = LivingLedger::reconcile_from_probes_dir(&config.probes_dir(), &LivingLedger::load(config.ledger_path()).unwrap_or_default())?;
+    let (pdir, wdir, cdir) = (config.probes_dir(), config.workspace_dir.clone(), config.cache_dir.join("probe_bins"));
+    let discovered = match tokio::task::spawn_blocking(move || discover_probes_in_dir(&pdir, &wdir, &cdir)).await.context("discover probes panicked")? {
         Ok(p) => { if p.is_empty() { errs.push(format!("no .rs Probes found in {} — plan non-empty Probes via `commit_probe_plan`", config.probes_dir().display())); } Some(p) }
         Err(e) => { errs.push(format!("probe compile/describe error: {e:#}")); None }
     };
-    if errs.is_empty() { reconciled.save(config.ledger_path())?; Ok(("OK: Probes compiled and LivingLedger validated.".into(), true, discovered)) }
-    else if force { on_event(SpecifierEvent::ValidationFailed { errors: errs }); reconciled.save(config.ledger_path())?; Ok(("Max steps reached.".into(), true, discovered)) }
+    let save_locked = || {
+        let pd = config.probes_dir();
+        LivingLedger::update_locked(&config.ledger_path(), |prev| Ok(LivingLedger::reconcile_from_probes_dir(&pd, &prev)?.0))
+    };
+    if errs.is_empty() { save_locked()?; Ok(("OK: Probes compiled and LivingLedger validated.".into(), true, discovered)) }
+    else if force { on_event(SpecifierEvent::ValidationFailed { errors: errs }); save_locked()?; Ok(("Max steps reached.".into(), true, discovered)) }
     else { on_event(SpecifierEvent::ValidationFailed { errors: errs.clone() }); Ok((format!("LEDGER VALIDATION FAILED — fix Probe metadata/build errors:\n- {}", errs.join("\n- ")), false, None)) }
 }
 fn decode_action(name: &str, args: &str) -> Result<SpecifierOrchestratorAction> {

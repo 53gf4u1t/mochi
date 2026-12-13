@@ -42,17 +42,23 @@ impl Transcript {
         let dev_str: String = instructions.into();
         if let Some(p) = &path && p.exists() && let Ok(bytes) = fs::read(p) {
             let text = String::from_utf8_lossy(&bytes);
-            let mut parsed = Vec::new();
-            let mut valid = true;
-            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            let mut parsed = Vec::with_capacity(lines.len());
+            let mut repaired = false;
+            for (idx, line) in lines.iter().enumerate() {
                 match serde_json::from_str::<ResponseItem>(line) {
                     Ok(item) => parsed.push(item),
-                    Err(_) => { valid = false; break; }
+                    Err(_) if idx + 1 == lines.len() && !parsed.is_empty() => {
+                        // Crash during append can leave a partial trailing line; keep all valid prior items.
+                        repaired = true;
+                        break;
+                    }
+                    Err(_) => { parsed.clear(); break; }
                 }
             }
-            if valid && !parsed.is_empty() {
+            if !parsed.is_empty() {
                 let dev = ResponseItem::developer(dev_str);
-                let mut adjusted = false;
+                let mut adjusted = repaired;
                 if parsed[0] != dev {
                     if parsed[0].is_developer() { parsed[0] = dev.clone(); } else { parsed.insert(0, dev.clone()); }
                     adjusted = true;
@@ -74,14 +80,22 @@ impl Transcript {
     pub fn pending_marked_count(&self) -> usize { self.marked_prunable.len() }
 
     pub fn push(&mut self, item: ResponseItem) -> Result<()> {
-        self.append_items(std::slice::from_ref(&item))?;
         self.items.push(item);
+        let idx = self.items.len() - 1;
+        if let Err(e) = self.append_items(&self.items[idx..]) {
+            self.items.pop();
+            return Err(e);
+        }
         Ok(())
     }
     pub fn extend(&mut self, items: impl IntoIterator<Item = ResponseItem>) -> Result<()> {
         let start = self.items.len();
         self.items.extend(items);
-        self.append_items(&self.items[start..])
+        if let Err(e) = self.append_items(&self.items[start..]) {
+            self.items.truncate(start);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn append_items(&self, slice: &[ResponseItem]) -> Result<()> {
@@ -136,25 +150,33 @@ impl Transcript {
         let alpha = cache_read_ratio.clamp(0.05, 0.95);
         let horizon = remaining_turns.clamp(1, 12) as f32;
 
-        let marked_pos: Vec<usize> = self.items.iter().enumerate().skip(1)
-            .filter(|(_, it)| item_call_id(it).is_some_and(|id| self.marked_prunable.contains_key(id)))
-            .map(|(i, _)| i).collect();
-        if marked_pos.is_empty() { self.marked_prunable.clear(); return Ok(None); }
-
+        // O(N) reverse suffix-sum pass: compute (waste_k, kept_suffix_k) for every marked index.
         let mut best: Option<(usize, f32)> = None;
-        for &k in &marked_pos {
-            let (mut waste, mut kept_suffix) = (0usize, 0usize);
-            for item in &self.items[k..] {
-                let tok = item.estimated_tokens();
-                if item_call_id(item).is_some_and(|id| self.marked_prunable.contains_key(id)) { waste += tok; }
-                else { kept_suffix += tok; }
+        let (mut waste, mut kept_suffix) = (0usize, 0usize);
+        for k in (1..self.items.len()).rev() {
+            let item = &self.items[k];
+            let tok = item.estimated_tokens();
+            let is_marked = item_call_id(item).is_some_and(|id| self.marked_prunable.contains_key(id));
+            if is_marked {
+                waste += tok;
+            } else {
+                kept_suffix += tok;
+                continue;
             }
-            if !force && waste < 200 { continue; }
+            if force {
+                // Earliest marked index wins when forcing compaction.
+                best = Some((k, 0.0));
+                continue;
+            }
+            if waste < 200 { continue; }
             let net_saving = (horizon * alpha * waste as f32) - ((1.0 - alpha) * kept_suffix as f32);
-            if force || (net_saving > 0.0 && best.is_none_or(|(_, s)| net_saving > s)) {
+            if net_saving > 0.0 && best.is_none_or(|(_, s)| net_saving >= s) {
                 best = Some((k, net_saving));
-                if force { break; }
             }
+        }
+        if best.is_none() && force {
+            self.marked_prunable.clear();
+            return Ok(None);
         }
         let Some((cut_k, _)) = best else { return Ok(None); };
 
@@ -200,6 +222,8 @@ impl Transcript {
 
     pub fn emergency_compact(&mut self, context_limit: usize, threshold_ratio: f32) -> Result<bool> {
         if !self.should_compact(context_limit, threshold_ratio) { return Ok(false); }
+        let target_tokens = ((context_limit as f32) * (threshold_ratio * 0.75).max(0.25)).max(256.0) as usize;
+        let max_digest_chars = (target_tokens.saturating_mul(2)).clamp(512, 8192);
         let mut tail_start = self.items.len().saturating_sub(4);
         while tail_start < self.items.len() && self.items[tail_start].is_function_call_output() { tail_start += 1; }
         let mut kept = Vec::with_capacity(self.items.len());
@@ -207,7 +231,12 @@ impl Transcript {
         if self.items.len() > 1 { kept.push(self.items[1].clone()); }
         let mut digest = String::from("[EMERGENCY COMPACTED HISTORY]\n");
         fn clip(s: &str) -> &str { match s.char_indices().nth(100) { Some((idx, _)) => &s[..idx], None => s } }
+        let mut omitted = 0usize;
         for item in self.items.iter().take(tail_start).skip(2) {
+            if digest.len() >= max_digest_chars {
+                omitted += 1;
+                continue;
+            }
             let (tag, body) = match item {
                 ResponseItem::Message { role: MessageRole::Developer, content } => ("dev", clip(content)),
                 ResponseItem::Message { role: MessageRole::User, content } => ("usr", clip(content)),
@@ -219,8 +248,19 @@ impl Transcript {
             use std::fmt::Write as _;
             let _ = writeln!(digest, "- {tag}: {body}");
         }
+        if omitted > 0 {
+            use std::fmt::Write as _;
+            let _ = writeln!(digest, "... ({omitted} earlier items omitted)");
+        }
         kept.push(ResponseItem::user(digest));
         kept.extend(self.items[tail_start..].iter().cloned());
+        // If kept tail is still above budget, drop oldest tail items (keeping call/output pairs intact) down to 2 tail items.
+        while kept.len() > 5 && kept.iter().map(ResponseItem::estimated_tokens).sum::<usize>() > target_tokens {
+            kept.remove(3);
+            while kept.len() > 4 && kept[3].is_function_call_output() {
+                kept.remove(3);
+            }
+        }
         self.items = kept;
         self.marked_prunable.clear();
         self.mark_housekeeping.clear();

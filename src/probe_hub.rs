@@ -8,10 +8,11 @@ use crate::tools::verdict_decider_tools;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use tokio::sync::{Semaphore, oneshot, watch};
+use std::sync::Arc;
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 
 const MAX_FINALIZE_SUMMARY_CHARS: usize = 2000;
@@ -47,6 +48,7 @@ type V1Waiter = oneshot::Receiver<Result<(PathBuf, ProbeSpec)>>;
 /// matching Executors on v1, streams live v2+ upgrades, and gates finalization via the Decision Model.
 pub struct ProbeHub {
     channels: HashMap<String, watch::Receiver<ProbeVersion>>,
+    notify: Arc<Notify>,
     v1_waiters: Mutex<Vec<V1Waiter>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -57,11 +59,20 @@ impl ProbeHub {
     /// and immediately continues into `Exploiter <-> Specifier` hardening while Executors run.
     pub fn spawn_from_plan(config: MochiConfig, llm: Arc<dyn LlmClient>, plan: Vec<ProbePlanItem>) -> Arc<Self> {
         let mut channels = HashMap::with_capacity(plan.len());
+        let mut seen_slugs = HashSet::with_capacity(plan.len());
         let mut waiters = Vec::with_capacity(plan.len());
         let mut tasks = Vec::with_capacity(plan.len());
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBE_AUTHORS));
+        let notify = Arc::new(Notify::new());
         for mut item in plan {
-            item.probe_name = sanitize_slug(&item.probe_name);
+            let base = sanitize_slug(&item.probe_name);
+            let mut slug = base.clone();
+            let mut suffix = 2usize;
+            while !seen_slugs.insert(slug.clone()) {
+                slug = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            item.probe_name = slug;
             let probe_path = config.probes_dir().join(format!("{}.rs", item.probe_name));
             let placeholder = ProbeSpec {
                 name: item.probe_name.clone(), adapter_cmd: vec![], resource_version: "v0".into(),
@@ -71,12 +82,12 @@ impl ProbeHub {
             let (v1_tx, v1_rx) = oneshot::channel();
             channels.insert(item.probe_name.clone(), rx);
             waiters.push(v1_rx);
-            let (cfg_c, llm_c, sem_c) = (config.clone(), Arc::clone(&llm), Arc::clone(&sem));
+            let (cfg_c, llm_c, sem_c, notify_c) = (config.clone(), Arc::clone(&llm), Arc::clone(&sem), Arc::clone(&notify));
             tasks.push(tokio::spawn(async move {
-                run_planned_probe_lifecycle(cfg_c, llm_c, item, probe_path, sem_c, v1_tx, tx).await;
+                run_planned_probe_lifecycle(cfg_c, llm_c, item, probe_path, sem_c, v1_tx, tx, notify_c).await;
             }));
         }
-        Arc::new(Self { channels, v1_waiters: Mutex::new(waiters), tasks: Mutex::new(tasks) })
+        Arc::new(Self { channels, notify, v1_waiters: Mutex::new(waiters), tasks: Mutex::new(tasks) })
     }
 
     /// Spawns per-Probe `Exploiter <-> Specifier` hardening threads for existing compiled v1 Probes.
@@ -84,24 +95,26 @@ impl ProbeHub {
         let mut channels = HashMap::with_capacity(probes.len());
         let mut tasks = Vec::new();
         let enabled = config.max_hardening_rounds > 0;
+        let notify = Arc::new(Notify::new());
         for (path, spec) in probes {
             let init = ProbeVersion { version: 1, spec: spec.clone(), changelog: "initial".into(), finalized: !enabled };
             let (tx, rx) = watch::channel(init);
             channels.insert(spec.name.clone(), rx);
             if enabled {
-                let (cfg_c, llm_c, p_c, s_c) = (config.clone(), Arc::clone(&llm), path.clone(), spec.clone());
+                let (cfg_c, llm_c, p_c, s_c, notify_c) = (config.clone(), Arc::clone(&llm), path.clone(), spec.clone(), Arc::clone(&notify));
                 tasks.push(tokio::spawn(async move {
-                    run_probe_hardening_loop(cfg_c, llm_c, p_c, s_c, tx).await;
+                    run_probe_hardening_loop(cfg_c, llm_c, p_c, s_c, tx, notify_c).await;
                 }));
             }
         }
-        Arc::new(Self { channels, v1_waiters: Mutex::new(Vec::new()), tasks: Mutex::new(tasks) })
+        Arc::new(Self { channels, notify, v1_waiters: Mutex::new(Vec::new()), tasks: Mutex::new(tasks) })
     }
 
     /// Awaits all parallel per-Probe `Specifier`s to finish compiling v1 (while their Phase-2
     /// `Exploiter <-> Specifier` loops immediately continue running in the background).
+    /// Fails loudly if ANY planned probe failed to author v1 (never silently drops missing probes).
     pub async fn wait_all_v1_ready(&self) -> Result<Vec<(PathBuf, ProbeSpec)>> {
-        let waiters: Vec<V1Waiter> = self.v1_waiters.lock().unwrap().drain(..).collect();
+        let waiters: Vec<V1Waiter> = self.v1_waiters.lock().drain(..).collect();
         let mut out = Vec::with_capacity(waiters.len());
         let mut errs = Vec::new();
         for rx in waiters {
@@ -111,8 +124,8 @@ impl ProbeHub {
                 Err(_) => errs.push("per-probe Specifier task terminated before publishing v1".into()),
             }
         }
-        if !errs.is_empty() && out.is_empty() {
-            anyhow::bail!("All parallel per-Probe Specifiers failed:\n- {}", errs.join("\n- "));
+        if !errs.is_empty() {
+            anyhow::bail!("Parallel per-Probe Specifier failure ({} failed, {} succeeded):\n- {}", errs.len(), out.len(), errs.join("\n- "));
         }
         Ok(out)
     }
@@ -150,27 +163,19 @@ impl ProbeHub {
     }
 
     pub async fn wait_for_update_or_finalized(&self, probe_names: &[String], seen_versions: &mut HashMap<String, u64>) -> Vec<ProbeVersion> {
-        let immediate = self.poll_updates(probe_names, seen_versions);
-        if !immediate.is_empty() || self.all_finalized(probe_names) { return immediate; }
-        let mut rxs: Vec<(String, watch::Receiver<ProbeVersion>)> = probe_names.iter()
-            .filter_map(|n| self.channels.get(n).map(|rx| (n.clone(), rx.clone()))).collect();
         loop {
+            let notified = self.notify.notified();
             let updates = self.poll_updates(probe_names, seen_versions);
-            if !updates.is_empty() || self.all_finalized(probe_names) { return updates; }
-            let pending: Vec<usize> = rxs.iter().enumerate().filter(|(_, (_, rx))| !rx.borrow().finalized).map(|(i, _)| i).collect();
-            if pending.is_empty() { return Vec::new(); }
-            let mut futs = tokio::task::JoinSet::new();
-            for idx in pending {
-                let mut rx = rxs[idx].1.clone();
-                futs.spawn(async move { let _ = rx.changed().await; idx });
+            if !updates.is_empty() || self.all_finalized(probe_names) {
+                return updates;
             }
-            if let Some(Ok(changed_idx)) = futs.join_next().await { let _ = rxs[changed_idx].1.borrow_and_update(); }
-            futs.abort_all();
+            notified.await;
         }
     }
 
     pub fn abort_all(&self) {
-        if let Ok(mut guard) = self.tasks.lock() { for h in guard.drain(..) { h.abort(); } }
+        let mut guard = self.tasks.lock();
+        for h in guard.drain(..) { h.abort(); }
     }
 }
 

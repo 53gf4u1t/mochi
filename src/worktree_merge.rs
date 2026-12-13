@@ -91,9 +91,15 @@ pub async fn reconcile_merged_worktrees(
 
     let merger_outcome = exec.run(&prompt, &mut |_| {}).await?;
     if let ExecutorOutcome::Done { .. } = merger_outcome {
-        let _ = stage_and_commit_if_dirty(repo_root, "mochi: reconcile merged probe branches");
-        for (idx, br, _) in conflicted {
-            let _ = run_git(repo_root, &["branch", "-D", &br]);
+        let rr = repo_root.to_path_buf();
+        let branches: Vec<String> = conflicted.iter().map(|(_, br, _)| br.clone()).collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = stage_and_commit_if_dirty(&rr, "mochi: reconcile merged probe branches");
+            for br in branches {
+                let _ = run_git(&rr, &["branch", "-D", &br]);
+            }
+        }).await;
+        for (idx, _, _) in conflicted {
             results[idx].merged = true;
             results[idx].merge_conflict = None;
         }

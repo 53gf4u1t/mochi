@@ -170,6 +170,24 @@ fn main() {}
 
     assert!(parse_probe_deps("//! @deps: broken_no_equals\nfn main(){}").is_err());
     assert!(parse_probe_deps("//! @deps: bad!name = \"1\"\nfn main(){}").is_err());
+    // Adversarial: forbid path/git/registry/package overrides and TOML section injection.
+    assert!(parse_probe_deps("//! @deps: evil = { path = \"/tmp/evil\" }\nfn main(){}").is_err());
+    assert!(parse_probe_deps("//! @deps: evil = { git = \"https://evil.example/x\" }\nfn main(){}").is_err());
+    assert!(parse_probe_deps("//! @deps: evil = { version = \"1\", registry = \"evil\" }\nfn main(){}").is_err());
+    assert!(parse_probe_deps("//! ```cargo\n//! [build-dependencies]\n//! cc = \"1\"\n//! ```\nfn main(){}").is_err());
+    // Cross-module contract: LivingLedger MUST accept `//! @deps:` and ```cargo blocks alongside metadata headers!
+    let full_header = r#"
+//! @id: dep-probe
+//! @summary: Verify probe with external crate deps passes ledger validation
+//! @rationale: Specifier prompts instruct writing @deps headers
+//! @context: Cross-module contract between ledger and probe_crates
+//! @stake: 6
+//! @deps: serde_json = "1"
+fn main() {}
+"#;
+    let (reqs, errs) = mochi::ledger::parse_probe_metadata_comments(full_header, "dep_probe");
+    assert!(errs.is_empty(), "ledger rejected @deps header: {errs:?}");
+    assert_eq!(reqs.len(), 1);
     Ok(())
 }
 
@@ -179,42 +197,40 @@ async fn shared_probe_crate_pool_compiles_reuses_rlib_and_prunes_stale_crates() 
     use mochi::rust_probe::run_rust_check;
 
     let dir = tempdir()?;
-    let helper_crate = dir.path().join("tiny_helper");
-    fs::create_dir_all(helper_crate.join("src"))?;
-    fs::write(
-        helper_crate.join("Cargo.toml"),
-        "[package]\nname = \"tiny_helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )?;
-    fs::write(
-        helper_crate.join("src/lib.rs"),
-        "pub fn double(n: i64) -> i64 { n * 2 }\n",
-    )?;
-
     let pool_dir = dir.path().join("resources/probe_crates");
     let bin_cache = dir.path().join("probe_bins");
-    let dep_spec = format!("{{ path = \"{}\" }}", helper_crate.display().to_string().replace('\\', "/"));
 
-    let probe_src = format!(
-        "//! @id: helper-probe\n//! @deps: tiny_helper = {dep_spec}\n\
-         use std::io::Read;\n\
-         fn main() {{\n\
-             let args: Vec<String> = std::env::args().collect();\n\
-             if args.get(1).map(String::as_str) == Some(\"--check\") {{\n\
-                 let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap();\n\
-                 let expected = format!(\"{{{{\\\"val\\\":{{}}}}}}\", tiny_helper::double(21));\n\
-                 if s.trim() == expected {{ println!(\"ok\"); }} else {{ eprintln!(\"got {{s}}\"); std::process::exit(1); }}\n\
-             }}\n\
-         }}\n"
-    );
+    // Uses a tiny crate already present in Cargo's cache (`fastrand = "2"`) via the strict semver allowlist.
+    let probe_src = r#"//! @id: helper-probe
+//! @summary: Verify shared crate pool builds and reuses rlib
+//! @rationale: Fast probe builds with strict dependency validation
+//! @context: Shared probe crate pool test
+//! @stake: 5
+//! @deps: fastrand = "2"
+use std::io::Read;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap();
+        let mut rng = fastrand::Rng::with_seed(42);
+        let expected = format!("{{\"val\":{}}}", rng.u32(1..=100));
+        if s.trim() == expected { println!("ok"); } else { eprintln!("got {s} expected {expected}"); std::process::exit(1); }
+    }
+}
+"#;
     let probe_a = dir.path().join("probe_a.rs");
-    fs::write(&probe_a, &probe_src)?;
+    fs::write(&probe_a, probe_src)?;
 
-    let deps = parse_probe_deps(&probe_src)?;
+    let deps = parse_probe_deps(probe_src)?;
     let (bin_a, hash_a) = compile_probe_with_deps_in(&probe_a, &bin_cache, &pool_dir, &deps)?;
     assert!(bin_a.is_file() && !hash_a.is_empty());
-    let (ok, _) = run_rust_check(&bin_a, "r1", &serde_json::json!({"val": 42}), 5_000).await?;
+    let expected_val = {
+        let mut rng = fastrand::Rng::with_seed(42);
+        rng.u32(1..=100)
+    };
+    let (ok, _) = run_rust_check(&bin_a, "r1", &serde_json::json!({"val": expected_val}), 5_000).await?;
     assert!(ok);
-    let (bad, _) = run_rust_check(&bin_a, "r1", &serde_json::json!({"val": 99}), 5_000).await?;
+    let (bad, _) = run_rust_check(&bin_a, "r1", &serde_json::json!({"val": 999999}), 5_000).await?;
     assert!(!bad);
 
     // Second probe using the same shared pool compiles reusing compiled rlib in target/
@@ -222,13 +238,13 @@ async fn shared_probe_crate_pool_compiles_reuses_rlib_and_prunes_stale_crates() 
     fs::write(&probe_b, format!("{probe_src}// second variant\n"))?;
     let (bin_b, _) = compile_probe_with_deps_in(&probe_b, &bin_cache, &pool_dir, &deps)?;
     assert!(bin_b.is_file());
-    assert!(pool_dir.join("target/debug").is_dir() && pool_dir.join("Cargo.lock").is_file() && pool_dir.join("usage.json").is_file());
+    assert!(pool_dir.join("target/debug").is_dir() && pool_dir.join("manifests").is_dir() && pool_dir.join("usage.json").is_file());
 
     // Stale-crate pruning removes crates older than max_age_secs
     let removed_none = prune_unused_crates(&pool_dir, 0, 3600)?;
     assert!(removed_none.is_empty());
     let removed = prune_unused_crates(&pool_dir, u64::MAX / 2, 30 * 24 * 3600)?;
-    assert_eq!(removed, vec!["tiny_helper".to_string()]);
+    assert_eq!(removed, vec!["fastrand".to_string()]);
     assert!(!pool_dir.join("target").exists(), "empty pool should clean target dir after pruning");
     Ok(())
 }

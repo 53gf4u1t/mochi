@@ -2,7 +2,10 @@ use crate::probe::ProbeSpec;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+const MAX_ATTEMPT_HISTORY: usize = 16;
+const MAX_SUMMARY_CHARS: usize = 240;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttemptRecord {
@@ -49,7 +52,7 @@ pub trait SpecifierAdjudicator: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct CircuitBreaker {
     threshold: usize,
-    streaks: HashMap<(String, String), Vec<AttemptRecord>>,
+    streaks: HashMap<(String, String), (usize, VecDeque<AttemptRecord>)>,
 }
 
 impl CircuitBreaker {
@@ -72,23 +75,26 @@ impl CircuitBreaker {
             self.streaks.remove(&key);
             return CircuitState::Closed { streak: 0 };
         }
-        let entries = self.streaks.entry(key).or_default();
-        let attempt_no = (entries.len() + 1) as u32;
-        entries.push(AttemptRecord {
+        let (streak, entries) = self.streaks.entry(key).or_insert_with(|| (0, VecDeque::new()));
+        *streak += 1;
+        let attempt_no = *streak as u32;
+        if entries.len() >= MAX_ATTEMPT_HISTORY {
+            entries.pop_front();
+        }
+        entries.push_back(AttemptRecord {
             attempt_no,
             probe_name: probe_name.to_string(),
             request_id: request_id.to_string(),
-            summary: summary.to_string(),
+            summary: summary.chars().take(MAX_SUMMARY_CHARS).collect(),
         });
-        let streak = entries.len();
-        if streak >= self.threshold {
+        if *streak >= self.threshold {
             let history = entries
                 .iter()
                 .map(|r| format!("#{}: {}", r.attempt_no, r.summary))
                 .collect();
-            CircuitState::Tripped { streak, history }
+            CircuitState::Tripped { streak: *streak, history }
         } else {
-            CircuitState::Closed { streak }
+            CircuitState::Closed { streak: *streak }
         }
     }
 

@@ -73,13 +73,28 @@ impl LivingLedger {
 
     pub fn record_reports_to_file(ledger_path: &Path, probes_dir: &Path, reports: &[ProbeReport]) -> Result<()> {
         if reports.is_empty() { return Ok(()); }
+        Self::update_locked(ledger_path, |prev| {
+            let (mut ledger, _) = Self::reconcile_from_probes_dir(probes_dir, &prev).unwrap_or((prev, Vec::new()));
+            for r in reports { ledger.record_probe_report(r); }
+            Ok(ledger)
+        })?;
+        Ok(())
+    }
+
+    /// Serializes read-modify-write updates to `ledger.json` under `ledger.lock`.
+    pub fn update_locked<F>(ledger_path: &Path, f: F) -> Result<Self>
+    where
+        F: FnOnce(Self) -> Result<Self>,
+    {
         if let Some(parent) = ledger_path.parent() { fs::create_dir_all(parent)?; }
         let lock_file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(ledger_path.with_extension("lock"))?;
         lock_file.lock()?;
         let prev = Self::load(ledger_path).unwrap_or_default();
-        let (mut ledger, _) = Self::reconcile_from_probes_dir(probes_dir, &prev).unwrap_or((prev, Vec::new()));
-        for r in reports { ledger.record_probe_report(r); }
-        let res = ledger.save(ledger_path);
+        let next = f(prev);
+        let res = match next {
+            Ok(ledger) => ledger.save(ledger_path).map(|()| ledger),
+            Err(e) => Err(e),
+        };
         let _ = lock_file.unlock();
         res
     }
@@ -161,6 +176,7 @@ pub fn parse_probe_metadata_comments(source: &str, probe_name: &str) -> (Vec<Req
     let mut blocks: Vec<DraftBlock> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut current: Option<DraftBlock> = None;
+    let mut in_cargo_block = false;
 
     for (idx, line) in source.lines().enumerate() {
         let line_no = idx + 1;
@@ -169,6 +185,14 @@ pub fn parse_probe_metadata_comments(source: &str, probe_name: &str) -> (Vec<Req
             if !trimmed.is_empty() && !trimmed.starts_with("//") { break; }
             continue;
         };
+        if body.starts_with("```cargo") {
+            in_cargo_block = true;
+            continue;
+        }
+        if in_cargo_block {
+            if body.starts_with("```") { in_cargo_block = false; }
+            continue;
+        }
         let Some(after_at) = body.strip_prefix('@') else { continue; };
         let Some((raw_key, raw_val)) = after_at.split_once(':') else {
             errors.push(format!("probe '{probe_name}.rs' line {line_no}: malformed metadata tag '{body}' (expected `//! @key: value`)"));
@@ -176,6 +200,10 @@ pub fn parse_probe_metadata_comments(source: &str, probe_name: &str) -> (Vec<Req
         };
         let key = raw_key.trim().to_ascii_lowercase();
         let val = raw_val.trim();
+        if key == "deps" {
+            // Optional Rust crate dependencies (`//! @deps: serde_json = "1"`) are parsed & validated by `probe_crates`.
+            continue;
+        }
         if key == "id" {
             if let Some(prev) = current.take() { blocks.push(prev); }
             let mut b = DraftBlock { start_line: line_no, id: Some(val.to_string()), ..Default::default() };
@@ -184,7 +212,7 @@ pub fn parse_probe_metadata_comments(source: &str, probe_name: &str) -> (Vec<Req
             continue;
         }
         if !matches!(key.as_str(), "summary" | "rationale" | "context" | "stake") {
-            errors.push(format!("probe '{probe_name}.rs' line {line_no}: unknown metadata key '@{key}' (allowed: @id, @summary, @rationale, @context, @stake)"));
+            errors.push(format!("probe '{probe_name}.rs' line {line_no}: unknown metadata key '@{key}' (allowed: @id, @summary, @rationale, @context, @stake, @deps)"));
             continue;
         }
         let slot = current.get_or_insert_with(|| DraftBlock { start_line: line_no, ..Default::default() });

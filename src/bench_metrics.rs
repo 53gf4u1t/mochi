@@ -1,4 +1,5 @@
-use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Instant};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex as StdMutex}, time::Instant};
+use parking_lot::Mutex;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -62,7 +63,7 @@ struct LiveSink { path: PathBuf, started: Instant, model: String, transcript_dir
 /// prefix-stability, latency, error, and cost telemetry across all agents — flushing incrementally on every call.
 pub struct CountingLlmClient {
     inner: Arc<dyn LlmClient>,
-    totals: Arc<Mutex<TokenUsageTotals>>,
+    totals: Arc<StdMutex<TokenUsageTotals>>,
     traces: Mutex<Vec<LlmCallTrace>>,
     prefixes: Mutex<HashMap<String, PrefixSnapshot>>,
     live_sink: Option<LiveSink>,
@@ -70,9 +71,9 @@ pub struct CountingLlmClient {
 
 impl CountingLlmClient {
     pub fn new(inner: Arc<dyn LlmClient>) -> Self {
-        Self::with_shared(inner, Arc::new(Mutex::new(TokenUsageTotals::default())))
+        Self::with_shared(inner, Arc::new(StdMutex::new(TokenUsageTotals::default())))
     }
-    pub fn with_shared(inner: Arc<dyn LlmClient>, totals: Arc<Mutex<TokenUsageTotals>>) -> Self {
+    pub fn with_shared(inner: Arc<dyn LlmClient>, totals: Arc<StdMutex<TokenUsageTotals>>) -> Self {
         Self { inner, totals, traces: Mutex::new(Vec::new()), prefixes: Mutex::new(HashMap::new()), live_sink: None }
     }
     pub fn with_live_sink(mut self, path: PathBuf, started: Instant, model: String, transcript_dir: PathBuf) -> Self {
@@ -80,8 +81,8 @@ impl CountingLlmClient {
         self
     }
 
-    pub fn snapshot(&self) -> TokenUsageTotals { self.totals.lock().unwrap().clone() }
-    pub fn traces(&self) -> Vec<LlmCallTrace> { self.traces.lock().unwrap().clone() }
+    pub fn snapshot(&self) -> TokenUsageTotals { self.totals.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+    pub fn traces(&self) -> Vec<LlmCallTrace> { self.traces.lock().clone() }
 
     fn flush_live(&self) {
         let Some(sink) = &self.live_sink else { return; };
@@ -91,11 +92,17 @@ impl CountingLlmClient {
         let _ = m.write_json(&sink.path);
     }
 
+    fn hash_json<T: Serialize + ?Sized>(val: &T) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        let _ = serde_json::to_writer(&mut hasher, val);
+        *hasher.finalize().as_bytes()
+    }
+
     fn check_and_record_prefix(&self, sid: &str, req: &ResponseRequest<'_>) -> Option<bool> {
         let inst_hash = *blake3::hash(req.instructions.unwrap_or("").as_bytes()).as_bytes();
-        let tools_hash = *blake3::hash(&serde_json::to_vec(req.tools).unwrap_or_default()).as_bytes();
-        let item_hashes: Vec<[u8; 32]> = req.input.iter().map(|it| *blake3::hash(&serde_json::to_vec(it).unwrap_or_default()).as_bytes()).collect();
-        let mut map = self.prefixes.lock().unwrap();
+        let tools_hash = Self::hash_json(req.tools);
+        let item_hashes: Vec<[u8; 32]> = req.input.iter().map(Self::hash_json).collect();
+        let mut map = self.prefixes.lock();
         let stable = map.get(sid).map(|prev| {
             prev.inst_hash == inst_hash && prev.tools_hash == tools_hash
                 && prev.item_hashes.len() <= item_hashes.len()
@@ -130,8 +137,8 @@ impl LlmClient for CountingLlmClient {
         let resp = match res {
             Ok(r) => r,
             Err(e) => {
-                let seq = { let mut t = self.totals.lock().unwrap(); t.failed_calls += 1; t.llm_wait_ms += latency_ms; t.llm_calls + t.failed_calls };
-                self.traces.lock().unwrap().push(LlmCallTrace {
+                let seq = { let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner()); t.failed_calls += 1; t.llm_wait_ms += latency_ms; t.llm_calls + t.failed_calls };
+                self.traces.lock().push(LlmCallTrace {
                     seq, session: role_tag, session_id: sid.to_string(), model: req_model, latency_ms, input_items,
                     input_tokens: 0, cached_tokens: 0, cache_hit_pct: 0.0, output_tokens: 0, reasoning_tokens: 0,
                     cost_usd: 0.0, prefix_stable, error: Some(e.to_string()),
@@ -143,12 +150,12 @@ impl LlmClient for CountingLlmClient {
         let (in_t, cached_t, out_t, reas_t) = (resp.input_tokens as usize, resp.cached_tokens as usize, resp.output_tokens as usize, resp.reasoning_tokens as usize);
         let pct = if in_t == 0 { 0.0 } else { (cached_t as f64 / in_t as f64) * 100.0 };
         let seq = {
-            let mut t = self.totals.lock().unwrap();
+            let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
             t.llm_calls += 1; t.input_tokens += in_t; t.cached_tokens += cached_t;
             t.output_tokens += out_t; t.reasoning_tokens += reas_t; t.cost_usd += resp.cost_usd; t.llm_wait_ms += latency_ms;
             t.llm_calls
         };
-        self.traces.lock().unwrap().push(LlmCallTrace {
+        self.traces.lock().push(LlmCallTrace {
             seq, session: role_tag, session_id: sid.to_string(), model: resp.model.clone(), latency_ms, input_items,
             input_tokens: in_t, cached_tokens: cached_t, cache_hit_pct: (pct * 10.0).round() / 10.0,
             output_tokens: out_t, reasoning_tokens: reas_t, cost_usd: resp.cost_usd, prefix_stable, error: None,
@@ -164,8 +171,8 @@ impl LlmClient for CountingLlmClient {
         let t0 = Instant::now();
         let out = self.inner.decide_noul(model, state, instructions, true_crit, false_crit, session_id).await;
         let latency_ms = t0.elapsed().as_millis() as u64;
-        let seq = { let mut t = self.totals.lock().unwrap(); t.llm_calls += 1; t.decider_calls += 1; t.llm_wait_ms += latency_ms; t.llm_calls };
-        self.traces.lock().unwrap().push(LlmCallTrace {
+        let seq = { let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner()); t.llm_calls += 1; t.decider_calls += 1; t.llm_wait_ms += latency_ms; t.llm_calls };
+        self.traces.lock().push(LlmCallTrace {
             seq, session: parse_session_role(sid).to_string(), session_id: sid.to_string(), model: model.to_string(), latency_ms, input_items: 1,
             input_tokens: 0, cached_tokens: 0, cache_hit_pct: 0.0, output_tokens: 0, reasoning_tokens: 0, cost_usd: 0.0,
             prefix_stable: None, error: out.as_ref().err().map(|e| e.to_string()),
@@ -218,18 +225,21 @@ impl BenchMetrics {
 
 #[cfg(unix)]
 pub fn capture_resource_profile() -> ResourceProfile {
-    #[repr(C)] #[derive(Default, Copy, Clone)] struct Timeval { tv_sec: isize, tv_usec: i64 }
-    #[repr(C)] #[derive(Default, Copy, Clone)] struct Rusage { ru_utime: Timeval, ru_stime: Timeval, ru_maxrss: isize, _pad: [isize; 13] }
-    unsafe extern "C" { fn getrusage(who: i32, usage: *mut Rusage) -> i32; }
-    let read_one = |who: i32| -> (f64, u64) {
-        let mut ru = Rusage::default();
-        if unsafe { getrusage(who, &mut ru) } != 0 { return (0.0, 0); }
-        let rss_mb = if cfg!(target_os = "macos") { ru.ru_maxrss as f64 / (1024.0 * 1024.0) } else { ru.ru_maxrss as f64 / 1024.0 };
-        let cpu_ms = ((ru.ru_utime.tv_sec + ru.ru_stime.tv_sec).max(0) as u64) * 1000 + ((ru.ru_utime.tv_usec + ru.ru_stime.tv_usec).max(0) as u64) / 1000;
+    let read_one = |who: libc::c_int| -> (f64, u64) {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(who, &mut ru) } != 0 { return (0.0, 0); }
+        let rss_mb = if cfg!(target_os = "macos") {
+            ru.ru_maxrss as f64 / (1024.0 * 1024.0)
+        } else {
+            ru.ru_maxrss as f64 / 1024.0
+        };
+        let sec = (ru.ru_utime.tv_sec as i64).saturating_add(ru.ru_stime.tv_sec as i64).max(0) as u64;
+        let usec = (ru.ru_utime.tv_usec as i64).saturating_add(ru.ru_stime.tv_usec as i64).max(0) as u64;
+        let cpu_ms = sec.saturating_mul(1000).saturating_add(usec / 1000);
         ((rss_mb * 10.0).round() / 10.0, cpu_ms)
     };
-    let (self_peak_rss_mb, self_cpu_ms) = read_one(0);
-    let (children_peak_rss_mb, children_cpu_ms) = read_one(-1);
+    let (self_peak_rss_mb, self_cpu_ms) = read_one(libc::RUSAGE_SELF);
+    let (children_peak_rss_mb, children_cpu_ms) = read_one(libc::RUSAGE_CHILDREN);
     ResourceProfile { self_peak_rss_mb, children_peak_rss_mb, self_cpu_ms, children_cpu_ms }
 }
 

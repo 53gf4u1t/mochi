@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, sync::Arc};
+use std::{collections::HashSet, fs, path::{Path, PathBuf}, sync::Arc};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClarifyingQuestion {
@@ -55,6 +55,7 @@ pub struct Companion {
     config: MochiConfig, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>,
     persona: String, history: Vec<ResponseItem>, turns_summarized: usize,
     ask_call_index: usize, pending_call_id: Option<String>, fact_agent: Option<ProjectFactAgent>,
+    ingested_attachments: HashSet<PathBuf>,
 }
 
 impl Companion {
@@ -66,7 +67,7 @@ impl Companion {
         let mut ask_call_index = history.iter().filter(|m| matches!(m, ResponseItem::FunctionCall { name, .. } if name == "ask_question")).count();
         if !ask_call_index.is_multiple_of(2) { ask_call_index += 1; }
         let pending_call_id = history.last().and_then(|m| match m { ResponseItem::FunctionCall { call_id, name, .. } if name == "ask_question" => Some(call_id.clone()), _ => None });
-        Self { config, llm, clone, persona, history, turns_summarized, ask_call_index, pending_call_id, fact_agent: None }
+        Self { config, llm, clone, persona, history, turns_summarized, ask_call_index, pending_call_id, fact_agent: None, ingested_attachments: HashSet::new() }
     }
     pub fn history(&self) -> &[ResponseItem] { &self.history }
     pub fn ask_call_index(&self) -> usize { self.ask_call_index }
@@ -201,8 +202,15 @@ impl Companion {
         if let Some(call_id) = self.pending_call_id.take() { self.history.push(ResponseItem::function_call_output(call_id, user_turn_msg)); }
         else { self.history.push(ResponseItem::user(user_turn_msg)); }
         let _ = self.save_history();
-        let media_paths: Vec<String> = fs::read_dir(self.config.conversation_dir.join("attachments")).into_iter().flatten().flatten()
-            .filter_map(|e| ingest_image_ref(&UserSettings::data_dir(), &e.path().to_string_lossy())).collect();
+        let mut media_paths = Vec::new();
+        for entry in fs::read_dir(self.config.conversation_dir.join("attachments")).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if self.ingested_attachments.insert(p.clone())
+                && let Some(stored) = ingest_image_ref(&UserSettings::data_dir(), &p.to_string_lossy())
+            {
+                media_paths.push(stored);
+            }
+        }
         if let Some(path) = jsonl_path { record_qa_turn_with_media(rag, path, project, chat_id, &question.question, &question.options, &response, thinking, &media_paths)?; }
         else if let Some((store, emb)) = rag {
             let b64s: Vec<String> = media_paths.iter().filter_map(|m| resolve_media_to_base64(&UserSettings::data_dir(), m)).collect();

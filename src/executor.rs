@@ -69,16 +69,18 @@ impl<'a> ExecutorLoop<'a> {
         let mut transcript = Transcript::load_or_new(sys, Some(exec_tpath.clone()))?;
         let runner = ProbeRunner::new(SpecCache::open(&self.config.cache_dir)?, &self.config.workspace_dir).with_adapters_dir(&adapters_dir);
         let (mut cb, mut parse_errs, mut last_probes_passed, mut precheck_note) = (CircuitBreaker::new(self.config.circuit_breaker_threshold), 0usize, false, String::new());
+        let probe_names: Vec<String> = self.probes.iter().map(|p| p.name.clone()).collect();
+        let mut seen_vers: HashMap<String, u64> = probe_names.iter().map(|n| (n.clone(), 1)).collect();
         if !transcript.input_items().is_empty() && !self.probes.is_empty() && self.all_adapters_ready() && let Ok((summary, all_ok, esc)) = self.execute_probes_turn(&runner, &mut cb, on_event).await {
             if let Some(e) = esc { return Ok(escalated_outcome(e, 0)); }
-            if all_ok { return Ok(done_outcome(format!("Verified via SpecCache/Probes (0 extra LLM turns).\n{summary}"), 0, &transcript)); }
+            if all_ok && self.probe_hub.as_ref().is_none_or(|h| h.all_finalized(&probe_names)) {
+                return Ok(done_outcome(format!("Verified via SpecCache/Probes (0 extra LLM turns).\n{summary}"), 0, &transcript));
+            }
             precheck_note = format!("\nPre-check probe results (fix failing items only):\n{summary}");
         }
         let policy = SandboxPolicy::from_config(self.config).with_readonly_paths(self.readonly_probe_paths.clone());
-        let (mut meter, baseline) = (ResourceMeter::new(self.config.max_executor_turns, self.context_limit), if self.probe_hub.is_some() { None } else { Some(snapshot_probe_hashes(&self.readonly_probe_paths)?) });
+        let (mut meter, baseline) = (ResourceMeter::new(self.config.max_executor_turns, self.context_limit), Some(snapshot_probe_hashes(&self.readonly_probe_paths)?));
         let mut drv = FreehandDriver::new(&self.config.workspace_dir, self.config.max_timeout_sec, self.context_limit, self.compaction_ratio, policy, self.approver.clone(), baseline);
-        let probe_names: Vec<String> = self.probes.iter().map(|p| p.name.clone()).collect();
-        let mut seen_vers: HashMap<String, u64> = probe_names.iter().map(|n| (n.clone(), 1)).collect();
         drv.resolve_dynamic_context(self.config, self.llm, &self.config.executor_model, self.custom_compaction, &mut meter).await;
         self.context_limit = drv.context_limit;
         let (ext, sid) = (AgentExtensions::load_for_config(self.config, AgentRole::Executor), self.config.session_id("executor", exec_tpath.file_stem().and_then(|s| s.to_str()).unwrap_or("default")));
@@ -90,7 +92,14 @@ impl<'a> ExecutorLoop<'a> {
         let max_turns = if self.config.max_executor_turns == 0 { usize::MAX } else { self.config.max_executor_turns };
         for turn in 1..=max_turns {
             if let Some(w) = &mut self.web { for n in w.drain_completed() { transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?; } }
-            if let Some(hub) = &self.probe_hub { let ups = hub.poll_updates(&probe_names, &mut seen_vers); if !ups.is_empty() { last_probes_passed = false; transcript.push(ResponseItem::user(ProbeHub::apply_updates(&mut self.probes, &ups)))?; } }
+            if let Some(hub) = &self.probe_hub {
+                let ups = hub.poll_updates(&probe_names, &mut seen_vers);
+                if !ups.is_empty() {
+                    last_probes_passed = false;
+                    drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?);
+                    transcript.push(ResponseItem::user(ProbeHub::apply_updates(&mut self.probes, &ups)))?;
+                }
+            }
             meter.turn = turn;
             let (pruned, compacted) = drv.maybe_gc_or_compact(&mut transcript, &meter)?;
             if let Some(st) = pruned { on_event(ExecutorEvent::SelfPruned { turn, before_tokens: st.before_tokens, after_tokens: st.after_tokens, edit_number: st.edit_number }); }
@@ -119,8 +128,11 @@ impl<'a> ExecutorLoop<'a> {
                 while idx < calls.len() && calls[idx].1 == "bash" {
                     match decode_executor_call(&calls[idx].1, &calls[idx].2) {
                         Ok(ExecutorAction::Bash { command, timeout_sec }) => { bash_ids.push(calls[idx].0.clone()); bash_cmds.push((command, timeout_sec)); }
+                        Ok(_) => {
+                            meter.context_tokens = transcript.estimated_tokens();
+                            transcript.push(ResponseItem::function_call_output(&calls[idx].0, format!("Unexpected action payload for `bash`.\n{}", meter.format())))?;
+                        }
                         Err(err) => { on_event(ExecutorEvent::ParseError { turn, error: err.to_string() }); meter.context_tokens = transcript.estimated_tokens(); transcript.push(ResponseItem::function_call_output(&calls[idx].0, format!("Invalid tool args ({err}).\n{}", meter.format())))?; }
-                        _ => {}
                     }
                     idx += 1;
                 }
@@ -146,7 +158,10 @@ impl<'a> ExecutorLoop<'a> {
                     ExecutorAction::Bash { .. } => unreachable!(),
                     ExecutorAction::MarkPrunable { call_ids, note } => format!("Marked {} output(s) for KV-optimal GC (pending={}).", transcript.mark_prunable(call_id, &call_ids, note), transcript.pending_marked_count()),
                     ExecutorAction::RunProbes => {
-                        let pre = self.probe_hub.as_ref().map(|h| h.poll_updates(&probe_names, &mut seen_vers)).filter(|u| !u.is_empty()).map(|u| format!("{}\n", ProbeHub::apply_updates(&mut self.probes, &u))).unwrap_or_default();
+                        let pre = self.probe_hub.as_ref().map(|h| h.poll_updates(&probe_names, &mut seen_vers)).filter(|u| !u.is_empty()).map(|u| {
+                            if let Ok(snap) = snapshot_probe_hashes(&self.readonly_probe_paths) { drv.baseline_hashes = Some(snap); }
+                            format!("{}\n", ProbeHub::apply_updates(&mut self.probes, &u))
+                        }).unwrap_or_default();
                         match self.execute_probes_turn(&runner, &mut cb, on_event).await {
                             Ok((summary, all_ok, esc)) => {
                                 last_probes_passed = all_ok;
@@ -164,10 +179,10 @@ impl<'a> ExecutorLoop<'a> {
                             return Ok(ExecutorOutcome::EscalatedToUser { kind: "contradiction".into(), probe_name: appeal.probe_name, request_id: appeal.request_id, question: question.clone(), contradiction: contradiction.clone(), cache_key: None, media_paths: vec![], turns: turn });
                         }
                         let fb = format_appeal_feedback(&mut self.probes, &appeal, &res, on_event);
-                        if matches!(res, AppealResolution::ProbeFixed { .. }) { if self.probe_hub.is_none() { drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?); } last_probes_passed = false; }
+                        if matches!(res, AppealResolution::ProbeFixed { .. }) { drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?); last_probes_passed = false; }
                         fb
                     }
-                    ExecutorAction::Done { summary } => match self.try_finalize_done(&runner, &mut cb, &probe_names, &mut seen_vers, &mut last_probes_passed, on_event).await {
+                    ExecutorAction::Done { summary } => match self.try_finalize_done(&runner, &mut cb, &probe_names, &mut seen_vers, &mut last_probes_passed, &mut drv, on_event).await {
                         Ok(DoneGate::Approved) => { transcript.push(ResponseItem::function_call_output(call_id, "Verified & Done recorded."))?; return Ok(done_outcome(summary, turn, &transcript)); }
                         Ok(DoneGate::Escalated(e, msg)) => { transcript.push(ResponseItem::function_call_output(call_id, format!("{msg}\nPaused for user Judge verdict.")))?; return Ok(escalated_outcome(e, turn)); }
                         Ok(DoneGate::Rejected(msg)) => msg,
@@ -183,9 +198,17 @@ impl<'a> ExecutorLoop<'a> {
 
     fn all_adapters_ready(&self) -> bool { let ad = self.config.adapters_dir(); self.probes.iter().all(|p| !p.adapter_cmd.is_empty() || !discover_adapter_in(Some(&ad), &self.config.workspace_dir, &p.name).is_empty()) }
 
-    async fn try_finalize_done(&mut self, runner: &ProbeRunner, cb: &mut CircuitBreaker, probe_names: &[String], seen_vers: &mut HashMap<String, u64>, last_passed: &mut bool, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> Result<DoneGate> {
+    #[allow(clippy::too_many_arguments)]
+    async fn try_finalize_done(&mut self, runner: &ProbeRunner, cb: &mut CircuitBreaker, probe_names: &[String], seen_vers: &mut HashMap<String, u64>, last_passed: &mut bool, drv: &mut FreehandDriver<'_>, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> Result<DoneGate> {
         let mut need = self.probes.iter().any(|p| !p.requests.is_empty()) && !*last_passed;
-        if let Some(hub) = &self.probe_hub { let ups = hub.poll_updates(probe_names, seen_vers); if !ups.is_empty() { ProbeHub::apply_updates(&mut self.probes, &ups); need = true; } }
+        if let Some(hub) = &self.probe_hub {
+            let ups = hub.poll_updates(probe_names, seen_vers);
+            if !ups.is_empty() {
+                drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?);
+                ProbeHub::apply_updates(&mut self.probes, &ups);
+                need = true;
+            }
+        }
         if need {
             if !self.all_adapters_ready() { return Ok(DoneGate::Rejected("DONE REJECTED — missing Adapter (`adapters/<probe_name>.*`). Build Adapter and run `run_probes`.".into())); }
             let (p_sum, ok, esc) = self.execute_probes_turn(runner, cb, on_event).await?; *last_passed = ok;
@@ -196,6 +219,7 @@ impl<'a> ExecutorLoop<'a> {
             if hub.all_finalized(probe_names) { break; }
             let ups = hub.wait_for_update_or_finalized(probe_names, seen_vers).await;
             if ups.is_empty() { break; }
+            drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?);
             let note = ProbeHub::apply_updates(&mut self.probes, &ups);
             let (p_sum, ok, esc) = self.execute_probes_turn(runner, cb, on_event).await?; *last_passed = ok;
             if let Some(e) = esc { return Ok(DoneGate::Escalated(e, p_sum)); }

@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::io::{AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
+
+const MAX_ADAPTER_LINE_BYTES: usize = 1024 * 1024;
 
 pub const HIGH_STAKE_THRESHOLD: u8 = 7;
 pub const DEFAULT_STAKE: u8 = 5;
@@ -134,7 +136,7 @@ impl ProbeReport {
 }
 
 pub(crate) async fn send_and_recv(
-    stdin: &mut ChildStdin, lines: &mut Lines<BufReader<ChildStdout>>, req: &AdapterRequest<'_>, timeout_ms: u64,
+    stdin: &mut ChildStdin, reader: &mut BufReader<ChildStdout>, req: &AdapterRequest<'_>, timeout_ms: u64,
 ) -> Result<(AdapterResponse, String)> {
     let payload = format!("{}\n", serde_json::to_string(req)?);
     let wait = Duration::from_millis(timeout_ms);
@@ -146,15 +148,42 @@ pub(crate) async fn send_and_recv(
     .await
     .map_err(|_| anyhow!("stdin write timed out after {timeout_ms}ms"))??;
 
-    let raw_out = tokio::time::timeout(wait, lines.next_line())
+    let raw_out = tokio::time::timeout(wait, read_bounded_line(reader, MAX_ADAPTER_LINE_BYTES))
         .await
         .map_err(|_| anyhow!("adapter response timed out after {timeout_ms}ms"))??
         .ok_or_else(|| anyhow!("adapter closed stdout unexpectedly"))?;
 
     let resp: AdapterResponse = serde_json::from_str(&raw_out)
-        .with_context(|| format!("invalid adapter JSON response: {raw_out}"))?;
+        .with_context(|| format!("invalid adapter JSON response: {}", raw_out.chars().take(240).collect::<String>()))?;
     if resp.id != req.id {
         return Err(anyhow!("adapter response id mismatch: expected '{}', got '{}'", req.id, resp.id));
     }
     Ok((resp, raw_out))
+}
+
+async fn read_bounded_line(reader: &mut BufReader<ChildStdout>, max_bytes: usize) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if buf.is_empty() { return Ok(None); }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos > max_bytes {
+                anyhow::bail!("adapter stdout line exceeded {max_bytes} byte limit");
+            }
+            buf.extend_from_slice(&avail[..pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        let n = avail.len();
+        if buf.len() + n > max_bytes {
+            anyhow::bail!("adapter stdout line exceeded {max_bytes} byte limit");
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(n);
+    }
+    if buf.last() == Some(&b'\r') { buf.pop(); }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }

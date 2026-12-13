@@ -38,11 +38,21 @@ impl WorktreeGuard {
     pub(crate) fn remove_now(&mut self) {
         if self.cleaned { return; }
         self.cleaned = true;
-        let _ = Command::new("git").arg("-C").arg(&self.repo_root).args(["worktree", "remove", "--force"]).arg(&self.path).output();
-        let _ = Command::new("git").arg("-C").arg(&self.repo_root).args(["worktree", "prune"]).output();
-        if !self.keep_branch && let Some(br) = &self.branch {
-            let _ = Command::new("git").arg("-C").arg(&self.repo_root).args(["branch", "-D", br]).output();
-        }
+        cleanup_worktree_sync(&self.repo_root, &self.path, self.keep_branch, self.branch.as_deref());
+    }
+    pub(crate) async fn remove_now_async(&mut self) {
+        if self.cleaned { return; }
+        self.cleaned = true;
+        let (rr, p, keep, br) = (self.repo_root.clone(), self.path.clone(), self.keep_branch, self.branch.clone());
+        let _ = tokio::task::spawn_blocking(move || cleanup_worktree_sync(&rr, &p, keep, br.as_deref())).await;
+    }
+}
+
+fn cleanup_worktree_sync(repo_root: &Path, path: &Path, keep_branch: bool, branch: Option<&str>) {
+    let _ = Command::new("git").arg("-C").arg(repo_root).args(["worktree", "remove", "--force"]).arg(path).output();
+    let _ = Command::new("git").arg("-C").arg(repo_root).args(["worktree", "prune"]).output();
+    if !keep_branch && let Some(br) = branch {
+        let _ = Command::new("git").arg("-C").arg(repo_root).args(["branch", "-D", br]).output();
     }
 }
 
@@ -82,12 +92,6 @@ pub(crate) fn run_git(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn sanitize_branch(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .collect()
-}
-
 fn branch_exists(repo: &Path, branch: &str) -> bool {
     Command::new("git").arg("-C").arg(repo).args(["rev-parse", "--verify", &format!("refs/heads/{branch}")]).output().is_ok_and(|o| o.status.success())
 }
@@ -117,14 +121,19 @@ pub async fn run_probes_in_parallel_worktrees_with_hub(
     goal: &str, max_parallel: usize, approver: Option<Arc<dyn PermissionApprover>>,
     existing_hub: Option<Arc<ProbeHub>>,
 ) -> Result<Vec<ProbeWorktreeResult>> {
-    let (repo_root, rel_subdir) = resolve_repo_root(&base_config.workspace_dir);
-    if !is_git_workspace(&repo_root) {
+    let ws_clone = base_config.workspace_dir.clone();
+    let (repo_root, rel_subdir, is_git) = tokio::task::spawn_blocking(move || {
+        let (r, rel) = resolve_repo_root(&ws_clone);
+        let ok = is_git_workspace(&r);
+        (r, rel, ok)
+    }).await.context("git repo check panicked")?;
+    if !is_git {
         return Err(anyhow!("{} is not a git repository with a valid HEAD commit", repo_root.display()));
     }
     fs::create_dir_all(base_config.worktrees_dir())?;
     let sem = Arc::new(Semaphore::new(max_parallel.max(1)));
     let pid = std::process::id();
-    let conv_tag = sanitize_branch(base_config.conversation_id.as_deref().unwrap_or("local"));
+    let conv_tag = sanitize_slug(base_config.conversation_id.as_deref().unwrap_or("local"));
     let conv_short = &conv_tag[..conv_tag.len().min(12)];
     type WorktreeJob = (usize, Result<(WorktreeGuard, ProbeSpec, ExecutorOutcome)>);
     let mut all_specs: Vec<ProbeSpec> = probes.iter().map(|(_, p)| p.clone()).collect();
@@ -135,14 +144,18 @@ pub async fn run_probes_in_parallel_worktrees_with_hub(
     let mut set: JoinSet<WorktreeJob> = JoinSet::new();
 
     for (idx, (ro_path, probe)) in probes.into_iter().enumerate() {
-        let slug = sanitize_branch(&probe.name);
+        let slug = sanitize_slug(&probe.name);
         let branch = format!("mochi/wip-{conv_short}-{slug}");
         let wt_path = base_config.worktrees_dir().join(format!("{slug}-{pid}-{idx}"));
-        let wt_str = wt_path.to_string_lossy().to_string();
-        if branch_exists(&repo_root, &branch) {
-            run_git(&repo_root, &["worktree", "add", &wt_str, &branch])?;
-        } else {
-            run_git(&repo_root, &["worktree", "add", "-b", &branch, &wt_str, "HEAD"])?;
+        {
+            let (rr, br, wt_str) = (repo_root.clone(), branch.clone(), wt_path.to_string_lossy().to_string());
+            tokio::task::spawn_blocking(move || {
+                if branch_exists(&rr, &br) {
+                    run_git(&rr, &["worktree", "add", &wt_str, &br])
+                } else {
+                    run_git(&rr, &["worktree", "add", "-b", &br, &wt_str, "HEAD"])
+                }
+            }).await.context("git worktree add panicked")??;
         }
         let guard = WorktreeGuard::new(repo_root.clone(), wt_path.clone(), Some(branch));
 
@@ -174,11 +187,14 @@ pub async fn run_probes_in_parallel_worktrees_with_hub(
                 if let Some(p) = ro_path { exec = exec.with_readonly_probe_paths(vec![p]); }
                 if let Some(h) = hub_c { exec = exec.with_probe_hub(h); }
                 let outcome = exec.run(&goal_c, &mut |_| {}).await?;
-                match &outcome {
-                    ExecutorOutcome::Done { .. } => stage_and_commit_if_dirty(&guard.path, &format!("mochi: complete probe {}", probe.name))?,
-                    ExecutorOutcome::EscalatedToUser { .. } => stage_and_commit_if_dirty(&guard.path, &format!("mochi: wip escalation pause on {}", probe.name))?,
-                    ExecutorOutcome::MaxTurnsReached { .. } => stage_and_commit_if_dirty(&guard.path, &format!("mochi: wip max_turns pause on {}", probe.name))?,
-                }
+                let commit_msg = match &outcome {
+                    ExecutorOutcome::Done { .. } => format!("mochi: complete probe {}", probe.name),
+                    ExecutorOutcome::EscalatedToUser { .. } => format!("mochi: wip escalation pause on {}", probe.name),
+                    ExecutorOutcome::MaxTurnsReached { .. } => format!("mochi: wip max_turns pause on {}", probe.name),
+                };
+                let gp = guard.path.clone();
+                tokio::task::spawn_blocking(move || stage_and_commit_if_dirty(&gp, &commit_msg))
+                    .await.context("git commit panicked")??;
                 Ok((guard, probe, outcome))
             }
             .await;
@@ -187,25 +203,38 @@ pub async fn run_probes_in_parallel_worktrees_with_hub(
     }
 
     let mut completed: Vec<(usize, WorktreeGuard, ProbeSpec, ExecutorOutcome)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
     while let Some(joined) = set.join_next().await {
-        let (idx, res) = joined.context("worktree executor task panicked")?;
-        let (guard, probe, outcome) = res?;
-        completed.push((idx, guard, probe, outcome));
+        match joined {
+            Ok((idx, Ok((guard, probe, outcome)))) => completed.push((idx, guard, probe, outcome)),
+            Ok((_, Err(e))) => errors.push(format!("{e:#}")),
+            Err(e) => errors.push(format!("worktree executor task panicked: {e}")),
+        }
+    }
+    if !errors.is_empty() {
+        for (_, mut g, _, _) in completed { g.remove_now_async().await; }
+        return Err(anyhow!("Parallel worktree executor failure:\n- {}", errors.join("\n- ")));
     }
     completed.sort_by_key(|c| c.0);
 
     let mut results = Vec::with_capacity(completed.len());
     for (_idx, mut guard, probe, outcome) in completed {
         let (mut merged, mut merge_conflict) = (false, None);
-        let br = guard.branch.as_deref().unwrap_or("");
+        let br = guard.branch.clone().unwrap_or_default();
         match &outcome {
             ExecutorOutcome::Done { .. } => {
-                let merge_out = Command::new("git")
-                    .arg("-C").arg(&repo_root)
-                    .args(["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "merge", "--no-ff", "--no-edit", br])
-                    .output()?;
+                let (rr, br_c) = (repo_root.clone(), br.clone());
+                let merge_out = tokio::task::spawn_blocking(move || {
+                    let out = Command::new("git")
+                        .arg("-C").arg(&rr)
+                        .args(["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "merge", "--no-ff", "--no-edit", &br_c])
+                        .output()?;
+                    if !out.status.success() {
+                        let _ = run_git(&rr, &["merge", "--abort"]);
+                    }
+                    Ok::<_, anyhow::Error>(out)
+                }).await.context("git merge panicked")??;
                 if merge_out.status.success() { merged = true; } else {
-                    let _ = run_git(&repo_root, &["merge", "--abort"]);
                     guard.keep_branch = true;
                     let detail = format!("{}\n{}", String::from_utf8_lossy(&merge_out.stdout), String::from_utf8_lossy(&merge_out.stderr)).trim().to_string();
                     merge_conflict = Some(format!("branch '{br}' preserved; {detail}"));
@@ -215,7 +244,8 @@ pub async fn run_probes_in_parallel_worktrees_with_hub(
             ExecutorOutcome::EscalatedToUser { .. } => { guard.keep_branch = true; }
             ExecutorOutcome::MaxTurnsReached { .. } => {}
         }
-        results.push(ProbeWorktreeResult { probe_name: probe.name, branch: br.to_string(), outcome, merged, merge_conflict });
+        guard.remove_now_async().await;
+        results.push(ProbeWorktreeResult { probe_name: probe.name, branch: br, outcome, merged, merge_conflict });
     }
     if let Some(hub) = &probe_hub {
         for s in &mut all_specs { if let Some(latest) = hub.latest_spec(&s.name) { *s = latest; } }

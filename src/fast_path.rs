@@ -1,7 +1,7 @@
 use crate::{
     cache::SpecCache, config::MochiConfig, freehand::normalize_tool_calls,
     ledger::{LivingLedger, ProbeRunSnapshot}, llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice},
-    openai_types::ToolDefinition, probe::{ProbeReport, ProbeSpec}, probe_hub::{ProbeHub, ProbePlanItem},
+    openai_types::ToolDefinition, probe::{ProbeReport, ProbeSpec, SubjectiveEvaluator}, probe_hub::{ProbeHub, ProbePlanItem},
     probe_runner::ProbeRunner, prompts::extract_json_value, rust_probe::discover_probes_in_dir,
     sandbox::{PermissionApprover, SandboxPolicy}, session::sanitize_slug,
     shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, run_bash_sandboxed}, tools::bash_tool,
@@ -25,6 +25,7 @@ pub enum FastPathOutcome {
 pub struct FastPathSession {
     base_config: MochiConfig,
     llm: Arc<dyn LlmClient>,
+    evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
     approver: Option<Arc<dyn PermissionApprover>>,
     guard: WorktreeGuard,
     work_dir: PathBuf,
@@ -38,12 +39,25 @@ impl FastPathSession {
     pub async fn start(
         base_config: MochiConfig, llm: Arc<dyn LlmClient>, approver: Option<Arc<dyn PermissionApprover>>, instructions: &str,
     ) -> Result<(Self, FastPathOutcome)> {
-        let existing = discover_probes_in_dir(&base_config.probes_dir(), &base_config.workspace_dir, &base_config.cache_dir.join("probe_bins"))?;
+        Self::start_with_evaluator(base_config, llm, None, approver, instructions).await
+    }
+
+    pub async fn start_with_evaluator(
+        base_config: MochiConfig, llm: Arc<dyn LlmClient>, evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
+        approver: Option<Arc<dyn PermissionApprover>>, instructions: &str,
+    ) -> Result<(Self, FastPathOutcome)> {
+        let (pdir, wdir, cdir) = (base_config.probes_dir(), base_config.workspace_dir.clone(), base_config.cache_dir.join("probe_bins"));
+        let existing = tokio::task::spawn_blocking(move || discover_probes_in_dir(&pdir, &wdir, &cdir)).await.context("discover probes panicked")??;
         if existing.is_empty() {
             return Err(anyhow!("Fast path is forbidden when no Probes exist yet; use `commit_probe_plan` first."));
         }
-        let (repo_root, rel_subdir) = resolve_repo_root(&base_config.workspace_dir);
-        if !is_git_workspace(&repo_root) {
+        let ws_clone = base_config.workspace_dir.clone();
+        let (repo_root, rel_subdir, is_git) = tokio::task::spawn_blocking(move || {
+            let (r, rel) = resolve_repo_root(&ws_clone);
+            let ok = is_git_workspace(&r);
+            (r, rel, ok)
+        }).await.context("git check panicked")?;
+        if !is_git {
             return Err(anyhow!("Fast path requires a git repository with a valid HEAD commit for branch isolation; use `commit_probe_plan` instead."));
         }
 
@@ -52,9 +66,9 @@ impl FastPathSession {
         let (mut ledger, _) = LivingLedger::reconcile_from_probes_dir(&base_config.probes_dir(), &prev_ledger).unwrap_or((prev_ledger, Vec::new()));
         let missing: Vec<ProbeSpec> = existing.iter().map(|(_, s)| s.clone()).filter(|s| !ledger.probe_results.contains_key(&s.name)).collect();
         if !missing.is_empty() {
-            let cache = SpecCache::open(base_config.cache_dir.join("spec_cache"))?;
+            let cache = SpecCache::open(&base_config.cache_dir)?;
             let runner = ProbeRunner::new(cache, &base_config.workspace_dir).with_adapters_dir(base_config.adapters_dir());
-            let base_reports = runner.run_many(&missing, None, MAX_BATCH_CONCURRENCY).await?;
+            let base_reports = runner.run_many(&missing, evaluator.clone(), MAX_BATCH_CONCURRENCY).await?;
             for r in &base_reports { ledger.record_probe_report(r); }
             let _ = LivingLedger::record_reports_to_file(&base_config.ledger_path(), &base_config.probes_dir(), &base_reports);
         }
@@ -66,12 +80,16 @@ impl FastPathSession {
         let conv = sanitize_slug(base_config.conversation_id.as_deref().unwrap_or("local"));
         let branch = format!("mochi/fast-{}-{}-{seq}", &conv[..conv.len().min(12)], std::process::id());
         let wt_path = base_config.worktrees_dir().join(format!("fast-{}-{seq}", std::process::id()));
-        run_git(&repo_root, &["worktree", "add", "-b", &branch, &wt_path.to_string_lossy(), "HEAD"])?;
+        {
+            let (rr, br, wt) = (repo_root.clone(), branch.clone(), wt_path.clone());
+            tokio::task::spawn_blocking(move || run_git(&rr, &["worktree", "add", "-b", &br, &wt.to_string_lossy(), "HEAD"]))
+                .await.context("git worktree add panicked")??;
+        }
         let work_dir = if rel_subdir.as_os_str().is_empty() { wt_path.clone() } else { wt_path.join(&rel_subdir) };
         let guard = WorktreeGuard::new(repo_root, wt_path, Some(branch));
 
         let mut sess = Self {
-            base_config, llm, approver, guard, work_dir, before,
+            base_config, llm, evaluator, approver, guard, work_dir, before,
             updated_probes: HashSet::new(), exec_hist: Vec::new(), last_exec_summary: String::new(),
         };
         sess.run_executor_pass(&format!("Apply this small, localized change in `{}` and call `done(summary)`:\n{instructions}", sess.work_dir.display())).await?;
@@ -89,10 +107,11 @@ impl FastPathSession {
             for item in &accept_update_probes { self.updated_probes.insert(item.probe_name.clone()); }
             let hub = ProbeHub::spawn_from_plan(pure_cfg, Arc::clone(&self.llm), accept_update_probes);
             hub.wait_all_v1_ready().await?;
-            let prev = LivingLedger::load(self.base_config.ledger_path()).unwrap_or_default();
-            if let Ok((rec, _)) = LivingLedger::reconcile_from_probes_dir(&self.base_config.probes_dir(), &prev) {
-                let _ = rec.save(self.base_config.ledger_path());
-            }
+            let probes_dir = self.base_config.probes_dir();
+            let _ = LivingLedger::update_locked(&self.base_config.ledger_path(), |prev| {
+                let (rec, _) = LivingLedger::reconcile_from_probes_dir(&probes_dir, &prev)?;
+                Ok(rec)
+            });
         }
         if let Some(fb) = reject_feedback.map(str::trim).filter(|s| !s.is_empty()) {
             self.run_executor_pass(&format!("Your change broke existing Probe requirement(s) that STILL HOLD. Fix your implementation (and Adapter if needed) without weakening requirements, then call `done(summary)`:\n{fb}")).await?;
@@ -141,33 +160,40 @@ impl FastPathSession {
     }
 
     async fn verify_suite(&mut self) -> Result<FastPathOutcome> {
-        let loaded = discover_probes_in_dir(&self.base_config.probes_dir(), &self.work_dir, &self.base_config.cache_dir.join("probe_bins"))?;
+        let (pdir, wdir, cdir) = (self.base_config.probes_dir(), self.work_dir.clone(), self.base_config.cache_dir.join("probe_bins"));
+        let loaded = tokio::task::spawn_blocking(move || discover_probes_in_dir(&pdir, &wdir, &cdir)).await.context("discover probes panicked")??;
         let specs: Vec<ProbeSpec> = loaded.iter().map(|(_, s)| s.clone()).collect();
-        let cache = SpecCache::open(self.base_config.cache_dir.join("spec_cache"))?;
+        let cache = SpecCache::open(&self.base_config.cache_dir)?;
         let runner = ProbeRunner::new(cache, &self.work_dir).with_adapters_dir(self.base_config.adapters_dir());
-        let after_reports = runner.run_many(&specs, None, MAX_BATCH_CONCURRENCY).await?;
+        let after_reports = runner.run_many(&specs, self.evaluator.clone(), MAX_BATCH_CONCURRENCY).await?;
         let ledger = LivingLedger::load(self.base_config.ledger_path()).unwrap_or_default();
 
         let (failing_probes, blackbox_report) = diff_regressions(&self.before, &self.updated_probes, &after_reports, &ledger);
         if failing_probes.is_empty() {
-            self.merge_and_finalize(&after_reports)?;
+            self.merge_and_finalize(&after_reports).await?;
             return Ok(FastPathOutcome::CleanPass { summary: self.last_exec_summary.clone(), probes: loaded });
         }
         Ok(FastPathOutcome::Regressions { blackbox_report, failing_probes })
     }
 
-    fn merge_and_finalize(&mut self, after_reports: &[ProbeReport]) -> Result<()> {
-        let br = self.guard.branch.as_deref().unwrap_or("");
-        stage_and_commit_if_dirty(&self.guard.path, &format!("mochi: fast-path {}", self.last_exec_summary.chars().take(60).collect::<String>()))?;
-        let out = Command::new("git").arg("-C").arg(&self.guard.repo_root)
-            .args(["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "merge", "--no-ff", "--no-edit", br])
-            .output().context("git merge fast-path branch")?;
-        if !out.status.success() {
-            let _ = run_git(&self.guard.repo_root, &["merge", "--abort"]);
-            return Err(anyhow!("Fast-path branch `{br}` had a git merge conflict: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
+    async fn merge_and_finalize(&mut self, after_reports: &[ProbeReport]) -> Result<()> {
+        let br = self.guard.branch.clone().unwrap_or_default();
+        let wt_path = self.guard.path.clone();
+        let repo_root = self.guard.repo_root.clone();
+        let msg = format!("mochi: fast-path {}", self.last_exec_summary.chars().take(60).collect::<String>());
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            stage_and_commit_if_dirty(&wt_path, &msg)?;
+            let out = Command::new("git").arg("-C").arg(&repo_root)
+                .args(["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "merge", "--no-ff", "--no-edit", &br])
+                .output().context("git merge fast-path branch")?;
+            if !out.status.success() {
+                let _ = run_git(&repo_root, &["merge", "--abort"]);
+                return Err(anyhow!("Fast-path branch `{br}` had a git merge conflict: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            Ok(())
+        }).await.context("fast-path git merge panicked")??;
         let _ = LivingLedger::record_reports_to_file(&self.base_config.ledger_path(), &self.base_config.probes_dir(), after_reports);
-        self.guard.remove_now();
+        self.guard.remove_now_async().await;
         Ok(())
     }
 }

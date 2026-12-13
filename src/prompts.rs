@@ -19,18 +19,31 @@ pub fn strip_think_tags(raw: &str) -> String {
 }
 
 pub fn extract_json_value(raw: &str) -> Result<Value> {
+    // Parse raw JSON FIRST so valid JSON strings containing literal "<think>" are never corrupted.
+    let raw_trimmed = raw.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(raw_trimmed) {
+        return Ok(val);
+    }
     let stripped = strip_think_tags(raw);
     let trimmed = stripped.trim();
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) { return Ok(val); }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(val);
+    }
     if let Some(fenced) = extract_fenced_block(trimmed)
         && let Ok(val) = serde_json::from_str::<Value>(fenced.trim())
     {
         return Ok(val);
     }
-    let candidate = find_balanced_json(trimmed)
-        .ok_or_else(|| anyhow!("no valid JSON object or array found in model output"))?;
-    serde_json::from_str::<Value>(candidate)
-        .map_err(|e| anyhow!("failed to parse extracted JSON: {e}"))
+    // Use serde_json's streaming Deserializer from each candidate '{' or '[' start instead of a custom scanner.
+    for (idx, b) in trimmed.bytes().enumerate() {
+        if b == b'{' || b == b'[' {
+            let mut stream = serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Value>();
+            if let Some(Ok(val)) = stream.next() {
+                return Ok(val);
+            }
+        }
+    }
+    Err(anyhow!("no valid JSON object or array found in model output"))
 }
 
 fn extract_fenced_block(text: &str) -> Option<&str> {
@@ -39,29 +52,6 @@ fn extract_fenced_block(text: &str) -> Option<&str> {
     let after_header = after_ticks.find('\n').map(|n| &after_ticks[n + 1..])?;
     let end = after_header.find("```")?;
     Some(&after_header[..end])
-}
-
-fn find_balanced_json(text: &str) -> Option<&str> {
-    let (mut in_string, mut escaped, mut depth, mut start_idx, mut expected_close) =
-        (false, false, 0usize, None, b'}');
-    for (idx, b) in text.bytes().enumerate() {
-        if in_string {
-            if escaped { escaped = false; } else if b == b'\\' { escaped = true; } else if b == b'"' { in_string = false; }
-            continue;
-        }
-        if b == b'"' && start_idx.is_some() { in_string = true; continue; }
-        if start_idx.is_none() {
-            if b == b'{' { start_idx = Some(idx); expected_close = b'}'; depth = 1; }
-            else if b == b'[' { start_idx = Some(idx); expected_close = b']'; depth = 1; }
-            continue;
-        }
-        let open = if expected_close == b'}' { b'{' } else { b'[' };
-        if b == open { depth += 1; } else if b == expected_close {
-            depth -= 1;
-            if depth == 0 { return start_idx.map(|s| &text[s..=idx]); }
-        }
-    }
-    None
 }
 
 pub const STE100_COMPANION_STYLE: &str = "Communication style (~60% ASD-STE100 for replies and questions; leave internal <think> reasoning unconstrained): keep a warm collaborative tone in plain language, use short active sentences, one clear point per sentence, consistent terms, and zero glazing, hedging, or filler.";

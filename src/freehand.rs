@@ -102,17 +102,24 @@ fn sanitize_tool_args(raw: &str) -> String {
     }
 }
 
-/// Extracts native OpenAI Responses `function_call` items (sanitizing truncated JSON so transcripts
-/// never poison subsequent OpenRouter requests with HTTP 400), with a clean text-JSON fallback.
+/// Extracts native OpenAI Responses `function_call` items (sanitizing truncated JSON once so transcripts
+/// never poison subsequent LLM requests with HTTP 400), with a clean text-JSON fallback.
 pub fn normalize_tool_calls(reply: &ModelResponse, prefix: &str, step: usize) -> (Vec<ResponseItem>, Vec<(String, String, String)>) {
-    let calls: Vec<_> = reply.function_calls().into_iter()
-        .map(|(c, n, a)| (c.to_string(), n.to_string(), sanitize_tool_args(a))).collect();
+    let mut calls = Vec::new();
+    let mut sanitized = Vec::with_capacity(reply.output.len());
+    for item in &reply.output {
+        match item {
+            ResponseItem::FunctionCall { call_id, name, arguments } => {
+                let clean = sanitize_tool_args(arguments);
+                calls.push((call_id.clone(), name.clone(), clean.clone()));
+                sanitized.push(ResponseItem::FunctionCall {
+                    call_id: call_id.clone(), name: name.clone(), arguments: clean,
+                });
+            }
+            other => sanitized.push(other.clone()),
+        }
+    }
     if !calls.is_empty() {
-        let sanitized: Vec<ResponseItem> = reply.output.iter().cloned().map(|it| match it {
-            ResponseItem::FunctionCall { call_id, name, arguments } =>
-                ResponseItem::FunctionCall { call_id, name, arguments: sanitize_tool_args(&arguments) },
-            other => other,
-        }).collect();
         return (sanitized, calls);
     }
     let text = reply.output_text();
@@ -120,5 +127,5 @@ pub fn normalize_tool_calls(reply: &ModelResponse, prefix: &str, step: usize) ->
         let (cid, args) = (format!("{prefix}_{step}"), val.to_string());
         return (vec![ResponseItem::function_call(&cid, act, &args)], vec![(cid, act.to_string(), args)]);
     }
-    (reply.output.clone(), Vec::new())
+    (sanitized, Vec::new())
 }

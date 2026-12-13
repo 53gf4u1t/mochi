@@ -1,11 +1,11 @@
 use crate::config::{MochiConfig, UserSettings, load_persona};
 use crate::exploit_sandbox::verify_adapter_exploit;
 use crate::probe_hub::{ExploitAudit, ProbePlanItem, ProbeVersion, evaluate_finalize_gate};
-use crate::ledger::LivingLedger;
+use crate::ledger::{LivingLedger, parse_probe_metadata_comments};
 use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::ProbeSpec;
 use crate::prompts::{exploiter_system_prompt, extract_json_value, specifier_system_prompt};
-use crate::rust_probe::{load_rust_probe, run_rust_check};
+use crate::rust_probe::{load_rust_probe_async, run_rust_check};
 use crate::sandbox::SandboxPolicy;
 use crate::shell::{default_cmd_timeout, run_bash_sandboxed};
 use crate::tools::{exploiter_tools, specifier_tools};
@@ -15,11 +15,12 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 
 const MAX_SPECIFIER_V1_STEPS: usize = 16;
 const MAX_SPECIFIER_PATCH_STEPS: usize = 8;
 const MAX_EXPLOITER_STEPS: usize = 8;
+const MAX_WORKER_HISTORY_ITEMS: usize = 80;
 
 enum ExploiterTurnResult {
     Finalized,
@@ -37,10 +38,11 @@ fn per_probe_specifier_policy(config: &MochiConfig, probe_path: &Path) -> Sandbo
 /// Phase-2 per-Probe lifecycle: `Specifier` goes FIRST to author & publish v1, unlocks matching
 /// Executor immediately via `v1_tx`, then stays warm on the SAME thread fighting `Exploiter`
 /// until the Decision Model approves `finalize_probe`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_planned_probe_lifecycle(
     config: MochiConfig, llm: Arc<dyn LlmClient>, item: ProbePlanItem, probe_path: PathBuf,
     author_sem: Arc<Semaphore>, v1_tx: oneshot::Sender<Result<(PathBuf, ProbeSpec)>>,
-    tx: watch::Sender<ProbeVersion>,
+    tx: watch::Sender<ProbeVersion>, notify: Arc<Notify>,
 ) {
     let persona = load_persona(&config.persona_path);
     let spec_sys = specifier_system_prompt(
@@ -69,19 +71,21 @@ pub async fn run_planned_probe_lifecycle(
     };
     let (spec_v1, changelog) = match v1_res {
         Ok(pair) => pair,
-        Err(e) => { let _ = v1_tx.send(Err(e)); mark_finalized(&tx); return; }
+        Err(e) => { let _ = v1_tx.send(Err(e)); mark_finalized(&tx, &notify); return; }
     };
     let finalized = config.max_hardening_rounds == 0;
     let _ = tx.send(ProbeVersion { version: 1, spec: spec_v1.clone(), changelog, finalized });
+    notify.notify_waiters();
     let _ = v1_tx.send(Ok((probe_path.clone(), spec_v1.clone())));
     if !finalized {
-        run_exploiter_vs_specifier(&config, llm, &spec_sys, &spec_sid, &spec_policy, &mut web, &probe_path, spec_v1, &mut spec_hist, tx).await;
+        run_exploiter_vs_specifier(&config, llm, &spec_sys, &spec_sid, &spec_policy, &mut web, &probe_path, spec_v1, &mut spec_hist, tx, notify).await;
     }
 }
 
 /// Entrypoint for existing v1 Probes on disk: attaches a fresh per-Probe `Specifier` + `Exploiter`.
 pub async fn run_probe_hardening_loop(
     config: MochiConfig, llm: Arc<dyn LlmClient>, probe_path: PathBuf, spec: ProbeSpec, tx: watch::Sender<ProbeVersion>,
+    notify: Arc<Notify>,
 ) {
     let persona = load_persona(&config.persona_path);
     let spec_sys = specifier_system_prompt(
@@ -94,14 +98,14 @@ pub async fn run_probe_hardening_loop(
     let mut web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir()))
         .with_session_prefix(config.session_id("web_research", &format!("spec-{}", spec.name)));
     let mut spec_hist = Vec::new();
-    run_exploiter_vs_specifier(&config, llm, &spec_sys, &spec_sid, &spec_policy, &mut web, &probe_path, spec, &mut spec_hist, tx).await;
+    run_exploiter_vs_specifier(&config, llm, &spec_sys, &spec_sid, &spec_policy, &mut web, &probe_path, spec, &mut spec_hist, tx, notify).await;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_exploiter_vs_specifier(
     config: &MochiConfig, llm: Arc<dyn LlmClient>, spec_sys: &str, spec_sid: &str, spec_policy: &SandboxPolicy,
     web: &mut WebResearchManager, probe_path: &Path, mut spec: ProbeSpec, spec_hist: &mut Vec<ResponseItem>,
-    tx: watch::Sender<ProbeVersion>,
+    tx: watch::Sender<ProbeVersion>, notify: Arc<Notify>,
 ) {
     let probe_name = spec.name.clone();
     let exp_scratch = config.conv_scratchpad_dir().join("exploit").join(&probe_name);
@@ -135,18 +139,36 @@ async fn run_exploiter_vs_specifier(
         ).await {
             version += 1; spec = new_spec; audit.exploits_patched += 1;
             let _ = tx.send(ProbeVersion { version, spec: spec.clone(), changelog: changelog.clone(), finalized: false });
+            notify.notify_waiters();
             exp_hist.push(ResponseItem::user(format!(
                 "Specifier updated `{probe_name}` to v{version} ({changelog}). Current Probe source:\n```rust\n{}\n```\nTry to break v{version}, or call `finalize_probe` if it holds.",
                 fs::read_to_string(probe_path).unwrap_or_default()
             )));
+            trim_worker_history(&mut exp_hist);
         } else { break; }
     }
-    mark_finalized(&tx);
+    mark_finalized(&tx, &notify);
 }
 
-fn mark_finalized(tx: &watch::Sender<ProbeVersion>) {
+fn mark_finalized(tx: &watch::Sender<ProbeVersion>, notify: &Notify) {
     let cur = tx.borrow().clone();
     let _ = tx.send(ProbeVersion { version: cur.version, spec: cur.spec, changelog: cur.changelog, finalized: true });
+    notify.notify_waiters();
+}
+
+fn trim_worker_history(hist: &mut Vec<ResponseItem>) {
+    if hist.len() <= MAX_WORKER_HISTORY_ITEMS { return; }
+    let mut keep_tail = hist.len().saturating_sub(MAX_WORKER_HISTORY_ITEMS - 2);
+    while keep_tail < hist.len() && hist[keep_tail].is_function_call_output() {
+        keep_tail += 1;
+    }
+    if keep_tail <= 1 { return; }
+    let first = hist[0].clone();
+    let tail: Vec<ResponseItem> = hist.drain(keep_tail..).collect();
+    hist.clear();
+    hist.push(first);
+    hist.push(ResponseItem::user("[Earlier hardening turns trimmed for bounded memory]"));
+    hist.extend(tail);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -196,7 +218,10 @@ async fn run_exploiter_round(
                 }
                 "finalize_probe" => {
                     let summary = v.get("summary").and_then(Value::as_str).unwrap_or("");
-                    let (approved, why) = evaluate_finalize_gate(config, llm, &spec.name, version, spec.requests.len(), audit, summary).await.unwrap_or((true, "gate unavailable".into()));
+                    let (approved, why) = match evaluate_finalize_gate(config, llm, &spec.name, version, spec.requests.len(), audit, summary).await {
+                        Ok(res) => res,
+                        Err(e) => (false, format!("Decision gate unavailable: {e}")),
+                    };
                     if approved { hist.push(ResponseItem::function_call_output(cid, format!("APPROVED ({why}): Probe `{}` finalized.", spec.name))); return Ok(ExploiterTurnResult::Finalized); }
                     hist.push(ResponseItem::function_call_output(cid, format!("REJECTED by Decision Gate ({why}): Dig deeper with concrete bypass attempts before finalizing.")));
                 }
@@ -208,12 +233,11 @@ async fn run_exploiter_round(
 }
 
 fn save_worker_jsonl(path: &Path, items: &[ResponseItem]) {
-    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
     let mut buf = String::new();
     for item in items {
         if let Ok(line) = serde_json::to_string(item) { buf.push_str(&line); buf.push('\n'); }
     }
-    let _ = fs::write(path, buf);
+    let _ = crate::fs_util::atomic_write(path, buf);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -245,11 +269,20 @@ async fn run_specifier_turn(
                 }
                 "publish_probe" => {
                     let summary = v.get("summary").and_then(Value::as_str).unwrap_or("Published Probe").to_string();
-                    let (reconciled, mut errs) = LivingLedger::reconcile_from_probes_dir(&config.probes_dir(), &LivingLedger::load(config.ledger_path()).unwrap_or_default())?;
-                    match load_rust_probe(probe_path, &config.workspace_dir, &config.cache_dir.join("probe_bins")) {
+                    let stem = probe_path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
+                    let mut errs = match fs::read_to_string(probe_path) {
+                        Ok(src) => parse_probe_metadata_comments(&src, stem).1,
+                        Err(e) => vec![format!("probe file '{}' not readable: {e}", probe_path.display())],
+                    };
+                    match load_rust_probe_async(probe_path.to_path_buf(), config.workspace_dir.clone(), config.cache_dir.join("probe_bins")).await {
                         Ok(new_spec) if errs.is_empty() => {
-                            let _ = reconciled.save(config.ledger_path());
+                            let probes_dir = config.probes_dir();
+                            let _ = LivingLedger::update_locked(&config.ledger_path(), |prev| {
+                                let (reconciled, _) = LivingLedger::reconcile_from_probes_dir(&probes_dir, &prev)?;
+                                Ok(reconciled)
+                            });
                             hist.push(ResponseItem::function_call_output(cid, "OK: Probe compiled and published."));
+                            trim_worker_history(hist);
                             if let Some(p) = log_path { save_worker_jsonl(p, hist); }
                             return Ok((new_spec, summary));
                         }
@@ -269,6 +302,7 @@ async fn run_specifier_turn(
                 other => hist.push(ResponseItem::function_call_output(cid, format!("Unknown tool `{other}`."))),
             }
         }
+        trim_worker_history(hist);
         if let Some(p) = log_path { save_worker_jsonl(p, hist); }
     }
     let stem = probe_path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");

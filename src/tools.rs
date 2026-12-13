@@ -1,9 +1,11 @@
 use crate::openai_types::ToolDefinition;
 use crate::web_research::parent_web_research_tools;
 use serde_json::json;
+use std::sync::OnceLock;
 
 pub fn companion_tools() -> Vec<ToolDefinition> {
-    vec![
+    static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    CACHE.get_or_init(|| vec![
         ToolDefinition::function(
             "ask_question",
             "Ask ONE clarifying question with recommended options and a reasoning note_prompt. Even calls query the User Clone; odd calls go to the real User.",
@@ -31,7 +33,7 @@ pub fn companion_tools() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         ),
-    ]
+    ]).clone()
 }
 
 pub(crate) fn bash_tool() -> ToolDefinition {
@@ -82,69 +84,76 @@ fn mark_prunable_tool() -> ToolDefinition {
 }
 
 pub fn specifier_companion_tools() -> Vec<ToolDefinition> {
-    let mut t = vec![
-        bash_tool(),
-        mark_prunable_tool(),
-        ToolDefinition::function(
-            "commit_probe_plan",
-            "Commit the complete, non-overlapping Probe plan covering 100% of requirements and dispatch N parallel per-Probe Specifiers.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "upsert_probes": {
-                        "type": "array",
-                        "description": "Probes to create (new) or edit/refine (existing) in parallel (non-overlapping scopes); omit unchanged Probes.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "probe_name": { "type": "string", "description": "Filename stem [a-z0-9_-] for `probes/<probe_name>.rs`." },
-                                "probe_id": { "type": "string", "description": "Stable `@id` slug (keep unchanged when editing an existing Probe)." },
-                                "stake": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Default importance stake (1-10)." },
-                                "scope_and_requirements": { "type": "string", "description": "Complete, self-contained assignment of every requirement, edge case, input file, and workspace boundary this Probe owns." }
-                            },
-                            "required": ["probe_name", "probe_id", "stake", "scope_and_requirements"],
-                            "additionalProperties": false
-                        }
+    static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut t = vec![
+            bash_tool(),
+            mark_prunable_tool(),
+            ToolDefinition::function(
+                "commit_probe_plan",
+                "Commit the complete, non-overlapping Probe plan covering 100% of requirements and dispatch N parallel per-Probe Specifiers.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "upsert_probes": {
+                            "type": "array",
+                            "description": "Probes to create (new) or edit/refine (existing) in parallel (non-overlapping scopes); omit unchanged Probes.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "probe_name": { "type": "string", "description": "Filename stem [a-z0-9_-] for `probes/<probe_name>.rs`." },
+                                    "probe_id": { "type": "string", "description": "Stable `@id` slug (keep unchanged when editing an existing Probe)." },
+                                    "stake": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Default importance stake (1-10)." },
+                                    "scope_and_requirements": { "type": "string", "description": "Complete, self-contained assignment of every requirement, edge case, input file, and workspace boundary this Probe owns." }
+                                },
+                                "required": ["probe_name", "probe_id", "stake", "scope_and_requirements"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "remove_probes": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Probe names (stems) retracted by the user to delete from `probes/` (empty array if none)."
+                        },
+                        "summary": { "type": "string", "description": "Concise summary of the complete Probe partition." }
                     },
-                    "remove_probes": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Probe names (stems) retracted by the user to delete from `probes/` (empty array if none)."
-                    },
-                    "summary": { "type": "string", "description": "Concise summary of the complete Probe partition." }
-                },
-                "required": ["upsert_probes", "remove_probes", "summary"],
-                "additionalProperties": false
-            }),
-        ),
-    ];
-    t.extend(crate::fast_path::direct_executor_tools());
-    t.extend(parent_web_research_tools());
-    t
+                    "required": ["upsert_probes", "remove_probes", "summary"],
+                    "additionalProperties": false
+                }),
+            ),
+        ];
+        t.extend(crate::fast_path::direct_executor_tools());
+        t.extend(parent_web_research_tools());
+        t
+    }).clone()
 }
 
 pub fn specifier_tools() -> Vec<ToolDefinition> {
-    let mut t = vec![
-        bash_tool(),
-        ToolDefinition::function(
-            "publish_probe",
-            "Compile, validate metadata, and publish this Probe `.rs` file (launches Executor on v1 or pushes live upgrade on v2+).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "summary": { "type": "string", "description": "Concise 1-line summary of this Probe revision." }
-                },
-                "required": ["summary"],
-                "additionalProperties": false
-            }),
-        ),
-    ];
-    t.extend(parent_web_research_tools());
-    t
+    static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut t = vec![
+            bash_tool(),
+            ToolDefinition::function(
+                "publish_probe",
+                "Compile, validate metadata, and publish this Probe `.rs` file (launches Executor on v1 or pushes live upgrade on v2+).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "summary": { "type": "string", "description": "Concise 1-line summary of this Probe revision." }
+                    },
+                    "required": ["summary"],
+                    "additionalProperties": false
+                }),
+            ),
+        ];
+        t.extend(parent_web_research_tools());
+        t
+    }).clone()
 }
 
 pub fn verdict_decider_tools() -> Vec<ToolDefinition> {
-    vec![ToolDefinition::function(
+    static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    CACHE.get_or_init(|| vec![ToolDefinition::function(
         "decide_verdict",
         "Classify the judge response (from User or User Clone) into a strict PASS/FAIL verdict with brief reasoning.",
         json!({
@@ -156,11 +165,12 @@ pub fn verdict_decider_tools() -> Vec<ToolDefinition> {
             "required": ["passed", "reasoning"],
             "additionalProperties": false
         }),
-    )]
+    )]).clone()
 }
 
 pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
-    vec![
+    static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    CACHE.get_or_init(|| vec![
         bash_tool(),
         mark_prunable_tool(),
         ToolDefinition::function(
@@ -179,26 +189,30 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         ),
-    ]
+    ]).clone()
 }
 
 pub fn executor_tools() -> Vec<ToolDefinition> {
-    let mut t = vec![
-        bash_tool(), mark_prunable_tool(),
-        ToolDefinition::function("run_probes", "Execute all read-only Probes against your Adapter(s) and return pass/fail results.", json!({ "type": "object", "properties": {}, "additionalProperties": false })),
-        ToolDefinition::function("submit_appeal", "Submit a logical Appeal to Specifier ONLY when a Probe is flawed/contradictory (is_executor_fault must be false).", json!({
-            "type": "object",
-            "properties": { "probe_name": { "type": "string" }, "request_id": { "type": "string" }, "is_executor_fault": { "type": "boolean" }, "flaw_description": { "type": "string" }, "tried_and_failed": { "type": "array", "items": { "type": "string" } }, "logical_proof": { "type": "string" } },
-            "required": ["probe_name", "request_id", "is_executor_fault", "flaw_description", "tried_and_failed", "logical_proof"], "additionalProperties": false
-        })),
-        done_tool("Finish execution after all Probes pass."),
-    ];
-    t.extend(parent_web_research_tools());
-    t
+    static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut t = vec![
+            bash_tool(), mark_prunable_tool(),
+            ToolDefinition::function("run_probes", "Execute all read-only Probes against your Adapter(s) and return pass/fail results.", json!({ "type": "object", "properties": {}, "additionalProperties": false })),
+            ToolDefinition::function("submit_appeal", "Submit a logical Appeal to Specifier ONLY when a Probe is flawed/contradictory (is_executor_fault must be false).", json!({
+                "type": "object",
+                "properties": { "probe_name": { "type": "string" }, "request_id": { "type": "string" }, "is_executor_fault": { "type": "boolean" }, "flaw_description": { "type": "string" }, "tried_and_failed": { "type": "array", "items": { "type": "string" } }, "logical_proof": { "type": "string" } },
+                "required": ["probe_name", "request_id", "is_executor_fault", "flaw_description", "tried_and_failed", "logical_proof"], "additionalProperties": false
+            })),
+            done_tool("Finish execution after all Probes pass."),
+        ];
+        t.extend(parent_web_research_tools());
+        t
+    }).clone()
 }
 
 pub fn exploiter_tools() -> Vec<ToolDefinition> {
-    vec![
+    static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    CACHE.get_or_init(|| vec![
         bash_tool(),
         ToolDefinition::function("report_output_exploit", "Fast bypass: submit a concrete, intentionally WRONG Adapter output JSON that STILL passes `--check <request_id>` (Mochi executes `<probe_bin> --check` mechanically before forwarding to Specifier).", json!({
             "type": "object",
@@ -223,5 +237,5 @@ pub fn exploiter_tools() -> Vec<ToolDefinition> {
             "properties": { "summary": { "type": "string", "description": "Concise summary (<=2000 chars) of concrete attacks you tried, why each failed, and why the Probe now holds." } },
             "required": ["summary"], "additionalProperties": false
         })),
-    ]
+    ]).clone()
 }
