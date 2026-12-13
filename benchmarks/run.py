@@ -89,9 +89,10 @@ def ensure_linux_binary(code_hash: str) -> Path:
         "-v", f"{target_vol}:/build/target",
         "-e", "CARGO_TARGET_DIR=/build/target",
         "rust:1-slim-bookworm",
-        "bash", "-lc",
+        "bash", "-c",
         (
             "set -euo pipefail; "
+            "export PATH=\"/usr/local/cargo/bin:$PATH\"; "
             "apt-get update -qq && apt-get install -y -qq --no-install-recommends pkg-config libssl-dev g++ curl unzip >/dev/null; "
             "rm -rf /build/src && mkdir -p /build/src && cp -a /src/Cargo.toml /src/Cargo.lock /src/src /src/clone /src/scripts /build/src/; "
             "bash /build/src/scripts/setup-opentui.sh --prebuilt; "
