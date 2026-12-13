@@ -34,7 +34,7 @@ pub enum ProviderSubView { List, Configure, EditKey }
 pub enum ProviderAction { OAuthLogin, EditKey, ToggleEnabled, SignOut }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WizardAction { None, StartBootstrap, Close, FetchCatalog, StartOAuthLogin }
+pub enum WizardAction { None, StartBootstrap, Close, Launch, FetchCatalog, StartOAuthLogin }
 
 #[derive(Clone)]
 pub struct SetupWizardState {
@@ -283,7 +283,7 @@ pub fn handle_wizard_key_mod(w: &mut SetupWizardState, chat_history: &mut Vec<St
             }
             WizardAction::None
         }
-        WizardStep::Summary if code == KeyCode::Enter => { w.active = false; WizardAction::Close }
+        WizardStep::Summary if code == KeyCode::Enter => { let _ = w.persist_settings(); w.active = false; WizardAction::Launch }
         _ => WizardAction::None,
     }
 }
@@ -378,11 +378,13 @@ fn handle_models_key(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
 enum WizardEv { Catalog(Vec<ModelOption>), Log(String), OAuthCode(String, String), OAuthDone(std::result::Result<OauthTokens, String>), Done(std::result::Result<SetupReadiness, String>) }
 
 /// Runs the standalone full-screen interactive OpenTUI setup wizard (`mochi setup`).
-pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool) -> Result<()> {
+/// Returns `Ok(true)` when the user confirms Launch on the final Ready step, or `Ok(false)` on Esc/close.
+pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool) -> Result<bool> {
     let theme = Theme::load_global();
     let settings = UserSettings::load_from(cfg_path).unwrap_or_default();
     let state = Rc::new(RefCell::new(SetupWizardState::from_settings(&settings, cfg_path.to_path_buf(), data_dir.to_path_buf(), true)));
     let chat_log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let launch_requested = Rc::new(std::cell::Cell::new(false));
     let app = App::new(AppOptions::default().with_title("Mochi Setup").with_theme(theme.to_opentui_theme())).map_err(|e| anyhow::anyhow!("OpenTUI init failed: {e}"))?;
     let panel = Rc::new(WizardPanel::new(&app, &theme, true));
     let toasts = ToastHost::new(&app, &theme);
@@ -428,7 +430,7 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
     app.on_resize({ let (st, pnl, th) = (Rc::clone(&state), Rc::clone(&panel), theme.clone()); move |_cx, _, _| { pnl.sync(&st.borrow(), &th); } });
     let (cp, dd, proxy) = (cfg_path.to_path_buf(), data_dir.to_path_buf(), app.proxy());
     app.on_key_capture({
-        let (st, cl, pnl, th, tst) = (Rc::clone(&state), Rc::clone(&chat_log), Rc::clone(&panel), theme.clone(), toasts.clone());
+        let (st, cl, pnl, th, tst, launch_flag) = (Rc::clone(&state), Rc::clone(&chat_log), Rc::clone(&panel), theme.clone(), toasts.clone(), Rc::clone(&launch_requested));
         move |cx, key| {
             if key.matches("ctrl+c") { cx.quit(); return; }
             let (in_key, in_models, empty_q) = { let w = st.borrow(); (w.is_editing_key(), w.is_filtering_models(), w.model_search.is_empty()) };
@@ -439,6 +441,7 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
             let mut w = st.borrow_mut();
             match handle_wizard_key_mod(&mut w, &mut cl.borrow_mut(), key.code, key.modifiers) {
                 WizardAction::Close => { cx.quit(); return; }
+                WizardAction::Launch => { launch_flag.set(true); cx.quit(); return; }
                 WizardAction::FetchCatalog => spawn_cat(w.catalog_providers(), proxy.clone()),
                 WizardAction::StartOAuthLogin => {
                     let cancel = w.oauth_cancel.clone().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
@@ -467,5 +470,6 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
             pnl.sync(&w, &th); pnl.focus_active(&w); cx.stop_propagation();
         }
     });
-    app.run().map_err(|e| anyhow::anyhow!("OpenTUI setup error: {e}"))
+    app.run().map_err(|e| anyhow::anyhow!("OpenTUI setup error: {e}"))?;
+    Ok(launch_requested.get())
 }

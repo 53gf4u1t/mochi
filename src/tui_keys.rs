@@ -15,7 +15,12 @@ impl AppState {
         if self.pending_permission.is_some() { return self.handle_permission_key(code); }
         if self.wizard.active {
             let act = handle_wizard_key_mod(&mut self.wizard, &mut self.chat_history, code, modifiers);
-            if act == WizardAction::Close && let Ok(s) = UserSettings::load_from(&self.config_path) { self.settings = s; }
+            if matches!(act, WizardAction::Close | WizardAction::Launch) && let Ok(s) = UserSettings::load_from(&self.config_path) {
+                self.settings = s;
+                if self.settings.has_enabled_credential() {
+                    self.chat_history.retain(|l| !l.starts_with("No enabled provider credentials"));
+                }
+            }
             return match act {
                 WizardAction::StartBootstrap => Some(UiCommand::RunSetupBootstrap),
                 WizardAction::StartOAuthLogin => Some(UiCommand::RunOAuthLogin { cancel: self.wizard.oauth_cancel.clone().unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))) }),

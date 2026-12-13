@@ -169,7 +169,15 @@ fn main() -> Result<()> {
         Commands::Probes { json } => run_probes_cmd(&attach(cfg)?, json),
         Commands::Resolve { resolution, note, wait, json } => block_on_lean(async { run_resolve_cmd(&attach(cfg)?, &settings, &resolution, note, wait, json).await }),
         Commands::Theme { action } => run_theme_cmd(action),
-        Commands::Setup { skip_downloads, non_interactive } => run_setup_wizard(&cfg_path, &UserSettings::data_dir(), skip_downloads, non_interactive),
+        Commands::Setup { skip_downloads, non_interactive } => {
+            if run_setup_wizard(&cfg_path, &UserSettings::data_dir(), skip_downloads, non_interactive)? {
+                let fresh = UserSettings::load_from(&cfg_path)?;
+                let fresh_cfg = MochiConfig::for_workspace(&cli.workspace).with_settings(&fresh).with_global_user_store();
+                block_on_lean(run_tui(attach(fresh_cfg)?, fresh, cfg_path))
+            } else {
+                Ok(())
+            }
+        }
         Commands::Config { action } => run_config_cmd(&cfg_path, &settings, action),
         Commands::Auth { action } => run_auth_cmd(&cfg_path, &settings, action.unwrap_or(AuthCommands::Status)),
         Commands::Persona { action } => run_persona_cmd(&cfg.persona_path, action),

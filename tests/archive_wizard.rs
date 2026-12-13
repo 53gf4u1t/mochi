@@ -191,7 +191,7 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     assert_eq!(w.step, WizardStep::Install);
     handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::Summary);
-    assert_eq!(handle_wizard_key(&mut w, &mut log, KeyCode::Enter), WizardAction::Close);
+    assert_eq!(handle_wizard_key(&mut w, &mut log, KeyCode::Enter), WizardAction::Launch);
     assert!(!w.active);
 
     // Verify everything persisted cleanly to config.json!

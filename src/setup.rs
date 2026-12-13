@@ -212,7 +212,7 @@ pub fn bootstrap_resources(
     Ok(check_readiness(cfg_path, data_dir, settings))
 }
 
-pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, non_interactive: bool) -> Result<()> {
+pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, non_interactive: bool) -> Result<bool> {
     if !non_interactive && io::stdin().is_terminal() && io::stdout().is_terminal() {
         return run_interactive_setup_wizard(cfg_path, data_dir, skip_downloads);
     }
@@ -274,7 +274,7 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
     if final_state.is_complete() { f.ok("Mochi is ready. Launch with `mochi`."); }
     else { f.warn(format!("Remaining: {}", final_state.missing_items().join(", "))); }
     println!();
-    Ok(())
+    Ok(false)
 }
 
 pub(crate) fn read_secret_line() -> Result<String> {
