@@ -206,18 +206,19 @@ pub fn replace_embedder_and_reindex(data_dir: &Path, target: EmbedderBackend, di
 pub fn prompt_hardware_embedder_mismatch(data_dir: &Path, dim: usize) {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() { return; }
     let Some(m) = detect_hardware_mismatch(&models_dir(data_dir)) else { return; };
+    let f = crate::banner::CliFmt::stderr();
     if m.recommended == EmbedderBackend::Qwen3Vl2b && !m.llama_server_ready {
-        eprintln!("[mochi] {}", m.message);
+        eprintln!("  {}{}◆{} {}{}{}", f.accent, f.bold, f.reset, f.yellow, m.message, f.reset);
         return;
     }
-    eprint!("[mochi] {} [y/N]: ", m.message);
+    eprint!("  {}{}▲{} {}{}{} {}[y/N]:{} ", f.yellow, f.bold, f.reset, f.text, m.message, f.reset, f.dim, f.reset);
     let _ = io::stderr().flush();
     let mut ans = String::new();
     if io::stdin().read_line(&mut ans).is_ok() && matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        eprintln!("[mochi] Replacing embedder with {} and re-indexing RAG...", m.recommended.label());
+        eprintln!("  {}◆{} {}Replacing embedder with {} and re-indexing RAG...{}", f.accent, f.reset, f.dim, m.recommended.label(), f.reset);
         match replace_embedder_and_reindex(data_dir, m.recommended, dim) {
-            Ok(n) => eprintln!("[mochi] Switched to {} (re-indexed {n} RAG records).", m.recommended.label()),
-            Err(e) => eprintln!("[mochi] Embedder switch failed: {e}"),
+            Ok(n) => eprintln!("  {}{}✓{} {}Switched to {} (re-indexed {n} RAG records).{}", f.green, f.bold, f.reset, f.text, m.recommended.label(), f.reset),
+            Err(e) => f.err(format!("Embedder switch failed: {e}")),
         }
     }
 }
