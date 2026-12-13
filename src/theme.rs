@@ -295,6 +295,42 @@ impl Theme {
         ]
     }
 
+    /// Renders one segment of a unified segmented-pill tab bar ("bubble inside a bubble").
+    /// Place all `total` segments in a `.row().gap(0)` container so the outer `track_bg`
+    /// forms one seamless rounded pill while the active tab pops as a rounded inner pill.
+    #[allow(clippy::too_many_arguments)]
+    pub fn segmented_tab_spans(
+        &self,
+        label: &str,
+        idx: usize,
+        total: usize,
+        is_active: bool,
+        active_fg: Color,
+        active_bg: Color,
+        inactive_fg: Color,
+        track_bg: Color,
+        outer_bg: Color,
+    ) -> Vec<opentui::style::Span<'static>> {
+        use opentui::style::Stylize;
+        let is_first = idx == 0;
+        let is_last = idx + 1 >= total;
+        let mut out = Vec::with_capacity(5);
+        if is_active {
+            out.push(PILL_L.fg(active_bg).bg(if is_first { outer_bg } else { track_bg }));
+            out.push(format!(" {label} ").fg(active_fg).bg(active_bg).bold());
+            out.push(PILL_R.fg(active_bg).bg(if is_last { outer_bg } else { track_bg }));
+        } else {
+            if is_first {
+                out.push(PILL_L.fg(track_bg).bg(outer_bg));
+            }
+            out.push(format!(" {label} ").fg(inactive_fg).bg(track_bg));
+            if is_last {
+                out.push(PILL_R.fg(track_bg).bg(outer_bg));
+            }
+        }
+        out
+    }
+
     pub fn keycap_spans(&self, pairs: &[(&str, &str)]) -> Vec<opentui::style::Span<'static>> {
         use opentui::style::Stylize;
         let mut out = Vec::with_capacity(pairs.len() * 3);

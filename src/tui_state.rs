@@ -366,6 +366,7 @@ pub enum UiCommand {
     RetrySpecifierTurn {
         turn_summary: String,
     },
+    CancelActiveWork,
     ProviderSwitched,
     ManageChat(ChatUiAction),
     ReplyPermission(PermissionDecision),

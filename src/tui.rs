@@ -1265,6 +1265,9 @@ fn run_tui_sync(
     let companion_lock: Arc<AsyncMutex<()>> = Arc::new(AsyncMutex::new(()));
     let shared_rag: SharedRag = Arc::new(Mutex::new(None));
     let bg_spec_tx: Rc<RefCell<Option<mpsc::UnboundedSender<BgMsg>>>> = Rc::new(RefCell::new(None));
+    let bg_cancel = Arc::new(tokio::sync::Notify::new());
+    let active_handles: Rc<RefCell<Vec<tokio::task::JoinHandle<()>>>> =
+        Rc::new(RefCell::new(Vec::new()));
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiUpdate>();
     let proxy_ui = proxy.clone();
     rt.spawn(async move {
@@ -1306,7 +1309,7 @@ fn run_tui_sync(
     });
 
     let on_cmd: Rc<RefCell<dyn FnMut(UiCommand)>> = Rc::new(RefCell::new({
-        let (cfg_rc, cp, ui_tx2, prx, ptx, srag, btx_rc, usage, rt2, preplies, comp_lock) = (
+        let (cfg_rc, cp, ui_tx2, prx, ptx, srag, btx_rc, usage, rt2, preplies, comp_lock, bg_can, handles) = (
             Rc::clone(&cur_cfg),
             config_path.clone(),
             ui_tx.clone(),
@@ -1318,11 +1321,23 @@ fn run_tui_sync(
             rt.clone(),
             Rc::clone(&pending_replies),
             Arc::clone(&companion_lock),
+            Arc::clone(&bg_cancel),
+            Rc::clone(&active_handles),
         );
         move |cmd: UiCommand| {
             if let UiCommand::ReplyPermission(dec) = cmd {
                 if let Some(tx) = preplies.borrow_mut().pop_front() {
                     let _ = tx.send(dec);
+                }
+                return;
+            }
+            if matches!(cmd, UiCommand::CancelActiveWork) {
+                for h in handles.borrow_mut().drain(..) {
+                    h.abort();
+                }
+                bg_can.notify_waiters();
+                for tx in preplies.borrow_mut().drain(..) {
+                    let _ = tx.send(PermissionDecision::Deny);
                 }
                 return;
             }
@@ -1356,10 +1371,13 @@ fn run_tui_sync(
                     Arc::clone(&usage),
                     approver,
                     ui_tx2.clone(),
+                    Arc::clone(&bg_can),
                 );
                 *btx_rc.borrow_mut() = Some(btx);
             }
-            spawn_ui_command(
+            let mut hs = handles.borrow_mut();
+            hs.retain(|h| !h.is_finished());
+            let jh = spawn_ui_command(
                 &rt2,
                 cmd,
                 cfg_now,
@@ -1370,6 +1388,7 @@ fn run_tui_sync(
                 Arc::clone(&usage),
                 Arc::clone(&comp_lock),
             );
+            hs.push(jh);
         }
     }));
 

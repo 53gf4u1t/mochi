@@ -56,6 +56,7 @@ pub struct QuestionCard {
     opt_texts: Vec<Text>,
     pub custom_box: View,
     pub custom_input: Input,
+    note_label: Text,
     pub note_box: View,
     pub note_input: Input,
     footer_hint: Text,
@@ -70,10 +71,10 @@ impl QuestionCard {
             .border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.mantle)
             .padding_x(2).height(1).shrink(0.0).visible(false).child(&mini_text).child(&mini_dismiss);
 
-        let hdr_title = Text::new(app, "Question · Companion").fg(t.accent).bold().shrink(0.0);
+        let hdr_title = Text::new(app, t.pill_spans("Question", t.crust, t.accent, t.mantle)).shrink(0.0);
         let hdr_minimize = Text::new(app, "esc minimize").fg(t.overlay0).shrink(0.0);
         let hdr = View::new(app).row().justify(Justify::SpaceBetween).align_items(Align::Center).gap(2)
-            .shrink(0.0).child(&hdr_title).child(&hdr_minimize);
+            .margin_edge(Edge::Bottom, 1).shrink(0.0).child(&hdr_title).child(&hdr_minimize);
 
         let q_title = Text::new(app, "").fg(t.text).bold().wrap(WrapMode::Word).shrink(0.0);
         let q_guess = Text::new(app, "").fg(t.overlay0).wrap(WrapMode::Word).shrink(0.0).visible(false);
@@ -83,19 +84,28 @@ impl QuestionCard {
         let mut opts_box = View::new(app).gap(0).margin_edge(Edge::Top, 1).shrink(0.0);
         for _ in 0..MAX_Q_OPTS {
             let txt = Text::new(app, "").fg(t.subtext1).wrap(WrapMode::Word);
-            let row = View::new(app).bg(t.mantle).padding_x(2).shrink(0.0).visible(false).child(&txt);
+            let row = View::new(app)
+                .border(BorderStyle::Single)
+                .border_sides(Sides::LEFT)
+                .border_color(t.mantle)
+                .bg(t.mantle)
+                .padding_x(2)
+                .shrink(0.0)
+                .visible(false)
+                .child(&txt);
             opts_box = opts_box.child(&row);
             opt_rows.push(row);
             opt_texts.push(txt);
         }
 
         let custom_input = Input::new(app).placeholder("Type your custom answer…").bind("ctrl+v", EditorAction::Paste);
-        let custom_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface2)
-            .bg(t.surface0).padding_x(2).margin_edge(Edge::Left, 2).height(1).shrink(0.0).visible(false).child(&custom_input);
+        let custom_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent)
+            .bg(t.surface0).padding_x(2).margin_edge(Edge::Top, 1).height(1).shrink(0.0).visible(false).child(&custom_input);
 
-        let note_input = Input::new(app).placeholder("Note (optional): why does this feel better?").bind("ctrl+v", EditorAction::Paste);
+        let note_label = Text::new(app, "Note (optional)").fg(t.overlay1).margin_edge(Edge::Top, 1).shrink(0.0);
+        let note_input = Input::new(app).placeholder("Why does this feel better?").bind("ctrl+v", EditorAction::Paste);
         let note_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface2)
-            .bg(t.surface0).padding_x(2).margin_edge(Edge::Top, 1).height(1).shrink(0.0).child(&note_input);
+            .bg(t.surface0).padding_x(2).height(1).shrink(0.0).child(&note_input);
 
         let footer_hint = Text::new(app, "").fg(t.overlay1);
         let submit_btn = Text::new(app, t.pill_spans("Submit", t.crust, t.accent, t.mantle)).shrink(0.0);
@@ -103,11 +113,11 @@ impl QuestionCard {
             .margin_edge(Edge::Top, 1).shrink(0.0).child(&footer_hint).child(&submit_btn);
 
         let card = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent)
-            .bg(t.mantle).padding_x(3).padding_y(1).gap(0).shrink(0.0).visible(false)
-            .child(&hdr).child(&q_title).child(&q_guess).child(&opts_box).child(&custom_box).child(&note_box).child(&footer);
+            .bg(t.mantle).padding_x(4).padding_y(1).gap(0).shrink(0.0).visible(false)
+            .child(&hdr).child(&q_title).child(&q_guess).child(&opts_box).child(&custom_box).child(&note_label).child(&note_box).child(&footer);
 
         let root = View::new(app).gap(0).shrink(0.0).visible(false).child(&mini_bar).child(&card);
-        Self { root, mini_bar, mini_text, mini_dismiss, card, hdr_title, hdr_minimize, q_title, q_guess, opt_rows, opt_texts, custom_box, custom_input, note_box, note_input, footer_hint, submit_btn }
+        Self { root, mini_bar, mini_text, mini_dismiss, card, hdr_title, hdr_minimize, q_title, q_guess, opt_rows, opt_texts, custom_box, custom_input, note_label, note_box, note_input, footer_hint, submit_btn }
     }
 
     pub fn sync(&self, s: &AppState, t: &Theme, tw: u16, th: u16) {
@@ -136,9 +146,14 @@ impl QuestionCard {
         }
         self.mini_bar.visible(false);
         let focused = matches!(s.chat_focus, ChatFocus::QuestionOptions | ChatFocus::QuestionCustom | ChatFocus::QuestionNote);
-        self.card.visible(true).padding_x(px).padding_y(u32::from(th >= 26))
+        self.card.visible(true).bg(t.mantle).padding_x(if tw < 96 { 2 } else { 4 }).padding_y(u32::from(th >= 26))
             .border_color(if focused { t.accent } else { t.surface1 });
-        self.hdr_title.set_text(if q.multi_select { "Question · Companion (multi-select)" } else { "Question · Companion" }.fg(t.accent).bold());
+        self.hdr_title.set_text(t.pill_spans(
+            if q.multi_select { "Question · Multi" } else { "Question" },
+            t.crust,
+            t.accent,
+            t.mantle,
+        ));
         self.hdr_minimize.visible(tw >= 80);
         self.q_title.set_text(q.question.clone().fg(t.text).bold());
         if let Some(pred) = &q.clone_prediction {
@@ -156,19 +171,24 @@ impl QuestionCard {
                 let checked = s.question_selected.contains(&i);
                 let marker = if q.multi_select {
                     if checked { "[✓] " } else { "[ ] " }
-                } else if is_cur { "▸ " } else { "  " };
-                let prefix = format!("{marker}{}. ", i + 1);
-                self.opt_rows[i].visible(true).bg(if is_cur { t.surface0 } else { t.mantle });
+                } else { "" };
+                let prefix = format!("{marker}{}.  ", i + 1);
+                self.opt_rows[i]
+                    .visible(true)
+                    .bg(if is_cur { t.surface0 } else { t.mantle })
+                    .border_color(if is_cur { t.accent } else { t.mantle });
                 self.opt_texts[i].set_text(vec![
-                    prefix.fg(if is_cur || checked { t.accent } else { t.overlay0 }).bold(),
+                    prefix.fg(if is_cur || checked { t.accent } else { t.overlay1 }).bold(),
                     q.options[i].clone().fg(if is_cur { t.text } else { t.subtext1 }),
                 ]);
             } else if i == other_idx {
                 let is_cur = cur == other_idx && matches!(s.chat_focus, ChatFocus::QuestionOptions | ChatFocus::QuestionCustom);
-                let marker = if is_cur { "▸ " } else { "  " };
-                self.opt_rows[i].visible(true).bg(if is_cur { t.surface0 } else { t.mantle });
+                self.opt_rows[i]
+                    .visible(true)
+                    .bg(if is_cur { t.surface0 } else { t.mantle })
+                    .border_color(if is_cur { t.accent } else { t.mantle });
                 self.opt_texts[i].set_text(vec![
-                    format!("{marker}{}. ", other_idx + 1).fg(if is_cur { t.accent } else { t.overlay0 }).bold(),
+                    format!("{}.  ", other_idx + 1).fg(if is_cur { t.accent } else { t.overlay1 }).bold(),
                     "Other — type a custom answer".fg(if is_cur { t.text } else { t.overlay0 }),
                 ]);
             } else {
@@ -177,13 +197,14 @@ impl QuestionCard {
         }
 
         let show_custom = cur == other_idx || !s.question_custom.is_empty() || s.chat_focus == ChatFocus::QuestionCustom;
-        self.custom_box.visible(show_custom).border_color(if s.chat_focus == ChatFocus::QuestionCustom { t.accent } else { t.surface1 });
+        self.custom_box.visible(show_custom).bg(t.surface0).border_color(if s.chat_focus == ChatFocus::QuestionCustom { t.accent } else { t.surface2 });
         if self.custom_input.value() != s.question_custom { self.custom_input.set_value(&s.question_custom); }
 
-        let note_ph = if q.note_prompt.trim().is_empty() { "Note (optional): why does this feel better?".into() }
-            else { format!("Note (optional): {}", q.note_prompt) };
+        let note_ph = if q.note_prompt.trim().is_empty() { "Why does this feel better?".into() }
+            else { q.note_prompt.clone() };
+        self.note_label.set_text("Note (optional):".fg(if s.chat_focus == ChatFocus::QuestionNote { t.accent } else { t.overlay1 }));
         self.note_input.placeholder(note_ph);
-        self.note_box.border_color(if s.chat_focus == ChatFocus::QuestionNote { t.accent } else { t.surface1 });
+        self.note_box.bg(t.surface0).border_color(if s.chat_focus == ChatFocus::QuestionNote { t.accent } else { t.surface2 });
         if self.note_input.value() != s.note_input { self.note_input.set_value(&s.note_input); }
 
         self.footer_hint.visible(false);

@@ -87,7 +87,7 @@ pub(crate) fn spawn_ui_command(
     bg_spec_tx: Option<mpsc::UnboundedSender<BgMsg>>,
     session_usage: Arc<Mutex<TokenUsageTotals>>,
     companion_lock: Arc<AsyncMutex<()>>,
-) {
+) -> tokio::task::JoinHandle<()> {
     rt.spawn(async move {
         let settings = UserSettings::load_from(&config_path).unwrap_or_default();
         if let UiCommand::RunSetupBootstrap = cmd {
@@ -396,7 +396,8 @@ pub(crate) fn spawn_ui_command(
             | UiCommand::RunOAuthLogin { .. }
             | UiCommand::FetchCatalog(_)
             | UiCommand::ProviderSwitched
+            | UiCommand::CancelActiveWork
             | UiCommand::RetrySpecifierTurn { .. } => {}
         }
-    });
+    })
 }

@@ -74,26 +74,26 @@ pub struct MochiUi {
 
 impl MochiUi {
     pub fn build(app: &App, t: &Theme) -> Self {
-        // Airy 1-row Catppuccin crust top bar: rounded brand pill + spacious view tabs + quiet folder pill on right
-        let brand = Text::new(app, t.pill_spans("MOCHI", t.crust, t.accent, t.crust)).shrink(0.0);
+        // Seamless base-canvas top bar: brand pill + unified segmented view bubble + quiet folder pill on right
+        let brand = Text::new(app, t.pill_spans("MOCHI", t.crust, t.accent, t.base)).shrink(0.0);
         let nav_tabs = std::array::from_fn(|i| {
             Text::new(app, ActiveView::ALL[i].label())
-                .fg(t.overlay1)
+                .fg(t.subtext1)
                 .shrink(0.0)
         });
-        let mut tabs_row = View::new(app).row().gap(3).align_items(Align::Center).shrink(0.0);
+        let mut tabs_row = View::new(app).row().gap(0).align_items(Align::Center).shrink(0.0);
         for tab in &nav_tabs {
             tabs_row = tabs_row.child(tab);
         }
-        let perm_chip = Text::new(app, t.pill_spans("Permission", t.crust, t.red, t.crust))
+        let perm_chip = Text::new(app, t.pill_spans("Permission", t.crust, t.red, t.base))
             .shrink(0.0)
             .visible(false);
-        let esc_chip = Text::new(app, t.pill_spans("Escalation", t.crust, t.peach, t.crust))
+        let esc_chip = Text::new(app, t.pill_spans("Escalation", t.crust, t.peach, t.base))
             .shrink(0.0)
             .visible(false);
         let header_left = View::new(app)
             .row()
-            .gap(4)
+            .gap(3)
             .align_items(Align::Center)
             .child(&brand)
             .child(&tabs_row)
@@ -102,7 +102,7 @@ impl MochiUi {
         let header_folder = Text::new(app, "").fg(t.overlay1).shrink(0.0);
         let header = View::new(app)
             .row()
-            .bg(t.crust)
+            .bg(t.base)
             .padding_x(3)
             .height(1)
             .justify(Justify::SpaceBetween)
@@ -175,14 +175,15 @@ impl MochiUi {
             .child(&ans_input);
 
         let composer_meta_left = Text::new(app, "").fg(t.subtext0).shrink(0.0);
-        let composer_profile_pill = Text::new(app, "").shrink(0.0);
-        let composer_left_group = View::new(app)
-            .row()
-            .gap(1)
-            .align_items(Align::Center)
-            .child(&composer_meta_left)
-            .child(&composer_profile_pill);
         let composer_meta_right = Text::new(app, "").shrink(0.0);
+        let composer_profile_pill = Text::new(app, "").shrink(0.0);
+        let composer_right_group = View::new(app)
+            .row()
+            .gap(2)
+            .align_items(Align::Center)
+            .shrink(0.0)
+            .child(&composer_meta_right)
+            .child(&composer_profile_pill);
         let composer_meta = View::new(app)
             .row()
             .justify(Justify::SpaceBetween)
@@ -192,8 +193,8 @@ impl MochiUi {
             .height(1)
             .gap(2)
             .shrink(0.0)
-            .child(&composer_left_group)
-            .child(&composer_meta_right);
+            .child(&composer_meta_left)
+            .child(&composer_right_group);
 
         let composer_unit = View::new(app)
             .gap(0)
@@ -347,7 +348,7 @@ impl MochiUi {
             .child(&footer_help);
         let footer = View::new(app)
             .row()
-            .bg(t.crust)
+            .bg(t.base)
             .padding_x(3)
             .height(1)
             .justify(Justify::SpaceBetween)
@@ -478,25 +479,32 @@ impl MochiUi {
     }
 
     fn sync_header(&self, s: &AppState, t: &Theme, tw: u16) {
-        self.header.bg(t.crust).padding_x(if tw < 90 { 1 } else { 3 });
-        self.brand.set_text(t.pill_spans("MOCHI", t.crust, t.accent, t.crust));
+        self.header.bg(t.base).padding_x(if tw < 90 { 1 } else { 3 });
+        self.brand.set_text(t.pill_spans("MOCHI", t.crust, t.accent, t.base));
+        let total = ActiveView::ALL.len();
         for (i, view) in ActiveView::ALL.iter().enumerate() {
-            if s.view == *view {
-                self.nav_tabs[i].set_text(t.pill_spans(view.label(), t.accent, t.surface0, t.crust));
-            } else {
-                self.nav_tabs[i].set_text(view.label().fg(t.overlay1));
-            }
+            self.nav_tabs[i].set_text(t.segmented_tab_spans(
+                view.label(),
+                i,
+                total,
+                s.view == *view,
+                t.crust,
+                t.accent,
+                t.subtext1,
+                t.surface0,
+                t.base,
+            ));
         }
         self.perm_chip
-            .set_text(t.pill_spans("Permission", t.crust, t.red, t.crust))
+            .set_text(t.pill_spans("Permission", t.crust, t.red, t.base))
             .visible(s.pending_permission.is_some() && s.view != ActiveView::Chat);
         self.esc_chip
-            .set_text(t.pill_spans("Escalation", t.crust, t.peach, t.crust))
+            .set_text(t.pill_spans("Escalation", t.crust, t.peach, t.base))
             .visible(s.pending_escalation.is_some() && s.esc_deferred);
         // Quiet, clickable folder pill on far right — zero Probes 2/2 or chat title clutter!
         if tw >= 76 {
             self.header_folder
-                .set_text(t.pill_spans(&s.project_label, t.subtext1, t.surface0, t.crust))
+                .set_text(t.pill_spans(&s.project_label, t.subtext1, t.surface0, t.base))
                 .visible(true);
         } else {
             self.header_folder.visible(false);
@@ -567,7 +575,7 @@ impl MochiUi {
             self.ans_input.set_text(&s.input);
         }
 
-        // Tucked rounded bubble metadata bar underneath composer (NO idle `Ready` noise!)
+        // Left group: [Model Name (accent) | Provider (surface0)] — no redundant "Companion" label
         let (comp_prov, _) = crate::config::parse_model_ref(&s.settings.companion_model, s.settings.active_provider());
         let prov_lbl = crate::config::UserSettings::provider_label_for(comp_prov);
         let model_name = s.wizard.display_name_for_model(&s.settings.companion_model);
@@ -578,33 +586,41 @@ impl MochiUi {
         } else {
             (model_name, prov_lbl.to_string())
         };
-        let mut left_spans = t.split_pill_spans("Companion", t.crust, t.accent, clean_model, t.text, t.surface0, t.base);
-        left_spans.push(" ".into());
-        left_spans.extend(t.pill_spans(effective_prov, t.subtext1, t.surface0, t.base));
-        self.composer_meta_left.set_text(left_spans);
+        self.composer_meta_left.set_text(t.split_pill_spans(
+            clean_model,
+            t.crust,
+            t.accent,
+            effective_prov,
+            t.subtext1,
+            t.surface0,
+            t.base,
+        ));
 
+        // Right group: [optional spinner-only or urgent alert pill] + clickable teal profile pill
         let prof = s.settings.active_profile_name();
         self.composer_profile_pill
             .set_text(t.pill_spans(prof, t.crust, t.teal, t.base));
 
-        // Right side: COMPLETELY QUIET when idle — only renders a live pill when active or alert!
         let spin = SPINNER[s.spinner_tick % SPINNER.len()];
-        let live_badge: Option<(String, Color)> = if s.pending_permission.is_some() {
-            Some(("Permission".into(), t.red))
-        } else if s.pending_escalation.is_some() {
-            Some(("Escalation".into(), t.peach))
-        } else if s.active_error.is_some() {
-            Some(("Error".into(), t.red))
-        } else if !s.streaming_reply.is_empty() {
-            Some((format!("{spin} Streaming"), t.teal))
-        } else if s.is_busy() {
-            Some((format!("{spin} Working"), t.yellow))
-        } else {
-            None
-        };
-        if let Some((lbl, col)) = live_badge {
+        if s.pending_permission.is_some() {
             self.composer_meta_right
-                .set_text(t.pill_spans(lbl, t.crust, col, t.base))
+                .set_text(t.pill_spans("Permission", t.crust, t.red, t.base))
+                .visible(true);
+        } else if s.pending_escalation.is_some() {
+            self.composer_meta_right
+                .set_text(t.pill_spans("Escalation", t.crust, t.peach, t.base))
+                .visible(true);
+        } else if s.active_error.is_some() {
+            self.composer_meta_right
+                .set_text(t.pill_spans("Error", t.crust, t.red, t.base))
+                .visible(true);
+        } else if !s.streaming_reply.is_empty() {
+            self.composer_meta_right
+                .set_text(spin.fg(t.teal).bold())
+                .visible(true);
+        } else if s.is_busy() {
+            self.composer_meta_right
+                .set_text(spin.fg(t.accent).bold())
                 .visible(true);
         } else {
             self.composer_meta_right.set_text("").visible(false);
@@ -774,7 +790,7 @@ impl MochiUi {
     }
 
     fn sync_footer(&self, s: &AppState, t: &Theme, tw: u16) {
-        self.footer.bg(t.crust).padding_x(if tw < 90 { 1 } else { 3 });
+        self.footer.bg(t.base).padding_x(if tw < 90 { 1 } else { 3 });
         let left: &[(&str, &str)] = if s.pending_permission.is_some() {
             &[("↑/↓", "choose"), ("y/c/p/n", "decide"), ("enter", "confirm")]
         } else if s.quick_picker_open {
@@ -809,8 +825,11 @@ impl MochiUi {
                 }
                 ActiveView::Chat if s.chat_focus == ChatFocus::QuestionCustom => &[("tab", "note"), ("enter", "submit"), ("esc", "options")],
                 ActiveView::Chat if s.chat_focus == ChatFocus::QuestionNote => &[("tab", "options"), ("enter", "submit"), ("esc", "options")],
+                ActiveView::Chat if s.is_busy() && tw < 96 => &[("esc", "stop"), ("enter", "send")],
+                ActiveView::Chat if s.is_busy() => &[("esc", "stop"), ("enter", "send"), ("/", "commands"), ("ctrl+s", "sessions")],
                 ActiveView::Chat if tw < 96 => &[("enter", "send"), ("/", "commands")],
                 ActiveView::Chat => &[("enter", "send"), ("shift+enter", "newline"), ("/", "commands"), ("ctrl+s", "sessions")],
+                ActiveView::Probes if s.is_busy() => &[("esc", "stop"), ("tab", if s.probes_focus_feed { "table" } else { "feed" }), ("↑/↓", "move")],
                 ActiveView::Probes if s.probes_focus_feed => &[("tab", "table"), ("↑/↓", "scroll"), ("ctrl+s", "sessions")],
                 ActiveView::Probes => &[("tab", "feed"), ("↑/↓", "select"), ("ctrl+s", "sessions")],
                 ActiveView::Clone => &[("enter", "pause / resume"), ("c", "cycle tier"), ("ctrl+s", "sessions")],

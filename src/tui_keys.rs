@@ -49,11 +49,7 @@ impl AppState {
                 return None;
             }
             if self.is_busy() {
-                self.busy = false;
-                self.companion_phase = CompanionPhase::Idle;
-                self.streaming_reply.clear();
-                self.push_toast(ToastItem::info("Stopped current generation"));
-                return None;
+                return Some(self.cancel_active_work());
             }
             self.push_toast(ToastItem::info("Press Ctrl+Q to quit"));
             return None;
@@ -636,13 +632,12 @@ impl AppState {
                     self.input.clear();
                     self.slash_dismissed = false;
                     self.slash_cursor = 0;
+                    None
                 } else if self.is_busy() {
-                    self.busy = false;
-                    self.companion_phase = CompanionPhase::Idle;
-                    self.streaming_reply.clear();
-                    self.push_toast(ToastItem::info("Stopped current generation"));
+                    Some(self.cancel_active_work())
+                } else {
+                    None
                 }
-                None
             }
             KeyCode::Up if self.input.is_empty() && self.pending_question.is_some() => { self.expand_question(); None }
             KeyCode::Tab => {
@@ -741,8 +736,19 @@ impl AppState {
         None
     }
 
+    fn cancel_active_work(&mut self) -> UiCommand {
+        self.busy = false;
+        self.companion_phase = CompanionPhase::Idle;
+        self.pipeline_phase = PipelinePhase::Idle;
+        self.streaming_reply.clear();
+        self.status_whisper = "Stopped active work.".into();
+        self.push_toast(ToastItem::info("Stopped active work"));
+        UiCommand::CancelActiveWork
+    }
+
     fn handle_probes_key(&mut self, code: KeyCode) -> Option<UiCommand> {
         match code {
+            KeyCode::Escape if self.is_busy() => return Some(self.cancel_active_work()),
             KeyCode::Char('?') => self.help_open = true,
             KeyCode::Char('/') => { self.palette_open = true; self.palette_query.clear(); self.palette_cursor = 0; }
             KeyCode::Tab | KeyCode::BackTab => self.probes_focus_feed = !self.probes_focus_feed,

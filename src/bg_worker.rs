@@ -322,6 +322,7 @@ fn role_error(
 
 /// Persistent continuous background System->Specifier->Executor worker for TUI.
 /// Handles both Specifier turns and direct Executor resumes after User Judge verdicts.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_continuous_specifier_worker(
     mut rx: mpsc::UnboundedReceiver<BgMsg>,
     mut llm: Arc<dyn LlmClient>,
@@ -330,6 +331,7 @@ pub fn spawn_continuous_specifier_worker(
     session_usage: Arc<Mutex<TokenUsageTotals>>,
     approver: Arc<dyn PermissionApprover>,
     ui_tx: mpsc::UnboundedSender<UiUpdate>,
+    cancel: Arc<tokio::sync::Notify>,
 ) {
     tokio::spawn(async move {
         let mut active_conv: Option<String> = None;
@@ -390,9 +392,10 @@ pub fn spawn_continuous_specifier_worker(
                     }
                 }
             }
-            let Some(sess_arc) = session.as_ref() else {
+            let Some(sess_arc) = session.as_ref().map(Arc::clone) else {
                 continue;
             };
+            let work_fut = async {
             let loaded = if let Some(turn_summary) = maybe_turn {
                 emit_scoped(
                     &ui_tx,
@@ -484,7 +487,7 @@ pub fn spawn_continuous_specifier_worker(
                                 Some(RetryableAction::SpecifierTurn { turn_summary }),
                             )),
                         );
-                        continue;
+                        return;
                     }
                 }
             } else {
@@ -500,7 +503,7 @@ pub fn spawn_continuous_specifier_worker(
                             scoped_conv.as_deref(),
                             UiUpdate::WorkerError(format!("Reload probes: {e}")),
                         );
-                        continue;
+                        return;
                     }
                 };
                 match &resume_probe {
@@ -517,7 +520,7 @@ pub fn spawn_continuous_specifier_worker(
             );
             if let Some(msg) = sess_arc.lock().await.take_fast_path_summary() {
                 emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ExecFinished(msg));
-                continue;
+                return;
             }
             if loaded.is_empty() {
                 emit_scoped(
@@ -525,7 +528,7 @@ pub fn spawn_continuous_specifier_worker(
                     scoped_conv.as_deref(),
                     UiUpdate::PipelinePhase(PipelinePhase::Idle),
                 );
-                continue;
+                return;
             }
             let probes: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
             let names: Vec<&str> = probes.iter().map(|p| p.name.as_str()).collect();
@@ -562,7 +565,7 @@ pub fn spawn_continuous_specifier_worker(
                     active_detail: String::new(),
                 }),
             );
-            let spec = Arc::new(Specifier::from_session(Arc::clone(sess_arc)));
+            let spec = Arc::new(Specifier::from_session(Arc::clone(&sess_arc)));
             let judge = build_subjective_judge(&config, &settings, Arc::clone(&llm));
 
             let active_hub = sess_arc.lock().await.take_probe_hub();
@@ -758,6 +761,16 @@ pub fn spawn_continuous_specifier_worker(
                         );
                     }
                 }
+            }
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.notified() => {
+                    emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::PipelinePhase(PipelinePhase::Idle));
+                    emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ExecFinished("Stopped by user".into()));
+                    session = None;
+                }
+                _ = work_fut => {}
             }
         }
     });

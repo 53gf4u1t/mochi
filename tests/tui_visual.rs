@@ -61,7 +61,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
         assert!(text.contains("Chat") && text.contains("Probes") && text.contains("Clone") && text.contains("Settings"), "missing view tabs in {view:?}");
         assert!(!text.contains("READY") && !text.contains("Clone feather") && !text.contains("Probes 1/2"), "noisy header spam must stay gone in {view:?}:\n{text}");
         if view == ActiveView::Chat {
-            assert!(text.contains("1. Single-screen daily grid"), "missing Inline Question option:\n{text}");
+            assert!(text.contains("Single-screen daily grid"), "missing Inline Question option:\n{text}");
             assert!(text.contains("Note (optional):"), "missing inline Note input inside Question Card:\n{text}");
         }
         assert!(text.contains(expected_marker), "missing '{expected_marker}' in {view:?}:\n{text}");
@@ -342,7 +342,14 @@ fn opentui_interactive_composer_and_tabs_emit_commands() -> Result<()> {
     app.type_text("Build a clean CLI");
     app.press("enter");
     assert!(matches!(cmds.borrow().as_slice(), [UiCommand::SendUserMessage { text }] if text == "Build a clean CLI"));
-    assert!(app.render().text().contains("Build a clean CLI"));
+    let busy_txt = app.render().text();
+    assert!(busy_txt.contains("Build a clean CLI"));
+    assert!(busy_txt.contains("esc stop"), "busy footer must advertise `esc stop`:\n{busy_txt}");
+    assert!(!busy_txt.contains("Working"), "busy indicator must be spinner-only with no 'Working' label:\n{busy_txt}");
+    // Pressing Esc while busy emits real UiCommand::CancelActiveWork and clears busy state
+    app.press("escape");
+    assert!(matches!(cmds.borrow().last(), Some(UiCommand::CancelActiveWork)), "Esc while busy must emit CancelActiveWork");
+    assert!(!state.borrow().is_busy());
 
     // Modeless global shortcuts work straight from Composer: Ctrl+P palette -> Probes -> Ctrl+1 back to Chat
     app.press("pageup");
@@ -817,6 +824,15 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     sub.wizard.open_profile_config("default");
     u132.sync(&sub);
     save_cap("47_settings_profile_configure_132x38", &a132.render())?;
+
+    // Question card with "Other" selected so we visually verify zero L-shaped merged blob
+    let mut q_other = live.clone();
+    q_other.view = ActiveView::Chat;
+    q_other.question_minimized = false;
+    q_other.option_cursor = 2;
+    q_other.chat_focus = mochi::tui_state::ChatFocus::QuestionOptions;
+    u132.sync(&q_other);
+    save_cap("48_chat_question_other_132x38", &a132.render())?;
     Ok(())
 }
 

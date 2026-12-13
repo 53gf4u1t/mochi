@@ -265,7 +265,7 @@ impl ModelPickerWidget {
         });
         let mut role_tabs_row = View::new(app)
             .row()
-            .gap(2)
+            .gap(0)
             .align_items(Align::Center)
             .shrink(0.0);
         for tab in &role_tabs {
@@ -302,15 +302,22 @@ impl ModelPickerWidget {
 
     pub fn sync(&self, st: &ModelPickerState, t: &Theme, inner_w: usize, list_h: u32) {
         let show_tabs = st.locked_role.is_none();
-        self.role_tabs_row.visible(show_tabs).gap(if inner_w < 72 { 1 } else { 2 });
+        self.role_tabs_row.visible(show_tabs).gap(0);
         if show_tabs {
             let active_idx = st.role.index();
+            let total = ROLE_LABELS.len();
             for (i, label) in ROLE_LABELS.iter().enumerate() {
-                if i == active_idx {
-                    self.role_tabs[i].set_text(t.pill_spans(*label, t.crust, t.accent, t.base));
-                } else {
-                    self.role_tabs[i].set_text((*label).fg(t.overlay1));
-                }
+                self.role_tabs[i].set_text(t.segmented_tab_spans(
+                    label,
+                    i,
+                    total,
+                    i == active_idx,
+                    t.crust,
+                    t.accent,
+                    t.subtext1,
+                    t.surface0,
+                    t.base,
+                ));
             }
         }
         self.search_box
