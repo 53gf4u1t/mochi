@@ -54,7 +54,8 @@ pub struct QuestionCard {
     q_guess: Text,
     pub opt_rows: Vec<View>,
     opt_texts: Vec<Text>,
-    pub custom_box: View,
+    pub other_row: View,
+    other_label: Text,
     pub custom_input: Input,
     note_label: Text,
     pub note_box: View,
@@ -79,10 +80,10 @@ impl QuestionCard {
         let q_title = Text::new(app, "").fg(t.text).bold().wrap(WrapMode::Word).shrink(0.0);
         let q_guess = Text::new(app, "").fg(t.overlay0).wrap(WrapMode::Word).shrink(0.0).visible(false);
 
-        let mut opt_rows = Vec::with_capacity(MAX_Q_OPTS);
-        let mut opt_texts = Vec::with_capacity(MAX_Q_OPTS);
+        let mut opt_rows = Vec::with_capacity(MAX_Q_OPTS - 1);
+        let mut opt_texts = Vec::with_capacity(MAX_Q_OPTS - 1);
         let mut opts_box = View::new(app).gap(0).margin_edge(Edge::Top, 1).shrink(0.0);
-        for _ in 0..MAX_Q_OPTS {
+        for _ in 0..(MAX_Q_OPTS - 1) {
             let txt = Text::new(app, "").fg(t.subtext1).wrap(WrapMode::Word);
             let row = View::new(app)
                 .border(BorderStyle::Single)
@@ -98,14 +99,29 @@ impl QuestionCard {
             opt_texts.push(txt);
         }
 
-        let custom_input = Input::new(app).placeholder("Type your custom answer…").bind("ctrl+v", EditorAction::Paste);
-        let custom_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent)
-            .bg(t.surface0).padding_x(2).margin_edge(Edge::Top, 1).height(1).shrink(0.0).visible(false).child(&custom_input);
+        // Unified "Other" option block: merges the numbered Other label + inline custom input cleanly
+        // with bottom padding when active — zero duplicate gray bars.
+        let other_label = Text::new(app, "").fg(t.overlay0).wrap(WrapMode::Word).shrink(0.0);
+        let custom_input = Input::new(app)
+            .placeholder("Type your custom answer…")
+            .bind("ctrl+v", EditorAction::Paste)
+            .visible(false);
+        let other_row = View::new(app)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
+            .border_color(t.mantle)
+            .bg(t.mantle)
+            .padding_x(2)
+            .gap(0)
+            .shrink(0.0)
+            .child(&other_label)
+            .child(&custom_input);
+        opts_box = opts_box.child(&other_row);
 
         let note_label = Text::new(app, "Note (optional)").fg(t.overlay1).margin_edge(Edge::Top, 1).shrink(0.0);
         let note_input = Input::new(app).placeholder("Why does this feel better?").bind("ctrl+v", EditorAction::Paste);
-        let note_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface2)
-            .bg(t.surface0).padding_x(2).height(1).shrink(0.0).child(&note_input);
+        let note_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1)
+            .bg(t.mantle).padding_x(2).height(1).shrink(0.0).child(&note_input);
 
         let footer_hint = Text::new(app, "").fg(t.overlay1);
         let submit_btn = Text::new(app, t.pill_spans("Submit", t.crust, t.accent, t.mantle)).shrink(0.0);
@@ -114,10 +130,10 @@ impl QuestionCard {
 
         let card = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent)
             .bg(t.mantle).padding_x(4).padding_y(1).gap(0).shrink(0.0).visible(false)
-            .child(&hdr).child(&q_title).child(&q_guess).child(&opts_box).child(&custom_box).child(&note_label).child(&note_box).child(&footer);
+            .child(&hdr).child(&q_title).child(&q_guess).child(&opts_box).child(&note_label).child(&note_box).child(&footer);
 
         let root = View::new(app).gap(0).shrink(0.0).visible(false).child(&mini_bar).child(&card);
-        Self { root, mini_bar, mini_text, mini_dismiss, card, hdr_title, hdr_minimize, q_title, q_guess, opt_rows, opt_texts, custom_box, custom_input, note_label, note_box, note_input, footer_hint, submit_btn }
+        Self { root, mini_bar, mini_text, mini_dismiss, card, hdr_title, hdr_minimize, q_title, q_guess, opt_rows, opt_texts, other_row, other_label, custom_input, note_label, note_box, note_input, footer_hint, submit_btn }
     }
 
     pub fn sync(&self, s: &AppState, t: &Theme, tw: u16, th: u16) {
@@ -165,9 +181,14 @@ impl QuestionCard {
         let opt_count = q.options.len().min(MAX_Q_OPTS - 1);
         let other_idx = opt_count;
         let cur = s.option_cursor.min(other_idx);
-        for i in 0..MAX_Q_OPTS {
+        let opts_focused = s.chat_focus == ChatFocus::QuestionOptions;
+        let custom_focused = s.chat_focus == ChatFocus::QuestionCustom;
+        let note_focused = s.chat_focus == ChatFocus::QuestionNote;
+
+        for i in 0..(MAX_Q_OPTS - 1) {
             if i < opt_count {
-                let is_cur = cur == i && matches!(s.chat_focus, ChatFocus::QuestionOptions | ChatFocus::QuestionNote);
+                let is_cur = cur == i;
+                let highlight = is_cur && opts_focused;
                 let checked = s.question_selected.contains(&i);
                 let marker = if q.multi_select {
                     if checked { "[✓] " } else { "[ ] " }
@@ -175,36 +196,56 @@ impl QuestionCard {
                 let prefix = format!("{marker}{}.  ", i + 1);
                 self.opt_rows[i]
                     .visible(true)
-                    .bg(if is_cur { t.surface0 } else { t.mantle })
-                    .border_color(if is_cur { t.accent } else { t.mantle });
+                    .bg(if highlight { t.surface0 } else { t.mantle })
+                    .border_color(if highlight { t.accent } else { t.mantle });
                 self.opt_texts[i].set_text(vec![
                     prefix.fg(if is_cur || checked { t.accent } else { t.overlay1 }).bold(),
                     q.options[i].clone().fg(if is_cur { t.text } else { t.subtext1 }),
-                ]);
-            } else if i == other_idx {
-                let is_cur = cur == other_idx && matches!(s.chat_focus, ChatFocus::QuestionOptions | ChatFocus::QuestionCustom);
-                self.opt_rows[i]
-                    .visible(true)
-                    .bg(if is_cur { t.surface0 } else { t.mantle })
-                    .border_color(if is_cur { t.accent } else { t.mantle });
-                self.opt_texts[i].set_text(vec![
-                    format!("{}.  ", other_idx + 1).fg(if is_cur { t.accent } else { t.overlay1 }).bold(),
-                    "Other — type a custom answer".fg(if is_cur { t.text } else { t.overlay0 }),
                 ]);
             } else {
                 self.opt_rows[i].visible(false);
             }
         }
 
-        let show_custom = cur == other_idx || !s.question_custom.is_empty() || s.chat_focus == ChatFocus::QuestionCustom;
-        self.custom_box.visible(show_custom).bg(t.surface0).border_color(if s.chat_focus == ChatFocus::QuestionCustom { t.accent } else { t.surface2 });
-        if self.custom_input.value() != s.question_custom { self.custom_input.set_value(&s.question_custom); }
+        // Single unified "Other" block: only highlighted when Other/Custom is the single active focus,
+        // with inline input + bottom padding merged cleanly inside.
+        let other_active = (cur == other_idx && opts_focused) || custom_focused;
+        let show_custom_input = other_active || !s.question_custom.is_empty();
+        let other_bg = if other_active { t.surface0 } else { t.mantle };
+        self.other_row
+            .visible(true)
+            .bg(other_bg)
+            .border_color(if other_active { t.accent } else { t.mantle })
+            .padding_edge(Edge::Bottom, u32::from(show_custom_input));
+        self.other_label.set_text(vec![
+            format!("{}.  ", other_idx + 1)
+                .fg(if cur == other_idx || custom_focused { t.accent } else { t.overlay1 })
+                .bold(),
+            if show_custom_input {
+                "Other".fg(if other_active { t.text } else { t.subtext1 })
+            } else {
+                "Other — type a custom answer".fg(t.overlay0)
+            },
+        ]);
+        self.custom_input
+            .colors(t.text, other_bg)
+            .focused_colors(t.text, other_bg)
+            .visible(show_custom_input);
+        if self.custom_input.value() != s.question_custom {
+            self.custom_input.set_value(&s.question_custom);
+        }
 
         let note_ph = if q.note_prompt.trim().is_empty() { "Why does this feel better?".into() }
             else { q.note_prompt.clone() };
-        self.note_label.set_text("Note (optional):".fg(if s.chat_focus == ChatFocus::QuestionNote { t.accent } else { t.overlay1 }));
-        self.note_input.placeholder(note_ph);
-        self.note_box.bg(t.surface0).border_color(if s.chat_focus == ChatFocus::QuestionNote { t.accent } else { t.surface2 });
+        let note_bg = if note_focused { t.surface0 } else { t.mantle };
+        self.note_label.set_text("Note (optional):".fg(if note_focused { t.accent } else { t.overlay1 }));
+        self.note_input
+            .colors(t.text, note_bg)
+            .focused_colors(t.text, note_bg)
+            .placeholder(note_ph);
+        self.note_box
+            .bg(note_bg)
+            .border_color(if note_focused { t.accent } else { t.surface1 });
         if self.note_input.value() != s.note_input { self.note_input.set_value(&s.note_input); }
 
         self.footer_hint.visible(false);
@@ -323,8 +364,16 @@ impl EscalationCard {
         let tag = if esc.kind == "judge" { "Judge Escalation" } else { "Contradiction" };
         self.hdr_title.set_text(format!("{tag} · {}/{}", esc.probe_name, esc.request_id).fg(t.accent).bold());
         self.body.set_text(escalation_body_spans(esc, s, t));
-        self.verdict_box.border_color(if !s.esc_focus_note { t.accent } else { t.surface1 });
-        self.note_box.border_color(if s.esc_focus_note { t.accent } else { t.surface1 });
+        let v_bg = if !s.esc_focus_note { t.surface0 } else { t.mantle };
+        let n_bg = if s.esc_focus_note { t.surface0 } else { t.mantle };
+        self.verdict_input.colors(t.text, v_bg).focused_colors(t.text, v_bg);
+        self.note_input.colors(t.text, n_bg).focused_colors(t.text, n_bg);
+        self.verdict_box
+            .bg(v_bg)
+            .border_color(if !s.esc_focus_note { t.accent } else { t.surface1 });
+        self.note_box
+            .bg(n_bg)
+            .border_color(if s.esc_focus_note { t.accent } else { t.surface1 });
         if self.verdict_input.value() != s.esc_verdict { self.verdict_input.set_value(&s.esc_verdict); }
         if self.note_input.value() != s.esc_note { self.note_input.set_value(&s.esc_note); }
         self.hint.visible(false);

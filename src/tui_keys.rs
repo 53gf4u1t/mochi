@@ -86,6 +86,17 @@ impl AppState {
                 self.help_open = !self.help_open;
                 return None;
             }
+            if ctrl && code == KeyCode::Char('t') {
+                self.close_non_wizard_modals();
+                let next = match self.view {
+                    ActiveView::Chat => ActiveView::Probes,
+                    ActiveView::Probes => ActiveView::Clone,
+                    ActiveView::Clone => ActiveView::Settings,
+                    ActiveView::Settings => ActiveView::Chat,
+                };
+                self.switch_view(next);
+                return None;
+            }
             let alt = modifiers.contains(Modifiers::ALT);
             if (ctrl || alt) && matches!(code, KeyCode::Char('1' | '2' | '3' | '4')) {
                 self.close_non_wizard_modals();
@@ -686,18 +697,18 @@ impl AppState {
             "setup" => self.wizard.active = true,
             "persona" => {
                 self.switch_view(ActiveView::Settings);
-                self.settings_section = 5;
+                self.settings_section = crate::tui_views_extra::SEC_PERSONA;
                 self.settings_focus = SettingsFocus::Detail;
                 self.editing_persona = true;
             }
             "web_search" => {
                 self.switch_view(ActiveView::Settings);
-                self.settings_section = 2;
+                self.settings_section = crate::tui_views_extra::SEC_SEARCH;
                 self.settings_focus = SettingsFocus::Detail;
             }
             "extensions" => {
                 self.switch_view(ActiveView::Settings);
-                self.settings_section = 6;
+                self.settings_section = crate::tui_views_extra::SEC_EXTENSIONS;
                 self.settings_focus = SettingsFocus::Detail;
             }
             "toggle_pause" => self.toggle_clone_pause(),
@@ -772,7 +783,10 @@ impl AppState {
     }
 
     fn handle_settings_key(&mut self, code: KeyCode) -> Option<UiCommand> {
-        if self.settings_focus == SettingsFocus::Detail && self.settings_section == 5 && self.editing_persona {
+        use crate::tui_views_extra::{
+            SEC_APPEARANCE, SEC_EXTENSIONS, SEC_GENERAL, SEC_PERSONA, SETTINGS_SECTIONS,
+        };
+        if self.settings_focus == SettingsFocus::Detail && self.settings_section == SEC_PERSONA && self.editing_persona {
             return self.handle_persona_edit_key(code);
         }
         if self.settings_focus == SettingsFocus::Sidebar {
@@ -784,7 +798,7 @@ impl AppState {
                     self.reset_inline_subview();
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    self.settings_section = (self.settings_section + 1).min(7);
+                    self.settings_section = (self.settings_section + 1).min(SETTINGS_SECTIONS.len() - 1);
                     self.reset_inline_subview();
                 }
                 KeyCode::Enter | KeyCode::Tab | KeyCode::Right => {
@@ -805,25 +819,32 @@ impl AppState {
                 kind,
                 &mut self.chat_history,
                 code,
-                kind == crate::config_panes::ConfigPaneKind::Profiles,
+                false,
                 kind == crate::config_panes::ConfigPaneKind::Clone,
             );
             return self.finish_inline_pane_action(act);
         }
         match self.settings_section {
-            4 => match code {
+            SEC_GENERAL => match code {
+                KeyCode::Escape => self.settings_focus = SettingsFocus::Sidebar,
+                KeyCode::Up | KeyCode::Char('k') => self.general_cursor = self.general_cursor.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => self.general_cursor = (self.general_cursor + 1).min(2),
+                KeyCode::Enter => self.activate_general_setting(self.general_cursor),
+                _ => {}
+            },
+            SEC_APPEARANCE => match code {
                 KeyCode::Escape => self.settings_focus = SettingsFocus::Sidebar,
                 KeyCode::Up | KeyCode::Char('k') => self.theme_cursor = self.theme_cursor.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => self.theme_cursor = (self.theme_cursor + 1).min(3),
                 KeyCode::Enter => self.apply_theme_preset(self.theme_cursor),
                 _ => {}
             },
-            5 => match code {
+            SEC_PERSONA => match code {
                 KeyCode::Escape => self.settings_focus = SettingsFocus::Sidebar,
                 KeyCode::Enter => self.editing_persona = true,
                 _ => {}
             },
-            6 => match code {
+            SEC_EXTENSIONS => match code {
                 KeyCode::Escape => self.settings_focus = SettingsFocus::Sidebar,
                 KeyCode::Up | KeyCode::Char('k') => self.ext_cursor = self.ext_cursor.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => self.ext_cursor = self.ext_cursor.saturating_add(1),
@@ -833,6 +854,15 @@ impl AppState {
             _ => {}
         }
         None
+    }
+
+    pub fn activate_general_setting(&mut self, idx: usize) {
+        self.general_cursor = idx.min(2);
+        match self.general_cursor {
+            0 => self.cycle_turn_budget(),
+            1 => self.toggle_decider_kind(),
+            _ => self.cycle_circuit_breaker(),
+        }
     }
 
     pub fn reset_inline_subview(&mut self) {
@@ -845,11 +875,11 @@ impl AppState {
 
     pub fn enter_settings_detail(&mut self) -> Option<UiCommand> {
         self.settings_focus = SettingsFocus::Detail;
-        if self.settings_section == 5 {
+        if self.settings_section == crate::tui_views_extra::SEC_PERSONA {
             self.editing_persona = true;
             return None;
         }
-        if self.settings_section == 1 && !self.wizard.picker.catalog_live {
+        if self.settings_section == crate::tui_views_extra::SEC_PROFILES && !self.wizard.picker.catalog_live {
             return Some(UiCommand::FetchCatalog(self.wizard.catalog_providers()));
         }
         None
@@ -974,6 +1004,19 @@ impl AppState {
             return;
         }
         let msg = format!("Turn budget: {}", if next == 0 { "Unlimited".into() } else { next.to_string() });
+        self.status_whisper = msg.clone();
+        self.push_toast(ToastItem::info(msg));
+    }
+    fn cycle_circuit_breaker(&mut self) {
+        let prev = self.settings.circuit_breaker_threshold;
+        let next = match prev { 3 => 5, 5 => 8, 8 => 10, _ => 3 };
+        self.settings.circuit_breaker_threshold = next;
+        if let Err(e) = self.settings.save_to(&self.config_path) {
+            self.settings.circuit_breaker_threshold = prev;
+            self.push_toast(ToastItem::error("Failed to save circuit breaker", e.to_string()));
+            return;
+        }
+        let msg = format!("Circuit breaker: {next} consecutive failures");
         self.status_whisper = msg.clone();
         self.push_toast(ToastItem::info(msg));
     }

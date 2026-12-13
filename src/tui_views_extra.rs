@@ -18,7 +18,18 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Pure typographic section labels — zero numbers, zero decorative icons, ample right breathing room.
-pub const SETTINGS_SECTIONS: [&str; 8] = [
+pub const SEC_GENERAL: usize = 0;
+pub const SEC_PROVIDERS: usize = 1;
+pub const SEC_PROFILES: usize = 2;
+pub const SEC_SEARCH: usize = 3;
+pub const SEC_CLONE: usize = 4;
+pub const SEC_APPEARANCE: usize = 5;
+pub const SEC_PERSONA: usize = 6;
+pub const SEC_EXTENSIONS: usize = 7;
+pub const SEC_RUNTIME: usize = 8;
+
+pub const SETTINGS_SECTIONS: [&str; 9] = [
+    "General",
     "Providers",
     "Profiles",
     "Web Search",
@@ -288,9 +299,13 @@ pub struct SettingsView {
     pub root: View,
     rail_box: View,
     rail_title: Text,
-    pub sidebar_rows: [View; 8],
-    sidebar_labels: [Text; 8],
+    pub sidebar_rows: [View; 9],
+    sidebar_labels: [Text; 9],
     detail_wrap: View,
+    general_wrap: View,
+    general_title: Text,
+    general_sub: Text,
+    pub general_rows: [OptionRow; 3],
     pub config_pane: ConfigPaneWidget,
     appearance_wrap: View,
     appearance_title: Text,
@@ -320,8 +335,8 @@ pub struct SettingsView {
 impl SettingsView {
     pub fn new(app: &App, t: &Theme) -> Self {
         let rail_title = Text::new(app, "Settings").fg(t.text).bold().shrink(0.0);
-        let mut sidebar_rows_v = Vec::with_capacity(8);
-        let mut sidebar_labels_v = Vec::with_capacity(8);
+        let mut sidebar_rows_v = Vec::with_capacity(SETTINGS_SECTIONS.len());
+        let mut sidebar_labels_v = Vec::with_capacity(SETTINGS_SECTIONS.len());
         let mut rail_list = View::new(app).gap(0).margin_edge(Edge::Top, 1).grow(1.0);
         for name in SETTINGS_SECTIONS {
             let lbl = Text::new(app, name).fg(t.subtext0).wrap(WrapMode::None);
@@ -338,8 +353,8 @@ impl SettingsView {
             sidebar_rows_v.push(row);
             sidebar_labels_v.push(lbl);
         }
-        let sidebar_rows: [View; 8] = sidebar_rows_v.try_into().ok().unwrap();
-        let sidebar_labels: [Text; 8] = sidebar_labels_v.try_into().ok().unwrap();
+        let sidebar_rows: [View; 9] = sidebar_rows_v.try_into().ok().unwrap();
+        let sidebar_labels: [Text; 9] = sidebar_labels_v.try_into().ok().unwrap();
         let rail_box = View::new(app)
             .bg(t.mantle)
             .padding_x(2)
@@ -349,6 +364,30 @@ impl SettingsView {
             .shrink(0.0)
             .child(&rail_title)
             .child(&rail_list);
+
+        // General harness settings (Turn Budget, Judge Decider Mode, Circuit Breaker)
+        let general_title = Text::new(app, "General").fg(t.text).bold().shrink(0.0);
+        let general_sub = Text::new(app, "Core execution budgets, verdict evaluation, and safety thresholds.")
+            .fg(t.subtext0)
+            .wrap(WrapMode::Word)
+            .shrink(0.0);
+        let general_hdr = View::new(app)
+            .gap(0)
+            .margin_edge(Edge::Bottom, 1)
+            .shrink(0.0)
+            .child(&general_title)
+            .child(&general_sub);
+        let general_rows = std::array::from_fn(|_| OptionRow::new(app, t));
+        let mut general_list = View::new(app).gap(1).shrink(0.0);
+        for r in &general_rows {
+            general_list = general_list.child(&r.row);
+        }
+        let general_wrap = View::new(app)
+            .gap(0)
+            .grow(1.0)
+            .visible(false)
+            .child(&general_hdr)
+            .child(&general_list);
 
         // Shared inline ConfigPaneWidget (Providers, Profiles, Web Search, Local Clone, Runtime)
         let config_pane = ConfigPaneWidget::new(app, t);
@@ -467,6 +506,7 @@ impl SettingsView {
             .scrollbar_colors(t.surface2, t.base)
             .grow(1.0);
         detail_scroll
+            .add(&general_wrap)
             .add(&config_pane.root)
             .add(&appearance_wrap)
             .add(&persona_wrap)
@@ -496,6 +536,10 @@ impl SettingsView {
             sidebar_rows,
             sidebar_labels,
             detail_wrap,
+            general_wrap,
+            general_title,
+            general_sub,
+            general_rows,
             config_pane,
             appearance_wrap,
             appearance_title,
@@ -525,6 +569,10 @@ impl SettingsView {
 
     pub fn on_ext_click(&self, handler: impl Fn(usize) + 'static) {
         *self.ext_on_click.borrow_mut() = Some(Box::new(handler));
+    }
+
+    pub fn general_row_views(&self) -> Vec<View> {
+        self.general_rows.iter().map(|r| r.row.clone()).collect()
     }
 
     pub fn theme_row_views(&self) -> Vec<View> {
@@ -570,30 +618,78 @@ impl SettingsView {
         let avail_h = th.saturating_sub(4);
 
         let pane_kind = s.settings_inline_pane_kind();
+        self.general_wrap.visible(s.settings_section == SEC_GENERAL);
         self.config_pane.root.visible(pane_kind.is_some());
-        self.appearance_wrap.visible(s.settings_section == 4);
-        self.persona_wrap.visible(s.settings_section == 5);
-        self.ext_wrap.visible(s.settings_section == 6);
+        self.appearance_wrap.visible(s.settings_section == SEC_APPEARANCE);
+        self.persona_wrap.visible(s.settings_section == SEC_PERSONA);
+        self.ext_wrap.visible(s.settings_section == SEC_EXTENSIONS);
 
-        if let Some(kind) = pane_kind {
-            let budget_s = s.turn_budget_label();
+        if s.settings_section == SEC_GENERAL {
+            self.sync_general(s, t, detail_focused, avail_w, avail_h);
+        } else if let Some(kind) = pane_kind {
             let auth_path = UserSettings::auth_file_path_for(&s.config_path);
             let auth_disp = shorten_path_for_foot(&auth_path);
             let auth_foot = format!("Auth store: {auth_disp} (0600)");
             let extras = match kind {
                 ConfigPaneKind::Providers => InlineExtras { footnote: Some(&auth_foot), ..Default::default() },
-                ConfigPaneKind::Profiles => InlineExtras { turn_budget_label: Some(&budget_s), ..Default::default() },
                 ConfigPaneKind::Clone => InlineExtras { clone_paused: Some(s.settings.clone_tune.paused), ..Default::default() },
                 _ => InlineExtras::default(),
             };
             self.config_pane.sync(kind, &s.wizard, t, detail_focused, avail_w, avail_h, extras);
-        } else if s.settings_section == 4 {
+        } else if s.settings_section == SEC_APPEARANCE {
             self.sync_appearance(s, t, detail_focused, avail_w, avail_h);
-        } else if s.settings_section == 5 {
+        } else if s.settings_section == SEC_PERSONA {
             self.sync_persona(s, t, detail_focused);
-        } else if s.settings_section == 6 {
+        } else if s.settings_section == SEC_EXTENSIONS {
             self.sync_extensions(s, t, detail_focused, avail_h);
         }
+    }
+
+    fn sync_general(&self, s: &AppState, t: &Theme, focused: bool, avail_w: usize, avail_h: u16) {
+        self.general_title.fg(t.text);
+        self.general_sub.fg(t.subtext0);
+        let pad_x = if avail_w < 68 { 1 } else { 2 };
+        let show_desc = avail_h >= 24;
+        let budget = s.turn_budget_label();
+        let (dec_lbl, dec_col) = match s.settings.decider_kind {
+            crate::config::DeciderKind::Decision => ("Decision API", t.accent),
+            crate::config::DeciderKind::Llm => ("LLM", t.blue),
+        };
+        let cb_lbl = format!("{} consecutive", s.settings.circuit_breaker_threshold);
+        let cur = s.general_cursor.min(2);
+        self.general_rows[0].set(
+            t,
+            cur == 0,
+            focused,
+            pad_x,
+            show_desc,
+            false,
+            "Turn budget",
+            RowBadge::Pill(&budget, t.teal),
+            "Maximum Specifier & Executor turns per task (Enter to cycle)",
+        );
+        self.general_rows[1].set(
+            t,
+            cur == 1,
+            focused,
+            pad_x,
+            show_desc,
+            false,
+            "Judge / Decider mode",
+            RowBadge::Pill(dec_lbl, dec_col),
+            "How Mochi evaluates subjective probe verdicts and escalations (Enter to toggle)",
+        );
+        self.general_rows[2].set(
+            t,
+            cur == 2,
+            focused,
+            pad_x,
+            show_desc,
+            false,
+            "Circuit breaker",
+            RowBadge::Pill(&cb_lbl, t.peach),
+            "Consecutive probe failures before Executor submits a formal Appeal (Enter to cycle)",
+        );
     }
 
     fn sync_appearance(&self, s: &AppState, t: &Theme, focused: bool, avail_w: usize, avail_h: u16) {

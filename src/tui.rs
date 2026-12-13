@@ -248,14 +248,20 @@ pub fn mount_mochi_ui(
             }
         });
     }
-    ui.dock.question.custom_box.on_mouse({
-        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+    ui.dock.question.other_row.on_mouse({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
         move |_cx, ev| {
             if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
-                let mut s = st.borrow_mut();
-                s.chat_focus = ChatFocus::QuestionCustom;
-                ui2.sync(&s);
-                sync_focus(&ui2, &s);
+                let cmd = {
+                    let mut s = st.borrow_mut();
+                    let other_idx = s
+                        .pending_question
+                        .as_ref()
+                        .map(|q| q.options.len().min(crate::tui_dock::MAX_Q_OPTS - 1))
+                        .unwrap_or(0);
+                    s.click_question_option(other_idx)
+                };
+                dispatch_and_sync(&st, &ui2, &cb, cmd);
             }
         }
     });
@@ -461,9 +467,9 @@ pub fn mount_mochi_ui(
             }
         }
     });
-    ui.probe_table.on_select({
+    ui.on_probe_click({
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
-        move |_cx, idx| {
+        move |idx| {
             let mut s = st.borrow_mut();
             s.probes_focus_feed = false;
             s.probe_cursor = idx;
@@ -520,9 +526,22 @@ pub fn mount_mochi_ui(
             ui2.sync(&s);
         }
     });
-    ui.settings_view.config_pane.picker.list.on_select({
+    for (idx, row) in ui.settings_view.general_row_views().into_iter().enumerate() {
         let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
-        move |_cx, idx, _| {
+        row.on_mouse(move |_cx, ev| {
+            if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+                {
+                    let mut s = st.borrow_mut();
+                    s.settings_focus = SettingsFocus::Detail;
+                    s.activate_general_setting(idx);
+                }
+                dispatch_and_sync(&st, &ui2, &cb, None);
+            }
+        });
+    }
+    ui.settings_view.config_pane.picker.on_item_click({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |idx| {
             let cmd = {
                 let mut s = st.borrow_mut();
                 s.settings_focus = SettingsFocus::Detail;
@@ -534,7 +553,7 @@ pub fn mount_mochi_ui(
                         kind,
                         &mut hist,
                         KeyCode::Enter,
-                        kind == crate::config_panes::ConfigPaneKind::Profiles,
+                        false,
                         kind == crate::config_panes::ConfigPaneKind::Clone,
                     );
                     s.chat_history = hist;
@@ -640,9 +659,9 @@ pub fn mount_mochi_ui(
             ui2.sync(&s);
         }
     });
-    ui.modals.palette_list.on_select({
+    ui.modals.on_palette_click({
         let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
-        move |_cx, idx, _| {
+        move |idx| {
             let cmd = {
                 let mut s = st.borrow_mut();
                 s.palette_cursor = idx;
@@ -739,9 +758,9 @@ pub fn mount_mochi_ui(
             }
         }
     });
-    ui.modals.quick_picker.list.on_select({
+    ui.modals.quick_picker.on_item_click({
         let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
-        move |_cx, idx, _| {
+        move |idx| {
             let cmd = {
                 let mut s = st.borrow_mut();
                 s.quick_picker.cursor = idx;
@@ -825,9 +844,9 @@ pub fn mount_mochi_ui(
             ui2.sync(&s);
         }
     });
-    ui.modals.wizard_panel.pane.picker.list.on_select({
+    ui.modals.wizard_panel.pane.picker.on_item_click({
         let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
-        move |_cx, idx, _| {
+        move |idx| {
             let cmd = {
                 let mut s = st.borrow_mut();
                 s.wizard.picker.cursor = idx;
@@ -1002,6 +1021,7 @@ pub fn mount_mochi_ui(
                     || key.matches("ctrl+d")
                     || key.matches("ctrl+p")
                     || key.matches("ctrl+s")
+                    || key.matches("ctrl+t")
                     || (key.modifiers.contains(Modifiers::CTRL)
                         && matches!(key.code, KeyCode::Char('/' | '_')))
                     || key.code == KeyCode::F(1)

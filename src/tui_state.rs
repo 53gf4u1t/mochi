@@ -452,6 +452,7 @@ pub struct AppState {
     pub sessions: SessionsModalState,
     pub settings_section: usize,
     pub settings_focus: SettingsFocus,
+    pub general_cursor: usize,
     pub ext_cursor: usize,
     pub ext_rev: u64,
     pub editing_persona: bool,
@@ -577,6 +578,7 @@ impl AppState {
             sessions: SessionsModalState::default(),
             settings_section: 0,
             settings_focus: SettingsFocus::Sidebar,
+            general_cursor: 0,
             ext_cursor: 0,
             ext_rev: 0,
             editing_persona: false,
@@ -586,25 +588,27 @@ impl AppState {
     }
 
     pub fn settings_inline_pane_kind(&self) -> Option<ConfigPaneKind> {
+        use crate::tui_views_extra::{SEC_CLONE, SEC_PROFILES, SEC_PROVIDERS, SEC_RUNTIME, SEC_SEARCH};
         match self.settings_section {
-            0 => Some(ConfigPaneKind::Providers),
-            1 => Some(ConfigPaneKind::Profiles),
-            2 => Some(ConfigPaneKind::Search),
-            3 => Some(ConfigPaneKind::Clone),
-            7 => Some(ConfigPaneKind::Runtime),
+            SEC_PROVIDERS => Some(ConfigPaneKind::Providers),
+            SEC_PROFILES => Some(ConfigPaneKind::Profiles),
+            SEC_SEARCH => Some(ConfigPaneKind::Search),
+            SEC_CLONE => Some(ConfigPaneKind::Clone),
+            SEC_RUNTIME => Some(ConfigPaneKind::Runtime),
             _ => None,
         }
     }
 
     pub fn settings_is_editing_text(&self) -> bool {
+        use crate::tui_views_extra::{SEC_PERSONA, SEC_PROFILES, SEC_PROVIDERS, SEC_SEARCH};
         if self.view != ActiveView::Settings || self.settings_focus != SettingsFocus::Detail {
             return false;
         }
         match self.settings_section {
-            0 => self.wizard.provider_view == ProviderSubView::EditKey,
-            1 => matches!(self.wizard.profile_view, ProfileSubView::Create | ProfileSubView::Rename),
-            2 => self.wizard.search_view == ProviderSubView::EditKey,
-            5 => self.editing_persona,
+            SEC_PROVIDERS => self.wizard.provider_view == ProviderSubView::EditKey,
+            SEC_PROFILES => matches!(self.wizard.profile_view, ProfileSubView::Create | ProfileSubView::Rename),
+            SEC_SEARCH => self.wizard.search_view == ProviderSubView::EditKey,
+            SEC_PERSONA => self.editing_persona,
             _ => false,
         }
     }
@@ -612,7 +616,7 @@ impl AppState {
     pub fn settings_is_filtering_models(&self) -> bool {
         self.view == ActiveView::Settings
             && self.settings_focus == SettingsFocus::Detail
-            && self.settings_section == 1
+            && self.settings_section == crate::tui_views_extra::SEC_PROFILES
             && self.wizard.profile_view == ProfileSubView::EditModels
     }
 
@@ -715,6 +719,10 @@ impl AppState {
     }
 
     pub fn push_feed_line(&mut self, line: String) {
+        if !line.starts_with("Idle ") && !line.starts_with("Idle —") {
+            self.executor_feed
+                .retain(|e| !e.starts_with("Idle ") && !e.starts_with("Idle —"));
+        }
         self.executor_feed.push(line);
         if self.executor_feed.len() > 200 {
             self.executor_feed.drain(..self.executor_feed.len() - 200);

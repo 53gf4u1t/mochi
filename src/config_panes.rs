@@ -27,7 +27,6 @@ pub enum ConfigPaneKind {
 /// Optional Settings-only inline rows appended cleanly inside the shared pane.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InlineExtras<'a> {
-    pub turn_budget_label: Option<&'a str>,
     pub clone_paused: Option<bool>,
     pub footnote: Option<&'a str>,
 }
@@ -83,8 +82,8 @@ impl ConfigPaneWidget {
             .border_sides(Sides::LEFT)
             .border_color(t.accent)
             .bg(t.surface0)
-            .padding_x(2)
-            .height(1)
+            .padding_x(3)
+            .padding_y(1)
             .visible(false)
             .child(&key_input);
 
@@ -183,7 +182,7 @@ impl ConfigPaneWidget {
 
         match kind {
             ConfigPaneKind::Providers => self.sync_providers(w, t, focused, avail_w, avail_h),
-            ConfigPaneKind::Profiles => self.sync_profiles(w, t, focused, avail_w, avail_h, extras.turn_budget_label),
+            ConfigPaneKind::Profiles => self.sync_profiles(w, t, focused, avail_w, avail_h),
             ConfigPaneKind::Search => self.sync_search(w, t, focused, avail_w, avail_h),
             ConfigPaneKind::Clone => self.sync_clone(w, t, focused, avail_w, avail_h, extras.clone_paused),
             ConfigPaneKind::Runtime => self.sync_runtime(w, t, focused, avail_w, avail_h),
@@ -311,7 +310,6 @@ impl ConfigPaneWidget {
         focused: bool,
         avail_w: usize,
         avail_h: u16,
-        turn_budget_label: Option<&str>,
     ) {
         for r in &self.option_rows { r.hide(); }
         let pad_x = if avail_w < 68 { 1 } else { 2 };
@@ -322,9 +320,7 @@ impl ConfigPaneWidget {
                 self.card_title.set_text("Profiles".fg(t.text).bold());
                 self.card_sub.set_text("Named model sets across any connected provider. Switch profiles anytime.".fg(t.subtext0));
                 let active_name = w.active_profile_name();
-                let extra_budget = usize::from(turn_budget_label.is_some());
-                let base_total = w.profile_list_len();
-                let total = base_total + extra_budget;
+                let total = w.profile_list_len();
                 let max_slots = MAX_WIZARD_CARDS;
                 let start = if total <= max_slots {
                     0
@@ -365,18 +361,6 @@ impl ConfigPaneWidget {
                             "+ Create new profile",
                             RowBadge::None,
                             "Add a named profile with its own role models",
-                        );
-                    } else if let Some(budget) = turn_budget_label {
-                        row.set(
-                            t,
-                            selected,
-                            focused,
-                            pad_x,
-                            show_desc,
-                            slot > 0 && avail_h >= 28,
-                            "Turn budget",
-                            RowBadge::Pill(budget, t.teal),
-                            "Maximum Specifier & Executor turns per task (Enter to cycle)",
                         );
                     }
                 }

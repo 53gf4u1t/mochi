@@ -11,8 +11,17 @@ use opentui::prelude::*;
 use opentui::widget::MacOsScroll;
 use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+struct ProbeRowWidget {
+    row: View,
+    left: Text,
+    right: Text,
+}
+
+type ProbeClickCb = Rc<RefCell<Option<Box<dyn Fn(usize)>>>>;
 
 /// Retained OpenTUI widget tree for Mochi — rounded Catppuccin bubble ("mochi") aesthetic,
 /// modeless UX, and strict 5-layer elevation (`crust` → `mantle` → `base` → `surface0` → `surface1`).
@@ -48,7 +57,9 @@ pub struct MochiUi {
     composer_meta_right: Text,
     probes_page: View,
     probe_kpis: [KpiCard; 4],
-    pub probe_table: Table,
+    probe_scroll: ScrollBox,
+    probe_rows: RefCell<Vec<ProbeRowWidget>>,
+    probe_on_click: ProbeClickCb,
     probe_empty: Text,
     pub probe_table_box: View,
     probe_table_title: Text,
@@ -255,15 +266,11 @@ impl MochiUi {
             .fg(t.text)
             .bold()
             .shrink(0.0);
-        let probe_table = Table::new(app)
-            .set_columns([
-                Column::new("Probe").width(ColumnWidth::Cells(18)),
-                Column::new("@id").width(ColumnWidth::Cells(14)),
-                Column::new("Stake").width(ColumnWidth::Cells(6)),
-                Column::new("Stage").width(ColumnWidth::Cells(11)),
-                Column::new("Summary"),
-            ])
-            .striped(true)
+        let probe_scroll = ScrollBox::new(app)
+            .scroll_acceleration(MacOsScroll::default())
+            .scrollbars(true)
+            .scrollbar_colors(t.surface2, t.mantle)
+            .content_gap(1)
             .grow(1.0);
         let probe_empty = Text::new(
             app,
@@ -286,7 +293,7 @@ impl MochiUi {
             .gap(1)
             .grow(1.3)
             .child(&probe_table_title)
-            .child(&probe_table)
+            .child(&probe_scroll)
             .child(&probe_empty)
             .child(&probe_detail);
 
@@ -299,6 +306,7 @@ impl MochiUi {
             .scrollbars(true)
             .scrollbar_colors(t.surface2, t.mantle)
             .scroll_acceleration(MacOsScroll::default())
+            .content_gap(1)
             .grow(1.0);
         let feed_box = View::new(app)
             .border(BorderStyle::Single)
@@ -402,7 +410,9 @@ impl MochiUi {
             composer_meta_right,
             probes_page,
             probe_kpis,
-            probe_table,
+            probe_scroll,
+            probe_rows: RefCell::new(Vec::new()),
+            probe_on_click: Rc::new(RefCell::new(None)),
             probe_empty,
             probe_table_box,
             probe_table_title,
@@ -425,6 +435,10 @@ impl MochiUi {
             last_err_shown: Cell::new(0),
             last_theme: RefCell::new(t.name.clone()),
         }
+    }
+
+    pub fn on_probe_click(&self, f: impl Fn(usize) + 'static) {
+        *self.probe_on_click.borrow_mut() = Some(Box::new(f));
     }
 
     pub fn sync(&self, s: &AppState) {
@@ -569,13 +583,22 @@ impl MochiUi {
         } else {
             draft_lines.max(2)
         };
-        self.ans_input.height(input_h).placeholder(if is_home {
-            "Ask Mochi anything…  (type / for commands)"
-        } else {
-            "Message Mochi or steer the build…  (/ for commands)"
-        });
+        let comp_bg = if comp_focused { t.surface0 } else { t.mantle };
+        self.ans_input
+            .colors(t.text, comp_bg)
+            .focused_colors(t.text, comp_bg)
+            .height(input_h)
+            .placeholder(if s.active_question_expanded() {
+                "Press Esc to minimize question & message Mochi…"
+            } else if s.pending_question.is_some() && s.question_minimized {
+                "Message Mochi or steer the build…  (↑ resume question · / commands)"
+            } else if is_home {
+                "Ask Mochi anything…  (type / for commands)"
+            } else {
+                "Message Mochi or steer the build…  (/ for commands)"
+            });
         self.ans_box
-            .bg(t.surface0)
+            .bg(comp_bg)
             .border_color(if comp_focused { t.accent } else { t.surface1 })
             .padding_x(if tw < 96 { 2 } else { 3 })
             .padding_y(u32::from(!compact_comp));
@@ -725,24 +748,109 @@ impl MochiUi {
             .border_color(if s.probes_focus_feed { t.accent } else { t.surface1 });
 
         if s.ledger.requirements.is_empty() {
-            self.probe_table.visible(false);
+            self.probe_scroll.visible(false);
             self.probe_empty.fg(t.overlay1).visible(true);
             self.probe_detail.visible(false);
         } else {
             self.probe_empty.visible(false);
-            let rows: Vec<[String; 5]> = s
-                .ledger
-                .requirements
-                .iter()
-                .map(|r| {
-                    let p_name = r.probe_name.clone().unwrap_or_else(|| "-".into());
-                    let stage = s.probe_stages.get(&p_name).cloned().unwrap_or_else(|| r.status.badge().into());
-                    [p_name, r.id.clone(), format!("{}/10", r.stake), stage, r.summary.clone()]
-                })
-                .collect();
-            let len = rows.len();
+            self.probe_scroll.visible(true).scrollbar_colors(t.surface2, t.mantle);
+            let len = s.ledger.requirements.len();
             let cur = s.probe_cursor.min(len.saturating_sub(1));
-            self.probe_table.visible(true).set_rows(rows).select(Some(cur));
+
+            let mut pool = self.probe_rows.borrow_mut();
+            if pool.len() != len {
+                self.probe_scroll.clear();
+                pool.clear();
+                for idx in 0..len {
+                    let left = Text::new(&self.app, "").wrap(WrapMode::None).shrink(0.0);
+                    let right = Text::new(&self.app, "").wrap(WrapMode::None).shrink(0.0);
+                    let row = View::new(&self.app)
+                        .row()
+                        .justify(Justify::SpaceBetween)
+                        .align_items(Align::Center)
+                        .gap(2)
+                        .border(BorderStyle::Single)
+                        .border_sides(Sides::LEFT)
+                        .border_color(t.mantle)
+                        .bg(t.mantle)
+                        .padding_x(2)
+                        .height(1)
+                        .shrink(0.0)
+                        .child(&left)
+                        .child(&right);
+                    let cb = Rc::clone(&self.probe_on_click);
+                    row.on_mouse(move |_cx, ev| {
+                        if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left))
+                            && let Some(f) = cb.borrow().as_ref()
+                        {
+                            f(idx);
+                        }
+                    });
+                    self.probe_scroll.add(&row);
+                    pool.push(ProbeRowWidget { row, left, right });
+                }
+            }
+
+            let sum_max = (tw as usize).saturating_sub(54).clamp(18, 64);
+            for (i, (r, w)) in s.ledger.requirements.iter().zip(pool.iter()).enumerate() {
+                let sel = i == cur;
+                let fill = if sel { t.surface0 } else { t.mantle };
+                let border = if sel && !s.probes_focus_feed {
+                    t.accent
+                } else if sel {
+                    t.surface2
+                } else {
+                    t.mantle
+                };
+                w.row.bg(fill).border_color(border);
+
+                let p_name = r.probe_name.as_deref().unwrap_or("-");
+                let stage = s
+                    .probe_stages
+                    .get(p_name)
+                    .map(String::as_str)
+                    .unwrap_or_else(|| r.status.badge());
+                let st_col = match r.status {
+                    RequirementStatus::Pass => t.green,
+                    RequirementStatus::Fail => t.red,
+                    RequirementStatus::Appeal | RequirementStatus::Escalated => t.peach,
+                    RequirementStatus::Pending => match stage {
+                        "COMPILED" => t.blue,
+                        "HARDENING" => t.accent,
+                        _ => t.yellow,
+                    },
+                };
+                let mut lsp = t.pill_spans(stage, t.crust, st_col, fill);
+                lsp.push("  ".into());
+                if sel {
+                    lsp.push(p_name.to_string().fg(t.text).bold());
+                } else {
+                    lsp.push(p_name.to_string().fg(t.subtext1));
+                }
+                lsp.push(" · ".fg(t.surface2));
+                lsp.push(format!("@{}", r.id).fg(t.lavender));
+                lsp.push("  ".into());
+                let mut sum: String = r.summary.chars().take(sum_max).collect();
+                if r.summary.chars().count() > sum_max {
+                    sum.push('…');
+                }
+                lsp.push(sum.fg(if sel { t.subtext1 } else { t.subtext0 }));
+                w.left.set_text(lsp);
+
+                let stake_col = if r.stake >= 8 {
+                    t.peach
+                } else if r.stake >= 5 {
+                    t.blue
+                } else {
+                    t.surface1
+                };
+                let stake_fg = if r.stake >= 5 { t.crust } else { t.overlay1 };
+                w.right.set_text(t.pill_spans(format!("{}/10", r.stake), stake_fg, stake_col, fill));
+            }
+            if let Some(sel_w) = pool.get(cur) {
+                self.probe_scroll.scroll_into_view(&sel_w.row);
+            }
+
             if let Some(sel) = s.ledger.requirements.get(cur) {
                 let pn = sel.probe_name.as_deref().unwrap_or("-");
                 let st_col = match sel.status {
@@ -758,26 +866,31 @@ impl MochiUi {
             }
         }
 
+        // Feed header with live event pill when active
+        let real_events = s
+            .executor_feed
+            .iter()
+            .filter(|e| !e.starts_with("Idle ") && !e.starts_with("Idle —"))
+            .count();
+        if real_events > 0 {
+            let mut fh = vec!["Executor & Specifier Feed  ".fg(t.text).bold()];
+            fh.extend(t.pill_spans(format!("{real_events} events"), t.crust, t.teal, t.mantle));
+            self.feed_title.set_text(fh);
+        } else {
+            self.feed_title.set_text("Executor & Specifier Feed".fg(t.subtext0).bold());
+        }
+
         if s.feed_seq != self.rendered_feed_seq.get() {
             let prev_seq = self.rendered_feed_seq.get();
             let delta = s.feed_seq.saturating_sub(prev_seq) as usize;
             let len = s.executor_feed.len();
             let cur_len = self.rendered_feed_len.get();
             let push_ev = |ev: &str| {
-                let col = if ev.starts_with("Idle ") || ev.starts_with("Idle —") {
-                    t.overlay1
-                } else if ev.starts_with('✓') || ev.contains("passed") {
-                    t.green
-                } else if ev.starts_with('▸') || ev.starts_with('→') {
-                    t.teal
-                } else if ev.starts_with('⚠') || ev.contains("retry") {
-                    t.yellow
-                } else if ev.starts_with('✗') || ev.contains("FAIL") || ev.contains("Error") {
-                    t.red
-                } else {
-                    t.subtext1
-                };
-                self.feed_scroll.add(&Text::new(&self.app, ev).fg(col).wrap(WrapMode::Word));
+                if real_events > 0 && (ev.starts_with("Idle ") || ev.starts_with("Idle —")) {
+                    return;
+                }
+                let spans = format_feed_line_spans(ev, t);
+                self.feed_scroll.add(&Text::new(&self.app, spans).wrap(WrapMode::Word));
             };
             if prev_seq == 0 || delta == 0 || cur_len + delta > 200 || len < cur_len {
                 self.feed_scroll.clear();
@@ -855,13 +968,40 @@ impl MochiUi {
         self.footer_left.set_text(t.keycap_spans(left));
 
         let right: &[(&str, &str)] = if tw < 96 {
-            &[("ctrl+1–4", "views"), ("ctrl+q", "quit")]
+            &[("ctrl+t", "tabs"), ("ctrl+q", "quit")]
         } else {
-            &[("ctrl+1–4", "views"), ("ctrl+p", "palette"), ("ctrl+q", "quit")]
+            &[("ctrl+t", "tabs"), ("ctrl+p", "palette"), ("ctrl+q", "quit")]
         };
         self.footer_right.set_text(t.keycap_spans(right));
         self.footer_help.set_text(t.keycap_spans(&[("ctrl+/", "help")]));
     }
+}
+
+fn format_feed_line_spans(ev: &str, t: &Theme) -> Vec<Span<'static>> {
+    if ev.starts_with("Idle ") || ev.starts_with("Idle —") {
+        return vec![ev.to_string().fg(t.overlay1)];
+    }
+    let (badge, badge_col, body, body_col) = if let Some(rest) = ev.strip_prefix("Specifier<-Comp:") {
+        ("Specifier", t.accent, rest.trim(), t.subtext1)
+    } else if let Some(rest) = ev.strip_prefix("Specifier:") {
+        ("Specifier", t.accent, rest.trim(), t.subtext1)
+    } else if ev.eq_ignore_ascii_case("Stopped by user") || ev.contains("Stopped by user") {
+        ("Stopped", t.yellow, ev.trim(), t.subtext0)
+    } else if ev.starts_with('✓') || ev.contains("passed") {
+        ("Passed", t.green, ev.trim_start_matches('✓').trim(), t.text)
+    } else if ev.starts_with('✗') || ev.contains("FAIL") || ev.contains("Error") {
+        ("Error", t.red, ev.trim_start_matches('✗').trim(), t.text)
+    } else if ev.starts_with('⚠') || ev.contains("retry") || ev.contains("Appeal") {
+        ("Notice", t.peach, ev.trim_start_matches('⚠').trim(), t.subtext1)
+    } else if ev.starts_with('▸') || ev.starts_with('→') {
+        ("Executor", t.teal, ev.trim_start_matches(['▸', '→']).trim(), t.subtext1)
+    } else {
+        ("Pipeline", t.blue, ev.trim(), t.subtext1)
+    };
+    let mut sp = t.pill_spans(badge, t.crust, badge_col, t.mantle);
+    sp.push("  ".into());
+    sp.push(body.to_string().fg(body_col));
+    sp
 }
 
 fn compact_meter(raw: &str) -> String {

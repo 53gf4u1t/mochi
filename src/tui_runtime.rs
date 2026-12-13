@@ -328,16 +328,18 @@ pub(crate) fn spawn_ui_command(
                         tokio::task::spawn_blocking(move || {
                             index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec);
                         });
-                        send_scoped(
-                            &proxy,
-                            scoped_conv.as_deref(),
-                            UiUpdate::TurnForwarded(ts.message_for_specifier.clone()),
-                        );
-                        if let Some(btx) = bg_spec_tx {
-                            let _ = btx.send(BgMsg::SpecifierTurn {
-                                config: config.clone(),
-                                turn_summary: ts.message_for_specifier,
-                            });
+                        if orch.has_active_requirement() {
+                            send_scoped(
+                                &proxy,
+                                scoped_conv.as_deref(),
+                                UiUpdate::TurnForwarded(ts.message_for_specifier.clone()),
+                            );
+                            if let Some(btx) = bg_spec_tx {
+                                let _ = btx.send(BgMsg::SpecifierTurn {
+                                    config: config.clone(),
+                                    turn_summary: ts.message_for_specifier,
+                                });
+                            }
                         }
                         match orch.draft_next_question().await {
                             Ok(next_q) => {

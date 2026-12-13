@@ -126,7 +126,7 @@ impl SessionsModal {
         let subtitle = Text::new(app, "").fg(t.subtext0);
         let hdr = View::new(app).gap(0).padding_edge(Edge::Bottom, 1).child(&title).child(&subtitle);
         let filter_input = Input::new(app).placeholder("Filter projects or conversations…").bind("ctrl+v", EditorAction::Paste);
-        let filter_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.surface0).padding_x(2).height(1).visible(false).child(&filter_input);
+        let filter_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.surface0).padding_x(3).padding_y(1).shrink(0.0).visible(false).child(&filter_input);
         let list = Select::new(app)
             .show_description(true).show_scroll_indicator(true)
             .colors(t.subtext1, t.base).selected_colors(t.text, t.surface0).height(8);

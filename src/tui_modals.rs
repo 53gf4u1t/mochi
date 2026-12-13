@@ -13,7 +13,18 @@ use crate::theme::Theme;
 use crate::tui_sessions::SessionsModal;
 use crate::tui_state::AppState;
 use opentui::prelude::*;
+use opentui::widget::MacOsScroll;
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
+
+struct PaletteRowWidget {
+    row: View,
+    left: Text,
+    right: Text,
+}
+
+type PaletteClickCb = Rc<RefCell<Option<Box<dyn Fn(usize)>>>>;
 
 #[derive(Debug, Clone)]
 pub struct PendingPermissionView { pub paths: Vec<PathBuf>, pub command: String, pub reason: String }
@@ -22,10 +33,10 @@ pub struct PendingPermissionView { pub paths: Vec<PathBuf>, pub command: String,
 pub struct PaletteEntry { pub id: &'static str, pub label: &'static str, pub badge: &'static str, pub hint: &'static str }
 
 const ALL_PALETTE: &[PaletteEntry] = &[
-    PaletteEntry { id: "view_chat", label: "Chat — Companion Stream", badge: "VIEW", hint: "Ctrl+1" },
-    PaletteEntry { id: "view_probes", label: "Probes — LivingLedger & Worktrees", badge: "VIEW", hint: "Ctrl+2" },
-    PaletteEntry { id: "view_clone", label: "Clone — QLoRA Loss & Telemetry", badge: "VIEW", hint: "Ctrl+3" },
-    PaletteEntry { id: "view_settings", label: "Settings — Providers, Profiles & Appearance", badge: "VIEW", hint: "Ctrl+4" },
+    PaletteEntry { id: "view_chat", label: "Chat — Companion Stream", badge: "VIEW", hint: "/chat" },
+    PaletteEntry { id: "view_probes", label: "Probes — LivingLedger & Worktrees", badge: "VIEW", hint: "/probes" },
+    PaletteEntry { id: "view_clone", label: "Clone — QLoRA Loss & Telemetry", badge: "VIEW", hint: "/clone" },
+    PaletteEntry { id: "view_settings", label: "Settings — General, Providers & Profiles", badge: "VIEW", hint: "/settings" },
     PaletteEntry { id: "models", label: "Models — Assign active profile role models", badge: "MODEL", hint: "/models" },
     PaletteEntry { id: "profile", label: "Switch Profile — Fast preset switching", badge: "PROFILE", hint: "/profile" },
     PaletteEntry { id: "setup", label: "Setup Wizard — Full Guided Walkthrough", badge: "SETUP", hint: "/setup" },
@@ -54,7 +65,7 @@ pub fn hydrate_companion_session(
 ) -> (Vec<String>, Option<ClarifyingQuestion>) {
     let mut lines = Vec::new();
     if !settings.has_any_credential() {
-        lines.push("No provider credentials — press Ctrl+4 (Settings) or type /setup to sign in to OpenCode or OpenRouter.".into());
+        lines.push("No provider credentials — press Ctrl+T to open Settings or type /setup to sign in to OpenCode or OpenRouter.".into());
     }
     let items = load_history_file(&config.companion_transcript_path());
     // Collect call_ids that already have a matching FunctionCallOutput so any trailing unanswered
@@ -222,7 +233,9 @@ pub struct ModalsLayer {
     palette_card: View,
     pub palette_input: Input,
     palette_input_wrap: View,
-    pub palette_list: Select,
+    palette_scroll: ScrollBox,
+    palette_rows: RefCell<Vec<PaletteRowWidget>>,
+    palette_on_click: PaletteClickCb,
     palette_empty: Text,
     palette_hint: Text,
     pub help_backdrop: View,
@@ -271,7 +284,7 @@ impl ModalsLayer {
         profile_card.on_mouse(|cx, _| cx.stop_propagation());
         let profile_backdrop = overlay(app, t, 136, &profile_card);
 
-        // Command Palette
+        // Command Palette (Generous padded filter box + colorful Catppuccin category pills)
         let pal_title = Text::new(app, "Command Palette").fg(t.text).bold();
         let pal_sub = Text::new(app, "Search actions or type /models, /profile, /settings, /probes, /clone, /sessions, /new.")
             .fg(t.subtext0)
@@ -283,23 +296,24 @@ impl ModalsLayer {
             .border_sides(Sides::LEFT)
             .border_color(t.accent)
             .bg(t.surface0)
-            .padding_x(2)
-            .height(1)
+            .padding_x(3)
+            .padding_y(1)
+            .shrink(0.0)
             .child(&palette_input);
-        let palette_list = Select::new(app)
-            .show_description(false)
-            .show_scroll_indicator(true)
-            .colors(t.subtext1, t.base)
-            .selected_colors(t.accent, t.surface0)
-            .height(12);
+        let palette_scroll = ScrollBox::new(app)
+            .scroll_acceleration(MacOsScroll::default())
+            .scrollbars(true)
+            .scrollbar_colors(t.surface2, t.base)
+            .content_gap(1)
+            .height(14);
         let palette_empty = Text::new(app, "  No matching commands — press Enter to run as slash command")
-            .fg(t.subtext0)
+            .fg(t.overlay1)
             .visible(false);
         let palette_hint = Text::new(app, t.keycap_spans(&[("↑/↓", "move"), ("enter", "run"), ("esc", "close")])).margin_edge(Edge::Top, 1);
-        let palette_card = rounded_modal_card(app, t, 82)
+        let palette_card = rounded_modal_card(app, t, 88)
             .child(&pal_hdr)
             .child(&palette_input_wrap)
-            .child(&palette_list)
+            .child(&palette_scroll)
             .child(&palette_empty)
             .child(&palette_hint);
         palette_card.on_mouse(|cx, _| cx.stop_propagation());
@@ -313,7 +327,7 @@ impl ModalsLayer {
         let help_hdr = View::new(app).gap(0).margin_edge(Edge::Bottom, 1).child(&help_title).child(&help_sub);
 
         let sec_nav = help_section(app, t, "Navigation", t.accent, &[
-            ("Ctrl/Alt+1–4", "Switch view (Chat, Probes, Clone, Settings)"),
+            ("Ctrl+T", "Cycle view (Chat, Probes, Clone, Settings)"),
             ("Ctrl+P", "Open Command Palette"),
             ("Ctrl+S", "Open Sessions switcher"),
             ("Tab / S-Tab", "Cycle focus within the current view or card"),
@@ -374,7 +388,9 @@ impl ModalsLayer {
             palette_card,
             palette_input,
             palette_input_wrap,
-            palette_list,
+            palette_scroll,
+            palette_rows: RefCell::new(Vec::new()),
+            palette_on_click: Rc::new(RefCell::new(None)),
             palette_empty,
             palette_hint,
             help_backdrop,
@@ -385,6 +401,10 @@ impl ModalsLayer {
             help_sections: [sec_nav, sec_chat, sec_cards, sec_general],
             help_hint,
         }
+    }
+
+    pub fn on_palette_click(&self, f: impl Fn(usize) + 'static) {
+        *self.palette_on_click.borrow_mut() = Some(Box::new(f));
     }
 
     pub fn attach_to(&self, root: &View) {
@@ -499,32 +519,94 @@ impl ModalsLayer {
         self.palette_backdrop.visible(s.palette_open);
         if s.palette_open {
             self.palette_card.bg(t.base).border_color(t.accent);
-            self.palette_input_wrap.bg(t.surface0).border_color(t.accent);
-            self.palette_list.colors(t.subtext1, t.base).selected_colors(t.accent, t.surface0);
+            self.palette_input_wrap
+                .bg(t.surface0)
+                .border_color(t.accent)
+                .padding_x(if tw < 90 { 2 } else { 3 })
+                .padding_y(u32::from(th >= 28));
+            self.palette_scroll.scrollbar_colors(t.surface2, t.base);
             self.palette_hint.set_text(t.keycap_spans(&[("↑/↓", "move"), ("enter", "run"), ("esc", "close")]));
             if self.palette_input.value() != s.palette_query {
                 self.palette_input.set_value(&s.palette_query);
             }
             let matches = palette_entries(&s.palette_query);
-            let list_h = if th < 28 { 6 } else { 12 };
+            let list_h = if th < 28 { 6 } else { 14 };
             if matches.is_empty() {
-                self.palette_list.visible(false);
-                self.palette_empty.visible(true);
+                self.palette_scroll.visible(false);
+                self.palette_empty.fg(t.overlay1).visible(true);
             } else {
                 self.palette_empty.visible(false);
-                let opts: Vec<String> = matches
-                    .iter()
-                    .map(|e| {
-                        let badge = if e.hint.is_empty() {
-                            format!("[{}]", e.badge)
-                        } else {
-                            format!("[{} · {}]", e.badge, e.hint)
-                        };
-                        format!("{:<48} {badge}", e.label)
-                    })
-                    .collect();
-                let sel = s.palette_cursor.min(opts.len() - 1);
-                self.palette_list.visible(true).height(list_h).options(opts).select(sel);
+                self.palette_scroll.visible(true).height(list_h);
+                let total = matches.len();
+                let mut pool = self.palette_rows.borrow_mut();
+                if pool.len() != total {
+                    self.palette_scroll.clear();
+                    pool.clear();
+                    for idx in 0..total {
+                        let left = Text::new(&self.app, "").wrap(WrapMode::None).shrink(0.0);
+                        let right = Text::new(&self.app, "").wrap(WrapMode::None).shrink(0.0);
+                        let row = View::new(&self.app)
+                            .row()
+                            .justify(Justify::SpaceBetween)
+                            .align_items(Align::Center)
+                            .gap(2)
+                            .border(BorderStyle::Single)
+                            .border_sides(Sides::LEFT)
+                            .border_color(t.base)
+                            .bg(t.base)
+                            .padding_x(2)
+                            .height(1)
+                            .shrink(0.0)
+                            .child(&left)
+                            .child(&right);
+                        let cb = Rc::clone(&self.palette_on_click);
+                        row.on_mouse(move |_cx, ev| {
+                            if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left))
+                                && let Some(f) = cb.borrow().as_ref()
+                            {
+                                f(idx);
+                            }
+                        });
+                        self.palette_scroll.add(&row);
+                        pool.push(PaletteRowWidget { row, left, right });
+                    }
+                }
+                let sel = s.palette_cursor.min(total - 1);
+                for (i, (e, w)) in matches.iter().zip(pool.iter()).enumerate() {
+                    let is_sel = i == sel;
+                    let fill = if is_sel { t.surface0 } else { t.base };
+                    w.row.bg(fill).border_color(if is_sel { t.accent } else { t.base });
+                    let badge_col = match e.badge {
+                        "VIEW" => t.accent,
+                        "MODEL" | "WEB" => t.blue,
+                        "PROFILE" | "EDIT" => t.teal,
+                        "SETUP" => t.peach,
+                        "CLONE" => t.green,
+                        "CHAT" | "HELP" => t.lavender,
+                        "EXT" => t.pink,
+                        "JUDGE" => t.yellow,
+                        "EXIT" => t.red,
+                        _ => t.accent,
+                    };
+                    let mut lsp = t.pill_spans(format!("{:^7}", e.badge), t.crust, badge_col, fill);
+                    lsp.push("  ".into());
+                    if is_sel {
+                        lsp.push(e.label.fg(t.text).bold());
+                    } else {
+                        lsp.push(e.label.fg(t.subtext1));
+                    }
+                    w.left.set_text(lsp);
+                    if e.hint.is_empty() {
+                        w.right.set_text("");
+                    } else if is_sel {
+                        w.right.set_text(e.hint.fg(t.lavender).bold());
+                    } else {
+                        w.right.set_text(e.hint.fg(t.overlay1));
+                    }
+                }
+                if let Some(sel_w) = pool.get(sel) {
+                    self.palette_scroll.scroll_into_view(&sel_w.row);
+                }
             }
         }
     }

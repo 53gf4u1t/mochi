@@ -65,24 +65,29 @@ def compute_code_hash() -> str:
     return h.hexdigest()
 
 
-def ensure_linux_binary(code_hash: str) -> Path:
-    """Build & cache ONE Linux release `mochi` binary via Docker for fast Harbor upload."""
-    arch = platform.machine().lower()
+def ensure_linux_binary(code_hash: str, target_arch: str = "amd64") -> Path:
+    """Build & cache ONE Linux release `mochi` binary via Docker for fast Harbor upload.
+
+    Defaults to `linux/amd64` because Harbor benchmark container images (Terminal-Bench,
+    FeatureBench, SkillsBench) are published as `linux/amd64` (run via Rosetta on Apple Silicon).
+    """
+    arch = target_arch.lower()
     BIN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cached = BIN_CACHE_DIR / f"mochi-linux-{arch}-{code_hash[:12]}"
     if cached.is_file():
         return cached
 
-    # Prune older cached binaries so only one lives on disk.
+    # Prune older cached binaries for this arch so only one lives on disk.
     for old in BIN_CACHE_DIR.glob(f"mochi-linux-{arch}-*"):
         if old != cached:
             old.unlink(missing_ok=True)
 
-    print(f"Building cached Linux release binary `{cached.name}` via rust:1-slim-bookworm...", flush=True)
+    print(f"Building cached Linux/{arch} release binary `{cached.name}` via rust:1-slim-bookworm...", flush=True)
     cargo_vol = "mochi-bench-cargo-cache"
-    target_vol = "mochi-bench-target-cache"
+    target_vol = f"mochi-bench-target-cache-{arch}"
     build_cmd = [
         "docker", "run", "--rm",
+        "--platform", f"linux/{arch}",
         "-v", f"{ROOT}:/src:ro",
         "-v", f"{BIN_CACHE_DIR}:/out",
         "-v", f"{cargo_vol}:/usr/local/cargo/registry",

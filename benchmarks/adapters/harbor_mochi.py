@@ -82,7 +82,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
         local_bin = os.environ.get("MOCHI_BIN_PATH")
         if local_bin and Path(local_bin).is_file():
             # Fast path (<0.3s): upload cached Linux release binary + ensure minimal rustc for Probes.
-            await self.ensure_system_dependencies(environment, ("curl", "git", "ca-certificates"))
+            await self.ensure_system_dependencies(environment, ("curl", "git"))
             await environment.upload_file(Path(local_bin), "/usr/local/bin/mochi")
             await self.exec_as_root(environment, command="chmod +x /usr/local/bin/mochi")
             await self.exec_as_agent(
@@ -99,9 +99,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
             return
 
         # Cloud/standalone fallback: build from git inside the sandbox.
-        await self.ensure_system_dependencies(
-            environment, ("curl", "git", "ca-certificates", "build-essential", "pkg-config", "libssl-dev", "unzip")
-        )
+        await self.ensure_system_dependencies(environment, ("curl", "git"))
         repo = os.environ.get("MOCHI_REPO_URL", "https://github.com/53gf4u1t/mochi.git")
         await self.exec_as_agent(
             environment,

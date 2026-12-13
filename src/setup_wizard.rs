@@ -899,16 +899,16 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
             }
         });
     }
-    panel.pane.picker.list.on_select({
-        let (st, cl, pnl, th, tst, prx, cp2, dd2, lf) = (
-            Rc::clone(&state), Rc::clone(&chat_log), Rc::clone(&panel), theme.clone(), toasts.clone(),
+    panel.pane.picker.on_item_click({
+        let (app_h, st, cl, pnl, th, tst, prx, cp2, dd2, lf) = (
+            app.clone(), Rc::clone(&state), Rc::clone(&chat_log), Rc::clone(&panel), theme.clone(), toasts.clone(),
             proxy.clone(), cp.clone(), dd.clone(), Rc::clone(&launch_requested),
         );
-        move |cx, idx, _| {
+        move |idx| {
             let mut w = st.borrow_mut();
             w.picker.cursor = idx;
             let act = handle_wizard_key_mod(&mut w, &mut cl.borrow_mut(), KeyCode::Enter, Modifiers::NONE);
-            if dispatch_standalone_action(act, &w, &prx, &cp2, &dd2, skip_downloads, &lf) { cx.quit(); return; }
+            if dispatch_standalone_action(act, &w, &prx, &cp2, &dd2, skip_downloads, &lf) { app_h.quit(); return; }
             for item in w.drain_toasts() { tst.show(item); }
             pnl.sync(&w, &th);
         }

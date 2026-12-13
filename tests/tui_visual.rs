@@ -52,7 +52,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
         (ActiveView::Settings, "Appearance"),
     ] {
         state.view = view;
-        if view == ActiveView::Settings { state.settings_section = 4; }
+        if view == ActiveView::Settings { state.settings_section = mochi::tui_views_extra::SEC_APPEARANCE; }
         ui.sync(&state);
         let cap = app.render();
         let text = cap.text();
@@ -171,20 +171,31 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     ui.sync(&state);
     let pal_txt = app.render().text();
     assert!(pal_txt.contains("Command Palette"));
-    assert!(pal_txt.contains("Web Search"));
-    assert!(pal_txt.contains("Extensions"));
+    state.palette_query = "web".into();
+    ui.sync(&state);
+    assert!(app.render().text().contains("Web Search"));
+    state.palette_query = "ext".into();
+    ui.sync(&state);
+    assert!(app.render().text().contains("Extensions"));
+    state.palette_query.clear();
     state.handle_key(KeyCode::Escape, Modifiers::NONE);
 
-    // Inline Settings: Web Search (section 2), Appearance live flavor switch (section 4), Extensions (section 6)
+    // Inline Settings: General (section 0), Web Search, Appearance live flavor switch, Local Clone, Extensions
     state.view = ActiveView::Settings;
+    state.settings_focus = mochi::tui_state::SettingsFocus::Detail;
+    state.settings_section = mochi::tui_views_extra::SEC_GENERAL;
+    ui.sync(&state);
+    let gen_txt = app.render().text();
+    assert!(gen_txt.contains("General") && gen_txt.contains("Turn budget") && gen_txt.contains("Judge / Decider mode") && gen_txt.contains("Circuit breaker"), "missing General settings:\n{gen_txt}");
+
     state.settings_focus = mochi::tui_state::SettingsFocus::Sidebar;
-    state.settings_section = 2;
+    state.settings_section = mochi::tui_views_extra::SEC_SEARCH;
     ui.sync(&state);
     let web_txt = app.render().text();
     assert!(web_txt.contains("Web Search") && web_txt.contains("TinyFish") && web_txt.contains("Exa") && web_txt.contains("RustXNG"), "missing inline web search:\n{web_txt}");
 
-    // Appearance (section 4): live flavor switch Mocha -> Latte -> Mocha persisted to theme.json
-    state.settings_section = 4;
+    // Appearance: live flavor switch Mocha -> Latte -> Mocha persisted to theme.json
+    state.settings_section = mochi::tui_views_extra::SEC_APPEARANCE;
     state.settings_focus = mochi::tui_state::SettingsFocus::Detail;
     state.theme_cursor = 3; // Catppuccin Latte
     state.handle_key(KeyCode::Enter, Modifiers::NONE);
@@ -196,8 +207,8 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     assert_eq!(state.theme.name, "Catppuccin Mocha");
     ui.sync(&state);
 
-    // Local Clone (section 3): Enter selects tier, Space is strictly a NO-OP (zero Space/Enter duplication)
-    state.settings_section = 3;
+    // Local Clone: Enter selects tier, Space is strictly a NO-OP (zero Space/Enter duplication)
+    state.settings_section = mochi::tui_views_extra::SEC_CLONE;
     state.settings_focus = mochi::tui_state::SettingsFocus::Detail;
     state.wizard.clone_cursor = 2;
     let before_preset = state.settings.clone_tune.preset;
@@ -214,7 +225,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
         rationale: "test".into(), locked: false, source: "user".into(),
     });
     ext_store.save_to(&mochi::ext_router::ExtensionsStore::path_in(dir.path()))?;
-    state.settings_section = 6;
+    state.settings_section = mochi::tui_views_extra::SEC_EXTENSIONS;
     state.settings_focus = mochi::tui_state::SettingsFocus::Detail;
     ui.sync(&state);
     let ext_txt = app.render().text();
@@ -302,9 +313,9 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     ui.toasts.dismiss();
     assert!(!ui.toasts.is_visible());
 
-    // Settings Section 0: Providers works directly inline (NEVER kicks user out to Setup Wizard!)
+    // Settings Providers works directly inline (NEVER kicks user out to Setup Wizard!)
     state.view = ActiveView::Settings;
-    state.settings_section = 0;
+    state.settings_section = mochi::tui_views_extra::SEC_PROVIDERS;
     state.settings_focus = mochi::tui_state::SettingsFocus::Sidebar;
     ui.sync(&state);
     let prov_buf = app.render().text();
@@ -757,27 +768,28 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     }
     live.ext_rev = live.ext_rev.wrapping_add(1);
     for (fname, sec) in [
-        ("30_settings_providers_132x38", 0usize),
-        ("31_settings_profiles_132x38", 1),
-        ("33_settings_search_132x38", 2),
-        ("34_settings_clone_132x38", 3),
-        ("35_settings_appearance_mocha_132x38", 4),
-        ("37_settings_persona_132x38", 5),
-        ("38_settings_extensions_132x38", 6),
-        ("39_settings_runtime_132x38", 7),
+        ("29_settings_general_132x38", mochi::tui_views_extra::SEC_GENERAL),
+        ("30_settings_providers_132x38", mochi::tui_views_extra::SEC_PROVIDERS),
+        ("31_settings_profiles_132x38", mochi::tui_views_extra::SEC_PROFILES),
+        ("33_settings_search_132x38", mochi::tui_views_extra::SEC_SEARCH),
+        ("34_settings_clone_132x38", mochi::tui_views_extra::SEC_CLONE),
+        ("35_settings_appearance_mocha_132x38", mochi::tui_views_extra::SEC_APPEARANCE),
+        ("37_settings_persona_132x38", mochi::tui_views_extra::SEC_PERSONA),
+        ("38_settings_extensions_132x38", mochi::tui_views_extra::SEC_EXTENSIONS),
+        ("39_settings_runtime_132x38", mochi::tui_views_extra::SEC_RUNTIME),
     ] {
         live.settings_section = sec;
         u132.sync(&live);
         save_cap(fname, &a132.render())?;
     }
-    live.settings_section = 1;
+    live.settings_section = mochi::tui_views_extra::SEC_PROFILES;
     live.wizard.profile_view = mochi::setup_wizard::ProfileSubView::EditModels;
     live.wizard.reset_picker_to_active_profile();
     u132.sync(&live);
     save_cap("32_settings_profiles_models_132x38", &a132.render())?;
     live.wizard.profile_view = mochi::setup_wizard::ProfileSubView::List;
 
-    live.settings_section = 4;
+    live.settings_section = mochi::tui_views_extra::SEC_APPEARANCE;
     live.apply_theme_preset(3); // Catppuccin Latte live preview
     u132.sync(&live);
     save_cap("36_settings_appearance_latte_132x38", &a132.render())?;
@@ -831,15 +843,23 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
 
     sub.view = ActiveView::Settings;
     sub.settings_focus = mochi::tui_state::SettingsFocus::Detail;
-    sub.settings_section = 0;
+    sub.settings_section = mochi::tui_views_extra::SEC_PROVIDERS;
     sub.wizard.open_provider_config("opencode");
     u132.sync(&sub);
     save_cap("46_settings_provider_configure_132x38", &a132.render())?;
 
-    sub.settings_section = 1;
+    sub.settings_section = mochi::tui_views_extra::SEC_PROFILES;
     sub.wizard.open_profile_config("default");
     u132.sync(&sub);
     save_cap("47_settings_profile_configure_132x38", &a132.render())?;
+
+    sub.view = ActiveView::Chat;
+    sub.palette_open = true;
+    sub.palette_query.clear();
+    sub.palette_cursor = 0;
+    u132.sync(&sub);
+    save_cap("49_modal_palette_132x38", &a132.render())?;
+    sub.palette_open = false;
 
     // Question card with "Other" selected so we visually verify zero L-shaped merged blob
     let mut q_other = live.clone();
@@ -978,6 +998,16 @@ fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_
     st.handle_key(KeyCode::Char('_'), Modifiers::CTRL);
     assert!(!st.help_open, "Ctrl+_ again must close Help");
 
+    // Ctrl+T universal collision-free view cycling (works in tmux, macOS, Linux & Windows!)
+    st.handle_key(KeyCode::Char('t'), Modifiers::CTRL);
+    assert_eq!(st.view, ActiveView::Probes);
+    st.handle_key(KeyCode::Char('t'), Modifiers::CTRL);
+    assert_eq!(st.view, ActiveView::Clone);
+    st.handle_key(KeyCode::Char('t'), Modifiers::CTRL);
+    assert_eq!(st.view, ActiveView::Settings);
+    st.handle_key(KeyCode::Char('t'), Modifiers::CTRL);
+    assert_eq!(st.view, ActiveView::Chat);
+
     // Alt+1..4 works alongside Ctrl+1..4 (legacy terminals & tmux without extended-keys)
     st.handle_key(KeyCode::Char('2'), Modifiers::ALT);
     assert_eq!(st.view, ActiveView::Probes);
@@ -994,7 +1024,7 @@ fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_
         "---\nname: 00-demo-skill\ndescription: Playful Catppuccin extension check.\n---\nBody",
     )?;
     st.switch_view(ActiveView::Settings);
-    st.settings_section = 6;
+    st.settings_section = mochi::tui_views_extra::SEC_EXTENSIONS;
     st.ext_rev = st.ext_rev.wrapping_add(1);
     let app = TestApp::with_options(132, 38, AppOptions::default().with_theme(st.theme.to_opentui_theme()));
     let ui = MochiUi::build(app.app(), &st.theme);

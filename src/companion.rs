@@ -235,6 +235,15 @@ impl Companion {
     pub fn ask_call_index(&self) -> usize {
         self.ask_call_index
     }
+    /// True once at least one engineering requirement has been forwarded to Specifier in this
+    /// conversation (or recorded in `LivingLedger`), preventing stray non-task Q&A answers
+    /// (e.g. `"I'm not sure yet"`) from waking Specifier prematurely.
+    pub fn has_active_requirement(&self) -> bool {
+        self.history.iter().any(|it| {
+            matches!(it, ResponseItem::FunctionCall { name, .. } if name == "forward_to_specifier")
+        }) || crate::ledger::LivingLedger::load(self.config.ledger_path())
+            .is_ok_and(|l| !l.requirements.is_empty())
+    }
     fn session_id(&self) -> String {
         self.config.session_id("companion", "main")
     }

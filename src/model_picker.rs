@@ -11,6 +11,9 @@ use crate::models_cache::{ModelOption, builtin_model_catalog_for_providers};
 use crate::theme::Theme;
 use opentui::input::KeyCode;
 use opentui::prelude::*;
+use opentui::widget::MacOsScroll;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelPickerAction {
@@ -245,15 +248,27 @@ impl ModelPickerState {
     }
 }
 
-/// Reusable OpenTUI Model Picker widget (Rounded Pill Role Tabs + Rounded Search `Input` + Provider-badged `Select`).
+struct ModelRowWidget {
+    row: View,
+    left: Text,
+    right: Text,
+}
+
+type ModelClickCb = Rc<RefCell<Option<Box<dyn Fn(usize)>>>>;
+
+/// Reusable OpenTUI Model Picker widget (Segmented Pill Role Tabs + Padded Search `Input` + Colorful Pill Model List).
 /// Mounted inside Setup Wizard, Settings, and the Error Recovery Model-Change modal.
 pub struct ModelPickerWidget {
+    app: App,
     pub root: View,
     role_tabs_row: View,
     pub role_tabs: [Text; 5],
     pub search_box: View,
     pub search_input: Input,
-    pub list: Select,
+    list_scroll: ScrollBox,
+    rows: RefCell<Vec<ModelRowWidget>>,
+    empty_hint: Text,
+    on_click: ModelClickCb,
 }
 
 const ROLE_LABELS: [&str; 5] = ["Companion", "Specifier", "Executor", "Decider", "Research"];
@@ -277,16 +292,39 @@ impl ModelPickerWidget {
         let search_box = View::new(app)
             .border(BorderStyle::Single)
             .border_sides(Sides::LEFT)
-            .border_color(t.surface1)
+            .border_color(t.accent)
             .bg(t.surface0)
-            .padding_x(2)
-            .height(1)
+            .padding_x(3)
+            .padding_y(1)
+            .shrink(0.0)
             .child(&search_input);
-        let list = Select::new(app)
-            .show_description(false).show_scroll_indicator(true)
-            .colors(t.subtext1, t.base).selected_colors(t.text, t.surface0).height(9);
-        let root = View::new(app).gap(1).child(&role_tabs_row).child(&search_box).child(&list);
-        Self { root, role_tabs_row, role_tabs, search_box, search_input, list }
+        let list_scroll = ScrollBox::new(app)
+            .scroll_acceleration(MacOsScroll::default())
+            .scrollbars(true)
+            .scrollbar_colors(t.surface2, t.base)
+            .content_gap(0)
+            .height(9);
+        let empty_hint = Text::new(app, "  No models match — type or press Esc to clear filter")
+            .fg(t.overlay1)
+            .visible(false);
+        let root = View::new(app)
+            .gap(1)
+            .child(&role_tabs_row)
+            .child(&search_box)
+            .child(&list_scroll)
+            .child(&empty_hint);
+        Self {
+            app: app.clone(),
+            root,
+            role_tabs_row,
+            role_tabs,
+            search_box,
+            search_input,
+            list_scroll,
+            rows: RefCell::new(Vec::new()),
+            empty_hint,
+            on_click: Rc::new(RefCell::new(None)),
+        }
     }
 
     pub fn on_role_click(&self, f: impl Fn(usize) + Clone + 'static) {
@@ -298,6 +336,10 @@ impl ModelPickerWidget {
                 }
             });
         }
+    }
+
+    pub fn on_item_click(&self, f: impl Fn(usize) + 'static) {
+        *self.on_click.borrow_mut() = Some(Box::new(f));
     }
 
     pub fn sync(&self, st: &ModelPickerState, t: &Theme, inner_w: usize, list_h: u32) {
@@ -320,35 +362,132 @@ impl ModelPickerWidget {
                 ));
             }
         }
+        let roomy = list_h >= 7;
         self.search_box
             .bg(t.surface0)
-            .border_color(if st.search.is_empty() { t.surface1 } else { t.accent });
-        self.list.colors(t.subtext1, t.base).selected_colors(t.text, t.surface0);
+            .border_color(if st.search.is_empty() { t.lavender } else { t.accent })
+            .padding_x(if inner_w < 54 { 2 } else { 3 })
+            .padding_y(u32::from(roomy));
         if self.search_input.value() != st.search {
             self.search_input.set_value(&st.search);
         }
 
         let (cur_prov, cur_bare) = parse_model_ref(st.current_role_model(), &st.fallback_provider);
-        let name_col = inner_w.saturating_sub(26).clamp(16, 46);
-        let mut opts = Vec::new();
-        if st.decider_row_offset() == 1 {
-            let d_mode = if st.decider_kind == DeciderKind::Decision { "Decision API" } else { "LLM" };
-            opts.push(SelectOption::new(format!("  ⇄ Decider Mode: {d_mode}  (Enter to toggle)"), ""));
+        let filtered = st.filtered_models();
+        let has_decider = st.decider_row_offset() == 1;
+        let total = filtered.len() + usize::from(has_decider);
+        self.list_scroll.scrollbar_colors(t.surface2, t.base);
+
+        if total == 0 {
+            self.list_scroll.visible(false);
+            self.empty_hint.fg(t.overlay1).visible(true);
+            return;
         }
-        for m in st.filtered_models() {
-            let is_assigned = m.provider == cur_prov && m.id == cur_bare;
-            let mark = if is_assigned { "● " } else { "  " };
-            let name = truncate_chars(&m.name, name_col);
-            let prov = UserSettings::provider_label_for(&m.provider);
-            let tier = if m.free { "free" } else { "paid" };
-            let label = format!("{mark}{name:<width$}  {prov:<10}  {:<4}  {tier}", m.context_label, width = name_col);
-            opts.push(SelectOption::new(label, ""));
+        self.empty_hint.visible(false);
+        self.list_scroll.height(list_h.clamp(4, 16)).visible(true);
+
+        // Rebuild widget pool only when item count changes (cap at 64 visible items around cursor for instant perf on huge catalogs).
+        let max_pool = 64usize;
+        let sel = st.cursor.min(total - 1);
+        let win_start = if total <= max_pool {
+            0
+        } else {
+            sel.saturating_sub(max_pool / 2).min(total - max_pool)
+        };
+        let win_len = (total - win_start).min(max_pool);
+
+        let mut pool = self.rows.borrow_mut();
+        if pool.len() != win_len {
+            self.list_scroll.clear();
+            pool.clear();
+            for slot in 0..win_len {
+                let left = Text::new(&self.app, "").wrap(WrapMode::None).shrink(0.0);
+                let right = Text::new(&self.app, "").wrap(WrapMode::None).shrink(0.0);
+                let row = View::new(&self.app)
+                    .row()
+                    .justify(Justify::SpaceBetween)
+                    .align_items(Align::Center)
+                    .gap(2)
+                    .border(BorderStyle::Single)
+                    .border_sides(Sides::LEFT)
+                    .border_color(t.base)
+                    .bg(t.base)
+                    .padding_x(2)
+                    .height(1)
+                    .shrink(0.0)
+                    .child(&left)
+                    .child(&right);
+                self.list_scroll.add(&row);
+                pool.push(ModelRowWidget { row, left, right });
+                let _ = slot;
+            }
         }
-        if opts.is_empty() {
-            opts.push(SelectOption::new("  No models match — type to clear filter", ""));
+
+        let name_col = inner_w.saturating_sub(30).clamp(16, 46);
+        for (slot, w) in pool.iter().enumerate() {
+            let abs_idx = win_start + slot;
+            let is_sel = abs_idx == sel;
+            let fill = if is_sel { t.surface0 } else { t.base };
+            let border = if is_sel { t.accent } else { t.base };
+            w.row.bg(fill).border_color(border);
+
+            let cb = Rc::clone(&self.on_click);
+            w.row.on_mouse(move |_cx, ev| {
+                if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left))
+                    && let Some(f) = cb.borrow().as_ref()
+                {
+                    f(abs_idx);
+                }
+            });
+
+            if has_decider && abs_idx == 0 {
+                let d_mode = if st.decider_kind == DeciderKind::Decision { "Decision API" } else { "LLM" };
+                let d_col = if st.decider_kind == DeciderKind::Decision { t.accent } else { t.blue };
+                let mut lsp = t.pill_spans("Decider", t.crust, d_col, fill);
+                lsp.push("  ".into());
+                lsp.push("Judge evaluation mode".fg(if is_sel { t.text } else { t.subtext1 }).bold());
+                w.left.set_text(lsp);
+                let mut rsp = t.pill_spans(d_mode, t.crust, t.teal, fill);
+                rsp.push("  enter toggle".fg(t.overlay0));
+                w.right.set_text(rsp);
+            } else if let Some(m) = filtered.get(abs_idx.saturating_sub(usize::from(has_decider))) {
+                let is_assigned = m.provider == cur_prov && m.id == cur_bare;
+                let prov_lbl = UserSettings::provider_label_for(&m.provider);
+                let prov_col = match m.provider.as_str() {
+                    "opencode" => t.peach,
+                    "openrouter" => t.blue,
+                    _ => t.teal,
+                };
+                let mut lsp: Vec<Span<'static>> = Vec::new();
+                if is_assigned {
+                    lsp.push("● ".fg(t.green).bold());
+                } else {
+                    lsp.push("  ".into());
+                }
+                let nm = truncate_chars(&m.name, name_col);
+                if is_sel || is_assigned {
+                    lsp.push(nm.fg(t.text).bold());
+                } else {
+                    lsp.push(nm.fg(t.subtext1));
+                }
+                w.left.set_text(lsp);
+
+                let mut rsp: Vec<Span<'static>> = Vec::new();
+                rsp.push(prov_lbl.fg(prov_col));
+                rsp.push("  ".into());
+                rsp.push(format!("{:<4}", m.context_label).fg(t.overlay1));
+                rsp.push("  ".into());
+                if m.free {
+                    rsp.push("free".fg(t.green).bold());
+                } else {
+                    rsp.push("paid".fg(t.overlay0));
+                }
+                w.right.set_text(rsp);
+            }
         }
-        let sel = st.cursor.min(opts.len().saturating_sub(1));
-        self.list.height(list_h.clamp(4, 16)).options(opts).select(sel);
+        if let Some(sel_w) = pool.get(sel.saturating_sub(win_start)) {
+            self.list_scroll.scroll_into_view(&sel_w.row);
+        }
     }
 }
 
