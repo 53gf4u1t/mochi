@@ -409,6 +409,32 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
         let (st, pnl, th) = (Rc::clone(&state), Rc::clone(&panel), theme.clone());
         tab.on_mouse(move |_cx, ev| { if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) { let mut w = st.borrow_mut(); w.step = WizardStep::ALL[idx]; w.provider_view = ProviderSubView::List; pnl.sync(&w, &th); pnl.focus_active(&w); } });
     }
+    panel.models_list.on_select({
+        let (st, cl, pnl, th, tst) = (Rc::clone(&state), Rc::clone(&chat_log), Rc::clone(&panel), theme.clone(), toasts.clone());
+        move |_cx, idx, _| {
+            let mut w = st.borrow_mut();
+            w.model_cursor = idx;
+            let _ = handle_wizard_key_mod(&mut w, &mut cl.borrow_mut(), KeyCode::Enter, Modifiers::NONE);
+            for item in w.drain_toasts() { tst.show(item); }
+            pnl.sync(&w, &th);
+        }
+    });
+    for (idx, row) in panel.option_row_views().into_iter().enumerate() {
+        let (st, cl, pnl, th, tst) = (Rc::clone(&state), Rc::clone(&chat_log), Rc::clone(&panel), theme.clone(), toasts.clone());
+        row.on_mouse(move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut w = st.borrow_mut();
+            match w.step {
+                WizardStep::ProviderKey if w.provider_view == ProviderSubView::List => w.provider_cursor = idx,
+                WizardStep::ProviderKey if w.provider_view == ProviderSubView::Configure => w.action_cursor = idx,
+                WizardStep::CloneTune => w.clone_cursor = idx,
+                _ => {}
+            }
+            let _ = handle_wizard_key_mod(&mut w, &mut cl.borrow_mut(), KeyCode::Enter, Modifiers::NONE);
+            for item in w.drain_toasts() { tst.show(item); }
+            pnl.sync(&w, &th);
+            pnl.focus_active(&w);
+        });
+    }
 
     app.on_message({
         let (st, pnl, th, tst) = (Rc::clone(&state), Rc::clone(&panel), theme.clone(), toasts.clone());

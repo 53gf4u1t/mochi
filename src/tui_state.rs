@@ -1,36 +1,135 @@
-use crate::clone_trainer::{CloneTuneMetrics, TrainerTelemetry};
-use crate::config::{MochiConfig, UserSettings, load_persona};
 use crate::auth::OauthTokens;
+use crate::clone_trainer::{CloneTuneMetrics, TrainerTelemetry};
+use crate::companion::{ClarifyingQuestion, UserAnswer};
+use crate::config::{MochiConfig, UserSettings, load_persona};
 use crate::executor::ExecutorEvent;
 use crate::ledger::LivingLedger;
 use crate::llm::ResourceMeter;
-use crate::companion::{ClarifyingQuestion, UserAnswer};
 use crate::probe::ProbeSpec;
 use crate::sandbox::PermissionDecision;
 use crate::setup::{SetupReadiness, check_readiness};
 use crate::setup_wizard::{ModelOption, WizardStep};
 use crate::theme::Theme;
-use crate::tui_toast::ToastItem;
 pub use crate::tui_modals::{
     PaletteEntry, PendingPermissionView, SetupWizardState, handle_wizard_key, hydrate_chat_lines,
     palette_entries,
 };
 pub use crate::tui_sessions::SessionsModalState;
-use std::collections::BTreeMap;
-use std::sync::{Arc, atomic::AtomicBool};
+use crate::tui_toast::ToastItem;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::{Arc, atomic::AtomicBool};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView { Chat = 0, Probes = 1, Clone = 2, Settings = 3 }
 impl ActiveView {
     pub const ALL: [ActiveView; 4] = [Self::Chat, Self::Probes, Self::Clone, Self::Settings];
     pub fn label(self) -> &'static str {
-        match self { Self::Chat => "1 Chat", Self::Probes => "2 Probes", Self::Clone => "3 Clone", Self::Settings => "4 Settings" }
+        match self { Self::Chat => "Chat", Self::Probes => "Probes", Self::Clone => "Clone", Self::Settings => "Settings" }
     }
 }
 
+/// Mutually-exclusive focus state inside the Chat view (zero focus traps).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChatFocus { Answer, Note, Nav }
+pub enum ChatFocus {
+    Composer,
+    QuestionOptions,
+    QuestionCustom,
+    QuestionNote,
+    Permission,
+    EscalationVerdict,
+    EscalationNote,
+    Nav,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompanionPhase {
+    #[default]
+    Idle,
+    Acknowledging,
+    DraftingQuestion,
+}
+
+impl CompanionPhase {
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::Acknowledging => Some("Companion thinking"),
+            Self::DraftingQuestion => Some("Companion drafting question"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PipelinePhase {
+    #[default]
+    Idle,
+    PlanningProbes,
+    FastPathExecuting { summary: String },
+    FastPathReviewing { failing_count: usize },
+    HardeningProbes { total: usize, hardened: usize },
+    ExecutingWorktrees { total: usize, completed: usize, active_detail: String },
+    WaitingPermission { command: String },
+    WaitingEscalation { probe_name: String },
+}
+
+impl PipelinePhase {
+    pub fn is_active(&self) -> bool { !matches!(self, Self::Idle) }
+
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::Idle => "Idle".into(),
+            Self::PlanningProbes => "Planning".into(),
+            Self::FastPathExecuting { .. } => "Fast Path".into(),
+            Self::FastPathReviewing { failing_count } => format!("Reviewing ({failing_count})"),
+            Self::HardeningProbes { total, hardened } => format!("Hardening {hardened}/{total}"),
+            Self::ExecutingWorktrees { total, completed, .. } => format!("Worktrees {completed}/{total}"),
+            Self::WaitingPermission { .. } => "Permission".into(),
+            Self::WaitingEscalation { .. } => "Escalation".into(),
+        }
+    }
+
+    pub fn activity_summary(&self) -> Option<String> {
+        match self {
+            Self::Idle => None,
+            Self::PlanningProbes => Some("Specifier planning probes".into()),
+            Self::FastPathExecuting { summary } => Some(if summary.is_empty() { "Fast path: running direct executor".into() } else { format!("Fast path: {summary}") }),
+            Self::FastPathReviewing { failing_count } => Some(format!("Fast path: reviewing {failing_count} failing probe(s)")),
+            Self::HardeningProbes { total, hardened } => Some(format!("Hardening {total} probe(s) ({hardened}/{total} ready)")),
+            Self::ExecutingWorktrees { total, completed, active_detail } => {
+                let scope = if *total > 1 { format!("Building ({completed}/{total} worktrees)") } else { "Building".into() };
+                if active_detail.is_empty() { Some(scope) } else { Some(format!("{scope} · {active_detail}")) }
+            }
+            Self::WaitingPermission { command } => Some(format!("Waiting for permission: {command}")),
+            Self::WaitingEscalation { probe_name } => Some(format!("Waiting for verdict on {probe_name}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SlashEntry { pub cmd: &'static str, pub desc: &'static str, pub takes_arg: bool }
+
+pub const SLASH_COMMANDS: &[SlashEntry] = &[
+    SlashEntry { cmd: "/settings", desc: "Open Settings (Providers, Models, Clone, PERSONA, Extensions)", takes_arg: false },
+    SlashEntry { cmd: "/probes", desc: "Open Probes (LivingLedger, Hardening & Worktrees)", takes_arg: false },
+    SlashEntry { cmd: "/clone", desc: "Open Clone (Local QLoRA EMA Loss & Telemetry)", takes_arg: false },
+    SlashEntry { cmd: "/chat", desc: "Return to Chat stream", takes_arg: false },
+    SlashEntry { cmd: "/setup", desc: "Open 5-step Setup Wizard", takes_arg: false },
+    SlashEntry { cmd: "/sessions", desc: "Browse & switch projects or conversations", takes_arg: false },
+    SlashEntry { cmd: "/new", desc: "Start a new conversation (optional title)", takes_arg: true },
+    SlashEntry { cmd: "/rename", desc: "Rename current conversation", takes_arg: true },
+    SlashEntry { cmd: "/attach", desc: "Attach a file or image to this conversation", takes_arg: true },
+    SlashEntry { cmd: "/allow", desc: "Allow an external directory for this conversation", takes_arg: true },
+    SlashEntry { cmd: "/help", desc: "Show Keyboard Guide", takes_arg: false },
+    SlashEntry { cmd: "/quit", desc: "Exit Mochi cleanly", takes_arg: false },
+];
+
+pub fn slash_entries(input: &str) -> Vec<SlashEntry> {
+    let q = input.trim().to_ascii_lowercase();
+    if q.is_empty() || q == "/" { return SLASH_COMMANDS.to_vec(); }
+    SLASH_COMMANDS.iter().copied().filter(|e| e.cmd.starts_with(&q) || e.desc.to_ascii_lowercase().contains(q.trim_start_matches('/'))).collect()
+}
 
 #[derive(Debug, Clone)]
 pub struct PendingEscalation {
@@ -47,12 +146,27 @@ pub enum ChatUiAction {
 
 #[derive(Debug, Clone)]
 pub enum UiUpdate {
-    ChatLine(String), QuestionReady(ClarifyingQuestion), TurnForwarded(String),
-    LedgerUpdated(LivingLedger), ProbesGenerated(Vec<ProbeSpec>), ExecEvent(ExecutorEvent),
-    EscalationNeeded(PendingEscalation), PermissionNeeded(PendingPermissionView),
+    ChatLine(String),
+    PhaseMilestone(String),
+    CompanionPhase(CompanionPhase),
+    PipelinePhase(PipelinePhase),
+    ProbeStageUpdated { probe_name: String, stage: String },
+    QuestionReady(ClarifyingQuestion),
+    TurnForwarded(String),
+    LedgerUpdated(LivingLedger),
+    ProbesGenerated(Vec<ProbeSpec>),
+    ExecEvent(ExecutorEvent),
+    EscalationNeeded(PendingEscalation),
+    PermissionNeeded(PendingPermissionView),
     ConversationLoaded { config: Box<MochiConfig>, chat_lines: Vec<String>, ledger: LivingLedger },
-    SetupProgress(String), SetupFinished(SetupReadiness), SetupCatalogLoaded(Vec<ModelOption>), OAuthCode(String, String), OAuthDone(std::result::Result<OauthTokens, String>),
-    CloneTuneUpdate(TrainerTelemetry), ExecFinished(String), WorkerError(String),
+    SetupProgress(String),
+    SetupFinished(SetupReadiness),
+    SetupCatalogLoaded(Vec<ModelOption>),
+    OAuthCode(String, String),
+    OAuthDone(std::result::Result<OauthTokens, String>),
+    CloneTuneUpdate(TrainerTelemetry),
+    ExecFinished(String),
+    WorkerError(String),
 }
 
 #[derive(Debug, Clone)]
@@ -60,26 +174,76 @@ pub enum UiCommand {
     SendUserMessage { text: String },
     AnswerPendingQuestion { question: ClarifyingQuestion, answer: UserAnswer },
     ResolveEscalation { escalation: PendingEscalation, resolution: String, reasoning: String },
-    ManageChat(ChatUiAction), ReplyPermission(PermissionDecision), RunSetupBootstrap, RunOAuthLogin { cancel: Arc<AtomicBool> }, FetchCatalog(Vec<String>),
+    ManageChat(ChatUiAction),
+    ReplyPermission(PermissionDecision),
+    RunSetupBootstrap,
+    RunOAuthLogin { cancel: Arc<AtomicBool> },
+    FetchCatalog(Vec<String>),
 }
 
 #[derive(Debug, Clone)]
 pub struct AppState {
-    pub view: ActiveView, pub chat_focus: ChatFocus, pub theme: Theme,
-    pub chat_history: Vec<String>, pub input: String, pub note_input: String, pub option_cursor: usize,
-    pub project_label: String, pub conv_label: String, pub project_id: Option<String>, pub conv_id: Option<String>, pub settings: UserSettings,
-    pub config_path: PathBuf, pub data_dir: PathBuf, pub workspace_dir: PathBuf, pub persona_path: PathBuf, pub persona_text: String,
-    pub ledger: LivingLedger, pub probe_badges: BTreeMap<String, String>, pub probes: Vec<ProbeSpec>,
-    pub probe_cursor: usize, pub probes_focus_feed: bool,
-    pub pending_question: Option<ClarifyingQuestion>, pub pending_escalation: Option<PendingEscalation>,
-    pub esc_verdict: String, pub esc_note: String, pub esc_focus_note: bool, pub esc_deferred: bool,
+    pub view: ActiveView,
+    pub chat_focus: ChatFocus,
+    pub pre_perm_focus: ChatFocus,
+    pub theme: Theme,
+    pub chat_history: Vec<String>,
+    pub input: String,
+    pub note_input: String,
+    pub question_custom: String,
+    pub option_cursor: usize,
+    pub question_selected: BTreeSet<usize>,
+    pub question_minimized: bool,
+    pub perm_cursor: usize,
+    pub slash_cursor: usize,
+    pub slash_dismissed: bool,
+    pub project_label: String,
+    pub conv_label: String,
+    pub project_id: Option<String>,
+    pub conv_id: Option<String>,
+    pub settings: UserSettings,
+    pub config_path: PathBuf,
+    pub data_dir: PathBuf,
+    pub workspace_dir: PathBuf,
+    pub persona_path: PathBuf,
+    pub persona_text: String,
+    pub ledger: LivingLedger,
+    pub probe_badges: BTreeMap<String, String>,
+    pub probe_stages: BTreeMap<String, String>,
+    pub probes: Vec<ProbeSpec>,
+    pub probe_cursor: usize,
+    pub probes_focus_feed: bool,
+    pub pending_question: Option<ClarifyingQuestion>,
+    pub pending_escalation: Option<PendingEscalation>,
+    pub esc_verdict: String,
+    pub esc_note: String,
+    pub esc_focus_note: bool,
+    pub esc_deferred: bool,
     pub pending_permission: Option<PendingPermissionView>,
-    pub executor_feed: Vec<String>, pub meter_line: String, pub busy: bool, pub status_whisper: String,
-    pub active_error: Option<crate::http_retry::UiError>, pub pending_toasts: Vec<ToastItem>,
-    pub wizard: SetupWizardState, pub clone_metrics: CloneTuneMetrics, pub loss_history: Vec<f32>,
-    pub palette_open: bool, pub palette_query: String, pub palette_cursor: usize, pub sessions: SessionsModalState,
-    pub settings_section: usize, pub settings_focus_ext: bool, pub ext_cursor: usize, pub editing_persona: bool, pub help_open: bool,
-    pub quit_armed: bool, pub should_quit: bool,
+    pub executor_feed: Vec<String>,
+    pub meter_line: String,
+    pub busy: bool,
+    pub companion_phase: CompanionPhase,
+    pub pipeline_phase: PipelinePhase,
+    pub phase_started_at: Option<Instant>,
+    pub spinner_tick: usize,
+    pub status_whisper: String,
+    pub active_error: Option<crate::http_retry::UiError>,
+    pub pending_toasts: Vec<ToastItem>,
+    pub wizard: SetupWizardState,
+    pub clone_metrics: CloneTuneMetrics,
+    pub loss_history: Vec<f32>,
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub palette_cursor: usize,
+    pub sessions: SessionsModalState,
+    pub settings_section: usize,
+    pub settings_focus_ext: bool,
+    pub ext_cursor: usize,
+    pub editing_persona: bool,
+    pub help_open: bool,
+    pub quit_armed: bool,
+    pub should_quit: bool,
 }
 
 impl AppState {
@@ -93,25 +257,32 @@ impl AppState {
         let short_id = config.conversation_id.as_deref().map(|s| &s[..s.len().min(12)]).unwrap_or("local");
         let readiness = check_readiness(&config_path, &data_dir, settings);
         Self {
-            view: ActiveView::Chat, chat_focus: ChatFocus::Answer, theme: Theme::load_global(),
-            chat_history, input: String::new(), note_input: String::new(), option_cursor: 0,
+            view: ActiveView::Chat, chat_focus: ChatFocus::Composer, pre_perm_focus: ChatFocus::Composer,
+            theme: Theme::load_global(), chat_history,
+            input: String::new(), note_input: String::new(), question_custom: String::new(),
+            option_cursor: 0, question_selected: BTreeSet::new(), question_minimized: false,
+            perm_cursor: 0, slash_cursor: 0, slash_dismissed: false,
             project_label: config.project_name.clone(), conv_label: format!("{} ({short_id})", config.conversation_title),
             project_id: config.project_id.clone(), conv_id: config.conversation_id.clone(),
             settings: settings.clone(), config_path: config_path.clone(), data_dir: data_dir.clone(),
             workspace_dir: config.workspace_dir.clone(),
             persona_path: config.persona_path.clone(), persona_text: load_persona(&config.persona_path),
-            ledger, probe_badges: BTreeMap::new(), probes: Vec::new(), probe_cursor: 0, probes_focus_feed: false,
+            ledger, probe_badges: BTreeMap::new(), probe_stages: BTreeMap::new(), probes: Vec::new(),
+            probe_cursor: 0, probes_focus_feed: false,
             pending_question: None, pending_escalation: None,
             esc_verdict: String::new(), esc_note: String::new(), esc_focus_note: false, esc_deferred: false,
             pending_permission: None,
             executor_feed: vec!["Idle — Specifier & parallel worktrees run automatically as you steer.".into()],
             meter_line: ResourceMeter::new(config.max_executor_turns, 200_000).format(),
-            busy: false, status_whisper: "Ready — tell Mochi what you want to build or research.".into(),
+            busy: false, companion_phase: CompanionPhase::Idle, pipeline_phase: PipelinePhase::Idle,
+            phase_started_at: None, spinner_tick: 0,
+            status_whisper: "Ready — tell Mochi what you want to build or research.".into(),
             active_error: None, pending_toasts: Vec::new(),
             wizard: SetupWizardState::from_settings(settings, config_path, data_dir, !readiness.is_complete()),
             clone_metrics: CloneTuneMetrics::new(&settings.clone_tune), loss_history: Vec::new(),
             palette_open: false, palette_query: String::new(), palette_cursor: 0, sessions: SessionsModalState::default(),
-            settings_section: 0, settings_focus_ext: false, ext_cursor: 0, editing_persona: false, help_open: false, quit_armed: false, should_quit: false,
+            settings_section: 0, settings_focus_ext: false, ext_cursor: 0, editing_persona: false, help_open: false,
+            quit_armed: false, should_quit: false,
         }
     }
 
@@ -122,13 +293,71 @@ impl AppState {
         out
     }
 
+    pub fn is_busy(&self) -> bool { self.companion_phase != CompanionPhase::Idle || self.pipeline_phase.is_active() || self.busy }
+
+    pub fn slash_popover_open(&self) -> bool {
+        self.view == ActiveView::Chat
+            && self.chat_focus == ChatFocus::Composer
+            && !self.slash_dismissed
+            && self.input.starts_with('/')
+            && !self.input.contains(' ')
+            && !self.input.contains('\n')
+            && !self.has_blocking_modal()
+            && !self.has_inline_urgent_dock()
+    }
+
+    pub fn slash_matches(&self) -> Vec<SlashEntry> { slash_entries(&self.input) }
+
+    pub fn has_inline_urgent_dock(&self) -> bool {
+        self.pending_permission.is_some() || (self.pending_escalation.is_some() && !self.esc_deferred)
+    }
+
+    pub fn active_question_expanded(&self) -> bool {
+        self.pending_question.is_some() && !self.question_minimized && !self.has_inline_urgent_dock()
+    }
+
+    pub fn is_home_screen(&self) -> bool {
+        self.chat_history.is_empty() && self.pending_question.is_none() && !self.has_inline_urgent_dock() && !self.is_busy()
+    }
+
+    pub fn activity_line(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(c) = self.companion_phase.label() { parts.push(c.to_string()); }
+        if let Some(p) = self.pipeline_phase.activity_summary() { parts.push(p); }
+        if parts.is_empty() { return None; }
+        let secs = self.phase_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        Some(format!("{} · {secs}s", parts.join(" · ")))
+    }
+
+    fn sync_phase_clock(&mut self) {
+        let active = self.companion_phase != CompanionPhase::Idle || self.pipeline_phase.is_active();
+        if active && self.phase_started_at.is_none() { self.phase_started_at = Some(Instant::now()); }
+        else if !active { self.phase_started_at = None; }
+        self.busy = active;
+    }
+
     pub fn apply_update(&mut self, upd: UiUpdate) {
         match upd {
             UiUpdate::ChatLine(line) => self.chat_history.push(line),
+            UiUpdate::PhaseMilestone(msg) => self.chat_history.push(format!("Milestone: {msg}")),
+            UiUpdate::CompanionPhase(ph) => { self.companion_phase = ph; self.sync_phase_clock(); }
+            UiUpdate::PipelinePhase(ph) => { self.pipeline_phase = ph; self.sync_phase_clock(); }
+            UiUpdate::ProbeStageUpdated { probe_name, stage } => { self.probe_stages.insert(probe_name, stage); }
             UiUpdate::QuestionReady(q) => {
-                self.busy = false; self.active_error = None; self.option_cursor = 0; self.chat_focus = ChatFocus::Answer;
-                self.chat_history.push(format!("Comp: {}", q.question));
+                self.companion_phase = CompanionPhase::Idle;
+                self.active_error = None;
+                self.option_cursor = 0;
+                self.question_selected.clear();
+                self.question_custom.clear();
+                self.note_input.clear();
+                self.question_minimized = false;
                 self.pending_question = Some(q);
+                // Never steal keystrokes if user is mid-sentence typing in the bottom Composer!
+                let user_mid_typing = self.chat_focus == ChatFocus::Composer && !self.input.is_empty();
+                if !user_mid_typing && !self.has_inline_urgent_dock() {
+                    self.chat_focus = ChatFocus::QuestionOptions;
+                }
+                self.sync_phase_clock();
             }
             UiUpdate::TurnForwarded(s) => {
                 let first = s.lines().next().unwrap_or("turn forwarded");
@@ -137,24 +366,42 @@ impl AppState {
             }
             UiUpdate::LedgerUpdated(l) => self.ledger = l,
             UiUpdate::ProbesGenerated(ps) => {
-                for p in &ps { self.probe_badges.entry(p.name.clone()).or_insert_with(|| "PENDING".into()); }
+                for p in &ps {
+                    self.probe_badges.entry(p.name.clone()).or_insert_with(|| "PENDING".into());
+                    self.probe_stages.entry(p.name.clone()).or_insert_with(|| "COMPILED".into());
+                }
                 self.status_whisper = format!("{} Probe(s) compiled · parallel worktrees active", ps.len());
                 self.probes = ps;
             }
             UiUpdate::ExecEvent(ev) => self.push_executor_event(&ev),
             UiUpdate::EscalationNeeded(esc) => {
-                self.busy = false; self.esc_verdict.clear(); self.esc_note.clear(); self.esc_focus_note = false; self.esc_deferred = false;
+                self.esc_verdict.clear(); self.esc_note.clear(); self.esc_focus_note = false; self.esc_deferred = false;
                 self.status_whisper = format!("Escalation pending ({}/{})", esc.probe_name, esc.request_id);
+                self.pipeline_phase = PipelinePhase::WaitingEscalation { probe_name: esc.probe_name.clone() };
+                self.probe_stages.insert(esc.probe_name.clone(), "ESCALATED".into());
                 self.pending_escalation = Some(esc);
+                if self.pending_permission.is_none() { self.chat_focus = ChatFocus::EscalationVerdict; }
+                self.sync_phase_clock();
             }
-            UiUpdate::PermissionNeeded(v) => self.pending_permission = Some(v),
+            UiUpdate::PermissionNeeded(v) => {
+                self.pre_perm_focus = if self.chat_focus == ChatFocus::Permission { ChatFocus::Composer } else { self.chat_focus };
+                self.perm_cursor = 0;
+                self.pipeline_phase = PipelinePhase::WaitingPermission { command: v.command.chars().take(48).collect() };
+                self.pending_permission = Some(v);
+                self.chat_focus = ChatFocus::Permission;
+                self.sync_phase_clock();
+            }
             UiUpdate::ConversationLoaded { config, chat_lines, ledger } => {
-                self.busy = false; self.project_label = config.project_name;
+                self.companion_phase = CompanionPhase::Idle; self.pipeline_phase = PipelinePhase::Idle;
+                self.project_label = config.project_name;
                 let sid = config.conversation_id.as_deref().map(|s| &s[..s.len().min(12)]).unwrap_or("local");
                 self.conv_label = format!("{} ({sid})", config.conversation_title);
                 self.project_id = config.project_id; self.conv_id = config.conversation_id; self.workspace_dir = config.workspace_dir;
                 self.chat_history = chat_lines; self.ledger = ledger; self.view = ActiveView::Chat;
-                self.probes.clear(); self.probe_badges.clear(); self.pending_question = None; self.pending_escalation = None;
+                self.chat_focus = ChatFocus::Composer;
+                self.probes.clear(); self.probe_badges.clear(); self.probe_stages.clear();
+                self.pending_question = None; self.pending_escalation = None; self.question_minimized = false;
+                self.sync_phase_clock();
             }
             UiUpdate::SetupProgress(msg) => self.wizard.push_log(msg),
             UiUpdate::SetupFinished(r) => {
@@ -172,26 +419,51 @@ impl AppState {
                     if self.loss_history.len() > 160 { self.loss_history.remove(0); }
                 }
             }
-            UiUpdate::ExecFinished(msg) => { self.busy = false; self.status_whisper = msg.clone(); self.executor_feed.push(msg); }
+            UiUpdate::ExecFinished(msg) => {
+                self.pipeline_phase = PipelinePhase::Idle;
+                self.status_whisper = msg.clone();
+                self.executor_feed.push(msg.clone());
+                self.chat_history.push(format!("Milestone: ✓ {msg}"));
+                if self.view != ActiveView::Chat { self.push_toast(ToastItem::success(msg)); }
+                self.sync_phase_clock();
+            }
             UiUpdate::WorkerError(err) => {
-                self.busy = false;
+                self.companion_phase = CompanionPhase::Idle;
+                self.pipeline_phase = PipelinePhase::Idle;
                 let ui_err = crate::http_retry::UiError::from_raw(&err);
                 self.status_whisper = format!("{} — press Esc to dismiss", ui_err.title);
                 self.active_error = Some(ui_err);
+                self.sync_phase_clock();
             }
         }
     }
 
     pub fn push_executor_event(&mut self, event: &ExecutorEvent) {
         let line = match event {
-            ExecutorEvent::TurnStarted { turn, meter } => { self.meter_line = meter.clone(); format!("Turn {turn} · {meter}") }
-            ExecutorEvent::BashExecuted { command, exit_code, timed_out } => format!("bash `{command}` -> exit={exit_code:?} timeout={timed_out}"),
+            ExecutorEvent::TurnStarted { turn, meter } => {
+                self.meter_line = meter.clone();
+                if let PipelinePhase::ExecutingWorktrees { active_detail, .. } = &mut self.pipeline_phase {
+                    *active_detail = format!("Turn {turn}");
+                }
+                format!("Turn {turn} · {meter}")
+            }
+            ExecutorEvent::BashExecuted { command, exit_code, timed_out } => {
+                if let PipelinePhase::ExecutingWorktrees { active_detail, .. } = &mut self.pipeline_phase {
+                    let short: String = command.chars().take(36).collect();
+                    *active_detail = format!("bash `{short}`");
+                }
+                format!("bash `{command}` -> exit={exit_code:?} timeout={timed_out}")
+            }
             ExecutorEvent::ProbeFinished { probe_name, passed, cache_hits } => {
-                let b = if *passed { "PASS" } else { "FAIL" }; self.probe_badges.insert(probe_name.clone(), b.into());
+                let b = if *passed { "PASS" } else { "FAIL" };
+                self.probe_badges.insert(probe_name.clone(), b.into());
+                self.probe_stages.insert(probe_name.clone(), b.into());
                 format!("probe `{probe_name}` -> [{b}] (cache={cache_hits})")
             }
             ExecutorEvent::CircuitTripped { probe_name, request_id, streak } => {
-                self.probe_badges.insert(probe_name.clone(), "APPEAL".into()); format!("circuit tripped `{probe_name}/{request_id}` ({streak})")
+                self.probe_badges.insert(probe_name.clone(), "APPEAL".into());
+                self.probe_stages.insert(probe_name.clone(), "APPEAL".into());
+                format!("circuit tripped `{probe_name}/{request_id}` ({streak})")
             }
             ExecutorEvent::AppealResolved { summary } => format!("appeal: {summary}"),
             ExecutorEvent::SelfPruned { turn, before_tokens, after_tokens, edit_number } => format!("kv-gc #{edit_number} turn {turn}: {before_tokens}->{after_tokens} tok"),

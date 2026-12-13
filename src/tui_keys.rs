@@ -1,18 +1,41 @@
 use crate::{
-    clone_trainer::{CloneTuneConfig, CloneTunePreset}, config::{DeciderKind, UserSettings, save_persona},
-    companion::UserAnswer, sandbox::PermissionDecision, setup_wizard::{ProviderSubView, WizardAction, WizardStep},
-    tui_modals::{handle_wizard_key_mod, palette_entries}, tui_sessions::handle_sessions_key,
-    tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, UiCommand},
+    clone_trainer::{CloneTuneConfig, CloneTunePreset},
+    companion::UserAnswer,
+    config::{DeciderKind, UserSettings, save_persona},
+    sandbox::PermissionDecision,
+    setup_wizard::{ProviderSubView, WizardAction, WizardStep},
+    tui_dock::MAX_Q_OPTS,
+    tui_modals::{handle_wizard_key_mod, palette_entries},
+    tui_sessions::handle_sessions_key,
+    tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, CompanionPhase, PipelinePhase, UiCommand},
     tui_toast::ToastItem,
 };
 use opentui::input::{KeyCode, Modifiers};
 use std::path::PathBuf;
 
+const PERM_DECISIONS: [PermissionDecision; 4] = [
+    PermissionDecision::AllowOnce,
+    PermissionDecision::AllowForConversation,
+    PermissionDecision::AllowForProject,
+    PermissionDecision::Deny,
+];
+
 impl AppState {
     pub fn handle_key(&mut self, code: KeyCode, modifiers: Modifiers) -> Option<UiCommand> {
         if code == KeyCode::Char('c') && modifiers.contains(Modifiers::CTRL) { self.should_quit = true; return None; }
-        if self.quit_armed { if code == KeyCode::Char('q') { self.should_quit = true; } else { self.quit_armed = false; } return None; }
-        if self.pending_permission.is_some() { return self.handle_permission_key(code); }
+        // Universal OpenCode-style Ctrl+P Command Palette from ANY screen or input (except Setup Wizard / Permission)
+        if code == KeyCode::Char('p') && modifiers.contains(Modifiers::CTRL)
+            && self.pending_permission.is_none() && !self.wizard.active
+        {
+            self.palette_open = !self.palette_open;
+            self.palette_query.clear();
+            self.palette_cursor = 0;
+            return None;
+        }
+        if self.quit_armed {
+            if code == KeyCode::Char('q') { self.should_quit = true; } else { self.quit_armed = false; }
+            return None;
+        }
         if self.wizard.active {
             let act = handle_wizard_key_mod(&mut self.wizard, &mut self.chat_history, code, modifiers);
             if matches!(act, WizardAction::Close | WizardAction::Launch) && let Ok(s) = UserSettings::load_from(&self.config_path) {
@@ -29,18 +52,49 @@ impl AppState {
             };
         }
         if self.help_open { if matches!(code, KeyCode::Escape | KeyCode::Char('?') | KeyCode::Enter) { self.help_open = false; } return None; }
-        if self.active_error.is_some() && code == KeyCode::Escape { self.active_error = None; self.status_whisper = "Ready.".into(); return None; }
         if self.palette_open { return self.handle_palette_key(code); }
         if self.sessions.open { return handle_sessions_key(&mut self.sessions, code, self.project_id.as_deref()); }
-        if self.pending_escalation.is_some() && !self.esc_deferred { return self.handle_escalation_key(code); }
-        if self.view == ActiveView::Chat && self.chat_focus != ChatFocus::Nav { return self.handle_chat_typing_key(code); }
+        // Inline Permission Card works from ANY view (Chat, Probes, Clone, Settings)
+        if self.pending_permission.is_some() { return self.handle_permission_key(code); }
+        if self.active_error.is_some() && code == KeyCode::Escape { self.active_error = None; self.status_whisper = "Ready.".into(); return None; }
+        if self.view == ActiveView::Chat && self.pending_escalation.is_some() && !self.esc_deferred {
+            return self.handle_escalation_key(code);
+        }
+        if self.view == ActiveView::Chat && self.chat_focus != ChatFocus::Nav {
+            return match self.chat_focus {
+                ChatFocus::QuestionOptions => self.handle_question_options_key(code),
+                ChatFocus::QuestionCustom => self.handle_question_custom_key(code),
+                ChatFocus::QuestionNote => self.handle_question_note_key(code),
+                ChatFocus::Composer => self.handle_composer_key(code),
+                ChatFocus::EscalationVerdict | ChatFocus::EscalationNote => self.handle_escalation_key(code),
+                ChatFocus::Permission => self.handle_permission_key(code),
+                ChatFocus::Nav => None,
+            };
+        }
         if self.view == ActiveView::Settings && self.editing_persona { return self.handle_persona_edit_key(code); }
         self.handle_nav_key(code)
     }
+
     pub fn has_blocking_modal(&self) -> bool {
-        self.pending_permission.is_some() || self.wizard.active || self.help_open || self.palette_open
-            || self.sessions.open || (self.pending_escalation.is_some() && !self.esc_deferred)
+        self.wizard.active || self.help_open || self.palette_open || self.sessions.open
     }
+
+    pub fn decide_permission(&mut self, dec: PermissionDecision) -> UiCommand {
+        self.pending_permission = None;
+        self.perm_cursor = 0;
+        if matches!(self.pipeline_phase, PipelinePhase::WaitingPermission { .. }) {
+            self.pipeline_phase = PipelinePhase::ExecutingWorktrees { total: self.probes.len().max(1), completed: 0, active_detail: "resumed".into() };
+        }
+        self.chat_focus = if self.pending_escalation.is_some() && !self.esc_deferred {
+            ChatFocus::EscalationVerdict
+        } else if self.active_question_expanded() && self.pre_perm_focus == ChatFocus::QuestionOptions {
+            ChatFocus::QuestionOptions
+        } else {
+            self.pre_perm_focus
+        };
+        UiCommand::ReplyPermission(dec)
+    }
+
     pub fn submit_palette_selection(&mut self) -> Option<UiCommand> {
         let id = palette_entries(&self.palette_query).get(self.palette_cursor).map(|e| e.id);
         let query = self.palette_query.trim().to_string();
@@ -49,29 +103,267 @@ impl AppState {
         self.run_palette_action(id.unwrap_or(""))
     }
 
-    fn handle_permission_key(&mut self, code: KeyCode) -> Option<UiCommand> {
-        let dec = match code {
-            KeyCode::Char('y' | 'Y') => PermissionDecision::AllowOnce, KeyCode::Char('c' | 'C') => PermissionDecision::AllowForConversation,
-            KeyCode::Char('p' | 'P') => PermissionDecision::AllowForProject, KeyCode::Char('n' | 'N') | KeyCode::Escape => PermissionDecision::Deny,
-            _ => return None,
+    pub fn execute_slash_entry(&mut self, index: usize) -> Option<UiCommand> {
+        let matches = self.slash_matches();
+        let entry = *matches.get(index)?;
+        if entry.takes_arg {
+            self.input = format!("{} ", entry.cmd);
+            self.slash_dismissed = true;
+            self.slash_cursor = 0;
+            return None;
+        }
+        self.input.clear();
+        self.slash_dismissed = false;
+        self.slash_cursor = 0;
+        self.run_slash_command(entry.cmd)
+    }
+
+    pub fn click_question_option(&mut self, idx: usize) -> Option<UiCommand> {
+        let Some(q) = &self.pending_question else { return None; };
+        let opt_count = q.options.len().min(MAX_Q_OPTS - 1);
+        self.question_minimized = false;
+        if idx >= opt_count {
+            self.option_cursor = opt_count;
+            self.chat_focus = ChatFocus::QuestionCustom;
+            return None;
+        }
+        self.option_cursor = idx;
+        if q.multi_select {
+            if !self.question_selected.remove(&idx) { self.question_selected.insert(idx); }
+            self.chat_focus = ChatFocus::QuestionOptions;
+            None
+        } else {
+            self.submit_pending_question()
+        }
+    }
+
+    pub fn submit_pending_question(&mut self) -> Option<UiCommand> {
+        let pending = self.pending_question.take()?;
+        let opt_count = pending.options.len().min(MAX_Q_OPTS - 1);
+        let custom_trim = self.question_custom.trim().to_string();
+        let note = (!self.note_input.trim().is_empty()).then(|| self.note_input.trim().to_string());
+
+        let (selected, custom) = if pending.multi_select {
+            let mut sel: Vec<String> = self.question_selected.iter().filter_map(|&i| pending.options.get(i).cloned()).collect();
+            if !custom_trim.is_empty() { sel.push(custom_trim.clone()); }
+            if sel.is_empty() {
+                if let Some(o) = pending.options.get(self.option_cursor) { sel.push(o.clone()); }
+                else {
+                    self.pending_question = Some(pending);
+                    self.chat_focus = ChatFocus::QuestionCustom;
+                    return None;
+                }
+            }
+            (sel, (!custom_trim.is_empty()).then_some(custom_trim))
+        } else if self.option_cursor >= opt_count {
+            if custom_trim.is_empty() {
+                self.pending_question = Some(pending);
+                self.chat_focus = ChatFocus::QuestionCustom;
+                return None;
+            }
+            (vec![custom_trim.clone()], Some(custom_trim))
+        } else if let Some(opt) = pending.options.get(self.option_cursor) {
+            (vec![opt.clone()], None)
+        } else {
+            self.pending_question = Some(pending);
+            return None;
         };
-        self.pending_permission = None;
-        Some(UiCommand::ReplyPermission(dec))
+
+        self.question_selected.clear();
+        self.question_custom.clear();
+        self.note_input.clear();
+        self.question_minimized = false;
+        self.chat_focus = ChatFocus::Composer;
+        self.companion_phase = CompanionPhase::DraftingQuestion;
+        self.busy = true;
+        self.chat_history.push(if let Some(n) = &note {
+            format!("User: {} [Note: {n}]", selected.join("; "))
+        } else {
+            format!("User: {}", selected.join("; "))
+        });
+        Some(UiCommand::AnswerPendingQuestion { question: pending, answer: UserAnswer { selected, custom, note } })
+    }
+
+    pub fn submit_escalation(&mut self) -> Option<UiCommand> {
+        let res = self.esc_verdict.trim().to_string();
+        if res.is_empty() { return None; }
+        let why = if self.esc_note.trim().is_empty() { res.clone() } else { self.esc_note.trim().to_string() };
+        let esc = self.pending_escalation.take()?;
+        self.esc_verdict.clear();
+        self.esc_note.clear();
+        self.esc_focus_note = false;
+        self.esc_deferred = false;
+        self.chat_focus = if self.active_question_expanded() { ChatFocus::QuestionOptions } else { ChatFocus::Composer };
+        self.busy = true;
+        Some(UiCommand::ResolveEscalation { escalation: esc, resolution: res, reasoning: why })
+    }
+
+    pub fn defer_escalation(&mut self) {
+        self.esc_deferred = true;
+        self.chat_focus = if self.active_question_expanded() { ChatFocus::QuestionOptions } else { ChatFocus::Composer };
+    }
+
+    pub fn minimize_question(&mut self) {
+        if self.pending_question.is_some() {
+            self.question_minimized = true;
+            self.chat_focus = ChatFocus::Composer;
+        }
+    }
+
+    pub fn expand_question(&mut self) {
+        if self.pending_question.is_some() && !self.has_inline_urgent_dock() {
+            self.question_minimized = false;
+            self.chat_focus = ChatFocus::QuestionOptions;
+        }
+    }
+
+    pub fn dismiss_question(&mut self) {
+        self.pending_question = None;
+        self.question_minimized = false;
+        self.question_selected.clear();
+        self.question_custom.clear();
+        self.note_input.clear();
+        self.chat_focus = ChatFocus::Composer;
+    }
+
+    fn handle_permission_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => { self.perm_cursor = self.perm_cursor.saturating_sub(1); None }
+            KeyCode::Down | KeyCode::Char('j') => { self.perm_cursor = (self.perm_cursor + 1).min(3); None }
+            KeyCode::Enter => Some(self.decide_permission(PERM_DECISIONS[self.perm_cursor.min(3)])),
+            KeyCode::Char('y' | 'Y' | '1') => Some(self.decide_permission(PermissionDecision::AllowOnce)),
+            KeyCode::Char('c' | 'C' | '2') => Some(self.decide_permission(PermissionDecision::AllowForConversation)),
+            KeyCode::Char('p' | 'P' | '3') => Some(self.decide_permission(PermissionDecision::AllowForProject)),
+            KeyCode::Char('n' | 'N' | '4') | KeyCode::Escape => Some(self.decide_permission(PermissionDecision::Deny)),
+            _ => None,
+        }
     }
 
     fn handle_escalation_key(&mut self, code: KeyCode) -> Option<UiCommand> {
         match code {
-            KeyCode::Escape => { self.esc_deferred = true; None }
-            KeyCode::Tab => { self.esc_focus_note = !self.esc_focus_note; None }
+            KeyCode::Escape => { self.defer_escalation(); None }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.esc_focus_note = !self.esc_focus_note;
+                self.chat_focus = if self.esc_focus_note { ChatFocus::EscalationNote } else { ChatFocus::EscalationVerdict };
+                None
+            }
             KeyCode::Backspace => { if self.esc_focus_note { self.esc_note.pop(); } else { self.esc_verdict.pop(); } None }
             KeyCode::Char(c) => { if self.esc_focus_note { self.esc_note.push(c); } else { self.esc_verdict.push(c); } None }
-            KeyCode::Enter => {
-                let res = self.esc_verdict.trim().to_string();
-                if res.is_empty() { return None; }
-                let why = if self.esc_note.trim().is_empty() { res.clone() } else { self.esc_note.trim().to_string() };
-                let esc = self.pending_escalation.take()?;
-                self.esc_verdict.clear(); self.esc_note.clear(); self.busy = true;
-                Some(UiCommand::ResolveEscalation { escalation: esc, resolution: res, reasoning: why })
+            KeyCode::Enter => self.submit_escalation(),
+            _ => None,
+        }
+    }
+
+    fn handle_question_options_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+        let Some(q) = &self.pending_question else { self.chat_focus = ChatFocus::Composer; return None; };
+        let opt_count = q.options.len().min(MAX_Q_OPTS - 1);
+        let multi = q.multi_select;
+        match code {
+            KeyCode::Escape => { self.minimize_question(); None }
+            KeyCode::Up | KeyCode::Char('k') => { self.option_cursor = self.option_cursor.saturating_sub(1); None }
+            KeyCode::Down | KeyCode::Char('j') => { self.option_cursor = (self.option_cursor + 1).min(opt_count); None }
+            KeyCode::Tab => { self.chat_focus = ChatFocus::QuestionNote; None }
+            KeyCode::BackTab => { self.minimize_question(); None }
+            KeyCode::Char(' ') if multi && self.option_cursor < opt_count => {
+                let i = self.option_cursor;
+                if !self.question_selected.remove(&i) { self.question_selected.insert(i); }
+                None
+            }
+            KeyCode::Char(d @ '1'..='9') => {
+                let idx = (d as u8 - b'1') as usize;
+                if idx <= opt_count {
+                    self.option_cursor = idx;
+                    if idx == opt_count { self.chat_focus = ChatFocus::QuestionCustom; }
+                    else if multi && !self.question_selected.remove(&idx) { self.question_selected.insert(idx); }
+                }
+                None
+            }
+            KeyCode::Enter => self.submit_pending_question(),
+            KeyCode::Char(c) if self.option_cursor >= opt_count => {
+                self.question_custom.push(c);
+                self.chat_focus = ChatFocus::QuestionCustom;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_question_custom_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+        match code {
+            KeyCode::Escape => {
+                if self.question_custom.is_empty() { self.minimize_question(); }
+                else { self.chat_focus = ChatFocus::QuestionOptions; }
+                None
+            }
+            KeyCode::Up => { self.chat_focus = ChatFocus::QuestionOptions; None }
+            KeyCode::Tab => { self.chat_focus = ChatFocus::QuestionNote; None }
+            KeyCode::BackTab => { self.chat_focus = ChatFocus::QuestionOptions; None }
+            KeyCode::Backspace => { self.question_custom.pop(); None }
+            KeyCode::Enter => self.submit_pending_question(),
+            KeyCode::Char(c) => { self.question_custom.push(c); None }
+            _ => None,
+        }
+    }
+
+    fn handle_question_note_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+        match code {
+            KeyCode::Escape | KeyCode::Tab | KeyCode::BackTab | KeyCode::Up => {
+                self.chat_focus = ChatFocus::QuestionOptions;
+                None
+            }
+            KeyCode::Backspace => { self.note_input.pop(); None }
+            KeyCode::Enter => self.submit_pending_question(),
+            KeyCode::Char(c) => { self.note_input.push(c); None }
+            _ => None,
+        }
+    }
+
+    fn handle_composer_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+        if self.slash_popover_open() {
+            let matches = self.slash_matches();
+            match code {
+                KeyCode::Escape => { self.slash_dismissed = true; return None; }
+                KeyCode::Up => { self.slash_cursor = self.slash_cursor.saturating_sub(1); return None; }
+                KeyCode::Down => {
+                    if !matches.is_empty() { self.slash_cursor = (self.slash_cursor + 1).min(matches.len() - 1); }
+                    return None;
+                }
+                KeyCode::Tab => {
+                    if let Some(entry) = matches.get(self.slash_cursor.min(matches.len().saturating_sub(1))) {
+                        self.input = if entry.takes_arg { format!("{} ", entry.cmd) } else { entry.cmd.into() };
+                        self.slash_dismissed = entry.takes_arg;
+                        self.slash_cursor = 0;
+                    }
+                    return None;
+                }
+                KeyCode::Enter if !matches.is_empty() => {
+                    let idx = self.slash_cursor.min(matches.len() - 1);
+                    return self.execute_slash_entry(idx);
+                }
+                _ => {}
+            }
+        }
+        match code {
+            KeyCode::Escape => { self.chat_focus = ChatFocus::Nav; None }
+            KeyCode::Up if self.input.is_empty() && self.pending_question.is_some() => { self.expand_question(); None }
+            KeyCode::Tab => {
+                if self.pending_question.is_some() && self.question_minimized { self.expand_question(); }
+                else if self.input.is_empty() { self.view = ActiveView::Probes; }
+                None
+            }
+            KeyCode::BackTab if self.input.is_empty() => { self.view = ActiveView::Settings; None }
+            KeyCode::Enter => self.submit_chat_input(),
+            KeyCode::Backspace => {
+                self.input.pop();
+                if self.input.is_empty() { self.slash_dismissed = false; }
+                self.slash_cursor = 0;
+                None
+            }
+            KeyCode::Char(c) => {
+                if self.input.is_empty() && c == '/' { self.slash_dismissed = false; self.slash_cursor = 0; }
+                self.input.push(c);
+                if self.input.starts_with('/') { self.slash_cursor = 0; }
+                None
             }
             _ => None,
         }
@@ -92,44 +384,35 @@ impl AppState {
 
     fn run_palette_action(&mut self, id: &str) -> Option<UiCommand> {
         match id {
-            "view_chat" => self.view = ActiveView::Chat, "view_probes" => self.view = ActiveView::Probes,
-            "view_clone" => self.view = ActiveView::Clone, "view_settings" => self.view = ActiveView::Settings,
+            "view_chat" => self.view = ActiveView::Chat,
+            "view_probes" => self.view = ActiveView::Probes,
+            "view_clone" => self.view = ActiveView::Clone,
+            "view_settings" => self.view = ActiveView::Settings,
             "setup" => self.wizard.active = true,
             "persona" => { self.view = ActiveView::Settings; self.settings_section = 4; self.editing_persona = true; }
             "web_search" => { self.view = ActiveView::Settings; self.settings_section = 6; }
             "extensions" => { self.view = ActiveView::Settings; self.settings_section = 7; }
-            "toggle_pause" => self.toggle_clone_pause(), "toggle_decider" => self.toggle_decider_kind(),
+            "toggle_pause" => self.toggle_clone_pause(),
+            "toggle_decider" => self.toggle_decider_kind(),
             "preset_feather" => self.set_clone_preset(CloneTunePreset::Feather),
             "preset_balanced" => self.set_clone_preset(CloneTunePreset::Balanced),
             "preset_fast" => self.set_clone_preset(CloneTunePreset::Fast),
             "chat_new" => return Some(UiCommand::ManageChat(ChatUiAction::New(None))),
             "sessions" => self.sessions.open_and_refresh(&self.data_dir, self.project_id.as_deref(), self.conv_id.as_deref()),
-            "escalation" => self.esc_deferred = false,
+            "escalation" => { self.esc_deferred = false; self.view = ActiveView::Chat; self.chat_focus = ChatFocus::EscalationVerdict; }
             _ => {}
         }
         None
     }
 
-    fn handle_chat_typing_key(&mut self, code: KeyCode) -> Option<UiCommand> {
-        match code {
-            KeyCode::Escape => { self.chat_focus = ChatFocus::Nav; None }
-            KeyCode::Tab => { self.chat_focus = if self.chat_focus == ChatFocus::Answer { ChatFocus::Note } else { ChatFocus::Answer }; None }
-            KeyCode::Up if self.pending_question.is_some() => { self.option_cursor = self.option_cursor.saturating_sub(1); None }
-            KeyCode::Down if self.pending_question.is_some() => {
-                let max = self.pending_question.as_ref().map(|q| q.options.len()).unwrap_or(0);
-                self.option_cursor = (self.option_cursor + 1).min(max); None
-            }
-            KeyCode::Enter => self.submit_chat_input(),
-            KeyCode::Backspace => { if self.chat_focus == ChatFocus::Note { self.note_input.pop(); } else { self.input.pop(); } None }
-            KeyCode::Char('/') if self.chat_focus == ChatFocus::Answer && self.input.is_empty() => { self.palette_open = true; self.palette_query.clear(); self.palette_cursor = 0; None }
-            KeyCode::Char(c) => { if self.chat_focus == ChatFocus::Note { self.note_input.push(c); } else { self.input.push(c); } None }
-            _ => None,
-        }
-    }
-
     fn handle_persona_edit_key(&mut self, code: KeyCode) -> Option<UiCommand> {
         match code {
-            KeyCode::Escape => { let _ = save_persona(&self.persona_path, &self.persona_text); self.editing_persona = false; self.status_whisper = "Saved PERSONA.md.".into(); self.push_toast(ToastItem::success("Saved PERSONA.md")); }
+            KeyCode::Escape => {
+                let _ = save_persona(&self.persona_path, &self.persona_text);
+                self.editing_persona = false;
+                self.status_whisper = "Saved PERSONA.md.".into();
+                self.push_toast(ToastItem::success("Saved PERSONA.md"));
+            }
             KeyCode::Enter => self.persona_text.push('\n'),
             KeyCode::Backspace => { self.persona_text.pop(); }
             KeyCode::Char(c) => self.persona_text.push(c),
@@ -140,14 +423,24 @@ impl AppState {
 
     fn handle_nav_key(&mut self, code: KeyCode) -> Option<UiCommand> {
         match code {
-            KeyCode::Char('1') => self.view = ActiveView::Chat, KeyCode::Char('2') => self.view = ActiveView::Probes,
-            KeyCode::Char('3') => self.view = ActiveView::Clone, KeyCode::Char('4') => self.view = ActiveView::Settings,
+            KeyCode::Char('1') => self.view = ActiveView::Chat,
+            KeyCode::Char('2') => self.view = ActiveView::Probes,
+            KeyCode::Char('3') => self.view = ActiveView::Clone,
+            KeyCode::Char('4') => self.view = ActiveView::Settings,
             KeyCode::Char('/') => { self.palette_open = true; self.palette_query.clear(); self.palette_cursor = 0; }
             KeyCode::Char('s') => self.sessions.open_and_refresh(&self.data_dir, self.project_id.as_deref(), self.conv_id.as_deref()),
-            KeyCode::Char('?') => self.help_open = true, KeyCode::Char('q') => self.quit_armed = true,
-            KeyCode::Char('e') if self.pending_escalation.is_some() => self.esc_deferred = false,
-            KeyCode::Char('i') | KeyCode::Enter if self.view == ActiveView::Chat => self.chat_focus = ChatFocus::Answer,
-            KeyCode::Char('x') if self.view == ActiveView::Chat && self.pending_question.is_some() => { self.pending_question = None; self.chat_focus = ChatFocus::Answer; }
+            KeyCode::Char('?') => self.help_open = true,
+            KeyCode::Char('q') => self.quit_armed = true,
+            KeyCode::Char('e') if self.pending_escalation.is_some() => {
+                self.esc_deferred = false;
+                self.view = ActiveView::Chat;
+                self.chat_focus = ChatFocus::EscalationVerdict;
+            }
+            KeyCode::Char('i') | KeyCode::Enter if self.view == ActiveView::Chat => {
+                self.chat_focus = if self.active_question_expanded() { ChatFocus::QuestionOptions } else { ChatFocus::Composer };
+            }
+            KeyCode::Char('x') if self.view == ActiveView::Chat && self.pending_question.is_some() => self.dismiss_question(),
+            KeyCode::Tab if self.view == ActiveView::Chat => self.view = ActiveView::Probes,
             KeyCode::Tab if self.view == ActiveView::Probes => self.probes_focus_feed = !self.probes_focus_feed,
             KeyCode::Up | KeyCode::Char('k') if self.view == ActiveView::Probes => self.probe_cursor = self.probe_cursor.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') if self.view == ActiveView::Probes => self.probe_cursor = (self.probe_cursor + 1).min(self.ledger.requirements.len().saturating_sub(1)),
@@ -186,21 +479,40 @@ impl AppState {
 
     pub fn submit_chat_input(&mut self) -> Option<UiCommand> {
         let raw = self.input.trim().to_string();
-        let note = (!self.note_input.trim().is_empty()).then(|| self.note_input.trim().to_string());
-        self.input.clear(); self.note_input.clear(); self.chat_focus = ChatFocus::Answer;
-        if let Some(pending) = self.pending_question.take() {
-            let selected = if !raw.is_empty() {
-                let nums: Vec<String> = raw.split(',').filter_map(|p| p.trim().parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| pending.options.get(i).cloned())).collect();
-                if nums.is_empty() { vec![raw.clone()] } else { nums }
-            } else if let Some(opt) = pending.options.get(self.option_cursor) { vec![opt.clone()] } else { self.pending_question = Some(pending); return None; };
-            self.chat_history.push(if let Some(n) = &note { format!("User: {} [Note: {n}]", selected.join("; ")) } else { format!("User: {}", selected.join("; ")) });
-            self.busy = true;
-            return Some(UiCommand::AnswerPendingQuestion { question: pending, answer: UserAnswer { selected, custom: None, note } });
-        }
+        self.input.clear();
+        self.slash_dismissed = false;
+        self.slash_cursor = 0;
+        self.chat_focus = ChatFocus::Composer;
         if raw.is_empty() { return None; }
+        if raw.starts_with('/') {
+            return self.run_slash_command(&raw);
+        }
         self.chat_history.push(format!("User: {raw}"));
+        self.companion_phase = CompanionPhase::Acknowledging;
         self.busy = true;
         Some(UiCommand::SendUserMessage { text: raw })
+    }
+
+    fn run_slash_command(&mut self, raw: &str) -> Option<UiCommand> {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        match lower.as_str() {
+            "/settings" | "/config" => { self.view = ActiveView::Settings; None }
+            "/probes" | "/ledger" => { self.view = ActiveView::Probes; None }
+            "/clone" => { self.view = ActiveView::Clone; None }
+            "/chat" => { self.view = ActiveView::Chat; self.chat_focus = ChatFocus::Composer; None }
+            "/setup" | "/providers" | "/models" => { self.wizard.active = true; None }
+            "/sessions" => { self.sessions.open_and_refresh(&self.data_dir, self.project_id.as_deref(), self.conv_id.as_deref()); None }
+            "/help" => { self.help_open = true; None }
+            "/quit" | "/exit" => { self.should_quit = true; None }
+            _ => {
+                if let Some(cmd) = parse_palette_slash(trimmed) { Some(cmd) }
+                else {
+                    self.push_toast(ToastItem::info(format!("Unknown command: {trimmed}")));
+                    None
+                }
+            }
+        }
     }
 
     fn toggle_clone_pause(&mut self) { self.settings.clone_tune.paused = !self.settings.clone_tune.paused; self.persist_clone_tune(); }
@@ -228,7 +540,8 @@ impl AppState {
         self.status_whisper = msg.clone();
         self.push_toast(ToastItem::info(msg));
     }
-    fn toggle_selected_extension(&mut self) {
+
+    pub fn toggle_selected_extension(&mut self) {
         let Some(cfg_dir) = self.config_path.parent() else { return; };
         let path = crate::ext_router::ExtensionsStore::path_in(cfg_dir);
         let mut store = crate::ext_router::ExtensionsStore::load_from(&path);
@@ -238,7 +551,8 @@ impl AppState {
         let plugins: Vec<String> = store.plugins.keys().cloned().collect();
         let total = plugins.len() + skills.len() + mcps.len();
         if total == 0 { return; }
-        let idx = self.ext_cursor.min(total - 1); self.ext_cursor = idx;
+        let idx = self.ext_cursor.min(total - 1);
+        self.ext_cursor = idx;
         let def = |src: &str| crate::ext_router::ExtensionRoute { enabled: true, agents: vec![crate::ext_router::AgentRole::Specifier, crate::ext_router::AgentRole::Executor], rationale: "default".into(), locked: false, source: src.into() };
         let msg = if idx < plugins.len() {
             let name = &plugins[idx]; let next = !store.plugins[name].enabled; let _ = crate::plugins::set_plugin_enabled(name, next, cfg_dir);
@@ -257,13 +571,15 @@ impl AppState {
     }
 }
 
-fn parse_palette_slash(query: &str) -> Option<UiCommand> {
-    let mut parts = query.splitn(2, ' ');
-    let (cmd, arg) = (parts.next()?.trim_start_matches('/'), parts.next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
-    let act = match cmd {
-        "chats" => ChatUiAction::List, "new" => ChatUiAction::New(arg), "switch" => ChatUiAction::Switch(arg?),
-        "rename" => ChatUiAction::Rename(arg?), "delete" => ChatUiAction::Delete(arg?),
-        "attach" => ChatUiAction::Attach(PathBuf::from(arg?)), "allow" => ChatUiAction::Allow(PathBuf::from(arg?)), _ => return None,
-    };
-    Some(UiCommand::ManageChat(act))
+pub fn parse_palette_slash(query: &str) -> Option<UiCommand> {
+    let q = query.trim();
+    if q == "/chats" { return Some(UiCommand::ManageChat(ChatUiAction::List)); }
+    if q == "/new" { return Some(UiCommand::ManageChat(ChatUiAction::New(None))); }
+    if let Some(t) = q.strip_prefix("/new ") { return Some(UiCommand::ManageChat(ChatUiAction::New(Some(t.trim().into())))); }
+    if let Some(id) = q.strip_prefix("/switch ") { return Some(UiCommand::ManageChat(ChatUiAction::Switch(id.trim().into()))); }
+    if let Some(t) = q.strip_prefix("/rename ") { return Some(UiCommand::ManageChat(ChatUiAction::Rename(t.trim().into()))); }
+    if let Some(id) = q.strip_prefix("/delete ") { return Some(UiCommand::ManageChat(ChatUiAction::Delete(id.trim().into()))); }
+    if let Some(p) = q.strip_prefix("/attach ") { return Some(UiCommand::ManageChat(ChatUiAction::Attach(PathBuf::from(p.trim())))); }
+    if let Some(p) = q.strip_prefix("/allow ") { return Some(UiCommand::ManageChat(ChatUiAction::Allow(PathBuf::from(p.trim())))); }
+    None
 }

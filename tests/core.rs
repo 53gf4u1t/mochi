@@ -324,12 +324,20 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
     assert!(bad_errs.iter().any(|e| e.contains("@stake must be an integer 1..=10")));
     assert!(bad_errs.iter().any(|e| e.contains("missing required '@rationale'")));
 
-    // TUI Tab Note Box focus & typing (zero Ctrl+ shortcuts)
+    // TUI Inline Question Card Tab Note Box focus & typing (Codex pattern: Note lives inside Question Card)
     let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));
     ui.wizard.active = false;
-    assert_eq!(ui.chat_focus, mochi::tui_state::ChatFocus::Answer);
+    assert_eq!(ui.chat_focus, mochi::tui_state::ChatFocus::Composer);
+    ui.apply_update(mochi::tui_state::UiUpdate::QuestionReady(mochi::companion::ClarifyingQuestion {
+        question: "Typography preference?".into(),
+        options: vec!["Crisp sans".into(), "Monospace".into()],
+        multi_select: false,
+        note_prompt: "Why?".into(),
+        clone_prediction: None,
+    }));
+    assert_eq!(ui.chat_focus, mochi::tui_state::ChatFocus::QuestionOptions);
     ui.handle_key(KeyCode::Tab, KeyModifiers::NONE);
-    assert_eq!(ui.chat_focus, mochi::tui_state::ChatFocus::Note);
+    assert_eq!(ui.chat_focus, mochi::tui_state::ChatFocus::QuestionNote);
     for c in "prefer crisp typography".chars() { ui.handle_key(KeyCode::Char(c), KeyModifiers::NONE); }
     assert_eq!(ui.note_input, "prefer crisp typography");
     Ok(())

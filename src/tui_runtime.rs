@@ -10,7 +10,7 @@ use crate::session::SessionStore;
 use crate::session_cli::handle_tui_chat_action;
 use crate::setup::bootstrap_resources;
 use crate::tui_modals::PendingPermissionView;
-use crate::tui_state::{UiCommand, UiUpdate};
+use crate::tui_state::{CompanionPhase, UiCommand, UiUpdate};
 use async_trait::async_trait;
 use opentui::prelude::AppProxy;
 use std::path::PathBuf;
@@ -81,7 +81,7 @@ pub(crate) fn spawn_ui_command(
             return;
         }
         let Some(chain) = ProviderChainClient::from_settings(&settings, None) else {
-            let _ = proxy.send(UiUpdate::WorkerError("No enabled provider credentials set. Run `mochi auth login` or press / and pick Setup Wizard.".into())); return;
+            let _ = proxy.send(UiUpdate::WorkerError("No enabled provider credentials set. Run `mochi auth login`, type `/setup`, or press Ctrl+P.".into())); return;
         };
         let config = config.with_settings(&settings);
         let llm: Arc<dyn LlmClient> = Arc::new(CountingLlmClient::with_shared(Arc::new(chain), session_usage));
@@ -96,10 +96,12 @@ pub(crate) fn spawn_ui_command(
                     let _ = proxy.send(UiUpdate::TurnForwarded(msg.clone()));
                     let _ = btx.send(BgMsg::SpecifierTurn { config: config.clone(), turn_summary: msg });
                 }
+                let _ = proxy.send(UiUpdate::CompanionPhase(CompanionPhase::Acknowledging));
                 match orch.acknowledge_user_request(&text).await {
                     Ok(ack) => { let _ = proxy.send(UiUpdate::ChatLine(format!("Companion: {ack}"))); }
                     Err(e) => { let _ = proxy.send(UiUpdate::WorkerError(e.to_string())); return; }
                 }
+                let _ = proxy.send(UiUpdate::CompanionPhase(CompanionPhase::DraftingQuestion));
                 match orch.draft_next_question().await {
                     Ok(q) => { let _ = proxy.send(UiUpdate::QuestionReady(q)); }
                     Err(e) => { let _ = proxy.send(UiUpdate::WorkerError(e.to_string())); }
@@ -107,6 +109,7 @@ pub(crate) fn spawn_ui_command(
             }
             UiCommand::AnswerPendingQuestion { question, answer } => {
                 let mut orch = Companion::new(config.clone(), llm, clone_opt);
+                let _ = proxy.send(UiUpdate::CompanionPhase(CompanionPhase::DraftingQuestion));
                 match orch.ingest_user_answer(&question, &answer, None, Some(&config.training_jsonl_path()), &config.project_name, &conv_id).await {
                     Ok(ts) => {
                         let (cfg_r, set_r, rag_r) = (config.clone(), settings.clone(), Arc::clone(&shared_rag));
@@ -124,7 +127,7 @@ pub(crate) fn spawn_ui_command(
             }
             UiCommand::ResolveEscalation { escalation, resolution, reasoning } => {
                 let msg = resolve_user_escalation(&config, &settings, llm.as_ref(), &shared_rag, &conv_id, &escalation, &resolution, &reasoning, bg_spec_tx.as_ref()).await;
-                let _ = proxy.send(UiUpdate::ChatLine(msg));
+                let _ = proxy.send(UiUpdate::PhaseMilestone(format!("⚠ {msg}")));
             }
             UiCommand::ManageChat(_) | UiCommand::ReplyPermission(_) | UiCommand::RunSetupBootstrap | UiCommand::RunOAuthLogin { .. } | UiCommand::FetchCatalog(_) => {}
         }

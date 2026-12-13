@@ -58,18 +58,111 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
         let text = cap.text();
         if std::env::var("MOCHI_PRINT_TUI").is_ok() { eprintln!("=== VIEW {view:?} ===\n{text}"); }
         assert!(text.contains("MOCHI"), "missing brand pill in {view:?}");
-        assert!(text.contains("1 Chat") && text.contains("2 Probes"), "missing TabSelect bar in {view:?}");
+        assert!(text.contains("Chat") && text.contains("Probes") && text.contains("Clone") && text.contains("Settings"), "missing TabSelect bar in {view:?}");
+        assert!(!text.contains("READY") && !text.contains("Clone feather"), "noisy header spam must stay gone in {view:?}:\n{text}");
         if view == ActiveView::Chat {
-            assert!(text.contains("[1] Single-screen daily grid"), "missing AskQuestion Select option:\n{text}");
+            assert!(text.contains("1. Single-screen daily grid"), "missing Inline Question option:\n{text}");
+            assert!(text.contains("Note (optional):"), "missing inline Note input inside Question Card:\n{text}");
         }
         assert!(text.contains(expected_marker), "missing '{expected_marker}' in {view:?}:\n{text}");
-        assert!(text.contains("q×2"), "missing safe double-q quit hint in {view:?}");
-        for forbidden in ["Alt+", "alt+", "F2", "F3", "F4", "F5", "Ctrl+P", "Ctrl+A", "Ctrl+U", "Ctrl+E", "Ctrl+D", "Ctrl+N", "Ctrl+S"] {
+        if view != ActiveView::Chat || state.chat_focus == mochi::tui_state::ChatFocus::Nav {
+            assert!(text.contains("q×2"), "missing safe double-q quit hint in {view:?}");
+        }
+        for forbidden in ["Alt+", "alt+", "F2", "F3", "F4", "F5", "Ctrl+A", "Ctrl+U", "Ctrl+E", "Ctrl+D", "Ctrl+N", "Ctrl+S"] {
             assert!(!text.contains(forbidden), "forbidden shortcut '{forbidden}' leaked into {view:?}");
         }
         // Verify exact Catppuccin Mocha Base background (#1e1e2e = rgb(30, 30, 46)) on main canvas row
         assert_eq!(cap.cell(0, 1).unwrap().bg, Color::rgb(30, 30, 46), "expected Catppuccin Mocha Base bg");
     }
+
+    // 1. Codex-style Inline Question Card: Tab -> Note inside card, Esc -> collapse to 1-line bar & focus Composer, ↑ re-expands
+    state.view = ActiveView::Chat;
+    assert_eq!(state.chat_focus, mochi::tui_state::ChatFocus::QuestionOptions);
+    state.handle_key(KeyCode::Tab, Modifiers::NONE);
+    assert_eq!(state.chat_focus, mochi::tui_state::ChatFocus::QuestionNote);
+    state.handle_key(KeyCode::Escape, Modifiers::NONE);
+    assert_eq!(state.chat_focus, mochi::tui_state::ChatFocus::QuestionOptions);
+    state.handle_key(KeyCode::Escape, Modifiers::NONE);
+    assert!(state.question_minimized, "Esc in QuestionOptions must collapse question to 1-line bar");
+    assert_eq!(state.chat_focus, mochi::tui_state::ChatFocus::Composer);
+    ui.sync(&state);
+    assert!(app.render().text().contains("Question:"), "minimized question bar must stay visible above Composer");
+    // Pressing ↑ on empty Composer re-expands Question Card
+    state.handle_key(KeyCode::Up, Modifiers::NONE);
+    assert!(!state.question_minimized && state.chat_focus == mochi::tui_state::ChatFocus::QuestionOptions);
+    // Multi-select + Other custom input + mid-typing protection
+    state.handle_key(KeyCode::Escape, Modifiers::NONE); // collapse
+    for c in "Add dark mode".chars() { state.handle_key(KeyCode::Char(c), Modifiers::NONE); }
+    state.apply_update(UiUpdate::QuestionReady(ClarifyingQuestion {
+        question: "Which platforms?".into(),
+        options: vec!["macOS".into(), "Linux".into()],
+        multi_select: true,
+        note_prompt: "Target priority?".into(),
+        clone_prediction: None,
+    }));
+    assert_eq!(state.chat_focus, mochi::tui_state::ChatFocus::Composer, "incoming question must NEVER steal focus mid-typing");
+    state.input.clear();
+    state.expand_question();
+    state.handle_key(KeyCode::Char(' '), Modifiers::NONE); // toggle macOS
+    state.handle_key(KeyCode::Down, Modifiers::NONE);
+    state.handle_key(KeyCode::Char(' '), Modifiers::NONE); // toggle Linux
+    assert_eq!(state.question_selected.len(), 2);
+    let Some(UiCommand::AnswerPendingQuestion { answer, .. }) = state.handle_key(KeyCode::Enter, Modifiers::NONE) else {
+        panic!("expected multi-select AnswerPendingQuestion");
+    };
+    assert_eq!(answer.selected, vec!["macOS", "Linux"]);
+
+    // 2. Inline `/` Slash Popover (NOT full-screen modal!) + Ctrl+P Command Palette from inside Composer
+    state.view = ActiveView::Chat;
+    state.pending_question = None;
+    state.chat_focus = mochi::tui_state::ChatFocus::Composer;
+    state.input.clear();
+    state.handle_key(KeyCode::Char('p'), Modifiers::CTRL);
+    assert!(state.palette_open, "Ctrl+P must open Command Palette from Chat composer");
+    state.handle_key(KeyCode::Escape, Modifiers::NONE);
+    assert!(!state.palette_open);
+    for c in "/se".chars() { state.handle_key(KeyCode::Char(c), Modifiers::NONE); }
+    assert!(state.slash_popover_open(), "typing /se must open inline slash popover");
+    assert!(!state.palette_open, "typing /se must NOT open full-screen palette modal");
+    ui.sync(&state);
+    assert!(app.render().text().contains("/settings"), "inline slash popover must list /settings");
+    state.handle_key(KeyCode::Enter, Modifiers::NONE);
+    assert_eq!(state.view, ActiveView::Settings, "Enter on /settings popover item must jump to Settings");
+
+    // 3. Tab on empty Composer switches to Probes; Shift+Tab switches to Settings
+    state.view = ActiveView::Chat;
+    state.chat_focus = mochi::tui_state::ChatFocus::Composer;
+    state.input.clear();
+    state.handle_key(KeyCode::Tab, Modifiers::NONE);
+    assert_eq!(state.view, ActiveView::Probes, "Tab on empty Chat composer must switch to Probes");
+    state.view = ActiveView::Chat;
+    state.chat_focus = mochi::tui_state::ChatFocus::Composer;
+    state.handle_key(KeyCode::BackTab, Modifiers::NONE);
+    assert_eq!(state.view, ActiveView::Settings, "Shift+Tab on empty Chat composer must switch to Settings");
+
+    // 4. Direct slash commands & live phase progress + Inline Permission Card across views
+    state.view = ActiveView::Probes;
+    state.apply_update(UiUpdate::PipelinePhase(mochi::tui_state::PipelinePhase::HardeningProbes { total: 3, hardened: 2 }));
+    ui.sync(&state);
+    assert!(app.render().text().contains("Hardening 2/3"), "Probes KPI must show live Hardening 2/3 stage");
+    state.apply_update(UiUpdate::PermissionNeeded(mochi::tui_modals::PendingPermissionView {
+        paths: vec!["/tmp/shared".into()], command: "cargo test".into(), reason: "Outside workspace".into(),
+    }));
+    ui.sync(&state);
+    let probes_perm = app.render().text();
+    assert!(probes_perm.contains("Permission Required") && probes_perm.contains("● Permission"), "cross-view inline permission missing:\n{probes_perm}");
+    assert!(matches!(state.handle_key(KeyCode::Char('y'), Modifiers::NONE), Some(UiCommand::ReplyPermission(mochi::sandbox::PermissionDecision::AllowOnce))));
+    assert!(state.pending_permission.is_none());
+
+    // 5. Empty Clone view must NOT draw a fake diagonal Braille curve
+    state.view = ActiveView::Clone;
+    let saved_loss = std::mem::take(&mut state.loss_history);
+    ui.sync(&state);
+    let clone_empty = app.render().text();
+    assert!(clone_empty.contains("No training steps yet"), "empty Clone must show honest empty state:\n{clone_empty}");
+    assert!(!clone_empty.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c)), "empty Clone must NOT render fake Braille line:\n{clone_empty}");
+    state.loss_history = saved_loss;
+    state.chat_focus = mochi::tui_state::ChatFocus::Nav;
 
     // Floating `/` Command Palette — verify Web Search & Extensions entries exist
     state.view = ActiveView::Chat;
@@ -111,14 +204,15 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     let ext_off = app.render().text();
     assert!(ext_off.contains("OFF"), "expected OFF badge after Space toggle:\n{ext_off}");
 
-    // Floating Judge Escalation Modal
+    // Inline Judge Escalation Card in Chat (renders inline above permanent bottom Composer)
+    state.view = ActiveView::Chat;
     state.apply_update(UiUpdate::EscalationNeeded(PendingEscalation {
         kind: "judge".into(), probe_name: "layout_probe".into(), request_id: "hero".into(),
         question: "Does the hero card feel airy?".into(), contradiction: "Linear minimalism".into(), cache_key: Some("k1".into()), media_paths: vec![],
     }));
     ui.sync(&state);
     let esc_txt = app.render().text();
-    assert!(esc_txt.contains("Judge Escalation · layout_probe/hero"));
+    assert!(esc_txt.contains("Judge Escalation · layout_probe/hero"), "missing inline escalation card:\n{esc_txt}");
     assert!(esc_txt.contains("pplx-decider"));
 
     // Theme customization & Braille chart helpers
@@ -228,11 +322,16 @@ fn opentui_interactive_composer_and_tabs_emit_commands() -> Result<()> {
     app.press("enter");
     assert_eq!(state.borrow().view, ActiveView::Probes);
     assert!(!state.borrow().palette_open);
-    // Switching back to Chat and pressing `/` on empty composer also opens Command Palette cleanly
+    // Switching back to Chat: `/` opens inline Slash Popover (NOT modal), while `ctrl+p` opens full Command Palette
     app.press("1");
     app.press("i");
     app.press("/");
-    assert!(state.borrow().palette_open);
+    assert!(state.borrow().slash_popover_open(), "typing / in Composer must open inline slash popover");
+    assert!(!state.borrow().palette_open, "typing / in Composer must NOT hijack screen with modal");
+    app.press("escape");
+    assert!(!state.borrow().slash_popover_open());
+    app.press("ctrl+p");
+    assert!(state.borrow().palette_open, "ctrl+p must open full Command Palette from Composer");
     app.press("escape");
     assert!(!state.borrow().palette_open);
     app.press("escape");
@@ -503,6 +602,83 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     st.view = ActiveView::Clone;
     ui_wide.sync(&st);
     save_cap("19_wide180x48_clone", &app_wide.render())?;
+
+    // Fresh OpenCode-style Home Screen captures (fullscreen 160x44, tmux split 160x22, compact 80x24)
+    let mut fresh = AppState::from_config_with_data_dir(&cfg, &settings, dir.path().join("config.json"), dir.path().join("data"));
+    fresh.wizard.active = false;
+    fresh.view = ActiveView::Chat;
+    fresh.chat_focus = mochi::tui_state::ChatFocus::Composer;
+    for (name, w, h) in [
+        ("20_home_empty_160x44", 160u16, 44u16),
+        ("21_home_empty_160x22", 160, 22),
+        ("22_home_empty_80x24", 80, 24),
+    ] {
+        let a = TestApp::with_options(w, h, AppOptions::default().with_theme(fresh.theme.to_opentui_theme()));
+        let u = MochiUi::build(&a, &fresh.theme);
+        u.sync(&fresh);
+        save_cap(name, &a.render())?;
+    }
+
+    // Clone scaling captures at 160x44: populated Braille chart vs honest empty state
+    let a160 = TestApp::with_options(160, 44, AppOptions::default().with_theme(st.theme.to_opentui_theme()));
+    let u160 = MochiUi::build(&a160, &st.theme);
+    st.view = ActiveView::Clone;
+    u160.sync(&st);
+    save_cap("23_clone_scaling_160x44", &a160.render())?;
+    fresh.view = ActiveView::Clone;
+    fresh.loss_history.clear();
+    u160.sync(&fresh);
+    save_cap("24_clone_empty_160x44", &a160.render())?;
+
+    // New Rewrite Visual Audit Captures (132x38): Codex Question + Activity, Minimized + Slash Popover, Inline Perm, Cross-View Perm, Inline Esc
+    let a132 = TestApp::with_options(132, 38, AppOptions::default().with_theme(st.theme.to_opentui_theme()));
+    let u132 = MochiUi::build(&a132, &st.theme);
+    let mut live = st.clone();
+    live.wizard.active = false;
+    live.view = ActiveView::Chat;
+    live.chat_history.push("Milestone: ✓ 2 probe(s) compiled (layout_probe, storage_probe)".into());
+    live.apply_update(UiUpdate::PipelinePhase(mochi::tui_state::PipelinePhase::ExecutingWorktrees {
+        total: 2, completed: 1, active_detail: "Turn 4 · bash `cargo test`".into(),
+    }));
+    live.apply_update(UiUpdate::QuestionReady(ClarifyingQuestion {
+        question: "Which daily layout feels clearest to you?".into(),
+        options: vec!["Single-screen daily grid".into(), "Split list + weekly analytics".into()],
+        multi_select: false,
+        note_prompt: "Why does that layout feel better for you?".into(),
+        clone_prediction: Some("Single-screen daily grid".into()),
+    }));
+    u132.sync(&live);
+    save_cap("25_chat_codex_question_132x38", &a132.render())?;
+
+    live.minimize_question();
+    live.input = "/se".into();
+    live.slash_dismissed = false;
+    u132.sync(&live);
+    save_cap("26_chat_minimized_slash_132x38", &a132.render())?;
+
+    live.input.clear();
+    live.apply_update(UiUpdate::PermissionNeeded(mochi::tui_modals::PendingPermissionView {
+        paths: vec!["/Users/53gf4u1t/Development/shared".into()],
+        command: "cargo test --manifest-path ../shared/Cargo.toml".into(),
+        reason: "Command references path outside project workspace".into(),
+    }));
+    u132.sync(&live);
+    save_cap("27_chat_inline_perm_132x38", &a132.render())?;
+
+    live.view = ActiveView::Probes;
+    live.apply_update(UiUpdate::ProbeStageUpdated { probe_name: "storage_probe".into(), stage: "HARDENING".into() });
+    u132.sync(&live);
+    save_cap("28_probes_inline_perm_132x38", &a132.render())?;
+
+    live.pending_permission = None;
+    live.view = ActiveView::Chat;
+    live.apply_update(UiUpdate::EscalationNeeded(PendingEscalation {
+        kind: "judge".into(), probe_name: "layout_probe".into(), request_id: "hero".into(),
+        question: "Does the hero card feel airy and aligned with Linear minimalism?".into(),
+        contradiction: "Linear minimalism".into(), cache_key: Some("k1".into()), media_paths: vec!["hero.png".into()],
+    }));
+    u132.sync(&live);
+    save_cap("29_chat_inline_esc_132x38", &a132.render())?;
     Ok(())
 }
 

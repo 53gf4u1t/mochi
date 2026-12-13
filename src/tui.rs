@@ -8,9 +8,10 @@ use crate::llm::LlmClient;
 use crate::provider_chain::ProviderChainClient;
 use crate::sandbox::{PermissionApprover, PermissionDecision};
 use crate::session::SessionStore;
-use crate::setup_wizard::{ProviderSubView, WizardStep, fetch_catalogs_for_providers};
+use crate::setup_wizard::{ProviderSubView, WizardAction, WizardStep, fetch_catalogs_for_providers, handle_wizard_key_mod};
+use crate::tui_dock::MAX_SLASH_ROWS;
 use crate::tui_runtime::{TuiPermissionApprover, spawn_ui_command};
-use crate::tui_state::{ActiveView, AppState, ChatFocus, UiCommand, UiUpdate};
+use crate::tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, CompanionPhase, UiCommand, UiUpdate};
 use crate::tui_toast::ToastItem;
 pub use crate::tui_views::MochiUi;
 use anyhow::Result;
@@ -22,6 +23,29 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+const PERM_DECISIONS: [PermissionDecision; 4] = [
+    PermissionDecision::AllowOnce,
+    PermissionDecision::AllowForConversation,
+    PermissionDecision::AllowForProject,
+    PermissionDecision::Deny,
+];
+
+fn dispatch_and_sync(
+    st: &Rc<RefCell<AppState>>,
+    ui: &Rc<MochiUi>,
+    cb: &Rc<RefCell<dyn FnMut(UiCommand)>>,
+    cmd: Option<UiCommand>,
+) {
+    let toasts = st.borrow_mut().drain_toasts();
+    for item in toasts { ui.toasts.show(item); }
+    {
+        let s = st.borrow();
+        ui.sync(&s);
+        sync_focus(ui, &s);
+    }
+    if let Some(c) = cmd { (cb.borrow_mut())(c); }
+}
+
 /// Mounts the full Mochi OpenTUI interface onto `app` (used by both live `run_tui` and headless `TestApp`).
 pub fn mount_mochi_ui(
     app: &App,
@@ -32,7 +56,7 @@ pub fn mount_mochi_ui(
     ui.sync(&state.borrow());
     app.on_resize({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, _, _| { ui2.sync(&st.borrow()); } });
 
-    // OpenCode-style "Copied to clipboard" toast on mouse text selection!
+    // OpenCode-style "Copied to clipboard" toast on mouse text selection
     app.on_selection({
         let toasts = ui.toasts.clone();
         move |_cx, text| {
@@ -40,7 +64,56 @@ pub fn mount_mochi_ui(
         }
     });
 
-    // Smooth ScrollBox: show floating "Jump to latest" pill when user scrolls up; click snaps back!
+    // Top bar mouse interactions: brand -> Chat, tabs -> views, chips -> Permission/Escalation, session -> Sessions, probes -> Probes
+    ui.brand.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.view = ActiveView::Chat;
+            if s.chat_focus == ChatFocus::Nav { s.chat_focus = ChatFocus::Composer; }
+            ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+    ui.tabs.on_change({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, idx, _| {
+            let mut s = st.borrow_mut(); s.view = ActiveView::ALL[idx.min(3)];
+            ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+    ui.perm_chip.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut();
+            if s.pending_permission.is_some() { s.chat_focus = ChatFocus::Permission; ui2.sync(&s); sync_focus(&ui2, &s); }
+        }
+    });
+    ui.esc_chip.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut();
+            if s.pending_escalation.is_some() {
+                s.esc_deferred = false; s.view = ActiveView::Chat; s.chat_focus = ChatFocus::EscalationVerdict;
+                ui2.sync(&s); sync_focus(&ui2, &s);
+            }
+        }
+    });
+    ui.header_session.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut();
+            let (dd, pid, cid) = (s.data_dir.clone(), s.project_id.clone(), s.conv_id.clone());
+            s.sessions.open_and_refresh(&dd, pid.as_deref(), cid.as_deref());
+            ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+    ui.header_probes.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.view = ActiveView::Probes; ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+
+    // Smooth ScrollBox + floating "Jump to latest" pill
     ui.chat_scroll.on_scroll({
         let (scroll, btn) = (ui.chat_scroll.clone(), ui.jump_latest.clone());
         move |_cx, ev| {
@@ -50,39 +123,309 @@ pub fn mount_mochi_ui(
     });
     ui.jump_latest.on_mouse({
         let (scroll, btn) = (ui.chat_scroll.clone(), ui.jump_latest.clone());
-        move |_cx, ev| { if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) { scroll.scroll_to_bottom(); btn.visible(false); } }
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) { scroll.scroll_to_bottom(); btn.visible(false); }
     });
 
-    ui.tabs.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, idx, _| { let mut s = st.borrow_mut(); s.view = ActiveView::ALL[idx.min(3)]; ui2.sync(&s); sync_focus(&ui2, &s); } });
-    ui.ans_input.on_change({ let st = Rc::clone(&state); move |_cx, txt| { st.borrow_mut().input = txt.to_string(); } });
-    ui.ans_input.on_submit({ let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd)); move |_cx, txt| { let cmd = { let mut s = st.borrow_mut(); s.input = txt.to_string(); s.submit_chat_input() }; ui2.sync(&st.borrow()); if let Some(c) = cmd { (cb.borrow_mut())(c); } } });
-    ui.note_input.on_change({ let st = Rc::clone(&state); move |_cx, txt| { st.borrow_mut().note_input = txt.to_string(); } });
-    ui.note_input.on_submit({ let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd)); move |_cx, txt| { let cmd = { let mut s = st.borrow_mut(); s.note_input = txt.to_string(); s.submit_chat_input() }; ui2.sync(&st.borrow()); if let Some(c) = cmd { (cb.borrow_mut())(c); } } });
-    ui.modals.palette_input.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, txt| { let mut s = st.borrow_mut(); s.palette_query = txt.to_string(); s.palette_cursor = 0; ui2.sync(&s); } });
-    ui.modals.palette_list.on_select({ let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd)); move |_cx, idx, _| { let cmd = { let mut s = st.borrow_mut(); s.palette_cursor = idx; s.submit_palette_selection() }; let s = st.borrow(); ui2.sync(&s); sync_focus(&ui2, &s); drop(s); if let Some(c) = cmd { (cb.borrow_mut())(c); } } });
-    let close_pal = { let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx: &mut Cx<'_>, ev: &MouseEvent| { if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) { let mut s = st.borrow_mut(); s.palette_open = false; s.palette_query.clear(); ui2.sync(&s); sync_focus(&ui2, &s); } } };
-    ui.modals.palette_backdrop.on_mouse(close_pal);
-    ui.modals.sessions.filter_input.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, txt| { let mut s = st.borrow_mut(); s.sessions.filter = txt.to_string(); s.sessions.cursor = 0; ui2.sync(&s); } });
-    ui.modals.esc_verdict_input.on_change({ let st = Rc::clone(&state); move |_cx, txt| { st.borrow_mut().esc_verdict = txt.to_string(); } });
-    ui.modals.esc_note_input.on_change({ let st = Rc::clone(&state); move |_cx, txt| { st.borrow_mut().esc_note = txt.to_string(); } });
+    // Chat Inline Dock mouse & input bindings
+    ui.dock.activity.root.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut();
+            if s.pipeline_phase.is_active() { s.view = ActiveView::Probes; ui2.sync(&s); sync_focus(&ui2, &s); }
+        }
+    });
+    ui.dock.question.mini_dismiss.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            cx.stop_propagation();
+            let mut s = st.borrow_mut(); s.dismiss_question(); ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+    ui.dock.question.mini_bar.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.expand_question(); ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+    ui.dock.question.hdr_minimize.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.minimize_question(); ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+    for (idx, row) in ui.dock.question.opt_rows.iter().enumerate() {
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        row.on_mouse(move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let cmd = st.borrow_mut().click_question_option(idx);
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        });
+    }
+    ui.dock.question.custom_box.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.chat_focus = ChatFocus::QuestionCustom; ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+    ui.dock.question.custom_input.on_change({ let st = Rc::clone(&state); move |_cx, txt| { st.borrow_mut().question_custom = txt.to_string(); } });
+    ui.dock.question.note_box.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.chat_focus = ChatFocus::QuestionNote; ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+    ui.dock.question.note_input.on_change({ let st = Rc::clone(&state); move |_cx, txt| { st.borrow_mut().note_input = txt.to_string(); } });
+    ui.dock.question.submit_btn.on_mouse({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let cmd = st.borrow_mut().submit_pending_question();
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        }
+    });
+
+    // Inline Permission Card rows (both in Chat AND cross-view compact bottom dock)
+    for (idx, row) in ui.dock.permission.choice_rows.iter().enumerate() {
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        row.on_mouse(move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let cmd = Some(st.borrow_mut().decide_permission(PERM_DECISIONS[idx]));
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        });
+    }
+    for (idx, row) in ui.global_perm.choice_rows.iter().enumerate() {
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        row.on_mouse(move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let cmd = Some(st.borrow_mut().decide_permission(PERM_DECISIONS[idx]));
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        });
+    }
+
+    // Inline Escalation Card bindings
+    ui.dock.escalation.verdict_box.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.esc_focus_note = false; s.chat_focus = ChatFocus::EscalationVerdict; ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+    ui.dock.escalation.note_box.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.esc_focus_note = true; s.chat_focus = ChatFocus::EscalationNote; ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+    ui.dock.escalation.verdict_input.on_change({ let st = Rc::clone(&state); move |_cx, txt| { st.borrow_mut().esc_verdict = txt.to_string(); } });
+    ui.dock.escalation.note_input.on_change({ let st = Rc::clone(&state); move |_cx, txt| { st.borrow_mut().esc_note = txt.to_string(); } });
+    ui.dock.escalation.defer_btn.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.defer_escalation(); ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+    ui.dock.escalation.submit_btn.on_mouse({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let cmd = st.borrow_mut().submit_escalation();
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        }
+    });
+
+    // Inline `/` Slash Popover row clicks
+    for (row_idx, row) in ui.dock.slash.rows.iter().enumerate() {
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        row.on_mouse(move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let cmd = {
+                let mut s = st.borrow_mut();
+                let matches = s.slash_matches();
+                let cur = s.slash_cursor.min(matches.len().saturating_sub(1));
+                let start = if cur >= MAX_SLASH_ROWS { cur + 1 - MAX_SLASH_ROWS } else { 0 };
+                s.execute_slash_entry(start + row_idx)
+            };
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        });
+    }
+
+    // Permanent Bottom Chat Composer bindings
+    ui.ans_box.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut();
+            if s.active_question_expanded() { s.question_minimized = true; }
+            s.chat_focus = ChatFocus::Composer;
+            ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+    ui.ans_input.on_change({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, txt| {
+            let mut s = st.borrow_mut();
+            let was_empty = s.input.is_empty();
+            s.input = txt.to_string();
+            if s.input.is_empty() || (was_empty && s.input.starts_with('/')) { s.slash_dismissed = false; }
+            if s.input.starts_with('/') { s.slash_cursor = 0; }
+            ui2.sync(&s);
+        }
+    });
+    ui.ans_input.on_submit({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |_cx, txt| {
+            let cmd = {
+                let mut s = st.borrow_mut();
+                s.input = txt.to_string();
+                if s.slash_popover_open() {
+                    let idx = s.slash_cursor.min(s.slash_matches().len().saturating_sub(1));
+                    s.execute_slash_entry(idx)
+                } else {
+                    s.submit_chat_input()
+                }
+            };
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        }
+    });
+
+    // Probes view mouse bindings
+    ui.probe_table_box.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.probes_focus_feed = false; ui2.sync(&s);
+        }
+    });
+    ui.probe_table.on_select({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, idx| { let mut s = st.borrow_mut(); s.probes_focus_feed = false; s.probe_cursor = idx; ui2.sync(&s); }
+    });
+    ui.feed_box.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.probes_focus_feed = true; ui2.sync(&s);
+        }
+    });
+
+    // Settings view mouse & input bindings
+    ui.settings_view.rail.on_change({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, idx, _| { let mut s = st.borrow_mut(); s.settings_section = idx.min(7); s.settings_focus_ext = false; ui2.sync(&s); sync_focus(&ui2, &s); }
+    });
+    ui.settings_view.persona_editor.on_change({ let st = Rc::clone(&state); move |_cx, txt| { st.borrow_mut().persona_text = txt.to_string(); } });
+    ui.settings_view.ext_table.on_select({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |_cx, idx| {
+            { let mut s = st.borrow_mut(); s.settings_focus_ext = true; s.ext_cursor = idx; s.toggle_selected_extension(); }
+            dispatch_and_sync(&st, &ui2, &cb, None);
+        }
+    });
+
+    // Modals mouse & input bindings (Command Palette, Sessions, Help, Setup Wizard)
+    ui.modals.palette_input.on_change({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, txt| { let mut s = st.borrow_mut(); s.palette_query = txt.to_string(); s.palette_cursor = 0; ui2.sync(&s); }
+    });
+    ui.modals.palette_list.on_select({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |_cx, idx, _| {
+            let cmd = { let mut s = st.borrow_mut(); s.palette_cursor = idx; s.submit_palette_selection() };
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        }
+    });
+    ui.modals.palette_backdrop.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.palette_open = false; s.palette_query.clear(); ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+    ui.modals.sessions.filter_input.on_change({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, txt| { let mut s = st.borrow_mut(); s.sessions.filter = txt.to_string(); s.sessions.cursor = 0; ui2.sync(&s); }
+    });
+    ui.modals.sessions.list.on_select({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |_cx, idx, _| {
+            let cmd = {
+                let mut s = st.borrow_mut();
+                let picked = s.sessions.filtered_items().get(idx).map(|it| (it.project_id.clone(), it.conv_id.clone()));
+                if let Some((pid, cid)) = picked {
+                    s.sessions.open = false;
+                    Some(UiCommand::ManageChat(ChatUiAction::SwitchProjectConv { project_id: pid, conv_id: cid }))
+                } else { None }
+            };
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        }
+    });
+    ui.modals.sessions.backdrop.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.sessions.open = false; ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+    ui.modals.help_backdrop.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.help_open = false; ui2.sync(&s); sync_focus(&ui2, &s);
+        }
+    });
+
+    // Setup Wizard mouse & input bindings
     ui.modals.wizard_panel.key_input.on_change({ let st = Rc::clone(&state); move |_cx, v| { st.borrow_mut().wizard.api_key_input = v.to_string(); } });
-    ui.modals.wizard_panel.model_search_input.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, v| { let mut s = st.borrow_mut(); s.wizard.model_search = v.to_string(); s.wizard.model_cursor = 0; ui2.sync(&s); } });
+    ui.modals.wizard_panel.model_search_input.on_change({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, v| { let mut s = st.borrow_mut(); s.wizard.model_search = v.to_string(); s.wizard.model_cursor = 0; ui2.sync(&s); }
+    });
     for (idx, pill) in ui.modals.wizard_panel.step_pills.iter().enumerate() {
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
-        pill.on_mouse(move |_cx, ev| { if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) { let mut s = st.borrow_mut(); s.wizard.step = WizardStep::ALL[idx]; s.wizard.provider_view = ProviderSubView::List; ui2.sync(&s); ui2.modals.wizard_panel.focus_active(&s.wizard); } });
+        pill.on_mouse(move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let mut s = st.borrow_mut(); s.wizard.step = WizardStep::ALL[idx]; s.wizard.provider_view = ProviderSubView::List;
+            ui2.sync(&s); ui2.modals.wizard_panel.focus_active(&s.wizard);
+        });
     }
-    ui.modals.wizard_panel.role_tabs.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, i, _| { let mut s = st.borrow_mut(); s.wizard.role_idx = i.min(4); s.wizard.model_cursor = 0; ui2.sync(&s); } });
-    ui.settings_view.rail.on_change({ let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui)); move |_cx, idx, _| { let mut s = st.borrow_mut(); s.settings_section = idx.min(7); ui2.sync(&s); } });
-    ui.settings_view.persona_editor.on_change({ let st = Rc::clone(&state); move |_cx, txt| { st.borrow_mut().persona_text = txt.to_string(); } });
+    ui.modals.wizard_panel.role_tabs.on_change({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, i, _| { let mut s = st.borrow_mut(); s.wizard.role_idx = i.min(4); s.wizard.model_cursor = 0; ui2.sync(&s); }
+    });
+    ui.modals.wizard_panel.models_list.on_select({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |_cx, idx, _| {
+            let cmd = {
+                let mut s = st.borrow_mut();
+                s.wizard.model_cursor = idx;
+                let mut hist = std::mem::take(&mut s.chat_history);
+                let act = handle_wizard_key_mod(&mut s.wizard, &mut hist, KeyCode::Enter, Modifiers::NONE);
+                s.chat_history = hist;
+                if matches!(act, WizardAction::FetchCatalog) { Some(UiCommand::FetchCatalog(s.wizard.catalog_providers())) } else { None }
+            };
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        }
+    });
+    for (idx, row) in ui.modals.wizard_panel.option_row_views().into_iter().enumerate() {
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        row.on_mouse(move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            let cmd = {
+                let mut s = st.borrow_mut();
+                match s.wizard.step {
+                    WizardStep::ProviderKey if s.wizard.provider_view == ProviderSubView::List => s.wizard.provider_cursor = idx,
+                    WizardStep::ProviderKey if s.wizard.provider_view == ProviderSubView::Configure => s.wizard.action_cursor = idx,
+                    WizardStep::CloneTune => s.wizard.clone_cursor = idx,
+                    _ => {}
+                }
+                let mut hist = std::mem::take(&mut s.chat_history);
+                let act = handle_wizard_key_mod(&mut s.wizard, &mut hist, KeyCode::Enter, Modifiers::NONE);
+                s.chat_history = hist;
+                match act {
+                    WizardAction::StartBootstrap => Some(UiCommand::RunSetupBootstrap),
+                    WizardAction::StartOAuthLogin => Some(UiCommand::RunOAuthLogin { cancel: s.wizard.oauth_cancel.clone().unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false))) }),
+                    WizardAction::FetchCatalog => Some(UiCommand::FetchCatalog(s.wizard.catalog_providers())),
+                    _ => None,
+                }
+            };
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        });
+    }
 
+    // Unified Keyboard Capture Routing
     app.on_key_capture({
         let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
         move |cx, key| {
-            if key.code == KeyCode::Escape && ui2.toasts.is_visible() && !st.borrow().has_blocking_modal() {
+            if key.code == KeyCode::Escape && ui2.toasts.is_visible() && !st.borrow().has_blocking_modal() && st.borrow().pending_permission.is_none() {
                 ui2.toasts.dismiss();
                 st.borrow_mut().active_error = None;
             }
-            // Keyboard ScrollBox controls in Chat & Probes Executor Feed
+            // Keyboard ScrollBox controls in Chat & Probes Executor Feed (works even while Question/Permission/Escalation docked!)
             if !st.borrow().has_blocking_modal() {
                 let (view, chat_focus, focus_feed) = { let s = st.borrow(); (s.view, s.chat_focus, s.probes_focus_feed) };
                 if view == ActiveView::Chat {
@@ -91,9 +434,11 @@ pub fn mount_mochi_ui(
                         KeyCode::PageDown => { ui2.chat_scroll.perform(ScrollAction::PageDown); cx.stop_propagation(); return; }
                         KeyCode::Home if chat_focus == ChatFocus::Nav => { ui2.chat_scroll.scroll_to(0.0, 0.0); cx.stop_propagation(); return; }
                         KeyCode::End if chat_focus == ChatFocus::Nav => { ui2.chat_scroll.scroll_to_bottom(); ui2.jump_latest.visible(false); cx.stop_propagation(); return; }
+                        KeyCode::Up | KeyCode::Char('k') if chat_focus == ChatFocus::Nav => { ui2.chat_scroll.perform(ScrollAction::Up); cx.stop_propagation(); return; }
+                        KeyCode::Down | KeyCode::Char('j') if chat_focus == ChatFocus::Nav => { ui2.chat_scroll.perform(ScrollAction::Down); cx.stop_propagation(); return; }
                         _ => {}
                     }
-                } else if view == ActiveView::Probes && focus_feed {
+                } else if view == ActiveView::Probes && focus_feed && st.borrow().pending_permission.is_none() {
                     match key.code {
                         KeyCode::Up | KeyCode::Char('k') => { ui2.feed_scroll.perform(ScrollAction::Up); cx.stop_propagation(); return; }
                         KeyCode::Down | KeyCode::Char('j') => { ui2.feed_scroll.perform(ScrollAction::Down); cx.stop_propagation(); return; }
@@ -103,31 +448,37 @@ pub fn mount_mochi_ui(
                     }
                 }
             }
-            let (in_chat_ed, in_persona_ed, in_pal_ed, in_sess_ed, in_esc_ed, in_wiz_key, in_wiz_models, wiz_empty_q, slash_empty, q_arrow) = {
+
+            // Decide whether native focused OpenTUI Input/Textarea should consume typing keystrokes directly
+            let (pass_native, should_intercept) = {
                 let s = st.borrow();
-                let clean = !s.has_blocking_modal() && !s.quit_armed;
-                (
-                    clean && s.view == ActiveView::Chat && s.chat_focus != ChatFocus::Nav,
-                    clean && s.view == ActiveView::Settings && s.editing_persona,
-                    s.palette_open,
-                    s.sessions.open && s.sessions.filtering,
-                    s.pending_escalation.is_some() && !s.esc_deferred,
-                    s.wizard.active && s.wizard.is_editing_key(),
-                    s.wizard.active && s.wizard.is_filtering_models(),
-                    s.wizard.model_search.is_empty(),
-                    key.code == KeyCode::Char('/') && s.chat_focus == ChatFocus::Answer && s.input.is_empty(),
-                    matches!(key.code, KeyCode::Up | KeyCode::Down) && s.pending_question.is_some(),
-                )
+                let is_ctrl_c = key.matches("ctrl+c");
+                let is_ctrl_p = key.matches("ctrl+p");
+                let clean = !s.has_blocking_modal() && !s.quit_armed && s.pending_permission.is_none();
+                if s.palette_open {
+                    (true, is_ctrl_c || is_ctrl_p || matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Up | KeyCode::Down))
+                } else if s.sessions.open && s.sessions.filtering {
+                    (true, is_ctrl_c || is_ctrl_p || matches!(key.code, KeyCode::Escape | KeyCode::Enter))
+                } else if s.wizard.active && s.wizard.is_editing_key() {
+                    (true, is_ctrl_c || matches!(key.code, KeyCode::Escape | KeyCode::Enter))
+                } else if s.wizard.active && s.wizard.is_filtering_models() {
+                    (true, is_ctrl_c || matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down)
+                        || (s.wizard.model_search.is_empty() && matches!(key.code, KeyCode::Left | KeyCode::Right)))
+                } else if clean && s.view == ActiveView::Chat && s.pending_escalation.is_some() && !s.esc_deferred {
+                    (true, is_ctrl_c || is_ctrl_p || matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab))
+                } else if clean && s.view == ActiveView::Chat && matches!(s.chat_focus, ChatFocus::QuestionCustom | ChatFocus::QuestionNote) {
+                    (true, is_ctrl_c || is_ctrl_p || matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Up))
+                } else if clean && s.view == ActiveView::Chat && s.chat_focus == ChatFocus::Composer {
+                    let slash_nav = s.slash_popover_open() && matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter | KeyCode::Escape);
+                    let empty_up = s.input.is_empty() && s.pending_question.is_some() && key.code == KeyCode::Up;
+                    (true, is_ctrl_c || is_ctrl_p || slash_nav || empty_up || matches!(key.code, KeyCode::Escape | KeyCode::Tab | KeyCode::BackTab))
+                } else if clean && s.view == ActiveView::Settings && s.editing_persona {
+                    (true, is_ctrl_c || is_ctrl_p || key.code == KeyCode::Escape)
+                } else {
+                    (false, true)
+                }
             };
-            if in_pal_ed && !key.matches("ctrl+c") && !matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Up | KeyCode::Down) { return; }
-            if in_sess_ed && !key.matches("ctrl+c") && !matches!(key.code, KeyCode::Escape | KeyCode::Enter) { return; }
-            if in_esc_ed && !key.matches("ctrl+c") && !matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab) { return; }
-            if in_wiz_key && !key.matches("ctrl+c") && !matches!(key.code, KeyCode::Escape | KeyCode::Enter) { return; }
-            if in_wiz_models && !key.matches("ctrl+c") && !matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down)
-                && !(wiz_empty_q && matches!(key.code, KeyCode::Left | KeyCode::Right))
-            { return; }
-            if in_chat_ed && !key.matches("ctrl+c") && !matches!(key.code, KeyCode::Escape | KeyCode::Tab) && !slash_empty && !q_arrow { return; }
-            if in_persona_ed && !key.matches("ctrl+c") && key.code != KeyCode::Escape { return; }
+            if pass_native && !should_intercept { return; }
 
             let (cmd, toasts, should_quit) = {
                 let mut s = st.borrow_mut();
@@ -137,8 +488,11 @@ pub fn mount_mochi_ui(
             };
             if should_quit { cx.quit(); return; }
             for item in toasts { ui2.toasts.show(item); }
-            let s = st.borrow();
-            ui2.sync(&s); sync_focus(&ui2, &s); drop(s);
+            {
+                let s = st.borrow();
+                ui2.sync(&s);
+                sync_focus(&ui2, &s);
+            }
             if let Some(c) = cmd { (cb.borrow_mut())(c); }
             cx.stop_propagation();
         }
@@ -151,14 +505,23 @@ fn sync_focus(ui: &MochiUi, s: &AppState) {
     if s.wizard.active { ui.modals.wizard_panel.focus_active(&s.wizard); return; }
     if s.palette_open { ui.modals.palette_input.focus(); return; }
     if s.sessions.open && s.sessions.filtering { ui.modals.sessions.filter_input.focus(); return; }
-    if s.pending_escalation.is_some() && !s.esc_deferred {
-        if s.esc_focus_note { ui.modals.esc_note_input.focus(); } else { ui.modals.esc_verdict_input.focus(); }
-        return;
-    }
-    if s.has_blocking_modal() { return; }
+    if s.has_blocking_modal() || s.pending_permission.is_some() { return; }
     if s.view == ActiveView::Chat {
-        match s.chat_focus { ChatFocus::Answer => { ui.ans_input.focus(); } ChatFocus::Note => { ui.note_input.focus(); } ChatFocus::Nav => { ui.tabs.focus(); } }
-    } else if s.view == ActiveView::Settings && s.editing_persona { ui.settings_view.persona_editor.focus(); }
+        if s.pending_escalation.is_some() && !s.esc_deferred {
+            if s.esc_focus_note { ui.dock.escalation.note_input.focus(); } else { ui.dock.escalation.verdict_input.focus(); }
+            return;
+        }
+        match s.chat_focus {
+            ChatFocus::Composer => { ui.ans_input.focus(); }
+            ChatFocus::QuestionCustom => { ui.dock.question.custom_input.focus(); }
+            ChatFocus::QuestionNote => { ui.dock.question.note_input.focus(); }
+            ChatFocus::EscalationVerdict => { ui.dock.escalation.verdict_input.focus(); }
+            ChatFocus::EscalationNote => { ui.dock.escalation.note_input.focus(); }
+            ChatFocus::QuestionOptions | ChatFocus::Permission | ChatFocus::Nav => { ui.tabs.focus(); }
+        }
+    } else if s.view == ActiveView::Settings && s.editing_persona {
+        ui.settings_view.persona_editor.focus();
+    }
 }
 
 pub async fn run_tui(config: MochiConfig, settings: UserSettings, config_path: PathBuf) -> Result<()> {
@@ -230,9 +593,17 @@ fn run_tui_sync(config: MochiConfig, settings: UserSettings, config_path: PathBu
             sync_focus(&ui2, &s);
         }
     });
+    // 120ms tick animates Activity Strip spinner & elapsed timer when Companion or Pipeline is active (0 work when idle)
     app.set_interval(Duration::from_millis(120), {
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
-        move |_cx| { let mut s = st.borrow_mut(); if s.wizard.bootstrapping || s.wizard.oauth_in_progress { s.wizard.spinner_tick = s.wizard.spinner_tick.wrapping_add(1); ui2.sync(&s); } }
+        move |_cx| {
+            let mut s = st.borrow_mut();
+            let wiz_anim = s.wizard.bootstrapping || s.wizard.oauth_in_progress;
+            let live_anim = s.companion_phase != CompanionPhase::Idle || s.pipeline_phase.is_active();
+            if wiz_anim { s.wizard.spinner_tick = s.wizard.spinner_tick.wrapping_add(1); }
+            if live_anim { s.spinner_tick = s.spinner_tick.wrapping_add(1); }
+            if wiz_anim || live_anim { ui2.sync(&s); }
+        }
     });
 
     app.run().map_err(|e| anyhow::anyhow!("OpenTUI error: {e}"))?;

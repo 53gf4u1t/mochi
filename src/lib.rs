@@ -59,6 +59,7 @@ pub mod theme;
 pub mod tools;
 pub mod transcript;
 pub mod tui;
+pub mod tui_dock;
 pub mod tui_keys;
 pub mod tui_modals;
 pub mod tui_runtime;

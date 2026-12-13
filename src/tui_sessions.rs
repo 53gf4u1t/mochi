@@ -124,7 +124,7 @@ impl SessionsModal {
         let subtitle = Text::new(app, "").fg(t.subtext0);
         let hdr = View::new(app).gap(0).padding_edge(Edge::Bottom, 1).child(&title).child(&subtitle);
         let filter_input = Input::new(app).placeholder("Filter projects or conversations…").bind("ctrl+v", EditorAction::Paste);
-        let filter_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.base).padding_x(2).height(1).visible(false).child(&filter_input);
+        let filter_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.mantle).padding_x(2).height(1).visible(false).child(&filter_input);
         let list = Select::new(app)
             .show_description(true).show_scroll_indicator(true)
             .colors(t.subtext1, t.mantle).selected_colors(t.text, t.surface0).height(8);
@@ -134,6 +134,7 @@ impl SessionsModal {
             .bg(t.mantle).padding_x(4).padding_y(2).gap(1)
             .width(Length::percent(82.0)).max_width(96)
             .child(&hdr).child(&filter_box).child(&list).child(&empty_hint).child(&hint);
+        card.on_mouse(|cx, _| cx.stop_propagation());
         let backdrop = View::new(app)
             .absolute().position(Edge::All, 0).bg(t.backdrop())
             .justify(Justify::Center).align_items(Align::Center).z_index(120)

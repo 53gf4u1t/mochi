@@ -19,9 +19,9 @@ const SETTINGS_SECTIONS: [&str; 8] = [
 ];
 
 fn kpi_card(app: &App, title: &str, t: &Theme) -> (View, Text) {
-    let val = Text::new(app, "—").fg(t.text).bold();
+    let val = Text::new(app, "—").fg(t.text).bold().wrap(WrapMode::None);
     let card = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.mantle)
-        .padding_x(3).padding_y(1).grow(1.0).child(&Text::new(app, title).fg(t.overlay0)).child(&val);
+        .padding_x(3).padding_y(1).grow(1.0).child(&Text::new(app, title).fg(t.overlay0).wrap(WrapMode::None)).child(&val);
     (card, val)
 }
 
@@ -73,34 +73,44 @@ impl CloneView {
         let state_lbl = match s.clone_metrics.state.as_str() {
             "waiting_data" => "Waiting", "idle" => "Idle", "paused" => "Paused", "training" => "Training", other => other,
         };
-        self.kpi_vals[0].set_text(base.fg(t.accent).bold());
-        self.kpi_vals[1].set_text(format!("{preset_lbl} · {state_lbl}").fg(t.green).bold());
-        self.kpi_vals[2].set_text(loss_s.fg(t.blue).bold());
-        self.kpi_vals[3].set_text(format!("{} st · {} MB", s.clone_metrics.total_trained_steps, s.clone_metrics.mem_mb.unwrap_or(0)).fg(t.text).bold());
-
-        let (lo, hi) = s.loss_history.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
-        let (lo, hi) = if lo.is_finite() { (lo, hi) } else { (0.70, 1.50) };
-        let mut sp: Vec<Span<'static>> = vec![
-            format!("{} · {} examples · {:.2} st/s\n", s.clone_metrics.message, s.clone_metrics.examples, s.clone_metrics.ema_steps_per_sec.unwrap_or(0.0)).fg(t.subtext0),
-        ];
         let (tw, th) = self.app.size();
         let compact = th < 30;
         let box_px = if tw < 96 { 2 } else { 3 };
         let kpi_py = u32::from(!compact);
-        for c in &self.kpi_cards { c.padding_x(box_px).padding_y(kpi_py); }
+        for c in &self.kpi_cards { c.padding_x(if tw < 96 { 1 } else { box_px }).padding_y(kpi_py); }
+        self.kpi_vals[0].set_text((if tw < 96 { base.split('-').take(2).collect::<Vec<_>>().join("-") } else { base }).fg(t.accent).bold());
+        self.kpi_vals[1].set_text(format!("{preset_lbl} · {state_lbl}").fg(t.green).bold());
+        self.kpi_vals[2].set_text(loss_s.fg(t.blue).bold());
+        self.kpi_vals[3].set_text(format!("{} st · {} MB", s.clone_metrics.total_trained_steps, s.clone_metrics.mem_mb.unwrap_or(0)).fg(t.text).bold());
         self.chart_panel.padding_x(box_px);
         let bottom_h = if compact { 4 } else { 6 };
         self.cfg_card.height(bottom_h).padding_x(box_px).padding_y(if compact { 0 } else { 1 });
         self.health_card.height(bottom_h).padding_x(box_px).padding_y(if compact { 0 } else { 1 });
-        let chart_cols = (tw as usize).saturating_sub(22).clamp(20, 140);
-        let chart_rows = (th as usize).saturating_sub(if compact { 17 } else { 23 }).clamp(3, 18);
-        let rows = render_braille_chart(&s.loss_history, chart_cols, chart_rows);
-        let total = rows.len().max(1);
-        for (idx, row) in rows.into_iter().enumerate() {
-            let axis = if idx == 0 { format!("{hi:>4.2} ┤ ") } else if idx + 1 == total { format!("{lo:>4.2} ┤ ") }
-                else if idx == total / 2 { format!("{:>4.2} ┤ ", (lo + hi) * 0.5) } else { "     │ ".into() };
-            sp.push(axis.fg(t.overlay0));
-            sp.push(format!("{row}\n").fg(t.blue));
+        let mut sp: Vec<Span<'static>> = vec![
+            format!("{} · {} examples · {:.2} st/s\n", s.clone_metrics.message, s.clone_metrics.examples, s.clone_metrics.ema_steps_per_sec.unwrap_or(0.0)).fg(t.subtext0),
+        ];
+        if s.loss_history.is_empty() {
+            sp.push("\n  No training steps yet — your Clone starts learning automatically as you answer questions and review verdicts.".fg(t.overlay0));
+        } else {
+            let (lo, hi) = s.loss_history.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+            let (lo, hi) = if lo.is_finite() { (lo, hi) } else { (0.70, 1.50) };
+            let root_px = if tw < 92 { 1 } else if tw >= 150 { 3 } else { 2 };
+            let root_py = usize::from(th >= 26);
+            let kpi_h = 2 + 2 * (kpi_py as usize);
+            let overhead_x = 2 * root_px + 1 + 2 * (box_px as usize) + 7;
+            // header(1) + footer(1) + root_py*2 + kpi_h + bottom_h + root_gaps(2) + chart_py(2) + title(1) + gap(1) + subtitle(1)
+            let overhead_y = 2 + 2 * root_py + kpi_h + (bottom_h as usize) + 7;
+            let chart_cols = (tw as usize).saturating_sub(overhead_x).max(20);
+            let chart_rows = (th as usize).saturating_sub(overhead_y).max(4);
+            let rows = render_braille_chart(&s.loss_history, chart_cols, chart_rows);
+            let total = rows.len().max(1);
+            for (idx, row) in rows.into_iter().enumerate() {
+                let axis = if idx == 0 { format!("{hi:>4.2} ┤ ") } else if idx + 1 == total { format!("{lo:>4.2} ┤ ") }
+                    else if idx == total / 2 { format!("{:>4.2} ┤ ", (lo + hi) * 0.5) } else { "     │ ".into() };
+                sp.push(axis.fg(t.overlay0));
+                let nl = if idx + 1 < total { "\n" } else { "" };
+                sp.push(format!("{row}{nl}").fg(t.blue));
+            }
         }
         self.chart_text.set_text(sp);
         let ep = if tw < 96 { s.settings.clone_url.trim_start_matches("http://").trim_start_matches("https://").split('/').next().unwrap_or(&s.settings.clone_url) } else { &s.settings.clone_url };

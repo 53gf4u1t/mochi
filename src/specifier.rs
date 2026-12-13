@@ -20,6 +20,7 @@ use tokio::sync::Mutex;
 pub enum SpecifierEvent {
     TurnStarted { turn: usize, meter: String }, BashExecuted { command: String, exit_code: Option<i32>, timed_out: bool },
     SelfPruned { turn: usize, before_tokens: usize, after_tokens: usize }, Compacted { count: usize },
+    FastPathStarted { summary: String }, FastPathReviewing { failing_count: usize }, HardeningStarted { probes: Vec<String> },
     ValidationFailed { errors: Vec<String> }, Finished { summary: String, probes_found: usize },
 }
 #[derive(Debug, Deserialize)]
@@ -131,11 +132,14 @@ impl SpecifierSession {
                 if let Some(out) = handle_web_research_call(&mut self.web, name, args).or(self.ext.try_handle_call(name, args).await) { self.transcript.push(ResponseItem::function_call_output(call_id, format!("{out}\n{}", self.meter.format())))?; continue; }
                 match decode_action(name, args) {
                     Ok(SpecifierOrchestratorAction::MarkPrunable { call_ids, note }) => { let n = self.transcript.mark_prunable(call_id, &call_ids, note); self.transcript.push(ResponseItem::function_call_output(call_id, format!("Marked {n} output(s) for KV-optimal GC (pending={}).\n{}", self.transcript.pending_marked_count(), self.meter.format())))?; }
-                    Ok(SpecifierOrchestratorAction::DispatchDirectExecutor { instructions: instr, summary }) => match FastPathSession::start(self.config.clone(), Arc::clone(&self.llm), self.approver.clone(), &instr).await {
-                        Ok((_s, FastPathOutcome::CleanPass { summary: es, probes })) => { let msg = format!("FAST PATH COMPLETE (0 regressions): {summary} ({es})"); self.fast_path_done = Some(msg.clone()); self.transcript.push(ResponseItem::function_call_output(call_id, format!("{msg}\n{}", self.meter.format())))?; cached_probes = Some(probes); final_summary = msg; break 'outer; }
-                        Ok((s, FastPathOutcome::Regressions { blackbox_report, .. })) => { fast_sess = Some(s); self.transcript.push(ResponseItem::function_call_output(call_id, format!("{blackbox_report}\n{}", self.meter.format())))?; }
-                        Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("FAST PATH UNAVAILABLE: {e}\nUse `commit_probe_plan` instead.\n{}", self.meter.format())))?; }
-                    },
+                    Ok(SpecifierOrchestratorAction::DispatchDirectExecutor { instructions: instr, summary }) => {
+                        on_event(SpecifierEvent::FastPathStarted { summary: summary.clone() });
+                        match FastPathSession::start(self.config.clone(), Arc::clone(&self.llm), self.approver.clone(), &instr).await {
+                            Ok((_s, FastPathOutcome::CleanPass { summary: es, probes })) => { let msg = format!("FAST PATH COMPLETE (0 regressions): {summary} ({es})"); self.fast_path_done = Some(msg.clone()); self.transcript.push(ResponseItem::function_call_output(call_id, format!("{msg}\n{}", self.meter.format())))?; cached_probes = Some(probes); final_summary = msg; break 'outer; }
+                            Ok((s, FastPathOutcome::Regressions { blackbox_report, failing_probes, .. })) => { on_event(SpecifierEvent::FastPathReviewing { failing_count: failing_probes.len().max(1) }); fast_sess = Some(s); self.transcript.push(ResponseItem::function_call_output(call_id, format!("{blackbox_report}\n{}", self.meter.format())))?; }
+                            Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("FAST PATH UNAVAILABLE: {e}\nUse `commit_probe_plan` instead.\n{}", self.meter.format())))?; }
+                        }
+                    }
                     Ok(SpecifierOrchestratorAction::ReviewDirectExecutorFailures { accept_update_probes, reject_feedback, abort_to_full_spec }) => {
                         if abort_to_full_spec { fast_sess = None; self.transcript.push(ResponseItem::function_call_output(call_id, format!("Fast-path branch discarded. Call `commit_probe_plan`.\n{}", self.meter.format())))?; continue; }
                         let Some(fs) = fast_sess.as_mut() else { self.transcript.push(ResponseItem::function_call_output(call_id, format!("No active fast-path session; call `dispatch_direct_executor` or `commit_probe_plan`.\n{}", self.meter.format())))?; continue; };
@@ -153,6 +157,8 @@ impl SpecifierSession {
                             self.transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", self.meter.format())))?;
                             if ok { cached_probes = existing; final_summary = summary; break 'outer; } continue;
                         }
+                        let planned_names: Vec<String> = upsert_probes.iter().map(|p| p.probe_name.clone()).collect();
+                        on_event(SpecifierEvent::HardeningStarted { probes: planned_names });
                         let hub = ProbeHub::spawn_from_plan(self.config.clone(), Arc::clone(&self.llm), upsert_probes);
                         match hub.wait_all_v1_ready().await {
                             Ok(authored) => {

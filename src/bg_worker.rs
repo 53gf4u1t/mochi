@@ -14,7 +14,7 @@ use crate::ragd::SharedEmbedder;
 use crate::rust_probe::discover_probes_in_dir;
 use crate::sandbox::PermissionApprover;
 use crate::specifier::{Specifier, SpecifierEvent, SpecifierSession};
-use crate::tui_state::{PendingEscalation, UiUpdate};
+use crate::tui_state::{PendingEscalation, PipelinePhase, UiUpdate};
 use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_hub};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -147,8 +147,20 @@ pub fn spawn_continuous_specifier_worker(
             }
             let Some(sess_arc) = session.as_ref() else { continue; };
             let loaded = if let Some(turn_summary) = maybe_turn {
+                let _ = ui_tx.send(UiUpdate::PipelinePhase(PipelinePhase::PlanningProbes));
                 let mut sess = sess_arc.lock().await;
                 match sess.ingest_companion_turn(&turn_summary, &mut |ev| match ev {
+                    SpecifierEvent::FastPathStarted { summary } => {
+                        let _ = ui_tx.send(UiUpdate::PipelinePhase(PipelinePhase::FastPathExecuting { summary }));
+                    }
+                    SpecifierEvent::FastPathReviewing { failing_count } => {
+                        let _ = ui_tx.send(UiUpdate::PipelinePhase(PipelinePhase::FastPathReviewing { failing_count }));
+                    }
+                    SpecifierEvent::HardeningStarted { probes } => {
+                        let total = probes.len();
+                        for name in probes { let _ = ui_tx.send(UiUpdate::ProbeStageUpdated { probe_name: name, stage: "HARDENING".into() }); }
+                        let _ = ui_tx.send(UiUpdate::PipelinePhase(PipelinePhase::HardeningProbes { total, hardened: 0 }));
+                    }
                     SpecifierEvent::ValidationFailed { errors } => {
                         let _ = ui_tx.send(UiUpdate::ExecEvent(ExecutorEvent::AppealResolved {
                             summary: format!("Specifier fixing {} Probe metadata error(s): {}", errors.len(), errors.first().map(String::as_str).unwrap_or("")),
@@ -178,9 +190,13 @@ pub fn spawn_continuous_specifier_worker(
             let mut ledger = LivingLedger::load(config.ledger_path()).unwrap_or_default();
             let _ = ui_tx.send(UiUpdate::LedgerUpdated(ledger.clone()));
             if let Some(msg) = sess_arc.lock().await.take_fast_path_summary() { let _ = ui_tx.send(UiUpdate::ExecFinished(msg)); continue; }
-            if loaded.is_empty() { continue; }
+            if loaded.is_empty() { let _ = ui_tx.send(UiUpdate::PipelinePhase(PipelinePhase::Idle)); continue; }
             let probes: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
+            let names: Vec<&str> = probes.iter().map(|p| p.name.as_str()).collect();
+            let _ = ui_tx.send(UiUpdate::PhaseMilestone(format!("✓ {} probe(s) compiled ({})", probes.len(), names.join(", "))));
             let _ = ui_tx.send(UiUpdate::ProbesGenerated(probes.clone()));
+            for p in &probes { let _ = ui_tx.send(UiUpdate::ProbeStageUpdated { probe_name: p.name.clone(), stage: "EXECUTING".into() }); }
+            let _ = ui_tx.send(UiUpdate::PipelinePhase(PipelinePhase::ExecutingWorktrees { total: probes.len(), completed: 0, active_detail: String::new() }));
             let spec = Arc::new(Specifier::from_session(Arc::clone(sess_arc)));
             let judge = build_subjective_judge(&config, &settings, Arc::clone(&llm));
 

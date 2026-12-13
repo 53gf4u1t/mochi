@@ -125,7 +125,7 @@ impl Theme {
             highlight_bg: self.surface0,
             highlight_fg: self.text,
             input_bg: self.mantle,
-            input_focused_bg: self.crust,
+            input_focused_bg: self.mantle,
             cursor: self.accent,
             track: self.mantle,
             thumb: self.surface1,

@@ -167,14 +167,23 @@ pub enum CloneCommands {
 }
 
 pub fn run_persona_cmd(persona_path: &Path, action: Option<PersonaCommands>) -> Result<()> {
+    let f = CliFmt::auto();
     match action.unwrap_or(PersonaCommands::Show) {
-        PersonaCommands::Path => println!("{}", persona_path.display()), PersonaCommands::Guide => println!("{PERSONA_WRITING_GUIDE}"),
+        PersonaCommands::Path => println!("{}", persona_path.display()),
+        PersonaCommands::Guide => { f.heading("PERSONA.md Writing Guide"); println!("{}{PERSONA_WRITING_GUIDE}{}", f.text, f.reset); }
         PersonaCommands::Show => {
             let content = load_persona(persona_path);
-            println!("Persona path: {}", persona_path.display());
-            if content.trim().is_empty() { println!("(empty — write with `mochi persona set --text ...` or 4 Settings -> PERSONA.md in TUI)\n\n{PERSONA_WRITING_GUIDE}"); } else { println!("{content}"); }
+            f.heading("PERSONA.md");
+            f.kv("File", persona_path.display());
+            println!();
+            if content.trim().is_empty() {
+                f.info("Empty — set with `mochi persona set --text \"...\"` or Settings → PERSONA.md in TUI.");
+                println!("\n{}{PERSONA_WRITING_GUIDE}{}", f.dim, f.reset);
+            } else {
+                println!("{}{content}{}", f.text, f.reset);
+            }
         }
-        PersonaCommands::Set { text } => { save_persona(persona_path, &text)?; println!("Saved persona to {}", persona_path.display()); }
+        PersonaCommands::Set { text } => { save_persona(persona_path, &text)?; f.ok(format!("Saved persona to {}", persona_path.display())); }
     }
     Ok(())
 }
@@ -251,15 +260,26 @@ pub fn run_clone_cmd(cfg: &MochiConfig, action: CloneCommands) -> Result<()> {
     let uv_py = |script: &str| { let mut c = Command::new("uv"); c.args(["run", "--project"]).arg(&py_dir).arg("python").arg(py_dir.join(script)); c };
     match action {
         CloneCommands::Status => {
+            let f = CliFmt::auto();
             let bd = dataset_breakdown(&jsonl)?;
-            println!("Clone Endpoint: {} | Model: {}\nDataset: {} ({} records: qa={}, escalation={}, contradiction={}, causal_think={})",
-                cfg.clone_url, cfg.clone_model, jsonl.display(), bd.total, bd.companion_qa, bd.escalation_verdict, bd.contradiction_resolution, bd.with_causal_think);
+            f.heading("Local User Clone");
+            f.kv("Model", format!("{}{}{}", f.accent, cfg.clone_model, f.reset));
+            f.kv("Endpoint", &cfg.clone_url);
+            f.kv("Dataset", format!("{} ({} records: qa={}, esc={}, contra={}, <think>={})", jsonl.display(), bd.total, bd.companion_qa, bd.escalation_verdict, bd.contradiction_resolution, bd.with_causal_think));
+            println!();
             let _ = uv_py("serve_clone.py").args(["--status", "--pid-file"]).arg(&pid_file).args(["--model", &cfg.clone_model]).status();
         }
         CloneCommands::Dataset => {
+            let f = CliFmt::auto();
             let bd = dataset_breakdown(&jsonl)?;
-            println!("Training JSONL: {}\n  Total records:           {}\n  Causal <think> chains:   {}\n  Companion Q&A turns:  {}\n  Escalated Judge verdicts:{}\n  Contradiction resolves:  {}",
-                jsonl.display(), bd.total, bd.with_causal_think, bd.companion_qa, bd.escalation_verdict, bd.contradiction_resolution);
+            f.heading("Clone Training Dataset");
+            f.kv("File", jsonl.display());
+            f.kv("Total", format!("{}{}{}", f.green, bd.total, f.reset));
+            f.kv("Causal <think>", bd.with_causal_think);
+            f.kv("Companion Q&A", bd.companion_qa);
+            f.kv("Judge Verdicts", bd.escalation_verdict);
+            f.kv("Contradictions", bd.contradiction_resolution);
+            println!();
         }
         CloneCommands::Stop => if !uv_py("serve_clone.py").args(["--stop", "--pid-file"]).arg(&pid_file).status()?.success() { anyhow::bail!("serve_clone.py --stop exited non-zero"); },
         CloneCommands::Serve { dry_run, daemon, backend } => {
@@ -300,22 +320,42 @@ pub async fn run_probe_cmd(cfg: &MochiConfig, settings: &UserSettings, spec_path
 pub fn run_rag_cmd(cfg: &MochiConfig, settings: &UserSettings, action: RagCommands) -> Result<()> {
     let dim = DEFAULT_EMBED_DIM.min(settings.embed_dim.max(32));
     let mut store = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), dim)?;
+    let f = CliFmt::auto();
     match action {
-        RagCommands::Stats => { let s = store.stats()?; println!("RAG Store (USearch LSM-HNSW I8 + FTS5 + SQLite WAL):\n  DB:          {} ({} B)\n  USearch idx: {} ({} B)\n  Messages:    {} (base_mmap={}, delta_ram={})\n  Dim / SIMD:  {} / {}\n  Index RAM:   {} B", cfg.rag_db_path().display(), s.db_bytes, cfg.rag_index_path().display(), s.base_index_bytes, s.total_messages, s.base_vectors, s.delta_vectors, s.dim, s.hardware_accel, s.memory_usage_bytes); }
-        RagCommands::Compact => { let merged = store.compact_index()?; let s = store.stats()?; println!("Compacted {merged} delta vectors into {} (base_mmap={}, delta_ram={}, index={} B)", cfg.rag_index_path().display(), s.base_vectors, s.delta_vectors, s.base_index_bytes); }
+        RagCommands::Stats => {
+            let s = store.stats()?;
+            f.heading("RAG Memory Store (USearch LSM-HNSW + FTS5 + SQLite WAL)");
+            f.kv("Database", format!("{} ({} B)", cfg.rag_db_path().display(), s.db_bytes));
+            f.kv("Vector Index", format!("{} ({} B)", cfg.rag_index_path().display(), s.base_index_bytes));
+            f.kv("Messages", format!("{} (base_mmap={}, delta_ram={})", s.total_messages, s.base_vectors, s.delta_vectors));
+            f.kv("Dim / SIMD", format!("{} / {}", s.dim, s.hardware_accel));
+            f.kv("Index RAM", format!("{} B", s.memory_usage_bytes));
+            println!();
+        }
+        RagCommands::Compact => {
+            let merged = store.compact_index()?;
+            let s = store.stats()?;
+            f.ok(format!("Compacted {merged} delta vectors into {} (base_mmap={}, delta_ram={}, {} B)", cfg.rag_index_path().display(), s.base_vectors, s.delta_vectors, s.base_index_bytes));
+        }
         RagCommands::Add { prompt, verdict, reasoning, source, project, chat } => {
             let embedder = SharedEmbedder::default_shared(dim);
             let rowid = store.add_message(&embedder, &project, &chat, &prompt, &verdict, &reasoning, &source)?;
-            println!("Added RAG message #{rowid} [project={project}, chat={chat}] (total={}) -> {}", store.count()?, cfg.rag_db_path().display());
+            f.ok(format!("Added RAG message #{rowid} [{project} / {chat}] (total={})", store.count()?));
         }
         RagCommands::Query { text, top_k, project } => {
             let embedder = SharedEmbedder::default_shared(dim);
             let (confidence, hits) = store.confidence_score_scoped(&embedder, &text, top_k, project.as_deref())?;
-            println!("Query: \"{text}\" (scope={})\nConfidence: {confidence:.4} (threshold={:.2}, total_messages={})", project.as_deref().unwrap_or("global"), cfg.confidence_threshold, store.count()?);
+            f.heading(&format!("RAG Query · \"{}\"", text));
+            f.kv("Scope", project.as_deref().unwrap_or("global"));
+            f.kv("Confidence", format!("{}{confidence:.4}{} (threshold {:.2} · {} messages)", if confidence >= cfg.confidence_threshold { f.green } else { f.peach }, f.reset, cfg.confidence_threshold, store.count()?));
+            println!();
             for (idx, h) in hits.iter().enumerate() {
                 let lex = if h.lexical_match { "+fts" } else { "" };
-                println!("  {}. [sim={:.4} hyb={:.4}{lex} dist={:.4}] [{} / {}] {} -> {} ({})", idx + 1, h.similarity, h.hybrid_score, h.cosine_distance, h.example.project, h.example.chat_id, h.example.verdict, h.example.prompt, h.example.reasoning);
+                println!("  {}{:>2}.{} {}[sim={:.3} hyb={:.3}{lex}]{} {}{}/{} {} {}{}{} → {}",
+                    f.accent, idx + 1, f.reset, f.dim, h.similarity, h.hybrid_score, f.reset,
+                    f.blue, h.example.project, h.example.chat_id, f.reset, f.bold, h.example.verdict, f.reset, h.example.prompt);
             }
+            println!();
         }
     }
     Ok(())
@@ -382,11 +422,18 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
 }
 
 pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result<()> {
-    let Some(client) = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)) else { println!("No enabled provider credentials configured; skipping live smoke call."); return Ok(()); };
-    for (role, model) in [("Companion/Specifier", cfg.companion_model.as_str()), ("Executor", cfg.executor_model.as_str())] {
-        let sid = format!("mochi:cli:smoke:smoke:{}", role.to_ascii_lowercase().replace('/', "_"));
+    let f = CliFmt::auto();
+    let Some(client) = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)) else {
+        f.warn("No enabled provider credentials configured; run `mochi setup` or `mochi auth login`.");
+        return Ok(());
+    };
+    f.heading("Provider Smoke Test");
+    for (role, model) in [("Companion", cfg.companion_model.as_str()), ("Executor", cfg.executor_model.as_str())] {
+        let sid = format!("mochi:cli:smoke:smoke:{}", role.to_ascii_lowercase());
         let resp = client.respond(ResponseRequest::new(model, &[ResponseItem::user("Reply with OK")]).with_max_output_tokens(128).with_session_id(&sid)).await?;
-        println!("[{role}] model={} tok={}/{} cached={} cost=${:.5} reply={}", resp.model, resp.input_tokens, resp.output_tokens, resp.cached_tokens, resp.cost_usd, resp.output_text().trim());
+        f.ok(format!("{}{role:<10}{} {}{:<36}{} {}tok={}/{} cached={} ${:.5}{}  →  {}",
+            f.bold, f.reset, f.blue, resp.model, f.reset, f.dim, resp.input_tokens, resp.output_tokens, resp.cached_tokens, resp.cost_usd, f.reset, resp.output_text().trim()));
     }
+    println!();
     Ok(())
 }

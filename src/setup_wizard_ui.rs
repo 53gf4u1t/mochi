@@ -88,13 +88,13 @@ impl WizardPanel {
         for r in &option_rows { options_box = options_box.child(&r.row); }
 
         let key_input = Input::new(app).placeholder("Paste or type API key…").bind("ctrl+v", EditorAction::Paste);
-        let key_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.base).padding_x(2).padding_y(1).visible(false).child(&key_input);
+        let key_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.mantle).padding_x(2).padding_y(1).visible(false).child(&key_input);
 
         let role_tabs = TabSelect::new(app).options(["Companion", "Specifier", "Executor", "Decider", "Research"])
             .tab_width(14).show_description(false).show_underline(true).height(2).visible(false)
             .colors(t.subtext0, t.mantle).focused_colors(t.text, t.mantle).selected_colors(t.accent, t.mantle);
         let model_search_input = Input::new(app).placeholder("Type to filter models (e.g. free, nemotron, claude)…").bind("ctrl+v", EditorAction::Paste);
-        let search_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.base).padding_x(2).height(1).visible(false).child(&model_search_input);
+        let search_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1).bg(t.mantle).padding_x(2).height(1).visible(false).child(&model_search_input);
         let models_list = Select::new(app).show_description(false).show_scroll_indicator(true)
             .colors(t.subtext1, t.mantle).selected_colors(t.text, t.surface0).height(9).visible(false);
 
@@ -353,6 +353,10 @@ impl WizardPanel {
             WizardStep::Summary => &[("enter", "launch"), ("←", "prev"), ("esc", "close")],
         };
         self.footer.set_text(t.keycap_spans(pairs));
+    }
+
+    pub fn option_row_views(&self) -> Vec<View> {
+        self.option_rows.iter().map(|r| r.row.clone()).collect()
     }
 
     pub fn focus_active(&self, w: &SetupWizardState) {

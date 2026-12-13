@@ -23,8 +23,10 @@ use std::path::PathBuf;
 #[command(
     name = "mochi",
     version,
-    before_help = mochi::banner::CLI_HELP_BANNER,
-    about = "Done right, not just done. Invoke `mochi` for TUI or drive any workflow statefully via CLI."
+    styles = mochi::banner::clap_styles(),
+    before_help = mochi::banner::cli_help_banner(),
+    after_help = mochi::banner::cli_after_help(),
+    help_template = "\n{before-help}\n{usage-heading} {usage}\n\n{all-args}\n{after-help}\n"
 )]
 struct Cli {
     #[arg(long, default_value = ".")]
@@ -141,7 +143,15 @@ fn block_on_lean<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<
         .block_on(fut)
 }
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(e) = run_main() {
+        let f = mochi::banner::CliFmt::stderr();
+        f.err(format!("{e:#}"));
+        std::process::exit(1);
+    }
+}
+
+fn run_main() -> Result<()> {
     let cli = Cli::parse();
     let cfg_path = UserSettings::config_file_path();
     let settings = UserSettings::load_from(&cfg_path)?;

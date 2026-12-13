@@ -55,7 +55,8 @@ pub fn run_theme_cmd(action: Option<ThemeCommands>) -> Result<()> {
             f.heading(&format!("Theme · {}", p.name));
             f.kv("File", path.display());
             f.kv("Surfaces", format!("base {} · mantle {} · surface0 {} · text {}", p.base, p.mantle, p.surface0, p.text));
-            f.kv("Accents", format!("accent {} · green {} · blue {} · peach {} · red {}", p.accent, p.green, p.blue, p.peach, p.red));
+            f.kv("Accents", format!("{}● accent{} {}  {}● green{} {}  {}● blue{} {}  {}● peach{} {}  {}● red{} {}",
+                f.accent, f.reset, p.accent, f.green, f.reset, p.green, f.blue, f.reset, p.blue, f.peach, f.reset, p.peach, f.red, f.reset, p.red));
             println!();
         }
     }
@@ -144,7 +145,11 @@ pub fn run_status_cmd(cfg: &MochiConfig, json_out: bool) -> Result<()> {
     f.kv("Clone Data", format!("{} examples ({} <think>)", bd.total, bd.with_causal_think));
     if !ledger.requirements.is_empty() {
         println!();
-        for r in &ledger.requirements { println!("  {:<10} {:<18} @{:<14} {}/10  {}", r.status.badge(), r.probe_name.as_deref().unwrap_or("-"), r.id, r.stake, r.summary); }
+        for r in &ledger.requirements {
+            println!("  {} {}{:<18}{} {}@{:<14}{} {}{}/10{}  {}",
+                f.badge(r.status.badge()), f.bold, r.probe_name.as_deref().unwrap_or("-"), f.reset,
+                f.blue, r.id, f.reset, f.dim, r.stake, f.reset, r.summary);
+        }
     }
     if let Some(q) = &pending.pending_question { print_question(q); }
     if let Some(e) = &pending.pending_escalation { f.warn(format!("Pending {} escalation ({}/{}): {}", e.kind, e.probe_name, e.request_id, e.question)); f.kv("Resolve", "mochi resolve \"<verdict>\" --note \"<why>\""); }
@@ -163,7 +168,11 @@ pub fn run_probes_cmd(cfg: &MochiConfig, json_out: bool) -> Result<()> {
     f.heading(&format!("Probes ({} compiled)", files.len()));
     f.kv("Directory", cfg.probes_dir().display());
     if !ledger.requirements.is_empty() { println!(); }
-    for r in &ledger.requirements { println!("  {:<18} @{:<14} {}/10  {:<10} {}", r.probe_name.as_deref().unwrap_or("-"), r.id, r.stake, r.status.badge(), r.summary); }
+    for r in &ledger.requirements {
+        println!("  {} {}{:<18}{} {}@{:<14}{} {}{}/10{}  {}",
+            f.badge(r.status.badge()), f.bold, r.probe_name.as_deref().unwrap_or("-"), f.reset,
+            f.blue, r.id, f.reset, f.dim, r.stake, f.reset, r.summary);
+    }
     println!();
     Ok(())
 }
@@ -198,18 +207,24 @@ fn parse_user_answer(pending: &ClarifyingQuestion, raw: &str, note: Option<Strin
 
 fn print_turn_report(rep: &StatefulTurnReport, json_out: bool) -> Result<()> {
     if json_out { println!("{}", serde_json::to_string_pretty(rep)?); return Ok(()); }
-    if let Some(a) = &rep.acknowledgement { println!("Companion: {a}"); }
-    if let Some(s) = &rep.spec_summary { println!("{s}"); }
-    if let Some(e) = &rep.escalation { println!("\n[ESCALATION {}/{}] {}\n  Resolve: mochi resolve \"<verdict>\" --note \"<why>\"", e.probe_name, e.request_id, e.question); }
+    let f = CliFmt::auto();
+    if let Some(a) = &rep.acknowledgement { println!("\n  {}{}Mochi{}  {}{a}{}", f.accent, f.bold, f.reset, f.text, f.reset); }
+    if let Some(s) = &rep.spec_summary { f.info(s); }
+    if let Some(e) = &rep.escalation {
+        f.warn(format!("Escalation ({}/{})  {}", e.probe_name, e.request_id, e.question));
+        f.kv("Resolve", format!("{}mochi resolve \"<verdict>\" --note \"<why>\"{}", f.blue, f.reset));
+    }
     if let Some(q) = &rep.question { print_question(q); }
     Ok(())
 }
 
 fn print_question(q: &ClarifyingQuestion) {
-    println!("\nMochi: {}", q.question);
-    if let Some(pred) = &q.clone_prediction { println!("  (Clone guess, unconfirmed: {})", pred.lines().next().unwrap_or("")); }
-    for (i, o) in q.options.iter().enumerate() { println!("  [{}] {o}", i + 1); }
-    println!("  Note prompt: {}\n  Reply: mochi answer \"<number_or_custom>\" --note \"<your reasoning>\" [--wait]", q.note_prompt);
+    let f = CliFmt::auto();
+    println!("\n  {}{}Question{}  {}{}{}", f.accent, f.bold, f.reset, f.text, q.question, f.reset);
+    if let Some(pred) = &q.clone_prediction { println!("  {}Clone leans toward: {}{}", f.dim, pred.lines().next().unwrap_or(""), f.reset); }
+    for (i, o) in q.options.iter().enumerate() { println!("    {}{}.{} {}{o}{}", f.blue, i + 1, f.reset, f.text, f.reset); }
+    println!("\n  {}Note prompt:{} {}", f.dim, f.reset, q.note_prompt);
+    println!("  {}Reply:{} {}mochi answer \"<number_or_custom>\" --note \"<why>\" [--wait]{}\n", f.dim, f.reset, f.green, f.reset);
 }
 
 async fn run_specifier_turn_and_executors(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, turn_msg: &str) -> Result<(String, Option<SavedEscalation>)> {
