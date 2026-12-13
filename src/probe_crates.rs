@@ -229,12 +229,18 @@ pub fn compile_probe_with_deps_in(rs_path: &Path, cache_bin_dir: &Path, pool_dir
     write_manifest(&work_dir.join("Cargo.toml"), &validated)?;
     fs::write(work_dir.join("src/main.rs"), &bytes)?;
 
-    let out = StdCommand::new("cargo")
-        .args(["build", "--quiet", "--manifest-path"])
+    let mut cmd = StdCommand::new("cargo");
+    cmd.args(["build", "--quiet", "--manifest-path"])
         .arg(work_dir.join("Cargo.toml"))
         .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-C debuginfo=0")
+        .arg(&target_dir);
+    if let Some(linker) = crate::rust_probe::fallback_c_linker() {
+        cmd.env("CC", linker)
+            .env("RUSTFLAGS", format!("-C debuginfo=0 -C linker={linker}"));
+    } else {
+        cmd.env("RUSTFLAGS", "-C debuginfo=0");
+    }
+    let out = cmd
         .output()
         .with_context(|| format!("spawn cargo for probe {}", rs_path.display()))?;
     if !out.status.success() {

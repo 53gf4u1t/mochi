@@ -18,6 +18,32 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 const MAX_PROBE_IO_BYTES: usize = 256 * 1024;
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Returns a fallback C linker (`gcc` or `clang`) on Unix when `cc` is absent from `PATH`.
+pub(crate) fn fallback_c_linker() -> Option<&'static str> {
+    #[cfg(unix)]
+    {
+        let has = |bin: &str| {
+            std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+                .unwrap_or(false)
+        };
+        if has("cc") {
+            return None;
+        }
+        if has("gcc") {
+            return Some("gcc");
+        }
+        if has("clang") {
+            return Some("clang");
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 pub fn compile_rust_probe(rs_path: &Path, cache_bin_dir: &Path) -> Result<(PathBuf, String)> {
     let bytes = fs::read(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
     let deps = parse_probe_deps(&String::from_utf8_lossy(&bytes))?;
@@ -36,8 +62,12 @@ pub fn compile_rust_probe(rs_path: &Path, cache_bin_dir: &Path) -> Result<(PathB
     let tmp = NamedTempFile::new_in(cache_bin_dir)
         .with_context(|| format!("create temp output in {}", cache_bin_dir.display()))?;
     let tmp_path = tmp.path().to_path_buf();
-    let out = StdCommand::new("rustc")
-        .args(["--edition", "2024", "-C", "opt-level=0", "-C", "debuginfo=0"])
+    let mut cmd = StdCommand::new("rustc");
+    cmd.args(["--edition", "2024", "-C", "opt-level=0", "-C", "debuginfo=0"]);
+    if let Some(linker) = fallback_c_linker() {
+        cmd.args(["-C", &format!("linker={linker}")]);
+    }
+    let out = cmd
         .arg(rs_path)
         .arg("-o")
         .arg(&tmp_path)

@@ -81,10 +81,24 @@ class MochiHarborAdapter(BaseInstalledAgent):
     async def install(self, environment: BaseEnvironment) -> None:
         local_bin = os.environ.get("MOCHI_BIN_PATH")
         if local_bin and Path(local_bin).is_file():
-            # Fast path (<0.3s): upload cached Linux release binary + ensure minimal rustc for Probes.
+            # Fast path (<0.3s): upload cached Linux release binary + ensure minimal rustc + C linker for Probes.
             await self.ensure_system_dependencies(environment, ("curl", "git"))
             await environment.upload_file(Path(local_bin), "/usr/local/bin/mochi")
-            await self.exec_as_root(environment, command="chmod +x /usr/local/bin/mochi")
+            await self.exec_as_root(
+                environment,
+                command=(
+                    "set -euo pipefail; "
+                    "chmod +x /usr/local/bin/mochi; "
+                    "if ! command -v cc >/dev/null 2>&1; then "
+                    "  if command -v gcc >/dev/null 2>&1; then ln -sf \"$(command -v gcc)\" /usr/local/bin/cc; "
+                    "  elif command -v clang >/dev/null 2>&1; then ln -sf \"$(command -v clang)\" /usr/local/bin/cc; "
+                    "  elif command -v apt-get >/dev/null 2>&1; then "
+                    "    DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
+                    "    apt-get install -y -qq --no-install-recommends gcc libc6-dev; "
+                    "  fi; "
+                    "fi"
+                ),
+            )
             await self.exec_as_agent(
                 environment,
                 command=(
@@ -93,7 +107,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
                     "if ! command -v rustc >/dev/null 2>&1; then "
                     "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; "
                     "fi; "
-                    "mochi --version && rustc --version"
+                    "mochi --version && rustc --version && cc --version"
                 ),
             )
             return
