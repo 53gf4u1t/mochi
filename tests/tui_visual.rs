@@ -869,6 +869,77 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     q_other.chat_focus = mochi::tui_state::ChatFocus::QuestionOptions;
     u132.sync(&q_other);
     save_cap("48_chat_question_other_132x38", &a132.render())?;
+
+    // 3-Pane Chat Workspace Captures: Wide 160x42 (Left Tree + Chat + Right Progress), Zoomed Specifier, Medium 120x36
+    let ws_tmp = tempdir()?;
+    let store_w = mochi::session::SessionStore::new(ws_tmp.path().join("data"));
+    let p_a = store_w.ensure_project(&ws_tmp.path().join("mochi"))?;
+    let p_b = store_w.ensure_project(&ws_tmp.path().join("habit-tracker"))?;
+    let c_a1 = store_w.create_conversation(&p_a.id, Some("TUI Polish"))?;
+    let _c_a2 = store_w.create_conversation(&p_a.id, Some("Auth Refactor"))?;
+    let _c_b1 = store_w.create_conversation(&p_b.id, Some("Daily Grid"))?;
+    let sub_a1 = store_w.conversation_dir(&p_a.id, &c_a1.id).join("subconversations");
+    fs::create_dir_all(sub_a1.join("executors"))?;
+    fs::write(
+        sub_a1.join("specifier.jsonl"),
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&ResponseItem::user("Add responsive 3-pane Chat workspace and live Probes progress rail."))?,
+            serde_json::to_string(&ResponseItem::function_call("c1", "bash", r#"{"command":"grep -rn ChatFocus src/"}"#))?,
+            serde_json::to_string(&ResponseItem::function_call_output("c1", "BASH exit=0 (42ms)\nOUT: src/tui_state.rs:48"))?,
+            serde_json::to_string(&ResponseItem::assistant("Mapped 4 Probes from workspace layout. Authoring v1 specifications now."))?,
+        ),
+    )?;
+    fs::write(sub_a1.join("executors/default.jsonl"), "")?;
+    fs::write(sub_a1.join("specifier_theme_tokens.jsonl"), "")?;
+    fs::write(sub_a1.join("exploiter_theme_tokens.jsonl"), "")?;
+
+    let mut w_st = st.clone();
+    w_st.wizard.active = false;
+    w_st.view = ActiveView::Chat;
+    w_st.pending_question = None;
+    w_st.pending_escalation = None;
+    w_st.pending_permission = None;
+    w_st.data_dir = store_w.data_dir.clone();
+    w_st.project_id = Some(p_a.id.clone());
+    w_st.conv_id = Some(c_a1.id.clone());
+    w_st.project_label = "mochi".into();
+    w_st.conv_label = "TUI Polish".into();
+    w_st.left_rail_open = true;
+    w_st.right_rail_open = true;
+    w_st.refresh_workspace_tree();
+    w_st.ledger.requirements = vec![
+        mochi::ledger::Requirement { id: "theme_tokens".into(), summary: "Catppuccin token sync".into(), rationale: "Consistent palette".into(), context: "TUI".into(), stake: 7, status: mochi::ledger::RequirementStatus::Pass, probe_name: Some("theme_tokens".into()) },
+        mochi::ledger::Requirement { id: "rail_collapse".into(), summary: "Responsive breakpoints".into(), rationale: "Never cramped".into(), context: "TUI".into(), stake: 8, status: mochi::ledger::RequirementStatus::Pass, probe_name: Some("rail_collapse".into()) },
+        mochi::ledger::Requirement { id: "tree_zoom".into(), summary: "Thread zoom & steer".into(), rationale: "Direct agent control".into(), context: "TUI".into(), stake: 9, status: mochi::ledger::RequirementStatus::Pending, probe_name: Some("tree_zoom".into()) },
+        mochi::ledger::Requirement { id: "direct_steer".into(), summary: "Exploiter hardening v2".into(), rationale: "Adversarial safety".into(), context: "TUI".into(), stake: 8, status: mochi::ledger::RequirementStatus::Pending, probe_name: Some("direct_steer".into()) },
+    ];
+    w_st.probe_stages.insert("direct_steer".into(), "HARDENING".into());
+    w_st.pipeline_phase = mochi::tui_state::PipelinePhase::ExecutingWorktrees {
+        total: 4,
+        completed: 2,
+        active_detail: "Turn 4 · tree_zoom".into(),
+    };
+    w_st.last_term_w = 160;
+    let a160w = TestApp::with_options(160, 42, AppOptions::default().with_theme(w_st.theme.to_opentui_theme()));
+    let u160w = MochiUi::build(&a160w, &w_st.theme);
+    u160w.sync(&w_st);
+    save_cap("50_chat_wide_3pane_160x42", &a160w.render())?;
+
+    w_st.zoom_thread(mochi::tui_workspace_tree::ThreadTarget::Specifier);
+    w_st.zoomed_entries.push(mochi::tui_workspace_tree::ThreadDisplayEntry::User {
+        text: "Make sure narrow terminals (<104 cols) auto-hide both rails cleanly.".into(),
+    });
+    w_st.zoomed_epoch = w_st.zoomed_epoch.wrapping_add(1);
+    u160w.sync(&w_st);
+    save_cap("51_chat_zoomed_specifier_160x42", &a160w.render())?;
+
+    w_st.exit_thread_zoom();
+    w_st.last_term_w = 120;
+    let a120 = TestApp::with_options(120, 36, AppOptions::default().with_theme(w_st.theme.to_opentui_theme()));
+    let u120 = MochiUi::build(&a120, &w_st.theme);
+    u120.sync(&w_st);
+    save_cap("52_chat_medium_2pane_120x36", &a120.render())?;
     Ok(())
 }
 
@@ -1032,5 +1103,107 @@ fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_
     let rendered = app.render().text();
     assert!(rendered.contains("Extensions") && rendered.contains("00-demo-skill") && rendered.contains("SKILL"));
     assert!(rendered.contains("Playful Catppuccin extension check."));
+    Ok(())
+}
+
+#[test]
+fn chat_workspace_3pane_tree_zoom_direct_steer_and_responsive_rails() -> Result<()> {
+    use mochi::llm::ResponseItem;
+    use mochi::tui_state::{ActiveView, ChatFocus, UiCommand};
+    use mochi::tui_workspace_tree::{ThreadTarget, WorkerRole};
+
+    let tmp = tempdir()?;
+    let data_dir = tmp.path().join("data");
+    let store = mochi::session::SessionStore::new(data_dir.clone());
+    let p1 = store.ensure_project(&tmp.path().join("mochi"))?;
+    let p2 = store.ensure_project(&tmp.path().join("other-app"))?;
+    let c1 = store.create_conversation(&p1.id, Some("Workspace Build"))?;
+    let _c2 = store.create_conversation(&p2.id, Some("Side Project"))?;
+
+    let sub = store.conversation_dir(&p1.id, &c1.id).join("subconversations");
+    fs::create_dir_all(sub.join("executors"))?;
+    fs::write(
+        sub.join("specifier.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&ResponseItem::user("Build a tree"))?,
+            serde_json::to_string(&ResponseItem::function_call("tc1", "bash", r#"{"command":"ls src"}"#))?,
+            serde_json::to_string(&ResponseItem::function_call_output("tc1", "BASH exit=0 (10ms)\nOUT: ok"))?,
+        ),
+    )?;
+    fs::write(sub.join("executors/default.jsonl"), "")?;
+    fs::write(sub.join("specifier_core.jsonl"), "")?;
+
+    let mut cfg = MochiConfig::for_workspace(tmp.path().join("mochi"));
+    cfg.project_id = Some(p1.id.clone());
+    cfg.project_name = p1.name.clone();
+    cfg.conversation_id = Some(c1.id.clone());
+    cfg.conversation_title = c1.title.clone();
+    cfg.conversation_dir = store.conversation_dir(&p1.id, &c1.id);
+    let settings = UserSettings { openrouter_api_key: Some("sk-or-test".into()), ..Default::default() };
+    let cfg_path = tmp.path().join("config.json");
+    settings.save_to(&cfg_path)?;
+
+    let mut st = AppState::from_config_with_data_dir(&cfg, &settings, cfg_path.clone(), data_dir);
+    st.wizard.active = false;
+
+    // 1. Empty Home Screen hides Right Progress rail, keeps Left Tree on wide screens
+    assert!(st.is_home_screen());
+    assert!(st.should_show_left_rail(160));
+    assert!(!st.should_show_right_rail(160), "empty home screen must keep right rail hidden");
+
+    // 2. Once chat + Probes exist: wide=3-pane, medium=2-pane (right only), compact=1-pane
+    st.chat_history.push("User: Build the layout".into());
+    st.ledger.requirements.push(mochi::ledger::Requirement {
+        id: "core".into(),
+        summary: "Core layout check".into(),
+        rationale: "Visual quality".into(),
+        context: "Chat".into(),
+        stake: 8,
+        status: mochi::ledger::RequirementStatus::Pass,
+        probe_name: Some("core".into()),
+    });
+    assert!(st.should_show_left_rail(160) && st.should_show_right_rail(160));
+    assert!(!st.should_show_left_rail(120) && st.should_show_right_rail(120));
+    assert!(!st.should_show_left_rail(80) && !st.should_show_right_rail(80));
+
+    // 3. Ctrl+B / Ctrl+L toggle + persist to config.json
+    st.last_term_w = 160;
+    st.handle_key(KeyCode::Char('b'), Modifiers::CTRL);
+    assert!(!st.left_rail_open && !st.should_show_left_rail(160));
+    assert!(!UserSettings::load_from(&cfg_path)?.chat_left_rail);
+    st.handle_key(KeyCode::Char('b'), Modifiers::CTRL);
+    assert!(st.left_rail_open);
+
+    // 4. Tab cycles focus cleanly: Composer -> WorkspaceTree -> ProgressRail -> Composer
+    assert_eq!(st.chat_focus, ChatFocus::Composer);
+    st.handle_key(KeyCode::Tab, Modifiers::NONE);
+    assert_eq!(st.chat_focus, ChatFocus::WorkspaceTree);
+    st.handle_key(KeyCode::Tab, Modifiers::NONE);
+    assert_eq!(st.chat_focus, ChatFocus::ProgressRail);
+    // Enter in ProgressRail jumps straight to Probes view with that Probe selected
+    st.handle_key(KeyCode::Enter, Modifiers::NONE);
+    assert_eq!(st.view, ActiveView::Probes);
+    assert_eq!(st.probe_cursor, 0);
+    st.switch_view(ActiveView::Chat);
+
+    // 5. Zoom into Specifier thread renders stream-capped tool chip + accepts direct steering + Esc exits
+    st.zoom_thread(ThreadTarget::Specifier);
+    assert!(st.is_zoomed_thread());
+    assert!(st.zoomed_entries.iter().any(|e| matches!(e, mochi::tui_workspace_tree::ThreadDisplayEntry::ToolChip { tool, ok: true, .. } if tool == "bash")));
+    st.input = "Focus on responsive breakpoints".into();
+    let cmd = st.submit_chat_input().expect("direct steer command");
+    assert!(matches!(cmd, UiCommand::SendThreadMessage { target: ThreadTarget::Specifier, text } if text == "Focus on responsive breakpoints"));
+
+    // 6. Adversarial: read-only finalized ProbeWorker refuses direct steering (fail closed!)
+    st.zoom_thread(ThreadTarget::ProbeWorker { role: WorkerRole::Specifier, probe_name: "core".into() });
+    st.input = "try steering dead worker".into();
+    assert!(st.submit_chat_input().is_none(), "completed ProbeWorker must fail closed as read-only");
+    assert!(st.drain_toasts().iter().any(|t| t.message.contains("Read-only")));
+
+    // Esc returns cleanly to Companion
+    st.handle_key(KeyCode::Escape, Modifiers::NONE);
+    assert!(!st.is_zoomed_thread());
+    assert_eq!(st.active_thread, ThreadTarget::Companion);
     Ok(())
 }

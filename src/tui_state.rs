@@ -19,6 +19,9 @@ pub use crate::tui_modals::{
 };
 pub use crate::tui_sessions::SessionsModalState;
 use crate::tui_toast::ToastItem;
+pub use crate::tui_workspace_tree::{
+    ThreadDisplayEntry, ThreadTarget, TreeActivate, WorkspaceTreeState, load_thread_preview,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, atomic::AtomicBool};
@@ -47,6 +50,8 @@ impl ActiveView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatFocus {
     Composer,
+    WorkspaceTree,
+    ProgressRail,
     QuestionOptions,
     QuestionCustom,
     QuestionNote,
@@ -348,12 +353,20 @@ pub enum UiUpdate {
     OAuthDone(std::result::Result<OauthTokens, String>),
     CloneTuneUpdate(TrainerTelemetry),
     ExecFinished(String),
+    ThreadMessageDone {
+        target: ThreadTarget,
+        reply: String,
+    },
     WorkerError(String),
 }
 
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     SendUserMessage {
+        text: String,
+    },
+    SendThreadMessage {
+        target: ThreadTarget,
         text: String,
     },
     AnswerPendingQuestion {
@@ -450,6 +463,14 @@ pub struct AppState {
     pub palette_query: String,
     pub palette_cursor: usize,
     pub sessions: SessionsModalState,
+    pub workspace_tree: WorkspaceTreeState,
+    pub active_thread: ThreadTarget,
+    pub zoomed_entries: Vec<ThreadDisplayEntry>,
+    pub zoomed_epoch: u64,
+    pub progress_cursor: usize,
+    pub left_rail_open: bool,
+    pub right_rail_open: bool,
+    pub last_term_w: u16,
     pub settings_section: usize,
     pub settings_focus: SettingsFocus,
     pub general_cursor: usize,
@@ -499,6 +520,12 @@ impl AppState {
             .iter()
             .position(|(p, _)| p.name.eq_ignore_ascii_case(&theme_palette.name))
             .unwrap_or(0);
+        let mut workspace_tree = WorkspaceTreeState::default();
+        workspace_tree.refresh(
+            &data_dir,
+            config.project_id.as_deref(),
+            config.conversation_id.as_deref(),
+        );
         Self {
             view: ActiveView::Chat,
             chat_focus: initial_chat_focus,
@@ -576,6 +603,14 @@ impl AppState {
             palette_query: String::new(),
             palette_cursor: 0,
             sessions: SessionsModalState::default(),
+            workspace_tree,
+            active_thread: ThreadTarget::Companion,
+            zoomed_entries: Vec::new(),
+            zoomed_epoch: 0,
+            progress_cursor: 0,
+            left_rail_open: settings.chat_left_rail,
+            right_rail_open: settings.chat_right_rail,
+            last_term_w: 132,
             settings_section: 0,
             settings_focus: SettingsFocus::Sidebar,
             general_cursor: 0,
@@ -681,8 +716,79 @@ impl AppState {
             && !self.has_inline_urgent_dock()
     }
 
+    pub fn is_zoomed_thread(&self) -> bool {
+        self.active_thread != ThreadTarget::Companion
+    }
+
+    pub fn should_show_left_rail(&self, tw: u16) -> bool {
+        self.left_rail_open && tw >= 140
+    }
+
+    pub fn should_show_right_rail(&self, tw: u16) -> bool {
+        self.right_rail_open
+            && tw >= 104
+            && (!self.is_home_screen() || !self.ledger.requirements.is_empty())
+    }
+
+    pub fn refresh_workspace_tree(&mut self) {
+        self.workspace_tree.refresh(
+            &self.data_dir,
+            self.project_id.as_deref(),
+            self.conv_id.as_deref(),
+        );
+    }
+
+    pub fn zoom_thread(&mut self, target: ThreadTarget) {
+        self.active_thread = target.clone();
+        self.zoomed_epoch = self.zoomed_epoch.wrapping_add(1);
+        if target == ThreadTarget::Companion {
+            self.zoomed_entries.clear();
+            self.chat_focus = ChatFocus::Composer;
+            return;
+        }
+        let store = crate::session::SessionStore::new(self.data_dir.clone());
+        self.zoomed_entries = if let (Some(pid), Some(cid)) = (&self.project_id, &self.conv_id) {
+            let path = target.transcript_path(&store, pid, cid);
+            load_thread_preview(&path, &target.label())
+        } else {
+            Vec::new()
+        };
+        self.chat_focus = ChatFocus::Composer;
+    }
+
+    pub fn exit_thread_zoom(&mut self) {
+        if self.is_zoomed_thread() {
+            self.active_thread = ThreadTarget::Companion;
+            self.zoomed_entries.clear();
+            self.zoomed_epoch = self.zoomed_epoch.wrapping_add(1);
+            self.chat_focus = ChatFocus::Composer;
+        }
+    }
+
+    pub fn cycle_chat_pane_focus(&mut self, backward: bool) {
+        let mut order = vec![ChatFocus::Composer];
+        if self.should_show_left_rail(self.last_term_w) {
+            order.push(ChatFocus::WorkspaceTree);
+        }
+        if self.should_show_right_rail(self.last_term_w) {
+            order.push(ChatFocus::ProgressRail);
+        }
+        if order.len() <= 1 {
+            self.chat_focus = ChatFocus::Composer;
+            return;
+        }
+        let cur = order.iter().position(|f| *f == self.chat_focus).unwrap_or(0);
+        let next = if backward {
+            (cur + order.len() - 1) % order.len()
+        } else {
+            (cur + 1) % order.len()
+        };
+        self.chat_focus = order[next];
+    }
+
     pub fn is_home_screen(&self) -> bool {
-        self.chat_history.is_empty()
+        !self.is_zoomed_thread()
+            && self.chat_history.is_empty()
             && self.streaming_reply.is_empty()
             && self.pending_question.is_none()
             && !self.has_inline_urgent_dock()
@@ -795,6 +901,7 @@ impl AppState {
                 self.status_whisper =
                     format!("{} Probe(s) compiled · parallel worktrees active", ps.len());
                 self.probes = ps;
+                self.refresh_workspace_tree();
             }
             UiUpdate::ExecEvent(ev) => self.push_executor_event(&ev),
             UiUpdate::EscalationNeeded(esc) => {
@@ -900,6 +1007,10 @@ impl AppState {
                 self.question_minimized = false;
                 self.pending_provider_error = None;
                 self.active_error = None;
+                self.active_thread = ThreadTarget::Companion;
+                self.zoomed_entries.clear();
+                self.zoomed_epoch = self.zoomed_epoch.wrapping_add(1);
+                self.refresh_workspace_tree();
                 self.sync_phase_clock();
             }
             UiUpdate::SetupProgress(msg) => self.wizard.push_log(msg),
@@ -937,9 +1048,30 @@ impl AppState {
                 self.status_whisper = msg.clone();
                 self.push_feed_line(msg.clone());
                 self.chat_history.push(format!("Milestone: ✓ {msg}"));
+                self.refresh_workspace_tree();
+                if self.is_zoomed_thread() {
+                    let tgt = self.active_thread.clone();
+                    self.zoom_thread(tgt);
+                }
                 if self.view != ActiveView::Chat {
                     self.push_toast(ToastItem::success(msg));
                 }
+                self.sync_phase_clock();
+            }
+            UiUpdate::ThreadMessageDone { target, reply } => {
+                self.busy = false;
+                if self.active_thread == target {
+                    if !reply.trim().is_empty() {
+                        self.zoomed_entries.push(ThreadDisplayEntry::Assistant {
+                            role_label: target.label(),
+                            text: reply,
+                        });
+                        self.zoomed_epoch = self.zoomed_epoch.wrapping_add(1);
+                    } else {
+                        self.zoom_thread(target);
+                    }
+                }
+                self.refresh_workspace_tree();
                 self.sync_phase_clock();
             }
             UiUpdate::WorkerError(err) => {

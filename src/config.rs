@@ -194,6 +194,8 @@ pub struct UserSettings {
     #[serde(default)] pub context_limit_override: Option<usize>,
     #[serde(default = "d_turns")] pub max_specifier_turns: usize, #[serde(default = "d_turns")] pub max_executor_turns: usize, #[serde(default = "d_harden")] pub max_hardening_rounds: usize,
     #[serde(default)] pub clone_tune: crate::clone_trainer::CloneTuneConfig,
+    #[serde(default = "d_true")] pub chat_left_rail: bool,
+    #[serde(default = "d_true")] pub chat_right_rail: bool,
 }
 
 impl fmt::Debug for UserSettings {
@@ -226,6 +228,7 @@ impl Default for UserSettings {
             clone_url: d_clone_url(), embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
             context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
             max_specifier_turns: d_turns(), max_executor_turns: d_turns(), max_hardening_rounds: d_harden(), clone_tune: Default::default(),
+            chat_left_rail: true, chat_right_rail: true,
         }
     }
 }

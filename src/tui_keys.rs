@@ -12,7 +12,7 @@ use crate::{
     tui_sessions::handle_sessions_key,
     tui_state::{
         ActiveView, AppState, ChatFocus, ChatUiAction, CompanionPhase, PipelinePhase,
-        RetryableAction, SettingsFocus, UiCommand,
+        RetryableAction, SettingsFocus, ThreadDisplayEntry, TreeActivate, UiCommand,
     },
     tui_toast::ToastItem,
 };
@@ -86,6 +86,24 @@ impl AppState {
                 self.help_open = !self.help_open;
                 return None;
             }
+            if ctrl && code == KeyCode::Char('b') && self.view == ActiveView::Chat {
+                self.left_rail_open = !self.left_rail_open;
+                self.settings.chat_left_rail = self.left_rail_open;
+                let _ = self.settings.save_to(&self.config_path);
+                if !self.left_rail_open && self.chat_focus == ChatFocus::WorkspaceTree {
+                    self.chat_focus = ChatFocus::Composer;
+                }
+                return None;
+            }
+            if ctrl && code == KeyCode::Char('l') && self.view == ActiveView::Chat {
+                self.right_rail_open = !self.right_rail_open;
+                self.settings.chat_right_rail = self.right_rail_open;
+                let _ = self.settings.save_to(&self.config_path);
+                if !self.right_rail_open && self.chat_focus == ChatFocus::ProgressRail {
+                    self.chat_focus = ChatFocus::Composer;
+                }
+                return None;
+            }
             if ctrl && code == KeyCode::Char('t') {
                 self.close_non_wizard_modals();
                 let next = match self.view {
@@ -147,6 +165,8 @@ impl AppState {
                 ChatFocus::QuestionCustom => self.handle_question_custom_key(code),
                 ChatFocus::QuestionNote => self.handle_question_note_key(code),
                 ChatFocus::Composer => self.handle_composer_key(code),
+                ChatFocus::WorkspaceTree => self.handle_workspace_tree_key(code),
+                ChatFocus::ProgressRail => self.handle_progress_rail_key(code),
                 ChatFocus::EscalationVerdict | ChatFocus::EscalationNote => self.handle_escalation_key(code),
                 ChatFocus::Permission => self.handle_permission_key(code),
                 ChatFocus::ProviderError => self.handle_provider_error_key(code),
@@ -645,6 +665,9 @@ impl AppState {
                     self.slash_dismissed = false;
                     self.slash_cursor = 0;
                     None
+                } else if self.is_zoomed_thread() {
+                    self.exit_thread_zoom();
+                    None
                 } else if self.is_busy() {
                     Some(self.cancel_active_work())
                 } else {
@@ -653,7 +676,15 @@ impl AppState {
             }
             KeyCode::Up if self.input.is_empty() && self.pending_question.is_some() => { self.expand_question(); None }
             KeyCode::Tab => {
-                if self.pending_question.is_some() && self.question_minimized { self.expand_question(); }
+                if self.pending_question.is_some() && self.question_minimized {
+                    self.expand_question();
+                } else {
+                    self.cycle_chat_pane_focus(false);
+                }
+                None
+            }
+            KeyCode::BackTab => {
+                self.cycle_chat_pane_focus(true);
                 None
             }
             KeyCode::Enter => self.submit_chat_input(),
@@ -921,6 +952,119 @@ impl AppState {
         }
     }
 
+    pub fn handle_workspace_tree_activate(&mut self, idx: usize) -> Option<UiCommand> {
+        let act = self
+            .workspace_tree
+            .activate_index(idx, self.conv_id.as_deref())?;
+        match act {
+            TreeActivate::Toggled => None,
+            TreeActivate::SwitchConv {
+                project_id,
+                conv_id,
+            } => Some(UiCommand::ManageChat(ChatUiAction::SwitchProjectConv {
+                project_id,
+                conv_id,
+            })),
+            TreeActivate::ZoomThread {
+                project_id,
+                conv_id,
+                target,
+            } => {
+                if self.conv_id.as_deref() != Some(conv_id.as_str()) {
+                    Some(UiCommand::ManageChat(ChatUiAction::SwitchProjectConv {
+                        project_id,
+                        conv_id,
+                    }))
+                } else {
+                    self.zoom_thread(target);
+                    None
+                }
+            }
+        }
+    }
+
+    fn handle_workspace_tree_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+        match code {
+            KeyCode::Escape => {
+                self.chat_focus = ChatFocus::Composer;
+                None
+            }
+            KeyCode::Tab => {
+                self.cycle_chat_pane_focus(false);
+                None
+            }
+            KeyCode::BackTab => {
+                self.cycle_chat_pane_focus(true);
+                None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.workspace_tree.move_cursor(-1);
+                None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.workspace_tree.move_cursor(1);
+                None
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.workspace_tree.set_expanded(false);
+                None
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.workspace_tree.set_expanded(true);
+                None
+            }
+            KeyCode::Enter => self.handle_workspace_tree_activate(self.workspace_tree.cursor),
+            KeyCode::Char('n') => {
+                let pid = self
+                    .workspace_tree
+                    .selected_project_id()
+                    .or_else(|| self.project_id.clone());
+                self.chat_focus = ChatFocus::Composer;
+                Some(UiCommand::ManageChat(match pid {
+                    Some(project_id) => ChatUiAction::NewInProject { project_id },
+                    None => ChatUiAction::New(None),
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_progress_rail_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+        let len = self.ledger.requirements.len();
+        match code {
+            KeyCode::Escape => {
+                self.chat_focus = ChatFocus::Composer;
+                None
+            }
+            KeyCode::Tab => {
+                self.cycle_chat_pane_focus(false);
+                None
+            }
+            KeyCode::BackTab => {
+                self.cycle_chat_pane_focus(true);
+                None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.progress_cursor = self.progress_cursor.saturating_sub(1);
+                None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 {
+                    self.progress_cursor = (self.progress_cursor + 1).min(len - 1);
+                }
+                None
+            }
+            KeyCode::Enter => {
+                if len > 0 {
+                    self.probe_cursor = self.progress_cursor.min(len - 1);
+                }
+                self.switch_view(ActiveView::Probes);
+                None
+            }
+            _ => None,
+        }
+    }
+
     pub fn submit_chat_input(&mut self) -> Option<UiCommand> {
         let raw = self.input.trim().to_string();
         self.input.clear();
@@ -930,6 +1074,19 @@ impl AppState {
         if raw.is_empty() { return None; }
         if raw.starts_with('/') {
             return self.run_slash_command(&raw);
+        }
+        if self.is_zoomed_thread() {
+            if !self.active_thread.is_direct_steerable() {
+                self.push_toast(ToastItem::info(
+                    "Read-only worker thread — press Esc to return to Companion",
+                ));
+                return None;
+            }
+            let target = self.active_thread.clone();
+            self.zoomed_entries.push(ThreadDisplayEntry::User { text: raw.clone() });
+            self.zoomed_epoch = self.zoomed_epoch.wrapping_add(1);
+            self.busy = true;
+            return Some(UiCommand::SendThreadMessage { target, text: raw });
         }
         self.chat_history.push(format!("User: {raw}"));
         self.companion_phase = CompanionPhase::Acknowledging;

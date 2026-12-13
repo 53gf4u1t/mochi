@@ -11,7 +11,7 @@ use crate::session_cli::handle_tui_chat_action;
 use crate::setup::bootstrap_resources;
 use crate::tui_modals::PendingPermissionView;
 use crate::tui_state::{
-    CompanionPhase, PendingProviderError, RetryableAction, UiCommand, UiUpdate,
+    CompanionPhase, PendingProviderError, RetryableAction, ThreadTarget, UiCommand, UiUpdate,
 };
 use async_trait::async_trait;
 use opentui::prelude::AppProxy;
@@ -155,6 +155,106 @@ pub(crate) fn spawn_ui_command(
                 });
             }
             return;
+        }
+        if let UiCommand::SendThreadMessage { target, text } = cmd {
+            let conv_id_ref = config.conversation_id.clone();
+            match &target {
+                ThreadTarget::Specifier => {
+                    if let Some(btx) = bg_spec_tx {
+                        let _ = btx.send(BgMsg::SpecifierTurn {
+                            config: config.with_settings(&settings),
+                            turn_summary: format!("[Direct User Steering]: {text}"),
+                        });
+                        send_scoped(
+                            &proxy,
+                            conv_id_ref.as_deref(),
+                            UiUpdate::ThreadMessageDone {
+                                target,
+                                reply: "Delivered direct steering note to Specifier.".into(),
+                            },
+                        );
+                    } else {
+                        send_scoped(
+                            &proxy,
+                            conv_id_ref.as_deref(),
+                            UiUpdate::WorkerError("Specifier worker unavailable.".into()),
+                        );
+                    }
+                    return;
+                }
+                ThreadTarget::Executor { slug } => {
+                    let slug_s = slug.clone();
+                    if let Some(btx) = bg_spec_tx {
+                        let _ = btx.send(BgMsg::ResumeExecutor {
+                            config: config.with_settings(&settings),
+                            probe_name: slug_s.clone(),
+                            note: format!("[Direct User Steering]: {text}"),
+                        });
+                        send_scoped(
+                            &proxy,
+                            conv_id_ref.as_deref(),
+                            UiUpdate::ThreadMessageDone {
+                                target,
+                                reply: format!("Delivered direct steering note to Executor ({slug_s})."),
+                            },
+                        );
+                    } else {
+                        send_scoped(
+                            &proxy,
+                            conv_id_ref.as_deref(),
+                            UiUpdate::WorkerError("Executor worker unavailable.".into()),
+                        );
+                    }
+                    return;
+                }
+                ThreadTarget::ProjectFact => {
+                    let (res_prov, _) =
+                        parse_model_ref(&settings.research_model, settings.active_provider());
+                    let Some(llm_client) =
+                        ProviderChainClient::from_settings_in_workspace(&settings, None, &config.workspace_dir)
+                    else {
+                        send_scoped(
+                            &proxy,
+                            conv_id_ref.as_deref(),
+                            UiUpdate::WorkerError(format!(
+                                "No credentials configured for {} (Project Fact Agent).",
+                                UserSettings::provider_label_for(res_prov)
+                            )),
+                        );
+                        return;
+                    };
+                    let counting = Arc::new(CountingLlmClient::new(Arc::new(llm_client)));
+                    let run_cfg = config.with_settings(&settings);
+                    let mut agent = crate::research::ProjectFactAgent::new(&run_cfg, counting);
+                    match agent.ask(&text).await {
+                        Ok(reply) => send_scoped(
+                            &proxy,
+                            conv_id_ref.as_deref(),
+                            UiUpdate::ThreadMessageDone { target, reply },
+                        ),
+                        Err(e) => send_scoped(
+                            &proxy,
+                            conv_id_ref.as_deref(),
+                            UiUpdate::WorkerError(format!("Project Fact Agent error: {e:#}")),
+                        ),
+                    }
+                    return;
+                }
+                ThreadTarget::ProbeWorker { .. } => {
+                    send_scoped(
+                        &proxy,
+                        conv_id_ref.as_deref(),
+                        UiUpdate::WorkerError(
+                            "Completed Probe worker thread is read-only; steer Specifier or Executor instead."
+                                .into(),
+                        ),
+                    );
+                    return;
+                }
+                ThreadTarget::Companion => {
+                    return;
+                }
+            }
         }
         let (comp_prov, comp_bare) =
             parse_model_ref(&settings.companion_model, settings.active_provider());
@@ -412,7 +512,8 @@ pub(crate) fn spawn_ui_command(
             | UiCommand::FetchCatalog(_)
             | UiCommand::ProviderSwitched
             | UiCommand::CancelActiveWork
-            | UiCommand::RetrySpecifierTurn { .. } => {}
+            | UiCommand::RetrySpecifierTurn { .. }
+            | UiCommand::SendThreadMessage { .. } => {}
         }
     })
 }

@@ -4,9 +4,14 @@ use crate::theme::Theme;
 use crate::tui_components::KpiCard;
 use crate::tui_dock::{ChatDock, PermissionCard};
 use crate::tui_modals::ModalsLayer;
-use crate::tui_state::{ActiveView, AppState, ChatFocus, SettingsFocus};
+use crate::tui_progress_rail::ProgressRail;
+use crate::tui_state::{
+    ActiveView, AppState, ChatFocus, CompanionPhase, PipelinePhase, SettingsFocus,
+    ThreadDisplayEntry, ThreadTarget,
+};
 use crate::tui_toast::{ToastHost, ToastItem};
 use crate::tui_views_extra::{CloneView, SettingsView};
+use crate::tui_workspace_tree::WorkspaceTreeRail;
 use opentui::prelude::*;
 use opentui::widget::MacOsScroll;
 use std::cell::{Cell, RefCell};
@@ -34,7 +39,12 @@ pub struct MochiUi {
     pub esc_chip: Text,
     pub header_folder: Text,
     chat_page: View,
+    pub workspace_rail: WorkspaceTreeRail,
+    pub progress_rail: ProgressRail,
     chat_col: View,
+    zoom_bar: View,
+    zoom_left: Text,
+    pub zoom_back_btn: Text,
     home_hero: View,
     home_logo: View,
     home_logo_text: Text,
@@ -45,6 +55,8 @@ pub struct MochiUi {
     pub jump_latest: Text,
     rendered_chat: Cell<usize>,
     rendered_chat_epoch: Cell<u64>,
+    rendered_zoom_mode: Cell<bool>,
+    rendered_zoom_epoch: Cell<u64>,
     streaming_card: View,
     streaming_hdr: Text,
     streaming_md: Markdown,
@@ -231,6 +243,28 @@ impl MochiUi {
             .child(&streaming_hdr)
             .child(&streaming_md);
 
+        let workspace_rail = WorkspaceTreeRail::new(app, t);
+        let progress_rail = ProgressRail::new(app, t);
+
+        let zoom_left = Text::new(app, "").shrink(0.0);
+        let zoom_back_btn = Text::new(app, t.pill_spans("← Companion (esc)", t.subtext1, t.surface0, t.mantle)).shrink(0.0);
+        let zoom_bar = View::new(app)
+            .row()
+            .justify(Justify::SpaceBetween)
+            .align_items(Align::Center)
+            .gap(2)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
+            .border_color(t.lavender)
+            .bg(t.mantle)
+            .padding_x(2)
+            .padding_y(1)
+            .margin_edge(Edge::Bottom, 1)
+            .shrink(0.0)
+            .visible(false)
+            .child(&zoom_left)
+            .child(&zoom_back_btn);
+
         let composer_stack = View::new(app)
             .gap(1)
             .shrink(0.0)
@@ -238,15 +272,25 @@ impl MochiUi {
             .child(&dock.root)
             .child(&composer_unit);
         let chat_col = View::new(app)
-            .width(Length::percent(100.0))
-            .max_width(92)
-            .align_self(Align::Center)
             .grow(1.0)
+            .shrink(1.0)
+            .max_width(96)
             .padding_x(2)
+            .child(&zoom_bar)
             .child(&home_hero)
             .child(&chat_stream_wrap)
             .child(&composer_stack);
-        let chat_page = View::new(app).padding_y(1).grow(1.0).child(&chat_col);
+        let chat_page = View::new(app)
+            .row()
+            .gap(2)
+            .justify(Justify::Center)
+            .align_items(Align::Stretch)
+            .padding_x(2)
+            .padding_y(1)
+            .grow(1.0)
+            .child(&workspace_rail.root)
+            .child(&chat_col)
+            .child(&progress_rail.root);
 
         // Probes view: 4 rounded KPI cards + LivingLedger Table + colorized Executor Feed
         let probe_kpis = [
@@ -388,7 +432,12 @@ impl MochiUi {
             esc_chip,
             header_folder,
             chat_page,
+            workspace_rail,
+            progress_rail,
             chat_col,
+            zoom_bar,
+            zoom_left,
+            zoom_back_btn,
             home_hero,
             home_logo,
             home_logo_text,
@@ -399,6 +448,8 @@ impl MochiUi {
             jump_latest,
             rendered_chat: Cell::new(0),
             rendered_chat_epoch: Cell::new(u64::MAX),
+            rendered_zoom_mode: Cell::new(false),
+            rendered_zoom_epoch: Cell::new(u64::MAX),
             streaming_card,
             streaming_hdr,
             streaming_md,
@@ -530,16 +581,108 @@ impl MochiUi {
     }
 
     fn sync_chat(&self, s: &AppState, t: &Theme, tw: u16, th: u16) {
-        let target_len = s.chat_history.len();
-        if s.chat_epoch != self.rendered_chat_epoch.get() || target_len < self.rendered_chat.get() {
-            self.chat_scroll.clear();
-            self.rendered_chat.set(0);
-            self.rendered_chat_epoch.set(s.chat_epoch);
+        let show_left = s.should_show_left_rail(tw);
+        let show_right = s.should_show_right_rail(tw);
+        self.workspace_rail.root.visible(show_left);
+        self.progress_rail.root.visible(show_right);
+        self.chat_page
+            .padding_x(if show_left || show_right { 2 } else { 0 })
+            .justify(if show_left || show_right {
+                Justify::Start
+            } else {
+                Justify::Center
+            });
+
+        if show_left {
+            let spec_active = matches!(
+                s.pipeline_phase,
+                PipelinePhase::PlanningProbes | PipelinePhase::HardeningProbes { .. }
+            );
+            let exec_active = matches!(
+                s.pipeline_phase,
+                PipelinePhase::FastPathExecuting { .. }
+                    | PipelinePhase::FastPathReviewing { .. }
+                    | PipelinePhase::ExecutingWorktrees { .. }
+            );
+            let comp_active = s.companion_phase != CompanionPhase::Idle;
+            self.workspace_rail.sync(
+                &s.workspace_tree,
+                s.conv_id.as_deref(),
+                &s.active_thread,
+                spec_active,
+                exec_active,
+                comp_active,
+                s.chat_focus == ChatFocus::WorkspaceTree && !s.has_blocking_modal(),
+                t,
+            );
         }
-        for line in &s.chat_history[self.rendered_chat.get()..target_len] {
-            self.push_chat_message(line, t);
+        if show_right {
+            let elapsed = s.phase_started_at.map(|st| st.elapsed().as_secs());
+            self.progress_rail.sync(
+                &s.ledger,
+                &s.probe_stages,
+                &s.pipeline_phase,
+                elapsed,
+                s.spinner_tick,
+                s.progress_cursor,
+                s.chat_focus == ChatFocus::ProgressRail && !s.has_blocking_modal(),
+                t,
+            );
         }
-        self.rendered_chat.set(target_len);
+
+        let zoomed = s.is_zoomed_thread();
+        self.zoom_bar.visible(zoomed);
+        if zoomed {
+            let badge_col = s.active_thread.badge_color(t);
+            self.zoom_bar.bg(t.mantle).border_color(badge_col);
+            let mut zl = t.pill_spans(s.active_thread.label(), t.crust, badge_col, t.mantle);
+            zl.push(format!("  {} › {}", s.project_label, s.conv_label).fg(t.subtext0));
+            self.zoom_left.set_text(zl);
+            self.zoom_back_btn.set_text(t.pill_spans(
+                "← Companion (esc)",
+                t.subtext1,
+                t.surface0,
+                t.mantle,
+            ));
+
+            if !self.rendered_zoom_mode.get() || self.rendered_zoom_epoch.get() != s.zoomed_epoch {
+                self.chat_scroll.clear();
+                self.rendered_zoom_mode.set(true);
+                self.rendered_zoom_epoch.set(s.zoomed_epoch);
+                if s.zoomed_entries.is_empty() {
+                    self.chat_scroll.add(
+                        &Text::new(
+                            &self.app,
+                            format!(
+                                "  No messages in {} yet — type below to send a direct message.",
+                                s.active_thread.label()
+                            ),
+                        )
+                        .fg(t.overlay1)
+                        .wrap(WrapMode::Word),
+                    );
+                } else {
+                    for entry in &s.zoomed_entries {
+                        self.push_zoomed_entry(entry, &s.active_thread, t);
+                    }
+                }
+            }
+        } else {
+            let target_len = s.chat_history.len();
+            if self.rendered_zoom_mode.get()
+                || s.chat_epoch != self.rendered_chat_epoch.get()
+                || target_len < self.rendered_chat.get()
+            {
+                self.chat_scroll.clear();
+                self.rendered_zoom_mode.set(false);
+                self.rendered_chat.set(0);
+                self.rendered_chat_epoch.set(s.chat_epoch);
+            }
+            for line in &s.chat_history[self.rendered_chat.get()..target_len] {
+                self.push_chat_message(line, t);
+            }
+            self.rendered_chat.set(target_len);
+        }
 
         if s.streaming_reply.is_empty() {
             if self.rendered_stream_len.get() != 0 {
@@ -590,24 +733,38 @@ impl MochiUi {
             .focused_colors(t.text, comp_bg)
             .height(input_h)
             .placeholder(if s.active_question_expanded() {
-                "Press Esc to minimize question & message Mochi…"
+                "Press Esc to minimize question & message Mochi…".to_string()
+            } else if zoomed && !s.active_thread.is_direct_steerable() {
+                format!(
+                    "Read-only {} thread — press Esc to return to Companion…",
+                    s.active_thread.label()
+                )
+            } else if zoomed {
+                format!(
+                    "Send direct message to {}…  (esc back to Companion)",
+                    s.active_thread.label()
+                )
             } else if s.pending_question.is_some() && s.question_minimized {
-                "Message Mochi or steer the build…  (↑ resume question · / commands)"
+                "Message Mochi or steer the build…  (↑ resume question · / commands)".to_string()
             } else if is_home {
-                "Ask Mochi anything…  (type / for commands)"
+                "Ask Mochi anything…  (type / for commands)".to_string()
             } else {
-                "Message Mochi or steer the build…  (/ for commands)"
+                "Message Mochi or steer the build…  (/ for commands)".to_string()
             });
         self.ans_box
             .bg(comp_bg)
-            .border_color(if comp_focused { t.accent } else { t.surface1 })
+            .border_color(if comp_focused {
+                if zoomed { s.active_thread.badge_color(t) } else { t.accent }
+            } else {
+                t.surface1
+            })
             .padding_x(if tw < 96 { 2 } else { 3 })
             .padding_y(u32::from(!compact_comp));
         if self.ans_input.text() != s.input {
             self.ans_input.set_text(&s.input);
         }
 
-        // Left group: 2 distinct pills — [Model Name (accent)] [Provider (surface0)]
+        // Left group: 2 distinct pills — [Model Name (accent)] [Provider (surface0)] (or Steer badge when zoomed)
         let (comp_prov, _) = crate::config::parse_model_ref(&s.settings.companion_model, s.settings.active_provider());
         let prov_lbl = crate::config::UserSettings::provider_label_for(comp_prov);
         let model_name = s.wizard.display_name_for_model(&s.settings.companion_model);
@@ -618,9 +775,32 @@ impl MochiUi {
         } else {
             (model_name, prov_lbl.to_string())
         };
-        let mut left_spans = t.pill_spans(clean_model, t.crust, t.accent, t.base);
-        left_spans.push(" ".into());
-        left_spans.extend(t.pill_spans(effective_prov, t.subtext1, t.surface0, t.base));
+        let left_spans = if zoomed {
+            let lbl = if s.active_thread.is_direct_steerable() {
+                format!("Steer: {}", s.active_thread.label())
+            } else {
+                "Read-only".into()
+            };
+            let bg = if s.active_thread.is_direct_steerable() {
+                s.active_thread.badge_color(t)
+            } else {
+                t.surface1
+            };
+            let fg = if s.active_thread.is_direct_steerable() {
+                t.crust
+            } else {
+                t.subtext1
+            };
+            let mut sp = t.pill_spans(lbl, fg, bg, t.base);
+            sp.push(" ".into());
+            sp.extend(t.pill_spans(clean_model, t.subtext1, t.surface0, t.base));
+            sp
+        } else {
+            let mut sp = t.pill_spans(clean_model, t.crust, t.accent, t.base);
+            sp.push(" ".into());
+            sp.extend(t.pill_spans(effective_prov, t.subtext1, t.surface0, t.base));
+            sp
+        };
         self.composer_meta_left.set_text(left_spans);
 
         // Right group: [optional spinner-only or urgent alert pill] + clickable teal profile pill
@@ -704,6 +884,57 @@ impl MochiUi {
                     .fg(t.overlay1)
                     .wrap(WrapMode::Word),
             );
+        }
+    }
+
+    fn push_zoomed_entry(&self, entry: &ThreadDisplayEntry, target: &ThreadTarget, t: &Theme) {
+        match entry {
+            ThreadDisplayEntry::User { text } => {
+                let card = View::new(&self.app)
+                    .border(BorderStyle::Single)
+                    .border_sides(Sides::LEFT)
+                    .border_color(t.blue)
+                    .bg(t.mantle)
+                    .padding_x(2)
+                    .padding_y(1)
+                    .gap(1)
+                    .child(&Text::new(
+                        &self.app,
+                        t.pill_spans(format!("You → {}", target.label()), t.crust, t.blue, t.mantle),
+                    ))
+                    .child(&Text::new(&self.app, text.clone()).fg(t.text).wrap(WrapMode::Word).selectable(true));
+                self.chat_scroll.add(&card);
+            }
+            ThreadDisplayEntry::Assistant { role_label, text } => {
+                let col = target.badge_color(t);
+                let card = View::new(&self.app)
+                    .border(BorderStyle::Single)
+                    .border_sides(Sides::LEFT)
+                    .border_color(col)
+                    .padding_x(2)
+                    .padding_y(1)
+                    .gap(1)
+                    .child(&Text::new(
+                        &self.app,
+                        t.pill_spans(role_label.as_str(), t.crust, col, t.base),
+                    ))
+                    .child(
+                        &Markdown::new(&self.app)
+                            .colors(t.markdown_colors())
+                            .set_markdown(text),
+                    );
+                self.chat_scroll.add(&card);
+            }
+            ThreadDisplayEntry::ToolChip { tool, summary, ok } => {
+                let status_col = if *ok { t.green } else { t.red };
+                let mut sp = vec!["  ▸ ".fg(t.overlay1)];
+                sp.extend(t.pill_spans(tool.as_str(), t.crust, status_col, t.base));
+                sp.push(format!("  {summary}").fg(t.subtext0));
+                self.chat_scroll.add(
+                    &Text::new(&self.app, sp)
+                        .wrap(WrapMode::Word),
+                );
+            }
         }
     }
 
@@ -946,9 +1177,13 @@ impl MochiUi {
                 }
                 ActiveView::Chat if s.chat_focus == ChatFocus::QuestionCustom => &[("tab", "note"), ("enter", "submit"), ("esc", "options")],
                 ActiveView::Chat if s.chat_focus == ChatFocus::QuestionNote => &[("tab", "options"), ("enter", "submit"), ("esc", "options")],
+                ActiveView::Chat if s.chat_focus == ChatFocus::WorkspaceTree => &[("↑/↓", "move"), ("←/→", "fold"), ("enter", "open"), ("n", "new"), ("tab", "chat"), ("esc", "composer")],
+                ActiveView::Chat if s.chat_focus == ChatFocus::ProgressRail => &[("↑/↓", "select"), ("enter", "inspect in Probes"), ("tab", "chat"), ("esc", "composer")],
+                ActiveView::Chat if s.is_zoomed_thread() => &[("enter", "steer"), ("esc", "back to Companion"), ("tab", "panes"), ("ctrl+b", "tree"), ("ctrl+l", "progress")],
                 ActiveView::Chat if s.is_busy() && tw < 96 => &[("esc", "stop"), ("enter", "send")],
-                ActiveView::Chat if s.is_busy() => &[("esc", "stop"), ("enter", "send"), ("/", "commands"), ("ctrl+s", "sessions")],
+                ActiveView::Chat if s.is_busy() => &[("esc", "stop"), ("enter", "send"), ("ctrl+b", "tree"), ("ctrl+l", "progress")],
                 ActiveView::Chat if tw < 96 => &[("enter", "send"), ("/", "commands")],
+                ActiveView::Chat if tw >= 140 => &[("enter", "send"), ("tab", "panes"), ("ctrl+b", "tree"), ("ctrl+l", "progress"), ("ctrl+s", "sessions")],
                 ActiveView::Chat => &[("enter", "send"), ("shift+enter", "newline"), ("/", "commands"), ("ctrl+s", "sessions")],
                 ActiveView::Probes if s.is_busy() => &[("esc", "stop"), ("tab", if s.probes_focus_feed { "table" } else { "feed" }), ("↑/↓", "move")],
                 ActiveView::Probes if s.probes_focus_feed => &[("tab", "table"), ("↑/↓", "scroll"), ("ctrl+s", "sessions")],

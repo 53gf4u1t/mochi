@@ -328,10 +328,11 @@ impl ModalsLayer {
 
         let sec_nav = help_section(app, t, "Navigation", t.accent, &[
             ("Ctrl+T", "Cycle view (Chat, Probes, Clone, Settings)"),
+            ("Ctrl+B / L", "Toggle Workspace Tree / Progress rail"),
             ("Ctrl+P", "Open Command Palette"),
             ("Ctrl+S", "Open Sessions switcher"),
-            ("Tab / S-Tab", "Cycle focus within the current view or card"),
-            ("Esc", "Step back, clear filter, or close modal"),
+            ("Tab / S-Tab", "Cycle focus across Chat panes or card fields"),
+            ("Esc", "Exit thread zoom, step back, or close modal"),
         ]);
         let sec_chat = help_section(app, t, "Chat & Composer", t.blue, &[
             ("Enter", "Send message"),

@@ -64,10 +64,15 @@ pub fn mount_mochi_ui(
     on_cmd: Rc<RefCell<dyn FnMut(UiCommand)>>,
 ) -> Rc<MochiUi> {
     let ui = Rc::new(MochiUi::build(app, &state.borrow().theme));
+    {
+        let (tw, _) = app.size();
+        state.borrow_mut().last_term_w = tw;
+    }
     ui.sync(&state.borrow());
     app.on_resize({
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
-        move |_cx, _, _| {
+        move |_cx, w, _| {
+            st.borrow_mut().last_term_w = w;
             ui2.sync(&st.borrow());
         }
     });
@@ -691,6 +696,52 @@ pub fn mount_mochi_ui(
             ui2.sync(&s);
         }
     });
+    ui.workspace_rail.on_row_click({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |idx| {
+            let cmd = {
+                let mut s = st.borrow_mut();
+                s.handle_workspace_tree_activate(idx)
+            };
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        }
+    });
+    ui.workspace_rail.on_new_click({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move || {
+            let cmd = {
+                let s = st.borrow();
+                let pid = s
+                    .workspace_tree
+                    .selected_project_id()
+                    .or_else(|| s.project_id.clone());
+                Some(UiCommand::ManageChat(match pid {
+                    Some(project_id) => ChatUiAction::NewInProject { project_id },
+                    None => ChatUiAction::New(None),
+                }))
+            };
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        }
+    });
+    ui.progress_rail.on_probe_jump({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |idx| {
+            {
+                let mut s = st.borrow_mut();
+                s.progress_cursor = idx;
+                s.probe_cursor = idx;
+                s.switch_view(ActiveView::Probes);
+            }
+            dispatch_and_sync(&st, &ui2, &cb, None);
+        }
+    });
+    ui.zoom_back_btn.on_click({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |_, _| {
+            st.borrow_mut().exit_thread_zoom();
+            dispatch_and_sync(&st, &ui2, &cb, None);
+        }
+    });
     ui.modals.sessions.on_item_click({
         let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
         move |idx| {
@@ -1022,6 +1073,8 @@ pub fn mount_mochi_ui(
                     || key.matches("ctrl+p")
                     || key.matches("ctrl+s")
                     || key.matches("ctrl+t")
+                    || key.matches("ctrl+b")
+                    || key.matches("ctrl+l")
                     || (key.modifiers.contains(Modifiers::CTRL)
                         && matches!(key.code, KeyCode::Char('/' | '_')))
                     || key.code == KeyCode::F(1)
@@ -1235,7 +1288,11 @@ fn sync_focus(ui: &MochiUi, s: &AppState) {
             ChatFocus::EscalationNote => {
                 ui.dock.escalation.note_input.focus();
             }
-            ChatFocus::QuestionOptions | ChatFocus::Permission | ChatFocus::ProviderError => {
+            ChatFocus::QuestionOptions
+            | ChatFocus::Permission
+            | ChatFocus::ProviderError
+            | ChatFocus::WorkspaceTree
+            | ChatFocus::ProgressRail => {
                 ui.brand.focus();
             }
         }
