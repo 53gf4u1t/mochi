@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+const SPLIT_BORDER: [char; 11] = [' ', ' ', ' ', ' ', ' ', '┃', ' ', ' ', ' ', ' ', ' '];
 const MAX_TOAST_QUEUE: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,12 +60,13 @@ impl ToastHost {
         let msg_text = Text::new(app, "").fg(t.text).wrap(WrapMode::Word);
         let pending_text = Text::new(app, "").fg(t.overlay0).visible(false);
 
-        let inner = View::new(app).bg(t.surface0).padding_x(2).padding_y(0).gap(0)
+        let inner = View::new(app).bg(t.surface0).padding_x(2).padding_y(1).gap(0)
             .child(&header_row).child(&msg_text).child(&pending_text);
         let container = View::new(app)
             .absolute().position(Edge::Top, 1).position(Edge::Right, 2).z_index(200)
-            .max_width(56).bg(t.base)
-            .border(BorderStyle::Rounded).border_color(t.accent)
+            .max_width(56).bg(t.surface0)
+            .border(BorderStyle::Heavy).border_sides(Sides::LEFT)
+            .border_chars(Some(SPLIT_BORDER)).border_color(t.accent)
             .visible(false).child(&inner);
 
         let host = Self {
@@ -101,7 +103,7 @@ impl ToastHost {
 
     pub fn set_theme(&self, t: &Theme) {
         *self.theme.borrow_mut() = t.clone();
-        self.container.bg(t.base);
+        self.container.bg(t.surface0);
         self.inner.bg(t.surface0);
         self.render_current();
     }
@@ -190,7 +192,7 @@ impl ToastHost {
             ToastVariant::Warning => t.yellow,
             ToastVariant::Error => t.red,
         };
-        self.container.bg(t.base).border_color(col).visible(true);
+        self.container.bg(t.surface0).border_color(col).visible(true);
         self.inner.bg(t.surface0);
         if let Some(title) = &cur.title {
             self.header_row.visible(true);

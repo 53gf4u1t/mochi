@@ -19,7 +19,6 @@ pub struct WizardPanel {
     hero_compact: Text,
     pub step_pills: [Text; 6],
     card: View,
-    card_inner: View,
     pub pane: ConfigPaneWidget,
     summary_wrap: View,
     summary_title: Text,
@@ -72,21 +71,16 @@ impl WizardPanel {
             .child(&summary_hdr)
             .child(&summary_text);
 
-        let card_inner = View::new(app)
+        let card = View::new(app)
             .bg(t.base)
+            .width(Length::percent(88.0))
+            .max_width(98)
             .padding_x(4)
             .padding_y(2)
             .gap(1)
+            .shrink(0.0)
             .child(&pane.root)
             .child(&summary_wrap);
-        let card = View::new(app)
-            .border(BorderStyle::Rounded)
-            .border_color(t.surface1)
-            .bg(t.crust)
-            .width(Length::percent(88.0))
-            .max_width(98)
-            .shrink(0.0)
-            .child(&card_inner);
 
         let footer = Text::new(app, "").fg(t.overlay1);
         let root = View::new(app)
@@ -111,7 +105,6 @@ impl WizardPanel {
             hero_compact,
             step_pills,
             card,
-            card_inner,
             pane,
             summary_wrap,
             summary_title,
@@ -133,18 +126,15 @@ impl WizardPanel {
         self.hero_wrap.margin_edge(Edge::Bottom, if th >= 42 { 2 } else if !compact { 1 } else { 0 });
 
         let card_px = if narrow { 2 } else { 4 };
-        let card_py = if th >= 36 { 2 } else if !compact { 1 } else { 0 };
+        let card_py = if th >= 34 { 2 } else { 1 };
         self.root
             .bg(t.crust)
-            .gap(u32::from(!compact))
+            .gap(u32::from(th >= 22))
             .padding_y(u32::from(th >= 30))
             .padding_x(if narrow { 1 } else { 3 });
         self.card
-            .bg(t.crust)
-            .border_color(t.surface1)
-            .width(Length::percent(if narrow { 96.0 } else { 88.0 }));
-        self.card_inner
             .bg(t.base)
+            .width(Length::percent(if narrow { 96.0 } else { 88.0 }))
             .padding_x(card_px)
             .padding_y(card_py)
             .gap(u32::from(!compact));

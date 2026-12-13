@@ -275,11 +275,12 @@ impl ModelPickerWidget {
             .placeholder("Filter models or providers (e.g. free, opencode, openrouter, claude)…")
             .bind("ctrl+v", EditorAction::Paste);
         let search_box = View::new(app)
-            .border(BorderStyle::Rounded)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
             .border_color(t.surface1)
-            .bg(t.base)
+            .bg(t.surface0)
             .padding_x(2)
-            .height(3)
+            .height(1)
             .child(&search_input);
         let list = Select::new(app)
             .show_description(false).show_scroll_indicator(true)
@@ -313,7 +314,7 @@ impl ModelPickerWidget {
             }
         }
         self.search_box
-            .bg(t.base)
+            .bg(t.surface0)
             .border_color(if st.search.is_empty() { t.surface1 } else { t.accent });
         self.list.colors(t.subtext1, t.base).selected_colors(t.text, t.surface0);
         if self.search_input.value() != st.search {

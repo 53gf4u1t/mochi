@@ -165,10 +165,11 @@ impl MochiUi {
             .bind("ctrl+v", EditorAction::Paste)
             .height(2);
         let ans_box = View::new(app)
-            .border(BorderStyle::Rounded)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
             .border_color(t.accent)
-            .bg(t.mantle)
-            .padding_x(2)
+            .bg(t.surface0)
+            .padding_x(3)
             .padding_y(1)
             .shrink(0.0)
             .child(&ans_input);
@@ -186,7 +187,8 @@ impl MochiUi {
             .row()
             .justify(Justify::SpaceBetween)
             .align_items(Align::Center)
-            .padding_x(1)
+            .margin_edge(Edge::Top, 1)
+            .padding_x(0)
             .height(1)
             .gap(2)
             .shrink(0.0)
@@ -202,7 +204,8 @@ impl MochiUi {
         let streaming_hdr = Text::new(app, "").shrink(0.0);
         let streaming_md = Markdown::new(app).colors(t.markdown_colors());
         let streaming_card = View::new(app)
-            .border(BorderStyle::Rounded)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
             .border_color(t.teal)
             .bg(t.mantle)
             .padding_x(2)
@@ -270,7 +273,8 @@ impl MochiUi {
             .wrap(WrapMode::Word)
             .shrink(0.0);
         let probe_table_box = View::new(app)
-            .border(BorderStyle::Rounded)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
             .border_color(t.accent)
             .bg(t.mantle)
             .padding_x(3)
@@ -293,8 +297,9 @@ impl MochiUi {
             .scroll_acceleration(MacOsScroll::default())
             .grow(1.0);
         let feed_box = View::new(app)
-            .border(BorderStyle::Rounded)
-            .border_color(t.surface1)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
+            .border_color(t.surface2)
             .bg(t.mantle)
             .padding_x(3)
             .padding_y(1)
@@ -554,7 +559,7 @@ impl MochiUi {
             "Message Mochi or steer the build…  (/ for commands)"
         });
         self.ans_box
-            .bg(t.mantle)
+            .bg(t.surface0)
             .border_color(if comp_focused { t.accent } else { t.surface1 })
             .padding_x(if tw < 96 { 2 } else { 3 })
             .padding_y(u32::from(!compact_comp));
@@ -622,8 +627,9 @@ impl MochiUi {
                 sp.push(rest.to_string().fg(t.text));
             }
             let card = View::new(&self.app)
-                .border(BorderStyle::Rounded)
-                .border_color(t.surface1)
+                .border(BorderStyle::Single)
+                .border_sides(Sides::LEFT)
+                .border_color(t.blue)
                 .bg(t.mantle)
                 .padding_x(2)
                 .padding_y(0)

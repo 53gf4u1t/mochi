@@ -90,19 +90,19 @@ impl QuestionCard {
         }
 
         let custom_input = Input::new(app).placeholder("Type your custom answer…").bind("ctrl+v", EditorAction::Paste);
-        let custom_box = View::new(app).border(BorderStyle::Rounded).border_color(t.surface1)
-            .bg(t.mantle).padding_x(2).margin_edge(Edge::Left, 2).height(3).shrink(0.0).visible(false).child(&custom_input);
+        let custom_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface2)
+            .bg(t.surface0).padding_x(2).margin_edge(Edge::Left, 2).height(1).shrink(0.0).visible(false).child(&custom_input);
 
         let note_input = Input::new(app).placeholder("Note (optional): why does this feel better?").bind("ctrl+v", EditorAction::Paste);
-        let note_box = View::new(app).border(BorderStyle::Rounded).border_color(t.surface1)
-            .bg(t.mantle).padding_x(2).margin_edge(Edge::Top, 1).height(3).shrink(0.0).child(&note_input);
+        let note_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface2)
+            .bg(t.surface0).padding_x(2).margin_edge(Edge::Top, 1).height(1).shrink(0.0).child(&note_input);
 
         let footer_hint = Text::new(app, "").fg(t.overlay1);
         let submit_btn = Text::new(app, t.pill_spans("Submit", t.crust, t.accent, t.mantle)).shrink(0.0);
         let footer = View::new(app).row().justify(Justify::End).align_items(Align::Center).gap(2)
             .margin_edge(Edge::Top, 1).shrink(0.0).child(&footer_hint).child(&submit_btn);
 
-        let card = View::new(app).border(BorderStyle::Rounded).border_color(t.accent)
+        let card = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent)
             .bg(t.mantle).padding_x(3).padding_y(1).gap(0).shrink(0.0).visible(false)
             .child(&hdr).child(&q_title).child(&q_guess).child(&opts_box).child(&custom_box).child(&note_box).child(&footer);
 
@@ -218,7 +218,7 @@ impl PermissionCard {
             choice_left.push(l);
             choice_right.push(r);
         }
-        let root = View::new(app).border(BorderStyle::Rounded).border_color(t.red)
+        let root = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.red)
             .bg(t.mantle).padding_x(3).padding_y(1).gap(0).shrink(0.0).visible(false)
             .child(&title).child(&meta).child(&list);
         Self {
@@ -277,19 +277,19 @@ impl EscalationCard {
         let body = Text::new(app, "").fg(t.text).wrap(WrapMode::Word).shrink(0.0);
 
         let verdict_input = Input::new(app).placeholder("Verdict (e.g. approve, reject, or guidance)…").bind("ctrl+v", EditorAction::Paste);
-        let verdict_box = View::new(app).border(BorderStyle::Rounded).border_color(t.accent)
-            .bg(t.mantle).padding_x(2).margin_edge(Edge::Top, 1).height(3).shrink(0.0).child(&verdict_input);
+        let verdict_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent)
+            .bg(t.surface0).padding_x(2).margin_edge(Edge::Top, 1).height(1).shrink(0.0).child(&verdict_input);
 
         let note_input = Input::new(app).placeholder("Reasoning (optional — why does this feel right?)").bind("ctrl+v", EditorAction::Paste);
-        let note_box = View::new(app).border(BorderStyle::Rounded).border_color(t.surface1)
-            .bg(t.mantle).padding_x(2).margin_edge(Edge::Top, 1).height(3).shrink(0.0).child(&note_input);
+        let note_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface2)
+            .bg(t.surface0).padding_x(2).margin_edge(Edge::Top, 1).height(1).shrink(0.0).child(&note_input);
 
         let hint = Text::new(app, "").visible(false);
         let submit_btn = Text::new(app, t.pill_spans("Submit", t.crust, t.accent, t.mantle)).shrink(0.0);
         let footer = View::new(app).row().justify(Justify::End).align_items(Align::Center).gap(2)
             .margin_edge(Edge::Top, 1).shrink(0.0).child(&hint).child(&submit_btn);
 
-        let root = View::new(app).border(BorderStyle::Rounded).border_color(t.peach)
+        let root = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.peach)
             .bg(t.mantle).padding_x(3).padding_y(1).gap(0).shrink(0.0).visible(false)
             .child(&hdr).child(&body).child(&verdict_box).child(&note_box).child(&footer);
         Self { root, hdr_title, defer_btn, body, verdict_box, verdict_input, note_box, note_input, hint, submit_btn }
@@ -348,7 +348,7 @@ impl SlashPopover {
             row_cmds.push(cmd);
             row_descs.push(desc);
         }
-        let root = View::new(app).border(BorderStyle::Rounded).border_color(t.surface1)
+        let root = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent)
             .bg(t.mantle).padding_x(1).padding_y(0).shrink(0.0).visible(false).child(&list);
         Self { root, rows, row_cmds, row_descs }
     }
@@ -405,7 +405,7 @@ impl ProviderErrorCard {
             choice_left.push(l);
             choice_right.push(r);
         }
-        let root = View::new(app).border(BorderStyle::Rounded).border_color(t.red)
+        let root = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.red)
             .bg(t.mantle).padding_x(3).padding_y(1).gap(0).shrink(0.0).visible(false)
             .child(&title).child(&body).child(&list);
         Self {

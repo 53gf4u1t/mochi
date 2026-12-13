@@ -70,7 +70,7 @@ impl ConfigPaneWidget {
         install_scroll.add(&install_text);
 
         let option_rows: Vec<OptionRow> = (0..MAX_WIZARD_CARDS).map(|_| OptionRow::new(app, t)).collect();
-        let mut options_box = View::new(app).gap(0).visible(false);
+        let mut options_box = View::new(app).gap(1).visible(false);
         for r in &option_rows {
             options_box = options_box.child(&r.row);
         }
@@ -79,11 +79,12 @@ impl ConfigPaneWidget {
             .placeholder("Paste or type API key…")
             .bind("ctrl+v", EditorAction::Paste);
         let key_box = View::new(app)
-            .border(BorderStyle::Rounded)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
             .border_color(t.accent)
-            .bg(t.base)
+            .bg(t.surface0)
             .padding_x(2)
-            .height(3)
+            .height(1)
             .visible(false)
             .child(&key_input);
 
@@ -160,11 +161,11 @@ impl ConfigPaneWidget {
         };
         let show_picker = kind == ConfigPaneKind::Profiles && w.profile_view == ProfileSubView::EditModels;
 
-        self.header_group.margin_edge(Edge::Bottom, u32::from(avail_h >= 24));
-        self.options_box.visible(show_opts).gap(0);
+        self.header_group.margin_edge(Edge::Bottom, u32::from(avail_h >= 10));
+        self.options_box.visible(show_opts).gap(u32::from(avail_h >= 10));
         self.key_box
             .visible(show_key)
-            .bg(t.base)
+            .bg(t.surface0)
             .border_color(if focused { t.accent } else { t.surface1 });
         self.picker.root.visible(show_picker);
         self.install_scroll.visible(kind == ConfigPaneKind::Runtime);

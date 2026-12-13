@@ -75,8 +75,9 @@ impl CloneView {
             .child(&chart_stats);
         let chart_text = Text::new(app, "").fg(t.teal);
         let chart_panel = View::new(app)
-            .border(BorderStyle::Rounded)
-            .border_color(t.surface1)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
+            .border_color(t.teal)
             .bg(t.mantle)
             .padding_x(3)
             .padding_y(1)
@@ -88,8 +89,9 @@ impl CloneView {
         let cfg_title = Text::new(app, "Training Configuration").fg(t.subtext0).bold().shrink(0.0);
         let cfg_text = Text::new(app, "").fg(t.text);
         let cfg_card = View::new(app)
-            .border(BorderStyle::Rounded)
-            .border_color(t.surface1)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
+            .border_color(t.surface2)
             .bg(t.mantle)
             .padding_x(3)
             .padding_y(1)
@@ -102,8 +104,9 @@ impl CloneView {
         let health_title = Text::new(app, "Local Runtime Health").fg(t.subtext0).bold().shrink(0.0);
         let health_text = Text::new(app, "").fg(t.text);
         let health_card = View::new(app)
-            .border(BorderStyle::Rounded)
-            .border_color(t.surface1)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
+            .border_color(t.surface2)
             .bg(t.mantle)
             .padding_x(3)
             .padding_y(1)
@@ -173,7 +176,7 @@ impl CloneView {
             kpi_px,
         );
 
-        self.chart_panel.bg(t.mantle).border_color(t.surface1).padding_x(box_px);
+        self.chart_panel.bg(t.mantle).border_color(t.teal).padding_x(box_px);
         self.chart_title.fg(t.text);
         self.chart_stats.set_text(
             format!(
@@ -184,9 +187,9 @@ impl CloneView {
             .fg(t.overlay1),
         );
 
-        let bottom_h = if compact { 7 } else { 8 };
-        self.cfg_card.bg(t.mantle).border_color(t.surface1).height(bottom_h).padding_x(box_px).padding_y(0).gap(0);
-        self.health_card.bg(t.mantle).border_color(t.surface1).height(bottom_h).padding_x(box_px).padding_y(0).gap(0);
+        let bottom_h = if compact { 6 } else { 7 };
+        self.cfg_card.bg(t.mantle).border_color(t.surface2).height(bottom_h).padding_x(box_px).padding_y(u32::from(!compact)).gap(0);
+        self.health_card.bg(t.mantle).border_color(t.surface2).height(bottom_h).padding_x(box_px).padding_y(u32::from(!compact)).gap(0);
         self.cfg_title.fg(t.subtext0);
         self.health_title.fg(t.subtext0);
 
@@ -265,7 +268,6 @@ pub struct SettingsView {
     app: App,
     pub root: View,
     rail_box: View,
-    rail_inner: View,
     rail_title: Text,
     pub sidebar_rows: [View; 8],
     sidebar_labels: [Text; 8],
@@ -280,7 +282,6 @@ pub struct SettingsView {
     persona_wrap: View,
     persona_hdr: Text,
     persona_guide_box: View,
-    persona_guide_inner: View,
     persona_guide_text: Text,
     persona_editor_box: View,
     pub persona_editor: Textarea,
@@ -288,7 +289,6 @@ pub struct SettingsView {
     ext_hdr: Text,
     ext_sub: Text,
     ext_card: View,
-    ext_card_inner: View,
     pub ext_table: Table,
     ext_empty: Text,
     ext_rows_cache: ExtRowsCache,
@@ -317,21 +317,15 @@ impl SettingsView {
         }
         let sidebar_rows: [View; 8] = sidebar_rows_v.try_into().ok().unwrap();
         let sidebar_labels: [Text; 8] = sidebar_labels_v.try_into().ok().unwrap();
-        let rail_inner = View::new(app)
+        let rail_box = View::new(app)
             .bg(t.mantle)
             .padding_x(2)
-            .padding_y(1)
+            .padding_y(2)
             .gap(0)
-            .grow(1.0)
-            .child(&rail_title)
-            .child(&rail_list);
-        let rail_box = View::new(app)
-            .border(BorderStyle::Rounded)
-            .border_color(t.surface1)
-            .bg(t.base)
             .width(26)
             .shrink(0.0)
-            .child(&rail_inner);
+            .child(&rail_title)
+            .child(&rail_list);
 
         // Shared inline ConfigPaneWidget (Providers, Profiles, Web Search, Local Clone, Runtime)
         let config_pane = ConfigPaneWidget::new(app, t);
@@ -350,7 +344,7 @@ impl SettingsView {
             .child(&appearance_sub);
         let swatch_card = SwatchCard::new(app, t);
         let theme_rows = std::array::from_fn(|_| OptionRow::new(app, t));
-        let mut theme_list = View::new(app).gap(0).margin_edge(Edge::Top, 1).shrink(0.0);
+        let mut theme_list = View::new(app).gap(1).margin_edge(Edge::Top, 1).shrink(0.0);
         for r in &theme_rows {
             theme_list = theme_list.child(&r.row);
         }
@@ -364,30 +358,29 @@ impl SettingsView {
             .child(&theme_list)
             .child(&appearance_foot);
 
-        // Persona (Clean Human Guide Callout + Rounded Editor)
+        // Persona (Clean Human Guide Callout + Flush Editor)
         let persona_hdr = Text::new(app, "").shrink(0.0);
         let persona_guide_text = Text::new(app, PERSONA_WRITING_GUIDE).fg(t.subtext0).wrap(WrapMode::Word);
-        let persona_guide_inner = View::new(app)
-            .bg(t.mantle)
-            .padding_x(2)
-            .padding_y(1)
-            .child(&persona_guide_text);
         let persona_guide_box = View::new(app)
-            .border(BorderStyle::Rounded)
-            .border_color(t.surface1)
-            .bg(t.base)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
+            .border_color(t.teal)
+            .bg(t.mantle)
+            .padding_x(3)
+            .padding_y(1)
             .margin_edge(Edge::Top, 1)
             .shrink(0.0)
-            .child(&persona_guide_inner);
+            .child(&persona_guide_text);
         let persona_editor = Textarea::new(app)
             .placeholder("Write standing preferences for Mochi…")
             .wrap(WrapMode::Word)
             .bind("ctrl+v", EditorAction::Paste)
             .grow(1.0);
         let persona_editor_box = View::new(app)
-            .border(BorderStyle::Rounded)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
             .border_color(t.surface1)
-            .bg(t.base)
+            .bg(t.surface0)
             .padding_x(2)
             .padding_y(1)
             .margin_edge(Edge::Top, 1)
@@ -421,19 +414,13 @@ impl SettingsView {
             .fg(t.overlay1)
             .wrap(WrapMode::Word)
             .visible(false);
-        let ext_card_inner = View::new(app)
+        let ext_card = View::new(app)
             .bg(t.mantle)
             .padding_x(2)
             .padding_y(1)
             .grow(1.0)
             .child(&ext_table)
             .child(&ext_empty);
-        let ext_card = View::new(app)
-            .border(BorderStyle::Rounded)
-            .border_color(t.surface1)
-            .bg(t.base)
-            .grow(1.0)
-            .child(&ext_card_inner);
         let ext_wrap = View::new(app)
             .gap(0)
             .grow(1.0)
@@ -473,7 +460,6 @@ impl SettingsView {
             app: app.clone(),
             root,
             rail_box,
-            rail_inner,
             rail_title,
             sidebar_rows,
             sidebar_labels,
@@ -488,7 +474,6 @@ impl SettingsView {
             persona_wrap,
             persona_hdr,
             persona_guide_box,
-            persona_guide_inner,
             persona_guide_text,
             persona_editor_box,
             persona_editor,
@@ -496,7 +481,6 @@ impl SettingsView {
             ext_hdr,
             ext_sub,
             ext_card,
-            ext_card_inner,
             ext_table,
             ext_empty,
             ext_rows_cache: RefCell::new(None),
@@ -516,9 +500,6 @@ impl SettingsView {
 
         self.rail_box
             .width(rail_w)
-            .bg(t.base)
-            .border_color(if sidebar_focused { t.surface2 } else { t.surface1 });
-        self.rail_inner
             .bg(t.mantle)
             .padding_x(2)
             .padding_y(if roomy { 2 } else { 1 });
@@ -602,11 +583,10 @@ impl SettingsView {
             hdr.extend(t.pill_spans("Saved", t.crust, t.green, t.base));
         }
         self.persona_hdr.set_text(hdr);
-        self.persona_guide_box.bg(t.base).border_color(t.surface1);
-        self.persona_guide_inner.bg(t.mantle);
+        self.persona_guide_box.bg(t.mantle).border_color(t.teal);
         self.persona_guide_text.fg(t.subtext0);
         self.persona_editor_box
-            .bg(t.base)
+            .bg(t.surface0)
             .border_color(if s.editing_persona || focused { t.accent } else { t.surface1 });
         if self.persona_editor.text() != s.persona_text {
             self.persona_editor.set_text(&s.persona_text);
@@ -669,8 +649,7 @@ impl SettingsView {
         hdr.extend(t.pill_spans(format!("{total} installed"), t.crust, t.teal, t.base));
         self.ext_hdr.set_text(hdr);
         self.ext_sub.fg(t.subtext0);
-        self.ext_card.bg(t.base).border_color(t.surface1);
-        self.ext_card_inner.bg(t.mantle);
+        self.ext_card.bg(t.mantle);
         if total > 0 {
             self.ext_table.set_rows(rows).select(Some(s.ext_cursor.min(total - 1))).visible(true);
             self.ext_empty.visible(false);

@@ -29,12 +29,11 @@ pub enum RowBadge<'a> {
     Pill(&'a str, Color),
 }
 
-/// Rounded, spacious selectable card row shared across Wizard & inline Settings.
-/// Outer rounded border sits cleanly on `t.base` (zero square corner halo!), while the
-/// inner body fills smoothly with `surface0` (active) or `mantle` (inactive).
+/// Flush tonal selectable card row shared across Wizard & inline Settings.
+/// Uses crisp edge-to-edge Catppuccin elevation (`surface0` active, `mantle` inactive)
+/// with a left focus bar and rounded pastel status pills — zero hollow wireframe moats.
 pub struct OptionRow {
     pub row: View,
-    inner: View,
     title: Text,
     right: Text,
     desc: Text,
@@ -53,21 +52,18 @@ impl OptionRow {
             .child(&title)
             .child(&right);
         let desc = Text::new(app, "").fg(t.overlay0).wrap(WrapMode::Word).shrink(0.0);
-        let inner = View::new(app)
+        let row = View::new(app)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
+            .border_color(t.mantle)
             .bg(t.mantle)
-            .padding_x(2)
+            .padding_x(3)
             .padding_y(0)
             .shrink(0.0)
+            .visible(false)
             .child(&top)
             .child(&desc);
-        let row = View::new(app)
-            .border(BorderStyle::Rounded)
-            .border_color(t.surface0)
-            .bg(t.base)
-            .shrink(0.0)
-            .visible(false)
-            .child(&inner);
-        Self { row, inner, title, right, desc }
+        Self { row, title, right, desc }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -85,20 +81,22 @@ impl OptionRow {
     ) {
         let desc_s = desc.into();
         let active = selected && focused;
-        let fill = if active { t.surface0 } else { t.mantle };
+        let fill = if active || selected { t.surface0 } else { t.mantle };
         let border = if active {
             t.accent
         } else if selected {
             t.surface2
         } else {
-            t.surface1
+            t.mantle
         };
+        let py = u32::from(show_desc && !desc_s.is_empty() && pad_x >= 2);
         self.row
-            .bg(t.base)
+            .bg(fill)
             .border_color(border)
+            .padding_x(pad_x.max(2))
+            .padding_y(py)
             .margin_edge(Edge::Top, u32::from(separated))
             .visible(true);
-        self.inner.bg(fill).padding_x(pad_x).padding_y(0);
 
         let title_s = title.into();
         if active {
@@ -138,10 +136,9 @@ impl OptionRow {
     }
 }
 
-/// Unified rounded KPI tile shared across Probes & Local Clone views.
+/// Unified flush tonal KPI tile shared across Probes & Local Clone views.
 pub struct KpiCard {
     pub card: View,
-    inner: View,
     label: Text,
     val: Text,
 }
@@ -150,24 +147,21 @@ impl KpiCard {
     pub fn new(app: &App, title: &str, t: &Theme) -> Self {
         let label = Text::new(app, title).fg(t.overlay1).wrap(WrapMode::None);
         let val = Text::new(app, "—").fg(t.text).bold().wrap(WrapMode::None);
-        let inner = View::new(app)
+        let card = View::new(app)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
+            .border_color(t.surface2)
             .bg(t.mantle)
             .padding_x(2)
             .padding_y(0)
+            .grow(1.0)
             .child(&label)
             .child(&val);
-        let card = View::new(app)
-            .border(BorderStyle::Rounded)
-            .border_color(t.surface1)
-            .bg(t.base)
-            .grow(1.0)
-            .child(&inner);
-        Self { card, inner, label, val }
+        Self { card, label, val }
     }
 
     pub fn sync(&self, t: &Theme, border_col: Color, value: impl Into<String>, value_col: Color, pad_x: u32) {
-        self.card.bg(t.base).border_color(border_col);
-        self.inner.bg(t.mantle).padding_x(pad_x);
+        self.card.bg(t.mantle).border_color(border_col).padding_x(pad_x);
         self.label.fg(t.overlay1);
         self.val.set_text(value.into().fg(value_col).bold());
     }
@@ -176,7 +170,6 @@ impl KpiCard {
 /// Visual Catppuccin color swatch preview card for Settings → Appearance.
 pub struct SwatchCard {
     pub root: View,
-    inner: View,
     heading: Text,
     surfaces: Text,
     accents: Text,
@@ -187,26 +180,23 @@ impl SwatchCard {
         let heading = Text::new(app, "Active Palette Preview").fg(t.subtext0).shrink(0.0);
         let surfaces = Text::new(app, "").shrink(0.0);
         let accents = Text::new(app, "").shrink(0.0);
-        let inner = View::new(app)
+        let root = View::new(app)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
+            .border_color(t.accent)
             .bg(t.mantle)
-            .padding_x(2)
+            .padding_x(3)
             .padding_y(1)
             .gap(1)
+            .shrink(0.0)
             .child(&heading)
             .child(&surfaces)
             .child(&accents);
-        let root = View::new(app)
-            .border(BorderStyle::Rounded)
-            .border_color(t.surface1)
-            .bg(t.base)
-            .shrink(0.0)
-            .child(&inner);
-        Self { root, inner, heading, surfaces, accents }
+        Self { root, heading, surfaces, accents }
     }
 
     pub fn sync(&self, t: &Theme, pal: &ThemePalette) {
-        self.root.bg(t.base).border_color(t.surface1);
-        self.inner.bg(t.mantle);
+        self.root.bg(t.mantle).border_color(t.accent);
         self.heading.set_text(vec![
             "Palette  ".fg(t.overlay1),
             t.name.clone().fg(t.accent).bold(),

@@ -126,14 +126,17 @@ impl SessionsModal {
         let subtitle = Text::new(app, "").fg(t.subtext0);
         let hdr = View::new(app).gap(0).padding_edge(Edge::Bottom, 1).child(&title).child(&subtitle);
         let filter_input = Input::new(app).placeholder("Filter projects or conversations…").bind("ctrl+v", EditorAction::Paste);
-        let filter_box = View::new(app).border(BorderStyle::Rounded).border_color(t.accent).bg(t.base).padding_x(2).height(3).visible(false).child(&filter_input);
+        let filter_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.surface0).padding_x(2).height(1).visible(false).child(&filter_input);
         let list = Select::new(app)
             .show_description(true).show_scroll_indicator(true)
             .colors(t.subtext1, t.base).selected_colors(t.text, t.surface0).height(8);
         let empty_hint = Text::new(app, "  No matching conversations.").fg(t.subtext0).visible(false);
         let hint = Text::new(app, t.keycap_spans(&[("↑/↓", "move"), ("enter", "open"), ("n", "new"), ("/", "filter"), ("esc", "close")])).margin_edge(Edge::Top, 1);
         let card = View::new(app)
-            .bg(t.base).border(BorderStyle::Rounded).border_color(t.surface1)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
+            .border_color(t.accent)
+            .bg(t.base)
             .padding_x(4).padding_y(2).gap(1)
             .width(Length::percent(82.0)).max_width(96)
             .child(&hdr).child(&filter_box).child(&list).child(&empty_hint).child(&hint);
@@ -148,7 +151,7 @@ impl SessionsModal {
     pub fn sync(&self, state: &SessionsModalState, t: &Theme) {
         self.backdrop.visible(state.open).bg(t.backdrop());
         if !state.open { return; }
-        self.card.bg(t.base).border_color(t.surface1);
+        self.card.bg(t.base).border_color(t.accent);
         let matches = state.filtered_items();
         let mut proj_count = 0usize;
         let mut last_pid = "";
@@ -157,7 +160,7 @@ impl SessionsModal {
         self.subtitle.set_text(format!("{proj_count} project(s) · {} conversation(s)", matches.len()).fg(t.subtext0));
         self.hint.set_text(t.keycap_spans(&[("↑/↓", "move"), ("enter", "open"), ("n", "new"), ("/", "filter"), ("esc", "close")]));
         let show_f = state.filtering || !state.filter.is_empty();
-        self.filter_box.visible(show_f).bg(t.base).border_color(if state.filtering { t.accent } else { t.surface1 });
+        self.filter_box.visible(show_f).bg(t.surface0).border_color(if state.filtering { t.accent } else { t.surface1 });
         if self.filter_input.value() != state.filter { self.filter_input.set_value(&state.filter); }
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         if matches.is_empty() {

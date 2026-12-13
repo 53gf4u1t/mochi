@@ -85,8 +85,9 @@ fn overlay(app: &App, t: &Theme, z: i32, card: &View) -> View {
 
 fn rounded_modal_card(app: &App, t: &Theme, max_w: u32) -> View {
     View::new(app)
-        .border(BorderStyle::Rounded)
-        .border_color(t.surface1)
+        .border(BorderStyle::Single)
+        .border_sides(Sides::LEFT)
+        .border_color(t.accent)
         .bg(t.base)
         .padding_x(4)
         .padding_y(2)
@@ -188,11 +189,12 @@ impl ModalsLayer {
         let pal_hdr = View::new(app).gap(0).margin_edge(Edge::Bottom, 1).child(&pal_title).child(&pal_sub);
         let palette_input = Input::new(app).placeholder("Type to filter commands…").bind("ctrl+v", EditorAction::Paste);
         let palette_input_wrap = View::new(app)
-            .border(BorderStyle::Rounded)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
             .border_color(t.accent)
-            .bg(t.base)
+            .bg(t.surface0)
             .padding_x(2)
-            .height(3)
+            .height(1)
             .child(&palette_input);
         let palette_list = Select::new(app)
             .show_description(false)
@@ -313,7 +315,7 @@ impl ModalsLayer {
 
         self.quick_picker_backdrop.visible(s.quick_picker_open);
         if s.quick_picker_open {
-            self.quick_picker_card.bg(t.base).border_color(t.surface1);
+            self.quick_picker_card.bg(t.base).border_color(t.accent);
             let p = &s.quick_picker;
             let active_prof = s.settings.active_profile_name();
             let title = match p.locked_role {
@@ -340,7 +342,7 @@ impl ModalsLayer {
 
         self.profile_backdrop.visible(s.profile_modal_open);
         if s.profile_modal_open {
-            self.profile_card.bg(t.base).border_color(t.surface1);
+            self.profile_card.bg(t.base).border_color(t.accent);
             self.profile_title.fg(t.accent);
             self.profile_list.colors(t.subtext1, t.base).selected_colors(t.text, t.surface0);
             self.profile_hint.set_text(t.keycap_spans(&[("↑/↓", "move"), ("enter", "apply"), ("esc", "close")]));
@@ -382,7 +384,7 @@ impl ModalsLayer {
             let narrow = tw < 96;
             self.help_card
                 .bg(t.base)
-                .border_color(t.surface1)
+                .border_color(t.accent)
                 .padding_x(if narrow { 2 } else { 4 })
                 .padding_y(if th < 28 { 1 } else { 2 });
             let scroll_h = (th as u32).saturating_sub(if th < 28 { 9 } else { 14 }).clamp(8, 22);
@@ -406,8 +408,8 @@ impl ModalsLayer {
 
         self.palette_backdrop.visible(s.palette_open);
         if s.palette_open {
-            self.palette_card.bg(t.base).border_color(t.surface1);
-            self.palette_input_wrap.bg(t.base).border_color(t.accent);
+            self.palette_card.bg(t.base).border_color(t.accent);
+            self.palette_input_wrap.bg(t.surface0).border_color(t.accent);
             self.palette_list.colors(t.subtext1, t.base).selected_colors(t.accent, t.surface0);
             self.palette_hint.set_text(t.keycap_spans(&[("↑/↓", "move"), ("enter", "run"), ("esc", "close")]));
             if self.palette_input.value() != s.palette_query {
