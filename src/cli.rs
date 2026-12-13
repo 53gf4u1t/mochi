@@ -24,7 +24,10 @@ pub enum ConfigCommands {
         #[arg(long, alias = "orchestrator-model")] companion_model: Option<String>, #[arg(long)] specifier_model: Option<String>,
         #[arg(long)] executor_model: Option<String>, #[arg(long)] decider_model: Option<String>,
         #[arg(long)] decider_kind: Option<String>, #[arg(long)] research_model: Option<String>,
-        #[arg(long)] web_search_url: Option<String>, #[arg(long)] exa_api_key: Option<String>,
+        #[arg(long)] web_search_url: Option<String>,
+        #[arg(long)] tinyfish_api_key: Option<String>, #[arg(long)] enable_tinyfish: bool, #[arg(long)] disable_tinyfish: bool,
+        #[arg(long)] exa_api_key: Option<String>, #[arg(long)] enable_exa: bool, #[arg(long)] disable_exa: bool,
+        #[arg(long)] enable_rustxng: bool, #[arg(long)] disable_rustxng: bool,
         #[arg(long)] clone_model: Option<String>, #[arg(long)] confidence_threshold: Option<f32>,
         #[arg(long)] context_ratio: Option<f32>, #[arg(long)] context_limit: Option<usize>,
         #[arg(long)] max_specifier_turns: Option<usize>, #[arg(long)] max_executor_turns: Option<usize>,
@@ -192,7 +195,7 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
     match action.unwrap_or(ConfigCommands::Show) {
         ConfigCommands::Path => println!("{}", cfg_path.display()),
         ConfigCommands::Reset => if cfg_path.exists() { fs::remove_file(cfg_path)?; println!("Removed {}", cfg_path.display()); } else { println!("No config file at {}", cfg_path.display()); },
-        ConfigCommands::Set { provider, api_key, provider_priority, enable_provider, disable_provider, companion_model, specifier_model, executor_model, decider_model, decider_kind, research_model, web_search_url, exa_api_key, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
+        ConfigCommands::Set { provider, api_key, provider_priority, enable_provider, disable_provider, companion_model, specifier_model, executor_model, decider_model, decider_kind, research_model, web_search_url, tinyfish_api_key, enable_tinyfish, disable_tinyfish, exa_api_key, enable_exa, disable_exa, enable_rustxng, disable_rustxng, clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns } => {
             let mut next = settings.clone();
             if let Some(p) = &provider { let p = p.trim().to_ascii_lowercase(); if p != next.provider { next.apply_provider_defaults(&p); } }
             if let Some(k) = api_key && !k.trim().is_empty() { let target = provider.as_deref().map(|s| s.trim().to_ascii_lowercase()).unwrap_or_else(|| next.provider.clone()); next.set_api_key_for(&target, k.trim().to_string()); next.set_provider_enabled(&target, true); }
@@ -201,7 +204,14 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             if let Some(p) = disable_provider { next.set_provider_enabled(&p.trim().to_ascii_lowercase(), false); }
             for (dst, src) in [(&mut next.companion_model, companion_model), (&mut next.specifier_model, specifier_model), (&mut next.executor_model, executor_model), (&mut next.decider_model, decider_model), (&mut next.research_model, research_model), (&mut next.clone_model, clone_model)] { if let Some(m) = src { *dst = m; } }
             if let Some(u) = web_search_url { next.web_search_url = (!u.trim().is_empty()).then_some(u); }
-            if let Some(k) = exa_api_key { next.exa_api_key = (!k.trim().is_empty()).then_some(k.trim().to_string()); }
+            if let Some(k) = tinyfish_api_key { next.tinyfish_api_key = (!k.trim().is_empty()).then_some(k.trim().to_string()); if next.tinyfish_api_key.is_some() { next.tinyfish_enabled = true; } }
+            if enable_tinyfish { next.tinyfish_enabled = true; }
+            if disable_tinyfish { next.tinyfish_enabled = false; }
+            if let Some(k) = exa_api_key { next.exa_api_key = (!k.trim().is_empty()).then_some(k.trim().to_string()); if next.exa_api_key.is_some() { next.exa_enabled = true; } }
+            if enable_exa { next.exa_enabled = true; }
+            if disable_exa { next.exa_enabled = false; }
+            if enable_rustxng { next.rustxng_enabled = true; }
+            if disable_rustxng { next.rustxng_enabled = false; }
             if let Some(k) = decider_kind { next.decider_kind = match k.to_ascii_lowercase().as_str() { "decision" | "decisions" => DeciderKind::Decision, "llm" | "chat" | "responses" => DeciderKind::Llm, _ => anyhow::bail!("invalid --decider-kind '{k}' (expected 'decision' or 'llm')") }; }
             if let Some(t) = confidence_threshold { next.confidence_threshold = t; }
             if let Some(r) = context_ratio { next.context_budget_ratio = r.clamp(0.1, 1.0); }
@@ -219,12 +229,14 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             let (data_dir, r) = (UserSettings::data_dir(), check_readiness(cfg_path, &UserSettings::data_dir(), settings));
             let setup_str = if r.is_complete() { format!("{}● Ready{}", f.green, f.reset) } else { format!("{}○ Incomplete{} ({})", f.yellow, f.reset, r.missing_items().join(", ")) };
             let ctx_str = settings.context_limit_override.map(|n| format!("override {n} tok")).unwrap_or_else(|| format!("auto ({:.0}% of {} context)", settings.context_budget_ratio * 100.0, settings.provider_label()));
-            let exa_m = settings.resolve_exa_api_key().map(|k| mask_api_key(&k)).unwrap_or_else(|| "unset".into());
+            let tf_m = settings.resolve_tinyfish_api_key().map(|k| format!("{} ({})", mask_api_key(&k), if settings.tinyfish_enabled { "on" } else { "off" })).unwrap_or_else(|| "unset".into());
+            let exa_m = settings.resolve_exa_api_key().map(|k| format!("{} ({})", mask_api_key(&k), if settings.exa_enabled { "on" } else { "off" })).unwrap_or_else(|| "unset".into());
+            let rx_m = if settings.rustxng_enabled { "enabled (lazy local)" } else if settings.web_search_url.is_some() { "external URL" } else { "off (default)" };
             let ft = |n: usize| if n == 0 { "Unlimited".into() } else { n.to_string() };
             f.heading("Mochi Configuration");
             f.kv("Setup", setup_str);
             f.kv("Providers", format_provider_chain(settings));
-            f.kv("Exa Search", exa_m);
+            f.kv("Web Search", format!("{}  (TinyFish: {tf_m} · Exa: {exa_m} · RustXNG: {rx_m})", settings.active_search_summary()));
             println!();
             f.kv("Companion", &settings.companion_model);
             f.kv("Specifier", &settings.specifier_model);

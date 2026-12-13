@@ -56,6 +56,7 @@ pub mod shell;
 pub mod skills;
 pub mod specifier;
 pub mod theme;
+pub mod tinyfish;
 pub mod tools;
 pub mod transcript;
 pub mod tui;

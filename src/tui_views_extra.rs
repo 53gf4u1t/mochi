@@ -261,17 +261,29 @@ impl SettingsView {
             }
             6 => {
                 let bin = find_rustxng_binary(&s.data_dir);
-                let st = if bin.is_some() { "● Ready".fg(t.green) } else { "○ Missing".fg(t.yellow) };
+                let tf_s = match s.settings.resolve_tinyfish_api_key() {
+                    Some(k) if s.settings.tinyfish_enabled => format!("● Enabled ({} · 12k search + 1k fetch/day)", mask_api_key(&k)).fg(t.green),
+                    Some(k) => format!("○ Disabled ({})", mask_api_key(&k)).fg(t.overlay0),
+                    None => "○ Unset (mochi config set --tinyfish-api-key <key>)".fg(t.yellow),
+                };
+                let exa_s = match s.settings.resolve_exa_api_key() {
+                    Some(k) if s.settings.exa_enabled => format!("● Enabled ({} · semantic/entity/fresh)", mask_api_key(&k)).fg(t.green),
+                    Some(k) => format!("○ Disabled ({})", mask_api_key(&k)).fg(t.overlay0),
+                    None => "○ Optional (mochi config set --exa-api-key <key>)".fg(t.overlay0),
+                };
+                let rx_s = if s.settings.rustxng_enabled && bin.is_some() { "● Enabled · Ready (local)".fg(t.green) }
+                    else if s.settings.rustxng_enabled { "● Enabled · Installs lazily on first use".fg(t.yellow) }
+                    else { "○ Off by default (enable in Setup → Search)".fg(t.overlay0) };
                 let ep = s.settings.web_search_url.clone().unwrap_or_else(|| format!("http://127.0.0.1:{}", s.settings.web_search_port));
-                let exa_s = s.settings.resolve_exa_api_key().map(|k| format!("{} (lite default)", mask_api_key(&k))).unwrap_or_else(|| "Unset (mochi config set --exa-api-key <key>)".into());
                 self.detail_text.set_text(vec![
-                    "Web Search (Bundled RustXNG)   ".fg(t.text).bold(), st, "\n".into(),
-                    "Lazy local metasearch reused across instances (10m idle stop).\n\n".fg(t.subtext0),
+                    "Web Search & Fetch\n".fg(t.text).bold(),
+                    "TinyFish (free primary + JS/Cloudflare batch fetch), Exa (semantic/fresh), and optional lazy RustXNG.\n\n".fg(t.subtext0),
+                    "  TinyFish        ".fg(t.overlay0), tf_s, "\n".into(),
+                    "  Exa Search      ".fg(t.overlay0), exa_s, "\n".into(),
+                    "  RustXNG Local   ".fg(t.overlay0), rx_s, "\n\n".into(),
                     "  Research Model  ".fg(t.overlay0), format!("{}\n", s.settings.research_model).fg(t.text),
-                    "  Exa Search API  ".fg(t.overlay0), format!("{exa_s}\n").fg(t.text),
-                    "  Endpoint        ".fg(t.overlay0), format!("{ep}\n").fg(t.text),
-                    "  Categories      ".fg(t.overlay0), format!("{}\n\n", VALID_CATEGORIES.join(", ")).fg(t.subtext1),
-                    format!("  Binary  {}\n  Config  {}", bin.map(|p| p.display().to_string()).unwrap_or_else(|| "not installed".into()), rustxng_config_path(&s.data_dir).display()).fg(t.overlay0),
+                    "  Categories      ".fg(t.overlay0), format!("{}\n", VALID_CATEGORIES.join(", ")).fg(t.subtext1),
+                    format!("  RustXNG Config  {} ({ep})", rustxng_config_path(&s.data_dir).display()).fg(t.overlay0),
                 ]);
             }
             _ => self.sync_extensions(s, t),

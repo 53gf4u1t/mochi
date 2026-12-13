@@ -370,7 +370,7 @@ pub fn mount_mochi_ui(
     for (idx, pill) in ui.modals.wizard_panel.step_pills.iter().enumerate() {
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
         pill.on_mouse(move |_cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
-            let mut s = st.borrow_mut(); s.wizard.step = WizardStep::ALL[idx]; s.wizard.provider_view = ProviderSubView::List;
+            let mut s = st.borrow_mut(); s.wizard.step = WizardStep::ALL[idx]; s.wizard.provider_view = ProviderSubView::List; s.wizard.search_view = ProviderSubView::List;
             ui2.sync(&s); ui2.modals.wizard_panel.focus_active(&s.wizard);
         });
     }
@@ -400,6 +400,8 @@ pub fn mount_mochi_ui(
                 match s.wizard.step {
                     WizardStep::ProviderKey if s.wizard.provider_view == ProviderSubView::List => s.wizard.provider_cursor = idx,
                     WizardStep::ProviderKey if s.wizard.provider_view == ProviderSubView::Configure => s.wizard.action_cursor = idx,
+                    WizardStep::Search if s.wizard.search_view == ProviderSubView::List => s.wizard.search_cursor = idx,
+                    WizardStep::Search if s.wizard.search_view == ProviderSubView::Configure => s.wizard.search_action_cursor = idx,
                     WizardStep::CloneTune => s.wizard.clone_cursor = idx,
                     _ => {}
                 }

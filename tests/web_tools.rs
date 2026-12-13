@@ -401,3 +401,134 @@ async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_sta
     assert_eq!(dec_traces[0].session_id, "mochi:p1:c1:clone_verdict:esc-req_7");
     Ok(())
 }
+
+#[tokio::test]
+async fn tinyfish_search_full_features_batch_fetch_escalation_and_optin_rustxng() -> Result<()> {
+    use mochi::config::UserSettings;
+    use mochi::setup::check_readiness;
+    use mochi::tinyfish::TinyFetchFormat;
+    use mochi::web_fetch::{FetchOptions, WebFetcher};
+    use mochi::web_search::{RustXngClient, SearchOptions};
+
+    // 1. Mock TinyFish Search server validating query, location, language, page, domain_type, news[], and knowledge_graph
+    let search_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let search_addr = search_listener.local_addr()?;
+    let seen_queries = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let sq_bg = Arc::clone(&seen_queries);
+    tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = search_listener.accept().await else { break; };
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first = req.lines().next().unwrap_or("").to_string();
+            sq_bg.lock().await.push(first);
+            let body = r#"{
+                "results": [{"title": "TinyFish Docs", "url": "https://docs.tinyfish.ai/fetch?utm_source=x", "snippet": "Batch fetch up to 10 URLs", "site_name": "tinyfish.ai"}],
+                "news": [{"title": "TinyFish Launches Free Tier", "url": "https://news.example.com/tf", "snippet": "12k searches per day free", "publisher": "TechNews", "date": "2026-04-01"}],
+                "knowledge_graph": {"title": "TinyFish", "type": "Web Agent Infrastructure", "description": "Cloud browser search & fetch API", "attributes": {"Free Search": "12k/day"}}
+            }"#;
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempdir()?;
+    let client = RustXngClient::new(dir.path().to_path_buf(), 19999, None)
+        .with_exa(None, None)
+        .with_tinyfish(Some("tf_key_test".into()), Some(format!("http://{search_addr}/search")))
+        .with_rustxng_enabled(false);
+    let r = client.search_full("tinyfish", SearchOptions {
+        category: Some("news"), limit: 5, fresh: false, location: Some("US"), language: Some("en"), page: Some(2),
+    }).await?;
+    assert!(r.knowledge_graph.as_deref().unwrap_or("").contains("TinyFish (Web Agent Infrastructure)"));
+    assert_eq!(r.hits[0].engine, "tinyfish:news");
+    assert!(r.hits[0].snippet.contains("TechNews · 2026-04-01"));
+    assert_eq!(r.hits[1].url, "https://docs.tinyfish.ai/fetch");
+    let logged = seen_queries.lock().await;
+    assert!(logged[0].contains("domain_type=news") && logged[0].contains("location=US") && logged[0].contains("language=en") && logged[0].contains("page=2"));
+
+    // 2. Mock Origin + Mock TinyFish Fetch server: static stays local (0 TinyFish calls); 403 & SPA escalate; batch & json work directly
+    let origin = TcpListener::bind("127.0.0.1:0").await?;
+    let origin_addr = origin.local_addr()?;
+    tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = origin.accept().await else { break; };
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let resp = if req.contains("GET /static") {
+                let b = "<html><head><title>Static Docs</title></head><body><article><h1>Static Docs</h1><p>This page has plenty of direct static HTML content so fast local Readability handles it immediately without needing a cloud browser roundtrip at all.</p></article></body></html>";
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+            } else if req.contains("GET /blocked") {
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: 13\r\nConnection: close\r\n\r\nJust a moment".into()
+            } else {
+                let b = "<html><body><div id=\"root\"></div><noscript>Please enable JavaScript</noscript></body></html>";
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let tf_fetch = TcpListener::bind("127.0.0.1:0").await?;
+    let tf_addr = tf_fetch.local_addr()?;
+    let tf_calls = Arc::new(AtomicUsize::new(0));
+    let tf_calls_bg = Arc::clone(&tf_calls);
+    tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = tf_fetch.accept().await else { break; };
+            tf_calls_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            let v: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+            let urls: Vec<String> = v["urls"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            let fmt = v["format"].as_str().unwrap_or("markdown");
+            let mut results = Vec::new();
+            let mut errors = Vec::new();
+            for u in urls {
+                if u.contains("/missing") {
+                    errors.push(serde_json::json!({"url": u, "error": "page_not_found", "status": 404}));
+                } else if fmt == "json" {
+                    results.push(serde_json::json!({"url": u, "final_url": u, "title": "JSON Tree", "format": "json", "text": {"headings": ["Rendered"]}}));
+                } else {
+                    results.push(serde_json::json!({"url": u, "final_url": u, "title": "Rendered SPA", "author": "Mochi", "published_date": "2026-04-01", "format": "markdown", "text": "# Rendered SPA\nFull JS content extracted cleanly."}));
+                }
+            }
+            let out = serde_json::json!({"results": results, "errors": errors}).to_string();
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let fetcher = WebFetcher::new(10_000, true).with_tinyfish(Some("tf_key_test".into()), Some(format!("http://{tf_addr}/fetch")));
+    let p_static = fetcher.fetch(&format!("http://{origin_addr}/static")).await?;
+    assert!(!p_static.rendered && p_static.markdown.contains("plenty of direct static HTML"));
+    assert_eq!(tf_calls.load(Ordering::SeqCst), 0, "static HTML must NOT call TinyFish");
+
+    let p_blocked = fetcher.fetch(&format!("http://{origin_addr}/blocked")).await?;
+    assert!(p_blocked.rendered && p_blocked.markdown.contains("Full JS content") && p_blocked.author.as_deref() == Some("Mochi"));
+    let p_spa = fetcher.fetch(&format!("http://{origin_addr}/spa")).await?;
+    assert!(p_spa.rendered && p_spa.markdown.contains("Full JS content"));
+
+    // Multi-URL parallel batch with JSON format & isolated per-URL error
+    let calls_before = tf_calls.load(Ordering::SeqCst);
+    let batch = fetcher.fetch_batch(
+        &[format!("http://{origin_addr}/a"), format!("http://{origin_addr}/missing")],
+        FetchOptions { format: TinyFetchFormat::Json, render: true },
+    ).await;
+    assert_eq!(tf_calls.load(Ordering::SeqCst) - calls_before, 1, "batch must execute in ONE TinyFish POST");
+    assert!(batch[0].as_ref().unwrap().markdown.contains("Rendered"));
+    assert!(batch[1].as_ref().unwrap_err().to_string().contains("page_not_found"));
+
+    // 3. Opt-in RustXNG readiness: default rustxng_enabled=false does NOT require RustXNG installed!
+    let mut s = UserSettings::default();
+    assert!(!s.rustxng_enabled);
+    let r_off = check_readiness(&dir.path().join("cfg.json"), dir.path(), &s);
+    assert!(!r_off.missing_items().iter().any(|m| m.contains("RustXNG")));
+    s.rustxng_enabled = true;
+    let r_on = check_readiness(&dir.path().join("cfg.json"), dir.path(), &s);
+    assert!(r_on.missing_items().iter().any(|m| m.contains("RustXNG")));
+    Ok(())
+}

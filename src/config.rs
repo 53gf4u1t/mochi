@@ -41,7 +41,10 @@ pub fn mask_api_key(key: &str) -> String {
 pub struct UserSettings {
     #[serde(default = "d_prov")] pub provider: String,
     #[serde(default = "d_prio")] pub provider_priority: Vec<String>, #[serde(default)] pub disabled_providers: Vec<String>,
-    #[serde(default)] pub openrouter_api_key: Option<String>, #[serde(default)] pub opencode_api_key: Option<String>, #[serde(default)] pub exa_api_key: Option<String>,
+    #[serde(default)] pub openrouter_api_key: Option<String>, #[serde(default)] pub opencode_api_key: Option<String>,
+    #[serde(default)] pub exa_api_key: Option<String>, #[serde(default = "d_true")] pub exa_enabled: bool,
+    #[serde(default)] pub tinyfish_api_key: Option<String>, #[serde(default = "d_true")] pub tinyfish_enabled: bool,
+    #[serde(default)] pub rustxng_enabled: bool,
     #[serde(skip)] pub auth: AuthStore, #[serde(skip)] pub auth_path: Option<PathBuf>,
     #[serde(default = "d_orch", alias = "orchestrator_model")] pub companion_model: String, #[serde(default = "d_spec")] pub specifier_model: String,
     #[serde(default = "d_exec")] pub executor_model: String, #[serde(default = "d_decider")] pub decider_model: String,
@@ -55,6 +58,7 @@ pub struct UserSettings {
     #[serde(default = "d_turns")] pub max_specifier_turns: usize, #[serde(default = "d_turns")] pub max_executor_turns: usize, #[serde(default = "d_harden")] pub max_hardening_rounds: usize,
     #[serde(default)] pub clone_tune: crate::clone_trainer::CloneTuneConfig,
 }
+fn d_true() -> bool { true }
 fn d_prov() -> String { "openrouter".into() } fn d_prio() -> Vec<String> { vec!["opencode".into(), "openrouter".into()] }
 fn d_orch() -> String { DEFAULT_COMPANION_MODEL.into() } fn d_spec() -> String { DEFAULT_SPECIFIER_MODEL.into() } fn d_exec() -> String { DEFAULT_EXECUTOR_MODEL.into() }
 fn d_decider() -> String { DEFAULT_DECIDER_MODEL.into() } fn d_research() -> String { DEFAULT_RESEARCH_MODEL.into() }
@@ -64,7 +68,7 @@ fn d_cb() -> usize { 5 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize 
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
-            provider: d_prov(), provider_priority: d_prio(), disabled_providers: vec!["opencode".into(), "openrouter".into()], openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, auth: AuthStore::default(), auth_path: None, companion_model: d_orch(), specifier_model: d_spec(),
+            provider: d_prov(), provider_priority: d_prio(), disabled_providers: vec!["opencode".into(), "openrouter".into()], openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, exa_enabled: true, tinyfish_api_key: None, tinyfish_enabled: true, rustxng_enabled: false, auth: AuthStore::default(), auth_path: None, companion_model: d_orch(), specifier_model: d_spec(),
             executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision, research_model: d_research(),
             web_search_port: d_ws_port(), web_search_url: None, clone_model: d_clone_model(), clone_adapter: None,
             clone_url: d_clone_url(), embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
@@ -163,7 +167,22 @@ impl UserSettings {
     pub fn clear_legacy_key_for(&mut self, provider: &str) { if provider == "opencode" { self.opencode_api_key = None; } else { self.openrouter_api_key = None; } }
     pub fn clear_credential_for(&mut self, provider: &str) { self.auth.remove(provider); self.clear_legacy_key_for(provider); }
     pub fn resolve_exa_api_key(&self) -> Option<String> {
-        self.exa_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| std::env::var("EXA_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        self.exa_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+            .or_else(|| std::env::var("EXA_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+    }
+    pub fn resolve_tinyfish_api_key(&self) -> Option<String> {
+        self.tinyfish_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+            .or_else(|| std::env::var("TINYFISH_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+    }
+    pub fn is_tinyfish_active(&self) -> bool { self.tinyfish_enabled && self.resolve_tinyfish_api_key().is_some() }
+    pub fn is_exa_active(&self) -> bool { self.exa_enabled && self.resolve_exa_api_key().is_some() }
+    pub fn is_rustxng_active(&self) -> bool { self.rustxng_enabled || self.web_search_url.is_some() }
+    pub fn active_search_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.is_tinyfish_active() { parts.push("TinyFish"); }
+        if self.is_exa_active() { parts.push("Exa"); }
+        if self.is_rustxng_active() { parts.push("RustXNG"); }
+        if parts.is_empty() { "None (configure in Setup -> Search)".into() } else { parts.join(" · ") }
     }
 }
 

@@ -180,7 +180,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     state.settings_section = 6;
     ui.sync(&state);
     let web_txt = app.render().text();
-    assert!(web_txt.contains("Web Search (Bundled RustXNG)"));
+    assert!(web_txt.contains("Web Search & Fetch") && web_txt.contains("TinyFish") && web_txt.contains("RustXNG"));
     assert!(web_txt.contains("nemotron-3.5-lightning:free"));
     assert!(web_txt.contains("general, it, science, news"));
 

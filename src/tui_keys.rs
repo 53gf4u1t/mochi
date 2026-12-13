@@ -468,7 +468,7 @@ impl AppState {
                 1 => { self.wizard.step = WizardStep::Models; self.wizard.active = true; }
                 2 => { self.wizard.step = WizardStep::CloneTune; self.wizard.active = true; }
                 4 => self.editing_persona = true,
-                6 => { self.wizard.step = WizardStep::Install; self.wizard.active = true; }
+                6 => { self.wizard.step = WizardStep::Search; self.wizard.search_view = ProviderSubView::List; self.wizard.active = true; }
                 7 => self.toggle_selected_extension(),
                 _ => {}
             },

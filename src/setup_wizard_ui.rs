@@ -53,7 +53,7 @@ impl OptionRow {
 
 /// Responsive centered-hero Setup Wizard: adapts smoothly from compact 80×24 to ultra-wide 200×60 terminals.
 pub struct WizardPanel {
-    app: App, pub root: View, hero_wrap: View, hero_full: View, hero_compact: Text, pub step_pills: [Text; 5],
+    app: App, pub root: View, hero_wrap: View, hero_full: View, hero_compact: Text, pub step_pills: [Text; 6],
     card: View, header_group: View, card_title: Text, card_sub: Text, options_box: View, option_rows: Vec<OptionRow>,
     pub key_input: Input, key_box: View,
     pub role_tabs: TabSelect, pub model_search_input: Input, search_box: View, pub models_list: Select,
@@ -149,6 +149,7 @@ impl WizardPanel {
         }
 
         let show_opts = matches!(w.step, WizardStep::ProviderKey if w.provider_view != ProviderSubView::EditKey)
+            || matches!(w.step, WizardStep::Search if w.search_view != ProviderSubView::EditKey)
             || matches!(w.step, WizardStep::CloneTune | WizardStep::Install);
         self.options_box.visible(show_opts);
         self.key_box.visible(w.is_editing_key());
@@ -162,6 +163,7 @@ impl WizardPanel {
         match w.step {
             WizardStep::ProviderKey => self.sync_provider(w, t, tw, th),
             WizardStep::Models => self.sync_models(w, t, tw, th),
+            WizardStep::Search => self.sync_search(w, t, tw, th),
             WizardStep::CloneTune => self.sync_clone(w, t, tw, th),
             WizardStep::Install => self.sync_install(w, t, tw, th),
             WizardStep::Summary => self.sync_summary(w, t),
@@ -266,6 +268,66 @@ impl WizardPanel {
         self.models_list.height(list_h).options(opts).select(w.model_cursor.min(len.saturating_sub(1)));
     }
 
+    fn sync_search(&self, w: &SetupWizardState, t: &Theme, tw: u16, th: u16) {
+        for r in &self.option_rows { r.hide(); }
+        let pad_x = if tw < 86 { 2 } else { 3 };
+        let pad_y = u32::from(th >= 28);
+        self.options_box.gap(u32::from(pad_y == 0 && th >= 20));
+        let show_desc = th >= 22;
+        match w.search_view {
+            ProviderSubView::List => {
+                self.card_title.set_text("Web Search & Fetch".fg(t.text).bold());
+                self.card_sub.set_text("Choose which search engines to enable. Local RustXNG stays off unless enabled.".fg(t.subtext0));
+                let tf_key = w.search_has_key(0);
+                let (tf_st, tf_col) = if w.tinyfish_enabled && tf_key { ("● Enabled", t.green) }
+                    else if !w.tinyfish_enabled { ("○ Disabled", t.overlay0) }
+                    else { ("Recommended · Free", t.accent) };
+                let tf_desc = if tf_key { format!("Free 12k searches + 1k JS fetches/day · key {}", w.tinyfish_key_mask) }
+                    else { "Free 12k searches/day + 1k JS/Cloudflare fetches/day (add free API key)".into() };
+                self.option_rows[0].set(t, w.search_cursor == 0, pad_x, pad_y, show_desc, false, "1. TinyFish", tf_st, tf_col, tf_desc);
+
+                let exa_key = w.search_has_key(1);
+                let (ex_st, ex_col) = if w.exa_enabled && exa_key { ("● Enabled", t.green) }
+                    else if !w.exa_enabled { ("○ Disabled", t.overlay0) }
+                    else { ("○ Optional", t.overlay0) };
+                let ex_desc = if exa_key { format!("Semantic & entity search (papers, companies, fresh) · key {}", w.exa_key_mask) }
+                    else { "Semantic & entity search (papers, companies, people, fresh)".into() };
+                self.option_rows[1].set(t, w.search_cursor == 1, pad_x, pad_y, show_desc, false, "2. Exa", ex_st, ex_col, ex_desc);
+
+                let (rx_st, rx_col) = if w.rustxng_enabled && w.readiness.rustxng_installed { ("● Enabled · Ready", t.green) }
+                    else if w.rustxng_enabled { ("● Enabled · Lazy", t.yellow) }
+                    else { ("○ Off (default)", t.overlay0) };
+                let rx_desc = if w.rustxng_enabled { "Local zero-key metasearch — installs lazily on first use or in Runtime" }
+                    else { "Local zero-key metasearch — select to enable lazy installation" };
+                self.option_rows[2].set(t, w.search_cursor == 2, pad_x, pad_y, show_desc, false, "3. RustXNG (Local)", rx_st, rx_col, rx_desc);
+            }
+            ProviderSubView::Configure => {
+                let lbl = w.search_engine_label();
+                let is_tf = w.search_cursor == 0;
+                let enabled = if is_tf { w.tinyfish_enabled } else { w.exa_enabled };
+                let mask = if is_tf { &w.tinyfish_key_mask } else { &w.exa_key_mask };
+                let has_key = w.search_has_key(w.search_cursor);
+                self.card_title.set_text(format!("Search › {lbl}").fg(t.text).bold());
+                self.card_sub.set_text(format!("{}  ·  {}", if has_key { format!("API key ({mask})") } else { "No API key set".into() }, if enabled { "Enabled" } else { "Disabled" }).fg(t.subtext0));
+                for (i, act) in w.search_actions().into_iter().enumerate() {
+                    let (title, badge, col, desc): (String, &str, Color, String) = match act {
+                        ProviderAction::EditKey if has_key => ("Set or update API key".into(), "● Active", t.green, format!("Current key: {mask}")),
+                        ProviderAction::EditKey => ("Set API key".into(), "Not set", t.overlay0, if is_tf { "Free key from tinyfish.ai (or TINYFISH_API_KEY env)".into() } else { "Key from exa.ai (or EXA_API_KEY env)".into() }),
+                        ProviderAction::ToggleEnabled => (if enabled { format!("Disable {lbl}") } else { format!("Enable {lbl}") }, if enabled { "● ON" } else { "○ OFF" }, if enabled { t.green } else { t.yellow }, "Include or exclude this engine from web search routing".into()),
+                        _ => ("Remove API key".into(), "", t.red, "Clear saved API key from local config".into()),
+                    };
+                    self.option_rows[i].set(t, w.search_action_cursor == i, pad_x, pad_y, show_desc, false, title, badge, col, desc);
+                }
+            }
+            ProviderSubView::EditKey => {
+                let lbl = w.search_engine_label();
+                self.card_title.set_text(format!("Search › {lbl} API Key").fg(t.text).bold());
+                self.card_sub.set_text("Paste or type your API key below. Stored locally in 0600 config.json.".fg(t.subtext0));
+                if self.key_input.value() != w.api_key_input { self.key_input.set_value(&w.api_key_input); }
+            }
+        }
+    }
+
     fn sync_clone(&self, w: &SetupWizardState, t: &Theme, tw: u16, th: u16) {
         let pad_x = if tw < 86 { 2 } else { 3 };
         let show_desc = th >= 25;
@@ -315,7 +377,8 @@ impl WizardPanel {
         if w.bootstrapping {
             self.option_rows[0].set(t, true, pad_x, pad_y, show_desc, sep, format!("{spin} Installing local dependencies & RAG model…"), "Running", t.yellow, "Running in background — safe to close and continue later");
         } else if !w.readiness.is_complete() {
-            self.option_rows[0].set(t, true, pad_x, pad_y, show_desc, sep, "Install missing components", "Recommended", t.accent, "Downloads local RAG embedder, RustXNG search, and clone runtime");
+            let desc = if w.rustxng_enabled { "Downloads local RAG embedder, RustXNG search, and clone runtime" } else { "Downloads local RAG embedder and clone runtime" };
+            self.option_rows[0].set(t, true, pad_x, pad_y, show_desc, sep, "Install missing components", "Recommended", t.accent, desc);
         }
     }
 
@@ -334,6 +397,7 @@ impl WizardPanel {
             "  Executor      ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.executor_model)).fg(t.text),
             "  Decider       ".fg(t.subtext0), format!("{} ({:?})\n", w.display_name_for_model(&w.decider_model), w.decider_kind).fg(t.blue),
             "  Web Research  ".fg(t.subtext0), format!("{}\n", w.display_name_for_model(&w.research_model)).fg(t.text),
+            "  Web Search    ".fg(t.subtext0), format!("{}\n", w.active_search_summary()).fg(t.blue),
             "  Clone Tier    ".fg(t.subtext0), cap_first(w.clone_preset.label()).fg(t.accent),
         ]);
     }
@@ -346,6 +410,9 @@ impl WizardPanel {
             WizardStep::ProviderKey => &[("↑/↓", "move"), ("shift+↑/↓", "reorder"), ("enter", "select"), ("→", "next"), ("esc", "close")],
             WizardStep::Models if !w.model_search.is_empty() => &[("type", "filter"), ("↑/↓", "select"), ("tab", "role"), ("enter", "assign"), ("esc", "clear")],
             WizardStep::Models => &[("type", "filter"), ("↑/↓", "select"), ("tab", "role"), ("enter", "assign"), ("←/→", "step"), ("esc", "close")],
+            WizardStep::Search if w.is_editing_key() => &[("enter", "save"), ("esc", "back")],
+            WizardStep::Search if w.search_view == ProviderSubView::Configure => &[("↑/↓", "move"), ("enter", "select"), ("esc", "back")],
+            WizardStep::Search => &[("↑/↓", "move"), ("enter", "configure / toggle"), ("←/→", "step"), ("esc", "close")],
             WizardStep::CloneTune => &[("↑/↓", "move"), ("enter", "select"), ("←/→", "step"), ("esc", "close")],
             WizardStep::Install if w.bootstrapping => &[("esc", "close")],
             WizardStep::Install if w.readiness.is_complete() => &[("←/→", "step"), ("esc", "close")],

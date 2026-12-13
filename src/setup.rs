@@ -21,13 +21,15 @@ pub fn clone_runtime_dir(data_dir: &Path) -> PathBuf { resources_dir(data_dir).j
 pub struct SetupReadiness {
     pub config_exists: bool, pub api_key_set: bool, pub provider_valid: bool,
     pub has_rustc: bool, pub has_git: bool, pub has_uv: bool,
-    pub embedding_model_installed: bool, pub clone_runtime_synced: bool, pub rustxng_installed: bool,
+    pub embedding_model_installed: bool, pub clone_runtime_synced: bool,
+    pub rustxng_enabled: bool, pub rustxng_installed: bool,
 }
 
 impl SetupReadiness {
     pub fn is_complete(&self) -> bool {
         self.config_exists && self.api_key_set && self.provider_valid && self.has_rustc && self.has_git && self.has_uv
-            && self.embedding_model_installed && self.clone_runtime_synced && self.rustxng_installed
+            && self.embedding_model_installed && self.clone_runtime_synced
+            && (!self.rustxng_enabled || self.rustxng_installed)
     }
     pub fn missing_items(&self) -> Vec<&'static str> {
         [
@@ -36,7 +38,7 @@ impl SetupReadiness {
             (self.has_git, "git not on PATH"), (self.has_uv, "uv not on PATH"),
             (self.embedding_model_installed, "RAG embedding model not installed"),
             (self.clone_runtime_synced, "Clone runtime (.venv) not synced"),
-            (self.rustxng_installed, "RustXNG web search not installed"),
+            (!self.rustxng_enabled || self.rustxng_installed, "RustXNG web search not installed"),
         ].into_iter().filter_map(|(ok, msg)| (!ok).then_some(msg)).collect()
     }
     pub fn checklist_lines(&self) -> Vec<String> {
@@ -49,13 +51,16 @@ impl SetupReadiness {
                 .into_iter().filter_map(|(m, n)| m.then_some(n)).collect();
             format!("missing: {}", missing.join(", "))
         };
-        vec![
+        let mut lines = vec![
             format!("{} Config & provider credentials", mark(self.config_exists && self.provider_valid && self.api_key_set)),
             format!("{} Host tools ({tools_detail})", mark(tools_ok)),
             format!("{} Local memory embedder", mark(self.embedding_model_installed)),
             format!("{} Local Clone runtime", mark(self.clone_runtime_synced)),
-            format!("{} Built-in web search (RustXNG)", mark(self.rustxng_installed)),
-        ]
+        ];
+        if self.rustxng_enabled {
+            lines.push(format!("{} Local web search (RustXNG — opt-in)", mark(self.rustxng_installed)));
+        }
+        lines
     }
 }
 
@@ -80,6 +85,7 @@ pub fn check_readiness(cfg_path: &Path, data_dir: &Path, settings: &UserSettings
         has_uv: find_in_path("uv"),
         embedding_model_installed: has_model,
         clone_runtime_synced: clone_ok,
+        rustxng_enabled: settings.rustxng_enabled,
         rustxng_installed: settings.web_search_url.is_some() || find_rustxng_binary(data_dir).is_some(),
     }
 }
@@ -196,9 +202,11 @@ pub fn bootstrap_resources(
     if let Some(link) = ensure_user_bin_symlink() {
         on_step(&format!("Linked CLI command at {}", link.display()));
     }
-    on_step("Preparing local Clone runtime and web search configuration...");
+    on_step("Preparing local Clone runtime...");
     let cdir = ensure_clone_runtime_dir(data_dir)?;
-    let _ = ensure_rustxng_config(data_dir, settings.web_search_port);
+    if settings.rustxng_enabled {
+        let _ = ensure_rustxng_config(data_dir, settings.web_search_port);
+    }
     let r0 = check_readiness(cfg_path, data_dir, settings);
     if !skip_downloads {
         if r0.has_uv && !r0.clone_runtime_synced { on_step("Syncing local Clone Python environment via uv..."); sync_clone_venv(&cdir, on_step)?; }
@@ -207,7 +215,7 @@ pub fn bootstrap_resources(
             on_step(&format!("Installing local memory embedder: {}...", target.label()));
             let _ = install_single_embedder(&models_dir(data_dir), target, settings.embed_dim)?;
         }
-        if !r0.rustxng_installed { let _ = install_rustxng(data_dir, settings.web_search_port, on_step)?; }
+        if settings.rustxng_enabled && !r0.rustxng_installed { let _ = install_rustxng(data_dir, settings.web_search_port, on_step)?; }
     }
     Ok(check_readiness(cfg_path, data_dir, settings))
 }

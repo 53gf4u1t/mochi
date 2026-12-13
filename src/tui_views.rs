@@ -380,7 +380,7 @@ impl MochiUi {
                     1 => &[("↑/↓", "section"), ("enter", "models"), ("d", "decider"), ("t", "turns")],
                     2 => &[("↑/↓", "section"), ("enter", "clone tier"), ("space", "cycle"), ("ctrl+p", "palette")],
                     4 => &[("↑/↓", "section"), ("enter", "edit persona"), ("s", "sessions"), ("ctrl+p", "palette")],
-                    6 => &[("↑/↓", "section"), ("enter", "runtime setup"), ("s", "sessions"), ("ctrl+p", "palette")],
+                    6 => &[("↑/↓", "section"), ("enter", "configure search"), ("s", "sessions"), ("ctrl+p", "palette")],
                     7 => &[("↑/↓", "section"), ("tab", "items"), ("enter", "toggle"), ("ctrl+p", "palette")],
                     _ => &[("↑/↓", "section"), ("s", "sessions"), ("ctrl+p", "palette")],
                 },

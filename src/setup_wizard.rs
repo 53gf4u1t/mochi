@@ -15,13 +15,13 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WizardStep { ProviderKey = 0, Models = 1, CloneTune = 2, Install = 3, Summary = 4 }
+pub enum WizardStep { ProviderKey = 0, Models = 1, Search = 2, CloneTune = 3, Install = 4, Summary = 5 }
 
 impl WizardStep {
-    pub const ALL: [WizardStep; 5] = [Self::ProviderKey, Self::Models, Self::CloneTune, Self::Install, Self::Summary];
+    pub const ALL: [WizardStep; 6] = [Self::ProviderKey, Self::Models, Self::Search, Self::CloneTune, Self::Install, Self::Summary];
     pub fn index(self) -> usize { self as usize }
     pub fn title(self) -> &'static str {
-        match self { Self::ProviderKey => "Providers", Self::Models => "Models", Self::CloneTune => "Clone", Self::Install => "Runtime", Self::Summary => "Ready" }
+        match self { Self::ProviderKey => "Providers", Self::Models => "Models", Self::Search => "Search", Self::CloneTune => "Clone", Self::Install => "Runtime", Self::Summary => "Ready" }
     }
     pub fn next(self) -> Self { Self::ALL[(self.index() + 1).min(Self::ALL.len() - 1)] }
     pub fn prev(self) -> Self { Self::ALL[self.index().saturating_sub(1)] }
@@ -41,6 +41,10 @@ pub struct SetupWizardState {
     pub active: bool, pub step: WizardStep, pub provider: String, pub provider_priority: Vec<String>, pub disabled_providers: Vec<String>,
     pub opencode_key_mask: String, pub opencode_is_oauth: bool, pub openrouter_key_mask: String,
     pub provider_view: ProviderSubView, pub provider_cursor: usize, pub action_cursor: usize, pub clone_cursor: usize,
+    pub search_view: ProviderSubView, pub search_cursor: usize, pub search_action_cursor: usize,
+    pub tinyfish_enabled: bool, pub tinyfish_key_mask: String,
+    pub exa_enabled: bool, pub exa_key_mask: String,
+    pub rustxng_enabled: bool,
     pub api_key_input: String, pub oauth_prompt: Option<String>, pub pending_toasts: Vec<ToastItem>,
     pub config_path: PathBuf, pub data_dir: PathBuf,
     pub companion_model: String, pub specifier_model: String, pub executor_model: String,
@@ -81,6 +85,12 @@ impl SetupWizardState {
             active, step: WizardStep::ProviderKey, provider: provider.clone(), provider_priority: prio, disabled_providers: s.disabled_providers.clone(),
             opencode_key_mask: mask_for("opencode"), opencode_is_oauth, openrouter_key_mask: mask_for("openrouter"),
             provider_view: ProviderSubView::List, provider_cursor, action_cursor: 0, clone_cursor,
+            search_view: ProviderSubView::List, search_cursor: 0, search_action_cursor: 0,
+            tinyfish_enabled: s.tinyfish_enabled,
+            tinyfish_key_mask: s.resolve_tinyfish_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into()),
+            exa_enabled: s.exa_enabled,
+            exa_key_mask: s.resolve_exa_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into()),
+            rustxng_enabled: s.rustxng_enabled,
             api_key_input: String::new(), oauth_prompt: None, pending_toasts: Vec::new(), config_path, data_dir,
             companion_model: map_m(&s.companion_model), specifier_model: map_m(&s.specifier_model),
             executor_model: map_m(&s.executor_model), decider_model: map_m(&s.decider_model), decider_kind: s.decider_kind, research_model: map_m(&s.research_model),
@@ -99,7 +109,25 @@ impl SetupWizardState {
         else { "Not signed in".into() }
     }
     pub fn is_provider_enabled(&self, p: &str) -> bool { !self.disabled_providers.iter().any(|d| d == p) }
-    pub fn is_editing_key(&self) -> bool { self.step == WizardStep::ProviderKey && self.provider_view == ProviderSubView::EditKey }
+    pub fn is_editing_key(&self) -> bool {
+        (self.step == WizardStep::ProviderKey && self.provider_view == ProviderSubView::EditKey)
+            || (self.step == WizardStep::Search && self.search_view == ProviderSubView::EditKey)
+    }
+    pub fn search_engine_id(&self) -> &'static str { match self.search_cursor { 0 => "tinyfish", 1 => "exa", _ => "rustxng" } }
+    pub fn search_engine_label(&self) -> &'static str { match self.search_cursor { 0 => "TinyFish", 1 => "Exa", _ => "RustXNG" } }
+    pub fn search_has_key(&self, idx: usize) -> bool { match idx { 0 => self.tinyfish_key_mask != "Not set", 1 => self.exa_key_mask != "Not set", _ => true } }
+    pub fn search_actions(&self) -> Vec<ProviderAction> {
+        let mut out = vec![ProviderAction::EditKey, ProviderAction::ToggleEnabled];
+        if self.search_has_key(self.search_cursor) { out.push(ProviderAction::SignOut); }
+        out
+    }
+    pub fn active_search_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.tinyfish_enabled && self.search_has_key(0) { parts.push("TinyFish"); }
+        if self.exa_enabled && self.search_has_key(1) { parts.push("Exa"); }
+        if self.rustxng_enabled { parts.push("RustXNG"); }
+        if parts.is_empty() { "None configured".into() } else { parts.join(" · ") }
+    }
     pub fn is_filtering_models(&self) -> bool { self.step == WizardStep::Models }
     pub fn provider_at(&self, idx: usize) -> Option<&str> { self.provider_priority.get(idx).map(String::as_str) }
 
@@ -191,8 +219,24 @@ impl SetupWizardState {
     pub fn persist_settings(&mut self) -> Result<UserSettings> {
         let mut s = UserSettings::load_from(&self.config_path).unwrap_or_default();
         let typed = self.api_key_input.trim().to_string();
-        if !typed.is_empty() { let prov = self.provider.clone(); s.set_api_key_for(&prov, typed); s.set_provider_enabled(&prov, true); self.disabled_providers.retain(|d| d != &prov); self.api_key_input.clear(); }
+        if !typed.is_empty() {
+            if self.step == WizardStep::Search {
+                if self.search_cursor == 0 { s.tinyfish_api_key = Some(typed); s.tinyfish_enabled = true; self.tinyfish_enabled = true; }
+                else if self.search_cursor == 1 { s.exa_api_key = Some(typed); s.exa_enabled = true; self.exa_enabled = true; }
+            } else {
+                let prov = self.provider.clone(); s.set_api_key_for(&prov, typed); s.set_provider_enabled(&prov, true); self.disabled_providers.retain(|d| d != &prov);
+            }
+            self.api_key_input.clear();
+        }
         self.finish_persist(s)
+    }
+
+    pub fn clear_selected_search_key(&mut self) {
+        let mut s = UserSettings::load_from(&self.config_path).unwrap_or_default();
+        let lbl = self.search_engine_label();
+        if self.search_cursor == 0 { s.tinyfish_api_key = None; } else if self.search_cursor == 1 { s.exa_api_key = None; }
+        let _ = self.finish_persist(s);
+        self.push_toast(ToastItem::info(format!("Removed {lbl} API key")));
     }
 
     fn finish_persist(&mut self, mut s: UserSettings) -> Result<UserSettings> {
@@ -200,10 +244,13 @@ impl SetupWizardState {
         s.companion_model = self.companion_model.clone(); s.specifier_model = self.specifier_model.clone();
         s.executor_model = self.executor_model.clone(); s.decider_model = self.decider_model.clone();
         s.decider_kind = self.decider_kind; s.research_model = self.research_model.clone(); s.clone_tune.apply_preset(self.clone_preset);
+        s.tinyfish_enabled = self.tinyfish_enabled; s.exa_enabled = self.exa_enabled; s.rustxng_enabled = self.rustxng_enabled;
         s.save_to(&self.config_path)?;
         self.opencode_key_mask = s.credential_for("opencode").map(|c| c.summary()).unwrap_or_else(|| "Not signed in".into());
         self.opencode_is_oauth = s.credential_for("opencode").is_some_and(|c| c.is_oauth());
         self.openrouter_key_mask = s.credential_for("openrouter").map(|c| c.summary()).unwrap_or_else(|| "Not signed in".into());
+        self.tinyfish_key_mask = s.resolve_tinyfish_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into());
+        self.exa_key_mask = s.resolve_exa_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into());
         self.readiness = check_readiness(&self.config_path, &self.data_dir, &s);
         Ok(s)
     }
@@ -246,15 +293,18 @@ pub fn handle_wizard_key_mod(w: &mut SetupWizardState, chat_history: &mut Vec<St
 
     if code == KeyCode::Escape {
         if w.step == WizardStep::ProviderKey && w.provider_view == ProviderSubView::Configure { w.provider_view = ProviderSubView::List; return WizardAction::None; }
+        if w.step == WizardStep::Search && w.search_view == ProviderSubView::Configure { w.search_view = ProviderSubView::List; return WizardAction::None; }
         w.active = false; return WizardAction::Close;
     }
     if code == KeyCode::Left {
         if w.step == WizardStep::ProviderKey && w.provider_view == ProviderSubView::Configure { w.provider_view = ProviderSubView::List; }
-        else { w.step = w.step.prev(); w.provider_view = ProviderSubView::List; }
+        else if w.step == WizardStep::Search && w.search_view == ProviderSubView::Configure { w.search_view = ProviderSubView::List; }
+        else { w.step = w.step.prev(); w.provider_view = ProviderSubView::List; w.search_view = ProviderSubView::List; }
         return WizardAction::None;
     }
     match w.step {
         WizardStep::ProviderKey => handle_provider_step(w, code, mods),
+        WizardStep::Search => handle_search_step(w, code),
         WizardStep::CloneTune => {
             let presets = [CloneTunePreset::Feather, CloneTunePreset::Balanced, CloneTunePreset::Fast, CloneTunePreset::Custom];
             match code {
@@ -321,20 +371,76 @@ fn handle_provider_step(w: &mut SetupWizardState, code: KeyCode, mods: Modifiers
     }
 }
 
+fn handle_search_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
+    match w.search_view {
+        ProviderSubView::List => match code {
+            KeyCode::Up => w.search_cursor = w.search_cursor.saturating_sub(1),
+            KeyCode::Down => w.search_cursor = (w.search_cursor + 1).min(2),
+            KeyCode::Right => { let _ = w.persist_settings(); w.step = WizardStep::CloneTune; }
+            KeyCode::Enter => {
+                if w.search_cursor == 2 {
+                    w.rustxng_enabled = !w.rustxng_enabled;
+                    let _ = w.persist_settings();
+                    let msg = if w.rustxng_enabled { "RustXNG enabled (installs lazily on first use or in Runtime)" } else { "RustXNG disabled" };
+                    w.push_toast(ToastItem::info(msg));
+                } else {
+                    w.search_view = ProviderSubView::Configure;
+                    w.search_action_cursor = 0;
+                }
+            }
+            _ => {}
+        },
+        ProviderSubView::Configure => {
+            let actions = w.search_actions();
+            match code {
+                KeyCode::Up => w.search_action_cursor = w.search_action_cursor.saturating_sub(1),
+                KeyCode::Down => w.search_action_cursor = (w.search_action_cursor + 1).min(actions.len().saturating_sub(1)),
+                KeyCode::Enter => match actions.get(w.search_action_cursor).copied() {
+                    Some(ProviderAction::EditKey) => { w.search_view = ProviderSubView::EditKey; w.api_key_input.clear(); }
+                    Some(ProviderAction::ToggleEnabled) => {
+                        let lbl = w.search_engine_label();
+                        let on = if w.search_cursor == 0 { w.tinyfish_enabled = !w.tinyfish_enabled; w.tinyfish_enabled } else { w.exa_enabled = !w.exa_enabled; w.exa_enabled };
+                        let _ = w.persist_settings();
+                        w.push_toast(ToastItem::info(format!("{lbl} {}", if on { "enabled" } else { "disabled" })));
+                    }
+                    Some(ProviderAction::SignOut) => { w.clear_selected_search_key(); w.search_action_cursor = 0; }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        ProviderSubView::EditKey => {}
+    }
+    WizardAction::None
+}
+
 fn handle_key_edit(w: &mut SetupWizardState, chat_history: &mut Vec<String>, code: KeyCode) -> WizardAction {
+    let is_search = w.step == WizardStep::Search;
     match code {
-        KeyCode::Escape => { w.api_key_input.clear(); w.provider_view = ProviderSubView::Configure; }
+        KeyCode::Escape => {
+            w.api_key_input.clear();
+            if is_search { w.search_view = ProviderSubView::Configure; } else { w.provider_view = ProviderSubView::Configure; }
+        }
         KeyCode::Backspace => { w.api_key_input.pop(); }
         KeyCode::Char(c) => { w.api_key_input.push(c); }
         KeyCode::Enter => {
-            if w.api_key_input.trim().is_empty() { w.provider_view = ProviderSubView::Configure; return WizardAction::None; }
+            if w.api_key_input.trim().is_empty() {
+                if is_search { w.search_view = ProviderSubView::Configure; } else { w.provider_view = ProviderSubView::Configure; }
+                return WizardAction::None;
+            }
             match w.persist_settings() {
                 Ok(s) => {
-                    if let Some(cred) = s.credential_for(&w.provider) {
-                        chat_history.push(format!("Saved {} credential ({}) 0600.", UserSettings::provider_label_for(&w.provider), cred.summary()));
-                        w.push_toast(ToastItem::success(format!("Saved {} API key", UserSettings::provider_label_for(&w.provider))));
+                    if is_search {
+                        let lbl = w.search_engine_label();
+                        w.push_toast(ToastItem::success(format!("Saved {lbl} API key")));
+                        w.search_view = ProviderSubView::List;
+                    } else {
+                        if let Some(cred) = s.credential_for(&w.provider) {
+                            chat_history.push(format!("Saved {} credential ({}) 0600.", UserSettings::provider_label_for(&w.provider), cred.summary()));
+                            w.push_toast(ToastItem::success(format!("Saved {} API key", UserSettings::provider_label_for(&w.provider))));
+                        }
+                        w.provider_view = ProviderSubView::List;
                     }
-                    w.provider_view = ProviderSubView::List;
                 }
                 Err(e) => w.push_toast(ToastItem::error("Failed to save API key", e.to_string())),
             }
@@ -352,7 +458,7 @@ fn handle_models_key(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
         }
         KeyCode::BackTab => { w.role_idx = (w.role_idx + 4) % 5; w.model_cursor = 0; }
         KeyCode::Left if w.model_search.is_empty() => { w.step = WizardStep::ProviderKey; w.provider_view = ProviderSubView::List; }
-        KeyCode::Right if w.model_search.is_empty() => { let _ = w.persist_settings(); w.step = WizardStep::CloneTune; }
+        KeyCode::Right if w.model_search.is_empty() => { let _ = w.persist_settings(); w.step = WizardStep::Search; w.search_view = ProviderSubView::List; }
         KeyCode::Tab => { w.role_idx = (w.role_idx + 1) % 5; w.model_cursor = 0; }
         KeyCode::Up => { w.model_cursor = w.model_cursor.saturating_sub(1); }
         KeyCode::Down => { let len = w.model_list_len(); if len > 0 { w.model_cursor = (w.model_cursor + 1).min(len - 1); } }
@@ -407,7 +513,7 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
     panel.role_tabs.on_change({ let (st, pnl, th) = (Rc::clone(&state), Rc::clone(&panel), theme.clone()); move |_cx, i, _| { let mut w = st.borrow_mut(); w.role_idx = i.min(4); w.model_cursor = 0; pnl.sync(&w, &th); } });
     for (idx, tab) in panel.step_pills.iter().enumerate() {
         let (st, pnl, th) = (Rc::clone(&state), Rc::clone(&panel), theme.clone());
-        tab.on_mouse(move |_cx, ev| { if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) { let mut w = st.borrow_mut(); w.step = WizardStep::ALL[idx]; w.provider_view = ProviderSubView::List; pnl.sync(&w, &th); pnl.focus_active(&w); } });
+        tab.on_mouse(move |_cx, ev| { if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) { let mut w = st.borrow_mut(); w.step = WizardStep::ALL[idx]; w.provider_view = ProviderSubView::List; w.search_view = ProviderSubView::List; pnl.sync(&w, &th); pnl.focus_active(&w); } });
     }
     panel.models_list.on_select({
         let (st, cl, pnl, th, tst) = (Rc::clone(&state), Rc::clone(&chat_log), Rc::clone(&panel), theme.clone(), toasts.clone());
@@ -426,6 +532,8 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
             match w.step {
                 WizardStep::ProviderKey if w.provider_view == ProviderSubView::List => w.provider_cursor = idx,
                 WizardStep::ProviderKey if w.provider_view == ProviderSubView::Configure => w.action_cursor = idx,
+                WizardStep::Search if w.search_view == ProviderSubView::List => w.search_cursor = idx,
+                WizardStep::Search if w.search_view == ProviderSubView::Configure => w.search_action_cursor = idx,
                 WizardStep::CloneTune => w.clone_cursor = idx,
                 _ => {}
             }

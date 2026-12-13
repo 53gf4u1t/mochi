@@ -173,9 +173,19 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
     assert_eq!(w.decider_kind, DeciderKind::Llm);
     handle_wizard_key(&mut w, &mut log, KeyCode::Right);
+    assert_eq!(w.step, WizardStep::Search);
+
+    // Step 3 (Search): configure TinyFish API key & verify RustXNG stays opt-in (off by default)
+    assert!(!w.rustxng_enabled);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter); // open TinyFish Configure
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter); // open Set API key
+    for ch in "tf_test_key_987654".chars() { handle_wizard_key(&mut w, &mut log, KeyCode::Char(ch)); }
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter); // save TinyFish key
+    assert_eq!(w.search_view, mochi::setup_wizard::ProviderSubView::List);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::CloneTune);
 
-    // Step 3: Up/Down moves cursor, Enter selects & saves without jumping steps; Right advances to Install
+    // Step 4: Up/Down moves cursor, Enter selects & saves without jumping steps; Right advances to Install
     handle_wizard_key(&mut w, &mut log, KeyCode::Down);
     assert_eq!(w.clone_preset, CloneTunePreset::Feather);
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
@@ -184,7 +194,7 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::Install);
 
-    // Step 4: Left/Right navigates steps cleanly without redundant Skip/Continue rows
+    // Step 5: Left/Right navigates steps cleanly without redundant Skip/Continue rows
     handle_wizard_key(&mut w, &mut log, KeyCode::Left);
     assert_eq!(w.step, WizardStep::CloneTune);
     handle_wizard_key(&mut w, &mut log, KeyCode::Right);
@@ -198,6 +208,8 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     let saved = UserSettings::load_from(&cfg_path)?;
     assert_eq!(saved.auth.api_key("openrouter").as_deref(), Some("sk-or-v1-testkey123456"));
     assert_eq!(saved.openrouter_api_key, None);
+    assert_eq!(saved.tinyfish_api_key.as_deref(), Some("tf_test_key_987654"));
+    assert!(saved.tinyfish_enabled && !saved.rustxng_enabled);
     assert_eq!(saved.companion_model, "anthropic/claude-sonnet-4");
     assert_eq!(saved.decider_kind, DeciderKind::Llm);
     assert_eq!(saved.clone_tune.preset, CloneTunePreset::Balanced);

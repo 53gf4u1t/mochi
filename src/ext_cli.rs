@@ -226,20 +226,46 @@ pub async fn run_web_cli(args: &[String], cfg_dir: &Path, data_dir: &Path) -> Re
     let settings = UserSettings::load_from(cfg_dir.join("config.json")).unwrap_or_default();
     match sub {
         "search" => {
-            let query = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi web search <query> [--category <cat>] [--fresh] [--limit <n>]"))?;
-            let cat = flag_val(args, "--category");
-            let fresh = args.iter().any(|a| a == "--fresh");
-            let limit = flag_val(args, "--limit").and_then(|s| s.parse().ok()).unwrap_or(6);
-            let client = RustXngClient::new(data_dir.to_path_buf(), settings.web_search_port, settings.web_search_url.clone()).with_exa(settings.resolve_exa_api_key(), None);
-            let resp = client.search_with_options(query, cat, limit, fresh).await?;
+            let query = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi web search <query> [--category <cat>] [--location <US>] [--language <en>] [--page <0-10>] [--fresh] [--limit <n>]"))?;
+            let opts = crate::web_search::SearchOptions {
+                category: flag_val(args, "--category"),
+                limit: flag_val(args, "--limit").and_then(|s| s.parse().ok()).unwrap_or(6),
+                fresh: args.iter().any(|a| a == "--fresh"),
+                location: flag_val(args, "--location"),
+                language: flag_val(args, "--language"),
+                page: flag_val(args, "--page").and_then(|s| s.parse().ok()),
+            };
+            let client = RustXngClient::new(data_dir.to_path_buf(), settings.web_search_port, settings.web_search_url.clone())
+                .with_exa(settings.is_exa_active().then(|| settings.resolve_exa_api_key()).flatten(), None)
+                .with_tinyfish(settings.is_tinyfish_active().then(|| settings.resolve_tinyfish_api_key()).flatten(), None)
+                .with_rustxng_enabled(settings.rustxng_enabled);
+            let resp = client.search_full(query, opts).await?;
             println!("{}", resp.format_compact());
         }
         "fetch" => {
-            let url = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: mochi web fetch <url>"))?;
-            let page = WebFetcher::new(DEFAULT_MAX_CHARS, false).fetch(url).await?;
-            println!("{}", page.format_compact());
+            let format = crate::tinyfish::TinyFetchFormat::parse(flag_val(args, "--format"));
+            let render = args.iter().any(|a| a == "--render");
+            let mut urls = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--format" { i += 2; continue; }
+                if args[i] == "--render" { i += 1; continue; }
+                urls.push(args[i].clone());
+                i += 1;
+            }
+            if urls.is_empty() { bail!("usage: mochi web fetch <url>... [--format markdown|html|json] [--render]"); }
+            let tf_key = settings.is_tinyfish_active().then(|| settings.resolve_tinyfish_api_key()).flatten();
+            let fetcher = WebFetcher::new(DEFAULT_MAX_CHARS, false).with_tinyfish(tf_key, None);
+            let opts = crate::web_fetch::FetchOptions { format, render };
+            for (idx, res) in fetcher.fetch_batch(&urls, opts).await.into_iter().enumerate() {
+                if idx > 0 { println!("\n---\n"); }
+                match res {
+                    Ok(page) => println!("{}", page.format_compact()),
+                    Err(e) => eprintln!("Error fetching {}: {e}", urls[idx]),
+                }
+            }
         }
-        _ => bail!("usage: mochi web <search <query> [--category <cat>] [--limit <n>] | fetch <url>>"),
+        _ => bail!("usage: mochi web <search <query> [opts] | fetch <url>... [--format markdown|html|json] [--render]>"),
     }
     Ok(())
 }

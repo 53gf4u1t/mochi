@@ -1,4 +1,9 @@
-use crate::{config::UserSettings, exa::{EXA_EXCLUSIVE_CATEGORIES, EXA_SEARCH_URL, normalize_exa_category, rustxng_exa_overlay, search_exa}, setup::resources_dir};
+use crate::{
+    config::UserSettings,
+    exa::{EXA_EXCLUSIVE_CATEGORIES, EXA_SEARCH_URL, normalize_exa_category, rustxng_exa_overlay, search_exa},
+    setup::resources_dir,
+    tinyfish::{TINYFISH_SEARCH_URL, TinySearchOptions, search_tinyfish},
+};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::{collections::{HashSet, VecDeque}, fs, path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex}, time::{Duration, Instant}};
@@ -60,15 +65,30 @@ pub struct SearchHit {
 
 #[derive(Debug, Clone)]
 pub struct SearchResponse {
-    pub query: String, pub category: String, pub hits: Vec<SearchHit>, pub cached: bool,
+    pub query: String, pub category: String, pub hits: Vec<SearchHit>, pub knowledge_graph: Option<String>, pub cached: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchOptions<'a> {
+    pub category: Option<&'a str>,
+    pub limit: usize,
+    pub fresh: bool,
+    pub location: Option<&'a str>,
+    pub language: Option<&'a str>,
+    pub page: Option<usize>,
 }
 
 impl SearchResponse {
     pub fn format_compact(&self) -> String {
         use std::fmt::Write as _;
-        if self.hits.is_empty() { return format!("No results for \"{}\" (category={}).", self.query, self.category); }
+        if self.hits.is_empty() && self.knowledge_graph.is_none() {
+            return format!("No results for \"{}\" (category={}).", self.query, self.category);
+        }
         let tag = if self.cached { " [cached]" } else { "" };
         let mut out = format!("Search \"{}\" ({}){tag} — {} results:\n", self.query, self.category, self.hits.len());
+        if let Some(kg) = &self.knowledge_graph {
+            let _ = writeln!(out, "Knowledge Graph: {kg}\n");
+        }
         for (i, h) in self.hits.iter().enumerate() {
             let _ = writeln!(out, "{}. {} [{}]\n   {}\n   {}", i + 1, h.title, h.engine, h.url, h.snippet);
         }
@@ -99,10 +119,16 @@ impl<K: PartialEq, V: Clone> BoundedLru<K, V> {
 
 struct DaemonState { child: Option<Child> }
 
-/// Managed RustXNG metasearch client with lazy spawn, 10m idle sleep, token-bucket limiter & bounded LRU cache.
+type CachedSearch = (Vec<SearchHit>, Option<String>);
+
+/// Unified web search client: Exa (semantic/entity/fresh) + TinyFish (free primary SERP) + opt-in lazy RustXNG.
 pub struct RustXngClient {
-    data_dir: PathBuf, port: u16, external_url: Option<String>, exa_api_key: Option<String>, exa_url: String, http: reqwest::Client,
-    daemon: tokio::sync::Mutex<DaemonState>, cache: Mutex<BoundedLru<(String, String), Vec<SearchHit>>>,
+    data_dir: PathBuf, port: u16, external_url: Option<String>,
+    exa_api_key: Option<String>, exa_url: String,
+    tinyfish_api_key: Option<String>, tinyfish_url: String,
+    rustxng_enabled: bool,
+    http: reqwest::Client,
+    daemon: tokio::sync::Mutex<DaemonState>, cache: Mutex<BoundedLru<(String, String), CachedSearch>>,
     inflight: Arc<Semaphore>, next_slot: tokio::sync::Mutex<Instant>,
     cache_hits: std::sync::atomic::AtomicUsize, total_queries: std::sync::atomic::AtomicUsize,
 }
@@ -110,9 +136,15 @@ pub struct RustXngClient {
 impl RustXngClient {
     pub fn new(data_dir: PathBuf, port: u16, external_url: Option<String>) -> Self {
         let http = crate::fs_util::shared_http().clone();
-        let exa_api_key = UserSettings::load_from(UserSettings::config_file_path()).ok().and_then(|s| s.resolve_exa_api_key());
+        let settings = UserSettings::load_from(UserSettings::config_file_path()).ok();
+        let exa_api_key = settings.as_ref().filter(|s| s.is_exa_active()).and_then(|s| s.resolve_exa_api_key());
+        let tinyfish_api_key = settings.as_ref().filter(|s| s.is_tinyfish_active()).and_then(|s| s.resolve_tinyfish_api_key());
+        let rustxng_enabled = settings.as_ref().is_some_and(|s| s.rustxng_enabled);
         Self {
-            data_dir, port, external_url: external_url.filter(|u| !u.trim().is_empty()), exa_api_key, exa_url: EXA_SEARCH_URL.into(), http,
+            data_dir, port, external_url: external_url.filter(|u| !u.trim().is_empty()),
+            exa_api_key, exa_url: EXA_SEARCH_URL.into(),
+            tinyfish_api_key, tinyfish_url: TINYFISH_SEARCH_URL.into(),
+            rustxng_enabled, http,
             daemon: tokio::sync::Mutex::new(DaemonState { child: None }),
             cache: Mutex::new(BoundedLru::new(MAX_CACHE_ENTRIES, CACHE_TTL)),
             inflight: Arc::new(Semaphore::new(2)), next_slot: tokio::sync::Mutex::new(Instant::now()),
@@ -122,6 +154,15 @@ impl RustXngClient {
     pub fn with_exa(mut self, api_key: Option<String>, endpoint: Option<String>) -> Self {
         self.exa_api_key = api_key.filter(|s| !s.trim().is_empty());
         if let Some(ep) = endpoint { self.exa_url = ep; }
+        self
+    }
+    pub fn with_tinyfish(mut self, api_key: Option<String>, endpoint: Option<String>) -> Self {
+        self.tinyfish_api_key = api_key.filter(|s| !s.trim().is_empty());
+        if let Some(ep) = endpoint { self.tinyfish_url = ep; }
+        self
+    }
+    pub fn with_rustxng_enabled(mut self, enabled: bool) -> Self {
+        self.rustxng_enabled = enabled;
         self
     }
 
@@ -136,13 +177,22 @@ impl RustXngClient {
 
     async fn ensure_daemon(&self) -> Result<()> {
         if self.external_url.is_some() { return Ok(()); }
+        if !self.rustxng_enabled {
+            return Err(anyhow!("RustXNG is disabled. Enable TinyFish (free), Exa, or RustXNG in `mochi setup` -> Search."));
+        }
         let mut st = self.daemon.lock().await;
         if let Some(child) = &mut st.child && child.try_wait()?.is_none() { return Ok(()); }
         let addr = format!("127.0.0.1:{}", self.port);
-        // Reuse an already-running local Mochi RustXNG daemon if another mochi instance started it.
         if TcpStream::connect(&addr).await.is_ok() { return Ok(()); }
-        let bin = find_rustxng_binary(&self.data_dir)
-            .ok_or_else(|| anyhow!("RustXNG binary not installed. Run `mochi setup` or configure `web_search_url`."))?;
+        let bin = match find_rustxng_binary(&self.data_dir) {
+            Some(b) => b,
+            None => {
+                // Lazy opt-in install when user enabled RustXNG without pre-installing in Runtime
+                let (dd, port) = (self.data_dir.clone(), self.port);
+                tokio::task::spawn_blocking(move || install_rustxng(&dd, port, &mut |_| {}))
+                    .await.context("RustXNG lazy install join")??
+            }
+        };
         let cfg_path = ensure_rustxng_config_with_exa(&self.data_dir, self.port, self.exa_api_key.is_some())?;
         let mut cmd = Command::new(&bin);
         cmd.args(["--bind", "127.0.0.1", "--port", &self.port.to_string(), "--config"])
@@ -172,37 +222,82 @@ impl RustXngClient {
     }
 
     pub async fn search_with_options(&self, query: &str, category: Option<&str>, limit: usize, fresh: bool) -> Result<SearchResponse> {
+        self.search_full(query, SearchOptions { category, limit, fresh, ..Default::default() }).await
+    }
+
+    pub async fn search_full(&self, query: &str, opts: SearchOptions<'_>) -> Result<SearchResponse> {
         let q = query.trim();
         if q.is_empty() { return Err(anyhow!("search query cannot be empty")); }
-        let exa_cat = normalize_exa_category(category);
+        let limit = if opts.limit == 0 { 8 } else { opts.limit };
+        let fresh = opts.fresh;
+        let exa_cat = normalize_exa_category(opts.category);
         let is_exa_only = exa_cat.is_some_and(|c| EXA_EXCLUSIVE_CATEGORIES.contains(&c));
-        let rustxng_cat = if is_exa_only { if exa_cat == Some("research paper") { "science" } else { "general" } } else { normalize_category(category)? };
+        let rustxng_cat = if is_exa_only { if exa_cat == Some("research paper") { "science" } else { "general" } } else { normalize_category(opts.category)? };
         let label = exa_cat.filter(|_| is_exa_only || fresh).unwrap_or(rustxng_cat);
         self.total_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let key = (q.to_ascii_lowercase(), format!("{label}:{fresh}"));
-        if !fresh && let Some(hits) = self.cache.lock().unwrap().get(&key) {
+        let key = (q.to_ascii_lowercase(), format!("{label}:{fresh}:{}:{}:{}", opts.location.unwrap_or(""), opts.language.unwrap_or(""), opts.page.unwrap_or(0)));
+        if !fresh && let Some((hits, kg)) = self.cache.lock().unwrap().get(&key) {
             self.cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(SearchResponse { query: q.into(), category: label.into(), hits: hits.into_iter().take(limit.clamp(1, 10)).collect(), cached: true });
+            return Ok(SearchResponse { query: q.into(), category: label.into(), hits: hits.into_iter().take(limit.clamp(1, 10)).collect(), knowledge_graph: kg, cached: true });
         }
-        // Direct Exa `/search` on `fresh=true` (`auto` + `maxAgeHours=0`) or Exa-exclusive category; else local RustXNG (Exa `lite` + free engines).
+        // 1. Exa `/search` on `fresh=true` (`auto` + `maxAgeHours=0`) or Exa-exclusive semantic/entity category.
         if (fresh || is_exa_only) && let Some(exa_key) = &self.exa_api_key {
             let _permit = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;
             self.acquire_rate_slot().await;
             let hits = search_exa(&self.http, &self.exa_url, exa_key, q, limit.clamp(1, 10), fresh, exa_cat).await?;
-            if !fresh { self.cache.lock().unwrap().put(key, hits.clone()); }
-            return Ok(SearchResponse { query: q.into(), category: label.into(), hits, cached: false });
+            if !fresh { self.cache.lock().unwrap().put(key, (hits.clone(), None)); }
+            return Ok(SearchResponse { query: q.into(), category: label.into(), hits, knowledge_graph: None, cached: false });
         }
-        self.ensure_daemon().await?;
-        let _permit = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;
-        self.acquire_rate_slot().await;
-        let max_s = limit.clamp(1, 8).to_string();
-        let req_url = reqwest::Url::parse_with_params(&format!("{}/search", self.base_url()), &[("q", q), ("format", "json"), ("categories", rustxng_cat), ("max_results", max_s.as_str())])?;
-        let resp = self.http.get(req_url.clone()).send().await.with_context(|| format!("RustXNG request to {req_url}"))?;
-        if !resp.status().is_success() { return Err(anyhow!("RustXNG HTTP {}", resp.status())); }
-        let raw: serde_json::Value = resp.json().await.context("parse RustXNG JSON")?;
-        let hits = parse_and_dedupe_hits(&raw, 8);
-        if !fresh { self.cache.lock().unwrap().put(key, hits.clone()); }
-        Ok(SearchResponse { query: q.into(), category: rustxng_cat.into(), hits: hits.into_iter().take(limit.clamp(1, 8)).collect(), cached: false })
+        // 2. TinyFish Search first when configured (free 12k/day, fast Chromium SERP, news/research_paper verticals, location/language/page, knowledge_graph).
+        if let Some(tf_key) = &self.tinyfish_api_key {
+            let _permit = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;
+            self.acquire_rate_slot().await;
+            let domain_type = match label {
+                "news" => Some("news"),
+                "research paper" | "science" => Some("research_paper"),
+                _ => Some("web"),
+            };
+            let tf_opts = TinySearchOptions { domain_type, location: opts.location, language: opts.language, page: opts.page, limit: limit.clamp(1, 10) };
+            match search_tinyfish(&self.http, &self.tinyfish_url, tf_key, q, &tf_opts).await {
+                Ok(res) => {
+                    if !fresh { self.cache.lock().unwrap().put(key, (res.hits.clone(), res.knowledge_graph.clone())); }
+                    return Ok(SearchResponse { query: q.into(), category: label.into(), hits: res.hits, knowledge_graph: res.knowledge_graph, cached: false });
+                }
+                Err(tf_err) => {
+                    if !self.rustxng_enabled && self.external_url.is_none() {
+                        if let Some(exa_key) = &self.exa_api_key {
+                            let hits = search_exa(&self.http, &self.exa_url, exa_key, q, limit.clamp(1, 10), fresh, exa_cat).await?;
+                            if !fresh { self.cache.lock().unwrap().put(key, (hits.clone(), None)); }
+                            return Ok(SearchResponse { query: q.into(), category: label.into(), hits, knowledge_graph: None, cached: false });
+                        }
+                        return Err(tf_err);
+                    }
+                }
+            }
+        }
+        // 3. Local opt-in RustXNG (if enabled or external `web_search_url` configured).
+        if self.rustxng_enabled || self.external_url.is_some() {
+            self.ensure_daemon().await?;
+            let _permit = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;
+            self.acquire_rate_slot().await;
+            let max_s = limit.clamp(1, 8).to_string();
+            let req_url = reqwest::Url::parse_with_params(&format!("{}/search", self.base_url()), &[("q", q), ("format", "json"), ("categories", rustxng_cat), ("max_results", max_s.as_str())])?;
+            let resp = self.http.get(req_url.clone()).send().await.with_context(|| format!("RustXNG request to {req_url}"))?;
+            if !resp.status().is_success() { return Err(anyhow!("RustXNG HTTP {}", resp.status())); }
+            let raw: serde_json::Value = resp.json().await.context("parse RustXNG JSON")?;
+            let hits = parse_and_dedupe_hits(&raw, 8);
+            if !fresh { self.cache.lock().unwrap().put(key, (hits.clone(), None)); }
+            return Ok(SearchResponse { query: q.into(), category: rustxng_cat.into(), hits: hits.into_iter().take(limit.clamp(1, 8)).collect(), knowledge_graph: None, cached: false });
+        }
+        // 4. Exa `lite` fallback when only Exa is configured.
+        if let Some(exa_key) = &self.exa_api_key {
+            let _permit = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;
+            self.acquire_rate_slot().await;
+            let hits = search_exa(&self.http, &self.exa_url, exa_key, q, limit.clamp(1, 10), fresh, exa_cat).await?;
+            if !fresh { self.cache.lock().unwrap().put(key, (hits.clone(), None)); }
+            return Ok(SearchResponse { query: q.into(), category: label.into(), hits, knowledge_graph: None, cached: false });
+        }
+        Err(anyhow!("No web search engine enabled. Run `mochi setup` -> Search to enable TinyFish (free), Exa, or local RustXNG."))
     }
 }
 

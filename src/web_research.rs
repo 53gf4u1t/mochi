@@ -1,7 +1,8 @@
 use crate::{
     exa::ALL_SEARCH_CATEGORIES, llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice},
-    openai_types::ToolDefinition, prompts::extract_json_value, web_fetch::WebFetcher,
-    web_search::RustXngClient,
+    openai_types::ToolDefinition, prompts::extract_json_value, tinyfish::TinyFetchFormat,
+    web_fetch::{FetchOptions, WebFetcher},
+    web_search::{RustXngClient, SearchOptions},
 };
 use anyhow::{Result, anyhow};
 use serde_json::json;
@@ -154,11 +155,10 @@ async fn run_worker_task(ctx: WorkerCtx) {
 async fn execute_worker_loop(llm: &Arc<dyn LlmClient>, model: &str, session_id: &str, tk: &WebToolkit, history: &Arc<Mutex<Vec<ResponseItem>>>) -> Result<String> {
     let tools = worker_web_tools();
     let instructions = "You are a lightweight web extraction worker. Follow the SEARCH PLAN and output ONLY facts, quotes, numbers, and source URLs directly observed in fetched results matching REQUIRED REPORT FORMAT. Do NOT speculate or add training memory.\n\
-Search decision rules (balance free local engines with Exa):\n\
-1. Start FREE when it fits: use `category=\"it\"` for repos/packages/crates/npm/HN (`github`, `crates.io`, `npm`, `hackernews`, $0) or `category=\"science\"` for known arXiv preprints ($0) with `fresh=false`.\n\
-2. Use Exa `lite` (`fresh=false`) whenever semantic web/entity quality helps: `category=\"general\"` (official docs, tutorials, error troubleshooting, comparisons), `research paper` (concept-based paper discovery), `company` (vendor/product pages), `personal site` (engineering blogs/postmortems), `financial report`, `people`, or `news`.\n\
-3. Upgrade to `fresh=true` (Exa `auto` live crawl) ONLY when live/today/just-released info matters OR an earlier `fresh=false` search returned stale/missing results for an exact symbol or error.\n\
-4. Once snippets point to an authoritative doc/page URL, call `web_fetch(url)` (free) instead of running more searches. If absent from fetched pages, state 'Not found in fetched sources.'";
+Search & Fetch decision rules:\n\
+1. Use `web_search` with optional `category`, `location` (e.g. `US`), `language` (e.g. `en`), `page` (`0..=10`), and `fresh=true` (ONLY for live/breaking/just-released info or after a stale miss).\n\
+2. Once snippets point to authoritative doc/page URLs, use `web_fetch` instead of running more searches. You can pass a single `url` OR batch up to 10 `urls` in one call. Default `format=\"markdown\"` + `render=false` tries fast local fetch first and auto-escalates JS SPAs / Cloudflare pages to cloud browser fetch; set `render=true` explicitly for known JS-heavy SPAs or `format=\"json\"`/`\"html\"` when structured DOM trees/tables are needed.\n\
+3. If a fact is absent from fetched sources, state 'Not found in fetched sources.'";
     for _ in 0..MAX_WORKER_STEPS {
         let snap = history.lock().await.clone();
         let resp = llm.respond(
@@ -186,13 +186,34 @@ async fn run_worker_tool(tk: &WebToolkit, name: &str, args: &str) -> String {
     match name {
         "web_search" => {
             let q = v.get("query").and_then(|x| x.as_str()).unwrap_or("");
-            let cat = v.get("category").and_then(|x| x.as_str());
-            let fresh = v.get("fresh").and_then(|x| x.as_bool()).unwrap_or(false);
-            match tk.search.search_with_options(q, cat, 8, fresh).await { Ok(r) => r.format_compact(), Err(e) => format!("web_search error: {e}") }
+            let opts = SearchOptions {
+                category: v.get("category").and_then(|x| x.as_str()),
+                limit: v.get("limit").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(8),
+                fresh: v.get("fresh").and_then(|x| x.as_bool()).unwrap_or(false),
+                location: v.get("location").and_then(|x| x.as_str()),
+                language: v.get("language").and_then(|x| x.as_str()),
+                page: v.get("page").and_then(|x| x.as_u64()).map(|n| n as usize),
+            };
+            match tk.search.search_full(q, opts).await { Ok(r) => r.format_compact(), Err(e) => format!("web_search error: {e}") }
         }
         "web_fetch" => {
-            let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
-            match tk.fetch.fetch(url).await { Ok(p) => p.format_compact(), Err(e) => format!("web_fetch error: {e}") }
+            let opts = FetchOptions {
+                format: TinyFetchFormat::parse(v.get("format").and_then(|x| x.as_str())),
+                render: v.get("render").and_then(|x| x.as_bool()).unwrap_or(false),
+            };
+            let batch_urls: Vec<String> = v.get("urls").and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).take(10).collect())
+                .unwrap_or_default();
+            if !batch_urls.is_empty() {
+                let res = tk.fetch.fetch_batch(&batch_urls, opts).await;
+                res.into_iter().enumerate().map(|(i, r)| match r {
+                    Ok(p) => p.format_compact(),
+                    Err(e) => format!("URL[{}] ({}) error: {e}", i + 1, batch_urls.get(i).map(String::as_str).unwrap_or("")),
+                }).collect::<Vec<_>>().join("\n\n---\n\n")
+            } else {
+                let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                match tk.fetch.fetch_with_options(url, opts).await { Ok(p) => p.format_compact(), Err(e) => format!("web_fetch error: {e}") }
+            }
         }
         other => format!("Unknown tool '{other}'"),
     }
@@ -207,15 +228,24 @@ fn spill_history_to_disk(dir: &PathBuf, rid: &str, items: &[ResponseItem]) -> Re
 
 pub fn worker_web_tools() -> Vec<ToolDefinition> {
     vec![
-        ToolDefinition::function("web_search", "Balanced web search (<=8 results with highlights). Prefer free `it` (repos/packages/HN) or `science` (arXiv) when they fit; use Exa `lite` (`general` for docs/web, or `research paper`/`company`/`personal site`/`news`/`financial report`/`people`) when semantic/doc quality helps; set `fresh=true` (Exa `auto` live crawl) for live/just-released data or after a stale miss.", json!({
+        ToolDefinition::function("web_search", "Unified web search (TinyFish free SERP + knowledge graph / Exa semantic & fresh / optional local RustXNG). Supports category, location, language, pagination, and live freshness.", json!({
             "type": "object", "properties": {
                 "query": { "type": "string" },
-                "category": { "type": "string", "enum": ALL_SEARCH_CATEGORIES, "description": "Free: it (repos/packages/HN), science (arXiv), images/videos/music/files/maps. Exa lite: general (docs/guides/web), research paper, company, personal site, news, financial report, people." },
-                "fresh": { "type": "boolean", "description": "Default false. Set true ONLY for live/breaking/just-released info or after a stale miss." }
+                "category": { "type": "string", "enum": ALL_SEARCH_CATEGORIES, "description": "general, it, science, news, research paper, company, people, personal site, financial report, images/videos/music/files/maps." },
+                "fresh": { "type": "boolean", "description": "Default false. Set true ONLY for live/breaking/just-released info or after a stale miss." },
+                "location": { "type": "string", "description": "Optional country/region hint (e.g. 'US', 'GB', 'JP')." },
+                "language": { "type": "string", "description": "Optional language code (e.g. 'en', 'de', 'ja')." },
+                "page": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Optional pagination offset (0-10)." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Max results (default 8)." }
             }, "required": ["query"], "additionalProperties": false
         })),
-        ToolDefinition::function("web_fetch", "Fetch a URL locally, strip boilerplate with Readability, and return clean Markdown capped at ~10,000 chars.", json!({
-            "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"], "additionalProperties": false
+        ToolDefinition::function("web_fetch", "Fetch 1 URL (`url`) or batch up to 10 URLs (`urls`) cleanly. Uses fast local Readability first with automatic TinyFish cloud-browser escalation for JS SPAs / Cloudflare pages, or direct cloud rendering via `render=true` / `format=\"json\"|\"html\"`.", json!({
+            "type": "object", "properties": {
+                "url": { "type": "string", "description": "Single URL to fetch." },
+                "urls": { "type": "array", "items": { "type": "string" }, "maxItems": 10, "description": "Up to 10 URLs to fetch in parallel." },
+                "format": { "type": "string", "enum": ["markdown", "html", "json"], "description": "Output format (default 'markdown'; 'json' returns structured DOM tree via TinyFish)." },
+                "render": { "type": "boolean", "description": "Force cloud browser rendering via TinyFish (default false: fast local first + auto-escalation)." }
+            }, "additionalProperties": false
         })),
     ]
 }
