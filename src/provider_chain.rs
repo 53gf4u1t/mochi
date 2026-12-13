@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 /// Maps legacy unqualified default model IDs across providers when constructing presets;
@@ -17,7 +18,9 @@ pub fn map_model_for_provider(model: &str, provider: &str) -> String {
     let bare = crate::config::bare_model_id(model);
     match provider {
         "opencode" => match bare {
-            DEFAULT_COMPANION_MODEL | "nvidia/nemotron-3.5-super-vl:free" => OPENCODE_COMPANION_MODEL,
+            DEFAULT_COMPANION_MODEL | "nvidia/nemotron-3.5-super-vl:free" => {
+                OPENCODE_COMPANION_MODEL
+            }
             DEFAULT_EXECUTOR_MODEL => OPENCODE_EXECUTOR_MODEL,
             DEFAULT_RESEARCH_MODEL => OPENCODE_RESEARCH_MODEL,
             DEFAULT_DECIDER_MODEL => OPENCODE_DECIDER_MODEL,
@@ -51,15 +54,32 @@ impl ProviderChainClient {
         let p = provider.into();
         let mut clients = HashMap::new();
         clients.insert(p.clone(), client);
-        Self { default_provider: p, clients }
+        Self {
+            default_provider: p,
+            clients,
+        }
     }
 
-    pub fn from_map(default_provider: impl Into<String>, clients: HashMap<String, Arc<dyn LlmClient>>) -> Self {
-        Self { default_provider: default_provider.into(), clients }
+    pub fn from_map(
+        default_provider: impl Into<String>,
+        clients: HashMap<String, Arc<dyn LlmClient>>,
+    ) -> Self {
+        Self {
+            default_provider: default_provider.into(),
+            clients,
+        }
     }
 
     pub fn from_settings(settings: &UserSettings, custom_endpoint: Option<&str>) -> Option<Self> {
-        Self::from_settings_with_decisions(settings, custom_endpoint, None)
+        Self::build(settings, custom_endpoint, None, None)
+    }
+
+    pub fn from_settings_in_workspace(
+        settings: &UserSettings,
+        custom_endpoint: Option<&str>,
+        workspace_dir: &Path,
+    ) -> Option<Self> {
+        Self::build(settings, custom_endpoint, None, Some(workspace_dir))
     }
 
     pub fn from_settings_with_decisions(
@@ -67,17 +87,32 @@ impl ProviderChainClient {
         custom_endpoint: Option<&str>,
         custom_decisions: Option<&str>,
     ) -> Option<Self> {
-        let use_custom = custom_endpoint
-            .filter(|u| !u.is_empty() && *u != DEFAULT_OPENROUTER_URL && *u != DEFAULT_OPENCODE_URL);
+        Self::build(settings, custom_endpoint, custom_decisions, None)
+    }
+
+    fn build(
+        settings: &UserSettings,
+        custom_endpoint: Option<&str>,
+        custom_decisions: Option<&str>,
+        workspace_dir: Option<&Path>,
+    ) -> Option<Self> {
+        let use_custom = custom_endpoint.filter(|u| {
+            !u.is_empty() && *u != DEFAULT_OPENROUTER_URL && *u != DEFAULT_OPENCODE_URL
+        });
         let mut clients: HashMap<String, Arc<dyn LlmClient>> = HashMap::new();
         for prov in UserSettings::ALL_PROVIDERS {
-            let Some(credential) = settings.credential_for(prov) else { continue; };
+            let Some(credential) = settings.credential_for(prov) else {
+                continue;
+            };
             let ep = if prov == settings.active_provider() {
                 use_custom.unwrap_or_else(|| UserSettings::responses_endpoint_for(prov))
             } else {
                 UserSettings::responses_endpoint_for(prov)
             };
             let mut client = ProviderClient::with_credential(credential, ep);
+            if let Some(ws) = workspace_dir {
+                client = client.with_workspace_dir(ws);
+            }
             if let Some(dec) = custom_decisions {
                 client = client.with_decisions_endpoint(dec);
             }
@@ -89,9 +124,16 @@ impl ProviderChainClient {
         let default_provider = if clients.contains_key(settings.active_provider()) {
             settings.active_provider().to_string()
         } else {
-            clients.keys().next().cloned().unwrap_or_else(|| settings.active_provider().to_string())
+            clients
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| settings.active_provider().to_string())
         };
-        Some(Self { default_provider, clients })
+        Some(Self {
+            default_provider,
+            clients,
+        })
     }
 
     pub fn provider_name(&self) -> &str {
@@ -102,7 +144,10 @@ impl ProviderChainClient {
         self.clients.contains_key(provider)
     }
 
-    fn resolve_target<'a>(&'a self, model: &'a str) -> Result<(&'a str, String, &'a Arc<dyn LlmClient>)> {
+    fn resolve_target<'a>(
+        &'a self,
+        model: &'a str,
+    ) -> Result<(&'a str, String, &'a Arc<dyn LlmClient>)> {
         let (prov, bare) = parse_model_ref(model, &self.default_provider);
         let wire_model = if model.starts_with("opencode:") || model.starts_with("openrouter:") {
             bare.to_string()
@@ -145,10 +190,12 @@ impl LlmClient for ProviderChainClient {
         sub.tool_choice = req.tool_choice.clone();
         sub.max_output_tokens = req.max_output_tokens;
         sub.session_id = req.session_id;
-        client
-            .respond(sub)
-            .await
-            .map_err(|e| anyhow!("{} ({wire_model}): {e}", UserSettings::provider_label_for(prov)))
+        client.respond(sub).await.map_err(|e| {
+            anyhow!(
+                "{} ({wire_model}): {e}",
+                UserSettings::provider_label_for(prov)
+            )
+        })
     }
 
     async fn model_caps(&self, model: &str) -> Option<ModelCaps> {
@@ -167,6 +214,11 @@ impl LlmClient for ProviderChainClient {
         client
             .decide_noul_batch(&wire_model, state, questions, session_id)
             .await
-            .map_err(|e| anyhow!("{} ({wire_model}): {e}", UserSettings::provider_label_for(prov)))
+            .map_err(|e| {
+                anyhow!(
+                    "{} ({wire_model}): {e}",
+                    UserSettings::provider_label_for(prov)
+                )
+            })
     }
 }
