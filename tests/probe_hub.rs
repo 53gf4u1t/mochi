@@ -259,3 +259,66 @@ async fn report_adapter_exploit_runs_in_detached_git_worktree_and_cleans_up_comp
     assert!(leftover_runs.is_empty(), "throwaway run-* dir must be cleaned up");
     Ok(())
 }
+
+#[tokio::test]
+async fn phase2_specifier_receives_step_budget_warning_and_publishes_past_old_16_step_cap() -> Result<()> {
+    use mochi::probe_hub::ProbePlanItem;
+    use mochi::web_research::{WebResearchManager, WebToolkit};
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.project_id = Some("p_step".into());
+    cfg.conversation_id = Some("c_step".into());
+    cfg.max_hardening_rounds = 0;
+    fs::create_dir_all(cfg.probes_dir())?;
+    let probe_path = cfg.probes_dir().join("calc.rs");
+
+    // 27 exploration steps (> old 16-step cap!), then write probe on step 28 and publish on step 29
+    let mut replies = Vec::new();
+    for i in 1..=27 {
+        replies.push(ResponseItem::function_call(
+            format!("b{i}"),
+            "bash",
+            json!({"command": "echo check", "timeout_sec": 5}).to_string(),
+        ));
+    }
+    let write_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
+    replies.push(ResponseItem::function_call("b28", "bash", json!({"command": write_cmd, "timeout_sec": 15}).to_string()));
+    replies.push(ResponseItem::function_call("pub", "publish_probe", json!({"summary": "Published after step budget warning"}).to_string()));
+
+    let mock = Arc::new(MockLlmClient::new(replies));
+    let plan = vec![ProbePlanItem {
+        probe_name: "calc".into(),
+        probe_id: "calc-exact".into(),
+        stake: 8,
+        scope_and_requirements: "Return exact 42".into(),
+    }];
+    let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&mock) as Arc<dyn LlmClient>, plan);
+    let specs = hub.wait_all_v1_ready().await?;
+    assert_eq!(specs.len(), 1);
+
+    let calls = mock.recorded_calls();
+    assert!(calls.len() >= 29);
+    let step2_input = serde_json::to_string(&calls[1].input)?;
+    assert!(step2_input.contains("[Step 1/32 — 31 remaining]"), "step 1 output must include budget meter: {step2_input}");
+    let step28_input = serde_json::to_string(&calls[27].input)?;
+    assert!(
+        step28_input.contains("[Step 27/32 — 5 remaining] WARNING: Only 5 step(s) left"),
+        "step 27 output must warn explicitly to publish_probe: {step28_input}"
+    );
+
+    // Adversarial check: duplicate in-flight web_research_spawn plan is rejected cleanly
+    let slow_mock = Arc::new(MockLlmClient::new([ResponseItem::assistant("done")]));
+    let tk = WebToolkit::new(tmp.path().join("data"), 19992, None);
+    let mut mgr = WebResearchManager::new(slow_mock, "test-model".into(), tk, None);
+    let first = mgr.spawn("GSEA output format   docs", "bullets")?;
+    let dup = mgr.spawn("gsea output format docs", "bullets");
+    assert!(
+        dup.as_ref().is_err_and(|e| e.to_string().contains(&first) && e.to_string().contains("already running")),
+        "duplicate in-flight research plan must be rejected, got {dup:?}"
+    );
+    mgr.kill_all();
+    Ok(())
+}

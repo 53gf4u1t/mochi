@@ -15,12 +15,34 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{Notify, Semaphore, oneshot, watch};
 
-const MAX_SPECIFIER_V1_STEPS: usize = 16;
-const MAX_SPECIFIER_PATCH_STEPS: usize = 8;
-const MAX_EXPLOITER_STEPS: usize = 8;
-const MAX_WORKER_HISTORY_ITEMS: usize = 80;
+const MAX_SPECIFIER_V1_STEPS: usize = 32;
+const MAX_SPECIFIER_PATCH_STEPS: usize = 16;
+const MAX_EXPLOITER_STEPS: usize = 16;
+const MAX_WORKER_HISTORY_ITEMS: usize = 120;
+const WEB_WAIT_TIMEOUT_SECS: u64 = 45;
+
+fn step_budget_note(step: usize, max_steps: usize, final_action: &str) -> String {
+    let rem = max_steps.saturating_sub(step);
+    if rem > 0 && rem <= 5 {
+        format!(
+            "[Step {step}/{max_steps} — {rem} remaining] WARNING: Only {rem} step(s) left — stop exploring and call `{final_action}` NOW."
+        )
+    } else {
+        format!("[Step {step}/{max_steps} — {rem} remaining]")
+    }
+}
+
+fn append_budget_to_last_tool_output(hist: &mut [ResponseItem], note: &str) {
+    if let Some(ResponseItem::FunctionCallOutput { output, .. }) = hist.last_mut() {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(note);
+    }
+}
 
 enum ExploiterTurnResult {
     Finalized,
@@ -80,6 +102,7 @@ pub async fn run_planned_probe_lifecycle(
     if !finalized {
         run_exploiter_vs_specifier(&config, llm, &spec_sys, &spec_sid, &spec_policy, &mut web, &probe_path, spec_v1, &mut spec_hist, tx, notify).await;
     }
+    web.kill_all();
 }
 
 /// Entrypoint for existing v1 Probes on disk: attaches a fresh per-Probe `Specifier` + `Exploiter`.
@@ -99,6 +122,7 @@ pub async fn run_probe_hardening_loop(
         .with_session_prefix(config.session_id("web_research", &format!("spec-{}", spec.name)));
     let mut spec_hist = Vec::new();
     run_exploiter_vs_specifier(&config, llm, &spec_sys, &spec_sid, &spec_policy, &mut web, &probe_path, spec, &mut spec_hist, tx, notify).await;
+    web.kill_all();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -177,11 +201,12 @@ async fn run_exploiter_round(
     spec: &ProbeSpec, version: u64, hist: &mut Vec<ResponseItem>, audit: &mut ExploitAudit,
 ) -> Result<ExploiterTurnResult> {
     let tools = exploiter_tools();
-    for _ in 0..MAX_EXPLOITER_STEPS {
+    for step in 1..=MAX_EXPLOITER_STEPS {
         let resp = llm.respond(ResponseRequest::new(&config.specifier_model, hist).with_instructions(sys).with_tools(&tools, ToolChoice::Required).with_session_id(sid)).await?;
         hist.extend(resp.output.clone());
         let calls: Vec<(String, String, String)> = resp.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
-        if calls.is_empty() { hist.push(ResponseItem::user("Call `bash`, `report_output_exploit`, `report_adapter_exploit`, or `finalize_probe`.")); continue; }
+        let budget = step_budget_note(step, MAX_EXPLOITER_STEPS, "report_output_exploit/report_adapter_exploit/finalize_probe");
+        if calls.is_empty() { hist.push(ResponseItem::user(format!("Call `bash`, `report_output_exploit`, `report_adapter_exploit`, or `finalize_probe`.\n{budget}"))); continue; }
         for (cid, name, args) in calls {
             let Ok(v) = extract_json_value(&args) else { hist.push(ResponseItem::function_call_output(cid, "Invalid JSON arguments.")); continue; };
             match name.as_str() {
@@ -228,6 +253,7 @@ async fn run_exploiter_round(
                 other => hist.push(ResponseItem::function_call_output(cid, format!("Unknown tool `{other}`."))),
             }
         }
+        append_budget_to_last_tool_output(hist, &budget);
     }
     Ok(ExploiterTurnResult::Exhausted)
 }
@@ -249,12 +275,31 @@ async fn run_specifier_turn(
     let tools = specifier_tools();
     let mut last_error: Option<String> = None;
     hist.push(ResponseItem::user(prompt));
-    for _ in 0..max_steps {
+    for step in 1..=max_steps {
         for n in web.drain_completed() { hist.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report))); }
         let resp = llm.respond(ResponseRequest::new(&config.specifier_model, hist).with_instructions(sys).with_tools(&tools, ToolChoice::Required).with_session_id(sid)).await?;
         hist.extend(resp.output.clone());
         let calls: Vec<(String, String, String)> = resp.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
-        if calls.is_empty() { hist.push(ResponseItem::user("Write/edit the Probe via `bash` and call `publish_probe`.")); if let Some(p) = log_path { save_worker_jsonl(p, hist); } continue; }
+        let budget = step_budget_note(step, max_steps, "publish_probe");
+        if calls.is_empty() {
+            if web.active_count() > 0
+                && let Ok(Some(n)) = tokio::time::timeout(Duration::from_secs(WEB_WAIT_TIMEOUT_SECS), web.wait_for_next()).await
+            {
+                hist.push(ResponseItem::user(format!(
+                    "[WebResearch {} {}]:\n{}\n{budget}",
+                    n.research_id,
+                    if n.ok { "done" } else { "error" },
+                    n.report
+                )));
+            } else {
+                hist.push(ResponseItem::user(format!("Write/edit the Probe via `bash` and call `publish_probe`.\n{budget}")));
+            }
+            if let Some(p) = log_path { save_worker_jsonl(p, hist); }
+            continue;
+        }
+        let only_web_calls = calls.iter().all(|(_, name, _)| {
+            matches!(name.as_str(), "web_research_spawn" | "web_research_send" | "web_research_kill")
+        });
         for (cid, name, args) in calls {
             if let Some(out) = handle_web_research_call(web, &name, &args) { hist.push(ResponseItem::function_call_output(cid, out)); continue; }
             let Ok(v) = extract_json_value(&args) else { hist.push(ResponseItem::function_call_output(cid, "Invalid JSON arguments.")); continue; };
@@ -301,6 +346,18 @@ async fn run_specifier_turn(
                 }
                 other => hist.push(ResponseItem::function_call_output(cid, format!("Unknown tool `{other}`."))),
             }
+        }
+        append_budget_to_last_tool_output(hist, &budget);
+        if only_web_calls
+            && web.active_count() > 0
+            && let Ok(Some(n)) = tokio::time::timeout(Duration::from_secs(WEB_WAIT_TIMEOUT_SECS), web.wait_for_next()).await
+        {
+            hist.push(ResponseItem::user(format!(
+                "[WebResearch {} {}]:\n{}",
+                n.research_id,
+                if n.ok { "done" } else { "error" },
+                n.report
+            )));
         }
         trim_worker_history(hist);
         if let Some(p) = log_path { save_worker_jsonl(p, hist); }

@@ -225,6 +225,7 @@ impl MochiUi {
             .bg(t.mantle)
             .padding_x(2)
             .padding_y(1)
+            .gap(1)
             .shrink(0.0)
             .visible(false)
             .child(&streaming_hdr)
@@ -673,8 +674,8 @@ impl MochiUi {
                 .border_color(t.blue)
                 .bg(t.mantle)
                 .padding_x(2)
-                .padding_y(0)
-                .gap(0)
+                .padding_y(1)
+                .gap(1)
                 .child(&Text::new(&self.app, t.pill_spans("You", t.crust, t.blue, t.mantle)))
                 .child(&Text::new(&self.app, body_sp).wrap(WrapMode::Word).selectable(true));
             self.chat_scroll.add(&card);
@@ -688,7 +689,8 @@ impl MochiUi {
                 .border_sides(Sides::LEFT)
                 .border_color(t.accent)
                 .padding_x(2)
-                .gap(0)
+                .padding_y(1)
+                .gap(1)
                 .child(&Text::new(&self.app, t.pill_spans("Mochi", t.crust, t.accent, t.base)))
                 .child(
                     &Markdown::new(&self.app)

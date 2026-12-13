@@ -127,7 +127,7 @@ pub fn specifier_system_prompt(
              }}\n\
          }}\n\
          ```\n\
-         For subjective taste checks use `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`; optional `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`. Call `publish_probe(summary)` once `{probe_path}` is ready.\n\
+         For subjective taste checks use `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`; optional `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`. Watch `[Step N/MAX]`: rely on your assigned scope, run only brief targeted checks, and write `{probe_path}` + call `publish_probe(summary)` well before your step budget ends.\n\
          {STE100_AGENT_STYLE}\n\
          Persona:\n{persona}"
     )
