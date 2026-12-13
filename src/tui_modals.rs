@@ -1,7 +1,7 @@
 use crate::companion::{CLONE_TOOL_PREFIX, USER_ANSWER_PREFIX, load_history_file};
 use crate::config::{MochiConfig, UserSettings};
 use crate::llm::{MessageRole, ResponseItem};
-use crate::model_picker::{ModelPickerWidget, format_role_model_badge};
+use crate::model_picker::ModelPickerWidget;
 use crate::prompts::extract_json_value;
 use crate::research::FACT_TOOL_PREFIX;
 pub use crate::setup_wizard::{SetupWizardState, WizardAction, handle_wizard_key, handle_wizard_key_mod};
@@ -19,24 +19,24 @@ pub struct PendingPermissionView { pub paths: Vec<PathBuf>, pub command: String,
 pub struct PaletteEntry { pub id: &'static str, pub label: &'static str, pub badge: &'static str, pub hint: &'static str }
 
 const ALL_PALETTE: &[PaletteEntry] = &[
-    PaletteEntry { id: "view_chat", label: "Chat — Companion Zen Stream", badge: "VIEW", hint: "1" },
-    PaletteEntry { id: "view_probes", label: "Probes — LivingLedger & Worktrees", badge: "VIEW", hint: "2" },
-    PaletteEntry { id: "view_clone", label: "Clone — QLoRA Loss & RAG Telemetry", badge: "VIEW", hint: "3" },
-    PaletteEntry { id: "view_settings", label: "Settings — Providers, Models & PERSONA", badge: "VIEW", hint: "4" },
-    PaletteEntry { id: "models", label: "Models — Assign per-role (provider, model)", badge: "MODEL", hint: "/models" },
-    PaletteEntry { id: "profile", label: "Switch Profile — Fast preset model switching", badge: "PROFILE", hint: "/profile" },
-    PaletteEntry { id: "setup", label: "Setup Wizard — Providers, Keys & Runtime", badge: "SETUP", hint: "/setup" },
-    PaletteEntry { id: "persona", label: "Edit PERSONA.md — Standing Preferences", badge: "EDIT", hint: "" },
+    PaletteEntry { id: "view_chat", label: "Chat — Companion Stream", badge: "VIEW", hint: "Ctrl+1" },
+    PaletteEntry { id: "view_probes", label: "Probes — LivingLedger & Worktrees", badge: "VIEW", hint: "Ctrl+2" },
+    PaletteEntry { id: "view_clone", label: "Clone — QLoRA Loss & Telemetry", badge: "VIEW", hint: "Ctrl+3" },
+    PaletteEntry { id: "view_settings", label: "Settings — Providers, Profiles & Appearance", badge: "VIEW", hint: "Ctrl+4" },
+    PaletteEntry { id: "models", label: "Models — Assign active profile role models", badge: "MODEL", hint: "/models" },
+    PaletteEntry { id: "profile", label: "Switch Profile — Fast preset switching", badge: "PROFILE", hint: "/profile" },
+    PaletteEntry { id: "setup", label: "Setup Wizard — Full Guided Walkthrough", badge: "SETUP", hint: "/setup" },
+    PaletteEntry { id: "persona", label: "Edit Persona — Standing Preferences", badge: "EDIT", hint: "" },
     PaletteEntry { id: "web_search", label: "Web Search — TinyFish, Exa & RustXNG", badge: "WEB", hint: "" },
     PaletteEntry { id: "extensions", label: "Extensions — Plugins, Skills & MCP", badge: "EXT", hint: "" },
     PaletteEntry { id: "toggle_decider", label: "Toggle Judge Decider (Decision API / LLM)", badge: "CONFIG", hint: "" },
-    PaletteEntry { id: "toggle_pause", label: "Pause / Resume Continuous Clone Trainer", badge: "CLONE", hint: "p" },
-    PaletteEntry { id: "preset_feather", label: "Clone Preset: Feather (ultra-light default)", badge: "CLONE", hint: "f" },
-    PaletteEntry { id: "preset_balanced", label: "Clone Preset: Balanced (medium GPU)", badge: "CLONE", hint: "b" },
-    PaletteEntry { id: "preset_fast", label: "Clone Preset: Fast (max throughput)", badge: "CLONE", hint: "" },
-    PaletteEntry { id: "chat_new", label: "New Isolated Conversation", badge: "CHAT", hint: "/new" },
-    PaletteEntry { id: "sessions", label: "Sessions — Projects & Conversations", badge: "CHAT", hint: "s" },
-    PaletteEntry { id: "escalation", label: "Open Pending Escalation Card", badge: "JUDGE", hint: "e" },
+    PaletteEntry { id: "toggle_pause", label: "Pause / Resume Continuous Clone Trainer", badge: "CLONE", hint: "" },
+    PaletteEntry { id: "preset_feather", label: "Clone Tier: Feather (lightweight default)", badge: "CLONE", hint: "" },
+    PaletteEntry { id: "preset_balanced", label: "Clone Tier: Balanced (medium GPU)", badge: "CLONE", hint: "" },
+    PaletteEntry { id: "preset_fast", label: "Clone Tier: Fast (max throughput)", badge: "CLONE", hint: "" },
+    PaletteEntry { id: "chat_new", label: "New Conversation", badge: "CHAT", hint: "/new" },
+    PaletteEntry { id: "sessions", label: "Sessions — Projects & Conversations", badge: "CHAT", hint: "Ctrl+S" },
+    PaletteEntry { id: "escalation", label: "Open Pending Escalation Card", badge: "JUDGE", hint: "" },
 ];
 
 pub fn palette_entries(query: &str) -> Vec<PaletteEntry> {
@@ -48,7 +48,7 @@ pub fn palette_entries(query: &str) -> Vec<PaletteEntry> {
 pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings) -> Vec<String> {
     let mut lines = Vec::new();
     if !settings.has_any_credential() {
-        lines.push("No provider credentials — press Ctrl+P (or type /setup) to sign in to OpenCode or OpenRouter.".into());
+        lines.push("No provider credentials — press Ctrl+4 (Settings) or type /setup to sign in to OpenCode or OpenRouter.".into());
     }
     let items = load_history_file(&config.companion_transcript_path());
     for (i, item) in items.iter().enumerate() {
@@ -72,18 +72,41 @@ pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings) -> Vec<
 }
 
 fn overlay(app: &App, t: &Theme, z: i32, card: &View) -> View {
-    View::new(app).absolute().position(Edge::All, 0).bg(t.backdrop())
-        .justify(Justify::Center).align_items(Align::Center).z_index(z).visible(false).child(card)
+    View::new(app)
+        .absolute()
+        .position(Edge::All, 0)
+        .bg(t.backdrop())
+        .justify(Justify::Center)
+        .align_items(Align::Center)
+        .z_index(z)
+        .visible(false)
+        .child(card)
 }
 
-fn tonal_card(app: &App, t: &Theme, max_w: u32) -> View {
-    View::new(app).bg(t.mantle).padding_x(4).padding_y(2).gap(1).width(Length::percent(86.0)).max_width(max_w)
+fn rounded_modal_card(app: &App, t: &Theme, max_w: u32) -> View {
+    View::new(app)
+        .border(BorderStyle::Rounded)
+        .border_color(t.surface1)
+        .bg(t.base)
+        .padding_x(4)
+        .padding_y(2)
+        .gap(1)
+        .width(Length::percent(88.0))
+        .max_width(max_w)
 }
 
-fn modal_header(app: &App, t: &Theme, title: &str, subtitle: &str, col: Color) -> View {
-    let title_t = Text::new(app, title).fg(col).bold();
-    let sub_t = Text::new(app, subtitle).fg(t.subtext0).wrap(WrapMode::Word);
-    View::new(app).gap(0).padding_edge(Edge::Bottom, 1).child(&title_t).child(&sub_t)
+fn help_section(app: &App, t: &Theme, title: &str, pill_col: Color, rows: &[(&str, &str)]) -> View {
+    let hdr = Text::new(app, t.pill_spans(title, t.crust, pill_col, t.base)).shrink(0.0);
+    let mut box_v = View::new(app).gap(0).grow(1.0).child(&hdr);
+    let mut list = View::new(app).gap(0).margin_edge(Edge::Top, 1);
+    for (k, desc) in rows {
+        let key_t = Text::new(app, *k).fg(t.lavender).bold().width(14).shrink(0.0);
+        let desc_t = Text::new(app, *desc).fg(t.subtext1).wrap(WrapMode::Word).grow(1.0);
+        let row = View::new(app).row().gap(2).shrink(0.0).child(&key_t).child(&desc_t);
+        list = list.child(&row);
+    }
+    box_v = box_v.child(&list);
+    box_v
 }
 
 /// Floating OpenTUI overlays (Setup Wizard, shared Quick Model Picker, Profile Switcher, Sessions, Command Palette, Help).
@@ -92,19 +115,32 @@ pub struct ModalsLayer {
     pub wizard_backdrop: View,
     pub wizard_panel: WizardPanel,
     pub quick_picker_backdrop: View,
+    quick_picker_card: View,
     quick_picker_title: Text,
     quick_picker_sub: Text,
     pub quick_picker: ModelPickerWidget,
     quick_picker_hint: Text,
     pub profile_backdrop: View,
+    profile_card: View,
+    profile_title: Text,
     profile_sub: Text,
     pub profile_list: Select,
+    profile_hint: Text,
     pub sessions: SessionsModal,
     pub palette_backdrop: View,
+    palette_card: View,
     pub palette_input: Input,
+    palette_input_wrap: View,
     pub palette_list: Select,
     palette_empty: Text,
+    palette_hint: Text,
     pub help_backdrop: View,
+    help_card: View,
+    help_scroll: ScrollBox,
+    help_row_top: View,
+    help_row_bot: View,
+    help_sections: [View; 4],
+    help_hint: Text,
 }
 
 impl ModalsLayer {
@@ -113,62 +149,149 @@ impl ModalsLayer {
         let wizard_backdrop = overlay(app, t, 140, &wizard_panel.root);
         let sessions = SessionsModal::new(app, t);
 
-        // Shared Model Picker overlay (reused by Settings -> Models AND Error Recovery -> Change <Role> model)
+        // Shared Model Picker overlay (reused by /models AND Error Recovery -> Change <Role> model)
         let quick_picker_title = Text::new(app, "Models").fg(t.text).bold();
         let quick_picker_sub = Text::new(app, "").fg(t.subtext0).wrap(WrapMode::Word);
-        let qp_hdr = View::new(app).gap(0).padding_edge(Edge::Bottom, 1).child(&quick_picker_title).child(&quick_picker_sub);
+        let qp_hdr = View::new(app).gap(0).margin_edge(Edge::Bottom, 1).child(&quick_picker_title).child(&quick_picker_sub);
         let quick_picker = ModelPickerWidget::new(app, t);
-        let quick_picker_hint = Text::new(app, "").fg(t.overlay0).margin_edge(Edge::Top, 1);
-        let qp_card = tonal_card(app, t, 96).child(&qp_hdr).child(&quick_picker.root).child(&quick_picker_hint);
-        qp_card.on_mouse(|cx, _| cx.stop_propagation());
-        let quick_picker_backdrop = overlay(app, t, 138, &qp_card);
+        let quick_picker_hint = Text::new(app, "").fg(t.overlay1).margin_edge(Edge::Top, 1);
+        let quick_picker_card = rounded_modal_card(app, t, 96)
+            .child(&qp_hdr)
+            .child(&quick_picker.root)
+            .child(&quick_picker_hint);
+        quick_picker_card.on_mouse(|cx, _| cx.stop_propagation());
+        let quick_picker_backdrop = overlay(app, t, 138, &quick_picker_card);
 
-        // Compact Profile Switcher modal (reused by Settings, /profile, Command Palette, and Error Recovery)
-        let prof_title = Text::new(app, "Profiles").fg(t.accent).bold();
-        let profile_sub = Text::new(app, "Switch all 5 role models at once with a saved profile.").fg(t.subtext0).wrap(WrapMode::Word);
-        let prof_hdr = View::new(app).gap(0).padding_edge(Edge::Bottom, 1).child(&prof_title).child(&profile_sub);
-        let profile_list = Select::new(app).show_description(true).show_scroll_indicator(true)
-            .colors(t.subtext1, t.mantle).selected_colors(t.text, t.surface0).height(10);
-        let prof_hint = Text::new(app, t.keycap_spans(&[("↑/↓", "move"), ("enter", "apply"), ("esc", "close")])).margin_edge(Edge::Top, 1);
-        let prof_card = tonal_card(app, t, 88).child(&prof_hdr).child(&profile_list).child(&prof_hint);
-        prof_card.on_mouse(|cx, _| cx.stop_propagation());
-        let profile_backdrop = overlay(app, t, 136, &prof_card);
+        // Compact Profile Switcher modal
+        let profile_title = Text::new(app, "Profiles").fg(t.accent).bold();
+        let profile_sub = Text::new(app, "Switch all 5 role models at once.").fg(t.subtext0).wrap(WrapMode::Word);
+        let prof_hdr = View::new(app).gap(0).margin_edge(Edge::Bottom, 1).child(&profile_title).child(&profile_sub);
+        let profile_list = Select::new(app)
+            .show_description(true)
+            .show_scroll_indicator(true)
+            .colors(t.subtext1, t.base)
+            .selected_colors(t.text, t.surface0)
+            .height(10);
+        let profile_hint = Text::new(app, t.keycap_spans(&[("↑/↓", "move"), ("enter", "apply"), ("esc", "close")])).margin_edge(Edge::Top, 1);
+        let profile_card = rounded_modal_card(app, t, 88)
+            .child(&prof_hdr)
+            .child(&profile_list)
+            .child(&profile_hint);
+        profile_card.on_mouse(|cx, _| cx.stop_propagation());
+        let profile_backdrop = overlay(app, t, 136, &profile_card);
 
-        let pal_hdr = modal_header(app, t, "Command Palette", "Search actions or type /models, /profile, /settings, /probes, /clone, /sessions, /new.", t.text);
+        // Command Palette
+        let pal_title = Text::new(app, "Command Palette").fg(t.text).bold();
+        let pal_sub = Text::new(app, "Search actions or type /models, /profile, /settings, /probes, /clone, /sessions, /new.")
+            .fg(t.subtext0)
+            .wrap(WrapMode::Word);
+        let pal_hdr = View::new(app).gap(0).margin_edge(Edge::Bottom, 1).child(&pal_title).child(&pal_sub);
         let palette_input = Input::new(app).placeholder("Type to filter commands…").bind("ctrl+v", EditorAction::Paste);
-        let pal_input_wrap = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.mantle).padding_x(2).height(1).child(&palette_input);
-        let palette_list = Select::new(app).show_description(false).show_scroll_indicator(true)
-            .colors(t.subtext1, t.mantle).selected_colors(t.accent, t.surface0).height(12);
-        let palette_empty = Text::new(app, "  No matching commands — press Enter to run as slash command").fg(t.subtext0).visible(false);
-        let pal_hint = Text::new(app, t.keycap_spans(&[("↑/↓", "move"), ("enter", "run"), ("esc", "close")])).margin_edge(Edge::Top, 1);
-        let pal_card = tonal_card(app, t, 78)
-            .child(&pal_hdr).child(&pal_input_wrap).child(&palette_list).child(&palette_empty).child(&pal_hint);
-        pal_card.on_mouse(|cx, _| cx.stop_propagation());
-        let palette_backdrop = overlay(app, t, 130, &pal_card);
+        let palette_input_wrap = View::new(app)
+            .border(BorderStyle::Rounded)
+            .border_color(t.accent)
+            .bg(t.base)
+            .padding_x(2)
+            .height(3)
+            .child(&palette_input);
+        let palette_list = Select::new(app)
+            .show_description(false)
+            .show_scroll_indicator(true)
+            .colors(t.subtext1, t.base)
+            .selected_colors(t.accent, t.surface0)
+            .height(12);
+        let palette_empty = Text::new(app, "  No matching commands — press Enter to run as slash command")
+            .fg(t.subtext0)
+            .visible(false);
+        let palette_hint = Text::new(app, t.keycap_spans(&[("↑/↓", "move"), ("enter", "run"), ("esc", "close")])).margin_edge(Edge::Top, 1);
+        let palette_card = rounded_modal_card(app, t, 82)
+            .child(&pal_hdr)
+            .child(&palette_input_wrap)
+            .child(&palette_list)
+            .child(&palette_empty)
+            .child(&palette_hint);
+        palette_card.on_mouse(|cx, _| cx.stop_propagation());
+        let palette_backdrop = overlay(app, t, 130, &palette_card);
 
-        let help_hdr = modal_header(app, t, "Keyboard & Mouse Guide", "Every view works seamlessly with both keyboard and mouse.", t.accent);
-        let help_body = Text::new(app,
-            "  Ctrl+P         Open Command Palette from anywhere\n\
-             \x20 /...           Inline slash autocomplete in Chat (/models, /profile, /settings, /probes, /clone, /sessions, /setup, /new)\n\
-             \x20 Question Card  ↑/↓ choose · Space multi-toggle · Tab inline note · Enter submit · Esc minimize\n\
-             \x20 Permission     ↑/↓ + Enter or y / c / p / n (click any row to decide)\n\
-             \x20 Model Error    m change role model · p switch profile · r retry · esc stop\n\
-             \x20 Escalation     Tab verdict ↔ reasoning · Enter submit · Esc defer to top bar\n\
-             \x20 Views & Tabs   Click top bar · Tab on empty Chat input · or Esc → 1–4\n\
-             \x20 Sessions       Click project · conv in top bar, type /sessions, or press s in nav\n\
-             \x20 Scroll & Copy  Mouse wheel or PgUp/PgDn · drag text to copy to clipboard\n\
-             \x20 Quit           Ctrl+C immediately, or q twice (q×2) in navigation mode"
-        ).fg(t.text);
-        let help_hint = Text::new(app, t.keycap_spans(&[("esc", "close")])).margin_edge(Edge::Top, 1);
-        let help_card = tonal_card(app, t, 88).child(&help_hdr).child(&help_body).child(&help_hint);
+        // Redesigned 2-Column Structured Keyboard & Mouse Guide (zero raw text wrap breakage!)
+        let help_title = Text::new(app, "Keyboard & Mouse Guide").fg(t.accent).bold();
+        let help_sub = Text::new(app, "Modeless navigation — every action works cleanly with keyboard or mouse.")
+            .fg(t.subtext0)
+            .wrap(WrapMode::Word);
+        let help_hdr = View::new(app).gap(0).margin_edge(Edge::Bottom, 1).child(&help_title).child(&help_sub);
+
+        let sec_nav = help_section(app, t, "Navigation", t.accent, &[
+            ("Ctrl+1–4", "Switch view (Chat, Probes, Clone, Settings)"),
+            ("Ctrl+P", "Open Command Palette"),
+            ("Ctrl+S", "Open Sessions switcher"),
+            ("Tab / S-Tab", "Cycle focus within the current view or card"),
+            ("Esc", "Step back, clear filter, or close modal"),
+        ]);
+        let sec_chat = help_section(app, t, "Chat & Composer", t.blue, &[
+            ("Enter", "Send message"),
+            ("Shift+Enter", "Insert newline"),
+            ("/", "Inline slash commands (/models, /profile, /new)"),
+            ("PgUp / PgDn", "Scroll conversation (or use mouse wheel)"),
+        ]);
+        let sec_cards = help_section(app, t, "Interactive Cards", t.teal, &[
+            ("↑ / ↓", "Choose option or scroll list"),
+            ("Space", "Toggle checkbox in multi-select questions"),
+            ("y / c / p / n", "Permission approval decisions"),
+            ("m / p / r", "Model error: change model, profile, or retry"),
+        ]);
+        let sec_general = help_section(app, t, "General", t.pink, &[
+            ("Mouse", "Click tabs, cards, rows, or drag text to copy"),
+            ("Ctrl+C", "Copy selection, clear draft, or stop turn"),
+            ("Ctrl+Q", "Quit Mochi (safe on macOS, Linux & Windows)"),
+            ("Ctrl+/ · F1", "Toggle this guide"),
+        ]);
+
+        let help_row_top = View::new(app).row().gap(4).shrink(0.0).child(&sec_nav).child(&sec_chat);
+        let help_row_bot = View::new(app).row().gap(4).margin_edge(Edge::Top, 1).shrink(0.0).child(&sec_cards).child(&sec_general);
+        let help_scroll = ScrollBox::new(app)
+            .scrollbars(true)
+            .scrollbar_colors(t.surface2, t.base)
+            .height(18);
+        help_scroll.add(&help_row_top).add(&help_row_bot);
+        let help_hint = Text::new(app, t.keycap_spans(&[("esc", "close"), ("enter", "close")])).margin_edge(Edge::Top, 1);
+        let help_card = rounded_modal_card(app, t, 100)
+            .child(&help_hdr)
+            .child(&help_scroll)
+            .child(&help_hint);
         help_card.on_mouse(|cx, _| cx.stop_propagation());
         let help_backdrop = overlay(app, t, 135, &help_card);
 
         Self {
-            app: app.clone(), wizard_backdrop, wizard_panel,
-            quick_picker_backdrop, quick_picker_title, quick_picker_sub, quick_picker, quick_picker_hint,
-            profile_backdrop, profile_sub, profile_list,
-            sessions, palette_backdrop, palette_input, palette_list, palette_empty, help_backdrop,
+            app: app.clone(),
+            wizard_backdrop,
+            wizard_panel,
+            quick_picker_backdrop,
+            quick_picker_card,
+            quick_picker_title,
+            quick_picker_sub,
+            quick_picker,
+            quick_picker_hint,
+            profile_backdrop,
+            profile_card,
+            profile_title,
+            profile_sub,
+            profile_list,
+            profile_hint,
+            sessions,
+            palette_backdrop,
+            palette_card,
+            palette_input,
+            palette_input_wrap,
+            palette_list,
+            palette_empty,
+            palette_hint,
+            help_backdrop,
+            help_card,
+            help_scroll,
+            help_row_top,
+            help_row_bot,
+            help_sections: [sec_nav, sec_chat, sec_cards, sec_general],
+            help_hint,
         }
     }
 
@@ -184,10 +307,13 @@ impl ModalsLayer {
     pub fn sync(&self, s: &AppState, t: &Theme) {
         let (tw, th) = self.app.size();
         self.wizard_backdrop.visible(s.wizard.active);
-        if s.wizard.active { self.wizard_panel.sync(&s.wizard, t); }
+        if s.wizard.active {
+            self.wizard_panel.sync(&s.wizard, t);
+        }
 
         self.quick_picker_backdrop.visible(s.quick_picker_open);
         if s.quick_picker_open {
+            self.quick_picker_card.bg(t.base).border_color(t.surface1);
             let p = &s.quick_picker;
             let active_prof = s.settings.active_profile_name();
             let title = match p.locked_role {
@@ -196,13 +322,13 @@ impl ModalsLayer {
             };
             self.quick_picker_title.set_text(title.fg(t.accent).bold());
             let sub = if p.locked_role.is_some() {
-                "Pick a replacement model across connected providers".to_string()
+                "Pick a replacement model across connected providers"
             } else {
-                "Type to filter models across connected providers".to_string()
+                "Type to filter models across connected providers"
             };
             self.quick_picker_sub.set_text(sub.fg(t.subtext0));
-            let inner_w = ((tw as usize * 86) / 100).min(96).saturating_sub(8);
-            let list_h = (th.saturating_sub(14)).clamp(5, 14) as u32;
+            let inner_w = ((tw as usize * 88) / 100).min(96).saturating_sub(10);
+            let list_h = (th.saturating_sub(16)).clamp(5, 14) as u32;
             self.quick_picker.sync(p, t, inner_w, list_h);
             let hints: &[(&str, &str)] = if p.locked_role.is_some() {
                 &[("type", "filter"), ("↑/↓", "move"), ("enter", "assign & retry"), ("esc", "cancel")]
@@ -214,30 +340,79 @@ impl ModalsLayer {
 
         self.profile_backdrop.visible(s.profile_modal_open);
         if s.profile_modal_open {
+            self.profile_card.bg(t.base).border_color(t.surface1);
+            self.profile_title.fg(t.accent);
+            self.profile_list.colors(t.subtext1, t.base).selected_colors(t.text, t.surface0);
+            self.profile_hint.set_text(t.keycap_spans(&[("↑/↓", "move"), ("enter", "apply"), ("esc", "close")]));
             let profiles = s.settings.available_profiles();
             let active_lbl = s.settings.active_profile_name();
-            self.profile_sub.set_text(format!("Active: {active_lbl}  ·  Pick a profile to switch all 5 role models at once.").fg(t.subtext0));
+            self.profile_sub
+                .set_text(format!("Active: {active_lbl}  ·  Pick a profile to switch all 5 role models at once.").fg(t.subtext0));
             let fb = s.settings.active_provider();
-            let opts: Vec<SelectOption> = profiles.iter().map(|(name, prof)| {
-                let is_cur = active_lbl.eq_ignore_ascii_case(name);
-                let dot = if is_cur { "●" } else { "○" };
-                let provs = prof.providers_used(fb).into_iter().map(UserSettings::provider_label_for).collect::<Vec<_>>().join(" + ");
-                SelectOption::new(
-                    format!("{dot} {name}   ({provs})"),
-                    format!("Comp: {} · Exec: {}", format_role_model_badge(&prof.companion_model, fb), format_role_model_badge(&prof.executor_model, fb)),
-                )
-            }).collect();
+            let opts: Vec<SelectOption> = profiles
+                .iter()
+                .map(|(name, prof)| {
+                    let is_cur = active_lbl.eq_ignore_ascii_case(name);
+                    let dot = if is_cur { "●" } else { "○" };
+                    let provs = prof
+                        .providers_used(fb)
+                        .into_iter()
+                        .map(UserSettings::provider_label_for)
+                        .collect::<Vec<_>>()
+                        .join(" + ");
+                    SelectOption::new(
+                        format!("{dot} {name}   ({provs})"),
+                        format!(
+                            "Comp: {}  ·  Exec: {}",
+                            s.wizard.display_name_for_model(&prof.companion_model),
+                            s.wizard.display_name_for_model(&prof.executor_model),
+                        ),
+                    )
+                })
+                .collect();
             let h = (opts.len() * 2).clamp(4, 12) as u32;
             let sel = s.profile_cursor.min(opts.len().saturating_sub(1));
             self.profile_list.height(h).options(opts).select(sel);
         }
 
         self.sessions.sync(&s.sessions, t);
+
         self.help_backdrop.visible(s.help_open);
+        if s.help_open {
+            let narrow = tw < 96;
+            self.help_card
+                .bg(t.base)
+                .border_color(t.surface1)
+                .padding_x(if narrow { 2 } else { 4 })
+                .padding_y(if th < 28 { 1 } else { 2 });
+            let scroll_h = (th as u32).saturating_sub(if th < 28 { 9 } else { 14 }).clamp(8, 22);
+            self.help_scroll.height(scroll_h).scrollbar_colors(t.surface2, t.base);
+            for sec in &self.help_sections {
+                if narrow {
+                    sec.grow(0.0).shrink(0.0);
+                } else {
+                    sec.grow(1.0).shrink(1.0);
+                }
+            }
+            if narrow {
+                self.help_row_top.column().gap(1);
+                self.help_row_bot.column().gap(1);
+            } else {
+                self.help_row_top.row().gap(4);
+                self.help_row_bot.row().gap(4);
+            }
+            self.help_hint.set_text(t.keycap_spans(&[("esc", "close"), ("enter", "close")]));
+        }
 
         self.palette_backdrop.visible(s.palette_open);
         if s.palette_open {
-            if self.palette_input.value() != s.palette_query { self.palette_input.set_value(&s.palette_query); }
+            self.palette_card.bg(t.base).border_color(t.surface1);
+            self.palette_input_wrap.bg(t.base).border_color(t.accent);
+            self.palette_list.colors(t.subtext1, t.base).selected_colors(t.accent, t.surface0);
+            self.palette_hint.set_text(t.keycap_spans(&[("↑/↓", "move"), ("enter", "run"), ("esc", "close")]));
+            if self.palette_input.value() != s.palette_query {
+                self.palette_input.set_value(&s.palette_query);
+            }
             let matches = palette_entries(&s.palette_query);
             let list_h = if th < 28 { 6 } else { 12 };
             if matches.is_empty() {
@@ -245,12 +420,19 @@ impl ModalsLayer {
                 self.palette_empty.visible(true);
             } else {
                 self.palette_empty.visible(false);
-                let opts: Vec<String> = matches.iter().map(|e| {
-                    let badge = if e.hint.is_empty() { format!("[{}]", e.badge) } else { format!("[{} · {}]", e.badge, e.hint) };
-                    format!("{:<48} {badge}", e.label)
-                }).collect();
-                let len = opts.len();
-                self.palette_list.height(list_h).visible(true).options(opts).select(s.palette_cursor.min(len.saturating_sub(1)));
+                let opts: Vec<String> = matches
+                    .iter()
+                    .map(|e| {
+                        let badge = if e.hint.is_empty() {
+                            format!("[{}]", e.badge)
+                        } else {
+                            format!("[{} · {}]", e.badge, e.hint)
+                        };
+                        format!("{:<48} {badge}", e.label)
+                    })
+                    .collect();
+                let sel = s.palette_cursor.min(opts.len() - 1);
+                self.palette_list.visible(true).height(list_h).options(opts).select(sel);
             }
         }
     }

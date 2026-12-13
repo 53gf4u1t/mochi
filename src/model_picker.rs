@@ -245,42 +245,77 @@ impl ModelPickerState {
     }
 }
 
-/// Reusable OpenTUI Model Picker widget (Role `TabSelect` + Search `Input` + Provider-badged `Select`).
+/// Reusable OpenTUI Model Picker widget (Rounded Pill Role Tabs + Rounded Search `Input` + Provider-badged `Select`).
 /// Mounted inside Setup Wizard, Settings, and the Error Recovery Model-Change modal.
 pub struct ModelPickerWidget {
     pub root: View,
-    pub role_tabs: TabSelect,
+    role_tabs_row: View,
+    pub role_tabs: [Text; 5],
     pub search_box: View,
     pub search_input: Input,
     pub list: Select,
 }
 
+const ROLE_LABELS: [&str; 5] = ["Companion", "Specifier", "Executor", "Decider", "Research"];
+
 impl ModelPickerWidget {
     pub fn new(app: &App, t: &Theme) -> Self {
-        let role_tabs = TabSelect::new(app)
-            .options(["Companion", "Specifier", "Executor", "Decider", "Research"])
-            .tab_width(14).show_description(false).show_underline(true).height(2)
-            .colors(t.subtext0, t.mantle).focused_colors(t.text, t.mantle).selected_colors(t.accent, t.mantle);
+        let role_tabs = std::array::from_fn(|i| {
+            Text::new(app, ROLE_LABELS[i]).fg(t.overlay1).shrink(0.0)
+        });
+        let mut role_tabs_row = View::new(app)
+            .row()
+            .gap(2)
+            .align_items(Align::Center)
+            .shrink(0.0);
+        for tab in &role_tabs {
+            role_tabs_row = role_tabs_row.child(tab);
+        }
         let search_input = Input::new(app)
             .placeholder("Filter models or providers (e.g. free, opencode, openrouter, claude)…")
             .bind("ctrl+v", EditorAction::Paste);
         let search_box = View::new(app)
-            .border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent)
-            .bg(t.mantle).padding_x(2).height(1).child(&search_input);
+            .border(BorderStyle::Rounded)
+            .border_color(t.surface1)
+            .bg(t.base)
+            .padding_x(2)
+            .height(3)
+            .child(&search_input);
         let list = Select::new(app)
             .show_description(false).show_scroll_indicator(true)
-            .colors(t.subtext1, t.mantle).selected_colors(t.text, t.surface0).height(9);
-        let root = View::new(app).gap(1).child(&role_tabs).child(&search_box).child(&list);
-        Self { root, role_tabs, search_box, search_input, list }
+            .colors(t.subtext1, t.base).selected_colors(t.text, t.surface0).height(9);
+        let root = View::new(app).gap(1).child(&role_tabs_row).child(&search_box).child(&list);
+        Self { root, role_tabs_row, role_tabs, search_box, search_input, list }
+    }
+
+    pub fn on_role_click(&self, f: impl Fn(usize) + Clone + 'static) {
+        for (i, tab) in self.role_tabs.iter().enumerate() {
+            let cb = f.clone();
+            tab.on_mouse(move |_cx, ev| {
+                if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+                    cb(i);
+                }
+            });
+        }
     }
 
     pub fn sync(&self, st: &ModelPickerState, t: &Theme, inner_w: usize, list_h: u32) {
-        self.role_tabs.visible(st.locked_role.is_none());
-        if st.locked_role.is_none() {
-            let tab_w = (inner_w / 5).clamp(10, 22) as u32;
-            self.role_tabs.tab_width(tab_w).select(st.role.index());
+        let show_tabs = st.locked_role.is_none();
+        self.role_tabs_row.visible(show_tabs).gap(if inner_w < 72 { 1 } else { 2 });
+        if show_tabs {
+            let active_idx = st.role.index();
+            for (i, label) in ROLE_LABELS.iter().enumerate() {
+                if i == active_idx {
+                    self.role_tabs[i].set_text(t.pill_spans(*label, t.crust, t.accent, t.base));
+                } else {
+                    self.role_tabs[i].set_text((*label).fg(t.overlay1));
+                }
+            }
         }
-        self.search_box.border_color(if st.search.is_empty() { t.surface1 } else { t.accent });
+        self.search_box
+            .bg(t.base)
+            .border_color(if st.search.is_empty() { t.surface1 } else { t.accent });
+        self.list.colors(t.subtext1, t.base).selected_colors(t.text, t.surface0);
         if self.search_input.value() != st.search {
             self.search_input.set_value(&st.search);
         }

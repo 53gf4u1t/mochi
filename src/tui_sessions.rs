@@ -107,15 +107,17 @@ pub fn handle_sessions_key(state: &mut SessionsModalState, code: KeyCode, fallba
     }
 }
 
-/// Prebuilt OpenTUI Sessions switcher modal (borderless tonal card + built-in `Input` & `Select`).
+/// Prebuilt OpenTUI Sessions switcher modal (rounded Catppuccin card + built-in `Input` & `Select`).
 pub struct SessionsModal {
     pub backdrop: View,
+    card: View,
     title: Text,
     subtitle: Text,
     filter_box: View,
     pub filter_input: Input,
     pub list: Select,
     empty_hint: Text,
+    hint: Text,
 }
 
 impl SessionsModal {
@@ -124,14 +126,15 @@ impl SessionsModal {
         let subtitle = Text::new(app, "").fg(t.subtext0);
         let hdr = View::new(app).gap(0).padding_edge(Edge::Bottom, 1).child(&title).child(&subtitle);
         let filter_input = Input::new(app).placeholder("Filter projects or conversations…").bind("ctrl+v", EditorAction::Paste);
-        let filter_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.mantle).padding_x(2).height(1).visible(false).child(&filter_input);
+        let filter_box = View::new(app).border(BorderStyle::Rounded).border_color(t.accent).bg(t.base).padding_x(2).height(3).visible(false).child(&filter_input);
         let list = Select::new(app)
             .show_description(true).show_scroll_indicator(true)
-            .colors(t.subtext1, t.mantle).selected_colors(t.text, t.surface0).height(8);
+            .colors(t.subtext1, t.base).selected_colors(t.text, t.surface0).height(8);
         let empty_hint = Text::new(app, "  No matching conversations.").fg(t.subtext0).visible(false);
         let hint = Text::new(app, t.keycap_spans(&[("↑/↓", "move"), ("enter", "open"), ("n", "new"), ("/", "filter"), ("esc", "close")])).margin_edge(Edge::Top, 1);
         let card = View::new(app)
-            .bg(t.mantle).padding_x(4).padding_y(2).gap(1)
+            .bg(t.base).border(BorderStyle::Rounded).border_color(t.surface1)
+            .padding_x(4).padding_y(2).gap(1)
             .width(Length::percent(82.0)).max_width(96)
             .child(&hdr).child(&filter_box).child(&list).child(&empty_hint).child(&hint);
         card.on_mouse(|cx, _| cx.stop_propagation());
@@ -139,28 +142,30 @@ impl SessionsModal {
             .absolute().position(Edge::All, 0).bg(t.backdrop())
             .justify(Justify::Center).align_items(Align::Center).z_index(120)
             .visible(false).child(&card);
-        Self { backdrop, title, subtitle, filter_box, filter_input, list, empty_hint }
+        Self { backdrop, card, title, subtitle, filter_box, filter_input, list, empty_hint, hint }
     }
 
     pub fn sync(&self, state: &SessionsModalState, t: &Theme) {
-        self.backdrop.visible(state.open);
+        self.backdrop.visible(state.open).bg(t.backdrop());
         if !state.open { return; }
+        self.card.bg(t.base).border_color(t.surface1);
         let matches = state.filtered_items();
         let mut proj_count = 0usize;
         let mut last_pid = "";
         for it in &matches { if it.project_id != last_pid { proj_count += 1; last_pid = &it.project_id; } }
         self.title.set_text("Projects & Conversations".fg(t.text).bold());
         self.subtitle.set_text(format!("{proj_count} project(s) · {} conversation(s)", matches.len()).fg(t.subtext0));
+        self.hint.set_text(t.keycap_spans(&[("↑/↓", "move"), ("enter", "open"), ("n", "new"), ("/", "filter"), ("esc", "close")]));
         let show_f = state.filtering || !state.filter.is_empty();
-        self.filter_box.visible(show_f).border_color(if state.filtering { t.accent } else { t.surface1 });
+        self.filter_box.visible(show_f).bg(t.base).border_color(if state.filtering { t.accent } else { t.surface1 });
         if self.filter_input.value() != state.filter { self.filter_input.set_value(&state.filter); }
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         if matches.is_empty() {
             self.list.visible(false);
-            self.empty_hint.visible(true);
+            self.empty_hint.visible(true).set_text("  No matching conversations.".fg(t.subtext0));
         } else {
             self.empty_hint.visible(false);
-            self.list.visible(true);
+            self.list.visible(true).colors(t.subtext1, t.base).selected_colors(t.text, t.surface0);
             let opts: Vec<SelectOption> = matches.iter().map(|it| {
                 let dot = if it.is_active { "●" } else { "○" };
                 let tag = if it.is_active { "Active" } else { "Idle" };

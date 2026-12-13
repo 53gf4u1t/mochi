@@ -150,7 +150,7 @@ impl UiError {
                 badge: "RATE LIMIT".into(),
                 title: "Provider rate limit reached".into(),
                 detail: clean,
-                hint: "Wait a moment and retry, or switch models in 4 Settings → Models.".into(),
+                hint: "Wait a moment and retry, or switch models in Ctrl+4 Settings → Profiles.".into(),
             };
         }
         if has_code("401") || has_code("403") || lo.contains("api key") || lo.contains("openrouter_api_key") || lo.contains("opencode_api_key") || lo.contains("credential") || lo.contains("signed out") || lo.contains("oauth") {
@@ -166,7 +166,7 @@ impl UiError {
                 badge: "MODEL".into(),
                 title: "Configured model is unavailable".into(),
                 detail: clean,
-                hint: "Pick an active model in 4 Settings → Models or press / → Setup Wizard.".into(),
+                hint: "Pick an active model in Ctrl+4 Settings → Profiles or press Ctrl+P → Setup Wizard.".into(),
             };
         }
         if has_code("500") || has_code("502") || has_code("503") || has_code("504") {

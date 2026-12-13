@@ -10,12 +10,13 @@ use crate::sandbox::{PermissionApprover, PermissionDecision};
 use crate::session::SessionStore;
 use crate::setup_wizard::{
     ProfileSubView, ProviderSubView, WizardAction, WizardStep, fetch_catalogs_for_providers,
-    handle_wizard_key_mod,
+    handle_inline_pane_key, handle_wizard_key_mod,
 };
 use crate::tui_dock::MAX_SLASH_ROWS;
 use crate::tui_runtime::{TuiPermissionApprover, spawn_ui_command};
 use crate::tui_state::{
-    ActiveView, AppState, ChatFocus, ChatUiAction, CompanionPhase, UiCommand, UiUpdate,
+    ActiveView, AppState, ChatFocus, ChatUiAction, CompanionPhase, SettingsFocus, UiCommand,
+    UiUpdate,
 };
 use crate::tui_toast::ToastItem;
 pub use crate::tui_views::MochiUi;
@@ -81,30 +82,30 @@ pub fn mount_mochi_ui(
         }
     });
 
-    // Top bar mouse interactions: brand -> Chat, tabs -> views, chips -> Permission/Escalation, session -> Sessions, probes -> Probes
+    // Top bar & footer mouse interactions: brand -> Chat, pill tabs -> views, chips -> Permission/Escalation, folder -> Sessions, composer profile pill -> Profiles, footer help -> Help
     ui.brand.on_mouse({
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
         move |_cx, ev| {
             if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
                 let mut s = st.borrow_mut();
-                s.view = ActiveView::Chat;
-                if s.chat_focus == ChatFocus::Nav {
-                    s.chat_focus = ChatFocus::Composer;
-                }
+                s.switch_view(ActiveView::Chat);
+                s.chat_focus = ChatFocus::Composer;
                 ui2.sync(&s);
                 sync_focus(&ui2, &s);
             }
         }
     });
-    ui.tabs.on_change({
+    for (idx, tab) in ui.nav_tabs.iter().enumerate() {
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
-        move |_cx, idx, _| {
-            let mut s = st.borrow_mut();
-            s.view = ActiveView::ALL[idx.min(3)];
-            ui2.sync(&s);
-            sync_focus(&ui2, &s);
-        }
-    });
+        tab.on_mouse(move |_cx, ev| {
+            if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+                let mut s = st.borrow_mut();
+                s.switch_view(ActiveView::ALL[idx]);
+                ui2.sync(&s);
+                sync_focus(&ui2, &s);
+            }
+        });
+    }
     ui.perm_chip.on_mouse({
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
         move |_cx, ev| {
@@ -125,7 +126,7 @@ pub fn mount_mochi_ui(
                 let mut s = st.borrow_mut();
                 if s.pending_escalation.is_some() {
                     s.esc_deferred = false;
-                    s.view = ActiveView::Chat;
+                    s.switch_view(ActiveView::Chat);
                     s.chat_focus = ChatFocus::EscalationVerdict;
                     ui2.sync(&s);
                     sync_focus(&ui2, &s);
@@ -133,7 +134,7 @@ pub fn mount_mochi_ui(
             }
         }
     });
-    ui.header_session.on_mouse({
+    ui.header_folder.on_mouse({
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
         move |_cx, ev| {
             if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
@@ -146,12 +147,23 @@ pub fn mount_mochi_ui(
             }
         }
     });
-    ui.header_probes.on_mouse({
+    ui.composer_profile_pill.on_mouse({
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
         move |_cx, ev| {
             if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
                 let mut s = st.borrow_mut();
-                s.view = ActiveView::Probes;
+                s.open_profile_modal(None);
+                ui2.sync(&s);
+                sync_focus(&ui2, &s);
+            }
+        }
+    });
+    ui.footer_help.on_mouse({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, ev| {
+            if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+                let mut s = st.borrow_mut();
+                s.help_open = !s.help_open;
                 ui2.sync(&s);
                 sync_focus(&ui2, &s);
             }
@@ -469,17 +481,136 @@ pub fn mount_mochi_ui(
         }
     });
 
-    // Settings view mouse & input bindings
-    ui.settings_view.rail.on_change({
-        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
-        move |_cx, idx, _| {
-            let mut s = st.borrow_mut();
-            s.settings_section = idx.min(7);
-            s.settings_focus_ext = false;
-            ui2.sync(&s);
-            sync_focus(&ui2, &s);
+    // Settings view mouse & inline component bindings (zero Wizard detours!)
+    for (idx, row) in ui.settings_view.sidebar_rows.iter().enumerate() {
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        row.on_mouse(move |_cx, ev| {
+            if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+                let cmd = {
+                    let mut s = st.borrow_mut();
+                    s.settings_section = idx;
+                    s.reset_inline_subview();
+                    s.enter_settings_detail()
+                };
+                dispatch_and_sync(&st, &ui2, &cb, cmd);
+            }
+        });
+    }
+    ui.settings_view.config_pane.key_input.on_change({
+        let st = Rc::clone(&state);
+        move |_cx, v| {
+            st.borrow_mut().wizard.set_active_text_input(v.to_string());
         }
     });
+    ui.settings_view.config_pane.picker.search_input.on_change({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |_cx, v| {
+            let mut s = st.borrow_mut();
+            s.wizard.picker.search = v.to_string();
+            s.wizard.picker.cursor = 0;
+            ui2.sync(&s);
+        }
+    });
+    ui.settings_view.config_pane.picker.on_role_click({
+        let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
+        move |i| {
+            let mut s = st.borrow_mut();
+            s.wizard.picker.role = ModelRole::from_index(i);
+            s.wizard.picker.cursor = 0;
+            ui2.sync(&s);
+        }
+    });
+    ui.settings_view.config_pane.picker.list.on_select({
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        move |_cx, idx, _| {
+            let cmd = {
+                let mut s = st.borrow_mut();
+                s.settings_focus = SettingsFocus::Detail;
+                s.wizard.picker.cursor = idx;
+                if let Some(kind) = s.settings_inline_pane_kind() {
+                    let mut hist = std::mem::take(&mut s.chat_history);
+                    let act = handle_inline_pane_key(
+                        &mut s.wizard,
+                        kind,
+                        &mut hist,
+                        KeyCode::Enter,
+                        kind == crate::config_panes::ConfigPaneKind::Profiles,
+                        kind == crate::config_panes::ConfigPaneKind::Clone,
+                    );
+                    s.chat_history = hist;
+                    s.finish_inline_pane_action(act)
+                } else {
+                    None
+                }
+            };
+            dispatch_and_sync(&st, &ui2, &cb, cmd);
+        }
+    });
+    for (idx, row) in ui.settings_view.config_pane.option_row_views().into_iter().enumerate() {
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        row.on_mouse(move |_cx, ev| {
+            if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+                let cmd = {
+                    let mut s = st.borrow_mut();
+                    s.settings_focus = SettingsFocus::Detail;
+                    if let Some(kind) = s.settings_inline_pane_kind() {
+                        match kind {
+                            crate::config_panes::ConfigPaneKind::Providers => {
+                                if s.wizard.provider_view == ProviderSubView::List {
+                                    s.wizard.provider_cursor = idx;
+                                } else if s.wizard.provider_view == ProviderSubView::Configure {
+                                    s.wizard.action_cursor = idx;
+                                }
+                            }
+                            crate::config_panes::ConfigPaneKind::Profiles => {
+                                if s.wizard.profile_view == ProfileSubView::List {
+                                    s.wizard.profile_cursor = s.wizard.profile_list_window() + idx;
+                                } else if s.wizard.profile_view == ProfileSubView::Configure {
+                                    s.wizard.profile_action_cursor = idx;
+                                }
+                            }
+                            crate::config_panes::ConfigPaneKind::Search => {
+                                if s.wizard.search_view == ProviderSubView::List {
+                                    s.wizard.search_cursor = idx;
+                                } else if s.wizard.search_view == ProviderSubView::Configure {
+                                    s.wizard.search_action_cursor = idx;
+                                }
+                            }
+                            crate::config_panes::ConfigPaneKind::Clone => s.wizard.clone_cursor = idx,
+                            crate::config_panes::ConfigPaneKind::Runtime => {}
+                        }
+                        let mut hist = std::mem::take(&mut s.chat_history);
+                        let act = handle_inline_pane_key(
+                            &mut s.wizard,
+                            kind,
+                            &mut hist,
+                            KeyCode::Enter,
+                            kind == crate::config_panes::ConfigPaneKind::Profiles,
+                            kind == crate::config_panes::ConfigPaneKind::Clone,
+                        );
+                        s.chat_history = hist;
+                        s.finish_inline_pane_action(act)
+                    } else {
+                        None
+                    }
+                };
+                dispatch_and_sync(&st, &ui2, &cb, cmd);
+            }
+        });
+    }
+    for (idx, row) in ui.settings_view.theme_row_views().into_iter().enumerate() {
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        row.on_mouse(move |_cx, ev| {
+            if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+                {
+                    let mut s = st.borrow_mut();
+                    s.settings_focus = SettingsFocus::Detail;
+                    s.apply_theme_preset(idx);
+                }
+                dispatch_and_sync(&st, &ui2, &cb, None);
+            }
+        });
+    }
     ui.settings_view.persona_editor.on_change({
         let st = Rc::clone(&state);
         move |_cx, txt| {
@@ -491,7 +622,7 @@ pub fn mount_mochi_ui(
         move |_cx, idx| {
             {
                 let mut s = st.borrow_mut();
-                s.settings_focus_ext = true;
+                s.settings_focus = SettingsFocus::Detail;
                 s.ext_cursor = idx;
                 s.toggle_selected_extension();
             }
@@ -597,9 +728,9 @@ pub fn mount_mochi_ui(
             ui2.sync(&s);
         }
     });
-    ui.modals.quick_picker.role_tabs.on_change({
+    ui.modals.quick_picker.on_role_click({
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
-        move |_cx, i, _| {
+        move |i| {
             let mut s = st.borrow_mut();
             if s.quick_picker.locked_role.is_none() {
                 s.quick_picker.role = ModelRole::from_index(i);
@@ -655,13 +786,13 @@ pub fn mount_mochi_ui(
     });
 
     // Setup Wizard mouse & input bindings
-    ui.modals.wizard_panel.key_input.on_change({
+    ui.modals.wizard_panel.pane.key_input.on_change({
         let st = Rc::clone(&state);
         move |_cx, v| {
             st.borrow_mut().wizard.set_active_text_input(v.to_string());
         }
     });
-    ui.modals.wizard_panel.picker.search_input.on_change({
+    ui.modals.wizard_panel.pane.picker.search_input.on_change({
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
         move |_cx, v| {
             let mut s = st.borrow_mut();
@@ -685,16 +816,16 @@ pub fn mount_mochi_ui(
             }
         });
     }
-    ui.modals.wizard_panel.picker.role_tabs.on_change({
+    ui.modals.wizard_panel.pane.picker.on_role_click({
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
-        move |_cx, i, _| {
+        move |i| {
             let mut s = st.borrow_mut();
             s.wizard.picker.role = ModelRole::from_index(i);
             s.wizard.picker.cursor = 0;
             ui2.sync(&s);
         }
     });
-    ui.modals.wizard_panel.picker.list.on_select({
+    ui.modals.wizard_panel.pane.picker.list.on_select({
         let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
         move |_cx, idx, _| {
             let cmd = {
@@ -787,8 +918,24 @@ pub fn mount_mochi_ui(
 
     // Unified Keyboard Capture Routing
     app.on_key_capture({
-        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        let (app_h, st, ui2, cb) = (
+            app.clone(),
+            Rc::clone(&state),
+            Rc::clone(&ui),
+            Rc::clone(&on_cmd),
+        );
         move |cx, key| {
+            // Windows-safe selection-first Ctrl+C: copy active selection instead of clearing or quitting
+            if key.matches("ctrl+c")
+                && let Some(sel) = app_h.selected_text()
+                && !sel.trim().is_empty()
+            {
+                app_h.copy_to_clipboard(&sel);
+                app_h.clear_selection();
+                ui2.toasts.show(ToastItem::info("Copied selection"));
+                cx.stop_propagation();
+                return;
+            }
             if key.code == KeyCode::Escape
                 && ui2.toasts.is_visible()
                 && !st.borrow().has_blocking_modal()
@@ -797,11 +944,11 @@ pub fn mount_mochi_ui(
                 ui2.toasts.dismiss();
                 st.borrow_mut().active_error = None;
             }
-            // Keyboard ScrollBox controls in Chat & Probes Executor Feed (works even while Question/Permission/Escalation docked!)
+            // Keyboard ScrollBox controls in Chat & Probes Executor Feed
             if !st.borrow().has_blocking_modal() {
-                let (view, chat_focus, focus_feed) = {
+                let (view, focus_feed) = {
                     let s = st.borrow();
-                    (s.view, s.chat_focus, s.probes_focus_feed)
+                    (s.view, s.probes_focus_feed)
                 };
                 if view == ActiveView::Chat {
                     match key.code {
@@ -812,27 +959,6 @@ pub fn mount_mochi_ui(
                         }
                         KeyCode::PageDown => {
                             ui2.chat_scroll.perform(ScrollAction::PageDown);
-                            cx.stop_propagation();
-                            return;
-                        }
-                        KeyCode::Home if chat_focus == ChatFocus::Nav => {
-                            ui2.chat_scroll.scroll_to(0.0, 0.0);
-                            cx.stop_propagation();
-                            return;
-                        }
-                        KeyCode::End if chat_focus == ChatFocus::Nav => {
-                            ui2.chat_scroll.scroll_to_bottom();
-                            ui2.jump_latest.visible(false);
-                            cx.stop_propagation();
-                            return;
-                        }
-                        KeyCode::Up | KeyCode::Char('k') if chat_focus == ChatFocus::Nav => {
-                            ui2.chat_scroll.perform(ScrollAction::Up);
-                            cx.stop_propagation();
-                            return;
-                        }
-                        KeyCode::Down | KeyCode::Char('j') if chat_focus == ChatFocus::Nav => {
-                            ui2.chat_scroll.perform(ScrollAction::Down);
                             cx.stop_propagation();
                             return;
                         }
@@ -871,15 +997,22 @@ pub fn mount_mochi_ui(
             // Decide whether native focused OpenTUI Input/Textarea should consume typing keystrokes directly
             let (pass_native, should_intercept) = {
                 let s = st.borrow();
-                let is_ctrl_c = key.matches("ctrl+c");
-                let is_ctrl_p = key.matches("ctrl+p");
-                let clean =
-                    !s.has_blocking_modal() && !s.quit_armed && s.pending_permission.is_none();
+                let is_global = key.matches("ctrl+q")
+                    || key.matches("ctrl+c")
+                    || key.matches("ctrl+d")
+                    || key.matches("ctrl+p")
+                    || key.matches("ctrl+s")
+                    || key.matches("ctrl+/")
+                    || key.code == KeyCode::F(1)
+                    || key.matches("ctrl+1")
+                    || key.matches("ctrl+2")
+                    || key.matches("ctrl+3")
+                    || key.matches("ctrl+4");
+                let clean = !s.has_blocking_modal() && s.pending_permission.is_none();
                 if s.palette_open {
                     (
                         true,
-                        is_ctrl_c
-                            || is_ctrl_p
+                        is_global
                             || matches!(
                                 key.code,
                                 KeyCode::Escape | KeyCode::Enter | KeyCode::Up | KeyCode::Down
@@ -888,19 +1021,17 @@ pub fn mount_mochi_ui(
                 } else if s.sessions.open && s.sessions.filtering {
                     (
                         true,
-                        is_ctrl_c
-                            || is_ctrl_p
-                            || matches!(key.code, KeyCode::Escape | KeyCode::Enter),
+                        is_global || matches!(key.code, KeyCode::Escape | KeyCode::Enter),
                     )
                 } else if s.wizard.active && s.wizard.is_editing_text() {
                     (
                         true,
-                        is_ctrl_c || matches!(key.code, KeyCode::Escape | KeyCode::Enter),
+                        is_global || matches!(key.code, KeyCode::Escape | KeyCode::Enter),
                     )
                 } else if s.wizard.active && s.wizard.is_filtering_models() {
                     (
                         true,
-                        is_ctrl_c
+                        is_global
                             || matches!(
                                 key.code,
                                 KeyCode::Escape
@@ -914,7 +1045,28 @@ pub fn mount_mochi_ui(
                 } else if s.quick_picker_open {
                     (
                         true,
-                        is_ctrl_c
+                        is_global
+                            || matches!(
+                                key.code,
+                                KeyCode::Escape
+                                    | KeyCode::Enter
+                                    | KeyCode::Tab
+                                    | KeyCode::BackTab
+                                    | KeyCode::Up
+                                    | KeyCode::Down
+                            ),
+                    )
+                } else if clean && s.settings_is_editing_text() {
+                    (
+                        true,
+                        is_global
+                            || key.code == KeyCode::Escape
+                            || (!s.editing_persona && key.code == KeyCode::Enter),
+                    )
+                } else if clean && s.settings_is_filtering_models() {
+                    (
+                        true,
+                        is_global
                             || matches!(
                                 key.code,
                                 KeyCode::Escape
@@ -932,8 +1084,7 @@ pub fn mount_mochi_ui(
                 {
                     (
                         true,
-                        is_ctrl_c
-                            || is_ctrl_p
+                        is_global
                             || matches!(
                                 key.code,
                                 KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab
@@ -948,8 +1099,7 @@ pub fn mount_mochi_ui(
                 {
                     (
                         true,
-                        is_ctrl_c
-                            || is_ctrl_p
+                        is_global
                             || matches!(
                                 key.code,
                                 KeyCode::Escape
@@ -975,17 +1125,11 @@ pub fn mount_mochi_ui(
                         && key.code == KeyCode::Up;
                     (
                         true,
-                        is_ctrl_c
-                            || is_ctrl_p
+                        is_global
                             || slash_nav
                             || empty_up
-                            || matches!(
-                                key.code,
-                                KeyCode::Escape | KeyCode::Tab | KeyCode::BackTab
-                            ),
+                            || matches!(key.code, KeyCode::Escape | KeyCode::Tab | KeyCode::BackTab),
                     )
-                } else if clean && s.view == ActiveView::Settings && s.editing_persona {
-                    (true, is_ctrl_c || is_ctrl_p || key.code == KeyCode::Escape)
                 } else {
                     (false, true)
                 }
@@ -1071,15 +1215,16 @@ fn sync_focus(ui: &MochiUi, s: &AppState) {
             ChatFocus::EscalationNote => {
                 ui.dock.escalation.note_input.focus();
             }
-            ChatFocus::QuestionOptions
-            | ChatFocus::Permission
-            | ChatFocus::ProviderError
-            | ChatFocus::Nav => {
-                ui.tabs.focus();
+            ChatFocus::QuestionOptions | ChatFocus::Permission | ChatFocus::ProviderError => {
+                ui.brand.focus();
             }
         }
-    } else if s.view == ActiveView::Settings && s.editing_persona {
-        ui.settings_view.persona_editor.focus();
+    } else if s.view == ActiveView::Settings {
+        if s.editing_persona {
+            ui.settings_view.persona_editor.focus();
+        } else if s.settings_focus == SettingsFocus::Detail && s.settings_inline_pane_kind().is_some() {
+            ui.settings_view.config_pane.focus_active(&s.wizard);
+        }
     }
 }
 

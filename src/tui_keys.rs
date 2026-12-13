@@ -4,11 +4,16 @@ use crate::{
     config::{DeciderKind, ModelRole, UserSettings, save_persona},
     model_picker::ModelPickerAction,
     sandbox::PermissionDecision,
-    setup_wizard::{ProfileSubView, ProviderSubView, WizardAction, WizardStep},
+    setup_wizard::{
+        ProfileSubView, ProviderSubView, WizardAction, handle_inline_pane_key,
+    },
     tui_dock::MAX_Q_OPTS,
     tui_modals::{handle_wizard_key_mod, palette_entries},
     tui_sessions::handle_sessions_key,
-    tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, CompanionPhase, PipelinePhase, RetryableAction, UiCommand},
+    tui_state::{
+        ActiveView, AppState, ChatFocus, ChatUiAction, CompanionPhase, PipelinePhase,
+        RetryableAction, SettingsFocus, UiCommand,
+    },
     tui_toast::ToastItem,
 };
 use opentui::input::{KeyCode, Modifiers};
@@ -23,20 +28,80 @@ const PERM_DECISIONS: [PermissionDecision; 4] = [
 
 impl AppState {
     pub fn handle_key(&mut self, code: KeyCode, modifiers: Modifiers) -> Option<UiCommand> {
-        if code == KeyCode::Char('c') && modifiers.contains(Modifiers::CTRL) { self.should_quit = true; return None; }
-        // Universal OpenCode-style Ctrl+P Command Palette from ANY screen or input (except Setup Wizard / Permission)
-        if code == KeyCode::Char('p') && modifiers.contains(Modifiers::CTRL)
-            && self.pending_permission.is_none() && !self.wizard.active
+        let ctrl = modifiers.contains(Modifiers::CTRL);
+
+        // Universal cross-platform Quit (Ctrl+Q works cleanly on macOS, Linux, AND Windows!)
+        if ctrl && code == KeyCode::Char('q') {
+            self.should_quit = true;
+            return None;
+        }
+        // Smart Windows-safe Ctrl+C (selection copy is handled at widget level before handle_key!):
+        // clears draft / cancels active turn / shows quit hint instead of unexpectedly killing session.
+        if ctrl && code == KeyCode::Char('c') {
+            if self.wizard.active {
+                self.wizard.active = false;
+                return None;
+            }
+            if self.view == ActiveView::Chat && self.chat_focus == ChatFocus::Composer && !self.input.is_empty() {
+                self.input.clear();
+                self.slash_dismissed = false;
+                self.slash_cursor = 0;
+                return None;
+            }
+            if self.is_busy() {
+                self.busy = false;
+                self.companion_phase = CompanionPhase::Idle;
+                self.streaming_reply.clear();
+                self.push_toast(ToastItem::info("Stopped current generation"));
+                return None;
+            }
+            self.push_toast(ToastItem::info("Press Ctrl+Q to quit"));
+            return None;
+        }
+        // Ctrl+D on empty Chat composer also exits cleanly (Unix convention)
+        if ctrl
+            && code == KeyCode::Char('d')
+            && !self.has_blocking_modal()
+            && self.view == ActiveView::Chat
+            && self.chat_focus == ChatFocus::Composer
+            && self.input.is_empty()
         {
-            self.palette_open = !self.palette_open;
-            self.palette_query.clear();
-            self.palette_cursor = 0;
+            self.should_quit = true;
             return None;
         }
-        if self.quit_armed {
-            if code == KeyCode::Char('q') { self.should_quit = true; } else { self.quit_armed = false; }
-            return None;
+
+        // Universal global shortcuts (work from ANY view or input, except Setup Wizard / Permission)
+        if !self.wizard.active && self.pending_permission.is_none() {
+            if ctrl && code == KeyCode::Char('p') {
+                self.palette_open = !self.palette_open;
+                self.palette_query.clear();
+                self.palette_cursor = 0;
+                return None;
+            }
+            if ctrl && code == KeyCode::Char('s') {
+                if self.sessions.open {
+                    self.sessions.open = false;
+                } else {
+                    self.sessions.open_and_refresh(&self.data_dir, self.project_id.as_deref(), self.conv_id.as_deref());
+                }
+                return None;
+            }
+            if (ctrl && code == KeyCode::Char('/')) || code == KeyCode::F(1) {
+                self.help_open = !self.help_open;
+                return None;
+            }
+            if ctrl && matches!(code, KeyCode::Char('1' | '2' | '3' | '4')) {
+                self.close_non_wizard_modals();
+                self.switch_view(match code {
+                    KeyCode::Char('1') => ActiveView::Chat,
+                    KeyCode::Char('2') => ActiveView::Probes,
+                    KeyCode::Char('3') => ActiveView::Clone,
+                    _ => ActiveView::Settings,
+                });
+                return None;
+            }
         }
+
         if self.wizard.active {
             let act = handle_wizard_key_mod(&mut self.wizard, &mut self.chat_history, code, modifiers);
             let mut reloaded = false;
@@ -64,12 +129,12 @@ impl AppState {
         // Inline Permission Card works from ANY view (Chat, Probes, Clone, Settings)
         if self.pending_permission.is_some() { return self.handle_permission_key(code); }
         if self.pending_provider_error.is_some() { return self.handle_provider_error_key(code); }
-        if self.active_error.is_some() && code == KeyCode::Escape { self.active_error = None; self.status_whisper = "Ready.".into(); return None; }
+        if self.active_error.is_some() && code == KeyCode::Escape { self.active_error = None; return None; }
         if self.view == ActiveView::Chat && self.pending_escalation.is_some() && !self.esc_deferred {
             return self.handle_escalation_key(code);
         }
-        if self.view == ActiveView::Chat && self.chat_focus != ChatFocus::Nav {
-            return match self.chat_focus {
+        match self.view {
+            ActiveView::Chat => match self.chat_focus {
                 ChatFocus::QuestionOptions => self.handle_question_options_key(code),
                 ChatFocus::QuestionCustom => self.handle_question_custom_key(code),
                 ChatFocus::QuestionNote => self.handle_question_note_key(code),
@@ -77,11 +142,34 @@ impl AppState {
                 ChatFocus::EscalationVerdict | ChatFocus::EscalationNote => self.handle_escalation_key(code),
                 ChatFocus::Permission => self.handle_permission_key(code),
                 ChatFocus::ProviderError => self.handle_provider_error_key(code),
-                ChatFocus::Nav => None,
-            };
+            },
+            ActiveView::Probes => self.handle_probes_key(code),
+            ActiveView::Clone => self.handle_clone_key(code),
+            ActiveView::Settings => self.handle_settings_key(code),
         }
-        if self.view == ActiveView::Settings && self.editing_persona { return self.handle_persona_edit_key(code); }
-        self.handle_nav_key(code)
+    }
+
+    pub fn close_non_wizard_modals(&mut self) {
+        self.quick_picker_open = false;
+        self.profile_modal_open = false;
+        self.palette_open = false;
+        self.sessions.open = false;
+        self.help_open = false;
+    }
+
+    pub fn switch_view(&mut self, next: ActiveView) {
+        if self.view == ActiveView::Settings && self.editing_persona && next != ActiveView::Settings {
+            let _ = save_persona(&self.persona_path, &self.persona_text);
+            self.editing_persona = false;
+        }
+        self.view = next;
+        if next == ActiveView::Settings {
+            self.settings_focus = SettingsFocus::Sidebar;
+            self.wizard.provider_view = ProviderSubView::List;
+            self.wizard.profile_view = ProfileSubView::List;
+            self.wizard.search_view = ProviderSubView::List;
+            self.wizard.reset_picker_to_active_profile();
+        }
     }
 
     pub fn has_blocking_modal(&self) -> bool {
@@ -543,14 +631,24 @@ impl AppState {
             }
         }
         match code {
-            KeyCode::Escape => { self.chat_focus = ChatFocus::Nav; None }
+            KeyCode::Escape => {
+                if !self.input.is_empty() {
+                    self.input.clear();
+                    self.slash_dismissed = false;
+                    self.slash_cursor = 0;
+                } else if self.is_busy() {
+                    self.busy = false;
+                    self.companion_phase = CompanionPhase::Idle;
+                    self.streaming_reply.clear();
+                    self.push_toast(ToastItem::info("Stopped current generation"));
+                }
+                None
+            }
             KeyCode::Up if self.input.is_empty() && self.pending_question.is_some() => { self.expand_question(); None }
             KeyCode::Tab => {
                 if self.pending_question.is_some() && self.question_minimized { self.expand_question(); }
-                else if self.input.is_empty() { self.view = ActiveView::Probes; }
                 None
             }
-            KeyCode::BackTab if self.input.is_empty() => { self.view = ActiveView::Settings; None }
             KeyCode::Enter => self.submit_chat_input(),
             KeyCode::Backspace => {
                 self.input.pop();
@@ -583,16 +681,29 @@ impl AppState {
 
     fn run_palette_action(&mut self, id: &str) -> Option<UiCommand> {
         match id {
-            "view_chat" => self.view = ActiveView::Chat,
-            "view_probes" => self.view = ActiveView::Probes,
-            "view_clone" => self.view = ActiveView::Clone,
-            "view_settings" => self.view = ActiveView::Settings,
+            "view_chat" => self.switch_view(ActiveView::Chat),
+            "view_probes" => self.switch_view(ActiveView::Probes),
+            "view_clone" => self.switch_view(ActiveView::Clone),
+            "view_settings" => self.switch_view(ActiveView::Settings),
             "models" => return self.open_quick_picker(None, None),
             "profile" => self.open_profile_modal(None),
             "setup" => self.wizard.active = true,
-            "persona" => { self.view = ActiveView::Settings; self.settings_section = 4; self.editing_persona = true; }
-            "web_search" => { self.view = ActiveView::Settings; self.settings_section = 6; }
-            "extensions" => { self.view = ActiveView::Settings; self.settings_section = 7; }
+            "persona" => {
+                self.switch_view(ActiveView::Settings);
+                self.settings_section = 5;
+                self.settings_focus = SettingsFocus::Detail;
+                self.editing_persona = true;
+            }
+            "web_search" => {
+                self.switch_view(ActiveView::Settings);
+                self.settings_section = 2;
+                self.settings_focus = SettingsFocus::Detail;
+            }
+            "extensions" => {
+                self.switch_view(ActiveView::Settings);
+                self.settings_section = 6;
+                self.settings_focus = SettingsFocus::Detail;
+            }
             "toggle_pause" => self.toggle_clone_pause(),
             "toggle_decider" => self.toggle_decider_kind(),
             "preset_feather" => self.set_clone_preset(CloneTunePreset::Feather),
@@ -610,6 +721,7 @@ impl AppState {
         match code {
             KeyCode::Escape => {
                 self.editing_persona = false;
+                self.settings_focus = SettingsFocus::Sidebar;
                 match save_persona(&self.persona_path, &self.persona_text) {
                     Ok(()) => {
                         self.status_whisper = "Saved PERSONA.md.".into();
@@ -629,67 +741,147 @@ impl AppState {
         None
     }
 
-    fn handle_nav_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+    fn handle_probes_key(&mut self, code: KeyCode) -> Option<UiCommand> {
         match code {
-            KeyCode::Char('1') => self.view = ActiveView::Chat,
-            KeyCode::Char('2') => self.view = ActiveView::Probes,
-            KeyCode::Char('3') => self.view = ActiveView::Clone,
-            KeyCode::Char('4') => self.view = ActiveView::Settings,
-            KeyCode::Char('/') => { self.palette_open = true; self.palette_query.clear(); self.palette_cursor = 0; }
-            KeyCode::Char('s') => self.sessions.open_and_refresh(&self.data_dir, self.project_id.as_deref(), self.conv_id.as_deref()),
-            KeyCode::Char('e') if self.view == ActiveView::Settings && self.settings_section == 0 => {
-                self.wizard.step = WizardStep::ProviderKey; self.wizard.provider_view = ProviderSubView::List; self.wizard.active = true;
-            }
-            KeyCode::Char('p') if self.view == ActiveView::Settings && self.settings_section == 1 => {
-                self.open_profile_modal(None);
-            }
             KeyCode::Char('?') => self.help_open = true,
-            KeyCode::Char('q') => self.quit_armed = true,
-            KeyCode::Char('e') if self.pending_escalation.is_some() => {
-                self.esc_deferred = false;
-                self.view = ActiveView::Chat;
-                self.chat_focus = ChatFocus::EscalationVerdict;
+            KeyCode::Char('/') => { self.palette_open = true; self.palette_query.clear(); self.palette_cursor = 0; }
+            KeyCode::Tab | KeyCode::BackTab => self.probes_focus_feed = !self.probes_focus_feed,
+            KeyCode::Up | KeyCode::Char('k') => self.probe_cursor = self.probe_cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.probe_cursor = (self.probe_cursor + 1).min(self.ledger.requirements.len().saturating_sub(1)),
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_clone_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+        match code {
+            KeyCode::Char('?') => self.help_open = true,
+            KeyCode::Char('/') => { self.palette_open = true; self.palette_query.clear(); self.palette_cursor = 0; }
+            KeyCode::Enter | KeyCode::Char('p') => self.toggle_clone_pause(),
+            KeyCode::Char('c') => self.cycle_clone_preset(),
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_settings_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+        if self.settings_focus == SettingsFocus::Detail && self.settings_section == 5 && self.editing_persona {
+            return self.handle_persona_edit_key(code);
+        }
+        if self.settings_focus == SettingsFocus::Sidebar {
+            match code {
+                KeyCode::Char('?') => self.help_open = true,
+                KeyCode::Char('/') => { self.palette_open = true; self.palette_query.clear(); self.palette_cursor = 0; }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.settings_section = self.settings_section.saturating_sub(1);
+                    self.reset_inline_subview();
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.settings_section = (self.settings_section + 1).min(7);
+                    self.reset_inline_subview();
+                }
+                KeyCode::Enter | KeyCode::Tab | KeyCode::Right => {
+                    return self.enter_settings_detail();
+                }
+                _ => {}
             }
-            KeyCode::Char('i') | KeyCode::Enter if self.view == ActiveView::Chat => {
-                self.chat_focus = if self.active_question_expanded() { ChatFocus::QuestionOptions } else { ChatFocus::Composer };
-            }
-            KeyCode::Char('x') if self.view == ActiveView::Chat && self.pending_question.is_some() => self.dismiss_question(),
-            KeyCode::Tab if self.view == ActiveView::Chat => self.view = ActiveView::Probes,
-            KeyCode::Tab if self.view == ActiveView::Probes => self.probes_focus_feed = !self.probes_focus_feed,
-            KeyCode::Up | KeyCode::Char('k') if self.view == ActiveView::Probes => self.probe_cursor = self.probe_cursor.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') if self.view == ActiveView::Probes => self.probe_cursor = (self.probe_cursor + 1).min(self.ledger.requirements.len().saturating_sub(1)),
-            KeyCode::Char('p') if self.view == ActiveView::Clone => self.toggle_clone_pause(),
-            KeyCode::Char('c') if self.view == ActiveView::Clone => self.cycle_clone_preset(),
-            KeyCode::Char('f') if self.view == ActiveView::Clone => self.set_clone_preset(CloneTunePreset::Feather),
-            KeyCode::Char('b') if self.view == ActiveView::Clone => self.set_clone_preset(CloneTunePreset::Balanced),
-            KeyCode::Tab if self.view == ActiveView::Settings && self.settings_section == 7 => self.settings_focus_ext = !self.settings_focus_ext,
-            KeyCode::Up | KeyCode::Char('k') if self.view == ActiveView::Settings => {
-                if self.settings_section == 7 && self.settings_focus_ext { self.ext_cursor = self.ext_cursor.saturating_sub(1); }
-                else { self.settings_section = self.settings_section.saturating_sub(1); self.settings_focus_ext = false; }
-            }
-            KeyCode::Down | KeyCode::Char('j') if self.view == ActiveView::Settings => {
-                if self.settings_section == 7 && self.settings_focus_ext { self.ext_cursor = self.ext_cursor.saturating_add(1); }
-                else { self.settings_section = (self.settings_section + 1).min(7); self.settings_focus_ext = false; }
-            }
-            KeyCode::Char('p') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_sub(1),
-            KeyCode::Char('n') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_add(1),
-            KeyCode::Char('m') if self.view == ActiveView::Settings && self.settings_section == 1 => return self.open_quick_picker(None, None),
-            KeyCode::Char('d') if self.view == ActiveView::Settings && self.settings_section == 1 => self.toggle_decider_kind(),
-            KeyCode::Char('t') if self.view == ActiveView::Settings && self.settings_section == 1 => self.cycle_turn_budget(),
-            KeyCode::Char(' ') if self.view == ActiveView::Settings && self.settings_section == 1 => self.toggle_decider_kind(),
-            KeyCode::Char(' ') if self.view == ActiveView::Settings && self.settings_section == 2 => self.cycle_clone_preset(),
-            KeyCode::Enter | KeyCode::Char(' ') if self.view == ActiveView::Settings => match self.settings_section {
-                0 => { self.wizard.step = WizardStep::ProviderKey; self.wizard.provider_view = ProviderSubView::List; self.wizard.active = true; }
-                1 => { self.wizard.step = WizardStep::Profiles; self.wizard.profile_view = ProfileSubView::List; self.wizard.active = true; }
-                2 => { self.wizard.step = WizardStep::CloneTune; self.wizard.active = true; }
-                4 => self.editing_persona = true,
-                6 => { self.wizard.step = WizardStep::Search; self.wizard.search_view = ProviderSubView::List; self.wizard.active = true; }
-                7 => self.toggle_selected_extension(),
+            return None;
+        }
+        // Focused inside Settings Detail pane
+        if code == KeyCode::Tab && !self.settings_is_editing_text() && !self.settings_is_filtering_models() {
+            self.settings_focus = SettingsFocus::Sidebar;
+            return None;
+        }
+        if let Some(kind) = self.settings_inline_pane_kind() {
+            let act = handle_inline_pane_key(
+                &mut self.wizard,
+                kind,
+                &mut self.chat_history,
+                code,
+                kind == crate::config_panes::ConfigPaneKind::Profiles,
+                kind == crate::config_panes::ConfigPaneKind::Clone,
+            );
+            return self.finish_inline_pane_action(act);
+        }
+        match self.settings_section {
+            4 => match code {
+                KeyCode::Escape => self.settings_focus = SettingsFocus::Sidebar,
+                KeyCode::Up | KeyCode::Char('k') => self.theme_cursor = self.theme_cursor.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => self.theme_cursor = (self.theme_cursor + 1).min(3),
+                KeyCode::Enter => self.apply_theme_preset(self.theme_cursor),
+                _ => {}
+            },
+            5 => match code {
+                KeyCode::Escape => self.settings_focus = SettingsFocus::Sidebar,
+                KeyCode::Enter => self.editing_persona = true,
+                _ => {}
+            },
+            6 => match code {
+                KeyCode::Escape => self.settings_focus = SettingsFocus::Sidebar,
+                KeyCode::Up | KeyCode::Char('k') => self.ext_cursor = self.ext_cursor.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => self.ext_cursor = self.ext_cursor.saturating_add(1),
+                KeyCode::Enter => self.toggle_selected_extension(),
                 _ => {}
             },
             _ => {}
         }
         None
+    }
+
+    pub fn reset_inline_subview(&mut self) {
+        self.editing_persona = false;
+        self.wizard.provider_view = ProviderSubView::List;
+        self.wizard.profile_view = ProfileSubView::List;
+        self.wizard.search_view = ProviderSubView::List;
+        self.wizard.reset_picker_to_active_profile();
+    }
+
+    pub fn enter_settings_detail(&mut self) -> Option<UiCommand> {
+        self.settings_focus = SettingsFocus::Detail;
+        if self.settings_section == 5 {
+            self.editing_persona = true;
+            return None;
+        }
+        if self.settings_section == 1 && !self.wizard.picker.catalog_live {
+            return Some(UiCommand::FetchCatalog(self.wizard.catalog_providers()));
+        }
+        None
+    }
+
+    pub fn finish_inline_pane_action(&mut self, act: WizardAction) -> Option<UiCommand> {
+        if let Ok(s) = UserSettings::load_from(&self.config_path) {
+            self.settings = s.clone();
+            self.quick_picker.sync_from_settings(&s);
+            if self.settings.has_any_credential() {
+                self.chat_history.retain(|l| {
+                    !l.starts_with("No active provider credentials")
+                        && !l.starts_with("No enabled provider credentials")
+                        && !l.starts_with("No provider credentials")
+                });
+            }
+        }
+        match act {
+            WizardAction::BackToSidebar => {
+                self.settings_focus = SettingsFocus::Sidebar;
+                None
+            }
+            WizardAction::CycleTurnBudget => {
+                self.cycle_turn_budget();
+                None
+            }
+            WizardAction::ToggleClonePause => {
+                self.toggle_clone_pause();
+                None
+            }
+            WizardAction::StartBootstrap => Some(UiCommand::RunSetupBootstrap),
+            WizardAction::StartOAuthLogin => Some(UiCommand::RunOAuthLogin {
+                cancel: self.wizard.oauth_cancel.clone().unwrap_or_else(|| {
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+                }),
+            }),
+            WizardAction::FetchCatalog => Some(UiCommand::FetchCatalog(self.wizard.catalog_providers())),
+            _ => Some(UiCommand::ProviderSwitched),
+        }
     }
 
     pub fn submit_chat_input(&mut self) -> Option<UiCommand> {
@@ -712,10 +904,10 @@ impl AppState {
         let trimmed = raw.trim();
         let lower = trimmed.to_ascii_lowercase();
         match lower.as_str() {
-            "/settings" | "/config" => { self.view = ActiveView::Settings; None }
-            "/probes" | "/ledger" => { self.view = ActiveView::Probes; None }
-            "/clone" => { self.view = ActiveView::Clone; None }
-            "/chat" => { self.view = ActiveView::Chat; self.chat_focus = ChatFocus::Composer; None }
+            "/settings" | "/config" => { self.switch_view(ActiveView::Settings); None }
+            "/probes" | "/ledger" => { self.switch_view(ActiveView::Probes); None }
+            "/clone" => { self.switch_view(ActiveView::Clone); None }
+            "/chat" => { self.switch_view(ActiveView::Chat); self.chat_focus = ChatFocus::Composer; None }
             "/setup" | "/providers" => { self.wizard.active = true; None }
             "/models" => self.open_quick_picker(None, None),
             "/profile" | "/profiles" => { self.open_profile_modal(None); None }

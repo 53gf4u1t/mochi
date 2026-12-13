@@ -5,7 +5,6 @@ use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-const SPLIT_BORDER: [char; 11] = [' ', ' ', ' ', ' ', ' ', '┃', ' ', ' ', ' ', ' ', ' '];
 const MAX_TOAST_QUEUE: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,12 +34,13 @@ struct ToastQueueState {
     paused: bool,
 }
 
-/// OpenCode-style top-right floating toast with `┃` split accent borders, hover-pause, click-dismiss & queue.
+/// Rounded Catppuccin floating toast with hover-pause, click-dismiss & queue.
 #[derive(Clone)]
 pub struct ToastHost {
     app: App,
-    theme: Theme,
+    theme: Rc<RefCell<Theme>>,
     pub container: View,
+    inner: View,
     header_row: View,
     title_text: Text,
     close_btn: Text,
@@ -59,17 +59,16 @@ impl ToastHost {
         let msg_text = Text::new(app, "").fg(t.text).wrap(WrapMode::Word);
         let pending_text = Text::new(app, "").fg(t.overlay0).visible(false);
 
-        let inner = View::new(app).bg(t.surface0).padding_x(3).padding_y(1).gap(0)
+        let inner = View::new(app).bg(t.surface0).padding_x(2).padding_y(0).gap(0)
             .child(&header_row).child(&msg_text).child(&pending_text);
         let container = View::new(app)
             .absolute().position(Edge::Top, 1).position(Edge::Right, 2).z_index(200)
-            .max_width(56)
-            .border(BorderStyle::Heavy).border_sides(Sides::LEFT)
-            .border_chars(Some(SPLIT_BORDER)).border_color(t.accent)
+            .max_width(56).bg(t.base)
+            .border(BorderStyle::Rounded).border_color(t.accent)
             .visible(false).child(&inner);
 
         let host = Self {
-            app: app.clone(), theme: t.clone(), container, header_row, title_text, close_btn, msg_text, pending_text,
+            app: app.clone(), theme: Rc::new(RefCell::new(t.clone())), container, inner, header_row, title_text, close_btn, msg_text, pending_text,
             hovered: Rc::new(Cell::new(false)),
             state: Rc::new(RefCell::new(ToastQueueState {
                 current: None, queue: VecDeque::new(), timer: None, started_at: None, remaining_ms: 0, paused: false,
@@ -78,11 +77,12 @@ impl ToastHost {
 
         // Hover pauses timer and highlights close glyph; click dismisses (unless selecting text).
         // Use Weak<RefCell<ToastQueueState>> to avoid Rc reference cycles with container callbacks.
-        let (close_h, theme_h, hovered_h) = (host.close_btn.clone(), host.theme.clone(), Rc::clone(&host.hovered));
+        let (close_h, theme_h, hovered_h) = (host.close_btn.clone(), Rc::clone(&host.theme), Rc::clone(&host.hovered));
         let h_hover_host = ToastHostWeak::from_host(&host);
         host.container.on_hover(move |_cx, hovered| {
             hovered_h.set(hovered);
-            close_h.fg(if hovered { theme_h.accent } else { theme_h.overlay0 });
+            let th = theme_h.borrow();
+            close_h.fg(if hovered { th.accent } else { th.overlay0 });
             if let Some(h) = h_hover_host.upgrade() {
                 if hovered { h.pause(); } else { h.resume(); }
             }
@@ -97,6 +97,13 @@ impl ToastHost {
             }
         });
         host
+    }
+
+    pub fn set_theme(&self, t: &Theme) {
+        *self.theme.borrow_mut() = t.clone();
+        self.container.bg(t.base);
+        self.inner.bg(t.surface0);
+        self.render_current();
     }
 
     pub fn is_visible(&self) -> bool { self.state.borrow().current.is_some() }
@@ -176,35 +183,38 @@ impl ToastHost {
     fn render_current(&self) {
         let st = self.state.borrow();
         let Some(cur) = &st.current else { self.container.visible(false); return; };
+        let t = self.theme.borrow();
         let col = match cur.variant {
-            ToastVariant::Info => self.theme.blue,
-            ToastVariant::Success => self.theme.green,
-            ToastVariant::Warning => self.theme.yellow,
-            ToastVariant::Error => self.theme.red,
+            ToastVariant::Info => t.blue,
+            ToastVariant::Success => t.green,
+            ToastVariant::Warning => t.yellow,
+            ToastVariant::Error => t.red,
         };
-        self.container.border_color(col).visible(true);
+        self.container.bg(t.base).border_color(col).visible(true);
+        self.inner.bg(t.surface0);
         if let Some(title) = &cur.title {
             self.header_row.visible(true);
             self.title_text.set_text(title.clone().fg(col).bold());
-            self.msg_text.set_text(cur.message.clone().fg(self.theme.text));
+            self.msg_text.set_text(cur.message.clone().fg(t.text));
         } else {
             self.header_row.visible(true);
-            self.title_text.set_text(cur.message.clone().fg(self.theme.text));
+            self.title_text.set_text(cur.message.clone().fg(t.text));
             self.msg_text.set_text("").visible(false);
         }
         self.msg_text.visible(cur.title.is_some());
         if st.queue.is_empty() {
             self.pending_text.visible(false);
         } else {
-            self.pending_text.set_text(format!("+{} more", st.queue.len())).visible(true);
+            self.pending_text.set_text(format!("+{} more", st.queue.len()).fg(t.overlay0)).visible(true);
         }
     }
 }
 
 struct ToastHostWeak {
     app: App,
-    theme: Theme,
+    theme: Weak<RefCell<Theme>>,
     container: View,
+    inner: View,
     header_row: View,
     title_text: Text,
     close_btn: Text,
@@ -217,7 +227,7 @@ struct ToastHostWeak {
 impl ToastHostWeak {
     fn from_host(h: &ToastHost) -> Self {
         Self {
-            app: h.app.clone(), theme: h.theme.clone(), container: h.container.clone(),
+            app: h.app.clone(), theme: Rc::downgrade(&h.theme), container: h.container.clone(), inner: h.inner.clone(),
             header_row: h.header_row.clone(), title_text: h.title_text.clone(), close_btn: h.close_btn.clone(),
             msg_text: h.msg_text.clone(), pending_text: h.pending_text.clone(),
             hovered: Rc::downgrade(&h.hovered), state: Rc::downgrade(&h.state),
@@ -225,7 +235,7 @@ impl ToastHostWeak {
     }
     fn upgrade(&self) -> Option<ToastHost> {
         Some(ToastHost {
-            app: self.app.clone(), theme: self.theme.clone(), container: self.container.clone(),
+            app: self.app.clone(), theme: self.theme.upgrade()?, container: self.container.clone(), inner: self.inner.clone(),
             header_row: self.header_row.clone(), title_text: self.title_text.clone(), close_btn: self.close_btn.clone(),
             msg_text: self.msg_text.clone(), pending_text: self.pending_text.clone(),
             hovered: self.hovered.upgrade()?, state: self.state.upgrade()?,

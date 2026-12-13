@@ -49,26 +49,25 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
         (ActiveView::Chat, "Which daily layout feels clearest to you?"),
         (ActiveView::Probes, "LivingLedger & Compiled Rust Probes"),
         (ActiveView::Clone, "Continuous QLoRA EMA Loss"),
-        (ActiveView::Settings, "Theme & Custom Palette"),
+        (ActiveView::Settings, "Appearance"),
     ] {
         state.view = view;
-        if view == ActiveView::Settings { state.settings_section = 3; }
+        if view == ActiveView::Settings { state.settings_section = 4; }
         ui.sync(&state);
         let cap = app.render();
         let text = cap.text();
         if std::env::var("MOCHI_PRINT_TUI").is_ok() { eprintln!("=== VIEW {view:?} ===\n{text}"); }
         assert!(text.contains("MOCHI"), "missing brand pill in {view:?}");
-        assert!(text.contains("Chat") && text.contains("Probes") && text.contains("Clone") && text.contains("Settings"), "missing TabSelect bar in {view:?}");
-        assert!(!text.contains("READY") && !text.contains("Clone feather"), "noisy header spam must stay gone in {view:?}:\n{text}");
+        assert!(text.contains("Chat") && text.contains("Probes") && text.contains("Clone") && text.contains("Settings"), "missing view tabs in {view:?}");
+        assert!(!text.contains("READY") && !text.contains("Clone feather") && !text.contains("Probes 1/2"), "noisy header spam must stay gone in {view:?}:\n{text}");
         if view == ActiveView::Chat {
             assert!(text.contains("1. Single-screen daily grid"), "missing Inline Question option:\n{text}");
             assert!(text.contains("Note (optional):"), "missing inline Note input inside Question Card:\n{text}");
         }
         assert!(text.contains(expected_marker), "missing '{expected_marker}' in {view:?}:\n{text}");
-        if view != ActiveView::Chat || state.chat_focus == mochi::tui_state::ChatFocus::Nav {
-            assert!(text.contains("q×2"), "missing safe double-q quit hint in {view:?}");
-        }
-        for forbidden in ["Alt+", "alt+", "F2", "F3", "F4", "F5", "Ctrl+A", "Ctrl+U", "Ctrl+E", "Ctrl+D", "Ctrl+N", "Ctrl+S"] {
+        assert!(!text.contains("q×2"), "legacy q×2 nav-mode quit must be gone in {view:?}");
+        assert!(text.contains("ctrl+q"), "missing universal ctrl+q quit hint in {view:?}");
+        for forbidden in ["Alt+", "alt+", "F2", "F3", "F4", "F5", "Ctrl+A", "Ctrl+U", "Ctrl+E", "Ctrl+N"] {
             assert!(!text.contains(forbidden), "forbidden shortcut '{forbidden}' leaked into {view:?}");
         }
         // Verify exact Catppuccin Mocha Base background (#1e1e2e = rgb(30, 30, 46)) on main canvas row
@@ -129,16 +128,18 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     state.handle_key(KeyCode::Enter, Modifiers::NONE);
     assert_eq!(state.view, ActiveView::Settings, "Enter on /settings popover item must jump to Settings");
 
-    // 3. Tab on empty Composer switches to Probes; Shift+Tab switches to Settings
+    // 3. Strictly intra-view Tab + universal Ctrl+1..4 view switching (Tab NEVER jumps top-level views!)
     state.view = ActiveView::Chat;
     state.chat_focus = mochi::tui_state::ChatFocus::Composer;
     state.input.clear();
     state.handle_key(KeyCode::Tab, Modifiers::NONE);
-    assert_eq!(state.view, ActiveView::Probes, "Tab on empty Chat composer must switch to Probes");
-    state.view = ActiveView::Chat;
-    state.chat_focus = mochi::tui_state::ChatFocus::Composer;
-    state.handle_key(KeyCode::BackTab, Modifiers::NONE);
-    assert_eq!(state.view, ActiveView::Settings, "Shift+Tab on empty Chat composer must switch to Settings");
+    assert_eq!(state.view, ActiveView::Chat, "Tab must NEVER jump top-level views");
+    state.handle_key(KeyCode::Char('2'), Modifiers::CTRL);
+    assert_eq!(state.view, ActiveView::Probes, "Ctrl+2 must switch to Probes");
+    state.handle_key(KeyCode::Char('4'), Modifiers::CTRL);
+    assert_eq!(state.view, ActiveView::Settings, "Ctrl+4 must switch to Settings");
+    state.handle_key(KeyCode::Char('1'), Modifiers::CTRL);
+    assert_eq!(state.view, ActiveView::Chat, "Ctrl+1 must switch to Chat");
 
     // 4. Direct slash commands & live phase progress + Inline Permission Card across views
     state.view = ActiveView::Probes;
@@ -150,7 +151,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     }));
     ui.sync(&state);
     let probes_perm = app.render().text();
-    assert!(probes_perm.contains("Permission Required") && probes_perm.contains("● Permission"), "cross-view inline permission missing:\n{probes_perm}");
+    assert!(probes_perm.contains("Permission Required") && probes_perm.contains("Permission"), "cross-view inline permission missing:\n{probes_perm}");
     assert!(matches!(state.handle_key(KeyCode::Char('y'), Modifiers::NONE), Some(UiCommand::ReplyPermission(mochi::sandbox::PermissionDecision::AllowOnce))));
     assert!(state.pending_permission.is_none());
 
@@ -162,11 +163,10 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     assert!(clone_empty.contains("No training steps yet"), "empty Clone must show honest empty state:\n{clone_empty}");
     assert!(!clone_empty.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c)), "empty Clone must NOT render fake Braille line:\n{clone_empty}");
     state.loss_history = saved_loss;
-    state.chat_focus = mochi::tui_state::ChatFocus::Nav;
 
-    // Floating `/` Command Palette — verify Web Search & Extensions entries exist
+    // Ctrl+P Command Palette — verify Web Search & Extensions entries exist
     state.view = ActiveView::Chat;
-    state.handle_key(KeyCode::Char('/'), Modifiers::NONE);
+    state.handle_key(KeyCode::Char('p'), Modifiers::CTRL);
     assert!(state.palette_open);
     ui.sync(&state);
     let pal_txt = app.render().text();
@@ -175,14 +175,34 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     assert!(pal_txt.contains("Extensions"));
     state.handle_key(KeyCode::Escape, Modifiers::NONE);
 
-    // Settings sections 7 (Web Search) & 8 (Extensions with live toggle)
+    // Inline Settings: Web Search (section 2), Appearance live flavor switch (section 4), Extensions (section 6)
     state.view = ActiveView::Settings;
-    state.settings_section = 6;
+    state.settings_focus = mochi::tui_state::SettingsFocus::Sidebar;
+    state.settings_section = 2;
     ui.sync(&state);
     let web_txt = app.render().text();
-    assert!(web_txt.contains("Web Search & Fetch") && web_txt.contains("TinyFish") && web_txt.contains("RustXNG"));
-    assert!(web_txt.contains("nemotron-3.5-lightning:free"));
-    assert!(web_txt.contains("general, it, science, news"));
+    assert!(web_txt.contains("Web Search") && web_txt.contains("TinyFish") && web_txt.contains("Exa") && web_txt.contains("RustXNG"), "missing inline web search:\n{web_txt}");
+
+    // Appearance (section 4): live flavor switch Mocha -> Latte -> Mocha persisted to theme.json
+    state.settings_section = 4;
+    state.settings_focus = mochi::tui_state::SettingsFocus::Detail;
+    state.theme_cursor = 3; // Catppuccin Latte
+    state.handle_key(KeyCode::Enter, Modifiers::NONE);
+    assert_eq!(state.theme.name, "Catppuccin Latte");
+    ui.sync(&state);
+    assert_eq!(app.render().cell(0, 1).unwrap().bg, Color::rgb(239, 241, 245), "expected live Catppuccin Latte bg");
+    state.theme_cursor = 0; // Back to Catppuccin Mocha
+    state.handle_key(KeyCode::Enter, Modifiers::NONE);
+    assert_eq!(state.theme.name, "Catppuccin Mocha");
+    ui.sync(&state);
+
+    // Local Clone (section 3): Enter selects tier, Space is strictly a NO-OP (zero Space/Enter duplication)
+    state.settings_section = 3;
+    state.settings_focus = mochi::tui_state::SettingsFocus::Detail;
+    state.wizard.clone_cursor = 2;
+    let before_preset = state.settings.clone_tune.preset;
+    state.handle_key(KeyCode::Char(' '), Modifiers::NONE);
+    assert_eq!(state.settings.clone_tune.preset, before_preset, "Space must NOT duplicate Enter on Clone tier");
 
     let sk_dir = dir.path().join("data/skills/00-ux-review");
     fs::create_dir_all(&sk_dir)?;
@@ -194,15 +214,16 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
         rationale: "test".into(), locked: false, source: "user".into(),
     });
     ext_store.save_to(&mochi::ext_router::ExtensionsStore::path_in(dir.path()))?;
-    state.settings_section = 7;
+    state.settings_section = 6;
+    state.settings_focus = mochi::tui_state::SettingsFocus::Detail;
     ui.sync(&state);
     let ext_txt = app.render().text();
     assert!(ext_txt.contains("Extensions") && ext_txt.contains("installed"), "missing header:\n{ext_txt}");
     assert!(ext_txt.contains("00-ux-review") && ext_txt.contains("[Comp][Spec]"), "missing skill row:\n{ext_txt}");
-    state.handle_key(KeyCode::Char(' '), Modifiers::NONE);
+    state.handle_key(KeyCode::Enter, Modifiers::NONE);
     ui.sync(&state);
     let ext_off = app.render().text();
-    assert!(ext_off.contains("OFF"), "expected OFF badge after Space toggle:\n{ext_off}");
+    assert!(ext_off.contains("OFF"), "expected OFF badge after Enter toggle:\n{ext_off}");
 
     // Inline Judge Escalation Card in Chat (renders inline above permanent bottom Composer)
     state.view = ActiveView::Chat;
@@ -246,7 +267,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     assert!(!state.chat_history.last().unwrap_or(&String::new()).contains("{\"error\""));
     ui.sync(&state);
     let err_buf = app.render().text();
-    assert!(err_buf.contains("RATE LIMIT") && err_buf.contains("Provider rate limit reached") && err_buf.contains("┃"), "error toast missing:\n{err_buf}");
+    assert!(err_buf.contains("RATE LIMIT") && err_buf.contains("Provider rate limit reached") && err_buf.contains("╭"), "rounded error toast missing:\n{err_buf}");
     // Regression: two distinct errors with identical field lengths must NOT collide on error signature
     state.active_error = Some(mochi::http_retry::UiError {
         badge: "ERR1".into(), title: "Title Alpha".into(), detail: "Detail one.".into(), hint: "Hint A.".into(),
@@ -281,14 +302,22 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     ui.toasts.dismiss();
     assert!(!ui.toasts.is_visible());
 
-    // Settings Section 0: Providers & Auth shows auth.json and Enter opens clean Providers Setup Wizard
+    // Settings Section 0: Providers works directly inline (NEVER kicks user out to Setup Wizard!)
     state.view = ActiveView::Settings;
     state.settings_section = 0;
+    state.settings_focus = mochi::tui_state::SettingsFocus::Sidebar;
     ui.sync(&state);
     let prov_buf = app.render().text();
-    assert!(prov_buf.contains("auth.json") && prov_buf.contains("manage providers"), "settings auth info missing:\n{prov_buf}");
+    assert!(prov_buf.contains("auth.json") && prov_buf.contains("OpenCode") && prov_buf.contains("OpenRouter"), "inline providers missing:\n{prov_buf}");
     state.handle_key(KeyCode::Enter, Modifiers::NONE);
-    assert!(state.wizard.active);
+    assert_eq!(state.settings_focus, mochi::tui_state::SettingsFocus::Detail);
+    assert!(!state.wizard.active, "Settings must stay inline and NEVER kick user into Setup Wizard");
+    state.handle_key(KeyCode::Enter, Modifiers::NONE);
+    assert_eq!(state.wizard.provider_view, mochi::setup_wizard::ProviderSubView::Configure);
+    assert!(!state.wizard.active);
+    state.handle_key(KeyCode::Escape, Modifiers::NONE);
+    state.handle_key(KeyCode::Escape, Modifiers::NONE);
+    assert_eq!(state.settings_focus, mochi::tui_state::SettingsFocus::Sidebar);
     Ok(())
 }
 
@@ -306,39 +335,43 @@ fn opentui_interactive_composer_and_tabs_emit_commands() -> Result<()> {
     let cmds_cb = Rc::clone(&cmds);
     let _ui = mount_mochi_ui(&app, Rc::clone(&state), Rc::new(RefCell::new(move |c| cmds_cb.borrow_mut().push(c))));
 
+    // Chat Home idle screen must NOT render noisy "Ready" text
+    let home_txt = app.render().text();
+    assert!(!home_txt.contains("Ready"), "idle Chat Home must NOT show noisy Ready indicator:\n{home_txt}");
+
     app.type_text("Build a clean CLI");
     app.press("enter");
     assert!(matches!(cmds.borrow().as_slice(), [UiCommand::SendUserMessage { text }] if text == "Build a clean CLI"));
     assert!(app.render().text().contains("Build a clean CLI"));
 
-    // Esc -> nav mode -> `/` opens Command Palette with real Input -> switch to Probes -> PgUp/PgDn in Chat -> q×2 quits
-    app.press("escape");
+    // Modeless global shortcuts work straight from Composer: Ctrl+P palette -> Probes -> Ctrl+1 back to Chat
     app.press("pageup");
     app.press("pagedown");
-    app.press("end");
-    app.press("/");
-    assert!(state.borrow().palette_open);
+    app.press("ctrl+p");
+    assert!(state.borrow().palette_open, "ctrl+p must open Command Palette from Composer");
     app.type_text("probes");
     app.press("enter");
     assert_eq!(state.borrow().view, ActiveView::Probes);
     assert!(!state.borrow().palette_open);
-    // Switching back to Chat: `/` opens inline Slash Popover (NOT modal), while `ctrl+p` opens full Command Palette
-    app.press("1");
-    app.press("i");
+    // Ctrl+1 returns to Chat with Composer immediately ready — `/` opens inline Slash Popover
+    app.press("ctrl+1");
+    assert_eq!(state.borrow().view, ActiveView::Chat);
     app.press("/");
     assert!(state.borrow().slash_popover_open(), "typing / in Composer must open inline slash popover");
     assert!(!state.borrow().palette_open, "typing / in Composer must NOT hijack screen with modal");
     app.press("escape");
     assert!(!state.borrow().slash_popover_open());
-    app.press("ctrl+p");
-    assert!(state.borrow().palette_open, "ctrl+p must open full Command Palette from Composer");
+    // Ctrl+/ toggles 2-column Help modal, Esc closes it
+    app.press("f1");
+    assert!(state.borrow().help_open, "F1 must open Help modal");
+    assert!(app.render().text().contains("Keyboard & Mouse Guide"));
     app.press("escape");
-    assert!(!state.borrow().palette_open);
-    app.press("escape");
-    app.press("q");
-    assert!(!app.is_quitting());
-    app.press("q");
-    assert!(app.is_quitting());
+    assert!(!state.borrow().help_open);
+    // Windows-safe Ctrl+C when idle does NOT kill app; Ctrl+Q quits cleanly
+    app.press("ctrl+c");
+    assert!(!app.is_quitting(), "idle Ctrl+C must not kill app");
+    app.press("ctrl+q");
+    assert!(app.is_quitting(), "Ctrl+Q must quit cleanly");
     Ok(())
 }
 
@@ -405,7 +438,7 @@ fn opentui_setup_wizard_renders_all_steps_with_intuitive_shortcuts_and_zero_alt(
     _ui.sync(&state.borrow());
     _ui.modals.wizard_panel.focus_active(&state.borrow().wizard);
     let models_txt = app.render().text();
-    assert!(models_txt.contains("Profiles › default · Models"));
+    assert!(models_txt.contains("Profiles") && models_txt.contains("default") && models_txt.contains("Models"));
     assert!(!models_txt.contains("Companion:"), "must not clutter header with redundant 'Companion: <model>'");
 
     app.type_text("free");
@@ -693,6 +726,97 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     }));
     u132.sync(&live);
     save_cap("29_chat_inline_esc_132x38", &a132.render())?;
+
+    // All 8 redesigned inline Settings sections (132x38) + Catppuccin Latte live preview + narrow Help + empty Probes
+    live.pending_escalation = None;
+    live.view = ActiveView::Settings;
+    live.settings_focus = mochi::tui_state::SettingsFocus::Detail;
+    live.wizard.provider_view = mochi::setup_wizard::ProviderSubView::List;
+    live.wizard.profile_view = mochi::setup_wizard::ProfileSubView::List;
+    live.wizard.search_view = mochi::setup_wizard::ProviderSubView::List;
+    for (fname, sec) in [
+        ("30_settings_providers_132x38", 0usize),
+        ("31_settings_profiles_132x38", 1),
+        ("33_settings_search_132x38", 2),
+        ("34_settings_clone_132x38", 3),
+        ("35_settings_appearance_mocha_132x38", 4),
+        ("37_settings_persona_132x38", 5),
+        ("38_settings_extensions_132x38", 6),
+        ("39_settings_runtime_132x38", 7),
+    ] {
+        live.settings_section = sec;
+        u132.sync(&live);
+        save_cap(fname, &a132.render())?;
+    }
+    live.settings_section = 1;
+    live.wizard.profile_view = mochi::setup_wizard::ProfileSubView::EditModels;
+    live.wizard.reset_picker_to_active_profile();
+    u132.sync(&live);
+    save_cap("32_settings_profiles_models_132x38", &a132.render())?;
+    live.wizard.profile_view = mochi::setup_wizard::ProfileSubView::List;
+
+    live.settings_section = 4;
+    live.apply_theme_preset(3); // Catppuccin Latte live preview
+    u132.sync(&live);
+    save_cap("36_settings_appearance_latte_132x38", &a132.render())?;
+    live.apply_theme_preset(0); // Restore Mocha
+
+    fresh.view = ActiveView::Probes;
+    fresh.ledger = LivingLedger::new();
+    fresh.executor_feed.clear();
+    u132.sync(&fresh);
+    save_cap("41_probes_empty_132x38", &a132.render())?;
+
+    let mut sm_help = fresh.clone();
+    sm_help.view = ActiveView::Chat;
+    sm_help.help_open = true;
+    ui_sm.sync(&sm_help);
+    save_cap("40_help_narrow_80x24", &app_sm.render())?;
+
+    // Missing sub-screens audit: Streaming card, ProviderErrorCard, Profile Switcher modal,
+    // Quick Model Picker modal, Settings -> Providers Configure, Settings -> Profiles Configure
+    let mut sub = live.clone();
+    sub.view = ActiveView::Chat;
+    sub.pending_question = None;
+    sub.pending_escalation = None;
+    sub.pending_permission = None;
+    sub.streaming_reply = "I've analyzed the layout and found 3 spacing improvements:\n\n- Tighten the header chrome\n- Group related settings cleanly\n- Add Catppuccin pastel pills".into();
+    u132.sync(&sub);
+    save_cap("42_chat_streaming_132x38", &a132.render())?;
+    sub.streaming_reply.clear();
+
+    sub.pending_provider_error = Some(mochi::tui_state::PendingProviderError {
+        role: mochi::config::ModelRole::Executor,
+        provider: "opencode".into(),
+        model: "opencode/muse-ember-1.1-free".into(),
+        error: "HTTP 429: Free usage limit reached for OpenCode. Switch to another profile or change Executor model.".into(),
+        retry_action: Some(mochi::tui_state::RetryableAction::SendUserMessage("Continue build".into())),
+    });
+    u132.sync(&sub);
+    save_cap("43_chat_provider_error_132x38", &a132.render())?;
+    sub.pending_provider_error = None;
+
+    sub.open_profile_modal(None);
+    u132.sync(&sub);
+    save_cap("44_modal_profile_switcher_132x38", &a132.render())?;
+    sub.profile_modal_open = false;
+
+    sub.open_quick_picker(Some(mochi::config::ModelRole::Executor), None);
+    u132.sync(&sub);
+    save_cap("45_modal_quick_picker_132x38", &a132.render())?;
+    sub.quick_picker_open = false;
+
+    sub.view = ActiveView::Settings;
+    sub.settings_focus = mochi::tui_state::SettingsFocus::Detail;
+    sub.settings_section = 0;
+    sub.wizard.open_provider_config("opencode");
+    u132.sync(&sub);
+    save_cap("46_settings_provider_configure_132x38", &a132.render())?;
+
+    sub.settings_section = 1;
+    sub.wizard.open_profile_config("default");
+    u132.sync(&sub);
+    save_cap("47_settings_profile_configure_132x38", &a132.render())?;
     Ok(())
 }
 
@@ -739,9 +863,8 @@ fn tui_sessions_switcher_renders_cleanly_and_switches_archived() -> Result<()> {
     let cfg = MochiConfig::for_workspace(&ws1).with_settings(&settings).with_conversation(&store, &p1, &c1);
     let mut state = AppState::from_config_with_data_dir(&cfg, &settings, dir.path().join("config.json"), data_dir.clone());
     state.wizard.active = false;
-    state.chat_focus = mochi::tui_state::ChatFocus::Nav;
 
-    state.handle_key(KeyCode::Char('s'), Modifiers::NONE);
+    state.handle_key(KeyCode::Char('s'), Modifiers::CTRL);
     assert!(state.sessions.open);
     let app = TestApp::with_options(110, 26, AppOptions::default().with_theme(state.theme.to_opentui_theme()));
     let ui = MochiUi::build(&app, &state.theme);

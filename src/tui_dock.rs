@@ -90,19 +90,19 @@ impl QuestionCard {
         }
 
         let custom_input = Input::new(app).placeholder("Type your custom answer…").bind("ctrl+v", EditorAction::Paste);
-        let custom_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1)
-            .bg(t.mantle).padding_x(2).margin_edge(Edge::Left, 2).height(1).shrink(0.0).visible(false).child(&custom_input);
+        let custom_box = View::new(app).border(BorderStyle::Rounded).border_color(t.surface1)
+            .bg(t.mantle).padding_x(2).margin_edge(Edge::Left, 2).height(3).shrink(0.0).visible(false).child(&custom_input);
 
         let note_input = Input::new(app).placeholder("Note (optional): why does this feel better?").bind("ctrl+v", EditorAction::Paste);
-        let note_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1)
-            .bg(t.mantle).padding_x(2).margin_edge(Edge::Top, 1).height(1).shrink(0.0).child(&note_input);
+        let note_box = View::new(app).border(BorderStyle::Rounded).border_color(t.surface1)
+            .bg(t.mantle).padding_x(2).margin_edge(Edge::Top, 1).height(3).shrink(0.0).child(&note_input);
 
-        let footer_hint = Text::new(app, "").fg(t.overlay0);
-        let submit_btn = Text::new(app, " Submit ↵ ").fg(t.crust).bg(t.accent).bold().shrink(0.0);
-        let footer = View::new(app).row().justify(Justify::SpaceBetween).align_items(Align::Center).gap(2)
+        let footer_hint = Text::new(app, "").fg(t.overlay1);
+        let submit_btn = Text::new(app, t.pill_spans("Submit", t.crust, t.accent, t.mantle)).shrink(0.0);
+        let footer = View::new(app).row().justify(Justify::End).align_items(Align::Center).gap(2)
             .margin_edge(Edge::Top, 1).shrink(0.0).child(&footer_hint).child(&submit_btn);
 
-        let card = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent)
+        let card = View::new(app).border(BorderStyle::Rounded).border_color(t.accent)
             .bg(t.mantle).padding_x(3).padding_y(1).gap(0).shrink(0.0).visible(false)
             .child(&hdr).child(&q_title).child(&q_guess).child(&opts_box).child(&custom_box).child(&note_box).child(&footer);
 
@@ -123,14 +123,14 @@ impl QuestionCard {
         let px = if tw < 96 { 2 } else { 3 };
         if s.question_minimized {
             self.card.visible(false);
-            self.mini_bar.visible(true).padding_x(px);
-            let max_c = (tw as usize).min(96).saturating_sub(50).max(16);
+            self.mini_bar.visible(true).bg(t.mantle).border_color(t.accent).padding_x(px);
+            let max_c = (tw as usize).min(90).saturating_sub(44).max(16);
             let mut preview: String = q.question.chars().take(max_c).collect();
             if q.question.chars().count() > max_c { preview.push('…'); }
             self.mini_text.set_text(vec![
                 "▸ Question: ".fg(t.accent).bold(),
                 preview.fg(t.text),
-                "  (click or ↑ to expand)".fg(t.overlay0),
+                "  (↑ expand)".fg(t.overlay0),
             ]);
             return;
         }
@@ -186,17 +186,8 @@ impl QuestionCard {
         self.note_box.border_color(if s.chat_focus == ChatFocus::QuestionNote { t.accent } else { t.surface1 });
         if self.note_input.value() != s.note_input { self.note_input.set_value(&s.note_input); }
 
-        let hints: &[(&str, &str)] = if s.chat_focus == ChatFocus::QuestionNote {
-            &[("tab", "options"), ("enter", "submit"), ("esc", "options")]
-        } else if s.chat_focus == ChatFocus::QuestionCustom {
-            &[("tab", "note"), ("enter", "submit"), ("esc", "options")]
-        } else if q.multi_select {
-            &[("↑/↓", "move"), ("space", "toggle"), ("tab", "note"), ("enter", "submit")]
-        } else {
-            &[("↑/↓", "choose"), ("tab", "note"), ("enter", "submit")]
-        };
-        self.footer_hint.set_text(t.keycap_spans(hints));
-        self.submit_btn.visible(tw >= 76);
+        self.footer_hint.visible(false);
+        self.submit_btn.set_text(t.pill_spans("Submit", t.crust, t.accent, t.mantle)).visible(tw >= 76);
     }
 }
 
@@ -227,7 +218,7 @@ impl PermissionCard {
             choice_left.push(l);
             choice_right.push(r);
         }
-        let root = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.red)
+        let root = View::new(app).border(BorderStyle::Rounded).border_color(t.red)
             .bg(t.mantle).padding_x(3).padding_y(1).gap(0).shrink(0.0).visible(false)
             .child(&title).child(&meta).child(&list);
         Self {
@@ -286,19 +277,19 @@ impl EscalationCard {
         let body = Text::new(app, "").fg(t.text).wrap(WrapMode::Word).shrink(0.0);
 
         let verdict_input = Input::new(app).placeholder("Verdict (e.g. approve, reject, or guidance)…").bind("ctrl+v", EditorAction::Paste);
-        let verdict_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent)
-            .bg(t.mantle).padding_x(2).margin_edge(Edge::Top, 1).height(1).shrink(0.0).child(&verdict_input);
+        let verdict_box = View::new(app).border(BorderStyle::Rounded).border_color(t.accent)
+            .bg(t.mantle).padding_x(2).margin_edge(Edge::Top, 1).height(3).shrink(0.0).child(&verdict_input);
 
         let note_input = Input::new(app).placeholder("Reasoning (optional — why does this feel right?)").bind("ctrl+v", EditorAction::Paste);
-        let note_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1)
-            .bg(t.mantle).padding_x(2).margin_edge(Edge::Top, 1).height(1).shrink(0.0).child(&note_input);
+        let note_box = View::new(app).border(BorderStyle::Rounded).border_color(t.surface1)
+            .bg(t.mantle).padding_x(2).margin_edge(Edge::Top, 1).height(3).shrink(0.0).child(&note_input);
 
-        let hint = Text::new(app, t.keycap_spans(&[("tab", "field"), ("enter", "submit"), ("esc", "defer")]));
-        let submit_btn = Text::new(app, " Submit ↵ ").fg(t.crust).bg(t.accent).bold().shrink(0.0);
-        let footer = View::new(app).row().justify(Justify::SpaceBetween).align_items(Align::Center).gap(2)
+        let hint = Text::new(app, "").visible(false);
+        let submit_btn = Text::new(app, t.pill_spans("Submit", t.crust, t.accent, t.mantle)).shrink(0.0);
+        let footer = View::new(app).row().justify(Justify::End).align_items(Align::Center).gap(2)
             .margin_edge(Edge::Top, 1).shrink(0.0).child(&hint).child(&submit_btn);
 
-        let root = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent)
+        let root = View::new(app).border(BorderStyle::Rounded).border_color(t.peach)
             .bg(t.mantle).padding_x(3).padding_y(1).gap(0).shrink(0.0).visible(false)
             .child(&hdr).child(&body).child(&verdict_box).child(&note_box).child(&footer);
         Self { root, hdr_title, defer_btn, body, verdict_box, verdict_input, note_box, note_input, hint, submit_btn }
@@ -315,16 +306,17 @@ impl EscalationCard {
         self.note_box.border_color(if s.esc_focus_note { t.accent } else { t.surface1 });
         if self.verdict_input.value() != s.esc_verdict { self.verdict_input.set_value(&s.esc_verdict); }
         if self.note_input.value() != s.esc_note { self.note_input.set_value(&s.esc_note); }
-        self.hint.set_text(t.keycap_spans(&[("tab", "field"), ("enter", "submit"), ("esc", "defer")]));
-        self.submit_btn.visible(tw >= 76);
+        self.hint.visible(false);
+        self.submit_btn.set_text(t.pill_spans("Submit", t.crust, t.accent, t.mantle)).visible(tw >= 76);
     }
 }
 
 fn escalation_body_spans(esc: &PendingEscalation, s: &AppState, t: &Theme) -> Vec<Span<'static>> {
+    let short_decider = crate::config::bare_model_id(&s.settings.decider_model);
     let mut sp = vec![
         format!("{}\n", esc.question).fg(t.text).bold(),
-        "Context   ".fg(t.overlay0), esc.contradiction.clone().fg(t.peach),
-        "   ·   Decider ".fg(t.overlay0), format!("{} ({:?})", s.settings.decider_model, s.settings.decider_kind).fg(t.blue),
+        "Context   ".fg(t.overlay0), format!("{}\n", esc.contradiction).fg(t.peach),
+        "Decider   ".fg(t.overlay0), format!("{short_decider} · {:?}", s.settings.decider_kind).fg(t.blue),
     ];
     if !esc.media_paths.is_empty() {
         sp.push("\nMedia     ".fg(t.overlay0));
@@ -356,8 +348,8 @@ impl SlashPopover {
             row_cmds.push(cmd);
             row_descs.push(desc);
         }
-        let root = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.surface1)
-            .bg(t.mantle).padding_x(1).padding_y(1).shrink(0.0).visible(false).child(&list);
+        let root = View::new(app).border(BorderStyle::Rounded).border_color(t.surface1)
+            .bg(t.mantle).padding_x(1).padding_y(0).shrink(0.0).visible(false).child(&list);
         Self { root, rows, row_cmds, row_descs }
     }
 
@@ -413,7 +405,7 @@ impl ProviderErrorCard {
             choice_left.push(l);
             choice_right.push(r);
         }
-        let root = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.red)
+        let root = View::new(app).border(BorderStyle::Rounded).border_color(t.red)
             .bg(t.mantle).padding_x(3).padding_y(1).gap(0).shrink(0.0).visible(false)
             .child(&title).child(&body).child(&list);
         Self {
@@ -428,9 +420,8 @@ impl ProviderErrorCard {
         let Some(err) = &s.pending_provider_error else { self.root.visible(false); return; };
         if s.pending_permission.is_some() { self.root.visible(false); return; }
         self.root.visible(true).padding_x(if tw < 96 { 2 } else { 3 });
-        let cur_lbl = crate::config::UserSettings::provider_label_for(&err.provider);
-        let bare = crate::config::bare_model_id(&err.model);
-        self.title.set_text(format!("Model Error · {} · {cur_lbl} ({bare})", err.role.label()).fg(t.red).bold());
+        let model_disp = s.wizard.display_name_for_model(&err.model);
+        self.title.set_text(format!("Model Error · {} · {model_disp}", err.role.label()).fg(t.red).bold());
         self.body.set_text(err.error.clone().fg(t.text));
         let other_profiles: Vec<String> = s.settings.available_profiles().into_iter()
             .map(|(k, _)| k)
@@ -444,7 +435,7 @@ impl ProviderErrorCard {
         let opts = [
             (format!("1. Change {} model only", err.role.label()), "m", t.accent),
             (prof_opt, "p", t.green),
-            (format!("3. Retry with {cur_lbl} ({bare})"), "r", t.blue),
+            (format!("3. Retry with {model_disp}"), "r", t.blue),
             ("4. Stop".into(), "esc", t.red),
         ];
         let cur = s.error_cursor.min(3);

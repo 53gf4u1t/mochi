@@ -154,7 +154,7 @@ pub const DEFAULT_CLONE_URL: &str = "http://127.0.0.1:8000/v1/chat/completions";
 pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/responses"; pub const DEFAULT_OPENCODE_URL: &str = "https://opencode.ai/inference/openai/v1/responses";
 pub const DEFAULT_OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/decisions"; pub const DEFAULT_OPENCODE_DECISIONS_URL: &str = "https://opencode.ai/inference/systemone/v1/systemone";
 pub const DEFAULT_OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models"; pub const DEFAULT_OPENCODE_MODELS_URL: &str = "https://opencode.ai/inference/v1/models";
-pub const PERSONA_WRITING_GUIDE: &str = "How to write PERSONA.md (things hard to infer from Q&A):\n- Communication style: verbosity, directness, zero code jargon in high-level UX\n- Decision protocol: always show concrete trade-offs and catches instead of free lunches\n- Visual & UX taste: minimalism, motion, layout density, reference apps liked/disliked\n- Architecture & performance priorities: speed, low memory, implementation control";
+pub const PERSONA_WRITING_GUIDE: &str = "Standing preferences applied to every conversation. Example:\n• Tone: concise and direct — lead with trade-offs before writing code\n• Engineering: prefer standard libraries, explicit errors, and small modular files\n• UI & workflow: generous spacing, clear hierarchy, keyboard + mouse friendly";
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("Invalid configuration value: {0}")]

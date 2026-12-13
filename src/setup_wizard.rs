@@ -1,6 +1,7 @@
 use crate::auth::OauthTokens;
 use crate::clone_trainer::CloneTunePreset;
 use crate::config::{DeciderKind, ModelRole, UserSettings};
+use crate::config_panes::ConfigPaneKind;
 use crate::model_picker::{ModelPickerAction, ModelPickerState};
 pub use crate::models_cache::{ModelOption, builtin_model_catalog_for, builtin_model_catalog_for_providers, fetch_catalogs_for_providers, fetch_provider_catalog};
 use crate::setup::{SetupReadiness, bootstrap_resources, check_readiness};
@@ -43,7 +44,17 @@ pub enum ProfileAction { SetActive, EditModels, Rename, Delete }
 pub enum ProviderAction { OAuthLogin, EditKey, ToggleEnabled, SignOut }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WizardAction { None, StartBootstrap, Close, Launch, FetchCatalog, StartOAuthLogin }
+pub enum WizardAction {
+    None,
+    StartBootstrap,
+    Close,
+    Launch,
+    FetchCatalog,
+    StartOAuthLogin,
+    BackToSidebar,
+    CycleTurnBudget,
+    ToggleClonePause,
+}
 
 #[derive(Clone)]
 pub struct SetupWizardState {
@@ -388,6 +399,124 @@ impl SetupWizardState {
     pub fn push_log(&mut self, line: String) { self.bootstrap_log.push(line); if self.bootstrap_log.len() > 8 { self.bootstrap_log.remove(0); } }
 }
 
+/// Shared inline key handler used directly inside Settings (reusing the exact same state & logic
+/// as Setup Wizard, without wizard-step arrows or closing the app on top-level Esc).
+pub fn handle_inline_pane_key(
+    w: &mut SetupWizardState,
+    kind: ConfigPaneKind,
+    chat_history: &mut Vec<String>,
+    code: KeyCode,
+    has_turn_budget: bool,
+    has_clone_pause: bool,
+) -> WizardAction {
+    w.step = match kind {
+        ConfigPaneKind::Providers => WizardStep::ProviderKey,
+        ConfigPaneKind::Profiles => WizardStep::Profiles,
+        ConfigPaneKind::Search => WizardStep::Search,
+        ConfigPaneKind::Clone => WizardStep::CloneTune,
+        ConfigPaneKind::Runtime => WizardStep::Install,
+    };
+    if w.bootstrapping {
+        return if code == KeyCode::Escape { WizardAction::BackToSidebar } else { WizardAction::None };
+    }
+    if w.oauth_in_progress {
+        if code == KeyCode::Escape { w.cancel_oauth_login(); }
+        return WizardAction::None;
+    }
+    if w.is_editing_key() { return handle_key_edit(w, chat_history, code); }
+    if w.is_editing_profile_name() { return handle_profile_name_edit(w, code); }
+    if w.is_filtering_models() { return handle_models_key(w, code); }
+
+    match kind {
+        ConfigPaneKind::Providers => match code {
+            KeyCode::Escape => {
+                if w.provider_view == ProviderSubView::Configure {
+                    w.provider_view = ProviderSubView::List;
+                    WizardAction::None
+                } else {
+                    WizardAction::BackToSidebar
+                }
+            }
+            KeyCode::Left if w.provider_view == ProviderSubView::Configure => {
+                w.provider_view = ProviderSubView::List;
+                WizardAction::None
+            }
+            KeyCode::Right => WizardAction::None,
+            _ => handle_provider_step(w, code),
+        },
+        ConfigPaneKind::Profiles => match w.profile_view {
+            ProfileSubView::List => {
+                let total = w.profile_list_len() + usize::from(has_turn_budget);
+                match code {
+                    KeyCode::Escape => WizardAction::BackToSidebar,
+                    KeyCode::Up => { w.profile_cursor = w.profile_cursor.saturating_sub(1); WizardAction::None }
+                    KeyCode::Down => { w.profile_cursor = (w.profile_cursor + 1).min(total.saturating_sub(1)); WizardAction::None }
+                    KeyCode::Enter => {
+                        if has_turn_budget && w.profile_cursor == w.profile_list_len() {
+                            return WizardAction::CycleTurnBudget;
+                        }
+                        handle_profiles_step(w, KeyCode::Enter)
+                    }
+                    _ => WizardAction::None,
+                }
+            }
+            ProfileSubView::Configure => match code {
+                KeyCode::Escape | KeyCode::Left => {
+                    w.profile_view = ProfileSubView::List;
+                    w.reset_picker_to_active_profile();
+                    WizardAction::None
+                }
+                _ => handle_profiles_step(w, code),
+            },
+            _ => WizardAction::None,
+        },
+        ConfigPaneKind::Search => match code {
+            KeyCode::Escape => {
+                if w.search_view == ProviderSubView::Configure {
+                    w.search_view = ProviderSubView::List;
+                    WizardAction::None
+                } else {
+                    WizardAction::BackToSidebar
+                }
+            }
+            KeyCode::Left if w.search_view == ProviderSubView::Configure => {
+                w.search_view = ProviderSubView::List;
+                WizardAction::None
+            }
+            KeyCode::Right => WizardAction::None,
+            _ => handle_search_step(w, code),
+        },
+        ConfigPaneKind::Clone => {
+            let presets = [CloneTunePreset::Feather, CloneTunePreset::Balanced, CloneTunePreset::Fast, CloneTunePreset::Custom];
+            let max_idx = presets.len().saturating_sub(1) + usize::from(has_clone_pause);
+            match code {
+                KeyCode::Escape => WizardAction::BackToSidebar,
+                KeyCode::Up => { w.clone_cursor = w.clone_cursor.saturating_sub(1); WizardAction::None }
+                KeyCode::Down => { w.clone_cursor = (w.clone_cursor + 1).min(max_idx); WizardAction::None }
+                KeyCode::Enter => {
+                    if has_clone_pause && w.clone_cursor == presets.len() {
+                        return WizardAction::ToggleClonePause;
+                    }
+                    let p = presets[w.clone_cursor.min(presets.len() - 1)];
+                    w.clone_preset = p;
+                    persist_toast(w, &format!("Clone tier: {}", p.label()));
+                    WizardAction::None
+                }
+                _ => WizardAction::None,
+            }
+        }
+        ConfigPaneKind::Runtime => match code {
+            KeyCode::Escape => WizardAction::BackToSidebar,
+            KeyCode::Enter if !w.readiness.is_complete() => {
+                w.bootstrapping = true;
+                w.push_log("Preparing local runtime & memory model — this may take a minute…".into());
+                WizardAction::StartBootstrap
+            }
+            _ => WizardAction::None,
+        },
+    }
+}
+
 pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String>, code: KeyCode) -> WizardAction {
     handle_wizard_key_mod(w, chat_history, code, Modifiers::NONE)
 }
@@ -724,7 +853,10 @@ fn dispatch_standalone_action(
                 let _ = prx.send(WizardEv::Done(res.map_err(|e| format!("{e:#}"))));
             });
         }
-        WizardAction::None => {}
+        WizardAction::None
+        | WizardAction::BackToSidebar
+        | WizardAction::CycleTurnBudget
+        | WizardAction::ToggleClonePause => {}
     }
     false
 }
@@ -740,21 +872,21 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
     let app = App::new(AppOptions::default().with_title("Mochi Setup").with_theme(theme.to_opentui_theme())).map_err(|e| anyhow::anyhow!("OpenTUI init failed: {e}"))?;
     let panel = Rc::new(WizardPanel::new(&app, &theme, true));
     let toasts = ToastHost::new(&app, &theme);
-    app.root().bg(theme.base).justify(Justify::Center).align_items(Align::Center).add(&panel.root).add(&toasts.container);
+    app.root().bg(theme.crust).justify(Justify::Center).align_items(Align::Center).add(&panel.root).add(&toasts.container);
     panel.sync(&state.borrow(), &theme);
     panel.focus_active(&state.borrow());
 
     let (cp, dd, proxy) = (cfg_path.to_path_buf(), data_dir.to_path_buf(), app.proxy());
     dispatch_standalone_action(WizardAction::FetchCatalog, &state.borrow(), &proxy, &cp, &dd, skip_downloads, &launch_requested);
 
-    panel.key_input.on_change({ let st = Rc::clone(&state); move |_cx, v| { st.borrow_mut().set_active_text_input(v.to_string()); } });
-    panel.picker.search_input.on_change({
+    panel.pane.key_input.on_change({ let st = Rc::clone(&state); move |_cx, v| { st.borrow_mut().set_active_text_input(v.to_string()); } });
+    panel.pane.picker.search_input.on_change({
         let (st, pnl, th) = (Rc::clone(&state), Rc::clone(&panel), theme.clone());
         move |_cx, v| { let mut w = st.borrow_mut(); w.picker.search = v.to_string(); w.picker.cursor = 0; pnl.sync(&w, &th); }
     });
-    panel.picker.role_tabs.on_change({
+    panel.pane.picker.on_role_click({
         let (st, pnl, th) = (Rc::clone(&state), Rc::clone(&panel), theme.clone());
-        move |_cx, i, _| { let mut w = st.borrow_mut(); w.picker.role = ModelRole::from_index(i); w.picker.cursor = 0; pnl.sync(&w, &th); }
+        move |i| { let mut w = st.borrow_mut(); w.picker.role = ModelRole::from_index(i); w.picker.cursor = 0; pnl.sync(&w, &th); }
     });
     for (idx, tab) in panel.step_pills.iter().enumerate() {
         let (st, pnl, th) = (Rc::clone(&state), Rc::clone(&panel), theme.clone());
@@ -767,7 +899,7 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
             }
         });
     }
-    panel.picker.list.on_select({
+    panel.pane.picker.list.on_select({
         let (st, cl, pnl, th, tst, prx, cp2, dd2, lf) = (
             Rc::clone(&state), Rc::clone(&chat_log), Rc::clone(&panel), theme.clone(), toasts.clone(),
             proxy.clone(), cp.clone(), dd.clone(), Rc::clone(&launch_requested),
@@ -837,7 +969,18 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
     app.on_key_capture({
         let (st, cl, pnl, th, tst, launch_flag) = (Rc::clone(&state), Rc::clone(&chat_log), Rc::clone(&panel), theme.clone(), toasts.clone(), Rc::clone(&launch_requested));
         move |cx, key| {
-            if key.matches("ctrl+c") { cx.quit(); return; }
+            if key.matches("ctrl+q") { cx.quit(); return; }
+            if key.matches("ctrl+c") {
+                let mut w = st.borrow_mut();
+                if w.is_editing_text() && !w.active_text_input().is_empty() {
+                    w.set_active_text_input(String::new());
+                    pnl.sync(&w, &th);
+                    cx.stop_propagation();
+                    return;
+                }
+                cx.quit();
+                return;
+            }
             let (in_text, in_models) = { let w = st.borrow(); (w.is_editing_text(), w.is_filtering_models()) };
             if in_text && !matches!(key.code, KeyCode::Escape | KeyCode::Enter) { return; }
             if in_models && !matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down)

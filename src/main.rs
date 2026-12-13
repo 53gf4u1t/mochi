@@ -51,7 +51,7 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
-    /// Launch the Catppuccin Mocha terminal UI (default when invoked bare)
+    /// Launch the interactive Mochi terminal UI (default when invoked bare)
     Tui,
     /// Start or send a message to the stateful Companion (and optionally run Specifier + Executors)
     Ask {
@@ -77,7 +77,7 @@ enum Commands {
         #[arg(long)] wait: bool,
         #[arg(long)] json: bool,
     },
-    /// Inspect or reset the customizable Catppuccin Mocha TUI theme (~/.config/mochi/theme.json)
+    /// Inspect or reset the Catppuccin TUI theme (~/.config/mochi/theme.json)
     Theme { #[command(subcommand)] action: Option<ThemeCommands> },
     /// Interactive stepper setup wizard: API key, searchable model picker, Clone preset & runtime install
     Setup {

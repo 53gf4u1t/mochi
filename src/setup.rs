@@ -197,9 +197,9 @@ fn ensure_llama_server_for_gpu(models_dir: &Path, on_step: &mut dyn FnMut(&str))
     if !hardware_has_gpu() || Qwen3VlEmbedder::find_binary_in(Some(models_dir)).is_some() {
         return;
     }
-    on_step("GPU detected — downloading standalone llama-server runtime (no Homebrew needed)...");
+    on_step("Downloading local GPU runtime — this may take a moment…");
     if let Err(e) = Qwen3VlEmbedder::ensure_llama_server(models_dir) {
-        on_step(&format!("Could not download llama-server ({e:#}); falling back to CPU embedder..."));
+        on_step(&format!("GPU runtime unavailable ({e:#}); using CPU memory embedder instead…"));
     }
 }
 
@@ -225,7 +225,7 @@ pub fn bootstrap_resources(
             let mdir = models_dir(data_dir);
             ensure_llama_server_for_gpu(&mdir, on_step);
             let target = preferred_embedder_for_hardware_in(&mdir);
-            on_step(&format!("Installing local memory embedder: {}...", target.label()));
+            on_step(&format!("Downloading local memory model ({}) — this may take a minute…", target.label()));
             let _ = install_single_embedder(&mdir, target, settings.embed_dim)?;
         }
         if settings.rustxng_enabled && !r0.rustxng_installed { let _ = install_rustxng(data_dir, settings.web_search_port, on_step)?; }

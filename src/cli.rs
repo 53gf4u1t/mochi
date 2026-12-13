@@ -192,9 +192,9 @@ pub fn run_profile_cmd(
             for (name, prof) in next.available_profiles() {
                 let is_cur = active.eq_ignore_ascii_case(&name);
                 let dot = if is_cur {
-                    format!("{}● Active{}", f.green, f.reset)
+                    f.pill("Active", (166, 227, 161))
                 } else {
-                    format!("{}○       {}", f.dim, f.reset)
+                    f.badge("Saved")
                 };
                 let provs = prof
                     .providers_used(fb)
@@ -203,19 +203,22 @@ pub fn run_profile_cmd(
                     .collect::<Vec<_>>()
                     .join(" + ");
                 println!(
-                    "  {}{name:<14}{} {dot}  {}({provs}){}",
+                    "  {}{name:<18}{} {dot}  {}({provs}){}",
                     f.bold, f.reset, f.dim, f.reset
                 );
                 println!(
-                    "    {}Comp: {} · Spec: {} · Exec: {}{}",
-                    f.dim,
-                    format_role_model_badge(&prof.companion_model, fb),
-                    format_role_model_badge(&prof.specifier_model, fb),
-                    format_role_model_badge(&prof.executor_model, fb),
-                    f.reset
+                    "    {}Companion{}  {}",
+                    f.dim, f.reset, format_role_model_badge(&prof.companion_model, fb),
+                );
+                println!(
+                    "    {}Specifier{}  {}",
+                    f.dim, f.reset, format_role_model_badge(&prof.specifier_model, fb),
+                );
+                println!(
+                    "    {}Executor {}  {}\n",
+                    f.dim, f.reset, format_role_model_badge(&prof.executor_model, fb),
                 );
             }
-            println!();
         }
         ProfileCommands::Use { name } => {
             let applied = next.apply_profile(&name).map_err(|e| {
@@ -266,26 +269,26 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
     let mut next = settings.clone();
     match action {
         AuthCommands::Status => {
-            f.heading("Provider Credentials (Multi-Auth · Zero Auto-Fallback)");
+            f.heading("Provider Credentials");
             for p in UserSettings::ALL_PROVIDERS {
                 let lbl = UserSettings::provider_label_for(p);
                 let connected = next.has_credential_for(p);
-                let state = if connected {
-                    format!("{}● Connected{}", f.green, f.reset)
+                let (state, detail) = if connected {
+                    (f.pill("Connected", (166, 227, 161)), credential_description(&next, p))
                 } else {
-                    format!("{}○ Not set  {}", f.dim, f.reset)
+                    (format!("{}  ", f.badge("Not set")), String::new())
                 };
-                println!(
-                    "  {}{lbl:<12}{} {state}   {}{}{}",
-                    f.bold,
-                    f.reset,
-                    f.dim,
-                    credential_description(&next, p),
-                    f.reset
-                );
+                if detail.is_empty() {
+                    println!("  {}{lbl:<12}{} {state}", f.bold, f.reset);
+                } else {
+                    println!(
+                        "  {}{lbl:<12}{} {state}   {}{detail}{}",
+                        f.bold, f.reset, f.dim, f.reset
+                    );
+                }
             }
             println!();
-            f.kv("Profile", next.active_profile_name());
+            f.kv("Profile", f.pill(&next.active_profile_name(), (148, 226, 213)));
             f.kv(
                 "Store",
                 format!(
@@ -649,13 +652,14 @@ pub fn run_config_cmd(
                 check_readiness(cfg_path, &UserSettings::data_dir(), settings),
             );
             let setup_str = if r.is_complete() {
-                format!("{}● Ready{}", f.green, f.reset)
+                f.pill("Ready", (166, 227, 161))
             } else {
                 format!(
-                    "{}○ Incomplete{} ({})",
-                    f.yellow,
-                    f.reset,
-                    r.missing_items().join(", ")
+                    "{} {}({}){}",
+                    f.pill("Incomplete", (249, 226, 175)),
+                    f.dim,
+                    r.missing_items().join(", "),
+                    f.reset
                 )
             };
             let fb = settings.active_provider();
@@ -706,10 +710,24 @@ pub fn run_config_cmd(
                     n.to_string()
                 }
             };
+            let provs_fmt: Vec<String> = UserSettings::ALL_PROVIDERS
+                .iter()
+                .map(|p| {
+                    let lbl = UserSettings::provider_label_for(p);
+                    if settings.has_credential_for(p) {
+                        format!("{}{lbl}{} {}", f.bold, f.reset, f.pill("Connected", (166, 227, 161)))
+                    } else {
+                        format!("{}{lbl}{} {}", f.dim, f.reset, f.badge("Not set"))
+                    }
+                })
+                .collect();
             f.heading("Mochi Configuration");
             f.kv("Setup", setup_str);
-            f.kv("Providers", format_provider_chain(settings));
-            f.kv("Profile", settings.active_profile_name());
+            f.kv("Providers", provs_fmt.join("   "));
+            f.kv(
+                "Profile",
+                f.pill(&settings.active_profile_name(), (148, 226, 213)),
+            );
             f.kv(
                 "Web Search",
                 format!(

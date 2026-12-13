@@ -2,6 +2,7 @@ use crate::auth::OauthTokens;
 use crate::clone_trainer::{CloneTuneMetrics, TrainerTelemetry};
 use crate::companion::{ClarifyingQuestion, UserAnswer};
 use crate::config::{MochiConfig, ModelRole, UserSettings, load_persona};
+use crate::config_panes::ConfigPaneKind;
 use crate::executor::ExecutorEvent;
 use crate::ledger::LivingLedger;
 use crate::llm::ResourceMeter;
@@ -9,8 +10,8 @@ use crate::model_picker::ModelPickerState;
 use crate::probe::ProbeSpec;
 use crate::sandbox::PermissionDecision;
 use crate::setup::{SetupReadiness, check_readiness};
-use crate::setup_wizard::{ModelOption, WizardStep};
-use crate::theme::Theme;
+use crate::setup_wizard::{ModelOption, ProfileSubView, ProviderSubView, WizardStep};
+use crate::theme::{Theme, ThemePalette};
 pub use crate::tui_modals::{
     PaletteEntry, PendingPermissionView, SetupWizardState, handle_wizard_key, hydrate_chat_lines,
     palette_entries,
@@ -41,7 +42,7 @@ impl ActiveView {
     }
 }
 
-/// Mutually-exclusive focus state inside the Chat view (zero focus traps).
+/// Modeless focus state inside the Chat view (zero mode traps — Composer is always live by default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatFocus {
     Composer,
@@ -52,7 +53,12 @@ pub enum ChatFocus {
     ProviderError,
     EscalationVerdict,
     EscalationNote,
-    Nav,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsFocus {
+    Sidebar,
+    Detail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -376,6 +382,9 @@ pub struct AppState {
     pub chat_focus: ChatFocus,
     pub pre_perm_focus: ChatFocus,
     pub theme: Theme,
+    pub theme_palette: ThemePalette,
+    pub theme_path: PathBuf,
+    pub theme_cursor: usize,
     pub chat_history: Vec<String>,
     pub chat_epoch: u64,
     pub streaming_reply: String,
@@ -439,12 +448,11 @@ pub struct AppState {
     pub palette_cursor: usize,
     pub sessions: SessionsModalState,
     pub settings_section: usize,
-    pub settings_focus_ext: bool,
+    pub settings_focus: SettingsFocus,
     pub ext_cursor: usize,
     pub ext_rev: u64,
     pub editing_persona: bool,
     pub help_open: bool,
-    pub quit_armed: bool,
     pub should_quit: bool,
 }
 
@@ -472,11 +480,24 @@ impl AppState {
             .unwrap_or("local");
         let readiness = check_readiness(&config_path, &data_dir, settings);
         let quick_picker = ModelPickerState::from_settings(settings, None);
+        let theme_path = config_path
+            .parent()
+            .map(|p| p.join("theme.json"))
+            .unwrap_or_else(ThemePalette::file_path);
+        let theme_palette = ThemePalette::load_or_default(&theme_path);
+        let theme = theme_palette.to_theme();
+        let theme_cursor = ThemePalette::presets()
+            .iter()
+            .position(|(p, _)| p.name.eq_ignore_ascii_case(&theme_palette.name))
+            .unwrap_or(0);
         Self {
             view: ActiveView::Chat,
             chat_focus: ChatFocus::Composer,
             pre_perm_focus: ChatFocus::Composer,
-            theme: Theme::load_global(),
+            theme,
+            theme_palette,
+            theme_path,
+            theme_cursor,
             chat_history,
             chat_epoch: 0,
             streaming_reply: String::new(),
@@ -547,13 +568,64 @@ impl AppState {
             palette_cursor: 0,
             sessions: SessionsModalState::default(),
             settings_section: 0,
-            settings_focus_ext: false,
+            settings_focus: SettingsFocus::Sidebar,
             ext_cursor: 0,
             ext_rev: 0,
             editing_persona: false,
             help_open: false,
-            quit_armed: false,
             should_quit: false,
+        }
+    }
+
+    pub fn settings_inline_pane_kind(&self) -> Option<ConfigPaneKind> {
+        match self.settings_section {
+            0 => Some(ConfigPaneKind::Providers),
+            1 => Some(ConfigPaneKind::Profiles),
+            2 => Some(ConfigPaneKind::Search),
+            3 => Some(ConfigPaneKind::Clone),
+            7 => Some(ConfigPaneKind::Runtime),
+            _ => None,
+        }
+    }
+
+    pub fn settings_is_editing_text(&self) -> bool {
+        if self.view != ActiveView::Settings || self.settings_focus != SettingsFocus::Detail {
+            return false;
+        }
+        match self.settings_section {
+            0 => self.wizard.provider_view == ProviderSubView::EditKey,
+            1 => matches!(self.wizard.profile_view, ProfileSubView::Create | ProfileSubView::Rename),
+            2 => self.wizard.search_view == ProviderSubView::EditKey,
+            5 => self.editing_persona,
+            _ => false,
+        }
+    }
+
+    pub fn settings_is_filtering_models(&self) -> bool {
+        self.view == ActiveView::Settings
+            && self.settings_focus == SettingsFocus::Detail
+            && self.settings_section == 1
+            && self.wizard.profile_view == ProfileSubView::EditModels
+    }
+
+    pub fn apply_theme_preset(&mut self, idx: usize) {
+        let presets = ThemePalette::presets();
+        let Some((pal, _)) = presets.get(idx) else { return; };
+        self.theme_cursor = idx;
+        self.theme_palette = pal.clone();
+        self.theme = pal.to_theme();
+        match pal.save_to(&self.theme_path) {
+            Ok(()) => self.push_toast(ToastItem::success(format!("Theme: {}", pal.name))),
+            Err(e) => self.push_toast(ToastItem::error("Failed to save theme", e.to_string())),
+        }
+    }
+
+    pub fn turn_budget_label(&self) -> String {
+        let ft = |n: usize| if n == 0 { "Unlimited".into() } else { format!("{n} turns") };
+        if self.settings.max_specifier_turns == self.settings.max_executor_turns {
+            ft(self.settings.max_executor_turns)
+        } else {
+            format!("Spec {} / Exec {}", self.settings.max_specifier_turns, self.settings.max_executor_turns)
         }
     }
 

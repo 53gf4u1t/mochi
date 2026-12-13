@@ -481,22 +481,20 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     assert!(ui.wizard.active);
     ui.handle_key(KeyCode::Escape, KeyModifiers::NONE);
     assert!(!ui.wizard.active);
-    ui.handle_key(KeyCode::Escape, KeyModifiers::NONE);
-    assert_eq!(ui.chat_focus, ChatFocus::Nav);
-    ui.handle_key(KeyCode::Char('2'), KeyModifiers::NONE);
+    assert_eq!(ui.chat_focus, ChatFocus::Composer, "Chat must be modeless with Composer ready");
+    ui.handle_key(KeyCode::Char('2'), KeyModifiers::CTRL);
     assert_eq!(ui.view, ActiveView::Probes);
-    ui.handle_key(KeyCode::Char('1'), KeyModifiers::NONE);
+    ui.handle_key(KeyCode::Char('1'), KeyModifiers::CTRL);
     assert_eq!(ui.view, ActiveView::Chat);
-    ui.handle_key(KeyCode::Char('i'), KeyModifiers::NONE);
     for c in "Build app".chars() { ui.handle_key(KeyCode::Char(c), KeyModifiers::NONE); }
     assert!(matches!(ui.handle_key(KeyCode::Enter, KeyModifiers::NONE), Some(UiCommand::SendUserMessage { .. })));
-    ui.handle_key(KeyCode::Escape, KeyModifiers::NONE);
-    ui.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
-    assert!(ui.quit_armed && !ui.should_quit);
-    ui.handle_key(KeyCode::Char('x'), KeyModifiers::NONE);
-    assert!(!ui.quit_armed && !ui.should_quit);
-    ui.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
-    ui.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
+    // Windows-safe smart Ctrl+C: first Ctrl+C cancels active turn; second (idle) shows Ctrl+Q hint without killing
+    ui.handle_key(KeyCode::Char('c'), KeyModifiers::CTRL);
+    assert!(!ui.busy && !ui.should_quit, "Ctrl+C during active turn cancels turn without killing");
+    ui.handle_key(KeyCode::Char('c'), KeyModifiers::CTRL);
+    assert!(!ui.should_quit, "idle Ctrl+C must not immediately kill the app");
+    assert!(ui.drain_toasts().iter().any(|t| t.message.contains("Ctrl+Q")));
+    ui.handle_key(KeyCode::Char('q'), KeyModifiers::CTRL);
     assert!(ui.should_quit);
 
     assert!(parse_clone_verdict(r#"{"passed":true,"reasoning":"clean"}"#).0);
@@ -604,14 +602,13 @@ fn continuous_clone_trainer_presets_ema_smoothing_and_tui_modal() -> Result<()> 
     let data_dir = dir.path().join("data");
     let mut ui = AppState::from_config_with_data_dir(&cfg, &UserSettings::default(), cfg_path.clone(), data_dir.clone());
     ui.handle_key(KeyCode::Escape, KeyModifiers::NONE);
-    ui.handle_key(KeyCode::Escape, KeyModifiers::NONE);
-    ui.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
+    ui.handle_key(KeyCode::Char('3'), KeyModifiers::CTRL);
     assert_eq!(ui.view, ActiveView::Clone);
-    ui.handle_key(KeyCode::Char('b'), KeyModifiers::NONE);
+    ui.handle_key(KeyCode::Char('c'), KeyModifiers::NONE);
     assert_eq!(ui.settings.clone_tune.preset, CloneTunePreset::Balanced);
     assert!(CloneTuneConfig::live_config_path(&data_dir).exists());
     assert_eq!(UserSettings::load_from(&cfg_path)?.clone_tune.preset, CloneTunePreset::Balanced);
-    ui.handle_key(KeyCode::Char('p'), KeyModifiers::NONE);
+    ui.handle_key(KeyCode::Enter, KeyModifiers::NONE);
     assert!(ui.settings.clone_tune.paused);
     assert_eq!(ui.clone_metrics.state, "paused");
     Ok(())
