@@ -9,13 +9,15 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 
 pub const DEFAULT_RAGD_IDLE_SECS: u64 = 300;
+#[cfg(unix)]
+const MAX_RAGD_LINE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub fn ragd_socket_path(data_dir: &Path) -> PathBuf { data_dir.join("run").join("ragd.sock") }
 pub fn ragd_lock_path(data_dir: &Path) -> PathBuf { data_dir.join("run").join("ragd.lock") }
@@ -62,41 +64,41 @@ pub fn run_ragd_server(_data_dir: &Path, _model_dir: &Path, _dim: usize, _idle_s
     Ok(())
 }
 
-/// Core UDS NDJSON request loop (separated so unit tests can exercise it with any `Embedder`).
+/// Core evented UDS NDJSON request loop using `tokio::net::UnixListener` + `tokio::time::timeout`
+/// (0% idle CPU instead of busy polling, bounded request line size, clean idle shutdown).
 #[cfg(unix)]
 pub fn serve_embedder_on_socket(sock_path: &Path, embedder: &dyn Embedder, idle_timeout: Duration) -> Result<()> {
     if let Some(p) = sock_path.parent() { fs::create_dir_all(p)?; }
     let _ = fs::remove_file(sock_path);
-    let listener = UnixListener::bind(sock_path).with_context(|| format!("bind {}", sock_path.display()))?;
-    let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600));
-    listener.set_nonblocking(true)?;
-    let mut last_active = Instant::now();
-    let res: Result<()> = loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                last_active = Instant::now();
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-                if handle_conn(stream, embedder) { break Ok(()); }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().context("build ragd runtime")?;
+    let res = rt.block_on(async {
+        let listener = tokio::net::UnixListener::bind(sock_path).with_context(|| format!("bind {}", sock_path.display()))?;
+        let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600));
+        loop {
+            match tokio::time::timeout(idle_timeout, listener.accept()).await {
+                Ok(Ok((stream, _))) => {
+                    if handle_conn_async(stream, embedder).await {
+                        break Ok(());
+                    }
+                }
+                Ok(Err(e)) => break Err(e.into()),
+                Err(_) => break Ok(()), // idle timeout reached
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if last_active.elapsed() >= idle_timeout { break Ok(()); }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => break Err(e.into()),
         }
-    };
+    });
     let _ = fs::remove_file(sock_path);
     res
 }
 
 #[cfg(unix)]
-fn handle_conn(mut stream: UnixStream, embedder: &dyn Embedder) -> bool {
+async fn handle_conn_async(stream: tokio::net::UnixStream, embedder: &dyn Embedder) -> bool {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
+    let (rd, mut wr) = stream.into_split();
+    let mut reader = AsyncBufReader::new(rd.take(MAX_RAGD_LINE_BYTES));
     let mut line = String::new();
-    {
-        let mut reader = BufReader::new(&stream);
-        if reader.read_line(&mut line).is_err() || line.trim().is_empty() { return false; }
+    let read_ok = tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line)).await;
+    if !matches!(read_ok, Ok(Ok(n)) if n > 0) || line.trim().is_empty() {
+        return false;
     }
     let (resp, shutdown) = match serde_json::from_str::<RagdReq>(line.trim()) {
         Ok(RagdReq::Ping) => (RagdResp { ok: true, dim: embedder.dim(), vecs: vec![], error: None }, false),
@@ -117,7 +119,7 @@ fn handle_conn(mut stream: UnixStream, embedder: &dyn Embedder) -> bool {
     };
     if let Ok(mut wire) = serde_json::to_vec(&resp) {
         wire.push(b'\n');
-        let _ = stream.write_all(&wire);
+        let _ = tokio::time::timeout(Duration::from_secs(30), wr.write_all(&wire)).await;
     }
     shutdown
 }
@@ -157,7 +159,7 @@ impl SharedEmbedder {
         wire.push(b'\n');
         stream.write_all(&wire)?;
         let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line)?;
+        BufReader::new(stream.take(MAX_RAGD_LINE_BYTES)).read_line(&mut line)?;
         let resp: RagdResp = serde_json::from_str(line.trim()).context("parse ragd response")?;
         if !resp.ok { return Err(anyhow!("{}", resp.error.unwrap_or_else(|| "ragd error".into()))); }
         Ok(resp)
@@ -171,16 +173,24 @@ impl SharedEmbedder {
         let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if !name.starts_with("mochi") { return false; }
         let idle = std::env::var("MOCHI_RAGD_IDLE_SECS").ok().unwrap_or_else(|| DEFAULT_RAGD_IDLE_SECS.to_string());
-        let _ = std::process::Command::new(exe)
+        let mut child = match std::process::Command::new(exe)
             .args(["ragd", "--dim", &self.dim.to_string(), "--idle-secs", &idle])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
-        let deadline = Instant::now() + Duration::from_secs(40);
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if self.rpc(&RagdReq::Ping).is_ok() { return true; }
-            std::thread::sleep(Duration::from_millis(120));
+            if child.try_wait().ok().flatten().is_some() {
+                // Daemon exited (either crashed or lost lock race to an already-starting peer) — check Ping once more.
+                return self.rpc(&RagdReq::Ping).is_ok();
+            }
+            std::thread::sleep(Duration::from_millis(80));
         }
         false
     }

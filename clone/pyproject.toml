@@ -19,4 +19,5 @@ cuda = [
     "bitsandbytes",
     "accelerate",
     "datasets",
+    "pillow",
 ]

@@ -4,16 +4,17 @@ use crate::embedder::Embedder;
 use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
 use crate::media::{ingest_images_from_json, read_verified_local_image_data_url, resolve_media_to_base64, resolve_media_to_data_url};
 use crate::probe::{JudgeOutcome, SubjectiveEvaluator};
-use crate::prompts::extract_json_value;
+use crate::prompts::{extract_json_value, strip_think_tags};
 use crate::rag::{RagStore, SimilarExample};
 use crate::tools::verdict_decider_tools;
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
+use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex;
 
 #[async_trait]
@@ -96,14 +97,24 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
     }
     pub fn with_session_id(mut self, sid: impl Into<String>) -> Self { if let Some(d) = &mut self.decider { d.session_id = sid.into(); } self }
     async fn classify(&self, rubric: &str, raw: &str) -> (bool, String) {
-        if let Some(d) = &self.decider
-            && let Ok(res) = decide_verdict(d.llm.as_ref(), &d.model, d.kind, &d.fallback_llm, rubric, raw, "clone", Some(&d.session_id)).await
-        { return res; }
+        if let Some(d) = &self.decider {
+            match decide_verdict(d.llm.as_ref(), &d.model, d.kind, &d.fallback_llm, rubric, raw, "clone", Some(&d.session_id)).await {
+                Ok(res) => return res,
+                Err(e) => {
+                    let (passed, reason) = parse_clone_verdict(raw);
+                    return (passed, format!("{reason} [decider fallback: {e}]"));
+                }
+            }
+        }
         parse_clone_verdict(raw)
     }
 
     pub async fn judge(&self, rubric: &str, context: &str, adapter_output: &Value, high_stake: bool) -> Result<ConfidenceDecision> {
         let media_paths = ingest_images_from_json(&self.media_root, adapter_output);
+        self.judge_with_media(rubric, context, adapter_output, high_stake, &media_paths).await
+    }
+
+    async fn judge_with_media(&self, rubric: &str, context: &str, adapter_output: &Value, high_stake: bool, media_paths: &[String]) -> Result<ConfidenceDecision> {
         let image_b64s: Vec<String> = media_paths.iter().filter_map(|m| resolve_media_to_base64(&self.media_root, m)).collect();
         let mut images: Vec<String> = media_paths.iter().filter_map(|m| resolve_media_to_data_url(&self.media_root, m)).collect();
         if images.is_empty() { images = extract_image_urls(adapter_output); }
@@ -163,7 +174,7 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
 impl<E: Embedder + 'static, B: CloneBackend + 'static> SubjectiveEvaluator for CloneJudge<E, B> {
     async fn evaluate(&self, rubric: &str, context: &str, adapter_output: &Value, high_stake: bool) -> Result<JudgeOutcome> {
         let media_paths = ingest_images_from_json(&self.media_root, adapter_output);
-        match self.judge(rubric, context, adapter_output, high_stake).await? {
+        match self.judge_with_media(rubric, context, adapter_output, high_stake, &media_paths).await? {
             ConfidenceDecision::TrustedVerdict { passed, reasoning, confidence, .. } => Ok(JudgeOutcome {
                 passed, escalated: false, confidence: Some(confidence), summary: format!("Clone trusted (conf {confidence:.2}): {reasoning}"), media_paths,
             }),
@@ -237,7 +248,13 @@ pub fn parse_clone_verdict(raw: &str) -> (bool, String) {
     if let Ok(val) = extract_json_value(raw) && let Ok(parsed) = serde_json::from_value::<CloneVerdictJson>(val) {
         return (parsed.passed, parsed.reasoning);
     }
-    let upper = raw.trim().to_uppercase();
-    let negative = upper.contains("NOT PASS") || upper.contains("DOES NOT PASS") || upper.contains("FAIL");
-    (!negative && upper.contains("PASS"), raw.trim().to_string())
+    static NEG_RE: OnceLock<Regex> = OnceLock::new();
+    static POS_RE: OnceLock<Regex> = OnceLock::new();
+    let neg_re = NEG_RE.get_or_init(|| Regex::new(r"(?i)\b(not\s+pass|does\s+not\s+pass|fail(?:ed|s)?|reject(?:ed|s)?)\b").unwrap());
+    let pos_re = POS_RE.get_or_init(|| Regex::new(r"(?i)\bpass(?:ed|es)?\b").unwrap());
+    // Strip internal <think>...</think> reasoning BEFORE matching verdict keywords!
+    let visible = strip_think_tags(raw);
+    let cleaned = visible.trim();
+    let passed = !neg_re.is_match(cleaned) && pos_re.is_match(cleaned);
+    (passed, cleaned.to_string())
 }

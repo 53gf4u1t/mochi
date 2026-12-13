@@ -124,20 +124,27 @@ def resolve_tune_cfg(args: argparse.Namespace) -> dict:
     return cfg
 
 
-def load_jsonl_messages(path: Path, allow_missing: bool = False) -> list[dict]:
+def load_jsonl_messages(path: Path, allow_missing: bool = False, skip_corrupt: bool = False) -> list[dict]:
     if not path.exists():
         if allow_missing:
             return []
         raise FileNotFoundError(f"Training dataset not found: {path}")
     records: list[dict] = []
-    with path.open("r", encoding="utf-8") as fh:
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
         for idx, line in enumerate(fh, start=1):
             stripped = line.strip()
             if not stripped:
                 continue
-            obj = json.loads(stripped)
-            msgs = obj.get("messages")
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                if skip_corrupt:
+                    continue
+                raise
+            msgs = obj.get("messages") if isinstance(obj, dict) else None
             if not isinstance(msgs, list) or len(msgs) < 2:
+                if skip_corrupt:
+                    continue
                 raise ValueError(f"Line {idx}: expected chat 'messages' array with >= 2 turns")
             records.append(obj)
     if not records and not allow_missing:
@@ -146,13 +153,15 @@ def load_jsonl_messages(path: Path, allow_missing: bool = False) -> list[dict]:
 
 
 def summarize_sources(records: list[dict]) -> dict[str, int]:
-    counts = {"orchestrator_qa": 0, "escalation_verdict": 0, "contradiction_resolution": 0, "with_causal_think": 0}
+    counts = {"companion_qa": 0, "escalation_verdict": 0, "contradiction_resolution": 0, "with_causal_think": 0}
     for rec in records:
         src = rec.get("source", "")
+        if src == "orchestrator_qa":
+            src = "companion_qa"
         if src in counts:
             counts[src] += 1
         last = rec["messages"][-1].get("content", "")
-        if "<think>" in last and "</think>" in last:
+        if isinstance(last, str) and "<think>" in last and "</think>" in last:
             counts["with_causal_think"] += 1
     return counts
 
@@ -212,7 +221,29 @@ def has_vision_records(records: list[dict]) -> bool:
     return False
 
 
-def train_cycle_mlx(args: argparse.Namespace, cfg: dict, records: list[dict], total_steps_done: int, ema_loss: float | None) -> tuple[int, float | None]:
+def find_existing_mlx_adapter(output_dir: Path) -> Path | None:
+    for name in ("adapters.safetensors", "adapter_model.safetensors"):
+        cand = output_dir / name
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+    return None
+
+
+def sleep_interruptible(seconds: float, should_stop) -> None:
+    end = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < end and not should_stop():
+        time.sleep(min(0.25, max(0.0, end - time.monotonic())))
+
+
+def train_cycle_mlx(
+    args: argparse.Namespace,
+    cfg: dict,
+    records: list[dict],
+    total_steps_done: int,
+    ema_loss: float | None,
+    should_stop=lambda: False,
+) -> tuple[int, float | None]:
+    import gc
     import mlx.core as mx  # type: ignore[import-not-found]
     from datasets import Dataset  # type: ignore[import-not-found]
     import mlx_tune  # type: ignore[import-not-found]
@@ -241,6 +272,17 @@ def train_cycle_mlx(args: argparse.Namespace, cfg: dict, records: list[dict], to
         random_state=42,
     )
 
+    # CRITICAL: Resume previously learned LoRA weights across cycles instead of wiping learned weights!
+    existing_adapter = find_existing_mlx_adapter(args.output_dir)
+    resumed = False
+    if existing_adapter is not None:
+        try:
+            if hasattr(model, "load_weights"):
+                model.load_weights(str(existing_adapter), strict=False)
+                resumed = True
+        except Exception as exc:
+            print(f"[mochi-clone] warning: could not resume adapter {existing_adapter}: {exc}", file=sys.stderr, flush=True)
+
     texts = [tokenizer.apply_chat_template(rec["messages"], tokenize=False, add_generation_prompt=False) for rec in records]
     dataset = Dataset.from_dict({"text": texts})
     steps = max(1, int(cfg["steps_per_cycle"]))
@@ -258,54 +300,80 @@ def train_cycle_mlx(args: argparse.Namespace, cfg: dict, records: list[dict], to
         "steps_per_sec": 0.0,
         "mem_mb": current_mem_mb(),
         "examples": len(records),
-        "message": f"Starting {steps}-step {cfg['preset']} micro-cycle",
+        "message": f"Starting {steps}-step {cfg['preset']} micro-cycle ({'resumed' if resumed else 'fresh'})",
     })
 
-    trainer = SFTTrainer(
-        model=model,
-        tokenizer=tokenizer,
-        train_dataset=dataset,
-        dataset_text_field="text",
-        max_seq_length=int(cfg["max_seq_length"]),
-        args=SFTConfig(
-            per_device_train_batch_size=int(cfg["batch_size"]),
-            gradient_accumulation_steps=int(cfg["grad_accum"]),
-            gradient_checkpointing=bool(cfg.get("grad_checkpoint", True)),
-            warmup_steps=1,
-            max_steps=steps,
-            learning_rate=1e-4,
-            bf16=True,
-            logging_steps=1,
-            output_dir=str(args.output_dir),
-        ),
-    )
-    res = trainer.train()
+    # When step_cooldown_ms > 0, pace training in small thermal micro-bursts so Apple Silicon stays cool & quiet.
+    sub_chunk = 1 if cooldown_s >= 0.25 else steps
+    done_in_cycle = 0
+    raw_loss = None
+    try:
+        while done_in_cycle < steps and not should_stop():
+            chunk_steps = min(sub_chunk, steps - done_in_cycle)
+            trainer = SFTTrainer(
+                model=model,
+                tokenizer=tokenizer,
+                train_dataset=dataset,
+                dataset_text_field="text",
+                max_seq_length=int(cfg["max_seq_length"]),
+                args=SFTConfig(
+                    per_device_train_batch_size=int(cfg["batch_size"]),
+                    gradient_accumulation_steps=int(cfg["grad_accum"]),
+                    gradient_checkpointing=bool(cfg.get("grad_checkpoint", True)),
+                    warmup_steps=1 if (total_steps_done == 0 and done_in_cycle == 0) else 0,
+                    max_steps=chunk_steps,
+                    learning_rate=1e-4,
+                    bf16=True,
+                    logging_steps=1,
+                    output_dir=str(args.output_dir),
+                ),
+            )
+            res = trainer.train()
+            step_loss = getattr(res, "training_loss", None)
+            if isinstance(step_loss, (int, float)):
+                raw_loss = float(step_loss)
+                ema_loss = raw_loss if ema_loss is None else (0.25 * raw_loss + 0.75 * ema_loss)
+            done_in_cycle += chunk_steps
+            total_steps_done += chunk_steps
+            elapsed = max(0.01, time.monotonic() - t_start)
+            emit({
+                "state": "training",
+                "preset": cfg["preset"],
+                "step": done_in_cycle,
+                "total_steps": steps,
+                "total_trained_steps": total_steps_done,
+                "loss": round(raw_loss, 4) if raw_loss is not None else None,
+                "ema_loss": round(ema_loss, 4) if ema_loss is not None else None,
+                "steps_per_sec": round(done_in_cycle / elapsed, 3),
+                "mem_mb": current_mem_mb(),
+                "examples": len(records),
+                "message": f"mlx step {done_in_cycle}/{steps}",
+            })
+            if cooldown_s > 0 and done_in_cycle < steps:
+                sleep_interruptible(cooldown_s, should_stop)
+
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(str(args.output_dir))
+    finally:
+        del model, tokenizer
+        gc.collect()
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+
     elapsed = max(0.01, time.monotonic() - t_start)
-    raw_loss = getattr(res, "training_loss", None)
-    if isinstance(raw_loss, (int, float)):
-        ema_loss = raw_loss if ema_loss is None else (0.25 * float(raw_loss) + 0.75 * ema_loss)
-
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(str(args.output_dir))
-    if hasattr(mx, "clear_cache"):
-        mx.clear_cache()
-
-    total_steps_done += steps
     emit({
         "state": "saved",
         "preset": cfg["preset"],
-        "step": steps,
+        "step": done_in_cycle,
         "total_steps": steps,
         "total_trained_steps": total_steps_done,
-        "loss": round(float(raw_loss), 4) if isinstance(raw_loss, (int, float)) else None,
+        "loss": round(raw_loss, 4) if raw_loss is not None else None,
         "ema_loss": round(ema_loss, 4) if ema_loss is not None else None,
-        "steps_per_sec": round(steps / elapsed, 3),
+        "steps_per_sec": round(done_in_cycle / elapsed, 3),
         "mem_mb": current_mem_mb(),
         "examples": len(records),
         "message": f"Saved LoRA adapter ({total_steps_done} steps total)",
     })
-    if cooldown_s > 0:
-        time.sleep(cooldown_s * steps)
     return total_steps_done, ema_loss
 
 
@@ -315,8 +383,10 @@ def train_cycle_cuda(
     records: list[dict],
     total_steps_done: int,
     ema_loss: float | None,
+    should_stop=lambda: False,
 ) -> tuple[int, float | None]:
     """NVIDIA CUDA 4-bit NF4 QLoRA micro-cycle trainer (bitsandbytes + peft, text & VLM multimodal)."""
+    import gc
     import torch  # type: ignore[import-not-found]
     from peft import LoraConfig, PeftModel, get_peft_model  # type: ignore[import-not-found]
     from transformers import AutoModelForCausalLM, AutoProcessor, AutoTokenizer, BitsAndBytesConfig  # type: ignore[import-not-found]
@@ -329,75 +399,98 @@ def train_cycle_cuda(
     cooldown_s = max(0.0, int(cfg["step_cooldown_ms"]) / 1000.0)
     emit({"state": "loading", "preset": cfg["preset"], "step": 0, "total_steps": steps, "total_trained_steps": total_steps_done, "mem_mb": current_mem_mb(), "examples": len(records), "message": f"Loading {model_id} (cuda nf4 {'vlm' if is_vision else 'text'} {cfg['preset']} r={cfg['rank']})"})
 
-    qcfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
-    processor = AutoProcessor.from_pretrained(model_id) if is_vision else None
-    tok = processor.tokenizer if (processor is not None and hasattr(processor, "tokenizer")) else AutoTokenizer.from_pretrained(model_id)
-    if tok.pad_token is None:
-        tok.pad_token = tok.eos_token
-    if is_vision:
-        from transformers import AutoModelForImageTextToText  # type: ignore[import-not-found]
-        base = AutoModelForImageTextToText.from_pretrained(model_id, quantization_config=qcfg, device_map="auto")
-    else:
-        base = AutoModelForCausalLM.from_pretrained(model_id, quantization_config=qcfg, device_map="auto")
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    if (args.output_dir / "adapter_config.json").exists():
-        model = PeftModel.from_pretrained(base, str(args.output_dir), is_trainable=True)
-    else:
-        lora_cfg = LoraConfig(r=int(cfg["rank"]), lora_alpha=int(cfg["rank"]) * 2, target_modules=list(cfg["target_modules"]), task_type="CAUSAL_LM")
-        model = get_peft_model(base, lora_cfg)
-    if cfg.get("grad_checkpoint") and hasattr(model, "gradient_checkpointing_enable"):
-        model.gradient_checkpointing_enable()
-    model.train()
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
-
-    samples: list[tuple[str, list]] = []
-    for rec in records:
-        msgs = rec.get("messages") or []
-        imgs: list = []
+    base = None
+    model = None
+    opt = None
+    try:
+        qcfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
+        processor = AutoProcessor.from_pretrained(model_id) if is_vision else None
+        tok = processor.tokenizer if (processor is not None and hasattr(processor, "tokenizer")) else AutoTokenizer.from_pretrained(model_id)
+        if tok.pad_token is None:
+            tok.pad_token = tok.eos_token
         if is_vision:
-            from PIL import Image  # type: ignore[import-not-found]
-            for m in msgs:
-                if isinstance(m.get("content"), list):
-                    for part in m["content"]:
-                        if isinstance(part, dict) and part.get("type") == "image_url":
-                            u = (part.get("image_url") or {}).get("url", "")
-                            p = Path(u.removeprefix("file://"))
-                            if p.is_file():
-                                imgs.append(Image.open(p).convert("RGB"))
-        t = (processor.apply_chat_template(msgs, tokenize=False) if (processor is not None and hasattr(processor, "apply_chat_template"))
-             else tok.apply_chat_template(msgs, tokenize=False) if hasattr(tok, "apply_chat_template")
-             else "\n".join(str(m.get("content", "")) for m in msgs))
-        if t.strip():
-            samples.append((t, imgs))
-    if not samples:
-        return total_steps_done, ema_loss
-
-    for s in range(1, steps + 1):
-        txt, imgs = samples[(total_steps_done + s - 1) % len(samples)]
-        if processor is not None and imgs:
-            batch = processor(text=[txt], images=imgs, return_tensors="pt", truncation=True, max_length=int(cfg["max_seq_length"]))
+            from transformers import AutoModelForImageTextToText  # type: ignore[import-not-found]
+            base = AutoModelForImageTextToText.from_pretrained(model_id, quantization_config=qcfg, device_map="auto")
         else:
-            batch = tok(txt, return_tensors="pt", truncation=True, max_length=int(cfg["max_seq_length"]))
-        batch = {k: (v.to("cuda") if hasattr(v, "to") else v) for k, v in batch.items()}
-        out = model(**batch, labels=batch["input_ids"])
-        loss_val = float(out.loss.detach().cpu().item())
-        opt.zero_grad()
-        out.loss.backward()
-        opt.step()
-        ema_loss = loss_val if ema_loss is None else (0.3 * loss_val + 0.7 * ema_loss)
-        total_steps_done += 1
-        emit({"state": "training", "preset": cfg["preset"], "step": s, "total_steps": steps, "total_trained_steps": total_steps_done, "loss": round(loss_val, 4), "ema_loss": round(ema_loss, 4), "mem_mb": current_mem_mb(), "examples": len(records), "message": f"cuda step {s}/{steps} loss={loss_val:.3f}"})
-        if cooldown_s > 0:
-            time.sleep(cooldown_s)
+            base = AutoModelForCausalLM.from_pretrained(model_id, quantization_config=qcfg, device_map="auto")
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        if (args.output_dir / "adapter_config.json").exists():
+            model = PeftModel.from_pretrained(base, str(args.output_dir), is_trainable=True)
+        else:
+            lora_cfg = LoraConfig(r=int(cfg["rank"]), lora_alpha=int(cfg["rank"]) * 2, target_modules=list(cfg["target_modules"]), task_type="CAUSAL_LM")
+            model = get_peft_model(base, lora_cfg)
+        if cfg.get("grad_checkpoint") and hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
+        model.train()
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
 
-    model.save_pretrained(str(args.output_dir))
+        def render_msgs(msgs: list[dict], add_gen: bool) -> str:
+            if processor is not None and hasattr(processor, "apply_chat_template"):
+                return processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=add_gen)
+            if hasattr(tok, "apply_chat_template"):
+                return tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=add_gen)
+            return "\n".join(str(m.get("content", "")) for m in msgs)
+
+        samples: list[tuple[str, str, list]] = []
+        for rec in records:
+            msgs = rec.get("messages") or []
+            imgs: list = []
+            if is_vision:
+                from PIL import Image  # type: ignore[import-not-found]
+                for m in msgs:
+                    if isinstance(m.get("content"), list):
+                        for part in m["content"]:
+                            if isinstance(part, dict) and part.get("type") == "image_url":
+                                u = (part.get("image_url") or {}).get("url", "")
+                                p = Path(u.removeprefix("file://"))
+                                if p.is_file():
+                                    imgs.append(Image.open(p).convert("RGB"))
+            full_txt = render_msgs(msgs, add_gen=False)
+            prompt_prefix = render_msgs(msgs[:-1], add_gen=True) if len(msgs) >= 2 else ""
+            if full_txt.strip():
+                samples.append((full_txt, prompt_prefix, imgs))
+        if not samples:
+            return total_steps_done, ema_loss
+
+        for s in range(1, steps + 1):
+            if should_stop():
+                break
+            txt, prefix, imgs = samples[(total_steps_done + s - 1) % len(samples)]
+            if processor is not None and imgs:
+                batch = processor(text=[txt], images=imgs, return_tensors="pt", truncation=True, max_length=int(cfg["max_seq_length"]))
+                prefix_len = len(processor(text=[prefix], images=imgs, return_tensors="pt", truncation=True, max_length=int(cfg["max_seq_length"]))["input_ids"][0]) if prefix else 0
+            else:
+                batch = tok(txt, return_tensors="pt", truncation=True, max_length=int(cfg["max_seq_length"]))
+                prefix_len = len(tok(prefix, return_tensors="pt", truncation=True, max_length=int(cfg["max_seq_length"]))["input_ids"][0]) if prefix else 0
+            batch = {k: (v.to("cuda") if hasattr(v, "to") else v) for k, v in batch.items()}
+            # Mask prompt/system tokens with -100 so loss only trains on assistant turns.
+            labels = batch["input_ids"].clone()
+            if 0 < prefix_len < labels.shape[1]:
+                labels[:, :prefix_len] = -100
+            out = model(**batch, labels=labels)
+            loss_val = float(out.loss.detach().cpu().item())
+            opt.zero_grad()
+            out.loss.backward()
+            opt.step()
+            ema_loss = loss_val if ema_loss is None else (0.3 * loss_val + 0.7 * ema_loss)
+            total_steps_done += 1
+            emit({"state": "training", "preset": cfg["preset"], "step": s, "total_steps": steps, "total_trained_steps": total_steps_done, "loss": round(loss_val, 4), "ema_loss": round(ema_loss, 4), "mem_mb": current_mem_mb(), "examples": len(records), "message": f"cuda step {s}/{steps} loss={loss_val:.3f}"})
+            if cooldown_s > 0:
+                sleep_interruptible(cooldown_s, should_stop)
+
+        model.save_pretrained(str(args.output_dir))
+    finally:
+        del opt, model, base
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     return total_steps_done, ema_loss
 
 
-def train_cycle(args: argparse.Namespace, cfg: dict, records: list[dict], backend: str, total_steps_done: int, ema_loss: float | None) -> tuple[int, float | None]:
+def train_cycle(args: argparse.Namespace, cfg: dict, records: list[dict], backend: str, total_steps_done: int, ema_loss: float | None, should_stop=lambda: False) -> tuple[int, float | None]:
     if backend == "mlx":
-        return train_cycle_mlx(args, cfg, records, total_steps_done, ema_loss)
-    return train_cycle_cuda(args, cfg, records, total_steps_done, ema_loss)
+        return train_cycle_mlx(args, cfg, records, total_steps_done, ema_loss, should_stop)
+    return train_cycle_cuda(args, cfg, records, total_steps_done, ema_loss, should_stop)
 
 
 def main() -> None:
@@ -482,12 +575,26 @@ def main() -> None:
                 "ema_loss": round(ema_loss, 4) if ema_loss is not None else None,
                 "mem_mb": current_mem_mb(),
                 "examples": last_trained_count,
-                "message": "Paused by user (F4 to resume)",
+                "message": "Paused by user (press p in Clone view to resume)",
             })
-            time.sleep(max(1.0, float(cfg["poll_sec"])))
+            sleep_interruptible(max(1.0, float(cfg["poll_sec"])), lambda: stop_flag)
             continue
 
-        records = load_jsonl_messages(args.dataset, allow_missing=True)
+        try:
+            records = load_jsonl_messages(args.dataset, allow_missing=True, skip_corrupt=True)
+        except Exception as exc:
+            emit({
+                "state": "waiting_data",
+                "preset": cfg["preset"],
+                "step": 0,
+                "total_steps": int(cfg["steps_per_cycle"]),
+                "total_trained_steps": total_steps_done,
+                "mem_mb": current_mem_mb(),
+                "examples": last_trained_count,
+                "message": f"Dataset read error (retrying): {exc}",
+            })
+            sleep_interruptible(max(2.0, float(cfg["poll_sec"])), lambda: stop_flag)
+            continue
         if not records:
             emit({
                 "state": "waiting_data",
@@ -500,14 +607,14 @@ def main() -> None:
                 "examples": 0,
                 "message": "Waiting for Q&A / verdict examples",
             })
-            time.sleep(max(2.0, float(cfg["poll_sec"])))
+            sleep_interruptible(max(2.0, float(cfg["poll_sec"])), lambda: stop_flag)
             continue
 
         # Run a micro-cycle when new examples arrive OR gently refine while below 3x dataset steps
         target_floor = len(records) * 3
         if len(records) > last_trained_count or total_steps_done < target_floor:
             try:
-                total_steps_done, ema_loss = train_cycle(args, cfg, records, backend, total_steps_done, ema_loss)
+                total_steps_done, ema_loss = train_cycle(args, cfg, records, backend, total_steps_done, ema_loss, should_stop=lambda: stop_flag)
                 last_trained_count = len(records)
                 cycles += 1
             except ImportError as exc:

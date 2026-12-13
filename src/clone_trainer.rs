@@ -1,11 +1,15 @@
 use crate::setup::clone_runtime_dir;
 use anyhow::Result;
+use parking_lot::Mutex;
+use process_wrap::tokio::{CommandWrap, KillOnDrop};
+#[cfg(unix)]
+use process_wrap::tokio::ProcessGroup;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -208,23 +212,81 @@ pub fn spawn_continuous_clone_trainer(
         let script = clone_dir.join("train_clone.py");
         if !script.exists() { let _ = tx.send(TrainerTelemetry { state: "unavailable".into(), preset: tune_cfg.preset.label().into(), message: "Clone runtime not synced; run setup".into(), ..Default::default() }); return; }
         let out_dir = CloneTuneConfig::adapter_output_dir(&data_dir);
-        let mut cmd = if cfg!(target_os = "macos") && crate::setup::find_in_path("taskpolicy") { let mut c = Command::new("taskpolicy"); c.args(["-b", "uv"]); c } else { Command::new("uv") };
-        cmd.args([
-            "run", "--project", &clone_dir.display().to_string(), "python", &script.display().to_string(),
-            "--dataset", &dataset_path.display().to_string(), "--model", &clone_model,
-            "--output-dir", &out_dir.display().to_string(), "--preset", tune_cfg.preset.label(),
-            "--config-file", &live_cfg_path.display().to_string(), "--continuous",
-        ]).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-        let Ok(mut child) = cmd.spawn() else { let _ = tx.send(TrainerTelemetry { state: "unavailable".into(), preset: tune_cfg.preset.label().into(), message: "Could not launch uv clone trainer".into(), ..Default::default() }); return; };
-        let Some(stdout) = child.stdout.take() else { return; };
+        let use_taskpolicy = cfg!(target_os = "macos") && which::which("taskpolicy").is_ok();
+        let prog = if use_taskpolicy { "taskpolicy" } else { "uv" };
+        let clone_dir_s = clone_dir.display().to_string();
+        let script_s = script.display().to_string();
+        let dataset_s = dataset_path.display().to_string();
+        let out_dir_s = out_dir.display().to_string();
+        let live_cfg_s = live_cfg_path.display().to_string();
+        let preset_s = tune_cfg.preset.label();
+        let mut wrap = CommandWrap::with_new(prog, |cmd| {
+            if use_taskpolicy {
+                cmd.args(["-b", "uv"]);
+            }
+            cmd.args([
+                "run", "--project", &clone_dir_s, "python", &script_s,
+                "--dataset", &dataset_s, "--model", &clone_model,
+                "--output-dir", &out_dir_s, "--preset", preset_s,
+                "--config-file", &live_cfg_s, "--continuous",
+            ]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        });
+        #[cfg(unix)]
+        wrap.wrap(ProcessGroup::leader());
+        wrap.wrap(KillOnDrop);
+        let Ok(mut child) = wrap.spawn() else {
+            let _ = tx.send(TrainerTelemetry { state: "unavailable".into(), preset: preset_s.into(), message: "Could not launch uv clone trainer".into(), ..Default::default() });
+            return;
+        };
+        let Some(stdout) = child.stdout().take() else { return; };
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let stderr_task = child.stderr().take().map(|mut stderr| {
+            let buf = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                const CAP: usize = 4096;
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = stderr.read(&mut chunk).await {
+                    if n == 0 { break; }
+                    let mut g = buf.lock();
+                    g.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    if g.len() > CAP {
+                        let mut cut = g.len() - CAP;
+                        while cut < g.len() && !g.is_char_boundary(cut) { cut += 1; }
+                        g.drain(..cut);
+                    }
+                }
+            })
+        });
         let mut lines = BufReader::new(stdout).lines();
+        let mut stopped_by_caller = false;
         loop {
             tokio::select! {
-                _ = &mut stop_rx => { let _ = child.kill().await; break; }
+                _ = &mut stop_rx => {
+                    stopped_by_caller = true;
+                    let _ = Box::into_pin(child.kill()).await;
+                    break;
+                }
                 line = lines.next_line() => match line {
-                    Ok(Some(raw)) => if let Ok(ev) = serde_json::from_str::<TrainerTelemetry>(raw.trim()) { let _ = fs::write(&telem_path, raw.trim()); let _ = tx.send(ev); },
+                    Ok(Some(raw)) => if let Ok(ev) = serde_json::from_str::<TrainerTelemetry>(raw.trim()) {
+                        let _ = crate::fs_util::atomic_write(&telem_path, raw.trim());
+                        let _ = tx.send(ev);
+                    },
                     _ => break,
                 }
+            }
+        }
+        let _ = child.wait().await;
+        if let Some(t) = stderr_task { let _ = tokio::time::timeout(std::time::Duration::from_millis(100), t).await; }
+        if !stopped_by_caller {
+            let err = stderr_tail.lock().trim().to_string();
+            if !err.is_empty() {
+                let snippet: String = err.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
+                let _ = tx.send(TrainerTelemetry {
+                    state: "error".into(),
+                    preset: preset_s.into(),
+                    message: format!("Trainer exited: {}", snippet.chars().take(240).collect::<String>()),
+                    ..Default::default()
+                });
             }
         }
     });

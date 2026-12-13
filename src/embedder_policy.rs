@@ -1,13 +1,16 @@
 use crate::embedder::{Embedder, NomicVlEmbedder};
 use crate::rag::RagStore;
-use crate::ragd::{SharedEmbedder, ragd_socket_path};
-use crate::setup::{find_in_path, models_dir};
+use crate::ragd::{SharedEmbedder, ragd_lock_path, ragd_socket_path};
+use crate::setup::models_dir;
 use crate::vl_embedder::{QWEN3_VL_GGUF_FILE, QWEN3_VL_MMPROJ_FILE, Qwen3VlEmbedder};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tempfile::Builder as TempBuilder;
+use walkdir::WalkDir;
 
 pub const EMBEDDER_MANIFEST_FILE: &str = "embedder.json";
 
@@ -53,7 +56,7 @@ pub struct EmbedderMismatch {
 }
 
 pub fn hardware_has_gpu() -> bool {
-    cfg!(all(target_os = "macos", target_arch = "aarch64")) || find_in_path("nvidia-smi")
+    cfg!(all(target_os = "macos", target_arch = "aarch64")) || which::which("nvidia-smi").is_ok()
 }
 
 pub fn preferred_embedder_for_hardware() -> EmbedderBackend {
@@ -105,21 +108,13 @@ pub fn wipe_models_dir(mdir: &Path) -> Result<()> {
 }
 
 fn dir_has_name(root: &Path, filename: &str, depth: usize) -> bool {
-    if depth == 0 || !root.is_dir() { return false; }
-    fs::read_dir(root).into_iter().flatten().flatten().any(|ent| {
-        let p = ent.path();
-        (p.file_name().and_then(|s| s.to_str()) == Some(filename) && p.exists())
-            || (p.is_dir() && dir_has_name(&p, filename, depth - 1))
-    })
+    root.is_dir() && WalkDir::new(root).max_depth(depth).follow_links(false).into_iter().flatten()
+        .any(|e| e.file_name().to_str() == Some(filename))
 }
 
 fn dir_has_ext(root: &Path, ext: &str, depth: usize) -> bool {
-    if depth == 0 || !root.is_dir() { return false; }
-    fs::read_dir(root).into_iter().flatten().flatten().any(|ent| {
-        let p = ent.path();
-        (p.is_file() && p.extension().and_then(|s| s.to_str()) == Some(ext))
-            || (p.is_dir() && dir_has_ext(&p, ext, depth - 1))
-    })
+    root.is_dir() && WalkDir::new(root).max_depth(depth).follow_links(false).into_iter().flatten()
+        .any(|e| e.file_type().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some(ext))
 }
 
 pub fn is_embedder_installed(mdir: &Path) -> bool {
@@ -142,24 +137,64 @@ pub fn open_configured_embedder(mdir: &Path, dim: usize) -> Result<Box<dyn Embed
     install_single_embedder(mdir, preferred_embedder_for_hardware(), dim)
 }
 
-/// Enforces the single-embedder invariant: wipes `mdir`, downloads ONLY `backend`, writes `embedder.json`.
+/// Enforces the single-embedder invariant safely: stages the new backend in a sibling temp dir
+/// FIRST so download/init failure never wipes an existing working model, then swaps atomically.
 pub fn install_single_embedder(mdir: &Path, backend: EmbedderBackend, dim: usize) -> Result<Box<dyn Embedder>> {
-    wipe_models_dir(mdir)?;
-    let emb: Box<dyn Embedder> = match backend {
-        EmbedderBackend::Qwen3Vl2b => Box::new(Qwen3VlEmbedder::try_new(mdir, dim)?),
+    let parent = mdir.parent().unwrap_or(mdir);
+    fs::create_dir_all(parent)?;
+    let staging = TempBuilder::new().prefix(".models-staging-").tempdir_in(parent)?;
+    let staging_path = staging.path().to_path_buf();
+    let _probe_emb: Box<dyn Embedder> = match backend {
+        EmbedderBackend::Qwen3Vl2b => Box::new(Qwen3VlEmbedder::try_new(&staging_path, dim)?),
         EmbedderBackend::NomicVlV15 => {
-            let n = NomicVlEmbedder::try_new(mdir, dim)?;
+            let n = NomicVlEmbedder::try_new(&staging_path, dim)?;
             n.ensure_vision_downloaded()?;
             Box::new(n)
         }
     };
-    EmbedderManifest { backend, dim }.save(mdir)?;
-    Ok(emb)
+    EmbedderManifest { backend, dim }.save(&staging_path)?;
+    // Drop the staged handle (stops any temp llama-server) before moving directory into final path.
+    drop(_probe_emb);
+
+    let backup = parent.join(format!(".models-backup-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&backup);
+    let had_old = mdir.exists();
+    if had_old {
+        fs::rename(mdir, &backup)?;
+    }
+    let staged_kept = staging.keep();
+    if let Err(e) = fs::rename(&staged_kept, mdir) {
+        let _ = fs::remove_dir_all(&staged_kept);
+        if had_old { let _ = fs::rename(&backup, mdir); }
+        return Err(e.into());
+    }
+    if had_old { let _ = fs::remove_dir_all(&backup); }
+
+    match backend {
+        EmbedderBackend::Qwen3Vl2b => Ok(Box::new(Qwen3VlEmbedder::try_new(mdir, dim)?)),
+        EmbedderBackend::NomicVlV15 => Ok(Box::new(NomicVlEmbedder::try_new(mdir, dim)?)),
+    }
 }
 
 pub fn replace_embedder_and_reindex(data_dir: &Path, target: EmbedderBackend, dim: usize) -> Result<usize> {
     #[cfg(unix)]
-    let _ = SharedEmbedder::shutdown_socket(&ragd_socket_path(data_dir));
+    {
+        let _ = SharedEmbedder::shutdown_socket(&ragd_socket_path(data_dir));
+        // Wait briefly for the previous ragd process to release its lock and exit cleanly.
+        let lock_path = ragd_lock_path(data_dir);
+        if lock_path.exists() {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(&lock_path)
+                    && f.try_lock().is_ok()
+                {
+                    let _ = f.unlock();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
     let emb = install_single_embedder(&models_dir(data_dir), target, dim)?;
     let db = data_dir.join("rag.db");
     if !db.is_file() { return Ok(0); }

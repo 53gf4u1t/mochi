@@ -4,8 +4,8 @@ use crate::media::{resolve_media_abs_path, resolve_media_to_base64};
 use crate::rag::RagStore;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 const SFT_SYSTEM_PROMPT: &str =
@@ -78,9 +78,18 @@ fn append_sft_record_with_media(
             {"role": "assistant", "content": assistant_content}
         ]
     });
-    let mut f = OpenOptions::new().create(true).append(true).open(jsonl_path)?;
-    writeln!(f, "{}", serde_json::to_string(&rec)?)?;
-    Ok(())
+    let line = serde_json::to_string(&rec)?;
+    let lock_path = jsonl_path.with_extension("lock");
+    let lock_file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock_path)?;
+    lock_file.lock()?;
+    let write_res = (|| -> Result<()> {
+        let mut f = OpenOptions::new().create(true).append(true).open(jsonl_path)?;
+        writeln!(f, "{line}")?;
+        f.flush()?;
+        Ok(())
+    })();
+    let _ = lock_file.unlock();
+    write_res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -152,12 +161,15 @@ pub fn dataset_breakdown(jsonl_path: &Path) -> Result<DatasetBreakdown> {
     if !jsonl_path.exists() {
         return Ok(bd);
     }
-    let raw = fs::read_to_string(jsonl_path)?;
-    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue; };
+    let reader = BufReader::new(File::open(jsonl_path)?);
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else { continue; };
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else { continue; };
         bd.total += 1;
         match v.get("source").and_then(|s| s.as_str()).unwrap_or("") {
-            "companion_qa" => bd.companion_qa += 1,
+            "companion_qa" | "orchestrator_qa" => bd.companion_qa += 1,
             "escalation_verdict" => bd.escalation_verdict += 1,
             "contradiction_resolution" => bd.contradiction_resolution += 1,
             _ => {}

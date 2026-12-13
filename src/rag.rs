@@ -33,8 +33,9 @@ impl RagStore {
     pub fn open_in_memory(dim: usize) -> Result<Self> { Self::from_conn(Connection::open_in_memory()?, None, None, dim) }
 
     fn from_conn(conn: Connection, db_path: Option<PathBuf>, index_path: Option<PathBuf>, dim: usize) -> Result<Self> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA mmap_size=67108864;
+            "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA mmap_size=67108864;
              CREATE TABLE IF NOT EXISTS clone_examples (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  project TEXT NOT NULL DEFAULT 'global', chat_id TEXT NOT NULL DEFAULT 'default',
@@ -89,7 +90,7 @@ impl RagStore {
         let rowid = self.conn.last_insert_rowid();
         if self.delta_index.size() >= self.delta_index.capacity() { self.delta_index.reserve((self.delta_index.capacity() * 2).max(64)).map_err(|e| anyhow!("delta reserve: {e}"))?; }
         self.delta_index.add(rowid as u64, &q).map_err(|e| anyhow!("delta add: {e}"))?;
-        if self.index_path.is_some() && self.delta_index.size() >= AUTO_COMPACT_DELTA_THRESHOLD { self.compact_index()?; }
+        if self.index_path.is_some() && self.delta_index.size() >= AUTO_COMPACT_DELTA_THRESHOLD { self.compact_index_inner(false)?; }
         Ok(rowid)
     }
 
@@ -138,17 +139,27 @@ impl RagStore {
         }).collect();
         ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
         ranked.truncate(top_k);
-        let mut stmt = self.conn.prepare_cached("SELECT id, project, chat_id, prompt, verdict, reasoning, source, created_at, media_json FROM clone_examples WHERE id = ?1")?;
-        let mut out = Vec::with_capacity(ranked.len());
-        for (key, dist, hyb, lex) in ranked {
-            if let Ok(ex) = stmt.query_row(params![key as i64], |r| {
+        if ranked.is_empty() { return Ok(Vec::new()); }
+        let placeholders = vec!["?"; ranked.len()].join(",");
+        let sql = format!("SELECT id, project, chat_id, prompt, verdict, reasoning, source, created_at, media_json FROM clone_examples WHERE id IN ({placeholders})");
+        let id_params: Vec<rusqlite::types::Value> = ranked.iter().map(|(k, _, _, _)| rusqlite::types::Value::Integer(*k as i64)).collect();
+        let mut fetched: HashMap<u64, CloneExample> = HashMap::with_capacity(ranked.len());
+        {
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(id_params))?;
+            while let Some(r) = rows.next()? {
                 let mj: String = r.get(8).unwrap_or_else(|_| "[]".into());
-                Ok(CloneExample {
-                    id: r.get(0)?, project: r.get(1)?, chat_id: r.get(2)?, prompt: r.get(3)?,
+                let id: i64 = r.get(0)?;
+                fetched.insert(id as u64, CloneExample {
+                    id, project: r.get(1)?, chat_id: r.get(2)?, prompt: r.get(3)?,
                     verdict: r.get(4)?, reasoning: r.get(5)?, source: r.get(6)?, created_at: r.get(7)?,
                     media_paths: serde_json::from_str(&mj).unwrap_or_default(),
-                })
-            }) {
+                });
+            }
+        }
+        let mut out = Vec::with_capacity(ranked.len());
+        for (key, dist, hyb, lex) in ranked {
+            if let Some(ex) = fetched.remove(&key) {
                 out.push(SimilarExample { example: ex, cosine_distance: dist, similarity: (1.0 - dist).clamp(0.0, 1.0), hybrid_score: hyb, lexical_match: lex });
             }
         }
@@ -176,6 +187,10 @@ impl RagStore {
     }
 
     pub fn compact_index(&mut self) -> Result<usize> {
+        self.compact_index_inner(true)
+    }
+
+    fn compact_index_inner(&mut self, full_vacuum: bool) -> Result<usize> {
         let idx_path = self.index_path.clone().ok_or_else(|| anyhow!("cannot compact an in-memory RagStore"))?;
         let pending: usize = self.conn.query_row("SELECT COUNT(*) FROM clone_examples WHERE indexed = 0 AND vec_i8 IS NOT NULL", [], |r| r.get::<_, i64>(0).map(|n| n as usize))?;
         if pending == 0 && self.base_index.is_some() { return Ok(0); }
@@ -200,7 +215,11 @@ impl RagStore {
         self.base_index = None;
         fs::rename(&tmp, &idx_path)?;
         self.conn.execute("UPDATE clone_examples SET indexed = 1, vec_i8 = NULL WHERE indexed = 0", [])?;
-        self.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        if full_vacuum {
+            self.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        } else {
+            self.conn.execute_batch("PRAGMA incremental_vacuum(64); PRAGMA wal_checkpoint(PASSIVE);")?;
+        }
         self.base_index = open_mmap_base(Some(&idx_path), self.dim)?;
         self.delta_index = Index::new(&index_options(self.dim)).map_err(|e| anyhow!("reset delta: {e}"))?;
         Ok(pending)
@@ -210,7 +229,8 @@ impl RagStore {
 
     pub fn reindex_all(&mut self, embedder: &dyn Embedder, data_dir: &Path) -> Result<usize> {
         if embedder.dim() != self.dim { return Err(anyhow!("embedder dim {} != store dim {}", embedder.dim(), self.dim)); }
-        let mut rows_out = Vec::new();
+        let mut text_only: Vec<(i64, String)> = Vec::new();
+        let mut multimodal: Vec<(i64, String, Vec<String>)> = Vec::new();
         {
             let mut stmt = self.conn.prepare("SELECT id, prompt, reasoning, media_json FROM clone_examples ORDER BY id")?;
             let mut rows = stmt.query([])?;
@@ -218,10 +238,23 @@ impl RagStore {
                 let (id, prompt, reasoning, mj): (i64, String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3).unwrap_or_else(|_| "[]".into()));
                 let media: Vec<String> = serde_json::from_str(&mj).unwrap_or_default();
                 let b64s: Vec<String> = media.iter().filter_map(|m| resolve_media_to_base64(data_dir, m)).collect();
-                let vec = if b64s.is_empty() { embedder.embed_document(&format!("{prompt}\n{reasoning}"))? } else { embedder.embed_multimodal_document(&format!("{prompt}\n{reasoning}"), &b64s)? };
-                rows_out.push((id, quantize_i8(&vec)));
+                let doc = format!("{prompt}\n{reasoning}");
+                if b64s.is_empty() { text_only.push((id, doc)); } else { multimodal.push((id, doc, b64s)); }
             }
         }
+        let mut rows_out = Vec::with_capacity(text_only.len() + multimodal.len());
+        for chunk in text_only.chunks(32) {
+            let texts: Vec<String> = chunk.iter().map(|(_, d)| d.clone()).collect();
+            let vecs = embedder.embed_batch(&texts)?;
+            for ((id, _), vec) in chunk.iter().zip(vecs) {
+                rows_out.push((*id, quantize_i8(&vec)));
+            }
+        }
+        for (id, doc, b64s) in multimodal {
+            let vec = embedder.embed_multimodal_document(&doc, &b64s)?;
+            rows_out.push((id, quantize_i8(&vec)));
+        }
+        rows_out.sort_by_key(|(id, _)| *id);
         let tx = self.conn.transaction()?;
         { let mut upd = tx.prepare("UPDATE clone_examples SET vec_i8 = ?1, indexed = 0 WHERE id = ?2")?; for (id, q) in &rows_out { upd.execute(params![i8_to_bytes(q), id])?; } }
         tx.commit()?;

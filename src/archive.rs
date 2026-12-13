@@ -1,15 +1,32 @@
+use crate::fs_util::dir_size_bytes;
 use crate::session::{ConversationMeta, SessionStore, now_unix_ms, write_json_atomic};
 use anyhow::{Context, Result, anyhow};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use walkdir::WalkDir;
 
 /// Conversations untouched for more than 7 days are auto-archived to `.tar.zst`.
 pub const DEFAULT_COLD_AGE_SECS: u64 = 7 * 24 * 60 * 60;
-/// High zstd compression level (19) maximizes cross-file JSONL deduplication while keeping ~1 GB/s decode.
-pub const ZSTD_ARCHIVE_LEVEL: i32 = 19;
+/// Balanced zstd compression level (6): fast, low RAM (~8 MB window vs >128 MB at level 19), great ratio on JSONL.
+pub const ZSTD_ARCHIVE_LEVEL: i32 = 6;
 pub const ARCHIVE_SUFFIX: &str = ".tar.zst";
+const MAX_ARCHIVE_UNPACK_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 50_000;
+const MAX_META_JSON_BYTES: u64 = 2 * 1024 * 1024;
+
+struct ArchiveLockGuard(File);
+impl Drop for ArchiveLockGuard { fn drop(&mut self) { let _ = self.0.unlock(); } }
+fn lock_conversation(conv_dir: &Path) -> Result<ArchiveLockGuard> {
+    let parent = conv_dir.parent().ok_or_else(|| anyhow!("invalid conversation dir"))?;
+    fs::create_dir_all(parent)?;
+    let name = conv_dir.file_name().and_then(|s| s.to_str()).unwrap_or("conv");
+    let lock_path = parent.join(format!(".{name}.archive.lock"));
+    let f = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock_path)?;
+    f.lock().with_context(|| format!("lock {}", lock_path.display()))?;
+    Ok(ArchiveLockGuard(f))
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArchiveStats { pub bytes_before: u64, pub bytes_after: u64 }
@@ -27,6 +44,7 @@ pub fn is_conversation_archived(store: &SessionStore, pid: &str, cid: &str) -> b
 
 /// Compresses `conv_dir` into a verified `.tar.zst` archive atomically, then removes `conv_dir`.
 pub fn archive_conversation_dir(conv_dir: &Path, archive_path: &Path, level: i32) -> Result<ArchiveStats> {
+    let _lock = lock_conversation(conv_dir)?;
     if !conv_dir.is_dir() {
         anyhow::bail!("conversation directory does not exist: {}", conv_dir.display());
     }
@@ -69,11 +87,11 @@ pub fn read_archived_conversation_meta(archive_path: &Path) -> Result<Conversati
     let dec = zstd::stream::Decoder::new(file).context("init zstd decoder")?;
     let mut ar = tar::Archive::new(dec);
     for entry in ar.entries()? {
-        let mut ent = entry?;
+        let ent = entry?;
         let p = ent.path()?;
         if p.file_name().and_then(|s| s.to_str()) == Some("conversation.json") && p.components().count() <= 2 {
             let mut raw = String::new();
-            ent.read_to_string(&mut raw)?;
+            ent.take(MAX_META_JSON_BYTES).read_to_string(&mut raw)?;
             return serde_json::from_str(&raw).context("parse archived conversation.json");
         }
     }
@@ -83,6 +101,7 @@ pub fn read_archived_conversation_meta(archive_path: &Path) -> Result<Conversati
 /// Atomically unpacks `archive_path` into `conv_dir`, validates all paths against traversal,
 /// removes the archive, and refreshes `updated_at` so it stays warm.
 pub fn unpack_conversation_archive(archive_path: &Path, conv_dir: &Path) -> Result<()> {
+    let _lock = lock_conversation(conv_dir)?;
     if !archive_path.is_file() {
         anyhow::bail!("archive not found: {}", archive_path.display());
     }
@@ -95,11 +114,20 @@ pub fn unpack_conversation_archive(archive_path: &Path, conv_dir: &Path) -> Resu
         let file = File::open(archive_path)?;
         let dec = zstd::stream::Decoder::new(file)?;
         let mut ar = tar::Archive::new(dec);
+        let (mut total_bytes, mut entries) = (0u64, 0usize);
         for entry in ar.entries()? {
+            entries += 1;
+            if entries > MAX_ARCHIVE_ENTRIES {
+                anyhow::bail!("archive exceeded max entry count ({MAX_ARCHIVE_ENTRIES})");
+            }
             let mut ent = entry?;
             let rel = validate_safe_rel_path(&ent.path()?)?;
             if ent.header().entry_type().is_symlink() || ent.header().entry_type().is_hard_link() {
                 anyhow::bail!("refusing unsafe link entry in archive: {}", rel.display());
+            }
+            total_bytes = total_bytes.saturating_add(ent.size());
+            if total_bytes > MAX_ARCHIVE_UNPACK_BYTES {
+                anyhow::bail!("archive exceeded max decompressed size ({MAX_ARCHIVE_UNPACK_BYTES} bytes)");
             }
             let dest = tmp_dir.join(&rel);
             if ent.header().entry_type().is_dir() {
@@ -116,8 +144,18 @@ pub fn unpack_conversation_archive(archive_path: &Path, conv_dir: &Path) -> Resu
         return Err(e);
     }
 
-    if conv_dir.exists() { fs::remove_dir_all(conv_dir)?; }
-    fs::rename(&tmp_dir, conv_dir).with_context(|| format!("commit unpacked {}", conv_dir.display()))?;
+    // Atomic directory swap via backup rename so a failed rename never destroys existing conversation data.
+    let backup_dir = parent.join(format!(".backup-{}-{}", std::process::id(), now_unix_ms()));
+    let had_old = conv_dir.exists();
+    if had_old {
+        fs::rename(conv_dir, &backup_dir).with_context(|| format!("backup existing {}", conv_dir.display()))?;
+    }
+    if let Err(e) = fs::rename(&tmp_dir, conv_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        if had_old { let _ = fs::rename(&backup_dir, conv_dir); }
+        return Err(e).with_context(|| format!("commit unpacked {}", conv_dir.display()));
+    }
+    if had_old { let _ = fs::remove_dir_all(&backup_dir); }
     let _ = fs::remove_file(archive_path);
     let meta_path = conv_dir.join("conversation.json");
     if meta_path.is_file() && let Ok(raw) = fs::read_to_string(&meta_path) && let Ok(mut meta) = serde_json::from_str::<ConversationMeta>(&raw) {
@@ -213,21 +251,14 @@ fn latest_activity_secs(conv_dir: &Path) -> u64 {
 }
 
 fn newest_mtime_secs(dir: &Path) -> u64 {
-    let mut best = fs::metadata(dir).and_then(|m| m.modified()).ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-    if let Ok(entries) = fs::read_dir(dir) {
-        for ent in entries.flatten() {
-            let p = ent.path();
-            if p.is_dir() {
-                best = best.max(newest_mtime_secs(&p));
-            } else if let Ok(t) = fs::metadata(&p).and_then(|m| m.modified())
-                && let Ok(d) = t.duration_since(UNIX_EPOCH)
-            {
-                best = best.max(d.as_secs());
-            }
+    let mut best = 0u64;
+    for ent in WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+        if let Ok(m) = ent.metadata()
+            && let Ok(t) = m.modified()
+            && let Ok(d) = t.duration_since(UNIX_EPOCH)
+        {
+            best = best.max(d.as_secs());
         }
     }
     best
 }
-
-use crate::fs_util::dir_size_bytes;

@@ -1,15 +1,13 @@
 use crate::embedder::{Embedder, format_vl_query_instruction, l2_normalize};
-use crate::fs_util::download_to_file_sync;
-use crate::setup::find_in_path;
+use crate::fs_util::{download_to_file_sync, shared_blocking_http};
 use anyhow::{Context, Result, anyhow};
+use hashlink::LruCache;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const QWEN3_VL_GGUF_REPO: &str = "Rizwan313/Qwen3-VL-Embedding-2B-GGUF";
@@ -23,12 +21,12 @@ pub struct Qwen3VlEmbedder {
     host_port: String,
     dim: usize,
     child: Mutex<Option<Child>>,
-    cache: Mutex<HashMap<[u8; 32], Vec<f32>>>,
+    cache: Mutex<LruCache<[u8; 32], Vec<f32>>>,
 }
 
 impl Qwen3VlEmbedder {
     /// Returns true if `llama-server` is installed on PATH.
-    pub fn binary_available() -> bool { find_in_path("llama-server") }
+    pub fn binary_available() -> bool { which::which("llama-server").is_ok() }
 
     /// Builds the RAM-optimized `llama-server` argument vector for `Qwen3-VL-Embedding-2B`.
     /// Keeps total active footprint ~1.5 GB (~1.03 GB Q4_K_M + ~421 MB mmproj-Q8_0 + ~24 MB Q8 KV cache).
@@ -66,26 +64,34 @@ impl Qwen3VlEmbedder {
             .context("spawn llama-server for Qwen3-VL-Embedding-2B")?;
 
         let host_port = format!("127.0.0.1:{port}");
-        let me = Self { host_port, dim: output_dim, child: Mutex::new(Some(child)), cache: Mutex::new(HashMap::new()) };
+        let me = Self {
+            host_port, dim: output_dim,
+            child: Mutex::new(Some(child)),
+            cache: Mutex::new(LruCache::new(VL_CACHE_CAP)),
+        };
         me.wait_ready(Duration::from_secs(60))?;
         Ok(me)
     }
 
     /// Connects directly to an already-running `llama-server` / mock HTTP endpoint (used by tests & external servers).
     pub fn for_endpoint(host_port: impl Into<String>, output_dim: usize) -> Self {
-        Self { host_port: host_port.into(), dim: output_dim, child: Mutex::new(None), cache: Mutex::new(HashMap::new()) }
+        Self {
+            host_port: host_port.into(), dim: output_dim,
+            child: Mutex::new(None),
+            cache: Mutex::new(LruCache::new(VL_CACHE_CAP)),
+        }
     }
 
     fn wait_ready(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
+        let url = format!("http://{}/health", self.host_port);
         while Instant::now() < deadline {
-            if let Ok(mut guard) = self.child.lock()
-                && let Some(c) = guard.as_mut()
+            if let Some(c) = self.child.lock().as_mut()
                 && let Ok(Some(st)) = c.try_wait()
             {
                 anyhow::bail!("llama-server exited early ({st})");
             }
-            if http_get_status(&self.host_port, "/health").is_ok_and(|code| code == 200) {
+            if shared_blocking_http().get(&url).call().is_ok_and(|r| r.status().as_u16() == 200) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(120));
@@ -98,27 +104,33 @@ impl Qwen3VlEmbedder {
         h.update(text.as_bytes());
         for img in image_b64s { h.update(&[0u8]); h.update(img.as_bytes()); }
         let key = *h.finalize().as_bytes();
-        if let Some(hit) = self.cache.lock().unwrap().get(&key).cloned() {
+        if let Some(hit) = self.cache.lock().get(&key).cloned() {
             return Ok(hit);
         }
         let body = build_embedding_payload(text, image_b64s);
-        let resp_bytes = http_post_json(&self.host_port, "/embedding", &body)?;
-        let val: Value = serde_json::from_slice(&resp_bytes).context("parse llama-server /embedding JSON")?;
+        let url = format!("http://{}/embedding", self.host_port);
+        let mut resp = shared_blocking_http()
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .send_json(&body)
+            .with_context(|| format!("POST {url}"))?;
+        let status = resp.status().as_u16();
+        let raw = resp.body_mut().read_to_string().context("read llama-server /embedding body")?;
+        if !(200..300).contains(&status) {
+            anyhow::bail!("llama-server /embedding HTTP {status}: {}", raw.chars().take(400).collect::<String>());
+        }
+        let val: Value = serde_json::from_str(&raw).context("parse llama-server /embedding JSON")?;
         let mut vec = parse_embedding_response(&val)?;
         if vec.len() > self.dim { vec.truncate(self.dim); }
         l2_normalize(&mut vec);
-        let mut guard = self.cache.lock().unwrap();
-        if guard.len() >= VL_CACHE_CAP { guard.clear(); }
-        guard.insert(key, vec.clone());
+        self.cache.lock().insert(key, vec.clone());
         Ok(vec)
     }
 }
 
 impl Drop for Qwen3VlEmbedder {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(mut c) = guard.take()
-        {
+        if let Some(mut c) = self.child.lock().take() {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -180,53 +192,5 @@ pub fn parse_embedding_response(val: &Value) -> Result<Vec<f32>> {
         .ok_or_else(|| anyhow!("embedding field is not an array"))?;
     let out: Vec<f32> = inner.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
     if out.is_empty() { anyhow::bail!("empty embedding vector returned by llama-server"); }
-    Ok(out)
-}
-
-fn http_get_status(host_port: &str, path: &str) -> Result<u16> {
-    let mut s = TcpStream::connect(host_port)?;
-    s.set_read_timeout(Some(Duration::from_secs(2)))?;
-    s.set_write_timeout(Some(Duration::from_secs(2)))?;
-    write!(s, "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")?;
-    let mut buf = [0u8; 64];
-    let n = s.read(&mut buf)?;
-    let head = String::from_utf8_lossy(&buf[..n]);
-    head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| anyhow!("bad status line"))
-}
-
-fn http_post_json(host_port: &str, path: &str, body: &Value) -> Result<Vec<u8>> {
-    let payload = serde_json::to_vec(body)?;
-    let mut s = TcpStream::connect(host_port).with_context(|| format!("connect {host_port}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(60)))?;
-    s.set_write_timeout(Some(Duration::from_secs(15)))?;
-    let mut req = format!("POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len()).into_bytes();
-    req.extend_from_slice(&payload);
-    s.write_all(&req)?;
-    let mut raw = Vec::new();
-    s.read_to_end(&mut raw)?;
-    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("malformed HTTP response"))?;
-    let head = String::from_utf8_lossy(&raw[..sep]);
-    let status: u16 = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-    let body_bytes = &raw[sep + 4..];
-    if !(200..300).contains(&status) {
-        anyhow::bail!("llama-server {path} HTTP {status}: {}", String::from_utf8_lossy(body_bytes));
-    }
-    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        return decode_chunked(body_bytes);
-    }
-    Ok(body_bytes.to_vec())
-}
-
-fn decode_chunked(mut src: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    while let Some(pos) = src.windows(2).position(|w| w == b"\r\n") {
-        let len_hex = std::str::from_utf8(&src[..pos])?.split(';').next().unwrap_or("").trim();
-        let len = usize::from_str_radix(len_hex, 16)?;
-        src = &src[pos + 2..];
-        if len == 0 { break; }
-        if src.len() < len { anyhow::bail!("truncated chunked body"); }
-        out.extend_from_slice(&src[..len]);
-        src = src.get(len + 2..).unwrap_or(&[]);
-    }
     Ok(out)
 }

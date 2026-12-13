@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -100,13 +101,30 @@ def pid_alive(pid: int) -> bool:
         return False
 
 
-def read_pid(pid_file: Path | None) -> int | None:
+def read_pid_record(pid_file: Path | None) -> tuple[int | None, str | None]:
     if not pid_file or not pid_file.is_file():
-        return None
+        return None, None
     try:
-        return int(pid_file.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return None
+        raw = pid_file.read_text(encoding="utf-8").strip()
+        if raw.startswith("{"):
+            obj = json.loads(raw)
+            return int(obj.get("pid")), str(obj.get("binary") or "")
+        return int(raw), None
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None, None
+
+
+def pid_matches_clone(pid: int, expected_bin: str | None) -> bool:
+    if not pid_alive(pid):
+        return False
+    if not expected_bin:
+        return True
+    try:
+        out = subprocess.check_output(["ps", "-p", str(pid), "-o", "args="], stderr=subprocess.DEVNULL, text=True).strip()
+        base = Path(expected_bin).name
+        return base in out or "serve_clone.py" in out or "optiq" in out or "llama-server" in out
+    except Exception:
+        return True
 
 
 def endpoint_healthy(host: str, port: int) -> bool:
@@ -131,6 +149,7 @@ def run_cuda_peft_server(model_id: str, adapters: list[str], host: str, port: in
     adapter_dir = next((a for a in reversed(adapters) if (Path(a) / "adapter_config.json").is_file()), None)
     model = PeftModel.from_pretrained(base, adapter_dir) if adapter_dir else base
     model.eval()
+    infer_lock = threading.Lock()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, _fmt: str, *_a: object) -> None:
@@ -159,10 +178,11 @@ def run_cuda_peft_server(model_id: str, adapters: list[str], host: str, port: in
             msgs = body.get("messages") or []
             max_new = int(body.get("max_tokens") or 256)
             prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True) if hasattr(tok, "apply_chat_template") else "\n".join(m.get("content", "") for m in msgs)
-            ids = tok(prompt, return_tensors="pt").to("cuda")
-            with torch.no_grad():
-                out = model.generate(**ids, max_new_tokens=max_new, do_sample=False)
-            gen = tok.decode(out[0][ids["input_ids"].shape[1]:], skip_special_tokens=True)
+            with infer_lock:
+                ids = tok(prompt, return_tensors="pt").to("cuda")
+                with torch.no_grad():
+                    out = model.generate(**ids, max_new_tokens=max_new, do_sample=False)
+                gen = tok.decode(out[0][ids["input_ids"].shape[1]:], skip_special_tokens=True)
             self._send(200, {"id": "mochi-clone", "object": "chat.completion", "model": model_id, "choices": [{"index": 0, "message": {"role": "assistant", "content": gen}, "finish_reason": "stop"}]})
 
     srv = http.server.ThreadingHTTPServer((host, port), Handler)
@@ -181,15 +201,16 @@ def main() -> int:
     cmd, model = build_command(args, backend)
 
     if args.status:
-        pid = read_pid(args.pid_file)
-        running = (pid is not None and pid_alive(pid)) or endpoint_healthy(args.host, args.port)
-        print(json.dumps({"running": running, "pid": pid if (pid and pid_alive(pid)) else None, "backend": backend, "model": model, "url": f"http://{args.host}:{args.port}/v1/chat/completions"}, indent=2))
+        pid, expected_bin = read_pid_record(args.pid_file)
+        alive = pid is not None and pid_matches_clone(pid, expected_bin)
+        running = alive or endpoint_healthy(args.host, args.port)
+        print(json.dumps({"running": running, "pid": pid if alive else None, "backend": backend, "model": model, "url": f"http://{args.host}:{args.port}/v1/chat/completions"}, indent=2))
         return 0
 
     if args.stop:
-        pid = read_pid(args.pid_file)
+        pid, expected_bin = read_pid_record(args.pid_file)
         stopped = False
-        if pid and pid_alive(pid):
+        if pid and pid_matches_clone(pid, expected_bin):
             try:
                 os.kill(pid, signal.SIGTERM)
                 stopped = True
@@ -213,17 +234,39 @@ def main() -> int:
         if bin_path is None:
             print(f"Error: `{binary}` not found for backend '{backend}'. Install `llama-server` (llama.cpp) or run `mochi setup`.", file=sys.stderr)
             return 1
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        log_path = (args.pid_file.with_suffix(".log") if args.pid_file else Path.cwd() / "clone_server.log")
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_fh = log_path.open("ab")
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=log_fh, start_new_session=True)
+        finally:
+            log_fh.close()
         if args.pid_file:
             args.pid_file.parent.mkdir(parents=True, exist_ok=True)
-            args.pid_file.write_text(str(proc.pid), encoding="utf-8")
-        for _ in range(30):
+            args.pid_file.write_text(json.dumps({"pid": proc.pid, "binary": binary}), encoding="utf-8")
+        healthy = False
+        for _ in range(60):
             if endpoint_healthy(args.host, args.port):
+                healthy = True
                 break
             if proc.poll() is not None:
+                if args.pid_file:
+                    args.pid_file.unlink(missing_ok=True)
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-600:] if log_path.is_file() else ""
+                print(f"Error: clone server exited early ({proc.returncode}). Log:\n{tail}", file=sys.stderr)
                 return proc.returncode or 1
             time.sleep(0.5)
-        print(json.dumps({"status": "started", "pid": proc.pid, "backend": backend, "url": f"http://{args.host}:{args.port}/v1/chat/completions"}))
+        if not healthy:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            if args.pid_file:
+                args.pid_file.unlink(missing_ok=True)
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-600:] if log_path.is_file() else ""
+            print(f"Error: clone server failed health check on http://{args.host}:{args.port}/v1/models after 30s. Log:\n{tail}", file=sys.stderr)
+            return 1
+        print(json.dumps({"status": "started", "pid": proc.pid, "backend": backend, "log": str(log_path), "url": f"http://{args.host}:{args.port}/v1/chat/completions"}))
         return 0
 
     if cmd[0] == sys.executable and len(cmd) > 1 and Path(cmd[1]).resolve() == Path(__file__).resolve():
