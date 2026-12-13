@@ -2,7 +2,9 @@ use crate::session::SessionStore;
 use crate::theme::Theme;
 use crate::tui_state::{ChatUiAction, UiCommand};
 use opentui::prelude::*;
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
@@ -107,45 +109,121 @@ pub fn handle_sessions_key(state: &mut SessionsModalState, code: KeyCode, fallba
     }
 }
 
-/// Prebuilt OpenTUI Sessions switcher modal (rounded Catppuccin card + built-in `Input` & `Select`).
+struct SessionRowView {
+    card: View,
+    top_left: Text,
+    top_right: Text,
+    bot_left: Text,
+    bot_right: Text,
+}
+
+type SessionClickCb = Rc<RefCell<Option<Box<dyn Fn(usize)>>>>;
+
+/// Prebuilt OpenTUI Sessions switcher modal (playful Catppuccin rounded-pill cards inside `ScrollBox`).
 pub struct SessionsModal {
+    app: App,
     pub backdrop: View,
     card: View,
     title: Text,
-    subtitle: Text,
+    counts: Text,
     filter_box: View,
     pub filter_input: Input,
-    pub list: Select,
+    scroll: ScrollBox,
+    rows: RefCell<Vec<SessionRowView>>,
+    on_click: SessionClickCb,
     empty_hint: Text,
     hint: Text,
 }
 
 impl SessionsModal {
     pub fn new(app: &App, t: &Theme) -> Self {
-        let title = Text::new(app, "Projects & Conversations").fg(t.text).bold();
-        let subtitle = Text::new(app, "").fg(t.subtext0);
-        let hdr = View::new(app).gap(0).padding_edge(Edge::Bottom, 1).child(&title).child(&subtitle);
-        let filter_input = Input::new(app).placeholder("Filter projects or conversations…").bind("ctrl+v", EditorAction::Paste);
-        let filter_box = View::new(app).border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.accent).bg(t.surface0).padding_x(3).padding_y(1).shrink(0.0).visible(false).child(&filter_input);
-        let list = Select::new(app)
-            .show_description(true).show_scroll_indicator(true)
-            .colors(t.subtext1, t.base).selected_colors(t.text, t.surface0).height(8);
-        let empty_hint = Text::new(app, "  No matching conversations.").fg(t.subtext0).visible(false);
-        let hint = Text::new(app, t.keycap_spans(&[("↑/↓", "move"), ("enter", "open"), ("n", "new"), ("/", "filter"), ("esc", "close")])).margin_edge(Edge::Top, 1);
+        let title = Text::new(app, t.pill_spans("Projects & Conversations", t.crust, t.accent, t.base)).shrink(0.0);
+        let counts = Text::new(app, "").shrink(0.0);
+        let hdr = View::new(app)
+            .row()
+            .justify(Justify::SpaceBetween)
+            .align_items(Align::Center)
+            .gap(2)
+            .padding_edge(Edge::Bottom, 1)
+            .child(&title)
+            .child(&counts);
+
+        let filter_input = Input::new(app)
+            .placeholder("Filter projects or conversations…")
+            .colors(t.text, t.surface0)
+            .focused_colors(t.text, t.surface0)
+            .bind("ctrl+v", EditorAction::Paste);
+        let filter_box = View::new(app)
+            .border(BorderStyle::Single)
+            .border_sides(Sides::LEFT)
+            .border_color(t.accent)
+            .bg(t.surface0)
+            .padding_x(3)
+            .padding_y(1)
+            .shrink(0.0)
+            .visible(false)
+            .child(&filter_input);
+
+        let scroll = ScrollBox::new(app)
+            .scrollbars(true)
+            .scrollbar_colors(t.surface2, t.base)
+            .content_gap(1)
+            .height(12)
+            .shrink(0.0);
+        let empty_hint = Text::new(app, "  No matching conversations — press n to start one.")
+            .fg(t.overlay1)
+            .visible(false);
+        let hint = Text::new(
+            app,
+            t.keycap_spans(&[("↑/↓", "move"), ("enter", "open"), ("n", "new"), ("/", "filter"), ("esc", "close")]),
+        )
+        .margin_edge(Edge::Top, 1);
+
         let card = View::new(app)
             .border(BorderStyle::Single)
             .border_sides(Sides::LEFT)
             .border_color(t.accent)
             .bg(t.base)
-            .padding_x(4).padding_y(2).gap(1)
-            .width(Length::percent(82.0)).max_width(96)
-            .child(&hdr).child(&filter_box).child(&list).child(&empty_hint).child(&hint);
+            .padding_x(4)
+            .padding_y(2)
+            .gap(1)
+            .width(Length::percent(82.0))
+            .max_width(96)
+            .child(&hdr)
+            .child(&filter_box)
+            .child(&scroll)
+            .child(&empty_hint)
+            .child(&hint);
         card.on_mouse(|cx, _| cx.stop_propagation());
+
         let backdrop = View::new(app)
-            .absolute().position(Edge::All, 0).bg(t.backdrop())
-            .justify(Justify::Center).align_items(Align::Center).z_index(120)
-            .visible(false).child(&card);
-        Self { backdrop, card, title, subtitle, filter_box, filter_input, list, empty_hint, hint }
+            .absolute()
+            .position(Edge::All, 0)
+            .bg(t.backdrop())
+            .justify(Justify::Center)
+            .align_items(Align::Center)
+            .z_index(120)
+            .visible(false)
+            .child(&card);
+
+        Self {
+            app: app.clone(),
+            backdrop,
+            card,
+            title,
+            counts,
+            filter_box,
+            filter_input,
+            scroll,
+            rows: RefCell::new(Vec::new()),
+            on_click: Rc::new(RefCell::new(None)),
+            empty_hint,
+            hint,
+        }
+    }
+
+    pub fn on_item_click(&self, f: impl Fn(usize) + 'static) {
+        *self.on_click.borrow_mut() = Some(Box::new(f));
     }
 
     pub fn sync(&self, state: &SessionsModalState, t: &Theme) {
@@ -155,37 +233,153 @@ impl SessionsModal {
         let matches = state.filtered_items();
         let mut proj_count = 0usize;
         let mut last_pid = "";
-        for it in &matches { if it.project_id != last_pid { proj_count += 1; last_pid = &it.project_id; } }
-        self.title.set_text("Projects & Conversations".fg(t.text).bold());
-        self.subtitle.set_text(format!("{proj_count} project(s) · {} conversation(s)", matches.len()).fg(t.subtext0));
+        for it in &matches {
+            if it.project_id != last_pid {
+                proj_count += 1;
+                last_pid = &it.project_id;
+            }
+        }
+        self.title.set_text(t.pill_spans("Projects & Conversations", t.crust, t.accent, t.base));
+        let proj_lbl = if proj_count == 1 { "1 project".into() } else { format!("{proj_count} projects") };
+        let chat_lbl = if matches.len() == 1 { "1 chat".into() } else { format!("{} chats", matches.len()) };
+        let mut count_sp = t.pill_spans(proj_lbl, t.crust, t.blue, t.base);
+        count_sp.push(" ".into());
+        count_sp.extend(t.pill_spans(chat_lbl, t.subtext1, t.surface0, t.base));
+        self.counts.set_text(count_sp);
+
         self.hint.set_text(t.keycap_spans(&[("↑/↓", "move"), ("enter", "open"), ("n", "new"), ("/", "filter"), ("esc", "close")]));
+
         let show_f = state.filtering || !state.filter.is_empty();
-        self.filter_box.visible(show_f).bg(t.surface0).border_color(if state.filtering { t.accent } else { t.surface1 });
-        if self.filter_input.value() != state.filter { self.filter_input.set_value(&state.filter); }
+        let fbg = if state.filtering { t.surface0 } else { t.mantle };
+        self.filter_box
+            .visible(show_f)
+            .bg(fbg)
+            .border_color(if state.filtering { t.accent } else { t.surface1 });
+        self.filter_input.colors(t.text, fbg).focused_colors(t.text, fbg);
+        if self.filter_input.value() != state.filter {
+            self.filter_input.set_value(&state.filter);
+        }
+
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         if matches.is_empty() {
-            self.list.visible(false);
-            self.empty_hint.visible(true).set_text("  No matching conversations.".fg(t.subtext0));
-        } else {
-            self.empty_hint.visible(false);
-            self.list.visible(true).colors(t.subtext1, t.base).selected_colors(t.text, t.surface0);
-            let opts: Vec<SelectOption> = matches.iter().map(|it| {
-                let dot = if it.is_active { "●" } else { "○" };
-                let tag = if it.is_active { "Active" } else { "Idle" };
-                let age = format_relative_age(it.updated_at_ms, now_ms);
-                SelectOption::new(
-                    format!("{dot} {}   {tag} · {age}", it.title),
-                    format!("{} · {}", it.project_name, it.workspace_short),
-                )
-            }).collect();
-            let list_h = (opts.len() * 2).clamp(4, 14) as u32;
-            let sel = state.cursor.min(opts.len().saturating_sub(1));
-            self.list.height(list_h).options(opts).select(sel);
+            self.scroll.visible(false);
+            self.empty_hint
+                .visible(true)
+                .set_text("  No matching conversations — press n to start one.".fg(t.overlay1));
+            return;
         }
+        self.empty_hint.visible(false);
+        self.scroll.visible(true).scrollbar_colors(t.surface2, t.base);
+
+        let len = matches.len();
+        let sel = state.cursor.min(len.saturating_sub(1));
+        let list_h = (len * 6 - 1).clamp(5, 17) as u32;
+        self.scroll.height(list_h);
+
+        let mut pool = self.rows.borrow_mut();
+        if pool.len() != len {
+            self.scroll.clear();
+            pool.clear();
+            for idx in 0..len {
+                let top_left = Text::new(&self.app, "").wrap(WrapMode::None).shrink(0.0);
+                let top_right = Text::new(&self.app, "").wrap(WrapMode::None).shrink(0.0);
+                let top = View::new(&self.app)
+                    .row()
+                    .justify(Justify::SpaceBetween)
+                    .align_items(Align::Center)
+                    .gap(2)
+                    .child(&top_left)
+                    .child(&top_right);
+                let bot_left = Text::new(&self.app, "").wrap(WrapMode::None).shrink(0.0);
+                let bot_right = Text::new(&self.app, "").wrap(WrapMode::None).shrink(0.0);
+                let bot = View::new(&self.app)
+                    .row()
+                    .justify(Justify::SpaceBetween)
+                    .align_items(Align::Center)
+                    .gap(2)
+                    .child(&bot_left)
+                    .child(&bot_right);
+                let card = View::new(&self.app)
+                    .border(BorderStyle::Single)
+                    .border_sides(Sides::LEFT)
+                    .border_color(t.surface1)
+                    .bg(t.mantle)
+                    .padding_x(3)
+                    .padding_y(1)
+                    .gap(1)
+                    .shrink(0.0)
+                    .child(&top)
+                    .child(&bot);
+                let cb = Rc::clone(&self.on_click);
+                card.on_click(move |_, _| {
+                    if let Some(f) = cb.borrow().as_ref() {
+                        f(idx);
+                    }
+                });
+                self.scroll.add(&card);
+                pool.push(SessionRowView { card, top_left, top_right, bot_left, bot_right });
+            }
+        }
+
+        let proj_palette = [t.blue, t.lavender, t.peach, t.teal, t.accent];
+        let mut proj_idx = 0usize;
+        let mut prev_pid = "";
+        for (idx, (row, it)) in pool.iter().zip(matches.iter()).enumerate() {
+            if it.project_id != prev_pid {
+                if !prev_pid.is_empty() {
+                    proj_idx += 1;
+                }
+                prev_pid = &it.project_id;
+            }
+            let selected = idx == sel && !state.filtering;
+            let row_bg = if selected { t.surface0 } else { t.mantle };
+            let accent = if selected {
+                t.accent
+            } else if it.is_active {
+                t.green
+            } else {
+                t.surface1
+            };
+            row.card.bg(row_bg).border_color(accent);
+
+            let dot = if it.is_active { "● ".fg(t.green) } else { "○ ".fg(t.overlay1) };
+            let title_span = if selected {
+                it.title.clone().fg(t.text).bold()
+            } else {
+                it.title.clone().fg(t.subtext1)
+            };
+            row.top_left.set_text(vec![dot, title_span]);
+
+            let age = format_relative_age(it.updated_at_ms, now_ms);
+            let mut tr = if it.is_active {
+                t.pill_spans("Active", t.crust, t.green, row_bg)
+            } else {
+                t.pill_spans("Idle", t.subtext1, t.surface1, row_bg)
+            };
+            if !age.is_empty() {
+                tr.push(format!("  {age}").fg(t.overlay1));
+            }
+            row.top_right.set_text(tr);
+
+            let proj_col = proj_palette[proj_idx % proj_palette.len()];
+            let mut bl = vec!["  ".into()];
+            bl.extend(t.pill_spans(&it.project_name, t.crust, proj_col, row_bg));
+            bl.push(format!("  {}", it.workspace_short).fg(t.overlay1));
+            row.bot_left.set_text(bl);
+
+            if selected {
+                row.bot_right.set_text("enter →".fg(t.accent).bold());
+            } else {
+                row.bot_right.set_text("");
+            }
+        }
+        let target_y = (sel * 6).saturating_sub(6) as f64;
+        self.scroll.scroll_to(0.0, target_y);
     }
 }
 
 pub fn format_relative_age(updated_ms: u64, now_ms: u64) -> String {
+    if updated_ms == 0 { return String::new(); }
     let secs = now_ms.saturating_sub(updated_ms) / 1000;
     if secs < 60 { "just now".into() }
     else if secs < 3600 { format!("{}m ago", secs / 60) }

@@ -691,9 +691,9 @@ pub fn mount_mochi_ui(
             ui2.sync(&s);
         }
     });
-    ui.modals.sessions.list.on_select({
+    ui.modals.sessions.on_item_click({
         let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
-        move |_cx, idx, _| {
+        move |idx| {
             let cmd = {
                 let mut s = st.borrow_mut();
                 let picked = s
