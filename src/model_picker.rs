@@ -17,7 +17,6 @@ pub enum ModelPickerAction {
     None,
     Assigned { role: ModelRole, model_ref: String, label: String },
     ToggledDecider(DeciderKind),
-    AppliedProfile(String),
     StepPrev,
     StepNext,
     Close,
@@ -101,7 +100,31 @@ impl ModelPickerState {
         s.decider_model = self.models[3].clone();
         s.decider_kind = self.decider_kind;
         s.research_model = self.models[4].clone();
-        s.active_profile = self.active_profile.clone();
+        s.sync_active_profile_from_current();
+    }
+
+    pub fn load_profile(&mut self, prof: &ModelProfile) {
+        self.models = [
+            prof.companion_model.clone(),
+            prof.specifier_model.clone(),
+            prof.executor_model.clone(),
+            prof.decider_model.clone(),
+            prof.research_model.clone(),
+        ];
+        self.decider_kind = prof.decider_kind;
+        self.search.clear();
+        self.cursor = 0;
+    }
+
+    pub fn to_profile(&self) -> ModelProfile {
+        ModelProfile {
+            companion_model: self.models[0].clone(),
+            specifier_model: self.models[1].clone(),
+            executor_model: self.models[2].clone(),
+            decider_model: self.models[3].clone(),
+            decider_kind: self.decider_kind,
+            research_model: self.models[4].clone(),
+        }
     }
 
     pub fn apply_live_catalog(&mut self, models: Vec<ModelOption>) {
@@ -151,24 +174,6 @@ impl ModelPickerState {
 
     pub fn list_len(&self) -> usize {
         self.filtered_models().len() + self.decider_row_offset()
-    }
-
-    pub fn cycle_profile(&mut self) -> Option<String> {
-        if self.profiles.is_empty() { return None; }
-        let cur_idx = self.active_profile.as_deref()
-            .and_then(|ap| self.profiles.iter().position(|(k, _)| k.eq_ignore_ascii_case(ap)));
-        let next_idx = match cur_idx { Some(i) => (i + 1) % self.profiles.len(), None => 0 };
-        let (name, prof) = self.profiles[next_idx].clone();
-        self.models = [
-            prof.companion_model,
-            prof.specifier_model,
-            prof.executor_model,
-            prof.decider_model,
-            prof.research_model,
-        ];
-        self.decider_kind = prof.decider_kind;
-        self.active_profile = Some(name.clone());
-        Some(name)
     }
 
     pub fn handle_key(&mut self, code: KeyCode, allow_step_arrows: bool) -> ModelPickerAction {

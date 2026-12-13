@@ -1,7 +1,8 @@
 use crate::banner::CliFmt;
 use crate::config::{DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_COMPANION_MODEL, UserSettings};
-use crate::embedder_policy::{install_single_embedder, is_embedder_installed, preferred_embedder_for_hardware};
+use crate::embedder_policy::{hardware_has_gpu, install_single_embedder, is_embedder_installed, preferred_embedder_for_hardware_in};
 use crate::setup_wizard::run_interactive_setup_wizard;
+use crate::vl_embedder::Qwen3VlEmbedder;
 use crate::web_search::{ensure_rustxng_config, find_rustxng_binary, install_rustxng};
 use anyhow::{Context, Result};
 use std::fs;
@@ -190,6 +191,18 @@ pub fn ensure_user_bin_symlink() -> Option<PathBuf> {
     { None }
 }
 
+/// On GPU machines (Apple Silicon Metal / NVIDIA CUDA), downloads the self-contained official
+/// `llama-server` release directly into `<resources>/llama/` (zero Homebrew or system install).
+fn ensure_llama_server_for_gpu(models_dir: &Path, on_step: &mut dyn FnMut(&str)) {
+    if !hardware_has_gpu() || Qwen3VlEmbedder::find_binary_in(Some(models_dir)).is_some() {
+        return;
+    }
+    on_step("GPU detected — downloading standalone llama-server runtime (no Homebrew needed)...");
+    if let Err(e) = Qwen3VlEmbedder::ensure_llama_server(models_dir) {
+        on_step(&format!("Could not download llama-server ({e:#}); falling back to CPU embedder..."));
+    }
+}
+
 pub fn bootstrap_resources(
     cfg_path: &Path,
     data_dir: &Path,
@@ -209,9 +222,11 @@ pub fn bootstrap_resources(
     if !skip_downloads {
         if r0.has_uv && !r0.clone_runtime_synced { on_step("Syncing local Clone Python environment via uv..."); sync_clone_venv(&cdir, on_step)?; }
         if !r0.embedding_model_installed {
-            let target = preferred_embedder_for_hardware();
+            let mdir = models_dir(data_dir);
+            ensure_llama_server_for_gpu(&mdir, on_step);
+            let target = preferred_embedder_for_hardware_in(&mdir);
             on_step(&format!("Installing local memory embedder: {}...", target.label()));
-            let _ = install_single_embedder(&models_dir(data_dir), target, settings.embed_dim)?;
+            let _ = install_single_embedder(&mdir, target, settings.embed_dim)?;
         }
         if settings.rustxng_enabled && !r0.rustxng_installed { let _ = install_rustxng(data_dir, settings.web_search_port, on_step)?; }
     }
@@ -322,7 +337,12 @@ pub fn uninstall_dirs(cfg_dir: &Path, data_dir: &Path, include_legacy: bool, del
         if d.is_dir() && fs::read_dir(d)?.next().is_none() { rm(d, out)?; }
         Ok(())
     };
-    if delete_models { rm(&models_dir(data_dir), &mut removed)?; rm_if_empty(&resources_dir(data_dir), &mut removed)?; }
+    if delete_models {
+        rm(&models_dir(data_dir), &mut removed)?;
+        rm(&resources_dir(data_dir).join("llama"), &mut removed)?;
+        rm(&resources_dir(data_dir).join("ort"), &mut removed)?;
+        rm_if_empty(&resources_dir(data_dir), &mut removed)?;
+    }
     if delete_data {
         if data_dir.is_dir() {
             for ent in fs::read_dir(data_dir)? {

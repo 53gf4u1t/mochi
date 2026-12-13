@@ -4,7 +4,7 @@ use crate::{
     config::{DeciderKind, ModelRole, UserSettings, save_persona},
     model_picker::ModelPickerAction,
     sandbox::PermissionDecision,
-    setup_wizard::{ProviderSubView, WizardAction, WizardStep},
+    setup_wizard::{ProfileSubView, ProviderSubView, WizardAction, WizardStep},
     tui_dock::MAX_Q_OPTS,
     tui_modals::{handle_wizard_key_mod, palette_entries},
     tui_sessions::handle_sessions_key,
@@ -133,7 +133,6 @@ impl AppState {
                 None
             }
             ModelPickerAction::Assigned { role, label, .. } => {
-                self.quick_picker.active_profile = None;
                 let mut next = UserSettings::load_from(&self.config_path).unwrap_or_else(|_| self.settings.clone());
                 self.quick_picker.apply_to_settings(&mut next);
                 if let Err(e) = next.save_to(&self.config_path) {
@@ -141,6 +140,7 @@ impl AppState {
                     return None;
                 }
                 self.settings = next.clone();
+                self.quick_picker.sync_from_settings(&next);
                 self.wizard.picker.sync_from_settings(&next);
                 let msg = format!("{} -> {label}", role.label());
                 self.status_whisper = msg.clone();
@@ -161,13 +161,10 @@ impl AppState {
                     return None;
                 }
                 self.settings = next.clone();
+                self.quick_picker.sync_from_settings(&next);
                 self.wizard.picker.sync_from_settings(&next);
                 let lbl = if k == DeciderKind::Decision { "Decision API" } else { "LLM" };
                 self.push_toast(ToastItem::info(format!("Decider: {lbl}")));
-                Some(UiCommand::ProviderSwitched)
-            }
-            ModelPickerAction::AppliedProfile(name) => {
-                self.apply_profile_named(&name);
                 Some(UiCommand::ProviderSwitched)
             }
         }
@@ -676,13 +673,14 @@ impl AppState {
             }
             KeyCode::Char('p') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_sub(1),
             KeyCode::Char('n') if self.view == ActiveView::Settings && self.settings_section == 7 => self.ext_cursor = self.ext_cursor.saturating_add(1),
+            KeyCode::Char('m') if self.view == ActiveView::Settings && self.settings_section == 1 => return self.open_quick_picker(None, None),
             KeyCode::Char('d') if self.view == ActiveView::Settings && self.settings_section == 1 => self.toggle_decider_kind(),
             KeyCode::Char('t') if self.view == ActiveView::Settings && self.settings_section == 1 => self.cycle_turn_budget(),
             KeyCode::Char(' ') if self.view == ActiveView::Settings && self.settings_section == 1 => self.toggle_decider_kind(),
             KeyCode::Char(' ') if self.view == ActiveView::Settings && self.settings_section == 2 => self.cycle_clone_preset(),
             KeyCode::Enter | KeyCode::Char(' ') if self.view == ActiveView::Settings => match self.settings_section {
                 0 => { self.wizard.step = WizardStep::ProviderKey; self.wizard.provider_view = ProviderSubView::List; self.wizard.active = true; }
-                1 => return self.open_quick_picker(None, None),
+                1 => { self.wizard.step = WizardStep::Profiles; self.wizard.profile_view = ProfileSubView::List; self.wizard.active = true; }
                 2 => { self.wizard.step = WizardStep::CloneTune; self.wizard.active = true; }
                 4 => self.editing_persona = true,
                 6 => { self.wizard.step = WizardStep::Search; self.wizard.search_view = ProviderSubView::List; self.wizard.active = true; }

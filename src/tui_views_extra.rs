@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 const SETTINGS_SECTIONS: [&str; 8] = [
-    "1. Providers", "2. Models & Decider", "3. Clone Fine-Tune", "4. Theme & Colors",
+    "1. Providers", "2. Profiles & Models", "3. Clone Fine-Tune", "4. Theme & Colors",
     "5. PERSONA.md", "6. Cold Archives", "7. Web Search", "8. Extensions",
 ];
 
@@ -210,19 +210,19 @@ impl SettingsView {
                 let ft = |n: usize| if n == 0 { "Unlimited".into() } else { n.to_string() };
                 let turns = if s.settings.max_specifier_turns == s.settings.max_executor_turns { ft(s.settings.max_executor_turns) }
                     else { format!("Spec {} · Exec {}", ft(s.settings.max_specifier_turns), ft(s.settings.max_executor_turns)) };
-                let prof = s.settings.active_profile.as_deref().unwrap_or("Custom");
+                let prof = s.settings.active_profile_name();
                 let profiles_n = s.settings.available_profiles().len();
                 self.detail_text.set_text(vec![
-                    "Models, Profiles & Turn Budget\n".fg(t.text).bold(),
-                    "Each role picks its own (provider, model). Switch fast with Profiles.\n\n".fg(t.subtext0),
-                    "  Profile       ".fg(t.overlay0), format!("{prof}  ({profiles_n} available · press p to switch)\n").fg(t.accent).bold(),
+                    "Profiles, Models & Turn Budget\n".fg(t.text).bold(),
+                    "Profiles group role models across any connected provider. Switch anytime.\n\n".fg(t.subtext0),
+                    "  Profile       ".fg(t.overlay0), format!("{prof}  ({profiles_n} total · Enter to manage · p to switch)\n").fg(t.accent).bold(),
                     "  Companion     ".fg(t.overlay0), format!("{}\n", s.wizard.display_name_for_model(&s.settings.companion_model)).fg(t.text),
                     "  Specifier     ".fg(t.overlay0), format!("{}\n", s.wizard.display_name_for_model(&s.settings.specifier_model)).fg(t.text),
                     "  Executor      ".fg(t.overlay0), format!("{}\n", s.wizard.display_name_for_model(&s.settings.executor_model)).fg(t.text),
                     "  Decider       ".fg(t.overlay0), format!("{} ({:?})\n", s.wizard.display_name_for_model(&s.settings.decider_model), s.settings.decider_kind).fg(t.blue),
                     "  Research      ".fg(t.overlay0), format!("{}\n", s.wizard.display_name_for_model(&s.settings.research_model)).fg(t.text),
                     "  Turn Budget   ".fg(t.overlay0), format!("{turns}\n\n").fg(t.text),
-                    "  Press Enter to open Model Picker · p to switch Profile · d decider mode · t turn budget".fg(t.accent),
+                    "  Enter manage profiles · m edit active models · p switch · d decider · t turns".fg(t.accent),
                 ]);
             }
             2 => {

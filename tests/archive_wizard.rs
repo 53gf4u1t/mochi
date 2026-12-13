@@ -140,11 +140,44 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     }
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
     assert_eq!(w.provider_view, mochi::setup_wizard::ProviderSubView::List);
-    // Right arrow advances cleanly from Providers to Models (no redundant fake navigation row!)
+    // Right arrow advances cleanly from Providers to Profiles (no redundant fake navigation row!)
     handle_wizard_key(&mut w, &mut log, KeyCode::Right);
-    assert_eq!(w.step, WizardStep::Models);
+    assert_eq!(w.step, WizardStep::Profiles);
+    assert_eq!(w.profile_view, mochi::setup_wizard::ProfileSubView::List);
+    // Default profile is seeded automatically (providers are distinct from profiles!)
+    assert_eq!(w.picker.profiles.len(), 1);
+    assert_eq!(w.picker.profiles[0].0, "default");
 
-    // Step 2: Live catalog + direct-typing model filter + inline Decider toggle row (zero cryptic hotkeys)
+    // Step 2a: Create a second profile ("fast-free"), rename it to "coding", edit its models without mutating "default"
+    handle_wizard_key(&mut w, &mut log, KeyCode::Down); // "+ Create new profile"
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    assert_eq!(w.profile_view, mochi::setup_wizard::ProfileSubView::Create);
+    for c in "fast-free".chars() { handle_wizard_key(&mut w, &mut log, KeyCode::Char(c)); }
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    assert_eq!(w.profile_view, mochi::setup_wizard::ProfileSubView::Configure);
+    assert_eq!(w.editing_profile, "fast-free");
+    assert_eq!(w.picker.profiles.len(), 2);
+
+    // Rename "fast-free" -> "coding" (actions for inactive profile: [SetActive, EditModels, Rename, Delete])
+    handle_wizard_key(&mut w, &mut log, KeyCode::Down); // EditModels
+    handle_wizard_key(&mut w, &mut log, KeyCode::Down); // Rename
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    assert_eq!(w.profile_view, mochi::setup_wizard::ProfileSubView::Rename);
+    for _ in 0.."fast-free".len() { handle_wizard_key(&mut w, &mut log, KeyCode::Backspace); }
+    for c in "coding".chars() { handle_wizard_key(&mut w, &mut log, KeyCode::Char(c)); }
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    assert_eq!(w.editing_profile, "coding");
+    assert_eq!(w.profile_view, mochi::setup_wizard::ProfileSubView::Configure);
+
+    // Set "coding" as active profile (index 0: SetActive)
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    assert_eq!(w.active_profile_name(), "coding");
+
+    // Now open "Change models" (index 0 for active profile!)
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
+    assert_eq!(w.profile_view, mochi::setup_wizard::ProfileSubView::EditModels);
+
+    // Step 2b: Live catalog + direct-typing model filter + inline Decider toggle row
     w.apply_live_catalog(vec![
         ModelOption { id: "perplexity/pplx-decider-v1.3:free".into(), name: "PPLX Decider v1.3".into(), provider: "openrouter".into(), context_label: "S1".into(), free: true },
         ModelOption { id: "anthropic/claude-sonnet-4".into(), name: "Claude Sonnet 4".into(), provider: "openrouter".into(), context_label: "200K".into(), free: false },
@@ -166,12 +199,18 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     assert_eq!(w.picker.role.index(), 3);
     handle_wizard_key(&mut w, &mut log, KeyCode::BackTab);
     assert_eq!(w.picker.role.index(), 2);
-    assert_eq!(w.step, WizardStep::Models);
+    assert_eq!(w.step, WizardStep::Profiles);
     handle_wizard_key(&mut w, &mut log, KeyCode::Tab);
     assert_eq!(w.picker.role.index(), 3);
     assert_eq!(w.picker.decider_row_offset(), 1);
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
     assert_eq!(w.picker.decider_kind, DeciderKind::Llm);
+
+    // Esc leaves EditModels -> Configure, Esc again -> List, Right -> Search
+    handle_wizard_key(&mut w, &mut log, KeyCode::Escape);
+    assert_eq!(w.profile_view, mochi::setup_wizard::ProfileSubView::Configure);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Escape);
+    assert_eq!(w.profile_view, mochi::setup_wizard::ProfileSubView::List);
     handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::Search);
 

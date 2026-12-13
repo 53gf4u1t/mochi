@@ -39,13 +39,17 @@ use std::{
 
 #[derive(Subcommand)]
 pub enum ProfileCommands {
-    /// List available built-in and saved Model Profiles
+    /// List all saved Model Profiles
     List,
     /// Switch all 5 role models at once to a Profile
     Use { name: String },
-    /// Save the current 5 role models + decider kind as a named Profile
+    /// Create a new named Profile seeded from the current role models
+    Create { name: String },
+    /// Save (create or update) the current 5 role models + decider kind as a named Profile
     Save { name: String },
-    /// Delete a user-saved Profile
+    /// Rename an existing Profile
+    Rename { old: String, new: String },
+    /// Delete a saved Profile (cannot delete the last remaining profile)
     Delete { name: String },
 }
 
@@ -182,8 +186,9 @@ pub fn run_profile_cmd(
     match action.unwrap_or(ProfileCommands::List) {
         ProfileCommands::List => {
             f.heading("Model Profiles");
+            next.ensure_default_profile();
             let fb = next.active_provider();
-            let active = next.active_profile.as_deref().unwrap_or("");
+            let active = next.active_profile_name();
             for (name, prof) in next.available_profiles() {
                 let is_cur = active.eq_ignore_ascii_case(&name);
                 let dot = if is_cur {
@@ -232,23 +237,25 @@ pub fn run_profile_cmd(
                 format_role_model_badge(&next.executor_model, fb),
             );
         }
-        ProfileCommands::Save { name } => {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
-                anyhow::bail!("profile name cannot be empty");
-            }
-            next.save_current_as_profile(trimmed)?;
+        ProfileCommands::Create { name } => {
+            let created = next.create_profile(&name, None)?;
             next.save_to(cfg_path)?;
-            f.ok(format!("Saved current role models as profile '{trimmed}'"));
+            f.ok(format!("Created profile '{created}'"));
+        }
+        ProfileCommands::Save { name } => {
+            let saved = next.save_current_as_profile(&name)?;
+            next.save_to(cfg_path)?;
+            f.ok(format!("Saved current role models as profile '{saved}'"));
+        }
+        ProfileCommands::Rename { old, new } => {
+            let renamed = next.rename_profile(&old, &new)?;
+            next.save_to(cfg_path)?;
+            f.ok(format!("Renamed profile '{old}' → '{renamed}'"));
         }
         ProfileCommands::Delete { name } => {
-            if !next.delete_profile(&name) {
-                anyhow::bail!(
-                    "saved profile '{name}' not found (built-in provider presets cannot be deleted)"
-                );
-            }
+            let removed = next.delete_profile(&name)?;
             next.save_to(cfg_path)?;
-            f.ok(format!("Deleted saved profile '{name}'"));
+            f.ok(format!("Deleted profile '{removed}'"));
         }
     }
     Ok(())
@@ -278,10 +285,7 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
                 );
             }
             println!();
-            f.kv(
-                "Profile",
-                next.active_profile.as_deref().unwrap_or("Custom"),
-            );
+            f.kv("Profile", next.active_profile_name());
             f.kv(
                 "Store",
                 format!(
@@ -326,7 +330,7 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
                 let was_empty = !next.has_any_credential();
                 next.set_oauth_for("opencode", &tokens);
                 if was_empty {
-                    let _ = next.apply_profile("opencode");
+                    next.apply_provider_defaults("opencode");
                 }
                 next.save_to(cfg_path)?;
                 match &tokens.email {
@@ -354,7 +358,7 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
                 let was_empty = !next.has_any_credential();
                 next.set_api_key_for(&target, key);
                 if was_empty {
-                    let _ = next.apply_profile(&target);
+                    next.apply_provider_defaults(&target);
                 }
                 next.save_to(cfg_path)?;
                 f.ok(format!(
@@ -559,8 +563,8 @@ pub fn run_config_cmd(
                     customized_role = true;
                 }
             }
-            if customized_role && profile.is_none() {
-                next.active_profile = None;
+            if customized_role {
+                next.sync_active_profile_from_current();
             }
             if let Some(m) = clone_model {
                 next.clone_model = m;
@@ -627,10 +631,7 @@ pub fn run_config_cmd(
             let fb = next.active_provider();
             f.ok(format!("Updated {}", cfg_path.display()));
             f.kv("Providers", format_provider_chain(&next));
-            f.kv(
-                "Profile",
-                next.active_profile.as_deref().unwrap_or("Custom"),
-            );
+            f.kv("Profile", next.active_profile_name());
             f.kv(
                 "Models",
                 format!(
@@ -708,10 +709,7 @@ pub fn run_config_cmd(
             f.heading("Mochi Configuration");
             f.kv("Setup", setup_str);
             f.kv("Providers", format_provider_chain(settings));
-            f.kv(
-                "Profile",
-                settings.active_profile.as_deref().unwrap_or("Custom"),
-            );
+            f.kv("Profile", settings.active_profile_name());
             f.kv(
                 "Web Search",
                 format!(
@@ -1557,7 +1555,7 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
         };
         f.heading(&format!(
             "Provider Smoke Test · {}",
-            cur_settings.active_profile.as_deref().unwrap_or("Custom")
+            cur_settings.active_profile_name()
         ));
         let mut failed: Option<(ModelRole, anyhow::Error)> = None;
         for (role, model) in [

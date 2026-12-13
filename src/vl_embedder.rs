@@ -1,5 +1,6 @@
+use crate::config::UserSettings;
 use crate::embedder::{Embedder, format_vl_query_instruction, l2_normalize};
-use crate::fs_util::{download_to_file_sync, shared_blocking_http};
+use crate::fs_util::{download_to_file_sync, extract_tgz_safely, shared_blocking_http};
 use anyhow::{Context, Result, anyhow};
 use hashlink::LruCache;
 use parking_lot::Mutex;
@@ -9,10 +10,13 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use tempfile::Builder as TempBuilder;
+use walkdir::WalkDir;
 
 pub const QWEN3_VL_GGUF_REPO: &str = "Rizwan313/Qwen3-VL-Embedding-2B-GGUF";
 pub const QWEN3_VL_GGUF_FILE: &str = "qwen3-vl-embedding-2b-Q4_K_M.gguf";
 pub const QWEN3_VL_MMPROJ_FILE: &str = "mmproj-Q8_0.gguf";
+pub const LLAMA_CPP_RELEASE_TAG: &str = "b13171";
 const VL_CACHE_CAP: usize = 256;
 
 /// Native multimodal text+image embedder powered by `Qwen3-VL-Embedding-2B` (`Q4_K_M` + `mmproj-Q8_0`)
@@ -25,8 +29,81 @@ pub struct Qwen3VlEmbedder {
 }
 
 impl Qwen3VlEmbedder {
-    /// Returns true if `llama-server` is installed on PATH.
-    pub fn binary_available() -> bool { which::which("llama-server").is_ok() }
+    /// Locates `llama-server` in Mochi's self-contained `<resources>/llama/` directory, on `PATH`,
+    /// or in standard Homebrew locations (zero Homebrew requirement).
+    pub fn find_binary_in(models_dir: Option<&Path>) -> Option<PathBuf> {
+        let mut search_dirs = Vec::new();
+        if let Some(m) = models_dir {
+            search_dirs.push(m.parent().unwrap_or(m).join("llama"));
+        }
+        search_dirs.push(crate::setup::resources_dir(&UserSettings::data_dir()).join("llama"));
+        for dir in search_dirs {
+            if let Some(p) = find_llama_server_in_dir(&dir) {
+                return Some(p);
+            }
+        }
+        if let Ok(p) = which::which("llama-server") {
+            return Some(p);
+        }
+        #[cfg(target_os = "macos")]
+        for cand in ["/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server"] {
+            let p = PathBuf::from(cand);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    pub fn find_binary() -> Option<PathBuf> { Self::find_binary_in(None) }
+
+    /// Returns true if `llama-server` is installed (managed in `<resources>/llama/` or on PATH).
+    pub fn binary_available() -> bool { Self::find_binary().is_some() }
+
+    /// Downloads the official prebuilt `llama-server` release from `ggml-org/llama.cpp` directly
+    /// into `<resources>/llama/` (zero Homebrew or external package manager required).
+    pub fn ensure_llama_server(models_dir: &Path) -> Result<PathBuf> {
+        if let Some(existing) = Self::find_binary_in(Some(models_dir)) {
+            return Ok(existing);
+        }
+        let asset = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => format!("llama-{LLAMA_CPP_RELEASE_TAG}-bin-macos-arm64.tar.gz"),
+            ("linux", "x86_64") => format!("llama-{LLAMA_CPP_RELEASE_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"),
+            ("linux", "aarch64") => format!("llama-{LLAMA_CPP_RELEASE_TAG}-bin-ubuntu-cuda-13.5-arm64.tar.gz"),
+            (os, arch) => anyhow::bail!("no prebuilt GPU llama-server release for {os}/{arch}"),
+        };
+        let resources_dir = models_dir.parent().unwrap_or(models_dir);
+        fs::create_dir_all(resources_dir)?;
+        let llama_dir = resources_dir.join("llama");
+        let staging = TempBuilder::new().prefix(".llama-staging-").tempdir_in(resources_dir)?;
+        let tgz = staging.path().join(&asset);
+        let url = format!("https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_RELEASE_TAG}/{asset}");
+        download_to_file_sync(&url, &tgz, None).with_context(|| format!("download {asset}"))?;
+        let extract_dir = staging.path().join("out");
+        fs::create_dir_all(&extract_dir)?;
+        extract_tgz_safely(&tgz, &extract_dir, 1024 * 1024 * 1024, keep_llama_runtime_entry)
+            .with_context(|| format!("extract {asset}"))?;
+        let staged_bin = find_llama_server_in_dir(&extract_dir)
+            .ok_or_else(|| anyhow!("{asset} did not contain llama-server"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755));
+        }
+        let backup = resources_dir.join(format!(".llama-backup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&backup);
+        let had_prev = llama_dir.exists();
+        if had_prev {
+            fs::rename(&llama_dir, &backup).context("stage previous llama runtime")?;
+        }
+        if let Err(e) = fs::rename(&extract_dir, &llama_dir) {
+            if had_prev { let _ = fs::rename(&backup, &llama_dir); }
+            return Err(e).context("commit llama-server runtime");
+        }
+        if had_prev { let _ = fs::remove_dir_all(&backup); }
+        find_llama_server_in_dir(&llama_dir)
+            .ok_or_else(|| anyhow!("committed llama runtime missing llama-server"))
+    }
 
     /// Builds the RAM-optimized `llama-server` argument vector for `Qwen3-VL-Embedding-2B`.
     /// Keeps total active footprint ~1.5 GB (~1.03 GB Q4_K_M + ~421 MB mmproj-Q8_0 + ~24 MB Q8 KV cache).
@@ -48,20 +125,26 @@ impl Qwen3VlEmbedder {
 
     /// Downloads `Q4_K_M` + `mmproj-Q8_0` GGUFs into `cache_dir` (if missing) and starts the local server.
     pub fn try_new(cache_dir: impl AsRef<Path>, output_dim: usize) -> Result<Self> {
-        if !Self::binary_available() {
-            anyhow::bail!("`llama-server` not found on PATH for Qwen3-VL-Embedding-2B");
-        }
+        let bin = Self::find_binary_in(Some(cache_dir.as_ref()))
+            .ok_or_else(|| anyhow!("`llama-server` not found for Qwen3-VL-Embedding-2B"))?;
         let (model_path, mmproj_path) = ensure_vl_gguf_files(cache_dir.as_ref())?;
         let listener = TcpListener::bind("127.0.0.1:0").context("pick free localhost port")?;
         let port = listener.local_addr()?.port();
         drop(listener);
 
         let args = Self::build_server_args(&model_path, &mmproj_path, port);
-        let child = Command::new("llama-server")
-            .args(&args)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(target_os = "linux")]
+        if let Some(lib_dir) = bin.parent() {
+            let cur = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            let next = if cur.is_empty() { lib_dir.display().to_string() } else { format!("{}:{cur}", lib_dir.display()) };
+            cmd.env("LD_LIBRARY_PATH", next);
+        }
+        let child = cmd
             .spawn()
-            .context("spawn llama-server for Qwen3-VL-Embedding-2B")?;
+            .with_context(|| format!("spawn {} for Qwen3-VL-Embedding-2B", bin.display()))?;
 
         let host_port = format!("127.0.0.1:{port}");
         let me = Self {
@@ -157,6 +240,26 @@ impl Embedder for Qwen3VlEmbedder {
     }
 }
 
+fn keep_llama_runtime_entry(rel: &Path) -> bool {
+    let Some(name) = rel.file_name().and_then(|s| s.to_str()) else { return false; };
+    name == "llama-server"
+        || name.ends_with(".dylib")
+        || name.ends_with(".metallib")
+        || name.ends_with(".so")
+        || name.contains(".so.")
+}
+
+fn find_llama_server_in_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() { return None; }
+    WalkDir::new(dir)
+        .max_depth(3)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+        .find(|e| e.file_type().is_file() && e.file_name().to_str() == Some("llama-server"))
+        .map(|e| e.into_path())
+}
+
 pub fn ensure_vl_gguf_files(cache_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     fs::create_dir_all(cache_dir)?;
     let model = download_hf_file(cache_dir, QWEN3_VL_GGUF_REPO, QWEN3_VL_GGUF_FILE)?;
@@ -193,4 +296,31 @@ pub fn parse_embedding_response(val: &Value) -> Result<Vec<f32>> {
     let out: Vec<f32> = inner.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
     if out.is_empty() { anyhow::bail!("empty embedding vector returned by llama-server"); }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_filter_keeps_server_and_shared_libs_only() {
+        assert!(keep_llama_runtime_entry(Path::new("llama-b13171/llama-server")));
+        assert!(keep_llama_runtime_entry(Path::new("llama-b13171/libggml-metal.0.dylib")));
+        assert!(keep_llama_runtime_entry(Path::new("llama-b13171/libllama.so.0")));
+        assert!(keep_llama_runtime_entry(Path::new("llama-b13171/ggml-metal.metallib")));
+        assert!(!keep_llama_runtime_entry(Path::new("llama-b13171/llama-cli")));
+        assert!(!keep_llama_runtime_entry(Path::new("llama-b13171/llama-bench")));
+    }
+
+    #[test]
+    #[ignore = "downloads official llama.cpp release (~16 MB) into a temp dir and executes --version"]
+    fn live_ensure_llama_server_downloads_and_executes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mdir = dir.path().join("resources/models");
+        let bin = Qwen3VlEmbedder::ensure_llama_server(&mdir)?;
+        assert!(bin.is_file());
+        let out = Command::new(&bin).arg("--version").output()?;
+        assert!(out.status.success(), "llama-server --version failed: {}", String::from_utf8_lossy(&out.stderr));
+        Ok(())
+    }
 }

@@ -15,14 +15,16 @@ use std::rc::Rc;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
+pub const MAX_WIZARD_CARDS: usize = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WizardStep { ProviderKey = 0, Models = 1, Search = 2, CloneTune = 3, Install = 4, Summary = 5 }
+pub enum WizardStep { ProviderKey = 0, Profiles = 1, Search = 2, CloneTune = 3, Install = 4, Summary = 5 }
 
 impl WizardStep {
-    pub const ALL: [WizardStep; 6] = [Self::ProviderKey, Self::Models, Self::Search, Self::CloneTune, Self::Install, Self::Summary];
+    pub const ALL: [WizardStep; 6] = [Self::ProviderKey, Self::Profiles, Self::Search, Self::CloneTune, Self::Install, Self::Summary];
     pub fn index(self) -> usize { self as usize }
     pub fn title(self) -> &'static str {
-        match self { Self::ProviderKey => "Providers", Self::Models => "Models", Self::Search => "Search", Self::CloneTune => "Clone", Self::Install => "Runtime", Self::Summary => "Ready" }
+        match self { Self::ProviderKey => "Providers", Self::Profiles => "Profiles", Self::Search => "Search", Self::CloneTune => "Clone", Self::Install => "Runtime", Self::Summary => "Ready" }
     }
     pub fn next(self) -> Self { Self::ALL[(self.index() + 1).min(Self::ALL.len() - 1)] }
     pub fn prev(self) -> Self { Self::ALL[self.index().saturating_sub(1)] }
@@ -30,6 +32,12 @@ impl WizardStep {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderSubView { List, Configure, EditKey }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileSubView { List, Configure, EditModels, Create, Rename }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileAction { SetActive, EditModels, Rename, Delete }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderAction { OAuthLogin, EditKey, ToggleEnabled, SignOut }
@@ -42,13 +50,15 @@ pub struct SetupWizardState {
     pub active: bool, pub step: WizardStep, pub editing_provider: String,
     pub opencode_key_mask: String, pub opencode_is_oauth: bool, pub openrouter_key_mask: String,
     pub provider_view: ProviderSubView, pub provider_cursor: usize, pub action_cursor: usize, pub clone_cursor: usize,
+    pub profile_view: ProfileSubView, pub profile_cursor: usize, pub profile_action_cursor: usize,
+    pub editing_profile: String, pub profile_name_input: String,
     pub search_view: ProviderSubView, pub search_cursor: usize, pub search_action_cursor: usize,
     pub tinyfish_enabled: bool, pub tinyfish_key_mask: String,
     pub exa_enabled: bool, pub exa_key_mask: String,
     pub rustxng_enabled: bool,
     pub api_key_input: String, pub oauth_prompt: Option<String>, pub pending_toasts: Vec<ToastItem>,
     pub config_path: PathBuf, pub data_dir: PathBuf,
-    /// Shared Model & Profile Picker (single source of truth across Wizard, Settings, and Error Recovery).
+    /// Shared Model Picker (single source of truth across Wizard, Settings, and Error Recovery).
     pub picker: ModelPickerState,
     pub clone_model: String, pub clone_url: String, pub clone_preset: CloneTunePreset,
     pub readiness: SetupReadiness, pub bootstrapping: bool, pub bootstrap_log: Vec<String>, pub spinner_tick: usize,
@@ -71,11 +81,15 @@ impl SetupWizardState {
         let opencode_is_oauth = s.credential_for("opencode").is_some_and(|c| c.is_oauth());
         let clone_cursor = [CloneTunePreset::Feather, CloneTunePreset::Balanced, CloneTunePreset::Fast, CloneTunePreset::Custom]
             .iter().position(|p| *p == s.clone_tune.preset).unwrap_or(0);
-        let picker = ModelPickerState::from_settings(s, None);
+        let mut picker = ModelPickerState::from_settings(s, None);
+        let active_prof = s.active_profile_name();
+        picker.active_profile = Some(active_prof.clone());
         Self {
             active, step: WizardStep::ProviderKey, editing_provider: "opencode".into(),
             opencode_key_mask: mask_for("opencode"), opencode_is_oauth, openrouter_key_mask: mask_for("openrouter"),
             provider_view: ProviderSubView::List, provider_cursor: 0, action_cursor: 0, clone_cursor,
+            profile_view: ProfileSubView::List, profile_cursor: 0, profile_action_cursor: 0,
+            editing_profile: active_prof, profile_name_input: String::new(),
             search_view: ProviderSubView::List, search_cursor: 0, search_action_cursor: 0,
             tinyfish_enabled: s.tinyfish_enabled,
             tinyfish_key_mask: s.resolve_tinyfish_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into()),
@@ -104,6 +118,18 @@ impl SetupWizardState {
         (self.step == WizardStep::ProviderKey && self.provider_view == ProviderSubView::EditKey)
             || (self.step == WizardStep::Search && self.search_view == ProviderSubView::EditKey)
     }
+    pub fn is_editing_profile_name(&self) -> bool {
+        self.step == WizardStep::Profiles && matches!(self.profile_view, ProfileSubView::Create | ProfileSubView::Rename)
+    }
+    pub fn is_editing_text(&self) -> bool {
+        self.is_editing_key() || self.is_editing_profile_name()
+    }
+    pub fn active_text_input(&self) -> &str {
+        if self.is_editing_profile_name() { &self.profile_name_input } else { &self.api_key_input }
+    }
+    pub fn set_active_text_input(&mut self, v: String) {
+        if self.is_editing_profile_name() { self.profile_name_input = v; } else { self.api_key_input = v; }
+    }
     pub fn search_engine_label(&self) -> &'static str { match self.search_cursor { 0 => "TinyFish", 1 => "Exa", _ => "RustXNG" } }
     pub fn search_has_key(&self, idx: usize) -> bool { match idx { 0 => self.tinyfish_key_mask != "Not set", 1 => self.exa_key_mask != "Not set", _ => true } }
     pub fn search_actions(&self) -> Vec<ProviderAction> {
@@ -118,7 +144,49 @@ impl SetupWizardState {
         if self.rustxng_enabled { parts.push("RustXNG"); }
         if parts.is_empty() { "None configured".into() } else { parts.join(" · ") }
     }
-    pub fn is_filtering_models(&self) -> bool { self.step == WizardStep::Models }
+    pub fn is_filtering_models(&self) -> bool { self.step == WizardStep::Profiles && self.profile_view == ProfileSubView::EditModels }
+    pub fn active_profile_name(&self) -> String {
+        self.picker.active_profile.clone()
+            .or_else(|| self.picker.profiles.first().map(|(n, _)| n.clone()))
+            .unwrap_or_else(|| "default".into())
+    }
+    pub fn profile_list_len(&self) -> usize { self.picker.profiles.len() + 1 }
+    pub fn profile_list_window(&self) -> usize {
+        let total = self.profile_list_len();
+        if total <= MAX_WIZARD_CARDS { return 0; }
+        let cursor = self.profile_cursor.min(total - 1);
+        cursor.saturating_sub(MAX_WIZARD_CARDS - 1).min(total - MAX_WIZARD_CARDS)
+    }
+    pub fn editing_profile_is_active(&self) -> bool {
+        self.active_profile_name().eq_ignore_ascii_case(&self.editing_profile)
+    }
+    pub fn editing_profile_data(&self) -> Option<&crate::config::ModelProfile> {
+        self.picker.profiles.iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&self.editing_profile))
+            .map(|(_, p)| p)
+    }
+    pub fn profile_actions(&self) -> Vec<ProfileAction> {
+        let mut out = Vec::new();
+        if !self.editing_profile_is_active() { out.push(ProfileAction::SetActive); }
+        out.push(ProfileAction::EditModels);
+        out.push(ProfileAction::Rename);
+        if self.picker.profiles.len() > 1 { out.push(ProfileAction::Delete); }
+        out
+    }
+    pub fn open_profile_config(&mut self, name: &str) {
+        self.editing_profile = name.to_string();
+        if let Some((_, prof)) = self.picker.profiles.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).cloned() {
+            self.picker.load_profile(&prof);
+        }
+        self.profile_view = ProfileSubView::Configure;
+        self.profile_action_cursor = 0;
+    }
+    pub fn reset_picker_to_active_profile(&mut self) {
+        let active = self.active_profile_name();
+        if let Some((_, prof)) = self.picker.profiles.iter().find(|(n, _)| n.eq_ignore_ascii_case(&active)).cloned() {
+            self.picker.load_profile(&prof);
+        }
+    }
     pub fn provider_at(&self, idx: usize) -> Option<&'static str> { UserSettings::ALL_PROVIDERS.get(idx).copied() }
 
     pub fn provider_actions(&self) -> Vec<ProviderAction> {
@@ -193,7 +261,11 @@ impl SetupWizardState {
     }
 
     fn finish_persist(&mut self, mut s: UserSettings) -> Result<UserSettings> {
-        self.picker.apply_to_settings(&mut s);
+        s.ensure_default_profile();
+        if self.is_filtering_models() {
+            let prof = self.picker.to_profile();
+            let _ = s.update_profile(&self.editing_profile, prof);
+        }
         s.clone_tune.apply_preset(self.clone_preset);
         s.tinyfish_enabled = self.tinyfish_enabled; s.exa_enabled = self.exa_enabled; s.rustxng_enabled = self.rustxng_enabled;
         s.save_to(&self.config_path)?;
@@ -202,9 +274,88 @@ impl SetupWizardState {
         self.openrouter_key_mask = s.credential_for("openrouter").map(|c| c.summary()).unwrap_or_else(|| "Not signed in".into());
         self.tinyfish_key_mask = s.resolve_tinyfish_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into());
         self.exa_key_mask = s.resolve_exa_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into());
+        let editing_other = self.is_filtering_models() && !self.editing_profile_is_active();
         self.picker.sync_from_settings(&s);
+        if editing_other
+            && let Some((_, prof)) = s.resolve_profile(&self.editing_profile)
+        {
+            self.picker.models = [
+                prof.companion_model,
+                prof.specifier_model,
+                prof.executor_model,
+                prof.decider_model,
+                prof.research_model,
+            ];
+            self.picker.decider_kind = prof.decider_kind;
+        }
         self.readiness = check_readiness(&self.config_path, &self.data_dir, &s);
         Ok(s)
+    }
+
+    pub fn activate_editing_profile(&mut self) {
+        let mut s = UserSettings::load_from(&self.config_path).unwrap_or_default();
+        let target = self.editing_profile.clone();
+        match s.apply_profile(&target) {
+            Ok(canon) => match self.finish_persist(s) {
+                Ok(_) => {
+                    self.editing_profile = canon.clone();
+                    self.profile_action_cursor = 0;
+                    self.push_toast(ToastItem::success(format!("Active profile: {canon}")));
+                }
+                Err(e) => self.push_toast(ToastItem::error("Failed to save profile", e.to_string())),
+            },
+            Err(e) => self.push_toast(ToastItem::error("Failed to activate profile", e.to_string())),
+        }
+    }
+
+    pub fn create_profile_from_input(&mut self) {
+        let raw = self.profile_name_input.trim().to_string();
+        let mut s = UserSettings::load_from(&self.config_path).unwrap_or_default();
+        match s.create_profile(&raw, None) {
+            Ok(created) => match self.finish_persist(s) {
+                Ok(_) => {
+                    self.profile_name_input.clear();
+                    self.open_profile_config(&created);
+                    self.push_toast(ToastItem::success(format!("Created profile '{created}'")));
+                }
+                Err(e) => self.push_toast(ToastItem::error("Failed to save profile", e.to_string())),
+            },
+            Err(e) => self.push_toast(ToastItem::error("Invalid profile name", e.to_string())),
+        }
+    }
+
+    pub fn rename_editing_profile_from_input(&mut self) {
+        let raw = self.profile_name_input.trim().to_string();
+        let old = self.editing_profile.clone();
+        let mut s = UserSettings::load_from(&self.config_path).unwrap_or_default();
+        match s.rename_profile(&old, &raw) {
+            Ok(renamed) => match self.finish_persist(s) {
+                Ok(_) => {
+                    self.profile_name_input.clear();
+                    self.open_profile_config(&renamed);
+                    self.push_toast(ToastItem::success(format!("Renamed profile to '{renamed}'")));
+                }
+                Err(e) => self.push_toast(ToastItem::error("Failed to save profile", e.to_string())),
+            },
+            Err(e) => self.push_toast(ToastItem::error("Invalid profile name", e.to_string())),
+        }
+    }
+
+    pub fn delete_editing_profile(&mut self) {
+        let target = self.editing_profile.clone();
+        let mut s = UserSettings::load_from(&self.config_path).unwrap_or_default();
+        match s.delete_profile(&target) {
+            Ok(removed) => match self.finish_persist(s) {
+                Ok(_) => {
+                    self.profile_view = ProfileSubView::List;
+                    self.profile_cursor = self.profile_cursor.min(self.profile_list_len().saturating_sub(1));
+                    self.editing_profile = self.active_profile_name();
+                    self.push_toast(ToastItem::info(format!("Deleted profile '{removed}'")));
+                }
+                Err(e) => self.push_toast(ToastItem::error("Failed to save profile", e.to_string())),
+            },
+            Err(e) => self.push_toast(ToastItem::error("Cannot delete profile", e.to_string())),
+        }
     }
 
     pub fn begin_oauth_login(&mut self) { self.oauth_in_progress = true; self.oauth_cancel = Some(Arc::new(AtomicBool::new(false))); self.oauth_prompt = Some("Opening browser… approve sign-in to continue.".into()); }
@@ -241,25 +392,42 @@ pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String
     handle_wizard_key_mod(w, chat_history, code, Modifiers::NONE)
 }
 
-pub fn handle_wizard_key_mod(w: &mut SetupWizardState, chat_history: &mut Vec<String>, code: KeyCode, mods: Modifiers) -> WizardAction {
+pub fn handle_wizard_key_mod(w: &mut SetupWizardState, chat_history: &mut Vec<String>, code: KeyCode, _mods: Modifiers) -> WizardAction {
     if w.bootstrapping { return if code == KeyCode::Escape { w.active = false; WizardAction::Close } else { WizardAction::None }; }
     if w.oauth_in_progress { if code == KeyCode::Escape { w.cancel_oauth_login(); } return WizardAction::None; }
     if w.is_editing_key() { return handle_key_edit(w, chat_history, code); }
-    if w.step == WizardStep::Models { return handle_models_key(w, code, mods); }
+    if w.is_editing_profile_name() { return handle_profile_name_edit(w, code); }
+    if w.is_filtering_models() { return handle_models_key(w, code); }
 
     if code == KeyCode::Escape {
         if w.step == WizardStep::ProviderKey && w.provider_view == ProviderSubView::Configure { w.provider_view = ProviderSubView::List; return WizardAction::None; }
+        if w.step == WizardStep::Profiles && w.profile_view == ProfileSubView::Configure {
+            w.profile_view = ProfileSubView::List;
+            w.reset_picker_to_active_profile();
+            return WizardAction::None;
+        }
         if w.step == WizardStep::Search && w.search_view == ProviderSubView::Configure { w.search_view = ProviderSubView::List; return WizardAction::None; }
         w.active = false; return WizardAction::Close;
     }
     if code == KeyCode::Left {
         if w.step == WizardStep::ProviderKey && w.provider_view == ProviderSubView::Configure { w.provider_view = ProviderSubView::List; }
+        else if w.step == WizardStep::Profiles && w.profile_view == ProfileSubView::Configure {
+            w.profile_view = ProfileSubView::List;
+            w.reset_picker_to_active_profile();
+        }
         else if w.step == WizardStep::Search && w.search_view == ProviderSubView::Configure { w.search_view = ProviderSubView::List; }
-        else { w.step = w.step.prev(); w.provider_view = ProviderSubView::List; w.search_view = ProviderSubView::List; }
+        else {
+            w.step = w.step.prev();
+            w.provider_view = ProviderSubView::List;
+            w.profile_view = ProfileSubView::List;
+            w.search_view = ProviderSubView::List;
+            w.reset_picker_to_active_profile();
+        }
         return WizardAction::None;
     }
     match w.step {
         WizardStep::ProviderKey => handle_provider_step(w, code),
+        WizardStep::Profiles => handle_profiles_step(w, code),
         WizardStep::Search => handle_search_step(w, code),
         WizardStep::CloneTune => {
             let presets = [CloneTunePreset::Feather, CloneTunePreset::Balanced, CloneTunePreset::Fast, CloneTunePreset::Custom];
@@ -305,7 +473,7 @@ fn handle_provider_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction
         ProviderSubView::List => match code {
             KeyCode::Up => { w.provider_cursor = w.provider_cursor.saturating_sub(1); WizardAction::None }
             KeyCode::Down => { w.provider_cursor = (w.provider_cursor + 1).min(UserSettings::ALL_PROVIDERS.len().saturating_sub(1)); WizardAction::None }
-            KeyCode::Right => { let _ = w.persist_settings(); w.step = WizardStep::Models; WizardAction::FetchCatalog }
+            KeyCode::Right => { let _ = w.persist_settings(); w.step = WizardStep::Profiles; w.profile_view = ProfileSubView::List; WizardAction::FetchCatalog }
             KeyCode::Enter => {
                 if let Some(p) = w.provider_at(w.provider_cursor) { w.open_provider_config(p); }
                 WizardAction::None
@@ -409,15 +577,91 @@ fn handle_key_edit(w: &mut SetupWizardState, chat_history: &mut Vec<String>, cod
     WizardAction::None
 }
 
-fn handle_models_key(w: &mut SetupWizardState, code: KeyCode, mods: Modifiers) -> WizardAction {
-    if code == KeyCode::Char('g') && mods.contains(Modifiers::CTRL) {
-        if let Some(name) = w.picker.cycle_profile() {
-            persist_toast(w, &format!("Applied profile: {name}"));
+fn handle_profiles_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
+    match w.profile_view {
+        ProfileSubView::List => match code {
+            KeyCode::Up => { w.profile_cursor = w.profile_cursor.saturating_sub(1); WizardAction::None }
+            KeyCode::Down => {
+                let max = w.profile_list_len().saturating_sub(1);
+                w.profile_cursor = (w.profile_cursor + 1).min(max);
+                WizardAction::None
+            }
+            KeyCode::Right => {
+                let _ = w.persist_settings();
+                w.step = WizardStep::Search;
+                w.search_view = ProviderSubView::List;
+                WizardAction::None
+            }
+            KeyCode::Enter => {
+                if let Some((name, _)) = w.picker.profiles.get(w.profile_cursor).cloned() {
+                    w.open_profile_config(&name);
+                } else {
+                    w.profile_name_input.clear();
+                    w.profile_view = ProfileSubView::Create;
+                }
+                WizardAction::None
+            }
+            _ => WizardAction::None,
+        },
+        ProfileSubView::Configure => {
+            let actions = w.profile_actions();
+            match code {
+                KeyCode::Up => { w.profile_action_cursor = w.profile_action_cursor.saturating_sub(1); WizardAction::None }
+                KeyCode::Down => {
+                    w.profile_action_cursor = (w.profile_action_cursor + 1).min(actions.len().saturating_sub(1));
+                    WizardAction::None
+                }
+                KeyCode::Enter => match actions.get(w.profile_action_cursor).copied() {
+                    Some(ProfileAction::SetActive) => { w.activate_editing_profile(); WizardAction::None }
+                    Some(ProfileAction::EditModels) => {
+                        let name = w.editing_profile.clone();
+                        w.open_profile_config(&name);
+                        w.picker.role = ModelRole::Companion;
+                        w.profile_view = ProfileSubView::EditModels;
+                        WizardAction::FetchCatalog
+                    }
+                    Some(ProfileAction::Rename) => {
+                        w.profile_name_input = w.editing_profile.clone();
+                        w.profile_view = ProfileSubView::Rename;
+                        WizardAction::None
+                    }
+                    Some(ProfileAction::Delete) => { w.delete_editing_profile(); WizardAction::None }
+                    None => WizardAction::None,
+                },
+                _ => WizardAction::None,
+            }
         }
-        return WizardAction::None;
+        ProfileSubView::EditModels | ProfileSubView::Create | ProfileSubView::Rename => WizardAction::None,
     }
-    match w.picker.handle_key(code, true) {
-        ModelPickerAction::None => WizardAction::None,
+}
+
+fn handle_profile_name_edit(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
+    match code {
+        KeyCode::Escape => {
+            w.profile_name_input.clear();
+            w.profile_view = if w.profile_view == ProfileSubView::Rename {
+                ProfileSubView::Configure
+            } else {
+                ProfileSubView::List
+            };
+        }
+        KeyCode::Backspace => { w.profile_name_input.pop(); }
+        KeyCode::Char(c) => { w.profile_name_input.push(c); }
+        KeyCode::Enter => {
+            if w.profile_view == ProfileSubView::Create {
+                w.create_profile_from_input();
+            } else {
+                w.rename_editing_profile_from_input();
+            }
+        }
+        _ => {}
+    }
+    WizardAction::None
+}
+
+fn handle_models_key(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
+    match w.picker.handle_key(code, false) {
+        ModelPickerAction::None | ModelPickerAction::StepPrev | ModelPickerAction::StepNext => WizardAction::None,
         ModelPickerAction::Assigned { role, label, .. } => {
             persist_toast(w, &format!("{} → {label}", role.label()));
             WizardAction::None
@@ -426,13 +670,10 @@ fn handle_models_key(w: &mut SetupWizardState, code: KeyCode, mods: Modifiers) -
             persist_toast(w, &format!("Decider: {}", if kind == DeciderKind::Decision { "Decision API" } else { "LLM" }));
             WizardAction::None
         }
-        ModelPickerAction::AppliedProfile(name) => {
-            persist_toast(w, &format!("Applied profile: {name}"));
+        ModelPickerAction::Close => {
+            w.profile_view = ProfileSubView::Configure;
             WizardAction::None
         }
-        ModelPickerAction::StepPrev => { w.step = WizardStep::ProviderKey; w.provider_view = ProviderSubView::List; WizardAction::None }
-        ModelPickerAction::StepNext => { let _ = w.persist_settings(); w.step = WizardStep::Search; w.search_view = ProviderSubView::List; WizardAction::None }
-        ModelPickerAction::Close => { w.active = false; WizardAction::Close }
     }
 }
 
@@ -480,7 +721,7 @@ fn dispatch_standalone_action(
             let cur_s = UserSettings::load_from(&cp2).unwrap_or_default();
             std::thread::spawn(move || {
                 let res = bootstrap_resources(&cp2, &dd2, &cur_s, skip_downloads, &mut |m| { let _ = prx.send(WizardEv::Log(m.into())); });
-                let _ = prx.send(WizardEv::Done(res.map_err(|e| e.to_string())));
+                let _ = prx.send(WizardEv::Done(res.map_err(|e| format!("{e:#}"))));
             });
         }
         WizardAction::None => {}
@@ -506,7 +747,7 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
     let (cp, dd, proxy) = (cfg_path.to_path_buf(), data_dir.to_path_buf(), app.proxy());
     dispatch_standalone_action(WizardAction::FetchCatalog, &state.borrow(), &proxy, &cp, &dd, skip_downloads, &launch_requested);
 
-    panel.key_input.on_change({ let st = Rc::clone(&state); move |_cx, v| { st.borrow_mut().api_key_input = v.to_string(); } });
+    panel.key_input.on_change({ let st = Rc::clone(&state); move |_cx, v| { st.borrow_mut().set_active_text_input(v.to_string()); } });
     panel.picker.search_input.on_change({
         let (st, pnl, th) = (Rc::clone(&state), Rc::clone(&panel), theme.clone());
         move |_cx, v| { let mut w = st.borrow_mut(); w.picker.search = v.to_string(); w.picker.cursor = 0; pnl.sync(&w, &th); }
@@ -520,7 +761,8 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
         tab.on_mouse(move |_cx, ev| {
             if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
                 let mut w = st.borrow_mut(); w.step = WizardStep::ALL[idx];
-                w.provider_view = ProviderSubView::List; w.search_view = ProviderSubView::List;
+                w.provider_view = ProviderSubView::List; w.profile_view = ProfileSubView::List; w.search_view = ProviderSubView::List;
+                w.reset_picker_to_active_profile();
                 pnl.sync(&w, &th); pnl.focus_active(&w);
             }
         });
@@ -549,6 +791,8 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
             match w.step {
                 WizardStep::ProviderKey if w.provider_view == ProviderSubView::List => w.provider_cursor = idx,
                 WizardStep::ProviderKey if w.provider_view == ProviderSubView::Configure => w.action_cursor = idx,
+                WizardStep::Profiles if w.profile_view == ProfileSubView::List => w.profile_cursor = w.profile_list_window() + idx,
+                WizardStep::Profiles if w.profile_view == ProfileSubView::Configure => w.profile_action_cursor = idx,
                 WizardStep::Search if w.search_view == ProviderSubView::List => w.search_cursor = idx,
                 WizardStep::Search if w.search_view == ProviderSubView::Configure => w.search_action_cursor = idx,
                 WizardStep::CloneTune => w.clone_cursor = idx,
@@ -594,11 +838,9 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
         let (st, cl, pnl, th, tst, launch_flag) = (Rc::clone(&state), Rc::clone(&chat_log), Rc::clone(&panel), theme.clone(), toasts.clone(), Rc::clone(&launch_requested));
         move |cx, key| {
             if key.matches("ctrl+c") { cx.quit(); return; }
-            let (in_key, in_models, empty_q) = { let w = st.borrow(); (w.is_editing_key(), w.is_filtering_models(), w.picker.search.is_empty()) };
-            if in_key && !matches!(key.code, KeyCode::Escape | KeyCode::Enter) { return; }
-            let is_ctrl_g = key.matches("ctrl+g");
-            if in_models && !is_ctrl_g && !matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down)
-                && !(empty_q && matches!(key.code, KeyCode::Left | KeyCode::Right))
+            let (in_text, in_models) = { let w = st.borrow(); (w.is_editing_text(), w.is_filtering_models()) };
+            if in_text && !matches!(key.code, KeyCode::Escape | KeyCode::Enter) { return; }
+            if in_models && !matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down)
             { return; }
             let mut w = st.borrow_mut();
             let act = handle_wizard_key_mod(&mut w, &mut cl.borrow_mut(), key.code, key.modifiers);

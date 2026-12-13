@@ -124,8 +124,8 @@ impl ModalsLayer {
         let quick_picker_backdrop = overlay(app, t, 138, &qp_card);
 
         // Compact Profile Switcher modal (reused by Settings, /profile, Command Palette, and Error Recovery)
-        let prof_title = Text::new(app, "Model Profiles").fg(t.accent).bold();
-        let profile_sub = Text::new(app, "Switch all 5 role models at once with a saved or provider preset.").fg(t.subtext0).wrap(WrapMode::Word);
+        let prof_title = Text::new(app, "Profiles").fg(t.accent).bold();
+        let profile_sub = Text::new(app, "Switch all 5 role models at once with a saved profile.").fg(t.subtext0).wrap(WrapMode::Word);
         let prof_hdr = View::new(app).gap(0).padding_edge(Edge::Bottom, 1).child(&prof_title).child(&profile_sub);
         let profile_list = Select::new(app).show_description(true).show_scroll_indicator(true)
             .colors(t.subtext1, t.mantle).selected_colors(t.text, t.surface0).height(10);
@@ -189,12 +189,18 @@ impl ModalsLayer {
         self.quick_picker_backdrop.visible(s.quick_picker_open);
         if s.quick_picker_open {
             let p = &s.quick_picker;
+            let active_prof = s.settings.active_profile_name();
             let title = match p.locked_role {
                 Some(r) => format!("Change {} Model", r.label()),
-                None => format!("Models · {}", p.role.label()),
+                None => format!("Profile '{active_prof}' · Models"),
             };
             self.quick_picker_title.set_text(title.fg(t.accent).bold());
-            self.quick_picker_sub.set_text(format!("Current: {}  ·  Type to filter across all connected providers", p.display_name_for_model(p.current_role_model())).fg(t.subtext0));
+            let sub = if p.locked_role.is_some() {
+                "Pick a replacement model across connected providers".to_string()
+            } else {
+                "Type to filter models across connected providers".to_string()
+            };
+            self.quick_picker_sub.set_text(sub.fg(t.subtext0));
             let inner_w = ((tw as usize * 86) / 100).min(96).saturating_sub(8);
             let list_h = (th.saturating_sub(14)).clamp(5, 14) as u32;
             self.quick_picker.sync(p, t, inner_w, list_h);
@@ -209,11 +215,11 @@ impl ModalsLayer {
         self.profile_backdrop.visible(s.profile_modal_open);
         if s.profile_modal_open {
             let profiles = s.settings.available_profiles();
-            let active_lbl = s.settings.active_profile.as_deref().unwrap_or("Custom");
-            self.profile_sub.set_text(format!("Active: {active_lbl}  ·  Pick a preset to switch all 5 role models at once.").fg(t.subtext0));
+            let active_lbl = s.settings.active_profile_name();
+            self.profile_sub.set_text(format!("Active: {active_lbl}  ·  Pick a profile to switch all 5 role models at once.").fg(t.subtext0));
             let fb = s.settings.active_provider();
             let opts: Vec<SelectOption> = profiles.iter().map(|(name, prof)| {
-                let is_cur = s.settings.active_profile.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name));
+                let is_cur = active_lbl.eq_ignore_ascii_case(name);
                 let dot = if is_cur { "●" } else { "○" };
                 let provs = prof.providers_used(fb).into_iter().map(UserSettings::provider_label_for).collect::<Vec<_>>().join(" + ");
                 SelectOption::new(

@@ -54,22 +54,31 @@ fn multi_auth_providers_and_profiles_switch_cleanly_without_auto_fallback() {
     assert!(format_provider_chain(&s).contains("OpenCode"));
     assert!(format_provider_chain(&s).contains("OpenRouter"));
 
+    // Providers are distinct from Profiles: only "default" exists initially, not provider-named presets!
+    assert_eq!(s.available_profiles().len(), 1);
+    assert_eq!(s.available_profiles()[0].0, "default");
+    s.ensure_default_profile();
+
     // Per-role `(provider, model)` routing can mix providers cleanly!
     s.set_model_for_role(ModelRole::Companion, format_model_ref("opencode", OPENCODE_COMPANION_MODEL));
     s.set_model_for_role(ModelRole::Executor, format_model_ref("openrouter", DEFAULT_EXECUTOR_MODEL));
     assert_eq!(parse_model_ref(&s.companion_model, s.active_provider()), ("opencode", OPENCODE_COMPANION_MODEL));
     assert_eq!(parse_model_ref(&s.executor_model, s.active_provider()), ("openrouter", DEFAULT_EXECUTOR_MODEL));
 
-    // Save current hybrid mix as a named Profile, switch to built-in "openrouter", then switch back!
+    // Create/save named Profile, rename it, switch between "default" and user profile, and delete!
     s.save_current_as_profile("hybrid").unwrap();
     assert_eq!(s.active_profile.as_deref(), Some("hybrid"));
-    assert_eq!(s.apply_profile("openrouter").unwrap(), "openrouter");
+    assert_eq!(s.rename_profile("hybrid", "mix").unwrap(), "mix");
+    assert_eq!(s.active_profile.as_deref(), Some("mix"));
+    assert_eq!(s.apply_profile("default").unwrap(), "default");
     assert_eq!(parse_model_ref(&s.companion_model, s.active_provider()).0, "openrouter");
-    assert_eq!(s.apply_profile("hybrid").unwrap(), "hybrid");
+    assert_eq!(s.apply_profile("mix").unwrap(), "mix");
     assert_eq!(parse_model_ref(&s.companion_model, s.active_provider()).0, "opencode");
     assert_eq!(parse_model_ref(&s.executor_model, s.active_provider()).0, "openrouter");
-    assert!(s.delete_profile("hybrid"));
-    assert!(!s.delete_profile("openrouter")); // built-in presets cannot be deleted
+    assert_eq!(s.delete_profile("mix").unwrap(), "mix");
+    assert_eq!(s.active_profile.as_deref(), Some("default"));
+    // Deleting the last remaining profile fails closed cleanly!
+    assert!(s.delete_profile("default").is_err());
 
     // OpenCode 1-method auth exclusivity: setting OAuth clears API key; setting API key clears OAuth!
     let tok = mochi::auth::OauthTokens {
@@ -384,7 +393,8 @@ fn tui_provider_error_card_surfaces_exact_error_and_switches_profile_or_model_or
     let mut s = UserSettings::default();
     s.set_api_key_for("opencode", "oc-key-1111111111".into());
     s.set_api_key_for("openrouter", "sk-or-2222222222".into());
-    s.apply_profile("opencode").unwrap();
+    s.create_profile("backup", Some(mochi::config::ModelProfile::openrouter_default())).unwrap();
+    s.apply_provider_defaults("opencode");
     s.save_to(&cfg_path)?;
 
     let cfg = MochiConfig::for_workspace(dir.path());
@@ -402,14 +412,14 @@ fn tui_provider_error_card_surfaces_exact_error_and_switches_profile_or_model_or
     assert_eq!(app.chat_focus, ChatFocus::ProviderError);
     assert!(app.pending_provider_error.as_ref().unwrap().error.contains("Free usage limit reached"));
 
-    // 2) Pressing 'p' opens Profile Switcher pre-selecting alternate profile ("openrouter"); Enter switches & retries!
+    // 2) Pressing 'p' opens Profile Switcher pre-selecting alternate profile ("backup"); Enter switches & retries!
     assert!(app.handle_key(KeyCode::Char('p'), Modifiers::NONE).is_none());
     assert!(app.profile_modal_open);
     let cmd = app.handle_key(KeyCode::Enter, Modifiers::NONE);
     assert!(matches!(cmd, Some(UiCommand::SendUserMessage { ref text }) if text == "build cronnext"));
     assert!(!app.profile_modal_open);
-    assert_eq!(app.settings.active_profile.as_deref(), Some("openrouter"));
-    assert_eq!(UserSettings::load_from(&cfg_path)?.active_profile.as_deref(), Some("openrouter"));
+    assert_eq!(app.settings.active_profile.as_deref(), Some("backup"));
+    assert_eq!(UserSettings::load_from(&cfg_path)?.active_profile.as_deref(), Some("backup"));
 
     // 3) Pressing 'm' opens the shared ModelPicker locked to the failing role only; Enter assigns & retries!
     app.apply_update(UiUpdate::ProviderError(PendingProviderError {

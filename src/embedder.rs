@@ -1,11 +1,12 @@
 use crate::media::decode_base64;
 use anyhow::{Context, Result, anyhow};
 use fastembed::{EmbeddingModel, ImageEmbedding, ImageEmbeddingModel, ImageInitOptions, TextEmbedding, TextInitOptions};
-use flate2::read::GzDecoder;
 use hashlink::LruCache;
+use ort::environment::Environment as OrtEnvironment;
 use parking_lot::Mutex;
-use std::fs::{self, File};
-use std::path::{Component, Path, PathBuf};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub const DEFAULT_EMBED_DIM: usize = 256;
 const EMBED_CACHE_CAP: usize = 256;
@@ -69,6 +70,7 @@ pub trait Embedder: Send + Sync {
 pub struct NomicVlEmbedder {
     cache_dir: PathBuf,
     dim: usize,
+    ort_env: OrtEnvironment,
     text: Mutex<TextEmbedding>,
     vision: Mutex<Option<ImageEmbedding>>,
     cache: Mutex<LruCache<[u8; 32], Vec<f32>>>,
@@ -78,14 +80,15 @@ impl NomicVlEmbedder {
     pub fn try_new(cache_dir: impl AsRef<Path>, output_dim: usize) -> Result<Self> {
         let cache_dir = cache_dir.as_ref().to_path_buf();
         fs::create_dir_all(&cache_dir)?;
-        ensure_onnxruntime_dylib(&cache_dir)?;
+        let ort_env = ensure_onnxruntime_env(&cache_dir)?;
         let text = TextEmbedding::try_new(
             TextInitOptions::new(EmbeddingModel::NomicEmbedTextV15Q)
+                .with_environment(ort_env.clone())
                 .with_cache_dir(cache_dir.clone())
                 .with_show_download_progress(false),
         ).context("load nomic-embed-text-v1.5 INT8 ONNX")?;
         Ok(Self {
-            cache_dir, dim: output_dim,
+            cache_dir, dim: output_dim, ort_env,
             text: Mutex::new(text),
             vision: Mutex::new(None),
             cache: Mutex::new(LruCache::new(EMBED_CACHE_CAP)),
@@ -97,6 +100,7 @@ impl NomicVlEmbedder {
         if guard.is_none() {
             let v = ImageEmbedding::try_new(
                 ImageInitOptions::new(ImageEmbeddingModel::NomicEmbedVisionV15)
+                    .with_environment(self.ort_env.clone())
                     .with_cache_dir(self.cache_dir.clone())
                     .with_show_download_progress(false),
             ).context("load nomic-embed-vision-v1.5 ONNX")?;
@@ -148,20 +152,33 @@ impl Embedder for NomicVlEmbedder {
 }
 
 const ORT_VERSION: &str = "1.24.4";
+static ORT_ENV: OnceLock<OrtEnvironment> = OnceLock::new();
+
+/// Returns the process-global ONNX Runtime `Environment`, initializing it once from the
+/// resolved/downloaded `libonnxruntime` shared library and keeping a strong handle alive so
+/// `fastembed`'s `with_environment(...)` always reuses the loaded dylib cleanly (zero `set_var`).
+pub fn ensure_onnxruntime_env(models_cache_dir: &Path) -> Result<OrtEnvironment> {
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env.clone());
+    }
+    let lib = ensure_onnxruntime_dylib(models_cache_dir)?;
+    let env = ort::init_from(&lib)
+        .map_err(|e| anyhow!("load ONNX Runtime {}: {e}", lib.display()))?
+        .build()
+        .map_err(|e| anyhow!("initialize ONNX Runtime environment ({}): {e}", lib.display()))?;
+    let _ = ORT_ENV.set(env.clone());
+    Ok(ORT_ENV.get().cloned().unwrap_or(env))
+}
 
 /// Lazily locates or downloads the matching ONNX Runtime shared library (`v1.24.4`) into
-/// `<resources>/ort/` and initializes `ort` directly via `ort::init_from` (zero unsafe `set_var`,
-/// zero external `tar` binary).
+/// `<resources>/ort/` (zero unsafe `set_var`, zero external `tar` binary).
 pub fn ensure_onnxruntime_dylib(models_cache_dir: &Path) -> Result<PathBuf> {
     if let Ok(existing) = std::env::var("ORT_DYLIB_PATH") && !existing.trim().is_empty() && Path::new(&existing).is_file() {
-        let p = PathBuf::from(existing);
-        let _ = ort::init_from(&p).map(|b| b.build());
-        return Ok(p);
+        return Ok(PathBuf::from(existing));
     }
     let ort_dir = models_cache_dir.parent().unwrap_or(models_cache_dir).join("ort");
     let lib_name = if cfg!(target_os = "macos") { "libonnxruntime.dylib" } else { "libonnxruntime.so" };
     if let Some(found) = find_ort_lib(&ort_dir, lib_name) {
-        let _ = ort::init_from(&found).map(|b| b.build());
         return Ok(found);
     }
     fs::create_dir_all(&ort_dir)?;
@@ -174,56 +191,11 @@ pub fn ensure_onnxruntime_dylib(models_cache_dir: &Path) -> Result<PathBuf> {
     let url = format!("https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/onnxruntime-{plat}-{ORT_VERSION}.tgz");
     let tgz = ort_dir.join(format!("ort-{ORT_VERSION}.tgz"));
     crate::fs_util::download_to_file_sync(&url, &tgz, None)?;
-    let extract_res = extract_tgz_safely(&tgz, &ort_dir);
+    let extract_res = crate::fs_util::extract_tgz_safely(&tgz, &ort_dir, 512 * 1024 * 1024, |_| true);
     let _ = fs::remove_file(&tgz);
     extract_res?;
-    let lib = find_ort_lib(&ort_dir, lib_name).ok_or_else(|| anyhow!("extracted ONNX Runtime archive did not contain {lib_name}"))?;
-    let _ = ort::init_from(&lib).map_err(|e| anyhow!("load ONNX Runtime {}: {e}", lib.display()))?.build();
-    Ok(lib)
-}
-
-fn extract_tgz_safely(tgz_path: &Path, dst_dir: &Path) -> Result<()> {
-    const MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
-    let file = File::open(tgz_path).with_context(|| format!("open {}", tgz_path.display()))?;
-    let mut ar = tar::Archive::new(GzDecoder::new(file));
-    let mut total_bytes = 0u64;
-    for entry in ar.entries().context("read ORT tar.gz entries")? {
-        let mut ent = entry?;
-        let raw_path = ent.path()?;
-        let mut clean = PathBuf::new();
-        for c in raw_path.components() {
-            match c {
-                Component::CurDir => {}
-                Component::Normal(p) => clean.push(p),
-                _ => anyhow::bail!("unsafe path in ORT archive: {}", raw_path.display()),
-            }
-        }
-        if clean.as_os_str().is_empty() { continue; }
-        let kind = ent.header().entry_type();
-        let dest = dst_dir.join(&clean);
-        if kind.is_dir() {
-            fs::create_dir_all(&dest)?;
-        } else if kind.is_file() {
-            total_bytes = total_bytes.saturating_add(ent.size());
-            if total_bytes > MAX_EXTRACT_BYTES {
-                anyhow::bail!("ORT archive exceeded {MAX_EXTRACT_BYTES} byte extraction limit");
-            }
-            if let Some(p) = dest.parent() { fs::create_dir_all(p)?; }
-            ent.unpack(&dest)?;
-        } else if kind.is_symlink() {
-            // ORT archives include versioned .dylib/.so symlinks inside `lib/`; allow ONLY relative sibling links.
-            if let Ok(Some(link)) = ent.link_name() {
-                let link_s = link.to_string_lossy();
-                if !link.is_absolute() && !link_s.contains("..") && !link_s.contains('/') && !link_s.contains('\\') {
-                    if let Some(p) = dest.parent() { fs::create_dir_all(p)?; }
-                    let _ = fs::remove_file(&dest);
-                    #[cfg(unix)]
-                    let _ = std::os::unix::fs::symlink(&link, &dest);
-                }
-            }
-        }
-    }
-    Ok(())
+    find_ort_lib(&ort_dir, lib_name)
+        .ok_or_else(|| anyhow!("extracted ONNX Runtime archive did not contain {lib_name}"))
 }
 
 fn find_ort_lib(dir: &Path, lib_name: &str) -> Option<PathBuf> {

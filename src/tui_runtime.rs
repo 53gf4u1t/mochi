@@ -103,7 +103,7 @@ pub(crate) fn spawn_ui_command(
                     let _ = proxy.send(UiUpdate::SetupFinished(r));
                 }
                 Ok(Err(e)) => {
-                    let _ = proxy.send(UiUpdate::SetupProgress(format!("Bootstrap failed: {e}")));
+                    let _ = proxy.send(UiUpdate::SetupProgress(format!("Bootstrap failed: {e:#}")));
                 }
                 Err(e) => {
                     let _ = proxy.send(UiUpdate::SetupProgress(format!("Bootstrap panicked: {e}")));

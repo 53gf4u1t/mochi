@@ -9,7 +9,8 @@ use crate::provider_chain::ProviderChainClient;
 use crate::sandbox::{PermissionApprover, PermissionDecision};
 use crate::session::SessionStore;
 use crate::setup_wizard::{
-    ProviderSubView, WizardAction, WizardStep, fetch_catalogs_for_providers, handle_wizard_key_mod,
+    ProfileSubView, ProviderSubView, WizardAction, WizardStep, fetch_catalogs_for_providers,
+    handle_wizard_key_mod,
 };
 use crate::tui_dock::MAX_SLASH_ROWS;
 use crate::tui_runtime::{TuiPermissionApprover, spawn_ui_command};
@@ -657,7 +658,7 @@ pub fn mount_mochi_ui(
     ui.modals.wizard_panel.key_input.on_change({
         let st = Rc::clone(&state);
         move |_cx, v| {
-            st.borrow_mut().wizard.api_key_input = v.to_string();
+            st.borrow_mut().wizard.set_active_text_input(v.to_string());
         }
     });
     ui.modals.wizard_panel.picker.search_input.on_change({
@@ -676,7 +677,9 @@ pub fn mount_mochi_ui(
                 let mut s = st.borrow_mut();
                 s.wizard.step = WizardStep::ALL[idx];
                 s.wizard.provider_view = ProviderSubView::List;
+                s.wizard.profile_view = ProfileSubView::List;
                 s.wizard.search_view = ProviderSubView::List;
+                s.wizard.reset_picker_to_active_profile();
                 ui2.sync(&s);
                 ui2.modals.wizard_panel.focus_active(&s.wizard);
             }
@@ -736,6 +739,14 @@ pub fn mount_mochi_ui(
                             if s.wizard.provider_view == ProviderSubView::Configure =>
                         {
                             s.wizard.action_cursor = idx
+                        }
+                        WizardStep::Profiles if s.wizard.profile_view == ProfileSubView::List => {
+                            s.wizard.profile_cursor = s.wizard.profile_list_window() + idx
+                        }
+                        WizardStep::Profiles
+                            if s.wizard.profile_view == ProfileSubView::Configure =>
+                        {
+                            s.wizard.profile_action_cursor = idx
                         }
                         WizardStep::Search if s.wizard.search_view == ProviderSubView::List => {
                             s.wizard.search_cursor = idx
@@ -881,7 +892,7 @@ pub fn mount_mochi_ui(
                             || is_ctrl_p
                             || matches!(key.code, KeyCode::Escape | KeyCode::Enter),
                     )
-                } else if s.wizard.active && s.wizard.is_editing_key() {
+                } else if s.wizard.active && s.wizard.is_editing_text() {
                     (
                         true,
                         is_ctrl_c || matches!(key.code, KeyCode::Escape | KeyCode::Enter),
@@ -890,7 +901,6 @@ pub fn mount_mochi_ui(
                     (
                         true,
                         is_ctrl_c
-                            || key.matches("ctrl+g")
                             || matches!(
                                 key.code,
                                 KeyCode::Escape
@@ -899,9 +909,7 @@ pub fn mount_mochi_ui(
                                     | KeyCode::BackTab
                                     | KeyCode::Up
                                     | KeyCode::Down
-                            )
-                            || (s.wizard.picker.search.is_empty()
-                                && matches!(key.code, KeyCode::Left | KeyCode::Right)),
+                            ),
                     )
                 } else if s.quick_picker_open {
                     (

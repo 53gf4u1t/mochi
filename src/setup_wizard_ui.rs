@@ -1,13 +1,12 @@
 use crate::{
     banner::ASCII_LINES, clone_trainer::CloneTunePreset, config::{DeciderKind, ModelRole, UserSettings},
     model_picker::ModelPickerWidget,
-    setup_wizard::{ProviderAction, ProviderSubView, SetupWizardState, WizardStep}, theme::Theme,
+    setup_wizard::{MAX_WIZARD_CARDS, ProfileAction, ProfileSubView, ProviderAction, ProviderSubView, SetupWizardState, WizardStep}, theme::Theme,
 };
 use opentui::prelude::*;
 use opentui::widget::MacOsScroll;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const MAX_CARDS: usize = 6;
 
 fn cap_first(s: &str) -> String {
     let mut c = s.chars();
@@ -84,7 +83,7 @@ impl WizardPanel {
             .scrollbar_colors(t.surface1, t.mantle).scroll_acceleration(MacOsScroll::default()).height(7).visible(false);
         install_scroll.add(&install_text);
 
-        let option_rows: Vec<OptionRow> = (0..MAX_CARDS).map(|_| OptionRow::new(app, t)).collect();
+        let option_rows: Vec<OptionRow> = (0..MAX_WIZARD_CARDS).map(|_| OptionRow::new(app, t)).collect();
         let mut options_box = View::new(app).gap(1).visible(false);
         for r in &option_rows { options_box = options_box.child(&r.row); }
 
@@ -140,18 +139,19 @@ impl WizardPanel {
         }
 
         let show_opts = matches!(w.step, WizardStep::ProviderKey if w.provider_view != ProviderSubView::EditKey)
+            || matches!(w.step, WizardStep::Profiles if matches!(w.profile_view, ProfileSubView::List | ProfileSubView::Configure))
             || matches!(w.step, WizardStep::Search if w.search_view != ProviderSubView::EditKey)
             || matches!(w.step, WizardStep::CloneTune | WizardStep::Install);
         self.options_box.visible(show_opts);
-        self.key_box.visible(w.is_editing_key());
-        self.picker.root.visible(w.step == WizardStep::Models);
+        self.key_box.visible(w.is_editing_text());
+        self.picker.root.visible(w.is_filtering_models());
         self.install_scroll.visible(w.step == WizardStep::Install);
         self.summary_text.visible(w.step == WizardStep::Summary);
         if !show_opts { for r in &self.option_rows { r.hide(); } }
 
         match w.step {
             WizardStep::ProviderKey => self.sync_provider(w, t, tw, th),
-            WizardStep::Models => self.sync_models(w, t, tw, th),
+            WizardStep::Profiles => self.sync_profiles(w, t, tw, th),
             WizardStep::Search => self.sync_search(w, t, tw, th),
             WizardStep::CloneTune => self.sync_clone(w, t, tw, th),
             WizardStep::Install => self.sync_install(w, t, tw, th),
@@ -205,7 +205,7 @@ impl WizardPanel {
                 let spin = SPINNER[w.spinner_tick % SPINNER.len()];
                 let oauth_prompt = w.oauth_prompt.as_deref().unwrap_or("Approve sign-in in your browser");
                 let oauth_acct = mask.strip_prefix("OAuth (").and_then(|s| s.strip_suffix(')')).unwrap_or(mask);
-                for (i, act) in actions.into_iter().enumerate().take(MAX_CARDS) {
+                for (i, act) in actions.into_iter().enumerate().take(MAX_WIZARD_CARDS) {
                     let (title, badge, col, desc): (String, &str, Color, String) = match act {
                         ProviderAction::OAuthLogin if w.oauth_in_progress => (format!("{spin} Waiting for browser approval…"), "Waiting", t.yellow, oauth_prompt.into()),
                         ProviderAction::OAuthLogin if is_oauth => ("Sign in with browser (OAuth)".into(), "● Active method", t.green, format!("Account: {oauth_acct} · select to re-authenticate")),
@@ -224,23 +224,106 @@ impl WizardPanel {
                 let lbl = UserSettings::provider_label_for(&w.editing_provider);
                 self.card_title.set_text(format!("{lbl} › API Key").fg(t.text).bold());
                 self.card_sub.set_text("Paste or type your API key below. Saved locally to 0600 auth.json.".fg(t.subtext0));
+                self.key_input.placeholder("Paste or type API key…");
                 if self.key_input.value() != w.api_key_input { self.key_input.set_value(&w.api_key_input); }
             }
         }
     }
 
-    fn sync_models(&self, w: &SetupWizardState, t: &Theme, tw: u16, th: u16) {
-        let d_mode = if w.picker.decider_kind == DeciderKind::Decision { "Decision API" } else { "LLM" };
-        let provs_lbl = w.catalog_providers().iter().map(|p| UserSettings::provider_label_for(p)).collect::<Vec<_>>().join(" + ");
-        let prof_lbl = w.picker.active_profile.as_deref().map(cap_first).unwrap_or_else(|| "Custom".into());
-        let cat = if w.picker.catalog_live { format!("{} live", w.picker.catalog.len()) } else { format!("{} cached · loading…", w.picker.catalog.len()) };
-        self.card_title.set_text(format!("Models & Profiles · {provs_lbl} ({cat})").fg(t.text).bold());
-        self.card_sub.set_text(format!("Profile: {prof_lbl}  ·  {}: {}  ·  Decider: {d_mode}", w.picker.role.label(), w.display_name_for_model(w.picker.current_role_model())).fg(t.subtext0));
-        let card_w = ((tw as usize * if tw < 96 { 96 } else { 88 }) / 100).min(98);
-        let inner_w = card_w.saturating_sub(if tw < 96 { 4 } else { 8 });
-        let overhead = if th >= 44 { 26 } else if th >= 35 { 23 } else { 16 };
-        let list_h = (th.saturating_sub(overhead)).clamp(4, 15) as u32;
-        self.picker.sync(&w.picker, t, inner_w, list_h);
+    fn sync_profiles(&self, w: &SetupWizardState, t: &Theme, tw: u16, th: u16) {
+        for r in &self.option_rows { r.hide(); }
+        let pad_x = if tw < 86 { 2 } else { 3 };
+        let fb = w.picker.fallback_provider.as_str();
+        match w.profile_view {
+            ProfileSubView::List => {
+                let total = w.profile_list_len();
+                let pad_y = u32::from(th >= 28 && total <= 4);
+                self.options_box.gap(u32::from(pad_y == 0 && th >= 20));
+                let show_desc = th >= 22;
+                self.card_title.set_text("Profiles".fg(t.text).bold());
+                self.card_sub.set_text("Named model sets across any connected provider. Switch profiles anytime.".fg(t.subtext0));
+                let active_name = w.active_profile_name();
+                let start = w.profile_list_window();
+                let visible_n = total.saturating_sub(start).min(MAX_WIZARD_CARDS);
+                for (slot, row) in self.option_rows.iter().enumerate().take(visible_n) {
+                    let idx = start + slot;
+                    let selected = w.profile_cursor == idx;
+                    if let Some((name, prof)) = w.picker.profiles.get(idx) {
+                        let is_active = name.eq_ignore_ascii_case(&active_name);
+                        let provs = prof.providers_used(fb).into_iter().map(UserSettings::provider_label_for).collect::<Vec<_>>().join(" + ");
+                        let (badge, col) = if is_active { ("● Active".into(), t.green) } else { (provs, t.overlay0) };
+                        let desc = format!(
+                            "Comp: {}  ·  Exec: {}",
+                            w.display_name_for_model(&prof.companion_model),
+                            w.display_name_for_model(&prof.executor_model),
+                        );
+                        row.set(t, selected, pad_x, pad_y, show_desc, false, name.clone(), badge, col, desc);
+                    } else {
+                        row.set(
+                            t,
+                            selected,
+                            pad_x,
+                            pad_y,
+                            show_desc,
+                            slot > 0 && th >= 26,
+                            "+ Create new profile",
+                            "",
+                            t.accent,
+                            "Add a named profile with its own role models",
+                        );
+                    }
+                }
+            }
+            ProfileSubView::Configure => {
+                let actions = w.profile_actions();
+                let pad_y = u32::from(th >= 30);
+                self.options_box.gap(u32::from(pad_y == 0 && th >= 20));
+                let show_desc = th >= 22;
+                let is_active = w.editing_profile_is_active();
+                let prof = w.editing_profile_data().cloned().unwrap_or_else(|| w.picker.to_profile());
+                let provs = prof.providers_used(fb).into_iter().map(UserSettings::provider_label_for).collect::<Vec<_>>().join(" + ");
+                self.card_title.set_text(format!("Profiles › {}", w.editing_profile).fg(t.text).bold());
+                self.card_sub.set_text(format!("{}  ·  {provs}", if is_active { "● Active profile" } else { "○ Inactive profile" }).fg(t.subtext0));
+                let models_desc = format!(
+                    "Comp: {}  ·  Exec: {}",
+                    w.display_name_for_model(&prof.companion_model),
+                    w.display_name_for_model(&prof.executor_model),
+                );
+                for (i, act) in actions.into_iter().enumerate().take(MAX_WIZARD_CARDS) {
+                    let (title, badge, col, desc): (&str, &str, Color, String) = match act {
+                        ProfileAction::SetActive => ("Set as active profile", "Switch", t.accent, "Use this profile's models across Mochi".into()),
+                        ProfileAction::EditModels => ("Change models", "5 roles", t.accent, models_desc.clone()),
+                        ProfileAction::Rename => ("Rename profile", "Edit", t.subtext0, "Change this profile's name".into()),
+                        ProfileAction::Delete => ("Delete profile", "", t.red, "Remove this profile from saved settings".into()),
+                    };
+                    self.option_rows[i].set(t, w.profile_action_cursor == i, pad_x, pad_y, show_desc, false, title, badge, col, desc);
+                }
+            }
+            ProfileSubView::EditModels => {
+                let d_mode = if w.picker.decider_kind == DeciderKind::Decision { "Decision API" } else { "LLM" };
+                let provs_lbl = w.catalog_providers().iter().map(|p| UserSettings::provider_label_for(p)).collect::<Vec<_>>().join(" + ");
+                let cat = if w.picker.catalog_live { format!("{} live", w.picker.catalog.len()) } else { format!("{} cached · loading…", w.picker.catalog.len()) };
+                self.card_title.set_text(format!("Profiles › {} · Models ({cat})", w.editing_profile).fg(t.text).bold());
+                self.card_sub.set_text(format!("{provs_lbl}  ·  Decider: {d_mode}").fg(t.subtext0));
+                let card_w = ((tw as usize * if tw < 96 { 96 } else { 88 }) / 100).min(98);
+                let inner_w = card_w.saturating_sub(if tw < 96 { 4 } else { 8 });
+                let overhead = if th >= 44 { 26 } else if th >= 35 { 23 } else { 16 };
+                let list_h = (th.saturating_sub(overhead)).clamp(4, 15) as u32;
+                self.picker.sync(&w.picker, t, inner_w, list_h);
+            }
+            ProfileSubView::Create => {
+                self.card_title.set_text("Profiles › New Profile".fg(t.text).bold());
+                self.card_sub.set_text("Enter a name for your new profile (letters, numbers, hyphens, underscores).".fg(t.subtext0));
+                self.key_input.placeholder("e.g. fast-free, coding, hybrid…");
+                if self.key_input.value() != w.profile_name_input { self.key_input.set_value(&w.profile_name_input); }
+            }
+            ProfileSubView::Rename => {
+                self.card_title.set_text(format!("Profiles › Rename '{}'", w.editing_profile).fg(t.text).bold());
+                self.card_sub.set_text("Enter a new name for this profile.".fg(t.subtext0));
+                self.key_input.placeholder("New profile name…");
+                if self.key_input.value() != w.profile_name_input { self.key_input.set_value(&w.profile_name_input); }
+            }
+        }
     }
 
     fn sync_search(&self, w: &SetupWizardState, t: &Theme, tw: u16, th: u16) {
@@ -298,6 +381,7 @@ impl WizardPanel {
                 let lbl = w.search_engine_label();
                 self.card_title.set_text(format!("Search › {lbl} API Key").fg(t.text).bold());
                 self.card_sub.set_text("Paste or type your API key below. Stored locally in 0600 config.json.".fg(t.subtext0));
+                self.key_input.placeholder("Paste or type API key…");
                 if self.key_input.value() != w.api_key_input { self.key_input.set_value(&w.api_key_input); }
             }
         }
@@ -367,7 +451,7 @@ impl WizardPanel {
         } else {
             conn.iter().map(|p| format!("{} ({})", UserSettings::provider_label_for(p), w.key_mask_for(p))).collect::<Vec<_>>().join("  ·  ")
         };
-        let prof = w.picker.active_profile.as_deref().map(cap_first).unwrap_or_else(|| "Custom".into());
+        let prof = w.active_profile_name();
         self.summary_text.set_text(vec![
             "  Providers     ".fg(t.subtext0), format!("{prov_summary}\n").fg(t.green).bold(),
             "  Profile       ".fg(t.subtext0), format!("{prof}\n").fg(t.accent).bold(),
@@ -387,8 +471,11 @@ impl WizardPanel {
             WizardStep::ProviderKey if w.oauth_in_progress => &[("esc", "cancel sign-in")],
             WizardStep::ProviderKey if w.provider_view == ProviderSubView::Configure => &[("↑/↓", "move"), ("enter", "select"), ("esc", "back")],
             WizardStep::ProviderKey => &[("↑/↓", "move"), ("enter", "sign in / configure"), ("→", "next"), ("esc", "close")],
-            WizardStep::Models if !w.picker.search.is_empty() => &[("type", "filter"), ("↑/↓", "select"), ("tab", "role"), ("enter", "assign"), ("esc", "clear")],
-            WizardStep::Models => &[("type", "filter"), ("tab", "role"), ("ctrl+g", "profile"), ("enter", "assign"), ("←/→", "step")],
+            WizardStep::Profiles if w.is_editing_profile_name() => &[("enter", "save"), ("esc", "back")],
+            WizardStep::Profiles if w.profile_view == ProfileSubView::EditModels && !w.picker.search.is_empty() => &[("type", "filter"), ("↑/↓", "select"), ("tab", "role"), ("enter", "assign"), ("esc", "clear")],
+            WizardStep::Profiles if w.profile_view == ProfileSubView::EditModels => &[("type", "filter"), ("↑/↓", "select"), ("tab", "role"), ("enter", "assign"), ("esc", "back")],
+            WizardStep::Profiles if w.profile_view == ProfileSubView::Configure => &[("↑/↓", "move"), ("enter", "select"), ("esc", "back")],
+            WizardStep::Profiles => &[("↑/↓", "move"), ("enter", "configure / create"), ("←/→", "step"), ("esc", "close")],
             WizardStep::Search if w.is_editing_key() => &[("enter", "save"), ("esc", "back")],
             WizardStep::Search if w.search_view == ProviderSubView::Configure => &[("↑/↓", "move"), ("enter", "select"), ("esc", "back")],
             WizardStep::Search => &[("↑/↓", "move"), ("enter", "configure / toggle"), ("←/→", "step"), ("esc", "close")],
@@ -406,7 +493,7 @@ impl WizardPanel {
     }
 
     pub fn focus_active(&self, w: &SetupWizardState) {
-        if w.is_editing_key() { self.key_input.focus(); }
+        if w.is_editing_text() { self.key_input.focus(); }
         else if w.is_filtering_models() { self.picker.search_input.focus(); }
     }
 }

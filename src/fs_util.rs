@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
+use flate2::read::GzDecoder;
 use reqwest::Client;
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tempfile::NamedTempFile;
@@ -76,6 +77,57 @@ pub fn download_to_file_sync(url: &str, dest: &Path, bearer: Option<&str>) -> Re
     std::io::copy(&mut reader, &mut tmp).with_context(|| format!("stream {url} to {}", dest.display()))?;
     tmp.as_file().sync_all()?;
     tmp.persist(dest).map_err(|e| anyhow::anyhow!("commit {}: {}", dest.display(), e.error))?;
+    Ok(())
+}
+
+/// Safely extracts a `.tar.gz` archive into `dst_dir` with strict path-traversal protection,
+/// a cumulative byte cap (`max_bytes`), relative sibling-only symlinks, and an entry path filter.
+pub fn extract_tgz_safely(
+    tgz_path: &Path,
+    dst_dir: &Path,
+    max_bytes: u64,
+    keep_file: impl Fn(&Path) -> bool,
+) -> Result<()> {
+    let file = File::open(tgz_path).with_context(|| format!("open {}", tgz_path.display()))?;
+    let mut ar = tar::Archive::new(GzDecoder::new(file));
+    let mut total_bytes = 0u64;
+    for entry in ar.entries().context("read tar.gz entries")? {
+        let mut ent = entry?;
+        let raw_path = ent.path()?;
+        let mut clean = PathBuf::new();
+        for c in raw_path.components() {
+            match c {
+                Component::CurDir => {}
+                Component::Normal(p) => clean.push(p),
+                _ => anyhow::bail!("unsafe path in archive: {}", raw_path.display()),
+            }
+        }
+        if clean.as_os_str().is_empty() { continue; }
+        let kind = ent.header().entry_type();
+        let dest = dst_dir.join(&clean);
+        if kind.is_dir() {
+            continue;
+        } else if kind.is_file() {
+            if !keep_file(&clean) { continue; }
+            total_bytes = total_bytes.saturating_add(ent.size());
+            if total_bytes > max_bytes {
+                anyhow::bail!("archive exceeded {max_bytes} byte extraction limit");
+            }
+            if let Some(p) = dest.parent() { fs::create_dir_all(p)?; }
+            ent.unpack(&dest)?;
+        } else if kind.is_symlink() {
+            if !keep_file(&clean) { continue; }
+            if let Ok(Some(link)) = ent.link_name() {
+                let link_s = link.to_string_lossy();
+                if !link.is_absolute() && !link_s.contains("..") && !link_s.contains('/') && !link_s.contains('\\') {
+                    if let Some(p) = dest.parent() { fs::create_dir_all(p)?; }
+                    let _ = fs::remove_file(&dest);
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(&link, &dest);
+                }
+            }
+        }
+    }
     Ok(())
 }
 

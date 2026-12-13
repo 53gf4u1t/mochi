@@ -83,6 +83,18 @@ pub fn parse_model_ref<'a>(raw: &'a str, fallback_provider: &'a str) -> (&'a str
     (fb, t)
 }
 
+/// Normalizes and validates a user-chosen profile name (letters, digits, `-`, `_`; spaces become `-`).
+pub fn normalize_profile_name(raw: &str) -> Result<String, ConfigError> {
+    let clean = sanitize_slug(raw.trim());
+    if clean.is_empty() {
+        return Err(ConfigError::Invalid("profile name cannot be empty".into()));
+    }
+    if clean.len() > 40 {
+        return Err(ConfigError::Invalid("profile name must be 40 characters or fewer".into()));
+    }
+    Ok(clean)
+}
+
 /// Named preset set of per-role `(provider, model)` assignments for 1-step switching.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelProfile {
@@ -281,53 +293,149 @@ impl UserSettings {
             research_model: self.research_model.clone(),
         }
     }
-    /// Returns all available profiles: user-saved profiles plus built-in provider presets for
-    /// authenticated providers (and OpenRouter/OpenCode defaults so users can switch cleanly).
+    pub fn ensure_default_profile(&mut self) {
+        if self.profiles.is_empty() {
+            self.profiles.insert("default".into(), self.current_as_profile());
+            self.active_profile = Some("default".into());
+            return;
+        }
+        let active_ok = self
+            .active_profile
+            .as_deref()
+            .is_some_and(|a| self.profiles.keys().any(|k| k.eq_ignore_ascii_case(a)));
+        if !active_ok {
+            self.active_profile = self.profiles.keys().next().cloned();
+        }
+    }
+    pub fn active_profile_name(&self) -> String {
+        if let Some(a) = self.active_profile.as_deref()
+            && let Some((k, _)) = self.resolve_profile(a)
+        {
+            return k;
+        }
+        self.available_profiles()
+            .into_iter()
+            .next()
+            .map(|(k, _)| k)
+            .unwrap_or_else(|| "default".into())
+    }
+    /// Returns all saved user profiles. If none have been saved yet, exposes a `"default"`
+    /// profile seeded from the current role models (providers and profiles are strictly distinct).
     pub fn available_profiles(&self) -> Vec<(String, ModelProfile)> {
-        let mut out: BTreeMap<String, ModelProfile> = self.profiles.clone();
-        if self.has_credential_for("opencode") || out.is_empty() {
-            out.entry("opencode".into()).or_insert_with(ModelProfile::opencode_default);
+        if self.profiles.is_empty() {
+            return vec![("default".into(), self.current_as_profile())];
         }
-        if self.has_credential_for("openrouter") || out.is_empty() {
-            out.entry("openrouter".into()).or_insert_with(ModelProfile::openrouter_default);
-        }
-        out.into_iter().collect()
+        self.profiles.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
     pub fn resolve_profile(&self, name: &str) -> Option<(String, ModelProfile)> {
         let key = name.trim().to_ascii_lowercase();
         self.available_profiles().into_iter().find(|(k, _)| k.to_ascii_lowercase() == key)
     }
     pub fn apply_profile(&mut self, name: &str) -> Result<String, ConfigError> {
+        self.ensure_default_profile();
         let Some((canon, prof)) = self.resolve_profile(name) else {
             return Err(ConfigError::Invalid(format!("unknown profile '{name}'")));
         };
-        self.companion_model = prof.companion_model;
-        self.specifier_model = prof.specifier_model;
-        self.executor_model = prof.executor_model;
-        self.decider_model = prof.decider_model;
-        self.decider_kind = prof.decider_kind;
-        self.research_model = prof.research_model;
-        // Keep legacy `provider` aligned with the profile's primary provider for display/defaults.
-        let (p, _) = parse_model_ref(&self.executor_model, &self.provider);
-        self.provider = p.to_string();
+        self.apply_profile_models(&prof);
         self.active_profile = Some(canon.clone());
         Ok(canon)
     }
-    pub fn save_current_as_profile(&mut self, name: &str) -> Result<String, ConfigError> {
-        let clean = sanitize_slug(name.trim());
-        if clean.is_empty() {
-            return Err(ConfigError::Invalid("profile name cannot be empty".into()));
+    fn apply_profile_models(&mut self, prof: &ModelProfile) {
+        self.companion_model = prof.companion_model.clone();
+        self.specifier_model = prof.specifier_model.clone();
+        self.executor_model = prof.executor_model.clone();
+        self.decider_model = prof.decider_model.clone();
+        self.decider_kind = prof.decider_kind;
+        self.research_model = prof.research_model.clone();
+        let (p, _) = parse_model_ref(&self.executor_model, &self.provider);
+        self.provider = p.to_string();
+    }
+    pub fn create_profile(&mut self, name: &str, base: Option<ModelProfile>) -> Result<String, ConfigError> {
+        self.ensure_default_profile();
+        let clean = normalize_profile_name(name)?;
+        if self.profiles.keys().any(|k| k.eq_ignore_ascii_case(&clean)) {
+            return Err(ConfigError::Invalid(format!("profile '{clean}' already exists")));
         }
+        let prof = base.unwrap_or_else(|| self.current_as_profile());
+        self.profiles.insert(clean.clone(), prof);
+        Ok(clean)
+    }
+    pub fn rename_profile(&mut self, old_name: &str, new_name: &str) -> Result<String, ConfigError> {
+        self.ensure_default_profile();
+        let Some((old_canon, prof)) = self.resolve_profile(old_name) else {
+            return Err(ConfigError::Invalid(format!("unknown profile '{old_name}'")));
+        };
+        let clean = normalize_profile_name(new_name)?;
+        if clean == old_canon {
+            return Ok(clean);
+        }
+        if self
+            .profiles
+            .keys()
+            .any(|k| k != &old_canon && k.eq_ignore_ascii_case(&clean))
+        {
+            return Err(ConfigError::Invalid(format!("profile '{clean}' already exists")));
+        }
+        self.profiles.remove(&old_canon);
+        self.profiles.insert(clean.clone(), prof);
+        if self
+            .active_profile
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&old_canon))
+        {
+            self.active_profile = Some(clean.clone());
+        }
+        Ok(clean)
+    }
+    pub fn update_profile(&mut self, name: &str, prof: ModelProfile) -> Result<String, ConfigError> {
+        self.ensure_default_profile();
+        let canon = self
+            .resolve_profile(name)
+            .map(|(k, _)| k)
+            .ok_or_else(|| ConfigError::Invalid(format!("unknown profile '{name}'")))?;
+        self.profiles.insert(canon.clone(), prof.clone());
+        if self
+            .active_profile
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&canon))
+        {
+            self.apply_profile_models(&prof);
+        }
+        Ok(canon)
+    }
+    pub fn sync_active_profile_from_current(&mut self) {
+        self.ensure_default_profile();
+        let active = self.active_profile_name();
+        let cur = self.current_as_profile();
+        self.profiles.insert(active.clone(), cur);
+        self.active_profile = Some(active);
+    }
+    pub fn save_current_as_profile(&mut self, name: &str) -> Result<String, ConfigError> {
+        self.ensure_default_profile();
+        let clean = normalize_profile_name(name)?;
         self.profiles.insert(clean.clone(), self.current_as_profile());
         self.active_profile = Some(clean.clone());
         Ok(clean)
     }
-    pub fn delete_profile(&mut self, name: &str) -> bool {
-        let removed = self.profiles.remove(name.trim()).is_some();
-        if removed && self.active_profile.as_deref() == Some(name.trim()) {
-            self.active_profile = None;
+    pub fn delete_profile(&mut self, name: &str) -> Result<String, ConfigError> {
+        self.ensure_default_profile();
+        let Some((canon, _)) = self.resolve_profile(name) else {
+            return Err(ConfigError::Invalid(format!("profile '{name}' not found")));
+        };
+        if self.profiles.len() <= 1 {
+            return Err(ConfigError::Invalid("cannot delete the last remaining profile".into()));
         }
-        removed
+        self.profiles.remove(&canon);
+        if self
+            .active_profile
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&canon))
+            && let Some((next_name, next_prof)) = self.profiles.iter().next().map(|(k, v)| (k.clone(), v.clone()))
+        {
+            self.apply_profile_models(&next_prof);
+            self.active_profile = Some(next_name);
+        }
+        Ok(canon)
     }
     pub fn default_models_for(provider: &str) -> (&'static str, &'static str, &'static str, &'static str, &'static str) {
         if provider == "opencode" { (OPENCODE_COMPANION_MODEL, OPENCODE_SPECIFIER_MODEL, OPENCODE_EXECUTOR_MODEL, OPENCODE_DECIDER_MODEL, OPENCODE_RESEARCH_MODEL) }
@@ -341,7 +449,7 @@ impl UserSettings {
         self.executor_model = format_model_ref(provider, e);
         self.decider_model = format_model_ref(provider, d);
         self.research_model = format_model_ref(provider, r);
-        self.active_profile = Some(provider.to_string());
+        self.sync_active_profile_from_current();
     }
     pub fn switch_provider(&mut self, provider: &str) {
         self.apply_provider_defaults(provider);
@@ -358,9 +466,14 @@ impl UserSettings {
         let path = path.as_ref();
         let auth_path = Self::auth_file_path_for(path);
         let auth = AuthStore::load(&auth_path)?;
-        if !path.exists() { let s = UserSettings { auth, auth_path: Some(auth_path), ..Default::default() }; return Ok(s); }
+        if !path.exists() {
+            let mut s = UserSettings { auth, auth_path: Some(auth_path), ..Default::default() };
+            s.ensure_default_profile();
+            return Ok(s);
+        }
         let mut s: Self = serde_json::from_str(&fs::read_to_string(path).with_context(|| format!("read user config {}", path.display()))?).context("parse user config JSON")?;
         s.auth = auth; s.auth_path = Some(auth_path);
+        s.ensure_default_profile();
         s.validate()?; Ok(s)
     }
     pub fn save_to(&self, path: impl AsRef<Path>) -> Result<()> {

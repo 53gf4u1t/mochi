@@ -390,14 +390,30 @@ fn opentui_setup_wizard_renders_all_steps_with_intuitive_shortcuts_and_zero_alt(
     app.press("escape");
     assert_eq!(state.borrow().wizard.provider_view, mochi::setup_wizard::ProviderSubView::List);
 
-    // Step 2 Models: immediate direct typing filters live (zero `/`), Esc clears
-    state.borrow_mut().wizard.step = mochi::setup_wizard::WizardStep::Models;
+    // Step 2 Profiles -> Configure -> Change models: direct typing filters live, Esc clears, second Esc returns to Configure
+    state.borrow_mut().wizard.step = mochi::setup_wizard::WizardStep::Profiles;
+    state.borrow_mut().wizard.profile_view = mochi::setup_wizard::ProfileSubView::List;
+    _ui.sync(&state.borrow());
+    let profiles_txt = app.render().text();
+    assert!(profiles_txt.contains("Profiles") && profiles_txt.contains("default") && profiles_txt.contains("+ Create new profile"));
+
+    // Drill into default -> Change models
+    app.press("enter");
+    assert_eq!(state.borrow().wizard.profile_view, mochi::setup_wizard::ProfileSubView::Configure);
+    app.press("enter");
+    assert_eq!(state.borrow().wizard.profile_view, mochi::setup_wizard::ProfileSubView::EditModels);
     _ui.sync(&state.borrow());
     _ui.modals.wizard_panel.focus_active(&state.borrow().wizard);
+    let models_txt = app.render().text();
+    assert!(models_txt.contains("Profiles › default · Models"));
+    assert!(!models_txt.contains("Companion:"), "must not clutter header with redundant 'Companion: <model>'");
+
     app.type_text("free");
     assert_eq!(state.borrow().wizard.picker.search, "free");
     app.press("escape");
     assert!(state.borrow().wizard.picker.search.is_empty());
+    app.press("escape");
+    assert_eq!(state.borrow().wizard.profile_view, mochi::setup_wizard::ProfileSubView::Configure);
     Ok(())
 }
 
@@ -481,7 +497,7 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     st.wizard.active = true;
     for (fname, step) in [
         ("01_wizard_providers", mochi::setup_wizard::WizardStep::ProviderKey),
-        ("04_wizard_models", mochi::setup_wizard::WizardStep::Models),
+        ("04_wizard_profiles", mochi::setup_wizard::WizardStep::Profiles),
         ("05_wizard_clone", mochi::setup_wizard::WizardStep::CloneTune),
         ("06_wizard_runtime", mochi::setup_wizard::WizardStep::Install),
         ("07_wizard_summary", mochi::setup_wizard::WizardStep::Summary),
@@ -577,7 +593,8 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     st.wizard.provider_view = mochi::setup_wizard::ProviderSubView::List;
     ui_sm.sync(&st);
     save_cap("14_compact80x24_wizard_providers", &app_sm.render())?;
-    st.wizard.step = mochi::setup_wizard::WizardStep::Models;
+    st.wizard.step = mochi::setup_wizard::WizardStep::Profiles;
+    st.wizard.profile_view = mochi::setup_wizard::ProfileSubView::EditModels;
     ui_sm.sync(&st);
     save_cap("15_compact80x24_wizard_models", &app_sm.render())?;
     st.wizard.active = false;

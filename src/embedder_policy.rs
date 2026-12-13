@@ -60,7 +60,11 @@ pub fn hardware_has_gpu() -> bool {
 }
 
 pub fn preferred_embedder_for_hardware() -> EmbedderBackend {
-    if hardware_has_gpu() && Qwen3VlEmbedder::binary_available() {
+    preferred_embedder_for_hardware_in(&models_dir(&crate::config::UserSettings::data_dir()))
+}
+
+pub fn preferred_embedder_for_hardware_in(mdir: &Path) -> EmbedderBackend {
+    if hardware_has_gpu() && Qwen3VlEmbedder::find_binary_in(Some(mdir)).is_some() {
         EmbedderBackend::Qwen3Vl2b
     } else {
         EmbedderBackend::NomicVlV15
@@ -69,7 +73,7 @@ pub fn preferred_embedder_for_hardware() -> EmbedderBackend {
 
 pub fn detect_hardware_mismatch(mdir: &Path) -> Option<EmbedderMismatch> {
     let cur = EmbedderManifest::load(mdir)?;
-    detect_hardware_mismatch_for(cur.backend, hardware_has_gpu(), Qwen3VlEmbedder::binary_available())
+    detect_hardware_mismatch_for(cur.backend, hardware_has_gpu(), Qwen3VlEmbedder::find_binary_in(Some(mdir)).is_some())
 }
 
 pub fn detect_hardware_mismatch_for(
@@ -134,7 +138,7 @@ pub fn open_configured_embedder(mdir: &Path, dim: usize) -> Result<Box<dyn Embed
             EmbedderBackend::NomicVlV15 => Ok(Box::new(NomicVlEmbedder::try_new(mdir, dim)?)),
         };
     }
-    install_single_embedder(mdir, preferred_embedder_for_hardware(), dim)
+    install_single_embedder(mdir, preferred_embedder_for_hardware_in(mdir), dim)
 }
 
 /// Enforces the single-embedder invariant safely: stages the new backend in a sibling temp dir
