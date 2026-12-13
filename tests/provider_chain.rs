@@ -366,3 +366,101 @@ async fn opencode_device_login_end_to_end_deserializes_device_code_and_resolves_
     assert_eq!(tokens.org_name.as_deref(), Some("Mochi Lab"));
     Ok(())
 }
+
+#[test]
+fn sandbox_detect_outside_paths_handles_spaces_in_quoted_and_escaped_paths() -> Result<()> {
+    let dir = tempdir()?;
+    let ws = dir.path().join("workspace");
+    let data = dir.path().join("Application Support/mochi/projects/proj1");
+    let conv = data.join("conversations/conv-1");
+    let probes = conv.join("probes");
+    std::fs::create_dir_all(&ws)?;
+    std::fs::create_dir_all(&probes)?;
+
+    let mut cfg = mochi::config::MochiConfig::for_workspace(&ws);
+    cfg.project_data_dir = data.clone();
+    cfg.conversation_dir = conv.clone();
+    let policy = mochi::sandbox::SandboxPolicy::from_config(&cfg);
+
+    let probe_file = probes.join("cronnext.rs");
+    let p_str = probe_file.display().to_string();
+    let escaped = p_str.replace(' ', r"\ ");
+
+    // Quoted (double & single) and backslash-escaped allowed paths with spaces must NOT trigger denial.
+    assert!(mochi::sandbox::detect_outside_paths(&format!(r#"cat "{p_str}""#), &ws, &policy).is_empty());
+    assert!(mochi::sandbox::detect_outside_paths(&format!("ls -la '{p_str}'"), &ws, &policy).is_empty());
+    assert!(mochi::sandbox::detect_outside_paths(&format!("cat <<'EOF' > \"{p_str}\"\nfn main() {{}}\nEOF"), &ws, &policy).is_empty());
+    assert!(mochi::sandbox::detect_outside_paths(&format!("cat {escaped}"), &ws, &policy).is_empty());
+
+    // Outside paths containing spaces MUST still be caught and reported intact.
+    let outside = mochi::sandbox::detect_outside_paths(r#"cat "/Users/alice/My Secret Folder/key.txt""#, &ws, &policy);
+    assert_eq!(outside.len(), 1);
+    assert!(outside[0].display().to_string().ends_with("My Secret Folder/key.txt"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_chain_cools_down_hard_quota_429_without_retry_storm() -> Result<()> {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Server 1: returns hard-quota 429 refusal with Retry-After: 20 (must fail fast on attempt 1 + enter cooldown)
+    let l1 = TcpListener::bind("127.0.0.1:0").await?;
+    let a1 = l1.local_addr()?;
+    let hits1 = Arc::new(AtomicUsize::new(0));
+    let h1 = Arc::clone(&hits1);
+    let s1 = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = l1.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let (status, body) = if req.starts_with("POST ") {
+                h1.fetch_add(1, Ordering::SeqCst);
+                ("429 Too Many Requests", r#"{"error":{"message":"Free usage limit reached. Subscribe to keep going."}}"#)
+            } else {
+                ("200 OK", r#"{"data":[]}"#)
+            };
+            let resp = format!("HTTP/1.1 {status}\r\nRetry-After: 20\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // Server 2: healthy fallback returns 200 OK
+    let l2 = TcpListener::bind("127.0.0.1:0").await?;
+    let a2 = l2.local_addr()?;
+    let hits2 = Arc::new(AtomicUsize::new(0));
+    let h2 = Arc::clone(&hits2);
+    let s2 = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = l2.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.starts_with("POST ") {
+                h2.fetch_add(1, Ordering::SeqCst);
+                r#"{"id":"r1","model":"fallback-m","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],"usage":{"input_tokens":5,"output_tokens":2}}"#
+            } else {
+                r#"{"data":[]}"#
+            };
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let chain = ProviderChainClient::from_clients(vec![
+        ("opencode".into(), Arc::new(ProviderClient::with_endpoint("k1", format!("http://{a1}/responses"))) as Arc<dyn LlmClient>),
+        ("openrouter".into(), Arc::new(ProviderClient::with_endpoint("k2", format!("http://{a2}/responses"))) as Arc<dyn LlmClient>),
+    ]);
+
+    let t0 = std::time::Instant::now();
+    let r1 = chain.respond(ResponseRequest::new("test-m", &[ResponseItem::user("hi")])).await?;
+    let r2 = chain.respond(ResponseRequest::new("test-m", &[ResponseItem::user("hi2")])).await?;
+    assert!(t0.elapsed().as_secs() < 5, "hard-quota 429 must fail fast without sleeping Retry-After");
+    assert_eq!(r1.output_text(), "OK");
+    assert_eq!(r2.output_text(), "OK");
+    assert_eq!(hits1.load(Ordering::SeqCst), 1, "provider 1 should be hit once then skipped during cooldown");
+    assert_eq!(hits2.load(Ordering::SeqCst), 2, "fallback provider should serve both calls");
+    s1.abort();
+    s2.abort();
+    Ok(())
+}

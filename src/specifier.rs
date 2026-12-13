@@ -122,6 +122,8 @@ impl SpecifierSession {
         self.fast_path_done = None; self.meter.context_tokens = self.transcript.estimated_tokens();
         self.transcript.push(ResponseItem::user(format!("[Requirement Turn — plan Probes via `commit_probe_plan`, or use `dispatch_direct_executor` ONLY for small localized changes when Probes already exist; never write `.rs` files or deliverables directly]\nWorkspace (read-only, cwd): {}\n{turn_summary}\n{inv}\n{}", ws.display(), self.meter.format())))?;
         let (mut final_summary, mut cached_probes, mut fast_sess): (String, Option<LoadedProbes>, Option<FastPathSession>) = (String::new(), None, None);
+        const MAX_PROBE_AUTHOR_RETRIES: usize = 2;
+        let mut author_failures = 0usize;
         'outer: for step in 1..=max_steps {
             let calls = self.step_llm(&drv, step, &instructions, &tools, &sid, on_event).await?;
             if calls.is_empty() { self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, `commit_probe_plan`, or `dispatch_direct_executor`.\n{}", self.meter.format())))?; continue; }
@@ -169,7 +171,16 @@ impl SpecifierSession {
                                 self.transcript.push(ResponseItem::function_call_output(call_id, format!("OK: {} parallel per-Probe Specifier(s) compiled v1; Phase-2 Exploiter<->Specifier active.\n{}", all.len(), self.meter.format())))?;
                                 cached_probes = Some(all); final_summary = summary; break 'outer;
                             }
-                            Err(e) => { on_event(SpecifierEvent::ValidationFailed { errors: vec![e.to_string()] }); self.transcript.push(ResponseItem::function_call_output(call_id, format!("PROBE AUTHORING FAILED: {e}\nRefine plan and call `commit_probe_plan` again.\n{}", self.meter.format())))?; }
+                            Err(e) => {
+                                author_failures += 1;
+                                on_event(SpecifierEvent::ValidationFailed { errors: vec![e.to_string()] });
+                                if author_failures >= MAX_PROBE_AUTHOR_RETRIES {
+                                    let msg = format!("PROBE AUTHORING FAILED after {author_failures} attempts: {e}");
+                                    self.transcript.push(ResponseItem::function_call_output(call_id, format!("{msg}\n{}", self.meter.format())))?;
+                                    return Err(anyhow!(msg));
+                                }
+                                self.transcript.push(ResponseItem::function_call_output(call_id, format!("PROBE AUTHORING FAILED (attempt {author_failures}/{MAX_PROBE_AUTHOR_RETRIES}): {e}\nFix the plan/requirements and call `commit_probe_plan` again.\n{}", self.meter.format())))?;
+                            }
                         }
                     }
                     Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; }

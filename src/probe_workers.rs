@@ -62,16 +62,13 @@ pub async fn run_planned_probe_lifecycle(
         config.workspace_dir.display(), item.scope_and_requirements, probe_path.display()
     );
     let mut spec_hist: Vec<ResponseItem> = Vec::new();
+    let spec_log = config.conversation_dir.join("subconversations").join(format!("specifier_{}.jsonl", item.probe_name));
     let v1_res = {
         let _permit = author_sem.acquire().await;
-        run_specifier_turn(&config, llm.as_ref(), &spec_sys, &spec_sid, &spec_policy, &mut web, &probe_path, &v1_prompt, MAX_SPECIFIER_V1_STEPS, &mut spec_hist).await
+        run_specifier_turn(&config, llm.as_ref(), &spec_sys, &spec_sid, &spec_policy, &mut web, &probe_path, &v1_prompt, MAX_SPECIFIER_V1_STEPS, &mut spec_hist, Some(&spec_log)).await
     };
     let (spec_v1, changelog) = match v1_res {
-        Ok(Some(pair)) => pair,
-        Ok(None) => {
-            let _ = v1_tx.send(Err(anyhow!("Specifier for '{}' exited without publishing v1", item.probe_name)));
-            mark_finalized(&tx); return;
-        }
+        Ok(pair) => pair,
         Err(e) => { let _ = v1_tx.send(Err(e)); mark_finalized(&tx); return; }
     };
     let finalized = config.max_hardening_rounds == 0;
@@ -119,10 +116,13 @@ async fn run_exploiter_vs_specifier(
         "Target Probe `{probe_name}` v1 (`{}`):\n```rust\n{}\n```\nBreak this Probe by submitting a wrong Adapter output that still passes `--check`.",
         probe_path.display(), fs::read_to_string(probe_path).unwrap_or_default()
     ))];
+    let spec_log = config.conversation_dir.join("subconversations").join(format!("specifier_{probe_name}.jsonl"));
+    let exp_log = config.conversation_dir.join("subconversations").join(format!("exploiter_{probe_name}.jsonl"));
     let (mut audit, mut version) = (ExploitAudit::default(), 1u64);
 
     for _round in 1..=config.max_hardening_rounds {
         let outcome = run_exploiter_round(config, llm.as_ref(), &exp_sys, &exp_sid, &exp_policy, &exp_scratch, &spec, version, &mut exp_hist, &mut audit).await;
+        save_worker_jsonl(&exp_log, &exp_hist);
         let finding = match outcome {
             Ok(ExploiterTurnResult::VerifiedExploit(proof)) => format!(
                 "{proof}\nPatch `{}` to reject this entire loophole class and call `publish_probe`.",
@@ -130,8 +130,8 @@ async fn run_exploiter_vs_specifier(
             ),
             _ => break,
         };
-        if let Ok(Some((new_spec, changelog))) = run_specifier_turn(
-            config, llm.as_ref(), spec_sys, spec_sid, spec_policy, web, probe_path, &finding, MAX_SPECIFIER_PATCH_STEPS, spec_hist,
+        if let Ok((new_spec, changelog)) = run_specifier_turn(
+            config, llm.as_ref(), spec_sys, spec_sid, spec_policy, web, probe_path, &finding, MAX_SPECIFIER_PATCH_STEPS, spec_hist, Some(&spec_log),
         ).await {
             version += 1; spec = new_spec; audit.exploits_patched += 1;
             let _ = tx.send(ProbeVersion { version, spec: spec.clone(), changelog: changelog.clone(), finalized: false });
@@ -207,19 +207,30 @@ async fn run_exploiter_round(
     Ok(ExploiterTurnResult::Exhausted)
 }
 
+fn save_worker_jsonl(path: &Path, items: &[ResponseItem]) {
+    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    let mut buf = String::new();
+    for item in items {
+        if let Ok(line) = serde_json::to_string(item) { buf.push_str(&line); buf.push('\n'); }
+    }
+    let _ = fs::write(path, buf);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_specifier_turn(
     config: &MochiConfig, llm: &dyn LlmClient, sys: &str, sid: &str, policy: &SandboxPolicy,
     web: &mut WebResearchManager, probe_path: &Path, prompt: &str, max_steps: usize, hist: &mut Vec<ResponseItem>,
-) -> Result<Option<(ProbeSpec, String)>> {
+    log_path: Option<&Path>,
+) -> Result<(ProbeSpec, String)> {
     let tools = specifier_tools();
+    let mut last_error: Option<String> = None;
     hist.push(ResponseItem::user(prompt));
     for _ in 0..max_steps {
         for n in web.drain_completed() { hist.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report))); }
         let resp = llm.respond(ResponseRequest::new(&config.specifier_model, hist).with_instructions(sys).with_tools(&tools, ToolChoice::Required).with_session_id(sid)).await?;
         hist.extend(resp.output.clone());
         let calls: Vec<(String, String, String)> = resp.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
-        if calls.is_empty() { hist.push(ResponseItem::user("Write/edit the Probe via `bash` and call `publish_probe`.")); continue; }
+        if calls.is_empty() { hist.push(ResponseItem::user("Write/edit the Probe via `bash` and call `publish_probe`.")); if let Some(p) = log_path { save_worker_jsonl(p, hist); } continue; }
         for (cid, name, args) in calls {
             if let Some(out) = handle_web_research_call(web, &name, &args) { hist.push(ResponseItem::function_call_output(cid, out)); continue; }
             let Ok(v) = extract_json_value(&args) else { hist.push(ResponseItem::function_call_output(cid, "Invalid JSON arguments.")); continue; };
@@ -227,6 +238,9 @@ async fn run_specifier_turn(
                 "bash" => {
                     let (cmd, tsec) = (v.get("command").and_then(Value::as_str).unwrap_or(""), v.get("timeout_sec").and_then(Value::as_u64).unwrap_or_else(default_cmd_timeout));
                     let out = run_bash_sandboxed(&config.workspace_dir, cmd, tsec, config.max_timeout_sec.min(180), policy, None).await.map(|r| r.format_compact()).unwrap_or_else(|e| format!("bash error: {e}"));
+                    if out.contains("SANDBOX DENIED") && last_error.is_none() {
+                        last_error = Some(out.lines().find(|l| l.contains("SANDBOX DENIED")).unwrap_or("SANDBOX DENIED").to_string());
+                    }
                     hist.push(ResponseItem::function_call_output(cid, out));
                 }
                 "publish_probe" => {
@@ -236,15 +250,28 @@ async fn run_specifier_turn(
                         Ok(new_spec) if errs.is_empty() => {
                             let _ = reconciled.save(config.ledger_path());
                             hist.push(ResponseItem::function_call_output(cid, "OK: Probe compiled and published."));
-                            return Ok(Some((new_spec, summary)));
+                            if let Some(p) = log_path { save_worker_jsonl(p, hist); }
+                            return Ok((new_spec, summary));
                         }
-                        Ok(_) => hist.push(ResponseItem::function_call_output(cid, format!("LEDGER VALIDATION FAILED:\n- {}\nRequired header: `@id`, `@summary` (5-1000), `@rationale` (3-1000), `@context` (3-1000), `@stake` (1-10).", errs.join("\n- ")))),
-                        Err(e) => { errs.push(format!("compile/describe error: {e:#}")); hist.push(ResponseItem::function_call_output(cid, format!("BUILD FAILED:\n- {}", errs.join("\n- ")))); }
+                        Ok(_) => {
+                            let msg = format!("LEDGER VALIDATION FAILED:\n- {}\nRequired header: `@id`, `@summary` (5-1000), `@rationale` (3-1000), `@context` (3-1000), `@stake` (1-10).", errs.join("\n- "));
+                            last_error = Some(errs.join("; "));
+                            hist.push(ResponseItem::function_call_output(cid, msg));
+                        }
+                        Err(e) => {
+                            let err_s = format!("{e:#}");
+                            errs.push(format!("compile/describe error: {err_s}"));
+                            last_error = Some(err_s.chars().take(400).collect());
+                            hist.push(ResponseItem::function_call_output(cid, format!("BUILD FAILED:\n- {}", errs.join("\n- "))));
+                        }
                     }
                 }
                 other => hist.push(ResponseItem::function_call_output(cid, format!("Unknown tool `{other}`."))),
             }
         }
+        if let Some(p) = log_path { save_worker_jsonl(p, hist); }
     }
-    Ok(None)
+    let stem = probe_path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
+    let detail = last_error.unwrap_or_else(|| "never called publish_probe".into());
+    Err(anyhow!("Specifier for '{stem}' exhausted {max_steps} steps without publishing v1 (last error: {detail})"))
 }

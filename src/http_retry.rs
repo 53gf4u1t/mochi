@@ -11,6 +11,20 @@ pub fn is_retryable_status(code: u16) -> bool {
     matches!(code, 408 | 429 | 500 | 502 | 503 | 504 | 520..=529)
 }
 
+/// Detects non-transient quota/plan refusals returned as HTTP 429 so we fail over
+/// to the next configured provider immediately instead of sleeping through 5 retries.
+pub fn is_hard_quota_refusal(code: u16, msg: &str) -> bool {
+    if code != 429 { return false; }
+    let lo = msg.to_ascii_lowercase();
+    lo.contains("usage limit")
+        || lo.contains("free usage")
+        || lo.contains("subscribe")
+        || lo.contains("insufficient credits")
+        || lo.contains("allowance_exhausted")
+        || lo.contains("quota exceeded")
+        || lo.contains("upgrade your plan")
+}
+
 fn retry_delay(resp: Option<&Response>, fallback_secs: u64) -> Duration {
     if let Some(secs) = resp
         .and_then(|r| r.headers().get("retry-after"))
@@ -44,7 +58,11 @@ where
                 }
                 let delay = retry_delay(Some(&resp), backoffs.get(attempt).copied().unwrap_or(1));
                 let snippet = resp.text().await.unwrap_or_default();
-                last_err = format!("HTTP {code}: {}", extract_provider_message(&snippet));
+                let msg = extract_provider_message(&snippet);
+                last_err = format!("HTTP {code}: {msg}");
+                if is_hard_quota_refusal(code, &msg) {
+                    return Err(anyhow!("{label} quota/plan refusal ({last_err})"));
+                }
                 if attempt < backoffs.len() {
                     tokio::time::sleep(delay).await;
                     continue;

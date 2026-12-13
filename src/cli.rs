@@ -7,7 +7,7 @@ use crate::{
     executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome}, llm::{LlmClient, ResponseItem, ResponseRequest},
     probe::{CheckKind, SubjectiveEvaluator}, probe_hub::ProbeHub, probe_runner::ProbeRunner, provider_chain::{ProviderChainClient, format_provider_chain}, rag::RagStore, ragd::SharedEmbedder, rust_probe::load_rust_probe,
     sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover}, session::SessionStore,
-    setup::{check_readiness, ensure_clone_runtime_dir}, specifier::{Specifier, SpecifierSession},
+    setup::{check_readiness, ensure_clone_runtime_dir}, specifier::{Specifier, SpecifierEvent, SpecifierSession},
     worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_hub},
 };
 use anyhow::{Context, Result};
@@ -242,7 +242,7 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             f.kv("Specifier", &settings.specifier_model);
             f.kv("Executor", &settings.executor_model);
             f.kv("Decider", format!("{} ({:?})", settings.decider_model, settings.decider_kind));
-            f.kv("Research", format!("{} · {}", settings.research_model, settings.web_search_url.as_deref().unwrap_or("managed RustXNG")));
+            f.kv("Research", format!("{} · {}", settings.research_model, settings.active_search_summary()));
             f.kv("Clone", format!("{} ({} · {})", settings.clone_model, settings.clone_tune.preset.label(), if settings.clone_tune.paused { "paused" } else { "active" }));
             println!();
             f.kv("Turn Budget", format!("spec {} · exec {}", ft(settings.max_specifier_turns), ft(settings.max_executor_turns)));
@@ -386,7 +386,18 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     let specifier = Arc::new(Specifier::from_session(Arc::clone(&spec_sess)));
     let spec_t0 = std::time::Instant::now();
     let loaded_res: Result<Vec<(Option<PathBuf>, _)>> = if specs_in.is_empty() {
-        spec_sess.lock().await.ingest_companion_turn(task, &mut |_| {}).await.map(|(_, ps)| ps.into_iter().map(|(p, s)| (Some(p), s)).collect())
+        spec_sess.lock().await.ingest_companion_turn(task, &mut |ev| {
+            match ev {
+                SpecifierEvent::TurnStarted { turn, meter } => println!("[spec] Turn {turn}: {meter}"),
+                SpecifierEvent::HardeningStarted { probes } => println!("[spec] Authoring {} probe(s): {}", probes.len(), probes.join(", ")),
+                SpecifierEvent::FastPathStarted { summary } => println!("[spec] Fast path: {summary}"),
+                SpecifierEvent::FastPathReviewing { failing_count } => println!("[spec] Fast path reviewing {failing_count} regression(s)"),
+                SpecifierEvent::ValidationFailed { errors } => println!("[spec] Validation failed: {}", errors.join(" | ")),
+                SpecifierEvent::Finished { summary, probes_found } => println!("[spec] Done ({probes_found} probe(s)): {summary}"),
+                _ => {}
+            }
+            let _ = io::stdout().flush();
+        }).await.map(|(_, ps)| ps.into_iter().map(|(p, s)| (Some(p), s)).collect())
     } else {
         specs_in.iter().map(|p| load_rust_probe(p, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins")).map(|s| (Some(p.clone()), s))).collect()
     };

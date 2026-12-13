@@ -8,7 +8,10 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const PROVIDER_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// Maps built-in role default model IDs across providers when falling back from OpenCode <-> OpenRouter;
 /// custom/explicit model IDs pass through unchanged.
@@ -38,11 +41,12 @@ pub fn map_model_for_provider(model: &str, provider: &str) -> String {
 /// combined error only once every enabled provider has failed.
 pub struct ProviderChainClient {
     entries: Vec<(String, Arc<dyn LlmClient>)>,
+    cooldowns: Mutex<HashMap<String, Instant>>,
 }
 
 impl ProviderChainClient {
     pub fn from_clients(entries: Vec<(String, Arc<dyn LlmClient>)>) -> Self {
-        Self { entries }
+        Self { entries, cooldowns: Mutex::new(HashMap::new()) }
     }
 
     pub fn from_settings(settings: &UserSettings, custom_endpoint: Option<&str>) -> Option<Self> {
@@ -63,7 +67,18 @@ impl ProviderChainClient {
                 (prov, Arc::new(client) as Arc<dyn LlmClient>)
             })
             .collect();
-        Some(Self { entries })
+        Some(Self { entries, cooldowns: Mutex::new(HashMap::new()) })
+    }
+
+    fn is_cooled_down(&self, prov: &str) -> bool {
+        let now = Instant::now();
+        self.cooldowns.lock().ok().and_then(|m| m.get(prov).copied()).is_some_and(|until| until > now)
+    }
+
+    fn mark_cooldown(&self, prov: &str) {
+        if let Ok(mut m) = self.cooldowns.lock() {
+            m.insert(prov.to_string(), Instant::now() + PROVIDER_COOLDOWN);
+        }
     }
 
     pub fn provider_names(&self) -> Vec<&str> {
@@ -84,7 +99,11 @@ impl LlmClient for ProviderChainClient {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
         if self.entries.is_empty() { return Err(anyhow!("No enabled LLM providers have credentials configured.")); }
         let mut errs = Vec::new();
+        let any_warm = self.entries.iter().any(|(p, _)| !self.is_cooled_down(p));
         for (prov, client) in &self.entries {
+            if any_warm && self.is_cooled_down(prov) {
+                continue;
+            }
             let mapped = map_model_for_provider(req.model, prov);
             let mut sub = ResponseRequest::new(&mapped, req.input);
             sub.instructions = req.instructions;
@@ -94,7 +113,14 @@ impl LlmClient for ProviderChainClient {
             sub.session_id = req.session_id;
             match client.respond(sub).await {
                 Ok(resp) => return Ok(resp),
-                Err(e) => errs.push(format!("{prov} ({mapped}): {e}")),
+                Err(e) => {
+                    let s = e.to_string();
+                    let lo = s.to_ascii_lowercase();
+                    if self.entries.len() > 1 && (lo.contains("quota/plan refusal") || lo.contains("http 401") || lo.contains("http 402")) {
+                        self.mark_cooldown(prov);
+                    }
+                    errs.push(format!("{prov} ({mapped}): {s}"));
+                }
             }
         }
         Err(anyhow!("All configured providers failed ({}): {}", self.provider_names().join(" -> "), errs.join(" | ")))

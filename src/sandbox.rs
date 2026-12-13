@@ -179,6 +179,46 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
     clean
 }
 
+/// Shell-aware word splitter preserving spaces inside `'...'`, `"..."`, and `\ ` escapes,
+/// while splitting on unquoted whitespace and shell operators (`;`, `|`, `&`, `(`, `)`).
+fn split_shell_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quote: Option<char> = None;
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => if ch == '\'' { quote = None; } else { cur.push(ch); },
+            Some(_) => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(&next) = chars.peek()
+                        && matches!(next, '"' | '\\' | '$' | '`' | ' ')
+                    {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        cur.push(ch);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => { quote = Some(ch); }
+                '\\' => if let Some(next) = chars.next() { cur.push(next); },
+                c if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')') => {
+                    if !cur.is_empty() { tokens.push(std::mem::take(&mut cur)); }
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    if !cur.is_empty() { tokens.push(cur); }
+    tokens
+}
+
 pub fn detect_outside_paths(command: &str, workspace: &Path, policy: &SandboxPolicy) -> Vec<PathBuf> {
     let sys_ro = ["/dev", "/usr", "/bin", "/sbin", "/opt/homebrew", "/System", "/Library", "/etc", "/private/etc", "/tmp", "/private/tmp", "/proc", "/sys"];
     let user_roots = ["/Users", "/home", "/Volumes", "/var", "/private/var", "/root", "/mnt", "/media"];
@@ -195,8 +235,8 @@ pub fn detect_outside_paths(command: &str, workspace: &Path, policy: &SandboxPol
             if !tag.is_empty() { heredoc_end = Some(tag.to_string()); }
         }
         let mut prev_redirect = false;
-        for raw_tok in line.split_whitespace() {
-            if matches!(raw_tok, ">" | ">>" | "1>" | "1>>" | "2>" | "2>>" | "<") { prev_redirect = true; continue; }
+        for raw_tok in split_shell_tokens(line) {
+            if matches!(raw_tok.as_str(), ">" | ">>" | "1>" | "1>>" | "2>" | "2>>" | "<") { prev_redirect = true; continue; }
             let mut tok = raw_tok.trim_matches(|c| matches!(c, '\'' | '"' | ';' | ')' | '(' | ','));
             let is_write = prev_redirect || tok.starts_with('>') || tok.starts_with(">>");
             prev_redirect = false;
