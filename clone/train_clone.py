@@ -124,7 +124,7 @@ def resolve_tune_cfg(args: argparse.Namespace) -> dict:
     return cfg
 
 
-def load_jsonl_messages(path: Path, allow_missing: bool = False, skip_corrupt: bool = False) -> list[dict]:
+def load_jsonl_messages(path: Path, allow_missing: bool = False, skip_corrupt: bool = True) -> list[dict]:
     if not path.exists():
         if allow_missing:
             return []

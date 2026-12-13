@@ -135,6 +135,8 @@ impl CloneView {
     }
 }
 
+type ExtRowsCache = RefCell<Option<(Instant, u64, Vec<[String; 5]>)>>;
+
 /// 4 Settings (prebuilt `Select` left sidebar + detail `ScrollBox` + `Table` for Extensions + `Textarea` for PERSONA.md).
 pub struct SettingsView {
     app: App,
@@ -146,7 +148,7 @@ pub struct SettingsView {
     pub ext_table: Table,
     pub persona_editor: Textarea,
     palette_cache: RefCell<Option<(Instant, ThemePalette)>>,
-    ext_rows_cache: RefCell<Option<(Instant, u64, Vec<[String; 5]>)>>,
+    ext_rows_cache: ExtRowsCache,
     rustxng_bin_cache: RefCell<Option<(Instant, bool)>>,
 }
 

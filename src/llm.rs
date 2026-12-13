@@ -10,7 +10,9 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::{HashMap, HashSet, VecDeque}, sync::Mutex};
+#[cfg(any(test, feature = "test-support"))]
+use std::collections::VecDeque;
+use std::{collections::{HashMap, HashSet}, sync::Mutex};
 use tokio::sync::OnceCell;
 
 #[async_trait]
