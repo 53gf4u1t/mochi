@@ -78,7 +78,7 @@ def ensure_linux_binary(code_hash: str) -> Path:
         if old != cached:
             old.unlink(missing_ok=True)
 
-    print(f"Building cached Linux release binary `{cached.name}` via rust:1.85-slim-bookworm...", flush=True)
+    print(f"Building cached Linux release binary `{cached.name}` via rust:1-slim-bookworm...", flush=True)
     cargo_vol = "mochi-bench-cargo-cache"
     target_vol = "mochi-bench-target-cache"
     build_cmd = [
@@ -88,7 +88,7 @@ def ensure_linux_binary(code_hash: str) -> Path:
         "-v", f"{cargo_vol}:/usr/local/cargo/registry",
         "-v", f"{target_vol}:/build/target",
         "-e", "CARGO_TARGET_DIR=/build/target",
-        "rust:1.85-slim-bookworm",
+        "rust:1-slim-bookworm",
         "bash", "-lc",
         (
             "set -euo pipefail; "
