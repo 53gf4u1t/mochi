@@ -8,20 +8,33 @@ pub const DECIDER_ROUTE_THRESHOLD: f32 = 0.55;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AgentRole { #[serde(alias = "orchestrator")] Companion, Specifier, Executor, FactAgent }
+pub enum AgentRole { #[serde(alias = "orchestrator")] Companion, Specifier, Exploiter, Executor, FactAgent }
 
 impl AgentRole {
-    pub const ALL: [AgentRole; 4] = [Self::Companion, Self::Specifier, Self::Executor, Self::FactAgent];
+    pub const ALL: [AgentRole; 5] = [Self::Companion, Self::Specifier, Self::Exploiter, Self::Executor, Self::FactAgent];
     pub fn key(self) -> &'static str {
-        match self { Self::Companion => "companion", Self::Specifier => "specifier", Self::Executor => "executor", Self::FactAgent => "fact_agent" }
+        match self {
+            Self::Companion => "companion",
+            Self::Specifier => "specifier",
+            Self::Exploiter => "exploiter",
+            Self::Executor => "executor",
+            Self::FactAgent => "fact_agent",
+        }
     }
     pub fn badge(self) -> &'static str {
-        match self { Self::Companion => "Comp", Self::Specifier => "Spec", Self::Executor => "Exec", Self::FactAgent => "Fact" }
+        match self {
+            Self::Companion => "Comp",
+            Self::Specifier => "Spec",
+            Self::Exploiter => "Expl",
+            Self::Executor => "Exec",
+            Self::FactAgent => "Fact",
+        }
     }
     pub fn parse_one(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "companion" | "comp" | "orchestrator" | "orch" => Some(Self::Companion),
             "specifier" | "spec" => Some(Self::Specifier),
+            "exploiter" | "expl" => Some(Self::Exploiter),
             "executor" | "exec" => Some(Self::Executor),
             "fact_agent" | "fact" | "project_fact" | "qa" => Some(Self::FactAgent),
             _ => None,
@@ -31,7 +44,7 @@ impl AgentRole {
         let mut out = Vec::new();
         for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let role = Self::parse_one(tok)
-                .ok_or_else(|| anyhow::anyhow!("unknown agent role '{tok}' (use companion,specifier,executor,fact_agent)"))?;
+                .ok_or_else(|| anyhow::anyhow!("unknown agent role '{tok}' (use companion,specifier,exploiter,executor,fact_agent)"))?;
             if !out.contains(&role) { out.push(role); }
         }
         Ok(out)
@@ -68,14 +81,38 @@ pub struct PluginRecord {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExtensionTelemetry {
+    #[serde(default)] pub uses: u64,
+    #[serde(default)] pub probe_passes: u64,
+    #[serde(default)] pub probe_fails: u64,
+    #[serde(default)] pub last_used_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExtensionsStore {
     #[serde(default)] pub skills: BTreeMap<String, ExtensionRoute>,
     #[serde(default)] pub mcps: BTreeMap<String, ExtensionRoute>,
     #[serde(default)] pub plugins: BTreeMap<String, PluginRecord>,
     #[serde(default)] pub marketplaces: Vec<MarketplaceEntry>,
+    #[serde(default)] pub telemetry: BTreeMap<String, ExtensionTelemetry>,
+    /// Approved host MCP spec fingerprints (`server_name -> blake3 hex`) enforced when `confirm_new_mcps == true`.
+    #[serde(default)] pub approved_mcp_hashes: BTreeMap<String, String>,
 }
 
 impl ExtensionsStore {
+    pub fn approve_mcp_hash(&mut self, name: &str, fingerprint: String) {
+        self.approved_mcp_hashes.insert(name.to_string(), fingerprint);
+    }
+    pub fn is_mcp_hash_approved(&self, name: &str, fingerprint: &str) -> bool {
+        self.approved_mcp_hashes.get(name).is_some_and(|h| h == fingerprint)
+    }
+    pub fn record_outcome(&mut self, kind: ExtensionKind, name: &str, passed: bool) {
+        let key = format!("{}:{name}", match kind { ExtensionKind::Skill => "skill", ExtensionKind::Mcp => "mcp" });
+        let entry = self.telemetry.entry(key).or_default();
+        entry.uses += 1;
+        if passed { entry.probe_passes += 1; } else { entry.probe_fails += 1; }
+        entry.last_used_ms = crate::llm::now_unix_ms();
+    }
     pub fn path_in(config_dir: &Path) -> PathBuf { config_dir.join("extensions.json") }
     pub fn load_from(path: &Path) -> Self {
         fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
@@ -87,7 +124,7 @@ impl ExtensionsStore {
         let map = match kind { ExtensionKind::Skill => &self.skills, ExtensionKind::Mcp => &self.mcps };
         match map.get(name) {
             Some(r) => r.enabled && r.agents.contains(&role),
-            None => matches!(role, AgentRole::Specifier | AgentRole::Executor),
+            None => matches!(role, AgentRole::Specifier | AgentRole::Exploiter | AgentRole::Executor),
         }
     }
 }
@@ -115,6 +152,9 @@ pub fn permitted_roles(s: &RouteSubject) -> Vec<AgentRole> {
         roles.push(AgentRole::FactAgent);
     }
     roles.push(AgentRole::Specifier);
+    if s.kind == ExtensionKind::Skill {
+        roles.push(AgentRole::Exploiter);
+    }
     roles.push(AgentRole::Executor);
     roles
 }
@@ -182,6 +222,7 @@ fn role_prompt(r: AgentRole) -> &'static str {
         AgentRole::Companion => "Should the code-blind Companion (user alignment and requirements) use this skill?",
         AgentRole::FactAgent => "Should ProjectFactAgent (read-only workspace analyst with scratchpad bash and web research) use this extension?",
         AgentRole::Specifier => "Should Specifier (verification Probes and requirement specs) use this extension?",
+        AgentRole::Exploiter => "Should Exploiter (adversarial bypass attacks on verification Probes) use this skill?",
         AgentRole::Executor => "Should Executor (building deliverables and running tools) use this extension?",
     }
 }

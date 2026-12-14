@@ -125,7 +125,9 @@ impl FastPathSession {
             .unwrap_or_default().into_iter().map(|(p, _)| p).collect();
         let mut wt_cfg = self.base_config.clone();
         wt_cfg.workspace_dir = self.work_dir.clone();
-        let policy = SandboxPolicy::from_config(&wt_cfg).with_readonly_paths(probe_paths);
+        let policy = SandboxPolicy::from_config(&wt_cfg)
+            .with_extensions_from_config(&wt_cfg, true)
+            .with_extra_readonly_paths(probe_paths);
         let exec_rule = reactive_tool_execution_rule(true, false);
         let style = ste100_style_rule(80, None);
         let sys = format!(

@@ -78,6 +78,8 @@ pub enum ConfigCommands {
         decider_kind: Option<String>,
         #[arg(long)]
         research_model: Option<String>,
+        #[arg(long, alias = "system-enhancer-model")]
+        enhancer_model: Option<String>,
         #[arg(long)]
         web_search_url: Option<String>,
         #[arg(long)]
@@ -530,6 +532,7 @@ pub fn run_config_cmd(
             decider_model,
             decider_kind,
             research_model,
+            enhancer_model,
             web_search_url,
             tinyfish_api_key,
             enable_tinyfish,
@@ -577,6 +580,7 @@ pub fn run_config_cmd(
                 (&mut next.executor_model, executor_model),
                 (&mut next.decider_model, decider_model),
                 (&mut next.research_model, research_model),
+                (&mut next.enhancer_model, enhancer_model),
             ] {
                 if let Some(m) = src {
                     *dst = m;
@@ -799,6 +803,19 @@ pub fn run_config_cmd(
                     "{} · {}",
                     format_role_model_badge(&settings.research_model, fb),
                     settings.active_search_summary()
+                ),
+            );
+            f.kv(
+                "Enhancer",
+                format_role_model_badge(settings.effective_enhancer_model(), fb),
+            );
+            f.kv(
+                "Extensions",
+                format!(
+                    "{} · evolve={} · mcp_confirm={}",
+                    settings.extensions.enabled_sources_summary(),
+                    if settings.extensions.auto_evolve { "auto" } else { "manual" },
+                    if settings.extensions.confirm_new_mcps { "ask" } else { "auto" },
                 ),
             );
             f.kv(

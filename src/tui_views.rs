@@ -1220,6 +1220,9 @@ impl MochiUi {
                         &[("type", "filter"), ("tab", "role"), ("↑/↓", "move"), ("enter", "assign"), ("esc", "clear")]
                     }
                 }
+                ActiveView::Settings if s.settings_focus == SettingsFocus::Detail && s.settings_section == crate::tui_views_extra::SEC_EXTENSIONS => {
+                    &[("↑/↓", "move"), ("enter", "toggle"), ("←/→", "view"), ("s", "sync"), ("tab", "sidebar")]
+                }
                 ActiveView::Settings if s.settings_focus == SettingsFocus::Detail => &[("↑/↓", "move"), ("enter", "select"), ("tab", "sidebar"), ("esc", "back")],
                 ActiveView::Settings => &[("↑/↓", "section"), ("enter", "configure"), ("ctrl+p", "palette")],
             }

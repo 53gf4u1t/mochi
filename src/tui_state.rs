@@ -479,6 +479,7 @@ pub struct AppState {
     pub settings_focus: SettingsFocus,
     pub general_cursor: usize,
     pub ext_cursor: usize,
+    pub ext_subview: usize,
     pub ext_rev: u64,
     pub editing_persona: bool,
     pub help_open: bool,
@@ -591,12 +592,16 @@ impl AppState {
             status_whisper: "Ready — tell Mochi what you want to build or research.".into(),
             active_error: None,
             pending_toasts: Vec::new(),
-            wizard: SetupWizardState::from_settings(
-                settings,
-                config_path,
-                data_dir,
-                !readiness.is_complete(),
-            ),
+            wizard: {
+                let mut w = SetupWizardState::from_settings(
+                    settings,
+                    config_path,
+                    data_dir,
+                    !readiness.is_complete(),
+                );
+                w.workspace_dir = config.workspace_dir.clone();
+                w
+            },
             quick_picker_open: false,
             quick_picker,
             quick_picker_retry: None,
@@ -621,6 +626,7 @@ impl AppState {
             settings_focus: SettingsFocus::Sidebar,
             general_cursor: 0,
             ext_cursor: 0,
+            ext_subview: 0,
             ext_rev: 0,
             editing_persona: false,
             help_open: false,
@@ -629,11 +635,14 @@ impl AppState {
     }
 
     pub fn settings_inline_pane_kind(&self) -> Option<ConfigPaneKind> {
-        use crate::tui_views_extra::{SEC_CLONE, SEC_PROFILES, SEC_PROVIDERS, SEC_RUNTIME, SEC_SEARCH};
+        use crate::tui_views_extra::{
+            SEC_CLONE, SEC_EXTENSIONS, SEC_PROFILES, SEC_PROVIDERS, SEC_RUNTIME, SEC_SEARCH,
+        };
         match self.settings_section {
             SEC_PROVIDERS => Some(ConfigPaneKind::Providers),
             SEC_PROFILES => Some(ConfigPaneKind::Profiles),
             SEC_SEARCH => Some(ConfigPaneKind::Search),
+            SEC_EXTENSIONS if self.ext_subview == 1 => Some(ConfigPaneKind::Extensions),
             SEC_CLONE => Some(ConfigPaneKind::Clone),
             SEC_RUNTIME => Some(ConfigPaneKind::Runtime),
             _ => None,

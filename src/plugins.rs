@@ -115,7 +115,8 @@ pub async fn install_plugin(
     }).await.context("plugin source task panicked")??;
     let (manifest, _) = find_manifest(&src_dir)?;
     validate_plugin_name(&manifest.name)?;
-    let plugins_root = data_dir.join("plugins");
+    let ext_dir = crate::ext_store::ensure_extensions_repo(data_dir, Some(config_dir))?;
+    let plugins_root = ext_dir.join("plugins");
     fs::create_dir_all(&plugins_root)?;
     let canon_plugins = fs::canonicalize(&plugins_root)?;
     let dest = canon_plugins.join(&manifest.name);
@@ -173,6 +174,7 @@ pub async fn install_plugin(
     };
     store.plugins.insert(record.name.clone(), record.clone());
     store.save_to(&store_path)?;
+    let _ = crate::ext_store::git_commit_if_dirty(&ext_dir, &format!("feat(plugin/{}): install plugin", record.name));
     Ok(record)
 }
 
@@ -241,11 +243,14 @@ pub fn remove_plugin(name: &str, config_dir: &Path, data_dir: &Path) -> Result<b
     let tag = format!("plugin:{name}");
     store.skills.retain(|_, r| r.source != tag);
     store.mcps.retain(|_, r| r.source != tag);
-    let plugins_root = data_dir.join("plugins");
-    let dir = plugins_root.join(name);
-    if dir.exists() && let Ok(cr) = fs::canonicalize(&plugins_root) && let Ok(cd) = fs::canonicalize(&dir) && cd.starts_with(&cr) {
-        fs::remove_dir_all(&cd)?;
+    let ext_dir = crate::ext_store::extensions_root(data_dir);
+    for plugins_root in [ext_dir.join("plugins"), data_dir.join("plugins")] {
+        let dir = plugins_root.join(name);
+        if dir.exists() && let Ok(cr) = fs::canonicalize(&plugins_root) && let Ok(cd) = fs::canonicalize(&dir) && cd.starts_with(&cr) {
+            fs::remove_dir_all(&cd)?;
+        }
     }
+    let _ = crate::ext_store::git_commit_if_dirty(&ext_dir, &format!("chore(plugin/{name}): remove plugin"));
     store.save_to(&store_path)?;
     Ok(removed)
 }

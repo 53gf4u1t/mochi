@@ -68,7 +68,8 @@ async fn rustxng_categories_dedupe_tracking_strip_and_lru_cache() -> Result<()> 
     let tmp = tempdir()?;
     let client = RustXngClient::new(tmp.path().to_path_buf(), 18999, Some(base))
         .with_tinyfish(None, None)
-        .with_exa(None, None);
+        .with_exa(None, None)
+        .with_freellmapi(None, None);
     let r1 = client.search("ghostty config", Some("it"), 6).await?;
     assert!(!r1.cached);
     assert_eq!(r1.hits.len(), 2, "tracking-param duplicate URL must be deduped");

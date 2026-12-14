@@ -20,6 +20,7 @@ pub enum ConfigPaneKind {
     Providers,
     Profiles,
     Search,
+    Extensions,
     Clone,
     Runtime,
 }
@@ -29,6 +30,7 @@ pub enum ConfigPaneKind {
 pub struct InlineExtras<'a> {
     pub clone_paused: Option<bool>,
     pub footnote: Option<&'a str>,
+    pub hide_title: bool,
 }
 
 /// Single reusable OpenTUI configuration pane mounted inside Setup Wizard AND Settings.
@@ -150,7 +152,7 @@ impl ConfigPaneWidget {
             ConfigPaneKind::Providers => w.provider_view != ProviderSubView::EditKey,
             ConfigPaneKind::Profiles => matches!(w.profile_view, ProfileSubView::List | ProfileSubView::Configure),
             ConfigPaneKind::Search => w.search_view != ProviderSubView::EditKey,
-            ConfigPaneKind::Clone | ConfigPaneKind::Runtime => true,
+            ConfigPaneKind::Extensions | ConfigPaneKind::Clone | ConfigPaneKind::Runtime => true,
         };
         let show_key = match kind {
             ConfigPaneKind::Providers => w.provider_view == ProviderSubView::EditKey,
@@ -160,6 +162,7 @@ impl ConfigPaneWidget {
         };
         let show_picker = kind == ConfigPaneKind::Profiles && w.profile_view == ProfileSubView::EditModels;
 
+        self.card_title.visible(!extras.hide_title);
         self.header_group.margin_edge(Edge::Bottom, u32::from(avail_h >= 10));
         self.options_box.visible(show_opts).gap(u32::from(avail_h >= 10));
         self.key_box
@@ -184,6 +187,7 @@ impl ConfigPaneWidget {
             ConfigPaneKind::Providers => self.sync_providers(w, t, focused, avail_w, avail_h),
             ConfigPaneKind::Profiles => self.sync_profiles(w, t, focused, avail_w, avail_h),
             ConfigPaneKind::Search => self.sync_search(w, t, focused, avail_w, avail_h),
+            ConfigPaneKind::Extensions => self.sync_extensions_pane(w, t, focused, avail_w, avail_h),
             ConfigPaneKind::Clone => self.sync_clone(w, t, focused, avail_w, avail_h, extras.clone_paused),
             ConfigPaneKind::Runtime => self.sync_runtime(w, t, focused, avail_w, avail_h),
         }
@@ -410,7 +414,7 @@ impl ConfigPaneWidget {
                         ),
                         ProfileAction::EditModels => (
                             "Change models",
-                            RowBadge::Pill("5 roles", t.blue),
+                            RowBadge::Pill("6 roles", t.blue),
                             models_desc.clone(),
                         ),
                         ProfileAction::Rename => (
@@ -586,6 +590,112 @@ impl ConfigPaneWidget {
                     self.key_input.set_value(&w.api_key_input);
                 }
             }
+        }
+    }
+
+    fn sync_extensions_pane(
+        &self,
+        w: &SetupWizardState,
+        t: &Theme,
+        focused: bool,
+        avail_w: usize,
+        avail_h: u16,
+    ) {
+        for r in &self.option_rows { r.hide(); }
+        let pad_x = if avail_w < 68 { 1 } else { 2 };
+        let narrow = avail_w < 78;
+        // Keep all 6 rows + footnote comfortably above the fold without vertical scroll on 160x44.
+        let show_desc = avail_h >= 40;
+        self.options_box.gap(u32::from(avail_h >= 16));
+        self.card_title.set_text("Extensions  ·  Sources & Policy".fg(t.text).bold());
+        let sub = if narrow {
+            "Mochi evolves its own extensions; shared folders are optional."
+        } else {
+            "Mochi builds and evolves its own multi-agent skills, MCPs & plugins. Shared folders are optional, stay read-only, and single-agent skills may be suboptimal until adapted."
+        };
+        self.card_sub.set_text(sub.fg(t.subtext0));
+
+        let ext = &w.extensions;
+        let sep_policy = avail_h >= 20;
+        let rows: [(String, RowBadge<'_>, &'static str, bool); 6] = [
+            (
+                if show_desc {
+                    "Shared Agent Skills".into()
+                } else {
+                    "Shared Agent Skills  ·  ~/.agents/skills".into()
+                },
+                if ext.sync_user_agents_skills { RowBadge::Pill("Synced", t.green) } else { RowBadge::Muted("Off") },
+                "~/.agents/skills · read-only mirror into Mochi's git repo",
+                false,
+            ),
+            (
+                if show_desc {
+                    "Project Shared Skills".into()
+                } else {
+                    "Project Shared Skills  ·  .agents / .claude".into()
+                },
+                if ext.sync_project_shared_skills { RowBadge::Pill("Synced", t.green) } else { RowBadge::Muted("Off") },
+                ".agents/skills & .claude/skills · read-only mirror",
+                false,
+            ),
+            (
+                if show_desc {
+                    "Project MCP Config".into()
+                } else {
+                    "Project MCP Config  ·  .mcp.json".into()
+                },
+                if ext.sync_project_mcp { RowBadge::Pill("Synced", t.green) } else { RowBadge::Muted("Off") },
+                "Workspace .mcp.json servers · trust-gated before launch",
+                false,
+            ),
+            (
+                if show_desc {
+                    "External Plugins & Skills".into()
+                } else {
+                    "External Plugins & Skills  ·  Claude / Codex".into()
+                },
+                if ext.sync_external_plugins { RowBadge::Pill("Synced", t.green) } else { RowBadge::Muted("Off") },
+                "~/.claude/plugins & ~/.codex/skills · read-only mirror",
+                false,
+            ),
+            (
+                if show_desc {
+                    "Self-Improving Extensions".into()
+                } else if narrow {
+                    "Self-Improving Extensions  ·  auto-evolve".into()
+                } else {
+                    "Self-Improving Extensions  ·  promote verified & revert regressions".into()
+                },
+                if ext.auto_evolve { RowBadge::Pill("Auto", t.teal) } else { RowBadge::Muted("Manual") },
+                "Promote verified workflows and revert regressions automatically after runs",
+                sep_policy,
+            ),
+            (
+                if show_desc {
+                    "Confirm New MCP Launches".into()
+                } else if narrow {
+                    "Confirm New MCP Launches  ·  host MCP guard".into()
+                } else {
+                    "Confirm New MCP Launches  ·  prompt on new/modified host MCPs".into()
+                },
+                if ext.confirm_new_mcps { RowBadge::Pill("Ask", t.peach) } else { RowBadge::Muted("Auto-trust") },
+                "Prompt before launching newly added or modified host MCP servers",
+                false,
+            ),
+        ];
+
+        for (i, (title, badge, desc, sep_top)) in rows.into_iter().enumerate() {
+            self.option_rows[i].set(
+                t,
+                w.ext_pane_cursor == i,
+                focused,
+                pad_x,
+                show_desc,
+                sep_top,
+                title,
+                badge,
+                desc,
+            );
         }
     }
 

@@ -643,6 +643,17 @@ pub fn spawn_continuous_specifier_worker(
                                 rs.len()
                             )),
                         );
+                        let all_passed = !rs.is_empty()
+                            && rs.iter().all(|r| r.merged && r.merge_conflict.is_none());
+                        spawn_post_task_evolution_if_needed(
+                            config.clone(),
+                            Arc::clone(&llm),
+                            ui_tx.clone(),
+                            scoped_conv.clone(),
+                            all_passed,
+                            format!("Parallel worktrees completed ({} probe(s))", rs.len()),
+                            0,
+                        );
                     }
                     Err(e) => {
                         emit_scoped(
@@ -671,6 +682,7 @@ pub fn spawn_continuous_specifier_worker(
                     exec = exec.with_probe_hub(hub);
                 }
                 let ledger_path = config.ledger_path();
+                let mut appeal_count = 0usize;
                 let mut forward = |ev: ExecutorEvent| {
                     match &ev {
                         ExecutorEvent::ProbeFinished {
@@ -692,6 +704,7 @@ pub fn spawn_continuous_specifier_worker(
                             );
                         }
                         ExecutorEvent::CircuitTripped { probe_name, .. } => {
+                            appeal_count += 1;
                             ledger.set_probe_status(probe_name, RequirementStatus::Appeal);
                             let _ = ledger.save(&ledger_path);
                             emit_scoped(
@@ -712,6 +725,15 @@ pub fn spawn_continuous_specifier_worker(
                             UiUpdate::ExecFinished(format!(
                                 "Completed in {turns} turns: {summary}"
                             )),
+                        );
+                        spawn_post_task_evolution_if_needed(
+                            config.clone(),
+                            Arc::clone(&llm),
+                            ui_tx.clone(),
+                            scoped_conv.clone(),
+                            true,
+                            summary,
+                            appeal_count,
                         );
                     }
                     Ok(ExecutorOutcome::EscalatedToUser {
@@ -778,6 +800,36 @@ pub fn spawn_continuous_specifier_worker(
                 }
                 _ = work_fut => {}
             }
+        }
+    });
+}
+
+fn spawn_post_task_evolution_if_needed(
+    config: MochiConfig,
+    llm: Arc<dyn LlmClient>,
+    ui_tx: mpsc::UnboundedSender<UiUpdate>,
+    scoped_conv: Option<String>,
+    probes_passed: bool,
+    summary: String,
+    appeal_count: usize,
+) {
+    let trigger = crate::ext_maintainer::PostTaskEvolutionTrigger {
+        probes_passed,
+        summary,
+        exploiter_rounds: 0,
+        appeal_count,
+        used_extensions: Vec::new(),
+        ephemeral_dir: config.ephemeral_extensions_dir(),
+        conversation_dir: config.conversation_dir.clone(),
+    };
+    if !crate::ext_maintainer::should_run_post_task_evolution(&config, &trigger) {
+        return;
+    }
+    tokio::spawn(async move {
+        if let Ok(Some(milestone)) =
+            crate::ext_maintainer::run_post_task_evolution(&config, llm, trigger).await
+        {
+            emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::PhaseMilestone(milestone));
         }
     });
 }

@@ -472,9 +472,9 @@ fn opentui_setup_wizard_renders_all_steps_with_intuitive_shortcuts_and_zero_alt(
 fn agent_prompts_enforce_pragmatic_asd_ste100_without_constraining_think() {
     let orch = mochi::prompts::companion_system_prompt("concise");
     let spec_orch = mochi::prompts::specifier_companion_system_prompt("p", "/w", "/p", "/ps", "/cs", "/ca");
-    let spec = mochi::prompts::specifier_system_prompt("p", "/w", "demo", "/p/demo.rs", "/ps", "/cs", "/ca", Some("/t/spec_full.jsonl"));
-    let exp = mochi::prompts::exploiter_system_prompt("/w", "demo", "/p/demo.rs", "/cs", "/ps", Some("/t/exp_full.jsonl"));
-    let exec = mochi::prompts::executor_system_prompt("p", "[]", "/ps", "/cs", "/ca", "/a", 5, Some("/t/exec_full.jsonl"));
+    let spec = mochi::prompts::specifier_system_prompt("p", "/w", "demo", "/p/demo.rs", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/t/spec_full.jsonl"));
+    let exp = mochi::prompts::exploiter_system_prompt("/w", "demo", "/p/demo.rs", "/cs", "/ps", "/ext", "/eph", Some("/t/exp_full.jsonl"));
+    let exec = mochi::prompts::executor_system_prompt("p", "[]", "/ps", "/cs", "/ca", "/a", "/ext", "/eph", true, 5, Some("/t/exec_full.jsonl"));
 
     assert!(orch.contains("ASD-STE100") && orch.contains("leave internal <think> reasoning unconstrained"));
     for (name, p) in [("spec_orch", spec_orch), ("spec", spec), ("exp", exp), ("exec", exec)] {
@@ -636,10 +636,31 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     ui_full.toasts.dismiss();
     st.wizard.provider_view = mochi::setup_wizard::ProviderSubView::List;
 
+    st.wizard.step = mochi::setup_wizard::WizardStep::Extensions;
+    ui_full.sync(&st);
+    save_cap("27_full160x44_wizard_extensions", &app_full.render())?;
+    ui_split.sync(&st);
+    save_cap("28_split160x22_wizard_extensions", &app_split.render())?;
+    st.wizard.active = false;
+    st.view = ActiveView::Settings;
+    st.settings_section = mochi::tui_views_extra::SEC_EXTENSIONS;
+    st.settings_focus = mochi::tui_state::SettingsFocus::Detail;
+    st.ext_subview = 0;
+    ui_full.sync(&st);
+    save_cap("29_full160x44_settings_ext_installed", &app_full.render())?;
+    st.ext_subview = 1;
+    ui_full.sync(&st);
+    save_cap("30_full160x44_settings_ext_sources", &app_full.render())?;
+    st.ext_subview = 0;
+    st.wizard.active = true;
+
     let app_sm = TestApp::with_options(80, 24, AppOptions::default().with_theme(st.theme.to_opentui_theme()));
     let ui_sm = MochiUi::build(&app_sm, &st.theme);
     st.active_error = None;
     st.wizard.active = true;
+    st.wizard.step = mochi::setup_wizard::WizardStep::Extensions;
+    ui_sm.sync(&st);
+    save_cap("31_compact80x24_wizard_extensions", &app_sm.render())?;
     st.wizard.step = mochi::setup_wizard::WizardStep::ProviderKey;
     st.wizard.provider_view = mochi::setup_wizard::ProviderSubView::List;
     ui_sm.sync(&st);

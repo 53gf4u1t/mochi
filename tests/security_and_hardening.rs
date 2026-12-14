@@ -148,6 +148,8 @@ fn plugins_skills_and_mcp_fail_closed_on_traversal_symlinks_and_missing_annotati
             dir: skill_dir,
             source: "user".into(),
             has_scripts: false,
+            mochi_native: false,
+            role_files: Default::default(),
         }];
         let res = exec_read_skill(&skills, "demo-skill", Some("leak.md"));
         assert!(

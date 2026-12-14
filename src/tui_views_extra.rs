@@ -321,6 +321,8 @@ pub struct SettingsView {
     pub persona_editor: Textarea,
     ext_wrap: View,
     ext_hdr: Text,
+    pub ext_tab_installed: Text,
+    pub ext_tab_sources: Text,
     ext_sub: Text,
     ext_card: View,
     ext_scroll: ScrollBox,
@@ -456,9 +458,20 @@ impl SettingsView {
             .child(&persona_guide_box)
             .child(&persona_editor_box);
 
-        // Extensions (Playful colorful Catppuccin pills + flush tonal interactive rows + detail strip)
+        // Extensions (Unified bubble subview switcher: Installed | Sources & Policy + git commits)
         let ext_hdr = Text::new(app, "").shrink(0.0);
-        let ext_sub = Text::new(app, "Toggle plugins, skills, and trusted MCP servers inline.")
+        let ext_tab_installed = Text::new(app, "").shrink(0.0);
+        let ext_tab_sources = Text::new(app, "").shrink(0.0);
+        let ext_tab_track = View::new(app)
+            .row()
+            .align_items(Align::Center)
+            .gap(0)
+            .margin_edge(Edge::Top, 1)
+            .margin_edge(Edge::Bottom, 1)
+            .shrink(0.0)
+            .child(&ext_tab_installed)
+            .child(&ext_tab_sources);
+        let ext_sub = Text::new(app, "Toggle installed extensions inline, or press → for Sources & Policy.")
             .fg(t.subtext0)
             .margin_edge(Edge::Bottom, 1)
             .shrink(0.0);
@@ -467,8 +480,8 @@ impl SettingsView {
             .scrollbars(true)
             .scrollbar_colors(t.surface2, t.mantle)
             .content_gap(1)
-            .grow(1.0);
-        let ext_empty = Text::new(app, "No plugins, skills, or MCP servers installed yet.\nAdd them anytime via `mochi plugin`, `mochi skill`, or `mochi mcp`.")
+            .shrink(0.0);
+        let ext_empty = Text::new(app, "No extensions installed yet.\nMochi builds and evolves its own extensions, or press → for Sources & Policy.")
             .fg(t.overlay1)
             .wrap(WrapMode::Word)
             .visible(false);
@@ -476,7 +489,7 @@ impl SettingsView {
             .bg(t.mantle)
             .padding_x(1)
             .padding_y(1)
-            .grow(1.0)
+            .shrink(0.0)
             .child(&ext_scroll)
             .child(&ext_empty);
         let ext_detail_text = Text::new(app, "").fg(t.subtext1).wrap(WrapMode::Word);
@@ -493,9 +506,10 @@ impl SettingsView {
             .child(&ext_detail_text);
         let ext_wrap = View::new(app)
             .gap(0)
-            .grow(1.0)
+            .shrink(0.0)
             .visible(false)
             .child(&ext_hdr)
+            .child(&ext_tab_track)
             .child(&ext_sub)
             .child(&ext_card)
             .child(&ext_detail_box);
@@ -507,10 +521,10 @@ impl SettingsView {
             .grow(1.0);
         detail_scroll
             .add(&general_wrap)
+            .add(&ext_wrap)
             .add(&config_pane.root)
             .add(&appearance_wrap)
-            .add(&persona_wrap)
-            .add(&ext_wrap);
+            .add(&persona_wrap);
 
         let detail_wrap = View::new(app)
             .bg(t.base)
@@ -555,6 +569,8 @@ impl SettingsView {
             persona_editor,
             ext_wrap,
             ext_hdr,
+            ext_tab_installed,
+            ext_tab_sources,
             ext_sub,
             ext_card,
             ext_scroll,
@@ -626,6 +642,8 @@ impl SettingsView {
 
         if s.settings_section == SEC_GENERAL {
             self.sync_general(s, t, detail_focused, avail_w, avail_h);
+        } else if s.settings_section == SEC_EXTENSIONS {
+            self.sync_extensions(s, t, detail_focused, avail_w, avail_h);
         } else if let Some(kind) = pane_kind {
             let auth_path = UserSettings::auth_file_path_for(&s.config_path);
             let auth_disp = shorten_path_for_foot(&auth_path);
@@ -640,8 +658,6 @@ impl SettingsView {
             self.sync_appearance(s, t, detail_focused, avail_w, avail_h);
         } else if s.settings_section == SEC_PERSONA {
             self.sync_persona(s, t, detail_focused);
-        } else if s.settings_section == SEC_EXTENSIONS {
-            self.sync_extensions(s, t, detail_focused, avail_h);
         }
     }
 
@@ -729,7 +745,7 @@ impl SettingsView {
         }
     }
 
-    fn sync_extensions(&self, s: &AppState, t: &Theme, focused: bool, avail_h: u16) {
+    fn sync_extensions(&self, s: &AppState, t: &Theme, focused: bool, avail_w: usize, avail_h: u16) {
         let rows = {
             let mut cache = self.ext_rows_cache.borrow_mut();
             match cache.as_ref() {
@@ -806,6 +822,7 @@ impl SettingsView {
         let mcps_n = rows.iter().filter(|r| r.kind == "MCP").count();
         let plugins_n = rows.iter().filter(|r| r.kind == "PLUGIN").count();
 
+        let commits = crate::ext_store::git_commit_count(&s.data_dir);
         let mut hdr = vec!["Extensions  ".fg(t.text).bold()];
         hdr.extend(t.pill_spans(format!("{total} installed"), t.crust, t.teal, t.base));
         hdr.push(" ".into());
@@ -826,12 +843,59 @@ impl SettingsView {
             hdr.push(" ".into());
             hdr.extend(t.pill_spans(format!("{plugins_n} plugins"), t.crust, t.peach, t.base));
         }
+        if commits > 0 {
+            hdr.push(" ".into());
+            hdr.extend(t.pill_spans(format!("{commits} git"), t.subtext1, t.surface0, t.base));
+        }
         self.ext_hdr.set_text(hdr);
-        self.ext_sub.fg(t.subtext0);
-        self.ext_card.bg(t.mantle);
+
+        // Unified bubble-inside-bubble subview switcher matching top navbar: Installed | Sources & Policy
+        self.ext_tab_installed.set_text(t.segmented_tab_spans(
+            "Installed",
+            0,
+            2,
+            s.ext_subview == 0,
+            t.crust,
+            t.accent,
+            t.subtext1,
+            t.surface0,
+            t.base,
+        ));
+        self.ext_tab_sources.set_text(t.segmented_tab_spans(
+            "Sources & Policy",
+            1,
+            2,
+            s.ext_subview == 1,
+            t.crust,
+            t.accent,
+            t.subtext1,
+            t.surface0,
+            t.base,
+        ));
+
+        if s.ext_subview == 1 {
+            self.ext_sub.visible(false);
+            self.ext_card.visible(false);
+            self.ext_detail_box.visible(false);
+            let ext_repo_disp = shorten_path_for_foot(&crate::ext_store::extensions_root(&s.data_dir));
+            let repo_foot = format!("Git repo: {ext_repo_disp} · Press s to sync enabled shared sources");
+            self.config_pane.sync(
+                ConfigPaneKind::Extensions,
+                &s.wizard,
+                t,
+                focused,
+                avail_w,
+                avail_h.saturating_sub(4),
+                InlineExtras { footnote: Some(&repo_foot), hide_title: true, ..Default::default() },
+            );
+            return;
+        }
+
+        self.ext_sub.fg(t.subtext0).visible(true);
         self.ext_scroll.scrollbar_colors(t.surface2, t.mantle);
 
         if total == 0 {
+            self.ext_card.bg(t.mantle).height(4).visible(true);
             self.ext_scroll.visible(false);
             self.ext_detail_box.visible(false);
             self.ext_empty.fg(t.overlay1).visible(true);
@@ -839,7 +903,8 @@ impl SettingsView {
         }
 
         self.ext_empty.visible(false);
-        let list_h = (avail_h.saturating_sub(12) as usize).clamp(6, 26).min((total * 2).max(6)) as u32;
+        let list_h = (avail_h.saturating_sub(14) as usize).clamp(4, 24).min((total * 2).max(4)) as u32;
+        self.ext_card.bg(t.mantle).height(list_h + 2).visible(true);
         self.ext_scroll.height(list_h).visible(true);
 
         // Ensure widget pool matches row count (rebuilt only when total changes).
@@ -926,6 +991,7 @@ impl SettingsView {
                         let (lbl, col) = match role {
                             AgentRole::Companion => ("Comp", t.pink),
                             AgentRole::Specifier => ("Spec", t.lavender),
+                            AgentRole::Exploiter => ("Expl", t.peach),
                             AgentRole::Executor => ("Exec", t.blue),
                             AgentRole::FactAgent => ("Fact", t.teal),
                         };
@@ -936,7 +1002,14 @@ impl SettingsView {
                 if item.untrusted {
                     rsp.push("untrusted".fg(t.red));
                 } else {
-                    rsp.push(item.source.clone().fg(if sel { t.subtext0 } else { t.overlay1 }));
+                    let (src_lbl, src_col) = match item.source.as_str() {
+                        "mochi" => ("MOCHI", t.teal),
+                        "adapted" => ("ADAPTED", t.accent),
+                        "synced" => ("SYNCED", t.blue),
+                        "ephemeral" => ("EPHEMERAL", t.yellow),
+                        _ => (item.source.as_str(), if sel { t.subtext0 } else { t.overlay1 }),
+                    };
+                    rsp.push(src_lbl.to_string().fg(src_col));
                 }
                 w.right.set_text(rsp);
             }

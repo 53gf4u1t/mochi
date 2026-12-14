@@ -83,6 +83,9 @@ pub struct SandboxPolicy {
     pub conv_assets: PathBuf,
     pub readonly_paths: Vec<PathBuf>,
     pub writable_files: Vec<PathBuf>,
+    pub extensions_dir: Option<PathBuf>,
+    pub ephemeral_extensions_dir: Option<PathBuf>,
+    pub extensions_writable: bool,
     pub workspace_readonly: bool,
     pub scratchpad_only_writes: bool,
     pub bridge: Option<(String, u16, String)>,
@@ -103,6 +106,9 @@ impl SandboxPolicy {
             conv_assets: canonicalize_best_effort(&cfg.conv_assets_dir()),
             readonly_paths: Vec::new(),
             writable_files: Vec::new(),
+            extensions_dir: None,
+            ephemeral_extensions_dir: None,
+            extensions_writable: false,
             workspace_readonly: false,
             scratchpad_only_writes: false,
             bridge: None,
@@ -119,6 +125,41 @@ impl SandboxPolicy {
 
     pub fn with_readonly_paths(mut self, paths: Vec<PathBuf>) -> Self {
         self.readonly_paths = paths.into_iter().map(|p| canonicalize_best_effort(&p)).collect();
+        self
+    }
+
+    pub fn with_extra_readonly_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        for p in paths {
+            let c = canonicalize_best_effort(&p);
+            if !self.readonly_paths.contains(&c) {
+                self.readonly_paths.push(c);
+            }
+        }
+        self
+    }
+
+    pub fn with_extensions_rw(mut self, ext_dir: PathBuf, eph_dir: PathBuf) -> Self {
+        self.extensions_dir = Some(canonicalize_best_effort(&ext_dir));
+        self.ephemeral_extensions_dir = Some(canonicalize_best_effort(&eph_dir));
+        self.extensions_writable = true;
+        self
+    }
+
+    pub fn with_extensions_from_config(mut self, cfg: &MochiConfig, writable: bool) -> Self {
+        let data_dir = cfg.resolved_data_dir();
+        let cfg_dir = crate::config::UserSettings::config_dir();
+        let ext_dir = crate::ext_store::ensure_extensions_repo(&data_dir, Some(&cfg_dir))
+            .unwrap_or_else(|_| cfg.extensions_dir());
+        let eph_dir = cfg.ephemeral_extensions_dir();
+        let _ = fs::create_dir_all(&eph_dir);
+        self.extensions_dir = Some(canonicalize_best_effort(&ext_dir));
+        self.ephemeral_extensions_dir = Some(canonicalize_best_effort(&eph_dir));
+        self.extensions_writable = writable;
+        let shared_ro = crate::ext_store::enabled_shared_readonly_paths(&cfg.workspace_dir, &cfg.extensions_settings);
+        self = self.with_extra_readonly_paths(shared_ro);
+        if !writable {
+            self = self.with_extra_readonly_paths([ext_dir, eph_dir]);
+        }
         self
     }
 
@@ -160,6 +201,10 @@ impl SandboxPolicy {
             self.project_root.clone(), self.project_data_dir.clone(), self.conv_dir.clone(),
             canonicalize_best_effort(Path::new("/tmp")), PathBuf::from("/tmp"),
         ];
+        if self.extensions_writable {
+            if let Some(d) = &self.extensions_dir { roots.push(d.clone()); }
+            if let Some(d) = &self.ephemeral_extensions_dir { roots.push(d.clone()); }
+        }
         if let Ok(guard) = self.extra_allowed.read() { roots.extend(guard.iter().cloned()); }
         roots.extend(extra_once.iter().map(|p| canonicalize_best_effort(p)));
         roots

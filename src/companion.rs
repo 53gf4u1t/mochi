@@ -553,6 +553,26 @@ impl Companion {
         if let Some(ext_out) = ext.try_handle_call(name, raw_args).await {
             return ext_out;
         }
+        if name == "manage_extension" {
+            let req = extract_json_value(raw_args)
+                .ok()
+                .and_then(|v| {
+                    v.get("request")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| user_message.trim().to_string());
+            let out = crate::ext_maintainer::run_extension_request(
+                &self.config,
+                Arc::clone(&self.llm),
+                &req,
+            )
+            .await
+            .unwrap_or_else(|e| format!("Extension update failed: {e}"));
+            return format!("{}{out}", crate::ext_maintainer::EXT_TOOL_PREFIX);
+        }
         if name == "forward_to_specifier" {
             let req = extract_json_value(raw_args)
                 .ok()
@@ -733,7 +753,15 @@ impl Companion {
             let side_calls: Vec<(String, String, String)> = resp
                 .function_calls()
                 .into_iter()
-                .filter(|(_, n, _)| *n == "ask_project_fact" || *n == "read_skill")
+                .filter(|(_, n, _)| {
+                    matches!(
+                        *n,
+                        "ask_project_fact"
+                            | "read_skill"
+                            | "search_extensions"
+                            | "manage_extension"
+                    )
+                })
                 .map(|(id, n, a)| (id.to_string(), n.to_string(), a.to_string()))
                 .collect();
             if !side_calls.is_empty() && round < 4 {
@@ -753,6 +781,19 @@ impl Companion {
                 for (cid, name, raw_args) in side_calls {
                     let out = if let Some(ext_out) = ext.try_handle_call(&name, &raw_args).await {
                         ext_out
+                    } else if name == "manage_extension" {
+                        let req = extract_json_value(&raw_args)
+                            .ok()
+                            .and_then(|v| v.get("request").and_then(|s| s.as_str()).map(str::to_string))
+                            .unwrap_or(raw_args);
+                        let res = crate::ext_maintainer::run_extension_request(
+                            &self.config,
+                            Arc::clone(&self.llm),
+                            &req,
+                        )
+                        .await
+                        .unwrap_or_else(|e| format!("Extension update failed: {e}"));
+                        format!("{}{res}", crate::ext_maintainer::EXT_TOOL_PREFIX)
                     } else {
                         let q = extract_json_value(&raw_args)
                             .ok()

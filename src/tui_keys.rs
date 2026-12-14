@@ -829,6 +829,10 @@ impl AppState {
             self.settings_focus = SettingsFocus::Sidebar;
             return None;
         }
+        if self.settings_section == SEC_EXTENSIONS && matches!(code, KeyCode::Left | KeyCode::Right) {
+            self.ext_subview = if code == KeyCode::Right { 1 } else { 0 };
+            return None;
+        }
         if let Some(kind) = self.settings_inline_pane_kind() {
             let act = handle_inline_pane_key(
                 &mut self.wizard,
@@ -864,6 +868,11 @@ impl AppState {
                 KeyCode::Escape => self.settings_focus = SettingsFocus::Sidebar,
                 KeyCode::Up | KeyCode::Char('k') => self.ext_cursor = self.ext_cursor.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => self.ext_cursor = self.ext_cursor.saturating_add(1),
+                KeyCode::Char('s') => {
+                    crate::setup_wizard::run_ext_sync_with_toast(&mut self.wizard);
+                    self.pending_toasts.extend(self.wizard.drain_toasts());
+                    self.ext_rev = self.ext_rev.wrapping_add(1);
+                }
                 KeyCode::Enter => self.toggle_selected_extension(),
                 _ => {}
             },
@@ -925,6 +934,11 @@ impl AppState {
             WizardAction::ToggleClonePause => {
                 self.toggle_clone_pause();
                 None
+            }
+            WizardAction::ExtensionsSynced => {
+                self.pending_toasts.extend(self.wizard.drain_toasts());
+                self.ext_rev = self.ext_rev.wrapping_add(1);
+                Some(UiCommand::ProviderSwitched)
             }
             WizardAction::StartBootstrap => Some(UiCommand::RunSetupBootstrap),
             WizardAction::StartOAuthLogin => Some(UiCommand::RunOAuthLogin {

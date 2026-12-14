@@ -48,15 +48,17 @@ fn per_probe_specifier_policy(
     let mut pol = SandboxPolicy::from_config(config)
         .with_workspace_readonly(true)
         .with_scratchpad_only_writes(true)
-        .with_writable_files(vec![probe_path.to_path_buf()]);
+        .with_writable_files(vec![probe_path.to_path_buf()])
+        .with_extensions_from_config(config, true);
     if let Some(ro) = full_log_path {
-        pol = pol.with_readonly_paths(vec![ro.to_path_buf()]);
+        pol = pol.with_extra_readonly_paths([ro.to_path_buf()]);
     }
     pol
 }
 
 struct PreparedSpecifierWorker {
     _bridge: Option<crate::agent_bridge::AgentBridge>,
+    spec_ext: crate::ext_runtime::AgentExtensions,
     spec_sys: String,
     spec_sid: String,
     spec_policy: SandboxPolicy,
@@ -93,6 +95,9 @@ async fn prepare_specifier_worker(
             &config.project_scratchpad_dir().display().to_string(),
             &config.conv_scratchpad_dir().display().to_string(),
             &config.conv_assets_dir().display().to_string(),
+            &config.extensions_dir().display().to_string(),
+            &config.ephemeral_extensions_dir().display().to_string(),
+            config.web_research_enabled,
             Some(&full_log_str),
         ))
         .await;
@@ -105,6 +110,7 @@ async fn prepare_specifier_worker(
     let spec_sid = config.session_id("specifier", probe_name);
     Ok(PreparedSpecifierWorker {
         _bridge: bridge,
+        spec_ext,
         spec_sys,
         spec_sid,
         spec_policy,
@@ -192,6 +198,7 @@ pub async fn run_planned_probe_lifecycle(
 ) {
     let Ok(PreparedSpecifierWorker {
         _bridge,
+        spec_ext,
         spec_sys,
         spec_sid,
         spec_policy,
@@ -217,7 +224,11 @@ pub async fn run_planned_probe_lifecycle(
     .with_session_prefix(config.session_id("web_research", &format!("spec-{}", item.probe_name)));
 
     let resuming_existing = existed_before && prev_version > 0;
-    let v1_prompt = format_probe_assignment(&item, &probe_path, &config.workspace_dir, resuming_existing);
+    let mut v1_prompt = format_probe_assignment(&item, &probe_path, &config.workspace_dir, resuming_existing);
+    let hints = spec_ext.task_hints(&item.scope_and_requirements);
+    if !hints.is_empty() {
+        v1_prompt.push_str(&hints);
+    }
     let v1_res = {
         let _permit = author_sem.acquire().await;
         run_specifier_turn(
@@ -508,20 +519,31 @@ async fn run_exploiter_vs_specifier(
     let probe_name = spec.name.clone();
     let exp_scratch = config.conv_scratchpad_dir().join("exploit").join(&probe_name);
     let _ = fs::create_dir_all(&exp_scratch);
+    let exp_ext = crate::ext_runtime::AgentExtensions::load_for_config(
+        config,
+        crate::ext_router::AgentRole::Exploiter,
+    );
+    let exp_bridge = crate::agent_bridge::AgentBridge::start(config, Some(exp_ext.clone()), None)
+        .await
+        .ok();
     let exp_log = config
         .conversation_dir
         .join("subconversations")
         .join(format!("exploiter_{probe_name}.jsonl"));
     let exp_full_log = Transcript::full_log_path_for(&exp_log);
     let exp_full_str = exp_full_log.to_string_lossy().into_owned();
-    let exp_sys = exploiter_system_prompt(
-        &config.workspace_dir.display().to_string(),
-        &probe_name,
-        &probe_path.display().to_string(),
-        &exp_scratch.display().to_string(),
-        &config.project_scratchpad_dir().display().to_string(),
-        Some(&exp_full_str),
-    );
+    let exp_sys = exp_ext
+        .augment_for_bash(exploiter_system_prompt(
+            &config.workspace_dir.display().to_string(),
+            &probe_name,
+            &probe_path.display().to_string(),
+            &exp_scratch.display().to_string(),
+            &config.project_scratchpad_dir().display().to_string(),
+            &config.extensions_dir().display().to_string(),
+            &config.ephemeral_extensions_dir().display().to_string(),
+            Some(&exp_full_str),
+        ))
+        .await;
     let exp_sid = config.session_id("exploiter", &probe_name);
     let Ok(mut exp_tx) = Transcript::load_or_new(exp_sys.clone(), Some(exp_log)) else {
         mark_finalized(tx, notify);
@@ -529,16 +551,25 @@ async fn run_exploiter_vs_specifier(
     };
     let mut exp_policy = SandboxPolicy::from_config(config)
         .with_workspace_readonly(true)
-        .with_scratchpad_only_writes(true);
+        .with_scratchpad_only_writes(true)
+        .with_extensions_from_config(config, false);
     if let Some(ro) = exp_tx.full_log_path() {
-        exp_policy = exp_policy.with_readonly_paths(vec![ro.to_path_buf()]);
+        exp_policy = exp_policy.with_extra_readonly_paths([ro.to_path_buf()]);
     }
-    exp_policy.bridge = spec_policy.bridge.clone();
-    let init_exp = format!(
+    if let Some(b) = &exp_bridge {
+        exp_policy = exp_policy.with_bridge(b.addr_string(), b.port(), b.token().to_string());
+    } else {
+        exp_policy.bridge = spec_policy.bridge.clone();
+    }
+    let mut init_exp = format!(
         "Target Probe `{probe_name}` v{version} (`{}`):\n```rust\n{}\n```\nBreak this Probe by submitting a wrong Adapter output that still passes `--check`.",
         probe_path.display(),
         fs::read_to_string(probe_path).unwrap_or_default()
     );
+    let exp_hints = exp_ext.task_hints(&init_exp);
+    if !exp_hints.is_empty() {
+        init_exp.push_str(&exp_hints);
+    }
     let _ = exp_tx.push_user_stamped(&init_exp, "specifier", crate::llm::now_unix_ms());
     let mut audit = ExploitAudit::default();
 

@@ -102,6 +102,7 @@ pub fn hydrate_companion_session_with_meta(
             ResponseItem::FunctionCallOutput { output, .. }
                 if output.starts_with(FACT_TOOL_PREFIX)
                     || output.starts_with(FORWARD_TOOL_PREFIX)
+                    || output.starts_with(crate::ext_maintainer::EXT_TOOL_PREFIX)
                     || output.starts_with(SKIPPED_QUESTION_PREFIX)
                     || output == PENDING_WIRE_NOTE =>
             {
@@ -110,7 +111,13 @@ pub fn hydrate_companion_session_with_meta(
             ResponseItem::FunctionCall { name, .. }
                 if matches!(
                     name.as_str(),
-                    "ask_project_fact" | "forward_to_specifier" | "read_skill"
+                    "ask_project_fact"
+                        | "forward_to_specifier"
+                        | "manage_extension"
+                        | "search_extensions"
+                        | "read_skill"
+                        | "mcp_call"
+                        | "mcp_read_resource"
                 ) =>
             {
                 continue;

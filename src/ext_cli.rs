@@ -3,16 +3,75 @@ use anyhow::{Result, bail};
 use clap::Subcommand;
 use crate::{
     banner::CliFmt,
-    config::UserSettings,
+    config::{MochiConfig, UserSettings},
     ext_router::{AgentRole, ExtensionRoute, ExtensionsStore, auto_route},
+    ext_store::{
+        ensure_extensions_repo, extensions_mcp_path, git_commit_if_dirty, git_commit_count,
+        git_history, search_extensions_fts, sync_from_settings,
+    },
     mcp_client::McpManager,
     mcp_config::{McpSchemaCache, McpServerSpec, discover_mcp_servers, is_tool_read_only, load_mcp_file, mcp_route_subject, save_mcp_file},
     plugins::{add_marketplace, install_plugin, remove_marketplace, remove_plugin, set_plugin_enabled},
+    provider_chain::ProviderChainClient,
     session::SessionStore,
     skills::{discover_skills, exec_read_skill, install_skill, remove_skill},
     web_fetch::{DEFAULT_MAX_CHARS, WebFetcher},
     web_search::RustXngClient,
 };
+use std::sync::Arc;
+
+#[derive(Subcommand)]
+pub enum ExtSourceCommands {
+    /// List all shared discovery folders and whether each is enabled
+    #[command(visible_alias = "ls")]
+    List,
+    /// Enable a shared discovery folder (user-agents | project-skills | project-mcp | external-plugins | all) and sync
+    Enable { source: String },
+    /// Disable a shared discovery folder (user-agents | project-skills | project-mcp | external-plugins | all) and clean unmodified synced copies
+    Disable { source: String },
+    /// Add a custom read-only shared skills folder and sync
+    AddDir { path: String },
+    /// Remove a custom shared skills folder and clean unmodified synced copies
+    RmDir { path: String },
+}
+
+#[derive(Subcommand)]
+pub enum ExtCommands {
+    /// Show Mochi's git-versioned extensions repo, discovery sources, policy, and installed counts
+    Status,
+    /// Manage opt-in shared discovery folders (default: none)
+    Sources {
+        #[command(subcommand)]
+        action: Option<ExtSourceCommands>,
+    },
+    /// Sync enabled shared discovery folders into Mochi's git-versioned extensions repo
+    Sync,
+    /// Show git commit history of Mochi's extensions evolution
+    History {
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+    },
+    /// Search enabled Skills, MCPs, and Plugins via Mochi's FTS5 index
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Clone/fetch and adapt external skills, MCPs, or plugins for Mochi's multi-agent roles via SystemEnhancer
+    Adapt {
+        #[arg(required = true)]
+        sources: Vec<String>,
+        #[arg(long)]
+        goal: Option<String>,
+    },
+    /// Toggle autonomous extension policies (`--auto-evolve`, `--confirm-new-mcps`)
+    Policy {
+        #[arg(long)]
+        auto_evolve: Option<bool>,
+        #[arg(long)]
+        confirm_new_mcps: Option<bool>,
+    },
+}
 
 #[derive(Subcommand)]
 pub enum SkillCommands {
@@ -53,7 +112,10 @@ pub enum McpCommands {
     Remove { name: String },
     Enable { name: String },
     Disable { name: String },
-    Trust,
+    Trust {
+        /// Optional MCP server name to approve (omit to trust all servers in workspace `.mcp.json`)
+        name: Option<String>,
+    },
     Test { name: String },
     Route {
         name: String,
@@ -144,6 +206,7 @@ pub async fn run_skill_cli(action: Option<SkillCommands>, ws: &Path, cfg_dir: &P
                 store.skills.insert(s.name, route);
             }
             store.save_to(&store_path)?;
+            f.info("Tip: Mochi manages and evolves its own multi-agent skills. For external links or repos, prefer `mochi ext adapt <url>` or paste the link in Chat so Mochi adapts it for its roles.");
         }
         SkillCommands::Remove { name } => {
             let ok = remove_skill(&name, data_dir)?;
@@ -225,10 +288,14 @@ pub async fn run_mcp_cli(action: Option<McpCommands>, ws: &Path, cfg_dir: &Path,
                 if let Some((k, v)) = kv.split_once(':') { header_map.insert(k.trim().to_string(), v.trim().to_string()); }
             }
             let spec = McpServerSpec { command: cmd, args, env: env_map, url, headers: header_map };
-            let mcp_path = cfg_dir.join("mcp.json");
+            let fp = spec.fingerprint();
+            let ext_dir = ensure_extensions_repo(data_dir, Some(cfg_dir))?;
+            let mcp_path = extensions_mcp_path(data_dir);
             let mut cfg = load_mcp_file(&mcp_path);
             cfg.mcp_servers.insert(name.clone(), spec);
             save_mcp_file(&mcp_path, &cfg)?;
+            let _ = git_commit_if_dirty(&ext_dir, &format!("feat(mcp/{name}): add MCP server"));
+            store.approve_mcp_hash(&name, fp);
             let mgr = McpManager::new(ws.to_path_buf(), cfg_dir.to_path_buf(), data_dir.to_path_buf(), store.clone(), &proj.trusted_mcp_servers);
             let cached = mgr.probe_server(&name).await.ok();
             let route = auto_route(&mcp_route_subject(&name, cached.as_ref()), store.mcps.get(&name), "user", &settings, None).await;
@@ -237,11 +304,21 @@ pub async fn run_mcp_cli(action: Option<McpCommands>, ws: &Path, cfg_dir: &Path,
             store.save_to(&store_path)?;
         }
         McpCommands::Remove { name } => {
-            let mcp_path = cfg_dir.join("mcp.json");
+            let ext_dir = ensure_extensions_repo(data_dir, Some(cfg_dir))?;
+            let mcp_path = extensions_mcp_path(data_dir);
             let mut cfg = load_mcp_file(&mcp_path);
             cfg.mcp_servers.remove(&name);
             save_mcp_file(&mcp_path, &cfg)?;
+            let legacy_path = cfg_dir.join("mcp.json");
+            if legacy_path.is_file() {
+                let mut lcfg = load_mcp_file(&legacy_path);
+                if lcfg.mcp_servers.remove(&name).is_some() {
+                    let _ = save_mcp_file(&legacy_path, &lcfg);
+                }
+            }
+            let _ = git_commit_if_dirty(&ext_dir, &format!("chore(mcp/{name}): remove MCP server"));
             store.mcps.remove(&name);
+            store.approved_mcp_hashes.remove(&name);
             store.save_to(&store_path)?;
             f.ok(format!("Removed MCP server '{name}'."));
         }
@@ -257,10 +334,26 @@ pub async fn run_mcp_cli(action: Option<McpCommands>, ws: &Path, cfg_dir: &Path,
             store.save_to(&store_path)?;
             f.ok(format!("MCP '{name}' disabled."));
         }
-        McpCommands::Trust => {
+        McpCommands::Trust { name } => {
+            if let Some(target) = name {
+                let all = discover_mcp_servers(ws, cfg_dir, data_dir, &store, &proj.trusted_mcp_servers);
+                let srv = all.iter().find(|s| s.name == target)
+                    .ok_or_else(|| anyhow::anyhow!("MCP server '{target}' not found"))?;
+                if !srv.trusted {
+                    sess.trust_project_mcp(&proj.id, std::slice::from_ref(&target))?;
+                }
+                store.approve_mcp_hash(&target, srv.spec.fingerprint());
+                store.save_to(&store_path)?;
+                f.ok(format!("Approved host MCP server '{target}' ({}).", srv.spec.display_target()));
+                return Ok(());
+            }
             let names: Vec<String> = load_mcp_file(&ws.join(".mcp.json")).mcp_servers.keys().cloned().collect();
             if names.is_empty() { f.info("No project .mcp.json servers to trust."); return Ok(()); }
             sess.trust_project_mcp(&proj.id, &names)?;
+            for (n, sp) in load_mcp_file(&ws.join(".mcp.json")).mcp_servers {
+                store.approve_mcp_hash(&n, sp.fingerprint());
+            }
+            store.save_to(&store_path)?;
             f.ok(format!("Trusted project MCP servers: {}", names.join(", ")));
         }
         McpCommands::Test { name } => {
@@ -395,6 +488,187 @@ pub async fn run_web_cli(action: WebCommands, cfg_dir: &Path, data_dir: &Path) -
                 }
             }
         }
+    }
+    Ok(())
+}
+
+pub async fn run_ext_cli(
+    action: Option<ExtCommands>,
+    ws: &Path,
+    cfg_dir: &Path,
+    data_dir: &Path,
+) -> Result<()> {
+    let cfg_path = cfg_dir.join("config.json");
+    let mut settings = UserSettings::load_from(&cfg_path).unwrap_or_default();
+    let store_path = ExtensionsStore::path_in(cfg_dir);
+    let store = ExtensionsStore::load_from(&store_path);
+    let sess = SessionStore::new(data_dir.to_path_buf());
+    let proj = sess.ensure_project(ws).ok();
+    let trusted: Vec<String> = proj.as_ref().map(|p| p.trusted_mcp_servers.clone()).unwrap_or_default();
+    let f = CliFmt::auto();
+
+    match action.unwrap_or(ExtCommands::Status) {
+        ExtCommands::Status => {
+            let ext_dir = ensure_extensions_repo(data_dir, Some(cfg_dir))?;
+            let skills = discover_skills(ws, data_dir, &store);
+            let mcps = discover_mcp_servers(ws, cfg_dir, data_dir, &store, &trusted);
+            let commits = git_commit_count(data_dir);
+            let ext = &settings.extensions;
+            f.heading("Mochi Extensions");
+            f.kv("Repo", ext_dir.display().to_string());
+            f.kv("Git commits", commits.to_string());
+            f.kv(
+                "Installed",
+                format!(
+                    "{} skill(s) · {} MCP(s) · {} plugin(s)",
+                    skills.len(),
+                    mcps.len(),
+                    store.plugins.len()
+                ),
+            );
+            f.kv("Shared sources", ext.enabled_sources_summary());
+            f.kv(
+                "Self-evolve",
+                if ext.auto_evolve { "Auto (after verified runs)" } else { "Manual" },
+            );
+            f.kv(
+                "Confirm MCPs",
+                if ext.confirm_new_mcps { "Ask before new/changed host MCPs" } else { "Auto-trust" },
+            );
+            println!();
+        }
+        ExtCommands::Sources { action } => match action.unwrap_or(ExtSourceCommands::List) {
+            ExtSourceCommands::List => {
+                let ext = &settings.extensions;
+                f.heading("Shared Discovery Sources (Read-Only)");
+                println!("  {}  {:<18} ~/.agents/skills", f.state_dot(ext.sync_user_agents_skills), "user-agents");
+                println!("  {}  {:<18} <ws>/.agents/skills, <ws>/.claude/skills", f.state_dot(ext.sync_project_shared_skills), "project-skills");
+                println!("  {}  {:<18} <ws>/.mcp.json", f.state_dot(ext.sync_project_mcp), "project-mcp");
+                println!("  {}  {:<18} ~/.claude/plugins, ~/.codex/skills", f.state_dot(ext.sync_external_plugins), "external-plugins");
+                for d in &ext.custom_discovery_dirs {
+                    println!("  {}  {:<18} {}", f.state_dot(true), "custom-dir", d);
+                }
+                println!();
+                f.info("Shared folders stay strictly read-only. Enable with `mochi ext sources enable <source>`.");
+            }
+            ExtSourceCommands::Enable { source } => {
+                apply_source_toggle(&mut settings, &source, true)?;
+                settings.save_to(&cfg_path)?;
+                let rep = sync_from_settings(ws, data_dir, cfg_dir, &settings)?;
+                f.ok(format!("Enabled '{source}' and synced ({}).", rep.summary()));
+            }
+            ExtSourceCommands::Disable { source } => {
+                apply_source_toggle(&mut settings, &source, false)?;
+                settings.save_to(&cfg_path)?;
+                let rep = sync_from_settings(ws, data_dir, cfg_dir, &settings)?;
+                f.ok(format!("Disabled '{source}' and synced ({}).", rep.summary()));
+            }
+            ExtSourceCommands::AddDir { path } => {
+                if !settings.extensions.custom_discovery_dirs.contains(&path) {
+                    settings.extensions.custom_discovery_dirs.push(path.clone());
+                }
+                settings.save_to(&cfg_path)?;
+                let rep = sync_from_settings(ws, data_dir, cfg_dir, &settings)?;
+                f.ok(format!("Added custom discovery dir '{path}' ({}).", rep.summary()));
+            }
+            ExtSourceCommands::RmDir { path } => {
+                settings.extensions.custom_discovery_dirs.retain(|p| p != &path);
+                settings.save_to(&cfg_path)?;
+                let rep = sync_from_settings(ws, data_dir, cfg_dir, &settings)?;
+                f.ok(format!("Removed custom discovery dir '{path}' ({}).", rep.summary()));
+            }
+        },
+        ExtCommands::Sync => {
+            let rep = sync_from_settings(ws, data_dir, cfg_dir, &settings)?;
+            f.ok(format!("Sync complete: {}", rep.summary()));
+        }
+        ExtCommands::History { limit } => {
+            let commits = git_history(data_dir, limit);
+            if commits.is_empty() {
+                f.info("No extension commits yet.");
+                return Ok(());
+            }
+            f.heading("Extensions Git History");
+            for c in commits {
+                println!("  {}{}{}  {:<56} {}{}{}", f.accent, c.sha, f.reset, c.subject, f.dim, c.date, f.reset);
+            }
+            println!();
+        }
+        ExtCommands::Search { query, limit } => {
+            if let Some((addr, token)) = crate::agent_bridge::bridge_env() {
+                let resp = crate::agent_bridge::call_bridge(
+                    &addr,
+                    &token,
+                    crate::agent_bridge::BridgeOp::ExtSearch { query },
+                )
+                .await?;
+                println!("{}", resp.output);
+                if !resp.ok {
+                    bail!("extension search failed");
+                }
+                return Ok(());
+            }
+            let hits = search_extensions_fts(ws, data_dir, None, &store, None, &query, limit)?;
+            if hits.is_empty() {
+                f.info("No matching extensions found.");
+                return Ok(());
+            }
+            for h in hits {
+                println!("  [{} · {}] {:<24} {}", h.kind, h.scope, h.name, h.description);
+            }
+        }
+        ExtCommands::Adapt { sources, goal } => {
+            let chain = ProviderChainClient::from_settings_in_workspace(&settings, None, ws)
+                .ok_or_else(|| anyhow::anyhow!("No LLM provider configured. Run `mochi setup` first."))?;
+            let llm: Arc<dyn crate::llm::LlmClient> = Arc::new(chain);
+            let cfg = MochiConfig::for_workspace(ws).with_settings(&settings);
+            let req = match goal {
+                Some(g) => format!("Adapt the following external extension source(s) for Mochi's multi-agent roles:\nSources: {}\nGoal: {g}", sources.join(", ")),
+                None => format!("Adapt the following external extension source(s) for Mochi's multi-agent roles:\nSources: {}", sources.join(", ")),
+            };
+            f.info(format!("Running SystemEnhancer ({}) to adapt extension(s)...", cfg.enhancer_model));
+            let summary = crate::ext_maintainer::run_extension_request(&cfg, llm, &req).await?;
+            f.ok(summary);
+        }
+        ExtCommands::Policy { auto_evolve, confirm_new_mcps } => {
+            if let Some(v) = auto_evolve {
+                settings.extensions.auto_evolve = v;
+            }
+            if let Some(v) = confirm_new_mcps {
+                settings.extensions.confirm_new_mcps = v;
+            }
+            settings.save_to(&cfg_path)?;
+            f.ok(format!(
+                "Policy saved: auto_evolve={}, confirm_new_mcps={}",
+                settings.extensions.auto_evolve, settings.extensions.confirm_new_mcps
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn apply_source_toggle(settings: &mut UserSettings, source: &str, enable: bool) -> Result<()> {
+    let ext = &mut settings.extensions;
+    match source.to_ascii_lowercase().as_str() {
+        "user-agents" | "agents" | "~/.agents/skills" => ext.sync_user_agents_skills = enable,
+        "project-skills" | "project" => ext.sync_project_shared_skills = enable,
+        "project-mcp" | "mcp" => ext.sync_project_mcp = enable,
+        "external-plugins" | "plugins" => ext.sync_external_plugins = enable,
+        "all" => {
+            ext.sync_user_agents_skills = enable;
+            ext.sync_project_shared_skills = enable;
+            ext.sync_project_mcp = enable;
+            ext.sync_external_plugins = enable;
+        }
+        "none" if !enable => {
+            ext.sync_user_agents_skills = false;
+            ext.sync_project_shared_skills = false;
+            ext.sync_project_mcp = false;
+            ext.sync_external_plugins = false;
+        }
+        other => bail!(
+            "Unknown discovery source '{other}'. Valid values: user-agents, project-skills, project-mcp, external-plugins, all."
+        ),
     }
     Ok(())
 }

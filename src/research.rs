@@ -102,9 +102,10 @@ impl ProjectFactAgent {
             });
         let mut policy = SandboxPolicy::from_config(config)
             .with_workspace_readonly(true)
-            .with_scratchpad_only_writes(true);
+            .with_scratchpad_only_writes(true)
+            .with_extensions_from_config(config, false);
         if let Some(ro) = transcript.full_log_path() {
-            policy = policy.with_readonly_paths(vec![ro.to_path_buf()]);
+            policy = policy.with_extra_readonly_paths([ro.to_path_buf()]);
         }
         let _ = fs::create_dir_all(&policy.project_scratchpad);
         let context_limit = config.effective_context_budget(None);
@@ -219,7 +220,8 @@ impl ProjectFactAgent {
         };
 
         self.meter.context_tokens = self.transcript.estimated_tokens();
-        let ask_body = format!("{ledger_prefix}Question: {question}\n{}", self.meter.format());
+        let ext_hints = self.ext.task_hints(question);
+        let ask_body = format!("{ledger_prefix}Question: {question}{ext_hints}\n{}", self.meter.format());
         self.transcript
             .push_user_stamped(&ask_body, from, sent_ms)?;
 

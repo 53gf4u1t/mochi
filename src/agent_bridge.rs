@@ -44,6 +44,9 @@ pub enum BridgeOp {
         name: String,
         file: Option<String>,
     },
+    ExtSearch {
+        query: String,
+    },
     McpCall {
         server: String,
         tool: String,
@@ -267,6 +270,22 @@ async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
                 None => BridgeResponse {
                     ok: false,
                     output: "skill read failed".into(),
+                },
+            }
+        }
+        BridgeOp::ExtSearch { query } => {
+            let Some(ext) = &state.ext else {
+                return BridgeResponse {
+                    ok: false,
+                    output: "Extensions are not configured for this agent.".into(),
+                };
+            };
+            let args = serde_json::json!({ "query": query }).to_string();
+            match ext.try_handle_call("search_extensions", &args).await {
+                Some(out) => BridgeResponse { ok: true, output: out },
+                None => BridgeResponse {
+                    ok: false,
+                    output: "extension search failed".into(),
                 },
             }
         }

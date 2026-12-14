@@ -126,6 +126,16 @@ pub fn build_procage_policy_with_net(
     } else {
         vec![policy.project_data_dir.clone(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp")]
     };
+    if policy.extensions_writable {
+        if let Some(ext_dir) = &policy.extensions_dir {
+            let _ = fs::create_dir_all(ext_dir);
+            rw_roots.push(ext_dir.clone());
+        }
+        if let Some(eph_dir) = &policy.ephemeral_extensions_dir {
+            let _ = fs::create_dir_all(eph_dir);
+            rw_roots.push(eph_dir.clone());
+        }
+    }
     if let Ok(guard) = policy.extra_allowed.read() { rw_roots.extend(guard.iter().cloned()); }
     rw_roots.extend(extra_once.iter().cloned());
     if policy.scratchpad_only_writes
@@ -184,7 +194,7 @@ pub fn build_procage_policy_with_net(
         }
     }
     if let EnvPolicy::Allowlist(vars) = &mut p.env {
-        for k in ["HOME", "RUSTUP_HOME", "CARGO_HOME", "DEVELOPER_DIR", "SDKROOT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "MOCHI_PROJECT_DIR", "MOCHI_PROJECT_SCRATCHPAD", "MOCHI_CONV_DIR", "MOCHI_CONV_SCRATCHPAD", "MOCHI_CONV_ASSETS", crate::agent_bridge::BRIDGE_ADDR_ENV, crate::agent_bridge::BRIDGE_TOKEN_ENV] {
+        for k in ["HOME", "RUSTUP_HOME", "CARGO_HOME", "DEVELOPER_DIR", "SDKROOT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "MOCHI_PROJECT_DIR", "MOCHI_PROJECT_SCRATCHPAD", "MOCHI_CONV_DIR", "MOCHI_CONV_SCRATCHPAD", "MOCHI_CONV_ASSETS", "MOCHI_EXTENSIONS_DIR", "MOCHI_EPHEMERAL_EXTENSIONS_DIR", crate::agent_bridge::BRIDGE_ADDR_ENV, crate::agent_bridge::BRIDGE_TOKEN_ENV] {
             if !vars.iter().any(|v| v == k) { vars.push(k.into()); }
         }
     }
@@ -199,6 +209,12 @@ fn apply_sandbox_env(cmd: &mut Command, policy: &SandboxPolicy) {
         .env("MOCHI_CONV_DIR", &policy.conv_dir)
         .env("MOCHI_CONV_SCRATCHPAD", &policy.conv_scratchpad)
         .env("MOCHI_CONV_ASSETS", &policy.conv_assets);
+    if let Some(ext_dir) = &policy.extensions_dir {
+        cmd.env("MOCHI_EXTENSIONS_DIR", ext_dir);
+    }
+    if let Some(eph_dir) = &policy.ephemeral_extensions_dir {
+        cmd.env("MOCHI_EPHEMERAL_EXTENSIONS_DIR", eph_dir);
+    }
     if let Some(dir) = mochi_bin_dir() {
         let mut prefix = std::ffi::OsString::from(dir.as_os_str());
         let cur_path = std::env::var_os("PATH").unwrap_or_default();

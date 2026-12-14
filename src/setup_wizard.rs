@@ -1,6 +1,6 @@
 use crate::auth::OauthTokens;
 use crate::clone_trainer::CloneTunePreset;
-use crate::config::{DeciderKind, ModelRole, UserSettings};
+use crate::config::{DeciderKind, ExtensionsSettings, ModelRole, UserSettings};
 use crate::config_panes::ConfigPaneKind;
 use crate::model_picker::{ModelPickerAction, ModelPickerState};
 pub use crate::models_cache::{ModelOption, builtin_model_catalog_for, builtin_model_catalog_for_providers, fetch_catalogs_for_providers, fetch_provider_catalog};
@@ -19,13 +19,13 @@ use std::time::Duration;
 pub const MAX_WIZARD_CARDS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WizardStep { ProviderKey = 0, Profiles = 1, Search = 2, CloneTune = 3, Install = 4, Summary = 5 }
+pub enum WizardStep { ProviderKey = 0, Profiles = 1, Search = 2, Extensions = 3, CloneTune = 4, Install = 5, Summary = 6 }
 
 impl WizardStep {
-    pub const ALL: [WizardStep; 6] = [Self::ProviderKey, Self::Profiles, Self::Search, Self::CloneTune, Self::Install, Self::Summary];
+    pub const ALL: [WizardStep; 7] = [Self::ProviderKey, Self::Profiles, Self::Search, Self::Extensions, Self::CloneTune, Self::Install, Self::Summary];
     pub fn index(self) -> usize { self as usize }
     pub fn title(self) -> &'static str {
-        match self { Self::ProviderKey => "Providers", Self::Profiles => "Profiles", Self::Search => "Search", Self::CloneTune => "Clone", Self::Install => "Runtime", Self::Summary => "Ready" }
+        match self { Self::ProviderKey => "Providers", Self::Profiles => "Profiles", Self::Search => "Search", Self::Extensions => "Extensions", Self::CloneTune => "Clone", Self::Install => "Runtime", Self::Summary => "Ready" }
     }
     pub fn next(self) -> Self { Self::ALL[(self.index() + 1).min(Self::ALL.len() - 1)] }
     pub fn prev(self) -> Self { Self::ALL[self.index().saturating_sub(1)] }
@@ -54,6 +54,7 @@ pub enum WizardAction {
     BackToSidebar,
     CycleTurnBudget,
     ToggleClonePause,
+    ExtensionsSynced,
 }
 
 #[derive(Clone)]
@@ -69,6 +70,9 @@ pub struct SetupWizardState {
     pub exa_enabled: bool, pub exa_key_mask: String,
     pub freellmapi_search_enabled: bool,
     pub rustxng_enabled: bool,
+    pub extensions: ExtensionsSettings,
+    pub ext_pane_cursor: usize,
+    pub workspace_dir: PathBuf,
     pub api_key_input: String, pub oauth_prompt: Option<String>, pub pending_toasts: Vec<ToastItem>,
     pub config_path: PathBuf, pub data_dir: PathBuf,
     /// Shared Model Picker (single source of truth across Wizard, Settings, and Error Recovery).
@@ -111,6 +115,9 @@ impl SetupWizardState {
             exa_key_mask: s.resolve_exa_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into()),
             freellmapi_search_enabled: s.freellmapi_search_enabled,
             rustxng_enabled: s.rustxng_enabled,
+            extensions: s.extensions.clone(),
+            ext_pane_cursor: 0,
+            workspace_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             api_key_input: String::new(), oauth_prompt: None, pending_toasts: Vec::new(), config_path, data_dir,
             picker,
             clone_model: s.clone_model.clone(), clone_url: s.clone_url.clone(), clone_preset: s.clone_tune.preset,
@@ -165,6 +172,12 @@ impl SetupWizardState {
         if self.freellmapi_search_enabled && self.search_has_key(2) { parts.push("FreeLLMApi"); }
         if self.rustxng_enabled { parts.push("RustXNG"); }
         if parts.is_empty() { "None configured".into() } else { parts.join(" · ") }
+    }
+    pub fn extensions_summary(&self) -> String {
+        let srcs = self.extensions.enabled_sources_summary();
+        let ev = if self.extensions.auto_evolve { "Auto-evolve" } else { "Manual" };
+        let mcp = if self.extensions.confirm_new_mcps { "Ask MCP" } else { "Auto-trust MCP" };
+        format!("{srcs}  ·  {ev}  ·  {mcp}")
     }
     pub fn is_filtering_models(&self) -> bool { self.step == WizardStep::Profiles && self.profile_view == ProfileSubView::EditModels }
     pub fn active_profile_name(&self) -> String {
@@ -294,6 +307,7 @@ impl SetupWizardState {
         }
         s.clone_tune.apply_preset(self.clone_preset);
         s.tinyfish_enabled = self.tinyfish_enabled; s.exa_enabled = self.exa_enabled; s.freellmapi_search_enabled = self.freellmapi_search_enabled; s.rustxng_enabled = self.rustxng_enabled;
+        s.extensions = self.extensions.clone();
         s.save_to(&self.config_path)?;
         self.opencode_key_mask = s.credential_for("opencode").map(|c| c.summary()).unwrap_or_else(|| "Not signed in".into());
         self.opencode_is_oauth = s.credential_for("opencode").is_some_and(|c| c.is_oauth());
@@ -307,14 +321,7 @@ impl SetupWizardState {
         if editing_other
             && let Some((_, prof)) = s.resolve_profile(&self.editing_profile)
         {
-            self.picker.models = [
-                prof.companion_model,
-                prof.specifier_model,
-                prof.executor_model,
-                prof.decider_model,
-                prof.research_model,
-            ];
-            self.picker.decider_kind = prof.decider_kind;
+            self.picker.load_profile(&prof);
         }
         self.readiness = check_readiness(&self.config_path, &self.data_dir, &s);
         Ok(s)
@@ -430,6 +437,7 @@ pub fn handle_inline_pane_key(
         ConfigPaneKind::Providers => WizardStep::ProviderKey,
         ConfigPaneKind::Profiles => WizardStep::Profiles,
         ConfigPaneKind::Search => WizardStep::Search,
+        ConfigPaneKind::Extensions => WizardStep::Extensions,
         ConfigPaneKind::Clone => WizardStep::CloneTune,
         ConfigPaneKind::Runtime => WizardStep::Install,
     };
@@ -503,6 +511,11 @@ pub fn handle_inline_pane_key(
             KeyCode::Right => WizardAction::None,
             _ => handle_search_step(w, code),
         },
+        ConfigPaneKind::Extensions => match code {
+            KeyCode::Escape => WizardAction::BackToSidebar,
+            KeyCode::Left | KeyCode::Right => WizardAction::None,
+            _ => handle_extensions_step(w, code, false),
+        },
         ConfigPaneKind::Clone => {
             let presets = [CloneTunePreset::Feather, CloneTunePreset::Balanced, CloneTunePreset::Fast, CloneTunePreset::Custom];
             let max_idx = presets.len().saturating_sub(1) + usize::from(has_clone_pause);
@@ -575,6 +588,7 @@ pub fn handle_wizard_key_mod(w: &mut SetupWizardState, chat_history: &mut Vec<St
         WizardStep::ProviderKey => handle_provider_step(w, code),
         WizardStep::Profiles => handle_profiles_step(w, code),
         WizardStep::Search => handle_search_step(w, code),
+        WizardStep::Extensions => handle_extensions_step(w, code, true),
         WizardStep::CloneTune => {
             let presets = [CloneTunePreset::Feather, CloneTunePreset::Balanced, CloneTunePreset::Fast, CloneTunePreset::Custom];
             match code {
@@ -650,7 +664,7 @@ fn handle_search_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
         ProviderSubView::List => match code {
             KeyCode::Up => w.search_cursor = w.search_cursor.saturating_sub(1),
             KeyCode::Down => w.search_cursor = (w.search_cursor + 1).min(3),
-            KeyCode::Right => { let _ = w.persist_settings(); w.step = WizardStep::CloneTune; }
+            KeyCode::Right => { let _ = w.persist_settings(); w.step = WizardStep::Extensions; }
             KeyCode::Enter => {
                 if w.search_cursor == 2 {
                     w.freellmapi_search_enabled = !w.freellmapi_search_enabled;
@@ -688,6 +702,93 @@ fn handle_search_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
         ProviderSubView::EditKey => {}
     }
     WizardAction::None
+}
+
+fn handle_extensions_step(w: &mut SetupWizardState, code: KeyCode, allow_next_step: bool) -> WizardAction {
+    const EXT_ROWS: usize = 6;
+    match code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            w.ext_pane_cursor = w.ext_pane_cursor.saturating_sub(1);
+            WizardAction::None
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            w.ext_pane_cursor = (w.ext_pane_cursor + 1).min(EXT_ROWS - 1);
+            WizardAction::None
+        }
+        KeyCode::Right if allow_next_step => {
+            let _ = w.persist_settings();
+            w.step = WizardStep::CloneTune;
+            WizardAction::None
+        }
+        KeyCode::Char('s') => {
+            run_ext_sync_with_toast(w);
+            WizardAction::ExtensionsSynced
+        }
+        KeyCode::Enter => {
+            let mut needs_sync = false;
+            let msg = match w.ext_pane_cursor {
+                0 => {
+                    w.extensions.sync_user_agents_skills = !w.extensions.sync_user_agents_skills;
+                    needs_sync = true;
+                    if w.extensions.sync_user_agents_skills { "Mirrored ~/.agents/skills (read-only)" } else { "Disabled ~/.agents/skills mirror" }
+                }
+                1 => {
+                    w.extensions.sync_project_shared_skills = !w.extensions.sync_project_shared_skills;
+                    needs_sync = true;
+                    if w.extensions.sync_project_shared_skills { "Mirrored project .agents/.claude skills" } else { "Disabled project shared skills" }
+                }
+                2 => {
+                    w.extensions.sync_project_mcp = !w.extensions.sync_project_mcp;
+                    needs_sync = true;
+                    if w.extensions.sync_project_mcp { "Enabled project .mcp.json discovery" } else { "Disabled project .mcp.json discovery" }
+                }
+                3 => {
+                    w.extensions.sync_external_plugins = !w.extensions.sync_external_plugins;
+                    needs_sync = true;
+                    if w.extensions.sync_external_plugins { "Mirrored external Claude/Codex folders" } else { "Disabled external plugins mirror" }
+                }
+                4 => {
+                    w.extensions.auto_evolve = !w.extensions.auto_evolve;
+                    if w.extensions.auto_evolve { "Self-improving extensions: Auto" } else { "Self-improving extensions: Manual" }
+                }
+                _ => {
+                    w.extensions.confirm_new_mcps = !w.extensions.confirm_new_mcps;
+                    if w.extensions.confirm_new_mcps { "Confirm new host MCPs: Ask" } else { "Confirm new host MCPs: Auto-trust" }
+                }
+            };
+            match w.persist_settings() {
+                Ok(saved) => {
+                    if needs_sync {
+                        let cfg_dir = w.config_path.parent().map(Path::to_path_buf).unwrap_or_else(UserSettings::config_dir);
+                        match crate::ext_store::sync_from_settings(&w.workspace_dir, &w.data_dir, &cfg_dir, &saved) {
+                            Ok(rep) => w.push_toast(ToastItem::success(format!("{msg} · {}", rep.summary()))),
+                            Err(e) => w.push_toast(ToastItem::error("Sync failed", e.to_string())),
+                        }
+                    } else {
+                        w.push_toast(ToastItem::success(msg));
+                    }
+                }
+                Err(e) => w.push_toast(ToastItem::error("Failed to save settings", e.to_string())),
+            }
+            WizardAction::ExtensionsSynced
+        }
+        _ => WizardAction::None,
+    }
+}
+
+pub fn run_ext_sync_with_toast(w: &mut SetupWizardState) {
+    let cfg_dir = w.config_path.parent().map(Path::to_path_buf).unwrap_or_else(UserSettings::config_dir);
+    let saved = match w.persist_settings() {
+        Ok(s) => s,
+        Err(e) => {
+            w.push_toast(ToastItem::error("Failed to save settings", e.to_string()));
+            return;
+        }
+    };
+    match crate::ext_store::sync_from_settings(&w.workspace_dir, &w.data_dir, &cfg_dir, &saved) {
+        Ok(rep) => w.push_toast(ToastItem::info(format!("Extensions sync: {}", rep.summary()))),
+        Err(e) => w.push_toast(ToastItem::error("Sync failed", e.to_string())),
+    }
 }
 
 fn handle_key_edit(w: &mut SetupWizardState, chat_history: &mut Vec<String>, code: KeyCode) -> WizardAction {
@@ -883,7 +984,8 @@ fn dispatch_standalone_action(
         WizardAction::None
         | WizardAction::BackToSidebar
         | WizardAction::CycleTurnBudget
-        | WizardAction::ToggleClonePause => {}
+        | WizardAction::ToggleClonePause
+        | WizardAction::ExtensionsSynced => {}
     }
     false
 }

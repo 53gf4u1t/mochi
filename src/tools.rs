@@ -45,6 +45,18 @@ pub fn companion_tools() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         ),
+        ToolDefinition::function(
+            "manage_extension",
+            "Ask Mochi's SystemEnhancer (with full bash + git + web access to Mochi's extensions repo) to inspect, install, clone & adapt external skills/MCPs/plugins into Mochi's multi-agent roles, improve an existing extension, or revert a bad change.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "request": { "type": "string", "description": "Complete user request including URLs, local paths, extension names, and desired Mochi behavior." }
+                },
+                "required": ["request"],
+                "additionalProperties": false
+            }),
+        ),
     ]).clone()
 }
 
@@ -93,6 +105,18 @@ pub(crate) fn mark_prunable_tool() -> ToolDefinition {
             "additionalProperties": false
         }),
     )
+}
+
+pub fn system_enhancer_tools(web_enabled: bool) -> Vec<ToolDefinition> {
+    let mut t = vec![
+        bash_tool(),
+        mark_prunable_tool(),
+        done_tool("Finish the extension task and return a concise plain-language summary (or `no-op` if no change was warranted)."),
+    ];
+    if web_enabled {
+        t.extend(parent_web_research_tools());
+    }
+    t
 }
 
 pub fn specifier_companion_tools() -> Vec<ToolDefinition> {

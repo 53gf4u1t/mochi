@@ -350,10 +350,11 @@ impl SpecifierSession {
         };
         self.fast_path_done = None;
         self.meter.context_tokens = self.transcript.estimated_tokens();
+        let ext_hints = self.ext.task_hints(turn_summary);
         let turn_msg = if inv_delta.is_empty() {
-            format!("{turn_summary}\n{}", self.meter.format())
+            format!("{turn_summary}{ext_hints}\n{}", self.meter.format())
         } else {
-            format!("{turn_summary}\n{inv_delta}\n{}", self.meter.format())
+            format!("{turn_summary}\n{inv_delta}{ext_hints}\n{}", self.meter.format())
         };
         self.transcript.push_user_stamped(&turn_msg, from, sent_ms)?;
         let (mut final_summary, mut cached_probes, mut fast_sess): (

@@ -30,7 +30,7 @@ pub struct ModelPickerState {
     pub role: ModelRole,
     /// When `Some(r)`, locks the picker to a single role (used by Error Recovery to change just that role).
     pub locked_role: Option<ModelRole>,
-    pub models: [String; 5],
+    pub models: [String; 6],
     pub decider_kind: DeciderKind,
     pub fallback_provider: String,
     pub active_profile: Option<String>,
@@ -59,6 +59,7 @@ impl ModelPickerState {
                 s.executor_model.clone(),
                 s.decider_model.clone(),
                 s.research_model.clone(),
+                s.effective_enhancer_model().to_string(),
             ],
             decider_kind: s.decider_kind,
             fallback_provider: s.active_provider().to_string(),
@@ -79,6 +80,7 @@ impl ModelPickerState {
             s.executor_model.clone(),
             s.decider_model.clone(),
             s.research_model.clone(),
+            s.effective_enhancer_model().to_string(),
         ];
         self.decider_kind = s.decider_kind;
         self.fallback_provider = s.active_provider().to_string();
@@ -103,6 +105,7 @@ impl ModelPickerState {
         s.decider_model = self.models[3].clone();
         s.decider_kind = self.decider_kind;
         s.research_model = self.models[4].clone();
+        s.enhancer_model = self.models[5].clone();
         s.sync_active_profile_from_current();
     }
 
@@ -113,6 +116,7 @@ impl ModelPickerState {
             prof.executor_model.clone(),
             prof.decider_model.clone(),
             prof.research_model.clone(),
+            prof.effective_enhancer_model().to_string(),
         ];
         self.decider_kind = prof.decider_kind;
         self.search.clear();
@@ -127,6 +131,7 @@ impl ModelPickerState {
             decider_model: self.models[3].clone(),
             decider_kind: self.decider_kind,
             research_model: self.models[4].clone(),
+            enhancer_model: self.models[5].clone(),
         }
     }
 
@@ -191,12 +196,13 @@ impl ModelPickerState {
                 }
             }
             KeyCode::Tab if self.locked_role.is_none() => {
-                self.role = ModelRole::from_index((self.role.index() + 1) % 5);
+                self.role = ModelRole::from_index((self.role.index() + 1) % ModelRole::ALL.len());
                 self.cursor = 0;
                 ModelPickerAction::None
             }
             KeyCode::BackTab if self.locked_role.is_none() => {
-                self.role = ModelRole::from_index((self.role.index() + 4) % 5);
+                let n = ModelRole::ALL.len();
+                self.role = ModelRole::from_index((self.role.index() + n - 1) % n);
                 self.cursor = 0;
                 ModelPickerAction::None
             }
@@ -241,7 +247,7 @@ impl ModelPickerState {
         self.set_role_model(role, model_ref.clone());
         self.search.clear();
         self.cursor = 0;
-        if self.locked_role.is_none() && self.role.index() < 4 {
+        if self.locked_role.is_none() && self.role.index() + 1 < ModelRole::ALL.len() {
             self.role = ModelRole::from_index(self.role.index() + 1);
         }
         ModelPickerAction::Assigned { role, model_ref, label }
@@ -262,7 +268,7 @@ pub struct ModelPickerWidget {
     app: App,
     pub root: View,
     role_tabs_row: View,
-    pub role_tabs: [Text; 5],
+    pub role_tabs: [Text; 6],
     pub search_box: View,
     pub search_input: Input,
     list_scroll: ScrollBox,
@@ -271,7 +277,7 @@ pub struct ModelPickerWidget {
     on_click: ModelClickCb,
 }
 
-const ROLE_LABELS: [&str; 5] = ["Companion", "Specifier", "Executor", "Decider", "Research"];
+const ROLE_LABELS: [&str; 6] = ["Companion", "Specifier", "Executor", "Decider", "Research", "Enhancer"];
 
 impl ModelPickerWidget {
     pub fn new(app: &App, t: &Theme) -> Self {

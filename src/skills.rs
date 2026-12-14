@@ -16,6 +16,8 @@ pub struct SkillEntry {
     pub compatibility: Option<String>,
     pub allowed_tools: Vec<String>,
     pub mochi_agents: Option<Vec<AgentRole>>,
+    pub mochi_native: bool,
+    pub role_files: BTreeMap<AgentRole, PathBuf>,
     pub dir: PathBuf,
     pub source: String,
     pub has_scripts: bool,
@@ -112,10 +114,26 @@ pub fn parse_skill_md(skill_dir: &Path, source: &str) -> Result<SkillEntry> {
         }
         _ => None,
     }).filter(|v| !v.is_empty());
+    let mochi_native = parsed
+        .metadata
+        .get("mochi_native")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut role_files = BTreeMap::new();
+    let roles_dir = skill_dir.join("roles");
+    if roles_dir.is_dir() {
+        for role in AgentRole::ALL {
+            let p = roles_dir.join(format!("{}.md", role.key()));
+            if p.is_file() {
+                role_files.insert(role, p);
+            }
+        }
+    }
+    let mochi_native = mochi_native || !role_files.is_empty();
     let has_scripts = skill_dir.join("scripts").is_dir() && fs::read_dir(skill_dir.join("scripts")).ok().is_some_and(|mut d| d.next().is_some());
     Ok(SkillEntry {
         name, description, license: parsed.license, compatibility: parsed.compatibility,
-        allowed_tools, mochi_agents, dir: skill_dir.to_path_buf(), source: source.into(), has_scripts,
+        allowed_tools, mochi_agents, mochi_native, role_files, dir: skill_dir.to_path_buf(), source: source.into(), has_scripts,
     })
 }
 
@@ -135,32 +153,51 @@ fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Discovers skills ONLY inside Mochi's own isolated hierarchy (never auto-scans external
+/// shared folders like `~/.agents/skills`, `.agents/skills`, or `.claude/skills` — opt-in
+/// external folders are synced cleanly into `<data_dir>/extensions/` via `ext_store::sync_shared_extensions`).
 pub fn discover_skills(workspace: &Path, data_dir: &Path, store: &ExtensionsStore) -> Vec<SkillEntry> {
-    let mut dirs: Vec<(PathBuf, String)> = vec![
-        (workspace.join(".mochi/skills"), "project".into()),
-        (workspace.join(".agents/skills"), "project".into()),
-        (workspace.join(".claude/skills"), "project".into()),
-        (data_dir.join("skills"), "user".into()),
-    ];
-    if std::env::var_os("MOCHI_DATA_DIR").is_none()
-        && let Some(base) = directories::BaseDirs::new()
-    {
-        dirs.push((base.home_dir().join(".agents/skills"), "user".into()));
+    discover_skills_in(workspace, data_dir, None, store)
+}
+
+pub fn discover_skills_in(
+    workspace: &Path,
+    data_dir: &Path,
+    conv_ephemeral: Option<&Path>,
+    store: &ExtensionsStore,
+) -> Vec<SkillEntry> {
+    let mut dirs: Vec<(PathBuf, String)> = Vec::new();
+    if let Some(eph) = conv_ephemeral {
+        dirs.push((eph.join("skills"), "ephemeral".into()));
     }
+    dirs.push((workspace.join(".mochi/skills"), "project".into()));
+    let sync_manifest = crate::ext_store::load_sync_manifest(data_dir);
+    let ext_skills = crate::ext_store::extensions_skills_dir(data_dir);
+    dirs.push((ext_skills, "mochi".into()));
+    // Legacy pre-migration fallback (still strictly inside Mochi's own data_dir).
+    dirs.push((data_dir.join("skills"), "mochi".into()));
     for p in store.plugins.values().filter(|p| p.enabled) {
         if validate_skill_name(&p.name).is_ok() {
+            dirs.push((crate::ext_store::extensions_plugins_dir(data_dir).join(&p.name).join("skills"), format!("plugin:{}", p.name)));
             dirs.push((data_dir.join("plugins").join(&p.name).join("skills"), format!("plugin:{}", p.name)));
         }
     }
     let (mut seen, mut out) = (HashSet::new(), Vec::new());
-    for (root, source) in dirs {
+    for (root, base_source) in dirs {
         let Ok(entries) = fs::read_dir(&root) else { continue; };
         for ent in entries.flatten() {
             let path = ent.path();
             if path.is_dir() && path.join("SKILL.md").is_file()
-                && let Ok(skill) = parse_skill_md(&path, &source)
+                && let Ok(mut skill) = parse_skill_md(&path, &base_source)
                 && seen.insert(skill.name.clone())
-            { out.push(skill); }
+            {
+                if base_source == "mochi"
+                    && let Some(rec) = sync_manifest.entries.get(&format!("skill:{}", skill.name))
+                {
+                    skill.source = if rec.customized { "adapted".into() } else { "synced".into() };
+                }
+                out.push(skill);
+            }
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -183,16 +220,19 @@ pub fn install_skill(source: &str, data_dir: &Path) -> Result<Vec<SkillEntry>> {
     if found.is_empty() {
         bail!("no valid SKILL.md found in {source}");
     }
-    let dest_root = data_dir.join("skills");
+    let ext_dir = crate::ext_store::ensure_extensions_repo(data_dir, None)?;
+    let dest_root = ext_dir.join("skills");
     fs::create_dir_all(&dest_root)?;
     let mut installed = Vec::new();
     for dir in found {
-        let parsed = parse_skill_md(&dir, "user")?;
+        let parsed = parse_skill_md(&dir, "mochi")?;
         let target = dest_root.join(&parsed.name);
         if target.exists() { fs::remove_dir_all(&target)?; }
         copy_dir_all(&dir, &target)?;
-        installed.push(parse_skill_md(&target, "user")?);
+        installed.push(parse_skill_md(&target, "mochi")?);
     }
+    let names: Vec<&str> = installed.iter().map(|s| s.name.as_str()).collect();
+    let _ = crate::ext_store::git_commit_if_dirty(&ext_dir, &format!("feat(skill): install {}", names.join(", ")));
     Ok(installed)
 }
 
@@ -237,9 +277,20 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
 
 pub fn remove_skill(name: &str, data_dir: &Path) -> Result<bool> {
     validate_skill_name(name)?;
-    let target = data_dir.join("skills").join(name);
-    if target.exists() { fs::remove_dir_all(&target)?; return Ok(true); }
-    Ok(false)
+    let ext_dir = crate::ext_store::extensions_root(data_dir);
+    let target = ext_dir.join("skills").join(name);
+    let mut removed = false;
+    if target.exists() {
+        fs::remove_dir_all(&target)?;
+        let _ = crate::ext_store::git_commit_if_dirty(&ext_dir, &format!("chore(skill/{name}): remove skill"));
+        removed = true;
+    }
+    let legacy = data_dir.join("skills").join(name);
+    if legacy.exists() {
+        fs::remove_dir_all(&legacy)?;
+        removed = true;
+    }
+    Ok(removed)
 }
 
 pub fn read_skill_tool_def() -> ToolDefinition {
@@ -259,8 +310,21 @@ pub fn read_skill_tool_def() -> ToolDefinition {
 }
 
 pub fn exec_read_skill(skills: &[SkillEntry], name: &str, file: Option<&str>) -> String {
+    exec_read_skill_for_role(skills, None, name, file)
+}
+
+/// Reads a skill file jailed strictly inside the skill dir; when reading `SKILL.md` for a specific
+/// `AgentRole` on a Mochi-native role-sliced skill, appends ONLY that role's `roles/<role>.md`
+/// slice plus a concise listing of available `scripts/` and `references/`.
+pub fn exec_read_skill_for_role(
+    skills: &[SkillEntry],
+    role: Option<AgentRole>,
+    name: &str,
+    file: Option<&str>,
+) -> String {
     let Some(skill) = skills.iter().find(|s| s.name == name) else { return format!("Error: skill '{name}' is not available to this agent."); };
-    let rel = file.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("SKILL.md");
+    let explicit_file = file.map(str::trim).filter(|s| !s.is_empty());
+    let rel = explicit_file.unwrap_or("SKILL.md");
     let rel_path = Path::new(rel);
     if rel_path.is_absolute() || rel_path.components().any(|c| matches!(c, Component::ParentDir)) {
         return "Error: path must stay inside the skill directory.".into();
@@ -282,25 +346,62 @@ pub fn exec_read_skill(skills: &[SkillEntry], name: &str, file: Option<&str>) ->
     if let Err(e) = f.take(MAX_READ_SKILL_BYTES).read_to_string(&mut buf) {
         return format!("Error reading {rel} in skill '{name}': {e}");
     }
+    if explicit_file.is_none() {
+        if let Some(r) = role
+            && let Some(role_path) = skill.role_files.get(&r)
+            && let Ok(canon_role) = fs::canonicalize(role_path)
+            && canon_role.starts_with(&canon_root)
+            && let Ok(rf) = fs::File::open(&canon_role)
+        {
+            let mut rbuf = String::new();
+            let _ = rf.take(MAX_READ_SKILL_BYTES / 2).read_to_string(&mut rbuf);
+            if !rbuf.trim().is_empty() {
+                buf.push_str(&format!("\n\n---\n## Role Guidance ({})\n{}", r.key(), rbuf.trim()));
+            }
+        }
+        let mut extras = Vec::new();
+        for sub in ["scripts", "references"] {
+            let sub_dir = skill.dir.join(sub);
+            if let Ok(rd) = fs::read_dir(&sub_dir) {
+                for ent in rd.flatten() {
+                    if ent.file_type().is_ok_and(|ft| ft.is_file()) {
+                        extras.push(format!("{sub}/{}", ent.file_name().to_string_lossy()));
+                    }
+                }
+            }
+        }
+        if !extras.is_empty() {
+            extras.sort();
+            buf.push_str(&format!("\n\n[Bundled files: {}]", extras.join(", ")));
+        }
+    }
     match buf.char_indices().nth(MAX_READ_SKILL_CHARS) {
         Some((idx, _)) => format!("{}\n...[truncated at {MAX_READ_SKILL_CHARS} chars]", &buf[..idx]),
         None => buf,
     }
 }
 
-pub fn format_skills_index(skills: &[SkillEntry], store: &ExtensionsStore, role: AgentRole) -> String {
-    format_skills_index_for(skills, store, role, false)
+/// Static, KV-cache-safe prompt clause for single-path FTS5 extension discovery (zero fluctuating
+/// skill dumps in system prompts regardless of library size).
+pub fn format_skills_index_for(_skills: &[SkillEntry], _store: &ExtensionsStore, _role: AgentRole, via_cli: bool) -> String {
+    if via_cli {
+        "\n\nExtensions (FTS5): run `mochi ext search \"<query>\"` in `bash` whenever a task involves a specialized domain, library, tool, or workflow; read matched skills via `mochi skill read <name> [--file <rel>]`.".into()
+    } else {
+        "\n\nExtensions (FTS5): call `search_extensions(query)` whenever a task involves a specialized domain or workflow; read matched skills via `read_skill(name, \"\")`.".into()
+    }
 }
 
-pub fn format_skills_index_for(skills: &[SkillEntry], store: &ExtensionsStore, role: AgentRole, via_cli: bool) -> String {
-    let allowed: Vec<&SkillEntry> = skills.iter().filter(|s| store.is_enabled_for(ExtensionKind::Skill, &s.name, role)).collect();
-    if allowed.is_empty() { return String::new(); }
-    let header = if via_cli {
-        "\n\nAvailable Skills (run `mochi skill read <name> [--file <rel>]` in `bash` when relevant):\n"
-    } else {
-        "\n\nAvailable Skills (call `read_skill(name, \"\")` when relevant):\n"
-    };
-    let mut out = String::from(header);
-    for s in allowed { out.push_str(&format!("- `{}`: {}\n", s.name, s.description)); }
-    out
+pub fn search_extensions_tool_def() -> ToolDefinition {
+    ToolDefinition::function(
+        "search_extensions",
+        "Search Mochi's FTS5 index of enabled Skills, MCPs, and Plugins relevant to your role.",
+        json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Keywords or topic to search (empty lists top available extensions)" }
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        }),
+    )
 }

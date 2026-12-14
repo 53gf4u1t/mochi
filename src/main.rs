@@ -12,8 +12,8 @@ use mochi::cli_stateful::{
 };
 use mochi::config::{MochiConfig, UserSettings};
 use mochi::ext_cli::{
-    McpCommands, PluginCommands, SkillCommands, WebCommands, run_mcp_cli, run_plugin_cli,
-    run_skill_cli, run_web_cli,
+    ExtCommands, McpCommands, PluginCommands, SkillCommands, WebCommands, run_ext_cli,
+    run_mcp_cli, run_plugin_cli, run_skill_cli, run_web_cli,
 };
 use mochi::session::SessionStore;
 use mochi::session_cli::{
@@ -133,6 +133,9 @@ enum Commands {
     },
     /// Send 1 small connectivity ping each to configured Companion and Executor models
     Smoke,
+    /// Unified git-versioned Extensions manager (Skills, MCPs, Plugins, shared sources & self-evolution)
+    #[command(visible_alias = "extensions")]
+    Ext { #[command(subcommand)] action: Option<ExtCommands> },
     /// Manage agentskills.io / openskills Skills
     Skill { #[command(subcommand)] action: Option<SkillCommands> },
     /// Manage MCP servers
@@ -342,12 +345,13 @@ fn run_main() -> Result<()> {
         Commands::Run { task, spec, parallel, auto_spec, max_turns, model, no_sandbox, no_web, metrics_out } => block_on_lean(async {
             let mut c = attach(cfg)?;
             if let Some(t) = max_turns { c.max_executor_turns = t; c.max_specifier_turns = t; }
-            if let Some(m) = model { c.companion_model = m.clone(); c.specifier_model = m.clone(); c.executor_model = m; }
+            if let Some(m) = model { c.companion_model = m.clone(); c.specifier_model = m.clone(); c.executor_model = m.clone(); c.enhancer_model = m; }
             if no_sandbox { c.sandbox_enabled = false; }
             if no_web { c.web_research_enabled = false; }
             run_headless_cmd(&c, &settings, &task, &spec, parallel, auto_spec, metrics_out.as_deref()).await
         }),
         Commands::Smoke => block_on_lean(run_smoke_cmd(&cfg, &settings)),
+        Commands::Ext { action } => block_on_lean(async { run_ext_cli(action, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
         Commands::Skill { action } => block_on_lean(async { run_skill_cli(action, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
         Commands::Mcp { action } => block_on_lean(async { run_mcp_cli(action, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
         Commands::Plugin { action } => block_on_lean(async { run_plugin_cli(action, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),

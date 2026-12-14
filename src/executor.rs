@@ -180,6 +180,9 @@ impl<'a> ExecutorLoop<'a> {
             &self.config.conv_scratchpad_dir().display().to_string(),
             &self.config.conv_assets_dir().display().to_string(),
             &adapters_dir.display().to_string(),
+            &self.config.extensions_dir().display().to_string(),
+            &self.config.ephemeral_extensions_dir().display().to_string(),
+            self.config.web_research_enabled,
             self.config.circuit_breaker_threshold,
             Some(&full_log_str),
         );
@@ -226,7 +229,7 @@ impl<'a> ExecutorLoop<'a> {
             precheck_note = format!("\nPre-check probe results (fix failing items only):\n{summary}");
         }
 
-        let ext = AgentExtensions::load_for_config(self.config, AgentRole::Executor);
+        let ext = AgentExtensions::load_for_config_with_approver(self.config, AgentRole::Executor, self.approver.clone());
         let bridge_handler = make_probe_run_handler(
             Arc::clone(&state),
             spec_cache,
@@ -243,7 +246,9 @@ impl<'a> ExecutorLoop<'a> {
         if let Some(ro) = transcript.full_log_path() {
             ro_paths.push(ro.to_path_buf());
         }
-        let mut policy = SandboxPolicy::from_config(self.config).with_readonly_paths(ro_paths);
+        let mut policy = SandboxPolicy::from_config(self.config)
+            .with_extensions_from_config(self.config, true)
+            .with_extra_readonly_paths(ro_paths);
         if let Some(b) = &_bridge {
             policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string());
         }
@@ -263,11 +268,15 @@ impl<'a> ExecutorLoop<'a> {
         }
         let instructions = ext.augment_for_bash(transcript.instructions().to_string()).await;
         meter.context_tokens = transcript.estimated_tokens();
-        let kickoff = if initial_prompt.trim().is_empty() {
+        let mut kickoff = if initial_prompt.trim().is_empty() {
             format!("Workspace: {}\nImplement deliverable + stdio Adapter(s) to pass all read-only Probes.{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format())
         } else {
             format!("{initial_prompt}\nWorkspace: {}{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format())
         };
+        let ext_hints = ext.task_hints(&format!("{initial_prompt} {contracts}"));
+        if !ext_hints.is_empty() {
+            kickoff.push_str(&ext_hints);
+        }
         transcript.push_user_stamped(&kickoff, "specifier", crate::llm::now_unix_ms())?;
 
         let max_turns = if self.config.max_executor_turns == 0 { usize::MAX } else { self.config.max_executor_turns };

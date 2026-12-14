@@ -93,7 +93,8 @@ mochi --new
 | **Align** | **Companion** + **ProjectFactAgent** | Keeps dialogue jargon-free. Simple chat replies directly; factual questions route to a persistent read-only `ProjectFactAgent`; concrete requirements stream to `SpecifierOrchestrator`. |
 | **Specify** | **SpecifierOrchestrator** → **Per-Probe Specifiers** | Phase 1 partitions requirements cleanly without touching local files. Phase 2 investigates root causes in parallel, authors single-file Rust 2024 Probes (supporting crates.io via `//! @deps:`), and verifies them via `mochi probe check`. |
 | **Harden** | **Exploiter** + **Decision Gate** | Attacks each published Probe concurrently with intentionally wrong outputs and fake Adapters in throwaway workspaces while the warm Specifier patches loophole classes and pushes live Probe upgrades. |
-| **Build** | **Worktree Executors** + **Adapters** | Implement deliverables inside isolated `git worktree`s alongside 1-to-1 `stdio` NDJSON Adapters, verifying via `mochi probe run`. Repeated failures trip the Circuit Breaker and route structured **Appeals** directly to the owning Probe's Specifier. |
+| **Build** | **Worktree Executors** + **Adapters** | Follow a structured **Build-vs-Reuse** protocol across code and non-code domains, implement deliverables inside isolated `git worktree`s alongside 1-to-1 `stdio` NDJSON Adapters, and verify via `mochi probe run`. Repeated failures trip the Circuit Breaker and route structured **Appeals** directly to the owning Probe's Specifier. |
+| **Evolve** | **SystemEnhancer** | Dedicated text-only agent owning Mochi's git-versioned extensions repo (`skills/`, `mcp.json`, `plugins/`). Clones and adapts external links into Mochi multi-agent role slices on request, promotes verified post-task workflows, and runs `git revert` if Probe telemetry detects a regression. |
 | **Judge** | **User Clone** + **Hybrid RAG** | Evaluates subjective checks using your `PERSONA.md`, multimodal `USearch` + SQLite `FTS5` RAG precedents (shared `ragd` daemon), and continuous background QLoRA fine-tuning (`Qwen3.5-2B`). High-stake uncertain checks escalate to you once and cache via `blake3`. |
 
 ---
@@ -104,7 +105,7 @@ mochi --new
 - **OS Kernel Sandboxing & Authenticated Loopback Bridge:** Commands execute inside `procage` OS sandboxes with capability-scoped read/write boundaries. Sandboxed agents talk to host-side unified `cargo` compilation, live `ProbeRunner` verification, and warm MCP servers over an ephemeral per-session `127.0.0.1` loopback bridge with a 256-bit bearer token — zero outbound internet unless explicitly approved by the user.
 - **KV-Cache-Optimal Context & Full Un-Compacted Transcripts:** Append-only transcripts with immutable UTC `sent`/`delivered` message metadata, model-driven `mark_prunable` suffix-optimal garbage collection, kernel-read-only un-compacted `*_full.jsonl` archives searchable via `rg`/`grep`, and automatic `.tar.zst` cold conversation archiving.
 - **Async Web Research:** Parallel low-RAM `WebResearchAgent` workers backed by TinyFish, cost-controlled Exa, FreeLLMApi search, and opt-in local `RustXNG` metasearch with SSRF-guarded Readability Markdown fetching.
-- **Extensions Ecosystem:** Native support for `agentskills.io` / `openskills` `SKILL.md` directories, `.mcp.json` (`stdio` + Streamable HTTP via `rmcp`), and `.mochi-plugin` / `.claude-plugin` marketplaces with automatic 3-tier multi-agent routing.
+- **Self-Evolving, Git-Versioned Extensions:** Unifies role-sliced Skills (`SKILL.md` + `roles/{companion,specifier,exploiter,executor,fact_agent}.md`), MCP servers (`stdio` + Streamable HTTP via `rmcp`, with fail-closed `confirm_new_mcps` approval), and Plugins inside a git repo (`<data_dir>/extensions/`) with single-path SQLite `FTS5` search, opt-in read-only mirroring of shared external folders (default: **None**), copy-on-edit preservation, and autonomous post-task self-improvement / `git revert` via `SystemEnhancer`.
 - **Simultaneous Multi-Provider Auth & Profiles:** Authenticate OpenCode Console, OpenRouter, and FreeLLMApi (`Auto` routing with tool-use filtering) side by side, assign exact `(provider, model)` pairs per agent role, and switch via named Model Profiles with zero silent provider fallback.
 
 ---
@@ -142,7 +143,7 @@ mochi run --spec probes/a.rs --spec probes/b.rs --parallel --task "Pass all prob
 # Providers, Model Profiles, Config & Persona
 mochi auth status | login [opencode|openrouter|freellmapi] [--oauth] [--server <url>] | logout [opencode|openrouter|freellmapi|--all]
 mochi profile list | use <name> | save <name> | delete <name>
-mochi config show | set [--companion-model <provider>:<model>] [--executor-model <provider>:<model>]
+mochi config show | set [--companion-model <provider>:<model>] [--executor-model <provider>:<model>] [--enhancer-model <provider>:<model>]
 mochi persona show | guide | edit
 mochi theme [show | path | reset]
 mochi smoke
@@ -158,11 +159,12 @@ mochi clone status | dataset | train [--dry-run] | serve [--daemon] | stop
 mochi rag query --text "Minimalist single-screen layout" [--project habit-tracker]
 mochi rag stats | compact
 
-# Web Research & Extensions (Skills · MCP · Plugins)
+# Web Research & Unified Extensions (Skills · MCP · Plugins)
 mochi web search "rust 2024 edition" --category it --limit 6
 mochi web fetch https://doc.rust-lang.org/edition-guide
+mochi ext status | sources [list|enable|disable|add-dir|rm-dir] | sync | history | search "<query>" | adapt <url...> | policy
 mochi skill list | add <path|git-url> | read <name> [--file <rel>] | route <name> --agents <csv|auto>
-mochi mcp list | add <name> (--cmd <bin> | --url <url>) | call <srv> <tool> '<json>' | read <srv> <uri> | trust
+mochi mcp list | add <name> (--cmd <bin> | --url <url>) | call <srv> <tool> '<json>' | read <srv> <uri> | trust [name]
 mochi plugin list | install <path|git-url|name@marketplace> | marketplace add <src>
 
 # Uninstall (preserves config, models & data by default; add --delete-models, --delete-data, or --all)

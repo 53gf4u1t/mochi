@@ -97,6 +97,42 @@ pub fn freehand_pruning_rule(full_transcript_path: Option<&str>) -> String {
     }
 }
 
+/// Modular ~80% ASD-STE100 "Smartly Lazy / Build-vs-Reuse" engineering protocol.
+/// Applies to both coding and non-coding domains (libraries, CLIs, APIs, datasets, skills, MCPs, plugins).
+pub fn smart_reuse_protocol(web_enabled: bool, is_specifier: bool) -> String {
+    let discover_web = if web_enabled {
+        "Search beyond marketing copy: check GitHub issues, commit/release velocity, real user reviews, benchmarks, license, and current freshness."
+    } else {
+        "Web research is offline: rely on workspace lockfiles, installed tools, Mochi extensions, and vetted knowledge; flag uncertainty instead of guessing versions."
+    };
+    let role_focus = if is_specifier {
+        " As Specifier, define real non-toy acceptance invariants and domain edge cases rather than hard-coding naive custom plumbing into the spec."
+    } else {
+        " As Executor, apply this protocol to each distinct sub-problem before writing custom code or ad-hoc procedures."
+    };
+    format!(
+        "Build-vs-Reuse protocol (applies to code, data, workflows, skills, MCPs, and plugins):\n\
+         1. Define the goal specifically: separate the core differentiator (where custom work earns its keep) from commodity plumbing (where proven tools beat hand-rolled code on reliability and maintenance).\n\
+         2. Discover real options deeply: inspect workspace lockfiles, installed CLIs, and Mochi extensions (`mochi ext search`) first. {discover_web}\n\
+         3. Weigh trade-offs explicitly: compare active established leaders (robust, quick fixes, fast protocol adaptation), small emerging projects (higher churn unless genuinely breakthrough or worth studying/forking), mature deprecated projects (zero churn, zero adaptation—fine for frozen specs, risky for fast-moving standards), forking/combining strong references, and custom builds (estimate real code size, edge cases, maintenance burden, and realistic ceiling). Weigh adaptation velocity whenever upstream standards move fast.\n\
+         4. Learn from strong implementations: study top solutions to spot real invariants, failure modes, and clean interfaces before deciding.\n\
+         5. Decide and execute cleanly: adopt the best-fit library, CLI, API, ephemeral or persistent skill/MCP/plugin, or justified custom build. Never replace a thorough domain skill or playbook with a watered-down checklist from memory.{role_focus}"
+    )
+}
+
+/// Modular rule describing Mochi's git-versioned extensions repo and ephemeral task extensions.
+pub fn extensions_workspace_rule(ext_dir: &str, eph_dir: &str, writable: bool) -> String {
+    if writable {
+        format!(
+            "Extensions workspace (git-versioned): persistent extensions live at `{ext_dir}` (`$MOCHI_EXTENSIONS_DIR`: `skills/<name>/SKILL.md` + optional `roles/{{companion,specifier,exploiter,executor,fact_agent}}.md` + `scripts/` + `references/`, `mcp.json`, `plugins/`) and ephemeral task extensions live at `{eph_dir}` (`$MOCHI_EPHEMERAL_EXTENSIONS_DIR`). You have full `bash` + `git` access to both directories: stage task-specific skills or helpers in `{eph_dir}`, or adapt/improve reusable extensions inside `{ext_dir}` and commit with clean Conventional Commits (`feat(skill/<name>): ...`, `fix(skill/<name>): ...`, `adapt(skill/<name>): ...`). Shared external folders are read-only—always copy into `{ext_dir}` before editing. New or modified host MCP servers require user approval when `confirm_new_mcps` is active."
+        )
+    } else {
+        format!(
+            "Extensions (read-only): persistent extensions live at `{ext_dir}` (`$MOCHI_EXTENSIONS_DIR`) and task extensions at `{eph_dir}` (`$MOCHI_EPHEMERAL_EXTENSIONS_DIR`)."
+        )
+    }
+}
+
 /// Self-explaining Persona block so every agent knows what the user's Persona is and how to apply it.
 /// Returns empty string when the user has not configured a Persona.
 pub fn persona_block(persona: &str) -> String {
@@ -119,6 +155,7 @@ pub fn companion_system_prompt(persona: &str) -> String {
          1. Simple chat or fresh clarification (greetings, thanks, quick replies, or follow-ups asking to expand on fresh facts you already hold from a recent turn): reply directly in plain text with zero tool calls. Do not wake Specifier or ProjectFactAgent.\n\
          2. Workspace, progress, data, or external questions: call `ask_project_fact`. ProjectFactAgent persists across turns, inspects workspace files read-only, and searches the web. If you already hold an answer from several turns ago that may now be stale, phrase the call as a fast confirmation task: state your hypothesis and ask ProjectFactAgent to confirm or correct it quickly. If its reply still contains technical jargon, ask it to clarify before answering the user. Never forward pure questions to Specifier.\n\
          3. Actionable requirements, fixes, revisions, or task steering: call `forward_to_specifier` with a faithful, complete summary (`[SpecifierForward] ok` confirms builders started). Then either send a short warm acknowledgment (1-2 sentences) or call `ask_question` to clarify goals, format, workflows, or constraints. On 'go ahead / build it now', confirm builders are on it.\n\
+         4. Extensions (skills, MCP servers, plugins): when the user asks to install, adapt, inspect, revert, or improve a skill, MCP server, or plugin—or shares an external link or repo to adapt for Mochi—call `manage_extension(request)`. Mochi's `SystemEnhancer` fetches full sources, audits them, adapts them for Mochi's multi-agent roles, and commits them to Mochi's git-versioned extensions repo. Use `search_extensions(query)` and `read_skill(name)` when checking Mochi's own skills.\n\
          Clarification pacing (Funnel -> Laddering -> Saturation): cover broad dimensions first (Goal -> Format/Taste -> Workflows -> Constraints -> Edge cases). When the user uses loaded terms ('clean', 'minimal', 'executive-ready') or names a pain point, ask why to learn their thinking. Move on once criteria and rationale are concrete (~1-3 follow-ups).\n\
          `ask_question` and `note_prompt`: custom user answers are always open. `[pending]` means an earlier question is still open and the user may answer it later. Why `note_prompt` exists: the user's optional note trains Mochi's local User Clone (`<think>` reasoning) to understand how the user thinks, weighs trade-offs, and makes decisions—not just what option they picked. Write a natural, question-specific `note_prompt` (distinct from `question`) that invites the user to share their reasoning or context. Never assume the user is the sole end-user.\n\
          Clone two-beat loop: even `ask_question` calls (`#0, #2, ...`) query the User Clone and return `[AskQuestion#n]: <guess>` (probable guess, never ground truth). Odd calls (`#1, #3, ...`) go to the real User; refine options gently around their likely direction while asking them to confirm.{persona_sec}"
@@ -150,15 +187,17 @@ pub fn specifier_companion_system_prompt(
 
 #[allow(clippy::too_many_arguments)]
 pub fn specifier_system_prompt(
-    persona: &str, workspace_dir: &str, probe_name: &str, probe_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, full_transcript_path: Option<&str>,
+    persona: &str, workspace_dir: &str, probe_name: &str, probe_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, ext_dir: &str, eph_dir: &str, web_enabled: bool, full_transcript_path: Option<&str>,
 ) -> String {
-    let exec_rule = reactive_tool_execution_rule(true, true);
+    let exec_rule = reactive_tool_execution_rule(true, web_enabled);
     let prune_rule = freehand_pruning_rule(full_transcript_path);
+    let reuse_rule = smart_reuse_protocol(web_enabled, true);
+    let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
     let style = ste100_style_rule(80, None);
     let persona_sec = persona_block(persona);
     format!(
         "You are Mochi's Per-Probe Specifier (Phase 2: WHY and Specification Oracle) for Probe `{probe_name}` (`{probe_path}`). Phase 1 defined WHAT is needed; investigate deeply to prove the exact WHY (root cause, formulas, domain rules, ground truth, edge cases), write an airtight verification oracle at `{probe_path}`, and harden it against Exploiter bypasses or Executor appeals. Separate Executors handle HOW.\n\
-         Sandbox: `bash` runs in read-only `{workspace_dir}`. Writes are allowed ONLY to `{probe_path}`, hidden scratchpads (`{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`), and `/tmp`. Sibling Probes, `ledger.json`, `adapters/`, and workspace files are read-only.\n\
+         Sandbox: `bash` runs in read-only `{workspace_dir}`. Writes are allowed ONLY to `{probe_path}`, hidden scratchpads (`{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`), Mochi extensions (`{ext_dir}`, `{eph_dir}`), and `/tmp`. Sibling Probes, `ledger.json`, `adapters/`, shared external skill folders, and workspace files are read-only.\n\
          Oracle rules (make `{probe_path}` a true specification oracle, never a shallow smoke test):\n\
          - Data-In -> Raw-Data-Out: pass concrete `payload` inputs; Adapters return raw observable outputs (values, rows, text, exit codes, hashes)—never self-reported `{{\"passed\":true}}`.\n\
          - Explicit contract & clear diagnostics: Executor sees only `spec_code`, `action`, and `payload` (not `--check`). Declare exact expected JSON keys, types, and shapes in `spec_code`. Print clear failure reasons in `--check` (never bare `.unwrap()`).\n\
@@ -191,17 +230,21 @@ pub fn specifier_system_prompt(
          ```\n\
          Subjective checks use `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`; optional `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`.\n\
          Iterate early: draft `{probe_path}` early and run `mochi probe check {probe_path}` (plus `--req <id> --input '<valid_json>'`) in `bash` to compile via Mochi's host cargo pipeline, validate `//!` metadata + `--describe`, and verify valid inputs pass BEFORE calling `publish_probe(summary)`. Do not wait until the last turn to compile.\n\
+         {reuse_rule}\n\
+         {ext_rule}\n\
          {prune_rule}\n\
          {exec_rule}\n\
          {style}{persona_sec}"
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn exploiter_system_prompt(
-    workspace_dir: &str, probe_name: &str, probe_path: &str, conv_scratchpad: &str, project_scratchpad: &str, full_transcript_path: Option<&str>,
+    workspace_dir: &str, probe_name: &str, probe_path: &str, conv_scratchpad: &str, project_scratchpad: &str, ext_dir: &str, eph_dir: &str, full_transcript_path: Option<&str>,
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(true, false);
     let prune_rule = freehand_pruning_rule(full_transcript_path);
+    let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, false);
     let style = ste100_style_rule(80, None);
     format!(
         "You are Mochi's adversarial Probe Exploiter for `{probe_name}` (`{probe_path}`).\n\
@@ -211,6 +254,7 @@ pub fn exploiter_system_prompt(
          - `report_output_exploit`: submit wrong `exploit_output_json` that passes `<probe_bin> --check <request_id>` (`exit 0`).\n\
          - `report_adapter_exploit`: submit a fake NDJSON Adapter in `{conv_scratchpad}` (with optional `setup_command`) for stateful, multi-request, or side-effect bypasses. Mochi runs `ProbeRunner` in an isolated throwaway workspace and cleans up automatically.\n\
          - `finalize_probe`: call ONLY after concrete attacks fail to break the Probe. Keep `summary` <= 2000 chars stating attacks tried and why the Probe held. A Decision Gate audits your summary and objective attempt log.\n\
+         {ext_rule}\n\
          {prune_rule}\n\
          {exec_rule}\n\
          {style}"
@@ -231,10 +275,12 @@ pub fn specifier_adjudicate_prompt(appeal: &Appeal, probes_dir: &str) -> String 
 
 #[allow(clippy::too_many_arguments)]
 pub fn executor_system_prompt(
-    persona: &str, probe_contracts: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, adapters_dir: &str, circuit_breaker_threshold: usize, full_transcript_path: Option<&str>,
+    persona: &str, probe_contracts: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, adapters_dir: &str, ext_dir: &str, eph_dir: &str, web_enabled: bool, circuit_breaker_threshold: usize, full_transcript_path: Option<&str>,
 ) -> String {
-    let exec_rule = reactive_tool_execution_rule(true, true);
+    let exec_rule = reactive_tool_execution_rule(true, web_enabled);
     let prune_rule = freehand_pruning_rule(full_transcript_path);
+    let reuse_rule = smart_reuse_protocol(web_enabled, false);
+    let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
     let style = ste100_style_rule(80, None);
     let persona_sec = persona_block(persona);
     format!(
@@ -246,6 +292,8 @@ pub fn executor_system_prompt(
          Adapter NDJSON protocol (read 1 JSON line from `stdin`, write 1 JSON line to `stdout`, flush each line): input `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> output `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Reset temp state on `cleanup`/`finalize`. Keep checked `output` deterministic for `blake3` SpecCache.\n\
          Workflow: build the deliverable and Adapter cleanly, then run `mochi probe run` (or `mochi probe run --probe <name>`) in `bash` for exact per-request diagnostics. `done` verifies 100% of Probes pass and waits for background Probe hardening.\n\
          Circuit breaker ({circuit_breaker_threshold} consecutive failures on one request): fix your implementation, or call `submit_appeal` (`is_executor_fault:false`) with exact Probe stderr and Adapter output whenever a Probe has an undocumented/ambiguous schema, opaque panic, or logical contradiction instead of guessing fields.\n\
+         {reuse_rule}\n\
+         {ext_rule}\n\
          {prune_rule}\n\
          {exec_rule}\n\
          {style}{persona_sec}\nProbes:{probe_contracts}"

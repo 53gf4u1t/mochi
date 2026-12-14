@@ -193,7 +193,7 @@ fn prompts_strip_think_and_format_contracts() -> Result<()> {
     assert_eq!(v.as_array().map(|a| a.len()), Some(2));
     let orch_p = companion_system_prompt("Linear");
     assert!(orch_p.contains("trade-offs") && orch_p.contains("Funnel") && orch_p.contains("Laddering") && orch_p.contains("Saturation"));
-    let exec_p = executor_system_prompt("Linear", "[]", ".mochi/sp", ".mochi/csp", ".mochi/a", ".mochi/adapters", 5, Some(".mochi/exec_full.jsonl"));
+    let exec_p = executor_system_prompt("Linear", "[]", ".mochi/sp", ".mochi/csp", ".mochi/a", ".mochi/adapters", ".mochi/ext", ".mochi/eph", true, 5, Some(".mochi/exec_full.jsonl"));
     assert!(exec_p.contains(".mochi/exec_full.jsonl") && exec_p.contains("read-only") && exec_p.contains("mochi probe run") && exec_p.contains("5 consecutive failures"));
     Ok(())
 }
@@ -233,11 +233,15 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
     {
         let calls = llm.recorded_calls();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].tools.len(), 3);
+        assert_eq!(calls[0].tools.len(), 6);
         assert_eq!(calls[0].tools[0].name, "ask_question");
         assert_eq!(calls[0].tools[1].name, "ask_project_fact");
         assert_eq!(calls[0].tools[2].name, "forward_to_specifier");
-        assert!(calls[0].tools[0].strict && calls[0].tools[1].strict && calls[0].tools[2].strict);
+        assert_eq!(calls[0].tools[3].name, "manage_extension");
+        assert_eq!(calls[0].tools[4].name, "search_extensions");
+        assert_eq!(calls[0].tools[5].name, "read_skill");
+        assert!(calls[0].tools.iter().all(|t| t.strict));
+        assert_eq!(calls[0].tools.len(), calls[1].tools.len());
         assert!(calls[0].instructions.is_some());
         assert_eq!(calls[0].instructions, calls[1].instructions);
         assert!(calls[0].session_id.is_some());

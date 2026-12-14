@@ -600,6 +600,7 @@ pub fn mount_mochi_ui(
                                     s.wizard.search_action_cursor = idx;
                                 }
                             }
+                            crate::config_panes::ConfigPaneKind::Extensions => s.wizard.ext_pane_cursor = idx,
                             crate::config_panes::ConfigPaneKind::Clone => s.wizard.clone_cursor = idx,
                             crate::config_panes::ConfigPaneKind::Runtime => {}
                         }
@@ -653,6 +654,22 @@ pub fn mount_mochi_ui(
             dispatch_and_sync(&st, &ui2, &cb, None);
         }
     });
+    for (tab_idx, tab_node) in [
+        (0usize, &ui.settings_view.ext_tab_installed),
+        (1usize, &ui.settings_view.ext_tab_sources),
+    ] {
+        let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
+        tab_node.on_mouse(move |_cx, ev| {
+            if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+                {
+                    let mut s = st.borrow_mut();
+                    s.settings_focus = SettingsFocus::Detail;
+                    s.ext_subview = tab_idx;
+                }
+                dispatch_and_sync(&st, &ui2, &cb, None);
+            }
+        });
+    }
 
     // Modals mouse & input bindings (Command Palette, Sessions, Help, Setup Wizard)
     ui.modals.palette_input.on_change({
@@ -957,6 +974,7 @@ pub fn mount_mochi_ui(
                         {
                             s.wizard.search_action_cursor = idx
                         }
+                        WizardStep::Extensions => s.wizard.ext_pane_cursor = idx,
                         WizardStep::CloneTune => s.wizard.clone_cursor = idx,
                         _ => {}
                     }

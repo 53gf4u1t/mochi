@@ -337,13 +337,14 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
 
     let probe_prompt = specifier_system_prompt(
         "concise", &ws.display().to_string(), "orders", &cfg.probes_dir().join("orders.rs").display().to_string(),
-        "/tmp/ps", "/tmp/cs", "/tmp/ca", Some("/tmp/spec_orders_full.jsonl"),
+        "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, Some("/tmp/spec_orders_full.jsonl"),
     );
     assert!(probe_prompt.contains("true specification oracle"));
     assert!(probe_prompt.contains("//! @deps:"));
     assert!(probe_prompt.contains("/tmp/spec_orders_full.jsonl"));
+    assert!(probe_prompt.contains("Build-vs-Reuse protocol"));
 
-    let exec_prompt = executor_system_prompt("concise", "[]", "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ad", 3, Some("/tmp/exec_full.jsonl"));
+    let exec_prompt = executor_system_prompt("concise", "[]", "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ad", "/tmp/ext", "/tmp/eph", true, 3, Some("/tmp/exec_full.jsonl"));
     assert!(exec_prompt.contains("Conversation scratchpad (`/tmp/cs`)"));
     assert!(exec_prompt.contains("Project scratchpad (`/tmp/ps`)"));
     assert!(exec_prompt.contains("invisible to the user unless they ask"));

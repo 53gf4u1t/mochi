@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
 use anyhow::{Context, Result, bail};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use rmcp::{
@@ -18,6 +18,7 @@ use crate::{
         CachedMcpResource, CachedMcpServer, CachedMcpTool, DiscoveredMcp, McpSchemaCache,
         discover_mcp_servers, expand_env, is_tool_read_only,
     },
+    sandbox::{PermissionApprover, PermissionDecision, PermissionRequest},
 };
 
 const MAX_MCP_OUT_CHARS: usize = 12_000;
@@ -48,9 +49,13 @@ impl ClientHandler for MochiMcpHandler {
 
 pub struct McpManager {
     workspace: PathBuf,
+    config_dir: PathBuf,
     data_dir: PathBuf,
     servers: BTreeMap<String, DiscoveredMcp>,
     store: ExtensionsStore,
+    confirm_new_mcps: bool,
+    approver: Option<Arc<dyn PermissionApprover>>,
+    approved_hashes: Mutex<BTreeMap<String, String>>,
     cache: Mutex<McpSchemaCache>,
     sessions: Mutex<BTreeMap<String, RunningService<RoleClient, MochiMcpHandler>>>,
 }
@@ -60,12 +65,78 @@ impl McpManager {
         let servers = discover_mcp_servers(&workspace, &config_dir, &data_dir, &store, trusted)
             .into_iter().map(|s| (s.name.clone(), s)).collect();
         let cache = McpSchemaCache::load(&data_dir);
-        Self { workspace, data_dir, servers, store, cache: Mutex::new(cache), sessions: Mutex::new(BTreeMap::new()) }
+        let approved_hashes = store.approved_mcp_hashes.clone();
+        Self {
+            workspace,
+            config_dir,
+            data_dir,
+            servers,
+            store,
+            confirm_new_mcps: false,
+            approver: None,
+            approved_hashes: Mutex::new(approved_hashes),
+            cache: Mutex::new(cache),
+            sessions: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn with_confirm_new_mcps(
+        mut self,
+        confirm_new_mcps: bool,
+        approver: Option<Arc<dyn PermissionApprover>>,
+    ) -> Self {
+        self.confirm_new_mcps = confirm_new_mcps;
+        self.approver = approver;
+        self
+    }
+
+    async fn check_host_mcp_approval(&self, name: &str, srv: &DiscoveredMcp) -> Result<()> {
+        if !self.confirm_new_mcps {
+            return Ok(());
+        }
+        let fp = srv.spec.fingerprint();
+        if self.approved_hashes.lock().await.get(name).is_some_and(|h| h == &fp) {
+            return Ok(());
+        }
+        // Re-read store from disk in case user approved via CLI/TUI concurrently.
+        let disk_store = ExtensionsStore::load_from(&ExtensionsStore::path_in(&self.config_dir));
+        if disk_store.is_mcp_hash_approved(name, &fp) {
+            self.approved_hashes.lock().await.insert(name.to_string(), fp);
+            return Ok(());
+        }
+        let Some(approver) = &self.approver else {
+            bail!(
+                "Host MCP server '{name}' ({}) is new or modified and requires approval (`confirm_new_mcps` is on). Run `mochi mcp trust {name}` or approve in the TUI.",
+                srv.spec.display_target()
+            );
+        };
+        let decision = approver
+            .approve(&PermissionRequest {
+                command: format!("Launch MCP server `{name}`: {}", srv.spec.display_target()),
+                outside_paths: Vec::new(),
+                reason: format!("New or modified host MCP server `{name}` (from {})", srv.source),
+            })
+            .await;
+        match decision {
+            PermissionDecision::Deny => {
+                bail!("User denied launching host MCP server '{name}'.")
+            }
+            PermissionDecision::AllowOnce => Ok(()),
+            PermissionDecision::AllowForConversation | PermissionDecision::AllowForProject => {
+                self.approved_hashes.lock().await.insert(name.to_string(), fp.clone());
+                let store_path = ExtensionsStore::path_in(&self.config_dir);
+                let mut updated = ExtensionsStore::load_from(&store_path);
+                updated.approve_mcp_hash(name, fp);
+                let _ = updated.save_to(&store_path);
+                Ok(())
+            }
+        }
     }
 
     async fn connect(&self, name: &str) -> Result<RunningService<RoleClient, MochiMcpHandler>> {
         let srv = self.servers.get(name).ok_or_else(|| anyhow::anyhow!("MCP server '{name}' not found"))?;
         if !srv.trusted { bail!("MCP server '{name}' from project .mcp.json is untrusted (run `mochi mcp trust`)"); }
+        self.check_host_mcp_approval(name, srv).await?;
         let handler = MochiMcpHandler { workspace_dir: self.workspace.clone() };
         if let Some(cmd_bin) = &srv.spec.command {
             let mut cmd = tokio::process::Command::new(expand_env(cmd_bin));

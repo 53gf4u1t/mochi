@@ -17,7 +17,9 @@ pub struct WizardPanel {
     hero_wrap: View,
     hero_full: View,
     hero_compact: Text,
-    pub step_pills: [Text; 6],
+    pub step_pills: [Text; 7],
+    step_seps: [Text; 6],
+    stepper: View,
     card: View,
     pub pane: ConfigPaneWidget,
     summary_wrap: View,
@@ -41,7 +43,8 @@ impl WizardPanel {
         .visible(false);
         let hero_wrap = View::new(app).align_items(Align::Center).child(&hero_full).child(&hero_compact);
 
-        let step_pills = std::array::from_fn(|_| Text::new(app, "").fg(t.overlay1).shrink(0.0));
+        let step_pills: [Text; 7] = std::array::from_fn(|_| Text::new(app, "").fg(t.overlay1).shrink(0.0));
+        let step_seps: [Text; 6] = std::array::from_fn(|_| Text::new(app, "·").fg(t.surface1).shrink(0.0));
         let mut stepper = View::new(app)
             .row()
             .justify(Justify::Center)
@@ -49,7 +52,7 @@ impl WizardPanel {
             .gap(2);
         for (i, pill) in step_pills.iter().enumerate() {
             if i > 0 {
-                stepper = stepper.child(&Text::new(app, "·").fg(t.surface1));
+                stepper = stepper.child(&step_seps[i - 1]);
             }
             stepper = stepper.child(pill);
         }
@@ -104,6 +107,8 @@ impl WizardPanel {
             hero_full,
             hero_compact,
             step_pills,
+            step_seps,
+            stepper,
             card,
             pane,
             summary_wrap,
@@ -140,13 +145,25 @@ impl WizardPanel {
             .gap(u32::from(!compact));
 
         let cur = w.step.index();
+        let compact_stepper = tw < 108;
+        self.stepper.gap(if compact_stepper { 1 } else { 2 });
+        for sep in &self.step_seps {
+            sep.visible(!compact_stepper);
+        }
         for (i, step) in WizardStep::ALL.iter().enumerate() {
-            if i == cur {
-                self.step_pills[i].set_text(t.pill_spans(step.title(), t.crust, t.accent, t.crust));
-            } else if i < cur {
-                self.step_pills[i].set_text(format!("✓ {}", step.title()).fg(t.green));
+            let lbl = if compact_stepper && *step == WizardStep::Extensions {
+                "Ext"
             } else {
-                self.step_pills[i].set_text(format!("○ {}", step.title()).fg(t.overlay1));
+                step.title()
+            };
+            if i == cur {
+                self.step_pills[i].set_text(t.pill_spans(lbl, t.crust, t.accent, t.crust));
+            } else if i < cur {
+                let txt = if compact_stepper { format!("✓{lbl}") } else { format!("✓ {lbl}") };
+                self.step_pills[i].set_text(txt.fg(t.green));
+            } else {
+                let txt = if compact_stepper { lbl.to_string() } else { format!("○ {lbl}") };
+                self.step_pills[i].set_text(txt.fg(t.overlay1));
             }
         }
 
@@ -162,6 +179,7 @@ impl WizardPanel {
             WizardStep::ProviderKey => self.pane.sync(ConfigPaneKind::Providers, w, t, true, inner_w, avail_h, InlineExtras::default()),
             WizardStep::Profiles => self.pane.sync(ConfigPaneKind::Profiles, w, t, true, inner_w, avail_h, InlineExtras::default()),
             WizardStep::Search => self.pane.sync(ConfigPaneKind::Search, w, t, true, inner_w, avail_h, InlineExtras::default()),
+            WizardStep::Extensions => self.pane.sync(ConfigPaneKind::Extensions, w, t, true, inner_w, avail_h, InlineExtras::default()),
             WizardStep::CloneTune => self.pane.sync(ConfigPaneKind::Clone, w, t, true, inner_w, avail_h, InlineExtras::default()),
             WizardStep::Install => self.pane.sync(ConfigPaneKind::Runtime, w, t, true, inner_w, avail_h, InlineExtras::default()),
             WizardStep::Summary => self.sync_summary(w, t),
@@ -195,7 +213,9 @@ impl WizardPanel {
             "  Executor      ".fg(t.overlay1), format!("{}\n", w.display_name_for_model(w.model_for(ModelRole::Executor))).fg(t.text),
             "  Decider       ".fg(t.overlay1), format!("{} ({:?})\n", w.display_name_for_model(w.model_for(ModelRole::Decider)), w.decider_kind()).fg(t.blue),
             "  Web Research  ".fg(t.overlay1), format!("{}\n", w.display_name_for_model(w.model_for(ModelRole::Research))).fg(t.text),
+            "  Enhancer      ".fg(t.overlay1), format!("{}\n", w.display_name_for_model(w.model_for(ModelRole::SystemEnhancer))).fg(t.text),
             "  Web Search    ".fg(t.overlay1), format!("{}\n", w.active_search_summary()).fg(t.blue),
+            "  Extensions    ".fg(t.overlay1), format!("{}\n", w.extensions_summary()).fg(t.teal),
             "  Clone Tier    ".fg(t.overlay1), cap_first(w.clone_preset.label()).fg(t.accent),
         ]);
     }
@@ -214,6 +234,7 @@ impl WizardPanel {
             WizardStep::Search if w.is_editing_key() => &[("enter", "save"), ("esc", "back")],
             WizardStep::Search if w.search_view == ProviderSubView::Configure => &[("↑/↓", "move"), ("enter", "select"), ("esc", "back")],
             WizardStep::Search => &[("↑/↓", "move"), ("enter", "configure / toggle"), ("←/→", "step"), ("esc", "close")],
+            WizardStep::Extensions => &[("↑/↓", "move"), ("enter", "toggle"), ("s", "sync"), ("←/→", "step"), ("esc", "close")],
             WizardStep::CloneTune => &[("↑/↓", "move"), ("enter", "select"), ("←/→", "step"), ("esc", "close")],
             WizardStep::Install if w.bootstrapping => &[("esc", "close")],
             WizardStep::Install if w.readiness.is_complete() => &[("←/→", "step"), ("esc", "close")],

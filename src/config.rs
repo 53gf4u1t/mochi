@@ -32,12 +32,20 @@ pub enum ModelRole {
     Executor = 2,
     Decider = 3,
     Research = 4,
+    SystemEnhancer = 5,
 }
 
 impl ModelRole {
-    pub const ALL: [ModelRole; 5] = [Self::Companion, Self::Specifier, Self::Executor, Self::Decider, Self::Research];
+    pub const ALL: [ModelRole; 6] = [
+        Self::Companion,
+        Self::Specifier,
+        Self::Executor,
+        Self::Decider,
+        Self::Research,
+        Self::SystemEnhancer,
+    ];
     pub fn index(self) -> usize { self as usize }
-    pub fn from_index(idx: usize) -> Self { Self::ALL[idx.min(4)] }
+    pub fn from_index(idx: usize) -> Self { Self::ALL[idx.min(Self::ALL.len() - 1)] }
     pub fn label(self) -> &'static str {
         match self {
             Self::Companion => "Companion",
@@ -45,6 +53,7 @@ impl ModelRole {
             Self::Executor => "Executor",
             Self::Decider => "Decider",
             Self::Research => "Research",
+            Self::SystemEnhancer => "Enhancer",
         }
     }
     pub fn key(self) -> &'static str {
@@ -54,6 +63,67 @@ impl ModelRole {
             Self::Executor => "executor",
             Self::Decider => "decider",
             Self::Research => "research",
+            Self::SystemEnhancer => "enhancer",
+        }
+    }
+}
+
+/// User-configurable Extensions discovery & self-evolution policy (Skills, MCPs, Plugins).
+/// All shared external discovery checkboxes default to `false` (None) so Mochi starts isolated
+/// and never mutates folders shared with other agents (`~/.agents/skills`, `.claude/skills`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionsSettings {
+    /// Sync `~/.agents/skills` (shared with Antigravity, OpenCode, Codex) read-only into Mochi's git repo.
+    #[serde(default)]
+    pub sync_user_agents_skills: bool,
+    /// Sync `<ws>/.agents/skills` and `<ws>/.claude/skills` read-only into Mochi's git repo.
+    #[serde(default)]
+    pub sync_project_shared_skills: bool,
+    /// Sync `<ws>/.mcp.json` project MCP servers.
+    #[serde(default)]
+    pub sync_project_mcp: bool,
+    /// Sync `~/.claude/plugins` and `~/.codex/skills` read-only into Mochi's git repo.
+    #[serde(default)]
+    pub sync_external_plugins: bool,
+    /// Optional extra user-specified external skill/extension folders to sync read-only.
+    #[serde(default)]
+    pub custom_discovery_dirs: Vec<String>,
+    /// Allow Mochi's SystemEnhancer to auto-promote/patch/revert persistent extensions after verified runs.
+    #[serde(default = "d_true")]
+    pub auto_evolve: bool,
+    /// Prompt Permission Modal before launching newly added or modified host MCP servers.
+    #[serde(default = "d_true")]
+    pub confirm_new_mcps: bool,
+}
+
+impl Default for ExtensionsSettings {
+    fn default() -> Self {
+        Self {
+            sync_user_agents_skills: false,
+            sync_project_shared_skills: false,
+            sync_project_mcp: false,
+            sync_external_plugins: false,
+            custom_discovery_dirs: Vec::new(),
+            auto_evolve: true,
+            confirm_new_mcps: true,
+        }
+    }
+}
+
+impl ExtensionsSettings {
+    pub fn enabled_sources_summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.sync_user_agents_skills { parts.push("~/.agents/skills".into()); }
+        if self.sync_project_shared_skills { parts.push(".agents/.claude skills".into()); }
+        if self.sync_project_mcp { parts.push(".mcp.json".into()); }
+        if self.sync_external_plugins { parts.push("Claude/Codex plugins".into()); }
+        for d in &self.custom_discovery_dirs {
+            if !d.trim().is_empty() { parts.push(d.trim().to_string()); }
+        }
+        if parts.is_empty() {
+            "None (Mochi-managed only)".into()
+        } else {
+            parts.join(" · ")
         }
     }
 }
@@ -118,27 +188,33 @@ pub struct ModelProfile {
     #[serde(default)]
     pub decider_kind: DeciderKind,
     pub research_model: String,
+    #[serde(default)]
+    pub enhancer_model: String,
 }
 
 impl ModelProfile {
     pub fn openrouter_default() -> Self {
+        let spec = format_model_ref("openrouter", DEFAULT_SPECIFIER_MODEL);
         Self {
             companion_model: format_model_ref("openrouter", DEFAULT_COMPANION_MODEL),
-            specifier_model: format_model_ref("openrouter", DEFAULT_SPECIFIER_MODEL),
+            specifier_model: spec.clone(),
             executor_model: format_model_ref("openrouter", DEFAULT_EXECUTOR_MODEL),
             decider_model: format_model_ref("openrouter", DEFAULT_DECIDER_MODEL),
             decider_kind: DeciderKind::Decision,
             research_model: format_model_ref("openrouter", DEFAULT_RESEARCH_MODEL),
+            enhancer_model: spec,
         }
     }
     pub fn opencode_default() -> Self {
+        let spec = format_model_ref("opencode", OPENCODE_SPECIFIER_MODEL);
         Self {
             companion_model: format_model_ref("opencode", OPENCODE_COMPANION_MODEL),
-            specifier_model: format_model_ref("opencode", OPENCODE_SPECIFIER_MODEL),
+            specifier_model: spec.clone(),
             executor_model: format_model_ref("opencode", OPENCODE_EXECUTOR_MODEL),
             decider_model: format_model_ref("opencode", OPENCODE_DECIDER_MODEL),
             decider_kind: DeciderKind::Decision,
             research_model: format_model_ref("opencode", OPENCODE_RESEARCH_MODEL),
+            enhancer_model: spec,
         }
     }
     pub fn freellmapi_default() -> Self {
@@ -149,8 +225,13 @@ impl ModelProfile {
             executor_model: m.clone(),
             decider_model: m.clone(),
             decider_kind: DeciderKind::Llm,
-            research_model: m,
+            research_model: m.clone(),
+            enhancer_model: m,
         }
+    }
+    pub fn effective_enhancer_model(&self) -> &str {
+        let t = self.enhancer_model.trim();
+        if t.is_empty() { &self.specifier_model } else { t }
     }
     pub fn model_for(&self, role: ModelRole) -> &str {
         match role {
@@ -159,6 +240,7 @@ impl ModelProfile {
             ModelRole::Executor => &self.executor_model,
             ModelRole::Decider => &self.decider_model,
             ModelRole::Research => &self.research_model,
+            ModelRole::SystemEnhancer => self.effective_enhancer_model(),
         }
     }
     pub fn providers_used(&self, fallback: &str) -> Vec<&'static str> {
@@ -206,8 +288,10 @@ pub struct UserSettings {
     #[serde(default = "d_orch", alias = "orchestrator_model")] pub companion_model: String, #[serde(default = "d_spec")] pub specifier_model: String,
     #[serde(default = "d_exec")] pub executor_model: String, #[serde(default = "d_decider")] pub decider_model: String,
     #[serde(default)] pub decider_kind: DeciderKind, #[serde(default = "d_research")] pub research_model: String,
+    #[serde(default)] pub enhancer_model: String,
     #[serde(default)] pub active_profile: Option<String>,
     #[serde(default)] pub profiles: BTreeMap<String, ModelProfile>,
+    #[serde(default)] pub extensions: ExtensionsSettings,
     #[serde(default = "d_ws_port")] pub web_search_port: u16, #[serde(default)] pub web_search_url: Option<String>,
     #[serde(default = "d_clone_model")] pub clone_model: String,
     #[serde(default)] pub clone_adapter: Option<String>, #[serde(default = "d_clone_url")] pub clone_url: String,
@@ -229,6 +313,7 @@ impl fmt::Debug for UserSettings {
             .field("executor_model", &self.executor_model)
             .field("decider_model", &self.decider_model)
             .field("research_model", &self.research_model)
+            .field("enhancer_model", &self.enhancer_model)
             .field("keys", &"[redacted]")
             .finish_non_exhaustive()
     }
@@ -245,7 +330,8 @@ impl Default for UserSettings {
         Self {
             provider: d_prov(), openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, exa_enabled: true, tinyfish_api_key: None, tinyfish_enabled: true, freellmapi_url: None, freellmapi_search_enabled: true, rustxng_enabled: false, auth: AuthStore::default(), auth_path: None, companion_model: d_orch(), specifier_model: d_spec(),
             executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision, research_model: d_research(),
-            active_profile: None, profiles: BTreeMap::new(),
+            enhancer_model: d_spec(),
+            active_profile: None, profiles: BTreeMap::new(), extensions: ExtensionsSettings::default(),
             web_search_port: d_ws_port(), web_search_url: None, clone_model: d_clone_model(), clone_adapter: None,
             clone_url: d_clone_url(), embed_dim: d_dim(), confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(),
             context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
@@ -314,6 +400,10 @@ impl UserSettings {
     pub fn authenticated_providers(&self) -> Vec<String> {
         Self::ALL_PROVIDERS.iter().filter(|p| self.has_credential_for(p)).map(|p| (*p).to_string()).collect()
     }
+    pub fn effective_enhancer_model(&self) -> &str {
+        let t = self.enhancer_model.trim();
+        if t.is_empty() { &self.specifier_model } else { t }
+    }
     pub fn model_for_role(&self, role: ModelRole) -> &str {
         match role {
             ModelRole::Companion => &self.companion_model,
@@ -321,6 +411,7 @@ impl UserSettings {
             ModelRole::Executor => &self.executor_model,
             ModelRole::Decider => &self.decider_model,
             ModelRole::Research => &self.research_model,
+            ModelRole::SystemEnhancer => self.effective_enhancer_model(),
         }
     }
     pub fn set_model_for_role(&mut self, role: ModelRole, model_ref: String) {
@@ -330,6 +421,7 @@ impl UserSettings {
             ModelRole::Executor => self.executor_model = model_ref,
             ModelRole::Decider => self.decider_model = model_ref,
             ModelRole::Research => self.research_model = model_ref,
+            ModelRole::SystemEnhancer => self.enhancer_model = model_ref,
         }
     }
     pub fn current_as_profile(&self) -> ModelProfile {
@@ -340,6 +432,7 @@ impl UserSettings {
             decider_model: self.decider_model.clone(),
             decider_kind: self.decider_kind,
             research_model: self.research_model.clone(),
+            enhancer_model: self.effective_enhancer_model().to_string(),
         }
     }
     pub fn ensure_default_profile(&mut self) {
@@ -396,6 +489,7 @@ impl UserSettings {
         self.decider_model = prof.decider_model.clone();
         self.decider_kind = prof.decider_kind;
         self.research_model = prof.research_model.clone();
+        self.enhancer_model = prof.effective_enhancer_model().to_string();
         let (p, _) = parse_model_ref(&self.executor_model, &self.provider);
         self.provider = p.to_string();
     }
@@ -505,12 +599,13 @@ impl UserSettings {
             self.decider_kind = DeciderKind::Llm;
         }
         self.research_model = format_model_ref(prov, r);
+        self.enhancer_model = format_model_ref(prov, s);
         self.sync_active_profile_from_current();
     }
     pub fn validate(&self) -> Result<(), ConfigError> {
         if !matches!(self.provider.as_str(), "openrouter" | "opencode" | "freellmapi") { return Err(ConfigError::Invalid(format!("unsupported provider '{}' (supported: 'openrouter', 'opencode', 'freellmapi')", self.provider))); }
         validate_model_id(&self.companion_model)?; validate_model_id(&self.specifier_model)?; validate_model_id(&self.executor_model)?;
-        validate_model_id(&self.decider_model)?; validate_model_id(&self.research_model)?; validate_model_id(&self.clone_model)?;
+        validate_model_id(&self.decider_model)?; validate_model_id(&self.research_model)?; validate_model_id(self.effective_enhancer_model())?; validate_model_id(&self.clone_model)?;
         if !(0.0..=1.0).contains(&self.confidence_threshold) { return Err(ConfigError::Invalid(format!("confidence_threshold must be 0.0..=1.0, got {}", self.confidence_threshold))); }
         if self.embed_dim < 32 { return Err(ConfigError::Invalid(format!("embed_dim must be >= 32, got {}", self.embed_dim))); }
         Ok(())
@@ -601,11 +696,12 @@ pub struct MochiConfig {
     pub executor_transcript_override: Option<PathBuf>, pub extra_allowed_paths: Vec<PathBuf>, pub sandbox_enabled: bool,
     pub rag_db_path: PathBuf, pub rag_index_path: PathBuf, pub training_jsonl_path: PathBuf,
     pub companion_model: String, pub specifier_model: String, pub executor_model: String, pub decider_model: String, pub decider_kind: DeciderKind,
-    pub research_model: String, pub web_search_port: u16, pub web_search_url: Option<String>, pub web_research_enabled: bool, pub clone_model: String, pub clone_adapter: Option<String>,
+    pub research_model: String, pub enhancer_model: String, pub web_search_port: u16, pub web_search_url: Option<String>, pub web_research_enabled: bool, pub clone_model: String, pub clone_adapter: Option<String>,
     pub openrouter_url: String, pub clone_url: String,
     pub confidence_threshold: f32, pub circuit_breaker_threshold: usize,
     pub context_budget_ratio: f32, pub context_limit_override: Option<usize>,
     pub max_timeout_sec: u64, pub max_specifier_turns: usize, pub max_executor_turns: usize, pub max_hardening_rounds: usize, pub persona_path: PathBuf,
+    pub extensions_settings: ExtensionsSettings,
 }
 
 impl MochiConfig {
@@ -620,21 +716,23 @@ impl MochiConfig {
             rag_db_path: state_dir.join("rag.db"), rag_index_path: state_dir.join("rag.usearch"), training_jsonl_path: state_dir.join("clone_training.jsonl"),
             state_dir, persona_path: UserSettings::persona_file_path(), workspace_dir: root,
             companion_model: d_orch(), specifier_model: d_spec(), executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision,
-            research_model: d_research(), web_search_port: d_ws_port(), web_search_url: None,
+            research_model: d_research(), enhancer_model: d_spec(), web_search_port: d_ws_port(), web_search_url: None,
             web_research_enabled: !matches!(std::env::var("MOCHI_NO_WEB").as_deref(), Ok("1" | "true" | "TRUE" | "yes")),
             clone_model: d_clone_model(), clone_adapter: None, openrouter_url: DEFAULT_OPENROUTER_URL.into(), clone_url: d_clone_url(),
             confidence_threshold: DEFAULT_CONFIDENCE_THRESHOLD, circuit_breaker_threshold: d_cb(), context_budget_ratio: d_ctx_ratio(), context_limit_override: None,
             max_timeout_sec: 300, max_specifier_turns: d_turns(), max_executor_turns: d_turns(), max_hardening_rounds: d_harden(),
+            extensions_settings: ExtensionsSettings::default(),
         }
     }
 
     pub fn with_settings(mut self, s: &UserSettings) -> Self {
         self.openrouter_url = s.responses_endpoint().into(); self.companion_model = s.companion_model.clone(); self.specifier_model = s.specifier_model.clone();
         self.executor_model = s.executor_model.clone(); self.decider_model = s.decider_model.clone(); self.decider_kind = s.decider_kind;
-        self.research_model = s.research_model.clone(); self.web_search_port = s.web_search_port; self.web_search_url = s.web_search_url.clone();
+        self.research_model = s.research_model.clone(); self.enhancer_model = s.effective_enhancer_model().to_string(); self.web_search_port = s.web_search_port; self.web_search_url = s.web_search_url.clone();
         self.clone_model = s.clone_model.clone(); self.clone_adapter = s.clone_adapter.clone(); self.clone_url = s.clone_url.clone();
         self.confidence_threshold = s.confidence_threshold; self.circuit_breaker_threshold = s.circuit_breaker_threshold; self.context_budget_ratio = s.context_budget_ratio;
-        self.context_limit_override = s.context_limit_override; self.max_specifier_turns = s.max_specifier_turns; self.max_executor_turns = s.max_executor_turns; self.max_hardening_rounds = s.max_hardening_rounds; self
+        self.context_limit_override = s.context_limit_override; self.max_specifier_turns = s.max_specifier_turns; self.max_executor_turns = s.max_executor_turns; self.max_hardening_rounds = s.max_hardening_rounds;
+        self.extensions_settings = s.extensions.clone(); self
     }
     pub fn effective_context_budget(&self, model_context_len: Option<usize>) -> usize {
         if let Some(ov) = self.context_limit_override { return ov.max(1024); }
@@ -658,7 +756,7 @@ impl MochiConfig {
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_model_id(&self.companion_model)?; validate_model_id(&self.specifier_model)?;
-        validate_model_id(&self.executor_model)?; validate_model_id(&self.decider_model)?; validate_model_id(&self.research_model)?; validate_model_id(&self.clone_model)?;
+        validate_model_id(&self.executor_model)?; validate_model_id(&self.decider_model)?; validate_model_id(&self.research_model)?; validate_model_id(&self.enhancer_model)?; validate_model_id(&self.clone_model)?;
         if !(0.0..=1.0).contains(&self.confidence_threshold) { return Err(ConfigError::Invalid("confidence_threshold must be between 0.0 and 1.0".into())); }
         if self.circuit_breaker_threshold == 0 || self.max_timeout_sec == 0 { return Err(ConfigError::Invalid("circuit_breaker_threshold and max_timeout_sec must be >= 1".into())); }
         Ok(())
@@ -677,6 +775,15 @@ impl MochiConfig {
         format!("mochi:{p}:project:{role}:{instance}")
     }
     pub fn project_scratchpad_dir(&self) -> PathBuf { self.project_data_dir.join("scratchpad") } pub fn conv_scratchpad_dir(&self) -> PathBuf { self.conversation_dir.join("scratchpad") } pub fn conv_assets_dir(&self) -> PathBuf { self.conversation_dir.join("assets") }
+    pub fn resolved_data_dir(&self) -> PathBuf {
+        SessionStore::from_project_data_dir(&self.project_data_dir)
+            .map(|s| s.data_dir)
+            .unwrap_or_else(UserSettings::data_dir)
+    }
+    pub fn extensions_dir(&self) -> PathBuf {
+        self.resolved_data_dir().join("extensions")
+    }
+    pub fn ephemeral_extensions_dir(&self) -> PathBuf { self.conv_scratchpad_dir().join("extensions") }
     pub fn probes_dir(&self) -> PathBuf { self.state_dir.join("probes") } pub fn adapters_dir(&self) -> PathBuf { self.state_dir.join("adapters") } pub fn worktrees_dir(&self) -> PathBuf { self.state_dir.join("worktrees") }
     pub fn session_id(&self, role: &str, instance: &str) -> String {
         let (p, c) = (self.project_id.as_deref().unwrap_or(&self.project_name), self.conversation_id.as_deref().unwrap_or("default"));

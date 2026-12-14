@@ -16,6 +16,28 @@ pub struct McpServerSpec {
     #[serde(default)] pub headers: BTreeMap<String, String>,
 }
 
+impl McpServerSpec {
+    /// Deterministic blake3 fingerprint of command/args/env/url/headers for `confirm_new_mcps`.
+    pub fn fingerprint(&self) -> String {
+        let canonical = serde_json::to_string(self).unwrap_or_default();
+        blake3::hash(canonical.as_bytes()).to_hex().to_string()
+    }
+
+    pub fn display_target(&self) -> String {
+        if let Some(cmd) = &self.command {
+            if self.args.is_empty() {
+                cmd.clone()
+            } else {
+                format!("{cmd} {}", self.args.join(" "))
+            }
+        } else if let Some(url) = &self.url {
+            url.clone()
+        } else {
+            "<unconfigured>".into()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpConfigFile {
     #[serde(default, rename = "mcpServers")]
@@ -81,13 +103,32 @@ pub fn discover_mcp_servers(
     workspace: &Path, config_dir: &Path, data_dir: &Path, store: &ExtensionsStore, trusted_project: &[String],
 ) -> Vec<DiscoveredMcp> {
     let mut map: BTreeMap<String, DiscoveredMcp> = BTreeMap::new();
+    let sync_manifest = crate::ext_store::load_sync_manifest(data_dir);
     for p in store.plugins.values().filter(|p| p.enabled) {
-        for (k, spec) in load_mcp_file(&data_dir.join("plugins").join(&p.name).join(".mcp.json")).mcp_servers {
-            map.insert(k.clone(), DiscoveredMcp { name: k, spec, source: format!("plugin:{}", p.name), trusted: true });
+        for base in [
+            crate::ext_store::extensions_plugins_dir(data_dir).join(&p.name),
+            data_dir.join("plugins").join(&p.name),
+        ] {
+            for (k, spec) in load_mcp_file(&base.join(".mcp.json")).mcp_servers {
+                map.entry(k.clone()).or_insert(DiscoveredMcp {
+                    name: k,
+                    spec,
+                    source: format!("plugin:{}", p.name),
+                    trusted: true,
+                });
+            }
         }
     }
     for (k, spec) in load_mcp_file(&config_dir.join("mcp.json")).mcp_servers {
         map.insert(k.clone(), DiscoveredMcp { name: k, spec, source: "user".into(), trusted: true });
+    }
+    for (k, spec) in load_mcp_file(&crate::ext_store::extensions_mcp_path(data_dir)).mcp_servers {
+        let src = match sync_manifest.entries.get(&format!("mcp:{k}")) {
+            Some(r) if r.customized => "adapted".into(),
+            Some(_) => "synced".into(),
+            None => "mochi".into(),
+        };
+        map.insert(k.clone(), DiscoveredMcp { name: k, spec, source: src, trusted: true });
     }
     for (k, spec) in load_mcp_file(&workspace.join(".mcp.json")).mcp_servers {
         let trusted = trusted_project.contains(&k);

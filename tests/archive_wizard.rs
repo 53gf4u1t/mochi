@@ -222,9 +222,14 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter); // save TinyFish key
     assert_eq!(w.search_view, mochi::setup_wizard::ProviderSubView::List);
     handle_wizard_key(&mut w, &mut log, KeyCode::Right);
+    assert_eq!(w.step, WizardStep::Extensions);
+    // Step 4 (Extensions): all shared discovery defaults OFF; auto_evolve & confirm_new_mcps default ON.
+    assert!(!w.extensions.sync_user_agents_skills && !w.extensions.sync_project_shared_skills);
+    assert!(w.extensions.auto_evolve && w.extensions.confirm_new_mcps);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::CloneTune);
 
-    // Step 4: Up/Down moves cursor, Enter selects & saves without jumping steps; Right advances to Install
+    // Step 5 (CloneTune): Up/Down moves cursor, Enter selects & saves without jumping steps; Right advances to Install
     handle_wizard_key(&mut w, &mut log, KeyCode::Down);
     assert_eq!(w.clone_preset, CloneTunePreset::Feather);
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
