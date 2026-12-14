@@ -1,10 +1,11 @@
 use crate::config::MochiConfig;
 use crate::llm::{LlmClient, ModelResponse, ResourceMeter, ResponseItem};
+use crate::probe_hub::ProbeWriteGuard;
 use crate::prompts::extract_json_value;
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
-use crate::shell::{BashToolResult, run_bash_parallel_sandboxed, run_bash_sandboxed, verify_probe_hashes};
+use crate::shell::{BashToolResult, run_bash_parallel_sandboxed, run_bash_sandboxed};
 use crate::transcript::{SelfPruneStats, Transcript};
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,6 +22,7 @@ pub struct FreehandDriver<'a> {
     pub policy: SandboxPolicy,
     pub approver: Option<Arc<dyn PermissionApprover>>,
     pub baseline_hashes: Option<HashMap<PathBuf, String>>,
+    pub probe_write_guard: Option<Arc<ProbeWriteGuard>>,
 }
 
 impl<'a> FreehandDriver<'a> {
@@ -36,8 +38,13 @@ impl<'a> FreehandDriver<'a> {
     ) -> Self {
         Self {
             workspace_dir, max_timeout_sec, context_limit, compaction_ratio, cache_read_ratio: 0.15,
-            policy, approver, baseline_hashes,
+            policy, approver, baseline_hashes, probe_write_guard: None,
         }
+    }
+
+    pub fn with_probe_write_guard(mut self, guard: Option<Arc<ProbeWriteGuard>>) -> Self {
+        self.probe_write_guard = guard;
+        self
     }
 
     pub async fn resolve_dynamic_context(
@@ -89,9 +96,40 @@ impl<'a> FreehandDriver<'a> {
                 self.workspace_dir, commands, self.max_timeout_sec, &self.policy, self.approver.clone(),
             ).await?
         };
-        if let Some(hashes) = &self.baseline_hashes { verify_probe_hashes(hashes)?; }
+        if let Some(hashes) = &self.baseline_hashes {
+            for attempt in 0..6 {
+                match verify_hashes_with_guard(hashes, self.probe_write_guard.as_deref()) {
+                    Ok(()) => break,
+                    Err(_)
+                        if attempt < 5
+                            && self
+                                .probe_write_guard
+                                .as_ref()
+                                .is_some_and(|g| g.active_writes() > 0) =>
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         Ok(results.into_iter().map(|r| { let s = r.format_compact(); (r, s) }).collect())
     }
+}
+
+fn verify_hashes_with_guard(
+    expected: &HashMap<PathBuf, String>,
+    guard: Option<&ProbeWriteGuard>,
+) -> Result<()> {
+    for (path, orig_hash) in expected {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("read-only probe missing after command: {}", path.display()))?;
+        let cur = blake3::hash(&bytes).to_hex().to_string();
+        if cur != *orig_hash && !guard.is_some_and(|g| g.is_authorized_hash(path, &cur)) {
+            return Err(anyhow!("Executor tampered with read-only probe file {}", path.display()));
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_tool_args(raw: &str) -> String {

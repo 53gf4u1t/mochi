@@ -597,3 +597,118 @@ async fn phase1_orchestrator_caps_planning_turns_omits_web_research_and_forces_c
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn specifier_executes_bash_before_same_turn_publish_and_grants_compile_grace_turn() -> Result<()> {
+    // 1. Same-turn [publish_probe, bash] ordering: publish_probe listed FIRST still succeeds!
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.project_id = Some("p_ord".into());
+    cfg.conversation_id = Some("c_ord".into());
+    cfg.max_hardening_rounds = 0;
+    fs::create_dir_all(cfg.probes_dir())?;
+    let probe_path = cfg.probes_dir().join("calc.rs");
+    let write_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
+
+    let batched_llm = Arc::new(MockLlmClient::new([vec![
+        ResponseItem::function_call("p1", "publish_probe", json!({"summary": "Published in same turn"}).to_string()),
+        ResponseItem::function_call("b1", "bash", json!({"command": write_cmd.clone(), "timeout_sec": 15}).to_string()),
+    ]]));
+    let hub = ProbeHub::spawn_from_plan(
+        cfg.clone(),
+        batched_llm as Arc<dyn LlmClient>,
+        vec![ProbePlanItem {
+            probe_name: "calc".into(),
+            probe_id: "calc-ord".into(),
+            stake: 8,
+            scope_and_requirements: "Return 42".into(),
+            suggested_context: String::new(),
+        }],
+    );
+    let specs = hub.wait_all_v1_ready().await?;
+    assert_eq!(specs.len(), 1, "same-turn [publish_probe, bash] must run bash first and publish cleanly");
+
+    // 2. Compile grace turn: Specifier writes probe on turn 32, publishes on grace turn 33!
+    let tmp2 = tempdir()?;
+    let ws2 = tmp2.path().join("ws");
+    fs::create_dir_all(&ws2)?;
+    let mut cfg2 = MochiConfig::for_workspace(&ws2);
+    cfg2.project_id = Some("p_grace".into());
+    cfg2.conversation_id = Some("c_grace".into());
+    cfg2.max_hardening_rounds = 0;
+    fs::create_dir_all(cfg2.probes_dir())?;
+    let probe_path2 = cfg2.probes_dir().join("calc.rs");
+    let write_cmd2 = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path2.display(), hardened_probe_src());
+    let mut replies: Vec<ResponseItem> = (1..=31)
+        .map(|i| ResponseItem::function_call(format!("e{i}"), "bash", json!({"command": "echo scan", "timeout_sec": 5}).to_string()))
+        .collect();
+    // Turn 32 writes the probe file; Turn 33 (grace turn 1/4) publishes it!
+    replies.push(ResponseItem::function_call("w32", "bash", json!({"command": write_cmd2, "timeout_sec": 15}).to_string()));
+    replies.push(ResponseItem::function_call("pub33", "publish_probe", json!({"summary": "Published on grace turn"}).to_string()));
+    let grace_llm = Arc::new(MockLlmClient::new(replies));
+    let hub2 = ProbeHub::spawn_from_plan(
+        cfg2,
+        Arc::clone(&grace_llm) as Arc<dyn LlmClient>,
+        vec![ProbePlanItem {
+            probe_name: "calc".into(),
+            probe_id: "calc-grace".into(),
+            stake: 8,
+            scope_and_requirements: "Return 42".into(),
+            suggested_context: String::new(),
+        }],
+    );
+    let specs2 = hub2.wait_all_v1_ready().await?;
+    assert_eq!(specs2.len(), 1);
+    let call33 = serde_json::to_string(&grace_llm.recorded_calls()[32].input)?;
+    assert!(call33.contains("COMPILE GRACE TURN (1/4)"), "expected grace turn notice: {call33}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn probe_write_guard_allows_concurrent_specifier_patch_and_fails_closed_on_tamper() -> Result<()> {
+    use mochi::freehand::FreehandDriver;
+    use mochi::probe_hub::ProbeWriteGuard;
+    use mochi::sandbox::SandboxPolicy;
+    use mochi::shell::snapshot_probe_hashes;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let probe_path = tmp.path().join("calc.rs");
+    fs::write(&probe_path, weak_probe_src())?;
+
+    let baseline = snapshot_probe_hashes(std::slice::from_ref(&probe_path))?;
+    let guard = Arc::new(ProbeWriteGuard::default());
+    let drv = FreehandDriver::new(
+        &ws,
+        15,
+        10_000,
+        0.75,
+        SandboxPolicy::disabled(&ws),
+        None,
+        Some(baseline),
+    )
+    .with_probe_write_guard(Some(Arc::clone(&guard)));
+
+    // 1. Authorized concurrent Specifier v2 patch -> succeeds cleanly without false tamper error!
+    {
+        let _lease = guard.begin_specifier_write();
+        fs::write(&probe_path, hardened_probe_src())?;
+        guard.record_probe_hash(&probe_path);
+    }
+    let ok = drv.exec_bash_parallel(&[("echo ok".into(), 5)]).await?;
+    assert_eq!(ok.len(), 1);
+
+    // 2. Unauthorized Executor tamper -> MUST fail closed!
+    let tamper_cmd = format!("echo '// hacked' >> '{}'", probe_path.display());
+    let err = drv.exec_bash_parallel(&[(tamper_cmd, 5)]).await.expect_err("unauthorized edit must fail closed");
+    assert!(err.to_string().contains("tampered"), "expected tamper error, got: {err:#}");
+
+    // 3. Unauthorized deletion -> MUST fail closed!
+    let rm_cmd = format!("rm -f '{}'", probe_path.display());
+    let err2 = drv.exec_bash_parallel(&[(rm_cmd, 5)]).await.expect_err("deleted probe must fail closed");
+    assert!(err2.to_string().contains("missing"), "expected missing probe error, got: {err2:#}");
+    Ok(())
+}

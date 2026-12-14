@@ -148,8 +148,8 @@ class MochiHarborAdapter(BaseInstalledAgent):
 
         saved_keys = _load_mochi_config_keys()
         env: dict[str, str] = {
-            "MOCHI_CONFIG_DIR": "/tmp/mochi-bench-cfg",
-            "MOCHI_DATA_DIR": "/tmp/mochi-bench-data",
+            "MOCHI_CONFIG_DIR": "/var/lib/mochi-bench/cfg",
+            "MOCHI_DATA_DIR": "/var/lib/mochi-bench/data",
             "TMPDIR": "/tmp/mochi-bench-tmp",
         }
         for key in ("OPENROUTER_API_KEY", "OPENCODE_API_KEY", "EXA_API_KEY", "TINYFISH_API_KEY"):
@@ -161,8 +161,18 @@ class MochiHarborAdapter(BaseInstalledAgent):
         cmd = (
             "set -euo pipefail; "
             "export PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\"; "
-            "rm -rf /tmp/mochi-bench-cfg /tmp/mochi-bench-data /tmp/mochi-bench-tmp; "
-            "mkdir -p /logs/agent /tmp/mochi-bench-cfg /tmp/mochi-bench-data /tmp/mochi-bench-tmp; "
+            "rm -rf /var/lib/mochi-bench /tmp/mochi-bench-tmp; "
+            "mkdir -p /logs/agent /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /tmp/mochi-bench-tmp; "
+            "archive_artifacts() { "
+            "  mkdir -p /logs/agent/mochi_artifacts; "
+            "  for cdir in /var/lib/mochi-bench/data/projects/*/conversations/*; do "
+            "    [ -d \"$cdir\" ] || continue; "
+            "    for sub in probes adapters subconversations ledger.json; do "
+            "      [ -e \"$cdir/$sub\" ] && cp -r \"$cdir/$sub\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
+            "    done; "
+            "  done; "
+            "}; "
+            "trap archive_artifacts EXIT; "
             f"mochi --workspace . --new run --auto-spec --no-sandbox {web_flag}"
             f"--model {shlex.quote(clean_model)} "
             f"--max-turns {shlex.quote(max_turns)} "

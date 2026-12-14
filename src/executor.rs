@@ -84,7 +84,8 @@ impl<'a> ExecutorLoop<'a> {
         }
         let policy = SandboxPolicy::from_config(self.config).with_readonly_paths(self.readonly_probe_paths.clone());
         let (mut meter, baseline) = (ResourceMeter::new(self.config.max_executor_turns, self.context_limit), Some(snapshot_probe_hashes(&self.readonly_probe_paths)?));
-        let mut drv = FreehandDriver::new(&self.config.workspace_dir, self.config.max_timeout_sec, self.context_limit, self.compaction_ratio, policy, self.approver.clone(), baseline);
+        let mut drv = FreehandDriver::new(&self.config.workspace_dir, self.config.max_timeout_sec, self.context_limit, self.compaction_ratio, policy, self.approver.clone(), baseline)
+            .with_probe_write_guard(self.probe_hub.as_ref().map(|h| h.write_guard()));
         drv.resolve_dynamic_context(self.config, self.llm, &self.config.executor_model, self.custom_compaction, &mut meter).await;
         self.context_limit = drv.context_limit;
         let (ext, sid) = (AgentExtensions::load_for_config(self.config, AgentRole::Executor), self.config.session_id("executor", exec_tpath.file_stem().and_then(|s| s.to_str()).unwrap_or("default")));
@@ -116,7 +117,7 @@ impl<'a> ExecutorLoop<'a> {
             on_event(ExecutorEvent::TurnStarted { turn, meter: meter.format() });
             let reply = self.llm.respond(ResponseRequest::new(&self.config.executor_model, transcript.input_items()).with_instructions(&instructions).with_tools(&tools, ToolChoice::Required).with_session_id(&sid)).await?;
             meter.add_cost(reply.cost_usd); meter.add_cached_tokens(reply.cached_tokens);
-            let (out_items, calls) = normalize_tool_calls(&reply, "exec", turn);
+            let (out_items, mut calls) = normalize_tool_calls(&reply, "exec", turn);
             if calls.is_empty() {
                 if let Some(w) = &mut self.web
                     && w.active_count() > 0
@@ -137,6 +138,12 @@ impl<'a> ExecutorLoop<'a> {
             }
             transcript.extend(out_items)?;
             parse_errs = 0;
+            // Always run `bash`/setup calls before `run_probes`/`done`/`submit_appeal` if batched in the same turn.
+            calls.sort_by_key(|(_, name, _)| match name.as_str() {
+                "run_probes" => 1usize,
+                "done" | "submit_appeal" => 2usize,
+                _ => 0usize,
+            });
 
             let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name));
             let mut idx = 0usize;

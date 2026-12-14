@@ -5,7 +5,8 @@ use crate::ledger::{LivingLedger, parse_probe_metadata_comments};
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::ProbeSpec;
 use crate::probe_hub::{
-    ExploitAudit, ProbePlanItem, ProbeUpdateRequest, ProbeVersion, evaluate_finalize_gate,
+    ExploitAudit, ProbePlanItem, ProbeUpdateRequest, ProbeVersion, ProbeWriteGuard,
+    evaluate_finalize_gate,
 };
 use crate::prompts::{exploiter_system_prompt, extract_json_value, specifier_system_prompt};
 use crate::rust_probe::{load_rust_probe_async, run_rust_check};
@@ -26,6 +27,7 @@ use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
 const MAX_SPECIFIER_V1_STEPS: usize = 32;
 const MAX_SPECIFIER_PATCH_STEPS: usize = 16;
+const SPECIFIER_COMPILE_GRACE_STEPS: usize = 4;
 const MAX_EXPLOITER_STEPS: usize = 16;
 
 enum ExploiterTurnResult {
@@ -123,6 +125,7 @@ pub async fn run_planned_probe_lifecycle(
     tx: watch::Sender<ProbeVersion>,
     mut update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
     notify: Arc<Notify>,
+    write_guard: Arc<ProbeWriteGuard>,
 ) {
     let persona = load_persona(&config.persona_path);
     let spec_sys = specifier_system_prompt(
@@ -173,6 +176,7 @@ pub async fn run_planned_probe_lifecycle(
             &v1_prompt,
             MAX_SPECIFIER_V1_STEPS,
             &mut spec_tx,
+            &write_guard,
         )
         .await
     };
@@ -213,6 +217,7 @@ pub async fn run_planned_probe_lifecycle(
                 &tx,
                 &mut update_rx,
                 &notify,
+                &write_guard,
             )
             .await;
             version = new_ver;
@@ -240,6 +245,7 @@ pub async fn run_planned_probe_lifecycle(
                 &update_prompt,
                 MAX_SPECIFIER_PATCH_STEPS,
                 &mut spec_tx,
+                &write_guard,
             )
             .await
         };
@@ -268,6 +274,7 @@ pub async fn run_planned_probe_lifecycle(
 }
 
 /// Entrypoint for existing v1 Probes on disk: attaches a fresh per-Probe `Specifier` + `Exploiter`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_probe_hardening_loop(
     config: MochiConfig,
     llm: Arc<dyn LlmClient>,
@@ -276,6 +283,7 @@ pub async fn run_probe_hardening_loop(
     tx: watch::Sender<ProbeVersion>,
     mut update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
     notify: Arc<Notify>,
+    write_guard: Arc<ProbeWriteGuard>,
 ) {
     let persona = load_persona(&config.persona_path);
     let spec_sys = specifier_system_prompt(
@@ -323,6 +331,7 @@ pub async fn run_probe_hardening_loop(
         &tx,
         &mut update_rx,
         &notify,
+        &write_guard,
     )
     .await;
     web.kill_all();
@@ -343,6 +352,7 @@ async fn run_exploiter_vs_specifier(
     tx: &watch::Sender<ProbeVersion>,
     update_rx: &mut mpsc::UnboundedReceiver<ProbeUpdateRequest>,
     notify: &Arc<Notify>,
+    write_guard: &ProbeWriteGuard,
 ) -> (u64, ProbeSpec, Option<ProbeUpdateRequest>) {
     let probe_name = spec.name.clone();
     let exp_scratch = config.conv_scratchpad_dir().join("exploit").join(&probe_name);
@@ -416,6 +426,7 @@ async fn run_exploiter_vs_specifier(
             &finding,
             MAX_SPECIFIER_PATCH_STEPS,
             spec_tx,
+            write_guard,
         )
         .await
         {
@@ -667,6 +678,7 @@ async fn run_specifier_turn(
     prompt: &str,
     max_steps: usize,
     transcript: &mut Transcript,
+    write_guard: &ProbeWriteGuard,
 ) -> Result<(ProbeSpec, String)> {
     let mut tools = specifier_tools();
     if !config.web_research_enabled {
@@ -688,7 +700,10 @@ async fn run_specifier_turn(
     meter.context_tokens = transcript.estimated_tokens();
     transcript.push(ResponseItem::user(format!("{prompt}\n{}", meter.format())))?;
 
-    for step in 1..=max_steps {
+    let mut effective_max = max_steps;
+    let mut step = 0usize;
+    while step < effective_max {
+        step += 1;
         for n in web.drain_completed() {
             transcript.push(ResponseItem::user(format!(
                 "[WebResearch {} {}]:\n{}",
@@ -711,10 +726,12 @@ async fn run_specifier_turn(
             .await?;
         meter.add_cost(resp.cost_usd);
         meter.add_cached_tokens(resp.cached_tokens);
-        let (out_items, calls) = normalize_tool_calls(&resp, "pspec", step);
+        let (out_items, mut calls) = normalize_tool_calls(&resp, "pspec", step);
         if !calls.is_empty() || resp.incomplete_reason.as_deref() != Some("max_output_tokens") {
             transcript.extend(out_items)?;
         }
+        // Always execute `bash` / setup tools before `publish_probe` when batched in the same turn.
+        calls.sort_by_key(|(_, name, _)| usize::from(name == "publish_probe"));
         let budget = format_worker_meter(&meter, "publish_probe");
         if calls.is_empty() {
             if web.active_count() > 0
@@ -756,7 +773,13 @@ async fn run_specifier_turn(
                     idx += 1;
                 }
                 if !cmds.is_empty() {
-                    match drv.exec_bash_parallel(&cmds).await {
+                    let bash_res = {
+                        let _lease = write_guard.begin_specifier_write();
+                        let res = drv.exec_bash_parallel(&cmds).await;
+                        write_guard.record_probe_hash(probe_path);
+                        res
+                    };
+                    match bash_res {
                         Ok(results) => {
                             for (cid, (_, out)) in ids.into_iter().zip(results) {
                                 if out.contains("SANDBOX DENIED") && last_error.is_none() {
@@ -821,6 +844,7 @@ async fn run_specifier_turn(
                     .await
                     {
                         Ok(new_spec) if errs.is_empty() => {
+                            write_guard.record_probe_hash(probe_path);
                             let probes_dir = config.probes_dir();
                             let _ = LivingLedger::update_locked(&config.ledger_path(), |prev| {
                                 let (reconciled, _) = LivingLedger::reconcile_from_probes_dir(&probes_dir, &prev)?;
@@ -864,7 +888,7 @@ async fn run_specifier_turn(
                 n.report
             )))?;
         }
-        let rem = max_steps.saturating_sub(step);
+        let rem = effective_max.saturating_sub(step);
         let probe_unwritten = fs::metadata(probe_path).map(|m| m.len() == 0).unwrap_or(true);
         if (rem == 5 || rem == 2) && probe_unwritten {
             transcript.push(ResponseItem::user(format!(
@@ -873,10 +897,23 @@ async fn run_specifier_turn(
                 probe_path.display()
             )))?;
         }
+        if step == effective_max
+            && effective_max < max_steps + SPECIFIER_COMPILE_GRACE_STEPS
+            && !probe_unwritten
+        {
+            effective_max += 1;
+            meter.max_turns = effective_max;
+            transcript.push(ResponseItem::user(format!(
+                "COMPILE GRACE TURN ({}/{}): `{}` is already on disk — fix any compile error and call `publish_probe(summary)` NOW.",
+                effective_max - max_steps,
+                SPECIFIER_COMPILE_GRACE_STEPS,
+                probe_path.display()
+            )))?;
+        }
     }
     let stem = probe_path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
     let detail = last_error.unwrap_or_else(|| "never called publish_probe".into());
     Err(anyhow!(
-        "Specifier for '{stem}' exhausted {max_steps} turns without publishing v1 (last error: {detail})"
+        "Specifier for '{stem}' exhausted {effective_max} turns without publishing v1 (last error: {detail})"
     ))
 }

@@ -10,8 +10,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -57,6 +57,55 @@ struct ProbeWorkerEntry {
     handle: JoinHandle<()>,
 }
 
+/// Thread-safe tracker recording `blake3` hashes written by authorized Per-Probe Specifiers so
+/// concurrent Executor tamper checks never false-positive on legitimate background v2+ hardening
+/// while still failing closed on any unauthorized edit or deletion.
+#[derive(Default)]
+pub struct ProbeWriteGuard {
+    authorized_hashes: Mutex<HashMap<PathBuf, HashSet<String>>>,
+    active_specifier_writes: AtomicUsize,
+}
+
+pub struct SpecifierWriteLease<'a>(&'a ProbeWriteGuard);
+
+impl Drop for SpecifierWriteLease<'_> {
+    fn drop(&mut self) {
+        self.0.active_specifier_writes.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl ProbeWriteGuard {
+    pub fn begin_specifier_write(&self) -> SpecifierWriteLease<'_> {
+        self.active_specifier_writes.fetch_add(1, Ordering::AcqRel);
+        SpecifierWriteLease(self)
+    }
+
+    pub fn active_writes(&self) -> usize {
+        self.active_specifier_writes.load(Ordering::Acquire)
+    }
+
+    pub fn record_probe_hash(&self, path: &Path) {
+        let Ok(bytes) = std::fs::read(path) else { return; };
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let mut map = self.authorized_hashes.lock();
+        map.entry(path.to_path_buf()).or_default().insert(hash.clone());
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            map.entry(canon).or_default().insert(hash);
+        }
+    }
+
+    pub fn is_authorized_hash(&self, path: &Path, hash: &str) -> bool {
+        let map = self.authorized_hashes.lock();
+        if map.get(path).is_some_and(|s| s.contains(hash)) {
+            return true;
+        }
+        std::fs::canonicalize(path)
+            .ok()
+            .and_then(|c| map.get(&c))
+            .is_some_and(|s| s.contains(hash))
+    }
+}
+
 /// Persistent, live-routable coordinator for N parallel per-Probe `Specifier -> Exploiter <-> Specifier`
 /// workers:
 /// - New `probe_name`s spawn clean-start per-Probe Specifiers in parallel, unlock matching Executors
@@ -70,6 +119,7 @@ pub struct ProbeHub {
     notify: Arc<Notify>,
     sem: Arc<Semaphore>,
     v1_waiters: Mutex<Vec<ProbeReadyWaiter>>,
+    write_guard: Arc<ProbeWriteGuard>,
 }
 
 impl ProbeHub {
@@ -79,7 +129,12 @@ impl ProbeHub {
             notify: Arc::new(Notify::new()),
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBE_AUTHORS)),
             v1_waiters: Mutex::new(Vec::new()),
+            write_guard: Arc::new(ProbeWriteGuard::default()),
         })
+    }
+
+    pub fn write_guard(&self) -> Arc<ProbeWriteGuard> {
+        Arc::clone(&self.write_guard)
     }
 
     pub fn has_workers(&self) -> bool {
@@ -191,12 +246,13 @@ impl ProbeHub {
             });
             let (v1_tx, v1_rx) = oneshot::channel();
             let (update_tx, update_rx) = mpsc::unbounded_channel();
-            let (cfg_c, llm_c, sem_c, notify_c, tx_c) = (
+            let (cfg_c, llm_c, sem_c, notify_c, tx_c, wg_c) = (
                 config.clone(),
                 Arc::clone(&llm),
                 Arc::clone(&self.sem),
                 Arc::clone(&self.notify),
                 tx.clone(),
+                Arc::clone(&self.write_guard),
             );
             let handle = tokio::spawn(async move {
                 run_planned_probe_lifecycle(
@@ -210,6 +266,7 @@ impl ProbeHub {
                     tx_c,
                     update_rx,
                     notify_c,
+                    wg_c,
                 )
                 .await;
             });
@@ -246,16 +303,18 @@ impl ProbeHub {
             let (tx, rx) = watch::channel(init);
             let (update_tx, update_rx) = mpsc::unbounded_channel();
             let handle = if enabled {
-                let (cfg_c, llm_c, p_c, s_c, notify_c, tx_c) = (
+                let (cfg_c, llm_c, p_c, s_c, notify_c, tx_c, wg_c) = (
                     config.clone(),
                     Arc::clone(&llm),
                     path.clone(),
                     spec.clone(),
                     Arc::clone(&hub.notify),
                     tx.clone(),
+                    Arc::clone(&hub.write_guard),
                 );
+                hub.write_guard.record_probe_hash(path);
                 tokio::spawn(async move {
-                    run_probe_hardening_loop(cfg_c, llm_c, p_c, s_c, tx_c, update_rx, notify_c)
+                    run_probe_hardening_loop(cfg_c, llm_c, p_c, s_c, tx_c, update_rx, notify_c, wg_c)
                         .await;
                 })
             } else {
