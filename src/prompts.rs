@@ -57,6 +57,8 @@ fn extract_fenced_block(text: &str) -> Option<&str> {
 pub const STE100_COMPANION_STYLE: &str = "Communication style (~60% ASD-STE100 for replies and questions; leave internal <think> reasoning unconstrained): keep a warm collaborative tone in plain language, use short active sentences, one clear point per sentence, consistent terms, and zero glazing, hedging, or filler.";
 pub const STE100_AGENT_STYLE: &str = "Communication style (~80% ASD-STE100 for final outputs and tool text; leave internal <think> reasoning unconstrained): use short active-voice sentences (<=25 words), one fact or instruction per sentence, consistent technical terms, and zero glazing, hedging, or filler.";
 pub const REACTIVE_PARALLEL_TOOL_RULE: &str = "Execution model (parallel batching + reactive wakeup): Batch all independent tool calls in ONE turn—multiple `bash` commands and `web_research_spawn` tasks run concurrently. You cannot do extra work while waiting for tool results: once you call tools (or if a turn only starts async background tasks), Mochi automatically sleeps you until a result returns and wakes you on each completion. Never poll, never re-spawn duplicate lookups, and never drip-feed serial commands one per turn.";
+pub const WEB_RESEARCH_POLICY: &str = "Web research policy: Use `web_research_*` ONLY for official reference docs, standards, APIs, or public policies when allowed. NEVER search the web for task solutions, benchmark answers, or bug-fix walkthroughs—and if the user/task forbids online solutions or hints, do NOT call `web_research_*` at all.";
+pub const READONLY_SANDBOX_HYGIENE: &str = "Read-only sandbox hygiene: Workspace and system directories are kernel-enforced READ-ONLY with NO network inside `bash`—NEVER run `apt-get`, `pip install`, `npm install`, `brew`, or package managers here (use already-installed binaries or stdlib scripts like Python `zipfile`/`xml`/`csv`/`json`). Avoid dumping huge files (>200 lines) in full; inspect targeted slices (`ls`, `find`, `head`, `grep -n`, `wc`).";
 
 pub fn companion_system_prompt(persona: &str) -> String {
     format!(
@@ -86,7 +88,8 @@ pub fn specifier_companion_system_prompt(
          3. **Choose the right path & handle live updates:**\n\
             - **Full Spec Path (`commit_probe_plan`) — REQUIRED when `[Existing Probes: none]`, or for any new deliverable, multi-part task, structural change, or high-stake requirement:** Group tightly coupled work on the same artifact/file into ONE Probe; split independent workstreams into separate Probes. On follow-up user changes while Probes already exist, reuse the exact existing `probe_name` + `@id` to route updates directly to that Probe's warm Phase-2 Specifier, add new `probe_name`s for net-new workstreams, and list retracted Probes in `remove_probes`.\n\
             - **Fast Path (`dispatch_direct_executor`) — ONLY when Probes ALREADY exist and the request is a tiny, localized tweak (e.g. a minor fix, label/value tweak, or small adjustment):** Skip upfront Probe authoring; Mochi runs an Executor in an isolated branch and reruns the existing Probe suite against `LivingLedger`'s BEFORE snapshot (you see only black-box newly failing checks, never the Executor's edits). On regressions, call `review_direct_executor_failures` to accept outdated Probes (`accept_update_probes`) or reject broken invariants (`reject_feedback`).\n\
-         Workspace and `{probes_dir}` are kernel-enforced READ-ONLY for you; use hidden scratchpads (`{conv_scratchpad}` for this conversation, `{project_scratchpad}` for project-wide notes, `{conv_assets}` for visual assets) or `/tmp`. Use `web_research_*` ONLY for external internet/docs/policy lookups; call `mark_prunable` instead of editing `{transcript_path}`.\n\
+         Workspace and `{probes_dir}` are kernel-enforced READ-ONLY for you; use hidden scratchpads (`{conv_scratchpad}` for this conversation, `{project_scratchpad}` for project-wide notes, `{conv_assets}` for visual assets) or `/tmp`. Call `mark_prunable` instead of editing `{transcript_path}`.\n\
+         {READONLY_SANDBOX_HYGIENE}\n\
          {REACTIVE_PARALLEL_TOOL_RULE}\n\
          {STE100_AGENT_STYLE}\n\
          Persona:\n{persona}"
@@ -131,6 +134,8 @@ pub fn specifier_system_prompt(
          }}\n\
          ```\n\
          For subjective taste/editorial/visual checks use `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`; optional `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`. Watch `[Turn|Context|Cost|Time]`: investigate efficiently with batched parallel commands, call `mark_prunable` on finished noisy outputs, and write `{probe_path}` + call `publish_probe(summary)` well before your turn budget ends.\n\
+         {READONLY_SANDBOX_HYGIENE}\n\
+         {WEB_RESEARCH_POLICY}\n\
          {REACTIVE_PARALLEL_TOOL_RULE}\n\
          {STE100_AGENT_STYLE}\n\
          Persona:\n{persona}"
@@ -179,6 +184,7 @@ pub fn executor_system_prompt(
          Fastest loop: write the deliverable + Adapter cleanly in 1-3 turns, then call `run_probes` right away instead of hand-testing each request in bash (`run_probes` gives exact per-request diagnostics, and `done` automatically verifies 100% of Probes pass). Call `mark_prunable(call_ids, note)` on finished noisy outputs rather than editing `{transcript_path}`.\n\
          Circuit breaker trips after {circuit_breaker_threshold} consecutive failures on a request: fix your code, or `submit_appeal` only when `is_executor_fault:false` with logical proof of a Probe flaw/contradiction.\n\
          Watch `[Turn|Context|Cost|Time]`; split broad web lookups into focused parallel research tasks rather than relying on stale memory for current APIs.\n\
+         {WEB_RESEARCH_POLICY}\n\
          {REACTIVE_PARALLEL_TOOL_RULE}\n\
          {STE100_AGENT_STYLE}\n\
          Persona:{persona}\nProbes:{probe_contracts}"

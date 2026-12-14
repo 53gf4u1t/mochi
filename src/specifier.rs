@@ -1,5 +1,5 @@
 use crate::{
-    circuit::{Appeal, AppealResolution, SpecifierAdjudicator}, config::{MochiConfig, UserSettings, load_persona, validate_model_id},
+    circuit::{Appeal, AppealResolution, SpecifierAdjudicator}, config::{MochiConfig, load_persona, validate_model_id},
     ext_router::AgentRole, ext_runtime::AgentExtensions, fast_path::{FastPathOutcome, FastPathSession},
     freehand::{FreehandDriver, normalize_tool_calls}, ledger::{LivingLedger, format_probe_inventory_with_ledger},
     llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice}, openai_types::ToolDefinition,
@@ -8,10 +8,6 @@ use crate::{
     rust_probe::{discover_probes_in_dir, readonly_adapter_paths_in}, sandbox::{PermissionApprover, SandboxPolicy},
     session::SessionStore, shell::default_cmd_timeout,
     tools::{specifier_adjudicate_tools, specifier_companion_tools}, transcript::Transcript,
-    web_research::{
-        WebResearchManager, WebToolkit, handle_web_research_call, is_web_research_tool,
-        sleep_until_next_result,
-    },
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -38,10 +34,12 @@ enum SpecifierOrchestratorAction {
 }
 /// Phase-1 `SpecifierOrchestrator`: owns 100% requirement completeness and non-overlapping Probe
 /// partitioning (or fast-path direct Executor on small changes when Probes already exist).
+const MAX_PHASE1_PLAN_TURNS: usize = 10;
+
 pub struct SpecifierSession {
     config: MochiConfig, llm: Arc<dyn LlmClient>, transcript: Transcript, meter: ResourceMeter,
     context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
-    policy: SandboxPolicy, evaluator: Option<Arc<dyn SubjectiveEvaluator>>, approver: Option<Arc<dyn PermissionApprover>>, web: WebResearchManager,
+    policy: SandboxPolicy, evaluator: Option<Arc<dyn SubjectiveEvaluator>>, approver: Option<Arc<dyn PermissionApprover>>,
     ext: AgentExtensions, active_hub: Arc<ProbeHub>, fast_path_done: Option<String>,
 }
 
@@ -62,10 +60,8 @@ impl SpecifierSession {
         let init_limit = config.effective_context_budget(None);
         let mut meter = ResourceMeter::new(config.max_specifier_turns, init_limit); meter.context_tokens = transcript.estimated_tokens();
         let policy = SandboxPolicy::from_config(&config).with_workspace_readonly(true).with_scratchpad_only_writes(true);
-        let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
-        let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(config.research_dir())).with_session_prefix(config.session_id("web_research", "specifier_orchestrator"));
         let ext = AgentExtensions::load_for_config(&config, AgentRole::Specifier);
-        Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, evaluator: None, approver: None, web, ext, active_hub: ProbeHub::new(), fast_path_done: None })
+        Ok(Self { config, llm, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75, custom_compaction: false, policy, evaluator: None, approver: None, ext, active_hub: ProbeHub::new(), fast_path_done: None })
     }
 
     pub fn with_evaluator(mut self, evaluator: Arc<dyn SubjectiveEvaluator>) -> Self { self.evaluator = Some(evaluator); self }
@@ -85,15 +81,27 @@ impl SpecifierSession {
         self.context_limit = drv.context_limit; self.meter.max_turns = self.config.max_specifier_turns; drv
     }
 
-    async fn step_llm(&mut self, drv: &FreehandDriver<'_>, step: usize, instructions: &str, tools: &[ToolDefinition], sid: &str, on_event: &mut (dyn FnMut(SpecifierEvent) + Send)) -> Result<Vec<(String, String, String)>> {
-        for n in self.web.drain_completed() { self.transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?; }
+    fn format_plan_meter(&self) -> String {
+        let rem = self.meter.remaining_turns();
+        if self.meter.max_turns > 0 && rem > 0 && rem <= 3 {
+            format!(
+                "{} | WARNING: Only {rem} planning turn(s) left — STOP exploring and call `commit_probe_plan` NOW (deep root-cause investigation belongs to Phase-2 Per-Probe Specifiers).",
+                self.meter.format()
+            )
+        } else {
+            self.meter.format()
+        }
+    }
+
+    async fn step_llm(&mut self, drv: &FreehandDriver<'_>, step: usize, instructions: &str, tools: &[ToolDefinition], tool_choice: ToolChoice, on_event: &mut (dyn FnMut(SpecifierEvent) + Send)) -> Result<Vec<(String, String, String)>> {
+        let sid = self.session_id();
         self.meter.turn = step;
         let (pruned, compacted) = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter)?;
         if let Some(st) = pruned { on_event(SpecifierEvent::SelfPruned { turn: step, before_tokens: st.before_tokens, after_tokens: st.after_tokens }); }
         if let Some(count) = compacted { on_event(SpecifierEvent::Compacted { count }); }
         self.meter.context_tokens = self.transcript.estimated_tokens();
         on_event(SpecifierEvent::TurnStarted { turn: step, meter: self.meter.format() });
-        let reply = self.llm.respond(ResponseRequest::new(&self.config.specifier_model, self.transcript.input_items()).with_instructions(instructions).with_tools(tools, ToolChoice::Required).with_session_id(sid)).await?;
+        let reply = self.llm.respond(ResponseRequest::new(&self.config.specifier_model, self.transcript.input_items()).with_instructions(instructions).with_tools(tools, tool_choice).with_session_id(&sid)).await?;
         self.meter.add_cost(reply.cost_usd); self.meter.add_cached_tokens(reply.cached_tokens);
         let (out_items, calls) = normalize_tool_calls(&reply, "spec", step);
         if !calls.is_empty() || reply.incomplete_reason.as_deref() != Some("max_output_tokens") { self.transcript.extend(out_items)?; }
@@ -117,7 +125,7 @@ impl SpecifierSession {
         for (cid, (r, out)) in ids.into_iter().zip(drv.exec_bash_parallel(&cmds).await?) {
             on_event(SpecifierEvent::BashExecuted { command: r.command, exit_code: r.exit_code, timed_out: r.timed_out });
             self.meter.context_tokens = self.transcript.estimated_tokens();
-            self.transcript.push(ResponseItem::function_call_output(&cid, format!("[call_id={cid}] {out}\n{}", self.meter.format())))?;
+            self.transcript.push(ResponseItem::function_call_output(&cid, format!("[call_id={cid}] {out}\n{}", self.format_plan_meter())))?;
         }
         Ok(true)
     }
@@ -126,55 +134,59 @@ impl SpecifierSession {
         let ws = self.config.workspace_dir.clone();
         let drv = self.prepare_driver(&ws, false).await;
         let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), specifier_companion_tools()).await;
-        let (sid, inv, max_steps) = (self.session_id(), format_probe_inventory_with_ledger(&self.config.probes_dir(), Some(&self.config.ledger_path())), if self.meter.max_turns == 0 { usize::MAX } else { self.meter.max_turns });
+        let base_budget = if self.config.max_specifier_turns == 0 { MAX_PHASE1_PLAN_TURNS } else { self.config.max_specifier_turns.min(MAX_PHASE1_PLAN_TURNS) };
+        let mut plan_budget = base_budget;
+        self.meter.max_turns = plan_budget;
+        self.meter.turn = 0;
+        let inv = format_probe_inventory_with_ledger(&self.config.probes_dir(), Some(&self.config.ledger_path()));
         self.fast_path_done = None; self.meter.context_tokens = self.transcript.estimated_tokens();
         self.transcript.push(ResponseItem::user(format!("[Requirement Turn — plan Probes via `commit_probe_plan`, or use `dispatch_direct_executor` ONLY for small localized changes when Probes already exist; never write `.rs` files or deliverables directly]\nWorkspace (read-only, cwd): {}\n{turn_summary}\n{inv}\n{}", ws.display(), self.meter.format())))?;
         let (mut final_summary, mut cached_probes, mut fast_sess): (String, Option<LoadedProbes>, Option<FastPathSession>) = (String::new(), None, None);
         const MAX_PROBE_AUTHOR_RETRIES: usize = 2;
         let mut author_failures = 0usize;
-        'outer: for step in 1..=max_steps {
-            let calls = self.step_llm(&drv, step, &instructions, &tools, &sid, on_event).await?;
+        let mut step = 0usize;
+        'outer: while step < plan_budget {
+            step += 1;
+            let force_commit = step == plan_budget && fast_sess.is_none();
+            if force_commit && step > 1 {
+                self.transcript.push(ResponseItem::user("URGENT PLANNING BUDGET: Final Phase-1 turn reached. STOP exploring and call `commit_probe_plan` NOW with all requirements mapped to Probes (Phase-2 Per-Probe Specifiers will investigate deep details)."))?;
+            }
+            let choice = if force_commit { ToolChoice::Named("commit_probe_plan".into()) } else { ToolChoice::Required };
+            let calls = self.step_llm(&drv, step, &instructions, &tools, choice, on_event).await?;
             if calls.is_empty() {
-                if self.web.active_count() > 0
-                    && let Some(n) = sleep_until_next_result(&mut self.web).await
-                {
-                    self.transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?;
-                } else {
-                    self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, `commit_probe_plan`, or `dispatch_direct_executor`.\n{}", self.meter.format())))?;
-                }
+                self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, `commit_probe_plan`, or `dispatch_direct_executor`.\n{}", self.format_plan_meter())))?;
                 continue;
             }
-            let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name));
             let mut idx = 0usize;
             while idx < calls.len() {
                 if self.exec_bash_batch(&drv, &calls, &mut idx, on_event).await? || idx >= calls.len() { continue; }
                 let (call_id, name, args) = &calls[idx]; idx += 1;
-                if let Some(out) = handle_web_research_call(&mut self.web, name, args).or(self.ext.try_handle_call(name, args).await) { self.transcript.push(ResponseItem::function_call_output(call_id, format!("{out}\n{}", self.meter.format())))?; continue; }
+                if let Some(out) = self.ext.try_handle_call(name, args).await { self.transcript.push(ResponseItem::function_call_output(call_id, format!("{out}\n{}", self.format_plan_meter())))?; continue; }
                 match decode_action(name, args) {
-                    Ok(SpecifierOrchestratorAction::MarkPrunable { call_ids, note }) => { let n = self.transcript.mark_prunable(call_id, &call_ids, note); self.transcript.push(ResponseItem::function_call_output(call_id, format!("Marked {n} output(s) for KV-optimal GC (pending={}).\n{}", self.transcript.pending_marked_count(), self.meter.format())))?; }
+                    Ok(SpecifierOrchestratorAction::MarkPrunable { call_ids, note }) => { let n = self.transcript.mark_prunable(call_id, &call_ids, note); self.transcript.push(ResponseItem::function_call_output(call_id, format!("Marked {n} output(s) for KV-optimal GC (pending={}).\n{}", self.transcript.pending_marked_count(), self.format_plan_meter())))?; }
                     Ok(SpecifierOrchestratorAction::DispatchDirectExecutor { instructions: instr, summary }) => {
                         on_event(SpecifierEvent::FastPathStarted { summary: summary.clone() });
                         match FastPathSession::start_with_evaluator(self.config.clone(), Arc::clone(&self.llm), self.evaluator.clone(), self.approver.clone(), &instr).await {
                             Ok((_s, FastPathOutcome::CleanPass { summary: es, probes })) => { let msg = format!("FAST PATH COMPLETE (0 regressions): {summary} ({es})"); self.fast_path_done = Some(msg.clone()); self.transcript.push(ResponseItem::function_call_output(call_id, format!("{msg}\n{}", self.meter.format())))?; cached_probes = Some(probes); final_summary = msg; break 'outer; }
-                            Ok((s, FastPathOutcome::Regressions { blackbox_report, failing_probes, .. })) => { on_event(SpecifierEvent::FastPathReviewing { failing_count: failing_probes.len().max(1) }); fast_sess = Some(s); self.transcript.push(ResponseItem::function_call_output(call_id, format!("{blackbox_report}\n{}", self.meter.format())))?; }
-                            Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("FAST PATH UNAVAILABLE: {e}\nUse `commit_probe_plan` instead.\n{}", self.meter.format())))?; }
+                            Ok((s, FastPathOutcome::Regressions { blackbox_report, failing_probes, .. })) => { on_event(SpecifierEvent::FastPathReviewing { failing_count: failing_probes.len().max(1) }); fast_sess = Some(s); plan_budget = plan_budget.max(step + 3); self.meter.max_turns = plan_budget; self.transcript.push(ResponseItem::function_call_output(call_id, format!("{blackbox_report}\n{}", self.format_plan_meter())))?; }
+                            Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("FAST PATH UNAVAILABLE: {e}\nUse `commit_probe_plan` instead.\n{}", self.format_plan_meter())))?; }
                         }
                     }
                     Ok(SpecifierOrchestratorAction::ReviewDirectExecutorFailures { accept_update_probes, reject_feedback, abort_to_full_spec }) => {
-                        if abort_to_full_spec { fast_sess = None; self.transcript.push(ResponseItem::function_call_output(call_id, format!("Fast-path branch discarded. Call `commit_probe_plan`.\n{}", self.meter.format())))?; continue; }
-                        let Some(fs) = fast_sess.as_mut() else { self.transcript.push(ResponseItem::function_call_output(call_id, format!("No active fast-path session; call `dispatch_direct_executor` or `commit_probe_plan`.\n{}", self.meter.format())))?; continue; };
+                        if abort_to_full_spec { fast_sess = None; self.transcript.push(ResponseItem::function_call_output(call_id, format!("Fast-path branch discarded. Call `commit_probe_plan`.\n{}", self.format_plan_meter())))?; continue; }
+                        let Some(fs) = fast_sess.as_mut() else { self.transcript.push(ResponseItem::function_call_output(call_id, format!("No active fast-path session; call `dispatch_direct_executor` or `commit_probe_plan`.\n{}", self.format_plan_meter())))?; continue; };
                         match fs.apply_review(accept_update_probes, Some(reject_feedback.as_str())).await {
                             Ok(FastPathOutcome::CleanPass { summary: es, probes }) => { drop(fast_sess.take()); let msg = format!("FAST PATH COMPLETE after review (0 regressions): {es}"); self.fast_path_done = Some(msg.clone()); self.transcript.push(ResponseItem::function_call_output(call_id, format!("{msg}\n{}", self.meter.format())))?; cached_probes = Some(probes); final_summary = msg; break 'outer; }
-                            Ok(FastPathOutcome::Regressions { blackbox_report, .. }) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("{blackbox_report}\n{}", self.meter.format())))?; }
-                            Err(e) => { fast_sess = None; self.transcript.push(ResponseItem::function_call_output(call_id, format!("FAST PATH REVIEW ERROR (branch discarded): {e}\nFall back to `commit_probe_plan`.\n{}", self.meter.format())))?; }
+                            Ok(FastPathOutcome::Regressions { blackbox_report, .. }) => { plan_budget = plan_budget.max(step + 2); self.meter.max_turns = plan_budget; self.transcript.push(ResponseItem::function_call_output(call_id, format!("{blackbox_report}\n{}", self.format_plan_meter())))?; }
+                            Err(e) => { fast_sess = None; self.transcript.push(ResponseItem::function_call_output(call_id, format!("FAST PATH REVIEW ERROR (branch discarded): {e}\nFall back to `commit_probe_plan`.\n{}", self.format_plan_meter())))?; }
                         }
                     }
                     Ok(SpecifierOrchestratorAction::CommitProbePlan { upsert_probes, remove_probes, summary }) => {
                         fast_sess = None;
                         if upsert_probes.is_empty() {
                             let _ = self.active_hub.apply_plan(self.config.clone(), Arc::clone(&self.llm), Vec::new(), &remove_probes);
-                            let (fb, ok, existing) = validate_probes(&self.config, step == max_steps, on_event).await?;
-                            self.transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", self.meter.format())))?;
+                            let (fb, ok, existing) = validate_probes(&self.config, step == plan_budget, on_event).await?;
+                            self.transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", self.format_plan_meter())))?;
                             if ok { cached_probes = existing; final_summary = summary; break 'outer; } continue;
                         }
                         let planned_names: Vec<String> = upsert_probes.iter().map(|p| p.probe_name.clone()).collect();
@@ -200,19 +212,15 @@ impl SpecifierSession {
                                     self.transcript.push(ResponseItem::function_call_output(call_id, format!("{msg}\n{}", self.meter.format())))?;
                                     return Err(anyhow!(msg));
                                 }
-                                self.transcript.push(ResponseItem::function_call_output(call_id, format!("PROBE AUTHORING FAILED (attempt {author_failures}/{MAX_PROBE_AUTHOR_RETRIES}): {e}\nFix the plan/requirements and call `commit_probe_plan` again.\n{}", self.meter.format())))?;
+                                plan_budget = (step + 2).min(base_budget + 4);
+                                self.meter.max_turns = plan_budget;
+                                self.transcript.push(ResponseItem::function_call_output(call_id, format!("PROBE AUTHORING FAILED (attempt {author_failures}/{MAX_PROBE_AUTHOR_RETRIES}): {e}\nFix the plan/requirements and call `commit_probe_plan` again.\n{}", self.format_plan_meter())))?;
                             }
                         }
                     }
-                    Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; }
-                    Ok(_) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Tool `{name}` is not valid during Probe planning.\n{}", self.meter.format())))?; }
+                    Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({e}).\n{}", self.format_plan_meter())))?; }
+                    Ok(_) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Tool `{name}` is not valid during Probe planning.\n{}", self.format_plan_meter())))?; }
                 }
-            }
-            if only_async_calls
-                && self.web.active_count() > 0
-                && let Some(n) = sleep_until_next_result(&mut self.web).await
-            {
-                self.transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?;
             }
         }
         let probes = match cached_probes {
@@ -234,28 +242,21 @@ impl SpecifierSession {
         let ws = self.config.workspace_dir.clone();
         let drv = self.prepare_driver(&ws, true).await;
         let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), specifier_adjudicate_tools()).await;
-        let (sid, max_steps) = (self.session_id(), if self.meter.max_turns == 0 { usize::MAX } else { self.meter.max_turns });
+        let max_steps = if self.meter.max_turns == 0 { usize::MAX } else { self.meter.max_turns };
         self.meter.context_tokens = self.transcript.estimated_tokens();
         self.transcript.push(ResponseItem::user(format!("{}\n{}", specifier_adjudicate_prompt(appeal, &self.config.probes_dir().display().to_string()), self.meter.format())))?;
         let mut noop = |_: SpecifierEvent| {};
         for step in 1..=max_steps {
-            let calls = self.step_llm(&drv, step, &instructions, &tools, &sid, &mut noop).await?;
+            let calls = self.step_llm(&drv, step, &instructions, &tools, ToolChoice::Required, &mut noop).await?;
             if calls.is_empty() {
-                if self.web.active_count() > 0
-                    && let Some(n) = sleep_until_next_result(&mut self.web).await
-                {
-                    self.transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?;
-                } else {
-                    self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, or `adjudicate_appeal`.\n{}", self.meter.format())))?;
-                }
+                self.transcript.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, or `adjudicate_appeal`.\n{}", self.meter.format())))?;
                 continue;
             }
-            let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name));
             let mut idx = 0usize;
             while idx < calls.len() {
                 if self.exec_bash_batch(&drv, &calls, &mut idx, &mut noop).await? || idx >= calls.len() { continue; }
                 let (call_id, name, args) = &calls[idx]; idx += 1;
-                if let Some(out) = handle_web_research_call(&mut self.web, name, args).or(self.ext.try_handle_call(name, args).await) {
+                if let Some(out) = self.ext.try_handle_call(name, args).await {
                     self.transcript.push(ResponseItem::function_call_output(call_id, format!("{out}\n{}", self.meter.format())))?; continue;
                 }
                 match decode_action(name, args) {
@@ -272,12 +273,6 @@ impl SpecifierSession {
                     Err(e) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({e}).\n{}", self.meter.format())))?; }
                     Ok(_) => { self.transcript.push(ResponseItem::function_call_output(call_id, format!("Tool `{name}` is not valid during appeal adjudication.\n{}", self.meter.format())))?; }
                 }
-            }
-            if only_async_calls
-                && self.web.active_count() > 0
-                && let Some(n) = sleep_until_next_result(&mut self.web).await
-            {
-                self.transcript.push(ResponseItem::user(format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report)))?;
             }
         }
         Err(anyhow!("SpecifierOrchestrator exceeded max steps while adjudicating appeal for '{}/{}'", appeal.probe_name, appeal.request_id))

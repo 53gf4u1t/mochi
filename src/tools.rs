@@ -136,7 +136,6 @@ pub fn specifier_companion_tools() -> Vec<ToolDefinition> {
             ),
         ];
         t.extend(crate::fast_path::direct_executor_tools());
-        t.extend(parent_web_research_tools());
         t
     }).clone()
 }

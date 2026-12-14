@@ -5,7 +5,7 @@ use crate::freehand::{FreehandDriver, normalize_tool_calls};
 use crate::ledger::LivingLedger;
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::openai_types::ToolDefinition;
-use crate::prompts::{REACTIVE_PARALLEL_TOOL_RULE, extract_json_value};
+use crate::prompts::{REACTIVE_PARALLEL_TOOL_RULE, WEB_RESEARCH_POLICY, extract_json_value};
 use crate::sandbox::SandboxPolicy;
 use crate::shell::default_cmd_timeout;
 use crate::tools::mark_prunable_tool;
@@ -104,6 +104,7 @@ impl ProjectFactAgent {
              Use `web_research_spawn`/`web_research_send`/`web_research_kill` for live external/docs/pricing lookups (split broad queries into small focused tasks; reports arrive automatically).\n\
              Manage your own persistent context in Freehand style by calling `mark_prunable(call_ids, note)` on finished noisy outputs rather than editing `{}`.\n\
              Explain findings in plain, friendly, non-technical human language—drop ALL internal code jargon and symbol names.\n\
+             {WEB_RESEARCH_POLICY}\n\
              {REACTIVE_PARALLEL_TOOL_RULE}\n\
              {}",
             config.workspace_dir.display(),

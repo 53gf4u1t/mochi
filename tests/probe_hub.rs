@@ -509,3 +509,79 @@ async fn probe_plan_item_serde_defaults_and_wait_ready_fails_closed_on_unpublish
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn phase1_orchestrator_caps_planning_turns_omits_web_research_and_forces_commit_on_final_turn() -> Result<()> {
+    use mochi::specifier::SpecifierSession;
+    use mochi::tools::specifier_companion_tools;
+
+    // 1. Structural enforcement: Phase 1 has ZERO web_research_* tools (no web rabbit holes or solution lookup).
+    let p1_tools = specifier_companion_tools();
+    assert!(
+        p1_tools.iter().all(|t| !t.name.starts_with("web_research")),
+        "Phase-1 SpecifierOrchestrator must not expose web_research_* tools"
+    );
+
+    // 2. Even when config.max_specifier_turns == 512 (benchmark default), Phase 1 caps planning at 10 turns,
+    //    warns at <= 3 turns remaining, and forces commit_probe_plan on turn 10!
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.project_id = Some("p_cap".into());
+    cfg.conversation_id = Some("c_cap".into());
+    cfg.max_specifier_turns = 512;
+    cfg.max_hardening_rounds = 0;
+    fs::create_dir_all(cfg.probes_dir())?;
+    let probe_path = cfg.probes_dir().join("calc.rs");
+    let write_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
+
+    // 9 Phase-1 exploration turns + turn 10 forced commit_probe_plan -> then Phase-2 authors + publishes calc.rs
+    let mut replies = Vec::new();
+    for i in 1..=9 {
+        replies.push(ResponseItem::function_call(
+            format!("p{i}"),
+            "bash",
+            json!({"command": "echo scan", "timeout_sec": 5}).to_string(),
+        ));
+    }
+    replies.push(ResponseItem::function_call(
+        "p10",
+        "commit_probe_plan",
+        json!({
+            "upsert_probes": [{
+                "probe_name": "calc",
+                "probe_id": "calc-probe",
+                "stake": 8,
+                "scope_and_requirements": "Return exact 42",
+                "suggested_context": "ws/"
+            }],
+            "remove_probes": [],
+            "summary": "Planned calc probe"
+        })
+        .to_string(),
+    ));
+    replies.push(ResponseItem::function_call("s1", "bash", json!({"command": write_cmd, "timeout_sec": 15}).to_string()));
+    replies.push(ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Published v1"}).to_string()));
+
+    let mock = Arc::new(MockLlmClient::new(replies));
+    let mut sess = SpecifierSession::new(cfg, Arc::clone(&mock) as Arc<dyn LlmClient>)?;
+    let (_, probes) = sess.ingest_companion_turn("Return 42", &mut |_| {}).await?;
+    assert_eq!(probes.len(), 1);
+
+    let calls = mock.recorded_calls();
+    // Phase-1 calls are indices 0..10 (before Phase-2 calls at 10, 11)
+    let turn1_input = serde_json::to_string(&calls[0].input)?;
+    assert!(turn1_input.contains("[Turn 0/10 |"), "Phase-1 meter must show capped /10 budget, not /512: {turn1_input}");
+    let turn8_input = serde_json::to_string(&calls[7].input)?;
+    assert!(
+        turn8_input.contains("WARNING: Only 3 planning turn(s) left"),
+        "Phase-1 must warn at <=3 planning turns left: {turn8_input}"
+    );
+    let turn10_input = serde_json::to_string(&calls[9].input)?;
+    assert!(
+        turn10_input.contains("URGENT PLANNING BUDGET: Final Phase-1 turn reached"),
+        "Phase-1 must inject urgent budget notice on final turn: {turn10_input}"
+    );
+    Ok(())
+}
