@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use serde_json::json;
-use std::{collections::{HashMap, VecDeque}, fs::{self, OpenOptions}, io::Write, path::PathBuf, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
+use std::{collections::{HashMap, HashSet, VecDeque}, fs::{self, OpenOptions}, io::Write, path::PathBuf, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
 use tokio::{sync::{Mutex, Semaphore, mpsc}, task::JoinHandle};
 
 const MAX_CONCURRENT_WORKERS: usize = 6;
@@ -54,6 +54,7 @@ struct WorkerSlot {
     history: Arc<Mutex<Vec<ResponseItem>>>,
     running: Arc<std::sync::atomic::AtomicBool>,
     plan_key: String,
+    sent_keys: HashSet<String>,
 }
 
 fn normalize_plan_key(plan: &str) -> String {
@@ -92,7 +93,9 @@ impl WebResearchManager {
         let history = Arc::new(Mutex::new(vec![ResponseItem::user(prompt)]));
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let handle = self.launch_worker(id.clone(), Arc::clone(&history), Arc::clone(&running));
-        self.slots.insert(id.clone(), WorkerSlot { handle: Some(handle), history, running, plan_key });
+        let mut sent_keys = HashSet::new();
+        if !plan_key.is_empty() { sent_keys.insert(plan_key.clone()); }
+        self.slots.insert(id.clone(), WorkerSlot { handle: Some(handle), history, running, plan_key, sent_keys });
         self.touch_lru(&id);
         Ok(id)
     }
@@ -101,6 +104,12 @@ impl WebResearchManager {
         let slot = self.slots.get_mut(research_id).ok_or_else(|| anyhow!("unknown research_id '{research_id}'"))?;
         if slot.running.load(Ordering::Relaxed) {
             return Err(anyhow!("research '{research_id}' is still running; wait for its report or kill it first"));
+        }
+        let msg_key = normalize_plan_key(message);
+        if msg_key.is_empty() || !slot.sent_keys.insert(msg_key) {
+            return Err(anyhow!(
+                "duplicate or empty follow-up to '{research_id}' rejected — you already asked this (check the `[WebResearch {research_id} done]` report in your transcript). NEVER call `web_research_send` to poll or repeat an existing query."
+            ));
         }
         let ctx = WorkerCtx {
             rid: research_id.to_string(), session_id: format!("{}-{research_id}", self.session_prefix), llm: Arc::clone(&self.llm), model: self.model.clone(),
@@ -322,7 +331,7 @@ pub fn parent_web_research_tools() -> Vec<ToolDefinition> {
             "type": "object", "properties": { "plan": { "type": "string", "description": "Exact search/fetch plan (single query or branching steps). Explicitly state if live freshness (`fresh=true`: breaking news, live pricing, brand-new issues) or a specific source type (repos/packages, papers, companies, news) is required." }, "report_format": { "type": "string", "description": "Exact facts needed, purpose, and desired report format." } },
             "required": ["plan", "report_format"], "additionalProperties": false
         })),
-        ToolDefinition::function("web_research_send", "Send a follow-up instruction to an existing web research thread.", json!({
+        ToolDefinition::function("web_research_send", "Send a genuinely NEW follow-up question to a COMPLETED research thread ONLY if its report missed a specific fact. NEVER call this to poll, nudge, or repeat a query—reports arrive automatically.", json!({
             "type": "object", "properties": { "research_id": { "type": "string" }, "message": { "type": "string" } }, "required": ["research_id", "message"], "additionalProperties": false
         })),
         ToolDefinition::function("web_research_kill", "Cancel a running web research worker and immediately free its memory.", json!({

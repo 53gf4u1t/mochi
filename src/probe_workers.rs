@@ -668,7 +668,10 @@ async fn run_specifier_turn(
     max_steps: usize,
     transcript: &mut Transcript,
 ) -> Result<(ProbeSpec, String)> {
-    let tools = specifier_tools();
+    let mut tools = specifier_tools();
+    if !config.web_research_enabled {
+        tools.retain(|t| !is_web_research_tool(&t.name));
+    }
     let init_limit = config.effective_context_budget(None);
     let mut meter = ResourceMeter::new(max_steps, init_limit);
     let mut drv = FreehandDriver::new(

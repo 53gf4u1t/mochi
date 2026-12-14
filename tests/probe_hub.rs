@@ -327,6 +327,12 @@ async fn phase2_specifier_receives_step_budget_warning_and_publishes_past_old_16
     );
     let woken = mochi::web_research::sleep_until_next_result(&mut mgr).await;
     assert!(woken.is_some_and(|n| n.research_id == first && n.ok && n.report.contains("done")));
+    // Adversarial check: repeating the original plan or identical message via web_research_send is rejected!
+    let dup_send = mgr.send(&first, "gsea output format docs");
+    assert!(
+        dup_send.as_ref().is_err_and(|e| e.to_string().contains("duplicate")),
+        "duplicate web_research_send must be rejected to prevent infinite polling loops, got {dup_send:?}"
+    );
     mgr.kill_all();
     Ok(())
 }
@@ -532,6 +538,7 @@ async fn phase1_orchestrator_caps_planning_turns_omits_web_research_and_forces_c
     cfg.conversation_id = Some("c_cap".into());
     cfg.max_specifier_turns = 512;
     cfg.max_hardening_rounds = 0;
+    cfg.web_research_enabled = false;
     fs::create_dir_all(cfg.probes_dir())?;
     let probe_path = cfg.probes_dir().join("calc.rs");
     let write_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
@@ -582,6 +589,11 @@ async fn phase1_orchestrator_caps_planning_turns_omits_web_research_and_forces_c
     assert!(
         turn10_input.contains("URGENT PLANNING BUDGET: Final Phase-1 turn reached"),
         "Phase-1 must inject urgent budget notice on final turn: {turn10_input}"
+    );
+    // Phase-2 call (index 10) must also omit web_research_* tools when web_research_enabled = false!
+    assert!(
+        calls[10].tools.iter().all(|t| !t.name.starts_with("web_research")),
+        "web_research_enabled=false must strip web_research_* tools from Phase-2 Specifier"
     );
     Ok(())
 }

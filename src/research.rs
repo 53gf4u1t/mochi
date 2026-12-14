@@ -171,7 +171,9 @@ impl ProjectFactAgent {
         self.context_limit = drv.context_limit;
 
         let mut base_tools = research_tools();
-        base_tools.extend(parent_web_research_tools());
+        if self.config.web_research_enabled {
+            base_tools.extend(parent_web_research_tools());
+        }
         let (instructions, tools) = self.ext.augment(self.transcript.instructions().to_string(), base_tools).await;
 
         self.transcript.push(ResponseItem::user(format!("LivingLedger snapshot:\n{ledger_hint}\n\nQuestion: {question}")))?;

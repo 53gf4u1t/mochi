@@ -157,12 +157,13 @@ class MochiHarborAdapter(BaseInstalledAgent):
             if val:
                 env[key] = val
 
+        web_flag = "" if os.environ.get("MOCHI_BENCH_ALLOW_WEB") == "1" else "--no-web "
         cmd = (
             "set -euo pipefail; "
             "export PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\"; "
             "rm -rf /tmp/mochi-bench-cfg /tmp/mochi-bench-data /tmp/mochi-bench-tmp; "
             "mkdir -p /logs/agent /tmp/mochi-bench-cfg /tmp/mochi-bench-data /tmp/mochi-bench-tmp; "
-            f"mochi --workspace . --new run --auto-spec --no-sandbox "
+            f"mochi --workspace . --new run --auto-spec --no-sandbox {web_flag}"
             f"--model {shlex.quote(clean_model)} "
             f"--max-turns {shlex.quote(max_turns)} "
             f"--metrics-out {shlex.quote(metrics_remote)} "

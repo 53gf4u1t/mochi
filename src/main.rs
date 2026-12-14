@@ -121,6 +121,7 @@ enum Commands {
         #[arg(long)] max_turns: Option<usize>,
         #[arg(long)] model: Option<String>,
         #[arg(long)] no_sandbox: bool,
+        #[arg(long)] no_web: bool,
         #[arg(long)] metrics_out: Option<PathBuf>,
     },
     /// Send 1 small connectivity ping each to configured Companion and Executor models
@@ -222,11 +223,12 @@ fn run_main() -> Result<()> {
         Commands::Uninstall { yes, all, delete_models, delete_data } => run_uninstall_cmd(yes, all, delete_models, delete_data),
         Commands::Probe { spec } => block_on_lean(async { run_probe_cmd(&attach(cfg)?, &settings, &spec).await }),
         Commands::Rag { action } => run_rag_cmd(&cfg, &settings, action),
-        Commands::Run { task, spec, parallel, auto_spec, max_turns, model, no_sandbox, metrics_out } => block_on_lean(async {
+        Commands::Run { task, spec, parallel, auto_spec, max_turns, model, no_sandbox, no_web, metrics_out } => block_on_lean(async {
             let mut c = attach(cfg)?;
             if let Some(t) = max_turns { c.max_executor_turns = t; c.max_specifier_turns = t; }
             if let Some(m) = model { c.companion_model = m.clone(); c.specifier_model = m.clone(); c.executor_model = m; }
             if no_sandbox { c.sandbox_enabled = false; }
+            if no_web { c.web_research_enabled = false; }
             run_headless_cmd(&c, &settings, &task, &spec, parallel, auto_spec, metrics_out.as_deref()).await
         }),
         Commands::Smoke => block_on_lean(run_smoke_cmd(&cfg, &settings)),

@@ -535,7 +535,7 @@ pub struct MochiConfig {
     pub workspace_dir: PathBuf, pub cache_dir: PathBuf, pub state_dir: PathBuf,
     pub project_id: Option<String>, pub project_name: String, pub project_data_dir: PathBuf,
     pub conversation_id: Option<String>, pub conversation_title: String, pub conversation_dir: PathBuf,
-    pub executor_transcript_override: Option<PathBuf>, pub extra_allowed_paths: Vec<PathBuf>, pub sandbox_enabled: bool,
+    pub executor_transcript_override: Option<PathBuf>, pub extra_allowed_paths: Vec<PathBuf>, pub sandbox_enabled: bool, pub web_research_enabled: bool,
     pub rag_db_path: PathBuf, pub rag_index_path: PathBuf, pub training_jsonl_path: PathBuf,
     pub companion_model: String, pub specifier_model: String, pub executor_model: String, pub decider_model: String, pub decider_kind: DeciderKind,
     pub research_model: String, pub web_search_port: u16, pub web_search_url: Option<String>, pub clone_model: String, pub clone_adapter: Option<String>,
@@ -550,10 +550,11 @@ impl MochiConfig {
         let root = workspace.as_ref().to_path_buf();
         let state_dir = root.join(".mochi");
         let project_name = canonicalize_abs(&root).file_name().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).unwrap_or("project").to_string();
+        let web_research_enabled = !matches!(std::env::var("MOCHI_NO_WEB").ok().as_deref(), Some("1" | "true" | "TRUE" | "yes"));
         Self {
             cache_dir: root.join(".spec_cache"), project_id: None, project_name, project_data_dir: state_dir.clone(),
             conversation_id: None, conversation_title: "default".into(), conversation_dir: state_dir.clone(),
-            executor_transcript_override: None, extra_allowed_paths: Vec::new(), sandbox_enabled: true,
+            executor_transcript_override: None, extra_allowed_paths: Vec::new(), sandbox_enabled: true, web_research_enabled,
             rag_db_path: state_dir.join("rag.db"), rag_index_path: state_dir.join("rag.usearch"), training_jsonl_path: state_dir.join("clone_training.jsonl"),
             state_dir, persona_path: UserSettings::persona_file_path(), workspace_dir: root,
             companion_model: d_orch(), specifier_model: d_spec(), executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision,

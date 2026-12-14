@@ -88,7 +88,11 @@ impl<'a> ExecutorLoop<'a> {
         drv.resolve_dynamic_context(self.config, self.llm, &self.config.executor_model, self.custom_compaction, &mut meter).await;
         self.context_limit = drv.context_limit;
         let (ext, sid) = (AgentExtensions::load_for_config(self.config, AgentRole::Executor), self.config.session_id("executor", exec_tpath.file_stem().and_then(|s| s.to_str()).unwrap_or("default")));
-        let (instructions, tools) = ext.augment(transcript.instructions().to_string(), executor_tools()).await;
+        let mut base_exec_tools = executor_tools();
+        if !self.config.web_research_enabled {
+            base_exec_tools.retain(|t| !is_web_research_tool(&t.name));
+        }
+        let (instructions, tools) = ext.augment(transcript.instructions().to_string(), base_exec_tools).await;
         meter.context_tokens = transcript.estimated_tokens();
         let kickoff = if initial_prompt.trim().is_empty() { format!("Workspace: {}\nImplement deliverable + stdio Adapter(s) to pass all read-only Probes.{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format()) } else { format!("{initial_prompt}\nWorkspace: {}{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format()) };
         transcript.push(ResponseItem::user(kickoff))?;
