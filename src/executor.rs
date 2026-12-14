@@ -308,12 +308,17 @@ impl<'a> ExecutorLoop<'a> {
             }
             meter.context_tokens = transcript.estimated_tokens();
             on_event(ExecutorEvent::TurnStarted { turn, meter: meter.format() });
+            let choice = if self.web.as_ref().is_some_and(|w| w.active_count() > 0) {
+                ToolChoice::Auto
+            } else {
+                ToolChoice::Required
+            };
             let reply = self
                 .llm
                 .respond(
                     ResponseRequest::new(&self.config.executor_model, transcript.input_items())
                         .with_instructions(&instructions)
-                        .with_tools(&tools, ToolChoice::Required)
+                        .with_tools(&tools, choice)
                         .with_session_id(&sid),
                 )
                 .await?;

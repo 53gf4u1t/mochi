@@ -111,10 +111,30 @@ fn save_sync_manifest(ext_dir: &Path, m: &SyncManifest) -> Result<()> {
     atomic_write(sync_manifest_path(ext_dir), serde_json::to_string_pretty(m)?)
 }
 
+fn lock_extensions_repo(data_dir: &Path) -> Result<fs::File> {
+    fs::create_dir_all(data_dir)?;
+    let lock_path = data_dir.join(".extensions.lock");
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open {}", lock_path.display()))?;
+    f.lock()
+        .with_context(|| format!("lock {}", lock_path.display()))?;
+    Ok(f)
+}
+
 /// Ensures `<data_dir>/extensions/` exists as an initialized git repository with clean layout
 /// (`skills/`, `plugins/`, `mcp.json`, `.mochi-sync.json`), migrating any legacy `<data_dir>/skills`
 /// or `<data_dir>/plugins` once on first run without touching shared external agent folders.
 pub fn ensure_extensions_repo(data_dir: &Path, config_dir: Option<&Path>) -> Result<PathBuf> {
+    let _guard = lock_extensions_repo(data_dir)?;
+    ensure_extensions_repo_unlocked(data_dir, config_dir)
+}
+
+fn ensure_extensions_repo_unlocked(data_dir: &Path, config_dir: Option<&Path>) -> Result<PathBuf> {
     let ext_dir = extensions_root(data_dir);
     let skills_dir = ext_dir.join("skills");
     let plugins_dir = ext_dir.join("plugins");
@@ -172,9 +192,9 @@ pub fn ensure_extensions_repo(data_dir: &Path, config_dir: Option<&Path>) -> Res
         } else {
             "chore(ext): initialize Mochi extensions repository"
         };
-        let _ = git_commit_if_dirty(&ext_dir, msg);
+        let _ = git_commit_if_dirty_unlocked(&ext_dir, msg);
     } else if migrated {
-        let _ = git_commit_if_dirty(&ext_dir, "chore(ext): migrate legacy Mochi extensions");
+        let _ = git_commit_if_dirty_unlocked(&ext_dir, "chore(ext): migrate legacy Mochi extensions");
     }
     Ok(ext_dir)
 }
@@ -185,6 +205,12 @@ fn dir_is_empty(p: &Path) -> bool {
 
 /// Stages all changes in `ext_dir` and creates a conventional git commit when anything changed.
 pub fn git_commit_if_dirty(ext_dir: &Path, message: &str) -> Result<bool> {
+    let data_dir = ext_dir.parent().unwrap_or(ext_dir);
+    let _guard = lock_extensions_repo(data_dir)?;
+    git_commit_if_dirty_unlocked(ext_dir, message)
+}
+
+fn git_commit_if_dirty_unlocked(ext_dir: &Path, message: &str) -> Result<bool> {
     if !ext_dir.join(".git").exists() {
         return Ok(false);
     }
@@ -364,7 +390,8 @@ pub fn sync_shared_extensions(
     config_dir: Option<&Path>,
     settings: &ExtensionsSettings,
 ) -> Result<SyncReport> {
-    let ext_dir = ensure_extensions_repo(data_dir, config_dir)?;
+    let _guard = lock_extensions_repo(data_dir)?;
+    let ext_dir = ensure_extensions_repo_unlocked(data_dir, config_dir)?;
     let mut manifest = load_sync_manifest(data_dir);
     let mut report = SyncReport::default();
 
@@ -594,7 +621,7 @@ pub fn sync_shared_extensions(
     }
     save_sync_manifest(&ext_dir, &manifest)?;
     if report.has_changes() {
-        let _ = git_commit_if_dirty(&ext_dir, &format!("chore(sync): {}", report.summary()));
+        let _ = git_commit_if_dirty_unlocked(&ext_dir, &format!("chore(sync): {}", report.summary()));
     }
     Ok(report)
 }

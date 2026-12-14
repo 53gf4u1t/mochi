@@ -53,6 +53,7 @@ struct WorkerSlot {
     handle: Option<JoinHandle<()>>,
     history: Arc<Mutex<Vec<ResponseItem>>>,
     running: Arc<std::sync::atomic::AtomicBool>,
+    plan_norm: String,
 }
 
 /// Parent-owned async manager for spawning, messaging, killing, and auto-receiving cheap WebResearchAgent tasks.
@@ -71,12 +72,20 @@ impl WebResearchManager {
     pub fn active_count(&self) -> usize { self.slots.values().filter(|s| s.running.load(Ordering::Relaxed)).count() }
 
     pub fn spawn(&mut self, plan: &str, report_format: &str) -> Result<String> {
+        let plan_norm = plan.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        if let Some((existing_id, _)) = self
+            .slots
+            .iter()
+            .find(|(_, s)| s.running.load(Ordering::Relaxed) && s.plan_norm == plan_norm)
+        {
+            return Ok(format!("{existing_id} (already running — wait for automatic delivery)"));
+        }
         let id = format!("wr-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let prompt = format!("SEARCH PLAN:\n{plan}\n\nREQUIRED REPORT FORMAT & PURPOSE:\n{report_format}");
         let history = Arc::new(Mutex::new(vec![ResponseItem::user(prompt)]));
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let handle = self.launch_worker(id.clone(), Arc::clone(&history), Arc::clone(&running));
-        self.slots.insert(id.clone(), WorkerSlot { handle: Some(handle), history, running });
+        self.slots.insert(id.clone(), WorkerSlot { handle: Some(handle), history, running, plan_norm });
         self.touch_lru(&id);
         Ok(id)
     }

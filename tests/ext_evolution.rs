@@ -468,3 +468,22 @@ fn system_enhancer_model_role_persistence_and_legacy_fallback() -> Result<()> {
     assert!(!reloaded.extensions.auto_evolve);
     Ok(())
 }
+
+#[test]
+fn concurrent_extensions_repo_init_never_hits_git_index_lock_race() -> Result<()> {
+    let tmp = tempdir()?;
+    let data_dir = tmp.path().join("data");
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let dd = data_dir.clone();
+            std::thread::spawn(move || ensure_extensions_repo(&dd, None))
+        })
+        .collect();
+    for h in handles {
+        let p = h.join().expect("thread join")?;
+        assert!(p.join(".git").exists());
+    }
+    let hist = git_history(&data_dir, 10);
+    assert_eq!(hist.len(), 1, "concurrent init must produce exactly 1 clean initial commit, got: {hist:?}");
+    Ok(())
+}

@@ -295,12 +295,17 @@ impl SpecifierSession {
             turn: step,
             meter: self.meter.format(),
         });
+        let choice = if self.web.active_count() > 0 {
+            ToolChoice::Auto
+        } else {
+            ToolChoice::Required
+        };
         let reply = self
             .llm
             .respond(
                 ResponseRequest::new(&self.config.specifier_model, self.transcript.input_items())
                     .with_instructions(instructions)
-                    .with_tools(tools, ToolChoice::Required)
+                    .with_tools(tools, choice)
                     .with_session_id(sid),
             )
             .await?;
@@ -388,7 +393,9 @@ impl SpecifierSession {
                 }
                 continue;
             }
-            let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name));
+            let only_async_calls = calls
+                .iter()
+                .all(|(_, name, _)| is_web_research_tool(name) || name == "mark_prunable" || name == "search_extensions");
             for (call_id, name, args) in &calls {
                 if let Some(out) = handle_web_research_call(&mut self.web, name, args)
                     .or(self.ext.try_handle_call(name, args).await)
