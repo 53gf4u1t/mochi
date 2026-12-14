@@ -345,7 +345,14 @@ fn run_main() -> Result<()> {
         Commands::Run { task, spec, parallel, auto_spec, max_turns, model, no_sandbox, no_web, metrics_out } => block_on_lean(async {
             let mut c = attach(cfg)?;
             if let Some(t) = max_turns { c.max_executor_turns = t; c.max_specifier_turns = t; }
-            if let Some(m) = model { c.companion_model = m.clone(); c.specifier_model = m.clone(); c.executor_model = m.clone(); c.enhancer_model = m; }
+            if let Some(m) = model {
+                c.companion_model = m.clone();
+                c.specifier_model = m.clone();
+                c.executor_model = m.clone();
+                c.decider_model = m.clone();
+                c.research_model = m.clone();
+                c.enhancer_model = m;
+            }
             if no_sandbox { c.sandbox_enabled = false; }
             if no_web { c.web_research_enabled = false; }
             run_headless_cmd(&c, &settings, &task, &spec, parallel, auto_spec, metrics_out.as_deref()).await

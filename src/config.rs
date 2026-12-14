@@ -370,9 +370,11 @@ impl UserSettings {
     }
     pub fn provider_label(&self) -> &'static str { Self::provider_label_for(&self.provider) }
     pub fn freellmapi_base_url(&self) -> String {
+        let env_url = std::env::var("FREELLMAPI_URL").ok();
         let raw = self.freellmapi_url.as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| env_url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
             .unwrap_or(DEFAULT_FREELLMAPI_URL)
             .trim_end_matches('/');
         raw.strip_suffix("/v1").unwrap_or(raw).to_string()

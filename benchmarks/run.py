@@ -297,8 +297,8 @@ def build_harbor_cmd(
     dataset: str, model: str, sandbox: str, k: int, concurrency: int,
     limit: int | None, jobs_dir: Path, job_name: str, task: str | None, exclude: set[str],
 ) -> list[str]:
-    if model.startswith(("openrouter/", "opencode/", "openrouter:", "opencode:")):
-        harbor_model = model
+    if model.startswith(("openrouter/", "opencode/", "freellmapi/", "openrouter:", "opencode:", "freellmapi:")):
+        harbor_model = model.replace(":", "/", 1) if model.startswith(("openrouter:", "opencode:", "freellmapi:")) else model
     else:
         harbor_model = f"openrouter/{model}"
     cmd = [
@@ -343,6 +343,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--job-name", default=None, help="Explicit Harbor job name (defaults to code-hash-keyed name for safe resume)")
     p.add_argument("--no-resume", action="store_true", help="Do not skip tasks already completed in this code-hash job dir")
     p.add_argument("--no-prebuilt", action="store_true", help="Skip local Docker binary build (build from git inside Harbor sandbox)")
+    p.add_argument("--no-web", action="store_true", help="Disable web research inside Mochi (only for officially offline benchmarks)")
+    p.add_argument("--skills-mode", choices=["default", "with", "without"], default="default", help="For SkillsBench paired eval: `with` mirrors task skills into Mochi, `without` keeps isolated baseline")
     p.add_argument("--report", action="store_true", help="Only regenerate summary report for the matching job dir")
     p.add_argument("--dry-run", action="store_true", help="Print resolved Harbor command without executing")
     return p.parse_args()
@@ -386,6 +388,10 @@ def main() -> int:
     env = dict(os.environ)
     env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
     env["MOCHI_MAX_TURNS"] = str(args.max_turns)
+    if args.no_web:
+        env["MOCHI_BENCH_NO_WEB"] = "1"
+    if args.skills_mode != "default":
+        env["MOCHI_BENCH_SKILLS_MODE"] = args.skills_mode
     if not args.no_prebuilt and args.sandbox == "docker":
         if not env.get("MOCHI_BIN_PATH"):
             env["MOCHI_BIN_PATH"] = str(ensure_linux_binary(compute_binary_hash()))

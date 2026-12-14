@@ -44,7 +44,11 @@ def _load_mochi_config_keys() -> dict[str, str]:
                 auth = json.loads(auth_path.read_text(encoding="utf-8"))
                 provs = auth.get("providers") if isinstance(auth, dict) else {}
                 if isinstance(provs, dict):
-                    for pname, env_key in (("openrouter", "OPENROUTER_API_KEY"), ("opencode", "OPENCODE_API_KEY")):
+                    for pname, env_key in (
+                        ("openrouter", "OPENROUTER_API_KEY"),
+                        ("opencode", "OPENCODE_API_KEY"),
+                        ("freellmapi", "FREELLMAPI_API_KEY"),
+                    ):
                         entry = provs.get(pname)
                         if isinstance(entry, dict) and entry.get("key") and env_key not in out:
                             out[env_key] = str(entry["key"])
@@ -58,6 +62,7 @@ def _load_mochi_config_keys() -> dict[str, str]:
                     for field, env_key in (
                         ("openrouter_api_key", "OPENROUTER_API_KEY"),
                         ("opencode_api_key", "OPENCODE_API_KEY"),
+                        ("freellmapi_url", "FREELLMAPI_URL"),
                         ("exa_api_key", "EXA_API_KEY"),
                         ("tinyfish_api_key", "TINYFISH_API_KEY"),
                     ):
@@ -141,6 +146,8 @@ class MochiHarborAdapter(BaseInstalledAgent):
             clean_model = f"opencode:{raw_model.removeprefix('opencode/')}"
         elif raw_model.startswith("openrouter/"):
             clean_model = f"openrouter:{raw_model.removeprefix('openrouter/')}"
+        elif raw_model.startswith("freellmapi/"):
+            clean_model = f"freellmapi:{raw_model.removeprefix('freellmapi/')}"
         else:
             clean_model = raw_model
         max_turns = os.environ.get("MOCHI_MAX_TURNS", "512")
@@ -154,19 +161,40 @@ class MochiHarborAdapter(BaseInstalledAgent):
             "MOCHI_DATA_DIR": "/var/lib/mochi-bench/data",
             "TMPDIR": "/tmp/mochi-bench-tmp",
         }
-        for key in ("OPENROUTER_API_KEY", "OPENCODE_API_KEY", "EXA_API_KEY", "TINYFISH_API_KEY"):
+        for key in (
+            "OPENROUTER_API_KEY",
+            "OPENCODE_API_KEY",
+            "FREELLMAPI_API_KEY",
+            "FREELLMAPI_URL",
+            "EXA_API_KEY",
+            "TINYFISH_API_KEY",
+        ):
             val = os.environ.get(key) or saved_keys.get(key)
             if val:
                 env[key] = val
+        # Inside Docker containers, rewrite host loopback URLs (`127.0.0.1` / `localhost`) to `host.docker.internal`.
+        if clean_model.startswith("freellmapi:") or "FREELLMAPI_API_KEY" in env:
+            fl_url = env.get("FREELLMAPI_URL", "http://127.0.0.1:31415")
+            fl_url = fl_url.replace("://127.0.0.1", "://host.docker.internal").replace("://localhost", "://host.docker.internal")
+            env["FREELLMAPI_URL"] = fl_url
 
         # Only pass `--no-web` when explicitly opted in for an official offline benchmark.
         no_web_flag = "--no-web " if os.environ.get("MOCHI_BENCH_NO_WEB", "").strip().lower() in ("1", "true", "yes") else ""
+        # Optional SkillsBench paired-eval setup (`with` mirrors task skills into Mochi's repo).
+        skills_mode = os.environ.get("MOCHI_BENCH_SKILLS_MODE", "default").strip().lower()
+        skills_setup = (
+            "mochi ext sources enable project-skills >/dev/null 2>&1 || true; "
+            "if [ -d /skills ]; then mochi ext sources add-dir /skills >/dev/null 2>&1 || true; fi; "
+            if skills_mode == "with"
+            else ""
+        )
 
         cmd = (
             "set -euo pipefail; "
             "export PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\"; "
             "rm -rf /var/lib/mochi-bench /tmp/mochi-bench-tmp; "
             "mkdir -p /logs/agent /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /tmp/mochi-bench-tmp; "
+            f"{skills_setup}"
             f"mochi --workspace . --new run --auto-spec --no-sandbox {no_web_flag}"
             f"--model {shlex.quote(clean_model)} "
             f"--max-turns {shlex.quote(max_turns)} "
@@ -190,7 +218,9 @@ class MochiHarborAdapter(BaseInstalledAgent):
             "  cp -a \"$CONV_DIR/probes\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/adapters\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/subconversations\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
-            "fi"
+            "  cp -a \"$CONV_DIR/scratchpad/extensions\" /logs/agent/mochi_artifacts/ephemeral_extensions 2>/dev/null || true; "
+            "fi; "
+            "cp -a /var/lib/mochi-bench/data/extensions /logs/agent/mochi_artifacts/mochi_extensions 2>/dev/null || true"
         )
         try:
             await self.exec_as_agent(environment, command=archive_cmd)
