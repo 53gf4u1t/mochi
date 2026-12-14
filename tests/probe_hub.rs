@@ -313,16 +313,11 @@ async fn phase2_specifier_receives_step_budget_warning_and_publishes_past_old_16
         "step 27 output must include both meter warning and explicit user-role urgent notice: {step28_input}"
     );
 
-    // Adversarial check: duplicate in-flight web_research_spawn plan is rejected cleanly
+    // Verify reactive wakeup on async web_research_spawn completion
     let slow_mock = Arc::new(MockLlmClient::new([ResponseItem::assistant("done")]));
     let tk = WebToolkit::new(tmp.path().join("data"), 19992, None);
     let mut mgr = WebResearchManager::new(slow_mock, "test-model".into(), tk, None);
-    let first = mgr.spawn("GSEA output format   docs", "bullets")?;
-    let dup = mgr.spawn("gsea output format docs", "bullets");
-    assert!(
-        dup.as_ref().is_err_and(|e| e.to_string().contains(&first) && e.to_string().contains("already running")),
-        "duplicate in-flight research plan must be rejected, got {dup:?}"
-    );
+    let first = mgr.spawn("GSEA output format docs", "bullets")?;
     let woken = mochi::web_research::sleep_until_next_result(&mut mgr).await;
     assert!(woken.is_some_and(|n| n.research_id == first && n.ok && n.report.contains("done")));
     mgr.kill_all();
@@ -546,9 +541,10 @@ async fn phase1_toolset_omits_bash_and_web_research_enabled_gates_web_tools() ->
 }
 
 #[tokio::test]
-async fn same_turn_publish_probe_runs_after_bash_and_web_send_rejects_duplicates() -> Result<()> {
+async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_specifier() -> Result<()> {
+    use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
     use mochi::llm::MockReply;
-    use mochi::web_research::{WebResearchManager, WebToolkit};
+    use mochi::specifier::Specifier;
 
     // 1. Same-turn `[publish_probe, bash]` ordering: bash writes file first so publish_probe succeeds!
     let tmp = tempdir()?;
@@ -565,7 +561,7 @@ async fn same_turn_publish_probe_runs_after_bash_and_web_send_rejects_duplicates
     ])]));
     let hub = ProbeHub::new();
     let waiters = hub.apply_plan(
-        cfg,
+        cfg.clone(),
         llm as Arc<dyn LlmClient>,
         vec![ProbePlanItem {
             probe_name: "calc".into(),
@@ -579,19 +575,37 @@ async fn same_turn_publish_probe_runs_after_bash_and_web_send_rejects_duplicates
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].1.name, "calc");
 
-    // 2. WebResearchManager::send rejects duplicate follow-up messages while allowing distinct follow-ups.
-    let wr_llm = Arc::new(MockLlmClient::new([
-        ResponseItem::assistant("Initial report"),
-        ResponseItem::assistant("Follow-up report"),
+    // 2. Standalone / post-hardening Appeal routes straight to Per-Probe Specifier (`specifier_calc.jsonl`)
+    //    WITHOUT waking Phase-1 Orchestrator or restarting Exploiter!
+    let fix_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
+    let appeal_llm = Arc::new(MockLlmClient::new([
+        ResponseItem::function_call("ap_bash", "bash", json!({"command": fix_cmd, "timeout_sec": 15}).to_string()),
+        ResponseItem::function_call("ap_done", "adjudicate_appeal", json!({
+            "resolution": "probe_fixed",
+            "explanation": "Clarified output JSON key and exact check",
+            "question": null,
+            "contradiction": null,
+            "guidance": null
+        }).to_string()),
     ]));
-    let tk = WebToolkit::new(tmp.path().join("webdata"), 18999, None);
-    let mut mgr = WebResearchManager::new(wr_llm as Arc<dyn LlmClient>, "test-model".into(), tk, None);
-    let rid = mgr.spawn("lookup rust std", "bullets")?;
-    let _ = mgr.wait_for_next().await;
-    assert!(mgr.send(&rid, "Check   error   codes").is_ok());
-    let _ = mgr.wait_for_next().await;
-    let dup = mgr.send(&rid, "check error codes").expect_err("duplicate normalized message must be rejected");
-    assert!(dup.to_string().contains("duplicate follow-up"));
+    let spec = Specifier::new(cfg.clone(), Arc::clone(&appeal_llm) as Arc<dyn LlmClient>)?;
+    let res = spec
+        .adjudicate(&Appeal {
+            probe_name: "calc".into(),
+            request_id: "r1".into(),
+            is_executor_fault: false,
+            flaw_description: "Output schema was ambiguous".into(),
+            tried_and_failed: vec!["returned value field".into()],
+            logical_proof: "spec_code omitted exact JSON key name".into(),
+        })
+        .await?;
+    assert!(matches!(res, AppealResolution::ProbeFixed { updated_probe: Some(p), .. } if p.name == "calc"));
+    let spec_log = fs::read_to_string(cfg.conversation_dir.join("subconversations/specifier_calc.jsonl"))?;
+    assert!(spec_log.contains("Clarified output JSON key"));
+    assert!(
+        !cfg.conversation_dir.join("subconversations/exploiter_calc.jsonl").exists(),
+        "post-hardening appeal must run Per-Probe Specifier ONLY without starting Exploiter"
+    );
     Ok(())
 }
 

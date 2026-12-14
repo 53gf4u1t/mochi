@@ -86,24 +86,6 @@ impl AppState {
                 self.help_open = !self.help_open;
                 return None;
             }
-            if ctrl && code == KeyCode::Char('b') && self.view == ActiveView::Chat {
-                self.left_rail_open = !self.left_rail_open;
-                self.settings.chat_left_rail = self.left_rail_open;
-                let _ = self.settings.save_to(&self.config_path);
-                if !self.left_rail_open && self.chat_focus == ChatFocus::WorkspaceTree {
-                    self.chat_focus = ChatFocus::Composer;
-                }
-                return None;
-            }
-            if ctrl && code == KeyCode::Char('l') && self.view == ActiveView::Chat {
-                self.right_rail_open = !self.right_rail_open;
-                self.settings.chat_right_rail = self.right_rail_open;
-                let _ = self.settings.save_to(&self.config_path);
-                if !self.right_rail_open && self.chat_focus == ChatFocus::ProgressRail {
-                    self.chat_focus = ChatFocus::Composer;
-                }
-                return None;
-            }
             if ctrl && code == KeyCode::Char('t') {
                 self.close_non_wizard_modals();
                 let next = match self.view {

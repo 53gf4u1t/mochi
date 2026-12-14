@@ -179,10 +179,10 @@ async fn classify_remote(s: &RouteSubject, allowed: &[AgentRole], settings: &Use
 
 fn role_prompt(r: AgentRole) -> &'static str {
     match r {
-        AgentRole::Companion => "Should the code-blind user-facing Companion (requirements, UX, design alignment) use this skill?",
-        AgentRole::FactAgent => "Should ProjectFactAgent (read-only workspace/probes analyst with scratchpad-only bash and web research) use this extension?",
-        AgentRole::Specifier => "Should the Specifier (writing verification Probes, inspecting code/specs/issues) use this extension?",
-        AgentRole::Executor => "Should the Executor (implementing code/deliverables, running builds/tools) use this extension?",
+        AgentRole::Companion => "Should the code-blind Companion (user alignment and requirements) use this skill?",
+        AgentRole::FactAgent => "Should ProjectFactAgent (read-only workspace analyst with scratchpad bash and web research) use this extension?",
+        AgentRole::Specifier => "Should Specifier (verification Probes and requirement specs) use this extension?",
+        AgentRole::Executor => "Should Executor (building deliverables and running tools) use this extension?",
     }
 }
 

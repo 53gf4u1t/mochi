@@ -15,7 +15,7 @@ pub fn companion_tools() -> Vec<ToolDefinition> {
                     "question": { "type": "string", "description": "One clear, jargon-free question phrased naturally for the user." },
                     "options": { "type": "array", "items": { "type": "string" }, "description": "Recommended options (custom user answer is always enabled)." },
                     "multi_select": { "type": "boolean", "description": "True for checkboxes, false for single-choice." },
-                    "note_prompt": { "type": "string", "description": "Short prompt asking WHY / the taste, trade-off reasoning, or design judgment behind their choice for <think> (never assume the user is the sole end-user)." }
+                    "note_prompt": { "type": "string", "description": "Short, natural follow-up prompt (distinct from `question`) inviting the user to share their reasoning or context so the User Clone can learn how they think." }
                 },
                 "required": ["question", "options", "multi_select", "note_prompt"],
                 "additionalProperties": false
@@ -51,7 +51,7 @@ pub fn companion_tools() -> Vec<ToolDefinition> {
 pub(crate) fn bash_tool() -> ToolDefinition {
     ToolDefinition::function(
         "bash",
-        "Execute a sandboxed bash command inside the workspace with a self-chosen timeout in seconds. You may invoke multiple `bash` calls in one turn to run independent commands in parallel (up to 4 concurrent).",
+        "Run a sandboxed bash command in the workspace with a self-chosen timeout in seconds. Batch independent commands in one turn to run them concurrently.",
         json!({
             "type": "object",
             "properties": {
@@ -82,7 +82,7 @@ fn done_tool(description: &str) -> ToolDefinition {
 pub(crate) fn mark_prunable_tool() -> ToolDefinition {
     ToolDefinition::function(
         "mark_prunable",
-        "Mark past tool call_ids whose verbose outputs are no longer needed so Mochi automatically prunes them at the optimal KV-cache break-even point. May be called alongside `bash`.",
+        "Mark past tool call_ids whose verbose outputs are no longer needed so Mochi drops them at the KV-cache break-even point.",
         json!({
             "type": "object",
             "properties": {

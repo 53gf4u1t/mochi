@@ -163,7 +163,9 @@ pub async fn stateful_ask_streaming(
     } else {
         None
     };
-    state.pending_question = question.clone();
+    if let Some(q) = &question {
+        state.pending_question = Some(q.clone());
+    }
     state
         .pending_specifier_turns
         .extend(outcome.forwarded_requirements);

@@ -203,6 +203,39 @@ fn ensure_llama_server_for_gpu(models_dir: &Path, on_step: &mut dyn FnMut(&str))
     }
 }
 
+/// Best-effort non-interactive `git` runtime installation when `git` is missing from PATH.
+fn ensure_git_installed(on_step: &mut dyn FnMut(&str)) {
+    if find_in_path("git") {
+        return;
+    }
+    on_step("Installing git runtime requirement...");
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("brew", &["install", "git"]), ("xcode-select", &["--install"])]
+    } else if cfg!(target_os = "linux") {
+        &[
+            ("apt-get", &["install", "-y", "-qq", "git"]),
+            ("dnf", &["install", "-y", "-q", "git"]),
+            ("pacman", &["-S", "--noconfirm", "--needed", "git"]),
+            ("apk", &["add", "--no-cache", "git"]),
+            ("zypper", &["--non-interactive", "install", "git"]),
+        ]
+    } else {
+        &[("winget", &["install", "--id", "Git.Git", "-e", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements"])]
+    };
+    for (bin, args) in candidates {
+        if find_in_path(bin) {
+            let mut cmd = Command::new(bin);
+            cmd.args(*args);
+            if run_command_streaming(&mut cmd, &format!("install git via {bin}"), on_step).is_ok()
+                && find_in_path("git")
+            {
+                return;
+            }
+        }
+    }
+    on_step("git is still missing — install git on your system PATH to enable worktrees and fast-path branches.");
+}
+
 pub fn bootstrap_resources(
     cfg_path: &Path,
     data_dir: &Path,
@@ -220,6 +253,7 @@ pub fn bootstrap_resources(
     }
     let r0 = check_readiness(cfg_path, data_dir, settings);
     if !skip_downloads {
+        if !r0.has_git { ensure_git_installed(on_step); }
         if r0.has_uv && !r0.clone_runtime_synced { on_step("Syncing local Clone Python environment via uv..."); sync_clone_venv(&cdir, on_step)?; }
         if !r0.embedding_model_installed {
             let mdir = models_dir(data_dir);

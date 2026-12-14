@@ -55,6 +55,7 @@ pub fn resolve_session_for_run(
     new_conv: bool,
     resume: Option<&str>,
 ) -> Result<(ProjectMeta, ConversationMeta)> {
+    let _ = crate::worktree::ensure_workspace_git_repo(workspace);
     let proj = store.ensure_project(workspace)?;
     let conv = if new_conv {
         store.create_conversation(&proj.id, None)?

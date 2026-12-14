@@ -1073,8 +1073,6 @@ pub fn mount_mochi_ui(
                     || key.matches("ctrl+p")
                     || key.matches("ctrl+s")
                     || key.matches("ctrl+t")
-                    || key.matches("ctrl+b")
-                    || key.matches("ctrl+l")
                     || (key.modifiers.contains(Modifiers::CTRL)
                         && matches!(key.code, KeyCode::Char('/' | '_')))
                     || key.code == KeyCode::F(1)

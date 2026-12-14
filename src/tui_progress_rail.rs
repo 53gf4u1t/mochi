@@ -67,6 +67,7 @@ impl ProgressRail {
         )
         .fg(t.overlay1)
         .wrap(WrapMode::Word)
+        .grow(1.0)
         .visible(false);
         let footer = Text::new(app, "enter inspect in Probes ↗")
             .fg(t.overlay1)
@@ -146,49 +147,48 @@ impl ProgressRail {
             t.mantle,
         ));
 
-        let stage_col = match phase {
-            PipelinePhase::Idle if total > 0 && passed == total => t.green,
-            PipelinePhase::Idle => t.surface0,
-            PipelinePhase::WaitingPermission { .. } => t.red,
-            PipelinePhase::WaitingEscalation { .. } => t.peach,
-            PipelinePhase::HardeningProbes { .. } => t.peach,
-            PipelinePhase::PlanningProbes => t.lavender,
-            _ => t.teal,
-        };
-        let stage_fg = if matches!(phase, PipelinePhase::Idle) && !(total > 0 && passed == total) {
-            t.subtext1
-        } else {
-            t.crust
-        };
-        let stage_lbl = if matches!(phase, PipelinePhase::Idle) && total > 0 && passed == total {
-            "Verified".into()
-        } else {
-            phase.short_label()
-        };
-        let mut st_sp = t.pill_spans(stage_lbl, stage_fg, stage_col, t.mantle);
-        if phase.is_active() {
-            let spin = SPINNER[spinner_tick % SPINNER.len()];
-            st_sp.push(format!("  {spin}").fg(t.teal).bold());
-            if let Some(secs) = elapsed_secs {
-                let dur = if secs >= 60 {
-                    format!(" {}m {:02}s", secs / 60, secs % 60)
-                } else {
-                    format!(" {secs}s")
-                };
-                st_sp.push(dur.fg(t.overlay1));
+        let show_stage = phase.is_active() || (total > 0 && passed == total);
+        self.stage_line.visible(show_stage);
+        if show_stage {
+            let stage_col = match phase {
+                PipelinePhase::Idle => t.green,
+                PipelinePhase::WaitingPermission { .. } => t.red,
+                PipelinePhase::WaitingEscalation { .. } => t.peach,
+                PipelinePhase::HardeningProbes { .. } => t.peach,
+                PipelinePhase::PlanningProbes => t.lavender,
+                _ => t.teal,
+            };
+            let stage_lbl = if matches!(phase, PipelinePhase::Idle) {
+                "Verified".into()
+            } else {
+                phase.short_label()
+            };
+            let mut st_sp = t.pill_spans(stage_lbl, t.crust, stage_col, t.mantle);
+            if phase.is_active() {
+                let spin = SPINNER[spinner_tick % SPINNER.len()];
+                st_sp.push(format!("  {spin}").fg(t.teal).bold());
+                if let Some(secs) = elapsed_secs {
+                    let dur = if secs >= 60 {
+                        format!(" {}m {:02}s", secs / 60, secs % 60)
+                    } else {
+                        format!(" {secs}s")
+                    };
+                    st_sp.push(dur.fg(t.overlay1));
+                }
             }
+            self.stage_line.set_text(st_sp);
         }
-        self.stage_line.set_text(st_sp);
 
-        // Smooth horizontal progress bar
-        let bar_w = 18usize;
-        let filled = (passed * bar_w).checked_div(total).unwrap_or(0);
+        // Full-width horizontal progress bar spanning the entire inner rail width (34 - 1 border - 4 pad = 29).
         let pct = (passed * 100).checked_div(total).unwrap_or(0);
+        let pct_label = format!("  {pct}%");
+        let bar_w = 29usize.saturating_sub(pct_label.len()).max(8);
+        let filled = (passed * bar_w).checked_div(total).unwrap_or(0);
         let bar_col = if total > 0 && passed == total { t.green } else { t.teal };
         self.bar_line.set_text(vec![
             "━".repeat(filled).fg(bar_col),
             "░".repeat(bar_w.saturating_sub(filled)).fg(t.surface1),
-            format!("  {pct}%").fg(t.subtext0),
+            pct_label.fg(t.subtext0),
         ]);
 
         self.footer.fg(t.overlay1);

@@ -345,7 +345,7 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     let exec_prompt = executor_system_prompt("concise", "[]", "/tmp/e.jsonl", "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ad", 3);
     assert!(exec_prompt.contains("Conversation scratchpad (`/tmp/cs`)"));
     assert!(exec_prompt.contains("Project scratchpad (`/tmp/ps`)"));
-    assert!(exec_prompt.contains("invisible to the user unless they explicitly ask"));
+    assert!(exec_prompt.contains("invisible to the user unless they ask"));
 
     let policy = SandboxPolicy::from_config(&cfg).with_workspace_readonly(true);
     assert!(policy.workspace_readonly);
@@ -526,5 +526,34 @@ fn executor_sandbox_network_policy_upgrades_to_ip_on_approval_while_readonly_sta
     ro_pol.set_allow_network(true);
     let ro_p = build_procage_policy_with_net(&ro_pol, &[], true)?;
     assert!(matches!(ro_p.net, Network::None), "read-only policy must always keep Network::None, got {:?}", ro_p.net);
+    Ok(())
+}
+
+#[test]
+fn ensure_workspace_git_repo_initializes_fresh_dir_and_leaves_existing_repo_untouched() -> Result<()> {
+    use mochi::worktree::{ensure_workspace_git_repo, is_git_workspace};
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("my_project");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("notes.txt"), "hello\n")?;
+    assert!(!is_git_workspace(&ws));
+
+    // Fresh non-git workspace -> auto-inits git + initial HEAD commit!
+    assert!(ensure_workspace_git_repo(&ws)?);
+    assert!(is_git_workspace(&ws));
+
+    // Existing git workspace with dirty dev edits -> no-op, never commits user's WIP!
+    fs::write(ws.join("wip.txt"), "uncommitted dev work\n")?;
+    assert!(!ensure_workspace_git_repo(&ws)?);
+    let st = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&ws)
+        .args(["status", "--porcelain"])
+        .output()?;
+    assert!(
+        String::from_utf8_lossy(&st.stdout).contains("wip.txt"),
+        "existing git repo's uncommitted WIP must remain untouched"
+    );
     Ok(())
 }

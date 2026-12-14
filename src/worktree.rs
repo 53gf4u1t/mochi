@@ -75,6 +75,74 @@ pub fn is_git_workspace(workspace: &Path) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// Ensures `workspace` is inside a git repository with a valid `HEAD` commit so parallel worktree
+/// Executors, Fast-Path branches, and Exploiter CoW sandboxes work out of the box.
+/// - If already inside a git repo with a valid `HEAD`: does nothing (`Ok(false)`).
+/// - If not a git repo: runs `git init -q` in `workspace` and creates an initial commit (using
+///   `--allow-empty` when empty) without requiring global git user config.
+/// - If a git repo exists with unborn `HEAD` (0 commits): creates the initial commit (`Ok(true)`).
+pub fn ensure_workspace_git_repo(workspace: &Path) -> Result<bool> {
+    if !workspace.is_dir() {
+        return Ok(false);
+    }
+    if is_git_workspace(workspace) {
+        return Ok(false);
+    }
+    let inside = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !inside {
+        run_git(workspace, &["init", "-q"])?;
+    }
+    let _ = run_git(
+        workspace,
+        &["add", "-A", "--", ".", ":(exclude).mochi", ":(exclude).spec_cache"],
+    );
+    let has_staged = !Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["diff", "--cached", "--quiet"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if has_staged {
+        run_git(
+            workspace,
+            &[
+                "-c",
+                "user.name=Mochi",
+                "-c",
+                "user.email=mochi@local",
+                "commit",
+                "-q",
+                "-m",
+                "mochi: initial workspace snapshot",
+            ],
+        )?;
+    } else {
+        run_git(
+            workspace,
+            &[
+                "-c",
+                "user.name=Mochi",
+                "-c",
+                "user.email=mochi@local",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "mochi: initial workspace snapshot",
+            ],
+        )?;
+    }
+    Ok(true)
+}
+
 pub(crate) fn run_git(repo: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
@@ -123,6 +191,7 @@ pub async fn run_probes_in_parallel_worktrees_with_hub(
 ) -> Result<Vec<ProbeWorktreeResult>> {
     let ws_clone = base_config.workspace_dir.clone();
     let (repo_root, rel_subdir, is_git) = tokio::task::spawn_blocking(move || {
+        let _ = ensure_workspace_git_repo(&ws_clone);
         let (r, rel) = resolve_repo_root(&ws_clone);
         let ok = is_git_workspace(&r);
         (r, rel, ok)

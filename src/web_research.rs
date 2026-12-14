@@ -1,13 +1,13 @@
 use crate::{
     exa::ALL_SEARCH_CATEGORIES, llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice},
-    openai_types::ToolDefinition, prompts::{REACTIVE_PARALLEL_TOOL_RULE, extract_json_value},
+    openai_types::ToolDefinition, prompts::{extract_json_value, reactive_tool_execution_rule, ste100_style_rule},
     tinyfish::TinyFetchFormat,
     web_fetch::{FetchOptions, WebFetcher},
     web_search::{RustXngClient, SearchOptions},
 };
 use anyhow::{Result, anyhow};
 use serde_json::json;
-use std::{collections::{HashMap, HashSet, VecDeque}, fs::{self, OpenOptions}, io::Write, path::PathBuf, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
+use std::{collections::{HashMap, VecDeque}, fs::{self, OpenOptions}, io::Write, path::PathBuf, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
 use tokio::{sync::{Mutex, Semaphore, mpsc}, task::JoinHandle};
 
 const MAX_CONCURRENT_WORKERS: usize = 6;
@@ -53,12 +53,6 @@ struct WorkerSlot {
     handle: Option<JoinHandle<()>>,
     history: Arc<Mutex<Vec<ResponseItem>>>,
     running: Arc<std::sync::atomic::AtomicBool>,
-    plan_key: String,
-    sent_keys: HashSet<String>,
-}
-
-fn normalize_plan_key(plan: &str) -> String {
-    plan.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
 }
 
 /// Parent-owned async manager for spawning, messaging, killing, and auto-receiving cheap WebResearchAgent tasks.
@@ -77,23 +71,12 @@ impl WebResearchManager {
     pub fn active_count(&self) -> usize { self.slots.values().filter(|s| s.running.load(Ordering::Relaxed)).count() }
 
     pub fn spawn(&mut self, plan: &str, report_format: &str) -> Result<String> {
-        let plan_key = normalize_plan_key(plan);
-        if !plan_key.is_empty()
-            && let Some((existing_id, _)) = self
-                .slots
-                .iter()
-                .find(|(_, s)| s.running.load(Ordering::Relaxed) && s.plan_key == plan_key)
-        {
-            return Err(anyhow!(
-                "web research '{existing_id}' is already running for this plan — do not re-spawn; continue other work or wait for its report"
-            ));
-        }
         let id = format!("wr-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let prompt = format!("SEARCH PLAN:\n{plan}\n\nREQUIRED REPORT FORMAT & PURPOSE:\n{report_format}");
         let history = Arc::new(Mutex::new(vec![ResponseItem::user(prompt)]));
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let handle = self.launch_worker(id.clone(), Arc::clone(&history), Arc::clone(&running));
-        self.slots.insert(id.clone(), WorkerSlot { handle: Some(handle), history, running, plan_key, sent_keys: HashSet::new() });
+        self.slots.insert(id.clone(), WorkerSlot { handle: Some(handle), history, running });
         self.touch_lru(&id);
         Ok(id)
     }
@@ -101,13 +84,7 @@ impl WebResearchManager {
     pub fn send(&mut self, research_id: &str, message: &str) -> Result<String> {
         let slot = self.slots.get_mut(research_id).ok_or_else(|| anyhow!("unknown research_id '{research_id}'"))?;
         if slot.running.load(Ordering::Relaxed) {
-            return Err(anyhow!("research '{research_id}' is still running; wait for its report or kill it first"));
-        }
-        let msg_key = normalize_plan_key(message);
-        if !msg_key.is_empty() && !slot.sent_keys.insert(msg_key) {
-            return Err(anyhow!(
-                "duplicate follow-up already sent to '{research_id}' — use the report already delivered or ask a genuinely different follow-up question"
-            ));
+            return Err(anyhow!("research '{research_id}' is still running; its report will arrive automatically when done, or call `web_research_kill` to stop it"));
         }
         let ctx = WorkerCtx {
             rid: research_id.to_string(), session_id: format!("{}-{research_id}", self.session_prefix), llm: Arc::clone(&self.llm), model: self.model.clone(),
@@ -200,13 +177,16 @@ async fn run_worker_task(ctx: WorkerCtx) {
 
 async fn execute_worker_loop(llm: &Arc<dyn LlmClient>, model: &str, session_id: &str, tk: &WebToolkit, history: &Arc<Mutex<Vec<ResponseItem>>>) -> Result<String> {
     let tools = worker_web_tools();
+    let exec_rule = reactive_tool_execution_rule(false, true);
+    let style = ste100_style_rule(80, None);
     let instructions = format!(
-        "You are a lightweight web extraction worker. Follow the SEARCH PLAN and output ONLY facts, quotes, numbers, and source URLs directly observed in fetched results matching REQUIRED REPORT FORMAT. Do NOT speculate or add training memory.\n\
-Search & Fetch decision rules:\n\
-1. Use `web_search` with optional `category`, `location` (e.g. `US`), `language` (e.g. `en`), `page` (`0..=10`), and `fresh=true` (ONLY for live/breaking/just-released info or after a stale miss).\n\
-2. Once snippets point to authoritative doc/page URLs, use `web_fetch` instead of running more searches. You can pass a single `url` OR batch up to 10 `urls` in one call. Default `format=\"markdown\"` + `render=false` tries fast local fetch first and auto-escalates JS SPAs / Cloudflare pages to cloud browser fetch; set `render=true` explicitly for known JS-heavy SPAs or `format=\"json\"`/`\"html\"` when structured DOM trees/tables are needed.\n\
-3. If a fact is absent from fetched sources, state 'Not found in fetched sources.'\n\
-{REACTIVE_PARALLEL_TOOL_RULE}"
+        "You are a fast web extraction worker. Follow SEARCH PLAN and return ONLY observed facts, quotes, numbers, and source URLs matching REQUIRED REPORT FORMAT. Do not add unverified memory.\n\
+         Rules:\n\
+         1. Use `web_search` (`category`, `location`, `language`, `page` `0..=10`, `fresh=true` only for breaking/live info or after a stale miss).\n\
+         2. Once results give authoritative URLs, call `web_fetch` (single `url` or up to 10 `urls` in one batch). Default `format=\"markdown\"` + `render=false` tries fast local fetch and auto-escalates JS SPAs / Cloudflare pages; set `render=true` for known JS SPAs or `format=\"json\"`/`\"html\"` for structured DOM tables.\n\
+         3. Deliver a complete, self-contained answer so the caller does not need follow-up clarifications. If a fact is absent, state 'Not found in fetched sources.'\n\
+         {exec_rule}\n\
+         {style}"
     );
     for _ in 0..MAX_WORKER_STEPS {
         let snap = history.lock().await.clone();
@@ -325,14 +305,14 @@ pub fn handle_web_research_call(mgr: &mut WebResearchManager, name: &str, args: 
 
 pub fn parent_web_research_tools() -> Vec<ToolDefinition> {
     vec![
-        ToolDefinition::function("web_research_spawn", "Spawn a cheap, fast background INTERNET web-research worker (non-reasoning extraction model) for live external web/docs lookups ONLY—never for reading local workspace files (use bash/local tools). Split broad research into small focused parallel calls; output arrives automatically.", json!({
-            "type": "object", "properties": { "plan": { "type": "string", "description": "Exact search/fetch plan (single query or branching steps). Explicitly state if live freshness (`fresh=true`: breaking news, live pricing, brand-new issues) or a specific source type (repos/packages, papers, companies, news) is required." }, "report_format": { "type": "string", "description": "Exact facts needed, purpose, and desired report format." } },
+        ToolDefinition::function("web_research_spawn", "Start an async background web-research worker for live external web or documentation lookups (never for local files). Split broad topics into focused parallel calls; Mochi wakes you automatically with each worker's full report.", json!({
+            "type": "object", "properties": { "plan": { "type": "string", "description": "Exact search/fetch plan. Note if live freshness (`fresh=true`) or a specific source category is needed." }, "report_format": { "type": "string", "description": "Exact facts needed and desired report format." } },
             "required": ["plan", "report_format"], "additionalProperties": false
         })),
-        ToolDefinition::function("web_research_send", "Send a NEW follow-up query to an existing web research thread (only when a specific question was NOT already answered; never resend the same request).", json!({
+        ToolDefinition::function("web_research_send", "Send a follow-up question to an already-completed web research thread when you need additional facts beyond its delivered report.", json!({
             "type": "object", "properties": { "research_id": { "type": "string" }, "message": { "type": "string" } }, "required": ["research_id", "message"], "additionalProperties": false
         })),
-        ToolDefinition::function("web_research_kill", "Cancel a running web research worker and immediately free its memory.", json!({
+        ToolDefinition::function("web_research_kill", "Cancel a running web research worker and free its memory.", json!({
             "type": "object", "properties": { "research_id": { "type": "string" } }, "required": ["research_id"], "additionalProperties": false
         })),
     ]

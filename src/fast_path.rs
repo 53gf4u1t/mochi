@@ -1,8 +1,8 @@
 use crate::{
     cache::SpecCache, config::MochiConfig, freehand::normalize_tool_calls,
-    ledger::{LivingLedger, ProbeRunSnapshot}, llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice},
+    ledger::{LivingLedger, ProbeRunSnapshot}, llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice},
     openai_types::ToolDefinition, probe::{ProbeReport, ProbeSpec, SubjectiveEvaluator}, probe_hub::{ProbeHub, ProbePlanItem},
-    probe_runner::ProbeRunner, prompts::{REACTIVE_PARALLEL_TOOL_RULE, extract_json_value}, rust_probe::discover_probes_in_dir,
+    probe_runner::ProbeRunner, prompts::{extract_json_value, reactive_tool_execution_rule, ste100_style_rule}, rust_probe::discover_probes_in_dir,
     sandbox::{PermissionApprover, SandboxPolicy}, session::sanitize_slug,
     shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, run_bash_parallel_sandboxed, run_bash_sandboxed}, tools::bash_tool,
     worktree::{WorktreeGuard, is_git_workspace, resolve_repo_root, run_git, stage_and_commit_if_dirty},
@@ -53,6 +53,7 @@ impl FastPathSession {
         }
         let ws_clone = base_config.workspace_dir.clone();
         let (repo_root, rel_subdir, is_git) = tokio::task::spawn_blocking(move || {
+            let _ = crate::worktree::ensure_workspace_git_repo(&ws_clone);
             let (r, rel) = resolve_repo_root(&ws_clone);
             let ok = is_git_workspace(&r);
             (r, rel, ok)
@@ -125,19 +126,27 @@ impl FastPathSession {
         let mut wt_cfg = self.base_config.clone();
         wt_cfg.workspace_dir = self.work_dir.clone();
         let policy = SandboxPolicy::from_config(&wt_cfg).with_readonly_paths(probe_paths);
+        let exec_rule = reactive_tool_execution_rule(true, false);
+        let style = ste100_style_rule(80, None);
         let sys = format!(
-            "You are Mochi's Fast-Path Executor in an isolated workspace branch (`{}`). Apply the requested localized change cleanly and call `done(summary)` when finished. Probes in `{}` are read-only; the full Probe suite will be re-verified automatically after `done`.\n{REACTIVE_PARALLEL_TOOL_RULE}",
+            "You are Mochi's Fast-Path Executor in an isolated workspace branch (`{}`). Apply the requested localized change cleanly and call `done(summary)` when finished. Probes in `{}` are read-only; Mochi re-runs the full Probe suite automatically after `done`.\n{exec_rule}\n{style}",
             self.work_dir.display(), self.base_config.probes_dir().display()
         );
         let tools = fast_executor_tools();
         let sid = self.base_config.session_id("executor", "fast_path");
-        self.exec_hist.push(ResponseItem::user(prompt));
+        let mut meter = ResourceMeter::new(MAX_FAST_EXEC_STEPS, self.base_config.effective_context_budget(None));
+        self.exec_hist.push(ResponseItem::user(format!("{prompt}\n{}", meter.format())));
 
         for step in 1..=MAX_FAST_EXEC_STEPS {
+            meter.turn = step;
+            meter.context_tokens = self.exec_hist.iter().map(ResponseItem::estimated_tokens).sum();
             let reply = self.llm.respond(ResponseRequest::new(&self.base_config.executor_model, &self.exec_hist).with_instructions(&sys).with_tools(&tools, ToolChoice::Required).with_session_id(&sid)).await?;
-            let (out_items, calls) = normalize_tool_calls(&reply, "fast_exec", step);
+            meter.add_cost(reply.cost_usd);
+            meter.add_cached_tokens(reply.cached_tokens);
+            let (out_items, mut calls) = normalize_tool_calls(&reply, "fast_exec", step);
             self.exec_hist.extend(out_items);
-            if calls.is_empty() { self.exec_hist.push(ResponseItem::user("Call `bash` or `done`.")); continue; }
+            calls.sort_by_key(|(_, name, _)| if name == "done" { 1u8 } else { 0u8 });
+            if calls.is_empty() { self.exec_hist.push(ResponseItem::user(format!("Call `bash` or `done`.\n{}", meter.format()))); continue; }
             let mut idx = 0usize;
             while idx < calls.len() {
                 if calls[idx].1 == "bash" {
@@ -160,7 +169,8 @@ impl FastPathSession {
                         }
                     };
                     for (cid, out) in ids.into_iter().zip(outs) {
-                        self.exec_hist.push(ResponseItem::function_call_output(cid, out));
+                        meter.context_tokens = self.exec_hist.iter().map(ResponseItem::estimated_tokens).sum();
+                        self.exec_hist.push(ResponseItem::function_call_output(cid, format!("{out}\n{}", meter.format())));
                     }
                     continue;
                 }

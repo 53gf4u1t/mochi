@@ -950,7 +950,7 @@ async fn companion_ask_project_fact_back_and_forth_jargon_stripping() -> Result<
     let cfg = MochiConfig::for_workspace(dir.path());
     let llm = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("f1", "ask_project_fact", r#"{"question":"What database are we using?"}"#),
-        ResponseItem::function_call("r1", "search_text", r#"{"pattern":"sqlite","dir":"."}"#),
+        ResponseItem::function_call("r1", "bash", r#"{"command":"grep -rn -i sqlite .","timeout_sec":10}"#),
         ResponseItem::assistant("We use SQLite in WAL mode (db.rs:1)."),
         ResponseItem::function_call("f2", "ask_project_fact", r#"{"question":"Drop the jargon — what does that mean for a regular user?"}"#),
         ResponseItem::assistant("Your habits are saved directly on your own computer in a fast local file, so it opens instantly offline and never loses data."),
@@ -1167,13 +1167,9 @@ fn chat_workspace_3pane_tree_zoom_direct_steer_and_responsive_rails() -> Result<
     assert!(!st.should_show_left_rail(120) && st.should_show_right_rail(120));
     assert!(!st.should_show_left_rail(80) && !st.should_show_right_rail(80));
 
-    // 3. Ctrl+B / Ctrl+L toggle + persist to config.json
+    // 3. Rails stay visible cleanly at wide/medium breakpoints (no tmux-colliding Ctrl+B/Ctrl+L collapse shortcuts)
     st.last_term_w = 160;
-    st.handle_key(KeyCode::Char('b'), Modifiers::CTRL);
-    assert!(!st.left_rail_open && !st.should_show_left_rail(160));
-    assert!(!UserSettings::load_from(&cfg_path)?.chat_left_rail);
-    st.handle_key(KeyCode::Char('b'), Modifiers::CTRL);
-    assert!(st.left_rail_open);
+    assert!(st.left_rail_open && st.right_rail_open);
 
     // 4. Tab cycles focus cleanly: Composer -> WorkspaceTree -> ProgressRail -> Composer
     assert_eq!(st.chat_focus, ChatFocus::Composer);

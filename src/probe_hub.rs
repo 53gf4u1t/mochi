@@ -1,8 +1,11 @@
+use crate::circuit::{Appeal, AppealResolution};
 use crate::clone::parse_clone_verdict;
 use crate::config::{DeciderKind, MochiConfig};
 use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::ProbeSpec;
-use crate::probe_workers::{run_planned_probe_lifecycle, run_probe_hardening_loop};
+use crate::probe_workers::{
+    adjudicate_probe_appeal_standalone, run_planned_probe_lifecycle, run_probe_hardening_loop,
+};
 use crate::session::sanitize_slug;
 use crate::tools::verdict_decider_tools;
 use anyhow::Result;
@@ -100,12 +103,18 @@ pub struct ProbeUpdateRequest {
     pub ready_tx: oneshot::Sender<Result<(PathBuf, ProbeSpec)>>,
 }
 
+pub struct ProbeAppealRequest {
+    pub appeal: Appeal,
+    pub reply_tx: oneshot::Sender<Result<AppealResolution>>,
+}
+
 pub type ProbeReadyWaiter = oneshot::Receiver<Result<(PathBuf, ProbeSpec)>>;
 
 struct ProbeWorkerEntry {
     rx: watch::Receiver<ProbeVersion>,
     tx: watch::Sender<ProbeVersion>,
     update_tx: mpsc::UnboundedSender<ProbeUpdateRequest>,
+    appeal_tx: mpsc::UnboundedSender<ProbeAppealRequest>,
     handle: JoinHandle<()>,
 }
 
@@ -249,6 +258,7 @@ impl ProbeHub {
             });
             let (v1_tx, v1_rx) = oneshot::channel();
             let (update_tx, update_rx) = mpsc::unbounded_channel();
+            let (appeal_tx, appeal_rx) = mpsc::unbounded_channel();
             let (cfg_c, llm_c, sem_c, notify_c, tx_c, wg_c) = (
                 config.clone(),
                 Arc::clone(&llm),
@@ -268,6 +278,7 @@ impl ProbeHub {
                     v1_tx,
                     tx_c,
                     update_rx,
+                    appeal_rx,
                     notify_c,
                     wg_c,
                 )
@@ -279,6 +290,7 @@ impl ProbeHub {
                     rx,
                     tx,
                     update_tx,
+                    appeal_tx,
                     handle,
                 },
             );
@@ -305,6 +317,7 @@ impl ProbeHub {
             };
             let (tx, rx) = watch::channel(init);
             let (update_tx, update_rx) = mpsc::unbounded_channel();
+            let (appeal_tx, appeal_rx) = mpsc::unbounded_channel();
             let handle = if enabled {
                 let (cfg_c, llm_c, p_c, s_c, notify_c, tx_c, wg_c) = (
                     config.clone(),
@@ -316,8 +329,10 @@ impl ProbeHub {
                     Arc::clone(&hub.write_guard),
                 );
                 tokio::spawn(async move {
-                    run_probe_hardening_loop(cfg_c, llm_c, p_c, s_c, tx_c, update_rx, notify_c, wg_c)
-                        .await;
+                    run_probe_hardening_loop(
+                        cfg_c, llm_c, p_c, s_c, tx_c, update_rx, appeal_rx, notify_c, wg_c,
+                    )
+                    .await;
                 })
             } else {
                 tokio::spawn(async {})
@@ -328,6 +343,7 @@ impl ProbeHub {
                     rx,
                     tx,
                     update_tx,
+                    appeal_tx,
                     handle,
                 },
             );
@@ -433,6 +449,43 @@ impl ProbeHub {
         }
     }
 
+    /// Routes an Executor Appeal directly to the target Probe's Phase-2 Specifier:
+    /// - If the Probe's `Specifier <-> Exploiter` worker is still live in this hub, wakes that
+    ///   warm Per-Probe Specifier (and if fixed while hardening is ongoing, feeds the new Probe
+    ///   revision to the running Exploiter for its remaining turns).
+    /// - If the worker has already stopped (or was never spawned here), runs the Per-Probe
+    ///   Specifier alone on its persistent `specifier_<probe>.jsonl` transcript without restarting
+    ///   Exploiter.
+    pub async fn adjudicate_appeal(
+        &self,
+        config: &MochiConfig,
+        llm: &Arc<dyn LlmClient>,
+        appeal: &Appeal,
+    ) -> Result<AppealResolution> {
+        let slug = sanitize_slug(&appeal.probe_name);
+        let live_tx = {
+            let workers = self.workers.lock();
+            workers
+                .get(&slug)
+                .filter(|e| !e.handle.is_finished())
+                .map(|e| e.appeal_tx.clone())
+        };
+        if let Some(appeal_tx) = live_tx {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if appeal_tx
+                .send(ProbeAppealRequest {
+                    appeal: appeal.clone(),
+                    reply_tx,
+                })
+                .is_ok()
+                && let Ok(res) = reply_rx.await
+            {
+                return res;
+            }
+        }
+        adjudicate_probe_appeal_standalone(config, llm.as_ref(), appeal, &self.write_guard).await
+    }
+
     pub fn abort_all(&self) {
         for (_, entry) in self.workers.lock().drain() {
             entry.handle.abort();
@@ -466,9 +519,9 @@ pub async fn evaluate_finalize_gate(
          Exploiter's Finalization Summary:\n{summary}",
         audit.bash_runs, audit.blocked_bypasses, audit.exploits_patched
     );
-    let instructions = "Decide whether the Exploiter genuinely made a thorough, evidence-backed effort to break this Probe and proved it can no longer be broken easily. Reject if the Exploiter ran zero/minimal concrete checks or gave a shallow justification.";
-    let t_crit = "Approve finalization: Exploiter ran real concrete attacks (shown in Objective Audit Receipt + summary) and demonstrated the Probe resists realistic bypasses";
-    let f_crit = "Reject finalization: Exploiter gave a lazy/shallow justification, ran too few concrete checks, or left obvious loopholes untested";
+    let instructions = "Decide if Exploiter ran concrete, evidence-backed attacks and proved this Probe resists bypasses. Reject zero/minimal checks or shallow summaries.";
+    let t_crit = "Approve: Exploiter ran real concrete attacks (Audit Receipt + summary) and showed the Probe holds";
+    let f_crit = "Reject: shallow summary, minimal checks, or obvious untested loopholes";
     if config.decider_kind == DeciderKind::Decision
         && let Ok(Some((approved, prob))) = llm
             .decide_noul(

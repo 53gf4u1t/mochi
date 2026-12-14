@@ -1,3 +1,4 @@
+use crate::circuit::{Appeal, AppealResolution};
 use crate::config::{MochiConfig, UserSettings, load_persona};
 use crate::exploit_sandbox::verify_adapter_exploit;
 use crate::freehand::{FreehandDriver, normalize_tool_calls};
@@ -5,14 +6,18 @@ use crate::ledger::{LivingLedger, parse_probe_metadata_comments};
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::ProbeSpec;
 use crate::probe_hub::{
-    ExploitAudit, ProbePlanItem, ProbeUpdateRequest, ProbeVersion, ProbeWriteGuard,
-    evaluate_finalize_gate,
+    ExploitAudit, ProbeAppealRequest, ProbePlanItem, ProbeUpdateRequest, ProbeVersion,
+    ProbeWriteGuard, evaluate_finalize_gate,
 };
-use crate::prompts::{exploiter_system_prompt, extract_json_value, specifier_system_prompt};
+use crate::prompts::{
+    exploiter_system_prompt, extract_json_value, specifier_adjudicate_prompt,
+    specifier_system_prompt,
+};
 use crate::rust_probe::{load_rust_probe_async, run_rust_check};
 use crate::sandbox::SandboxPolicy;
+use crate::session::sanitize_slug;
 use crate::shell::default_cmd_timeout;
-use crate::tools::{exploiter_tools, specifier_tools};
+use crate::tools::{exploiter_tools, specifier_adjudicate_tools, specifier_tools};
 use crate::transcript::Transcript;
 use crate::web_research::{
     WebResearchManager, WebToolkit, handle_web_research_call, is_web_research_tool,
@@ -115,6 +120,7 @@ pub async fn run_planned_probe_lifecycle(
     v1_tx: oneshot::Sender<Result<(PathBuf, ProbeSpec)>>,
     tx: watch::Sender<ProbeVersion>,
     mut update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
+    mut appeal_rx: mpsc::UnboundedReceiver<ProbeAppealRequest>,
     notify: Arc<Notify>,
     write_guard: Arc<ProbeWriteGuard>,
 ) {
@@ -207,6 +213,7 @@ pub async fn run_planned_probe_lifecycle(
                 &mut spec_tx,
                 &tx,
                 &mut update_rx,
+                &mut appeal_rx,
                 &notify,
                 &write_guard,
             )
@@ -217,7 +224,41 @@ pub async fn run_planned_probe_lifecycle(
         }
         let next_req = match pending_update.take() {
             Some(req) => Some(req),
-            None => update_rx.recv().await,
+            None => loop {
+                tokio::select! {
+                    biased;
+                    maybe_appeal = appeal_rx.recv() => {
+                        let Some(appeal_req) = maybe_appeal else { break None; };
+                        // Hardening already stopped: run Per-Probe Specifier ONLY without restarting Exploiter.
+                        let res = run_specifier_appeal_turn(
+                            &config,
+                            llm.as_ref(),
+                            &spec_sys,
+                            &spec_sid,
+                            &spec_policy,
+                            &probe_path,
+                            &appeal_req.appeal,
+                            MAX_SPECIFIER_PATCH_STEPS,
+                            &mut spec_tx,
+                            &write_guard,
+                        )
+                        .await;
+                        if let Ok(AppealResolution::ProbeFixed { ref explanation, updated_probe: Some(ref new_spec) }) = res {
+                            version += 1;
+                            cur_spec = new_spec.clone();
+                            let _ = tx.send(ProbeVersion {
+                                version,
+                                spec: cur_spec.clone(),
+                                changelog: format!("Appeal fixed: {explanation}"),
+                                finalized: true,
+                            });
+                            notify.notify_waiters();
+                        }
+                        let _ = appeal_req.reply_tx.send(res);
+                    }
+                    maybe_upd = update_rx.recv() => break maybe_upd,
+                }
+            },
         };
         let Some(req) = next_req else {
             break;
@@ -273,6 +314,7 @@ pub async fn run_probe_hardening_loop(
     spec: ProbeSpec,
     tx: watch::Sender<ProbeVersion>,
     mut update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
+    mut appeal_rx: mpsc::UnboundedReceiver<ProbeAppealRequest>,
     notify: Arc<Notify>,
     write_guard: Arc<ProbeWriteGuard>,
 ) {
@@ -308,9 +350,9 @@ pub async fn run_probe_hardening_loop(
         mark_finalized(&tx, &notify);
         return;
     };
-    let _ = run_exploiter_vs_specifier(
+    let (mut version, _, _) = run_exploiter_vs_specifier(
         &config,
-        llm,
+        Arc::clone(&llm),
         &spec_sys,
         &spec_sid,
         &spec_policy,
@@ -321,11 +363,83 @@ pub async fn run_probe_hardening_loop(
         &mut spec_tx,
         &tx,
         &mut update_rx,
+        &mut appeal_rx,
         &notify,
         &write_guard,
     )
     .await;
+    // Stay available for post-hardening Executor appeals on the same warm Per-Probe Specifier
+    // (without restarting Exploiter) until the hub drops.
+    while let Some(appeal_req) = appeal_rx.recv().await {
+        let res = run_specifier_appeal_turn(
+            &config,
+            llm.as_ref(),
+            &spec_sys,
+            &spec_sid,
+            &spec_policy,
+            &probe_path,
+            &appeal_req.appeal,
+            MAX_SPECIFIER_PATCH_STEPS,
+            &mut spec_tx,
+            &write_guard,
+        )
+        .await;
+        if let Ok(AppealResolution::ProbeFixed { ref explanation, updated_probe: Some(ref new_spec) }) = res {
+            version += 1;
+            let _ = tx.send(ProbeVersion {
+                version,
+                spec: new_spec.clone(),
+                changelog: format!("Appeal fixed: {explanation}"),
+                finalized: true,
+            });
+            notify.notify_waiters();
+        }
+        let _ = appeal_req.reply_tx.send(res);
+    }
     web.kill_all();
+}
+
+/// Standalone Per-Probe Specifier appeal adjudication used when no live `Specifier <-> Exploiter`
+/// worker is active for `appeal.probe_name`. Reuses `specifier_<probe>.jsonl` and does NOT start
+/// an Exploiter loop.
+pub async fn adjudicate_probe_appeal_standalone(
+    config: &MochiConfig,
+    llm: &dyn LlmClient,
+    appeal: &Appeal,
+    write_guard: &ProbeWriteGuard,
+) -> Result<AppealResolution> {
+    let slug = sanitize_slug(&appeal.probe_name);
+    let probe_path = config.probes_dir().join(format!("{slug}.rs"));
+    let persona = load_persona(&config.persona_path);
+    let spec_sys = specifier_system_prompt(
+        &persona,
+        &config.workspace_dir.display().to_string(),
+        &slug,
+        &probe_path.display().to_string(),
+        &config.project_scratchpad_dir().display().to_string(),
+        &config.conv_scratchpad_dir().display().to_string(),
+        &config.conv_assets_dir().display().to_string(),
+    );
+    let spec_sid = config.session_id("specifier", &slug);
+    let spec_policy = per_probe_specifier_policy(config, &probe_path);
+    let spec_log = config
+        .conversation_dir
+        .join("subconversations")
+        .join(format!("specifier_{slug}.jsonl"));
+    let mut spec_tx = Transcript::load_or_new(spec_sys.clone(), Some(spec_log))?;
+    run_specifier_appeal_turn(
+        config,
+        llm,
+        &spec_sys,
+        &spec_sid,
+        &spec_policy,
+        &probe_path,
+        appeal,
+        MAX_SPECIFIER_PATCH_STEPS,
+        &mut spec_tx,
+        write_guard,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -342,6 +456,7 @@ async fn run_exploiter_vs_specifier(
     spec_tx: &mut Transcript,
     tx: &watch::Sender<ProbeVersion>,
     update_rx: &mut mpsc::UnboundedReceiver<ProbeUpdateRequest>,
+    appeal_rx: &mut mpsc::UnboundedReceiver<ProbeAppealRequest>,
     notify: &Arc<Notify>,
     write_guard: &ProbeWriteGuard,
 ) -> (u64, ProbeSpec, Option<ProbeUpdateRequest>) {
@@ -374,18 +489,52 @@ async fn run_exploiter_vs_specifier(
     )));
     let mut audit = ExploitAudit::default();
 
-    for _round in 1..=config.max_hardening_rounds {
+    let mut round = 1usize;
+    while round <= config.max_hardening_rounds {
         if let Ok(req) = update_rx.try_recv() {
             return (version, spec, Some(req));
         }
-        let outcome = tokio::select! {
-            biased;
-            maybe_req = update_rx.recv() => {
-                if let Some(req) = maybe_req {
-                    return (version, spec, Some(req));
-                }
-                break;
+        if let Ok(appeal_req) = appeal_rx.try_recv() {
+            let res = run_specifier_appeal_turn(
+                config,
+                llm.as_ref(),
+                spec_sys,
+                spec_sid,
+                spec_policy,
+                probe_path,
+                &appeal_req.appeal,
+                MAX_SPECIFIER_PATCH_STEPS,
+                spec_tx,
+                write_guard,
+            )
+            .await;
+            if let Ok(AppealResolution::ProbeFixed { ref explanation, updated_probe: Some(ref new_spec) }) = res {
+                version += 1;
+                spec = new_spec.clone();
+                let _ = tx.send(ProbeVersion {
+                    version,
+                    spec: spec.clone(),
+                    changelog: format!("Appeal fixed: {explanation}"),
+                    finalized: false,
+                });
+                notify.notify_waiters();
+                let _ = exp_tx.push(ResponseItem::user(format!(
+                    "Specifier updated `{probe_name}` to v{version} after an Executor appeal ({explanation}). Current Probe source:\n```rust\n{}\n```\nInspect v{version} and continue testing or call `finalize_probe` if it holds.",
+                    fs::read_to_string(probe_path).unwrap_or_default()
+                )));
             }
+            let _ = appeal_req.reply_tx.send(res);
+            continue;
+        }
+        enum LoopEvent {
+            Update(Option<ProbeUpdateRequest>),
+            Appeal(Option<ProbeAppealRequest>),
+            Exploit(Result<ExploiterTurnResult>),
+        }
+        let ev = tokio::select! {
+            biased;
+            maybe_req = update_rx.recv() => LoopEvent::Update(maybe_req),
+            maybe_appeal = appeal_rx.recv() => LoopEvent::Appeal(maybe_appeal),
             res = run_exploiter_round(
                 config,
                 llm.as_ref(),
@@ -397,8 +546,47 @@ async fn run_exploiter_vs_specifier(
                 version,
                 &mut exp_tx,
                 &mut audit,
-            ) => res,
+            ) => LoopEvent::Exploit(res),
         };
+        let outcome = match ev {
+            LoopEvent::Update(Some(req)) => return (version, spec, Some(req)),
+            LoopEvent::Update(None) => break,
+            LoopEvent::Appeal(Some(appeal_req)) => {
+                let res = run_specifier_appeal_turn(
+                    config,
+                    llm.as_ref(),
+                    spec_sys,
+                    spec_sid,
+                    spec_policy,
+                    probe_path,
+                    &appeal_req.appeal,
+                    MAX_SPECIFIER_PATCH_STEPS,
+                    spec_tx,
+                    write_guard,
+                )
+                .await;
+                if let Ok(AppealResolution::ProbeFixed { ref explanation, updated_probe: Some(ref new_spec) }) = res {
+                    version += 1;
+                    spec = new_spec.clone();
+                    let _ = tx.send(ProbeVersion {
+                        version,
+                        spec: spec.clone(),
+                        changelog: format!("Appeal fixed: {explanation}"),
+                        finalized: false,
+                    });
+                    notify.notify_waiters();
+                    let _ = exp_tx.push(ResponseItem::user(format!(
+                        "Specifier updated `{probe_name}` to v{version} after an Executor appeal ({explanation}). Current Probe source:\n```rust\n{}\n```\nInspect v{version} and continue testing or call `finalize_probe` if it holds.",
+                        fs::read_to_string(probe_path).unwrap_or_default()
+                    )));
+                }
+                let _ = appeal_req.reply_tx.send(res);
+                continue;
+            }
+            LoopEvent::Appeal(None) => break,
+            LoopEvent::Exploit(res) => res,
+        };
+        round += 1;
         let finding = match outcome {
             Ok(ExploiterTurnResult::VerifiedExploit(proof)) => format!(
                 "{proof}\nPatch `{}` to reject this entire loophole class and call `publish_probe`.",
@@ -495,10 +683,15 @@ async fn run_exploiter_round(
             .await?;
         meter.add_cost(resp.cost_usd);
         meter.add_cached_tokens(resp.cached_tokens);
-        let (out_items, calls) = normalize_tool_calls(&resp, "exp", step);
+        let (out_items, mut calls) = normalize_tool_calls(&resp, "exp", step);
         if !calls.is_empty() || resp.incomplete_reason.as_deref() != Some("max_output_tokens") {
             transcript.extend(out_items)?;
         }
+        calls.sort_by_key(|(_, name, _)| match name.as_str() {
+            "report_output_exploit" | "report_adapter_exploit" => 1u8,
+            "finalize_probe" => 2u8,
+            _ => 0u8,
+        });
         let budget = format_worker_meter(&meter, "report_output_exploit/report_adapter_exploit/finalize_probe");
         if calls.is_empty() {
             transcript.push(ResponseItem::user(format!(
@@ -888,5 +1081,215 @@ async fn run_specifier_turn(
     let detail = last_error.unwrap_or_else(|| "never called publish_probe".into());
     Err(anyhow!(
         "Specifier for '{stem}' exhausted {max_steps} turns without publishing v1 (last error: {detail})"
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_specifier_appeal_turn(
+    config: &MochiConfig,
+    llm: &dyn LlmClient,
+    sys: &str,
+    sid: &str,
+    policy: &SandboxPolicy,
+    probe_path: &Path,
+    appeal: &Appeal,
+    max_steps: usize,
+    transcript: &mut Transcript,
+    write_guard: &ProbeWriteGuard,
+) -> Result<AppealResolution> {
+    let tools = specifier_adjudicate_tools();
+    let init_limit = config.effective_context_budget(None);
+    let mut meter = ResourceMeter::new(max_steps, init_limit);
+    let mut drv = FreehandDriver::new(
+        &config.workspace_dir,
+        config.max_timeout_sec.min(180),
+        init_limit,
+        0.75,
+        policy.clone(),
+        None,
+        None,
+    );
+    drv.resolve_dynamic_context(config, llm, &config.specifier_model, false, &mut meter).await;
+    meter.context_tokens = transcript.estimated_tokens();
+    transcript.push(ResponseItem::user(format!(
+        "{}\n{}",
+        specifier_adjudicate_prompt(appeal, &config.probes_dir().display().to_string()),
+        meter.format()
+    )))?;
+
+    for step in 1..=max_steps {
+        meter.turn = step;
+        let _ = drv.maybe_gc_or_compact(transcript, &meter)?;
+        meter.context_tokens = transcript.estimated_tokens();
+
+        let resp = llm
+            .respond(
+                ResponseRequest::new(&config.specifier_model, transcript.input_items())
+                    .with_instructions(sys)
+                    .with_tools(&tools, ToolChoice::Required)
+                    .with_session_id(sid),
+            )
+            .await?;
+        meter.add_cost(resp.cost_usd);
+        meter.add_cached_tokens(resp.cached_tokens);
+        let (out_items, mut calls) = normalize_tool_calls(&resp, "appeal", step);
+        if !calls.is_empty() || resp.incomplete_reason.as_deref() != Some("max_output_tokens") {
+            transcript.extend(out_items)?;
+        }
+        calls.sort_by_key(|(_, name, _)| if name == "adjudicate_appeal" { 1u8 } else { 0u8 });
+        let budget = format_worker_meter(&meter, "adjudicate_appeal");
+        if calls.is_empty() {
+            transcript.push(ResponseItem::user(format!(
+                "Call `bash`, `mark_prunable`, or `adjudicate_appeal`.\n{budget}"
+            )))?;
+            continue;
+        }
+        let mut idx = 0usize;
+        while idx < calls.len() {
+            if calls[idx].1 == "bash" {
+                let mut ids = Vec::new();
+                let mut cmds = Vec::new();
+                while idx < calls.len() && calls[idx].1 == "bash" {
+                    let (cid, _, args) = &calls[idx];
+                    match extract_json_value(args) {
+                        Ok(v) => {
+                            let cmd = v.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+                            let tsec = v.get("timeout_sec").and_then(Value::as_u64).unwrap_or_else(default_cmd_timeout);
+                            ids.push(cid.clone());
+                            cmds.push((cmd, tsec));
+                        }
+                        Err(_) => {
+                            transcript.push(ResponseItem::function_call_output(cid, format!("Invalid JSON arguments.\n{budget}")))?;
+                        }
+                    }
+                    idx += 1;
+                }
+                if !cmds.is_empty() {
+                    let _write_permit = write_guard.begin_write();
+                    let bash_res = drv.exec_bash_parallel(&cmds).await;
+                    write_guard.record_hash(probe_path);
+                    match bash_res {
+                        Ok(results) => {
+                            for (cid, (_, out)) in ids.into_iter().zip(results) {
+                                meter.context_tokens = transcript.estimated_tokens();
+                                let m = format_worker_meter(&meter, "adjudicate_appeal");
+                                transcript.push(ResponseItem::function_call_output(&cid, format!("[call_id={cid}] {out}\n{m}")))?;
+                            }
+                        }
+                        Err(e) => {
+                            for cid in ids {
+                                transcript.push(ResponseItem::function_call_output(cid, format!("bash error: {e}\n{budget}")))?;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let (cid, name, args) = &calls[idx];
+            idx += 1;
+            let Ok(v) = extract_json_value(args) else {
+                transcript.push(ResponseItem::function_call_output(cid, format!("Invalid JSON arguments.\n{budget}")))?;
+                continue;
+            };
+            match name.as_str() {
+                "mark_prunable" => {
+                    let call_ids: Vec<String> = v
+                        .get("call_ids")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    let note = v.get("note").and_then(Value::as_str).map(str::to_string);
+                    let n = transcript.mark_prunable(cid, &call_ids, note);
+                    transcript.push(ResponseItem::function_call_output(
+                        cid,
+                        format!("Marked {n} output(s) for KV-optimal GC (pending={}).\n{budget}", transcript.pending_marked_count()),
+                    ))?;
+                }
+                "adjudicate_appeal" => {
+                    let resolution = v.get("resolution").and_then(Value::as_str).unwrap_or("");
+                    match resolution {
+                        "probe_fixed" => {
+                            let stem = probe_path.file_stem().and_then(|s| s.to_str()).unwrap_or(&appeal.probe_name);
+                            let mut errs = match fs::read_to_string(probe_path) {
+                                Ok(src) => parse_probe_metadata_comments(&src, stem).1,
+                                Err(e) => vec![format!("probe file '{}' not readable: {e}", probe_path.display())],
+                            };
+                            match load_rust_probe_async(
+                                probe_path.to_path_buf(),
+                                config.workspace_dir.clone(),
+                                config.cache_dir.join("probe_bins"),
+                            )
+                            .await
+                            {
+                                Ok(new_spec) if errs.is_empty() => {
+                                    write_guard.record_hash(probe_path);
+                                    let probes_dir = config.probes_dir();
+                                    let _ = LivingLedger::update_locked(&config.ledger_path(), |prev| {
+                                        let (reconciled, _) = LivingLedger::reconcile_from_probes_dir(&probes_dir, &prev)?;
+                                        Ok(reconciled)
+                                    });
+                                    let explanation = v
+                                        .get("explanation")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or("Probe fixed on disk.")
+                                        .to_string();
+                                    transcript.push(ResponseItem::function_call_output(cid, "OK: Probe compiled and updated."))?;
+                                    return Ok(AppealResolution::ProbeFixed {
+                                        explanation,
+                                        updated_probe: Some(new_spec),
+                                    });
+                                }
+                                Ok(_) => {
+                                    transcript.push(ResponseItem::function_call_output(
+                                        cid,
+                                        format!("LEDGER VALIDATION FAILED:\n- {}\n{budget}", errs.join("\n- ")),
+                                    ))?;
+                                }
+                                Err(e) => {
+                                    errs.push(format!("compile/describe error: {e:#}"));
+                                    transcript.push(ResponseItem::function_call_output(
+                                        cid,
+                                        format!("BUILD FAILED:\n- {}\n{budget}", errs.join("\n- ")),
+                                    ))?;
+                                }
+                            }
+                        }
+                        "escalate_to_user" => {
+                            let question = v
+                                .get("question")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("Resolve contradiction in '{}/{}'", appeal.probe_name, appeal.request_id));
+                            let contradiction = v
+                                .get("contradiction")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| appeal.logical_proof.clone());
+                            transcript.push(ResponseItem::function_call_output(cid, "Escalating contradiction to user."))?;
+                            return Ok(AppealResolution::EscalateToUser { question, contradiction });
+                        }
+                        _ => {
+                            let guidance = v
+                                .get("guidance")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("Probe is valid; fix implementation or provide stronger logical proof.")
+                                .to_string();
+                            transcript.push(ResponseItem::function_call_output(cid, "Guidance sent to Executor."))?;
+                            return Ok(AppealResolution::DemandElaboration { guidance });
+                        }
+                    }
+                }
+                other => transcript.push(ResponseItem::function_call_output(cid, format!("Unknown tool `{other}`.\n{budget}")))?,
+            }
+        }
+    }
+    Err(anyhow!(
+        "Per-Probe Specifier for '{}' exceeded {max_steps} turns while adjudicating appeal '{}'",
+        appeal.probe_name,
+        appeal.request_id
     ))
 }

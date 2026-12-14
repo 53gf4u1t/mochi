@@ -283,8 +283,8 @@ async fn companion_routes_simple_chat_questions_and_requirements_with_project_pe
     let mock2 = Arc::new(MockLlmClient::new([
         // Companion calls ask_project_fact
         ResponseItem::function_call("cf1", "ask_project_fact", r#"{"question":"What database are we using?"}"#),
-        // ProjectFactAgent inspects Cargo.toml via read_file_slice
-        ResponseItem::function_call("pf1", "read_file_slice", r#"{"path":"Cargo.toml","start_line":1,"end_line":10}"#),
+        // ProjectFactAgent inspects Cargo.toml via sandboxed bash
+        ResponseItem::function_call("pf1", "bash", r#"{"command":"head -n 10 Cargo.toml","timeout_sec":10}"#),
         // ProjectFactAgent prunes noisy output in Freehand style and answers
         ResponseItem::function_call("pf_prune", "mark_prunable", r#"{"call_ids":["pf1"],"note":"Cargo.toml uses rusqlite"}"#),
         ResponseItem::assistant("The project uses a local SQLite database via rusqlite."),
@@ -323,5 +323,119 @@ async fn companion_routes_simple_chat_questions_and_requirements_with_project_pe
     assert_eq!(forwarded.lock().unwrap().len(), 1);
     assert!(forwarded.lock().unwrap()[0].contains("Build a clean habit tracker like Linear"));
     assert_eq!(out_req.reply.as_deref(), Some("Got it — builders are starting on your habit tracker now."));
+    Ok(())
+}
+
+#[test]
+fn companion_compaction_strips_clone_beats_halves_qa_turns_and_preserves_post_boundary_order() {
+    use mochi::companion::{
+        CLONE_TOOL_PREFIX, USER_ANSWER_PREFIX, compact_companion_items,
+    };
+
+    let mut hist: Vec<ResponseItem> = Vec::new();
+    // Pre-boundary free-form chat (must be dropped after halving 10 Q&A turns -> last 5)
+    hist.push(ResponseItem::user("Early chat message before Q&A #0"));
+    hist.push(ResponseItem::assistant("Early companion reply before Q&A #0"));
+
+    for i in 0..10usize {
+        // Two-beat Clone draft + prediction (MUST be stripped on compaction)
+        let clone_cid = format!("clone_{i}");
+        hist.push(ResponseItem::Reasoning {
+            id: Some(format!("rs_c_{i}")),
+            summary: vec![serde_json::json!(format!("drafting clone question {i}"))],
+            content: None,
+            encrypted_content: None,
+        });
+        hist.push(ResponseItem::function_call(
+            &clone_cid,
+            "ask_question",
+            format!(r#"{{"question":"Draft Q{i}","options":["A","B"],"multi_select":false,"note_prompt":"why"}}"#),
+        ));
+        hist.push(ResponseItem::function_call_output(
+            &clone_cid,
+            format!("{CLONE_TOOL_PREFIX}{} -> Clone prediction (probable guess, never ground truth)]: A", i * 2),
+        ));
+        // Second (User-facing) ask_question + User answer
+        let user_cid = format!("user_{i}");
+        hist.push(ResponseItem::function_call(
+            &user_cid,
+            "ask_question",
+            format!(r#"{{"question":"Real User Q{i} {}","options":["A","B"],"multi_select":false,"note_prompt":"why"}}"#, "x".repeat(80)),
+        ));
+        hist.push(ResponseItem::function_call_output(
+            &user_cid,
+            format!("{USER_ANSWER_PREFIX}Answer {i} {}", "y".repeat(80)),
+        ));
+        if i == 2 {
+            hist.push(ResponseItem::user("Mid-early steer after Q2 (before boundary Q5)"));
+            hist.push(ResponseItem::assistant("Ack mid-early steer"));
+        }
+        if i == 7 {
+            hist.push(ResponseItem::user("Late steer after Q7 (after boundary Q5)"));
+            hist.push(ResponseItem::assistant("Ack late steer"));
+        }
+    }
+
+    // Choose a budget that holds the last 5 stripped Q&A turns + post-boundary steer (forcing exactly 1 halving: 10 -> 5).
+    let q5_pos = hist.iter().position(|it| matches!(it, ResponseItem::FunctionCall { call_id, .. } if call_id == "user_5")).unwrap();
+    let stripped_last_5_tokens: usize = hist[q5_pos..]
+        .iter()
+        .filter(|it| match it {
+            ResponseItem::FunctionCall { call_id, .. } if call_id.starts_with("clone_") => false,
+            ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX) => false,
+            ResponseItem::Reasoning { .. } => false,
+            _ => true,
+        })
+        .map(ResponseItem::estimated_tokens)
+        .sum();
+    let kept = compact_companion_items(&hist, stripped_last_5_tokens + 20);
+    // 1. ZERO Clone-beat items remain
+    assert!(!kept.iter().any(|it| matches!(it, ResponseItem::FunctionCall { call_id, .. } if call_id.starts_with("clone_"))));
+    assert!(!kept.iter().any(|it| matches!(it, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX))));
+    // 2. Last 5 Q&A turns (Q5..=Q9) kept, Q0..=Q4 dropped
+    let kept_q_ids: Vec<&str> = kept.iter().filter_map(|it| match it {
+        ResponseItem::FunctionCall { call_id, name, .. } if name == "ask_question" => Some(call_id.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(kept_q_ids, vec!["user_5", "user_6", "user_7", "user_8", "user_9"]);
+    // 3. Pre-boundary messages dropped, post-boundary messages kept in exact chronological order!
+    let texts: Vec<String> = kept.iter().map(|it| format!("{it:?}")).collect();
+    assert!(!texts.iter().any(|s| s.contains("Early chat message")));
+    assert!(!texts.iter().any(|s| s.contains("Mid-early steer")));
+    let pos_q7 = kept.iter().position(|it| matches!(it, ResponseItem::FunctionCall { call_id, .. } if call_id == "user_7")).unwrap();
+    let pos_steer = kept.iter().position(|it| matches!(it, ResponseItem::Message { content, .. } if content.contains("Late steer after Q7"))).unwrap();
+    let pos_q8 = kept.iter().position(|it| matches!(it, ResponseItem::FunctionCall { call_id, .. } if call_id == "user_8")).unwrap();
+    assert!(pos_q7 < pos_steer && pos_steer < pos_q8, "chronological order must stay intact");
+}
+
+#[tokio::test]
+async fn companion_keeps_pending_question_alive_when_user_chats_and_fact_agent_is_bash_only() -> Result<()> {
+    use mochi::research::research_tools;
+
+    // 1. ProjectFactAgent exposes ONLY bash + mark_prunable (no redundant list_files/search_text/read_file_slice)
+    let rnames: Vec<String> = research_tools().into_iter().map(|t| t.name).collect();
+    assert_eq!(rnames, vec!["bash", "mark_prunable"]);
+
+    // 2. Pending question stays open if user sends another message, and can be answered later cleanly!
+    let tmp = tempdir()?;
+    let cfg = MochiConfig::for_workspace(tmp.path());
+    let llm = Arc::new(MockLlmClient::new([
+        ResponseItem::function_call("q1", "ask_question", r#"{"question":"Pick a theme?","options":["Light","Dark"],"multi_select":false,"note_prompt":"What feels easiest on your eyes?"}"#),
+        ResponseItem::assistant("Sure, no rush — happy to chat whenever."),
+    ]));
+    let mut comp = Companion::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, None);
+    let q = comp.draft_personalized_question("Build me a dashboard").await?;
+    let chat = comp.handle_user_message("Wait, just saying hi first").await?;
+    assert_eq!(chat.reply.as_deref(), Some("Sure, no rush — happy to chat whenever."));
+    // Wire call 2 saw non-destructive pending stub so strict APIs stay happy
+    let wire_str = format!("{:?}", llm.recorded_calls()[1].input);
+    assert!(wire_str.contains("may answer later"));
+    // Real history still keeps the question pending on reload!
+    let mut reloaded = Companion::new(cfg, Arc::clone(&llm) as Arc<dyn LlmClient>, None);
+    let summary = reloaded
+        .ingest_user_answer(&q, &UserAnswer::from_choice("Dark", Some("Less glare".into())), None, None, "p", "c")
+        .await?;
+    assert!(summary.response.contains("Dark"));
+    assert!(reloaded.history().iter().any(|it| format!("{it:?}").contains("On earlier question")));
     Ok(())
 }

@@ -14,7 +14,7 @@ use tokio::task::JoinSet;
 
 const BASH_HEAD_BYTES: usize = 4 * 1024;
 const BASH_TAIL_BYTES: usize = 8 * 1024;
-pub(crate) const MAX_BATCH_CONCURRENCY: usize = 4;
+pub(crate) const MAX_BATCH_CONCURRENCY: usize = 12;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BashToolResult {

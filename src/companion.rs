@@ -103,7 +103,10 @@ pub const CLONE_TOOL_PREFIX: &str = "[AskQuestion#";
 pub const USER_ANSWER_PREFIX: &str = "[AskQuestion -> User answer]: ";
 pub const FORWARD_TOOL_PREFIX: &str = "[SpecifierForward]: ";
 pub const SKIPPED_QUESTION_PREFIX: &str = "[User sent a new ";
-pub const ACK_ONLY_INSTRUCTION: &str = "[System: Only acknowledge this user request briefly (1-2 sentences); the system already sent it directly to SpecifierOrchestrator.]";
+pub const DEFERRED_ANSWER_MARKER: &str = "[Answered later in conversation]";
+pub const PENDING_WIRE_NOTE: &str = "[Pending — user has not answered this question yet and may answer later]";
+pub const ACK_ONLY_INSTRUCTION: &str = "[System: Acknowledge this user request in 1-2 short sentences. Mochi already sent it to SpecifierOrchestrator.]";
+const LEGACY_ACK_ONLY_INSTRUCTION: &str = "[System: Only acknowledge this user request briefly (1-2 sentences); the system already sent it directly to SpecifierOrchestrator.]";
 
 pub(crate) fn parse_clarifying_question(
     arguments: &str,
@@ -210,8 +213,17 @@ impl Companion {
         if !ask_call_index.is_multiple_of(2) {
             ask_call_index += 1;
         }
-        let pending_call_id = history.last().and_then(|m| match m {
-            ResponseItem::FunctionCall { call_id, name, .. } if name == "ask_question" => {
+        let answered_ids: HashSet<&str> = history
+            .iter()
+            .filter_map(|m| match m {
+                ResponseItem::FunctionCallOutput { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let pending_call_id = history.iter().rev().find_map(|m| match m {
+            ResponseItem::FunctionCall { call_id, name, .. }
+                if name == "ask_question" && !answered_ids.contains(call_id.as_str()) =>
+            {
                 Some(call_id.clone())
             }
             _ => None,
@@ -276,12 +288,7 @@ impl Companion {
         let had_prior_spec_forward = self.history.iter().any(|it| {
             matches!(it, ResponseItem::FunctionCall { name, .. } if name == "forward_to_specifier")
         });
-        if let Some(cid) = self.pending_call_id.take() {
-            self.history.push(ResponseItem::function_call_output(
-                cid,
-                "[User sent a new message before answering]",
-            ));
-        }
+        // Keep any pending unanswered `ask_question` alive so the user can still answer it later.
         self.history.push(ResponseItem::user(user_message));
         let _ = self.save_history();
 
@@ -295,7 +302,6 @@ impl Companion {
             .augment(companion_system_prompt(&self.persona), companion_tools())
             .await;
         let sid = self.session_id();
-        let mut seen_facts = HashSet::new();
         let mut forwarded_requirements = Vec::new();
 
         for _round in 0..6usize {
@@ -362,7 +368,6 @@ impl Companion {
                             &name,
                             &raw_args,
                             user_message,
-                            &mut seen_facts,
                             &mut forwarded_requirements,
                             had_prior_spec_forward,
                             on_forward.as_ref(),
@@ -445,7 +450,6 @@ impl Companion {
         name: &str,
         raw_args: &str,
         user_message: &str,
-        seen_facts: &mut HashSet<String>,
         forwarded_requirements: &mut Vec<String>,
         had_prior_spec_forward: bool,
         on_forward: Option<&Arc<dyn Fn(String) + Send + Sync>>,
@@ -475,7 +479,7 @@ impl Companion {
                 cb(formatted);
             }
             return format!(
-                "{FORWARD_TOOL_PREFIX}Forwarded to Specifier: {req}\n(Builders are now working on this in the background. Reply briefly in 1-2 sentences or call `ask_question` to clarify.)"
+                "{FORWARD_TOOL_PREFIX}Forwarded to Specifier: {req}\n(Builders are working on this in the background. Reply briefly in 1-2 sentences or call `ask_question` to clarify.)"
             );
         }
         let q = extract_json_value(raw_args)
@@ -486,22 +490,16 @@ impl Companion {
                     .map(str::to_string)
             })
             .unwrap_or_else(|| raw_args.to_string());
-        if !seen_facts.insert(q.trim().to_ascii_lowercase()) {
-            format!(
-                "{FACT_TOOL_PREFIX}Already answered above. Reply directly to the user in plain language now."
-            )
-        } else {
-            let agent = self
-                .fact_agent
-                .get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
-            format!(
-                "{FACT_TOOL_PREFIX}{}\n(Answer received — share this in plain, jargon-free language unless a different follow-up is genuinely needed.)",
-                agent
-                    .ask(&q)
-                    .await
-                    .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
-            )
-        }
+        let agent = self
+            .fact_agent
+            .get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
+        format!(
+            "{FACT_TOOL_PREFIX}{}",
+            agent
+                .ask(&q)
+                .await
+                .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -518,8 +516,8 @@ impl Companion {
     ) -> ClarifyingQuestion {
         let clone_prediction = if let Some(clone) = &self.clone {
             let sys = format!(
-                "Answer in 1st person as the user based on their preferences.\nPersona:\n{}",
-                self.persona
+                "Answer in 1st person as the user based on their standing preferences.{}",
+                crate::prompts::persona_block(&self.persona)
             );
             clone
                 .predict(
@@ -535,8 +533,8 @@ impl Companion {
         let final_reply = if let Some(pred) = &clone_prediction {
             self.history.extend(out_items1);
             self.history.push(ResponseItem::function_call_output(&call_id1, format!(
-                "{CLONE_TOOL_PREFIX}{even_idx} -> Clone prediction (PROBABLE guess, NEVER ground truth)]: {pred}\n\
-                 Refine your question, recommended options, and reasoning `note_prompt` for the real user and call `ask_question` again."
+                "{CLONE_TOOL_PREFIX}{even_idx} -> Clone prediction (probable guess, never ground truth)]: {pred}\n\
+                 Refine the question, options, and `note_prompt` for the real user and call `ask_question` again."
             )));
             self.ask_call_index += 1;
             let odd_idx = self.ask_call_index;
@@ -600,12 +598,7 @@ impl Companion {
         on_delta: Option<crate::llm::TextDeltaCallback>,
     ) -> Result<String> {
         validate_model_id(&self.config.companion_model)?;
-        if let Some(cid) = self.pending_call_id.take() {
-            self.history.push(ResponseItem::function_call_output(
-                cid,
-                "[User sent a new request instead of answering]",
-            ));
-        }
+        // Keep any pending unanswered `ask_question` alive so the user can still answer it later.
         self.history.push(ResponseItem::user(user_message));
         let model_ctx = self
             .llm
@@ -668,7 +661,6 @@ impl Companion {
         }
 
         let even_idx = self.ask_call_index;
-        let mut seen_facts = std::collections::HashSet::new();
         let mut draft_resp = None;
         for round in 0..5usize {
             let input = self.build_input_window(&instructions, budget);
@@ -716,22 +708,16 @@ impl Companion {
                                     .map(str::to_string)
                             })
                             .unwrap_or(raw_args);
-                        if !seen_facts.insert(q.trim().to_ascii_lowercase()) {
-                            format!(
-                                "{FACT_TOOL_PREFIX}Already answered above. Call `ask_question` now to reply to the user."
-                            )
-                        } else {
-                            let agent = self.fact_agent.get_or_insert_with(|| {
-                                ProjectFactAgent::new(&self.config, Arc::clone(&self.llm))
-                            });
-                            format!(
-                                "{FACT_TOOL_PREFIX}{}\n(Answer received — weave this in plain language into `ask_question` now unless a different follow-up is genuinely needed.)",
-                                agent
-                                    .ask(&q)
-                                    .await
-                                    .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
-                            )
-                        }
+                        let agent = self.fact_agent.get_or_insert_with(|| {
+                            ProjectFactAgent::new(&self.config, Arc::clone(&self.llm))
+                        });
+                        format!(
+                            "{FACT_TOOL_PREFIX}{}",
+                            agent
+                                .ask(&q)
+                                .await
+                                .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
+                        )
                     };
                     self.history
                         .push(ResponseItem::function_call_output(cid, out));
@@ -757,21 +743,21 @@ impl Companion {
             .await)
     }
 
-    fn build_input_window(&self, instructions: &str, budget: usize) -> Vec<ResponseItem> {
-        let mut used = instructions.len().div_ceil(4) + 16;
-        let mut start = self.history.len();
-        for (i, item) in self.history.iter().enumerate().rev() {
-            let cost = item.estimated_tokens();
-            if used + cost > budget && start < self.history.len() {
-                break;
-            }
-            used += cost;
-            start = i;
-        }
-        while start < self.history.len() && self.history[start].is_function_call_output() {
-            start += 1;
-        }
-        self.history[start..].to_vec()
+    /// Builds the Companion wire input within `budget`:
+    /// 1. When total tokens exceed `budget`, compacts cleanly in two stages:
+    ///    - Strips all first-beat `ask_question` calls sent to User Clone, their Clone prediction
+    ///      outputs, and their draft reasoning, keeping ONLY the second (User-facing) `ask_question`
+    ///      and User answer for every Q&A turn.
+    ///    - Halves Q&A turns (keeping the last half, e.g. 100 -> 50) and keeps ONLY other messages
+    ///      (user messages, Companion replies, tool calls) occurring AT OR AFTER the oldest kept Q&A
+    ///      turn boundary, preserving exact chronological order.
+    /// 2. Projects a non-destructive wire output for any still-pending unanswered `ask_question` that
+    ///    has newer messages after it so strict APIs never reject an unclosed mid-history tool call,
+    ///    while keeping the question alive in `self.history` for the user to answer later.
+    pub fn build_input_window(&self, instructions: &str, budget: usize) -> Vec<ResponseItem> {
+        let base_tokens = instructions.len().div_ceil(4) + 16;
+        let items = compact_companion_items(&self.history, budget.saturating_sub(base_tokens));
+        project_pending_questions_for_wire(items)
     }
 
     pub async fn ingest_user_answer(
@@ -791,8 +777,37 @@ impl Companion {
             format!("{USER_ANSWER_PREFIX}{response}")
         };
         if let Some(call_id) = self.pending_call_id.take() {
-            self.history
-                .push(ResponseItem::function_call_output(call_id, user_turn_msg));
+            let is_last = matches!(
+                self.history.last(),
+                Some(ResponseItem::FunctionCall { call_id: last_id, .. }) if last_id == &call_id
+            );
+            if is_last {
+                self.history
+                    .push(ResponseItem::function_call_output(call_id, user_turn_msg));
+            } else if let Some(pos) = self.history.iter().rposition(|it| {
+                matches!(it, ResponseItem::FunctionCall { call_id: id, .. } if id == &call_id)
+            }) {
+                // User sent chat messages before answering: close the earlier tool call in-place
+                // for strict API adjacency and append the real answer chronologically at the end.
+                self.history.insert(
+                    pos + 1,
+                    ResponseItem::function_call_output(call_id, DEFERRED_ANSWER_MARKER),
+                );
+                let chrono_msg = if let Some(note) = &answer.note {
+                    format!(
+                        "{USER_ANSWER_PREFIX}[On earlier question \"{}\"]: {response}\n[User Reasoning (<think>)]: {note}",
+                        question.question
+                    )
+                } else {
+                    format!(
+                        "{USER_ANSWER_PREFIX}[On earlier question \"{}\"]: {response}",
+                        question.question
+                    )
+                };
+                self.history.push(ResponseItem::user(chrono_msg));
+            } else {
+                self.history.push(ResponseItem::user(user_turn_msg));
+            }
         } else {
             self.history.push(ResponseItem::user(user_turn_msg));
         }
@@ -918,4 +933,170 @@ pub fn load_history_file(path: &Path) -> Vec<ResponseItem> {
     raw.lines()
         .filter_map(|l| serde_json::from_str::<ResponseItem>(l.trim()).ok())
         .collect()
+}
+
+pub(crate) fn strip_legacy_ack_instruction(content: &str) -> &str {
+    content
+        .strip_suffix(&format!("\n\n{ACK_ONLY_INSTRUCTION}"))
+        .or_else(|| content.strip_suffix(ACK_ONLY_INSTRUCTION))
+        .or_else(|| content.strip_suffix(&format!("\n\n{LEGACY_ACK_ONLY_INSTRUCTION}")))
+        .or_else(|| content.strip_suffix(LEGACY_ACK_ONLY_INSTRUCTION))
+        .unwrap_or(content)
+}
+
+/// Companion context compaction when history exceeds `budget`:
+/// 1. Strips all first-beat `ask_question` calls sent to User Clone, their Clone prediction
+///    outputs, and their immediately preceding draft reasoning — keeping ONLY the second
+///    (User-facing) `ask_question` + User answer for every Q&A turn.
+/// 2. If still over budget, halves Q&A turns (keeping only the last half, e.g. 100 -> 50) and
+///    keeps ONLY other messages (user messages, Companion replies, tool calls) occurring at or
+///    after the oldest kept Q&A turn boundary, preserving exact chronological order.
+/// 3. If 0-1 Q&A turns exist and history still exceeds budget, halves by user message boundaries.
+pub fn compact_companion_items(history: &[ResponseItem], budget: usize) -> Vec<ResponseItem> {
+    let total_tokens = |xs: &[ResponseItem]| -> usize {
+        xs.iter().map(ResponseItem::estimated_tokens).sum()
+    };
+    if total_tokens(history) <= budget {
+        return history.to_vec();
+    }
+
+    // Step 1: Strip Clone-beat `ask_question` calls, their Clone prediction outputs, and draft reasoning.
+    let clone_call_ids: HashSet<&str> = history
+        .iter()
+        .filter_map(|it| match it {
+            ResponseItem::FunctionCallOutput { call_id, output }
+                if output.starts_with(CLONE_TOOL_PREFIX) =>
+            {
+                Some(call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let mut stripped: Vec<ResponseItem> = Vec::with_capacity(history.len());
+    for (i, item) in history.iter().enumerate() {
+        match item {
+            ResponseItem::FunctionCall { call_id, .. }
+                if clone_call_ids.contains(call_id.as_str()) =>
+            {
+                continue;
+            }
+            ResponseItem::FunctionCallOutput { call_id, .. }
+                if clone_call_ids.contains(call_id.as_str()) =>
+            {
+                continue;
+            }
+            ResponseItem::Reasoning { .. }
+                if matches!(
+                    history.get(i + 1),
+                    Some(ResponseItem::FunctionCall { call_id, .. })
+                        if clone_call_ids.contains(call_id.as_str())
+                ) =>
+            {
+                continue;
+            }
+            other => stripped.push(other.clone()),
+        }
+    }
+
+    // Step 2: Halve Q&A turns (keeping last half) + keep only non-Q&A items AT OR AFTER the
+    // boundary of the oldest kept Q&A turn, preserving chronological order.
+    let mut slice: &[ResponseItem] = &stripped;
+    let find_qa_starts = |xs: &[ResponseItem]| -> Vec<usize> {
+        let answered_ids: HashSet<&str> = xs
+            .iter()
+            .filter_map(|it| match it {
+                ResponseItem::FunctionCallOutput { call_id, output }
+                    if output.starts_with(USER_ANSWER_PREFIX)
+                        || output == DEFERRED_ANSWER_MARKER =>
+                {
+                    Some(call_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        xs.iter()
+            .enumerate()
+            .filter_map(|(idx, it)| match it {
+                ResponseItem::FunctionCall { call_id, name, .. }
+                    if name == "ask_question" && answered_ids.contains(call_id.as_str()) =>
+                {
+                    Some(idx)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    while total_tokens(slice) > budget {
+        let qa_starts = find_qa_starts(slice);
+        if qa_starts.len() >= 2 {
+            let keep = qa_starts.len() / 2;
+            let boundary = qa_starts[qa_starts.len() - keep];
+            slice = &slice[boundary..];
+            continue;
+        }
+        // Fallback for pure chat (0 or 1 Q&A turns): halve by non-orphan message boundaries.
+        let msg_starts: Vec<usize> = slice
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, it)| {
+                matches!(
+                    it,
+                    ResponseItem::Message {
+                        role: crate::llm::MessageRole::User,
+                        ..
+                    }
+                )
+                .then_some(idx)
+            })
+            .collect();
+        if msg_starts.len() >= 2 {
+            let keep = msg_starts.len() / 2;
+            let boundary = msg_starts[msg_starts.len() - keep];
+            slice = &slice[boundary..];
+            continue;
+        }
+        break;
+    }
+
+    let mut start = 0usize;
+    while start < slice.len() && slice[start].is_function_call_output() {
+        start += 1;
+    }
+    slice[start..].to_vec()
+}
+
+/// Projects a non-destructive wire output for any unanswered `ask_question` that sits before later
+/// messages so strict API providers never reject an unclosed mid-history tool call, while leaving
+/// the real question pending for the user to answer later.
+fn project_pending_questions_for_wire(items: Vec<ResponseItem>) -> Vec<ResponseItem> {
+    let answered: HashSet<String> = items
+        .iter()
+        .filter_map(|it| match it {
+            ResponseItem::FunctionCallOutput { call_id, .. } => Some(call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let len = items.len();
+    let mut out = Vec::with_capacity(len + 1);
+    for (i, item) in items.into_iter().enumerate() {
+        let needs_wire_stub = if let ResponseItem::FunctionCall { call_id, name, .. } = &item {
+            name == "ask_question" && !answered.contains(call_id) && i + 1 < len
+        } else {
+            false
+        };
+        let cid = if needs_wire_stub {
+            match &item {
+                ResponseItem::FunctionCall { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        out.push(item);
+        if let Some(id) = cid {
+            out.push(ResponseItem::function_call_output(id, PENDING_WIRE_NOTE));
+        }
+    }
+    out
 }

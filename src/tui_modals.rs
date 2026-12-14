@@ -1,6 +1,7 @@
 use crate::companion::{
-    ACK_ONLY_INSTRUCTION, CLONE_TOOL_PREFIX, ClarifyingQuestion, FORWARD_TOOL_PREFIX,
+    CLONE_TOOL_PREFIX, ClarifyingQuestion, DEFERRED_ANSWER_MARKER, FORWARD_TOOL_PREFIX,
     SKIPPED_QUESTION_PREFIX, USER_ANSWER_PREFIX, load_history_file, parse_clarifying_question,
+    strip_legacy_ack_instruction,
 };
 use crate::config::{MochiConfig, UserSettings};
 use crate::llm::{MessageRole, ResponseItem};
@@ -98,7 +99,8 @@ pub fn hydrate_companion_session(
             ResponseItem::FunctionCallOutput { output, .. }
                 if output.starts_with(FACT_TOOL_PREFIX)
                     || output.starts_with(FORWARD_TOOL_PREFIX)
-                    || output.starts_with(SKIPPED_QUESTION_PREFIX) =>
+                    || output.starts_with(SKIPPED_QUESTION_PREFIX)
+                    || output == DEFERRED_ANSWER_MARKER =>
             {
                 continue;
             }
@@ -121,13 +123,14 @@ pub fn hydrate_companion_session(
                 role: MessageRole::User,
                 content,
             } => {
-                let cleaned = content
-                    .strip_suffix(&format!("\n\n{ACK_ONLY_INSTRUCTION}"))
-                    .or_else(|| content.strip_suffix(ACK_ONLY_INSTRUCTION))
-                    .unwrap_or(content)
-                    .trim();
+                let cleaned = strip_legacy_ack_instruction(content).trim();
                 if !cleaned.is_empty() {
-                    lines.push(format!("User: {cleaned}"));
+                    let display = cleaned.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(cleaned);
+                    if let Some((ans, note)) = display.split_once("\n[User Reasoning (<think>)]: ") {
+                        lines.push(format!("User: {ans} [Note: {note}]"));
+                    } else {
+                        lines.push(format!("User: {display}"));
+                    }
                 }
             }
             ResponseItem::Message {
@@ -328,7 +331,6 @@ impl ModalsLayer {
 
         let sec_nav = help_section(app, t, "Navigation", t.accent, &[
             ("Ctrl+T", "Cycle view (Chat, Probes, Clone, Settings)"),
-            ("Ctrl+B / L", "Toggle Workspace Tree / Progress rail"),
             ("Ctrl+P", "Open Command Palette"),
             ("Ctrl+S", "Open Sessions switcher"),
             ("Tab / S-Tab", "Cycle focus across Chat panes or card fields"),

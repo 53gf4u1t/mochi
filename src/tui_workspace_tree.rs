@@ -99,23 +99,12 @@ impl ThreadTarget {
     }
 }
 
+const TREE_SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadActivity {
     Live,
-    Warm,
     Idle,
-    Done,
-}
-
-impl ThreadActivity {
-    pub fn pill(&self, t: &Theme) -> (&'static str, Color, Color) {
-        match self {
-            Self::Live => ("live", t.crust, t.teal),
-            Self::Warm => ("warm", t.crust, t.blue),
-            Self::Idle => ("idle", t.subtext1, t.surface1),
-            Self::Done => ("done", t.crust, t.green),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -653,7 +642,6 @@ pub struct WorkspaceTreeRail {
     scroll: ScrollBox,
     rows: RefCell<Vec<TreeRowWidget>>,
     empty_hint: Text,
-    footer: Text,
     on_row_click: TreeRowClickCb,
     on_new_click: NewChatClickCb,
 }
@@ -686,10 +674,8 @@ impl WorkspaceTreeRail {
         let empty_hint = Text::new(app, "No conversations yet.\nPress + to start one.")
             .fg(t.overlay1)
             .wrap(WrapMode::Word)
+            .grow(1.0)
             .visible(false);
-        let footer = Text::new(app, "ctrl+b hide · ctrl+s all")
-            .fg(t.overlay1)
-            .shrink(0.0);
 
         let root = View::new(app)
             .width(34)
@@ -703,8 +689,7 @@ impl WorkspaceTreeRail {
             .gap(1)
             .child(&hdr)
             .child(&scroll)
-            .child(&empty_hint)
-            .child(&footer);
+            .child(&empty_hint);
 
         Self {
             app: app.clone(),
@@ -714,7 +699,6 @@ impl WorkspaceTreeRail {
             scroll,
             rows: RefCell::new(Vec::new()),
             empty_hint,
-            footer,
             on_row_click: Rc::new(RefCell::new(None)),
             on_new_click,
         }
@@ -737,6 +721,7 @@ impl WorkspaceTreeRail {
         spec_active: bool,
         exec_active: bool,
         comp_active: bool,
+        spinner_tick: usize,
         focused: bool,
         t: &Theme,
     ) {
@@ -747,7 +732,6 @@ impl WorkspaceTreeRail {
             .set_text(t.pill_spans("Workspace", t.crust, if focused { t.accent } else { t.blue }, t.mantle));
         self.new_pill
             .set_text(t.pill_spans("+", t.crust, t.teal, t.mantle));
-        self.footer.fg(t.overlay1);
 
         let visible = tree.visible_rows();
         if visible.is_empty() {
@@ -853,34 +837,28 @@ impl WorkspaceTreeRail {
                     } else {
                         match target {
                             ThreadTarget::Companion if comp_active => ThreadActivity::Live,
-                            ThreadTarget::Companion => ThreadActivity::Warm,
-                            ThreadTarget::ProjectFact => ThreadActivity::Warm,
                             ThreadTarget::Specifier if spec_active => ThreadActivity::Live,
                             ThreadTarget::Executor { .. } if exec_active => ThreadActivity::Live,
                             _ => ThreadActivity::Idle,
                         }
                     };
-                    let dot_col = if is_viewed {
-                        t.accent
-                    } else if act == ThreadActivity::Live {
-                        t.teal
+                    let indicator = if act == ThreadActivity::Live {
+                        let spin = TREE_SPINNER[spinner_tick % TREE_SPINNER.len()];
+                        format!("{spin} ").fg(t.teal).bold()
+                    } else if is_viewed {
+                        "● ".fg(t.accent).bold()
                     } else {
-                        target.badge_color(t)
+                        "● ".fg(target.badge_color(t))
                     };
-                    let lbl = truncate_chars(&target.label(), 11);
+                    let lbl = truncate_chars(&target.label(), 20);
                     let lbl_sp = if is_viewed || is_sel {
                         lbl.fg(t.text).bold()
                     } else {
                         lbl.fg(t.subtext1)
                     };
                     w.left
-                        .set_text(vec![branch.fg(t.surface2), "● ".fg(dot_col), lbl_sp]);
-                    let (ptxt, pfg, pbg) = if is_viewed {
-                        ("view", t.crust, t.accent)
-                    } else {
-                        act.pill(t)
-                    };
-                    w.right.set_text(t.pill_spans(ptxt, pfg, pbg, row_bg));
+                        .set_text(vec![branch.fg(t.surface2), indicator, lbl_sp]);
+                    w.right.set_text("");
                 }
                 TreeRowKind::ProbesGroup {
                     count, expanded, ..
@@ -902,22 +880,24 @@ impl WorkspaceTreeRail {
                     let on_this_conv = active_conv == Some(conv_id.as_str());
                     let is_viewed = on_this_conv && active_thread == target;
                     let branch = if *is_last { "     └ " } else { "     ├ " };
-                    let lbl = truncate_chars(&target.label(), 13);
+                    let is_live = on_this_conv && spec_active;
+                    let indicator = if is_live {
+                        let spin = TREE_SPINNER[spinner_tick % TREE_SPINNER.len()];
+                        format!("{spin} ").fg(t.teal).bold()
+                    } else if is_viewed {
+                        "● ".fg(t.accent).bold()
+                    } else {
+                        "● ".fg(target.badge_color(t))
+                    };
+                    let lbl = truncate_chars(&target.label(), 18);
                     let lbl_sp = if is_viewed || is_sel {
                         lbl.fg(t.text).bold()
                     } else {
                         lbl.fg(t.subtext0)
                     };
-                    w.left.set_text(vec![
-                        branch.fg(t.surface2),
-                        "· ".fg(target.badge_color(t)),
-                        lbl_sp,
-                    ]);
-                    if is_viewed {
-                        w.right.set_text(t.pill_spans("view", t.crust, t.accent, row_bg));
-                    } else {
-                        w.right.set_text("");
-                    }
+                    w.left
+                        .set_text(vec![branch.fg(t.surface2), indicator, lbl_sp]);
+                    w.right.set_text("");
                 }
             }
         }

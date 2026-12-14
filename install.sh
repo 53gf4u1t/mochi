@@ -25,9 +25,27 @@ if ! command -v uv >/dev/null 2>&1; then
     export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 fi
 
-# 3. Require git (for cloning Mochi & parallel worktree Executors)
+# 3. Ensure git (runtime requirement for project init, parallel worktree Executors, and fast-path branches)
 if ! command -v git >/dev/null 2>&1; then
-    say "ERROR: git is required to install Mochi and run parallel worktree Executors." >&2
+    say "Installing git..."
+    if command -v apt-get >/dev/null 2>&1; then
+        (sudo apt-get update -qq && sudo apt-get install -y -qq git) || (apt-get update -qq && apt-get install -y -qq git) || true
+    elif command -v dnf >/dev/null 2>&1; then
+        (sudo dnf install -y -q git) || (dnf install -y -q git) || true
+    elif command -v pacman >/dev/null 2>&1; then
+        (sudo pacman -S --noconfirm --needed git) || (pacman -S --noconfirm --needed git) || true
+    elif command -v apk >/dev/null 2>&1; then
+        (sudo apk add --no-cache git) || (apk add --no-cache git) || true
+    elif command -v zypper >/dev/null 2>&1; then
+        (sudo zypper --non-interactive install git) || (zypper --non-interactive install git) || true
+    elif command -v brew >/dev/null 2>&1; then
+        brew install git || true
+    elif command -v xcode-select >/dev/null 2>&1; then
+        xcode-select --install || true
+    fi
+fi
+if ! command -v git >/dev/null 2>&1; then
+    say "ERROR: git is required to install and run Mochi. Install git and re-run this script." >&2
     exit 1
 fi
 
