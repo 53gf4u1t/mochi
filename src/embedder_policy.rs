@@ -59,10 +59,6 @@ pub fn hardware_has_gpu() -> bool {
     cfg!(all(target_os = "macos", target_arch = "aarch64")) || which::which("nvidia-smi").is_ok()
 }
 
-pub fn preferred_embedder_for_hardware() -> EmbedderBackend {
-    preferred_embedder_for_hardware_in(&models_dir(&crate::config::UserSettings::data_dir()))
-}
-
 pub fn preferred_embedder_for_hardware_in(mdir: &Path) -> EmbedderBackend {
     if hardware_has_gpu() && Qwen3VlEmbedder::find_binary_in(Some(mdir)).is_some() {
         EmbedderBackend::Qwen3Vl2b
@@ -100,15 +96,6 @@ pub fn detect_hardware_mismatch_for(
         }),
         _ => None,
     }
-}
-
-pub fn wipe_models_dir(mdir: &Path) -> Result<()> {
-    if !mdir.is_dir() { return Ok(()); }
-    for ent in fs::read_dir(mdir)? {
-        let p = ent?.path();
-        if p.is_dir() { fs::remove_dir_all(&p)?; } else { fs::remove_file(&p)?; }
-    }
-    Ok(())
 }
 
 fn dir_has_name(root: &Path, filename: &str, depth: usize) -> bool {

@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) static SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -49,9 +48,7 @@ pub struct SessionStore {
     pub data_dir: PathBuf,
 }
 
-pub(crate) fn now_unix_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
+pub(crate) use crate::fs_util::now_unix_ms;
 
 pub fn sanitize_slug(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(48));

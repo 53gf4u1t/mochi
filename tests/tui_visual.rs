@@ -352,7 +352,7 @@ fn opentui_interactive_composer_and_tabs_emit_commands() -> Result<()> {
 
     app.type_text("Build a clean CLI");
     app.press("enter");
-    assert!(matches!(cmds.borrow().as_slice(), [UiCommand::SendUserMessage { text }] if text == "Build a clean CLI"));
+    assert!(matches!(cmds.borrow().as_slice(), [UiCommand::SendUserMessage { text, .. }] if text == "Build a clean CLI"));
     let busy_txt = app.render().text();
     assert!(busy_txt.contains("Build a clean CLI"));
     assert!(busy_txt.contains("esc stop"), "busy footer must advertise `esc stop`:\n{busy_txt}");
@@ -471,10 +471,10 @@ fn opentui_setup_wizard_renders_all_steps_with_intuitive_shortcuts_and_zero_alt(
 #[test]
 fn agent_prompts_enforce_pragmatic_asd_ste100_without_constraining_think() {
     let orch = mochi::prompts::companion_system_prompt("concise");
-    let spec_orch = mochi::prompts::specifier_companion_system_prompt("p", "/w", "/p", "/t", "/ps", "/cs", "/ca");
-    let spec = mochi::prompts::specifier_system_prompt("p", "/w", "demo", "/p/demo.rs", "/ps", "/cs", "/ca");
-    let exp = mochi::prompts::exploiter_system_prompt("/w", "demo", "/p/demo.rs", "/cs", "/ps");
-    let exec = mochi::prompts::executor_system_prompt("p", "[]", "/t", "/ps", "/cs", "/ca", "/a", 5);
+    let spec_orch = mochi::prompts::specifier_companion_system_prompt("p", "/w", "/p", "/ps", "/cs", "/ca");
+    let spec = mochi::prompts::specifier_system_prompt("p", "/w", "demo", "/p/demo.rs", "/ps", "/cs", "/ca", Some("/t/spec_full.jsonl"));
+    let exp = mochi::prompts::exploiter_system_prompt("/w", "demo", "/p/demo.rs", "/cs", "/ps", Some("/t/exp_full.jsonl"));
+    let exec = mochi::prompts::executor_system_prompt("p", "[]", "/ps", "/cs", "/ca", "/a", 5, Some("/t/exec_full.jsonl"));
 
     assert!(orch.contains("ASD-STE100") && orch.contains("leave internal <think> reasoning unconstrained"));
     for (name, p) in [("spec_orch", spec_orch), ("spec", spec), ("exp", exp), ("exec", exec)] {
@@ -929,6 +929,7 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     w_st.zoom_thread(mochi::tui_workspace_tree::ThreadTarget::Specifier);
     w_st.zoomed_entries.push(mochi::tui_workspace_tree::ThreadDisplayEntry::User {
         text: "Make sure narrow terminals (<104 cols) auto-hide both rails cleanly.".into(),
+        timestamp: Some("13:20Z".into()),
     });
     w_st.zoomed_epoch = w_st.zoomed_epoch.wrapping_add(1);
     u160w.sync(&w_st);
@@ -957,7 +958,7 @@ async fn companion_ask_project_fact_back_and_forth_jargon_stripping() -> Result<
         ResponseItem::function_call("q0", "ask_question", r#"{"question":"Your habits are saved locally on your device so it opens instantly offline. Would you also want optional cloud backup later?","options":["Local-only is great","Keep cloud backup easy later"],"multi_select":false,"note_prompt":"Why does that storage setup feel right?"}"#),
     ]));
     let mut orch = Companion::new(cfg, Arc::clone(&llm) as Arc<dyn LlmClient>, None);
-    let q = orch.draft_personalized_question("Wait, what database are you using?").await?;
+    let q = orch.handle_user_message("Wait, what database are you using?", None, None).await?.question.expect("question");
     assert!(q.question.contains("saved locally on your device"));
     assert!(!q.question.contains("WAL"), "jargon must be stripped before reaching user");
     assert_eq!(llm.recorded_calls().len(), 6);
@@ -1018,7 +1019,7 @@ fn tui_sessions_switcher_renders_cleanly_and_switches_archived() -> Result<()> {
 
 #[test]
 fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_work() -> Result<()> {
-    use mochi::companion::{ACK_ONLY_INSTRUCTION, CLONE_TOOL_PREFIX, FORWARD_TOOL_PREFIX};
+    use mochi::companion::{CLONE_TOOL_PREFIX, FORWARD_TOOL_PREFIX, PENDING_WIRE_NOTE};
     use mochi::llm::ResponseItem;
     use mochi::tui_state::{ActiveView, ChatFocus};
 
@@ -1028,18 +1029,19 @@ fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_
     std::fs::create_dir_all(&cfg.conversation_dir)?;
 
     // Write a realistic transcript with:
-    // - a legacy user message polluted with ACK_ONLY_INSTRUCTION
     // - an internal forward_to_specifier call + output (must stay hidden)
     // - a Companion reply
-    // - a two-beat ask_question where the final odd call is UNANSWERED
+    // - a two-beat ask_question where the final odd call is UNANSWERED (even with `[pending]` + intervening chat)
     let items = vec![
-        ResponseItem::user(format!("Build a habit tracker\n\n{ACK_ONLY_INSTRUCTION}")),
+        ResponseItem::user("Build a habit tracker"),
         ResponseItem::function_call("fwd1", "forward_to_specifier", r#"{"requirement":"Build a habit tracker"}"#),
-        ResponseItem::function_call_output("fwd1", format!("{FORWARD_TOOL_PREFIX}Forwarded")),
+        ResponseItem::function_call_output("fwd1", format!("{FORWARD_TOOL_PREFIX} ok")),
         ResponseItem::assistant("Got it — builders are starting."),
         ResponseItem::function_call("ask_0", "ask_question", r#"{"question":"Draft?","options":["A","B"],"multi_select":false,"note_prompt":"Why?"}"#),
-        ResponseItem::function_call_output("ask_0", format!("{CLONE_TOOL_PREFIX}0 -> Clone prediction (PROBABLE guess)]: Single-screen daily grid\nRefine.")),
+        ResponseItem::function_call_output("ask_0", format!("{CLONE_TOOL_PREFIX}0]: Single-screen daily grid")),
         ResponseItem::function_call("ask_1", "ask_question", r#"{"question":"Which daily layout feels clearest?","options":["Single-screen daily grid","Split list + analytics"],"multi_select":false,"note_prompt":"What makes that better?"}"#),
+        ResponseItem::function_call_output("ask_1", PENDING_WIRE_NOTE),
+        ResponseItem::user("Just a side note before I answer"),
     ];
     let mut raw = String::new();
     for it in &items {
@@ -1189,7 +1191,7 @@ fn chat_workspace_3pane_tree_zoom_direct_steer_and_responsive_rails() -> Result<
     assert!(st.zoomed_entries.iter().any(|e| matches!(e, mochi::tui_workspace_tree::ThreadDisplayEntry::ToolChip { tool, ok: true, .. } if tool == "bash")));
     st.input = "Focus on responsive breakpoints".into();
     let cmd = st.submit_chat_input().expect("direct steer command");
-    assert!(matches!(cmd, UiCommand::SendThreadMessage { target: ThreadTarget::Specifier, text } if text == "Focus on responsive breakpoints"));
+    assert!(matches!(cmd, UiCommand::SendThreadMessage { target: ThreadTarget::Specifier, text, .. } if text == "Focus on responsive breakpoints"));
 
     // 6. Adversarial: read-only finalized ProbeWorker refuses direct steering (fail closed!)
     st.zoom_thread(ThreadTarget::ProbeWorker { role: WorkerRole::Specifier, probe_name: "core".into() });

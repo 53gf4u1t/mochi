@@ -30,7 +30,7 @@ pub struct ProbePlanItem {
     pub scope_and_requirements: String,
 }
 
-/// Tracks authorized per-Probe Specifier writes so Executor's tamper-detection (`verify_probe_hashes`)
+/// Tracks authorized per-Probe Specifier writes so Executor's tamper-detection (`verify_hashes`)
 /// never false-positives on concurrent background hardening patches, while still failing closed on
 /// any unauthorized edit or deletion.
 #[derive(Default)]
@@ -375,8 +375,8 @@ impl ProbeHub {
         Ok(out)
     }
 
-    /// Awaits all initial v1 waiters queued by `spawn_from_plan`.
-    pub async fn wait_all_v1_ready(&self) -> Result<Vec<(PathBuf, ProbeSpec)>> {
+    /// Awaits all initial probe waiters queued by `spawn_from_plan`.
+    pub async fn wait_initial_probes(&self) -> Result<Vec<(PathBuf, ProbeSpec)>> {
         let waiters: Vec<ProbeReadyWaiter> = self.v1_waiters.lock().drain(..).collect();
         Self::wait_ready(waiters).await
     }
@@ -428,7 +428,7 @@ impl ProbeHub {
             ));
         }
         format!(
-            "[LIVE PROBE UPDATE from Specifier]:\n{}\nRe-run `run_probes` to verify your deliverable against the updated Probe(s).",
+            "[LIVE PROBE UPDATE from Specifier]:\n{}\nRe-run `mochi probe run` in `bash` to verify your deliverable against the updated Probe(s).",
             lines.join("\n")
         )
     }

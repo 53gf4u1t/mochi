@@ -416,7 +416,7 @@ fn tui_provider_error_card_surfaces_exact_error_and_switches_profile_or_model_or
     assert!(app.handle_key(KeyCode::Char('p'), Modifiers::NONE).is_none());
     assert!(app.profile_modal_open);
     let cmd = app.handle_key(KeyCode::Enter, Modifiers::NONE);
-    assert!(matches!(cmd, Some(UiCommand::SendUserMessage { ref text }) if text == "build cronnext"));
+    assert!(matches!(cmd, Some(UiCommand::SendUserMessage { ref text, .. }) if text == "build cronnext"));
     assert!(!app.profile_modal_open);
     assert_eq!(app.settings.active_profile.as_deref(), Some("backup"));
     assert_eq!(UserSettings::load_from(&cfg_path)?.active_profile.as_deref(), Some("backup"));

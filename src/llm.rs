@@ -5,8 +5,10 @@ use crate::config::{
 };
 use crate::http_retry::{send_with_retries, RETRY_BACKOFFS_SECS};
 pub use crate::openai_types::{
-    MessageRole, ModelCaps, ModelResponse, ResourceMeter, ResponseItem, ResponseRequest,
-    TextDeltaCallback, ToolChoice, ToolDefinition,
+    ItemMeta, MessageRole, ModelCaps, ModelResponse, ParsedMessageFooter, ResourceMeter,
+    ResponseItem, ResponseRequest, TextDeltaCallback, ToolChoice, ToolDefinition, TranscriptRecord,
+    format_bubble_timestamp, format_utc_datetime, now_unix_ms, split_message_meta_footer,
+    stamp_message_with_meta,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -404,40 +406,58 @@ fn build_chat_messages<'a>(input: &'a [ResponseItem], send_cc: bool) -> Vec<Chat
 fn prepare_chat_payload(
     req: &ResponseRequest<'_>,
     workspace_dir: &Path,
+    inject_env_header: bool,
 ) -> (Vec<ResponseItem>, Vec<ToolDefinition>) {
     let mut input = Vec::with_capacity(req.input.len() + 1);
     input.extend_from_slice(req.input);
 
-    let env_header = format!(
-        "<env>\n  Working directory: {}\n  Platform: {}\n</env>",
-        workspace_dir.display(),
-        std::env::consts::OS,
-    );
-    let combined_system = match req.instructions.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(inst) => format!("{env_header}\n\n{inst}"),
-        None => env_header,
+    let combined_system = if inject_env_header {
+        let env_header = format!(
+            "<env>\n  Working directory: {}\n  Platform: {}\n</env>",
+            workspace_dir.display(),
+            std::env::consts::OS,
+        );
+        Some(match req.instructions.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(inst) => format!("{env_header}\n\n{inst}"),
+            None => env_header,
+        })
+    } else {
+        req.instructions
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     };
 
-    if let Some(ResponseItem::Message {
-        role: MessageRole::Developer,
-        content,
-    }) = input.first_mut()
-    {
-        if !content.trim_start().starts_with("<env>") {
-            *content = format!("{combined_system}\n\n{content}");
+    if let Some(sys_text) = combined_system {
+        if let Some(ResponseItem::Message {
+            role: MessageRole::Developer,
+            content,
+        }) = input.first_mut()
+        {
+            let should_prepend = if inject_env_header {
+                !content.trim_start().starts_with("<env>")
+            } else {
+                content.trim() != sys_text.trim()
+            };
+            if should_prepend {
+                *content = format!("{sys_text}\n\n{content}");
+            }
+        } else {
+            input.insert(
+                0,
+                ResponseItem::Message {
+                    role: MessageRole::Developer,
+                    content: sys_text,
+                },
+            );
         }
-    } else {
-        input.insert(
-            0,
-            ResponseItem::Message {
-                role: MessageRole::Developer,
-                content: combined_system,
-            },
-        );
     }
 
     let mut tools = req.tools.to_vec();
     if tools.is_empty() {
+        // Always include a non-callable tool schema so routers like FreeLLMApi strictly filter
+        // candidate models to `supports_tools == true` (preventing sticky sessions from landing
+        // on non-tool models and breaking subsequent agentic turns).
         tools.push(ToolDefinition {
             kind: "function".into(),
             name: "never_call_this_tool".into(),
@@ -571,6 +591,7 @@ fn chat_resp_to_model_response(
             .unwrap_or(0),
         cost_usd: usage.cost.unwrap_or(0.0),
         model: parsed.model.unwrap_or_else(|| req_model.to_string()),
+        routed_model: None,
         incomplete_reason: finish_reason
             .filter(|r| r != "stop" && r != "tool_calls")
             .map(|r| format!("incomplete: {r}")),
@@ -603,6 +624,7 @@ fn responses_resp_to_model_response(
             .unwrap_or(0),
         cost_usd: usage.cost.unwrap_or(0.0),
         model: parsed.model.unwrap_or_else(|| req_model.to_string()),
+        routed_model: None,
         incomplete_reason,
     })
 }
@@ -932,6 +954,7 @@ pub struct ProviderClient {
     http: Client,
     credential: ProviderCredential,
     endpoint: String,
+    provider_label: Option<&'static str>,
     workspace_dir: PathBuf,
     decisions_override: Option<String>,
     caps_cache: OnceCell<HashMap<String, ModelCaps>>,
@@ -953,12 +976,18 @@ impl ProviderClient {
             http: crate::fs_util::shared_http().clone(),
             credential,
             endpoint: endpoint.into(),
+            provider_label: None,
             workspace_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             decisions_override: None,
             caps_cache: OnceCell::new(),
             cache_ctrl_unsupported: Mutex::new(HashSet::new()),
             stream_unsupported: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn with_provider_label(mut self, label: &'static str) -> Self {
+        self.provider_label = Some(label);
+        self
     }
 
     pub fn with_workspace_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -995,7 +1024,14 @@ impl ProviderClient {
         self.is_opencode() && self.credential.is_oauth()
     }
 
+    fn is_freellmapi(&self) -> bool {
+        self.provider_label == Some("FreeLLMApi")
+    }
+
     fn provider_name(&self) -> &'static str {
+        if let Some(lbl) = self.provider_label {
+            return lbl;
+        }
         if self.is_opencode() {
             "OpenCode"
         } else {
@@ -1006,6 +1042,15 @@ impl ProviderClient {
     fn inference_endpoint(&self) -> String {
         if self.is_opencode_oauth() {
             return OPENCODE_CHAT_URL.into();
+        }
+        if self.is_freellmapi() {
+            if let Some(prefix) = self.endpoint.strip_suffix("/responses") {
+                return format!("{prefix}/chat/completions");
+            }
+            if self.endpoint.ends_with("/chat/completions") {
+                return self.endpoint.clone();
+            }
+            return format!("{}/v1/chat/completions", self.endpoint.trim_end_matches('/'));
         }
         if self.is_opencode() {
             return OPENCODE_RESPONSES_URL.into();
@@ -1031,6 +1076,14 @@ impl ProviderClient {
     pub fn decisions_endpoint(&self) -> String {
         if let Some(ov) = &self.decisions_override {
             return ov.clone();
+        }
+        if self.is_freellmapi() {
+            for suffix in ["/v1/responses", "/v1/chat/completions"] {
+                if let Some(p) = self.endpoint.strip_suffix(suffix) {
+                    return format!("{p}/v1/decisions");
+                }
+            }
+            return format!("{}/v1/decisions", self.endpoint.trim_end_matches('/'));
         }
         if self.is_opencode() {
             return DEFAULT_OPENCODE_DECISIONS_URL.into();
@@ -1068,9 +1121,17 @@ impl ProviderClient {
         if let Some(org) = &auth.oauth_org_id {
             r = r.header("x-opencode-org-id", org);
         }
-        if let Some(sid) = hsid {
-            r = r.header("x-session-id", sid);
+        if self.is_opencode_oauth() {
+            let sid = "ses_d8cab860cffeVjHw2ZUpsy4I92";
+            r = r
+                .header("x-session-id", sid)
+                .header("x-session-affinity", sid);
+        } else {
+            if let Some(sid) = hsid {
+                r = r.header("x-session-id", sid);
+            }
         }
+
         r
     }
 
@@ -1081,7 +1142,9 @@ impl ProviderClient {
     fn empty_key_error(&self) -> anyhow::Error {
         anyhow!(
             "{} is empty",
-            if self.is_opencode() {
+            if self.is_freellmapi() {
+                "FREELLMAPI_API_KEY"
+            } else if self.is_opencode() {
                 "OPENCODE_API_KEY"
             } else {
                 "OPENROUTER_API_KEY"
@@ -1092,6 +1155,9 @@ impl ProviderClient {
     async fn load_catalog(&self) -> &HashMap<String, ModelCaps> {
         self.caps_cache
             .get_or_init(|| async {
+                if self.is_freellmapi() {
+                    return HashMap::new();
+                }
                 crate::models_cache::load_or_fetch_catalog(&self.http, &self.models_endpoint())
                     .await
             })
@@ -1101,7 +1167,8 @@ impl ProviderClient {
     /// Enables prompt `cache_control: {"type": "ephemeral"}` across explicit-cache, cache-read,
     /// and `:free` models, relying on runtime HTTP 400 auto-downgrade if an endpoint rejects it.
     pub fn should_send_cache_control(&self, model: &str, caps: Option<ModelCaps>) -> bool {
-        if (self.is_opencode() && !self.credential.is_oauth())
+        if self.is_freellmapi()
+            || (self.is_opencode() && !self.credential.is_oauth())
             || self.cache_ctrl_unsupported.lock().unwrap().contains(model)
         {
             return false;
@@ -1129,24 +1196,38 @@ impl LlmClient for ProviderClient {
         let mut oauth_refreshed = false;
 
         let cache_key = req.session_id.map(compact_cache_key);
-        let use_chat = self.is_opencode_oauth();
+        let use_chat = self.is_opencode_oauth() || self.is_freellmapi();
         let url = self.inference_endpoint();
-        let chat_prepared = use_chat.then(|| prepare_chat_payload(&req, &self.workspace_dir));
+        let chat_prepared =
+            use_chat.then(|| prepare_chat_payload(&req, &self.workspace_dir, self.is_opencode_oauth()));
 
         for _ in 0..8 {
             let auth = self.credential.material().await?;
             let resp = send_with_retries(
                 || {
-                    let rb = self.post_req(&url, req.session_id, &auth);
+                    let mut rb = self.post_req(&url, req.session_id, &auth);
+                    if self.is_freellmapi() && !req.tools.is_empty() {
+                        rb = rb.header("X-FreeLLM-Task-Type", "code");
+                    }
                     if let Some((chat_input, chat_tools_raw)) = &chat_prepared {
                         let chat_tools: Vec<ChatToolDefinition<'_>> = chat_tools_raw
                             .iter()
                             .map(ChatToolDefinition::from)
                             .collect();
-                        let chat_tool_choice = (!req.tools.is_empty())
-                            .then_some(tc_override.as_ref().or(req.tool_choice.as_ref()))
-                            .flatten()
-                            .map(ChatToolChoice::from);
+                        let chat_tool_choice = if !req.tools.is_empty() {
+                            tc_override
+                                .as_ref()
+                                .or(req.tool_choice.as_ref())
+                                .map(ChatToolChoice::from)
+                        } else if self.is_freellmapi() {
+                            // Keep tool-only routing active while preventing the dummy tool from being called.
+                            Some(match tc_override.as_ref() {
+                                Some(ov) => ChatToolChoice::from(ov),
+                                None => ChatToolChoice::None,
+                            })
+                        } else {
+                            None
+                        };
                         rb.json(&ChatCompletionsReq {
                             model: req.model,
                             messages: build_chat_messages(chat_input, send_cc),
@@ -1221,6 +1302,12 @@ impl LlmClient for ProviderClient {
                 ));
             }
 
+            let routed_via = resp
+                .headers()
+                .get("x-routed-via")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let parsed_outcome: Result<
                 std::result::Result<
                     (std::result::Result<ModelResponse, Value>, bool),
@@ -1256,7 +1343,7 @@ impl LlmClient for ProviderClient {
                 Err(e) => return Err(anyhow!("read {} response body: {e}", self.provider_name())),
             };
 
-            let model_resp = match model_res {
+            let mut model_resp = match model_res {
                 Ok(r) => r,
                 Err(_) if body_retries < 3 => {
                     body_retries += 1;
@@ -1271,6 +1358,9 @@ impl LlmClient for ProviderClient {
                     ));
                 }
             };
+            if model_resp.routed_model.is_none() {
+                model_resp.routed_model = routed_via;
+            }
 
             if !emitted_deltas && let Some(cb) = &req.on_text_delta {
                 let fallback_txt = model_resp.output_text();
@@ -1336,6 +1426,10 @@ impl LlmClient for ProviderClient {
             .await?;
         }
         if !resp.status().is_success() {
+            if self.is_freellmapi() {
+                // If no decision model key is enabled in FreeLLMApi, fall back cleanly to LLM mode.
+                return Ok(None);
+            }
             return Err(anyhow!(
                 "{} Decisions HTTP {} for {model}: {}",
                 self.provider_name(),
@@ -1473,6 +1567,7 @@ impl LlmClient for MockLlmClient {
             reasoning_tokens: 0,
             cost_usd: 0.0,
             model: req.model.to_string(),
+            routed_model: None,
             incomplete_reason: None,
         })
     }

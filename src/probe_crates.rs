@@ -1,5 +1,5 @@
 use crate::config::UserSettings;
-use crate::fs_util::dir_size_bytes;
+use crate::fs_util::{dir_size_bytes, now_unix_secs};
 use anyhow::{Context, Result, anyhow, bail};
 use semver::VersionReq;
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,6 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 
 pub const PROBE_CRATE_PRUNE_SECS: u64 = 30 * 24 * 3600;
@@ -27,10 +26,6 @@ struct UsageRegistry {
 
 pub fn probe_crates_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("resources").join("probe_crates")
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// Parses & strictly validates optional crate dependencies from a Probe `.rs` file header.
@@ -210,7 +205,7 @@ pub fn compile_probe_with_deps_in(rs_path: &Path, cache_bin_dir: &Path, pool_dir
     let dep_set_id = &dep_hasher.finalize().to_hex()[..12];
 
     let _lock = acquire_pool_lock(pool_dir)?;
-    let now = now_unix();
+    let now = now_unix_secs();
     let mut reg = load_usage(pool_dir);
     let mut pruned_any = false;
     reg.crates.retain(|k, v| {
@@ -234,6 +229,9 @@ pub fn compile_probe_with_deps_in(rs_path: &Path, cache_bin_dir: &Path, pool_dir
         .arg(work_dir.join("Cargo.toml"))
         .arg("--target-dir")
         .arg(&target_dir);
+    if validated.is_empty() {
+        cmd.arg("--offline");
+    }
     if let Some(linker) = crate::rust_probe::fallback_c_linker() {
         cmd.env("CC", linker)
             .env("RUSTFLAGS", format!("-C debuginfo=0 -C linker={linker}"));
@@ -259,10 +257,12 @@ pub fn compile_probe_with_deps_in(rs_path: &Path, cache_bin_dir: &Path, pool_dir
     tmp.persist(&bin_path).map_err(|e| anyhow!("persist probe binary {}: {}", bin_path.display(), e.error))?;
 
     // Only persist usage metadata AFTER a successful build so broken deps never pollute the pool.
-    for (name, spec) in validated {
-        reg.crates.insert(name, CrateUsage { spec, last_used_unix: now });
+    if !validated.is_empty() {
+        for (name, spec) in validated {
+            reg.crates.insert(name, CrateUsage { spec, last_used_unix: now });
+        }
+        save_usage(pool_dir, &reg)?;
     }
-    save_usage(pool_dir, &reg)?;
     Ok((bin_path, source_hash))
 }
 

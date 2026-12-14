@@ -287,7 +287,7 @@ impl ModelPickerWidget {
             role_tabs_row = role_tabs_row.child(tab);
         }
         let search_input = Input::new(app)
-            .placeholder("Filter models or providers (e.g. free, opencode, openrouter, claude)…")
+            .placeholder("Filter models or providers (e.g. free, opencode, openrouter, freellmapi, claude)…")
             .bind("ctrl+v", EditorAction::Paste);
         let search_box = View::new(app)
             .border(BorderStyle::Single)
@@ -456,6 +456,7 @@ impl ModelPickerWidget {
                 let prov_col = match m.provider.as_str() {
                     "opencode" => t.peach,
                     "openrouter" => t.blue,
+                    "freellmapi" => t.teal,
                     _ => t.teal,
                 };
                 let mut lsp: Vec<Span<'static>> = Vec::new();
@@ -491,11 +492,7 @@ impl ModelPickerWidget {
     }
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
-    let mut chars = s.chars();
-    let head: String = chars.by_ref().take(max.saturating_sub(1)).collect();
-    if chars.next().is_some() { format!("{head}…") } else { s.to_string() }
-}
+use crate::fs_util::truncate_chars;
 
 /// Formats a compact human-readable model label for status bars & error titles (e.g. `OpenCode · muse-ember-1.1-free`).
 pub fn format_role_model_badge(raw: &str, fallback_provider: &str) -> String {

@@ -10,7 +10,7 @@ use crate::prompts::{
 };
 use crate::sandbox::SandboxPolicy;
 use crate::shell::default_cmd_timeout;
-use crate::tools::mark_prunable_tool;
+use crate::tools::{bash_tool, mark_prunable_tool};
 use crate::transcript::Transcript;
 use crate::web_research::{
     WebResearchManager, WebToolkit, handle_web_research_call, is_web_research_tool,
@@ -26,22 +26,7 @@ pub const FACT_TOOL_PREFIX: &str = "[ProjectFact]: ";
 const MAX_FACT_STEPS: usize = 24;
 
 pub fn research_tools() -> Vec<ToolDefinition> {
-    vec![
-        ToolDefinition::function(
-            "bash",
-            "Run a sandboxed shell command (cwd = project workspace) to inspect files, search text, check git state, or run quick Python/CLI analysis. Batch independent commands in one turn to run them concurrently. Workspace, probes, and project metadata are kernel-enforced read-only; only hidden scratchpads and `/tmp` are writable (no network; use `web_research_spawn` for web lookups).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string", "description": "Shell command to execute (read-only over workspace/probes; writable only in scratchpads & /tmp)." },
-                    "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 120, "description": "Command timeout in seconds." }
-                },
-                "required": ["command", "timeout_sec"],
-                "additionalProperties": false
-            }),
-        ),
-        mark_prunable_tool(),
-    ]
+    vec![bash_tool(), mark_prunable_tool()]
 }
 
 /// Persistent Freehand factual Q&A subagent queried by the code-blind Companion.
@@ -88,16 +73,14 @@ impl ProjectFactAgent {
         )
         .with_session_prefix(config.project_session_id("web_research", "fact"));
         let ext = AgentExtensions::load_for_config(config, AgentRole::FactAgent);
-        let policy = SandboxPolicy::from_config(config)
-            .with_workspace_readonly(true)
-            .with_scratchpad_only_writes(true);
         let transcript_path = config.fact_agent_transcript_path();
         if let Some(parent) = transcript_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let _ = fs::create_dir_all(&policy.project_scratchpad);
+        let full_log_path = Transcript::full_log_path_for(&transcript_path);
+        let full_log_str = full_log_path.to_string_lossy().into_owned();
         let exec_rule = reactive_tool_execution_rule(true, config.web_research_enabled);
-        let prune_rule = freehand_pruning_rule(true, Some(&transcript_path.display().to_string()));
+        let prune_rule = freehand_pruning_rule(Some(&full_log_str));
         let style = ste100_style_rule(80, None);
         // Project-scoped static instructions (zero per-conversation paths so KV-cache stays hot across conversations).
         let static_instructions = format!(
@@ -111,12 +94,19 @@ impl ProjectFactAgent {
              {style}",
             config.workspace_dir.display(),
             config.probes_dir().display(),
-            policy.project_scratchpad.display(),
+            config.project_scratchpad_dir().display(),
         );
         let transcript = Transcript::load_or_new(static_instructions.clone(), Some(transcript_path))
             .unwrap_or_else(|_| {
                 Transcript::new(static_instructions, None).expect("in-memory transcript")
             });
+        let mut policy = SandboxPolicy::from_config(config)
+            .with_workspace_readonly(true)
+            .with_scratchpad_only_writes(true);
+        if let Some(ro) = transcript.full_log_path() {
+            policy = policy.with_readonly_paths(vec![ro.to_path_buf()]);
+        }
+        let _ = fs::create_dir_all(&policy.project_scratchpad);
         let context_limit = config.effective_context_budget(None);
         let mut meter = ResourceMeter::new(MAX_FACT_STEPS, context_limit);
         meter.context_tokens = transcript.estimated_tokens();
@@ -157,12 +147,27 @@ impl ProjectFactAgent {
     }
 
     pub async fn ask(&mut self, question: &str) -> Result<String> {
+        self.ask_at(question, "companion", crate::llm::now_unix_ms()).await
+    }
+
+    pub async fn ask_at(&mut self, question: &str, from: &str, sent_ms: u64) -> Result<String> {
+        let bridge = crate::agent_bridge::AgentBridge::start(
+            &self.config,
+            Some(self.ext.clone()),
+            None,
+        )
+        .await
+        .ok();
+        let mut policy = self.policy.clone();
+        if let Some(b) = &bridge {
+            policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string());
+        }
         let mut drv = FreehandDriver::new(
             &self.workspace,
             self.max_timeout_sec,
             self.context_limit,
             self.compaction_ratio,
-            self.policy.clone(),
+            policy,
             None,
             None,
         );
@@ -178,13 +183,13 @@ impl ProjectFactAgent {
         self.meter.max_turns = MAX_FACT_STEPS;
         self.meter.turn = 0;
 
-        let mut base_tools = research_tools();
+        let mut tools = research_tools();
         if self.config.web_research_enabled {
-            base_tools.extend(parent_web_research_tools());
+            tools.extend(parent_web_research_tools());
         }
-        let (instructions, tools) = self
+        let instructions = self
             .ext
-            .augment(self.transcript.instructions().to_string(), base_tools)
+            .augment_for_bash(self.transcript.instructions().to_string())
             .await;
 
         let ledger_block = LivingLedger::load(&self.ledger_path)
@@ -214,19 +219,20 @@ impl ProjectFactAgent {
         };
 
         self.meter.context_tokens = self.transcript.estimated_tokens();
-        self.transcript.push(ResponseItem::user(format!(
-            "{ledger_prefix}Question: {question}\n{}",
-            self.meter.format()
-        )))?;
+        let ask_body = format!("{ledger_prefix}Question: {question}\n{}", self.meter.format());
+        self.transcript
+            .push_user_stamped(&ask_body, from, sent_ms)?;
 
         for step in 1..=MAX_FACT_STEPS {
             for n in self.web.drain_completed() {
-                self.transcript.push(ResponseItem::user(format!(
+                let wr_body = format!(
                     "[WebResearch {} {}]:\n{}",
                     n.research_id,
                     if n.ok { "done" } else { "error" },
                     n.report
-                )))?;
+                );
+                self.transcript
+                    .push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
             }
             self.meter.turn = step;
             let _ = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter)?;
@@ -242,18 +248,22 @@ impl ProjectFactAgent {
                 .await?;
             self.meter.add_cost(resp.cost_usd);
             self.meter.add_cached_tokens(resp.cached_tokens);
+            let eff_model = resp.effective_model(&self.model);
             let (out_items, calls) = normalize_tool_calls(&resp, "fact", step);
-            self.transcript.extend(out_items)?;
+            self.transcript
+                .extend_assistant_output(out_items, "project_fact", &eff_model)?;
             if calls.is_empty() {
                 if self.web.active_count() > 0
                     && let Some(n) = self.web.wait_for_next().await
                 {
-                    self.transcript.push(ResponseItem::user(format!(
+                    let wr_body = format!(
                         "[WebResearch {} {}]:\n{}",
                         n.research_id,
                         if n.ok { "done" } else { "error" },
                         n.report
-                    )))?;
+                    );
+                    self.transcript
+                        .push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
                     continue;
                 }
                 let ans = resp.output_text().trim().to_string();
@@ -311,21 +321,9 @@ impl ProjectFactAgent {
                 let (cid, name, args) = &calls[idx];
                 self.meter.context_tokens = self.transcript.estimated_tokens();
                 let out = if name == "mark_prunable" {
-                    let val = extract_json_value(args).unwrap_or_else(|_| json!({}));
-                    let call_ids: Vec<String> = val
-                        .get("call_ids")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let note = val.get("note").and_then(Value::as_str).map(str::to_string);
-                    let n = self.transcript.mark_prunable(cid, &call_ids, note);
                     format!(
-                        "Marked {n} output(s) for KV-optimal GC (pending={}).\n{}",
-                        self.transcript.pending_marked_count(),
+                        "{}\n{}",
+                        self.transcript.apply_mark_prunable_json(cid, args),
                         self.meter.format()
                     )
                 } else if let Some(ext_out) = self.ext.try_handle_call(name, args).await {

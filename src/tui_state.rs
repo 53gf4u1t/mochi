@@ -14,7 +14,7 @@ use crate::setup_wizard::{ModelOption, ProfileSubView, ProviderSubView, WizardSt
 use crate::theme::{Theme, ThemePalette};
 pub use crate::tui_modals::{
     PaletteEntry, PendingPermissionView, SetupWizardState, handle_wizard_key, hydrate_chat_lines,
-    hydrate_companion_session,
+    hydrate_companion_session, hydrate_companion_session_with_meta,
     palette_entries,
 };
 pub use crate::tui_sessions::SessionsModalState;
@@ -343,6 +343,7 @@ pub enum UiUpdate {
     ConversationLoaded {
         config: Box<MochiConfig>,
         chat_lines: Vec<String>,
+        chat_timestamps: Vec<Option<String>>,
         pending_question: Option<ClarifyingQuestion>,
         ledger: LivingLedger,
     },
@@ -364,10 +365,12 @@ pub enum UiUpdate {
 pub enum UiCommand {
     SendUserMessage {
         text: String,
+        sent_ms: u64,
     },
     SendThreadMessage {
         target: ThreadTarget,
         text: String,
+        sent_ms: u64,
     },
     AnswerPendingQuestion {
         question: ClarifyingQuestion,
@@ -402,6 +405,7 @@ pub struct AppState {
     pub theme_path: PathBuf,
     pub theme_cursor: usize,
     pub chat_history: Vec<String>,
+    pub chat_timestamps: Vec<Option<String>>,
     pub chat_epoch: u64,
     pub streaming_reply: String,
     pub input: String,
@@ -497,7 +501,8 @@ impl AppState {
         data_dir: PathBuf,
     ) -> Self {
         let ledger = LivingLedger::load(config.ledger_path()).unwrap_or_default();
-        let (chat_history, pending_question) = hydrate_companion_session(config, settings);
+        let (chat_history, chat_timestamps, pending_question) =
+            hydrate_companion_session_with_meta(config, settings);
         let initial_chat_focus = if pending_question.is_some() {
             ChatFocus::QuestionOptions
         } else {
@@ -535,6 +540,7 @@ impl AppState {
             theme_path,
             theme_cursor,
             chat_history,
+            chat_timestamps,
             chat_epoch: 0,
             streaming_reply: String::new(),
             input: String::new(),
@@ -824,6 +830,14 @@ impl AppState {
         self.busy = active;
     }
 
+    pub fn push_chat_line(&mut self, line: String, timestamp: Option<String>) {
+        while self.chat_timestamps.len() < self.chat_history.len() {
+            self.chat_timestamps.push(None);
+        }
+        self.chat_history.push(line);
+        self.chat_timestamps.push(timestamp);
+    }
+
     pub fn push_feed_line(&mut self, line: String) {
         if !line.starts_with("Idle ") && !line.starts_with("Idle —") {
             self.executor_feed
@@ -848,7 +862,7 @@ impl AppState {
             }
             UiUpdate::ChatLine(line) => {
                 self.streaming_reply.clear();
-                self.chat_history.push(line);
+                self.push_chat_line(line, Some(crate::openai_types::format_utc_hm(crate::llm::now_unix_ms())));
             }
             UiUpdate::ChatStreamDelta(delta) => {
                 self.streaming_reply.push_str(&delta);
@@ -966,6 +980,7 @@ impl AppState {
             UiUpdate::ConversationLoaded {
                 config,
                 chat_lines,
+                chat_timestamps,
                 pending_question,
                 ledger,
             } => {
@@ -983,6 +998,7 @@ impl AppState {
                 self.conv_id = config.conversation_id;
                 self.workspace_dir = config.workspace_dir;
                 self.chat_history = chat_lines;
+                self.chat_timestamps = chat_timestamps;
                 self.chat_epoch = self.chat_epoch.wrapping_add(1);
                 self.ledger = ledger;
                 self.view = ActiveView::Chat;
@@ -1065,6 +1081,7 @@ impl AppState {
                         self.zoomed_entries.push(ThreadDisplayEntry::Assistant {
                             role_label: target.label(),
                             text: reply,
+                            timestamp: Some(crate::openai_types::format_utc_hm(crate::llm::now_unix_ms())),
                         });
                         self.zoomed_epoch = self.zoomed_epoch.wrapping_add(1);
                     } else {

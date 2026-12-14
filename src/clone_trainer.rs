@@ -164,17 +164,6 @@ impl CloneTuneMetrics {
         if diff.abs() < 0.005 { self.smooth_progress = self.raw_progress; }
         else { self.smooth_progress = (self.smooth_progress + diff * 0.18).clamp(0.0, 1.0); }
     }
-
-    pub fn format_strip(&self) -> String {
-        let pct = (self.smooth_progress * 100.0).round() as u32;
-        let filled = ((self.smooth_progress * 8.0).round() as usize).min(8);
-        let bar: String = "█".repeat(filled) + &"░".repeat(8 - filled);
-        let loss_s = self.ema_loss.map(|l| format!(" | loss {l:.2}")).unwrap_or_default();
-        let sps_s = self.ema_steps_per_sec.map(|s| format!(" | {s:.2} st/s")).unwrap_or_default();
-        let mem_s = self.mem_mb.map(|m| format!(" | {m}MB")).unwrap_or_default();
-        let st = self.state.to_ascii_uppercase();
-        format!("Clone [{} | {st} {pct:>3}% {bar}{loss_s}{sps_s}{mem_s} | {} ex, {} st] (3: Clone)", self.preset, self.examples, self.total_trained_steps)
-    }
 }
 
 pub struct TrainerLock(fs::File);

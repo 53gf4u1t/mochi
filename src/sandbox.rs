@@ -85,6 +85,7 @@ pub struct SandboxPolicy {
     pub writable_files: Vec<PathBuf>,
     pub workspace_readonly: bool,
     pub scratchpad_only_writes: bool,
+    pub bridge: Option<(String, u16, String)>,
     pub(crate) extra_allowed: Arc<RwLock<Vec<PathBuf>>>,
     pub(crate) allow_network: Arc<AtomicBool>,
 }
@@ -104,6 +105,7 @@ impl SandboxPolicy {
             writable_files: Vec::new(),
             workspace_readonly: false,
             scratchpad_only_writes: false,
+            bridge: None,
             extra_allowed: Arc::new(RwLock::new(extra)),
             allow_network: Arc::new(AtomicBool::new(false)),
         }
@@ -132,6 +134,11 @@ impl SandboxPolicy {
 
     pub fn with_writable_files(mut self, files: Vec<PathBuf>) -> Self {
         self.writable_files = files.into_iter().map(|p| canonicalize_best_effort(&p)).collect();
+        self
+    }
+
+    pub fn with_bridge(mut self, addr: String, port: u16, token: String) -> Self {
+        self.bridge = Some((addr, port, token));
         self
     }
 

@@ -154,20 +154,6 @@ pub fn probe_header_stake(src: &str) -> Option<u8> {
     reqs.into_iter().map(|r| r.stake).max()
 }
 
-/// Formats existing Probes and their validated metadata + latest status for Specifier's per-turn inventory.
-pub fn format_probe_inventory_with_ledger(probes_dir: &Path, ledger_path: Option<&Path>) -> String {
-    let prev = ledger_path.and_then(|p| LivingLedger::load(p).ok()).unwrap_or_default();
-    let Ok((ledger, _)) = LivingLedger::reconcile_from_probes_dir(probes_dir, &prev) else { return "[Existing Probes: none]".into(); };
-    if ledger.requirements.is_empty() { return "[Existing Probes: none]".into(); }
-    let mut lines = vec!["[Existing Probes]".to_string()];
-    for r in &ledger.requirements {
-        lines.push(format!("- [{}] probes/{}.rs | @id: {} (stake={}) | {} [{}]",
-            r.status.badge(), r.probe_name.as_deref().unwrap_or("probe"), r.id, r.stake,
-            r.summary.chars().take(90).collect::<String>(), r.context.chars().take(60).collect::<String>()));
-    }
-    lines.join("\n")
-}
-
 #[derive(Default)]
 struct DraftBlock { start_line: usize, id: Option<String>, summary: Option<String>, rationale: Option<String>, context: Option<String>, stake_raw: Option<String>, seen_keys: HashSet<String> }
 

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -250,6 +250,8 @@ pub struct ModelResponse {
     pub cost_usd: f64,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_reason: Option<String>,
 }
 
@@ -281,6 +283,203 @@ impl ModelResponse {
                 _ => None,
             })
             .collect()
+    }
+
+    pub fn effective_model(&self, fallback: &str) -> String {
+        if let Some(r) = self.routed_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return r.to_string();
+        }
+        let m = self.model.trim();
+        if !m.is_empty() {
+            return m.to_string();
+        }
+        fallback.to_string()
+    }
+}
+
+/// On-disk per-entry metadata persisted in JSONL transcripts ONLY (never sent on LLM wire payloads).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemMeta {
+    pub sent_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl ItemMeta {
+    pub fn now() -> Self {
+        Self {
+            sent_ms: now_unix_ms(),
+            delivered_ms: None,
+            from: None,
+            model: None,
+        }
+    }
+
+    pub fn message(from: impl Into<String>, sent_ms: u64, delivered_ms: u64) -> Self {
+        let sent = if sent_ms == 0 { delivered_ms } else { sent_ms };
+        Self {
+            sent_ms: sent,
+            delivered_ms: Some(delivered_ms.max(sent)),
+            from: Some(from.into()),
+            model: None,
+        }
+    }
+
+    pub fn assistant(from: impl Into<String>, model: impl Into<String>) -> Self {
+        let m = model.into();
+        Self {
+            sent_ms: now_unix_ms(),
+            delivered_ms: None,
+            from: Some(from.into()),
+            model: (!m.trim().is_empty()).then_some(m),
+        }
+    }
+}
+
+/// JSONL record pairing an OpenAI wire `ResponseItem` with local-only `ItemMeta`.
+/// Deserializes legacy JSONL lines without `meta` transparently (`meta = None`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptRecord {
+    #[serde(flatten)]
+    pub item: ResponseItem,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<ItemMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedMessageFooter {
+    pub from: String,
+    pub sent_utc: String,
+    pub delivered_utc: String,
+}
+
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Converts Unix epoch milliseconds to UTC `YYYY-MM-DD HH:MM:SSZ` (Howard Hinnant civil-from-days).
+pub fn format_utc_datetime(epoch_ms: u64) -> String {
+    let total_secs = (epoch_ms / 1000) as i64;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}Z")
+}
+
+pub fn format_utc_hm(epoch_ms: u64) -> String {
+    let secs_of_day = ((epoch_ms / 1000) as i64).rem_euclid(86_400);
+    format!("{:02}:{:02}Z", secs_of_day / 3600, (secs_of_day % 3600) / 60)
+}
+
+pub fn format_utc_hms(epoch_ms: u64) -> String {
+    let secs_of_day = ((epoch_ms / 1000) as i64).rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}Z",
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60
+    )
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    let year = y + i64::from(m <= 2);
+    (year, m, d)
+}
+
+/// Appends the single universal UTC metadata footer to an incoming message ONCE at delivery time
+/// (immutable thereafter so prompt KV-caching is never invalidated):
+/// `[from:<sender> | sent:<YYYY-MM-DD HH:MM:SSZ> | delivered:<YYYY-MM-DD HH:MM:SSZ>]`
+pub fn stamp_message_with_meta(content: &str, from: &str, sent_ms: u64, delivered_ms: u64) -> String {
+    if split_message_meta_footer(content).1.is_some() {
+        return content.to_string();
+    }
+    let eff_delivered = if delivered_ms == 0 { now_unix_ms() } else { delivered_ms };
+    let eff_sent = if sent_ms == 0 { eff_delivered } else { sent_ms };
+    let eff_delivered = eff_delivered.max(eff_sent);
+    let body = content.trim_end_matches('\n');
+    let sent_utc = format_utc_datetime(eff_sent);
+    let deliv_utc = format_utc_datetime(eff_delivered);
+    if body.is_empty() {
+        format!("[from:{from} | sent:{sent_utc} | delivered:{deliv_utc}]")
+    } else {
+        format!("{body}\n[from:{from} | sent:{sent_utc} | delivered:{deliv_utc}]")
+    }
+}
+
+/// Splits a trailing `[from:... | sent:... | delivered:...]` footer from message text for clean UI display.
+pub fn split_message_meta_footer(content: &str) -> (&str, Option<ParsedMessageFooter>) {
+    let trimmed = content.trim_end_matches(['\r', '\n']);
+    let (body, last_line) = match trimmed.rsplit_once('\n') {
+        Some((prefix, tail)) => (prefix, tail),
+        None => ("", trimmed),
+    };
+    let Some(inner) = last_line.strip_prefix("[from:").and_then(|s| s.strip_suffix(']')) else {
+        return (content, None);
+    };
+    let mut parts = inner.split(" | ");
+    let Some(from) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+        return (content, None);
+    };
+    let Some(sent_utc) = parts.next().and_then(|s| s.strip_prefix("sent:")).map(str::trim).filter(|s| s.ends_with('Z')) else {
+        return (content, None);
+    };
+    let Some(delivered_utc) = parts.next().and_then(|s| s.strip_prefix("delivered:")).map(str::trim).filter(|s| s.ends_with('Z')) else {
+        return (content, None);
+    };
+    if parts.next().is_some() {
+        return (content, None);
+    }
+    (
+        body,
+        Some(ParsedMessageFooter {
+            from: from.to_string(),
+            sent_utc: sent_utc.to_string(),
+            delivered_utc: delivered_utc.to_string(),
+        }),
+    )
+}
+
+/// Formats a compact WhatsApp-style UTC timestamp label for TUI message headers.
+/// Shows `HH:MMZ` when immediate (< 2s delay) and `HH:MM:SSZ → HH:MM:SSZ` when queued/delayed.
+/// Never displays `model` (kept in transcript metadata only).
+pub fn format_bubble_timestamp(
+    meta: Option<&ItemMeta>,
+    footer: Option<&ParsedMessageFooter>,
+) -> Option<String> {
+    if let Some(m) = meta && m.sent_ms > 0 {
+        if let Some(d) = m.delivered_ms && d.saturating_sub(m.sent_ms) >= 2_000 {
+            return Some(format!("{} → {}", format_utc_hms(m.sent_ms), format_utc_hms(d)));
+        }
+        return Some(format_utc_hm(m.sent_ms));
+    }
+    let f = footer?;
+    let sent_hms = f.sent_utc.split_once(' ').map(|(_, t)| t).unwrap_or(&f.sent_utc);
+    let deliv_hms = f.delivered_utc.split_once(' ').map(|(_, t)| t).unwrap_or(&f.delivered_utc);
+    if sent_hms != deliv_hms {
+        Some(format!("{sent_hms} → {deliv_hms}"))
+    } else if sent_hms.len() >= 5 {
+        Some(format!("{}Z", &sent_hms[..5]))
+    } else {
+        Some(sent_hms.to_string())
     }
 }
 

@@ -7,7 +7,7 @@ use crate::{
     mcp_config::mcp_tool_defs,
     openai_types::ToolDefinition,
     session::SessionStore,
-    skills::{SkillEntry, discover_skills, exec_read_skill, format_skills_index, read_skill_tool_def},
+    skills::{SkillEntry, discover_skills, exec_read_skill, format_skills_index_for, read_skill_tool_def},
 };
 
 /// Unified per-agent runtime view over Skills + MCP (shared across Companion, FactAgent, Specifier, Executor).
@@ -45,12 +45,21 @@ impl AgentExtensions {
         self.skills.iter().any(|s| self.store.is_enabled_for(ExtensionKind::Skill, &s.name, self.role))
     }
 
+    /// Augments shell-free agents (Companion, Phase-1 Specifier) with native `read_skill`/`mcp_*` tools.
     pub async fn augment(&self, mut instructions: String, mut tools: Vec<ToolDefinition>) -> (String, Vec<ToolDefinition>) {
-        instructions.push_str(&format_skills_index(&self.skills, &self.store, self.role));
-        instructions.push_str(&self.mcp.format_index(self.role).await);
+        instructions.push_str(&format_skills_index_for(&self.skills, &self.store, self.role, false));
+        instructions.push_str(&self.mcp.format_index_for(self.role, false).await);
         if self.has_skills() { tools.push(read_skill_tool_def()); }
         if self.mcp.has_servers_for(self.role).await { tools.extend(mcp_tool_defs()); }
         (instructions, tools)
+    }
+
+    /// Augments `bash`-equipped agents via Mochi CLI (`mochi skill read`, `mochi mcp call/read`),
+    /// adding zero extra LLM tool schemas while routing calls through the authenticated session bridge.
+    pub async fn augment_for_bash(&self, mut instructions: String) -> String {
+        instructions.push_str(&format_skills_index_for(&self.skills, &self.store, self.role, true));
+        instructions.push_str(&self.mcp.format_index_for(self.role, true).await);
+        instructions
     }
 
     pub async fn try_handle_call(&self, name: &str, args_str: &str) -> Option<String> {

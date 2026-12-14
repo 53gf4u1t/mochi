@@ -152,11 +152,13 @@ pub(crate) fn spawn_ui_command(
                 let _ = btx.send(BgMsg::SpecifierTurn {
                     config: config.with_settings(&settings),
                     turn_summary,
+                    from: "companion".into(),
+                    sent_ms: crate::llm::now_unix_ms(),
                 });
             }
             return;
         }
-        if let UiCommand::SendThreadMessage { target, text } = cmd {
+        if let UiCommand::SendThreadMessage { target, text, sent_ms } = cmd {
             let conv_id_ref = config.conversation_id.clone();
             match &target {
                 ThreadTarget::Specifier => {
@@ -164,6 +166,8 @@ pub(crate) fn spawn_ui_command(
                         let _ = btx.send(BgMsg::SpecifierTurn {
                             config: config.with_settings(&settings),
                             turn_summary: format!("[Direct User Steering]: {text}"),
+                            from: "user".into(),
+                            sent_ms,
                         });
                         send_scoped(
                             &proxy,
@@ -226,7 +230,7 @@ pub(crate) fn spawn_ui_command(
                     let counting = Arc::new(CountingLlmClient::new(Arc::new(llm_client)));
                     let run_cfg = config.with_settings(&settings);
                     let mut agent = crate::research::ProjectFactAgent::new(&run_cfg, counting);
-                    match agent.ask(&text).await {
+                    match agent.ask_at(&text, "user", sent_ms).await {
                         Ok(reply) => send_scoped(
                             &proxy,
                             conv_id_ref.as_deref(),
@@ -272,7 +276,7 @@ pub(crate) fn spawn_ui_command(
                     UserSettings::provider_label_for(&comp_prov)
                 ),
                 retry_action: match cmd {
-                    UiCommand::SendUserMessage { text } => {
+                    UiCommand::SendUserMessage { text, .. } => {
                         Some(RetryableAction::SendUserMessage(text))
                     }
                     UiCommand::AnswerPendingQuestion { question, answer } => {
@@ -298,7 +302,7 @@ pub(crate) fn spawn_ui_command(
             .clone()
             .unwrap_or_else(|| "tui".into());
         match cmd {
-            UiCommand::SendUserMessage { text } => {
+            UiCommand::SendUserMessage { text, sent_ms } => {
                 let _turn_guard = companion_lock.lock().await;
                 let mut orch = Companion::new(config.clone(), llm, clone_opt);
                 send_scoped(
@@ -326,11 +330,13 @@ pub(crate) fn spawn_ui_command(
                         let _ = btx.send(BgMsg::SpecifierTurn {
                             config: fwd_cfg.clone(),
                             turn_summary: msg,
+                            from: "companion".into(),
+                            sent_ms: crate::llm::now_unix_ms(),
                         });
                     }) as Arc<dyn Fn(String) + Send + Sync>
                 });
                 match orch
-                    .handle_user_message_streaming(&text, Some(on_delta), on_forward)
+                    .handle_user_message_at(&text, sent_ms, Some(on_delta), on_forward)
                     .await
                 {
                     Ok(outcome) => {
@@ -438,6 +444,8 @@ pub(crate) fn spawn_ui_command(
                                 let _ = btx.send(BgMsg::SpecifierTurn {
                                     config: config.clone(),
                                     turn_summary: ts.message_for_specifier,
+                                    from: "companion".into(),
+                                    sent_ms: crate::llm::now_unix_ms(),
                                 });
                             }
                         }

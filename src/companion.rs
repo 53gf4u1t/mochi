@@ -101,12 +101,42 @@ pub struct CompanionTurnOutcome {
 
 pub const CLONE_TOOL_PREFIX: &str = "[AskQuestion#";
 pub const USER_ANSWER_PREFIX: &str = "[AskQuestion -> User answer]: ";
-pub const FORWARD_TOOL_PREFIX: &str = "[SpecifierForward]: ";
+pub const FORWARD_TOOL_PREFIX: &str = "[SpecifierForward]";
 pub const SKIPPED_QUESTION_PREFIX: &str = "[User sent a new ";
-pub const DEFERRED_ANSWER_MARKER: &str = "[Answered later in conversation]";
-pub const PENDING_WIRE_NOTE: &str = "[Pending — user has not answered this question yet and may answer later]";
-pub const ACK_ONLY_INSTRUCTION: &str = "[System: Acknowledge this user request in 1-2 short sentences. Mochi already sent it to SpecifierOrchestrator.]";
-const LEGACY_ACK_ONLY_INSTRUCTION: &str = "[System: Only acknowledge this user request briefly (1-2 sentences); the system already sent it directly to SpecifierOrchestrator.]";
+pub const PENDING_WIRE_NOTE: &str = "[pending]";
+
+/// Returns the still-unanswered `ask_question` call_id (if any) from `history`.
+/// A question remains pending until it receives a real user answer (either as its direct
+/// `FunctionCallOutput` or as a later chronological `USER_ANSWER_PREFIX` user message after
+/// an intervening chat message closed the earlier tool call with `PENDING_WIRE_NOTE`).
+pub(crate) fn find_pending_ask_call_id(history: &[ResponseItem]) -> Option<String> {
+    let mut pending: Option<String> = None;
+    for (i, item) in history.iter().enumerate() {
+        match item {
+            ResponseItem::FunctionCall { call_id, name, .. } if name == "ask_question" => {
+                let is_clone_beat = history.get(i + 1).is_some_and(|n| {
+                    matches!(n, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX))
+                });
+                if !is_clone_beat {
+                    pending = Some(call_id.clone());
+                }
+            }
+            ResponseItem::FunctionCallOutput { call_id, output } => {
+                if pending.as_deref() == Some(call_id.as_str()) && output != PENDING_WIRE_NOTE {
+                    pending = None;
+                }
+            }
+            ResponseItem::Message {
+                role: crate::llm::MessageRole::User,
+                content,
+            } if content.starts_with(USER_ANSWER_PREFIX) => {
+                pending = None;
+            }
+            _ => {}
+        }
+    }
+    pending
+}
 
 pub(crate) fn parse_clarifying_question(
     arguments: &str,
@@ -179,6 +209,7 @@ pub struct Companion {
     clone: Option<Arc<dyn CloneBackend>>,
     persona: String,
     history: Vec<ResponseItem>,
+    metas: Vec<Option<crate::llm::ItemMeta>>,
     turns_summarized: usize,
     ask_call_index: usize,
     pending_call_id: Option<String>,
@@ -202,7 +233,13 @@ impl Companion {
                 let _ = fs::create_dir_all(d);
             }
         }
-        let history = load_history_file(&config.companion_transcript_path());
+        let records = load_history_records(&config.companion_transcript_path());
+        let mut history = Vec::with_capacity(records.len());
+        let mut metas = Vec::with_capacity(records.len());
+        for rec in records {
+            history.push(rec.item);
+            metas.push(rec.meta);
+        }
         let turns_summarized = history.iter().filter(|m| matches!(m, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(USER_ANSWER_PREFIX))).count();
         let mut ask_call_index = history
             .iter()
@@ -213,27 +250,14 @@ impl Companion {
         if !ask_call_index.is_multiple_of(2) {
             ask_call_index += 1;
         }
-        let answered_ids: HashSet<&str> = history
-            .iter()
-            .filter_map(|m| match m {
-                ResponseItem::FunctionCallOutput { call_id, .. } => Some(call_id.as_str()),
-                _ => None,
-            })
-            .collect();
-        let pending_call_id = history.iter().rev().find_map(|m| match m {
-            ResponseItem::FunctionCall { call_id, name, .. }
-                if name == "ask_question" && !answered_ids.contains(call_id.as_str()) =>
-            {
-                Some(call_id.clone())
-            }
-            _ => None,
-        });
+        let pending_call_id = find_pending_ask_call_id(&history);
         Self {
             config,
             llm,
             clone,
             persona,
             history,
+            metas,
             turns_summarized,
             ask_call_index,
             pending_call_id,
@@ -244,8 +268,35 @@ impl Companion {
     pub fn history(&self) -> &[ResponseItem] {
         &self.history
     }
+    pub fn metas(&self) -> &[Option<crate::llm::ItemMeta>] {
+        &self.metas
+    }
     pub fn ask_call_index(&self) -> usize {
         self.ask_call_index
+    }
+    fn push_item(&mut self, item: ResponseItem, meta: Option<crate::llm::ItemMeta>) {
+        self.history.push(item);
+        self.metas.push(meta);
+    }
+    fn extend_items(
+        &mut self,
+        items: impl IntoIterator<Item = ResponseItem>,
+        meta: Option<crate::llm::ItemMeta>,
+    ) {
+        for it in items {
+            self.history.push(it);
+            self.metas.push(meta.clone());
+        }
+    }
+    fn push_user_stamped(&mut self, content: &str, sent_ms: u64) {
+        let deliv = crate::llm::now_unix_ms();
+        let eff_sent = if sent_ms == 0 { deliv } else { sent_ms };
+        let eff_deliv = deliv.max(eff_sent);
+        let stamped = crate::llm::stamp_message_with_meta(content, "user", eff_sent, eff_deliv);
+        self.push_item(
+            ResponseItem::user(stamped),
+            Some(crate::llm::ItemMeta::message("user", eff_sent, eff_deliv)),
+        );
     }
     /// True once at least one engineering requirement has been forwarded to Specifier in this
     /// conversation (or recorded in `LivingLedger`), preventing stray non-task Q&A answers
@@ -260,12 +311,38 @@ impl Companion {
         self.config.session_id("companion", "main")
     }
     pub fn save_history(&self) -> Result<()> {
+        #[derive(serde::Serialize)]
+        struct RecordRef<'a> {
+            #[serde(flatten)]
+            item: &'a ResponseItem,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            meta: Option<&'a crate::llm::ItemMeta>,
+        }
         let mut buf = String::new();
-        for item in &self.history {
-            buf.push_str(&serde_json::to_string(item)?);
+        for (idx, item) in self.history.iter().enumerate() {
+            let meta = self.metas.get(idx).and_then(|m| m.as_ref());
+            buf.push_str(&serde_json::to_string(&RecordRef { item, meta })?);
             buf.push('\n');
         }
         crate::fs_util::atomic_write(self.config.companion_transcript_path(), buf)
+    }
+
+    /// Closes an open pending `ask_question` with a one-time `PENDING_WIRE_NOTE` output BEFORE
+    /// pushing an intervening user message so the prefix stays 100% immutable (KV-cache safe),
+    /// while keeping `self.pending_call_id` open for the user to answer later.
+    fn persist_pending_note_if_unclosed(&mut self) {
+        let Some(cid) = self.pending_call_id.clone() else {
+            return;
+        };
+        let has_output = self.history.iter().any(|it| {
+            matches!(it, ResponseItem::FunctionCallOutput { call_id, .. } if call_id == &cid)
+        });
+        if !has_output {
+            self.push_item(
+                ResponseItem::function_call_output(cid, PENDING_WIRE_NOTE),
+                Some(crate::llm::ItemMeta::now()),
+            );
+        }
     }
 
     /// Routes a free-form user message cleanly:
@@ -273,14 +350,20 @@ impl Companion {
     /// - Codebase/project/web questions -> queries persistent Freehand `ProjectFactAgent` and replies directly.
     /// - Engineering requirements/steering -> calls `forward_to_specifier` (triggering `on_forward` immediately),
     ///   then either replies briefly or emits an `ask_question` refined through the two-beat Clone loop.
-    pub async fn handle_user_message(&mut self, user_message: &str) -> Result<CompanionTurnOutcome> {
-        self.handle_user_message_streaming(user_message, None, None)
+    pub async fn handle_user_message(
+        &mut self,
+        user_message: &str,
+        on_delta: Option<crate::llm::TextDeltaCallback>,
+        on_forward: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    ) -> Result<CompanionTurnOutcome> {
+        self.handle_user_message_at(user_message, crate::llm::now_unix_ms(), on_delta, on_forward)
             .await
     }
 
-    pub async fn handle_user_message_streaming(
+    pub async fn handle_user_message_at(
         &mut self,
         user_message: &str,
+        sent_ms: u64,
         on_delta: Option<crate::llm::TextDeltaCallback>,
         on_forward: Option<Arc<dyn Fn(String) + Send + Sync>>,
     ) -> Result<CompanionTurnOutcome> {
@@ -288,8 +371,10 @@ impl Companion {
         let had_prior_spec_forward = self.history.iter().any(|it| {
             matches!(it, ResponseItem::FunctionCall { name, .. } if name == "forward_to_specifier")
         });
-        // Keep any pending unanswered `ask_question` alive so the user can still answer it later.
-        self.history.push(ResponseItem::user(user_message));
+        // Persist a 2-token `[pending]` wire closure once so KV-cache never invalidates,
+        // while keeping the question alive for the user to answer later.
+        self.persist_pending_note_if_unclosed();
+        self.push_user_stamped(user_message, sent_ms);
         let _ = self.save_history();
 
         let model_ctx = self
@@ -314,6 +399,7 @@ impl Companion {
                 req = req.with_on_text_delta(wrap_think_stripping_delta(Arc::clone(cb)));
             }
             let resp = self.llm.respond(req).await?;
+            let eff_model = resp.effective_model(&self.config.companion_model);
             let calls: Vec<(String, String, String)> = resp
                 .function_calls()
                 .into_iter()
@@ -332,7 +418,10 @@ impl Companion {
                     Some(cleaned)
                 };
                 if let Some(r) = &reply {
-                    self.history.push(ResponseItem::assistant(r));
+                    self.push_item(
+                        ResponseItem::assistant(r),
+                        Some(crate::llm::ItemMeta::assistant("companion", &eff_model)),
+                    );
                 }
                 let _ = self.save_history();
                 return Ok(CompanionTurnOutcome {
@@ -350,7 +439,7 @@ impl Companion {
 
             if !non_ask_calls.is_empty() {
                 // Preserve Reasoning + FunctionCall items from this turn once.
-                self.history.extend(
+                self.extend_items(
                     resp.output
                         .iter()
                         .filter(|it| {
@@ -360,6 +449,7 @@ impl Companion {
                             )
                         })
                         .cloned(),
+                    Some(crate::llm::ItemMeta::assistant("companion", &eff_model)),
                 );
                 for (cid, name, raw_args) in non_ask_calls {
                     let out = self
@@ -373,8 +463,10 @@ impl Companion {
                             on_forward.as_ref(),
                         )
                         .await;
-                    self.history
-                        .push(ResponseItem::function_call_output(cid, out));
+                    self.push_item(
+                        ResponseItem::function_call_output(cid, out),
+                        Some(crate::llm::ItemMeta::now()),
+                    );
                 }
                 if let Some((ask_cid, _, ask_raw)) = ask_call {
                     if !self.ask_call_index.is_multiple_of(2) {
@@ -434,7 +526,11 @@ impl Companion {
         } else {
             "I finished checking that—let me know what you'd like to do next.".to_string()
         };
-        self.history.push(ResponseItem::assistant(&fallback));
+        let fb_model = self.config.companion_model.clone();
+        self.push_item(
+            ResponseItem::assistant(&fallback),
+            Some(crate::llm::ItemMeta::assistant("companion", fb_model)),
+        );
         let _ = self.save_history();
         Ok(CompanionTurnOutcome {
             reply: Some(fallback),
@@ -478,9 +574,7 @@ impl Companion {
             if let Some(cb) = on_forward {
                 cb(formatted);
             }
-            return format!(
-                "{FORWARD_TOOL_PREFIX}Forwarded to Specifier: {req}\n(Builders are working on this in the background. Reply briefly in 1-2 sentences or call `ask_question` to clarify.)"
-            );
+            return format!("{FORWARD_TOOL_PREFIX} ok");
         }
         let q = extract_json_value(raw_args)
             .ok()
@@ -530,12 +624,19 @@ impl Companion {
             None
         };
 
+        let comp_model = self.config.companion_model.clone();
         let final_reply = if let Some(pred) = &clone_prediction {
-            self.history.extend(out_items1);
-            self.history.push(ResponseItem::function_call_output(&call_id1, format!(
-                "{CLONE_TOOL_PREFIX}{even_idx} -> Clone prediction (probable guess, never ground truth)]: {pred}\n\
-                 Refine the question, options, and `note_prompt` for the real user and call `ask_question` again."
-            )));
+            self.extend_items(
+                out_items1,
+                Some(crate::llm::ItemMeta::assistant("companion", &comp_model)),
+            );
+            self.push_item(
+                ResponseItem::function_call_output(
+                    &call_id1,
+                    format!("{CLONE_TOOL_PREFIX}{even_idx}]: {pred}"),
+                ),
+                Some(crate::llm::ItemMeta::now()),
+            );
             self.ask_call_index += 1;
             let odd_idx = self.ask_call_index;
             let input2 = self.build_input_window(instructions, budget);
@@ -550,18 +651,22 @@ impl Companion {
                 .await
             {
                 Ok(r2) => {
+                    let eff2 = r2.effective_model(&comp_model);
                     let (cid2, args2, out2) = decode_ask_response(&r2, odd_idx);
-                    self.history.extend(out2);
+                    self.extend_items(out2, Some(crate::llm::ItemMeta::assistant("companion", eff2)));
                     self.pending_call_id = Some(cid2);
                     args2
                 }
                 Err(_) => {
                     let fid = format!("ask_{odd_idx}");
-                    self.history.push(ResponseItem::function_call(
-                        &fid,
-                        "ask_question",
-                        serde_json::to_string(&parsed_draft).unwrap_or_default(),
-                    ));
+                    self.push_item(
+                        ResponseItem::function_call(
+                            &fid,
+                            "ask_question",
+                            serde_json::to_string(&parsed_draft).unwrap_or_default(),
+                        ),
+                        Some(crate::llm::ItemMeta::assistant("companion", &comp_model)),
+                    );
                     self.pending_call_id = Some(fid);
                     parsed_draft
                 }
@@ -569,7 +674,10 @@ impl Companion {
             self.ask_call_index += 1;
             refined
         } else {
-            self.history.extend(out_items1);
+            self.extend_items(
+                out_items1,
+                Some(crate::llm::ItemMeta::assistant("companion", &comp_model)),
+            );
             self.pending_call_id = Some(call_id1);
             self.ask_call_index += 2;
             parsed_draft
@@ -583,62 +691,6 @@ impl Companion {
             note_prompt: final_reply.note_prompt,
             clone_prediction,
         }
-    }
-
-    /// Form 2 (Direct Acknowledgment helper kept for backward-compatible callers/tests):
-    /// stores the clean user message (NEVER injecting system notes into persisted history).
-    pub async fn acknowledge_user_request(&mut self, user_message: &str) -> Result<String> {
-        self.acknowledge_user_request_streaming(user_message, None)
-            .await
-    }
-
-    pub async fn acknowledge_user_request_streaming(
-        &mut self,
-        user_message: &str,
-        on_delta: Option<crate::llm::TextDeltaCallback>,
-    ) -> Result<String> {
-        validate_model_id(&self.config.companion_model)?;
-        // Keep any pending unanswered `ask_question` alive so the user can still answer it later.
-        self.history.push(ResponseItem::user(user_message));
-        let model_ctx = self
-            .llm
-            .model_context_window(&self.config.companion_model)
-            .await;
-        let budget = self.config.effective_context_budget(model_ctx);
-        let ext = AgentExtensions::load_for_config(&self.config, AgentRole::Companion);
-        let (base_instructions, tools) = ext
-            .augment(companion_system_prompt(&self.persona), companion_tools())
-            .await;
-        let instructions = format!("{base_instructions}\n\n{ACK_ONLY_INSTRUCTION}");
-        let (input, sid) = (
-            self.build_input_window(&instructions, budget),
-            self.session_id(),
-        );
-        let mut req = ResponseRequest::new(&self.config.companion_model, &input)
-            .with_instructions(&instructions)
-            .with_tools(&tools, ToolChoice::None)
-            .with_session_id(&sid);
-        if let Some(cb) = on_delta {
-            req = req.with_on_text_delta(wrap_think_stripping_delta(cb));
-        }
-        let resp = self.llm.respond(req).await?;
-        let text = strip_think_tags(&resp.output_text());
-        let ack = if text.trim().is_empty() {
-            "Acknowledged — forwarded to SpecifierOrchestrator.".to_string()
-        } else {
-            text.trim().to_string()
-        };
-        self.history.push(ResponseItem::assistant(&ack));
-        let _ = self.save_history();
-        Ok(ack)
-    }
-
-    pub async fn draft_personalized_question(
-        &mut self,
-        user_message: &str,
-    ) -> Result<ClarifyingQuestion> {
-        self.history.push(ResponseItem::user(user_message));
-        self.draft_next_question().await
     }
 
     /// Single-thread, KV-cache-hot OpenAI Responses API two-beat `ask_question` loop:
@@ -685,7 +737,8 @@ impl Companion {
                 .map(|(id, n, a)| (id.to_string(), n.to_string(), a.to_string()))
                 .collect();
             if !side_calls.is_empty() && round < 4 {
-                self.history.extend(
+                let eff_model = resp.effective_model(&self.config.companion_model);
+                self.extend_items(
                     resp.output
                         .iter()
                         .filter(|it| {
@@ -695,6 +748,7 @@ impl Companion {
                             )
                         })
                         .cloned(),
+                    Some(crate::llm::ItemMeta::assistant("companion", eff_model)),
                 );
                 for (cid, name, raw_args) in side_calls {
                     let out = if let Some(ext_out) = ext.try_handle_call(&name, &raw_args).await {
@@ -719,8 +773,10 @@ impl Companion {
                                 .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
                         )
                     };
-                    self.history
-                        .push(ResponseItem::function_call_output(cid, out));
+                    self.push_item(
+                        ResponseItem::function_call_output(cid, out),
+                        Some(crate::llm::ItemMeta::now()),
+                    );
                 }
                 continue;
             }
@@ -776,40 +832,37 @@ impl Companion {
         } else {
             format!("{USER_ANSWER_PREFIX}{response}")
         };
+        let ans_now = crate::llm::now_unix_ms();
         if let Some(call_id) = self.pending_call_id.take() {
             let is_last = matches!(
                 self.history.last(),
                 Some(ResponseItem::FunctionCall { call_id: last_id, .. }) if last_id == &call_id
             );
             if is_last {
-                self.history
-                    .push(ResponseItem::function_call_output(call_id, user_turn_msg));
-            } else if let Some(pos) = self.history.iter().rposition(|it| {
-                matches!(it, ResponseItem::FunctionCall { call_id: id, .. } if id == &call_id)
-            }) {
-                // User sent chat messages before answering: close the earlier tool call in-place
-                // for strict API adjacency and append the real answer chronologically at the end.
-                self.history.insert(
-                    pos + 1,
-                    ResponseItem::function_call_output(call_id, DEFERRED_ANSWER_MARKER),
+                let stamped = crate::llm::stamp_message_with_meta(&user_turn_msg, "user", ans_now, ans_now);
+                self.push_item(
+                    ResponseItem::function_call_output(call_id, stamped),
+                    Some(crate::llm::ItemMeta::message("user", ans_now, ans_now)),
                 );
+            } else {
+                // Earlier `ask_question` was already closed with `PENDING_WIRE_NOTE` when an
+                // intervening chat message arrived; append the answer chronologically at the tail
+                // without mutating any prior item (100% KV-cache safe).
                 let chrono_msg = if let Some(note) = &answer.note {
                     format!(
-                        "{USER_ANSWER_PREFIX}[On earlier question \"{}\"]: {response}\n[User Reasoning (<think>)]: {note}",
+                        "{USER_ANSWER_PREFIX}[On \"{}\"]: {response}\n[User Reasoning (<think>)]: {note}",
                         question.question
                     )
                 } else {
                     format!(
-                        "{USER_ANSWER_PREFIX}[On earlier question \"{}\"]: {response}",
+                        "{USER_ANSWER_PREFIX}[On \"{}\"]: {response}",
                         question.question
                     )
                 };
-                self.history.push(ResponseItem::user(chrono_msg));
-            } else {
-                self.history.push(ResponseItem::user(user_turn_msg));
+                self.push_user_stamped(&chrono_msg, ans_now);
             }
         } else {
-            self.history.push(ResponseItem::user(user_turn_msg));
+            self.push_user_stamped(&user_turn_msg, ans_now);
         }
         let _ = self.save_history();
         let mut media_paths = Vec::new();
@@ -926,22 +979,20 @@ fn decode_ask_response(
     (id, args, vec![fc])
 }
 
-pub fn load_history_file(path: &Path) -> Vec<ResponseItem> {
+pub fn load_history_records(path: &Path) -> Vec<crate::llm::TranscriptRecord> {
     let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
     };
     raw.lines()
-        .filter_map(|l| serde_json::from_str::<ResponseItem>(l.trim()).ok())
+        .filter_map(|l| serde_json::from_str::<crate::llm::TranscriptRecord>(l.trim()).ok())
         .collect()
 }
 
-pub(crate) fn strip_legacy_ack_instruction(content: &str) -> &str {
-    content
-        .strip_suffix(&format!("\n\n{ACK_ONLY_INSTRUCTION}"))
-        .or_else(|| content.strip_suffix(ACK_ONLY_INSTRUCTION))
-        .or_else(|| content.strip_suffix(&format!("\n\n{LEGACY_ACK_ONLY_INSTRUCTION}")))
-        .or_else(|| content.strip_suffix(LEGACY_ACK_ONLY_INSTRUCTION))
-        .unwrap_or(content)
+pub fn load_history_file(path: &Path) -> Vec<ResponseItem> {
+    load_history_records(path)
+        .into_iter()
+        .map(|r| r.item)
+        .collect()
 }
 
 /// Companion context compaction when history exceeds `budget`:
@@ -1007,7 +1058,7 @@ pub fn compact_companion_items(history: &[ResponseItem], budget: usize) -> Vec<R
             .filter_map(|it| match it {
                 ResponseItem::FunctionCallOutput { call_id, output }
                     if output.starts_with(USER_ANSWER_PREFIX)
-                        || output == DEFERRED_ANSWER_MARKER =>
+                        || output == PENDING_WIRE_NOTE =>
                 {
                     Some(call_id.as_str())
                 }

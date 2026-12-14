@@ -155,6 +155,9 @@ fn opt(id: &str, name: &str, provider: &str, ctx: &str, free: bool) -> ModelOpti
 
 pub fn builtin_model_catalog_for(provider: &str) -> Vec<ModelOption> {
     use crate::config::*;
+    if provider == "freellmapi" {
+        return vec![opt(FREELLMAPI_MODEL, "Auto", "freellmapi", "Auto", true)];
+    }
     if provider == "opencode" {
         return vec![
             opt(OPENCODE_DECIDER_MODEL, "Jev 1.13", "opencode", "64K", true),
@@ -197,6 +200,9 @@ fn sort_catalog(list: &mut [ModelOption], priority: &[String]) {
 
 pub async fn fetch_provider_catalog(provider: &str) -> anyhow::Result<Vec<ModelOption>> {
     use crate::config::{DEFAULT_DECIDER_MODEL, DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENROUTER_MODELS_URL};
+    if provider == "freellmapi" {
+        return Ok(builtin_model_catalog_for("freellmapi"));
+    }
     let url = if provider == "opencode" { DEFAULT_OPENCODE_MODELS_URL } else { DEFAULT_OPENROUTER_MODELS_URL };
     let models = fetch_raw_models(crate::fs_util::shared_http(), url).await?;
     let mut out = if provider == "opencode" { Vec::new() } else { vec![opt(DEFAULT_DECIDER_MODEL, "PPLX Decider v1.3", "openrouter", "S1", true)] };

@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const CACHE_DOMAIN: &[u8] = b"mochi-spec-cache";
 const IN_MEM_CAP: usize = 512;
@@ -80,9 +79,7 @@ pub fn compute_hash(input: &CacheKeyInput<'_>) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-pub fn now_unix_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
+pub use crate::fs_util::now_unix_secs;
 
 #[derive(Clone)]
 pub struct SpecCache {

@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
-const MAX_SPECIFIER_V1_STEPS: usize = 32;
+const MAX_INITIAL_SPEC_STEPS: usize = 32;
 const MAX_SPECIFIER_PATCH_STEPS: usize = 16;
 const MAX_EXPLOITER_STEPS: usize = 16;
 
@@ -40,11 +40,77 @@ enum ExploiterTurnResult {
     Exhausted,
 }
 
-fn per_probe_specifier_policy(config: &MochiConfig, probe_path: &Path) -> SandboxPolicy {
-    SandboxPolicy::from_config(config)
+fn per_probe_specifier_policy(
+    config: &MochiConfig,
+    probe_path: &Path,
+    full_log_path: Option<&Path>,
+) -> SandboxPolicy {
+    let mut pol = SandboxPolicy::from_config(config)
         .with_workspace_readonly(true)
         .with_scratchpad_only_writes(true)
-        .with_writable_files(vec![probe_path.to_path_buf()])
+        .with_writable_files(vec![probe_path.to_path_buf()]);
+    if let Some(ro) = full_log_path {
+        pol = pol.with_readonly_paths(vec![ro.to_path_buf()]);
+    }
+    pol
+}
+
+struct PreparedSpecifierWorker {
+    _bridge: Option<crate::agent_bridge::AgentBridge>,
+    spec_sys: String,
+    spec_sid: String,
+    spec_policy: SandboxPolicy,
+    spec_tx: Transcript,
+    existed_before: bool,
+}
+
+async fn prepare_specifier_worker(
+    config: &MochiConfig,
+    probe_name: &str,
+    probe_path: &Path,
+) -> Result<PreparedSpecifierWorker> {
+    let persona = load_persona(&config.persona_path);
+    let spec_ext = crate::ext_runtime::AgentExtensions::load_for_config(
+        config,
+        crate::ext_router::AgentRole::Specifier,
+    );
+    let bridge = crate::agent_bridge::AgentBridge::start(config, Some(spec_ext.clone()), None)
+        .await
+        .ok();
+    let spec_log = config
+        .conversation_dir
+        .join("subconversations")
+        .join(format!("specifier_{probe_name}.jsonl"));
+    let existed_before = spec_log.exists();
+    let full_log_path = Transcript::full_log_path_for(&spec_log);
+    let full_log_str = full_log_path.to_string_lossy().into_owned();
+    let spec_sys = spec_ext
+        .augment_for_bash(specifier_system_prompt(
+            &persona,
+            &config.workspace_dir.display().to_string(),
+            probe_name,
+            &probe_path.display().to_string(),
+            &config.project_scratchpad_dir().display().to_string(),
+            &config.conv_scratchpad_dir().display().to_string(),
+            &config.conv_assets_dir().display().to_string(),
+            Some(&full_log_str),
+        ))
+        .await;
+    let spec_tx = Transcript::load_or_new(spec_sys.clone(), Some(spec_log))?;
+    let mut spec_policy =
+        per_probe_specifier_policy(config, probe_path, spec_tx.full_log_path());
+    if let Some(b) = &bridge {
+        spec_policy = spec_policy.with_bridge(b.addr_string(), b.port(), b.token().to_string());
+    }
+    let spec_sid = config.session_id("specifier", probe_name);
+    Ok(PreparedSpecifierWorker {
+        _bridge: bridge,
+        spec_sys,
+        spec_sid,
+        spec_policy,
+        spec_tx,
+        existed_before,
+    })
 }
 
 fn format_worker_meter(meter: &ResourceMeter, final_action: &str) -> String {
@@ -124,18 +190,19 @@ pub async fn run_planned_probe_lifecycle(
     notify: Arc<Notify>,
     write_guard: Arc<ProbeWriteGuard>,
 ) {
-    let persona = load_persona(&config.persona_path);
-    let spec_sys = specifier_system_prompt(
-        &persona,
-        &config.workspace_dir.display().to_string(),
-        &item.probe_name,
-        &probe_path.display().to_string(),
-        &config.project_scratchpad_dir().display().to_string(),
-        &config.conv_scratchpad_dir().display().to_string(),
-        &config.conv_assets_dir().display().to_string(),
-    );
-    let spec_sid = config.session_id("specifier", &item.probe_name);
-    let spec_policy = per_probe_specifier_policy(&config, &probe_path);
+    let Ok(PreparedSpecifierWorker {
+        _bridge,
+        spec_sys,
+        spec_sid,
+        spec_policy,
+        mut spec_tx,
+        existed_before,
+    }) = prepare_specifier_worker(&config, &item.probe_name, &probe_path).await
+    else {
+        let _ = v1_tx.send(Err(anyhow!("failed to open specifier transcript")));
+        mark_finalized(&tx, &notify);
+        return;
+    };
     let tk = WebToolkit::new(
         UserSettings::data_dir(),
         config.web_search_port,
@@ -149,16 +216,7 @@ pub async fn run_planned_probe_lifecycle(
     )
     .with_session_prefix(config.session_id("web_research", &format!("spec-{}", item.probe_name)));
 
-    let spec_log = config
-        .conversation_dir
-        .join("subconversations")
-        .join(format!("specifier_{}.jsonl", item.probe_name));
-    let resuming_existing = spec_log.exists() && prev_version > 0;
-    let Ok(mut spec_tx) = Transcript::load_or_new(spec_sys.clone(), Some(spec_log)) else {
-        let _ = v1_tx.send(Err(anyhow!("failed to open specifier transcript")));
-        mark_finalized(&tx, &notify);
-        return;
-    };
+    let resuming_existing = existed_before && prev_version > 0;
     let v1_prompt = format_probe_assignment(&item, &probe_path, &config.workspace_dir, resuming_existing);
     let v1_res = {
         let _permit = author_sem.acquire().await;
@@ -171,7 +229,9 @@ pub async fn run_planned_probe_lifecycle(
             &mut web,
             &probe_path,
             &v1_prompt,
-            MAX_SPECIFIER_V1_STEPS,
+            "specifier_orchestrator",
+            crate::llm::now_unix_ms(),
+            MAX_INITIAL_SPEC_STEPS,
             &mut spec_tx,
             &write_guard,
         )
@@ -275,6 +335,8 @@ pub async fn run_planned_probe_lifecycle(
                 &mut web,
                 &probe_path,
                 &update_prompt,
+                "specifier_orchestrator",
+                crate::llm::now_unix_ms(),
                 MAX_SPECIFIER_PATCH_STEPS,
                 &mut spec_tx,
                 &write_guard,
@@ -318,18 +380,18 @@ pub async fn run_probe_hardening_loop(
     notify: Arc<Notify>,
     write_guard: Arc<ProbeWriteGuard>,
 ) {
-    let persona = load_persona(&config.persona_path);
-    let spec_sys = specifier_system_prompt(
-        &persona,
-        &config.workspace_dir.display().to_string(),
-        &spec.name,
-        &probe_path.display().to_string(),
-        &config.project_scratchpad_dir().display().to_string(),
-        &config.conv_scratchpad_dir().display().to_string(),
-        &config.conv_assets_dir().display().to_string(),
-    );
-    let spec_sid = config.session_id("specifier", &spec.name);
-    let spec_policy = per_probe_specifier_policy(&config, &probe_path);
+    let Ok(PreparedSpecifierWorker {
+        _bridge,
+        spec_sys,
+        spec_sid,
+        spec_policy,
+        mut spec_tx,
+        ..
+    }) = prepare_specifier_worker(&config, &spec.name, &probe_path).await
+    else {
+        mark_finalized(&tx, &notify);
+        return;
+    };
     let tk = WebToolkit::new(
         UserSettings::data_dir(),
         config.web_search_port,
@@ -342,14 +404,6 @@ pub async fn run_probe_hardening_loop(
         Some(config.research_dir()),
     )
     .with_session_prefix(config.session_id("web_research", &format!("spec-{}", spec.name)));
-    let spec_log = config
-        .conversation_dir
-        .join("subconversations")
-        .join(format!("specifier_{}.jsonl", spec.name));
-    let Ok(mut spec_tx) = Transcript::load_or_new(spec_sys.clone(), Some(spec_log)) else {
-        mark_finalized(&tx, &notify);
-        return;
-    };
     let (mut version, _, _) = run_exploiter_vs_specifier(
         &config,
         Arc::clone(&llm),
@@ -410,23 +464,14 @@ pub async fn adjudicate_probe_appeal_standalone(
 ) -> Result<AppealResolution> {
     let slug = sanitize_slug(&appeal.probe_name);
     let probe_path = config.probes_dir().join(format!("{slug}.rs"));
-    let persona = load_persona(&config.persona_path);
-    let spec_sys = specifier_system_prompt(
-        &persona,
-        &config.workspace_dir.display().to_string(),
-        &slug,
-        &probe_path.display().to_string(),
-        &config.project_scratchpad_dir().display().to_string(),
-        &config.conv_scratchpad_dir().display().to_string(),
-        &config.conv_assets_dir().display().to_string(),
-    );
-    let spec_sid = config.session_id("specifier", &slug);
-    let spec_policy = per_probe_specifier_policy(config, &probe_path);
-    let spec_log = config
-        .conversation_dir
-        .join("subconversations")
-        .join(format!("specifier_{slug}.jsonl"));
-    let mut spec_tx = Transcript::load_or_new(spec_sys.clone(), Some(spec_log))?;
+    let PreparedSpecifierWorker {
+        _bridge,
+        spec_sys,
+        spec_sid,
+        spec_policy,
+        mut spec_tx,
+        ..
+    } = prepare_specifier_worker(config, &slug, &probe_path).await?;
     run_specifier_appeal_turn(
         config,
         llm,
@@ -463,30 +508,38 @@ async fn run_exploiter_vs_specifier(
     let probe_name = spec.name.clone();
     let exp_scratch = config.conv_scratchpad_dir().join("exploit").join(&probe_name);
     let _ = fs::create_dir_all(&exp_scratch);
+    let exp_log = config
+        .conversation_dir
+        .join("subconversations")
+        .join(format!("exploiter_{probe_name}.jsonl"));
+    let exp_full_log = Transcript::full_log_path_for(&exp_log);
+    let exp_full_str = exp_full_log.to_string_lossy().into_owned();
     let exp_sys = exploiter_system_prompt(
         &config.workspace_dir.display().to_string(),
         &probe_name,
         &probe_path.display().to_string(),
         &exp_scratch.display().to_string(),
         &config.project_scratchpad_dir().display().to_string(),
+        Some(&exp_full_str),
     );
     let exp_sid = config.session_id("exploiter", &probe_name);
-    let exp_policy = SandboxPolicy::from_config(config)
-        .with_workspace_readonly(true)
-        .with_scratchpad_only_writes(true);
-    let exp_log = config
-        .conversation_dir
-        .join("subconversations")
-        .join(format!("exploiter_{probe_name}.jsonl"));
     let Ok(mut exp_tx) = Transcript::load_or_new(exp_sys.clone(), Some(exp_log)) else {
         mark_finalized(tx, notify);
         return (version, spec, None);
     };
-    let _ = exp_tx.push(ResponseItem::user(format!(
+    let mut exp_policy = SandboxPolicy::from_config(config)
+        .with_workspace_readonly(true)
+        .with_scratchpad_only_writes(true);
+    if let Some(ro) = exp_tx.full_log_path() {
+        exp_policy = exp_policy.with_readonly_paths(vec![ro.to_path_buf()]);
+    }
+    exp_policy.bridge = spec_policy.bridge.clone();
+    let init_exp = format!(
         "Target Probe `{probe_name}` v{version} (`{}`):\n```rust\n{}\n```\nBreak this Probe by submitting a wrong Adapter output that still passes `--check`.",
         probe_path.display(),
         fs::read_to_string(probe_path).unwrap_or_default()
-    )));
+    );
+    let _ = exp_tx.push_user_stamped(&init_exp, "specifier", crate::llm::now_unix_ms());
     let mut audit = ExploitAudit::default();
 
     let mut round = 1usize;
@@ -518,10 +571,11 @@ async fn run_exploiter_vs_specifier(
                     finalized: false,
                 });
                 notify.notify_waiters();
-                let _ = exp_tx.push(ResponseItem::user(format!(
+                let upd_exp = format!(
                     "Specifier updated `{probe_name}` to v{version} after an Executor appeal ({explanation}). Current Probe source:\n```rust\n{}\n```\nInspect v{version} and continue testing or call `finalize_probe` if it holds.",
                     fs::read_to_string(probe_path).unwrap_or_default()
-                )));
+                );
+                let _ = exp_tx.push_user_stamped(&upd_exp, "specifier", crate::llm::now_unix_ms());
             }
             let _ = appeal_req.reply_tx.send(res);
             continue;
@@ -603,6 +657,8 @@ async fn run_exploiter_vs_specifier(
             web,
             probe_path,
             &finding,
+            "exploiter",
+            crate::llm::now_unix_ms(),
             MAX_SPECIFIER_PATCH_STEPS,
             spec_tx,
             write_guard,
@@ -619,10 +675,11 @@ async fn run_exploiter_vs_specifier(
                 finalized: false,
             });
             notify.notify_waiters();
-            let _ = exp_tx.push(ResponseItem::user(format!(
+            let upd_exp = format!(
                 "Specifier updated `{probe_name}` to v{version} ({changelog}). Current Probe source:\n```rust\n{}\n```\nTry to break v{version}, or call `finalize_probe` if it holds.",
                 fs::read_to_string(probe_path).unwrap_or_default()
-            )));
+            );
+            let _ = exp_tx.push_user_stamped(&upd_exp, "specifier", crate::llm::now_unix_ms());
         } else {
             break;
         }
@@ -683,9 +740,10 @@ async fn run_exploiter_round(
             .await?;
         meter.add_cost(resp.cost_usd);
         meter.add_cached_tokens(resp.cached_tokens);
+        let eff_model = resp.effective_model(&config.specifier_model);
         let (out_items, mut calls) = normalize_tool_calls(&resp, "exp", step);
         if !calls.is_empty() || resp.incomplete_reason.as_deref() != Some("max_output_tokens") {
-            transcript.extend(out_items)?;
+            transcript.extend_assistant_output(out_items, "exploiter", &eff_model)?;
         }
         calls.sort_by_key(|(_, name, _)| match name.as_str() {
             "report_output_exploit" | "report_adapter_exploit" => 1u8,
@@ -747,17 +805,8 @@ async fn run_exploiter_round(
             };
             match name.as_str() {
                 "mark_prunable" => {
-                    let call_ids: Vec<String> = v
-                        .get("call_ids")
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-                        .unwrap_or_default();
-                    let note = v.get("note").and_then(Value::as_str).map(str::to_string);
-                    let n = transcript.mark_prunable(cid, &call_ids, note);
-                    transcript.push(ResponseItem::function_call_output(
-                        cid,
-                        format!("Marked {n} output(s) for KV-optimal GC (pending={}).\n{budget}", transcript.pending_marked_count()),
-                    ))?;
+                    let ack = transcript.apply_mark_prunable_json(cid, args);
+                    transcript.push(ResponseItem::function_call_output(cid, format!("{ack}\n{budget}")))?;
                 }
                 "report_output_exploit" => {
                     let (why, rid, raw_json) = (
@@ -860,6 +909,8 @@ async fn run_specifier_turn(
     web: &mut WebResearchManager,
     probe_path: &Path,
     prompt: &str,
+    from: &str,
+    sent_ms: u64,
     max_steps: usize,
     transcript: &mut Transcript,
     write_guard: &ProbeWriteGuard,
@@ -882,16 +933,18 @@ async fn run_specifier_turn(
     drv.resolve_dynamic_context(config, llm, &config.specifier_model, false, &mut meter).await;
     let mut last_error: Option<String> = None;
     meter.context_tokens = transcript.estimated_tokens();
-    transcript.push(ResponseItem::user(format!("{prompt}\n{}", meter.format())))?;
+    let stamped_body = format!("{prompt}\n{}", meter.format());
+    transcript.push_user_stamped(&stamped_body, from, sent_ms)?;
 
     for step in 1..=max_steps {
         for n in web.drain_completed() {
-            transcript.push(ResponseItem::user(format!(
+            let wr_body = format!(
                 "[WebResearch {} {}]:\n{}",
                 n.research_id,
                 if n.ok { "done" } else { "error" },
                 n.report
-            )))?;
+            );
+            transcript.push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
         }
         meter.turn = step;
         let _ = drv.maybe_gc_or_compact(transcript, &meter)?;
@@ -907,9 +960,10 @@ async fn run_specifier_turn(
             .await?;
         meter.add_cost(resp.cost_usd);
         meter.add_cached_tokens(resp.cached_tokens);
+        let eff_model = resp.effective_model(&config.specifier_model);
         let (out_items, mut calls) = normalize_tool_calls(&resp, "pspec", step);
         if !calls.is_empty() || resp.incomplete_reason.as_deref() != Some("max_output_tokens") {
-            transcript.extend(out_items)?;
+            transcript.extend_assistant_output(out_items, "specifier", &eff_model)?;
         }
         // Always execute same-turn `bash` edits BEFORE `publish_probe` so a single turn that
         // emits `[publish_probe, bash]` (model tool-order drift) still writes the file first.
@@ -919,12 +973,13 @@ async fn run_specifier_turn(
             if web.active_count() > 0
                 && let Some(n) = sleep_until_next_result(web).await
             {
-                transcript.push(ResponseItem::user(format!(
+                let wr_body = format!(
                     "[WebResearch {} {}]:\n{}\n{budget}",
                     n.research_id,
                     if n.ok { "done" } else { "error" },
                     n.report
-                )))?;
+                );
+                transcript.push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
             } else {
                 transcript.push(ResponseItem::user(format!(
                     "Write/edit the Probe via `bash` and call `publish_probe`.\n{budget}"
@@ -996,17 +1051,8 @@ async fn run_specifier_turn(
             };
             match name.as_str() {
                 "mark_prunable" => {
-                    let call_ids: Vec<String> = v
-                        .get("call_ids")
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-                        .unwrap_or_default();
-                    let note = v.get("note").and_then(Value::as_str).map(str::to_string);
-                    let n = transcript.mark_prunable(cid, &call_ids, note);
-                    transcript.push(ResponseItem::function_call_output(
-                        cid,
-                        format!("Marked {n} output(s) for KV-optimal GC (pending={}).\n{budget}", transcript.pending_marked_count()),
-                    ))?;
+                    let ack = transcript.apply_mark_prunable_json(cid, args);
+                    transcript.push(ResponseItem::function_call_output(cid, format!("{ack}\n{budget}")))?;
                 }
                 "publish_probe" => {
                     let summary = v.get("summary").and_then(Value::as_str).unwrap_or("Published Probe").to_string();
@@ -1060,12 +1106,13 @@ async fn run_specifier_turn(
             && web.active_count() > 0
             && let Some(n) = sleep_until_next_result(web).await
         {
-            transcript.push(ResponseItem::user(format!(
+            let wr_body = format!(
                 "[WebResearch {} {}]:\n{}",
                 n.research_id,
                 if n.ok { "done" } else { "error" },
                 n.report
-            )))?;
+            );
+            transcript.push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
         }
         let rem = max_steps.saturating_sub(step);
         let probe_unwritten = fs::metadata(probe_path).map(|m| m.len() == 0).unwrap_or(true);
@@ -1111,11 +1158,12 @@ async fn run_specifier_appeal_turn(
     );
     drv.resolve_dynamic_context(config, llm, &config.specifier_model, false, &mut meter).await;
     meter.context_tokens = transcript.estimated_tokens();
-    transcript.push(ResponseItem::user(format!(
+    let appeal_body = format!(
         "{}\n{}",
         specifier_adjudicate_prompt(appeal, &config.probes_dir().display().to_string()),
         meter.format()
-    )))?;
+    );
+    transcript.push_user_stamped(&appeal_body, "executor", crate::llm::now_unix_ms())?;
 
     for step in 1..=max_steps {
         meter.turn = step;
@@ -1132,9 +1180,10 @@ async fn run_specifier_appeal_turn(
             .await?;
         meter.add_cost(resp.cost_usd);
         meter.add_cached_tokens(resp.cached_tokens);
+        let eff_model = resp.effective_model(&config.specifier_model);
         let (out_items, mut calls) = normalize_tool_calls(&resp, "appeal", step);
         if !calls.is_empty() || resp.incomplete_reason.as_deref() != Some("max_output_tokens") {
-            transcript.extend(out_items)?;
+            transcript.extend_assistant_output(out_items, "specifier", &eff_model)?;
         }
         calls.sort_by_key(|(_, name, _)| if name == "adjudicate_appeal" { 1u8 } else { 0u8 });
         let budget = format_worker_meter(&meter, "adjudicate_appeal");
@@ -1193,17 +1242,8 @@ async fn run_specifier_appeal_turn(
             };
             match name.as_str() {
                 "mark_prunable" => {
-                    let call_ids: Vec<String> = v
-                        .get("call_ids")
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-                        .unwrap_or_default();
-                    let note = v.get("note").and_then(Value::as_str).map(str::to_string);
-                    let n = transcript.mark_prunable(cid, &call_ids, note);
-                    transcript.push(ResponseItem::function_call_output(
-                        cid,
-                        format!("Marked {n} output(s) for KV-optimal GC (pending={}).\n{budget}", transcript.pending_marked_count()),
-                    ))?;
+                    let ack = transcript.apply_mark_prunable_json(cid, args);
+                    transcript.push(ResponseItem::function_call_output(cid, format!("{ack}\n{budget}")))?;
                 }
                 "adjudicate_appeal" => {
                     let resolution = v.get("resolution").and_then(Value::as_str).unwrap_or("");

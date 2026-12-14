@@ -1,0 +1,505 @@
+use anyhow::Result;
+use mochi::companion::{Companion, load_history_records};
+use mochi::config::{DEFAULT_FREELLMAPI_URL, FREELLMAPI_MODEL, MochiConfig, UserSettings};
+use mochi::llm::{
+    ItemMeta, LlmClient, ProviderClient, ResponseItem, ResponseRequest, ToolChoice,
+    ToolDefinition, TranscriptRecord, format_bubble_timestamp, format_utc_datetime,
+    split_message_meta_footer, stamp_message_with_meta,
+};
+use mochi::models_cache::{builtin_model_catalog_for, fetch_provider_catalog};
+use mochi::sandbox::{SandboxBackend, SandboxPolicy};
+use mochi::sandbox_procage::{detect_sandbox_backend, run_caged_command};
+use mochi::session::SessionStore;
+use mochi::transcript::Transcript;
+use mochi::tui_modals::hydrate_companion_session_with_meta;
+use mochi::tui_workspace_tree::{load_thread_preview, load_workspace_tree};
+use mochi::web_search::{RustXngClient, SearchOptions};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+#[test]
+fn utc_datetime_and_single_footer_format_are_exact_and_idempotent() {
+    assert_eq!(format_utc_datetime(0), "1970-01-01 00:00:00Z");
+    // 2024-02-29 23:59:59Z (leap day)
+    assert_eq!(format_utc_datetime(1_709_251_199_000), "2024-02-29 23:59:59Z");
+    // 2024-03-01 00:00:00Z (midnight crossing)
+    assert_eq!(format_utc_datetime(1_709_251_200_000), "2024-03-01 00:00:00Z");
+
+    let sent_ms = 1_797_254_405_000u64; // 2026-12-14 13:20:05Z
+    let deliv_ms = 1_797_254_442_000u64; // 2026-12-14 13:20:42Z
+    let stamped = stamp_message_with_meta("Hello world", "user", sent_ms, deliv_ms);
+    assert_eq!(
+        stamped,
+        "Hello world\n[from:user | sent:2026-12-14 13:20:05Z | delivered:2026-12-14 13:20:42Z]"
+    );
+    // Idempotent: stamping twice never appends a duplicate footer.
+    assert_eq!(stamp_message_with_meta(&stamped, "user", sent_ms, deliv_ms + 5000), stamped);
+
+    let (body, footer) = split_message_meta_footer(&stamped);
+    assert_eq!(body, "Hello world");
+    let f = footer.expect("parsed footer");
+    assert_eq!(f.from, "user");
+    assert_eq!(f.sent_utc, "2026-12-14 13:20:05Z");
+    assert_eq!(f.delivered_utc, "2026-12-14 13:20:42Z");
+
+    // Delayed delivery (>=2s) renders HH:MM:SSZ → HH:MM:SSZ; immediate (<2s) renders HH:MMZ.
+    let delayed_meta = ItemMeta::message("user", sent_ms, deliv_ms);
+    assert_eq!(
+        format_bubble_timestamp(Some(&delayed_meta), Some(&f)).as_deref(),
+        Some("13:20:05Z → 13:20:42Z")
+    );
+    let immediate_meta = ItemMeta::message("user", sent_ms, sent_ms + 500);
+    assert_eq!(
+        format_bubble_timestamp(Some(&immediate_meta), None).as_deref(),
+        Some("13:20Z")
+    );
+    // Model field in ItemMeta is stored on disk only, never shown in chat bubble timestamps.
+    let asst_meta = ItemMeta::assistant("companion", "openrouter/nemotron");
+    let ts = format_bubble_timestamp(Some(&asst_meta), None).expect("assistant ts");
+    assert!(!ts.contains("nemotron") && !ts.contains("openrouter") && ts.ends_with('Z'));
+}
+
+#[test]
+fn transcript_record_keeps_meta_off_llm_wire_and_loads_legacy_jsonl() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("agent.jsonl");
+    let full_path = Transcript::full_log_path_for(&path);
+    assert_eq!(full_path, tmp.path().join("agent_full.jsonl"));
+
+    // Legacy line (plain ResponseItem without `meta`) must deserialize cleanly.
+    std::fs::write(
+        &path,
+        "{\"type\":\"message\",\"role\":\"developer\",\"content\":\"sys\"}\n\
+         {\"type\":\"message\",\"role\":\"user\",\"content\":\"legacy msg\"}\n",
+    )?;
+    let mut tx = Transcript::load_or_new("sys", Some(path.clone()))?;
+    assert_eq!(tx.input_items().len(), 1);
+    assert_eq!(tx.metas[1], None);
+    assert!(full_path.exists(), "load_or_new must seed full un-compacted log for legacy sessions");
+
+    // Push stamped user message + assistant output with model metadata.
+    let sent_ms = 1_797_254_405_000u64;
+    tx.push_user_stamped("Check logs", "user", sent_ms)?;
+    tx.extend_assistant_output(
+        vec![ResponseItem::assistant("Done checking")],
+        "specifier",
+        "groq/llama-3.3-70b",
+    )?;
+
+    // LLM wire items (`ResponseItem`) MUST NEVER contain a `"meta"` key!
+    let wire_json = serde_json::to_string(tx.input_items())?;
+    assert!(
+        !wire_json.contains("\"meta\""),
+        "LLM wire payload leaked local transcript metadata: {wire_json}"
+    );
+    assert!(wire_json.contains("[from:user | sent:2026-12-14 13:20:05Z | delivered:"));
+
+    // On-disk JSONL MUST contain structured `meta` including `model` on the assistant entry.
+    let raw_disk = std::fs::read_to_string(&path)?;
+    assert!(raw_disk.contains("\"model\":\"groq/llama-3.3-70b\""));
+    assert!(raw_disk.contains("\"from\":\"user\""));
+
+    let reloaded = load_history_records(&path);
+    assert_eq!(reloaded.len(), 4);
+    assert_eq!(
+        reloaded[3].meta.as_ref().and_then(|m| m.model.as_deref()),
+        Some("groq/llama-3.3-70b")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_transcript_survives_prune_and_compaction_and_is_kernel_readonly() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws)?;
+    let tpath = tmp.path().join("executor_p1.jsonl");
+    let full_path = Transcript::full_log_path_for(&tpath);
+
+    let mut tx = Transcript::new("system prompt", Some(tpath.clone()))?;
+    tx.push_user_stamped("Initial task", "specifier", 1_797_254_400_000)?;
+    let big_secret_output = format!("UNIQUE_PRUNED_MARKER_9981\n{}", "verbose_line\n".repeat(160));
+    tx.push(ResponseItem::function_call("c1", "bash", r#"{"command":"cat big"}"#))?;
+    tx.push(ResponseItem::function_call_output("c1", &big_secret_output))?;
+    tx.push(ResponseItem::function_call("c2", "mark_prunable", r#"{"call_ids":["c1"],"note":"done"}"#))?;
+    let ack = tx.apply_mark_prunable_json("c2", r#"{"call_ids":["c1"],"note":"done"}"#);
+    tx.push(ResponseItem::function_call_output("c2", ack))?;
+    tx.push(ResponseItem::assistant("Proceeding with next step"))?;
+
+    // Force suffix-optimal prune + emergency compact on active transcript.
+    let pruned = tx.collect_marked_if_optimal(0.15, 8, true)?;
+    assert!(pruned.is_some());
+    assert!(
+        !std::fs::read_to_string(&tpath)?.contains("UNIQUE_PRUNED_MARKER_9981"),
+        "active transcript must drop pruned tool output"
+    );
+    assert!(
+        std::fs::read_to_string(&full_path)?.contains("UNIQUE_PRUNED_MARKER_9981"),
+        "full un-compacted transcript MUST preserve pruned tool output forever"
+    );
+
+    // Emergency compaction must also leave full_path untouched.
+    for i in 0..8 {
+        tx.push(ResponseItem::user(format!("turn {i} {}", "x".repeat(400))))?;
+    }
+    let compacted = tx.emergency_compact(256, 0.5)?;
+    assert!(compacted);
+    let full_raw = std::fs::read_to_string(&full_path)?;
+    assert!(full_raw.contains("UNIQUE_PRUNED_MARKER_9981"));
+    assert!(full_raw.contains("turn 0 "));
+
+    // Kernel sandbox check: read/grep succeeds on full_path, write is DENIED!
+    if detect_sandbox_backend() == SandboxBackend::Procage {
+        let cfg = MochiConfig::for_workspace(&ws);
+        let pol = SandboxPolicy::from_config(&cfg)
+            .with_workspace_readonly(true)
+            .with_scratchpad_only_writes(true)
+            .with_readonly_paths(vec![full_path.clone()]);
+        let read_res = run_caged_command(
+            &ws,
+            &format!("grep -c UNIQUE_PRUNED_MARKER_9981 '{}'", full_path.display()),
+            10_000,
+            &pol,
+            &[],
+        )
+        .await?;
+        assert_eq!(read_res.exit_code, Some(0), "agent bash must be able to grep full RO transcript");
+        assert!(String::from_utf8_lossy(&read_res.stdout_bytes).trim().parse::<usize>().unwrap_or(0) >= 1);
+
+        let write_res = run_caged_command(
+            &ws,
+            &format!("echo tampered >> '{}'", full_path.display()),
+            10_000,
+            &pol,
+            &[],
+        )
+        .await?;
+        assert_ne!(
+            write_res.exit_code,
+            Some(0),
+            "kernel sandbox MUST deny writing to full_log_path"
+        );
+        assert!(!std::fs::read_to_string(&full_path)?.contains("tampered"));
+    }
+    Ok(())
+}
+
+#[test]
+fn tui_hydration_and_workspace_tree_strip_footers_and_skip_full_archives() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path().join("project_a");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&ws)?;
+    let store = SessionStore::new(data.clone());
+    let proj = store.ensure_project(&ws)?;
+    let conv = store.create_conversation(&proj.id, Some("Test Chat"))?;
+    let cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
+    let mut settings = UserSettings::default();
+    settings.set_api_key_for("freellmapi", "sk-test".into());
+
+    let sent = 1_797_254_405_000u64;
+    let deliv = 1_797_254_442_000u64;
+    let user_rec = TranscriptRecord {
+        item: ResponseItem::user(stamp_message_with_meta("Fix login bug", "user", sent, deliv)),
+        meta: Some(ItemMeta::message("user", sent, deliv)),
+    };
+    let asst_rec = TranscriptRecord {
+        item: ResponseItem::assistant("On it!"),
+        meta: Some(ItemMeta::assistant("companion", "openrouter/test-secret-model")),
+    };
+    let jsonl = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&user_rec)?,
+        serde_json::to_string(&asst_rec)?
+    );
+    std::fs::write(cfg.companion_transcript_path(), jsonl)?;
+
+    let (lines, timestamps, pending) = hydrate_companion_session_with_meta(&cfg, &settings);
+    assert!(pending.is_none());
+    assert_eq!(lines, vec!["User: Fix login bug", "Comp: On it!"]);
+    assert_eq!(timestamps[0].as_deref(), Some("13:20:05Z → 13:20:42Z"));
+    let asst_ts = timestamps[1].as_deref().expect("assistant timestamp");
+    assert!(!asst_ts.contains("test-secret-model") && asst_ts.ends_with('Z'));
+
+    // Write both active and `_full.jsonl` files for executors and probe workers;
+    // workspace tree MUST NOT duplicate `_full` files as separate threads!
+    let exec_path = cfg.executor_thread_transcript_path("auth");
+    let exec_full = Transcript::full_log_path_for(&exec_path);
+    std::fs::create_dir_all(exec_path.parent().unwrap())?;
+    std::fs::write(&exec_path, format!("{}\n", serde_json::to_string(&user_rec)?))?;
+    std::fs::write(&exec_full, format!("{}\n", serde_json::to_string(&user_rec)?))?;
+
+    let spec_worker = cfg.conversation_dir.join("subconversations").join("specifier_auth.jsonl");
+    let spec_worker_full = Transcript::full_log_path_for(&spec_worker);
+    std::fs::write(&spec_worker, format!("{}\n", serde_json::to_string(&user_rec)?))?;
+    std::fs::write(&spec_worker_full, format!("{}\n", serde_json::to_string(&user_rec)?))?;
+
+    let tree = load_workspace_tree(&data, Some(&proj.id), Some(&conv.id));
+    assert_eq!(tree.len(), 1);
+    let c = &tree[0].conversations[0];
+    assert!(
+        c.core_threads.iter().all(|t| !t.label().contains("_full")),
+        "workspace tree leaked _full.jsonl into core_threads: {:?}",
+        c.core_threads
+    );
+    assert!(
+        c.probe_workers.iter().all(|t| !t.label().contains("_full")),
+        "workspace tree leaked _full.jsonl into probe_workers: {:?}",
+        c.probe_workers
+    );
+
+    let preview = load_thread_preview(&exec_path, "Executor");
+    assert_eq!(preview.len(), 1);
+    match &preview[0] {
+        mochi::tui_workspace_tree::ThreadDisplayEntry::User { text, timestamp } => {
+            assert_eq!(text, "Fix login bug");
+            assert_eq!(timestamp.as_deref(), Some("13:20:05Z → 13:20:42Z"));
+        }
+        other => panic!("unexpected entry: {other:?}"),
+    }
+    let _ = Companion::new(cfg, std::sync::Arc::new(ProviderClient::new("k")), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn freellmapi_exposes_only_auto_routes_responses_and_parses_search() -> Result<()> {
+    // 1. Catalog exposes ONLY 1 model: Auto (`freellmapi:auto`).
+    let builtin = builtin_model_catalog_for("freellmapi");
+    assert_eq!(builtin.len(), 1);
+    assert_eq!(builtin[0].id, FREELLMAPI_MODEL);
+    assert_eq!(builtin[0].name, "Auto");
+    assert_eq!(builtin[0].provider, "freellmapi");
+
+    let live = fetch_provider_catalog("freellmapi").await?;
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].id, "auto");
+
+    // 2. Settings defaults + endpoints.
+    let mut s = UserSettings::default();
+    assert_eq!(s.freellmapi_base_url(), DEFAULT_FREELLMAPI_URL);
+    assert_eq!(s.freellmapi_responses_endpoint(), "http://127.0.0.1:31415/v1/responses");
+    assert_eq!(s.freellmapi_search_endpoint(), "http://127.0.0.1:31415/v1/search");
+    s.set_api_key_for("freellmapi", "freellmapi-test-key".into());
+    s.freellmapi_search_enabled = true;
+    assert!(s.is_freellmapi_search_active());
+    assert!(s.active_search_summary().contains("FreeLLMApi"));
+
+    // 3. Mock local FreeLLMApi HTTP server testing `/v1/chat/completions` (tool-only filter),
+    //    `X-Routed-Via`, `/v1/decisions` fallback, and `/v1/search`.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let req_lo = req.to_ascii_lowercase();
+            let first_line = req.lines().next().unwrap_or("");
+            if first_line.starts_with("POST /v1/chat/completions") {
+                assert!(req_lo.contains("authorization: bearer freellmapi-test-key"));
+                assert!(req.contains("\"model\":\"auto\""));
+                assert!(req.contains("\"tools\":"));
+                assert!(!req.contains("\"cache_control\""));
+                let body = json!({
+                    "id": "chatcmpl_1",
+                    "model": "auto",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "hello from auto"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 5}
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Routed-Via: groq/llama-3.3-70b-versatile\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else if first_line.starts_with("POST /v1/decisions") {
+                let body = r#"{"error":"no decision models enabled"}"#;
+                let resp = format!(
+                    "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else if first_line.starts_with("POST /v1/search") {
+                assert!(req_lo.contains("authorization: bearer freellmapi-test-key"));
+                let body = json!({
+                    "query": "rust tokio",
+                    "provider": "exa",
+                    "results": [
+                        {"title": "Tokio Docs", "url": "https://tokio.rs", "content": "Async runtime for Rust", "score": 0.98}
+                    ]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let client = ProviderClient::with_endpoint(
+        "freellmapi-test-key",
+        format!("http://{addr}/v1/responses"),
+    )
+    .with_provider_label("FreeLLMApi");
+    let tool = ToolDefinition::function(
+        "ping",
+        "Test ping tool",
+        json!({"type": "object", "properties": {}, "additionalProperties": false}),
+    );
+    let input = [ResponseItem::user("hi")];
+    // With explicit tools: routes via /v1/chat/completions with tools & X-Routed-Via.
+    let resp = client
+        .respond(
+            ResponseRequest::new("auto", &input)
+                .with_tools(&[tool], ToolChoice::Auto),
+        )
+        .await?;
+    assert_eq!(resp.output_text(), "hello from auto");
+    assert_eq!(resp.routed_model.as_deref(), Some("groq/llama-3.3-70b-versatile"));
+    assert_eq!(resp.effective_model("auto"), "groq/llama-3.3-70b-versatile");
+
+    // Even with empty tools, FreeLLMApi still sends dummy tool + tool_choice=none so the router
+    // strictly filters for `supports_tools == true` models.
+    let resp_no_tools = client.respond(ResponseRequest::new("auto", &input)).await?;
+    assert_eq!(resp_no_tools.output_text(), "hello from auto");
+
+    // Decider calls `/v1/decisions` and falls back cleanly to Ok(None) if no decision key is enabled.
+    let dec = client
+        .decide_noul_batch("auto", json!("prompt"), &[("A", "a", "x", "y")], None)
+        .await?;
+    assert!(dec.is_none());
+
+    // Search via FreeLLMApi `/v1/search`.
+    let tmp = tempfile::tempdir()?;
+    let search = RustXngClient::new(tmp.path().to_path_buf(), 18888, None)
+        .with_exa(None, None)
+        .with_tinyfish(None, None)
+        .with_rustxng_enabled(false)
+        .with_freellmapi(
+            Some("freellmapi-test-key".into()),
+            Some(format!("http://{addr}/v1/search")),
+        );
+    let res = search
+        .search_full("rust tokio", SearchOptions { limit: 5, ..Default::default() })
+        .await?;
+    assert_eq!(res.hits.len(), 1);
+    assert_eq!(res.hits[0].title, "Tokio Docs");
+    assert_eq!(res.hits[0].url, "https://tokio.rs/");
+    srv.await?;
+    Ok(())
+}
+
+/// Live smoke test against a running local FreeLLMApi instance (requires FREELLMAPI_API_KEY env var).
+#[tokio::test]
+#[ignore = "requires local FreeLLMApi server and FREELLMAPI_API_KEY"]
+async fn live_freellmapi_inspect_openapi_responses_and_search() -> Result<()> {
+    let key = std::env::var("FREELLMAPI_API_KEY").expect("FREELLMAPI_API_KEY env required");
+    let base = std::env::var("FREELLMAPI_URL").unwrap_or_else(|_| DEFAULT_FREELLMAPI_URL.to_string());
+    let base = base.trim_end_matches('/');
+
+    // 1. Inspect /v1/openapi.json to check supported routing parameters / headers.
+    let http = reqwest::Client::new();
+    let openapi: serde_json::Value = http
+        .get(format!("{base}/v1/openapi.json"))
+        .bearer_auth(&key)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let paths: Vec<&String> = openapi
+        .get("paths")
+        .and_then(|p| p.as_object())
+        .map(|m| m.keys().collect())
+        .unwrap_or_default();
+    println!("OPENAPI PATHS: {paths:?}");
+    for ep in ["/v1/responses", "/v1/chat/completions", "/v1/decisions", "/v1/models", "/v1/search"] {
+        if let Some(spec) = openapi.get("paths").and_then(|p| p.get(ep)) {
+            println!("SPEC {ep}: {}", serde_json::to_string(spec)?);
+        }
+    }
+    for sc in ["ResponseRequest", "ChatCompletionRequest"] {
+        if let Some(schema) = openapi.get("components").and_then(|c| c.get("schemas")).and_then(|s| s.get(sc)) {
+            println!("SCHEMA {sc}: {}", serde_json::to_string(schema)?);
+        }
+    }
+    if let Some(comp) = openapi.get("components") {
+        let keys: Vec<&String> = comp.as_object().map(|m| m.keys().collect()).unwrap_or_default();
+        println!("OPENAPI COMPONENTS KEYS: {keys:?}");
+        for k in ["parameters", "headers"] {
+            if let Some(v) = comp.get(k) {
+                println!("COMPONENT {k}: {}", serde_json::to_string(v)?);
+            }
+        }
+    }
+    let models_json: serde_json::Value = http
+        .get(format!("{base}/v1/models?available=true"))
+        .bearer_auth(&key)
+        .send()
+        .await?
+        .json()
+        .await?;
+    if let Some(arr) = models_json.get("data").and_then(|d| d.as_array()) {
+        println!("AVAILABLE MODELS COUNT: {}", arr.len());
+        for m in arr.iter().take(6) {
+            println!("  MODEL: {}", serde_json::to_string(m)?);
+        }
+    }
+
+    // 2. Test /v1/chat/completions with required tool call AND no-tool call (both enforce tool-capable routing).
+    let client = ProviderClient::with_endpoint(&key, format!("{base}/v1/responses"))
+        .with_provider_label("FreeLLMApi");
+    let tool = ToolDefinition::function(
+        "get_status",
+        "Returns current service status",
+        json!({"type": "object", "properties": {"check": {"type": "string"}}, "required": ["check"], "additionalProperties": false}),
+    );
+    let input = [ResponseItem::user("Call get_status with check=\"health\".")];
+    let resp = client
+        .respond(
+            ResponseRequest::new("auto", &input)
+                .with_tools(&[tool], ToolChoice::Required)
+                .with_max_output_tokens(128),
+        )
+        .await?;
+    println!(
+        "LIVE TOOL CALL: routed={:?} model={} calls={:?} text={:?}",
+        resp.routed_model,
+        resp.model,
+        resp.function_calls(),
+        resp.output_text(),
+    );
+    assert!(
+        !resp.function_calls().is_empty(),
+        "expected tool-capable model to emit get_status call, got text={:?}",
+        resp.output_text()
+    );
+
+    let ping_input = [ResponseItem::user("Reply with exactly OK.")];
+    let ping = client
+        .respond(ResponseRequest::new("auto", &ping_input).with_max_output_tokens(32))
+        .await?;
+    println!("LIVE NO-TOOL PING: routed={:?} text={:?}", ping.routed_model, ping.output_text());
+    assert!(!ping.output_text().trim().is_empty());
+
+    // 3. Test /v1/search.
+    let tmp = tempfile::tempdir()?;
+    let search = RustXngClient::new(tmp.path().to_path_buf(), 18888, None)
+        .with_exa(None, None)
+        .with_tinyfish(None, None)
+        .with_rustxng_enabled(false)
+        .with_freellmapi(Some(key), Some(format!("{base}/v1/search")));
+    let sres = search
+        .search_full("rust programming language", SearchOptions { limit: 3, ..Default::default() })
+        .await?;
+    println!("LIVE SEARCH: {} hits (first={:?})", sres.hits.len(), sres.hits.first().map(|r| &r.url));
+    assert!(!sres.hits.is_empty());
+    Ok(())
+}

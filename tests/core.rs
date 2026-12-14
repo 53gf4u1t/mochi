@@ -7,7 +7,7 @@ use opentui::input::{KeyCode, Modifiers as KeyModifiers};
 use mochi::cache::{CacheEntry, CacheKeyInput, SpecCache, canonicalize_json, compute_hash, normalize_spec_code, now_unix_secs};
 use mochi::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator};
 use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision, decide_verdict, extract_image_urls, parse_clone_verdict};
-use mochi::clone_data::{dataset_breakdown, record_contradiction_resolution, record_escalation_verdict, record_qa_turn};
+use mochi::clone_data::{dataset_breakdown, record_contradiction_resolution, record_escalation_verdict, record_qa_turn_with_media};
 use mochi::config::{DEFAULT_CLONE_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_COMPANION_MODEL, DeciderKind, MochiConfig, UserSettings, load_persona, mask_api_key, save_persona, validate_model_id};
 use mochi::embedder::Embedder;
 use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
@@ -16,7 +16,7 @@ use mochi::companion::{ClarifyingQuestion, Companion, UserAnswer};
 use mochi::prompts::{executor_system_prompt, extract_json_value, companion_system_prompt, strip_think_tags};
 use mochi::rag::RagStore;
 use mochi::sandbox::SandboxPolicy;
-use mochi::shell::{run_bash_sandboxed, run_bash_sandboxed_ms, snapshot_probe_hashes, truncate_head_tail, verify_probe_hashes};
+use mochi::shell::{run_bash_sandboxed, run_bash_sandboxed_ms, snapshot_probe_hashes, truncate_head_tail};
 use mochi::specifier::Specifier;
 use mochi::transcript::Transcript;
 use mochi::tui_state::{ActiveView, AppState, ChatFocus, UiCommand};
@@ -61,7 +61,7 @@ fn config_global_user_store_and_workspace_isolation() -> Result<()> {
     let s = UserSettings { openrouter_api_key: Some("sk-or-v1-secretkey9876".into()), ..UserSettings::default() };
     s.save_to(&cfg_path)?;
     let loaded = UserSettings::load_from(&cfg_path)?;
-    assert_eq!(loaded.resolve_api_key_for("openrouter").as_deref(), Some("sk-or-v1-secretkey9876"));
+    assert!(matches!(loaded.credential_for("openrouter"), Some(mochi::auth::ProviderCredential::ApiKey(ref k)) if k == "sk-or-v1-secretkey9876"));
     assert_eq!(mask_api_key("sk-or-v1-secretkey9876"), "sk-or-v1...9876");
 
     save_persona(&persona_path, "- Minimalist\n- Show trade-offs")?;
@@ -193,8 +193,8 @@ fn prompts_strip_think_and_format_contracts() -> Result<()> {
     assert_eq!(v.as_array().map(|a| a.len()), Some(2));
     let orch_p = companion_system_prompt("Linear");
     assert!(orch_p.contains("trade-offs") && orch_p.contains("Funnel") && orch_p.contains("Laddering") && orch_p.contains("Saturation"));
-    let exec_p = executor_system_prompt("Linear", "[]", ".mochi/transcript.jsonl", ".mochi/sp", ".mochi/csp", ".mochi/a", ".mochi/adapters", 5);
-    assert!(exec_p.contains("transcript.jsonl") && exec_p.contains("5 consecutive failures"));
+    let exec_p = executor_system_prompt("Linear", "[]", ".mochi/sp", ".mochi/csp", ".mochi/a", ".mochi/adapters", 5, Some(".mochi/exec_full.jsonl"));
+    assert!(exec_p.contains(".mochi/exec_full.jsonl") && exec_p.contains("read-only") && exec_p.contains("mochi probe run") && exec_p.contains("5 consecutive failures"));
     Ok(())
 }
 
@@ -219,7 +219,7 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
     let clone = Arc::new(RecordingClone { seen_prompts: Mutex::new(Vec::new()) });
     let mut orch = Companion::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, Some(clone.clone()));
 
-    let q = orch.draft_personalized_question("Clean and minimal, not like Notion").await?;
+    let q = orch.handle_user_message("Clean and minimal, not like Notion", None, None).await?.question.expect("expected question");
     assert!(q.question.contains("Linear"));
     assert!(q.note_prompt.contains("Why"));
     assert!(q.clone_prediction.as_deref().unwrap().contains("Linear"));
@@ -248,7 +248,7 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
         for (a, b) in req1.iter().zip(req2.iter()) {
             assert_eq!(a, b, "Call #2 must preserve Call #1's exact Responses KV prefix");
         }
-        assert!(matches!(req2.last().unwrap(), ResponseItem::FunctionCallOutput { call_id, output } if call_id == "call_0" && output.contains("[AskQuestion#0 -> Clone prediction")));
+        assert!(matches!(req2.last().unwrap(), ResponseItem::FunctionCallOutput { call_id, output } if call_id == "call_0" && output.contains("[AskQuestion#0]: ")));
     }
     // Step 2: verify Clone received the DRAFTED direct question WITH numbered options (1:1 SFT match)!
     {
@@ -350,9 +350,9 @@ fn causal_chain_clone_data_covers_all_three_sources_and_passes_train_dry_run() -
     let jsonl = dir.path().join("clone_training.jsonl");
     let mut store = RagStore::open(dir.path().join("rag.db"), BasisEmbedder.dim())?;
 
-    record_qa_turn(Some((&mut store, &BasisEmbedder)), &jsonl, "habit-tracker", "c1",
+    record_qa_turn_with_media(Some((&mut store, &BasisEmbedder)), &jsonl, "habit-tracker", "c1",
         "Navigation layout?", &["Single screen".into(), "Sidebar".into()],
-        "Single screen", "Sidebars distract me while checking off daily tasks")?;
+        "Single screen", "Sidebars distract me while checking off daily tasks", &[])?;
     record_escalation_verdict(Some((&mut store, &BasisEmbedder)), &jsonl, "habit-tracker", "judge",
         "Linear-style zero clutter check", true, "Clean hierarchy with zero extra badges")?;
     record_contradiction_resolution(Some((&mut store, &BasisEmbedder)), &jsonl, "habit-tracker", "appeal",
@@ -449,11 +449,11 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     let probe_path = dir.path().join("spec.json");
     fs::write(&probe_path, "{\"name\":\"ro\"}")?;
     let hashes = snapshot_probe_hashes(std::slice::from_ref(&probe_path))?;
-    assert!(verify_probe_hashes(&hashes).is_ok());
-    fs::write(&probe_path, "{\"name\":\"tampered\"}")?;
-    assert!(verify_probe_hashes(&hashes).is_err());
-
     let pol = SandboxPolicy::disabled(dir.path());
+    let drv = mochi::freehand::FreehandDriver::new(dir.path(), 5, 10_000, 0.75, pol.clone(), None, Some(hashes));
+    assert!(drv.exec_bash_parallel(&[("echo ok".into(), 5)]).await.is_ok());
+    assert!(drv.exec_bash_parallel(&[(format!("echo tampered > '{}'", probe_path.display()), 5)]).await.is_err());
+
     let to = run_bash_sandboxed_ms(dir.path(), "sleep 2", 120, 10, &pol, None).await?;
     assert!(to.timed_out);
     assert!(run_bash_sandboxed(dir.path(), "echo ok", 5, 10, &pol, None).await?.format_compact().contains("ok"));
@@ -578,7 +578,7 @@ fn continuous_clone_trainer_presets_ema_smoothing_and_tui_modal() -> Result<()> 
     // Dry-run continuous daemon emits valid NDJSON telemetry parsed by Rust + EMA smoothing
     let dir = tempdir()?;
     let jsonl = dir.path().join("clone_training.jsonl");
-    record_qa_turn(None, &jsonl, "habits", "c1", "Layout?", &["Single".into()], "Single", "Less clutter")?;
+    record_qa_turn_with_media(None, &jsonl, "habits", "c1", "Layout?", &["Single".into()], "Single", "Less clutter", &[])?;
     let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("clone/train_clone.py");
     let out = std::process::Command::new("python3")
         .args([script.to_str().unwrap(), "--dataset", jsonl.to_str().unwrap(), "--preset", "feather", "--continuous", "--dry-run"])
@@ -594,8 +594,7 @@ fn continuous_clone_trainer_presets_ema_smoothing_and_tui_modal() -> Result<()> 
     }
     assert!(parsed_count >= 5);
     assert!(metrics.ema_loss.is_some());
-    assert!(metrics.format_strip().contains("feather"));
-    assert!(metrics.format_strip().contains("loss"));
+    assert_eq!(metrics.preset, "feather");
 
     // View 3 (Clone Lab) switches presets & persists live clone_tune.json using simple keys (zero F-keys!)
     let cfg = MochiConfig::for_workspace(dir.path());

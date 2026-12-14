@@ -82,7 +82,7 @@ pub async fn reconcile_merged_worktrees(
             prompt.push_str(&format!("{f}\n"));
         }
     }
-    prompt.push_str("Ensure 100% of Probes pass together via `run_probes`, then call `done`.");
+    prompt.push_str("Ensure 100% of Probes pass together via `mochi probe run` in `bash`, then call `done`.");
 
     let mut exec = ExecutorLoop::new(&merger_cfg, llm.as_ref(), all_specs, evaluator, specifier.as_ref())
         .with_web_research(Arc::clone(&llm))

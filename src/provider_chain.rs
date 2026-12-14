@@ -105,11 +105,14 @@ impl ProviderChainClient {
                 continue;
             };
             let ep = if prov == settings.active_provider() {
-                use_custom.unwrap_or_else(|| UserSettings::responses_endpoint_for(prov))
+                use_custom
+                    .map(str::to_string)
+                    .unwrap_or_else(|| settings.responses_endpoint_for_settings(prov))
             } else {
-                UserSettings::responses_endpoint_for(prov)
+                settings.responses_endpoint_for_settings(prov)
             };
-            let mut client = ProviderClient::with_credential(credential, ep);
+            let mut client = ProviderClient::with_credential(credential, ep)
+                .with_provider_label(UserSettings::provider_label_for(prov));
             if let Some(ws) = workspace_dir {
                 client = client.with_workspace_dir(ws);
             }
@@ -140,16 +143,16 @@ impl ProviderChainClient {
         &self.default_provider
     }
 
-    pub fn has_provider(&self, provider: &str) -> bool {
-        self.clients.contains_key(provider)
-    }
-
     fn resolve_target<'a>(
         &'a self,
         model: &'a str,
     ) -> Result<(&'a str, String, &'a Arc<dyn LlmClient>)> {
         let (prov, bare) = parse_model_ref(model, &self.default_provider);
-        let wire_model = if model.starts_with("opencode:") || model.starts_with("openrouter:") {
+        let wire_model = if model.starts_with("opencode:")
+            || model.starts_with("openrouter:")
+            || model.starts_with("freellmapi:")
+            || prov == "freellmapi"
+        {
             bare.to_string()
         } else {
             map_model_for_provider(bare, prov)

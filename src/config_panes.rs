@@ -196,7 +196,7 @@ impl ConfigPaneWidget {
         match w.provider_view {
             ProviderSubView::List => {
                 self.card_title.set_text("Providers".fg(t.text).bold());
-                self.card_sub.set_text("Connect OpenCode, OpenRouter, or both. Each role model routes directly to its provider.".fg(t.subtext0));
+                self.card_sub.set_text("Connect OpenCode, OpenRouter, or FreeLLMApi. Each role model routes directly to its provider.".fg(t.subtext0));
                 for (i, prov) in UserSettings::ALL_PROVIDERS.iter().enumerate() {
                     let has_cred = w.has_cred_for(prov);
                     let badge = if has_cred {
@@ -205,9 +205,15 @@ impl ConfigPaneWidget {
                         RowBadge::Muted("Not signed in")
                     };
                     let desc = if has_cred {
-                        w.auth_summary_for(prov)
+                        if *prov == "freellmapi" {
+                            format!("{} · {}", w.auth_summary_for(prov), w.freellmapi_url)
+                        } else {
+                            w.auth_summary_for(prov)
+                        }
                     } else if *prov == "opencode" {
                         "Choose browser OAuth or an API key".into()
+                    } else if *prov == "freellmapi" {
+                        format!("Local free-tier gateway ({}) · exposes Auto model", w.freellmapi_url)
                     } else {
                         "Add your OpenRouter API key".into()
                     };
@@ -281,6 +287,11 @@ impl ConfigPaneWidget {
                             RowBadge::Muted("Not set"),
                             "Paste your API key directly (stored 0600)".into(),
                         ),
+                        ProviderAction::EditEndpoint => (
+                            "Set endpoint URL".into(),
+                            RowBadge::Muted("Local"),
+                            format!("Current: {} (default http://127.0.0.1:31415)", w.freellmapi_url),
+                        ),
                         ProviderAction::SignOut => (
                             if is_oauth { "Sign out (OAuth)".into() } else { "Remove API key".into() },
                             RowBadge::Pill("Remove", t.red),
@@ -293,9 +304,15 @@ impl ConfigPaneWidget {
             }
             ProviderSubView::EditKey => {
                 let lbl = UserSettings::provider_label_for(&w.editing_provider);
-                self.card_title.set_text(format!("{lbl}  ›  API Key").fg(t.text).bold());
-                self.card_sub.set_text("Paste or type your API key below. Stored locally in 0600 auth.json.".fg(t.subtext0));
-                self.key_input.placeholder("Paste or type API key…");
+                if w.editing_endpoint {
+                    self.card_title.set_text(format!("{lbl}  ›  Endpoint URL").fg(t.text).bold());
+                    self.card_sub.set_text("Base URL of your FreeLLMApi gateway (default: http://127.0.0.1:31415).".fg(t.subtext0));
+                    self.key_input.placeholder("http://127.0.0.1:31415");
+                } else {
+                    self.card_title.set_text(format!("{lbl}  ›  API Key").fg(t.text).bold());
+                    self.card_sub.set_text("Paste or type your API key below. Stored locally in 0600 auth.json.".fg(t.subtext0));
+                    self.key_input.placeholder("Paste or type API key…");
+                }
                 if self.key_input.value() != w.api_key_input {
                     self.key_input.set_value(&w.api_key_input);
                 }
@@ -450,7 +467,8 @@ impl ConfigPaneWidget {
     fn sync_search(&self, w: &SetupWizardState, t: &Theme, focused: bool, avail_w: usize, avail_h: u16) {
         for r in &self.option_rows { r.hide(); }
         let pad_x = if avail_w < 68 { 1 } else { 2 };
-        let show_desc = avail_h >= 22;
+        let show_desc = avail_h >= 24;
+        let pad_y = avail_h >= 34;
         match w.search_view {
             ProviderSubView::List => {
                 self.card_title.set_text("Web Search & Fetch".fg(t.text).bold());
@@ -468,7 +486,7 @@ impl ConfigPaneWidget {
                 } else {
                     "Free 12k searches/day + 1k JS/Cloudflare fetches/day (add free API key)".into()
                 };
-                self.option_rows[0].set(t, w.search_cursor == 0, focused, pad_x, show_desc, false, "TinyFish", tf_badge, tf_desc);
+                self.option_rows[0].set(t, w.search_cursor == 0, focused, pad_x, show_desc, pad_y, "TinyFish", tf_badge, tf_desc);
 
                 let exa_key = w.search_has_key(1);
                 let ex_badge = if w.exa_enabled && exa_key {
@@ -483,7 +501,22 @@ impl ConfigPaneWidget {
                 } else {
                     "Semantic & entity search (papers, companies, people, fresh)".into()
                 };
-                self.option_rows[1].set(t, w.search_cursor == 1, focused, pad_x, show_desc, false, "Exa", ex_badge, ex_desc);
+                self.option_rows[1].set(t, w.search_cursor == 1, focused, pad_x, show_desc, pad_y, "Exa", ex_badge, ex_desc);
+
+                let fl_key = w.search_has_key(2);
+                let fl_badge = if w.freellmapi_search_enabled && fl_key {
+                    RowBadge::Pill("Enabled", t.green)
+                } else if !w.freellmapi_search_enabled {
+                    RowBadge::Muted("Off")
+                } else {
+                    RowBadge::Muted("Needs key")
+                };
+                let fl_desc = if fl_key {
+                    "Unified search via FreeLLMApi key · direct keys unlock richer filters"
+                } else {
+                    "Connect FreeLLMApi in Providers to enable · direct keys add richer filters"
+                };
+                self.option_rows[2].set(t, w.search_cursor == 2, focused, pad_x, show_desc, pad_y, "FreeLLMApi", fl_badge, fl_desc);
 
                 let rx_badge = if w.rustxng_enabled && w.readiness.rustxng_installed {
                     RowBadge::Pill("Ready", t.green)
@@ -497,7 +530,7 @@ impl ConfigPaneWidget {
                 } else {
                     "Local zero-key metasearch — select to enable lazy installation"
                 };
-                self.option_rows[2].set(t, w.search_cursor == 2, focused, pad_x, show_desc, false, "RustXNG (Local)", rx_badge, rx_desc);
+                self.option_rows[3].set(t, w.search_cursor == 3, focused, pad_x, show_desc, pad_y, "RustXNG (Local)", rx_badge, rx_desc);
             }
             ProviderSubView::Configure => {
                 let lbl = w.search_engine_label();

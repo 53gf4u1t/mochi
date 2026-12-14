@@ -1,7 +1,7 @@
 use crate::companion::{
-    CLONE_TOOL_PREFIX, ClarifyingQuestion, DEFERRED_ANSWER_MARKER, FORWARD_TOOL_PREFIX,
-    SKIPPED_QUESTION_PREFIX, USER_ANSWER_PREFIX, load_history_file, parse_clarifying_question,
-    strip_legacy_ack_instruction,
+    CLONE_TOOL_PREFIX, ClarifyingQuestion, FORWARD_TOOL_PREFIX, PENDING_WIRE_NOTE,
+    SKIPPED_QUESTION_PREFIX, USER_ANSWER_PREFIX, find_pending_ask_call_id, load_history_records,
+    parse_clarifying_question,
 };
 use crate::config::{MochiConfig, UserSettings};
 use crate::llm::{MessageRole, ResponseItem};
@@ -64,26 +64,29 @@ pub fn hydrate_companion_session(
     config: &MochiConfig,
     settings: &UserSettings,
 ) -> (Vec<String>, Option<ClarifyingQuestion>) {
+    let (lines, _, pending) = hydrate_companion_session_with_meta(config, settings);
+    (lines, pending)
+}
+
+pub fn hydrate_companion_session_with_meta(
+    config: &MochiConfig,
+    settings: &UserSettings,
+) -> (Vec<String>, Vec<Option<String>>, Option<ClarifyingQuestion>) {
     let mut lines = Vec::new();
+    let mut timestamps: Vec<Option<String>> = Vec::new();
     if !settings.has_any_credential() {
-        lines.push("No provider credentials — press Ctrl+T to open Settings or type /setup to sign in to OpenCode or OpenRouter.".into());
+        lines.push("No provider credentials — press Ctrl+T to open Settings or type /setup to sign in to OpenCode, OpenRouter, or FreeLLMApi.".into());
+        timestamps.push(None);
     }
-    let items = load_history_file(&config.companion_transcript_path());
-    // Collect call_ids that already have a matching FunctionCallOutput so any trailing unanswered
-    // `ask_question` restores cleanly as an interactive QuestionCard instead of a plain text bubble.
-    let answered_ids: std::collections::HashSet<&str> = items
-        .iter()
-        .filter_map(|it| match it {
-            ResponseItem::FunctionCallOutput { call_id, .. } => Some(call_id.as_str()),
-            _ => None,
-        })
-        .collect();
+    let records = load_history_records(&config.companion_transcript_path());
+    let items: Vec<ResponseItem> = records.iter().map(|r| r.item.clone()).collect();
+    let pending_call_id = find_pending_ask_call_id(&items);
 
     let mut pending_question: Option<ClarifyingQuestion> = None;
     let mut last_clone_pred: Option<String> = None;
 
-    for (i, item) in items.iter().enumerate() {
-        match item {
+    for (i, rec) in records.iter().enumerate() {
+        match &rec.item {
             ResponseItem::Reasoning { .. } => continue,
             ResponseItem::FunctionCallOutput { output, .. }
                 if output.starts_with(CLONE_TOOL_PREFIX) =>
@@ -100,7 +103,7 @@ pub fn hydrate_companion_session(
                 if output.starts_with(FACT_TOOL_PREFIX)
                     || output.starts_with(FORWARD_TOOL_PREFIX)
                     || output.starts_with(SKIPPED_QUESTION_PREFIX)
-                    || output == DEFERRED_ANSWER_MARKER =>
+                    || output == PENDING_WIRE_NOTE =>
             {
                 continue;
             }
@@ -123,38 +126,50 @@ pub fn hydrate_companion_session(
                 role: MessageRole::User,
                 content,
             } => {
-                let cleaned = strip_legacy_ack_instruction(content).trim();
+                let (stripped, footer) = crate::llm::split_message_meta_footer(content);
+                let cleaned = stripped.trim();
                 if !cleaned.is_empty() {
+                    let ts = crate::llm::format_bubble_timestamp(rec.meta.as_ref(), footer.as_ref());
                     let display = cleaned.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(cleaned);
                     if let Some((ans, note)) = display.split_once("\n[User Reasoning (<think>)]: ") {
                         lines.push(format!("User: {ans} [Note: {note}]"));
                     } else {
                         lines.push(format!("User: {display}"));
                     }
+                    timestamps.push(ts);
                 }
             }
             ResponseItem::Message {
                 role: MessageRole::Assistant,
                 content,
-            } => lines.push(format!("Comp: {content}")),
+            } => {
+                lines.push(format!("Comp: {content}"));
+                timestamps.push(crate::llm::format_bubble_timestamp(rec.meta.as_ref(), None));
+            }
             ResponseItem::Message {
                 role: MessageRole::Developer,
                 content,
-            } => lines.push(format!("Sys: {content}")),
+            } => {
+                lines.push(format!("Sys: {content}"));
+                timestamps.push(None);
+            }
             ResponseItem::FunctionCallOutput { output, .. } => {
                 last_clone_pred = None;
-                let cleaned = output.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(output);
+                let (stripped, footer) = crate::llm::split_message_meta_footer(output);
+                let ts = crate::llm::format_bubble_timestamp(rec.meta.as_ref(), footer.as_ref());
+                let cleaned = stripped.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(stripped);
                 if let Some((ans, note)) = cleaned.split_once("\n[User Reasoning (<think>)]: ") {
                     lines.push(format!("User: {ans} [Note: {note}]"));
                 } else {
                     lines.push(format!("User: {cleaned}"));
                 }
+                timestamps.push(ts);
             }
             ResponseItem::FunctionCall {
                 call_id,
                 name,
                 arguments,
-            } if name == "ask_question" && !answered_ids.contains(call_id.as_str()) => {
+            } if name == "ask_question" && pending_call_id.as_deref() == Some(call_id.as_str()) => {
                 if let Some(q) = parse_clarifying_question(arguments, last_clone_pred.take()) {
                     pending_question = Some(q);
                 }
@@ -165,10 +180,11 @@ pub fn hydrate_companion_session(
                     .and_then(|v| v.get("question").and_then(|q| q.as_str()).map(str::to_string))
                     .unwrap_or_else(|| arguments.clone());
                 lines.push(format!("Comp: {q}"));
+                timestamps.push(crate::llm::format_bubble_timestamp(rec.meta.as_ref(), None));
             }
         }
     }
-    (lines, pending_question)
+    (lines, timestamps, pending_question)
 }
 
 pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings) -> Vec<String> {

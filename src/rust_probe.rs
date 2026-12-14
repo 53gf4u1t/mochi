@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use tempfile::NamedTempFile;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 const MAX_PROBE_IO_BYTES: usize = 256 * 1024;
@@ -47,44 +46,7 @@ pub(crate) fn fallback_c_linker() -> Option<&'static str> {
 pub fn compile_rust_probe(rs_path: &Path, cache_bin_dir: &Path) -> Result<(PathBuf, String)> {
     let bytes = fs::read(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
     let deps = parse_probe_deps(&String::from_utf8_lossy(&bytes))?;
-    if !deps.is_empty() {
-        return compile_probe_with_deps(rs_path, cache_bin_dir, &deps);
-    }
-    let source_hash = blake3::hash(&bytes).to_hex().to_string();
-    let short_hash = &source_hash[..12];
-    let stem = rs_path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
-    fs::create_dir_all(cache_bin_dir)?;
-    let bin_path = cache_bin_dir.join(format!("{stem}-{short_hash}"));
-    if bin_path.exists() {
-        return Ok((bin_path, source_hash));
-    }
-
-    let tmp = NamedTempFile::new_in(cache_bin_dir)
-        .with_context(|| format!("create temp output in {}", cache_bin_dir.display()))?;
-    let tmp_path = tmp.path().to_path_buf();
-    let mut cmd = StdCommand::new("rustc");
-    cmd.args(["--edition", "2024", "-C", "opt-level=0", "-C", "debuginfo=0"]);
-    if let Some(linker) = fallback_c_linker() {
-        cmd.args(["-C", &format!("linker={linker}")]);
-    }
-    let out = cmd
-        .arg(rs_path)
-        .arg("-o")
-        .arg(&tmp_path)
-        .output()
-        .with_context(|| format!("spawn rustc for probe {}", rs_path.display()))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(anyhow!("rustc failed on {}:\n{stderr}", rs_path.display()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
-    }
-    tmp.persist(&bin_path).map_err(|e| anyhow!("persist probe binary {}: {}", bin_path.display(), e.error))?;
-    Ok((bin_path, source_hash))
+    compile_probe_with_deps(rs_path, cache_bin_dir, &deps)
 }
 
 fn run_describe_bounded(bin_path: &Path, workspace: &Path) -> Result<(bool, Vec<u8>, Vec<u8>)> {
@@ -179,10 +141,6 @@ pub fn discover_probes_in_dir(probes_dir: &Path, workspace: &Path, cache_bin_dir
     Ok(out)
 }
 
-pub fn discover_adapter(workspace: &Path, probe_name: &str) -> Vec<String> {
-    discover_adapter_in(None, workspace, probe_name)
-}
-
 pub fn discover_adapter_in(adapters_dir: Option<&Path>, workspace: &Path, probe_name: &str) -> Vec<String> {
     let exact_dir = workspace.join("adapters");
     let stem_alt = format!("adapter_{probe_name}");
@@ -275,8 +233,6 @@ fn ts_runner_cmd(script: String) -> Vec<String> {
 }
 
 /// Returns adapter paths that must remain read-only for Specifier (`<adapters_dir>`, `workspace/adapters/`, and top-level `adapter*`).
-pub fn readonly_adapter_paths(workspace: &Path) -> Vec<PathBuf> { readonly_adapter_paths_in(None, workspace) }
-
 pub fn readonly_adapter_paths_in(adapters_dir: Option<&Path>, workspace: &Path) -> Vec<PathBuf> {
     let mut paths = vec![workspace.join("adapters")];
     if let Some(ad) = adapters_dir { paths.push(ad.to_path_buf()); }

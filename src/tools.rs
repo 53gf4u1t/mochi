@@ -187,7 +187,7 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
         mark_prunable_tool(),
         ToolDefinition::function(
             "adjudicate_appeal",
-            "Submit final adjudication for an Executor Appeal. If `probe_fixed`, first edit & compile-check the `.rs` Probe file on disk via `bash`.",
+            "Submit final adjudication for an Executor Appeal. If `probe_fixed`, first edit & verify via `mochi probe check` in `bash`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -209,7 +209,6 @@ pub fn executor_tools() -> Vec<ToolDefinition> {
     CACHE.get_or_init(|| {
         let mut t = vec![
             bash_tool(), mark_prunable_tool(),
-            ToolDefinition::function("run_probes", "Execute all read-only Probes against your Adapter(s) and return pass/fail results.", json!({ "type": "object", "properties": {}, "additionalProperties": false })),
             ToolDefinition::function("submit_appeal", "Submit a logical Appeal to Specifier ONLY when a Probe is flawed/contradictory (is_executor_fault must be false).", json!({
                 "type": "object",
                 "properties": { "probe_name": { "type": "string" }, "request_id": { "type": "string" }, "is_executor_fault": { "type": "boolean" }, "flaw_description": { "type": "string" }, "tried_and_failed": { "type": "array", "items": { "type": "string" } }, "logical_proof": { "type": "string" } },

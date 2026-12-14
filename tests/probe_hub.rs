@@ -105,7 +105,7 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
         scope_and_requirements: "Verify calculator returns exact answer 42".into(),
     }];
     let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>, plan);
-    let v1_probes = hub.wait_all_v1_ready().await?;
+    let v1_probes = hub.wait_initial_probes().await?;
     assert_eq!(v1_probes.len(), 1);
     assert_eq!(v1_probes[0].1.name, "calc");
 
@@ -296,7 +296,7 @@ async fn phase2_specifier_receives_step_budget_warning_and_publishes_past_old_16
         scope_and_requirements: "Return exact 42".into(),
     }];
     let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&mock) as Arc<dyn LlmClient>, plan);
-    let specs = hub.wait_all_v1_ready().await?;
+    let specs = hub.wait_initial_probes().await?;
     assert_eq!(specs.len(), 1);
 
     let calls = mock.recorded_calls();

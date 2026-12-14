@@ -19,7 +19,7 @@ use crate::specifier::{Specifier, SpecifierEvent, SpecifierSession};
 use crate::tui_state::{
     PendingEscalation, PendingProviderError, PipelinePhase, RetryableAction, UiUpdate,
 };
-use crate::worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_hub};
+use crate::worktree::{is_git_workspace, run_parallel_worktrees};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -30,6 +30,8 @@ pub enum BgMsg {
     SpecifierTurn {
         config: MochiConfig,
         turn_summary: String,
+        from: String,
+        sent_ms: u64,
     },
     ResumeExecutor {
         config: MochiConfig,
@@ -165,7 +167,7 @@ pub async fn resolve_user_escalation(
         .await;
         if let Some(btx) = bg_tx {
             let note = format!(
-                "User judged '{}/{}' as {v}: {why} (cached in SpecCache). Call `run_probes` FIRST before editing files; if all probes pass, call `done` immediately.",
+                "User judged '{}/{}' as {v}: {why} (cached in SpecCache). Run `mochi probe run` in `bash` FIRST before editing files; if all probes pass, call `done` immediately.",
                 esc.probe_name, esc.request_id
             );
             let _ = btx.send(BgMsg::ResumeExecutor {
@@ -210,6 +212,8 @@ pub async fn resolve_user_escalation(
             let _ = btx.send(BgMsg::SpecifierTurn {
                 config: config.clone(),
                 turn_summary,
+                from: "user".into(),
+                sent_ms: crate::llm::now_unix_ms(),
             });
         }
         "Recorded contradiction resolution, indexed into RAG, and forwarded to Specifier.".into()
@@ -360,7 +364,9 @@ pub fn spawn_continuous_specifier_worker(
                 BgMsg::SpecifierTurn {
                     config,
                     turn_summary,
-                } => (config, Some(turn_summary), None, String::new()),
+                    from,
+                    sent_ms,
+                } => (config, Some((turn_summary, from, sent_ms)), None, String::new()),
                 BgMsg::ResumeExecutor {
                     config,
                     probe_name,
@@ -396,7 +402,7 @@ pub fn spawn_continuous_specifier_worker(
                 continue;
             };
             let work_fut = async {
-            let loaded = if let Some(turn_summary) = maybe_turn {
+            let loaded = if let Some((turn_summary, turn_from, turn_sent_ms)) = maybe_turn {
                 emit_scoped(
                     &ui_tx,
                     scoped_conv.as_deref(),
@@ -404,7 +410,7 @@ pub fn spawn_continuous_specifier_worker(
                 );
                 let mut sess = sess_arc.lock().await;
                 match sess
-                    .ingest_companion_turn(&turn_summary, &mut |ev| match ev {
+                    .ingest_companion_turn_at(&turn_summary, &turn_from, turn_sent_ms, &mut |ev| match ev {
                         SpecifierEvent::FastPathStarted { summary } => {
                             emit_scoped(
                                 &ui_tx,
@@ -573,7 +579,7 @@ pub fn spawn_continuous_specifier_worker(
                 && is_git_workspace(&config.workspace_dir)
             {
                 let wrapped = loaded.into_iter().map(|(p, s)| (Some(p), s)).collect();
-                match run_probes_in_parallel_worktrees_with_hub(
+                match run_parallel_worktrees(
                     &config,
                     Arc::clone(&llm),
                     wrapped,

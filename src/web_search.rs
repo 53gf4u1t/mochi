@@ -124,11 +124,12 @@ struct DaemonState { child: Option<Child> }
 
 type CachedSearch = (Vec<SearchHit>, Option<String>);
 
-/// Unified web search client: Exa (semantic/entity/fresh) + TinyFish (free primary SERP) + opt-in lazy RustXNG.
+/// Unified web search client: Exa (semantic/entity/fresh) + TinyFish (free primary SERP) + FreeLLMApi + opt-in lazy RustXNG.
 pub struct RustXngClient {
     data_dir: PathBuf, port: u16, external_url: Option<String>,
     exa_api_key: Option<String>, exa_url: String,
     tinyfish_api_key: Option<String>, tinyfish_url: String,
+    freellmapi_api_key: Option<String>, freellmapi_search_url: String,
     rustxng_enabled: bool,
     http: reqwest::Client,
     daemon: tokio::sync::Mutex<DaemonState>, cache: Mutex<BoundedLru<(String, String), CachedSearch>>,
@@ -142,11 +143,17 @@ impl RustXngClient {
         let settings = UserSettings::load_from(UserSettings::config_file_path()).ok();
         let exa_api_key = settings.as_ref().filter(|s| s.is_exa_active()).and_then(|s| s.resolve_exa_api_key());
         let tinyfish_api_key = settings.as_ref().filter(|s| s.is_tinyfish_active()).and_then(|s| s.resolve_tinyfish_api_key());
+        let freellmapi_api_key = settings.as_ref().filter(|s| s.is_freellmapi_search_active()).and_then(|s| s.resolve_freellmapi_api_key());
+        let freellmapi_search_url = settings
+            .as_ref()
+            .map(UserSettings::freellmapi_search_endpoint)
+            .unwrap_or_else(|| format!("{}/v1/search", crate::config::DEFAULT_FREELLMAPI_URL));
         let rustxng_enabled = settings.as_ref().is_some_and(|s| s.rustxng_enabled);
         Self {
             data_dir, port, external_url: external_url.filter(|u| !u.trim().is_empty()),
             exa_api_key, exa_url: EXA_SEARCH_URL.into(),
             tinyfish_api_key, tinyfish_url: TINYFISH_SEARCH_URL.into(),
+            freellmapi_api_key, freellmapi_search_url,
             rustxng_enabled, http,
             daemon: tokio::sync::Mutex::new(DaemonState { child: None }),
             cache: Mutex::new(BoundedLru::new(MAX_CACHE_ENTRIES, CACHE_TTL)),
@@ -162,6 +169,11 @@ impl RustXngClient {
     pub fn with_tinyfish(mut self, api_key: Option<String>, endpoint: Option<String>) -> Self {
         self.tinyfish_api_key = api_key.filter(|s| !s.trim().is_empty());
         if let Some(ep) = endpoint { self.tinyfish_url = ep; }
+        self
+    }
+    pub fn with_freellmapi(mut self, api_key: Option<String>, endpoint: Option<String>) -> Self {
+        self.freellmapi_api_key = api_key.filter(|s| !s.trim().is_empty());
+        if let Some(ep) = endpoint { self.freellmapi_search_url = ep; }
         self
     }
     pub fn with_rustxng_enabled(mut self, enabled: bool) -> Self {
@@ -267,7 +279,7 @@ impl RustXngClient {
                     return Ok(SearchResponse { query: q.into(), category: label.into(), hits: res.hits, knowledge_graph: res.knowledge_graph, cached: false });
                 }
                 Err(tf_err) => {
-                    if !self.rustxng_enabled && self.external_url.is_none() {
+                    if self.freellmapi_api_key.is_none() && !self.rustxng_enabled && self.external_url.is_none() {
                         if let Some(exa_key) = &self.exa_api_key {
                             let hits = search_exa(&self.http, &self.exa_url, exa_key, q, limit.clamp(1, 10), fresh, exa_cat).await?;
                             if !fresh { self.cache.lock().unwrap().put(key, (hits.clone(), None)); }
@@ -278,7 +290,23 @@ impl RustXngClient {
                 }
             }
         }
-        // 3. Local opt-in RustXNG (if enabled or external `web_search_url` configured).
+        // 3. FreeLLMApi unified gateway search (`POST /v1/search`) when authenticated & enabled.
+        if let Some(fl_key) = &self.freellmapi_api_key {
+            let _permit = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;
+            self.acquire_rate_slot().await;
+            match search_freellmapi(&self.http, &self.freellmapi_search_url, fl_key, q, limit.clamp(1, 10)).await {
+                Ok(hits) => {
+                    if !fresh { self.cache.lock().unwrap().put(key, (hits.clone(), None)); }
+                    return Ok(SearchResponse { query: q.into(), category: label.into(), hits, knowledge_graph: None, cached: false });
+                }
+                Err(fl_err) => {
+                    if !self.rustxng_enabled && self.external_url.is_none() && self.exa_api_key.is_none() {
+                        return Err(fl_err);
+                    }
+                }
+            }
+        }
+        // 4. Local opt-in RustXNG (if enabled or external `web_search_url` configured).
         if self.rustxng_enabled || self.external_url.is_some() {
             self.ensure_daemon().await?;
             let _permit = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;
@@ -300,8 +328,43 @@ impl RustXngClient {
             if !fresh { self.cache.lock().unwrap().put(key, (hits.clone(), None)); }
             return Ok(SearchResponse { query: q.into(), category: label.into(), hits, knowledge_graph: None, cached: false });
         }
-        Err(anyhow!("No web search engine enabled. Run `mochi setup` -> Search to enable TinyFish (free), Exa, or local RustXNG."))
+        Err(anyhow!("No web search engine enabled. Run `mochi setup` -> Search to enable TinyFish (free), Exa, FreeLLMApi, or local RustXNG."))
     }
+}
+
+async fn search_freellmapi(
+    http: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    query: &str,
+    max_results: usize,
+) -> Result<Vec<SearchHit>> {
+    let resp = http
+        .post(endpoint)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .json(&serde_json::json!({ "query": query, "max_results": max_results }))
+        .send()
+        .await
+        .with_context(|| format!("FreeLLMApi search request to {endpoint}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("FreeLLMApi search HTTP {status}: {}", body.chars().take(200).collect::<String>()));
+    }
+    let raw: serde_json::Value = resp.json().await.context("parse FreeLLMApi search JSON")?;
+    let default_engine = raw
+        .get("engine")
+        .or_else(|| raw.get("provider"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("freellmapi")
+        .to_string();
+    let mut hits = parse_and_dedupe_hits(&raw, max_results);
+    for h in &mut hits {
+        if h.engine == "web" {
+            h.engine = format!("freellmapi:{default_engine}");
+        }
+    }
+    Ok(hits)
 }
 
 pub fn normalize_category(category: Option<&str>) -> Result<&'static str> {

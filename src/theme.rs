@@ -274,27 +274,6 @@ impl Theme {
         ]
     }
 
-    /// Renders a two-tone rounded Catppuccin bubble (` left | right `), matching the Catppuccin tmux pill style.
-    #[allow(clippy::too_many_arguments)]
-    pub fn split_pill_spans(
-        &self,
-        left: impl Into<String>,
-        left_fg: Color,
-        left_bg: Color,
-        right: impl Into<String>,
-        right_fg: Color,
-        right_bg: Color,
-        outer_bg: Color,
-    ) -> Vec<opentui::style::Span<'static>> {
-        use opentui::style::Stylize;
-        vec![
-            PILL_L.fg(left_bg).bg(outer_bg),
-            format!(" {} ", left.into()).fg(left_fg).bg(left_bg).bold(),
-            format!(" {} ", right.into()).fg(right_fg).bg(right_bg),
-            PILL_R.fg(right_bg).bg(outer_bg),
-        ]
-    }
-
     /// Renders one segment of a unified segmented-pill tab bar ("bubble inside a bubble").
     /// Place all `total` segments in a `.row().gap(0)` container so the outer `track_bg`
     /// forms one seamless rounded pill while the active tab pops as a rounded inner pill.

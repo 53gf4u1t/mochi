@@ -289,9 +289,18 @@ pub fn exec_read_skill(skills: &[SkillEntry], name: &str, file: Option<&str>) ->
 }
 
 pub fn format_skills_index(skills: &[SkillEntry], store: &ExtensionsStore, role: AgentRole) -> String {
+    format_skills_index_for(skills, store, role, false)
+}
+
+pub fn format_skills_index_for(skills: &[SkillEntry], store: &ExtensionsStore, role: AgentRole, via_cli: bool) -> String {
     let allowed: Vec<&SkillEntry> = skills.iter().filter(|s| store.is_enabled_for(ExtensionKind::Skill, &s.name, role)).collect();
     if allowed.is_empty() { return String::new(); }
-    let mut out = String::from("\n\nAvailable Skills (call `read_skill(name, \"\")` when relevant):\n");
+    let header = if via_cli {
+        "\n\nAvailable Skills (run `mochi skill read <name> [--file <rel>]` in `bash` when relevant):\n"
+    } else {
+        "\n\nAvailable Skills (call `read_skill(name, \"\")` when relevant):\n"
+    };
+    let mut out = String::from(header);
     for s in allowed { out.push_str(&format!("- `{}`: {}\n", s.name, s.description)); }
     out
 }

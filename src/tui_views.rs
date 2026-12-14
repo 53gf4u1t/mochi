@@ -679,8 +679,10 @@ impl MochiUi {
                 self.rendered_chat.set(0);
                 self.rendered_chat_epoch.set(s.chat_epoch);
             }
-            for line in &s.chat_history[self.rendered_chat.get()..target_len] {
-                self.push_chat_message(line, t);
+            for idx in self.rendered_chat.get()..target_len {
+                let line = &s.chat_history[idx];
+                let ts = s.chat_timestamps.get(idx).and_then(|o| o.as_deref());
+                self.push_chat_message(line, ts, t);
             }
             self.rendered_chat.set(target_len);
         }
@@ -835,19 +837,27 @@ impl MochiUi {
         }
     }
 
-    fn push_chat_message(&self, line: &str, t: &Theme) {
+    fn push_chat_message(&self, line: &str, ts: Option<&str>, t: &Theme) {
         if let Some(rest) = line.strip_prefix("Milestone: ") {
             let row = Text::new(&self.app, format!("  ── {rest}"))
                 .fg(t.overlay1)
                 .wrap(WrapMode::Word);
             self.chat_scroll.add(&row);
         } else if let Some(rest) = line.strip_prefix("User: ") {
+            let (clean_rest, footer) = crate::llm::split_message_meta_footer(rest);
+            let ts_label = ts
+                .map(str::to_string)
+                .or_else(|| crate::llm::format_bubble_timestamp(None, footer.as_ref()));
             let mut body_sp: Vec<Span<'static>> = Vec::new();
-            if let Some((ans, note)) = rest.split_once(" [Note: ") {
+            if let Some((ans, note)) = clean_rest.split_once(" [Note: ") {
                 body_sp.push(ans.to_string().fg(t.text));
                 body_sp.push(format!("\nNote: {}", note.trim_end_matches(']')).fg(t.overlay1));
             } else {
-                body_sp.push(rest.to_string().fg(t.text));
+                body_sp.push(clean_rest.to_string().fg(t.text));
+            }
+            let mut hdr_sp = t.pill_spans("You", t.crust, t.blue, t.mantle);
+            if let Some(label) = ts_label {
+                hdr_sp.push(format!("  {label}").fg(t.overlay0));
             }
             let card = View::new(&self.app)
                 .border(BorderStyle::Single)
@@ -857,7 +867,7 @@ impl MochiUi {
                 .padding_x(2)
                 .padding_y(1)
                 .gap(1)
-                .child(&Text::new(&self.app, t.pill_spans("You", t.crust, t.blue, t.mantle)))
+                .child(&Text::new(&self.app, hdr_sp))
                 .child(&Text::new(&self.app, body_sp).wrap(WrapMode::Word).selectable(true));
             self.chat_scroll.add(&card);
         } else if let Some(rest) = line
@@ -865,6 +875,10 @@ impl MochiUi {
             .or_else(|| line.strip_prefix("Companion: "))
             .or_else(|| line.strip_prefix("Orch: "))
         {
+            let mut hdr_sp = t.pill_spans("Mochi", t.crust, t.accent, t.base);
+            if let Some(label) = ts {
+                hdr_sp.push(format!("  {label}").fg(t.overlay0));
+            }
             let card = View::new(&self.app)
                 .border(BorderStyle::Single)
                 .border_sides(Sides::LEFT)
@@ -872,7 +886,7 @@ impl MochiUi {
                 .padding_x(2)
                 .padding_y(1)
                 .gap(1)
-                .child(&Text::new(&self.app, t.pill_spans("Mochi", t.crust, t.accent, t.base)))
+                .child(&Text::new(&self.app, hdr_sp))
                 .child(
                     &Markdown::new(&self.app)
                         .colors(t.markdown_colors())
@@ -890,7 +904,12 @@ impl MochiUi {
 
     fn push_zoomed_entry(&self, entry: &ThreadDisplayEntry, target: &ThreadTarget, t: &Theme) {
         match entry {
-            ThreadDisplayEntry::User { text } => {
+            ThreadDisplayEntry::User { text, timestamp } => {
+                let mut hdr_sp =
+                    t.pill_spans(format!("You → {}", target.label()), t.crust, t.blue, t.mantle);
+                if let Some(label) = timestamp {
+                    hdr_sp.push(format!("  {label}").fg(t.overlay0));
+                }
                 let card = View::new(&self.app)
                     .border(BorderStyle::Single)
                     .border_sides(Sides::LEFT)
@@ -899,15 +918,20 @@ impl MochiUi {
                     .padding_x(2)
                     .padding_y(1)
                     .gap(1)
-                    .child(&Text::new(
-                        &self.app,
-                        t.pill_spans(format!("You → {}", target.label()), t.crust, t.blue, t.mantle),
-                    ))
+                    .child(&Text::new(&self.app, hdr_sp))
                     .child(&Text::new(&self.app, text.clone()).fg(t.text).wrap(WrapMode::Word).selectable(true));
                 self.chat_scroll.add(&card);
             }
-            ThreadDisplayEntry::Assistant { role_label, text } => {
+            ThreadDisplayEntry::Assistant {
+                role_label,
+                text,
+                timestamp,
+            } => {
                 let col = target.badge_color(t);
+                let mut hdr_sp = t.pill_spans(role_label.as_str(), t.crust, col, t.base);
+                if let Some(label) = timestamp {
+                    hdr_sp.push(format!("  {label}").fg(t.overlay0));
+                }
                 let card = View::new(&self.app)
                     .border(BorderStyle::Single)
                     .border_sides(Sides::LEFT)
@@ -915,10 +939,7 @@ impl MochiUi {
                     .padding_x(2)
                     .padding_y(1)
                     .gap(1)
-                    .child(&Text::new(
-                        &self.app,
-                        t.pill_spans(role_label.as_str(), t.crust, col, t.base),
-                    ))
+                    .child(&Text::new(&self.app, hdr_sp))
                     .child(
                         &Markdown::new(&self.app)
                             .colors(t.markdown_colors())

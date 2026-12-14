@@ -9,7 +9,7 @@ use crate::{
     mcp_config::{McpSchemaCache, McpServerSpec, discover_mcp_servers, is_tool_read_only, load_mcp_file, mcp_route_subject, save_mcp_file},
     plugins::{add_marketplace, install_plugin, remove_marketplace, remove_plugin, set_plugin_enabled},
     session::SessionStore,
-    skills::{discover_skills, install_skill, remove_skill},
+    skills::{discover_skills, exec_read_skill, install_skill, remove_skill},
     web_fetch::{DEFAULT_MAX_CHARS, WebFetcher},
     web_search::RustXngClient,
 };
@@ -28,6 +28,12 @@ pub enum SkillCommands {
         name: String,
         #[arg(long, default_value = "auto")]
         agents: String,
+    },
+    /// Read a skill's SKILL.md (or relative file inside the skill directory)
+    Read {
+        name: String,
+        #[arg(long)]
+        file: Option<String>,
     },
 }
 
@@ -53,6 +59,18 @@ pub enum McpCommands {
         name: String,
         #[arg(long, default_value = "auto")]
         agents: String,
+    },
+    /// Call a tool on a configured MCP server
+    Call {
+        server: String,
+        tool: String,
+        #[arg(default_value = "{}")]
+        args: String,
+    },
+    /// Read a resource URI from a configured MCP server
+    Read {
+        server: String,
+        uri: String,
     },
 }
 
@@ -144,6 +162,18 @@ pub async fn run_skill_cli(action: Option<SkillCommands>, ws: &Path, cfg_dir: &P
             f.ok(format!("Routed skill '{name}' -> {} ({})", format_badges(&route.agents), route.rationale));
             store.skills.insert(name, route);
             store.save_to(&store_path)?;
+        }
+        SkillCommands::Read { name, file } => {
+            if let Some((addr, token)) = crate::agent_bridge::bridge_env() {
+                let resp = crate::agent_bridge::call_bridge(&addr, &token, crate::agent_bridge::BridgeOp::SkillRead { name, file }).await?;
+                println!("{}", resp.output);
+                if !resp.ok { bail!("skill read failed"); }
+                return Ok(());
+            }
+            let skills = discover_skills(ws, data_dir, &store);
+            let out = exec_read_skill(&skills, &name, file.as_deref());
+            println!("{out}");
+            if out.starts_with("Error:") { bail!("skill read failed"); }
         }
     }
     Ok(())
@@ -253,6 +283,31 @@ pub async fn run_mcp_cli(action: Option<McpCommands>, ws: &Path, cfg_dir: &Path,
             store.mcps.insert(name, route);
             store.save_to(&store_path)?;
         }
+        McpCommands::Call { server, tool, args } => {
+            let parsed: serde_json::Value = serde_json::from_str(&args).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some((addr, token)) = crate::agent_bridge::bridge_env() {
+                let resp = crate::agent_bridge::call_bridge(&addr, &token, crate::agent_bridge::BridgeOp::McpCall { server, tool, arguments: parsed }).await?;
+                println!("{}", resp.output);
+                if !resp.ok { bail!("mcp call failed"); }
+                return Ok(());
+            }
+            let mgr = McpManager::new(ws.to_path_buf(), cfg_dir.to_path_buf(), data_dir.to_path_buf(), store.clone(), &proj.trusted_mcp_servers);
+            let out = mgr.call_tool(&server, &tool, parsed, AgentRole::Executor).await;
+            println!("{out}");
+            if out.starts_with("Error") { bail!("mcp call failed"); }
+        }
+        McpCommands::Read { server, uri } => {
+            if let Some((addr, token)) = crate::agent_bridge::bridge_env() {
+                let resp = crate::agent_bridge::call_bridge(&addr, &token, crate::agent_bridge::BridgeOp::McpReadResource { server, uri }).await?;
+                println!("{}", resp.output);
+                if !resp.ok { bail!("mcp read failed"); }
+                return Ok(());
+            }
+            let mgr = McpManager::new(ws.to_path_buf(), cfg_dir.to_path_buf(), data_dir.to_path_buf(), store.clone(), &proj.trusted_mcp_servers);
+            let out = mgr.read_resource(&server, &uri, AgentRole::Executor).await;
+            println!("{out}");
+            if out.starts_with("Error") { bail!("mcp read failed"); }
+        }
     }
     Ok(())
 }
@@ -319,6 +374,10 @@ pub async fn run_web_cli(action: WebCommands, cfg_dir: &Path, data_dir: &Path) -
             let client = RustXngClient::new(data_dir.to_path_buf(), settings.web_search_port, settings.web_search_url.clone())
                 .with_exa(settings.is_exa_active().then(|| settings.resolve_exa_api_key()).flatten(), None)
                 .with_tinyfish(settings.is_tinyfish_active().then(|| settings.resolve_tinyfish_api_key()).flatten(), None)
+                .with_freellmapi(
+                    settings.is_freellmapi_search_active().then(|| settings.resolve_freellmapi_api_key()).flatten(),
+                    Some(settings.freellmapi_search_endpoint()),
+                )
                 .with_rustxng_enabled(settings.rustxng_enabled);
             let resp = client.search_full(&query, opts).await?;
             println!("{}", resp.format_compact());

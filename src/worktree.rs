@@ -174,16 +174,7 @@ pub(crate) fn stage_and_commit_if_dirty(wt: &Path, msg: &str) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_probes_in_parallel_worktrees(
-    base_config: &MochiConfig, llm: Arc<dyn LlmClient>, probes: Vec<(Option<PathBuf>, ProbeSpec)>,
-    evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: Arc<dyn SpecifierAdjudicator>,
-    goal: &str, max_parallel: usize, approver: Option<Arc<dyn PermissionApprover>>,
-) -> Result<Vec<ProbeWorktreeResult>> {
-    run_probes_in_parallel_worktrees_with_hub(base_config, llm, probes, evaluator, specifier, goal, max_parallel, approver, None).await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn run_probes_in_parallel_worktrees_with_hub(
+pub async fn run_parallel_worktrees(
     base_config: &MochiConfig, llm: Arc<dyn LlmClient>, probes: Vec<(Option<PathBuf>, ProbeSpec)>,
     evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: Arc<dyn SpecifierAdjudicator>,
     goal: &str, max_parallel: usize, approver: Option<Arc<dyn PermissionApprover>>,

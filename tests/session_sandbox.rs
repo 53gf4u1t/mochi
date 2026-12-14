@@ -13,7 +13,7 @@ use mochi::sandbox::{
 use mochi::session::SessionStore;
 use mochi::shell::run_bash_sandboxed;
 use mochi::tui_state::{AppState, ChatUiAction, PendingPermissionView, UiCommand, UiUpdate};
-use mochi::worktree::run_probes_in_parallel_worktrees;
+use mochi::worktree::run_parallel_worktrees;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -63,10 +63,10 @@ async fn project_conversation_subconversation_hierarchy_and_cascade_delete() -> 
     assert!(attached.starts_with(store.conv_assets_dir(&proj_a.id, &c1.id)));
     fs::write(store.conv_scratchpad_dir(&proj_a.id, &c1.id).join("notes.md"), "keep clean")?;
 
-    let llm = Arc::new(MockLlmClient::new([r#"{"tool":"ask_question","question":"Auth style?","options":["Passkey","None"],"multi_select":false,"note_prompt":"why?","ledger_updates":[]}"#]));
+    let llm = Arc::new(MockLlmClient::new([mochi::llm::ResponseItem::function_call("q1", "ask_question", r#"{"question":"Auth style?","options":["Passkey","None"],"multi_select":false,"note_prompt":"why?"}"#)]));
     let cfg1 = MochiConfig::for_workspace(&root_a).with_conversation(&store, &proj_a, &c1);
     let mut orch1 = Companion::new(cfg1.clone(), llm, None);
-    let q = orch1.draft_personalized_question("Build my app").await?;
+    let q = orch1.handle_user_message("Build my app", None, None).await?.question.expect("question");
     let _ = orch1.ingest_user_answer(&q, &UserAnswer::from_choice("None", Some("Local-first".into())), None, None, &proj_a.name, &c1.id).await?;
 
     store.register_subconversation(&proj_a.id, &c1.id, "specifier", "specifier", "subconversations/specifier.jsonl")?;
@@ -117,7 +117,7 @@ async fn parallel_worktree_executors_persist_subconversations_inside_parent() ->
         r#"{"action":"done","summary":"alpha done"}"#,
         r#"{"action":"done","summary":"beta done"}"#,
     ]));
-    let res = run_probes_in_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "parallel files", 2, None).await?;
+    let res = run_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "parallel files", 2, None, None).await?;
     assert_eq!(res.len(), 2);
     assert!(res.iter().all(|r| r.merged));
     assert!(store.executor_transcript_path(&proj.id, &conv.id, "probe_alpha").exists());
@@ -328,7 +328,7 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
 
     let orch_prompt = specifier_companion_system_prompt(
         "concise", &ws.display().to_string(), &cfg.probes_dir().display().to_string(),
-        "/tmp/spec.jsonl", "/tmp/ps", "/tmp/cs", "/tmp/ca",
+        "/tmp/ps", "/tmp/cs", "/tmp/ca",
     );
     assert!(orch_prompt.contains(&ws.display().to_string()));
     assert!(orch_prompt.contains("DO NOT MISS A SINGLE REQUIREMENT"));
@@ -337,15 +337,17 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
 
     let probe_prompt = specifier_system_prompt(
         "concise", &ws.display().to_string(), "orders", &cfg.probes_dir().join("orders.rs").display().to_string(),
-        "/tmp/ps", "/tmp/cs", "/tmp/ca",
+        "/tmp/ps", "/tmp/cs", "/tmp/ca", Some("/tmp/spec_orders_full.jsonl"),
     );
     assert!(probe_prompt.contains("true specification oracle"));
     assert!(probe_prompt.contains("//! @deps:"));
+    assert!(probe_prompt.contains("/tmp/spec_orders_full.jsonl"));
 
-    let exec_prompt = executor_system_prompt("concise", "[]", "/tmp/e.jsonl", "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ad", 3);
+    let exec_prompt = executor_system_prompt("concise", "[]", "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ad", 3, Some("/tmp/exec_full.jsonl"));
     assert!(exec_prompt.contains("Conversation scratchpad (`/tmp/cs`)"));
     assert!(exec_prompt.contains("Project scratchpad (`/tmp/ps`)"));
     assert!(exec_prompt.contains("invisible to the user unless they ask"));
+    assert!(exec_prompt.contains("/tmp/exec_full.jsonl"));
 
     let policy = SandboxPolicy::from_config(&cfg).with_workspace_readonly(true);
     assert!(policy.workspace_readonly);

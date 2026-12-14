@@ -26,7 +26,7 @@ async fn live_full_system_eval() -> Result<()> {
     save_persona(&cfg_a.persona_path, "- Likes Linear minimalism\n- Zero code jargon\n- Show concrete trade-offs")?;
 
     let mut orch = Companion::new(cfg_a.clone(), Arc::clone(&llm), None);
-    let q = orch.draft_personalized_question("yo make me a habit tracker app, keep it super clean and minimal, not ugly like Notion").await?;
+    let q = orch.handle_user_message("yo make me a habit tracker app, keep it super clean and minimal, not ugly like Notion", None, None).await?.question.expect("question");
     println!("Companion Q: {}", q.question);
     let ans = UserAnswer::from_choice("CLI with SQLite persistence, zero login", Some("Fast and minimal".into()));
     let turn = orch.ingest_user_answer(&q, &ans, None, None, "habit-tracker", "live").await?;

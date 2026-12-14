@@ -2,7 +2,7 @@ use crate::sandbox::{
     PermissionApprover, PermissionDecision, PermissionRequest, SandboxPolicy,
     run_caged_command_with_net,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -193,14 +193,4 @@ pub fn snapshot_probe_hashes(paths: &[PathBuf]) -> Result<HashMap<PathBuf, Strin
         map.insert(p.clone(), blake3::hash(&bytes).to_hex().to_string());
     }
     Ok(map)
-}
-
-pub fn verify_probe_hashes(expected: &HashMap<PathBuf, String>) -> Result<()> {
-    for (path, orig_hash) in expected {
-        let bytes = fs::read(path).with_context(|| format!("read-only probe missing after command: {}", path.display()))?;
-        if blake3::hash(&bytes).to_hex().as_str() != orig_hash {
-            return Err(anyhow!("Executor tampered with read-only probe file {}", path.display()));
-        }
-    }
-    Ok(())
 }

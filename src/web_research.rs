@@ -98,7 +98,7 @@ impl WebResearchManager {
             run_worker_task(ctx).await;
         }));
         self.touch_lru(research_id);
-        Ok(format!("Continued research thread '{research_id}' in background."))
+        Ok(format!("ok ({research_id})"))
     }
 
     pub fn kill(&mut self, research_id: &str) -> String {
@@ -106,8 +106,8 @@ impl WebResearchManager {
             if let Some(h) = slot.handle.take() { h.abort(); }
             slot.running.store(false, Ordering::Relaxed);
             self.lru_order.retain(|x| x != research_id);
-            format!("Killed research '{research_id}' and freed its memory.")
-        } else { format!("Research '{research_id}' not found (already finished or killed).") }
+            format!("ok (killed {research_id})")
+        } else { format!("not found: {research_id}") }
     }
 
     pub fn drain_completed(&mut self) -> Vec<ResearchNotification> {
@@ -295,7 +295,7 @@ pub fn handle_web_research_call(mgr: &mut WebResearchManager, name: &str, args: 
     let Ok(v) = extract_json_value(args) else { return Some(format!("Invalid JSON args for {name}")); };
     Some(match name {
         "web_research_spawn" => match mgr.spawn(v.get("plan").and_then(|x| x.as_str()).unwrap_or(""), v.get("report_format").and_then(|x| x.as_str()).unwrap_or("Concise factual bullets with source URLs.")) {
-            Ok(id) => format!("Spawned background web research '{id}' (report arrives automatically when done)."),
+            Ok(id) => format!("ok ({id})"),
             Err(e) => format!("web_research_spawn error: {e}"),
         },
         "web_research_send" => mgr.send(v.get("research_id").and_then(|x| x.as_str()).unwrap_or(""), v.get("message").and_then(|x| x.as_str()).unwrap_or("")).unwrap_or_else(|e| format!("web_research_send error: {e}")),

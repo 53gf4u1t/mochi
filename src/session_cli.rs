@@ -3,7 +3,7 @@ use crate::banner::CliFmt;
 use crate::config::{MochiConfig, UserSettings};
 use crate::ledger::LivingLedger;
 use crate::session::{ConversationMeta, ProjectMeta, SessionStore};
-use crate::tui_modals::hydrate_companion_session;
+use crate::tui_modals::hydrate_companion_session_with_meta;
 use crate::tui_state::{ChatUiAction, UiUpdate};
 use anyhow::{Context, Result};
 use clap::Subcommand;
@@ -222,6 +222,6 @@ fn reload_project_conv(store: &SessionStore, proj: &crate::session::ProjectMeta,
     let conv = store.load_conversation(&proj.id, cid)?;
     let next_cfg = MochiConfig::for_workspace(&proj.root_path).with_settings(settings).with_global_user_store().with_conversation(store, proj, &conv);
     let ledger = LivingLedger::load(next_cfg.ledger_path()).unwrap_or_default();
-    let (chat_lines, pending_question) = hydrate_companion_session(&next_cfg, settings);
-    Ok(UiUpdate::ConversationLoaded { config: Box::new(next_cfg), chat_lines, pending_question, ledger })
+    let (chat_lines, chat_timestamps, pending_question) = hydrate_companion_session_with_meta(&next_cfg, settings);
+    Ok(UiUpdate::ConversationLoaded { config: Box::new(next_cfg), chat_lines, chat_timestamps, pending_question, ledger })
 }

@@ -344,7 +344,10 @@ impl AppState {
         match action? {
             RetryableAction::SendUserMessage(text) => {
                 self.companion_phase = CompanionPhase::Acknowledging;
-                Some(UiCommand::SendUserMessage { text })
+                Some(UiCommand::SendUserMessage {
+                    text,
+                    sent_ms: crate::llm::now_unix_ms(),
+                })
             }
             RetryableAction::AnswerPendingQuestion { question, answer } => {
                 self.companion_phase = CompanionPhase::DraftingQuestion;
@@ -1065,15 +1068,23 @@ impl AppState {
                 return None;
             }
             let target = self.active_thread.clone();
-            self.zoomed_entries.push(ThreadDisplayEntry::User { text: raw.clone() });
+            let sent_ms = crate::llm::now_unix_ms();
+            self.zoomed_entries.push(ThreadDisplayEntry::User {
+                text: raw.clone(),
+                timestamp: Some(crate::openai_types::format_utc_hm(sent_ms)),
+            });
             self.zoomed_epoch = self.zoomed_epoch.wrapping_add(1);
             self.busy = true;
-            return Some(UiCommand::SendThreadMessage { target, text: raw });
+            return Some(UiCommand::SendThreadMessage { target, text: raw, sent_ms });
         }
-        self.chat_history.push(format!("User: {raw}"));
+        let sent_ms = crate::llm::now_unix_ms();
+        self.push_chat_line(
+            format!("User: {raw}"),
+            Some(crate::openai_types::format_utc_hm(sent_ms)),
+        );
         self.companion_phase = CompanionPhase::Acknowledging;
         self.busy = true;
-        Some(UiCommand::SendUserMessage { text: raw })
+        Some(UiCommand::SendUserMessage { text: raw, sent_ms })
     }
 
     fn run_slash_command(&mut self, raw: &str) -> Option<UiCommand> {

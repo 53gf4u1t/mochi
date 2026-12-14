@@ -259,6 +259,7 @@ fn tui_queues_permissions_fifo_renders_over_200_feed_events_and_scopes_conversat
             "User: c".into(),
             "Comp: d".into(),
         ],
+        chat_timestamps: vec![None; 4],
         pending_question: None,
         ledger: LivingLedger::default(),
     });

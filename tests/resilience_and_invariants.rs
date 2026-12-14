@@ -16,7 +16,7 @@ use mochi::research::research_tools;
 use mochi::tools::{executor_tools, exploiter_tools, companion_tools, specifier_adjudicate_tools, specifier_companion_tools, specifier_tools, verdict_decider_tools};
 use mochi::tui_sessions::format_relative_age;
 use mochi::web_research::parent_web_research_tools;
-use mochi::worktree::run_probes_in_parallel_worktrees;
+use mochi::worktree::run_parallel_worktrees;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs;
@@ -178,13 +178,13 @@ async fn openrouter_parses_incomplete_max_output_tokens_and_executor_recovers_cl
                 Ok(ModelResponse {
                     output: vec![ResponseItem::Reasoning { id: Some("dead_stub".into()), summary: vec![], content: None, encrypted_content: None }],
                     input_tokens: 200, cached_tokens: 0, output_tokens: 16384, reasoning_tokens: 16384, cost_usd: 0.0,
-                    model: req.model.into(), incomplete_reason: Some("max_output_tokens".into()),
+                    model: req.model.into(), routed_model: None, incomplete_reason: Some("max_output_tokens".into()),
                 })
             } else {
                 Ok(ModelResponse {
                     output: vec![ResponseItem::function_call("c1", "done", r#"{"summary":"done cleanly"}"#)],
                     input_tokens: 220, cached_tokens: 180, output_tokens: 20, reasoning_tokens: 0, cost_usd: 0.0,
-                    model: req.model.into(), incomplete_reason: None,
+                    model: req.model.into(), routed_model: None, incomplete_reason: None,
                 })
             }
         }
@@ -218,7 +218,7 @@ async fn bench_metrics_detects_prefix_breaks_and_accounts_failed_llm_wait() -> R
             Ok(ModelResponse {
                 output: vec![ResponseItem::assistant("ok")],
                 input_tokens: 1000, cached_tokens: cached, output_tokens: 10, reasoning_tokens: 4, cost_usd: 0.001,
-                model: req.model.into(), incomplete_reason: None,
+                model: req.model.into(), routed_model: None, incomplete_reason: None,
             })
         }
     }
@@ -412,7 +412,7 @@ async fn worktree_monorepo_subdir_isolation_and_post_merge_regression_check() ->
         r#"{"action":"bash","command":"pwd > where.txt && echo ok > out.txt","timeout_sec":5}"#,
         r#"{"action":"done","summary":"sub done"}"#,
     ]));
-    let results = run_probes_in_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "write in subdir", 1, None).await?;
+    let results = run_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "write in subdir", 1, None, None).await?;
     assert!(results[0].merged);
     assert!(sub.join("out.txt").exists(), "file must merge into packages/sub/out.txt, not repo root");
     assert!(!repo.join("out.txt").exists(), "must NOT write into repo root");
@@ -701,7 +701,7 @@ async fn multimodal_media_dedup_vl_embedder_ragd_rpc_unified_judge_and_qlora_vis
 fn single_embedder_hardware_mismatch_policy_nomic_fusion_and_rag_reindex() -> Result<()> {
     use mochi::embedder::fuse_normalized_vectors;
     use mochi::embedder_policy::{
-        EmbedderBackend, EmbedderManifest, detect_hardware_mismatch_for, is_embedder_installed, wipe_models_dir,
+        EmbedderBackend, EmbedderManifest, detect_hardware_mismatch_for, is_embedder_installed,
     };
     use mochi::media::{resolve_media_to_base64, store_image_bytes};
     use mochi::rag::RagStore;
@@ -730,7 +730,8 @@ fn single_embedder_hardware_mismatch_policy_nomic_fusion_and_rag_reindex() -> Re
     EmbedderManifest { backend: EmbedderBackend::NomicVlV15, dim: 256 }.save(&mdir)?;
     assert!(is_embedder_installed(&mdir));
 
-    wipe_models_dir(&mdir)?;
+    fs::remove_dir_all(&mdir)?;
+    fs::create_dir_all(&mdir)?;
     assert!(!is_embedder_installed(&mdir), "wiping models dir must remove previous embedder completely");
     fs::write(mdir.join(QWEN3_VL_GGUF_FILE), b"gguf")?;
     fs::write(mdir.join(QWEN3_VL_MMPROJ_FILE), b"mmproj")?;

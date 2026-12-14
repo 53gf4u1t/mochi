@@ -25,7 +25,7 @@ use crate::{
     session::SessionStore,
     setup::{check_readiness, ensure_clone_runtime_dir},
     specifier::{Specifier, SpecifierEvent, SpecifierSession},
-    worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_hub},
+    worktree::{is_git_workspace, run_parallel_worktrees},
 };
 use anyhow::{Context, Result};
 use clap::Subcommand;
@@ -93,6 +93,12 @@ pub enum ConfigCommands {
         #[arg(long)]
         disable_exa: bool,
         #[arg(long)]
+        freellmapi_url: Option<String>,
+        #[arg(long)]
+        enable_freellmapi_search: bool,
+        #[arg(long)]
+        disable_freellmapi_search: bool,
+        #[arg(long)]
         enable_rustxng: bool,
         #[arg(long)]
         disable_rustxng: bool,
@@ -114,19 +120,19 @@ pub enum ConfigCommands {
 pub enum AuthCommands {
     Status,
     Login {
-        #[arg(value_parser = ["opencode", "openrouter"])]
+        #[arg(value_parser = ["opencode", "openrouter", "freellmapi"])]
         provider: Option<String>,
         #[arg(long)]
         api_key: Option<String>,
         #[arg(long, hide = true)]
         oauth: bool,
-        #[arg(long, hide = true)]
+        #[arg(long)]
         server: Option<String>,
         #[arg(long, hide = true)]
         no_browser: bool,
     },
     Logout {
-        #[arg(value_parser = ["opencode", "openrouter"])]
+        #[arg(value_parser = ["opencode", "openrouter", "freellmapi"])]
         provider: Option<String>,
         #[arg(long)]
         all: bool,
@@ -359,6 +365,11 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
                     anyhow::bail!("empty API key; login cancelled");
                 }
                 let was_empty = !next.has_any_credential();
+                if target == "freellmapi"
+                    && let Some(u) = server.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    next.freellmapi_url = Some(u.to_string());
+                }
                 next.set_api_key_for(&target, key);
                 if was_empty {
                     next.apply_provider_defaults(&target);
@@ -373,7 +384,10 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
         }
         AuthCommands::Logout { provider, all } => {
             let targets: Vec<String> = if all {
-                vec!["opencode".into(), "openrouter".into()]
+                UserSettings::ALL_PROVIDERS
+                    .iter()
+                    .map(|p| (*p).to_string())
+                    .collect()
             } else {
                 vec![
                     provider
@@ -383,10 +397,10 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
             };
             for p in &targets {
                 next.clear_credential_for(p);
-                let env_name = if p == "opencode" {
-                    "OPENCODE_API_KEY"
-                } else {
-                    "OPENROUTER_API_KEY"
+                let env_name = match p.as_str() {
+                    "opencode" => "OPENCODE_API_KEY",
+                    "freellmapi" => "FREELLMAPI_API_KEY",
+                    _ => "OPENROUTER_API_KEY",
                 };
                 let lbl = UserSettings::provider_label_for(p);
                 if next.has_credential_for(p) {
@@ -523,6 +537,9 @@ pub fn run_config_cmd(
             exa_api_key,
             enable_exa,
             disable_exa,
+            freellmapi_url,
+            enable_freellmapi_search,
+            disable_freellmapi_search,
             enable_rustxng,
             disable_rustxng,
             clone_model,
@@ -536,7 +553,7 @@ pub fn run_config_cmd(
             if let Some(p) = &provider {
                 let p = p.trim().to_ascii_lowercase();
                 if !UserSettings::ALL_PROVIDERS.contains(&p.as_str()) {
-                    anyhow::bail!("invalid --provider '{p}' (expected 'openrouter' or 'opencode')");
+                    anyhow::bail!("invalid --provider '{p}' (expected 'openrouter', 'opencode', or 'freellmapi')");
                 }
                 next.apply_provider_defaults(&p);
             }
@@ -598,6 +615,15 @@ pub fn run_config_cmd(
             }
             if disable_exa {
                 next.exa_enabled = false;
+            }
+            if let Some(u) = freellmapi_url {
+                next.freellmapi_url = (!u.trim().is_empty()).then_some(u.trim().to_string());
+            }
+            if enable_freellmapi_search {
+                next.freellmapi_search_enabled = true;
+            }
+            if disable_freellmapi_search {
+                next.freellmapi_search_enabled = false;
             }
             if enable_rustxng {
                 next.rustxng_enabled = true;
@@ -696,6 +722,17 @@ pub fn run_config_cmd(
                     )
                 })
                 .unwrap_or_else(|| "unset".into());
+            let fl_m = settings
+                .resolve_freellmapi_api_key()
+                .map(|k| {
+                    format!(
+                        "{} ({} @ {})",
+                        mask_api_key(&k),
+                        if settings.freellmapi_search_enabled { "on" } else { "off" },
+                        settings.freellmapi_base_url()
+                    )
+                })
+                .unwrap_or_else(|| "unset".into());
             let rx_m = if settings.rustxng_enabled {
                 "enabled (lazy local)"
             } else if settings.web_search_url.is_some() {
@@ -731,7 +768,7 @@ pub fn run_config_cmd(
             f.kv(
                 "Web Search",
                 format!(
-                    "{}  (TinyFish: {tf_m} · Exa: {exa_m} · RustXNG: {rx_m})",
+                    "{}  (TinyFish: {tf_m} · Exa: {exa_m} · FreeLLMApi: {fl_m} · RustXNG: {rx_m})",
                     settings.active_search_summary()
                 ),
             );
@@ -930,6 +967,61 @@ pub fn run_clone_cmd(cfg: &MochiConfig, action: CloneCommands) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[derive(Subcommand)]
+pub enum ProbeCommands {
+    /// Compile a Rust Probe via unified cargo, validate `//!` metadata + `--describe`, and optionally run `--check <req>`
+    Check {
+        /// Path to the `.rs` Probe file
+        path: PathBuf,
+        /// Optional request ID to test via `<probe_bin> --check <req>`
+        #[arg(long)]
+        req: Option<String>,
+        /// Optional JSON string for `--check <req>` stdin (defaults to reading stdin if piped, else `{}`)
+        #[arg(long)]
+        input: Option<String>,
+    },
+    /// Execute Probe(s) against their stdio Adapter(s) and report pass/fail diagnostics
+    Run {
+        /// Optional Probe name stem to run only one Probe
+        #[arg(long)]
+        probe: Option<String>,
+        /// Optional explicit path to a `.rs` Probe file
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+pub async fn run_probe_check_cmd(
+    cfg: &MochiConfig,
+    probe_path: &Path,
+    req: Option<&str>,
+    input: Option<&str>,
+) -> Result<()> {
+    let owned_stdin = if req.is_some() && input.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        use std::io::Read;
+        let mut s = String::new();
+        let _ = std::io::stdin().take(256 * 1024).read_to_string(&mut s);
+        let t = s.trim().to_string();
+        (!t.is_empty()).then_some(t)
+    } else {
+        None
+    };
+    let effective_input = input.or(owned_stdin.as_deref());
+    let out = crate::agent_bridge::check_probe_locally(
+        probe_path,
+        &cfg.workspace_dir,
+        &cfg.cache_dir.join("probe_bins"),
+        req,
+        effective_input,
+    )
+    .await?;
+    println!("{out}");
     Ok(())
 }
 
@@ -1250,7 +1342,7 @@ pub async fn run_headless_cmd(
             if !specs_in.is_empty() {
                 wt_cfg.max_hardening_rounds = 0;
             }
-            match run_probes_in_parallel_worktrees_with_hub(
+            match run_parallel_worktrees(
                 &wt_cfg,
                 Arc::clone(&llm),
                 loaded,
@@ -1499,7 +1591,7 @@ pub fn prompt_model_error_recovery(
     match line.trim().to_ascii_lowercase().as_str() {
         "1" | "m" | "model" => {
             eprint!(
-                "  New {} model (<provider>:<model>, e.g. openrouter:z-ai/glm-5.1 or opencode:muse-ember-1.1): ",
+                "  New {} model (<provider>:<model>, e.g. openrouter:z-ai/glm-5.1, opencode:muse-ember-1.1, or freellmapi:auto): ",
                 role.label()
             );
             let _ = io::stderr().flush();

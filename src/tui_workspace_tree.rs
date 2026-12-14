@@ -461,7 +461,8 @@ fn discover_conv_threads(
             .filter_map(|e| {
                 let p = e.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                    p.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+                    let stem = p.file_stem().and_then(|s| s.to_str())?;
+                    (!stem.ends_with("_full")).then(|| stem.to_string())
                 } else {
                     None
                 }
@@ -479,6 +480,9 @@ fn discover_conv_threads(
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().to_string();
                 let stem = name.strip_suffix(".jsonl")?;
+                if stem.ends_with("_full") {
+                    return None;
+                }
                 if let Some(p) = stem.strip_prefix("specifier_") {
                     Some((p.to_string(), WorkerRole::Specifier))
                 } else {
@@ -509,8 +513,8 @@ fn shorten_home_path(p: &Path) -> String {
 /// Bounded display entry for zoomed sub-thread transcripts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadDisplayEntry {
-    User { text: String },
-    Assistant { role_label: String, text: String },
+    User { text: String, timestamp: Option<String> },
+    Assistant { role_label: String, text: String, timestamp: Option<String> },
     ToolChip { tool: String, summary: String, ok: bool },
 }
 
@@ -545,20 +549,26 @@ pub fn load_thread_preview(path: &Path, role_label: &str) -> Vec<ThreadDisplayEn
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(item) = serde_json::from_str::<ResponseItem>(trimmed) else {
+        let Ok(rec) = serde_json::from_str::<crate::llm::TranscriptRecord>(trimmed) else {
             continue;
         };
-        match item {
+        match rec.item {
             ResponseItem::Message { role, content } => {
-                let body = content.trim().to_string();
+                let (stripped, footer) = crate::llm::split_message_meta_footer(&content);
+                let body = stripped.trim().to_string();
                 if body.is_empty() {
                     continue;
                 }
+                let ts = crate::llm::format_bubble_timestamp(rec.meta.as_ref(), footer.as_ref());
                 match role {
-                    crate::llm::MessageRole::User => entries.push(ThreadDisplayEntry::User { text: body }),
+                    crate::llm::MessageRole::User => entries.push(ThreadDisplayEntry::User {
+                        text: body,
+                        timestamp: ts,
+                    }),
                     crate::llm::MessageRole::Assistant => entries.push(ThreadDisplayEntry::Assistant {
                         role_label: role_label.to_string(),
                         text: body,
+                        timestamp: ts,
                     }),
                     crate::llm::MessageRole::Developer => {}
                 }
@@ -612,17 +622,7 @@ fn summarize_tool_args(name: &str, args: &str) -> String {
     truncate_chars(name, 32)
 }
 
-pub fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (i, ch) in s.chars().enumerate() {
-        if i + 1 >= max_chars && s.chars().count() > max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
+pub use crate::fs_util::truncate_chars;
 
 struct TreeRowWidget {
     row: View,

@@ -17,7 +17,7 @@ use crate::{
     specifier::{Specifier, SpecifierSession},
     theme::ThemePalette,
     tui_state::PendingEscalation,
-    worktree::{is_git_workspace, run_probes_in_parallel_worktrees_with_hub},
+    worktree::{is_git_workspace, run_parallel_worktrees},
 };
 use anyhow::{Context, Result};
 use clap::Subcommand;
@@ -153,7 +153,7 @@ pub async fn stateful_ask_streaming(
 ) -> Result<StatefulTurnReport> {
     let mut orch = Companion::new(cfg.clone(), Arc::clone(&llm), clone);
     let outcome = orch
-        .handle_user_message_streaming(message, on_delta, None)
+        .handle_user_message(message, on_delta, None)
         .await?;
     let mut state = PendingCliState::load(cfg);
     let question = if let Some(q) = outcome.question {
@@ -293,7 +293,7 @@ pub async fn stateful_resolve(
         let (sum, next_esc) = if esc.kind == "judge" {
             let ppath = cfg.probes_dir().join(format!("{}.rs", esc.probe_name));
             if ppath.exists() {
-                run_loaded_probes(cfg, settings, llm, vec![(ppath.clone(), load_rust_probe(&ppath, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?)], &format!("User Judge reply: {resolution} ({why}). The verdict is cached in SpecCache — call `run_probes` FIRST before editing files; if all probes pass, call `done` immediately."), None).await?
+                run_loaded_probes(cfg, settings, llm, vec![(ppath.clone(), load_rust_probe(&ppath, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?)], &format!("User Judge reply: {resolution} ({why}). The verdict is cached in SpecCache — run `mochi probe run` in `bash` FIRST before editing files; if all probes pass, call `done` immediately."), None).await?
             } else {
                 ("Probe file not found to resume.".into(), None)
             }
@@ -648,7 +648,7 @@ async fn run_loaded_probes(
         let loaded: Vec<(Option<PathBuf>, ProbeSpec)> =
             specs.into_iter().map(|(p, s)| (Some(p), s)).collect();
         let (mut lines, mut esc) = (Vec::new(), None);
-        for r in run_probes_in_parallel_worktrees_with_hub(
+        for r in run_parallel_worktrees(
             cfg,
             llm,
             loaded,

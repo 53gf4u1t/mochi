@@ -17,7 +17,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 
@@ -708,12 +708,7 @@ pub fn open_browser(raw_url: &str) {
     let _ = open::that_detached(parsed.as_str());
 }
 
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+pub fn now_ms() -> u64 { crate::fs_util::now_unix_ms() }
 
 #[cfg(test)]
 mod tests {

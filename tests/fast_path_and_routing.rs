@@ -1,9 +1,9 @@
 use anyhow::Result;
 use mochi::bench_metrics::CountingLlmClient;
 use mochi::config::MochiConfig;
-use mochi::ledger::{LivingLedger, RequirementStatus, format_probe_inventory_with_ledger};
+use mochi::ledger::{LivingLedger, RequirementStatus};
 use mochi::llm::{LlmClient, MockLlmClient, ResponseItem};
-use mochi::companion::{ACK_ONLY_INSTRUCTION, Companion, UserAnswer};
+use mochi::companion::{Companion, PENDING_WIRE_NOTE, UserAnswer};
 use mochi::probe::{ProbeReport, RequestOutcome};
 use mochi::specifier::SpecifierSession;
 use serde_json::json;
@@ -77,9 +77,6 @@ fn living_ledger_records_probe_reports_and_preserves_across_reconcile() -> Resul
     assert_eq!(loaded.requirements[0].status, RequirementStatus::Pass);
     assert!(loaded.probe_results["calc"].passed);
     assert!(loaded.probe_results["calc"].requests["r1"].passed);
-
-    let inv = format_probe_inventory_with_ledger(&cfg.probes_dir(), Some(&cfg.ledger_path()));
-    assert!(inv.contains("[PASS] probes/calc.rs"));
 
     // Reconcile preserves probe_results for surviving probes and drops removed ones
     let (rec, errs) = LivingLedger::reconcile_from_probes_dir(&cfg.probes_dir(), &loaded)?;
@@ -206,34 +203,35 @@ async fn fast_path_reject_resumes_warm_executor_and_accept_launches_pure_specifi
 }
 
 #[tokio::test]
-async fn companion_form2_acknowledge_only_and_form1_full_qa_pair() -> Result<()> {
+async fn companion_forward_and_qa_pair_keep_clean_history() -> Result<()> {
     let tmp = tempdir()?;
     let cfg = MochiConfig::for_workspace(tmp.path());
     let mock = Arc::new(MockLlmClient::new([
-        ResponseItem::assistant("Got it — forwarded your request to SpecifierOrchestrator."),
+        ResponseItem::function_call("f1", "forward_to_specifier", r#"{"requirement":"Build a minimal dashboard"}"#),
+        ResponseItem::assistant("Got it — builders are on it."),
         ResponseItem::function_call("q1", "ask_question", r#"{"question":"Dark or light theme?","options":["Dark","Light"],"multi_select":false,"note_prompt":"Why?"}"#),
-        ResponseItem::assistant("Acknowledged — added CSV export request to SpecifierOrchestrator."),
+        ResponseItem::function_call("f2", "forward_to_specifier", r#"{"requirement":"Also add CSV export"}"#),
+        ResponseItem::assistant("Added CSV export to the build."),
     ]));
     let mut orch = Companion::new(cfg, mock as Arc<dyn LlmClient>, None);
 
-    // Form 2 (Turn #0): only acknowledges, NEVER pollutes persisted user message with ACK_ONLY_INSTRUCTION
-    let ack1 = orch.acknowledge_user_request("Build a minimal dashboard").await?;
-    assert!(ack1.contains("Got it"));
-    assert!(
-        !orch.history().iter().any(|it| matches!(it, ResponseItem::Message { content, .. } if content.contains(ACK_ONLY_INSTRUCTION))),
-        "ACK_ONLY_INSTRUCTION must never be persisted into user chat history"
-    );
+    let out1 = orch.handle_user_message("Build a minimal dashboard", None, None).await?;
+    assert_eq!(out1.forwarded_requirements.len(), 1);
+    assert!(out1.reply.as_deref().unwrap_or("").contains("Got it"));
 
     // Companion can freely ask proactive questions afterward
     let q1 = orch.draft_next_question().await?;
     assert_eq!(q1.question, "Dark or light theme?");
 
-    // Form 2 while a question was pending: closes dangling call_id cleanly & acknowledges new addition
-    let ack2 = orch.acknowledge_user_request("Also add CSV export").await?;
-    assert!(ack2.contains("CSV export"));
+    // Follow-up message while question is pending persists `[pending]` once (KV-cache safe)
+    let out2 = orch.handle_user_message("Also add CSV export", None, None).await?;
+    assert_eq!(out2.forwarded_requirements.len(), 1);
+    assert!(out2.reply.as_deref().unwrap_or("").contains("CSV export"));
+    let prefix_before_answer = orch.history().to_vec();
 
-    // Form 1: ingest_user_answer packs the full Q&A pair only upon receiving answer
+    // Answering later ONLY appends at tail without mutating any earlier item!
     let ts = orch.ingest_user_answer(&q1, &UserAnswer::from_choice("Dark", Some("Easier on eyes".into())), None, None, "proj", "chat1").await?;
+    assert_eq!(&orch.history()[..prefix_before_answer.len()], &prefix_before_answer[..], "answering pending question must NEVER mutate earlier history (KV-cache safety)");
     assert!(ts.message_for_specifier.contains("Dark or light theme?"));
     assert!(ts.message_for_specifier.contains("Dark"));
     assert!(ts.message_for_specifier.contains("Easier on eyes"));
@@ -273,7 +271,7 @@ async fn companion_routes_simple_chat_questions_and_requirements_with_project_pe
         ResponseItem::assistant("Hi! What would you like to build or explore today?"),
     ]));
     let mut comp1 = Companion::new(cfg1.clone(), Arc::clone(&mock1) as Arc<dyn LlmClient>, None);
-    let out_hi = comp1.handle_user_message_streaming("hi", None, Some(Arc::clone(&fwd_cb))).await?;
+    let out_hi = comp1.handle_user_message("hi", None, Some(Arc::clone(&fwd_cb))).await?;
     assert_eq!(out_hi.reply.as_deref(), Some("Hi! What would you like to build or explore today?"));
     assert!(out_hi.forwarded_requirements.is_empty());
     assert!(out_hi.question.is_none());
@@ -292,7 +290,7 @@ async fn companion_routes_simple_chat_questions_and_requirements_with_project_pe
         ResponseItem::assistant("This project stores data locally in SQLite."),
     ]));
     let mut comp2 = Companion::new(cfg1.clone(), Arc::clone(&mock2) as Arc<dyn LlmClient>, None);
-    let out_q = comp2.handle_user_message_streaming("what database are we using?", None, Some(Arc::clone(&fwd_cb))).await?;
+    let out_q = comp2.handle_user_message("what database are we using?", None, Some(Arc::clone(&fwd_cb))).await?;
     assert_eq!(out_q.reply.as_deref(), Some("This project stores data locally in SQLite."));
     assert!(out_q.forwarded_requirements.is_empty());
     assert!(forwarded.lock().unwrap().is_empty(), "codebase question must NOT wake Specifier");
@@ -318,7 +316,7 @@ async fn companion_routes_simple_chat_questions_and_requirements_with_project_pe
         ResponseItem::assistant("Got it — builders are starting on your habit tracker now."),
     ]));
     let mut comp3 = Companion::new(cfg1.clone(), Arc::clone(&mock3) as Arc<dyn LlmClient>, None);
-    let out_req = comp3.handle_user_message_streaming("Build a clean habit tracker like Linear", None, Some(Arc::clone(&fwd_cb))).await?;
+    let out_req = comp3.handle_user_message("Build a clean habit tracker like Linear", None, Some(Arc::clone(&fwd_cb))).await?;
     assert_eq!(out_req.forwarded_requirements.len(), 1);
     assert_eq!(forwarded.lock().unwrap().len(), 1);
     assert!(forwarded.lock().unwrap()[0].contains("Build a clean habit tracker like Linear"));
@@ -424,18 +422,20 @@ async fn companion_keeps_pending_question_alive_when_user_chats_and_fact_agent_i
         ResponseItem::assistant("Sure, no rush — happy to chat whenever."),
     ]));
     let mut comp = Companion::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, None);
-    let q = comp.draft_personalized_question("Build me a dashboard").await?;
-    let chat = comp.handle_user_message("Wait, just saying hi first").await?;
+    let q = comp.handle_user_message("Build me a dashboard", None, None).await?.question.expect("question");
+    let chat = comp.handle_user_message("Wait, just saying hi first", None, None).await?;
     assert_eq!(chat.reply.as_deref(), Some("Sure, no rush — happy to chat whenever."));
-    // Wire call 2 saw non-destructive pending stub so strict APIs stay happy
+    // Wire call 2 saw lean `[pending]` stub persisted once (KV-cache safe)
     let wire_str = format!("{:?}", llm.recorded_calls()[1].input);
-    assert!(wire_str.contains("may answer later"));
+    assert!(wire_str.contains(PENDING_WIRE_NOTE));
+    let prefix_before = comp.history().to_vec();
     // Real history still keeps the question pending on reload!
     let mut reloaded = Companion::new(cfg, Arc::clone(&llm) as Arc<dyn LlmClient>, None);
     let summary = reloaded
         .ingest_user_answer(&q, &UserAnswer::from_choice("Dark", Some("Less glare".into())), None, None, "p", "c")
         .await?;
     assert!(summary.response.contains("Dark"));
-    assert!(reloaded.history().iter().any(|it| format!("{it:?}").contains("On earlier question")));
+    assert_eq!(&reloaded.history()[..prefix_before.len()], &prefix_before[..], "must append chronologically without mid-history edits");
+    assert!(reloaded.history().iter().any(|it| matches!(it, ResponseItem::Message { content, .. } if content.contains("[On \"Pick a theme?\"]"))));
     Ok(())
 }

@@ -41,7 +41,7 @@ pub enum ProfileSubView { List, Configure, EditModels, Create, Rename }
 pub enum ProfileAction { SetActive, EditModels, Rename, Delete }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderAction { OAuthLogin, EditKey, ToggleEnabled, SignOut }
+pub enum ProviderAction { OAuthLogin, EditKey, EditEndpoint, ToggleEnabled, SignOut }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WizardAction {
@@ -60,12 +60,14 @@ pub enum WizardAction {
 pub struct SetupWizardState {
     pub active: bool, pub step: WizardStep, pub editing_provider: String,
     pub opencode_key_mask: String, pub opencode_is_oauth: bool, pub openrouter_key_mask: String,
+    pub freellmapi_key_mask: String, pub freellmapi_url: String, pub editing_endpoint: bool,
     pub provider_view: ProviderSubView, pub provider_cursor: usize, pub action_cursor: usize, pub clone_cursor: usize,
     pub profile_view: ProfileSubView, pub profile_cursor: usize, pub profile_action_cursor: usize,
     pub editing_profile: String, pub profile_name_input: String,
     pub search_view: ProviderSubView, pub search_cursor: usize, pub search_action_cursor: usize,
     pub tinyfish_enabled: bool, pub tinyfish_key_mask: String,
     pub exa_enabled: bool, pub exa_key_mask: String,
+    pub freellmapi_search_enabled: bool,
     pub rustxng_enabled: bool,
     pub api_key_input: String, pub oauth_prompt: Option<String>, pub pending_toasts: Vec<ToastItem>,
     pub config_path: PathBuf, pub data_dir: PathBuf,
@@ -98,6 +100,7 @@ impl SetupWizardState {
         Self {
             active, step: WizardStep::ProviderKey, editing_provider: "opencode".into(),
             opencode_key_mask: mask_for("opencode"), opencode_is_oauth, openrouter_key_mask: mask_for("openrouter"),
+            freellmapi_key_mask: mask_for("freellmapi"), freellmapi_url: s.freellmapi_base_url(), editing_endpoint: false,
             provider_view: ProviderSubView::List, provider_cursor: 0, action_cursor: 0, clone_cursor,
             profile_view: ProfileSubView::List, profile_cursor: 0, profile_action_cursor: 0,
             editing_profile: active_prof, profile_name_input: String::new(),
@@ -106,6 +109,7 @@ impl SetupWizardState {
             tinyfish_key_mask: s.resolve_tinyfish_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into()),
             exa_enabled: s.exa_enabled,
             exa_key_mask: s.resolve_exa_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into()),
+            freellmapi_search_enabled: s.freellmapi_search_enabled,
             rustxng_enabled: s.rustxng_enabled,
             api_key_input: String::new(), oauth_prompt: None, pending_toasts: Vec::new(), config_path, data_dir,
             picker,
@@ -114,7 +118,13 @@ impl SetupWizardState {
         }
     }
 
-    pub fn key_mask_for(&self, p: &str) -> &str { if p == "opencode" { &self.opencode_key_mask } else { &self.openrouter_key_mask } }
+    pub fn key_mask_for(&self, p: &str) -> &str {
+        match p {
+            "opencode" => &self.opencode_key_mask,
+            "freellmapi" => &self.freellmapi_key_mask,
+            _ => &self.openrouter_key_mask,
+        }
+    }
     pub fn has_cred_for(&self, p: &str) -> bool { self.key_mask_for(p) != "Not signed in" }
     pub fn is_oauth_for(&self, p: &str) -> bool { p == "opencode" && self.opencode_is_oauth }
     pub fn auth_summary_for(&self, p: &str) -> String {
@@ -141,8 +151,8 @@ impl SetupWizardState {
     pub fn set_active_text_input(&mut self, v: String) {
         if self.is_editing_profile_name() { self.profile_name_input = v; } else { self.api_key_input = v; }
     }
-    pub fn search_engine_label(&self) -> &'static str { match self.search_cursor { 0 => "TinyFish", 1 => "Exa", _ => "RustXNG" } }
-    pub fn search_has_key(&self, idx: usize) -> bool { match idx { 0 => self.tinyfish_key_mask != "Not set", 1 => self.exa_key_mask != "Not set", _ => true } }
+    pub fn search_engine_label(&self) -> &'static str { match self.search_cursor { 0 => "TinyFish", 1 => "Exa", 2 => "FreeLLMApi", _ => "RustXNG" } }
+    pub fn search_has_key(&self, idx: usize) -> bool { match idx { 0 => self.tinyfish_key_mask != "Not set", 1 => self.exa_key_mask != "Not set", 2 => self.has_cred_for("freellmapi"), _ => true } }
     pub fn search_actions(&self) -> Vec<ProviderAction> {
         let mut out = vec![ProviderAction::EditKey, ProviderAction::ToggleEnabled];
         if self.search_has_key(self.search_cursor) { out.push(ProviderAction::SignOut); }
@@ -152,6 +162,7 @@ impl SetupWizardState {
         let mut parts = Vec::new();
         if self.tinyfish_enabled && self.search_has_key(0) { parts.push("TinyFish"); }
         if self.exa_enabled && self.search_has_key(1) { parts.push("Exa"); }
+        if self.freellmapi_search_enabled && self.search_has_key(2) { parts.push("FreeLLMApi"); }
         if self.rustxng_enabled { parts.push("RustXNG"); }
         if parts.is_empty() { "None configured".into() } else { parts.join(" · ") }
     }
@@ -204,6 +215,7 @@ impl SetupWizardState {
         let mut out = Vec::new();
         if self.editing_provider == "opencode" && crate::auth::opencode_oauth_enabled() { out.push(ProviderAction::OAuthLogin); }
         out.push(ProviderAction::EditKey);
+        if self.editing_provider == "freellmapi" { out.push(ProviderAction::EditEndpoint); }
         if self.has_cred_for(&self.editing_provider) { out.push(ProviderAction::SignOut); }
         out
     }
@@ -246,6 +258,9 @@ impl SetupWizardState {
             if self.step == WizardStep::Search {
                 if self.search_cursor == 0 { s.tinyfish_api_key = Some(typed); s.tinyfish_enabled = true; self.tinyfish_enabled = true; }
                 else if self.search_cursor == 1 { s.exa_api_key = Some(typed); s.exa_enabled = true; self.exa_enabled = true; }
+            } else if self.editing_endpoint {
+                s.freellmapi_url = Some(typed);
+                self.editing_endpoint = false;
             } else {
                 let prov = self.editing_provider.clone();
                 let had_any = s.has_any_credential();
@@ -278,11 +293,13 @@ impl SetupWizardState {
             let _ = s.update_profile(&self.editing_profile, prof);
         }
         s.clone_tune.apply_preset(self.clone_preset);
-        s.tinyfish_enabled = self.tinyfish_enabled; s.exa_enabled = self.exa_enabled; s.rustxng_enabled = self.rustxng_enabled;
+        s.tinyfish_enabled = self.tinyfish_enabled; s.exa_enabled = self.exa_enabled; s.freellmapi_search_enabled = self.freellmapi_search_enabled; s.rustxng_enabled = self.rustxng_enabled;
         s.save_to(&self.config_path)?;
         self.opencode_key_mask = s.credential_for("opencode").map(|c| c.summary()).unwrap_or_else(|| "Not signed in".into());
         self.opencode_is_oauth = s.credential_for("opencode").is_some_and(|c| c.is_oauth());
         self.openrouter_key_mask = s.credential_for("openrouter").map(|c| c.summary()).unwrap_or_else(|| "Not signed in".into());
+        self.freellmapi_key_mask = s.credential_for("freellmapi").map(|c| c.summary()).unwrap_or_else(|| "Not signed in".into());
+        self.freellmapi_url = s.freellmapi_base_url();
         self.tinyfish_key_mask = s.resolve_tinyfish_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into());
         self.exa_key_mask = s.resolve_exa_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into());
         let editing_other = self.is_filtering_models() && !self.editing_profile_is_active();
@@ -616,7 +633,8 @@ fn handle_provider_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction
                 KeyCode::Down => { w.action_cursor = (w.action_cursor + 1).min(actions.len().saturating_sub(1)); WizardAction::None }
                 KeyCode::Enter => match actions.get(w.action_cursor).copied() {
                     Some(ProviderAction::OAuthLogin) => { w.begin_oauth_login(); WizardAction::StartOAuthLogin }
-                    Some(ProviderAction::EditKey) => { w.provider_view = ProviderSubView::EditKey; w.api_key_input.clear(); WizardAction::None }
+                    Some(ProviderAction::EditKey) => { w.editing_endpoint = false; w.provider_view = ProviderSubView::EditKey; w.api_key_input.clear(); WizardAction::None }
+                    Some(ProviderAction::EditEndpoint) => { w.editing_endpoint = true; w.provider_view = ProviderSubView::EditKey; w.api_key_input = w.freellmapi_url.clone(); WizardAction::None }
                     Some(ProviderAction::SignOut) => { w.unset_selected_credential(); w.action_cursor = 0; WizardAction::FetchCatalog }
                     Some(ProviderAction::ToggleEnabled) | None => WizardAction::None,
                 },
@@ -631,10 +649,14 @@ fn handle_search_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
     match w.search_view {
         ProviderSubView::List => match code {
             KeyCode::Up => w.search_cursor = w.search_cursor.saturating_sub(1),
-            KeyCode::Down => w.search_cursor = (w.search_cursor + 1).min(2),
+            KeyCode::Down => w.search_cursor = (w.search_cursor + 1).min(3),
             KeyCode::Right => { let _ = w.persist_settings(); w.step = WizardStep::CloneTune; }
             KeyCode::Enter => {
                 if w.search_cursor == 2 {
+                    w.freellmapi_search_enabled = !w.freellmapi_search_enabled;
+                    let msg = if w.freellmapi_search_enabled { "FreeLLMApi search enabled" } else { "FreeLLMApi search disabled" };
+                    persist_toast(w, msg);
+                } else if w.search_cursor == 3 {
                     w.rustxng_enabled = !w.rustxng_enabled;
                     let msg = if w.rustxng_enabled { "RustXNG enabled (installs lazily on first use or in Runtime)" } else { "RustXNG disabled" };
                     persist_toast(w, msg);
@@ -673,6 +695,7 @@ fn handle_key_edit(w: &mut SetupWizardState, chat_history: &mut Vec<String>, cod
     match code {
         KeyCode::Escape => {
             w.api_key_input.clear();
+            w.editing_endpoint = false;
             if is_search { w.search_view = ProviderSubView::Configure; } else { w.provider_view = ProviderSubView::Configure; }
         }
         KeyCode::Backspace => { w.api_key_input.pop(); }
@@ -682,12 +705,16 @@ fn handle_key_edit(w: &mut SetupWizardState, chat_history: &mut Vec<String>, cod
                 if is_search { w.search_view = ProviderSubView::Configure; } else { w.provider_view = ProviderSubView::Configure; }
                 return WizardAction::None;
             }
+            let was_endpoint = w.editing_endpoint;
             match w.persist_settings() {
                 Ok(s) => {
                     if is_search {
                         let lbl = w.search_engine_label();
                         w.push_toast(ToastItem::success(format!("Saved {lbl} API key")));
                         w.search_view = ProviderSubView::List;
+                    } else if was_endpoint {
+                        w.push_toast(ToastItem::success(format!("Saved FreeLLMApi endpoint ({})", s.freellmapi_base_url())));
+                        w.provider_view = ProviderSubView::Configure;
                     } else {
                         let prov = w.editing_provider.clone();
                         if let Some(cred) = s.credential_for(&prov) {
@@ -698,7 +725,7 @@ fn handle_key_edit(w: &mut SetupWizardState, chat_history: &mut Vec<String>, cod
                         return WizardAction::FetchCatalog;
                     }
                 }
-                Err(e) => w.push_toast(ToastItem::error("Failed to save API key", e.to_string())),
+                Err(e) => w.push_toast(ToastItem::error("Failed to save setting", e.to_string())),
             }
         }
         _ => {}

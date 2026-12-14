@@ -93,15 +93,6 @@ fn append_sft_record_with_media(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn record_qa_turn(
-    rag: Option<(&mut RagStore, &dyn Embedder)>,
-    jsonl_path: &Path, project: &str, chat_id: &str,
-    question: &str, options: &[String], response: &str, note_or_rationale: &str,
-) -> Result<()> {
-    record_qa_turn_with_media(rag, jsonl_path, project, chat_id, question, options, response, note_or_rationale, &[])
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn record_qa_turn_with_media(
     rag: Option<(&mut RagStore, &dyn Embedder)>,
     jsonl_path: &Path, project: &str, chat_id: &str,

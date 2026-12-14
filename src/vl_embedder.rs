@@ -57,9 +57,6 @@ impl Qwen3VlEmbedder {
 
     pub fn find_binary() -> Option<PathBuf> { Self::find_binary_in(None) }
 
-    /// Returns true if `llama-server` is installed (managed in `<resources>/llama/` or on PATH).
-    pub fn binary_available() -> bool { Self::find_binary().is_some() }
-
     /// Downloads the official prebuilt `llama-server` release from `ggml-org/llama.cpp` directly
     /// into `<resources>/llama/` (zero Homebrew or external package manager required).
     pub fn ensure_llama_server(models_dir: &Path) -> Result<PathBuf> {

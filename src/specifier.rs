@@ -112,7 +112,6 @@ impl SpecifierSession {
             &persona,
             &config.workspace_dir.display().to_string(),
             &config.probes_dir().display().to_string(),
-            &spec_tpath.display().to_string(),
             &config.project_scratchpad_dir().display().to_string(),
             &config.conv_scratchpad_dir().display().to_string(),
             &config.conv_assets_dir().display().to_string(),
@@ -168,10 +167,6 @@ impl SpecifierSession {
         })
     }
 
-    pub fn with_evaluator(mut self, evaluator: Arc<dyn SubjectiveEvaluator>) -> Self {
-        self.evaluator = Some(evaluator);
-        self
-    }
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self {
         self.approver = Some(approver);
         self
@@ -274,12 +269,14 @@ impl SpecifierSession {
         on_event: &mut (dyn FnMut(SpecifierEvent) + Send),
     ) -> Result<Vec<(String, String, String)>> {
         for n in self.web.drain_completed() {
-            self.transcript.push(ResponseItem::user(format!(
+            let wr_body = format!(
                 "[WebResearch {} {}]:\n{}",
                 n.research_id,
                 if n.ok { "done" } else { "error" },
                 n.report
-            )))?;
+            );
+            self.transcript
+                .push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
         }
         self.meter.turn = step;
         let (pruned, compacted) = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter)?;
@@ -309,9 +306,11 @@ impl SpecifierSession {
             .await?;
         self.meter.add_cost(reply.cost_usd);
         self.meter.add_cached_tokens(reply.cached_tokens);
+        let eff_model = reply.effective_model(&self.config.specifier_model);
         let (out_items, calls) = normalize_tool_calls(&reply, "spec", step);
         if !calls.is_empty() || reply.incomplete_reason.as_deref() != Some("max_output_tokens") {
-            self.transcript.extend(out_items)?;
+            self.transcript
+                .extend_assistant_output(out_items, "specifier_orchestrator", &eff_model)?;
         }
         Ok(calls)
     }
@@ -319,6 +318,17 @@ impl SpecifierSession {
     pub async fn ingest_companion_turn(
         &mut self,
         turn_summary: &str,
+        on_event: &mut (dyn FnMut(SpecifierEvent) + Send),
+    ) -> Result<(String, Vec<(PathBuf, ProbeSpec)>)> {
+        self.ingest_companion_turn_at(turn_summary, "companion", crate::llm::now_unix_ms(), on_event)
+            .await
+    }
+
+    pub async fn ingest_companion_turn_at(
+        &mut self,
+        turn_summary: &str,
+        from: &str,
+        sent_ms: u64,
         on_event: &mut (dyn FnMut(SpecifierEvent) + Send),
     ) -> Result<(String, Vec<(PathBuf, ProbeSpec)>)> {
         let ws = self.config.workspace_dir.clone();
@@ -345,7 +355,7 @@ impl SpecifierSession {
         } else {
             format!("{turn_summary}\n{inv_delta}\n{}", self.meter.format())
         };
-        self.transcript.push(ResponseItem::user(turn_msg))?;
+        self.transcript.push_user_stamped(&turn_msg, from, sent_ms)?;
         let (mut final_summary, mut cached_probes, mut fast_sess): (
             String,
             Option<LoadedProbes>,
@@ -361,12 +371,14 @@ impl SpecifierSession {
                 if self.web.active_count() > 0
                     && let Some(n) = sleep_until_next_result(&mut self.web).await
                 {
-                    self.transcript.push(ResponseItem::user(format!(
+                    let wr_body = format!(
                         "[WebResearch {} {}]:\n{}",
                         n.research_id,
                         if n.ok { "done" } else { "error" },
                         n.report
-                    )))?;
+                    );
+                    self.transcript
+                        .push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
                 } else {
                     self.transcript.push(ResponseItem::user(format!(
                         "Call `web_research_spawn`, `mark_prunable`, `commit_probe_plan`, or `dispatch_direct_executor`.\n{}",
@@ -392,7 +404,7 @@ impl SpecifierSession {
                         self.transcript.push(ResponseItem::function_call_output(
                             call_id,
                             format!(
-                                "Marked {n} output(s) for KV-optimal GC (pending={}).\n{}",
+                                "ok ({n} marked, {} pending)\n{}",
                                 self.transcript.pending_marked_count(),
                                 self.meter.format()
                             ),
@@ -625,12 +637,14 @@ impl SpecifierSession {
                 && self.web.active_count() > 0
                 && let Some(n) = sleep_until_next_result(&mut self.web).await
             {
-                self.transcript.push(ResponseItem::user(format!(
+                let wr_body = format!(
                     "[WebResearch {} {}]:\n{}",
                     n.research_id,
                     if n.ok { "done" } else { "error" },
                     n.report
-                )))?;
+                );
+                self.transcript
+                    .push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
             }
         }
         let probes = match cached_probes {

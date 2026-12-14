@@ -176,7 +176,7 @@ async fn web_research_manager_spawn_push_delivery_send_and_kill() -> Result<()> 
 
     // Kill works cleanly
     let kill_msg = mgr.kill(&rid);
-    assert!(kill_msg.contains("Removed") || kill_msg.contains("Killed"));
+    assert!(kill_msg.contains("killed"));
     Ok(())
 }
 

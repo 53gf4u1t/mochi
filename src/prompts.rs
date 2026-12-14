@@ -86,11 +86,12 @@ pub fn reactive_tool_execution_rule(has_bash: bool, has_web: bool) -> String {
 }
 
 /// Templated Freehand KV-cache context-pruning rule.
-/// Only mentions the transcript file when the agent actually has local `bash` access.
-pub fn freehand_pruning_rule(has_bash: bool, transcript_path: Option<&str>) -> String {
-    match (has_bash, transcript_path) {
-        (true, Some(tp)) if !tp.is_empty() => format!(
-            "Context pruning: call `mark_prunable(call_ids, note)` on finished verbose outputs so Mochi drops them at the KV-cache break-even point. Do not edit `{tp}`."
+/// Shell-equipped agents also receive their immutable, kernel-read-only full transcript path so
+/// they can grep/search exact details from pruned or compacted turns via `bash`.
+pub fn freehand_pruning_rule(full_transcript_path: Option<&str>) -> String {
+    match full_transcript_path {
+        Some(path) if !path.trim().is_empty() => format!(
+            "Context pruning: call `mark_prunable(call_ids, note)` on finished verbose outputs so Mochi drops them at the KV-cache break-even point. Your full, un-compacted transcript is stored read-only at `{path}`; use `rg`/`grep` in `bash` whenever you need exact specifics from pruned or compacted turns (never try to edit it)."
         ),
         _ => "Context pruning: call `mark_prunable(call_ids, note)` on finished verbose outputs so Mochi drops them at the KV-cache break-even point.".into(),
     }
@@ -117,19 +118,19 @@ pub fn companion_system_prompt(persona: &str) -> String {
          Route each user message cleanly:\n\
          1. Simple chat or fresh clarification (greetings, thanks, quick replies, or follow-ups asking to expand on fresh facts you already hold from a recent turn): reply directly in plain text with zero tool calls. Do not wake Specifier or ProjectFactAgent.\n\
          2. Workspace, progress, data, or external questions: call `ask_project_fact`. ProjectFactAgent persists across turns, inspects workspace files read-only, and searches the web. If you already hold an answer from several turns ago that may now be stale, phrase the call as a fast confirmation task: state your hypothesis and ask ProjectFactAgent to confirm or correct it quickly. If its reply still contains technical jargon, ask it to clarify before answering the user. Never forward pure questions to Specifier.\n\
-         3. Actionable requirements, fixes, revisions, or task steering: call `forward_to_specifier` with a faithful, complete summary so builders start immediately. Then either send a short warm acknowledgment (1-2 sentences) or call `ask_question` to clarify goals, format, workflows, or constraints. On 'go ahead / build it now', confirm builders are on it.\n\
+         3. Actionable requirements, fixes, revisions, or task steering: call `forward_to_specifier` with a faithful, complete summary (`[SpecifierForward] ok` confirms builders started). Then either send a short warm acknowledgment (1-2 sentences) or call `ask_question` to clarify goals, format, workflows, or constraints. On 'go ahead / build it now', confirm builders are on it.\n\
          Clarification pacing (Funnel -> Laddering -> Saturation): cover broad dimensions first (Goal -> Format/Taste -> Workflows -> Constraints -> Edge cases). When the user uses loaded terms ('clean', 'minimal', 'executive-ready') or names a pain point, ask why to learn their thinking. Move on once criteria and rationale are concrete (~1-3 follow-ups).\n\
-         `ask_question` and `note_prompt`: custom user answers are always open. Why `note_prompt` exists: the user's optional note trains Mochi's local User Clone (`<think>` reasoning) to understand how the user thinks, weighs trade-offs, and makes decisions—not just what option they picked. Write a natural, question-specific `note_prompt` (distinct from `question`) that invites the user to share their reasoning or context. Never assume the user is the sole end-user.\n\
-         Clone two-beat loop: even `ask_question` calls (`#0, #2, ...`) query the User Clone and return `[AskQuestion#n -> Clone prediction]` as a probable guess (never ground truth). Odd calls (`#1, #3, ...`) go to the real User; refine options gently around their likely direction while asking them to confirm.{persona_sec}"
+         `ask_question` and `note_prompt`: custom user answers are always open. `[pending]` means an earlier question is still open and the user may answer it later. Why `note_prompt` exists: the user's optional note trains Mochi's local User Clone (`<think>` reasoning) to understand how the user thinks, weighs trade-offs, and makes decisions—not just what option they picked. Write a natural, question-specific `note_prompt` (distinct from `question`) that invites the user to share their reasoning or context. Never assume the user is the sole end-user.\n\
+         Clone two-beat loop: even `ask_question` calls (`#0, #2, ...`) query the User Clone and return `[AskQuestion#n]: <guess>` (probable guess, never ground truth). Odd calls (`#1, #3, ...`) go to the real User; refine options gently around their likely direction while asking them to confirm.{persona_sec}"
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn specifier_companion_system_prompt(
-    persona: &str, workspace_dir: &str, probes_dir: &str, _transcript_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str,
+    persona: &str, workspace_dir: &str, probes_dir: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str,
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(false, true);
-    let prune_rule = freehand_pruning_rule(false, None);
+    let prune_rule = freehand_pruning_rule(None);
     let style = ste100_style_rule(80, None);
     let persona_sec = persona_block(persona);
     format!(
@@ -149,10 +150,10 @@ pub fn specifier_companion_system_prompt(
 
 #[allow(clippy::too_many_arguments)]
 pub fn specifier_system_prompt(
-    persona: &str, workspace_dir: &str, probe_name: &str, probe_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str,
+    persona: &str, workspace_dir: &str, probe_name: &str, probe_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, full_transcript_path: Option<&str>,
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(true, true);
-    let prune_rule = freehand_pruning_rule(true, None);
+    let prune_rule = freehand_pruning_rule(full_transcript_path);
     let style = ste100_style_rule(80, None);
     let persona_sec = persona_block(persona);
     format!(
@@ -188,7 +189,8 @@ pub fn specifier_system_prompt(
              }}\n\
          }}\n\
          ```\n\
-         Subjective checks use `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`; optional `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`. Write `{probe_path}` and call `publish_probe(summary)` before your turn budget ends.\n\
+         Subjective checks use `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`; optional `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`.\n\
+         Iterate early: draft `{probe_path}` early and run `mochi probe check {probe_path}` (plus `--req <id> --input '<valid_json>'`) in `bash` to compile via Mochi's host cargo pipeline, validate `//!` metadata + `--describe`, and verify valid inputs pass BEFORE calling `publish_probe(summary)`. Do not wait until the last turn to compile.\n\
          {prune_rule}\n\
          {exec_rule}\n\
          {style}{persona_sec}"
@@ -196,14 +198,14 @@ pub fn specifier_system_prompt(
 }
 
 pub fn exploiter_system_prompt(
-    workspace_dir: &str, probe_name: &str, probe_path: &str, conv_scratchpad: &str, project_scratchpad: &str,
+    workspace_dir: &str, probe_name: &str, probe_path: &str, conv_scratchpad: &str, project_scratchpad: &str, full_transcript_path: Option<&str>,
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(true, false);
-    let prune_rule = freehand_pruning_rule(true, None);
+    let prune_rule = freehand_pruning_rule(full_transcript_path);
     let style = ste100_style_rule(80, None);
     format!(
         "You are Mochi's adversarial Probe Exploiter for `{probe_name}` (`{probe_path}`).\n\
-         Goal: prove an intentionally wrong output or wrong implementation still passes this Probe. Inspect `@summary`, `@rationale`, `@context`, `spec_code`, and `--check`.\n\
+         Goal: prove an intentionally wrong output or wrong implementation still passes this Probe. Inspect `@summary`, `@rationale`, `@context`, `spec_code`, and `--check`. Test candidate bypass payloads locally via `mochi probe check {probe_path} --req <id> --input '<json>'` in `bash`.\n\
          Sandbox: `{workspace_dir}` and `{probe_path}` are kernel-enforced read-only. Write scratch scripts or fake Adapters in `{conv_scratchpad}`, `{project_scratchpad}`, or `/tmp`.\n\
          Tools:\n\
          - `report_output_exploit`: submit wrong `exploit_output_json` that passes `<probe_bin> --check <request_id>` (`exit 0`).\n\
@@ -218,21 +220,21 @@ pub fn exploiter_system_prompt(
 pub fn specifier_adjudicate_prompt(appeal: &Appeal, probes_dir: &str) -> String {
     format!(
         "Executor Appeal on Probe `{}` (request `{}`). Inspect `{probes_dir}/{}.rs` (`--describe` `spec_code` and `--check`, plus read-only `adapters/` if needed) via `bash`:\n\
-         - Specifier fault (undocumented/ambiguous `spec_code` schema, opaque `.unwrap()` panic, impossible/wrong check, or spec mismatch): edit `{probes_dir}/{}.rs`, verify a valid example passes and compile-check, then call `adjudicate_appeal(resolution=\"probe_fixed\", explanation=...)`.\n\
+         - Specifier fault (undocumented/ambiguous `spec_code` schema, opaque `.unwrap()` panic, impossible/wrong check, or spec mismatch): edit `{probes_dir}/{}.rs`, verify via `mochi probe check {probes_dir}/{}.rs --req <id> --input '<valid_json>'` in `bash`, then call `adjudicate_appeal(resolution=\"probe_fixed\", explanation=...)`.\n\
          - Genuine requirement contradiction/ambiguity needing the user: call `adjudicate_appeal(resolution=\"escalate_to_user\", question=..., contradiction=...)`.\n\
          - Executor fault or weak proof: call `adjudicate_appeal(resolution=\"demand_elaboration\", guidance=...)`.\n\
          Appeal: {}",
-        appeal.probe_name, appeal.request_id, appeal.probe_name, appeal.probe_name,
+        appeal.probe_name, appeal.request_id, appeal.probe_name, appeal.probe_name, appeal.probe_name,
         serde_json::to_string(appeal).unwrap_or_default()
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn executor_system_prompt(
-    persona: &str, probe_contracts: &str, transcript_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, adapters_dir: &str, circuit_breaker_threshold: usize,
+    persona: &str, probe_contracts: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, adapters_dir: &str, circuit_breaker_threshold: usize, full_transcript_path: Option<&str>,
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(true, true);
-    let prune_rule = freehand_pruning_rule(true, Some(transcript_path));
+    let prune_rule = freehand_pruning_rule(full_transcript_path);
     let style = ste100_style_rule(80, None);
     let persona_sec = persona_block(persona);
     format!(
@@ -242,7 +244,7 @@ pub fn executor_system_prompt(
          - Project scratchpad (`{project_scratchpad}`): reusable notes or helpers across conversations.\n\
          - Conversation assets (`{conv_assets}`): screenshots or media for Probe review. (`/tmp` is also writable.)\n\
          Adapter NDJSON protocol (read 1 JSON line from `stdin`, write 1 JSON line to `stdout`, flush each line): input `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> output `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Reset temp state on `cleanup`/`finalize`. Keep checked `output` deterministic for `blake3` SpecCache.\n\
-         Workflow: build the deliverable and Adapter cleanly, then call `run_probes` for exact per-request diagnostics. `done` verifies 100% of Probes pass and waits for background Probe hardening.\n\
+         Workflow: build the deliverable and Adapter cleanly, then run `mochi probe run` (or `mochi probe run --probe <name>`) in `bash` for exact per-request diagnostics. `done` verifies 100% of Probes pass and waits for background Probe hardening.\n\
          Circuit breaker ({circuit_breaker_threshold} consecutive failures on one request): fix your implementation, or call `submit_appeal` (`is_executor_fault:false`) with exact Probe stderr and Adapter output whenever a Probe has an undocumented/ambiguous schema, opaque panic, or logical contradiction instead of guessing fields.\n\
          {prune_rule}\n\
          {exec_rule}\n\

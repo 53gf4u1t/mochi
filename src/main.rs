@@ -1,9 +1,10 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mochi::cli::{
-    AuthCommands, CloneCommands, ConfigCommands, PersonaCommands, ProfileCommands, RagCommands,
-    run_auth_cmd, run_clone_cmd, run_config_cmd, run_headless_cmd, run_persona_cmd, run_probe_cmd,
-    run_profile_cmd, run_rag_cmd, run_smoke_cmd, run_update_cmd,
+    AuthCommands, CloneCommands, ConfigCommands, PersonaCommands, ProbeCommands, ProfileCommands,
+    RagCommands, run_auth_cmd, run_clone_cmd, run_config_cmd, run_headless_cmd, run_persona_cmd,
+    run_probe_check_cmd, run_probe_cmd, run_profile_cmd, run_rag_cmd, run_smoke_cmd,
+    run_update_cmd,
 };
 use mochi::cli_stateful::{
     ThemeCommands, run_answer_cmd, run_ask_cmd, run_probes_cmd, run_resolve_cmd, run_status_cmd,
@@ -108,8 +109,14 @@ enum Commands {
         #[arg(long)] delete_models: bool,
         #[arg(long)] delete_data: bool,
     },
-    /// Run a compiled Rust (.rs) Probe spec against its stdio Adapter
-    Probe { #[arg(long)] spec: PathBuf },
+    /// Compile, validate, or run compiled Rust (.rs) Probes
+    Probe {
+        #[command(subcommand)]
+        action: Option<ProbeCommands>,
+        /// Shorthand to run a single `.rs` Probe spec directly
+        #[arg(long)]
+        spec: Option<PathBuf>,
+    },
     /// Manage the global USearch LSM-HNSW + FTS5 + SQLite WAL RAG memory store
     Rag { #[command(subcommand)] action: RagCommands },
     /// Run headless Specifier/Executor loop on a task (also used by benchmarks)
@@ -158,8 +165,71 @@ fn main() {
     }
 }
 
+fn try_run_via_bridge(cmd: &Commands) -> Option<Result<()>> {
+    let (addr, token) = mochi::agent_bridge::bridge_env()?;
+    let op = match cmd {
+        Commands::Probe { action: Some(ProbeCommands::Check { path, req, input }), .. } => {
+            let owned_stdin = if req.is_some() && input.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                use std::io::Read;
+                let mut s = String::new();
+                let _ = std::io::stdin().take(256 * 1024).read_to_string(&mut s);
+                let t = s.trim().to_string();
+                (!t.is_empty()).then_some(t)
+            } else {
+                None
+            };
+            mochi::agent_bridge::BridgeOp::ProbeCheck {
+                probe_path: path.clone(),
+                req_id: req.clone(),
+                check_input_json: input.clone().or(owned_stdin),
+            }
+        }
+        Commands::Probe { action: Some(ProbeCommands::Run { probe, json, .. }), .. } => {
+            mochi::agent_bridge::BridgeOp::ProbeRun {
+                probe_filter: probe.clone(),
+                json: *json,
+            }
+        }
+        Commands::Skill { action: Some(SkillCommands::Read { name, file }) } => {
+            mochi::agent_bridge::BridgeOp::SkillRead {
+                name: name.clone(),
+                file: file.clone(),
+            }
+        }
+        Commands::Mcp { action: Some(McpCommands::Call { server, tool, args }) } => {
+            let parsed: serde_json::Value = serde_json::from_str(args).unwrap_or_else(|_| serde_json::json!({}));
+            mochi::agent_bridge::BridgeOp::McpCall {
+                server: server.clone(),
+                tool: tool.clone(),
+                arguments: parsed,
+            }
+        }
+        Commands::Mcp { action: Some(McpCommands::Read { server, uri }) } => {
+            mochi::agent_bridge::BridgeOp::McpReadResource {
+                server: server.clone(),
+                uri: uri.clone(),
+            }
+        }
+        _ => return None,
+    };
+    Some(block_on_lean(async move {
+        let resp = mochi::agent_bridge::call_bridge(&addr, &token, op).await?;
+        if !resp.output.is_empty() {
+            println!("{}", resp.output);
+        }
+        if !resp.ok {
+            anyhow::bail!("command failed");
+        }
+        Ok(())
+    }))
+}
+
 fn run_main() -> Result<()> {
     let cli = Cli::parse();
+    let cmd = cli.command.unwrap_or(Commands::Tui);
+    if let Some(res) = try_run_via_bridge(&cmd) {
+        return res;
+    }
     let cfg_path = UserSettings::config_file_path();
     let settings = UserSettings::load_from(&cfg_path)?;
     let store = SessionStore::default_global();
@@ -174,7 +244,6 @@ fn run_main() -> Result<()> {
         Ok(cfg.with_conversation(&store, &proj, &conv))
     };
 
-    let cmd = cli.command.unwrap_or(Commands::Tui);
     let skip_hw_prompt = matches!(
         cmd,
         Commands::Ragd { .. }
@@ -221,7 +290,54 @@ fn run_main() -> Result<()> {
         Commands::Project { action } => run_project_cmd(&store, &cli.workspace, action),
         Commands::Update { check } => run_update_cmd(check),
         Commands::Uninstall { yes, all, delete_models, delete_data } => run_uninstall_cmd(yes, all, delete_models, delete_data),
-        Commands::Probe { spec } => block_on_lean(async { run_probe_cmd(&attach(cfg)?, &settings, &spec).await }),
+        Commands::Probe { action, spec } => block_on_lean(async {
+            let c = attach(cfg)?;
+            match (action, spec) {
+                (Some(ProbeCommands::Check { path, req, input }), _) => {
+                    run_probe_check_cmd(&c, &path, req.as_deref(), input.as_deref()).await
+                }
+                (Some(ProbeCommands::Run { probe, spec: s, json }), _) => {
+                    if let Some(sp) = s {
+                        run_probe_cmd(&c, &settings, &sp).await
+                    } else {
+                        let specs = mochi::rust_probe::discover_probes_in_dir(
+                            &c.probes_dir(),
+                            &c.workspace_dir,
+                            &c.cache_dir.join("probe_bins"),
+                        )?;
+                        let filtered: Vec<_> = specs
+                            .into_iter()
+                            .filter(|(_, p)| probe.as_deref().is_none_or(|f| p.name == f))
+                            .collect();
+                        if filtered.is_empty() {
+                            anyhow::bail!("no matching probes found in {}", c.probes_dir().display());
+                        }
+                        let mut failed = false;
+                        let mut reports = Vec::new();
+                        for (path, _) in &filtered {
+                            if json {
+                                let sp = mochi::rust_probe::load_rust_probe(path, &c.workspace_dir, &c.cache_dir.join("probe_bins"))?;
+                                let runner = mochi::probe_runner::ProbeRunner::new(mochi::cache::SpecCache::open(&c.cache_dir)?, &c.workspace_dir).with_adapters_dir(c.adapters_dir());
+                                let rep = runner.run(&sp, None).await?;
+                                if !rep.all_passed() { failed = true; }
+                                reports.push(rep);
+                            } else if run_probe_cmd(&c, &settings, path).await.is_err() {
+                                failed = true;
+                            }
+                        }
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&reports)?);
+                        }
+                        if failed {
+                            anyhow::bail!("One or more probes failed");
+                        }
+                        Ok(())
+                    }
+                }
+                (None, Some(sp)) => run_probe_cmd(&c, &settings, &sp).await,
+                (None, None) => anyhow::bail!("use `mochi probe check <path>`, `mochi probe run`, or `mochi probe --spec <path>`"),
+            }
+        }),
         Commands::Rag { action } => run_rag_cmd(&cfg, &settings, action),
         Commands::Run { task, spec, parallel, auto_spec, max_turns, model, no_sandbox, no_web, metrics_out } => block_on_lean(async {
             let mut c = attach(cfg)?;

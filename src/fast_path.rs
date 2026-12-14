@@ -107,7 +107,7 @@ impl FastPathSession {
             pure_cfg.max_hardening_rounds = 0; // pure Specifier pass to update outdated Probes cleanly
             for item in &accept_update_probes { self.updated_probes.insert(item.probe_name.clone()); }
             let hub = ProbeHub::spawn_from_plan(pure_cfg, Arc::clone(&self.llm), accept_update_probes);
-            hub.wait_all_v1_ready().await?;
+            hub.wait_initial_probes().await?;
             let probes_dir = self.base_config.probes_dir();
             let _ = LivingLedger::update_locked(&self.base_config.ledger_path(), |prev| {
                 let (rec, _) = LivingLedger::reconcile_from_probes_dir(&probes_dir, &prev)?;

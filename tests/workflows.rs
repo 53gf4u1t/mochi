@@ -14,7 +14,7 @@ use mochi::llm::{MockLlmClient, ResponseItem};
 use mochi::probe::{CheckKind, ProbeRequest, ProbeSpec};
 use mochi::probe_runner::ProbeRunner;
 use mochi::rag::RagStore;
-use mochi::rust_probe::{load_rust_probe, readonly_adapter_paths};
+use mochi::rust_probe::{load_rust_probe, readonly_adapter_paths_in};
 use mochi::tui_state::PendingEscalation;
 use serde_json::Value;
 use std::fs;
@@ -133,11 +133,15 @@ async fn workflow_rag_escalation_feedback_and_contradiction() -> Result<()> {
     let judge = CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Local-first preference", 0.75);
 
     assert!(matches!(judge.judge("Require user login auth screen", "", &Value::Null, true).await?, ConfidenceDecision::EscalateToUser { .. }));
-    judge.record_user_verdict("Require user login auth screen", "FAIL", "Zero login wall", cfg.training_jsonl_path()).await?;
-    assert!(matches!(judge.judge("Add login auth modal", "", &Value::Null, true).await?, ConfidenceDecision::TrustedVerdict { .. }));
+    let mut store2 = RagStore::open(cfg.rag_db_path(), BasisEmbedder.dim())?;
+    mochi::clone_data::record_escalation_verdict(Some((&mut store2, &BasisEmbedder)), &cfg.training_jsonl_path(), "global", "judge", "Require user login auth screen", false, "Zero login wall")?;
+    let judge2 = CloneJudge::new(store2, BasisEmbedder, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Local-first preference", 0.75);
+    assert!(matches!(judge2.judge("Add login auth modal", "", &Value::Null, true).await?, ConfidenceDecision::TrustedVerdict { .. }));
 
-    judge.record_user_verdict("Add login auth screen for sync", "PASS", "Sync needs auth", cfg.training_jsonl_path()).await?;
-    assert!(matches!(judge.judge("User login auth gate", "", &Value::Null, true).await?, ConfidenceDecision::EscalateToUser { .. }));
+    let mut store3 = RagStore::open(cfg.rag_db_path(), BasisEmbedder.dim())?;
+    mochi::clone_data::record_escalation_verdict(Some((&mut store3, &BasisEmbedder)), &cfg.training_jsonl_path(), "global", "judge", "Add login auth screen for sync", true, "Sync needs auth")?;
+    let judge3 = CloneJudge::new(store3, BasisEmbedder, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Local-first preference", 0.75);
+    assert!(matches!(judge3.judge("User login auth gate", "", &Value::Null, true).await?, ConfidenceDecision::EscalateToUser { .. }));
     Ok(())
 }
 
@@ -153,14 +157,14 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
 
     let llm = MockLlmClient::new([
         r#"{"action":"bash","command":"mkdir -p adapters && cat <<'EOF' > adapters/habit_buggy_probe.py\nimport json, sys\ncount = 0\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get('op') == 'finalize':\n        print(json.dumps({'id': req['id'], 'ok': True, 'output': {'reset': True}, 'metadata': {}}), flush=True)\n        break\n    if req.get('action') == 'add': count += 1\n    print(json.dumps({'id': req['id'], 'ok': True, 'output': {'count': count}, 'metadata': {}}), flush=True)\nEOF","timeout_sec":10}"#,
-        r#"{"action":"run_probes"}"#,
-        r#"{"action":"run_probes"}"#,
-        r#"{"action":"run_probes"}"#,
-        r#"{"action":"run_probes"}"#,
-        r#"{"action":"run_probes"}"#,
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#,
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#,
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#,
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#,
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#,
         r#"{"action":"submit_appeal","appeal":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":true,"flaw_description":"my bug","tried_and_failed":["retry"],"logical_proof":"my code failed"}}"#,
         r#"{"action":"submit_appeal","appeal":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":false,"flaw_description":"Probe expects count==0 after 1 add","tried_and_failed":["Verified add increments"],"logical_proof":"Adding 1 item implies count==1, contradicting count==0"}}"#,
-        r#"{"action":"run_probes"}"#,
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#,
         r#"{"action":"bash","command":"python3 -c \"print('x'*4000)\"","timeout_sec":5}"#,
         r#"{"action":"mark_prunable","call_ids":["exec_10"],"note":"discarded verbose output"}"#,
         r#"{"action":"done","summary":"Passed probes after appeal & automatic KV GC"}"#,
@@ -186,7 +190,7 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
 
 #[tokio::test]
 async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktree_wip() -> Result<()> {
-    use mochi::worktree::run_probes_in_parallel_worktrees;
+    use mochi::worktree::run_parallel_worktrees;
     use std::process::Command;
 
     let dir = tempdir()?;
@@ -200,7 +204,7 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
 
     let mut cfg = MochiConfig::for_workspace(ws);
     cfg.conversation_id = Some("conv-wip-1".into());
-    assert!(readonly_adapter_paths(ws).iter().any(|p| p == &adapters_dir));
+    assert!(readonly_adapter_paths_in(None, ws).iter().any(|p| p == &adapters_dir));
 
     let emb = BasisEmbedder;
     let store = RagStore::open(cfg.rag_db_path(), emb.dim())?;
@@ -219,9 +223,9 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
     // Run 1: Executor writes partial_work.txt inside its worktree, then pauses on Judge EscalatedToUser!
     let llm1 = Arc::new(MockLlmClient::new([
         r#"{"action":"bash","command":"echo wip_saved > partial_work.txt","timeout_sec":5}"#,
-        r#"{"action":"run_probes"}"#,
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#,
     ]));
-    let r1 = run_probes_in_parallel_worktrees(&cfg, llm1, vec![(None, probe.clone())], Some(Arc::clone(&judge)), Arc::new(NoopSpec), "Verify taste", 1, None).await?;
+    let r1 = run_parallel_worktrees(&cfg, llm1, vec![(None, probe.clone())], Some(Arc::clone(&judge)), Arc::new(NoopSpec), "Verify taste", 1, None, None).await?;
     let (esc_q, esc_c, esc_key) = match &r1[0].outcome {
         ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, .. } => {
             assert_eq!(kind, "judge"); assert_eq!(probe_name, "taste_probe"); assert_eq!(request_id, "hero_vibe");
@@ -243,7 +247,7 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
 
     // Run 2: Resumes the exact preserved WIP branch (partial_work.txt intact!), short-circuits in 0 LLM turns via SpecCache PASS, merges cleanly!
     let llm2 = Arc::new(MockLlmClient::new(Vec::<&str>::new()));
-    let r2 = run_probes_in_parallel_worktrees(&cfg, Arc::clone(&llm2) as Arc<dyn mochi::llm::LlmClient>, vec![(None, probe)], Some(judge), Arc::new(NoopSpec), "Resume", 1, None).await?;
+    let r2 = run_parallel_worktrees(&cfg, Arc::clone(&llm2) as Arc<dyn mochi::llm::LlmClient>, vec![(None, probe)], Some(judge), Arc::new(NoopSpec), "Resume", 1, None, None).await?;
     assert!(r2[0].merged && r2[0].merge_conflict.is_none());
     assert!(matches!(r2[0].outcome, ExecutorOutcome::Done { turns: 0, .. }), "Judge PASS resume must finish in 0 extra LLM turns");
     assert_eq!(llm2.recorded_calls().len(), 0, "must not wake Executor LLM when SpecCache already makes all probes PASS");
@@ -337,7 +341,7 @@ fn main() {
 
 #[tokio::test]
 async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<()> {
-    use mochi::worktree::run_probes_in_parallel_worktrees;
+    use mochi::worktree::run_parallel_worktrees;
     use std::process::Command;
     use std::sync::Arc;
 
@@ -362,8 +366,8 @@ async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<
         r#"{"action":"done","summary":"beta done"}"#,
     ]));
 
-    let results = run_probes_in_parallel_worktrees(
-        &cfg, llm, probes, None, Arc::new(NoopSpec), "Create independent files in parallel worktrees", 2, None,
+    let results = run_parallel_worktrees(
+        &cfg, llm, probes, None, Arc::new(NoopSpec), "Create independent files in parallel worktrees", 2, None, None,
     ).await?;
     assert_eq!(results.len(), 2);
     assert!(results.iter().all(|r| r.merged && r.merge_conflict.is_none()));
@@ -380,7 +384,7 @@ async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<
 
 #[tokio::test]
 async fn workflow_parallel_worktree_conflict_resolved_by_merger_executor() -> Result<()> {
-    use mochi::worktree::run_probes_in_parallel_worktrees;
+    use mochi::worktree::run_parallel_worktrees;
     use std::process::Command;
     use std::sync::Arc;
 
@@ -409,8 +413,8 @@ async fn workflow_parallel_worktree_conflict_resolved_by_merger_executor() -> Re
         r#"{"action":"done","summary":"merged alpha and beta cleanly"}"#,
     ]));
 
-    let results = run_probes_in_parallel_worktrees(
-        &cfg, Arc::clone(&llm) as Arc<dyn mochi::llm::LlmClient>, probes, None, Arc::new(NoopSpec), "Combine alpha and beta into shared.txt", 1, None,
+    let results = run_parallel_worktrees(
+        &cfg, Arc::clone(&llm) as Arc<dyn mochi::llm::LlmClient>, probes, None, Arc::new(NoopSpec), "Combine alpha and beta into shared.txt", 1, None, None,
     ).await?;
     assert_eq!(results.len(), 2);
     assert!(results.iter().all(|r| r.merged && r.merge_conflict.is_none()), "Merger Executor must resolve conflict: {results:?}");

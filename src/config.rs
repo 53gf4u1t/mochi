@@ -15,6 +15,8 @@ pub const OPENCODE_SPECIFIER_MODEL: &str = "nemotron-3.5-super-vl-free";
 pub const OPENCODE_EXECUTOR_MODEL: &str = "muse-ember-1.1-free";
 pub const OPENCODE_DECIDER_MODEL: &str = "jev-1.13-free";
 pub const OPENCODE_RESEARCH_MODEL: &str = "nemotron-3.5-lightning-free";
+pub const FREELLMAPI_MODEL: &str = "auto";
+pub const DEFAULT_FREELLMAPI_URL: &str = "http://127.0.0.1:31415";
 pub const DEFAULT_CLONE_MODEL: &str = "mlx-community/Qwen3.5-2B-OptiQ-4bit";
 pub const DEFAULT_WEB_SEARCH_PORT: u16 = 18991;
 
@@ -56,31 +58,42 @@ impl ModelRole {
     }
 }
 
-/// Formats an explicit `(provider, model_id)` reference (`"opencode:..."` or `"openrouter:..."`).
+pub fn normalize_provider(provider: &str) -> &'static str {
+    if provider.eq_ignore_ascii_case("opencode") {
+        "opencode"
+    } else if provider.eq_ignore_ascii_case("freellmapi") {
+        "freellmapi"
+    } else {
+        "openrouter"
+    }
+}
+
+/// Formats an explicit `(provider, model_id)` reference (`"opencode:..."`, `"openrouter:..."`, or `"freellmapi:..."`).
 pub fn format_model_ref(provider: &str, model_id: &str) -> String {
     let bare = bare_model_id(model_id);
-    let prov = if provider.eq_ignore_ascii_case("opencode") { "opencode" } else { "openrouter" };
+    let prov = normalize_provider(provider);
     format!("{prov}:{bare}")
 }
 
-/// Strips any explicit `"opencode:"` or `"openrouter:"` provider prefix to return the bare wire model ID.
+/// Strips any explicit provider prefix (`opencode:`, `openrouter:`, `freellmapi:`) to return the bare wire model ID.
 pub fn bare_model_id(raw: &str) -> &str {
     let t = raw.trim();
     t.strip_prefix("opencode:")
         .or_else(|| t.strip_prefix("openrouter:"))
+        .or_else(|| t.strip_prefix("freellmapi:"))
         .unwrap_or(t)
 }
 
 /// Parses a stored model reference into `(provider, bare_model_id)`.
-/// Explicit prefixes (`opencode:...`, `openrouter:...`) always take precedence; legacy unqualified IDs
-/// infer `"openrouter"` when containing `/` (other than `opencode/...`), otherwise `fallback_provider`.
+/// Explicit prefixes (`opencode:...`, `openrouter:...`, `freellmapi:...`) always take precedence;
+/// unqualified IDs infer `"openrouter"` when containing `/` (other than `opencode/...`), otherwise `fallback_provider`.
 pub fn parse_model_ref<'a>(raw: &'a str, fallback_provider: &'a str) -> (&'a str, &'a str) {
     let t = raw.trim();
     if let Some(rest) = t.strip_prefix("opencode:") { return ("opencode", rest); }
     if let Some(rest) = t.strip_prefix("openrouter:") { return ("openrouter", rest); }
+    if let Some(rest) = t.strip_prefix("freellmapi:") { return ("freellmapi", rest); }
     if t.contains('/') && !t.starts_with("opencode/") { return ("openrouter", t); }
-    let fb = if fallback_provider.eq_ignore_ascii_case("opencode") { "opencode" } else { "openrouter" };
-    (fb, t)
+    (normalize_provider(fallback_provider), t)
 }
 
 /// Normalizes and validates a user-chosen profile name (letters, digits, `-`, `_`; spaces become `-`).
@@ -128,8 +141,16 @@ impl ModelProfile {
             research_model: format_model_ref("opencode", OPENCODE_RESEARCH_MODEL),
         }
     }
-    pub fn for_provider(provider: &str) -> Self {
-        if provider == "opencode" { Self::opencode_default() } else { Self::openrouter_default() }
+    pub fn freellmapi_default() -> Self {
+        let m = format_model_ref("freellmapi", FREELLMAPI_MODEL);
+        Self {
+            companion_model: m.clone(),
+            specifier_model: m.clone(),
+            executor_model: m.clone(),
+            decider_model: m.clone(),
+            decider_kind: DeciderKind::Llm,
+            research_model: m,
+        }
     }
     pub fn model_for(&self, role: ModelRole) -> &str {
         match role {
@@ -144,7 +165,7 @@ impl ModelProfile {
         let mut out = Vec::new();
         for r in ModelRole::ALL {
             let (p, _) = parse_model_ref(self.model_for(r), fallback);
-            let s = if p == "opencode" { "opencode" } else { "openrouter" };
+            let s = normalize_provider(p);
             if !out.contains(&s) { out.push(s); }
         }
         out
@@ -179,6 +200,7 @@ pub struct UserSettings {
     #[serde(default)] pub openrouter_api_key: Option<String>, #[serde(default)] pub opencode_api_key: Option<String>,
     #[serde(default)] pub exa_api_key: Option<String>, #[serde(default = "d_true")] pub exa_enabled: bool,
     #[serde(default)] pub tinyfish_api_key: Option<String>, #[serde(default = "d_true")] pub tinyfish_enabled: bool,
+    #[serde(default)] pub freellmapi_url: Option<String>, #[serde(default = "d_true")] pub freellmapi_search_enabled: bool,
     #[serde(default)] pub rustxng_enabled: bool,
     #[serde(skip)] pub auth: AuthStore, #[serde(skip)] pub auth_path: Option<PathBuf>,
     #[serde(default = "d_orch", alias = "orchestrator_model")] pub companion_model: String, #[serde(default = "d_spec")] pub specifier_model: String,
@@ -221,7 +243,7 @@ fn d_cb() -> usize { 5 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize 
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
-            provider: d_prov(), openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, exa_enabled: true, tinyfish_api_key: None, tinyfish_enabled: true, rustxng_enabled: false, auth: AuthStore::default(), auth_path: None, companion_model: d_orch(), specifier_model: d_spec(),
+            provider: d_prov(), openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, exa_enabled: true, tinyfish_api_key: None, tinyfish_enabled: true, freellmapi_url: None, freellmapi_search_enabled: true, rustxng_enabled: false, auth: AuthStore::default(), auth_path: None, companion_model: d_orch(), specifier_model: d_spec(),
             executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision, research_model: d_research(),
             active_profile: None, profiles: BTreeMap::new(),
             web_search_port: d_ws_port(), web_search_url: None, clone_model: d_clone_model(), clone_adapter: None,
@@ -247,26 +269,50 @@ impl UserSettings {
     pub fn auth_file_path_for(config_path: &Path) -> PathBuf { config_path.parent().map(|p| p.join("auth.json")).unwrap_or_else(Self::auth_file_path) }
     pub fn rag_db_path() -> PathBuf { Self::data_dir().join("rag.db") } pub fn rag_index_path() -> PathBuf { Self::data_dir().join("rag.usearch") } pub fn training_jsonl_path() -> PathBuf { Self::data_dir().join("clone_training.jsonl") }
 
-    pub const ALL_PROVIDERS: [&'static str; 2] = ["opencode", "openrouter"];
+    pub const ALL_PROVIDERS: [&'static str; 3] = ["opencode", "openrouter", "freellmapi"];
 
     pub fn active_provider(&self) -> &str { self.provider.as_str() }
     pub fn other_provider(&self) -> &'static str { if self.provider == "opencode" { "openrouter" } else { "opencode" } }
-    pub fn is_active_provider(&self, p: &str) -> bool { self.provider == p }
     pub fn is_opencode(&self) -> bool { self.provider == "opencode" }
-    pub fn provider_label_for(p: &str) -> &'static str { if p == "opencode" { "OpenCode" } else { "OpenRouter" } }
+    pub fn is_freellmapi(&self) -> bool { self.provider == "freellmapi" }
+    pub fn provider_label_for(p: &str) -> &'static str {
+        match normalize_provider(p) {
+            "opencode" => "OpenCode",
+            "freellmapi" => "FreeLLMApi",
+            _ => "OpenRouter",
+        }
+    }
     pub fn provider_label(&self) -> &'static str { Self::provider_label_for(&self.provider) }
-    pub fn responses_endpoint_for(p: &str) -> &'static str { if p == "opencode" { DEFAULT_OPENCODE_URL } else { DEFAULT_OPENROUTER_URL } }
+    pub fn freellmapi_base_url(&self) -> String {
+        let raw = self.freellmapi_url.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_FREELLMAPI_URL)
+            .trim_end_matches('/');
+        raw.strip_suffix("/v1").unwrap_or(raw).to_string()
+    }
+    pub fn freellmapi_responses_endpoint(&self) -> String {
+        format!("{}/v1/responses", self.freellmapi_base_url())
+    }
+    pub fn freellmapi_search_endpoint(&self) -> String {
+        format!("{}/v1/search", self.freellmapi_base_url())
+    }
+    pub fn responses_endpoint_for(p: &str) -> &'static str {
+        if p == "opencode" { DEFAULT_OPENCODE_URL } else { DEFAULT_OPENROUTER_URL }
+    }
+    pub fn responses_endpoint_for_settings(&self, p: &str) -> String {
+        if p == "freellmapi" {
+            self.freellmapi_responses_endpoint()
+        } else {
+            Self::responses_endpoint_for(p).to_string()
+        }
+    }
     pub fn decisions_endpoint_for(p: &str) -> &'static str { if p == "opencode" { DEFAULT_OPENCODE_DECISIONS_URL } else { DEFAULT_OPENROUTER_DECISIONS_URL } }
     pub fn responses_endpoint(&self) -> &'static str { Self::responses_endpoint_for(&self.provider) }
     pub fn decisions_endpoint(&self) -> &'static str { Self::decisions_endpoint_for(&self.provider) }
     pub fn models_endpoint(&self) -> &'static str { if self.is_opencode() { DEFAULT_OPENCODE_MODELS_URL } else { DEFAULT_OPENROUTER_MODELS_URL } }
-    pub fn active_credential(&self) -> Option<ProviderCredential> { self.credential_for(&self.provider) }
     pub fn authenticated_providers(&self) -> Vec<String> {
         Self::ALL_PROVIDERS.iter().filter(|p| self.has_credential_for(p)).map(|p| (*p).to_string()).collect()
-    }
-    pub fn other_configured_provider(&self) -> Option<&'static str> {
-        let other = self.other_provider();
-        self.has_credential_for(other).then_some(other)
     }
     pub fn model_for_role(&self, role: ModelRole) -> &str {
         match role {
@@ -441,24 +487,28 @@ impl UserSettings {
         Ok(canon)
     }
     pub fn default_models_for(provider: &str) -> (&'static str, &'static str, &'static str, &'static str, &'static str) {
-        if provider == "opencode" { (OPENCODE_COMPANION_MODEL, OPENCODE_SPECIFIER_MODEL, OPENCODE_EXECUTOR_MODEL, OPENCODE_DECIDER_MODEL, OPENCODE_RESEARCH_MODEL) }
-        else { (DEFAULT_COMPANION_MODEL, DEFAULT_SPECIFIER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_RESEARCH_MODEL) }
+        match normalize_provider(provider) {
+            "opencode" => (OPENCODE_COMPANION_MODEL, OPENCODE_SPECIFIER_MODEL, OPENCODE_EXECUTOR_MODEL, OPENCODE_DECIDER_MODEL, OPENCODE_RESEARCH_MODEL),
+            "freellmapi" => (FREELLMAPI_MODEL, FREELLMAPI_MODEL, FREELLMAPI_MODEL, FREELLMAPI_MODEL, FREELLMAPI_MODEL),
+            _ => (DEFAULT_COMPANION_MODEL, DEFAULT_SPECIFIER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_RESEARCH_MODEL),
+        }
     }
     pub fn apply_provider_defaults(&mut self, provider: &str) {
-        self.provider = provider.to_string();
-        let (o, s, e, d, r) = Self::default_models_for(provider);
-        self.companion_model = format_model_ref(provider, o);
-        self.specifier_model = format_model_ref(provider, s);
-        self.executor_model = format_model_ref(provider, e);
-        self.decider_model = format_model_ref(provider, d);
-        self.research_model = format_model_ref(provider, r);
+        let prov = normalize_provider(provider);
+        self.provider = prov.to_string();
+        let (o, s, e, d, r) = Self::default_models_for(prov);
+        self.companion_model = format_model_ref(prov, o);
+        self.specifier_model = format_model_ref(prov, s);
+        self.executor_model = format_model_ref(prov, e);
+        self.decider_model = format_model_ref(prov, d);
+        if prov == "freellmapi" {
+            self.decider_kind = DeciderKind::Llm;
+        }
+        self.research_model = format_model_ref(prov, r);
         self.sync_active_profile_from_current();
     }
-    pub fn switch_provider(&mut self, provider: &str) {
-        self.apply_provider_defaults(provider);
-    }
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if !matches!(self.provider.as_str(), "openrouter" | "opencode") { return Err(ConfigError::Invalid(format!("unsupported provider '{}' (supported: 'openrouter', 'opencode')", self.provider))); }
+        if !matches!(self.provider.as_str(), "openrouter" | "opencode" | "freellmapi") { return Err(ConfigError::Invalid(format!("unsupported provider '{}' (supported: 'openrouter', 'opencode', 'freellmapi')", self.provider))); }
         validate_model_id(&self.companion_model)?; validate_model_id(&self.specifier_model)?; validate_model_id(&self.executor_model)?;
         validate_model_id(&self.decider_model)?; validate_model_id(&self.research_model)?; validate_model_id(&self.clone_model)?;
         if !(0.0..=1.0).contains(&self.confidence_threshold) { return Err(ConfigError::Invalid(format!("confidence_threshold must be 0.0..=1.0, got {}", self.confidence_threshold))); }
@@ -487,29 +537,41 @@ impl UserSettings {
     pub fn credential_for(&self, provider: &str) -> Option<ProviderCredential> {
         let store_path = self.auth_path.clone().unwrap_or_else(Self::auth_file_path);
         if let Some(c) = self.auth.runtime_credential(provider, &store_path) { return Some(c); }
-        let (legacy, env) = if provider == "opencode" { (self.opencode_api_key.as_deref(), "OPENCODE_API_KEY") } else { (self.openrouter_api_key.as_deref(), "OPENROUTER_API_KEY") };
+        let (legacy, env) = match normalize_provider(provider) {
+            "opencode" => (self.opencode_api_key.as_deref(), "OPENCODE_API_KEY"),
+            "freellmapi" => (None, "FREELLMAPI_API_KEY"),
+            _ => (self.openrouter_api_key.as_deref(), "OPENROUTER_API_KEY"),
+        };
         legacy.map(str::trim).filter(|s| !s.is_empty()).map(|s| ProviderCredential::api_key(s.to_string()))
             .or_else(|| std::env::var(env).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).map(ProviderCredential::api_key))
     }
     pub fn has_credential_for(&self, provider: &str) -> bool { self.credential_for(provider).is_some() }
-    /// Returns true if at least one provider (OpenCode or OpenRouter) is authenticated.
+    /// Returns true if at least one provider (OpenCode, OpenRouter, or FreeLLMApi) is authenticated.
     pub fn has_any_credential(&self) -> bool { Self::ALL_PROVIDERS.iter().any(|p| self.has_credential_for(p)) }
-    pub fn has_enabled_credential(&self) -> bool { self.has_any_credential() }
-    pub fn resolve_api_key_for(&self, provider: &str) -> Option<String> {
-        match self.credential_for(provider) {
+    /// Stores an API key for `provider`, strictly replacing any previous OAuth/API-key credential
+    /// (ensures OpenCode has ONLY OAuth OR API key, never both).
+    pub fn set_api_key_for(&mut self, provider: &str, key: String) { self.clear_inline_api_key(provider); self.auth.set_api_key(provider, key); }
+    /// Stores OAuth tokens for `provider`, strictly replacing any previous API-key credential
+    /// (ensures OpenCode has ONLY OAuth OR API key, never both).
+    pub fn set_oauth_for(&mut self, provider: &str, tokens: &crate::auth::OauthTokens) { self.clear_inline_api_key(provider); self.auth.set_oauth(provider, tokens); }
+    pub fn set_api_key(&mut self, key: String) { let p = self.provider.clone(); self.set_api_key_for(&p, key); }
+    pub fn clear_inline_api_key(&mut self, provider: &str) {
+        match normalize_provider(provider) {
+            "opencode" => self.opencode_api_key = None,
+            "openrouter" => self.openrouter_api_key = None,
+            _ => {}
+        }
+    }
+    pub fn clear_credential_for(&mut self, provider: &str) { self.auth.remove(provider); self.clear_inline_api_key(provider); }
+    pub fn resolve_freellmapi_api_key(&self) -> Option<String> {
+        match self.credential_for("freellmapi") {
             Some(ProviderCredential::ApiKey(k)) => Some(k),
             _ => None,
         }
     }
-    /// Stores an API key for `provider`, strictly replacing any previous OAuth/API-key credential
-    /// (ensures OpenCode has ONLY OAuth OR API key, never both).
-    pub fn set_api_key_for(&mut self, provider: &str, key: String) { self.clear_legacy_key_for(provider); self.auth.set_api_key(provider, key); }
-    /// Stores OAuth tokens for `provider`, strictly replacing any previous API-key/legacy credential
-    /// (ensures OpenCode has ONLY OAuth OR API key, never both).
-    pub fn set_oauth_for(&mut self, provider: &str, tokens: &crate::auth::OauthTokens) { self.clear_legacy_key_for(provider); self.auth.set_oauth(provider, tokens); }
-    pub fn set_api_key(&mut self, key: String) { let p = self.provider.clone(); self.set_api_key_for(&p, key); }
-    pub fn clear_legacy_key_for(&mut self, provider: &str) { if provider == "opencode" { self.opencode_api_key = None; } else { self.openrouter_api_key = None; } }
-    pub fn clear_credential_for(&mut self, provider: &str) { self.auth.remove(provider); self.clear_legacy_key_for(provider); }
+    pub fn is_freellmapi_search_active(&self) -> bool {
+        self.freellmapi_search_enabled && self.resolve_freellmapi_api_key().is_some()
+    }
     pub fn resolve_exa_api_key(&self) -> Option<String> {
         self.exa_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
             .or_else(|| std::env::var("EXA_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
@@ -525,6 +587,7 @@ impl UserSettings {
         let mut parts = Vec::new();
         if self.is_tinyfish_active() { parts.push("TinyFish"); }
         if self.is_exa_active() { parts.push("Exa"); }
+        if self.is_freellmapi_search_active() { parts.push("FreeLLMApi"); }
         if self.is_rustxng_active() { parts.push("RustXNG"); }
         if parts.is_empty() { "None (configure in Setup -> Search)".into() } else { parts.join(" · ") }
     }

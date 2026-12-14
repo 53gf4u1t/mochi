@@ -1,4 +1,3 @@
-use crate::clone_data::record_escalation_verdict;
 use crate::config::{DeciderKind, UserSettings};
 use crate::embedder::Embedder;
 use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
@@ -13,7 +12,7 @@ use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex;
 
@@ -160,13 +159,6 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
         let (passed, reasoning) = self.classify(rubric, &raw).await;
         if high_stake { Ok(ConfidenceDecision::TrustedVerdict { passed, reasoning, confidence, nearest }) }
         else { Ok(ConfidenceDecision::LowStakeVerdict { passed, reasoning }) }
-    }
-
-    pub async fn record_user_verdict(&self, prompt: &str, verdict: &str, reasoning: &str, training_jsonl_path: impl AsRef<Path>) -> Result<i64> {
-        let passed = verdict.trim().eq_ignore_ascii_case("PASS");
-        let mut inner = self.rag.lock().await;
-        let RagInner { store, embedder } = &mut *inner;
-        record_escalation_verdict(Some((store, embedder)), training_jsonl_path.as_ref(), "global", "judge", prompt, passed, reasoning)
     }
 }
 

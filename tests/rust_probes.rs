@@ -130,7 +130,7 @@ for line in sys.stdin:
     // Arbitrary file extension (via shebang) is discovered automatically without any hardcoded extension list!
     let custom_path = adapters_dir.join("any_ext_probe.myext");
     fs::write(&custom_path, "#!/usr/bin/env python3\nprint('ok')\n")?;
-    let cmd = mochi::rust_probe::discover_adapter(ws, "any_ext_probe");
+    let cmd = mochi::rust_probe::discover_adapter_in(None, ws, "any_ext_probe");
     assert_eq!(cmd, vec!["/usr/bin/env", "python3", &custom_path.display().to_string()]);
     Ok(())
 }
@@ -325,5 +325,104 @@ for line in sys.stdin:
     let r3 = runner.run(&spec, None).await?;
     assert!(r3.all_passed());
     assert_eq!(r3.cache_hits, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_bridge_enforces_token_path_bounds_and_compiles_probes_via_unified_cargo() -> Result<()> {
+    use mochi::agent_bridge::{AgentBridge, BridgeOp, call_bridge};
+    use mochi::config::MochiConfig;
+
+    let tmp = tempdir()?;
+    let outside = tempdir()?;
+    let ws = tmp.path();
+    let cfg = MochiConfig::for_workspace(ws);
+    fs::create_dir_all(cfg.probes_dir())?;
+    let probe_path = cfg.probes_dir().join("bridge_demo.rs");
+    fs::write(
+        &probe_path,
+        r##"//! @id: bridge-demo
+//! @summary: Demo probe verified via session loopback bridge
+//! @rationale: Verifies unified cargo build and --check over authenticated loopback bridge
+//! @context: AgentBridge integration test
+//! @stake: 5
+use std::io::Read;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"bridge_demo","requests":[{"id":"r1","spec_code":"val==42","action":"get","payload":{},"stake":5,"check":{"kind":"rust_check"}}]}"#);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s).unwrap();
+        if s.contains("42") { println!("ok"); } else { eprintln!("expected 42"); std::process::exit(1); }
+    }
+}
+"##,
+    )?;
+    let outside_probe = outside.path().join("evil.rs");
+    fs::write(&outside_probe, "fn main() {}")?;
+
+    let bridge = AgentBridge::start(&cfg, None, None).await?;
+    let addr = bridge.addr_string();
+    let tok = bridge.token();
+
+    // 1. Adversarial: wrong token MUST fail closed
+    let bad_auth = call_bridge(
+        &addr,
+        "wrong-token",
+        BridgeOp::ProbeCheck { probe_path: probe_path.clone(), req_id: None, check_input_json: None },
+    )
+    .await?;
+    assert!(!bad_auth.ok && bad_auth.output.contains("unauthorized"));
+
+    // 2. Adversarial: outside-root probe path MUST fail closed
+    let bad_path = call_bridge(
+        &addr,
+        tok,
+        BridgeOp::ProbeCheck { probe_path: outside_probe, req_id: None, check_input_json: None },
+    )
+    .await?;
+    assert!(!bad_path.ok && bad_path.output.contains("outside allowed"));
+
+    // 3. Adversarial: ProbeRun on non-Executor bridge MUST fail closed
+    let bad_run = call_bridge(&addr, tok, BridgeOp::ProbeRun { probe_filter: None, json: false }).await?;
+    assert!(!bad_run.ok && bad_run.output.contains("Executor"));
+
+    // 4. Happy path: compile + --describe via unified cargo (--offline for 0 deps)
+    let ok_compile = call_bridge(
+        &addr,
+        tok,
+        BridgeOp::ProbeCheck { probe_path: probe_path.clone(), req_id: None, check_input_json: None },
+    )
+    .await?;
+    assert!(ok_compile.ok, "bridge compile failed: {}", ok_compile.output);
+    assert!(ok_compile.output.contains("r1"));
+
+    // 5. Happy path & failure path: --check r1 PASS vs FAIL
+    let ok_check = call_bridge(
+        &addr,
+        tok,
+        BridgeOp::ProbeCheck {
+            probe_path: probe_path.clone(),
+            req_id: Some("r1".into()),
+            check_input_json: Some(r#"{"val":42}"#.into()),
+        },
+    )
+    .await?;
+    assert!(ok_check.ok && ok_check.output.contains("PASS"));
+
+    let fail_check = call_bridge(
+        &addr,
+        tok,
+        BridgeOp::ProbeCheck {
+            probe_path,
+            req_id: Some("r1".into()),
+            check_input_json: Some(r#"{"val":0}"#.into()),
+        },
+    )
+    .await?;
+    assert!(!fail_check.ok && fail_check.output.contains("FAIL"));
     Ok(())
 }
