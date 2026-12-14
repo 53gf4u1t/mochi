@@ -146,8 +146,9 @@ impl ProbeRunner {
         let canon_meta = format!("rv={};src={src_tag};resp_meta={}", spec.resource_version, canonicalize_json(&resp.metadata));
         let key_hash = compute_hash(&CacheKeyInput { probe_code: &norm_code, stdin: &canon_stdin, stdout: &canon_stdout, metadata: &canon_meta });
 
+        let is_rust_check = matches!(&req.check, CheckKind::RustCheck);
         if let Some(hit) = self.cache.get(&key_hash)?
-            && (hit.passed || matches!(req.check, CheckKind::Subjective { .. }))
+            && (!is_rust_check || hit.passed)
         {
             return Ok(RequestOutcome {
                 request_id: req.id.clone(), passed: hit.passed, from_cache: true, escalated: false,
@@ -170,7 +171,9 @@ impl ProbeRunner {
                 }
             }
         };
-        if !escalated && (passed || matches!(req.check, CheckKind::Subjective { .. })) {
+        // Never cache `passed == false` for `RustCheck`: Rust checks can inspect workspace files on disk
+        // whose contents change across fixes even when an Adapter returns identical stdout JSON.
+        if !escalated && (!is_rust_check || passed) {
             self.cache.put(&CacheEntry { key_hash: key_hash.clone(), passed, summary: summary.clone(), judge_confidence: confidence, cached_at_unix: now_unix_secs() })?;
         }
         Ok(RequestOutcome { request_id: req.id.clone(), passed, from_cache: false, escalated, confidence, summary, raw_stdout: stdout_line, cache_key: Some(key_hash), media_paths })

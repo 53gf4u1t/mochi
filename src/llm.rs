@@ -1,14 +1,14 @@
 use crate::auth::{AuthMaterial, ProviderCredential};
 use crate::config::{
-    DEFAULT_OPENCODE_DECISIONS_URL, DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENROUTER_DECISIONS_URL,
-    DEFAULT_OPENROUTER_MODELS_URL, DEFAULT_OPENROUTER_URL, validate_model_id,
+    validate_model_id, DEFAULT_OPENCODE_DECISIONS_URL, DEFAULT_OPENCODE_MODELS_URL,
+    DEFAULT_OPENROUTER_DECISIONS_URL, DEFAULT_OPENROUTER_MODELS_URL, DEFAULT_OPENROUTER_URL,
 };
-use crate::http_retry::{RETRY_BACKOFFS_SECS, send_with_retries};
+use crate::http_retry::{send_with_retries, RETRY_BACKOFFS_SECS};
 pub use crate::openai_types::{
     MessageRole, ModelCaps, ModelResponse, ResourceMeter, ResponseItem, ResponseRequest,
     TextDeltaCallback, ToolChoice, ToolDefinition,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -1063,7 +1063,8 @@ impl ProviderClient {
             .header("Authorization", format!("Bearer {}", auth.bearer))
             .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi")
             .header("X-Title", "Mochi")
-            .header("Content-Type", "application/json");
+            .header("Content-Type", "application/json")
+            .header("x-opencode-client", "cli");
         if let Some(org) = &auth.oauth_org_id {
             r = r.header("x-opencode-org-id", org);
         }
@@ -1107,12 +1108,7 @@ impl ProviderClient {
         }
         match caps {
             Some(c) => c.supports_cache_write || c.supports_cache_read || model.ends_with(":free"),
-            None => {
-                self.is_opencode_oauth()
-                    || model.starts_with("anthropic/")
-                    || model.starts_with("qwen/")
-                    || model.ends_with(":free")
-            }
+            None => true,
         }
     }
 }
@@ -1137,7 +1133,7 @@ impl LlmClient for ProviderClient {
         let url = self.inference_endpoint();
         let chat_prepared = use_chat.then(|| prepare_chat_payload(&req, &self.workspace_dir));
 
-        for _ in 0..6 {
+        for _ in 0..8 {
             let auth = self.credential.material().await?;
             let resp = send_with_retries(
                 || {
@@ -1243,8 +1239,9 @@ impl LlmClient for ProviderClient {
             let (model_res, emitted_deltas) = match parsed_outcome {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(_)) | Err(_) if body_retries < 5 => {
+                    const BODY_BACKOFFS: [u64; 5] = [2, 4, 8, 12, 16];
+                    let delay = BODY_BACKOFFS[body_retries.min(BODY_BACKOFFS.len() - 1)];
                     body_retries += 1;
-                    let delay = match body_retries { 1 => 2, 2 => 4, 3 => 8, 4 => 12, _ => 16 };
                     tokio::time::sleep(Duration::from_secs(delay)).await;
                     continue;
                 }
@@ -1261,10 +1258,9 @@ impl LlmClient for ProviderClient {
 
             let model_resp = match model_res {
                 Ok(r) => r,
-                Err(_) if body_retries < 5 => {
+                Err(_) if body_retries < 3 => {
                     body_retries += 1;
-                    let delay = match body_retries { 1 => 2, 2 => 4, 3 => 8, 4 => 12, _ => 16 };
-                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    tokio::time::sleep(Duration::from_secs(body_retries as u64 * 2)).await;
                     continue;
                 }
                 Err(err_val) => {

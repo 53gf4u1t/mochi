@@ -19,6 +19,7 @@ pub struct CagedRunOutput {
     pub stdout_bytes: Vec<u8>,
     pub stderr_bytes: Vec<u8>,
     pub denied_paths: Vec<PathBuf>,
+    pub denied_network: bool,
     pub violation_notes: Vec<String>,
 }
 
@@ -83,7 +84,16 @@ fn abs_path(p: &Path) -> Result<procage::policy::AbsPath> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn build_procage_policy(policy: &SandboxPolicy, extra_once: &[PathBuf]) -> Result<procage::policy::Policy> {
-    use procage::policy::{Access, EnvPolicy, FsRule, FsTarget, presets};
+    build_procage_policy_with_net(policy, extra_once, false)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn build_procage_policy_with_net(
+    policy: &SandboxPolicy,
+    extra_once: &[PathBuf],
+    allow_network_once: bool,
+) -> Result<procage::policy::Policy> {
+    use procage::policy::{Access, EnvPolicy, FsRule, FsTarget, Network, presets};
     for d in [&policy.project_root, &policy.project_data_dir, &policy.project_scratchpad, &policy.conv_scratchpad, &policy.conv_assets] {
         let _ = fs::create_dir_all(d);
     }
@@ -92,6 +102,9 @@ pub fn build_procage_policy(policy: &SandboxPolicy, extra_once: &[PathBuf]) -> R
     } else {
         presets::build::v3(&abs_path(&policy.project_root)?)
     };
+    if !policy.workspace_readonly && (policy.is_network_allowed() || allow_network_once) {
+        p.net = Network::Ip;
+    }
     let mut rw_roots = if policy.scratchpad_only_writes {
         vec![policy.project_scratchpad.clone(), policy.conv_scratchpad.clone(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp")]
     } else {
@@ -154,6 +167,17 @@ pub fn build_procage_policy(policy: &SandboxPolicy, extra_once: &[PathBuf]) -> R
 }
 
 pub async fn run_caged_command(workspace: &Path, command: &str, timeout_ms: u64, policy: &SandboxPolicy, extra_once: &[PathBuf]) -> Result<CagedRunOutput> {
+    run_caged_command_with_net(workspace, command, timeout_ms, policy, extra_once, false).await
+}
+
+pub async fn run_caged_command_with_net(
+    workspace: &Path,
+    command: &str,
+    timeout_ms: u64,
+    policy: &SandboxPolicy,
+    extra_once: &[PathBuf],
+    allow_network_once: bool,
+) -> Result<CagedRunOutput> {
     if !policy.enabled {
         return run_uncaged(workspace, command, timeout_ms, policy).await;
     }
@@ -171,7 +195,7 @@ pub async fn run_caged_command(workspace: &Path, command: &str, timeout_ms: u64,
             .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
             .env("MOCHI_PROJECT_DIR", &policy.project_root).env("MOCHI_PROJECT_SCRATCHPAD", &policy.project_scratchpad)
             .env("MOCHI_CONV_DIR", &policy.conv_dir).env("MOCHI_CONV_SCRATCHPAD", &policy.conv_scratchpad).env("MOCHI_CONV_ASSETS", &policy.conv_assets);
-        let procage_pol = build_procage_policy(policy, extra_once)?;
+        let procage_pol = build_procage_policy_with_net(policy, extra_once, allow_network_once)?;
         let mut opts = CageOptions::default();
         opts.violations = true;
         opts.lower = opts.lower.accept_spawn_snapshot();
@@ -198,9 +222,12 @@ pub async fn run_caged_command(workspace: &Path, command: &str, timeout_ms: u64,
             Ok((io_res, wait_res)) => {
                 let (stdout_bytes, stderr_bytes) = io_res?;
                 let status = wait_res?;
-                let (mut denied_paths, mut violation_notes) = (Vec::new(), Vec::new());
+                let (mut denied_paths, mut denied_network, mut violation_notes) = (Vec::new(), false, Vec::new());
                 for v in child.violations().iter() {
-                    if let Some(t) = &v.target {
+                    let op_lower = v.operation.to_ascii_lowercase();
+                    if op_lower.contains("network") || op_lower.contains("connect") {
+                        denied_network = true;
+                    } else if let Some(t) = &v.target {
                         let tp = canonicalize_best_effort(Path::new(t));
                         if !policy.is_path_allowed(&tp, extra_once) && !is_benign_os_metadata(t) && !denied_paths.contains(&tp) {
                             denied_paths.push(tp);
@@ -209,11 +236,11 @@ pub async fn run_caged_command(workspace: &Path, command: &str, timeout_ms: u64,
                     if let Some(sug) = procage::suggest(&procage_pol, v) { violation_notes.push(format!("{}: {sug}", v.operation)); }
                 }
                 let _ = child.kill_all().await;
-                Ok(CagedRunOutput { exit_code: status.code(), timed_out: false, stdout_bytes, stderr_bytes, denied_paths, violation_notes })
+                Ok(CagedRunOutput { exit_code: status.code(), timed_out: false, stdout_bytes, stderr_bytes, denied_paths, denied_network, violation_notes })
             }
             Err(_) => {
                 let _ = child.kill_all().await;
-                Ok(CagedRunOutput { exit_code: None, timed_out: true, stdout_bytes: Vec::new(), stderr_bytes: format!("command timed out after {timeout_ms}ms and was killed").into_bytes(), denied_paths: Vec::new(), violation_notes: Vec::new() })
+                Ok(CagedRunOutput { exit_code: None, timed_out: true, stdout_bytes: Vec::new(), stderr_bytes: format!("command timed out after {timeout_ms}ms and was killed").into_bytes(), denied_paths: Vec::new(), denied_network: false, violation_notes: Vec::new() })
             }
         }
     }
@@ -257,11 +284,11 @@ async fn run_uncaged(workspace: &Path, command: &str, timeout_ms: u64, policy: &
         Ok((io_res, wait_res)) => {
             let (stdout_bytes, stderr_bytes) = io_res?;
             let status = wait_res?;
-            Ok(CagedRunOutput { exit_code: status.code(), timed_out: false, stdout_bytes, stderr_bytes, denied_paths: Vec::new(), violation_notes: Vec::new() })
+            Ok(CagedRunOutput { exit_code: status.code(), timed_out: false, stdout_bytes, stderr_bytes, denied_paths: Vec::new(), denied_network: false, violation_notes: Vec::new() })
         }
         Err(_) => {
             let _ = Box::into_pin(child.kill()).await;
-            Ok(CagedRunOutput { exit_code: None, timed_out: true, stdout_bytes: Vec::new(), stderr_bytes: format!("command timed out after {timeout_ms}ms and was killed").into_bytes(), denied_paths: Vec::new(), violation_notes: Vec::new() })
+            Ok(CagedRunOutput { exit_code: None, timed_out: true, stdout_bytes: Vec::new(), stderr_bytes: format!("command timed out after {timeout_ms}ms and was killed").into_bytes(), denied_paths: Vec::new(), denied_network: false, violation_notes: Vec::new() })
         }
     }
 }

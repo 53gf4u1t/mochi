@@ -93,9 +93,7 @@ impl WebResearchManager {
         let history = Arc::new(Mutex::new(vec![ResponseItem::user(prompt)]));
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let handle = self.launch_worker(id.clone(), Arc::clone(&history), Arc::clone(&running));
-        let mut sent_keys = HashSet::new();
-        if !plan_key.is_empty() { sent_keys.insert(plan_key.clone()); }
-        self.slots.insert(id.clone(), WorkerSlot { handle: Some(handle), history, running, plan_key, sent_keys });
+        self.slots.insert(id.clone(), WorkerSlot { handle: Some(handle), history, running, plan_key, sent_keys: HashSet::new() });
         self.touch_lru(&id);
         Ok(id)
     }
@@ -106,9 +104,9 @@ impl WebResearchManager {
             return Err(anyhow!("research '{research_id}' is still running; wait for its report or kill it first"));
         }
         let msg_key = normalize_plan_key(message);
-        if msg_key.is_empty() || !slot.sent_keys.insert(msg_key) {
+        if !msg_key.is_empty() && !slot.sent_keys.insert(msg_key) {
             return Err(anyhow!(
-                "duplicate or empty follow-up to '{research_id}' rejected — you already asked this (check the `[WebResearch {research_id} done]` report in your transcript). NEVER call `web_research_send` to poll or repeat an existing query."
+                "duplicate follow-up already sent to '{research_id}' — use the report already delivered or ask a genuinely different follow-up question"
             ));
         }
         let ctx = WorkerCtx {
@@ -331,7 +329,7 @@ pub fn parent_web_research_tools() -> Vec<ToolDefinition> {
             "type": "object", "properties": { "plan": { "type": "string", "description": "Exact search/fetch plan (single query or branching steps). Explicitly state if live freshness (`fresh=true`: breaking news, live pricing, brand-new issues) or a specific source type (repos/packages, papers, companies, news) is required." }, "report_format": { "type": "string", "description": "Exact facts needed, purpose, and desired report format." } },
             "required": ["plan", "report_format"], "additionalProperties": false
         })),
-        ToolDefinition::function("web_research_send", "Send a genuinely NEW follow-up question to a COMPLETED research thread ONLY if its report missed a specific fact. NEVER call this to poll, nudge, or repeat a query—reports arrive automatically.", json!({
+        ToolDefinition::function("web_research_send", "Send a NEW follow-up query to an existing web research thread (only when a specific question was NOT already answered; never resend the same request).", json!({
             "type": "object", "properties": { "research_id": { "type": "string" }, "message": { "type": "string" } }, "required": ["research_id", "message"], "additionalProperties": false
         })),
         ToolDefinition::function("web_research_kill", "Cancel a running web research worker and immediately free its memory.", json!({

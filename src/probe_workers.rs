@@ -27,7 +27,6 @@ use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
 const MAX_SPECIFIER_V1_STEPS: usize = 32;
 const MAX_SPECIFIER_PATCH_STEPS: usize = 16;
-const SPECIFIER_COMPILE_GRACE_STEPS: usize = 4;
 const MAX_EXPLOITER_STEPS: usize = 16;
 
 enum ExploiterTurnResult {
@@ -72,18 +71,10 @@ fn format_probe_assignment(
             )
         })
         .unwrap_or_default();
-    let leads = if item.suggested_context.trim().is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\nSuggested starting points (non-exhaustive leads Phase 1 happened to notice — explore freely for any other files, data, or context you need):\n{}",
-            item.suggested_context.trim()
-        )
-    };
     if is_update {
         format!(
             "[REQUIREMENT UPDATE FROM PHASE 1] Update Probe `{}` at `{}` (keep `@id: {}`, default `@stake: {}`).\n\
-             Workspace (read-only, cwd): {}\nUpdated Scope & Requirements (WHAT changed / is now required):\n{}{leads}{existing}\n\
+             Workspace (read-only, cwd): {}\nUpdated Scope & Requirements (WHAT changed / is now required):\n{}{existing}\n\
              Investigate the exact WHY as needed, update `{}`, and call `publish_probe(summary)`.",
             item.probe_name,
             probe_path.display(),
@@ -96,7 +87,7 @@ fn format_probe_assignment(
     } else {
         format!(
             "Author v1 of Probe `{}` at `{}` (`@id: {}`, default `@stake: {}`).\n\
-             Workspace (read-only, cwd): {}\nAssigned Scope & Requirements (WHAT is needed / broken):\n{}{leads}{existing}\n\
+             Workspace (read-only, cwd): {}\nAssigned Scope & Requirements (WHAT is needed / broken):\n{}{existing}\n\
              Investigate deeply to prove the exact WHY, write `{}`, and call `publish_probe(summary)`.",
             item.probe_name,
             probe_path.display(),
@@ -700,10 +691,7 @@ async fn run_specifier_turn(
     meter.context_tokens = transcript.estimated_tokens();
     transcript.push(ResponseItem::user(format!("{prompt}\n{}", meter.format())))?;
 
-    let mut effective_max = max_steps;
-    let mut step = 0usize;
-    while step < effective_max {
-        step += 1;
+    for step in 1..=max_steps {
         for n in web.drain_completed() {
             transcript.push(ResponseItem::user(format!(
                 "[WebResearch {} {}]:\n{}",
@@ -730,8 +718,9 @@ async fn run_specifier_turn(
         if !calls.is_empty() || resp.incomplete_reason.as_deref() != Some("max_output_tokens") {
             transcript.extend(out_items)?;
         }
-        // Always execute `bash` / setup tools before `publish_probe` when batched in the same turn.
-        calls.sort_by_key(|(_, name, _)| usize::from(name == "publish_probe"));
+        // Always execute same-turn `bash` edits BEFORE `publish_probe` so a single turn that
+        // emits `[publish_probe, bash]` (model tool-order drift) still writes the file first.
+        calls.sort_by_key(|(_, name, _)| if name == "publish_probe" { 1u8 } else { 0u8 });
         let budget = format_worker_meter(&meter, "publish_probe");
         if calls.is_empty() {
             if web.active_count() > 0
@@ -773,12 +762,9 @@ async fn run_specifier_turn(
                     idx += 1;
                 }
                 if !cmds.is_empty() {
-                    let bash_res = {
-                        let _lease = write_guard.begin_specifier_write();
-                        let res = drv.exec_bash_parallel(&cmds).await;
-                        write_guard.record_probe_hash(probe_path);
-                        res
-                    };
+                    let _write_permit = write_guard.begin_write();
+                    let bash_res = drv.exec_bash_parallel(&cmds).await;
+                    write_guard.record_hash(probe_path);
                     match bash_res {
                         Ok(results) => {
                             for (cid, (_, out)) in ids.into_iter().zip(results) {
@@ -844,7 +830,7 @@ async fn run_specifier_turn(
                     .await
                     {
                         Ok(new_spec) if errs.is_empty() => {
-                            write_guard.record_probe_hash(probe_path);
+                            write_guard.record_hash(probe_path);
                             let probes_dir = config.probes_dir();
                             let _ = LivingLedger::update_locked(&config.ledger_path(), |prev| {
                                 let (reconciled, _) = LivingLedger::reconcile_from_probes_dir(&probes_dir, &prev)?;
@@ -888,7 +874,7 @@ async fn run_specifier_turn(
                 n.report
             )))?;
         }
-        let rem = effective_max.saturating_sub(step);
+        let rem = max_steps.saturating_sub(step);
         let probe_unwritten = fs::metadata(probe_path).map(|m| m.len() == 0).unwrap_or(true);
         if (rem == 5 || rem == 2) && probe_unwritten {
             transcript.push(ResponseItem::user(format!(
@@ -897,23 +883,10 @@ async fn run_specifier_turn(
                 probe_path.display()
             )))?;
         }
-        if step == effective_max
-            && effective_max < max_steps + SPECIFIER_COMPILE_GRACE_STEPS
-            && !probe_unwritten
-        {
-            effective_max += 1;
-            meter.max_turns = effective_max;
-            transcript.push(ResponseItem::user(format!(
-                "COMPILE GRACE TURN ({}/{}): `{}` is already on disk — fix any compile error and call `publish_probe(summary)` NOW.",
-                effective_max - max_steps,
-                SPECIFIER_COMPILE_GRACE_STEPS,
-                probe_path.display()
-            )))?;
-        }
     }
     let stem = probe_path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
     let detail = last_error.unwrap_or_else(|| "never called publish_probe".into());
     Err(anyhow!(
-        "Specifier for '{stem}' exhausted {effective_max} turns without publishing v1 (last error: {detail})"
+        "Specifier for '{stem}' exhausted {max_steps} turns without publishing v1 (last error: {detail})"
     ))
 }

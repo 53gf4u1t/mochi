@@ -298,9 +298,11 @@ impl PermissionCard {
         if !show { self.root.visible(false); return; }
         self.root.visible(true).padding_x(if tw < 96 { 2 } else { 3 });
         let paths = p.paths.iter().map(|x| x.display().to_string()).collect::<Vec<_>>().join(", ");
+        let scope_label = if paths.is_empty() { "Scope    " } else { "Outside  " };
+        let scope_val = if paths.is_empty() { "Outbound network (IP)".to_string() } else { paths };
         self.meta.set_text(vec![
             "Command  ".fg(t.overlay0), format!("{}\n", p.command).fg(t.text).bold(),
-            "Outside  ".fg(t.overlay0), format!("{paths}\n").fg(t.peach),
+            scope_label.fg(t.overlay0), format!("{scope_val}\n").fg(t.peach),
             "Reason   ".fg(t.overlay0), p.reason.clone().fg(t.subtext0),
         ]);
         let cur = s.perm_cursor.min(3);

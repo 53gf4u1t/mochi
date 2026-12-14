@@ -7,8 +7,10 @@ use crate::shell::{BashToolResult, run_bash_parallel_sandboxed, run_bash_sandbox
 use crate::transcript::{SelfPruneStats, Transcript};
 use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Shared Freehand agent driver for Specifier and Executor:
 /// handles dynamic model context & KV-cache pricing, suffix-optimal garbage collection of
@@ -97,39 +99,44 @@ impl<'a> FreehandDriver<'a> {
             ).await?
         };
         if let Some(hashes) = &self.baseline_hashes {
-            for attempt in 0..6 {
-                match verify_hashes_with_guard(hashes, self.probe_write_guard.as_deref()) {
-                    Ok(()) => break,
-                    Err(_)
-                        if attempt < 5
-                            && self
-                                .probe_write_guard
-                                .as_ref()
-                                .is_some_and(|g| g.active_writes() > 0) =>
-                    {
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            self.verify_hashes_with_guard(hashes).await?;
         }
         Ok(results.into_iter().map(|r| { let s = r.format_compact(); (r, s) }).collect())
     }
-}
 
-fn verify_hashes_with_guard(
-    expected: &HashMap<PathBuf, String>,
-    guard: Option<&ProbeWriteGuard>,
-) -> Result<()> {
-    for (path, orig_hash) in expected {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("read-only probe missing after command: {}", path.display()))?;
-        let cur = blake3::hash(&bytes).to_hex().to_string();
-        if cur != *orig_hash && !guard.is_some_and(|g| g.is_authorized_hash(path, &cur)) {
+    async fn verify_hashes_with_guard(&self, expected: &HashMap<PathBuf, String>) -> Result<()> {
+        for (path, orig_hash) in expected {
+            let mut actual = blake3::hash(
+                &fs::read(path).with_context(|| format!("read-only probe missing after command: {}", path.display()))?,
+            )
+            .to_hex()
+            .to_string();
+            if actual == *orig_hash {
+                continue;
+            }
+            if let Some(g) = &self.probe_write_guard {
+                if g.is_permitted(path, &actual) {
+                    continue;
+                }
+                for _ in 0..15 {
+                    if g.active_writes() == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let bytes = fs::read(path).with_context(|| format!("read-only probe missing after command: {}", path.display()))?;
+                    actual = blake3::hash(&bytes).to_hex().to_string();
+                    if actual == *orig_hash || g.is_permitted(path, &actual) {
+                        break;
+                    }
+                }
+                if actual == *orig_hash || g.is_permitted(path, &actual) {
+                    continue;
+                }
+            }
             return Err(anyhow!("Executor tampered with read-only probe file {}", path.display()));
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn sanitize_tool_args(raw: &str) -> String {

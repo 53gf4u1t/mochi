@@ -4,11 +4,13 @@ use async_trait::async_trait;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}};
 
-pub use crate::sandbox_procage::{CagedRunOutput, detect_sandbox_backend, run_caged_command};
+pub use crate::sandbox_procage::{
+    CagedRunOutput, detect_sandbox_backend, run_caged_command, run_caged_command_with_net,
+};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use crate::sandbox_procage::build_procage_policy;
+pub use crate::sandbox_procage::{build_procage_policy, build_procage_policy_with_net};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxBackend { Procage, PolicyOnly }
@@ -84,6 +86,7 @@ pub struct SandboxPolicy {
     pub workspace_readonly: bool,
     pub scratchpad_only_writes: bool,
     pub(crate) extra_allowed: Arc<RwLock<Vec<PathBuf>>>,
+    pub(crate) allow_network: Arc<AtomicBool>,
 }
 
 impl SandboxPolicy {
@@ -102,6 +105,7 @@ impl SandboxPolicy {
             workspace_readonly: false,
             scratchpad_only_writes: false,
             extra_allowed: Arc::new(RwLock::new(extra)),
+            allow_network: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -134,6 +138,14 @@ impl SandboxPolicy {
     pub fn add_allowed_path(&self, path: PathBuf) {
         let canon = canonicalize_best_effort(&path);
         if let Ok(mut guard) = self.extra_allowed.write() && !guard.contains(&canon) { guard.push(canon); }
+    }
+
+    pub fn set_allow_network(&self, allowed: bool) {
+        self.allow_network.store(allowed, Ordering::Release);
+    }
+
+    pub fn is_network_allowed(&self) -> bool {
+        self.allow_network.load(Ordering::Acquire)
     }
 
     pub fn allowed_roots(&self, extra_once: &[PathBuf]) -> Vec<PathBuf> {

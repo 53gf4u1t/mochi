@@ -147,6 +147,8 @@ class MochiHarborAdapter(BaseInstalledAgent):
         metrics_remote = "/logs/agent/mochi_metrics.json"
 
         saved_keys = _load_mochi_config_keys()
+        # Keep Mochi config & data outside `/tmp` so benchmark cleanup/scratch scripts cannot touch
+        # Mochi's state, probes, or transcripts.
         env: dict[str, str] = {
             "MOCHI_CONFIG_DIR": "/var/lib/mochi-bench/cfg",
             "MOCHI_DATA_DIR": "/var/lib/mochi-bench/data",
@@ -157,24 +159,15 @@ class MochiHarborAdapter(BaseInstalledAgent):
             if val:
                 env[key] = val
 
-        web_flag = "" if os.environ.get("MOCHI_BENCH_ALLOW_WEB") == "1" else "--no-web "
+        # Only pass `--no-web` when explicitly opted in for an official offline benchmark.
+        no_web_flag = "--no-web " if os.environ.get("MOCHI_BENCH_NO_WEB", "").strip().lower() in ("1", "true", "yes") else ""
+
         cmd = (
             "set -euo pipefail; "
             "export PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\"; "
             "rm -rf /var/lib/mochi-bench /tmp/mochi-bench-tmp; "
             "mkdir -p /logs/agent /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /tmp/mochi-bench-tmp; "
-            "archive_artifacts() { "
-            "  mkdir -p /logs/agent/mochi_artifacts/probes; "
-            "  for cdir in /var/lib/mochi-bench/data/projects/*/conversations/*; do "
-            "    [ -d \"$cdir\" ] || continue; "
-            "    cp \"$cdir\"/probes/*.rs /logs/agent/mochi_artifacts/probes/ 2>/dev/null || true; "
-            "    for sub in adapters subconversations ledger.json; do "
-            "      [ -e \"$cdir/$sub\" ] && cp -r \"$cdir/$sub\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
-            "    done; "
-            "  done; "
-            "}; "
-            "trap archive_artifacts EXIT; "
-            f"mochi --workspace . --new run --auto-spec --no-sandbox {web_flag}"
+            f"mochi --workspace . --new run --auto-spec --no-sandbox {no_web_flag}"
             f"--model {shlex.quote(clean_model)} "
             f"--max-turns {shlex.quote(max_turns)} "
             f"--metrics-out {shlex.quote(metrics_remote)} "
@@ -184,7 +177,25 @@ class MochiHarborAdapter(BaseInstalledAgent):
         try:
             await self.exec_as_agent(environment, command=cmd, env=env)
         finally:
+            await self.archive_artifacts(environment)
             self.populate_context_post_run(context)
+
+    async def archive_artifacts(self, environment: BaseEnvironment) -> None:
+        """Snapshot Mochi probes, adapters, ledger & subconversations into `/logs/agent/mochi_artifacts/`."""
+        archive_cmd = (
+            "mkdir -p /logs/agent/mochi_artifacts; "
+            "CONV_DIR=$(find /var/lib/mochi-bench/data -maxdepth 4 -name 'ledger.json' -printf '%h\\n' 2>/dev/null | head -n 1 || true); "
+            "if [ -n \"$CONV_DIR\" ] && [ -d \"$CONV_DIR\" ]; then "
+            "  cp -a \"$CONV_DIR/ledger.json\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
+            "  cp -a \"$CONV_DIR/probes\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
+            "  cp -a \"$CONV_DIR/adapters\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
+            "  cp -a \"$CONV_DIR/subconversations\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
+            "fi"
+        )
+        try:
+            await self.exec_as_agent(environment, command=archive_cmd)
+        except Exception:
+            pass
 
     def populate_context_post_run(self, context: AgentContext) -> None:
         metrics_path = Path(self.logs_dir) / "mochi_metrics.json"

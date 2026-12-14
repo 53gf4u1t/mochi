@@ -99,7 +99,6 @@ pub fn specifier_companion_tools() -> Vec<ToolDefinition> {
     static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
     CACHE.get_or_init(|| {
         let mut t = vec![
-            bash_tool(),
             mark_prunable_tool(),
             ToolDefinition::function(
                 "commit_probe_plan",
@@ -116,10 +115,9 @@ pub fn specifier_companion_tools() -> Vec<ToolDefinition> {
                                     "probe_name": { "type": "string", "description": "Filename stem [a-z0-9_-] for `probes/<probe_name>.rs`. Reuse an existing name to route an update to that Probe's live Specifier; use a new name to spawn a new Specifier." },
                                     "probe_id": { "type": "string", "description": "Stable `@id` slug (keep unchanged when editing an existing Probe)." },
                                     "stake": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Default importance stake (1-10)." },
-                                    "scope_and_requirements": { "type": "string", "description": "Complete statement of WHAT must be delivered or fixed for this slice (requirements, constraints, boundaries). Do not pre-solve." },
-                                    "suggested_context": { "type": "string", "description": "Optional non-exhaustive leads Phase 1 happened to notice (relevant files, sheets, tables, commands, or clues); empty string if none. Phase 2 explores freely on its own." }
+                                    "scope_and_requirements": { "type": "string", "description": "Complete statement of WHAT must be delivered or fixed for this slice, including all verbatim user requirements, schemas, paths, constraints/prohibitions, and potential failure modes to enforce." }
                                 },
-                                "required": ["probe_name", "probe_id", "stake", "scope_and_requirements", "suggested_context"],
+                                "required": ["probe_name", "probe_id", "stake", "scope_and_requirements"],
                                 "additionalProperties": false
                             }
                         },
@@ -136,6 +134,7 @@ pub fn specifier_companion_tools() -> Vec<ToolDefinition> {
             ),
         ];
         t.extend(crate::fast_path::direct_executor_tools());
+        t.extend(parent_web_research_tools());
         t
     }).clone()
 }
@@ -188,7 +187,7 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
         mark_prunable_tool(),
         ToolDefinition::function(
             "adjudicate_appeal",
-            "Submit final adjudication for an Executor Appeal. If `probe_fixed`, first edit the `.rs` Probe file directly on disk via `bash` (Mochi compiles & validates it automatically—never run `cargo`/`rustc` manually).",
+            "Submit final adjudication for an Executor Appeal. If `probe_fixed`, first edit & compile-check the `.rs` Probe file on disk via `bash`.",
             json!({
                 "type": "object",
                 "properties": {

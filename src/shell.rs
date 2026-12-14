@@ -1,5 +1,6 @@
 use crate::sandbox::{
-    PermissionApprover, PermissionDecision, PermissionRequest, SandboxPolicy, run_caged_command,
+    PermissionApprover, PermissionDecision, PermissionRequest, SandboxPolicy,
+    run_caged_command_with_net,
 };
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -46,23 +47,62 @@ pub fn truncate_head_tail(input: &str, head_bytes: usize, tail_bytes: usize) -> 
     format!("{}\n... [truncated {dropped} bytes] ...\n{}", &input[..head_end], &input[tail_start..])
 }
 
-async fn resolve_outside_access(
-    policy: &SandboxPolicy, approver: Option<&dyn PermissionApprover>, command: &str,
-    outside: Vec<PathBuf>, reason: &str, extra_once: &mut Vec<PathBuf>,
+async fn resolve_sandbox_escalation(
+    policy: &SandboxPolicy,
+    approver: Option<&dyn PermissionApprover>,
+    command: &str,
+    outside: Vec<PathBuf>,
+    denied_network: bool,
+    extra_once: &mut Vec<PathBuf>,
+    allow_network_once: &mut bool,
 ) -> std::result::Result<(), String> {
-    if outside.is_empty() { return Ok(()); }
+    let want_net = denied_network && !policy.workspace_readonly && !policy.is_network_allowed();
+    if outside.is_empty() && !want_net {
+        return Ok(());
+    }
+    let reason = match (!outside.is_empty(), want_net) {
+        (true, true) => "OS kernel sandbox denied outside path(s) and outbound network (e.g. package install)",
+        (true, false) => "OS kernel sandbox denied outside path",
+        (false, true) => "OS kernel sandbox denied outbound network (e.g. package install / download)",
+        (false, false) => unreachable!(),
+    };
     let dec = match approver {
         Some(a) => a.approve(&PermissionRequest { command: command.into(), outside_paths: outside.clone(), reason: reason.into() }).await,
         None => PermissionDecision::Deny,
     };
     match dec {
         PermissionDecision::Deny => {
-            let paths = outside.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
-            Err(format!("SANDBOX DENIED: outside path(s) [{paths}] require user allowance (sandbox allows project={}, data={}, /tmp).", policy.project_root.display(), policy.project_data_dir.display()))
+            let mut parts = Vec::new();
+            if !outside.is_empty() {
+                let paths = outside.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+                parts.push(format!("outside path(s) [{paths}]"));
+            }
+            if want_net {
+                parts.push("outbound network access".into());
+            }
+            Err(format!(
+                "SANDBOX DENIED: {} require user allowance (sandbox allows project={}, data={}, /tmp).",
+                parts.join(" and "),
+                policy.project_root.display(),
+                policy.project_data_dir.display()
+            ))
         }
-        PermissionDecision::AllowOnce => { extra_once.extend(outside); Ok(()) }
+        PermissionDecision::AllowOnce => {
+            extra_once.extend(outside);
+            if want_net {
+                *allow_network_once = true;
+            }
+            Ok(())
+        }
         PermissionDecision::AllowForConversation | PermissionDecision::AllowForProject => {
-            for p in outside { policy.add_allowed_path(p.clone()); extra_once.push(p); }
+            for p in outside {
+                policy.add_allowed_path(p.clone());
+                extra_once.push(p);
+            }
+            if want_net {
+                policy.set_allow_network(true);
+                *allow_network_once = true;
+            }
             Ok(())
         }
     }
@@ -75,12 +115,26 @@ pub async fn run_bash_sandboxed_ms(
     let clamped_ms = timeout_ms.clamp(50, max_timeout_sec.max(1).saturating_mul(1000));
     let started = Instant::now();
     let mut extra_once = Vec::new();
-    let mut out = run_caged_command(workspace.as_ref(), command, clamped_ms, policy, &extra_once).await?;
+    let mut allow_network_once = false;
+    let mut out = run_caged_command_with_net(
+        workspace.as_ref(), command, clamped_ms, policy, &extra_once, allow_network_once,
+    ).await?;
     let mut denied_banner: Option<String> = None;
-    if policy.enabled && !out.timed_out && out.exit_code != Some(0) && !out.denied_paths.is_empty() {
-        match resolve_outside_access(policy, approver, command, out.denied_paths.clone(), "OS kernel sandbox denied outside path", &mut extra_once).await {
+    let can_escalate_net = out.denied_network && !policy.workspace_readonly && !policy.is_network_allowed();
+    if policy.enabled && !out.timed_out && out.exit_code != Some(0) && (!out.denied_paths.is_empty() || can_escalate_net) {
+        match resolve_sandbox_escalation(
+            policy,
+            approver,
+            command,
+            out.denied_paths.clone(),
+            can_escalate_net,
+            &mut extra_once,
+            &mut allow_network_once,
+        ).await {
             Ok(()) => {
-                out = run_caged_command(workspace.as_ref(), command, clamped_ms, policy, &extra_once).await?;
+                out = run_caged_command_with_net(
+                    workspace.as_ref(), command, clamped_ms, policy, &extra_once, allow_network_once,
+                ).await?;
             }
             Err(msg) => {
                 denied_banner = Some(msg);

@@ -251,70 +251,79 @@ fn main() {
 
 #[tokio::test]
 async fn rust_check_never_caches_stale_failure_when_disk_deliverable_changes() -> Result<()> {
-    use mochi::cache::SpecCache;
-    use mochi::probe_runner::ProbeRunner;
-    use mochi::rust_probe::load_rust_probe;
-
     let dir = tempdir()?;
-    let ws = dir.path().join("ws");
-    let adapters = dir.path().join("adapters");
-    let target_file = ws.join("report.txt");
-    fs::create_dir_all(&ws)?;
-    fs::create_dir_all(&adapters)?;
-    fs::write(&target_file, "WRONG_INITIAL_CONTENT\n")?;
+    let ws = dir.path();
+    let probes_dir = ws.join(".mochi/probes");
+    let adapters_dir = ws.join("adapters");
+    let bin_dir = ws.join(".spec_cache/probe_bins");
+    fs::create_dir_all(&probes_dir)?;
+    fs::create_dir_all(&adapters_dir)?;
+
+    let artifact_path = ws.join("deliverable.txt");
+    fs::write(&artifact_path, "WRONG\n")?;
 
     let probe_src = format!(
-        r##"//! @id: disk-check
-//! @summary: Verify report.txt on disk contains EXACT_OK
-//! @rationale: Disk-inspecting probes must never deadlock on stale FAIL cache hits
-//! @context: Adapter returns {{"path": "<file>"}}
+        r####"//! @id: disk-check
+//! @summary: Verify workspace deliverable file contents
+//! @rationale: Ensure RustCheck re-evaluates disk state after failures even when Adapter stdout is identical
+//! @context: SpecCache stale-failure regression test
 //! @stake: 8
-use std::io::Read;
+use std::io::{{self, Read}};
 fn main() {{
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--describe") {{
-        println!("{{}}", r#"{{"name":"disk_check","requests":[{{"id":"r1","spec_code":"Return {{\"path\": \"report.txt\"}}","action":"check","payload":{{}},"stake":8,"check":{{"kind":"rust_check"}}}}]}}"#);
+        println!("{{}}", r##"{{"name":"disk_probe","adapter_cmd":[],"resource_version":"v1","requests":[{{"id":"chk","spec_code":"deliverable.txt == READY","action":"run","payload":{{}},"intermediate_cleanup":null,"timeout_sec":5,"check":{{"kind":"rust_check"}}}}]}}"##);
         return;
     }}
     if args.get(1).map(String::as_str) == Some("--check") {{
-        let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap();
-        let txt = std::fs::read_to_string("{}").unwrap_or_default();
-        if txt.trim() == "EXACT_OK" {{ println!("ok"); }} else {{ eprintln!("wrong disk content: {{txt}}"); std::process::exit(1); }}
+        let mut _s = String::new();
+        let _ = io::stdin().read_to_string(&mut _s);
+        let content = std::fs::read_to_string("{}").unwrap_or_default();
+        if content.trim() == "READY" {{
+            println!("deliverable READY");
+        }} else {{
+            eprintln!("expected READY, got {{}}", content.trim());
+            std::process::exit(1);
+        }}
     }}
 }}
-"##,
-        target_file.display()
+"####,
+        artifact_path.display()
     );
-    let probe_path = dir.path().join("disk_check.rs");
-    fs::write(&probe_path, probe_src)?;
-    let spec = load_rust_probe(&probe_path, &ws, &dir.path().join("probe_bins"))?;
+    let probe_rs = probes_dir.join("disk_probe.rs");
+    fs::write(&probe_rs, probe_src)?;
+    let spec = load_rust_probe(&probe_rs, ws, &bin_dir)?;
 
-    // Adapter always returns the EXACT same JSON payload (only the file on disk changes!)
-    let adapter = adapters.join("disk_check.py");
+    // Adapter always returns identical JSON stdout regardless of deliverable.txt on disk!
     fs::write(
-        &adapter,
-        "import json, sys\nfor line in sys.stdin:\n r = json.loads(line)\n print(json.dumps({'id': r['id'], 'ok': True, 'output': {'path': 'report.txt'}}), flush=True)\n if r.get('op') == 'finalize': break\n",
+        adapters_dir.join("disk_probe.py"),
+        r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    print(json.dumps({"id": req["id"], "ok": True, "output": {"status": "checked"}}), flush=True)
+    if req.get("op") == "finalize":
+        break
+"#,
     )?;
 
-    let cache = SpecCache::open(dir.path().join("spec_cache"))?;
-    let runner = ProbeRunner::new(cache, &ws).with_adapters_dir(&adapters);
+    let runner = ProbeRunner::new(SpecCache::open(ws.join(".spec_cache"))?, ws);
 
-    // Run 1: disk file is wrong -> MUST FAIL and MUST NOT cache the failure!
-    let rep1 = runner.run(&spec, None).await?;
-    assert!(!rep1.all_passed());
-    assert_eq!(rep1.cache_hits, 0);
+    // Run 1: deliverable is WRONG -> must FAIL
+    let r1 = runner.run(&spec, None).await?;
+    assert!(!r1.all_passed());
+    assert_eq!(r1.cache_hits, 0);
 
-    // Fix the deliverable on disk (Adapter JSON output stays 100% identical!)
-    fs::write(&target_file, "EXACT_OK\n")?;
+    // Fix deliverable on disk while Adapter stdout stays byte-identical!
+    fs::write(&artifact_path, "READY\n")?;
 
-    // Run 2: MUST NOT hit a stale `[FAIL] [CACHED]` entry — MUST re-execute rust_check and PASS!
-    let rep2 = runner.run(&spec, None).await?;
-    assert!(rep2.all_passed(), "fixed disk deliverable must pass immediately instead of hitting stale FAIL cache: {rep2:?}");
-    assert_eq!(rep2.cache_hits, 0);
+    // Run 2: MUST NOT return stale cached failure; must re-run RustCheck and PASS!
+    let r2 = runner.run(&spec, None).await?;
+    assert!(r2.all_passed(), "stale failure must never be served from SpecCache: {}", r2.format_summary());
+    assert_eq!(r2.cache_hits, 0);
 
-    // Run 3: now that it PASSED, deterministic PASS caches cleanly!
-    let rep3 = runner.run(&spec, None).await?;
-    assert!(rep3.all_passed());
-    assert_eq!(rep3.cache_hits, 1);
+    // Run 3: PASS result IS cached cleanly.
+    let r3 = runner.run(&spec, None).await?;
+    assert!(r3.all_passed());
+    assert_eq!(r3.cache_hits, 1);
     Ok(())
 }

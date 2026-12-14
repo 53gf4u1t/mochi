@@ -332,7 +332,7 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     );
     assert!(orch_prompt.contains(&ws.display().to_string()));
     assert!(orch_prompt.contains("DO NOT MISS A SINGLE REQUIREMENT"));
-    assert!(orch_prompt.contains("NEVER write `.rs` Probe files yourself"));
+    assert!(orch_prompt.contains("NEVER produce deliverables or write `.rs` Probe files yourself"));
     assert!(orch_prompt.contains("hidden scratchpads"));
 
     let probe_prompt = specifier_system_prompt(
@@ -492,5 +492,39 @@ async fn per_probe_specifier_sandbox_locks_writes_to_single_assigned_probe_and_s
         assert_ne!(bad_w.exit_code, Some(0), "Specifier(a) must NOT be able to edit workspace");
         assert_eq!(fs::read_to_string(ws.join("app.py"))?, "x = 1\n");
     }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn executor_sandbox_network_policy_upgrades_to_ip_on_approval_while_readonly_stays_none() -> Result<()> {
+    use mochi::sandbox::{SandboxPolicy, build_procage_policy, build_procage_policy_with_net};
+    use procage::policy::Network;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws)?;
+    let cfg = MochiConfig::for_workspace(&ws);
+
+    // 1. Default Executor policy uses Loopback only (no outbound internet until user approves).
+    let exec_pol = SandboxPolicy::from_config(&cfg);
+    let default_p = build_procage_policy(&exec_pol, &[])?;
+    assert!(matches!(default_p.net, Network::Loopback(_)), "expected default Loopback, got {:?}", default_p.net);
+
+    // 2. AllowOnce upgrades ONLY that run to Network::Ip (keeping Unix sockets locked down).
+    let once_p = build_procage_policy_with_net(&exec_pol, &[], true)?;
+    assert!(matches!(once_p.net, Network::Ip), "expected AllowOnce -> Network::Ip, got {:?}", once_p.net);
+    assert!(!exec_pol.is_network_allowed());
+
+    // 3. AllowForConversation / AllowForProject toggles allow_network on policy -> Network::Ip.
+    exec_pol.set_allow_network(true);
+    let persisted_p = build_procage_policy(&exec_pol, &[])?;
+    assert!(matches!(persisted_p.net, Network::Ip), "expected persisted allow_network -> Network::Ip, got {:?}", persisted_p.net);
+
+    // 4. Read-only agent policy (Specifier/Exploiter/FactAgent) ALWAYS stays Network::None even if toggled!
+    let ro_pol = SandboxPolicy::from_config(&cfg).with_workspace_readonly(true);
+    ro_pol.set_allow_network(true);
+    let ro_p = build_procage_policy_with_net(&ro_pol, &[], true)?;
+    assert!(matches!(ro_p.net, Network::None), "read-only policy must always keep Network::None, got {:?}", ro_p.net);
     Ok(())
 }

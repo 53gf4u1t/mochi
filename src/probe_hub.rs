@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -24,8 +25,59 @@ pub struct ProbePlanItem {
     pub probe_id: String,
     pub stake: u8,
     pub scope_and_requirements: String,
-    #[serde(default)]
-    pub suggested_context: String,
+}
+
+/// Tracks authorized per-Probe Specifier writes so Executor's tamper-detection (`verify_probe_hashes`)
+/// never false-positives on concurrent background hardening patches, while still failing closed on
+/// any unauthorized edit or deletion.
+#[derive(Default)]
+pub struct ProbeWriteGuard {
+    active: AtomicUsize,
+    permitted_hashes: Mutex<HashMap<PathBuf, HashSet<String>>>,
+}
+
+pub struct ProbeWritePermit<'a> {
+    guard: &'a ProbeWriteGuard,
+}
+
+impl Drop for ProbeWritePermit<'_> {
+    fn drop(&mut self) {
+        self.guard.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ProbeWriteGuard {
+    pub fn begin_write(&self) -> ProbeWritePermit<'_> {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        ProbeWritePermit { guard: self }
+    }
+
+    pub fn active_writes(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn record_hash(&self, path: &Path) {
+        let Ok(bytes) = std::fs::read(path) else { return; };
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let mut map = self.permitted_hashes.lock();
+        map.entry(path.to_path_buf()).or_default().insert(hash.clone());
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            map.entry(canon).or_default().insert(hash);
+        }
+    }
+
+    pub fn is_permitted(&self, path: &Path, actual_hash: &str) -> bool {
+        let map = self.permitted_hashes.lock();
+        if map.get(path).is_some_and(|set| set.contains(actual_hash)) {
+            return true;
+        }
+        if let Ok(canon) = std::fs::canonicalize(path)
+            && map.get(&canon).is_some_and(|set| set.contains(actual_hash))
+        {
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -55,55 +107,6 @@ struct ProbeWorkerEntry {
     tx: watch::Sender<ProbeVersion>,
     update_tx: mpsc::UnboundedSender<ProbeUpdateRequest>,
     handle: JoinHandle<()>,
-}
-
-/// Thread-safe tracker recording `blake3` hashes written by authorized Per-Probe Specifiers so
-/// concurrent Executor tamper checks never false-positive on legitimate background v2+ hardening
-/// while still failing closed on any unauthorized edit or deletion.
-#[derive(Default)]
-pub struct ProbeWriteGuard {
-    authorized_hashes: Mutex<HashMap<PathBuf, HashSet<String>>>,
-    active_specifier_writes: AtomicUsize,
-}
-
-pub struct SpecifierWriteLease<'a>(&'a ProbeWriteGuard);
-
-impl Drop for SpecifierWriteLease<'_> {
-    fn drop(&mut self) {
-        self.0.active_specifier_writes.fetch_sub(1, Ordering::Release);
-    }
-}
-
-impl ProbeWriteGuard {
-    pub fn begin_specifier_write(&self) -> SpecifierWriteLease<'_> {
-        self.active_specifier_writes.fetch_add(1, Ordering::AcqRel);
-        SpecifierWriteLease(self)
-    }
-
-    pub fn active_writes(&self) -> usize {
-        self.active_specifier_writes.load(Ordering::Acquire)
-    }
-
-    pub fn record_probe_hash(&self, path: &Path) {
-        let Ok(bytes) = std::fs::read(path) else { return; };
-        let hash = blake3::hash(&bytes).to_hex().to_string();
-        let mut map = self.authorized_hashes.lock();
-        map.entry(path.to_path_buf()).or_default().insert(hash.clone());
-        if let Ok(canon) = std::fs::canonicalize(path) {
-            map.entry(canon).or_default().insert(hash);
-        }
-    }
-
-    pub fn is_authorized_hash(&self, path: &Path, hash: &str) -> bool {
-        let map = self.authorized_hashes.lock();
-        if map.get(path).is_some_and(|s| s.contains(hash)) {
-            return true;
-        }
-        std::fs::canonicalize(path)
-            .ok()
-            .and_then(|c| map.get(&c))
-            .is_some_and(|s| s.contains(hash))
-    }
 }
 
 /// Persistent, live-routable coordinator for N parallel per-Probe `Specifier -> Exploiter <-> Specifier`
@@ -312,7 +315,6 @@ impl ProbeHub {
                     tx.clone(),
                     Arc::clone(&hub.write_guard),
                 );
-                hub.write_guard.record_probe_hash(path);
                 tokio::spawn(async move {
                     run_probe_hardening_loop(cfg_c, llm_c, p_c, s_c, tx_c, update_rx, notify_c, wg_c)
                         .await;

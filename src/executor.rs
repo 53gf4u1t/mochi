@@ -89,11 +89,11 @@ impl<'a> ExecutorLoop<'a> {
         drv.resolve_dynamic_context(self.config, self.llm, &self.config.executor_model, self.custom_compaction, &mut meter).await;
         self.context_limit = drv.context_limit;
         let (ext, sid) = (AgentExtensions::load_for_config(self.config, AgentRole::Executor), self.config.session_id("executor", exec_tpath.file_stem().and_then(|s| s.to_str()).unwrap_or("default")));
-        let mut base_exec_tools = executor_tools();
+        let mut base_tools = executor_tools();
         if !self.config.web_research_enabled {
-            base_exec_tools.retain(|t| !is_web_research_tool(&t.name));
+            base_tools.retain(|t| !is_web_research_tool(&t.name));
         }
-        let (instructions, tools) = ext.augment(transcript.instructions().to_string(), base_exec_tools).await;
+        let (instructions, tools) = ext.augment(transcript.instructions().to_string(), base_tools).await;
         meter.context_tokens = transcript.estimated_tokens();
         let kickoff = if initial_prompt.trim().is_empty() { format!("Workspace: {}\nImplement deliverable + stdio Adapter(s) to pass all read-only Probes.{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format()) } else { format!("{initial_prompt}\nWorkspace: {}{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format()) };
         transcript.push(ResponseItem::user(kickoff))?;
@@ -138,11 +138,13 @@ impl<'a> ExecutorLoop<'a> {
             }
             transcript.extend(out_items)?;
             parse_errs = 0;
-            // Always run `bash`/setup calls before `run_probes`/`done`/`submit_appeal` if batched in the same turn.
+
+            // Always run same-turn `bash` edits BEFORE `run_probes` / `done` / `submit_appeal`
+            // so a single turn emitting `[run_probes, bash]` still writes files first.
             calls.sort_by_key(|(_, name, _)| match name.as_str() {
-                "run_probes" => 1usize,
-                "done" | "submit_appeal" => 2usize,
-                _ => 0usize,
+                "run_probes" | "submit_appeal" => 1u8,
+                "done" => 2u8,
+                _ => 0u8,
             });
 
             let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name));
