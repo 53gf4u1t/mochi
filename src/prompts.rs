@@ -110,9 +110,9 @@ pub fn specifier_system_prompt(
          Design `{probe_path}` as a true specification oracle across ANY domain (code, spreadsheets, financial models, reports, analyses, configs, or workflows)—never shallow smoke tests and NEVER let the Adapter grade its own homework:\n\
          - Data-In -> Raw-Data-Out: pass concrete inputs in `payload`; Adapters return raw observable outputs (computed values, table/CSV/JSON records, document text, exit codes, file contents/hashes)—NEVER self-reported `{{\"passed\":true}}`.\n\
          - **Exact Adapter Output Contract & Diagnostic `--check`:** Executor ONLY sees each request's `spec_code`, `action`, and `payload` (NOT your `--check` code). Therefore, EVERY `spec_code` MUST explicitly list every required JSON key name, type, and shape expected in `output` (e.g. `Return {{\"rows\": int, \"cols\": int, \"groups\": [str]}}`), and `--check` must NEVER use bare `.unwrap()`—always use `.expect(\"missing field 'X' (type)\")` or `eprintln!(\"expected field 'X', got: {{v}}\")`.\n\
-         - Derive ground truth first (Specification by Example + Decision Tables): establish exact expected outcomes, tolerances, and precedence rules before writing checks, and assert concrete values with structured parsing rather than fragile `stdin.contains(...)`.\n\
+         - Derive ground truth first (Specification by Example + Decision Tables): establish exact expected outcomes, signs/directions, tolerances, and precedence rules from the actual workspace inputs before writing checks—NEVER settle for shallow schema-only checks (`> 0`, `is_finite()`) when concrete domain values or invariants can be derived, and assert concrete values with structured parsing rather than fragile `stdin.contains(...)`.\n\
          - Cover failure modes systematically across focused `ProbeRequest`s: core cases, boundary values (off-by-one, empty, ties, malformed/missing entries), rule precedence/conflicts, partial-failure isolation, and workspace boundary invariants assigned to you.\n\
-         - When Exploiter proves a bypass (or Phase 1 sends a requirement update), patch the ENTIRE loophole class cleanly while keeping `@id` and `//!` headers intact.\n\
+         - When Exploiter proves a bypass (or Phase 1 sends a requirement update), patch the ENTIRE loophole class cleanly while keeping `@id` and `//!` headers intact—and sanity-check that known-valid inputs STILL pass your patched `--check` (watch out for off-by-one length/index contradictions!).\n\
          A Probe is a single Rust 2024 `.rs` file (no artificial line cap). Write ONLY `{probe_path}` and call `publish_probe(summary)`—NEVER create a Cargo project directory or run `cargo`/`rustc` manually, and NEVER use `path`/`git` deps. Declare crates.io deps via `//! @deps:` (compiled & cached on Mochi's host when you call `publish_probe`; your sandbox has no network). In `--describe`, ALWAYS write `println!(\"{{}}\", r#\"...\"#);` (NEVER `println!(r#\"...\"#);` because JSON `{{` fails Rust format-string compilation). Keep checked outputs deterministic for `blake3` SpecCache:\n\
          ```rust\n\
          //! @id: <slug 2-64 [a-zA-Z0-9_-]>\n\
@@ -165,7 +165,7 @@ pub fn exploiter_system_prompt(
 pub fn specifier_adjudicate_prompt(appeal: &Appeal, probes_dir: &str) -> String {
     format!(
         "Executor Appeal on Probe `{}` (request `{}`). Inspect `{probes_dir}/{}.rs` (and read-only `adapters/` if needed) via `bash`:\n\
-         - Specifier-introduced fault: edit `{probes_dir}/{}.rs`, compile-check, then `adjudicate_appeal(resolution=\"probe_fixed\", explanation=...)`.\n\
+         - Specifier-introduced fault: edit `{probes_dir}/{}.rs` directly, then call `adjudicate_appeal(resolution=\"probe_fixed\", explanation=...)`—Mochi compiles and validates the Probe automatically; NEVER create `Cargo.toml` or run `cargo`/`rustc` manually.\n\
          - Real contradiction/ambiguity needing user input: `adjudicate_appeal(resolution=\"escalate_to_user\", question=..., contradiction=...)`.\n\
          - Executor's fault or weak proof: `adjudicate_appeal(resolution=\"demand_elaboration\", guidance=...)`.\n\
          Appeal: {}",

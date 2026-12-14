@@ -188,7 +188,7 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
         mark_prunable_tool(),
         ToolDefinition::function(
             "adjudicate_appeal",
-            "Submit final adjudication for an Executor Appeal. If `probe_fixed`, first edit & compile-check the `.rs` Probe file on disk via `bash`.",
+            "Submit final adjudication for an Executor Appeal. If `probe_fixed`, first edit the `.rs` Probe file directly on disk via `bash` (Mochi compiles & validates it automatically—never run `cargo`/`rustc` manually).",
             json!({
                 "type": "object",
                 "properties": {
