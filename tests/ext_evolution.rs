@@ -357,6 +357,8 @@ async fn system_enhancer_promotes_verified_skill_skips_unverified_and_reverts_re
         summary: "failed".into(),
         exploiter_rounds: 0,
         appeal_count: 1,
+        web_research_used: true,
+        user_feedback_turns: 3,
         used_extensions: Vec::new(),
         ephemeral_dir: eph_dir.clone(),
         conversation_dir: cfg.conversation_dir.clone(),
@@ -388,6 +390,8 @@ async fn system_enhancer_promotes_verified_skill_skips_unverified_and_reverts_re
         summary: "All probes passed".into(),
         exploiter_rounds: 1,
         appeal_count: 0,
+        web_research_used: false,
+        user_feedback_turns: 0,
         used_extensions: Vec::new(),
         ephemeral_dir: eph_dir.clone(),
         conversation_dir: cfg.conversation_dir.clone(),
@@ -421,6 +425,8 @@ async fn system_enhancer_promotes_verified_skill_skips_unverified_and_reverts_re
         summary: "Probe failed after following csv-reconcile".into(),
         exploiter_rounds: 0,
         appeal_count: 0,
+        web_research_used: false,
+        user_feedback_turns: 0,
         used_extensions: vec!["csv-reconcile".into()],
         ephemeral_dir: eph_dir,
         conversation_dir: cfg.conversation_dir.clone(),
@@ -485,5 +491,119 @@ fn concurrent_extensions_repo_init_never_hits_git_index_lock_race() -> Result<()
     }
     let hist = git_history(&data_dir, 10);
     assert_eq!(hist.len(), 1, "concurrent init must produce exactly 1 clean initial commit, got: {hist:?}");
+    Ok(())
+}
+
+#[test]
+fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
+    use mochi::prompts::{
+        companion_system_prompt, executor_decision_protocol, exploiter_system_prompt,
+        specifier_companion_system_prompt, specifier_system_prompt, verification_tooling_protocol,
+    };
+    use mochi::transcript::Transcript;
+
+    // 1. Role-weighted protocols attack root biases from first principles without rigid example menus.
+    let exec_proto = executor_decision_protocol(true);
+    assert!(exec_proto.contains("Lazily-smart default"));
+    assert!(exec_proto.contains("who already solved this exact sub-problem for a living"));
+    assert!(exec_proto.contains("do not confuse being able to emit code or text with reaching practitioner quality"));
+    assert!(exec_proto.contains("Causal process reflection"));
+    assert!(exec_proto.contains("dated starting baselines"));
+    assert!(
+        !exec_proto.contains("UI/prompt/asset libraries"),
+        "executor protocol must avoid stuffed parenthetical example menus"
+    );
+
+    let spec_v = verification_tooling_protocol(true, false);
+    assert!(spec_v.contains("FAILS deterministically"));
+    assert!(spec_v.contains("A Probe that passes a sloppy implementation is broken."));
+    assert!(spec_v.contains("hand-rolled, fixed, or hardcoded assertions"));
+
+    let expl_v = verification_tooling_protocol(false, true);
+    assert!(expl_v.contains("Verification-breaking protocol"));
+    assert!(expl_v.contains("shortcutting fake Adapters"));
+
+    let comp = companion_system_prompt("");
+    assert!(comp.contains("Honest limits:"));
+    assert!(comp.contains("~60% ASD-STE100"));
+
+    let phase1 = specifier_companion_system_prompt("", "/ws", "/p", "/ps", "/cs", "/ca");
+    assert!(phase1.contains("Honest limits & quality-bar enforcement"));
+    assert!(phase1.contains("~80% ASD-STE100"));
+
+    let phase2 = specifier_system_prompt("", "/ws", "api", "/p/api.rs", "/ps", "/cs", "/ca", "/e", "/ep", true, None);
+    assert!(phase2.contains("Verification tooling & Executor-enforcement protocol"));
+
+    let expl = exploiter_system_prompt("/ws", "api", "/p/api.rs", "/cs", "/ps", "/e", "/ep", None);
+    assert!(expl.contains("Verification-breaking protocol"));
+
+    // 2. PostTaskEvolutionTrigger::from_conversation parses real TranscriptRecord logs accurately
+    //    (no false positives from system prompts or prefix-matching skill names).
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&ws)?;
+    let store = SessionStore::new(data_dir.clone());
+    let proj = store.ensure_project(&ws)?;
+    let conv = store.create_conversation(&proj.id, Some("Signals"))?;
+    let cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
+    let ext_dir = ensure_extensions_repo(&data_dir, None)?;
+    write_skill(&ext_dir.join("skills"), "shader", "Short prefix skill", "Prefix only")?;
+    write_skill(&ext_dir.join("skills"), "shader-craft", "Shader craft", "Real tools")?;
+    write_skill(&ext_dir.join("skills"), "pdf-audit", "PDF audit", "Real tools")?;
+
+    // Trivial single-turn pass with exploiter system prompt mentioning tool names (0 actual calls) -> skipped.
+    let mut comp_t = Transcript::new("sys", Some(cfg.companion_transcript_path()))?;
+    comp_t.push_user_stamped("build it", "user", 1)?;
+    let subconvs = cfg.conversation_dir.join("subconversations");
+    fs::create_dir_all(&subconvs)?;
+    let mut expl_t = Transcript::new(
+        "System mentions \"report_output_exploit\" and \"report_adapter_exploit\" in instructions.",
+        Some(subconvs.join("exploiter_api.jsonl")),
+    )?;
+    let trivial = PostTaskEvolutionTrigger::from_conversation(&cfg, true, "ok".into(), 0);
+    assert!(!trivial.web_research_used);
+    assert_eq!(trivial.user_feedback_turns, 0);
+    assert_eq!(trivial.exploiter_rounds, 0, "developer prompt text must not count as exploiter bypasses");
+    assert!(trivial.used_extensions.is_empty());
+    assert!(!should_run_post_task_evolution(&cfg, &trivial));
+
+    // Web research used on a verified pass -> triggers evolution!
+    fs::create_dir_all(cfg.research_dir())?;
+    fs::write(cfg.research_dir().join("wr-1.jsonl"), "{}\n")?;
+    let web_pass = PostTaskEvolutionTrigger::from_conversation(&cfg, true, "ok".into(), 0);
+    assert!(web_pass.web_research_used);
+    assert!(should_run_post_task_evolution(&cfg, &web_pass));
+
+    // Real structured Transcript calls: user feedback + exploiter FunctionCall + bash/read_skill refs.
+    // Must detect `shader-craft` and `pdf-audit` WITHOUT false-positiving on prefix skill `shader`!
+    fs::remove_dir_all(cfg.research_dir())?;
+    comp_t.push_user_stamped("too plain, iterate visually", "user", 2)?;
+    expl_t.push(ResponseItem::FunctionCall {
+        call_id: "e1".into(),
+        name: "report_output_exploit".into(),
+        arguments: json!({"request_id": "r1", "exploit_output_json": "{}"}).to_string(),
+    })?;
+    let mut exec_t = Transcript::new("sys", Some(subconvs.join("exec_api.jsonl")))?;
+    exec_t.push(ResponseItem::FunctionCall {
+        call_id: "b1".into(),
+        name: "bash".into(),
+        arguments: json!({"command": "cat $MOCHI_EXTENSIONS_DIR/skills/shader-craft/SKILL.md"}).to_string(),
+    })?;
+    exec_t.push(ResponseItem::FunctionCall {
+        call_id: "r1".into(),
+        name: "read_skill".into(),
+        arguments: json!({"name": "pdf-audit"}).to_string(),
+    })?;
+    let rich = PostTaskEvolutionTrigger::from_conversation(&cfg, true, "ok".into(), 0);
+    assert!(!rich.web_research_used);
+    assert_eq!(rich.user_feedback_turns, 1);
+    assert_eq!(rich.exploiter_rounds, 1);
+    assert_eq!(
+        rich.used_extensions,
+        vec!["pdf-audit".to_string(), "shader-craft".to_string()],
+        "must match exact skills via structured calls without prefix false-positive on `shader`"
+    );
+    assert!(should_run_post_task_evolution(&cfg, &rich));
     Ok(())
 }

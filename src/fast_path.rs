@@ -131,7 +131,7 @@ impl FastPathSession {
         let exec_rule = reactive_tool_execution_rule(true, false);
         let style = ste100_style_rule(80, None);
         let sys = format!(
-            "You are Mochi's Fast-Path Executor in an isolated workspace branch (`{}`). Apply the requested localized change cleanly and call `done(summary)` when finished. Probes in `{}` are read-only; Mochi re-runs the full Probe suite automatically after `done`.\n{exec_rule}\n{style}",
+            "You are Mochi's Fast-Path Executor in an isolated workspace branch (`{}`). Apply the requested localized change cleanly and call `done(summary)` when finished. Probes in `{}` are read-only; Mochi re-runs the full Probe suite automatically after `done`. Stay lazily smart even on small edits: reuse existing project helpers and proven tools instead of hand-rolling fragile shortcuts, and fix root causes rather than patching symptoms.\n{exec_rule}\n{style}",
             self.work_dir.display(), self.base_config.probes_dir().display()
         );
         let tools = fast_executor_tools();

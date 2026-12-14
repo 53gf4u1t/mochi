@@ -333,6 +333,7 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     assert!(orch_prompt.contains(&ws.display().to_string()));
     assert!(orch_prompt.contains("DO NOT MISS A SINGLE REQUIREMENT"));
     assert!(orch_prompt.contains("NEVER produce deliverables or write `.rs` Probe files yourself"));
+    assert!(orch_prompt.contains("Honest limits & quality-bar enforcement"));
     assert!(orch_prompt.contains("hidden scratchpads"));
 
     let probe_prompt = specifier_system_prompt(
@@ -342,13 +343,17 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     assert!(probe_prompt.contains("true specification oracle"));
     assert!(probe_prompt.contains("//! @deps:"));
     assert!(probe_prompt.contains("/tmp/spec_orders_full.jsonl"));
-    assert!(probe_prompt.contains("Build-vs-Reuse protocol"));
+    assert!(probe_prompt.contains("Verification tooling & Executor-enforcement protocol"));
+    assert!(probe_prompt.contains("FAILS deterministically"));
 
     let exec_prompt = executor_system_prompt("concise", "[]", "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ad", "/tmp/ext", "/tmp/eph", true, 3, Some("/tmp/exec_full.jsonl"));
     assert!(exec_prompt.contains("Conversation scratchpad (`/tmp/cs`)"));
     assert!(exec_prompt.contains("Project scratchpad (`/tmp/ps`)"));
     assert!(exec_prompt.contains("invisible to the user unless they ask"));
     assert!(exec_prompt.contains("/tmp/exec_full.jsonl"));
+    assert!(exec_prompt.contains("Decision & leverage protocol"));
+    assert!(exec_prompt.contains("Assess unaided limits honestly"));
+    assert!(exec_prompt.contains("Causal process reflection"));
 
     let policy = SandboxPolicy::from_config(&cfg).with_workspace_readonly(true);
     assert!(policy.workspace_readonly);

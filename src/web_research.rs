@@ -193,7 +193,8 @@ async fn execute_worker_loop(llm: &Arc<dyn LlmClient>, model: &str, session_id: 
          Rules:\n\
          1. Use `web_search` (`category`, `location`, `language`, `page` `0..=10`, `fresh=true` only for breaking/live info or after a stale miss).\n\
          2. Once results give authoritative URLs, call `web_fetch` (single `url` or up to 10 `urls` in one batch). Default `format=\"markdown\"` + `render=false` tries fast local fetch and auto-escalates JS SPAs / Cloudflare pages; set `render=true` for known JS SPAs or `format=\"json\"`/`\"html\"` for structured DOM tables.\n\
-         3. Deliver a complete, self-contained answer so the caller does not need follow-up clarifications. If a fact is absent, state 'Not found in fetched sources.'\n\
+         3. When evaluating options, libraries, or methods, dig past marketing landing pages: fetch issue trackers, release dates, practitioner discussions, benchmarks, and concrete failure modes or trade-offs.\n\
+         4. Deliver a complete, self-contained answer so the caller does not need follow-up clarifications. If a fact is absent, state 'Not found in fetched sources.'\n\
          {exec_rule}\n\
          {style}"
     );

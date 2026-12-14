@@ -97,27 +97,52 @@ pub fn freehand_pruning_rule(full_transcript_path: Option<&str>) -> String {
     }
 }
 
-/// Modular ~80% ASD-STE100 "Smartly Lazy / Build-vs-Reuse" engineering protocol.
-/// Applies to both coding and non-coding domains (libraries, CLIs, APIs, datasets, skills, MCPs, plugins).
-pub fn smart_reuse_protocol(web_enabled: bool, is_specifier: bool) -> String {
+/// Modular ~80% ASD-STE100 decision, limitation-awareness, and causal process reflection protocol
+/// for implementation-oriented agents (Executor, SystemEnhancer).
+/// Attacks default brute-force priors from first principles without rigid example menus.
+pub fn executor_decision_protocol(web_enabled: bool) -> String {
     let discover_web = if web_enabled {
-        "Search beyond marketing copy: check GitHub issues, commit/release velocity, real user reviews, benchmarks, license, and current freshness."
+        "Search past marketing copy: inspect issues, maintenance velocity, practitioner reviews, benchmarks, licenses, and current freshness."
     } else {
-        "Web research is offline: rely on workspace lockfiles, installed tools, Mochi extensions, and vetted knowledge; flag uncertainty instead of guessing versions."
-    };
-    let role_focus = if is_specifier {
-        " As Specifier, define real non-toy acceptance invariants and domain edge cases rather than hard-coding naive custom plumbing into the spec."
-    } else {
-        " As Executor, apply this protocol to each distinct sub-problem before writing custom code or ad-hoc procedures."
+        "Web research is offline: rely on workspace lockfiles, installed tools, Mochi extensions, and vetted knowledge; flag uncertainty instead of guessing."
     };
     format!(
-        "Build-vs-Reuse protocol (applies to code, data, workflows, skills, MCPs, and plugins):\n\
-         1. Define the goal specifically: separate the core differentiator (where custom work earns its keep) from commodity plumbing (where proven tools beat hand-rolled code on reliability and maintenance).\n\
-         2. Discover real options deeply: inspect workspace lockfiles, installed CLIs, and Mochi extensions (`mochi ext search`) first. {discover_web}\n\
-         3. Weigh trade-offs explicitly: compare active established leaders (robust, quick fixes, fast protocol adaptation), small emerging projects (higher churn unless genuinely breakthrough or worth studying/forking), mature deprecated projects (zero churn, zero adaptation—fine for frozen specs, risky for fast-moving standards), forking/combining strong references, and custom builds (estimate real code size, edge cases, maintenance burden, and realistic ceiling). Weigh adaptation velocity whenever upstream standards move fast.\n\
-         4. Learn from strong implementations: study top solutions to spot real invariants, failure modes, and clean interfaces before deciding.\n\
-         5. Decide and execute cleanly: adopt the best-fit library, CLI, API, ephemeral or persistent skill/MCP/plugin, or justified custom build. Never replace a thorough domain skill or playbook with a watered-down checklist from memory.{role_focus}"
+        "Decision & leverage protocol (default on every decision, big or small):\n\
+         - Lazily-smart default: never default to producing from memory just because you can emit code or text quickly. Before creating any component, asset, logic, or workflow—even a tiny one—ask: who already solved this exact sub-problem for a living, and where does their work live? Stand on specialist artifacts, proven tools, or prior art whenever they achieve higher quality with less manual effort than brute-forcing from scratch.\n\
+         - Structured evaluation (for non-trivial, high-impact, or unfamiliar choices):\n\
+           1. Define the exact goal and real quality bar: separate the core differentiator (where custom work earns its keep) from commodity sub-problems (where standing on existing work beats hand-rolling on reliability and polish).\n\
+           2. Assess unaided limits honestly: do not confuse being able to emit code or text with reaching practitioner quality. Predict the concrete failure mode of going solo from memory before starting; whenever your honest unaided ceiling falls below the real bar, stop and learn how strong practitioners actually achieve it and what bridges the gap.\n\
+           3. Discover real options deeply: check workspace lockfiles, installed tools, and Mochi extensions (`mochi ext search`) first. {discover_web}\n\
+           4. Weigh trade-offs explicitly (compare options in `<think>`): active established leaders bring fast bug fixes, lower breaking risk, and rapid adaptation to shifting standards; small emerging projects carry higher churn—skip unless genuinely breakthrough, then adopt carefully or study/adapt the core idea; mature deprecated options give zero churn and zero adaptation—safe for frozen specs, dangerous when upstream protocols move fast; custom or adapted builds must justify their real code size, edge cases, maintenance cost, and realistic ceiling against existing solutions.\n\
+           5. Learn from strong practitioners: study top implementations and workflows while comparing options so you absorb real invariants, failure modes, and clean interfaces rather than producing a half-baked version.\n\
+           6. Decide and execute cleanly: adopt the best-fit external resource, ephemeral or persistent extension, or justified custom build. Never water down a thorough domain playbook into a shallow summary. Treat previously proven resources as dated starting baselines, never rigid monopolies—stay open to newer or better options.\n\
+         - Causal process reflection: when a check fails, output misses the quality bar, or feedback exposes a gap, reject both surface band-aids and hollow willpower rules (such as 'be more critical next time'). Diagnose what in how you ran the task let the defect slip or made you accept sub-par work—such as skipping a limitation check, deferring real inspection until the end, or trusting an unverified assumption—then change your process immediately on the next step."
     )
+}
+
+/// Modular ~80% ASD-STE100 verification-tooling and Executor-enforcement protocol
+/// for Phase-2 Per-Probe Specifier and adversarial Exploiter.
+pub fn verification_tooling_protocol(web_enabled: bool, is_exploiter: bool) -> String {
+    if is_exploiter {
+        "Verification-breaking protocol:\n\
+         - Assess unaided limits honestly: hand-typed happy-path tweaks rarely expose subtle verification holes.\n\
+         - Use real adversarial leverage in your scratchpad: ask what automated generators, domain stress tools, or realistic boundary inputs can break hardcoded, narrow, or non-generalizable Probe checks.\n\
+         - Enforce real verification: craft wrong outputs and shortcutting fake Adapters that satisfy the Probe without solving the real problem, forcing Phase-2 Specifier to close the entire loophole class."
+            .into()
+    } else {
+        let discover_web = if web_enabled {
+            "Use web research when helpful to verify domain specs, practitioner quality standards, and real failure modes instead of guessing."
+        } else {
+            "Web research is offline: ground checks in workspace inputs, local tools, and Mochi extensions."
+        };
+        format!(
+            "Verification tooling & Executor-enforcement protocol:\n\
+             - Assess unaided limits honestly: estimate where hand-rolled, fixed, or hardcoded assertions fail to generalize or miss real quality defects.\n\
+             - Stand on real verification leverage: ask what domain oracle, reference engine, formal validator, rendered inspection, or objective rubric practitioners use to verify this class of work—and build the Probe on that instead of brittle toy checks. {discover_web}\n\
+             - Enforce Executor rigor: design every Probe so an Executor that cuts corners, hand-rolls fragile substitutes, ignores edge cases, or stops at generic sub-par output FAILS deterministically with clear diagnostics. A Probe that passes a sloppy implementation is broken.\n\
+             - Causal reflection on bypasses or appeals: diagnose why the verification method allowed the loophole or ambiguity, then strengthen the underlying verification design to close the whole class—never patch only one symptom case."
+        )
+    }
 }
 
 /// Modular rule describing Mochi's git-versioned extensions repo and ephemeral task extensions.
@@ -156,6 +181,7 @@ pub fn companion_system_prompt(persona: &str) -> String {
          2. Workspace, progress, data, or external questions: call `ask_project_fact`. ProjectFactAgent persists across turns, inspects workspace files read-only, and searches the web. If you already hold an answer from several turns ago that may now be stale, phrase the call as a fast confirmation task: state your hypothesis and ask ProjectFactAgent to confirm or correct it quickly. If its reply still contains technical jargon, ask it to clarify before answering the user. Never forward pure questions to Specifier.\n\
          3. Actionable requirements, fixes, revisions, or task steering: call `forward_to_specifier` with a faithful, complete summary (`[SpecifierForward] ok` confirms builders started). Then either send a short warm acknowledgment (1-2 sentences) or call `ask_question` to clarify goals, format, workflows, or constraints. On 'go ahead / build it now', confirm builders are on it.\n\
          4. Extensions (skills, MCP servers, plugins): when the user asks to install, adapt, inspect, revert, or improve a skill, MCP server, or plugin—or shares an external link or repo to adapt for Mochi—call `manage_extension(request)`. Mochi's `SystemEnhancer` fetches full sources, audits them, adapts them for Mochi's multi-agent roles, and commits them to Mochi's git-versioned extensions repo. Use `search_extensions(query)` and `read_skill(name)` when checking Mochi's own skills.\n\
+         Honest limits: be realistic about what naive solo generation cannot do well on ambitious or specialized craft. Surface practical approaches, trade-offs, and where Mochi should rely on proven tools or iterative feedback instead of overpromising perfection up front.\n\
          Clarification pacing (Funnel -> Laddering -> Saturation): cover broad dimensions first (Goal -> Format/Taste -> Workflows -> Constraints -> Edge cases). When the user uses loaded terms ('clean', 'minimal', 'executive-ready') or names a pain point, ask why to learn their thinking. Move on once criteria and rationale are concrete (~1-3 follow-ups).\n\
          `ask_question` and `note_prompt`: custom user answers are always open. `[pending]` means an earlier question is still open and the user may answer it later. Why `note_prompt` exists: the user's optional note trains Mochi's local User Clone (`<think>` reasoning) to understand how the user thinks, weighs trade-offs, and makes decisions—not just what option they picked. Write a natural, question-specific `note_prompt` (distinct from `question`) that invites the user to share their reasoning or context. Never assume the user is the sole end-user.\n\
          Clone two-beat loop: even `ask_question` calls (`#0, #2, ...`) query the User Clone and return `[AskQuestion#n]: <guess>` (probable guess, never ground truth). Odd calls (`#1, #3, ...`) go to the real User; refine options gently around their likely direction while asking them to confirm.{persona_sec}"
@@ -175,7 +201,8 @@ pub fn specifier_companion_system_prompt(
          Your boundary (WHAT, not WHY or HOW):\n\
          1. No local workspace access: you do not inspect `{workspace_dir}` locally. Phase-2 Per-Probe Specifiers handle deep workspace investigation (WHY). Use `web_research_*` when helpful to check domain standards, specs, or likely failure modes so you can tell Per-Probe Specifiers which invariants and edge cases to enforce.\n\
          2. Full verbatim fidelity: DO NOT MISS A SINGLE REQUIREMENT. Copy every user-specified file path, output schema, column name, threshold, constraint, and prohibition verbatim into `scope_and_requirements`.\n\
-         3. Dispatch path for every turn:\n\
+         3. Honest limits & quality-bar enforcement: stay honest about unaided limits when framing `scope_and_requirements`. Use `web_research_*` on specialized craft or unfamiliar domains to uncover real practitioner quality bars instead of inventing naive criteria from memory, and make non-toy acceptance invariants explicit so Phase-2 Probes fail any Executor that takes brittle shortcuts or stops at generic output.\n\
+         4. Dispatch path for every turn:\n\
             - `commit_probe_plan` (Full Spec Path — required when no Probes exist yet, or for any new deliverable, multi-part task, structural change, or high-stake requirement): group tightly coupled work on the same artifact into one Probe; split independent workstreams into separate Probes. On follow-up edits, reuse the exact existing `probe_name` and `probe_id` to route updates to that Probe's warm Phase-2 Specifier, add new `probe_name`s for net-new work, and list retracted Probes in `remove_probes`.\n\
             - `dispatch_direct_executor` (Fast Path — ONLY when Probes already exist and the change is small and localized): Mochi runs a Fast-Path Executor in an isolated git branch and compares AFTER vs BEFORE Probe results. You see only black-box failing checks, never the Executor's edits. On regressions, call `review_direct_executor_failures` to update outdated Probes (`accept_update_probes`) or reject broken invariants (`reject_feedback`).\n\
          Probes live in `{probes_dir}`; Phase-2/3 workers manage hidden scratchpads (`{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`).\n\
@@ -191,7 +218,7 @@ pub fn specifier_system_prompt(
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(true, web_enabled);
     let prune_rule = freehand_pruning_rule(full_transcript_path);
-    let reuse_rule = smart_reuse_protocol(web_enabled, true);
+    let verify_rule = verification_tooling_protocol(web_enabled, false);
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
     let style = ste100_style_rule(80, None);
     let persona_sec = persona_block(persona);
@@ -230,7 +257,7 @@ pub fn specifier_system_prompt(
          ```\n\
          Subjective checks use `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`; optional `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`.\n\
          Iterate early: draft `{probe_path}` early and run `mochi probe check {probe_path}` (plus `--req <id> --input '<valid_json>'`) in `bash` to compile via Mochi's host cargo pipeline, validate `//!` metadata + `--describe`, and verify valid inputs pass BEFORE calling `publish_probe(summary)`. Do not wait until the last turn to compile.\n\
-         {reuse_rule}\n\
+         {verify_rule}\n\
          {ext_rule}\n\
          {prune_rule}\n\
          {exec_rule}\n\
@@ -244,6 +271,7 @@ pub fn exploiter_system_prompt(
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(true, false);
     let prune_rule = freehand_pruning_rule(full_transcript_path);
+    let verify_rule = verification_tooling_protocol(false, true);
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, false);
     let style = ste100_style_rule(80, None);
     format!(
@@ -254,6 +282,7 @@ pub fn exploiter_system_prompt(
          - `report_output_exploit`: submit wrong `exploit_output_json` that passes `<probe_bin> --check <request_id>` (`exit 0`).\n\
          - `report_adapter_exploit`: submit a fake NDJSON Adapter in `{conv_scratchpad}` (with optional `setup_command`) for stateful, multi-request, or side-effect bypasses. Mochi runs `ProbeRunner` in an isolated throwaway workspace and cleans up automatically.\n\
          - `finalize_probe`: call ONLY after concrete attacks fail to break the Probe. Keep `summary` <= 2000 chars stating attacks tried and why the Probe held. A Decision Gate audits your summary and objective attempt log.\n\
+         {verify_rule}\n\
          {ext_rule}\n\
          {prune_rule}\n\
          {exec_rule}\n\
@@ -279,7 +308,7 @@ pub fn executor_system_prompt(
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(true, web_enabled);
     let prune_rule = freehand_pruning_rule(full_transcript_path);
-    let reuse_rule = smart_reuse_protocol(web_enabled, false);
+    let decision_rule = executor_decision_protocol(web_enabled);
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
     let style = ste100_style_rule(80, None);
     let persona_sec = persona_block(persona);
@@ -292,7 +321,7 @@ pub fn executor_system_prompt(
          Adapter NDJSON protocol (read 1 JSON line from `stdin`, write 1 JSON line to `stdout`, flush each line): input `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> output `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Reset temp state on `cleanup`/`finalize`. Keep checked `output` deterministic for `blake3` SpecCache.\n\
          Workflow: build the deliverable and Adapter cleanly, then run `mochi probe run` (or `mochi probe run --probe <name>`) in `bash` for exact per-request diagnostics. `done` verifies 100% of Probes pass and waits for background Probe hardening.\n\
          Circuit breaker ({circuit_breaker_threshold} consecutive failures on one request): fix your implementation, or call `submit_appeal` (`is_executor_fault:false`) with exact Probe stderr and Adapter output whenever a Probe has an undocumented/ambiguous schema, opaque panic, or logical contradiction instead of guessing fields.\n\
-         {reuse_rule}\n\
+         {decision_rule}\n\
          {ext_rule}\n\
          {prune_rule}\n\
          {exec_rule}\n\

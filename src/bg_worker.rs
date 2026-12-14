@@ -813,19 +813,24 @@ fn spawn_post_task_evolution_if_needed(
     summary: String,
     appeal_count: usize,
 ) {
-    let trigger = crate::ext_maintainer::PostTaskEvolutionTrigger {
-        probes_passed,
-        summary,
-        exploiter_rounds: 0,
-        appeal_count,
-        used_extensions: Vec::new(),
-        ephemeral_dir: config.ephemeral_extensions_dir(),
-        conversation_dir: config.conversation_dir.clone(),
-    };
-    if !crate::ext_maintainer::should_run_post_task_evolution(&config, &trigger) {
-        return;
-    }
     tokio::spawn(async move {
+        let cfg_scan = config.clone();
+        let summary_scan = summary.clone();
+        let Ok(trigger) = tokio::task::spawn_blocking(move || {
+            crate::ext_maintainer::PostTaskEvolutionTrigger::from_conversation(
+                &cfg_scan,
+                probes_passed,
+                summary_scan,
+                appeal_count,
+            )
+        })
+        .await
+        else {
+            return;
+        };
+        if !crate::ext_maintainer::should_run_post_task_evolution(&config, &trigger) {
+            return;
+        }
         if let Ok(Some(milestone)) =
             crate::ext_maintainer::run_post_task_evolution(&config, llm, trigger).await
         {
