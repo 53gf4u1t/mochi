@@ -146,7 +146,9 @@ impl ProbeRunner {
         let canon_meta = format!("rv={};src={src_tag};resp_meta={}", spec.resource_version, canonicalize_json(&resp.metadata));
         let key_hash = compute_hash(&CacheKeyInput { probe_code: &norm_code, stdin: &canon_stdin, stdout: &canon_stdout, metadata: &canon_meta });
 
-        if let Some(hit) = self.cache.get(&key_hash)? {
+        if let Some(hit) = self.cache.get(&key_hash)?
+            && (hit.passed || matches!(req.check, CheckKind::Subjective { .. }))
+        {
             return Ok(RequestOutcome {
                 request_id: req.id.clone(), passed: hit.passed, from_cache: true, escalated: false,
                 confidence: hit.judge_confidence, summary: hit.summary, raw_stdout: stdout_line, cache_key: Some(key_hash), media_paths: vec![],
@@ -168,7 +170,7 @@ impl ProbeRunner {
                 }
             }
         };
-        if !escalated {
+        if !escalated && (passed || matches!(req.check, CheckKind::Subjective { .. })) {
             self.cache.put(&CacheEntry { key_hash: key_hash.clone(), passed, summary: summary.clone(), judge_confidence: confidence, cached_at_unix: now_unix_secs() })?;
         }
         Ok(RequestOutcome { request_id: req.id.clone(), passed, from_cache: false, escalated, confidence, summary, raw_stdout: stdout_line, cache_key: Some(key_hash), media_paths })

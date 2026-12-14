@@ -1242,9 +1242,10 @@ impl LlmClient for ProviderClient {
 
             let (model_res, emitted_deltas) = match parsed_outcome {
                 Ok(Ok(pair)) => pair,
-                Ok(Err(_)) | Err(_) if body_retries < 3 => {
+                Ok(Err(_)) | Err(_) if body_retries < 5 => {
                     body_retries += 1;
-                    tokio::time::sleep(Duration::from_secs(body_retries as u64 * 2)).await;
+                    let delay = match body_retries { 1 => 2, 2 => 4, 3 => 8, 4 => 12, _ => 16 };
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
                     continue;
                 }
                 Ok(Err((e, raw_preview))) => {
@@ -1260,9 +1261,10 @@ impl LlmClient for ProviderClient {
 
             let model_resp = match model_res {
                 Ok(r) => r,
-                Err(_) if body_retries < 3 => {
+                Err(_) if body_retries < 5 => {
                     body_retries += 1;
-                    tokio::time::sleep(Duration::from_secs(body_retries as u64 * 2)).await;
+                    let delay = match body_retries { 1 => 2, 2 => 4, 3 => 8, 4 => 12, _ => 16 };
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
                     continue;
                 }
                 Err(err_val) => {
