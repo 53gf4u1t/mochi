@@ -10,6 +10,7 @@ use crate::{
     prompts::{companion_system_prompt, extract_json_value, strip_think_tags},
     rag::RagStore,
     research::{FACT_TOOL_PREFIX, ProjectFactAgent},
+    scheduler::{ScheduleManager, ScheduleNotification, is_schedule_tool},
     tools::companion_tools,
 };
 use anyhow::Result;
@@ -214,6 +215,7 @@ pub struct Companion {
     ask_call_index: usize,
     pending_call_id: Option<String>,
     fact_agent: Option<ProjectFactAgent>,
+    sched: ScheduleManager,
     ingested_attachments: HashSet<PathBuf>,
 }
 
@@ -223,6 +225,13 @@ impl Companion {
         llm: Arc<dyn LlmClient>,
         clone: Option<Arc<dyn CloneBackend>>,
     ) -> Self {
+        let sched = ScheduleManager::new(
+            config.resolved_data_dir(),
+            "companion",
+            config.conversation_id.clone(),
+            Some(config.workspace_dir.display().to_string()),
+            true,
+        );
         let persona = load_persona(&config.persona_path);
         if config.conversation_id.is_some() {
             for d in [
@@ -262,8 +271,13 @@ impl Companion {
             ask_call_index,
             pending_call_id,
             fact_agent: None,
+            sched,
             ingested_attachments: HashSet::new(),
         }
+    }
+
+    pub fn take_fired_schedules(&mut self) -> Vec<ScheduleNotification> {
+        self.sched.drain_fired()
     }
     pub fn history(&self) -> &[ResponseItem] {
         &self.history
@@ -374,6 +388,14 @@ impl Companion {
         // Persist a 2-token `[pending]` wire closure once so KV-cache never invalidates,
         // while keeping the question alive for the user to answer later.
         self.persist_pending_note_if_unclosed();
+        let _ = self.sched.notify_event("user");
+        for fired in self.sched.drain_fired() {
+            let now = crate::llm::now_unix_ms();
+            self.push_item(
+                ResponseItem::user(fired.format_message()),
+                Some(crate::llm::ItemMeta::message("schedule", now, now)),
+            );
+        }
         self.push_user_stamped(user_message, sent_ms);
         let _ = self.save_history();
 
@@ -552,6 +574,9 @@ impl Companion {
     ) -> String {
         if let Some(ext_out) = ext.try_handle_call(name, raw_args).await {
             return ext_out;
+        }
+        if is_schedule_tool(name) {
+            return self.sched.handle_tool_call(raw_args);
         }
         if name == "manage_extension" {
             let req = extract_json_value(raw_args)
@@ -760,6 +785,7 @@ impl Companion {
                             | "read_skill"
                             | "search_extensions"
                             | "manage_extension"
+                            | "schedule"
                     )
                 })
                 .map(|(id, n, a)| (id.to_string(), n.to_string(), a.to_string()))
@@ -781,6 +807,8 @@ impl Companion {
                 for (cid, name, raw_args) in side_calls {
                     let out = if let Some(ext_out) = ext.try_handle_call(&name, &raw_args).await {
                         ext_out
+                    } else if is_schedule_tool(&name) {
+                        self.sched.handle_tool_call(&raw_args)
                     } else if name == "manage_extension" {
                         let req = extract_json_value(&raw_args)
                             .ok()

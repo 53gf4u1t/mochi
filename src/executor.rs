@@ -13,6 +13,7 @@ use crate::{
     prompts::{executor_system_prompt, extract_json_value},
     rust_probe::discover_adapter_in,
     sandbox::{PermissionApprover, SandboxPolicy},
+    scheduler::{ScheduleManager, ScheduleNotification, is_schedule_tool},
     session::SessionStore,
     shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes},
     tools::executor_tools,
@@ -280,18 +281,30 @@ impl<'a> ExecutorLoop<'a> {
         }
         transcript.push_user_stamped(&kickoff, "specifier", crate::llm::now_unix_ms())?;
 
+        let mut sched = ScheduleManager::new(
+            self.config.resolved_data_dir(),
+            "executor",
+            self.config.conversation_id.clone(),
+            Some(self.config.workspace_dir.display().to_string()),
+            false,
+        );
         let max_turns = if self.config.max_executor_turns == 0 { usize::MAX } else { self.config.max_executor_turns };
         for turn in 1..=max_turns {
             if let Some(w) = &mut self.web {
                 for n in w.drain_completed() {
+                    let _ = sched.notify_event("web_research");
                     let wr_body = format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report);
                     transcript.push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
                 }
+            }
+            for s in sched.drain_fired() {
+                transcript.push_user_stamped(&s.format_message(), "schedule", crate::llm::now_unix_ms())?;
             }
             if let Some(hub) = &self.probe_hub {
                 let mut st = state.lock().await;
                 let ups = hub.poll_updates(&probe_names, &mut st.seen_vers);
                 if !ups.is_empty() {
+                    let _ = sched.notify_event("probe_hub");
                     st.last_probes_passed = false;
                     drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?);
                     let note = ProbeHub::apply_updates(&mut st.probes, &ups);
@@ -309,7 +322,8 @@ impl<'a> ExecutorLoop<'a> {
             }
             meter.context_tokens = transcript.estimated_tokens();
             on_event(ExecutorEvent::TurnStarted { turn, meter: meter.format() });
-            let choice = if self.web.as_ref().is_some_and(|w| w.active_count() > 0) {
+            let has_pending_async = self.web.as_ref().is_some_and(|w| w.active_count() > 0) || sched.active_count() > 0;
+            let choice = if has_pending_async {
                 ToolChoice::Auto
             } else {
                 ToolChoice::Required
@@ -328,15 +342,22 @@ impl<'a> ExecutorLoop<'a> {
             let eff_model = reply.effective_model(&self.config.executor_model);
             let (out_items, mut calls) = normalize_tool_calls(&reply, "exec", turn);
             if calls.is_empty() {
-                if let Some(w) = &mut self.web
-                    && w.active_count() > 0
-                    && let Some(n) = sleep_until_next_result(w).await
+                if has_pending_async
+                    && let Some(ev) = sleep_until_async_event(self.web.as_mut(), &mut sched).await
                 {
                     if reply.incomplete_reason.as_deref() != Some("max_output_tokens") {
                         transcript.extend_assistant_output(out_items, "executor", &eff_model)?;
                     }
-                    let wr_body = format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report);
-                    transcript.push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
+                    match ev {
+                        AsyncWakeEvent::Web(n) => {
+                            let _ = sched.notify_event("web_research");
+                            let wr_body = format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report);
+                            transcript.push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
+                        }
+                        AsyncWakeEvent::Sched(s) => {
+                            transcript.push_user_stamped(&s.format_message(), "schedule", crate::llm::now_unix_ms())?;
+                        }
+                    }
                     continue;
                 }
                 parse_errs += 1;
@@ -369,7 +390,7 @@ impl<'a> ExecutorLoop<'a> {
                 _ => 0u8,
             });
 
-            let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name));
+            let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name) || is_schedule_tool(name));
             let mut idx = 0usize;
             while idx < calls.len() {
                 let (mut bash_ids, mut bash_cmds) = (Vec::new(), Vec::new());
@@ -424,6 +445,12 @@ impl<'a> ExecutorLoop<'a> {
                 }
                 let (call_id, name, args) = &calls[idx];
                 idx += 1;
+                if is_schedule_tool(name) {
+                    let out = sched.handle_tool_call(args);
+                    meter.context_tokens = transcript.estimated_tokens();
+                    transcript.push(ResponseItem::function_call_output(call_id, format!("{out}\n{}", meter.format())))?;
+                    continue;
+                }
                 if let Some(out) = self.web.as_mut().and_then(|w| handle_web_research_call(w, name, args)) {
                     meter.context_tokens = transcript.estimated_tokens();
                     transcript.push(ResponseItem::function_call_output(call_id, format!("{out}\n{}", meter.format())))?;
@@ -497,12 +524,19 @@ impl<'a> ExecutorLoop<'a> {
                 transcript.push(ResponseItem::function_call_output(call_id, format!("{feedback}\n{}", meter.format())))?;
             }
             if only_async_calls
-                && let Some(w) = &mut self.web
-                && w.active_count() > 0
-                && let Some(n) = sleep_until_next_result(w).await
+                && (self.web.as_ref().is_some_and(|w| w.active_count() > 0) || sched.active_count() > 0)
+                && let Some(ev) = sleep_until_async_event(self.web.as_mut(), &mut sched).await
             {
-                let wr_body = format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report);
-                transcript.push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
+                match ev {
+                    AsyncWakeEvent::Web(n) => {
+                        let _ = sched.notify_event("web_research");
+                        let wr_body = format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report);
+                        transcript.push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
+                    }
+                    AsyncWakeEvent::Sched(s) => {
+                        transcript.push_user_stamped(&s.format_message(), "schedule", crate::llm::now_unix_ms())?;
+                    }
+                }
             }
         }
         Ok(ExecutorOutcome::MaxTurnsReached { turns: self.config.max_executor_turns })
@@ -769,6 +803,30 @@ async fn drain_state_events(state: &Arc<AsyncMutex<ExecutorProbeState>>, on_even
     let events = std::mem::take(&mut state.lock().await.pending_events);
     for ev in events {
         on_event(ev);
+    }
+}
+
+enum AsyncWakeEvent {
+    Web(crate::web_research::ResearchNotification),
+    Sched(ScheduleNotification),
+}
+
+async fn sleep_until_async_event(
+    web: Option<&mut WebResearchManager>,
+    sched: &mut ScheduleManager,
+) -> Option<AsyncWakeEvent> {
+    let web_active = web.as_ref().is_some_and(|w| w.active_count() > 0);
+    let sched_active = sched.active_count() > 0;
+    match (web, web_active, sched_active) {
+        (Some(w), true, true) => {
+            tokio::select! {
+                w_ev = sleep_until_next_result(w) => w_ev.map(AsyncWakeEvent::Web),
+                s_ev = sched.wait_for_next() => s_ev.map(AsyncWakeEvent::Sched),
+            }
+        }
+        (Some(w), true, false) => sleep_until_next_result(w).await.map(AsyncWakeEvent::Web),
+        (_, false, true) => sched.wait_for_next().await.map(AsyncWakeEvent::Sched),
+        _ => None,
     }
 }
 

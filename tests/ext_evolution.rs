@@ -632,5 +632,62 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
         read_out.contains("0 skills are installed"),
         "empty read_skill must state 0 skills installed, got: {read_out}"
     );
+    // Phase-1 Specifier omits search_extensions/read_skill completely when 0 extensions exist.
+    let (_, spec_tools) = rt_handle.block_on(ext_rt.augment("sys".into(), Vec::new()));
+    assert!(
+        spec_tools.is_empty(),
+        "Phase-1 Specifier must not get search_extensions/read_skill when 0 extensions exist"
+    );
+    Ok(())
+}
+
+#[test]
+fn model_intent_copy_on_edit_and_intentional_deletion_not_resurrected() -> Result<()> {
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    let data_dir = tmp.path().join("data");
+    let cfg_dir = tmp.path().join("cfg");
+    let shared_dir = tmp.path().join("shared_skills");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&cfg_dir)?;
+    write_skill(&shared_dir, "keep-and-edit", "Shared skill A", "Upstream v1")?;
+    write_skill(&shared_dir, "bad-skill", "Shared skill B", "Bad upstream advice")?;
+
+    let mut settings = UserSettings::default();
+    settings.extensions.custom_discovery_dirs = vec![shared_dir.display().to_string()];
+
+    // 1. Initial sync mirrors both shared skills into Mochi's git repo.
+    let rep1 = sync_from_settings(&ws, &data_dir, &cfg_dir, &settings)?;
+    assert_eq!(rep1.imported.len(), 2);
+    let ext_skills = data_dir.join("extensions/skills");
+    assert!(ext_skills.join("keep-and-edit/SKILL.md").is_file());
+    assert!(ext_skills.join("bad-skill/SKILL.md").is_file());
+
+    // 2. Simulate real model bash intent:
+    //    (a) Model adds a Mochi role slice `roles/executor.md` to `keep-and-edit` (without touching SKILL.md!).
+    fs::create_dir_all(ext_skills.join("keep-and-edit/roles"))?;
+    fs::write(ext_skills.join("keep-and-edit/roles/executor.md"), "Mochi-adapted executor guidance")?;
+    //    (b) Model intentionally removes `bad-skill` (simulating a git revert / removal of a harmful skill).
+    fs::remove_dir_all(ext_skills.join("bad-skill"))?;
+
+    // 3. Upstream updates both skills; next sync must:
+    //    - preserve Mochi's `keep-and-edit/roles/executor.md` (auto copy-on-edit!)
+    //    - NEVER resurrect `bad-skill`!
+    write_skill(&shared_dir, "keep-and-edit", "Shared skill A", "Upstream v2 overwrite attempt")?;
+    write_skill(&shared_dir, "bad-skill", "Shared skill B", "Bad upstream advice v2")?;
+    let _rep2 = sync_from_settings(&ws, &data_dir, &cfg_dir, &settings)?;
+    assert_eq!(
+        fs::read_to_string(ext_skills.join("keep-and-edit/roles/executor.md"))?,
+        "Mochi-adapted executor guidance",
+        "adding a role slice must mark the skill customized and protect it from upstream clobber"
+    );
+    assert!(
+        fs::read_to_string(ext_skills.join("keep-and-edit/SKILL.md"))?.contains("Upstream v1"),
+        "customized skill SKILL.md must not be overwritten by upstream v2"
+    );
+    assert!(
+        !ext_skills.join("bad-skill").exists(),
+        "intentionally deleted/reverted synced skill must NEVER be resurrected by subsequent sync"
+    );
     Ok(())
 }

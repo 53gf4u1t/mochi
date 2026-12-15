@@ -410,9 +410,9 @@ fn companion_compaction_strips_clone_beats_halves_qa_turns_and_preserves_post_bo
 async fn companion_keeps_pending_question_alive_when_user_chats_and_fact_agent_is_bash_only() -> Result<()> {
     use mochi::research::research_tools;
 
-    // 1. ProjectFactAgent exposes ONLY bash + mark_prunable (no redundant list_files/search_text/read_file_slice)
+    // 1. ProjectFactAgent exposes ONLY bash + mark_prunable + schedule (no redundant list_files/search_text/read_file_slice)
     let rnames: Vec<String> = research_tools().into_iter().map(|t| t.name).collect();
-    assert_eq!(rnames, vec!["bash", "mark_prunable"]);
+    assert_eq!(rnames, vec!["bash", "mark_prunable", "schedule"]);
 
     // 2. Pending question stays open if user sends another message, and can be answered later cleanly!
     let tmp = tempdir()?;

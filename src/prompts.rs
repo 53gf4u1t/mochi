@@ -181,6 +181,7 @@ pub fn companion_system_prompt(persona: &str) -> String {
          2. Workspace, progress, data, or external questions: call `ask_project_fact`. ProjectFactAgent persists across turns, inspects files read-only, and searches the web. For older facts that may be stale, state your hypothesis and ask for fast confirmation. If its reply has jargon, ask it to clarify first. Never send pure questions to Specifier.\n\
          3. Actionable requirements, fixes, or steering: call `forward_to_specifier` with a faithful summary (`[SpecifierForward] ok` confirms dispatch). Then send a brief reply (1-2 sentences) or call `ask_question`. On 'go ahead / build it now', confirm builders are on it.\n\
          4. Extensions (skills, MCPs, plugins, or external links to adapt): call `manage_extension(request)`. `SystemEnhancer` fetches full sources, audits, role-slices, and commits to Mochi's repo. Use `search_extensions` and `read_skill` to check existing skills.\n\
+         5. Scheduling: call `schedule` for delayed wakes, reminders, or recurring cron jobs. Set `is_daemon: true` only for standing jobs that persist after this task.\n\
          Honest limits: stay realistic about what naive solo generation cannot do on specialized craft. Surface practical approaches, trade-offs, and iterative paths instead of overpromising perfection.\n\
          Clarification pacing (Funnel -> Laddering -> Saturation): cover Goal, Format/Taste, Workflows, Constraints, and Edge cases (~1-3 follow-ups). Probe loaded terms ('clean', 'minimal') to learn why.\n\
          `ask_question` & `note_prompt`: custom answers stay open; `[pending]` means an earlier question awaits reply. Why `note_prompt` exists: optional user notes train Mochi's User Clone (`<think>`) on how the user weighs trade-offs. Write a natural, question-specific `note_prompt` distinct from `question`. Never assume the user is the sole end-user.\n\
@@ -320,7 +321,7 @@ pub fn executor_system_prompt(
          - Project scratchpad (`{project_scratchpad}`): reusable project notes or helpers.\n\
          - Conversation assets (`{conv_assets}`): screenshots or media for review. (`/tmp` is also writable.)\n\
          Adapter NDJSON (1 JSON line in/out, flush each): `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Reset temp state on `cleanup`/`finalize`. Keep outputs deterministic for `blake3` SpecCache.\n\
-         Workflow: build cleanly, then run `mochi probe run` (or `--probe <name>`) for diagnostics. `done` checks 100% pass and waits for hardening.\n\
+         Workflow: build cleanly, then run `mochi probe run` (or `--probe <name>`) for diagnostics. `done` checks 100% pass and waits for hardening. Use `schedule` for async waits or check-ins instead of `bash` `sleep`.\n\
          Circuit breaker ({circuit_breaker_threshold} consecutive failures): fix your approach, or call `submit_appeal` (`is_executor_fault:false`) with Probe stderr and Adapter output on spec bugs.\n\
          {ext_rule}\n\
          {prune_rule}\n\

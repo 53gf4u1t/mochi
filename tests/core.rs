@@ -233,13 +233,14 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
     {
         let calls = llm.recorded_calls();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].tools.len(), 6);
+        assert_eq!(calls[0].tools.len(), 7);
         assert_eq!(calls[0].tools[0].name, "ask_question");
         assert_eq!(calls[0].tools[1].name, "ask_project_fact");
         assert_eq!(calls[0].tools[2].name, "forward_to_specifier");
         assert_eq!(calls[0].tools[3].name, "manage_extension");
-        assert_eq!(calls[0].tools[4].name, "search_extensions");
-        assert_eq!(calls[0].tools[5].name, "read_skill");
+        assert_eq!(calls[0].tools[4].name, "schedule");
+        assert_eq!(calls[0].tools[5].name, "search_extensions");
+        assert_eq!(calls[0].tools[6].name, "read_skill");
         assert!(calls[0].tools.iter().all(|t| t.strict));
         assert_eq!(calls[0].tools.len(), calls[1].tools.len());
         assert!(calls[0].instructions.is_some());

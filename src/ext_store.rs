@@ -395,7 +395,7 @@ pub fn sync_shared_extensions(
     let mut manifest = load_sync_manifest(data_dir);
     let mut report = SyncReport::default();
 
-    // 1. Detect copy-on-edit customizations already made inside Mochi's extensions repo.
+    // 1. Detect copy-on-edit customizations (including intentional deletions/reverts) inside Mochi's repo.
     let mut mcp_cfg = load_mcp_file(&ext_dir.join("mcp.json"));
     for rec in manifest.entries.values_mut() {
         if rec.customized {
@@ -404,21 +404,25 @@ pub fn sync_shared_extensions(
         match rec.kind.as_str() {
             "skill" => {
                 let dst = ext_dir.join("skills").join(&rec.name);
-                if dst.is_dir() && let Ok(cur) = hash_dir_blake3(&dst) && cur != rec.origin_blake3 {
+                if !dst.is_dir()
+                    || hash_dir_blake3(&dst).is_ok_and(|cur| cur != rec.origin_blake3)
+                {
                     rec.customized = true;
                 }
             }
             "plugin" => {
                 let dst = ext_dir.join("plugins").join(&rec.name);
-                if dst.is_dir() && let Ok(cur) = hash_dir_blake3(&dst) && cur != rec.origin_blake3 {
+                if !dst.is_dir()
+                    || hash_dir_blake3(&dst).is_ok_and(|cur| cur != rec.origin_blake3)
+                {
                     rec.customized = true;
                 }
             }
             "mcp" => {
-                if let Some(spec) = mcp_cfg.mcp_servers.get(&rec.name)
-                    && hash_mcp_spec(spec) != rec.origin_blake3
-                {
-                    rec.customized = true;
+                match mcp_cfg.mcp_servers.get(&rec.name) {
+                    None => rec.customized = true,
+                    Some(spec) if hash_mcp_spec(spec) != rec.origin_blake3 => rec.customized = true,
+                    _ => {}
                 }
             }
             _ => {}

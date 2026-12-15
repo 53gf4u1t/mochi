@@ -1,4 +1,5 @@
 use crate::openai_types::ToolDefinition;
+use crate::scheduler::schedule_tool_def;
 use crate::web_research::parent_web_research_tools;
 use serde_json::json;
 use std::sync::OnceLock;
@@ -57,6 +58,7 @@ pub fn companion_tools() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         ),
+        schedule_tool_def(true),
     ]).clone()
 }
 
@@ -232,7 +234,7 @@ pub fn executor_tools() -> Vec<ToolDefinition> {
     static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
     CACHE.get_or_init(|| {
         let mut t = vec![
-            bash_tool(), mark_prunable_tool(),
+            bash_tool(), mark_prunable_tool(), schedule_tool_def(false),
             ToolDefinition::function("submit_appeal", "Submit a logical Appeal to Specifier ONLY when a Probe is flawed/contradictory (is_executor_fault must be false).", json!({
                 "type": "object",
                 "properties": { "probe_name": { "type": "string" }, "request_id": { "type": "string" }, "is_executor_fault": { "type": "boolean" }, "flaw_description": { "type": "string" }, "tried_and_failed": { "type": "array", "items": { "type": "string" } }, "logical_proof": { "type": "string" } },

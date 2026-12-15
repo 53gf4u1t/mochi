@@ -337,6 +337,38 @@ pub fn spawn_continuous_specifier_worker(
     ui_tx: mpsc::UnboundedSender<UiUpdate>,
     cancel: Arc<tokio::sync::Notify>,
 ) {
+    tokio::spawn({
+        let ui_tx_sched = ui_tx.clone();
+        async move {
+            let store = crate::scheduler::ScheduleStore::new(UserSettings::data_dir());
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                if ui_tx_sched.is_closed() {
+                    break;
+                }
+                if !store.path().is_file() {
+                    continue;
+                }
+                let st = store.clone();
+                let now_ms = crate::llm::now_unix_ms() as i64;
+                let Ok(Ok(fired)) =
+                    tokio::task::spawn_blocking(move || st.pop_due_daemons(now_ms)).await
+                else {
+                    continue;
+                };
+                for e in fired {
+                    let preview: String = e.prompt.chars().take(120).collect();
+                    emit_scoped(
+                        &ui_tx_sched,
+                        e.conversation_id.as_deref(),
+                        UiUpdate::PhaseMilestone(format!("Schedule {} fired: {preview}", e.id)),
+                    );
+                }
+            }
+        }
+    });
     tokio::spawn(async move {
         let mut active_conv: Option<String> = None;
         let mut active_workspace: Option<PathBuf> = None;

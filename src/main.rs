@@ -144,12 +144,22 @@ enum Commands {
     Plugin { #[command(subcommand)] action: Option<PluginCommands> },
     /// Query web search (TinyFish / Exa / RustXNG) or fetch clean Markdown
     Web { #[command(subcommand)] action: WebCommands },
+    /// Inspect or cancel standing scheduled timers & recurring crons
+    Schedule { #[command(subcommand)] action: Option<ScheduleCommands> },
     /// Internal shared Unix-socket RAG embedding daemon (auto-spawned lazily)
     #[command(hide = true)]
     Ragd {
         #[arg(long, default_value_t = 256)] dim: usize,
         #[arg(long, default_value_t = 300)] idle_secs: u64,
     },
+}
+
+#[derive(Subcommand)]
+enum ScheduleCommands {
+    /// List standing persisted daemon schedules
+    List,
+    /// Cancel a standing daemon schedule by ID
+    Cancel { id: String },
 }
 
 fn block_on_lean<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> {
@@ -363,6 +373,31 @@ fn run_main() -> Result<()> {
         Commands::Mcp { action } => block_on_lean(async { run_mcp_cli(action, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
         Commands::Plugin { action } => block_on_lean(async { run_plugin_cli(action, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
         Commands::Web { action } => block_on_lean(async { run_web_cli(action, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
+        Commands::Schedule { action } => {
+            let store = mochi::scheduler::ScheduleStore::new(UserSettings::data_dir());
+            let f = mochi::banner::CliFmt::auto();
+            match action.unwrap_or(ScheduleCommands::List) {
+                ScheduleCommands::List => {
+                    let entries = store.list_all()?;
+                    if entries.is_empty() {
+                        f.info("No standing schedules.");
+                    } else {
+                        for e in &entries {
+                            println!("{}", mochi::scheduler::format_entry_line(e));
+                        }
+                    }
+                    Ok(())
+                }
+                ScheduleCommands::Cancel { id } => {
+                    if store.remove(&id)? {
+                        f.ok(format!("Cancelled schedule {id}"));
+                        Ok(())
+                    } else {
+                        anyhow::bail!("Schedule not found: {id}");
+                    }
+                }
+            }
+        }
         Commands::Ragd { dim, idle_secs } => {
             mochi::ragd::run_ragd_server(&UserSettings::data_dir(), &mochi::embedder::default_model_cache_dir(), dim, idle_secs)
         }

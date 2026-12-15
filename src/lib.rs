@@ -51,6 +51,7 @@ pub mod research;
 pub mod rust_probe;
 pub mod sandbox;
 pub mod sandbox_procage;
+pub mod scheduler;
 pub mod session;
 pub mod session_cli;
 pub mod session_conv;

@@ -9,6 +9,7 @@ use crate::prompts::{
     extract_json_value, freehand_pruning_rule, reactive_tool_execution_rule, ste100_style_rule,
 };
 use crate::sandbox::SandboxPolicy;
+use crate::scheduler::{ScheduleManager, is_schedule_tool, schedule_tool_def};
 use crate::shell::default_cmd_timeout;
 use crate::tools::{bash_tool, mark_prunable_tool};
 use crate::transcript::Transcript;
@@ -26,7 +27,7 @@ pub const FACT_TOOL_PREFIX: &str = "[ProjectFact]: ";
 const MAX_FACT_STEPS: usize = 24;
 
 pub fn research_tools() -> Vec<ToolDefinition> {
-    vec![bash_tool(), mark_prunable_tool()]
+    vec![bash_tool(), mark_prunable_tool(), schedule_tool_def(false)]
 }
 
 /// Persistent Freehand factual Q&A subagent queried by the code-blind Companion.
@@ -49,6 +50,7 @@ pub struct ProjectFactAgent {
     transcript: Transcript,
     meter: ResourceMeter,
     web: WebResearchManager,
+    sched: ScheduleManager,
     ext: AgentExtensions,
     last_ledger_digest: Option<String>,
 }
@@ -87,7 +89,7 @@ impl ProjectFactAgent {
             "You are Mochi's persistent project-wide factual analyst serving Companion across all conversations in this project.\n\
              Reuse facts you already verified earlier in your transcript instead of re-exploring unchanged files. When Companion asks you to confirm a hypothesis from earlier turns, verify only what might have changed and confirm or correct it fast.\n\
              Use `bash` (cwd=`{}`, probes=`{}`) to inspect files, search with `rg`/`grep`, check git state, or run quick Python/CLI checks. Never guess numbers or facts. Workspace, probes, and project metadata are kernel-enforced read-only; only hidden scratchpad (`{}`) and `/tmp` are writable.\n\
-             Use `web_research_spawn`/`web_research_send`/`web_research_kill` for live external web or documentation lookups; reports arrive automatically when workers finish.\n\
+             Use `web_research_spawn`/`web_research_send`/`web_research_kill` for live external web or documentation lookups; reports arrive automatically when workers finish. Use `schedule` for async monitoring or delayed check-ins instead of `bash` `sleep`.\n\
              Audience rule: Companion CANNOT read code or inspect workspace files. Any explanation that depends on knowing code symbols, file internals, or unstated implementation details will confuse Companion. Give self-contained, direct answers in plain human language with all relevant facts included so Companion can answer the user accurately in one pass.\n\
              {prune_rule}\n\
              {exec_rule}\n\
@@ -125,6 +127,13 @@ impl ProjectFactAgent {
             transcript,
             meter,
             web,
+            sched: ScheduleManager::new(
+                config.resolved_data_dir(),
+                "project_fact",
+                config.conversation_id.clone(),
+                Some(config.workspace_dir.display().to_string()),
+                false,
+            ),
             ext,
             config: config.clone(),
             last_ledger_digest: None,
@@ -227,6 +236,7 @@ impl ProjectFactAgent {
 
         for step in 1..=MAX_FACT_STEPS {
             for n in self.web.drain_completed() {
+                let _ = self.sched.notify_event("web_research");
                 let wr_body = format!(
                     "[WebResearch {} {}]:\n{}",
                     n.research_id,
@@ -235,6 +245,10 @@ impl ProjectFactAgent {
                 );
                 self.transcript
                     .push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
+            }
+            for s in self.sched.drain_fired() {
+                self.transcript
+                    .push_user_stamped(&s.format_message(), "schedule", crate::llm::now_unix_ms())?;
             }
             self.meter.turn = step;
             let _ = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter)?;
@@ -255,18 +269,29 @@ impl ProjectFactAgent {
             self.transcript
                 .extend_assistant_output(out_items, "project_fact", &eff_model)?;
             if calls.is_empty() {
-                if self.web.active_count() > 0
-                    && let Some(n) = self.web.wait_for_next().await
-                {
-                    let wr_body = format!(
-                        "[WebResearch {} {}]:\n{}",
-                        n.research_id,
-                        if n.ok { "done" } else { "error" },
-                        n.report
-                    );
-                    self.transcript
-                        .push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
-                    continue;
+                let web_active = self.web.active_count() > 0;
+                let sched_active = self.sched.active_count() > 0;
+                if web_active || sched_active {
+                    let woke = match (web_active, sched_active) {
+                        (true, true) => tokio::select! {
+                            w = sleep_until_next_result(&mut self.web) => w.map(|n| {
+                                let _ = self.sched.notify_event("web_research");
+                                ("web_research", format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report))
+                            }),
+                            s = self.sched.wait_for_next() => s.map(|s| ("schedule", s.format_message())),
+                        },
+                        (true, false) => sleep_until_next_result(&mut self.web).await.map(|n| {
+                            let _ = self.sched.notify_event("web_research");
+                            ("web_research", format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report))
+                        }),
+                        (false, true) => self.sched.wait_for_next().await.map(|s| ("schedule", s.format_message())),
+                        _ => None,
+                    };
+                    if let Some((from_tag, body)) = woke {
+                        self.transcript
+                            .push_user_stamped(&body, from_tag, crate::llm::now_unix_ms())?;
+                        continue;
+                    }
                 }
                 let ans = resp.output_text().trim().to_string();
                 return Ok(if ans.is_empty() {
@@ -276,7 +301,7 @@ impl ProjectFactAgent {
                 });
             }
 
-            let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name));
+            let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name) || is_schedule_tool(name));
             let mut idx = 0usize;
             while idx < calls.len() {
                 if calls[idx].1 == "bash" {
@@ -328,6 +353,8 @@ impl ProjectFactAgent {
                         self.transcript.apply_mark_prunable_json(cid, args),
                         self.meter.format()
                     )
+                } else if is_schedule_tool(name) {
+                    format!("{}\n{}", self.sched.handle_tool_call(args), self.meter.format())
                 } else if let Some(ext_out) = self.ext.try_handle_call(name, args).await {
                     format!("{ext_out}\n{}", self.meter.format())
                 } else if let Some(web_out) = handle_web_research_call(&mut self.web, name, args) {
@@ -342,16 +369,28 @@ impl ProjectFactAgent {
                     .push(ResponseItem::function_call_output(cid, out))?;
                 idx += 1;
             }
-            if only_async_calls
-                && self.web.active_count() > 0
-                && let Some(n) = sleep_until_next_result(&mut self.web).await
-            {
-                self.transcript.push(ResponseItem::user(format!(
-                    "[WebResearch {} {}]:\n{}",
-                    n.research_id,
-                    if n.ok { "done" } else { "error" },
-                    n.report
-                )))?;
+            if only_async_calls {
+                let web_active = self.web.active_count() > 0;
+                let sched_active = self.sched.active_count() > 0;
+                let woke = match (web_active, sched_active) {
+                    (true, true) => tokio::select! {
+                        w = sleep_until_next_result(&mut self.web) => w.map(|n| {
+                            let _ = self.sched.notify_event("web_research");
+                            ("web_research", format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report))
+                        }),
+                        s = self.sched.wait_for_next() => s.map(|s| ("schedule", s.format_message())),
+                    },
+                    (true, false) => sleep_until_next_result(&mut self.web).await.map(|n| {
+                        let _ = self.sched.notify_event("web_research");
+                        ("web_research", format!("[WebResearch {} {}]:\n{}", n.research_id, if n.ok { "done" } else { "error" }, n.report))
+                    }),
+                    (false, true) => self.sched.wait_for_next().await.map(|s| ("schedule", s.format_message())),
+                    _ => None,
+                };
+                if let Some((from_tag, body)) = woke {
+                    self.transcript
+                        .push_user_stamped(&body, from_tag, crate::llm::now_unix_ms())?;
+                }
             }
         }
         Ok("Reached inspection step limit; summarize what is known so far.".into())

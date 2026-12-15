@@ -7,28 +7,25 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use serde_json::json;
-use std::{collections::{HashMap, VecDeque}, fs::{self, OpenOptions}, io::Write, path::PathBuf, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
+use std::{collections::{HashMap, VecDeque}, fs::{self, OpenOptions}, io::Write, path::PathBuf, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
 use tokio::{sync::{Mutex, Semaphore, mpsc}, task::JoinHandle};
 
 const MAX_CONCURRENT_WORKERS: usize = 6;
 const MAX_WORKER_STEPS: usize = 6;
 const MAX_THREADS_IN_RAM: usize = 16;
-pub const WEB_WAIT_TIMEOUT_SECS: u64 = 300;
 
 pub fn is_web_research_tool(name: &str) -> bool {
     matches!(name, "web_research_spawn" | "web_research_send" | "web_research_kill")
 }
 
-/// Puts the calling agent to sleep until the next in-flight background web research completes
-/// (bounded by `WEB_WAIT_TIMEOUT_SECS`), waking immediately on first result.
+/// Puts the calling agent to sleep until the next in-flight background web research completes,
+/// waking immediately on the first result or worker error (zero arbitrary wall-clock cap;
+/// workers already bound steps and HTTP timeouts and use a panic-safe Drop guard).
 pub async fn sleep_until_next_result(mgr: &mut WebResearchManager) -> Option<ResearchNotification> {
     if mgr.active_count() == 0 {
         return mgr.drain_completed().into_iter().next();
     }
-    tokio::time::timeout(Duration::from_secs(WEB_WAIT_TIMEOUT_SECS), mgr.wait_for_next())
-        .await
-        .ok()
-        .flatten()
+    mgr.wait_for_next().await
 }
 
 /// Shared low-RAM web toolkit (RustXNG search + local Readability fetch) shared across all agents.
@@ -172,7 +169,33 @@ struct WorkerCtx {
     tx: mpsc::UnboundedSender<ResearchNotification>, spill_dir: Option<PathBuf>,
 }
 
+struct WorkerPanicGuard {
+    rid: String,
+    running: Arc<std::sync::atomic::AtomicBool>,
+    tx: mpsc::UnboundedSender<ResearchNotification>,
+    delivered: bool,
+}
+
+impl Drop for WorkerPanicGuard {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if !self.delivered {
+            let _ = self.tx.send(ResearchNotification {
+                research_id: self.rid.clone(),
+                ok: false,
+                report: "Research worker terminated unexpectedly.".into(),
+            });
+        }
+    }
+}
+
 async fn run_worker_task(ctx: WorkerCtx) {
+    let mut guard = WorkerPanicGuard {
+        rid: ctx.rid.clone(),
+        running: Arc::clone(&ctx.running),
+        tx: ctx.tx.clone(),
+        delivered: false,
+    };
     let _permit = match ctx.sem.acquire_owned().await { Ok(p) => p, Err(_) => return };
     let res = execute_worker_loop(&ctx.llm, &ctx.model, &ctx.session_id, &ctx.tk, &ctx.history).await;
     if let Some(dir) = &ctx.spill_dir { let _ = spill_history_to_disk(dir, &ctx.rid, &ctx.history.lock().await); }
@@ -182,6 +205,7 @@ async fn run_worker_task(ctx: WorkerCtx) {
         Err(e) => ResearchNotification { research_id: ctx.rid, ok: false, report: format!("Research error: {e}") },
     };
     let _ = ctx.tx.send(notif);
+    guard.delivered = true;
 }
 
 async fn execute_worker_loop(llm: &Arc<dyn LlmClient>, model: &str, session_id: &str, tk: &WebToolkit, history: &Arc<Mutex<Vec<ResponseItem>>>) -> Result<String> {

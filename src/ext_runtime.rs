@@ -39,6 +39,21 @@ impl AgentExtensions {
     ) -> Self {
         let config_dir = UserSettings::config_dir();
         let data_dir = cfg.resolved_data_dir();
+        let es = &cfg.extensions_settings;
+        let has_shared_sync = es.sync_user_agents_skills
+            || es.sync_project_shared_skills
+            || es.sync_project_mcp
+            || es.sync_external_plugins
+            || !es.custom_discovery_dirs.is_empty()
+            || crate::ext_store::extensions_root(&data_dir).join(".sync_manifest.json").is_file();
+        if has_shared_sync {
+            let _ = crate::ext_store::sync_shared_extensions(
+                &cfg.workspace_dir,
+                &data_dir,
+                Some(&config_dir),
+                es,
+            );
+        }
         let trusted = SessionStore::from_project_data_dir(&cfg.project_data_dir)
             .and_then(|s| cfg.project_id.as_deref().and_then(|pid| s.load_project(pid).ok()))
             .map(|p| p.trusted_mcp_servers)
@@ -109,12 +124,18 @@ impl AgentExtensions {
 
     /// Augments shell-free agents (Companion, Phase-1 Specifier) with static FTS5 search instructions
     /// and native `search_extensions`/`read_skill`/`mcp_*` tools (zero fluctuating skill dumps).
+    /// For Phase-1 Specifier, omits `search_extensions`/`read_skill` when zero extensions are installed
+    /// so fresh/empty workspaces never trigger pointless Turn-1 extension-search bursts.
     pub async fn augment(&self, mut instructions: String, mut tools: Vec<ToolDefinition>) -> (String, Vec<ToolDefinition>) {
-        instructions.push_str(&format_skills_index_for(&self.skills, &self.store, self.role, false));
-        tools.push(search_extensions_tool_def());
-        tools.push(read_skill_tool_def());
+        let has_mcp = self.mcp.has_servers_for(self.role).await;
+        let expose_ext = self.role == AgentRole::Companion || self.has_skills() || has_mcp;
+        if expose_ext {
+            instructions.push_str(&format_skills_index_for(&self.skills, &self.store, self.role, false));
+            tools.push(search_extensions_tool_def());
+            tools.push(read_skill_tool_def());
+        }
         instructions.push_str(&self.mcp.format_index_for(self.role, false).await);
-        if self.mcp.has_servers_for(self.role).await { tools.extend(mcp_tool_defs()); }
+        if has_mcp { tools.extend(mcp_tool_defs()); }
         (instructions, tools)
     }
 
