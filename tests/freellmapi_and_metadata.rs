@@ -285,7 +285,7 @@ async fn freellmapi_exposes_only_auto_routes_responses_and_parses_search() -> Re
     assert!(s.is_freellmapi_search_active());
     assert!(s.active_search_summary().contains("FreeLLMApi"));
 
-    // 3. Mock local FreeLLMApi HTTP server testing `/v1/chat/completions` (tool-only filter),
+    // 3. Mock local FreeLLMApi HTTP server testing `/v1/responses` (tool-only filter),
     //    `X-Routed-Via`, `/v1/decisions` fallback, and `/v1/search`.
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -297,20 +297,23 @@ async fn freellmapi_exposes_only_auto_routes_responses_and_parses_search() -> Re
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let req_lo = req.to_ascii_lowercase();
             let first_line = req.lines().next().unwrap_or("");
-            if first_line.starts_with("POST /v1/chat/completions") {
+            if first_line.starts_with("POST /v1/responses") {
                 assert!(req_lo.contains("authorization: bearer freellmapi-test-key"));
+                assert!(!req_lo.contains("x-opencode-client"));
+                assert!(!req_lo.contains("x-opencode-org-id"));
                 assert!(req.contains("\"model\":\"auto\""));
                 assert!(req.contains("\"tools\":"));
                 assert!(!req.contains("\"cache_control\""));
                 let body = json!({
-                    "id": "chatcmpl_1",
+                    "id": "resp_1",
                     "model": "auto",
-                    "choices": [{
-                        "index": 0,
-                        "message": {"role": "assistant", "content": "hello from auto"},
-                        "finish_reason": "stop"
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "hello from auto"}]
                     }],
-                    "usage": {"prompt_tokens": 12, "completion_tokens": 5}
+                    "usage": {"input_tokens": 12, "output_tokens": 5}
                 })
                 .to_string();
                 let resp = format!(
@@ -355,7 +358,7 @@ async fn freellmapi_exposes_only_auto_routes_responses_and_parses_search() -> Re
         json!({"type": "object", "properties": {}, "additionalProperties": false}),
     );
     let input = [ResponseItem::user("hi")];
-    // With explicit tools: routes via /v1/chat/completions with tools & X-Routed-Via.
+    // With explicit tools: routes via /v1/responses with tools & X-Routed-Via.
     let resp = client
         .respond(
             ResponseRequest::new("auto", &input)
@@ -420,7 +423,7 @@ async fn live_freellmapi_inspect_openapi_responses_and_search() -> Result<()> {
         .map(|m| m.keys().collect())
         .unwrap_or_default();
     println!("OPENAPI PATHS: {paths:?}");
-    for ep in ["/v1/responses", "/v1/chat/completions", "/v1/decisions", "/v1/models", "/v1/search"] {
+    for ep in ["/v1/responses", "/v1/decisions", "/v1/models", "/v1/search"] {
         if let Some(spec) = openapi.get("paths").and_then(|p| p.get(ep)) {
             println!("SPEC {ep}: {}", serde_json::to_string(spec)?);
         }
@@ -453,7 +456,7 @@ async fn live_freellmapi_inspect_openapi_responses_and_search() -> Result<()> {
         }
     }
 
-    // 2. Test /v1/chat/completions with required tool call AND no-tool call (both enforce tool-capable routing).
+    // 2. Test /v1/responses with required tool call AND no-tool call (both enforce tool-capable routing).
     let client = ProviderClient::with_endpoint(&key, format!("{base}/v1/responses"))
         .with_provider_label("FreeLLMApi");
     let tool = ToolDefinition::function(

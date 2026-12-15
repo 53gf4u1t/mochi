@@ -469,7 +469,7 @@ pub async fn run_web_cli(action: WebCommands, cfg_dir: &Path, data_dir: &Path) -
                 .with_exa(settings.is_exa_active().then(|| settings.resolve_exa_api_key()).flatten(), None)
                 .with_tinyfish(settings.is_tinyfish_active().then(|| settings.resolve_tinyfish_api_key()).flatten(), None)
                 .with_freellmapi(
-                    settings.is_freellmapi_search_active().then(|| settings.resolve_freellmapi_api_key()).flatten(),
+                    settings.is_freellmapi_search_active().then(|| settings.api_key_for("freellmapi")).flatten(),
                     Some(settings.freellmapi_search_endpoint()),
                 )
                 .with_rustxng_enabled(settings.rustxng_enabled);
@@ -623,7 +623,7 @@ pub async fn run_ext_cli(
             }
         }
         ExtCommands::Adapt { sources, goal } => {
-            let chain = ProviderChainClient::from_settings_in_workspace(&settings, None, ws)
+            let chain = ProviderChainClient::from_settings(&settings, None)
                 .ok_or_else(|| anyhow::anyhow!("No LLM provider configured. Run `mochi setup` first."))?;
             let llm: Arc<dyn crate::llm::LlmClient> = Arc::new(chain);
             let cfg = MochiConfig::for_workspace(ws).with_settings(&settings);

@@ -143,7 +143,7 @@ impl RustXngClient {
         let settings = UserSettings::load_from(UserSettings::config_file_path()).ok();
         let exa_api_key = settings.as_ref().filter(|s| s.is_exa_active()).and_then(|s| s.resolve_exa_api_key());
         let tinyfish_api_key = settings.as_ref().filter(|s| s.is_tinyfish_active()).and_then(|s| s.resolve_tinyfish_api_key());
-        let freellmapi_api_key = settings.as_ref().filter(|s| s.is_freellmapi_search_active()).and_then(|s| s.resolve_freellmapi_api_key());
+        let freellmapi_api_key = settings.as_ref().filter(|s| s.is_freellmapi_search_active()).and_then(|s| s.api_key_for("freellmapi"));
         let freellmapi_search_url = settings
             .as_ref()
             .map(UserSettings::freellmapi_search_endpoint)

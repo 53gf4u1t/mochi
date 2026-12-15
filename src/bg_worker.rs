@@ -371,17 +371,11 @@ pub fn spawn_continuous_specifier_worker(
     });
     tokio::spawn(async move {
         let mut active_conv: Option<String> = None;
-        let mut active_workspace: Option<PathBuf> = None;
         let mut session: Option<Arc<AsyncMutex<SpecifierSession>>> = None;
         while let Some(msg) = rx.recv().await {
             if matches!(msg, BgMsg::ReloadSettings) {
                 if let Ok(fresh) = UserSettings::load_from(&config_path)
-                    && let Some(chain) = match active_workspace.as_deref() {
-                        Some(ws) => {
-                            ProviderChainClient::from_settings_in_workspace(&fresh, None, ws)
-                        }
-                        None => ProviderChainClient::from_settings(&fresh, None),
-                    }
+                    && let Some(chain) = ProviderChainClient::from_settings(&fresh, None)
                 {
                     llm = Arc::new(CountingLlmClient::with_shared(
                         Arc::new(chain),
@@ -406,7 +400,6 @@ pub fn spawn_continuous_specifier_worker(
                 } => (config, None, Some(probe_name), note),
                 BgMsg::ReloadSettings => unreachable!(),
             };
-            active_workspace = Some(config.workspace_dir.clone());
             config = config.with_settings(&settings);
             let scoped_conv = config.conversation_id.clone();
             let conv_key = scoped_conv

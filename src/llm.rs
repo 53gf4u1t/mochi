@@ -1,7 +1,7 @@
-use crate::auth::{AuthMaterial, ProviderCredential};
 use crate::config::{
-    validate_model_id, DEFAULT_OPENCODE_DECISIONS_URL, DEFAULT_OPENCODE_MODELS_URL,
+    DEFAULT_OPENCODE_DECISIONS_URL, DEFAULT_OPENCODE_MODELS_URL,
     DEFAULT_OPENROUTER_DECISIONS_URL, DEFAULT_OPENROUTER_MODELS_URL, DEFAULT_OPENROUTER_URL,
+    UserSettings, is_opencode_url, validate_model_id,
 };
 use crate::http_retry::{send_with_retries, RETRY_BACKOFFS_SECS};
 pub use crate::openai_types::{
@@ -19,15 +19,12 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 use tokio::sync::OnceCell;
 
 const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
-const OPENCODE_CHAT_URL: &str = "https://opencode.ai/inference/openai/v1/chat/completions";
-const OPENCODE_RESPONSES_URL: &str = "https://opencode.ai/inference/openai/v1/responses";
 
 #[derive(Serialize)]
 struct CacheControl {
@@ -105,182 +102,17 @@ struct ReasoningTokensDetails {
     reasoning_tokens: u32,
 }
 
-// --- OpenAI Chat Completions Wire Types ---
-
-#[derive(Serialize)]
-struct ChatCompletionsReq<'a> {
-    model: &'a str,
-    messages: Vec<ChatMessage<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<Vec<ChatToolDefinition<'a>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_choice: Option<ChatToolChoice<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_tokens: Option<u32>,
-    temperature: f32,
-    stream: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prompt_cache_key: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-struct ChatToolDefinition<'a> {
-    r#type: &'a str,
-    function: ChatFunctionDef<'a>,
-}
-
-#[derive(Serialize)]
-struct ChatFunctionDef<'a> {
-    name: &'a str,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    description: &'a str,
-    parameters: &'a Value,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    strict: bool,
-}
-
-impl<'a> From<&'a ToolDefinition> for ChatToolDefinition<'a> {
-    fn from(t: &'a ToolDefinition) -> Self {
-        Self {
-            r#type: &t.kind,
-            function: ChatFunctionDef {
-                name: &t.name,
-                description: &t.description,
-                parameters: &t.parameters,
-                strict: t.strict,
-            },
-        }
-    }
-}
-
-enum ChatToolChoice<'a> {
-    Auto,
-    None,
-    Required,
-    Named(&'a str),
-}
-
-impl<'a> From<&'a ToolChoice> for ChatToolChoice<'a> {
-    fn from(tc: &'a ToolChoice) -> Self {
-        match tc {
-            ToolChoice::Auto => Self::Auto,
-            ToolChoice::None => Self::None,
-            ToolChoice::Required => Self::Required,
-            ToolChoice::Named(name) => Self::Named(name),
-        }
-    }
-}
-
-impl Serialize for ChatToolChoice<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        match self {
-            Self::Auto => s.serialize_str("auto"),
-            Self::None => s.serialize_str("none"),
-            Self::Required => s.serialize_str("required"),
-            Self::Named(name) => {
-                serde_json::json!({ "type": "function", "function": { "name": name } }).serialize(s)
-            }
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct ChatReqToolCall<'a> {
-    id: &'a str,
-    r#type: &'static str,
-    function: ChatReqToolCallFn<'a>,
-}
-
-#[derive(Serialize)]
-struct ChatReqToolCallFn<'a> {
-    name: &'a str,
-    arguments: &'a str,
-}
-
-#[derive(Serialize)]
-struct ChatMessage<'a> {
-    role: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<ChatContent<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<ChatReqToolCall<'a>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_call_id: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum ChatContent<'a> {
-    Text(&'a str),
-    Array(Vec<ChatContentPart<'a>>),
-}
-
-#[derive(Serialize)]
-struct ChatContentPart<'a> {
-    r#type: &'static str,
-    text: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cache_control: Option<CacheControl>,
-}
-
-#[derive(Deserialize)]
-struct ChatCompletionsResp {
-    #[serde(default)]
-    choices: Vec<ChatChoice>,
-    #[serde(default)]
-    usage: Option<ChatUsage>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    error: Option<Value>,
-}
-
-#[derive(Deserialize, Default)]
-struct ChatChoice {
-    #[serde(default)]
-    message: Option<ChatMessageResp>,
-    #[serde(default)]
-    delta: Option<ChatMessageResp>,
-    #[serde(default)]
-    finish_reason: Option<String>,
-}
-
-#[derive(Deserialize, Default, Clone)]
-struct ChatRespToolCall {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    function: ChatRespToolCallFn,
-}
-
-#[derive(Deserialize, Default, Clone)]
-struct ChatRespToolCallFn {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    arguments: String,
-}
-
-#[derive(Deserialize, Default)]
-struct ChatMessageResp {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    tool_calls: Vec<ChatRespToolCall>,
-}
-
-#[derive(Deserialize, Default, Clone)]
-struct ChatUsage {
-    #[serde(default)]
-    prompt_tokens: u32,
-    #[serde(default)]
-    completion_tokens: u32,
-    #[serde(default)]
-    prompt_tokens_details: Option<CachedTokensDetails>,
-    #[serde(default)]
-    completion_tokens_details: Option<ReasoningTokensDetails>,
-    #[serde(default)]
-    cost: Option<f64>,
+fn freellmapi_dummy_tools() -> &'static [ToolDefinition] {
+    static DUMMY: OnceLock<[ToolDefinition; 1]> = OnceLock::new();
+    DUMMY.get_or_init(|| {
+        [ToolDefinition {
+            kind: "function".into(),
+            name: "never_call_this_tool".into(),
+            description: "Placeholder tool schema to enforce tool-capable model routing. Do not call.".into(),
+            parameters: serde_json::json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            strict: false,
+        }]
+    })
 }
 
 // --- Client Trait ---
@@ -334,140 +166,7 @@ pub trait LlmClient: Send + Sync {
     }
 }
 
-// --- Message & Output Converters ---
-
-fn build_chat_messages<'a>(input: &'a [ResponseItem], send_cc: bool) -> Vec<ChatMessage<'a>> {
-    let mut messages = Vec::with_capacity(input.len());
-    let last_idx = input.len().saturating_sub(1);
-    for (i, item) in input.iter().enumerate() {
-        let cc = (send_cc && i == last_idx).then_some(CacheControl {
-            r#type: "ephemeral",
-        });
-        match item {
-            ResponseItem::Message { role, content } => {
-                let role_str = match role {
-                    MessageRole::User => "user",
-                    MessageRole::Assistant => "assistant",
-                    MessageRole::Developer => "system",
-                };
-                let content_val = match cc {
-                    Some(cache_ctrl) => ChatContent::Array(vec![ChatContentPart {
-                        r#type: "text",
-                        text: content,
-                        cache_control: Some(cache_ctrl),
-                    }]),
-                    None => ChatContent::Text(content),
-                };
-                messages.push(ChatMessage {
-                    role: role_str,
-                    content: Some(content_val),
-                    tool_calls: None,
-                    tool_call_id: None,
-                });
-            }
-            ResponseItem::FunctionCall {
-                call_id,
-                name,
-                arguments,
-            } => {
-                let tc = ChatReqToolCall {
-                    id: call_id,
-                    r#type: "function",
-                    function: ChatReqToolCallFn { name, arguments },
-                };
-                if let Some(prev) = messages.last_mut()
-                    && prev.role == "assistant"
-                    && let Some(calls) = &mut prev.tool_calls
-                {
-                    calls.push(tc);
-                } else {
-                    messages.push(ChatMessage {
-                        role: "assistant",
-                        content: None,
-                        tool_calls: Some(vec![tc]),
-                        tool_call_id: None,
-                    });
-                }
-            }
-            ResponseItem::FunctionCallOutput { call_id, output } => {
-                messages.push(ChatMessage {
-                    role: "tool",
-                    content: Some(ChatContent::Text(output)),
-                    tool_calls: None,
-                    tool_call_id: Some(call_id),
-                });
-            }
-            ResponseItem::Reasoning { .. } => {}
-        }
-    }
-    messages
-}
-
-fn prepare_chat_payload(
-    req: &ResponseRequest<'_>,
-    workspace_dir: &Path,
-    inject_env_header: bool,
-) -> (Vec<ResponseItem>, Vec<ToolDefinition>) {
-    let mut input = Vec::with_capacity(req.input.len() + 1);
-    input.extend_from_slice(req.input);
-
-    let combined_system = if inject_env_header {
-        let env_header = format!(
-            "<env>\n  Working directory: {}\n  Platform: {}\n</env>",
-            workspace_dir.display(),
-            std::env::consts::OS,
-        );
-        Some(match req.instructions.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(inst) => format!("{env_header}\n\n{inst}"),
-            None => env_header,
-        })
-    } else {
-        req.instructions
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
-
-    if let Some(sys_text) = combined_system {
-        if let Some(ResponseItem::Message {
-            role: MessageRole::Developer,
-            content,
-        }) = input.first_mut()
-        {
-            let should_prepend = if inject_env_header {
-                !content.trim_start().starts_with("<env>")
-            } else {
-                content.trim() != sys_text.trim()
-            };
-            if should_prepend {
-                *content = format!("{sys_text}\n\n{content}");
-            }
-        } else {
-            input.insert(
-                0,
-                ResponseItem::Message {
-                    role: MessageRole::Developer,
-                    content: sys_text,
-                },
-            );
-        }
-    }
-
-    let mut tools = req.tools.to_vec();
-    if tools.is_empty() {
-        // Always include a non-callable tool schema so routers like FreeLLMApi strictly filter
-        // candidate models to `supports_tools == true` (preventing sticky sessions from landing
-        // on non-tool models and breaking subsequent agentic turns).
-        tools.push(ToolDefinition {
-            kind: "function".into(),
-            name: "never_call_this_tool".into(),
-            description: "A dummy tool to satisfy API payload requirements. Do not call.".into(),
-            parameters: serde_json::json!({ "type": "object", "properties": {} }),
-            strict: false,
-        });
-    }
-    (input, tools)
-}
+// --- Responses API Output Converter ---
 
 fn parse_output_items(raw_items: Vec<Value>) -> Vec<ResponseItem> {
     let mut out = Vec::with_capacity(raw_items.len());
@@ -534,70 +233,6 @@ fn parse_output_items(raw_items: Vec<Value>) -> Vec<ResponseItem> {
     out
 }
 
-fn chat_resp_to_model_response(
-    parsed: ChatCompletionsResp,
-    req_model: &str,
-) -> std::result::Result<ModelResponse, Value> {
-    if let Some(err_val) = parsed.error {
-        return Err(err_val);
-    }
-    let usage = parsed.usage.unwrap_or_default();
-    let (content, tool_calls, finish_reason) = match parsed.choices.into_iter().next() {
-        Some(c) => {
-            let msg = c.message.or(c.delta).unwrap_or_default();
-            (
-                msg.content.unwrap_or_default(),
-                msg.tool_calls,
-                c.finish_reason,
-            )
-        }
-        None => (String::new(), Vec::new(), None),
-    };
-    let mut output = Vec::with_capacity(tool_calls.len() + 1);
-    if !content.is_empty() || tool_calls.is_empty() {
-        output.push(ResponseItem::Message {
-            role: MessageRole::Assistant,
-            content,
-        });
-    }
-    for (idx, tc) in tool_calls.into_iter().enumerate() {
-        if !tc.function.name.is_empty() {
-            output.push(ResponseItem::FunctionCall {
-                call_id: if tc.id.is_empty() {
-                    format!("call_{idx}")
-                } else {
-                    tc.id
-                },
-                name: tc.function.name,
-                arguments: if tc.function.arguments.is_empty() {
-                    "{}".into()
-                } else {
-                    tc.function.arguments
-                },
-            });
-        }
-    }
-    Ok(ModelResponse {
-        output,
-        input_tokens: usage.prompt_tokens,
-        cached_tokens: usage
-            .prompt_tokens_details
-            .map(|d| d.cached_tokens)
-            .unwrap_or(0),
-        output_tokens: usage.completion_tokens,
-        reasoning_tokens: usage
-            .completion_tokens_details
-            .map(|d| d.reasoning_tokens)
-            .unwrap_or(0),
-        cost_usd: usage.cost.unwrap_or(0.0),
-        model: parsed.model.unwrap_or_else(|| req_model.to_string()),
-        routed_model: None,
-        incomplete_reason: finish_reason
-            .filter(|r| r != "stop" && r != "tool_calls")
-            .map(|r| format!("incomplete: {r}")),
-    })
-}
-
 fn responses_resp_to_model_response(
     parsed: ResponsesApiResp,
     req_model: &str,
@@ -629,80 +264,7 @@ fn responses_resp_to_model_response(
     })
 }
 
-// --- Unified Bounded SSE / JSON Stream Reader ---
-
-trait SseAccumulator: Default {
-    type Output: serde::de::DeserializeOwned;
-    fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>);
-    fn finish(self, raw_fallback: &str) -> std::result::Result<(Self::Output, bool), String>;
-}
-
-async fn read_streaming_payload<S: SseAccumulator>(
-    mut resp: reqwest::Response,
-    on_delta: Option<&TextDeltaCallback>,
-) -> Result<std::result::Result<(S::Output, bool), (String, String)>> {
-    let is_sse = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
-    let mut total_bytes = 0usize;
-
-    if !is_sse {
-        let mut buf = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            total_bytes = total_bytes.saturating_add(chunk.len());
-            if total_bytes > MAX_RESPONSE_BODY_BYTES {
-                return Err(anyhow!(
-                    "response body exceeded {} MiB limit",
-                    MAX_RESPONSE_BODY_BYTES / (1024 * 1024)
-                ));
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        let raw = String::from_utf8_lossy(&buf).into_owned();
-        let trimmed = raw.trim();
-        if trimmed.starts_with('{') {
-            return Ok(serde_json::from_str::<S::Output>(trimmed)
-                .map(|r| (r, false))
-                .map_err(|e| (e.to_string(), raw)));
-        }
-        let mut acc = S::default();
-        for line in raw.lines() {
-            acc.ingest_line(line, on_delta);
-        }
-        return Ok(acc.finish(&raw).map_err(|e| (e, raw)));
-    }
-
-    let mut acc = S::default();
-    let mut line_buf = Vec::with_capacity(4096);
-    let mut preview = String::new();
-    while let Some(chunk) = resp.chunk().await? {
-        total_bytes = total_bytes.saturating_add(chunk.len());
-        if total_bytes > MAX_RESPONSE_BODY_BYTES {
-            return Err(anyhow!(
-                "SSE stream exceeded {} MiB limit",
-                MAX_RESPONSE_BODY_BYTES / (1024 * 1024)
-            ));
-        }
-        if preview.len() < 240 {
-            let take = chunk.len().min(240 - preview.len());
-            preview.push_str(&String::from_utf8_lossy(&chunk[..take]));
-        }
-        for &b in &chunk {
-            if b == b'\n' {
-                acc.ingest_line(&String::from_utf8_lossy(&line_buf), on_delta);
-                line_buf.clear();
-            } else {
-                line_buf.push(b);
-            }
-        }
-    }
-    if !line_buf.is_empty() {
-        acc.ingest_line(&String::from_utf8_lossy(&line_buf), on_delta);
-    }
-    Ok(acc.finish(&preview).map_err(|e| (e, preview)))
-}
+// --- Bounded Responses API SSE / JSON Stream Reader ---
 
 #[derive(Default)]
 struct SseResponsesState {
@@ -714,13 +276,19 @@ struct SseResponsesState {
     emitted_delta: bool,
 }
 
-impl SseAccumulator for SseResponsesState {
-    type Output = ResponsesApiResp;
-
+impl SseResponsesState {
     fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>) {
-        let Some(data) = parse_sse_data_line(raw_line, &mut self.saw_sse_data) else {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
+            return;
+        }
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
             return;
         };
+        self.saw_sse_data = true;
+        if data.is_empty() || data == "[DONE]" {
+            return;
+        }
         let Ok(v) = serde_json::from_str::<Value>(data) else {
             return;
         };
@@ -815,147 +383,80 @@ impl SseAccumulator for SseResponsesState {
     }
 }
 
-#[derive(Default)]
-struct SseChatState {
-    text_deltas: String,
-    tool_calls: Vec<ChatRespToolCall>,
-    finish_reason: Option<String>,
-    usage: Option<ChatUsage>,
-    model: Option<String>,
-    sse_error: Option<Value>,
-    saw_sse_data: bool,
-    emitted_delta: bool,
-}
+async fn read_responses_payload(
+    mut resp: reqwest::Response,
+    on_delta: Option<&TextDeltaCallback>,
+) -> Result<std::result::Result<(ResponsesApiResp, bool), (String, String)>> {
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+    let mut total_bytes = 0usize;
 
-impl SseAccumulator for SseChatState {
-    type Output = ChatCompletionsResp;
-
-    fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>) {
-        let Some(data) = parse_sse_data_line(raw_line, &mut self.saw_sse_data) else {
-            return;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(data) else {
-            return;
-        };
-
-        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-            self.sse_error = Some(err.clone());
-            return;
+    if !is_sse {
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > MAX_RESPONSE_BODY_BYTES {
+                return Err(anyhow!(
+                    "response body exceeded {} MiB limit",
+                    MAX_RESPONSE_BODY_BYTES / (1024 * 1024)
+                ));
+            }
+            buf.extend_from_slice(&chunk);
         }
-        if let Some(m) = v.get("model").and_then(Value::as_str) {
-            self.model = Some(m.to_string());
+        let raw = String::from_utf8_lossy(&buf).into_owned();
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{') {
+            return Ok(serde_json::from_str::<ResponsesApiResp>(trimmed)
+                .map(|r| (r, false))
+                .map_err(|e| (e.to_string(), raw)));
         }
-        if let Some(u_val) = v.get("usage").filter(|u| !u.is_null())
-            && let Ok(u) = serde_json::from_value::<ChatUsage>(u_val.clone())
-        {
-            self.usage = Some(u);
+        let mut acc = SseResponsesState::default();
+        for line in raw.lines() {
+            acc.ingest_line(line, on_delta);
         }
+        return Ok(acc.finish(&raw).map_err(|e| (e, raw)));
+    }
 
-        if let Some(choices) = v.get("choices").and_then(Value::as_array) {
-            for choice in choices {
-                if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
-                    self.finish_reason = Some(fr.to_string());
-                }
-                if let Some(delta) = choice.get("delta") {
-                    if let Some(content) = delta.get("content").and_then(Value::as_str)
-                        && !content.is_empty()
-                    {
-                        self.text_deltas.push_str(content);
-                        self.emitted_delta = true;
-                        if let Some(cb) = on_delta {
-                            cb(content);
-                        }
-                    }
-                    if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                        for tc in tcs {
-                            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                            if self.tool_calls.len() <= idx {
-                                self.tool_calls
-                                    .resize_with(idx + 1, ChatRespToolCall::default);
-                            }
-                            let slot = &mut self.tool_calls[idx];
-                            if let Some(id) = tc.get("id").and_then(Value::as_str)
-                                && !id.is_empty()
-                            {
-                                slot.id = id.to_string();
-                            }
-                            if let Some(f) = tc.get("function") {
-                                if let Some(n) = f.get("name").and_then(Value::as_str) {
-                                    slot.function.name.push_str(n);
-                                }
-                                if let Some(a) = f.get("arguments").and_then(Value::as_str) {
-                                    slot.function.arguments.push_str(a);
-                                }
-                            }
-                        }
-                    }
-                }
+    let mut acc = SseResponsesState::default();
+    let mut line_buf = Vec::with_capacity(4096);
+    let mut preview = String::new();
+    while let Some(chunk) = resp.chunk().await? {
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > MAX_RESPONSE_BODY_BYTES {
+            return Err(anyhow!(
+                "SSE stream exceeded {} MiB limit",
+                MAX_RESPONSE_BODY_BYTES / (1024 * 1024)
+            ));
+        }
+        if preview.len() < 240 {
+            let take = chunk.len().min(240 - preview.len());
+            preview.push_str(&String::from_utf8_lossy(&chunk[..take]));
+        }
+        for &b in &chunk {
+            if b == b'\n' {
+                acc.ingest_line(&String::from_utf8_lossy(&line_buf), on_delta);
+                line_buf.clear();
+            } else {
+                line_buf.push(b);
             }
         }
     }
-
-    fn finish(
-        self,
-        raw_fallback: &str,
-    ) -> std::result::Result<(ChatCompletionsResp, bool), String> {
-        let emitted = self.emitted_delta;
-        if let Some(err) = self.sse_error {
-            return Ok((
-                ChatCompletionsResp {
-                    choices: Vec::new(),
-                    usage: self.usage,
-                    model: self.model,
-                    error: Some(err),
-                },
-                emitted,
-            ));
-        }
-        if self.saw_sse_data {
-            return Ok((
-                ChatCompletionsResp {
-                    choices: vec![ChatChoice {
-                        message: Some(ChatMessageResp {
-                            content: (!self.text_deltas.is_empty()).then_some(self.text_deltas),
-                            tool_calls: self.tool_calls,
-                        }),
-                        delta: None,
-                        finish_reason: self.finish_reason.or_else(|| Some("stop".into())),
-                    }],
-                    usage: self.usage,
-                    model: self.model,
-                    error: None,
-                },
-                emitted,
-            ));
-        }
-        let trimmed = raw_fallback.trim();
-        if trimmed.starts_with('{') {
-            return serde_json::from_str::<ChatCompletionsResp>(trimmed)
-                .map(|r| (r, false))
-                .map_err(|e| e.to_string());
-        }
-        Err("SSE stream ended without a completed response event".into())
+    if !line_buf.is_empty() {
+        acc.ingest_line(&String::from_utf8_lossy(&line_buf), on_delta);
     }
+    Ok(acc.finish(&preview).map_err(|e| (e, preview)))
 }
 
-fn parse_sse_data_line<'a>(raw_line: &'a str, saw_sse_data: &mut bool) -> Option<&'a str> {
-    let line = raw_line.trim();
-    if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
-        return None;
-    }
-    let data = line.strip_prefix("data:").map(str::trim)?;
-    *saw_sse_data = true;
-    (!data.is_empty() && data != "[DONE]").then_some(data)
-}
-
-// --- ProviderClient ---
+// --- ProviderClient (Responses API Only) ---
 
 pub struct ProviderClient {
     http: Client,
-    credential: ProviderCredential,
+    api_key: String,
     endpoint: String,
     provider_label: Option<&'static str>,
-    workspace_dir: PathBuf,
     decisions_override: Option<String>,
     caps_cache: OnceCell<HashMap<String, ModelCaps>>,
     cache_ctrl_unsupported: Mutex<HashSet<String>>,
@@ -968,16 +469,11 @@ impl ProviderClient {
     }
 
     pub fn with_endpoint(api_key: impl Into<String>, endpoint: impl Into<String>) -> Self {
-        Self::with_credential(ProviderCredential::api_key(api_key), endpoint)
-    }
-
-    pub fn with_credential(credential: ProviderCredential, endpoint: impl Into<String>) -> Self {
         Self {
             http: crate::fs_util::shared_http().clone(),
-            credential,
+            api_key: api_key.into(),
             endpoint: endpoint.into(),
             provider_label: None,
-            workspace_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             decisions_override: None,
             caps_cache: OnceCell::new(),
             cache_ctrl_unsupported: Mutex::new(HashSet::new()),
@@ -990,38 +486,13 @@ impl ProviderClient {
         self
     }
 
-    pub fn with_workspace_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.workspace_dir = dir.into();
-        self
-    }
-
-    pub fn workspace_dir(&self) -> &Path {
-        &self.workspace_dir
-    }
-
-    pub fn credential(&self) -> &ProviderCredential {
-        &self.credential
-    }
-
     pub fn with_decisions_endpoint(mut self, url: impl Into<String>) -> Self {
         self.decisions_override = Some(url.into());
         self
     }
 
     fn is_opencode(&self) -> bool {
-        url::Url::parse(&self.endpoint)
-            .ok()
-            .and_then(|u| {
-                u.host_str().map(|h| {
-                    h.eq_ignore_ascii_case("opencode.ai")
-                        || h.to_ascii_lowercase().ends_with(".opencode.ai")
-                })
-            })
-            .unwrap_or(false)
-    }
-
-    fn is_opencode_oauth(&self) -> bool {
-        self.is_opencode() && self.credential.is_oauth()
+        is_opencode_url(&self.endpoint)
     }
 
     fn is_freellmapi(&self) -> bool {
@@ -1040,23 +511,8 @@ impl ProviderClient {
     }
 
     fn inference_endpoint(&self) -> String {
-        if self.is_opencode_oauth() {
-            return OPENCODE_CHAT_URL.into();
-        }
-        if self.is_freellmapi() {
-            if let Some(prefix) = self.endpoint.strip_suffix("/responses") {
-                return format!("{prefix}/chat/completions");
-            }
-            if self.endpoint.ends_with("/chat/completions") {
-                return self.endpoint.clone();
-            }
-            return format!("{}/v1/chat/completions", self.endpoint.trim_end_matches('/'));
-        }
-        if self.is_opencode() {
-            return OPENCODE_RESPONSES_URL.into();
-        }
-        if let Some(prefix) = self.endpoint.strip_suffix("/chat/completions") {
-            return format!("{prefix}/responses");
+        if self.is_freellmapi() && !self.endpoint.ends_with("/responses") {
+            return format!("{}/v1/responses", self.endpoint.trim_end_matches('/'));
         }
         self.endpoint.clone()
     }
@@ -1065,10 +521,8 @@ impl ProviderClient {
         if self.is_opencode() {
             return DEFAULT_OPENCODE_MODELS_URL.into();
         }
-        for suffix in ["/responses", "/chat/completions"] {
-            if let Some(p) = self.endpoint.strip_suffix(suffix) {
-                return format!("{p}/models");
-            }
+        if let Some(p) = self.endpoint.strip_suffix("/responses") {
+            return format!("{p}/models");
         }
         DEFAULT_OPENROUTER_MODELS_URL.into()
     }
@@ -1078,30 +532,22 @@ impl ProviderClient {
             return ov.clone();
         }
         if self.is_freellmapi() {
-            for suffix in ["/v1/responses", "/v1/chat/completions"] {
-                if let Some(p) = self.endpoint.strip_suffix(suffix) {
-                    return format!("{p}/v1/decisions");
-                }
-            }
-            return format!("{}/v1/decisions", self.endpoint.trim_end_matches('/'));
+            let base = self
+                .endpoint
+                .strip_suffix("/v1/responses")
+                .unwrap_or_else(|| self.endpoint.trim_end_matches('/'));
+            return format!("{base}/v1/decisions");
         }
         if self.is_opencode() {
             return DEFAULT_OPENCODE_DECISIONS_URL.into();
         }
-        for suffix in ["/v1/responses", "/v1/chat/completions"] {
-            if let Some(p) = self.endpoint.strip_suffix(suffix) {
-                return format!("{p}/alpha/decisions");
-            }
+        if let Some(p) = self.endpoint.strip_suffix("/v1/responses") {
+            return format!("{p}/alpha/decisions");
         }
         DEFAULT_OPENROUTER_DECISIONS_URL.into()
     }
 
-    fn post_req(
-        &self,
-        url: &str,
-        session_id: Option<&str>,
-        auth: &AuthMaterial,
-    ) -> reqwest::RequestBuilder {
+    fn post_req(&self, url: &str, session_id: Option<&str>) -> reqwest::RequestBuilder {
         let ck = session_id.map(compact_cache_key);
         let hsid = session_id.map(|s| {
             if s.len() <= 256 {
@@ -1113,43 +559,25 @@ impl ProviderClient {
         let mut r = self
             .http
             .post(url)
-            .header("Authorization", format!("Bearer {}", auth.bearer))
+            .header("Authorization", format!("Bearer {}", self.api_key))
             .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi")
             .header("X-Title", "Mochi")
-            .header("Content-Type", "application/json")
-            .header("x-opencode-client", "cli");
-        if let Some(org) = &auth.oauth_org_id {
-            r = r.header("x-opencode-org-id", org);
+            .header("Content-Type", "application/json");
+        if let Some(sid) = hsid {
+            r = r.header("x-session-id", sid);
         }
-        if self.is_opencode_oauth() {
-            let sid = "ses_d8cab860cffeVjHw2ZUpsy4I92";
-            r = r
-                .header("x-session-id", sid)
-                .header("x-session-affinity", sid);
-        } else {
-            if let Some(sid) = hsid {
-                r = r.header("x-session-id", sid);
-            }
-        }
-
         r
     }
 
-    fn credential_is_empty(&self) -> bool {
-        matches!(&self.credential, ProviderCredential::ApiKey(k) if k.trim().is_empty())
-    }
-
     fn empty_key_error(&self) -> anyhow::Error {
-        anyhow!(
-            "{} is empty",
-            if self.is_freellmapi() {
-                "FREELLMAPI_API_KEY"
-            } else if self.is_opencode() {
-                "OPENCODE_API_KEY"
-            } else {
-                "OPENROUTER_API_KEY"
-            }
-        )
+        let prov = if self.is_freellmapi() {
+            "freellmapi"
+        } else if self.is_opencode() {
+            "opencode"
+        } else {
+            "openrouter"
+        };
+        anyhow!("{} is empty", UserSettings::provider_env_var(prov))
     }
 
     async fn load_catalog(&self) -> &HashMap<String, ModelCaps> {
@@ -1168,7 +596,7 @@ impl ProviderClient {
     /// and `:free` models, relying on runtime HTTP 400 auto-downgrade if an endpoint rejects it.
     pub fn should_send_cache_control(&self, model: &str, caps: Option<ModelCaps>) -> bool {
         if self.is_freellmapi()
-            || (self.is_opencode() && !self.credential.is_oauth())
+            || self.is_opencode()
             || self.cache_ctrl_unsupported.lock().unwrap().contains(model)
         {
             return false;
@@ -1184,7 +612,7 @@ impl ProviderClient {
 impl LlmClient for ProviderClient {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
         validate_model_id(req.model)?;
-        if self.credential_is_empty() {
+        if self.api_key.trim().is_empty() {
             return Err(self.empty_key_error());
         }
 
@@ -1193,70 +621,47 @@ impl LlmClient for ProviderClient {
         let mut use_stream = !self.stream_unsupported.lock().unwrap().contains(req.model);
         let mut tc_override: Option<ToolChoice> = None;
         let mut body_retries = 0usize;
-        let mut oauth_refreshed = false;
 
         let cache_key = req.session_id.map(compact_cache_key);
-        let use_chat = self.is_opencode_oauth() || self.is_freellmapi();
         let url = self.inference_endpoint();
-        let chat_prepared =
-            use_chat.then(|| prepare_chat_payload(&req, &self.workspace_dir, self.is_opencode_oauth()));
 
         for _ in 0..8 {
-            let auth = self.credential.material().await?;
             let resp = send_with_retries(
                 || {
-                    let mut rb = self.post_req(&url, req.session_id, &auth);
+                    let mut rb = self.post_req(&url, req.session_id);
                     if self.is_freellmapi() && !req.tools.is_empty() {
                         rb = rb.header("X-FreeLLM-Task-Type", "code");
                     }
-                    if let Some((chat_input, chat_tools_raw)) = &chat_prepared {
-                        let chat_tools: Vec<ChatToolDefinition<'_>> = chat_tools_raw
-                            .iter()
-                            .map(ChatToolDefinition::from)
-                            .collect();
-                        let chat_tool_choice = if !req.tools.is_empty() {
-                            tc_override
-                                .as_ref()
-                                .or(req.tool_choice.as_ref())
-                                .map(ChatToolChoice::from)
-                        } else if self.is_freellmapi() {
-                            // Keep tool-only routing active while preventing the dummy tool from being called.
-                            Some(match tc_override.as_ref() {
-                                Some(ov) => ChatToolChoice::from(ov),
-                                None => ChatToolChoice::None,
-                            })
-                        } else {
-                            None
-                        };
-                        rb.json(&ChatCompletionsReq {
-                            model: req.model,
-                            messages: build_chat_messages(chat_input, send_cc),
-                            tools: Some(chat_tools),
-                            tool_choice: chat_tool_choice,
-                            max_tokens: req.max_output_tokens,
-                            temperature: 0.2,
-                            stream: use_stream,
-                            prompt_cache_key: cache_key.as_deref(),
-                        })
+                    // FreeLLMApi only enforces `supports_tools == true` when `tools` is non-empty,
+                    // so include a non-callable dummy tool + `tool_choice: none` on tool-free turns.
+                    let (wire_tools, wire_choice) = if !req.tools.is_empty() {
+                        (
+                            Some(req.tools),
+                            tc_override.as_ref().or(req.tool_choice.as_ref()),
+                        )
+                    } else if self.is_freellmapi() {
+                        (
+                            Some(freellmapi_dummy_tools()),
+                            Some(tc_override.as_ref().unwrap_or(&ToolChoice::None)),
+                        )
                     } else {
-                        rb.json(&ResponsesApiReq {
-                            model: req.model,
-                            instructions: req.instructions,
-                            input: req.input,
-                            tools: (!req.tools.is_empty()).then_some(req.tools),
-                            tool_choice: (!req.tools.is_empty())
-                                .then_some(tc_override.as_ref().or(req.tool_choice.as_ref()))
-                                .flatten(),
-                            max_output_tokens: req.max_output_tokens,
-                            temperature: 0.2,
-                            store: false,
-                            stream: use_stream,
-                            cache_control: send_cc.then_some(CacheControl {
-                                r#type: "ephemeral",
-                            }),
-                            prompt_cache_key: cache_key.as_deref(),
-                        })
-                    }
+                        (None, None)
+                    };
+                    rb.json(&ResponsesApiReq {
+                        model: req.model,
+                        instructions: req.instructions,
+                        input: req.input,
+                        tools: wire_tools,
+                        tool_choice: wire_choice,
+                        max_output_tokens: req.max_output_tokens,
+                        temperature: 0.2,
+                        store: false,
+                        stream: use_stream,
+                        cache_control: send_cc.then_some(CacheControl {
+                            r#type: "ephemeral",
+                        }),
+                        prompt_cache_key: cache_key.as_deref(),
+                    })
                 },
                 &format!("{} ({})", self.provider_name(), req.model),
                 &RETRY_BACKOFFS_SECS,
@@ -1267,14 +672,6 @@ impl LlmClient for ProviderClient {
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
                 let lo = body.to_ascii_lowercase();
-                if matches!(status.as_u16(), 401 | 403)
-                    && self.credential.is_oauth()
-                    && !oauth_refreshed
-                {
-                    oauth_refreshed = true;
-                    self.credential.force_refresh().await?;
-                    continue;
-                }
                 if status.as_u16() == 400 && use_stream && lo.contains("stream") {
                     self.stream_unsupported
                         .lock()
@@ -1308,20 +705,10 @@ impl LlmClient for ProviderClient {
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let parsed_outcome: Result<
-                std::result::Result<
-                    (std::result::Result<ModelResponse, Value>, bool),
-                    (String, String),
-                >,
-            > = if use_chat {
-                read_streaming_payload::<SseChatState>(resp, req.on_text_delta.as_ref())
+            let parsed_outcome =
+                read_responses_payload(resp, req.on_text_delta.as_ref())
                     .await
-                    .map(|r| r.map(|(p, em)| (chat_resp_to_model_response(p, req.model), em)))
-            } else {
-                read_streaming_payload::<SseResponsesState>(resp, req.on_text_delta.as_ref())
-                    .await
-                    .map(|r| r.map(|(p, em)| (responses_resp_to_model_response(p, req.model), em)))
-            };
+                    .map(|r| r.map(|(p, em)| (responses_resp_to_model_response(p, req.model), em)));
 
             let (model_res, emitted_deltas) = match parsed_outcome {
                 Ok(Ok(pair)) => pair,
@@ -1333,10 +720,9 @@ impl LlmClient for ProviderClient {
                     continue;
                 }
                 Ok(Err((e, raw_preview))) => {
-                    let kind = if use_chat { "Chat" } else { "Responses" };
                     let preview: String = raw_preview.chars().take(200).collect();
                     return Err(anyhow!(
-                        "parse {} {kind} payload: {e} (body: {preview})",
+                        "parse {} Responses payload: {e} (body: {preview})",
                         self.provider_name()
                     ));
                 }
@@ -1390,7 +776,7 @@ impl LlmClient for ProviderClient {
         session_id: Option<&str>,
     ) -> Result<Option<HashMap<String, f32>>> {
         validate_model_id(model)?;
-        if self.credential_is_empty() {
+        if self.api_key.trim().is_empty() {
             return Err(self.empty_key_error());
         }
         let qmap: serde_json::Map<String, Value> = questions
@@ -1408,23 +794,12 @@ impl LlmClient for ProviderClient {
             .collect();
         let payload = serde_json::json!({ "model": model, "state": state, "questions": qmap });
         let ep = self.decisions_endpoint();
-        let auth = self.credential.material().await?;
-        let mut resp = send_with_retries(
-            || self.post_req(&ep, session_id, &auth).json(&payload),
+        let resp = send_with_retries(
+            || self.post_req(&ep, session_id).json(&payload),
             &format!("{} Decisions ({model})", self.provider_name()),
             &RETRY_BACKOFFS_SECS,
         )
         .await?;
-        if matches!(resp.status().as_u16(), 401 | 403) && self.credential.is_oauth() {
-            self.credential.force_refresh().await?;
-            let auth = self.credential.material().await?;
-            resp = send_with_retries(
-                || self.post_req(&ep, session_id, &auth).json(&payload),
-                &format!("{} Decisions ({model})", self.provider_name()),
-                &RETRY_BACKOFFS_SECS,
-            )
-            .await?;
-        }
         if !resp.status().is_success() {
             if self.is_freellmapi() {
                 // If no decision model key is enabled in FreeLLMApi, fall back cleanly to LLM mode.

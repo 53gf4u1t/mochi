@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Scheduling, Web Research & Multi-Provider Auth:**
   - Unified native `schedule` tool (one-shot duration, RFC3339 `wake_at`, 5-field UTC `cron`, event conditions, and persisted Companion daemon jobs) plus `mochi schedule list|cancel`.
   - Async `WebResearchAgent` worker pool backed by TinyFish Search & Batch Fetch (auto-escalating JS SPAs), Exa lite/auto, FreeLLMApi search, and opt-in local `RustXNG` metasearch with SSRF-guarded Readability Markdown fetching.
-  - Simultaneous multi-provider authentication (`auth.json` with `0600` permissions) for OpenCode Console (OAuth Device Flow & API key), OpenRouter, and FreeLLMApi (`Auto` routing with tool-use filtering), decoupled named Model Profiles, and explicit per-role `(provider, model)` assignment.
+  - Simultaneous multi-provider API-key authentication (`auth.json` with `0600` permissions) for OpenCode Console, OpenRouter, and FreeLLMApi (`Auto` routing with tool-use filtering), decoupled named Model Profiles, and explicit per-role `(provider, model)` assignment.
 - **Catppuccin Mocha TUI (`OpenTUI`) & Scriptable CLI:**
   - Native Zig/Yoga 4-view workspace (`Chat`, `Probes`, `Clone`, `Settings`) with responsive 3-pane Workspace Tree, live sub-thread zoom/steering, Probes Progress rail, inline Question & Permission cards, unified fuzzy-ranked Model Picker, Command Palette (`Ctrl+P`), and Sessions Switcher (`Ctrl+S`).
   - Full stateful CLI parity (`ask`, `answer`, `status`, `probes`, `resolve`, `probe check|run`, `rust build`, `ext`, `skill`, `mcp`, `plugin`, `web`, `schedule`, `clone`, `rag`, `chat`, `project`, `auth`, `profile`, `persona`, `setup`, `uninstall`), one-command `install.sh`, and `.tar.zst` cold conversation auto-archiving.
@@ -43,6 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Guarded Exploiter against mutating read-only Probes even under `--no-sandbox` (automatic rollback + diagnostic) and removed legacy `worktree.rs` `state_dir` override that hid parallel worktree Adapters from the conversation directory.
 - Fixed Harbor task filtering (`-i` / `-x` with bare and `org/task` package patterns), artifact archiving depth (`-maxdepth 6` + `subconversations` fallback), and FreeLLMApi `host.docker.internal` container forwarding.
 - Fixed copy-on-edit extension sync so intentionally deleted or reverted synced extensions are never resurrected.
+
+### Removed
+- Removed OpenCode OAuth Device Flow (`--oauth`, `OAuthSession`, `ProviderCredential` enum, `x-opencode-client`, `x-opencode-org-id`, and `x-session-affinity` headers); all LLM providers now authenticate uniformly via API keys (`auth.json` or env vars).
+- Removed the Chat Completions API client path from `src/llm.rs`; OpenRouter, OpenCode, and FreeLLMApi now all use a single OpenAI Responses API (`/v1/responses`) transport.
+- Removed redundant/single-use provider endpoint and workspace helper wrappers across `config.rs`, `provider_chain.rs`, `llm.rs`, `models_cache.rs`, and `cli.rs`.
 - Removed arbitrary wall-clock `WEB_WAIT_TIMEOUT_SECS` on `sleep_until_next_result` and added panic-safe worker `Drop` guards.
 - Hardened SSE decoding, HTTP 200 error-body retries, truncated tool-call JSON recovery, and symlink/traversal validation across Skills, Plugins, MCPs, Archives, and `AgentBridge`.
 

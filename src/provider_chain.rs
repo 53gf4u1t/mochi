@@ -9,7 +9,6 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
 /// Maps legacy unqualified default model IDs across providers when constructing presets;
@@ -50,16 +49,6 @@ pub struct ProviderChainClient {
 }
 
 impl ProviderChainClient {
-    pub fn new(provider: impl Into<String>, client: Arc<dyn LlmClient>) -> Self {
-        let p = provider.into();
-        let mut clients = HashMap::new();
-        clients.insert(p.clone(), client);
-        Self {
-            default_provider: p,
-            clients,
-        }
-    }
-
     pub fn from_map(
         default_provider: impl Into<String>,
         clients: HashMap<String, Arc<dyn LlmClient>>,
@@ -71,15 +60,7 @@ impl ProviderChainClient {
     }
 
     pub fn from_settings(settings: &UserSettings, custom_endpoint: Option<&str>) -> Option<Self> {
-        Self::build(settings, custom_endpoint, None, None)
-    }
-
-    pub fn from_settings_in_workspace(
-        settings: &UserSettings,
-        custom_endpoint: Option<&str>,
-        workspace_dir: &Path,
-    ) -> Option<Self> {
-        Self::build(settings, custom_endpoint, None, Some(workspace_dir))
+        Self::build(settings, custom_endpoint, None)
     }
 
     pub fn from_settings_with_decisions(
@@ -87,35 +68,31 @@ impl ProviderChainClient {
         custom_endpoint: Option<&str>,
         custom_decisions: Option<&str>,
     ) -> Option<Self> {
-        Self::build(settings, custom_endpoint, custom_decisions, None)
+        Self::build(settings, custom_endpoint, custom_decisions)
     }
 
     fn build(
         settings: &UserSettings,
         custom_endpoint: Option<&str>,
         custom_decisions: Option<&str>,
-        workspace_dir: Option<&Path>,
     ) -> Option<Self> {
         let use_custom = custom_endpoint.filter(|u| {
             !u.is_empty() && *u != DEFAULT_OPENROUTER_URL && *u != DEFAULT_OPENCODE_URL
         });
         let mut clients: HashMap<String, Arc<dyn LlmClient>> = HashMap::new();
         for prov in UserSettings::ALL_PROVIDERS {
-            let Some(credential) = settings.credential_for(prov) else {
+            let Some(api_key) = settings.api_key_for(prov) else {
                 continue;
             };
             let ep = if prov == settings.active_provider() {
                 use_custom
                     .map(str::to_string)
-                    .unwrap_or_else(|| settings.responses_endpoint_for_settings(prov))
+                    .unwrap_or_else(|| settings.responses_endpoint_for(prov))
             } else {
-                settings.responses_endpoint_for_settings(prov)
+                settings.responses_endpoint_for(prov)
             };
-            let mut client = ProviderClient::with_credential(credential, ep)
+            let mut client = ProviderClient::with_endpoint(api_key, ep)
                 .with_provider_label(UserSettings::provider_label_for(prov));
-            if let Some(ws) = workspace_dir {
-                client = client.with_workspace_dir(ws);
-            }
             if let Some(dec) = custom_decisions {
                 client = client.with_decisions_endpoint(dec);
             }
@@ -168,13 +145,13 @@ impl ProviderChainClient {
     }
 }
 
-/// Formats connected provider status for CLI/TUI summaries (both providers can be authenticated at once).
+/// Formats connected provider status for CLI/TUI summaries (all providers can be authenticated at once).
 pub fn format_provider_chain(s: &UserSettings) -> String {
     UserSettings::ALL_PROVIDERS
         .iter()
         .map(|p| {
-            let status = match s.credential_for(p) {
-                Some(c) => format!("Connected · {}", c.summary()),
+            let status = match s.masked_key_for(p) {
+                Some(mask) => format!("Connected · {mask}"),
                 None => "Not signed in".into(),
             };
             format!("{} [{status}]", UserSettings::provider_label_for(p))

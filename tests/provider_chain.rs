@@ -9,11 +9,9 @@ use mochi::config::{
 use mochi::llm::{LlmClient, MockLlmClient, ModelResponse, ProviderClient, ResponseItem, ResponseRequest};
 use mochi::models_cache::load_or_fetch_catalog;
 use mochi::provider_chain::{ProviderChainClient, format_provider_chain, map_model_for_provider};
-use mochi::setup_wizard::{SetupWizardState, WizardAction, handle_wizard_key};
+use mochi::setup_wizard::{SetupWizardState, handle_wizard_key};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
-
-static OAUTH_ENV_LOCK: Mutex<()> = Mutex::new(());
+use std::sync::Arc;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -80,19 +78,10 @@ fn multi_auth_providers_and_profiles_switch_cleanly_without_auto_fallback() {
     // Deleting the last remaining profile fails closed cleanly!
     assert!(s.delete_profile("default").is_err());
 
-    // OpenCode 1-method auth exclusivity: setting OAuth clears API key; setting API key clears OAuth!
-    let tok = mochi::auth::OauthTokens {
-        access: "acc".into(), refresh: "ref".into(), expires_at: 9_999_999_999_999,
-        server: "https://opencode.ai/console".into(), account_id: None, email: Some("u@test".into()),
-        org_id: None, org_name: None,
-    };
-    s.set_oauth_for("opencode", &tok);
-    assert!(s.auth.oauth_tokens("opencode").is_some());
-    assert!(s.auth.api_key("opencode").is_none());
-    assert!(s.opencode_api_key.is_none());
+    // Setting OpenCode API key clears any legacy inline key in config.json.
     s.set_api_key_for("opencode", "oc-exclusive-key".into());
-    assert!(s.auth.api_key("opencode").is_some());
-    assert!(s.auth.oauth_tokens("opencode").is_none());
+    assert_eq!(s.auth.api_key("opencode").as_deref(), Some("oc-exclusive-key"));
+    assert!(s.opencode_api_key.is_none());
 
     // Clearing all credentials yields None (never fabricates a client!)
     s.clear_credential_for("openrouter");
@@ -189,8 +178,7 @@ async fn opencode_models_catalog_and_systemone_noul_parsing() -> Result<()> {
 }
 
 #[test]
-fn setup_wizard_supports_opencode_keys_switching_and_signout() -> Result<()> {
-    let _guard = OAUTH_ENV_LOCK.lock().unwrap();
+fn setup_wizard_supports_opencode_and_openrouter_simultaneous_keys_and_signout() -> Result<()> {
     let dir = tempdir()?;
     let cfg_path = dir.path().join("config.json");
     let mut w = SetupWizardState::from_settings(&UserSettings::default(), cfg_path.clone(), dir.path().to_path_buf(), true);
@@ -214,7 +202,18 @@ fn setup_wizard_supports_opencode_keys_switching_and_signout() -> Result<()> {
     assert_eq!(saved.decider_model, format!("opencode:{OPENCODE_DECIDER_MODEL}"));
     assert_eq!(saved.research_model, format!("opencode:{OPENCODE_RESEARCH_MODEL}"));
 
-    // Re-open OpenCode Configure menu -> SignOut removes credential
+    // OpenRouter API key authenticated simultaneously alongside OpenCode!
+    w.provider_cursor = 1;
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
+    assert_eq!(w.editing_provider, "openrouter");
+    w.action_cursor = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::EditKey).unwrap();
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
+    for c in "sk-or-v1-simultaneous".chars() { handle_wizard_key(&mut w, &mut chat, KeyCode::Char(c)); }
+    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
+    let saved_both = UserSettings::load_from(&cfg_path)?;
+    assert_eq!(saved_both.authenticated_providers(), vec!["opencode", "openrouter"]);
+
+    // Re-open OpenCode Configure menu -> SignOut removes credential while keeping OpenRouter intact
     w.provider_cursor = 0;
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     let signout_idx = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::SignOut).unwrap();
@@ -223,162 +222,7 @@ fn setup_wizard_supports_opencode_keys_switching_and_signout() -> Result<()> {
     assert!(!w.has_cred_for("opencode"));
     let after_unset = UserSettings::load_from(&cfg_path)?;
     assert_eq!(after_unset.auth.api_key("opencode"), None);
-    Ok(())
-}
-
-#[test]
-fn setup_wizard_all_three_auth_methods_and_oauth_cancel() -> Result<()> {
-    let _guard = OAUTH_ENV_LOCK.lock().unwrap();
-    struct EnvRestore(Option<String>);
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.0 {
-                    Some(v) => std::env::set_var(mochi::auth::OPENCODE_OAUTH_ENV, v),
-                    None => std::env::remove_var(mochi::auth::OPENCODE_OAUTH_ENV),
-                }
-            }
-        }
-    }
-    let _restore = EnvRestore(std::env::var(mochi::auth::OPENCODE_OAUTH_ENV).ok());
-    unsafe { std::env::set_var(mochi::auth::OPENCODE_OAUTH_ENV, "1"); }
-
-    let dir = tempdir()?;
-    let cfg_path = dir.path().join("config.json");
-    let mut w = SetupWizardState::from_settings(&UserSettings::default(), cfg_path.clone(), dir.path().to_path_buf(), true);
-    let mut chat = Vec::new();
-
-    // Method 1: OpenCode Browser OAuth -> Enter starts, Esc cancels
-    w.provider_cursor = 0;
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
-    assert_eq!(w.editing_provider, "opencode");
-    let oauth_idx = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::OAuthLogin).unwrap();
-    w.action_cursor = oauth_idx;
-    assert_eq!(handle_wizard_key(&mut w, &mut chat, KeyCode::Enter), WizardAction::StartOAuthLogin);
-    assert!(w.oauth_in_progress);
-    let cancel_flag = w.oauth_cancel.clone().expect("cancel flag set");
-    w.apply_oauth_code("https://opencode.ai/device", "ABCD-1234");
-    assert!(w.oauth_prompt.as_deref().unwrap_or("").contains("ABCD-1234"));
-    assert_eq!(handle_wizard_key(&mut w, &mut chat, KeyCode::Escape), WizardAction::None);
-    assert!(cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
-    let _ = w.apply_oauth_done(Err("cancelled".into()));
-    assert!(!w.oauth_in_progress);
-
-    // Complete OAuth login -> persists to auth.json and activates OpenCode since no provider had credentials yet
-    let tokens = mochi::auth::OauthTokens {
-        access: "oauth-access-token".into(), refresh: "oauth-refresh-token".into(), expires_at: 9_999_999_999_999,
-        server: "https://opencode.ai/console".into(), account_id: Some("acct-1".into()), email: Some("dev@example.com".into()),
-        org_id: Some("org-1".into()), org_name: Some("Dev Org".into()),
-    };
-    let saved_oauth = w.apply_oauth_done(Ok(tokens))?;
-    assert_eq!(saved_oauth.active_provider(), "opencode");
-    assert!(ProviderChainClient::from_settings(&saved_oauth, None).is_some());
-    assert!(saved_oauth.credential_for("opencode").expect("oauth cred").summary().contains("OAuth"));
-
-    // Method 2: OpenCode API Key strictly replaces OpenCode OAuth (1-method exclusivity!)
-    w.provider_cursor = 0;
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
-    w.action_cursor = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::EditKey).unwrap();
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
-    for c in "oc-key-direct-12345".chars() { handle_wizard_key(&mut w, &mut chat, KeyCode::Char(c)); }
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
-    let saved_oc_key = UserSettings::load_from(&cfg_path)?;
-    assert_eq!(saved_oc_key.auth.api_key("opencode").as_deref(), Some("oc-key-direct-12345"));
-    assert!(saved_oc_key.auth.oauth_tokens("opencode").is_none(), "Setting OpenCode API key must clear OpenCode OAuth!");
-
-    // Method 3: OpenRouter API Key authenticated SIMULTANEOUSLY alongside OpenCode!
-    w.provider_cursor = 1;
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
-    assert_eq!(w.editing_provider, "openrouter");
-    w.action_cursor = w.provider_actions().iter().position(|a| *a == mochi::setup_wizard::ProviderAction::EditKey).unwrap();
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
-    for c in "sk-or-v1-third-method".chars() { handle_wizard_key(&mut w, &mut chat, KeyCode::Char(c)); }
-    handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
-    let saved_all = UserSettings::load_from(&cfg_path)?;
-    assert_eq!(saved_all.auth.api_key("openrouter").as_deref(), Some("sk-or-v1-third-method"));
-    assert_eq!(saved_all.auth.api_key("opencode").as_deref(), Some("oc-key-direct-12345"));
-    assert_eq!(saved_all.authenticated_providers(), vec!["opencode", "openrouter"]);
-    Ok(())
-}
-
-#[test]
-fn setup_wizard_oauth_done_persists_oauth_and_activates_opencode() -> Result<()> {
-    let _guard = OAUTH_ENV_LOCK.lock().unwrap();
-    let dir = tempdir()?;
-    let cfg_path = dir.path().join("config.json");
-    let mut w = SetupWizardState::from_settings(&UserSettings::default(), cfg_path.clone(), dir.path().to_path_buf(), true);
-    w.editing_provider = "opencode".into();
-    let tokens = mochi::auth::OauthTokens {
-        access: "access-token".into(), refresh: "refresh-token".into(), expires_at: 9_999_999_999_999,
-        server: "https://opencode.ai/console".into(), account_id: Some("acct-1".into()), email: Some("dev@example.com".into()),
-        org_id: Some("org-1".into()), org_name: Some("Dev Org".into()),
-    };
-    let saved = w.apply_oauth_done(Ok(tokens))?;
-    assert_eq!(saved.active_provider(), "opencode");
-    let loaded = UserSettings::load_from(&cfg_path)?;
-    let stored = loaded.auth.oauth_tokens("opencode").expect("oauth tokens persisted to auth.json");
-    assert_eq!(stored.email.as_deref(), Some("dev@example.com"));
-    assert_eq!(loaded.opencode_api_key, None);
-    Ok(())
-}
-
-#[tokio::test]
-async fn opencode_device_login_end_to_end_deserializes_device_code_and_resolves_relative_url() -> Result<()> {
-    use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let token_polls = Arc::new(AtomicUsize::new(0));
-    let polls_srv = Arc::clone(&token_polls);
-
-    let srv = tokio::spawn(async move {
-        for _ in 0..5 {
-            let Ok((mut sock, _)) = listener.accept().await else { break; };
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let first = req.lines().next().unwrap_or("");
-            let (status, body) = if first.starts_with("POST /auth/device/code ") {
-                ("200 OK", r#"{"device_code":"dev-secret-123","user_code":"WXYZ-9999","verification_uri_complete":"/auth/device?user_code=WXYZ-9999","expires_in":120,"interval":1}"#.to_string())
-            } else if first.starts_with("POST /auth/device/token ") {
-                assert!(req.contains("dev-secret-123"), "token poll must include deserialized device_code");
-                let count = polls_srv.fetch_add(1, Ordering::SeqCst);
-                if count == 0 {
-                    ("400 Bad Request", r#"{"error":"authorization_pending"}"#.to_string())
-                } else {
-                    ("200 OK", r#"{"access_token":"tok-acc","refresh_token":"tok-ref","expires_in":3600,"org_id":"org-42"}"#.to_string())
-                }
-            } else if first.starts_with("GET /api/user ") {
-                ("200 OK", r#"{"id":"usr-1","email":"dev@mochi.dev"}"#.to_string())
-            } else if first.starts_with("GET /api/orgs ") {
-                ("200 OK", r#"[{"id":"org-42","name":"Mochi Lab"}]"#.to_string())
-            } else {
-                ("404 Not Found", r#"{"error":"not_found"}"#.to_string())
-            };
-            let resp = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            let _ = sock.write_all(resp.as_bytes()).await;
-        }
-    });
-
-    let seen_code: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
-    let seen_cb = Arc::clone(&seen_code);
-    let server_url = format!("http://{addr}");
-    let tokens = mochi::auth::run_device_login(Some(&server_url), None, &move |url, code| {
-        *seen_cb.lock().unwrap() = Some((url.to_string(), code.to_string()));
-    }).await?;
-    let _ = srv.await;
-
-    let (seen_url, seen_user_code) = seen_code.lock().unwrap().clone().expect("on_code invoked");
-    assert_eq!(seen_url, format!("http://{addr}/auth/device?user_code=WXYZ-9999"));
-    assert_eq!(seen_user_code, "WXYZ-9999");
-    assert_eq!(token_polls.load(Ordering::SeqCst), 2);
-    assert_eq!(tokens.access, "tok-acc");
-    assert_eq!(tokens.refresh, "tok-ref");
-    assert_eq!(tokens.email.as_deref(), Some("dev@mochi.dev"));
-    assert_eq!(tokens.org_id.as_deref(), Some("org-42"));
-    assert_eq!(tokens.org_name.as_deref(), Some("Mochi Lab"));
+    assert_eq!(after_unset.auth.api_key("openrouter").as_deref(), Some("sk-or-v1-simultaneous"));
     Ok(())
 }
 

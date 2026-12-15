@@ -47,8 +47,8 @@ mochi setup
 ### First Run
 
 ```bash
-# Authenticate OpenCode (OAuth or API key), OpenRouter, and/or FreeLLMApi
-mochi auth login opencode --oauth
+# Authenticate OpenCode, OpenRouter, and/or FreeLLMApi (API keys)
+mochi auth login opencode
 mochi auth login openrouter
 mochi auth login freellmapi --server http://127.0.0.1:31415
 
@@ -142,7 +142,7 @@ mochi rust build adapters/habit.rs -o adapters/habit
 mochi run --spec probes/a.rs --spec probes/b.rs --parallel --task "Pass all probes"
 
 # Providers, Model Profiles, Config & Persona
-mochi auth status | login [opencode|openrouter|freellmapi] [--oauth] [--server <url>] | logout [opencode|openrouter|freellmapi|--all]
+mochi auth status | login [opencode|openrouter|freellmapi] [--server <url>] | logout [opencode|openrouter|freellmapi|--all]
 mochi profile list | use <name> | save <name> | delete <name>
 mochi config show | set [--companion-model <provider>:<model>] [--executor-model <provider>:<model>] [--enhancer-model <provider>:<model>]
 mochi persona show | guide | edit

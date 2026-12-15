@@ -1,4 +1,3 @@
-use crate::auth::OauthTokens;
 use crate::clone_trainer::{CloneTuneMetrics, TrainerTelemetry};
 use crate::companion::{ClarifyingQuestion, UserAnswer};
 use crate::config::{MochiConfig, ModelRole, UserSettings, load_persona};
@@ -24,7 +23,6 @@ pub use crate::tui_workspace_tree::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,8 +348,6 @@ pub enum UiUpdate {
     SetupProgress(String),
     SetupFinished(SetupReadiness),
     SetupCatalogLoaded(Vec<ModelOption>),
-    OAuthCode(String, String),
-    OAuthDone(std::result::Result<OauthTokens, String>),
     CloneTuneUpdate(TrainerTelemetry),
     ExecFinished(String),
     ThreadMessageDone {
@@ -389,9 +385,6 @@ pub enum UiCommand {
     ManageChat(ChatUiAction),
     ReplyPermission(PermissionDecision),
     RunSetupBootstrap,
-    RunOAuthLogin {
-        cancel: Arc<AtomicBool>,
-    },
     FetchCatalog(Vec<String>),
 }
 
@@ -1051,13 +1044,6 @@ impl AppState {
             UiUpdate::SetupCatalogLoaded(models) => {
                 self.wizard.apply_live_catalog(models.clone());
                 self.quick_picker.apply_live_catalog(models);
-            }
-            UiUpdate::OAuthCode(url, code) => self.wizard.apply_oauth_code(&url, &code),
-            UiUpdate::OAuthDone(r) => {
-                if let Ok(s) = self.wizard.apply_oauth_done(r) {
-                    self.quick_picker.sync_from_settings(&s);
-                    self.settings = s;
-                }
             }
             UiUpdate::CloneTuneUpdate(ev) => {
                 self.clone_metrics.ingest(&ev);

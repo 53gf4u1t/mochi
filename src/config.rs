@@ -1,5 +1,5 @@
 use crate::fs_util::{atomic_write, atomic_write_private};
-use crate::auth::{AuthStore, ProviderCredential};
+use crate::auth::AuthStore;
 use crate::session::{ConversationMeta, ProjectMeta, SessionStore, canonicalize_abs, sanitize_slug};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -266,6 +266,30 @@ pub enum ConfigError {
 pub fn validate_model_id(model: &str) -> Result<(), ConfigError> {
     if model.trim().is_empty() || model.trim().chars().any(char::is_whitespace) { return Err(ConfigError::Invalid(format!("invalid model ID '{model}' (must be non-empty without whitespace)"))); } Ok(())
 }
+pub fn is_opencode_url(endpoint: &str) -> bool {
+    url::Url::parse(endpoint)
+        .ok()
+        .and_then(|u| {
+            u.host_str().map(|h| {
+                h.eq_ignore_ascii_case("opencode.ai")
+                    || h.to_ascii_lowercase().ends_with(".opencode.ai")
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn trimmed_or_env(opt: Option<&str>, env: &str) -> Option<String> {
+    opt.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var(env)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
 pub fn mask_api_key(key: &str) -> String {
     let t = key.trim();
     let chars: Vec<char> = t.chars().collect();
@@ -284,7 +308,7 @@ pub struct UserSettings {
     #[serde(default)] pub tinyfish_api_key: Option<String>, #[serde(default = "d_true")] pub tinyfish_enabled: bool,
     #[serde(default)] pub freellmapi_url: Option<String>, #[serde(default = "d_true")] pub freellmapi_search_enabled: bool,
     #[serde(default)] pub rustxng_enabled: bool,
-    #[serde(skip)] pub auth: AuthStore, #[serde(skip)] pub auth_path: Option<PathBuf>,
+    #[serde(skip)] pub auth: AuthStore,
     #[serde(default = "d_orch", alias = "orchestrator_model")] pub companion_model: String, #[serde(default = "d_spec")] pub specifier_model: String,
     #[serde(default = "d_exec")] pub executor_model: String, #[serde(default = "d_decider")] pub decider_model: String,
     #[serde(default)] pub decider_kind: DeciderKind, #[serde(default = "d_research")] pub research_model: String,
@@ -328,7 +352,7 @@ fn d_cb() -> usize { 5 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize 
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
-            provider: d_prov(), openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, exa_enabled: true, tinyfish_api_key: None, tinyfish_enabled: true, freellmapi_url: None, freellmapi_search_enabled: true, rustxng_enabled: false, auth: AuthStore::default(), auth_path: None, companion_model: d_orch(), specifier_model: d_spec(),
+            provider: d_prov(), openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, exa_enabled: true, tinyfish_api_key: None, tinyfish_enabled: true, freellmapi_url: None, freellmapi_search_enabled: true, rustxng_enabled: false, auth: AuthStore::default(), companion_model: d_orch(), specifier_model: d_spec(),
             executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision, research_model: d_research(),
             enhancer_model: d_spec(),
             active_profile: None, profiles: BTreeMap::new(), extensions: ExtensionsSettings::default(),
@@ -358,9 +382,13 @@ impl UserSettings {
     pub const ALL_PROVIDERS: [&'static str; 3] = ["opencode", "openrouter", "freellmapi"];
 
     pub fn active_provider(&self) -> &str { self.provider.as_str() }
-    pub fn other_provider(&self) -> &'static str { if self.provider == "opencode" { "openrouter" } else { "opencode" } }
-    pub fn is_opencode(&self) -> bool { self.provider == "opencode" }
-    pub fn is_freellmapi(&self) -> bool { self.provider == "freellmapi" }
+    pub fn provider_env_var(p: &str) -> &'static str {
+        match normalize_provider(p) {
+            "opencode" => "OPENCODE_API_KEY",
+            "freellmapi" => "FREELLMAPI_API_KEY",
+            _ => "OPENROUTER_API_KEY",
+        }
+    }
     pub fn provider_label_for(p: &str) -> &'static str {
         match normalize_provider(p) {
             "opencode" => "OpenCode",
@@ -385,20 +413,14 @@ impl UserSettings {
     pub fn freellmapi_search_endpoint(&self) -> String {
         format!("{}/v1/search", self.freellmapi_base_url())
     }
-    pub fn responses_endpoint_for(p: &str) -> &'static str {
-        if p == "opencode" { DEFAULT_OPENCODE_URL } else { DEFAULT_OPENROUTER_URL }
-    }
-    pub fn responses_endpoint_for_settings(&self, p: &str) -> String {
-        if p == "freellmapi" {
-            self.freellmapi_responses_endpoint()
-        } else {
-            Self::responses_endpoint_for(p).to_string()
+    pub fn responses_endpoint_for(&self, p: &str) -> String {
+        match normalize_provider(p) {
+            "opencode" => DEFAULT_OPENCODE_URL.to_string(),
+            "freellmapi" => self.freellmapi_responses_endpoint(),
+            _ => DEFAULT_OPENROUTER_URL.to_string(),
         }
     }
-    pub fn decisions_endpoint_for(p: &str) -> &'static str { if p == "opencode" { DEFAULT_OPENCODE_DECISIONS_URL } else { DEFAULT_OPENROUTER_DECISIONS_URL } }
-    pub fn responses_endpoint(&self) -> &'static str { Self::responses_endpoint_for(&self.provider) }
-    pub fn decisions_endpoint(&self) -> &'static str { Self::decisions_endpoint_for(&self.provider) }
-    pub fn models_endpoint(&self) -> &'static str { if self.is_opencode() { DEFAULT_OPENCODE_MODELS_URL } else { DEFAULT_OPENROUTER_MODELS_URL } }
+    pub fn responses_endpoint(&self) -> String { self.responses_endpoint_for(&self.provider) }
     pub fn authenticated_providers(&self) -> Vec<String> {
         Self::ALL_PROVIDERS.iter().filter(|p| self.has_credential_for(p)).map(|p| (*p).to_string()).collect()
     }
@@ -617,12 +639,12 @@ impl UserSettings {
         let auth_path = Self::auth_file_path_for(path);
         let auth = AuthStore::load(&auth_path)?;
         if !path.exists() {
-            let mut s = UserSettings { auth, auth_path: Some(auth_path), ..Default::default() };
+            let mut s = UserSettings { auth, ..Default::default() };
             s.ensure_default_profile();
             return Ok(s);
         }
         let mut s: Self = serde_json::from_str(&fs::read_to_string(path).with_context(|| format!("read user config {}", path.display()))?).context("parse user config JSON")?;
-        s.auth = auth; s.auth_path = Some(auth_path);
+        s.auth = auth;
         s.ensure_default_profile();
         s.validate()?; Ok(s)
     }
@@ -631,26 +653,23 @@ impl UserSettings {
         self.auth.save(Self::auth_file_path_for(path.as_ref()))?;
         atomic_write_private(path, serde_json::to_string_pretty(self)?)
     }
-    pub fn credential_for(&self, provider: &str) -> Option<ProviderCredential> {
-        let store_path = self.auth_path.clone().unwrap_or_else(Self::auth_file_path);
-        if let Some(c) = self.auth.runtime_credential(provider, &store_path) { return Some(c); }
-        let (legacy, env) = match normalize_provider(provider) {
-            "opencode" => (self.opencode_api_key.as_deref(), "OPENCODE_API_KEY"),
-            "freellmapi" => (None, "FREELLMAPI_API_KEY"),
-            _ => (self.openrouter_api_key.as_deref(), "OPENROUTER_API_KEY"),
+    pub fn api_key_for(&self, provider: &str) -> Option<String> {
+        let prov = normalize_provider(provider);
+        if let Some(k) = self.auth.api_key(prov) { return Some(k); }
+        let legacy = match prov {
+            "opencode" => self.opencode_api_key.as_deref(),
+            "openrouter" => self.openrouter_api_key.as_deref(),
+            _ => None,
         };
-        legacy.map(str::trim).filter(|s| !s.is_empty()).map(|s| ProviderCredential::api_key(s.to_string()))
-            .or_else(|| std::env::var(env).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).map(ProviderCredential::api_key))
+        trimmed_or_env(legacy, Self::provider_env_var(prov))
     }
-    pub fn has_credential_for(&self, provider: &str) -> bool { self.credential_for(provider).is_some() }
+    pub fn masked_key_for(&self, provider: &str) -> Option<String> {
+        self.api_key_for(provider).map(|k| mask_api_key(&k))
+    }
+    pub fn has_credential_for(&self, provider: &str) -> bool { self.api_key_for(provider).is_some() }
     /// Returns true if at least one provider (OpenCode, OpenRouter, or FreeLLMApi) is authenticated.
     pub fn has_any_credential(&self) -> bool { Self::ALL_PROVIDERS.iter().any(|p| self.has_credential_for(p)) }
-    /// Stores an API key for `provider`, strictly replacing any previous OAuth/API-key credential
-    /// (ensures OpenCode has ONLY OAuth OR API key, never both).
     pub fn set_api_key_for(&mut self, provider: &str, key: String) { self.clear_inline_api_key(provider); self.auth.set_api_key(provider, key); }
-    /// Stores OAuth tokens for `provider`, strictly replacing any previous API-key credential
-    /// (ensures OpenCode has ONLY OAuth OR API key, never both).
-    pub fn set_oauth_for(&mut self, provider: &str, tokens: &crate::auth::OauthTokens) { self.clear_inline_api_key(provider); self.auth.set_oauth(provider, tokens); }
     pub fn set_api_key(&mut self, key: String) { let p = self.provider.clone(); self.set_api_key_for(&p, key); }
     pub fn clear_inline_api_key(&mut self, provider: &str) {
         match normalize_provider(provider) {
@@ -660,22 +679,14 @@ impl UserSettings {
         }
     }
     pub fn clear_credential_for(&mut self, provider: &str) { self.auth.remove(provider); self.clear_inline_api_key(provider); }
-    pub fn resolve_freellmapi_api_key(&self) -> Option<String> {
-        match self.credential_for("freellmapi") {
-            Some(ProviderCredential::ApiKey(k)) => Some(k),
-            _ => None,
-        }
-    }
     pub fn is_freellmapi_search_active(&self) -> bool {
-        self.freellmapi_search_enabled && self.resolve_freellmapi_api_key().is_some()
+        self.freellmapi_search_enabled && self.api_key_for("freellmapi").is_some()
     }
     pub fn resolve_exa_api_key(&self) -> Option<String> {
-        self.exa_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-            .or_else(|| std::env::var("EXA_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        trimmed_or_env(self.exa_api_key.as_deref(), "EXA_API_KEY")
     }
     pub fn resolve_tinyfish_api_key(&self) -> Option<String> {
-        self.tinyfish_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-            .or_else(|| std::env::var("TINYFISH_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        trimmed_or_env(self.tinyfish_api_key.as_deref(), "TINYFISH_API_KEY")
     }
     pub fn is_tinyfish_active(&self) -> bool { self.tinyfish_enabled && self.resolve_tinyfish_api_key().is_some() }
     pub fn is_exa_active(&self) -> bool { self.exa_enabled && self.resolve_exa_api_key().is_some() }
@@ -728,7 +739,7 @@ impl MochiConfig {
     }
 
     pub fn with_settings(mut self, s: &UserSettings) -> Self {
-        self.openrouter_url = s.responses_endpoint().into(); self.companion_model = s.companion_model.clone(); self.specifier_model = s.specifier_model.clone();
+        self.openrouter_url = s.responses_endpoint(); self.companion_model = s.companion_model.clone(); self.specifier_model = s.specifier_model.clone();
         self.executor_model = s.executor_model.clone(); self.decider_model = s.decider_model.clone(); self.decider_kind = s.decider_kind;
         self.research_model = s.research_model.clone(); self.enhancer_model = s.effective_enhancer_model().to_string(); self.web_search_port = s.web_search_port; self.web_search_url = s.web_search_url.clone();
         self.clone_model = s.clone_model.clone(); self.clone_adapter = s.clone_adapter.clone(); self.clone_url = s.clone_url.clone();

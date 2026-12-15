@@ -1,4 +1,3 @@
-use crate::auth::OauthTokens;
 use crate::clone_trainer::CloneTunePreset;
 use crate::config::{DeciderKind, ExtensionsSettings, ModelRole, UserSettings};
 use crate::config_panes::ConfigPaneKind;
@@ -13,7 +12,6 @@ use opentui::prelude::*;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
 pub const MAX_WIZARD_CARDS: usize = 8;
@@ -41,7 +39,7 @@ pub enum ProfileSubView { List, Configure, EditModels, Create, Rename }
 pub enum ProfileAction { SetActive, EditModels, Rename, Delete }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderAction { OAuthLogin, EditKey, EditEndpoint, ToggleEnabled, SignOut }
+pub enum ProviderAction { EditKey, EditEndpoint, ToggleEnabled, SignOut }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WizardAction {
@@ -50,7 +48,6 @@ pub enum WizardAction {
     Close,
     Launch,
     FetchCatalog,
-    StartOAuthLogin,
     BackToSidebar,
     CycleTurnBudget,
     ToggleClonePause,
@@ -60,7 +57,7 @@ pub enum WizardAction {
 #[derive(Clone)]
 pub struct SetupWizardState {
     pub active: bool, pub step: WizardStep, pub editing_provider: String,
-    pub opencode_key_mask: String, pub opencode_is_oauth: bool, pub openrouter_key_mask: String,
+    pub opencode_key_mask: String, pub openrouter_key_mask: String,
     pub freellmapi_key_mask: String, pub freellmapi_url: String, pub editing_endpoint: bool,
     pub provider_view: ProviderSubView, pub provider_cursor: usize, pub action_cursor: usize, pub clone_cursor: usize,
     pub profile_view: ProfileSubView, pub profile_cursor: usize, pub profile_action_cursor: usize,
@@ -73,13 +70,12 @@ pub struct SetupWizardState {
     pub extensions: ExtensionsSettings,
     pub ext_pane_cursor: usize,
     pub workspace_dir: PathBuf,
-    pub api_key_input: String, pub oauth_prompt: Option<String>, pub pending_toasts: Vec<ToastItem>,
+    pub api_key_input: String, pub pending_toasts: Vec<ToastItem>,
     pub config_path: PathBuf, pub data_dir: PathBuf,
     /// Shared Model Picker (single source of truth across Wizard, Settings, and Error Recovery).
     pub picker: ModelPickerState,
     pub clone_model: String, pub clone_url: String, pub clone_preset: CloneTunePreset,
     pub readiness: SetupReadiness, pub bootstrapping: bool, pub bootstrap_log: Vec<String>, pub spinner_tick: usize,
-    pub oauth_in_progress: bool, pub oauth_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for SetupWizardState {
@@ -87,15 +83,14 @@ impl std::fmt::Debug for SetupWizardState {
         f.debug_struct("SetupWizardState")
             .field("active", &self.active).field("step", &self.step)
             .field("provider_view", &self.provider_view).field("api_key_input", &"[redacted]")
-            .field("oauth_in_progress", &self.oauth_in_progress).finish_non_exhaustive()
+            .finish_non_exhaustive()
     }
 }
 
 impl SetupWizardState {
     pub fn from_settings(s: &UserSettings, config_path: PathBuf, data_dir: PathBuf, active: bool) -> Self {
         let readiness = check_readiness(&config_path, &data_dir, s);
-        let mask_for = |p: &str| s.credential_for(p).map(|c| c.summary()).unwrap_or_else(|| "Not signed in".into());
-        let opencode_is_oauth = s.credential_for("opencode").is_some_and(|c| c.is_oauth());
+        let mask_for = |p: &str| s.masked_key_for(p).unwrap_or_else(|| "Not signed in".into());
         let clone_cursor = [CloneTunePreset::Feather, CloneTunePreset::Balanced, CloneTunePreset::Fast, CloneTunePreset::Custom]
             .iter().position(|p| *p == s.clone_tune.preset).unwrap_or(0);
         let mut picker = ModelPickerState::from_settings(s, None);
@@ -103,7 +98,7 @@ impl SetupWizardState {
         picker.active_profile = Some(active_prof.clone());
         Self {
             active, step: WizardStep::ProviderKey, editing_provider: "opencode".into(),
-            opencode_key_mask: mask_for("opencode"), opencode_is_oauth, openrouter_key_mask: mask_for("openrouter"),
+            opencode_key_mask: mask_for("opencode"), openrouter_key_mask: mask_for("openrouter"),
             freellmapi_key_mask: mask_for("freellmapi"), freellmapi_url: s.freellmapi_base_url(), editing_endpoint: false,
             provider_view: ProviderSubView::List, provider_cursor: 0, action_cursor: 0, clone_cursor,
             profile_view: ProfileSubView::List, profile_cursor: 0, profile_action_cursor: 0,
@@ -118,10 +113,10 @@ impl SetupWizardState {
             extensions: s.extensions.clone(),
             ext_pane_cursor: 0,
             workspace_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            api_key_input: String::new(), oauth_prompt: None, pending_toasts: Vec::new(), config_path, data_dir,
+            api_key_input: String::new(), pending_toasts: Vec::new(), config_path, data_dir,
             picker,
             clone_model: s.clone_model.clone(), clone_url: s.clone_url.clone(), clone_preset: s.clone_tune.preset,
-            readiness, bootstrapping: false, bootstrap_log: Vec::new(), spinner_tick: 0, oauth_in_progress: false, oauth_cancel: None,
+            readiness, bootstrapping: false, bootstrap_log: Vec::new(), spinner_tick: 0,
         }
     }
 
@@ -133,10 +128,8 @@ impl SetupWizardState {
         }
     }
     pub fn has_cred_for(&self, p: &str) -> bool { self.key_mask_for(p) != "Not signed in" }
-    pub fn is_oauth_for(&self, p: &str) -> bool { p == "opencode" && self.opencode_is_oauth }
     pub fn auth_summary_for(&self, p: &str) -> String {
-        if self.is_oauth_for(p) { format!("Signed in via {}", self.key_mask_for(p)) }
-        else if self.has_cred_for(p) { format!("Signed in via API key ({})", self.key_mask_for(p)) }
+        if self.has_cred_for(p) { format!("Signed in via API key ({})", self.key_mask_for(p)) }
         else { "Not signed in".into() }
     }
     pub fn connected_providers(&self) -> Vec<String> {
@@ -225,9 +218,7 @@ impl SetupWizardState {
     pub fn provider_at(&self, idx: usize) -> Option<&'static str> { UserSettings::ALL_PROVIDERS.get(idx).copied() }
 
     pub fn provider_actions(&self) -> Vec<ProviderAction> {
-        let mut out = Vec::new();
-        if self.editing_provider == "opencode" && crate::auth::opencode_oauth_enabled() { out.push(ProviderAction::OAuthLogin); }
-        out.push(ProviderAction::EditKey);
+        let mut out = vec![ProviderAction::EditKey];
         if self.editing_provider == "freellmapi" { out.push(ProviderAction::EditEndpoint); }
         if self.has_cred_for(&self.editing_provider) { out.push(ProviderAction::SignOut); }
         out
@@ -309,10 +300,9 @@ impl SetupWizardState {
         s.tinyfish_enabled = self.tinyfish_enabled; s.exa_enabled = self.exa_enabled; s.freellmapi_search_enabled = self.freellmapi_search_enabled; s.rustxng_enabled = self.rustxng_enabled;
         s.extensions = self.extensions.clone();
         s.save_to(&self.config_path)?;
-        self.opencode_key_mask = s.credential_for("opencode").map(|c| c.summary()).unwrap_or_else(|| "Not signed in".into());
-        self.opencode_is_oauth = s.credential_for("opencode").is_some_and(|c| c.is_oauth());
-        self.openrouter_key_mask = s.credential_for("openrouter").map(|c| c.summary()).unwrap_or_else(|| "Not signed in".into());
-        self.freellmapi_key_mask = s.credential_for("freellmapi").map(|c| c.summary()).unwrap_or_else(|| "Not signed in".into());
+        self.opencode_key_mask = s.masked_key_for("opencode").unwrap_or_else(|| "Not signed in".into());
+        self.openrouter_key_mask = s.masked_key_for("openrouter").unwrap_or_else(|| "Not signed in".into());
+        self.freellmapi_key_mask = s.masked_key_for("freellmapi").unwrap_or_else(|| "Not signed in".into());
         self.freellmapi_url = s.freellmapi_base_url();
         self.tinyfish_key_mask = s.resolve_tinyfish_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into());
         self.exa_key_mask = s.resolve_exa_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into());
@@ -393,33 +383,6 @@ impl SetupWizardState {
         }
     }
 
-    pub fn begin_oauth_login(&mut self) { self.oauth_in_progress = true; self.oauth_cancel = Some(Arc::new(AtomicBool::new(false))); self.oauth_prompt = Some("Opening browser… approve sign-in to continue.".into()); }
-    pub fn cancel_oauth_login(&mut self) { if let Some(c) = &self.oauth_cancel { c.store(true, Ordering::Relaxed); } self.oauth_prompt = Some("Cancelling sign-in…".into()); }
-    pub fn apply_oauth_code(&mut self, url: &str, code: &str) { self.oauth_prompt = Some(format!("Open {url}  ·  Code: {code}")); }
-    pub fn apply_oauth_done(&mut self, result: std::result::Result<OauthTokens, String>) -> Result<UserSettings> {
-        self.oauth_in_progress = false; self.oauth_cancel = None; self.oauth_prompt = None;
-        match result {
-            Ok(tokens) => {
-                let mut s = UserSettings::load_from(&self.config_path).unwrap_or_default();
-                let had_any = s.has_any_credential();
-                s.set_oauth_for("opencode", &tokens);
-                if !had_any {
-                    s.apply_provider_defaults("opencode");
-                    self.picker.sync_from_settings(&s);
-                }
-                let saved = self.finish_persist(s)?;
-                let label = saved.credential_for("opencode").map(|c| c.summary()).unwrap_or_else(|| "OAuth".into());
-                self.push_toast(ToastItem::success(format!("Signed in to OpenCode ({label})")));
-                self.provider_view = ProviderSubView::List;
-                Ok(saved)
-            }
-            Err(e) => {
-                if e.to_ascii_lowercase().contains("cancelled") { self.push_toast(ToastItem::info("OpenCode sign-in cancelled")); }
-                else { self.push_toast(ToastItem::error("OpenCode sign-in failed", e.clone())); }
-                Err(anyhow::anyhow!(e))
-            }
-        }
-    }
     pub fn push_log(&mut self, line: String) { self.bootstrap_log.push(line); if self.bootstrap_log.len() > 8 { self.bootstrap_log.remove(0); } }
 }
 
@@ -443,10 +406,6 @@ pub fn handle_inline_pane_key(
     };
     if w.bootstrapping {
         return if code == KeyCode::Escape { WizardAction::BackToSidebar } else { WizardAction::None };
-    }
-    if w.oauth_in_progress {
-        if code == KeyCode::Escape { w.cancel_oauth_login(); }
-        return WizardAction::None;
     }
     if w.is_editing_key() { return handle_key_edit(w, chat_history, code); }
     if w.is_editing_profile_name() { return handle_profile_name_edit(w, code); }
@@ -553,7 +512,6 @@ pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String
 
 pub fn handle_wizard_key_mod(w: &mut SetupWizardState, chat_history: &mut Vec<String>, code: KeyCode, _mods: Modifiers) -> WizardAction {
     if w.bootstrapping { return if code == KeyCode::Escape { w.active = false; WizardAction::Close } else { WizardAction::None }; }
-    if w.oauth_in_progress { if code == KeyCode::Escape { w.cancel_oauth_login(); } return WizardAction::None; }
     if w.is_editing_key() { return handle_key_edit(w, chat_history, code); }
     if w.is_editing_profile_name() { return handle_profile_name_edit(w, code); }
     if w.is_filtering_models() { return handle_models_key(w, code); }
@@ -646,7 +604,6 @@ fn handle_provider_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction
                 KeyCode::Up => { w.action_cursor = w.action_cursor.saturating_sub(1); WizardAction::None }
                 KeyCode::Down => { w.action_cursor = (w.action_cursor + 1).min(actions.len().saturating_sub(1)); WizardAction::None }
                 KeyCode::Enter => match actions.get(w.action_cursor).copied() {
-                    Some(ProviderAction::OAuthLogin) => { w.begin_oauth_login(); WizardAction::StartOAuthLogin }
                     Some(ProviderAction::EditKey) => { w.editing_endpoint = false; w.provider_view = ProviderSubView::EditKey; w.api_key_input.clear(); WizardAction::None }
                     Some(ProviderAction::EditEndpoint) => { w.editing_endpoint = true; w.provider_view = ProviderSubView::EditKey; w.api_key_input = w.freellmapi_url.clone(); WizardAction::None }
                     Some(ProviderAction::SignOut) => { w.unset_selected_credential(); w.action_cursor = 0; WizardAction::FetchCatalog }
@@ -818,8 +775,8 @@ fn handle_key_edit(w: &mut SetupWizardState, chat_history: &mut Vec<String>, cod
                         w.provider_view = ProviderSubView::Configure;
                     } else {
                         let prov = w.editing_provider.clone();
-                        if let Some(cred) = s.credential_for(&prov) {
-                            chat_history.push(format!("Saved {} credential ({}) 0600.", UserSettings::provider_label_for(&prov), cred.summary()));
+                        if let Some(mask) = s.masked_key_for(&prov) {
+                            chat_history.push(format!("Saved {} API key ({mask}) 0600.", UserSettings::provider_label_for(&prov)));
                             w.push_toast(ToastItem::success(format!("Saved {} API key", UserSettings::provider_label_for(&prov))));
                         }
                         w.provider_view = ProviderSubView::List;
@@ -934,7 +891,7 @@ fn handle_models_key(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
     }
 }
 
-enum WizardEv { Catalog(Vec<ModelOption>), Log(String), OAuthCode(String, String), OAuthDone(std::result::Result<OauthTokens, String>), Done(std::result::Result<SetupReadiness, String>) }
+enum WizardEv { Catalog(Vec<ModelOption>), Log(String), Done(std::result::Result<SetupReadiness, String>) }
 
 fn dispatch_standalone_action(
     act: WizardAction,
@@ -956,21 +913,6 @@ fn dispatch_standalone_action(
                     let list = rt.block_on(fetch_catalogs_for_providers(&provs));
                     if !list.is_empty() { let _ = prx.send(WizardEv::Catalog(list)); }
                 }
-            });
-        }
-        WizardAction::StartOAuthLogin => {
-            let cancel = w.oauth_cancel.clone().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-            let prx = proxy.clone();
-            std::thread::spawn(move || {
-                let res = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("runtime error: {e}"))
-                    .and_then(|rt| {
-                        let px2 = prx.clone();
-                        rt.block_on(crate::auth::run_device_login(None, Some(&cancel), &move |u, c| {
-                            crate::auth::open_browser(u);
-                            let _ = px2.send(WizardEv::OAuthCode(u.into(), c.into()));
-                        })).map_err(|e| e.to_string())
-                    });
-                let _ = prx.send(WizardEv::OAuthDone(res));
             });
         }
         WizardAction::StartBootstrap => {
@@ -1068,21 +1010,12 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
     }
 
     app.on_message({
-        let (st, pnl, th, tst, prx, cp2, dd2, lf) = (
-            Rc::clone(&state), Rc::clone(&panel), theme.clone(), toasts.clone(),
-            proxy.clone(), cp.clone(), dd.clone(), Rc::clone(&launch_requested),
-        );
+        let (st, pnl, th, tst) = (Rc::clone(&state), Rc::clone(&panel), theme.clone(), toasts.clone());
         move |_cx, ev: &WizardEv| {
             let mut w = st.borrow_mut();
             match ev {
                 WizardEv::Catalog(list) => w.apply_live_catalog(list.clone()),
                 WizardEv::Log(line) => w.push_log(line.clone()),
-                WizardEv::OAuthCode(url, code) => w.apply_oauth_code(url, code),
-                WizardEv::OAuthDone(r) => {
-                    if w.apply_oauth_done(r.clone()).is_ok() {
-                        dispatch_standalone_action(WizardAction::FetchCatalog, &w, &prx, &cp2, &dd2, skip_downloads, &lf);
-                    }
-                }
                 WizardEv::Done(Ok(r)) => { w.bootstrapping = false; w.readiness = r.clone(); w.step = WizardStep::Summary; w.push_toast(ToastItem::success("Runtime setup complete")); }
                 WizardEv::Done(Err(e)) => { w.bootstrapping = false; w.push_log(format!("Error: {e}")); w.push_toast(ToastItem::error("Setup failed", e.clone())); }
             }
@@ -1092,7 +1025,7 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
     });
     app.set_interval(Duration::from_millis(100), {
         let (st, pnl, th) = (Rc::clone(&state), Rc::clone(&panel), theme.clone());
-        move |_cx| { let mut w = st.borrow_mut(); if w.bootstrapping || w.oauth_in_progress { w.spinner_tick = w.spinner_tick.wrapping_add(1); pnl.sync(&w, &th); } }
+        move |_cx| { let mut w = st.borrow_mut(); if w.bootstrapping { w.spinner_tick = w.spinner_tick.wrapping_add(1); pnl.sync(&w, &th); } }
     });
     app.on_resize({ let (st, pnl, th) = (Rc::clone(&state), Rc::clone(&panel), theme.clone()); move |_cx, _, _| { pnl.sync(&st.borrow(), &th); } });
     app.on_key_capture({

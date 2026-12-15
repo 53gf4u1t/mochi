@@ -111,21 +111,6 @@ pub(crate) fn spawn_ui_command(
             }
             return;
         }
-        if let UiCommand::RunOAuthLogin { cancel } = cmd {
-            let px = proxy.clone();
-            let result = crate::auth::run_device_login(
-                None,
-                Some(&cancel),
-                &move |url: &str, code: &str| {
-                    crate::auth::open_browser(url);
-                    let _ = px.send(UiUpdate::OAuthCode(url.to_string(), code.to_string()));
-                },
-            )
-            .await
-            .map_err(|e| e.to_string());
-            let _ = proxy.send(UiUpdate::OAuthDone(result));
-            return;
-        }
         if let UiCommand::FetchCatalog(provs) = cmd {
             let models = crate::models_cache::fetch_catalogs_for_providers(&provs).await;
             if !models.is_empty() {
@@ -215,7 +200,7 @@ pub(crate) fn spawn_ui_command(
                     let (res_prov, _) =
                         parse_model_ref(&settings.research_model, settings.active_provider());
                     let Some(llm_client) =
-                        ProviderChainClient::from_settings_in_workspace(&settings, None, &config.workspace_dir)
+                        ProviderChainClient::from_settings(&settings, None)
                     else {
                         send_scoped(
                             &proxy,
@@ -265,7 +250,7 @@ pub(crate) fn spawn_ui_command(
         let (comp_prov, comp_bare) = (comp_prov.to_string(), comp_bare.to_string());
         let scoped_conv = config.conversation_id.clone();
         let Some(chain) =
-            ProviderChainClient::from_settings_in_workspace(&settings, None, &config.workspace_dir)
+            ProviderChainClient::from_settings(&settings, None)
         else {
             let _ = proxy.send(UiUpdate::ProviderError(PendingProviderError {
                 role: ModelRole::Companion,
@@ -516,7 +501,6 @@ pub(crate) fn spawn_ui_command(
             UiCommand::ManageChat(_)
             | UiCommand::ReplyPermission(_)
             | UiCommand::RunSetupBootstrap
-            | UiCommand::RunOAuthLogin { .. }
             | UiCommand::FetchCatalog(_)
             | UiCommand::ProviderSwitched
             | UiCommand::CancelActiveWork

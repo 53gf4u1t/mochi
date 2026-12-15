@@ -495,11 +495,7 @@ pub async fn run_resolve_cmd(
 }
 
 fn build_live_clients(cfg: &MochiConfig, settings: &UserSettings) -> Result<LiveClients> {
-    let chain = ProviderChainClient::from_settings_in_workspace(
-        settings,
-        Some(&cfg.openrouter_url),
-        &cfg.workspace_dir,
-    )
+    let chain = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url))
     .context("No enabled provider credentials found. Run `mochi auth login` or `mochi setup`.")?;
     Ok((
         Arc::new(chain),

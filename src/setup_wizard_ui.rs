@@ -223,7 +223,6 @@ impl WizardPanel {
     fn sync_footer(&self, w: &SetupWizardState, t: &Theme) {
         let pairs: &[(&str, &str)] = match w.step {
             WizardStep::ProviderKey if w.is_editing_key() => &[("enter", "save"), ("esc", "back")],
-            WizardStep::ProviderKey if w.oauth_in_progress => &[("esc", "cancel sign-in")],
             WizardStep::ProviderKey if w.provider_view == ProviderSubView::Configure => &[("↑/↓", "move"), ("enter", "select"), ("esc", "back")],
             WizardStep::ProviderKey => &[("↑/↓", "move"), ("enter", "configure"), ("→", "next"), ("esc", "close")],
             WizardStep::Profiles if w.is_editing_profile_name() => &[("enter", "save"), ("esc", "back")],

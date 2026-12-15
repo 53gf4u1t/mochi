@@ -126,12 +126,8 @@ pub enum AuthCommands {
         provider: Option<String>,
         #[arg(long)]
         api_key: Option<String>,
-        #[arg(long, hide = true)]
-        oauth: bool,
         #[arg(long)]
         server: Option<String>,
-        #[arg(long, hide = true)]
-        no_browser: bool,
     },
     Logout {
         #[arg(value_parser = ["opencode", "openrouter", "freellmapi"])]
@@ -141,43 +137,19 @@ pub enum AuthCommands {
     },
 }
 
-fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build runtime")
-        .block_on(fut)
-}
-
 fn credential_description(settings: &UserSettings, provider: &str) -> String {
     if let Some(k) = settings.auth.api_key(provider) {
         return format!("API key {}", mask_api_key(&k));
     }
-    if provider == "opencode"
-        && crate::auth::opencode_oauth_enabled()
-        && let Some(t) = settings.auth.oauth_tokens(provider)
-    {
-        let label = t
-            .email
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or_else(|| t.org_name.clone())
-            .unwrap_or_else(|| "account".into());
-        return format!("OAuth ({label})");
-    }
-    let legacy = if provider == "opencode" {
-        settings.opencode_api_key.as_deref()
-    } else {
-        settings.openrouter_api_key.as_deref()
+    let legacy = match provider {
+        "opencode" => settings.opencode_api_key.as_deref(),
+        "openrouter" => settings.openrouter_api_key.as_deref(),
+        _ => None,
     };
     if let Some(k) = legacy.filter(|s| !s.trim().is_empty()) {
         return format!("API key {} (config.json)", mask_api_key(k));
     }
-    let env = if provider == "opencode" {
-        "OPENCODE_API_KEY"
-    } else {
-        "OPENROUTER_API_KEY"
-    };
+    let env = UserSettings::provider_env_var(provider);
     match std::env::var(env) {
         Ok(v) if !v.trim().is_empty() => format!("API key via env {env}"),
         _ => "unset".into(),
@@ -309,80 +281,42 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
         AuthCommands::Login {
             provider,
             api_key,
-            oauth,
             server,
-            no_browser,
         } => {
             let target = provider.clone().unwrap_or_else(|| next.provider.clone());
-            if oauth {
-                if !crate::auth::opencode_oauth_enabled() {
-                    anyhow::bail!(
-                        "OpenCode OAuth is not available in this build. Set {}=1 to enable the dev preview.",
-                        crate::auth::OPENCODE_OAUTH_ENV
+            let key = match api_key {
+                Some(k) => k,
+                None => {
+                    print!(
+                        "  {} API key (hidden): ",
+                        UserSettings::provider_label_for(&target)
                     );
+                    io::stdout().flush()?;
+                    let k = crate::setup::read_secret_line()?;
+                    println!();
+                    k
                 }
-                if target != "opencode" {
-                    anyhow::bail!("OAuth login is only supported for opencode (got '{target}')");
-                }
-                let cancel = std::sync::atomic::AtomicBool::new(false);
-                let tokens = block_on(crate::auth::run_device_login(
-                    server.as_deref(),
-                    Some(&cancel),
-                    &move |url: &str, code: &str| {
-                        f.heading("OpenCode Sign-In");
-                        f.kv("URL", url);
-                        f.kv("Code", format!("{}{code}{}", f.bold, f.reset));
-                        println!();
-                        if !no_browser {
-                            crate::auth::open_browser(url);
-                        }
-                    },
-                ))?;
-                let was_empty = !next.has_any_credential();
-                next.set_oauth_for("opencode", &tokens);
-                if was_empty {
-                    next.apply_provider_defaults("opencode");
-                }
-                next.save_to(cfg_path)?;
-                match &tokens.email {
-                    Some(e) if !e.is_empty() => f.ok(format!("Signed in to OpenCode ({e}) — API key cleared for single-method consistency")),
-                    _ => f.ok("Signed in to OpenCode (OAuth)"),
-                }
-            } else {
-                let key = match api_key {
-                    Some(k) => k,
-                    None => {
-                        print!(
-                            "  {} API key (hidden): ",
-                            UserSettings::provider_label_for(&target)
-                        );
-                        io::stdout().flush()?;
-                        let k = crate::setup::read_secret_line()?;
-                        println!();
-                        k
-                    }
-                };
-                let key = key.trim().to_string();
-                if key.is_empty() {
-                    anyhow::bail!("empty API key; login cancelled");
-                }
-                let was_empty = !next.has_any_credential();
-                if target == "freellmapi"
-                    && let Some(u) = server.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                {
-                    next.freellmapi_url = Some(u.to_string());
-                }
-                next.set_api_key_for(&target, key);
-                if was_empty {
-                    next.apply_provider_defaults(&target);
-                }
-                next.save_to(cfg_path)?;
-                f.ok(format!(
-                    "Saved {} API key in {} (0600)",
-                    UserSettings::provider_label_for(&target),
-                    UserSettings::auth_file_path_for(cfg_path).display()
-                ));
+            };
+            let key = key.trim().to_string();
+            if key.is_empty() {
+                anyhow::bail!("empty API key; login cancelled");
             }
+            let was_empty = !next.has_any_credential();
+            if target == "freellmapi"
+                && let Some(u) = server.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                next.freellmapi_url = Some(u.to_string());
+            }
+            next.set_api_key_for(&target, key);
+            if was_empty {
+                next.apply_provider_defaults(&target);
+            }
+            next.save_to(cfg_path)?;
+            f.ok(format!(
+                "Saved {} API key in {} (0600)",
+                UserSettings::provider_label_for(&target),
+                UserSettings::auth_file_path_for(cfg_path).display()
+            ));
         }
         AuthCommands::Logout { provider, all } => {
             let targets: Vec<String> = if all {
@@ -399,11 +333,7 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
             };
             for p in &targets {
                 next.clear_credential_for(p);
-                let env_name = match p.as_str() {
-                    "opencode" => "OPENCODE_API_KEY",
-                    "freellmapi" => "FREELLMAPI_API_KEY",
-                    _ => "OPENROUTER_API_KEY",
-                };
+                let env_name = UserSettings::provider_env_var(p);
                 let lbl = UserSettings::provider_label_for(p);
                 if next.has_credential_for(p) {
                     f.warn(format!(
@@ -727,7 +657,7 @@ pub fn run_config_cmd(
                 })
                 .unwrap_or_else(|| "unset".into());
             let fl_m = settings
-                .resolve_freellmapi_api_key()
+                .api_key_for("freellmapi")
                 .map(|k| {
                     format!(
                         "{} ({} @ {})",
@@ -1091,11 +1021,9 @@ pub async fn run_probe_cmd(
             load_persona(&cfg.persona_path),
             cfg.confidence_threshold,
         );
-        if let Some(chain) = ProviderChainClient::from_settings_in_workspace(
-            settings,
-            Some(&cfg.openrouter_url),
-            &cfg.workspace_dir,
-        ) {
+        if let Some(chain) =
+            ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url))
+        {
             judge = judge
                 .with_decider(
                     Arc::new(chain),
@@ -1242,12 +1170,11 @@ pub async fn run_headless_cmd(
     let mut cur_cfg = cfg.clone();
     loop {
         let started = std::time::Instant::now();
-        let chain = ProviderChainClient::from_settings_in_workspace(
-            &cur_settings,
-            Some(&cur_cfg.openrouter_url),
-            &cur_cfg.workspace_dir,
-        )
-        .context("No provider credentials found. Run `mochi auth login` or `mochi setup`.")?;
+        let chain =
+            ProviderChainClient::from_settings(&cur_settings, Some(&cur_cfg.openrouter_url))
+                .context(
+                    "No provider credentials found. Run `mochi auth login` or `mochi setup`.",
+                )?;
         let c_raw = CountingLlmClient::new(Arc::new(chain));
         let counter = Arc::new(match metrics_out {
             Some(p) => c_raw.with_live_sink(
@@ -1687,11 +1614,9 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
     let mut cur_settings = settings.clone();
     loop {
         let cur_cfg = cfg.clone().with_settings(&cur_settings);
-        let Some(client) = ProviderChainClient::from_settings_in_workspace(
-            &cur_settings,
-            Some(&cur_cfg.openrouter_url),
-            &cur_cfg.workspace_dir,
-        ) else {
+        let Some(client) =
+            ProviderChainClient::from_settings(&cur_settings, Some(&cur_cfg.openrouter_url))
+        else {
             f.warn("No provider credentials configured. Run `mochi setup` or `mochi auth login`.");
             return Ok(());
         };
