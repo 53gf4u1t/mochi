@@ -50,10 +50,10 @@ fn main() {{
 
 fn write_calc_adapter(cfg: &MochiConfig) {
     fs::create_dir_all(cfg.adapters_dir()).unwrap();
-    let py = cfg.adapters_dir().join("calc.py");
+    let py = cfg.adapters_dir().join("calc");
     fs::write(
         &py,
-        "import json,sys,pathlib\nfor line in sys.stdin:\n r=json.loads(line)\n if r.get('op')=='finalize': print(json.dumps({'id':r['id'],'ok':True,'output':{}}),flush=True); break\n v=pathlib.Path('value.txt').read_text().strip()\n print(json.dumps({'id':r['id'],'ok':True,'output':{'val':v}}),flush=True)\n",
+        "#!/usr/bin/env python3\nimport json,sys,pathlib\nfor line in sys.stdin:\n r=json.loads(line)\n if r.get('op')=='finalize': print(json.dumps({'id':r['id'],'ok':True,'output':{}}),flush=True); break\n v=pathlib.Path('value.txt').read_text().strip()\n print(json.dumps({'id':r['id'],'ok':True,'output':{'val':v}}),flush=True)\n",
     ).unwrap();
 }
 

@@ -221,7 +221,6 @@ pub async fn run_parallel_worktrees(
 
         let mut wt_cfg = base_config.clone();
         wt_cfg.workspace_dir = if rel_subdir.as_os_str().is_empty() { wt_path.clone() } else { wt_path.join(&rel_subdir) };
-        wt_cfg.state_dir = wt_path.join(".mochi");
         wt_cfg.executor_transcript_override = Some(base_config.executor_thread_transcript_path(&probe.name));
         if let Some(pid) = &base_config.project_id && let Some(cid) = &base_config.conversation_id
             && let Some(store) = SessionStore::from_project_data_dir(&base_config.project_data_dir)

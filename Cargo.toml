@@ -72,6 +72,9 @@ procage = { version = "0.8", features = ["tokio"] }
 [dev-dependencies]
 mochi = { path = ".", features = ["test-support"] }
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = "z"
 lto = true

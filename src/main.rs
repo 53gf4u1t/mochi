@@ -3,8 +3,8 @@ use clap::{Parser, Subcommand};
 use mochi::cli::{
     AuthCommands, CloneCommands, ConfigCommands, PersonaCommands, ProbeCommands, ProfileCommands,
     RagCommands, run_auth_cmd, run_clone_cmd, run_config_cmd, run_headless_cmd, run_persona_cmd,
-    run_probe_check_cmd, run_probe_cmd, run_profile_cmd, run_rag_cmd, run_smoke_cmd,
-    run_update_cmd,
+    run_probe_check_cmd, run_probe_cmd, run_profile_cmd, run_rag_cmd, run_rust_build_cmd,
+    run_smoke_cmd, run_update_cmd,
 };
 use mochi::cli_stateful::{
     ThemeCommands, run_answer_cmd, run_ask_cmd, run_probes_cmd, run_resolve_cmd, run_status_cmd,
@@ -117,6 +117,11 @@ enum Commands {
         #[arg(long)]
         spec: Option<PathBuf>,
     },
+    /// Compile single-file Rust utilities or Adapters using Mochi's warm shared Cargo crate pool
+    Rust {
+        #[command(subcommand)]
+        action: RustCommands,
+    },
     /// Manage the global USearch LSM-HNSW + FTS5 + SQLite WAL RAG memory store
     Rag { #[command(subcommand)] action: RagCommands },
     /// Run headless Specifier/Executor loop on a task (also used by benchmarks)
@@ -151,6 +156,16 @@ enum Commands {
     Ragd {
         #[arg(long, default_value_t = 256)] dim: usize,
         #[arg(long, default_value_t = 300)] idle_secs: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum RustCommands {
+    /// Compile a single `.rs` file (with optional `//! @deps:`) into an executable binary
+    Build {
+        src: PathBuf,
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
     },
 }
 
@@ -201,6 +216,15 @@ fn try_run_via_bridge(cmd: &Commands) -> Option<Result<()>> {
             mochi::agent_bridge::BridgeOp::ProbeRun {
                 probe_filter: probe.clone(),
                 json: *json,
+            }
+        }
+        Commands::Rust { action: RustCommands::Build { src, out } } => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let abs_src = if src.is_absolute() { src.clone() } else { cwd.join(src) };
+            let abs_out = if out.is_absolute() { out.clone() } else { cwd.join(out) };
+            mochi::agent_bridge::BridgeOp::RustBuild {
+                src_path: abs_src,
+                out_path: abs_out,
             }
         }
         Commands::Skill { action: Some(SkillCommands::Read { name, file }) } => {
@@ -260,6 +284,8 @@ fn run_main() -> Result<()> {
     let skip_hw_prompt = matches!(
         cmd,
         Commands::Ragd { .. }
+            | Commands::Probe { .. }
+            | Commands::Rust { .. }
             | Commands::Setup { .. }
             | Commands::Uninstall { .. }
             | Commands::Update { .. }
@@ -350,6 +376,10 @@ fn run_main() -> Result<()> {
                 (None, Some(sp)) => run_probe_cmd(&c, &settings, &sp).await,
                 (None, None) => anyhow::bail!("use `mochi probe check <path>`, `mochi probe run`, or `mochi probe --spec <path>`"),
             }
+        }),
+        Commands::Rust { action: RustCommands::Build { src, out } } => block_on_lean(async {
+            let c = attach(cfg)?;
+            run_rust_build_cmd(&c, &src, &out).await
         }),
         Commands::Rag { action } => run_rag_cmd(&cfg, &settings, action),
         Commands::Run { task, spec, parallel, auto_spec, max_turns, model, no_sandbox, no_web, metrics_out } => block_on_lean(async {

@@ -40,6 +40,10 @@ pub enum BridgeOp {
         probe_filter: Option<String>,
         json: bool,
     },
+    RustBuild {
+        src_path: PathBuf,
+        out_path: PathBuf,
+    },
     SkillRead {
         name: String,
         file: Option<String>,
@@ -69,6 +73,7 @@ struct BridgeState {
     workspace_dir: PathBuf,
     cache_bin_dir: PathBuf,
     allowed_probe_roots: Vec<PathBuf>,
+    allowed_build_write_roots: Vec<PathBuf>,
     ext: Option<AgentExtensions>,
     probe_run_handler: Option<ProbeRunHandler>,
 }
@@ -96,17 +101,29 @@ impl AgentBridge {
         let token = generate_session_token();
         let allowed_probe_roots = vec![
             canonicalize_best_effort(&config.probes_dir()),
+            canonicalize_best_effort(&config.adapters_dir()),
             canonicalize_best_effort(&config.workspace_dir),
             canonicalize_best_effort(&config.conv_scratchpad_dir()),
             canonicalize_best_effort(&config.project_scratchpad_dir()),
             canonicalize_best_effort(Path::new("/tmp")),
             canonicalize_best_effort(Path::new("/private/tmp")),
         ];
+        let mut allowed_build_write_roots = vec![
+            canonicalize_best_effort(&config.conv_scratchpad_dir()),
+            canonicalize_best_effort(&config.project_scratchpad_dir()),
+            canonicalize_best_effort(Path::new("/tmp")),
+            canonicalize_best_effort(Path::new("/private/tmp")),
+        ];
+        if probe_run_handler.is_some() {
+            allowed_build_write_roots.push(canonicalize_best_effort(&config.adapters_dir()));
+            allowed_build_write_roots.push(canonicalize_best_effort(&config.workspace_dir));
+        }
         let state = Arc::new(BridgeState {
             token: token.clone(),
             workspace_dir: config.workspace_dir.clone(),
             cache_bin_dir: config.cache_dir.join("probe_bins"),
             allowed_probe_roots,
+            allowed_build_write_roots,
             ext,
             probe_run_handler,
         });
@@ -254,6 +271,78 @@ async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
                 Err(e) => BridgeResponse { ok: false, output: format!("{e:#}") },
             }
         }
+        BridgeOp::RustBuild { src_path, out_path } => {
+            let res_src = if src_path.is_absolute() {
+                src_path
+            } else {
+                state.workspace_dir.join(&src_path)
+            };
+            let canon_src = match std::fs::canonicalize(&res_src) {
+                Ok(p) => p,
+                Err(e) => {
+                    return BridgeResponse {
+                        ok: false,
+                        output: format!("source file not found ({}): {e}", res_src.display()),
+                    };
+                }
+            };
+            if !state.allowed_probe_roots.iter().any(|r| canon_src.starts_with(r)) {
+                return BridgeResponse {
+                    ok: false,
+                    output: format!("source path {} is outside allowed readable roots", canon_src.display()),
+                };
+            }
+            let res_out = if out_path.is_absolute() {
+                out_path
+            } else {
+                state.workspace_dir.join(&out_path)
+            };
+            if res_out.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                return BridgeResponse {
+                    ok: false,
+                    output: "output path must not contain `..` traversal components".into(),
+                };
+            }
+            let canon_out = canonicalize_best_effort(&res_out);
+            if !state.allowed_build_write_roots.iter().any(|r| canon_out.starts_with(r)) {
+                return BridgeResponse {
+                    ok: false,
+                    output: format!("output path {} is outside allowed writable roots for this agent", canon_out.display()),
+                };
+            }
+            if let Some(parent) = res_out.parent()
+                && !parent.exists()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                return BridgeResponse {
+                    ok: false,
+                    output: format!("create output parent dir {}: {e}", parent.display()),
+                };
+            }
+            let Some(out_parent) = res_out.parent().and_then(|p| std::fs::canonicalize(p).ok()) else {
+                return BridgeResponse {
+                    ok: false,
+                    output: format!("invalid output parent directory for {}", res_out.display()),
+                };
+            };
+            if !state.allowed_build_write_roots.iter().any(|r| out_parent.starts_with(r)) {
+                return BridgeResponse {
+                    ok: false,
+                    output: format!("output parent {} escapes allowed writable roots", out_parent.display()),
+                };
+            }
+            let Some(file_name) = res_out.file_name() else {
+                return BridgeResponse {
+                    ok: false,
+                    output: "output path must include a filename".into(),
+                };
+            };
+            let safe_out = out_parent.join(file_name);
+            match build_rust_binary_locally(&canon_src, &safe_out, &state.cache_bin_dir).await {
+                Ok(out) => BridgeResponse { ok: true, output: out },
+                Err(e) => BridgeResponse { ok: false, output: format!("{e:#}") },
+            }
+        }
         BridgeOp::SkillRead { name, file } => {
             let Some(ext) = &state.ext else {
                 return BridgeResponse {
@@ -333,6 +422,41 @@ async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
             }
         }
     }
+}
+
+/// Compiles a single-file Rust source (supporting `//! @deps:` crates.io dependencies) via
+/// Mochi's warm shared Cargo pool and atomically writes an executable binary to `out_path`.
+pub async fn build_rust_binary_locally(
+    src_path: &Path,
+    out_path: &Path,
+    cache_bin_dir: &Path,
+) -> Result<String> {
+    if out_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("refusing to overwrite symlink at {}", out_path.display());
+    }
+    let src_c = src_path.to_path_buf();
+    let cache_c = cache_bin_dir.to_path_buf();
+    let (bin_path, hash) = tokio::task::spawn_blocking(move || compile_rust_probe(&src_c, &cache_c))
+        .await
+        .context("rust build task panicked")??;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create parent dir for {}", out_path.display()))?;
+    }
+    let parent = out_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("create temp binary in {}", parent.display()))?;
+    let mut src_file = std::fs::File::open(&bin_path)
+        .with_context(|| format!("open compiled binary {}", bin_path.display()))?;
+    std::io::copy(&mut src_file, &mut tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    }
+    tmp.persist(out_path)
+        .map_err(|e| anyhow!("persist executable to {}: {}", out_path.display(), e.error))?;
+    Ok(format!("ok: compiled {} (hash {})", out_path.display(), &hash[..hash.len().min(12)]))
 }
 
 /// Compiles a Rust Probe via Mochi's single unified `cargo` pipeline, validates its `//!` metadata

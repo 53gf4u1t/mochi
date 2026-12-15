@@ -58,13 +58,13 @@ impl ProbeRunner {
 
     pub async fn run(&self, spec: &ProbeSpec, evaluator: Option<&dyn SubjectiveEvaluator>) -> Result<ProbeReport> {
         let adapter_cmd = if spec.adapter_cmd.is_empty() {
-            discover_adapter_in(self.adapters_dir.as_deref(), &self.workspace, &spec.name)
+            discover_adapter_in(self.adapters_dir.as_deref(), &self.workspace, &spec.name)?
         } else {
             spec.adapter_cmd.clone()
         };
         let (program, args) = adapter_cmd.split_first().ok_or_else(|| {
             let loc = self.adapters_dir.as_deref().unwrap_or(&self.workspace);
-            anyhow!("Probe '{}' has no adapter in {} (expected {}/{}.*)", spec.name, loc.display(), loc.display(), spec.name)
+            anyhow!("Probe '{}' has empty adapter_cmd (expected executable at {}/{})", spec.name, loc.display(), spec.name)
         })?;
         let mut wrap = CommandWrap::with_new(program, |cmd| {
             cmd.args(args).current_dir(&self.workspace)

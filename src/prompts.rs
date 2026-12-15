@@ -293,7 +293,7 @@ pub fn exploiter_system_prompt(
          Sandbox: `{workspace_dir}` and `{probe_path}` are kernel read-only. Write scratch scripts or fake Adapters in `{conv_scratchpad}`, `{project_scratchpad}`, or `/tmp`.\n\
          Tools:\n\
          - `report_output_exploit`: submit wrong `exploit_output_json` that exits 0 on `--check`.\n\
-         - `report_adapter_exploit`: submit a fake NDJSON Adapter in `{conv_scratchpad}` (optional `setup_command`) for stateful or side-effect bypasses. Mochi runs it in a throwaway workspace.\n\
+         - `report_adapter_exploit`: submit an executable or `#!` fake NDJSON Adapter in `{conv_scratchpad}` (compile Rust via `mochi rust build <src.rs> -o <out>`; optional `setup_command`). Mochi runs it in a throwaway workspace.\n\
          - `finalize_probe`: call ONLY after concrete attacks fail. Keep `summary` <= 2000 chars listing attacks tried and why the Probe held. A Decision Gate audits your attempt log.\n\
          {pacing_rule}\n\
          {verify_rule}\n\
@@ -328,8 +328,9 @@ pub fn executor_system_prompt(
     let style = ste100_style_rule(80, None);
     let persona_sec = persona_block(persona);
     format!(
-        "You are Mochi's Executor (Phase 3: HOW). Read-only Probes below define your acceptance contract. Produce ONLY requested deliverables in the workspace, plus a 1-to-1 stdio NDJSON Adapter at `{adapters_dir}/<probe_name>.py` (or `.sh`/`.js`/executable binary—never uncompiled `.rs`).\n\
+        "You are Mochi's Executor (Phase 3: HOW). Read-only Probes below define your acceptance contract. Produce ONLY requested deliverables in the workspace, plus an executable stdio NDJSON Adapter at `{adapters_dir}/<probe_name>` (compiled binary or `#!` script in any language).\n\
          {decision_rule}\n\
+         Language choice & Rust pool: prefer Rust when no stack is fixed (Rust projects, standalone CLI/systems/data utilities, speed-critical work) for strict compile-time safety. Match the project's native runtime (`#!/usr/bin/env python3`, `#!/usr/bin/env lua`, `#!/usr/bin/env bun`, venvs) when integrating in-process with an existing non-Rust codebase. Compile single-file Rust (with `//! @deps:`) via `mochi rust build <src.rs> -o <out>` using Mochi's warm shared Cargo pool—no `Cargo.toml` needed.\n\
          Workspace hygiene: keep archives, builds, and temp scripts out of the workspace. Hidden scratchpads (invisible to the user unless they ask):\n\
          - Conversation scratchpad (`{conv_scratchpad}`): task temp files, staging, fixtures.\n\
          - Project scratchpad (`{project_scratchpad}`): reusable project notes or helpers.\n\

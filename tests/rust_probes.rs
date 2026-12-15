@@ -92,8 +92,8 @@ async fn rust_probe_compiles_discovers_adapter_at_runtime_inherits_stake_and_cac
     // Now Executor writes the 1-to-1 Adapter AFTER Probe was loaded -> runtime discovery finds it!
     fs::create_dir_all(&adapters_dir)?;
     fs::write(
-        adapters_dir.join("math_probe.py"),
-        r#"
+        adapters_dir.join("math_probe"),
+        r#"#!/usr/bin/env python3
 import json, sys
 total = 0
 for line in sys.stdin:
@@ -130,8 +130,14 @@ for line in sys.stdin:
     // Arbitrary file extension (via shebang) is discovered automatically without any hardcoded extension list!
     let custom_path = adapters_dir.join("any_ext_probe.myext");
     fs::write(&custom_path, "#!/usr/bin/env python3\nprint('ok')\n")?;
-    let cmd = mochi::rust_probe::discover_adapter_in(None, ws, "any_ext_probe");
+    let cmd = mochi::rust_probe::discover_adapter_in(None, ws, "any_ext_probe")?;
     assert_eq!(cmd, vec!["/usr/bin/env", "python3", &custom_path.display().to_string()]);
+
+    // Fail-closed: non-executable file with no `#!` shebang is rejected with actionable error.
+    let bad_path = adapters_dir.join("unlaunchable_probe");
+    fs::write(&bad_path, "print('no shebang')\n")?;
+    let err = mochi::rust_probe::discover_adapter_in(None, ws, "unlaunchable_probe").unwrap_err();
+    assert!(err.to_string().contains("not executable and has no `#!` shebang"), "unexpected err: {err}");
     Ok(())
 }
 
@@ -296,8 +302,9 @@ fn main() {{
 
     // Adapter always returns identical JSON stdout regardless of deliverable.txt on disk!
     fs::write(
-        adapters_dir.join("disk_probe.py"),
-        r#"import json, sys
+        adapters_dir.join("disk_probe"),
+        r#"#!/usr/bin/env python3
+import json, sys
 for line in sys.stdin:
     req = json.loads(line)
     print(json.dumps({"id": req["id"], "ok": True, "output": {"status": "checked"}}), flush=True)
@@ -424,5 +431,119 @@ fn main() {
     )
     .await?;
     assert!(!fail_check.ok && fail_check.output.contains("FAIL"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rust_build_compiles_single_file_rust_adapter_via_shared_pool_and_enforces_write_roots() -> Result<()> {
+    use mochi::agent_bridge::{AgentBridge, BridgeOp, ProbeRunHandler, call_bridge};
+    use mochi::config::MochiConfig;
+    use std::sync::Arc;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let cfg = MochiConfig::for_workspace(&ws);
+    fs::create_dir_all(cfg.probes_dir())?;
+    fs::create_dir_all(cfg.adapters_dir())?;
+    fs::create_dir_all(cfg.conv_scratchpad_dir())?;
+
+    let probe_rs = cfg.probes_dir().join("math_probe.rs");
+    fs::write(&probe_rs, fixture_rust_probe_src(2))?;
+    let spec = load_rust_probe(&probe_rs, &ws, &cfg.cache_dir.join("probe_bins"))?;
+
+    // Single-file Rust Adapter using `//! @deps: serde_json = "1"` (no Cargo.toml anywhere!).
+    let adapter_src = cfg.conv_scratchpad_dir().join("math_adapter.rs");
+    fs::write(
+        &adapter_src,
+        r#"//! @deps: serde_json = "1"
+use std::io::{self, BufRead, Write};
+fn main() {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut total: i64 = 0;
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        if line.trim().is_empty() { continue; }
+        let req: serde_json::Value = serde_json::from_str(&line).expect("json");
+        let id = req["id"].as_str().unwrap_or("");
+        match req["op"].as_str().unwrap_or("request") {
+            "finalize" => {
+                total = 0;
+                writeln!(stdout, "{}", serde_json::json!({"id": id, "ok": true, "output": {"reset": true}})).unwrap();
+                stdout.flush().unwrap();
+                break;
+            }
+            "cleanup" => {
+                total = 0;
+                writeln!(stdout, "{}", serde_json::json!({"id": id, "ok": true, "output": {"sum": 0}})).unwrap();
+                stdout.flush().unwrap();
+            }
+            _ => {
+                total += req["payload"]["x"].as_i64().unwrap_or(0);
+                writeln!(stdout, "{}", serde_json::json!({"id": id, "ok": true, "output": {"sum": total}})).unwrap();
+                stdout.flush().unwrap();
+            }
+        }
+    }
+}
+"#,
+    )?;
+
+    // 1. Read-only bridge (Specifier/Exploiter: no probe_run_handler) MUST block writing `-o` to adapters_dir or workspace,
+    //    and MUST block `..` traversal, while ALLOWING scratchpad output.
+    let ro_bridge = AgentBridge::start(&cfg, None, None).await?;
+    let denied_ad = call_bridge(
+        &ro_bridge.addr_string(),
+        ro_bridge.token(),
+        BridgeOp::RustBuild {
+            src_path: adapter_src.clone(),
+            out_path: cfg.adapters_dir().join("math_probe"),
+        },
+    )
+    .await?;
+    assert!(!denied_ad.ok && denied_ad.output.contains("outside allowed writable roots"), "got: {}", denied_ad.output);
+
+    let denied_trav = call_bridge(
+        &ro_bridge.addr_string(),
+        ro_bridge.token(),
+        BridgeOp::RustBuild {
+            src_path: adapter_src.clone(),
+            out_path: cfg.conv_scratchpad_dir().join("../escaped"),
+        },
+    )
+    .await?;
+    assert!(!denied_trav.ok && denied_trav.output.contains(".."), "got: {}", denied_trav.output);
+
+    let scratch_bin = cfg.conv_scratchpad_dir().join("scratch_tool");
+    let ok_scratch = call_bridge(
+        &ro_bridge.addr_string(),
+        ro_bridge.token(),
+        BridgeOp::RustBuild {
+            src_path: adapter_src.clone(),
+            out_path: scratch_bin.clone(),
+        },
+    )
+    .await?;
+    assert!(ok_scratch.ok && scratch_bin.is_file(), "scratch build failed: {}", ok_scratch.output);
+
+    // 2. Executor bridge (with probe_run_handler) compiles straight to `{adapters_dir}/math_probe`
+    //    using the warm shared Cargo pool, and ProbeRunner executes the compiled binary cleanly!
+    let dummy_handler: ProbeRunHandler = Arc::new(|_, _| Box::pin(async { Ok("ok".into()) }));
+    let exec_bridge = AgentBridge::start(&cfg, None, Some(dummy_handler)).await?;
+    let adapter_bin = cfg.adapters_dir().join("math_probe");
+    let ok_exec = call_bridge(
+        &exec_bridge.addr_string(),
+        exec_bridge.token(),
+        BridgeOp::RustBuild {
+            src_path: adapter_src,
+            out_path: adapter_bin.clone(),
+        },
+    )
+    .await?;
+    assert!(ok_exec.ok && adapter_bin.is_file(), "executor rust build failed: {}", ok_exec.output);
+
+    let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &ws).with_adapters_dir(cfg.adapters_dir());
+    let report = runner.run(&spec, None).await?;
+    assert!(report.all_passed(), "compiled Rust adapter failed ProbeRunner: {}", report.format_summary());
     Ok(())
 }

@@ -545,7 +545,7 @@ impl<'a> ExecutorLoop<'a> {
 
     fn all_adapters_ready(&self, probes: &[ProbeSpec]) -> bool {
         let ad = self.config.adapters_dir();
-        probes.iter().all(|p| !p.adapter_cmd.is_empty() || !discover_adapter_in(Some(&ad), &self.config.workspace_dir, &p.name).is_empty())
+        probes.iter().all(|p| !p.adapter_cmd.is_empty() || discover_adapter_in(Some(&ad), &self.config.workspace_dir, &p.name).is_ok())
     }
 
     async fn try_finalize_done(
@@ -572,7 +572,11 @@ impl<'a> ExecutorLoop<'a> {
         if need {
             let probes_snap = state.lock().await.probes.clone();
             if !self.all_adapters_ready(&probes_snap) {
-                return Ok(DoneGate::Rejected("DONE REJECTED — missing Adapter (`adapters/<probe_name>.*`). Build Adapter and run `mochi probe run` in `bash`.".into()));
+                return Ok(DoneGate::Rejected(format!(
+                    "DONE REJECTED — missing executable Adapter at `{}/<probe_name>`. Build a binary (`mochi rust build <src.rs> -o {}/<probe_name>`) or `#!` script and run `mochi probe run`.",
+                    self.config.adapters_dir().display(),
+                    self.config.adapters_dir().display()
+                )));
             }
             let (p_sum, ok, esc) = run_probes_into_state(
                 state,

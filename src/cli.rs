@@ -1014,6 +1014,21 @@ pub enum ProbeCommands {
     },
 }
 
+pub async fn run_rust_build_cmd(
+    cfg: &MochiConfig,
+    src_path: &Path,
+    out_path: &Path,
+) -> Result<()> {
+    let out = crate::agent_bridge::build_rust_binary_locally(
+        src_path,
+        out_path,
+        &cfg.cache_dir.join("probe_bins"),
+    )
+    .await?;
+    println!("{out}");
+    Ok(())
+}
+
 pub async fn run_probe_check_cmd(
     cfg: &MochiConfig,
     probe_path: &Path,

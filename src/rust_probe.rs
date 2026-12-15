@@ -10,7 +10,6 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
@@ -141,28 +140,30 @@ pub fn discover_probes_in_dir(probes_dir: &Path, workspace: &Path, cache_bin_dir
     Ok(out)
 }
 
-pub fn discover_adapter_in(adapters_dir: Option<&Path>, workspace: &Path, probe_name: &str) -> Vec<String> {
-    let exact_dir = workspace.join("adapters");
-    let stem_alt = format!("adapter_{probe_name}");
-    let found = adapters_dir.and_then(|d| find_matching_file(d, probe_name))
-        .or_else(|| find_matching_file(&exact_dir, probe_name))
-        .or_else(|| find_matching_file(workspace, &stem_alt))
-        .or_else(|| find_matching_file(workspace, "adapter"));
-    found.map(|p| adapter_launch_cmd(&p)).unwrap_or_default()
-}
-
-fn find_matching_file(dir: &Path, expected_stem: &str) -> Option<PathBuf> {
+/// Resolves the canonical Adapter file for `probe_name` inside `adapters_dir` (or
+/// `<workspace>/adapters` when standalone). Checks the exact path `<dir>/<probe_name>` first,
+/// then any launchable (executable or `#!` shebang) file in `<dir>` whose stem matches
+/// `probe_name`—with zero hardcoded language lists or extension denylists.
+pub fn discover_adapter_path(
+    adapters_dir: Option<&Path>,
+    workspace: &Path,
+    probe_name: &str,
+) -> Option<PathBuf> {
+    let ws_adapters = workspace.join("adapters");
+    let dir = adapters_dir.unwrap_or(&ws_adapters);
+    let exact = dir.join(probe_name);
+    if exact.is_file() {
+        return Some(exact);
+    }
     let entries = fs::read_dir(dir).ok()?;
     let mut matches: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file())
         .filter(|p| {
-            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name.starts_with('.') { return false; }
-            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-            if matches!(ext, "pyc" | "pyo" | "o" | "obj" | "map" | "tmp" | "bak" | "md" | "txt" | "rs") { return false; }
-            name == expected_stem || p.file_stem().and_then(|s| s.to_str()) == Some(expected_stem)
+            p.is_file()
+                && !p.file_name().and_then(|s| s.to_str()).unwrap_or("").starts_with('.')
+                && p.file_stem().and_then(|s| s.to_str()) == Some(probe_name)
+                && (is_executable(p) || parse_shebang(p).is_some())
         })
         .collect();
     matches.sort();
@@ -170,6 +171,26 @@ fn find_matching_file(dir: &Path, expected_stem: &str) -> Option<PathBuf> {
         return Some(matches.swap_remove(pos));
     }
     matches.into_iter().next()
+}
+
+/// Discovers and builds the OS-native launch command for `probe_name`'s Adapter.
+/// Fails closed when the Adapter is missing or neither executable nor a `#!` script.
+pub fn discover_adapter_in(
+    adapters_dir: Option<&Path>,
+    workspace: &Path,
+    probe_name: &str,
+) -> Result<Vec<String>> {
+    let ws_adapters = workspace.join("adapters");
+    let dir = adapters_dir.unwrap_or(&ws_adapters);
+    let expected = dir.join(probe_name);
+    let Some(path) = discover_adapter_path(adapters_dir, workspace, probe_name) else {
+        return Err(anyhow!(
+            "Probe '{probe_name}' has no executable Adapter at '{}'. Place a compiled binary (`mochi rust build <src.rs> -o {}`) or `#!` script there.",
+            expected.display(),
+            expected.display()
+        ));
+    };
+    adapter_launch_cmd(&path)
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -195,55 +216,33 @@ fn parse_shebang(path: &Path) -> Option<Vec<String>> {
     (!parts.is_empty()).then_some(parts)
 }
 
-pub(crate) fn adapter_launch_cmd(path: &Path) -> Vec<String> {
+/// Universal OS-native Adapter launch contract (zero hardcoded language tables):
+/// 1. Executable file (`chmod +x` on Unix, `.exe`/`.bat`/`.cmd` on Windows) -> run directly.
+/// 2. Any script starting with `#!<interpreter>` -> run via declared interpreter.
+/// 3. Anything else -> fail closed with an actionable diagnostic.
+pub fn adapter_launch_cmd(path: &Path) -> Result<Vec<String>> {
     let s = path.display().to_string();
     if is_executable(path) {
-        return vec![s];
+        return Ok(vec![s]);
     }
     if let Some(mut cmd) = parse_shebang(path) {
         cmd.push(s);
-        return cmd;
+        return Ok(cmd);
     }
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("py") => vec!["python3".into(), "-u".into(), s],
-        Some("sh" | "bash") => vec!["bash".into(), s],
-        Some("zsh") => vec!["zsh".into(), s],
-        Some("js" | "mjs" | "cjs") => vec!["node".into(), s],
-        Some("ts" | "mts") => ts_runner_cmd(s),
-        Some("rb") => vec!["ruby".into(), s],
-        Some("pl") => vec!["perl".into(), s],
-        Some("php") => vec!["php".into(), s],
-        Some("lua") => vec!["lua".into(), s],
-        Some("go") => vec!["go".into(), "run".into(), s],
-        _ => vec![s],
-    }
+    Err(anyhow!(
+        "Adapter '{}' is not executable and has no `#!` shebang. Either `chmod +x` a compiled binary (`mochi rust build <src.rs> -o {}`) or start line 1 with `#!<interpreter>`.",
+        path.display(),
+        path.display()
+    ))
 }
 
-fn ts_runner_cmd(script: String) -> Vec<String> {
-    static TS_RUNNER: OnceLock<&'static str> = OnceLock::new();
-    match *TS_RUNNER.get_or_init(|| {
-        if which::which("bun").is_ok() { "bun" }
-        else if which::which("tsx").is_ok() { "tsx" }
-        else { "node" }
-    }) {
-        "bun" => vec!["bun".into(), "run".into(), script],
-        "tsx" => vec!["tsx".into(), script],
-        _ => vec!["node".into(), "--experimental-strip-types".into(), script],
-    }
-}
-
-/// Returns adapter paths that must remain read-only for Specifier (`<adapters_dir>`, `workspace/adapters/`, and top-level `adapter*`).
+/// Returns the canonical adapter directory that must remain read-only for Specifier.
 pub fn readonly_adapter_paths_in(adapters_dir: Option<&Path>, workspace: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![workspace.join("adapters")];
-    if let Some(ad) = adapters_dir { paths.push(ad.to_path_buf()); }
-    if let Ok(entries) = fs::read_dir(workspace) {
-        for p in entries.flatten().map(|e| e.path()) {
-            if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == "adapter" || n.starts_with("adapter.") || n.starts_with("adapter_")) {
-                paths.push(p);
-            }
-        }
-    }
-    paths
+    vec![
+        adapters_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| workspace.join("adapters")),
+    ]
 }
 
 async fn read_capped_async<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {

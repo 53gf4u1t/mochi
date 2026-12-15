@@ -35,7 +35,7 @@ impl Embedder for BasisEmbedder {
 pub fn write_habit_adapter(path: &Path) -> Result<()> {
     fs::write(
         path,
-        r#"
+        r#"#!/usr/bin/env python3
 import json, sys
 items = []
 for line in sys.stdin:

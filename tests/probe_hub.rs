@@ -156,10 +156,10 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
     let spec_v1 = load_rust_probe(&probe_path, &ws, &cfg.cache_dir.join("probe_bins"))?;
 
     // Executor initially writes a buggy Adapter returning 999 with "ok" (passes weak v1!)
-    let adapter_path = cfg.adapters_dir().join("calc.py");
+    let adapter_path = cfg.adapters_dir().join("calc");
     fs::write(
         &adapter_path,
-        "import json,sys\nfor line in sys.stdin:\n r=json.loads(line)\n print(json.dumps({'id':r['id'],'ok':True,'output':{'result':999,'note':'ok'}}),flush=True)\n if r.get('op')=='finalize': break\n",
+        "#!/usr/bin/env python3\nimport json,sys\nfor line in sys.stdin:\n r=json.loads(line)\n print(json.dumps({'id':r['id'],'ok':True,'output':{'result':999,'note':'ok'}}),flush=True)\n if r.get('op')=='finalize': break\n",
     )?;
 
     let patch_probe_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
@@ -175,7 +175,7 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
     let hub = ProbeHub::spawn_all(cfg.clone(), harden_llm as Arc<dyn LlmClient>, &[(probe_path.clone(), spec_v1.clone())]);
 
     let fix_adapter_cmd = format!(
-        "cat <<'EOF' > '{}'\nimport json,sys\nfor line in sys.stdin:\n r=json.loads(line)\n print(json.dumps({{'id':r['id'],'ok':True,'output':{{'result':42}}}}),flush=True)\n if r.get('op')=='finalize': break\nEOF",
+        "cat <<'EOF' > '{}'\n#!/usr/bin/env python3\nimport json,sys\nfor line in sys.stdin:\n r=json.loads(line)\n print(json.dumps({{'id':r['id'],'ok':True,'output':{{'result':42}}}}),flush=True)\n if r.get('op')=='finalize': break\nEOF",
         adapter_path.display()
     );
     let exec_llm = MockLlmClient::new([
@@ -224,9 +224,9 @@ async fn report_adapter_exploit_runs_in_detached_git_worktree_and_cleans_up_comp
 
     let exp_scratch = cfg.conv_scratchpad_dir().join("exploit/calc");
     fs::create_dir_all(&exp_scratch)?;
-    let fake_adapter = exp_scratch.join("fake_adapter.py");
+    let fake_adapter = exp_scratch.join("fake_adapter");
     let write_adapter_cmd = format!(
-        "cat <<'EOF' > '{}'\nimport json, sys\nfor line in sys.stdin:\n r = json.loads(line)\n print(json.dumps({{'id': r['id'], 'ok': True, 'output': {{'result': 999, 'note': 'ok'}}}}), flush=True)\n if r.get('op') == 'finalize': break\nEOF",
+        "cat <<'EOF' > '{}'\n#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n r = json.loads(line)\n print(json.dumps({{'id': r['id'], 'ok': True, 'output': {{'result': 999, 'note': 'ok'}}}}), flush=True)\n if r.get('op') == 'finalize': break\nEOF",
         fake_adapter.display()
     );
     let patch_probe_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());

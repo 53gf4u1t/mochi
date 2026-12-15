@@ -18,7 +18,9 @@ use tempfile::tempdir;
 #[test]
 fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Result<()> {
     let dir = tempdir()?;
-    let cfg = MochiConfig::for_workspace(dir.path());
+    let ws = dir.path().join("demo_app");
+    fs::create_dir_all(&ws)?;
+    let cfg = MochiConfig::for_workspace(&ws);
     let settings = UserSettings { openrouter_api_key: Some("sk-or-v1-test1234567890".into()), ..Default::default() };
     let cfg_path = dir.path().join("config.json");
     settings.save_to(&cfg_path)?;

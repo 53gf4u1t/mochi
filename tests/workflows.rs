@@ -78,7 +78,7 @@ async fn workflow_probe_state_cleanup_blake3_cache_and_rag_judge() -> Result<()>
     let cfg = MochiConfig::for_workspace(dir.path());
     let adapters_dir = dir.path().join("adapters");
     fs::create_dir_all(&adapters_dir)?;
-    write_habit_adapter(&adapters_dir.join("habit_e2e.py"))?;
+    write_habit_adapter(&adapters_dir.join("habit_e2e"))?;
 
     let probe_rs = cfg.probes_dir().join("habit_e2e.rs");
     fs::create_dir_all(cfg.probes_dir())?;
@@ -155,19 +155,25 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
     fs::write(&probe_file, count_probe_rs(0))?;
     let probe = load_rust_probe(&probe_file, dir.path(), &bin_dir)?;
 
+    let write_adapter = format!(
+        "mkdir -p '{}' && cat <<'EOF' > '{}/habit_buggy_probe'\n#!/usr/bin/env python3\nimport json, sys\ncount = 0\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get('op') == 'finalize':\n        print(json.dumps({{'id': req['id'], 'ok': True, 'output': {{'reset': True}}, 'metadata': {{}}}}), flush=True)\n        break\n    if req.get('action') == 'add': count += 1\n    print(json.dumps({{'id': req['id'], 'ok': True, 'output': {{'count': count}}, 'metadata': {{}}}}), flush=True)\nEOF\nchmod +x '{}/habit_buggy_probe'",
+        cfg.adapters_dir().display(),
+        cfg.adapters_dir().display(),
+        cfg.adapters_dir().display(),
+    );
     let llm = MockLlmClient::new([
-        r#"{"action":"bash","command":"mkdir -p adapters && cat <<'EOF' > adapters/habit_buggy_probe.py\nimport json, sys\ncount = 0\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get('op') == 'finalize':\n        print(json.dumps({'id': req['id'], 'ok': True, 'output': {'reset': True}, 'metadata': {}}), flush=True)\n        break\n    if req.get('action') == 'add': count += 1\n    print(json.dumps({'id': req['id'], 'ok': True, 'output': {'count': count}, 'metadata': {}}), flush=True)\nEOF","timeout_sec":10}"#,
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#,
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#,
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#,
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#,
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#,
-        r#"{"action":"submit_appeal","appeal":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":true,"flaw_description":"my bug","tried_and_failed":["retry"],"logical_proof":"my code failed"}}"#,
-        r#"{"action":"submit_appeal","appeal":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":false,"flaw_description":"Probe expects count==0 after 1 add","tried_and_failed":["Verified add increments"],"logical_proof":"Adding 1 item implies count==1, contradicting count==0"}}"#,
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#,
-        r#"{"action":"bash","command":"python3 -c \"print('x'*4000)\"","timeout_sec":5}"#,
-        r#"{"action":"mark_prunable","call_ids":["exec_10"],"note":"discarded verbose output"}"#,
-        r#"{"action":"done","summary":"Passed probes after appeal & automatic KV GC"}"#,
+        serde_json::json!({"action":"bash","command":write_adapter,"timeout_sec":10}).to_string(),
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#.into(),
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#.into(),
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#.into(),
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#.into(),
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#.into(),
+        r#"{"action":"submit_appeal","appeal":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":true,"flaw_description":"my bug","tried_and_failed":["retry"],"logical_proof":"my code failed"}}"#.into(),
+        r#"{"action":"submit_appeal","appeal":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":false,"flaw_description":"Probe expects count==0 after 1 add","tried_and_failed":["Verified add increments"],"logical_proof":"Adding 1 item implies count==1, contradicting count==0"}}"#.into(),
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#.into(),
+        r#"{"action":"bash","command":"python3 -c \"print('x'*4000)\"","timeout_sec":5}"#.into(),
+        r#"{"action":"mark_prunable","call_ids":["exec_10"],"note":"discarded verbose output"}"#.into(),
+        r#"{"action":"done","summary":"Passed probes after appeal & automatic KV GC"}"#.into(),
     ]);
 
     let specifier = BugFixingSpecifier { appeals_seen: AtomicUsize::new(0), fixed_probe_path: probe_file.clone(), workspace: dir.path().to_path_buf(), bin_dir };
@@ -196,15 +202,16 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
     let dir = tempdir()?;
     let ws = dir.path();
     assert!(Command::new("git").args(["init", "-q"]).current_dir(ws).status()?.success());
-    let adapters_dir = ws.join("adapters");
-    fs::create_dir_all(&adapters_dir)?;
-    write_habit_adapter(&adapters_dir.join("taste_probe.py"))?;
+    fs::write(ws.join("README.md"), "init\n")?;
     assert!(Command::new("git").args(["add", "."]).current_dir(ws).status()?.success());
     assert!(Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]).current_dir(ws).status()?.success());
 
     let mut cfg = MochiConfig::for_workspace(ws);
     cfg.conversation_id = Some("conv-wip-1".into());
-    assert!(readonly_adapter_paths_in(None, ws).iter().any(|p| p == &adapters_dir));
+    let adapters_dir = cfg.adapters_dir();
+    fs::create_dir_all(&adapters_dir)?;
+    write_habit_adapter(&adapters_dir.join("taste_probe"))?;
+    assert!(readonly_adapter_paths_in(Some(&adapters_dir), ws).iter().any(|p| p == &adapters_dir));
 
     let emb = BasisEmbedder;
     let store = RagStore::open(cfg.rag_db_path(), emb.dim())?;

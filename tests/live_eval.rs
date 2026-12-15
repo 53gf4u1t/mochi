@@ -60,7 +60,7 @@ fn main() {
 }"####)?;
     let probe_b = load_rust_probe(&pf, dir_b.path(), &cfg_b.cache_dir.join("probe_bins"))?;
     let mut exec = ExecutorLoop::new(&cfg_b, llm.as_ref(), vec![probe_b], None, &specifier).with_readonly_probe_paths(vec![pf]);
-    let out = exec.run("Build adapters/habit_sqlite_probe.py handling add_habit, cleanup reset, finalize.", &mut |ev| {
+    let out = exec.run("Build executable Adapter at adapters/habit_sqlite_probe handling add_habit, cleanup reset, finalize.", &mut |ev| {
         if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }
     }).await?;
     println!("Live Executor Outcome: {out:?}");
