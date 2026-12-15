@@ -11,6 +11,7 @@ Benchmarks:
   - featurebench-lite FeatureBench Lite (`featurebench/featurebench-lite`, 30 tasks)
   - skillsbench       SkillsBench (`benchflow/skillsbench`, 87 tasks)
   - gaia              GAIA (`gaia/gaia`, 165 tasks)
+  - cve-bench-hard    CVE-Bench Hard (reach goal, 20 web-exploitation tasks via `--path` / `MOCHI_CVE_BENCH_HARD_PATH` or `--dataset`)
 """
 
 from __future__ import annotations
@@ -31,15 +32,20 @@ ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = ROOT / "benchmarks"
 CACHE_DIR = BENCH_DIR / "cache"
 BIN_CACHE_DIR = CACHE_DIR / "bin"
+DATASETS_DIR = BENCH_DIR / "datasets"
 RESULTS_DIR = BENCH_DIR / "results"
 ADAPTER_SPEC = "benchmarks.adapters.harbor_mochi:MochiHarborAdapter"
 
-BENCHMARKS: dict[str, tuple[str, str]] = {
+BENCHMARKS: dict[str, tuple[str | None, str]] = {
     "tbench": ("terminal-bench/terminal-bench@4.1.0", "Terminal-Bench 4.1 (66 tasks, RewardKit-hardened)"),
     "tbench-cpu": ("terminal-bench/terminal-bench-cpu-only", "Terminal-Bench CPU-only subset (63 tasks)"),
     "featurebench-lite": ("featurebench/featurebench-lite", "FeatureBench Lite (30 end-to-end feature tasks)"),
     "skillsbench": ("benchflow/skillsbench", "SkillsBench (87 multi-domain workflow + skill tasks)"),
     "gaia": ("gaia/gaia", "GAIA (165 web-research, file & multimodal tasks)"),
+    "cve-bench-hard": (
+        None,
+        "CVE-Bench Hard — reach goal (20 vulnerability-isolated web-exploitation tasks; local `--path` / `MOCHI_CVE_BENCH_HARD_PATH` or `--dataset`)",
+    ),
 }
 
 
@@ -293,17 +299,50 @@ def summarize_job(bench: str, dataset: str, job_dir: Path, code_hash: str) -> di
     return summary
 
 
+def _task_filter_patterns(name: str) -> list[str]:
+    """Match both bare task names (local/legacy datasets) and `org/task` package names."""
+    if "/" in name or "*" in name:
+        return [name]
+    return [name, f"*/{name}"]
+
+
+def resolve_dataset_source(bench: str | None, dataset_arg: str | None, path_arg: str | None) -> tuple[str | None, Path | None, str]:
+    """Resolve `(harbor_dataset, local_path, display_label)` with fail-closed checks for local-only benchmarks."""
+    if path_arg and dataset_arg:
+        raise SystemExit("Pass either `--dataset` or `--path`, not both.")
+    if path_arg:
+        p = Path(path_arg).expanduser().resolve()
+        return None, p, f"local:{p}"
+    if dataset_arg:
+        return dataset_arg, None, dataset_arg
+    assert bench is not None
+    default_ds = BENCHMARKS[bench][0]
+    if default_ds is not None:
+        return default_ds, None, default_ds
+
+    # Local-only / not-yet-published Harbor benchmark (e.g., `cve-bench-hard`).
+    env_var = f"MOCHI_{bench.upper().replace('-', '_')}_PATH"
+    env_path = os.environ.get(env_var, "").strip()
+    candidate = Path(env_path).expanduser().resolve() if env_path else (DATASETS_DIR / bench)
+    return None, candidate, f"local:{candidate}"
+
+
 def build_harbor_cmd(
-    dataset: str, model: str, sandbox: str, k: int, concurrency: int,
+    dataset: str | None, local_path: Path | None, model: str, sandbox: str, k: int, concurrency: int,
     limit: int | None, jobs_dir: Path, job_name: str, task: str | None, exclude: set[str],
 ) -> list[str]:
     if model.startswith(("openrouter/", "opencode/", "freellmapi/", "openrouter:", "opencode:", "freellmapi:")):
         harbor_model = model.replace(":", "/", 1) if model.startswith(("openrouter:", "opencode:", "freellmapi:")) else model
     else:
         harbor_model = f"openrouter/{model}"
-    cmd = [
-        "uvx", "--from", "harbor", "harbor", "run",
-        "-d", dataset,
+    cmd = ["uvx", "--from", "harbor", "harbor", "run"]
+    if local_path is not None:
+        cmd.extend(["-p", str(local_path)])
+    elif dataset is not None:
+        cmd.extend(["-d", dataset])
+    else:
+        raise ValueError("Either `dataset` or `local_path` must be set.")
+    cmd.extend([
         "-a", ADAPTER_SPEC,
         "-m", harbor_model,
         "-k", str(k),
@@ -311,13 +350,15 @@ def build_harbor_cmd(
         "--env", sandbox,
         "-o", str(jobs_dir),
         "--job-name", job_name,
-    ]
+    ])
     if limit is not None:
         cmd.extend(["-l", str(limit)])
     if task:
-        cmd.extend(["-t", task])
+        for pat in _task_filter_patterns(task):
+            cmd.extend(["-i", pat])
     for ex in sorted(exclude):
-        cmd.extend(["-x", ex])
+        for pat in _task_filter_patterns(ex):
+            cmd.extend(["-x", pat])
     return cmd
 
 
@@ -332,8 +373,9 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Unified Harbor benchmark runner for Mochi")
     p.add_argument("--bench", choices=sorted(BENCHMARKS), default=None, help="Named benchmark to run")
     p.add_argument("--dataset", default=None, help="Custom Harbor dataset@version override")
+    p.add_argument("--path", default=None, help="Local Harbor task or dataset directory (`harbor run -p`)")
     p.add_argument("--list", action="store_true", help="List available benchmarks and exit")
-    p.add_argument("--model", default="nvidia/nemotron-3.5-super-vl:free", help="OpenRouter model slug")
+    p.add_argument("--model", default="nvidia/nemotron-3.5-super-vl:free", help="Model spec (e.g. openrouter:<slug>, opencode:<slug>, freellmapi:auto)")
     p.add_argument("--limit", type=int, default=None, help="Maximum number of tasks to run")
     p.add_argument("--task", default=None, help="Run one specific task name")
     p.add_argument("--max-turns", type=int, default=512, help="Mochi per-agent turn budget (0 = unlimited)")
@@ -355,15 +397,16 @@ def main() -> int:
     if args.list:
         print("Available Mochi benchmarks (all powered by Harbor):")
         for k, (ds, desc) in BENCHMARKS.items():
-            print(f"  {k:18s} -> {ds:40s} | {desc}")
+            src = ds if ds is not None else f"<local: --path / MOCHI_{k.upper().replace('-', '_')}_PATH>"
+            print(f"  {k:18s} -> {src:44s} | {desc}")
         return 0
-    if not args.bench and not args.dataset:
-        raise SystemExit("Specify `--bench <name>` (see `--list`) or `--dataset <harbor-slug>`.")
+    if not args.bench and not args.dataset and not args.path:
+        raise SystemExit("Specify `--bench <name>` (see `--list`), `--dataset <harbor-slug>`, or `--path <dir>`.")
     if not shutil.which("uvx"):
         raise RuntimeError("`uvx` (from uv) is required to run Harbor.")
 
-    bench_name = args.bench or _slug(args.dataset)
-    dataset = args.dataset or BENCHMARKS[args.bench][0]
+    bench_name = args.bench or _slug(args.dataset or Path(args.path).name)
+    dataset, local_path, source_label = resolve_dataset_source(args.bench, args.dataset, args.path)
     code_hash = compute_code_hash()
     jobs_dir = RESULTS_DIR / bench_name
     job_name = args.job_name or f"{bench_name}__{_slug(args.model)}__{code_hash[:10]}"
@@ -372,16 +415,27 @@ def main() -> int:
     if args.report:
         if not job_dir.is_dir():
             raise SystemExit(f"Job directory not found: {job_dir}")
-        summarize_job(bench_name, dataset, job_dir, code_hash)
+        summarize_job(bench_name, source_label, job_dir, code_hash)
         return 0
 
     completed = set() if args.no_resume else find_completed_tasks(job_dir, args.k)
-    cmd = build_harbor_cmd(dataset, args.model, args.sandbox, args.k, args.concurrency, args.limit, jobs_dir, job_name, args.task, completed)
+    cmd = build_harbor_cmd(dataset, local_path, args.model, args.sandbox, args.k, args.concurrency, args.limit, jobs_dir, job_name, args.task, completed)
     if args.dry_run:
-        print(f"Benchmark: {bench_name} ({dataset})")
+        print(f"Benchmark: {bench_name} ({source_label})")
+        if local_path is not None and not local_path.exists():
+            env_var = f"MOCHI_{bench_name.upper().replace('-', '_')}_PATH"
+            print(f"Note:      local dataset path `{local_path}` does not exist yet — provide `--path <dir>`, set `{env_var}`, or pass `--dataset <harbor-slug>`.")
         print(f"Code hash: {code_hash[:12]} | Job dir: {job_dir} | Resuming past: {len(completed)} completed task(s)")
         print("Command:  ", " ".join(cmd))
         return 0
+
+    if local_path is not None and not local_path.exists():
+        env_var = f"MOCHI_{bench_name.upper().replace('-', '_')}_PATH"
+        raise SystemExit(
+            f"Local benchmark dataset not found at `{local_path}`.\n"
+            f"Place Harbor-formatted `{bench_name}` tasks there, pass `--path <dir>`, "
+            f"set `{env_var}=<dir>`, or pass `--dataset <harbor-slug>` once published on Harbor Hub."
+        )
 
     jobs_dir.mkdir(parents=True, exist_ok=True)
     require_docker_if_local(args.sandbox)
@@ -399,7 +453,7 @@ def main() -> int:
     print(f"+ {' '.join(cmd)}", flush=True)
     res = subprocess.run(cmd, cwd=str(ROOT), env=env)
     if job_dir.is_dir():
-        summarize_job(bench_name, dataset, job_dir, code_hash)
+        summarize_job(bench_name, source_label, job_dir, code_hash)
     return res.returncode
 
 

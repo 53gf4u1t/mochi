@@ -20,4 +20,5 @@ MochiBlueprint.excalidraw
 MochiBlueprint.png
 benchmarks/results/
 benchmarks/cache/
+benchmarks/datasets/
 .opentui-lib/

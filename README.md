@@ -10,7 +10,7 @@ A spec-driven AI agent harness written in Rust that separates user alignment, ad
 [![Rust 2024](https://img.shields.io/badge/rust-2024%20edition-orange?style=flat-square)](Cargo.toml)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey?style=flat-square)](#quickstart)
 
-[Quickstart](#quickstart) · [How It Works](#how-it-works) · [Highlights](#highlights) · [CLI Reference](#cli-reference) · [Benchmarks](#benchmarks) · [Roadmap](#roadmap)
+[Quickstart](#quickstart) · [How It Works](#how-it-works) · [Highlights](#highlights) · [CLI Reference](#cli-reference) · [Benchmarks](#benchmarks) · [Changelog](CHANGELOG.md) · [Roadmap](#roadmap)
 
 </div>
 
@@ -93,7 +93,7 @@ mochi --new
 | **Align** | **Companion** + **ProjectFactAgent** | Keeps dialogue jargon-free. Simple chat replies directly; factual questions route to a persistent read-only `ProjectFactAgent`; concrete requirements stream to `SpecifierOrchestrator`. |
 | **Specify** | **SpecifierOrchestrator** → **Per-Probe Specifiers** | Phase 1 partitions requirements cleanly without touching local files. Phase 2 investigates root causes in parallel, authors single-file Rust 2024 Probes (supporting crates.io via `//! @deps:`), and verifies them via `mochi probe check`. |
 | **Harden** | **Exploiter** + **Decision Gate** | Attacks each published Probe concurrently with intentionally wrong outputs and fake Adapters in throwaway workspaces while the warm Specifier patches loophole classes and pushes live Probe upgrades. |
-| **Build** | **Worktree Executors** + **Adapters** | Follow a structured **Build-vs-Reuse** protocol across code and non-code domains, implement deliverables inside isolated `git worktree`s alongside 1-to-1 `stdio` NDJSON Adapters, and verify via `mochi probe run`. Repeated failures trip the Circuit Breaker and route structured **Appeals** directly to the owning Probe's Specifier. |
+| **Build** | **Worktree Executors** + **Adapters** | Follow a first-principles leverage & **Build-vs-Reuse** protocol across code and non-code domains, implement deliverables inside isolated `git worktree`s alongside 1-to-1 OS-native executable/`#!` `stdio` NDJSON Adapters (including fast single-file Rust builds via `mochi rust build`), and verify via `mochi probe run`. Repeated failures trip the Circuit Breaker and route structured **Appeals** directly to the owning Probe's Specifier. |
 | **Evolve** | **SystemEnhancer** | Dedicated text-only agent owning Mochi's git-versioned extensions repo (`skills/`, `mcp.json`, `plugins/`). Clones and adapts external links into Mochi multi-agent role slices on request, promotes verified post-task workflows, and runs `git revert` if Probe telemetry detects a regression. |
 | **Judge** | **User Clone** + **Hybrid RAG** | Evaluates subjective checks using your `PERSONA.md`, multimodal `USearch` + SQLite `FTS5` RAG precedents (shared `ragd` daemon), and continuous background QLoRA fine-tuning (`Qwen3.5-2B`). High-stake uncertain checks escalate to you once and cache via `blake3`. |
 
@@ -101,11 +101,11 @@ mochi --new
 
 ## Highlights
 
-- **Catppuccin Mocha TUI (`OpenTUI`):** Native Zig/Yoga 4-view workspace (`Chat`, `Probes`, `Clone`, `Settings`) with a live Project → Conversation → Thread navigation tree, real-time Probe progress rail, Markdown streaming, `Ctrl+P` Command Palette, `Ctrl+T` tabs, `Ctrl+S` sessions, and `Ctrl+/` help.
-- **OS Kernel Sandboxing & Authenticated Loopback Bridge:** Commands execute inside `procage` OS sandboxes with capability-scoped read/write boundaries. Sandboxed agents talk to host-side unified `cargo` compilation, live `ProbeRunner` verification, and warm MCP servers over an ephemeral per-session `127.0.0.1` loopback bridge with a 256-bit bearer token — zero outbound internet unless explicitly approved by the user.
+- **Catppuccin Mocha TUI (`OpenTUI`):** Native Zig/Yoga 4-view workspace (`Chat`, `Probes`, `Clone`, `Settings`) with a live Project → Conversation → Thread navigation tree, real-time Probe progress rail, Markdown streaming, unified fuzzy/typo-tolerant search across pickers, `Ctrl+P` Command Palette, `Ctrl+T` tabs, `Ctrl+S` sessions, and `Ctrl+/` help.
+- **OS Kernel Sandboxing & Authenticated Loopback Bridge:** Commands execute inside `procage` OS sandboxes with capability-scoped read/write boundaries. Sandboxed agents talk to host-side unified `cargo` compilation (`mochi probe check`, `mochi rust build`), live `ProbeRunner` verification, and warm MCP servers over an ephemeral per-session `127.0.0.1` loopback bridge with a 256-bit bearer token — zero outbound internet unless explicitly approved by the user.
 - **KV-Cache-Optimal Context & Full Un-Compacted Transcripts:** Append-only transcripts with immutable UTC `sent`/`delivered` message metadata, model-driven `mark_prunable` suffix-optimal garbage collection, kernel-read-only un-compacted `*_full.jsonl` archives searchable via `rg`/`grep`, and automatic `.tar.zst` cold conversation archiving.
-- **Async Web Research:** Parallel low-RAM `WebResearchAgent` workers backed by TinyFish, cost-controlled Exa, FreeLLMApi search, and opt-in local `RustXNG` metasearch with SSRF-guarded Readability Markdown fetching.
-- **Self-Evolving, Git-Versioned Extensions:** Unifies role-sliced Skills (`SKILL.md` + `roles/{companion,specifier,exploiter,executor,fact_agent}.md`), MCP servers (`stdio` + Streamable HTTP via `rmcp`, with fail-closed `confirm_new_mcps` approval), and Plugins inside a git repo (`<data_dir>/extensions/`) with single-path SQLite `FTS5` search, opt-in read-only mirroring of shared external folders (default: **None**), copy-on-edit preservation, and autonomous post-task self-improvement / `git revert` via `SystemEnhancer`.
+- **Native Scheduling & Async Web Research:** Unified `schedule` tool (one-shot timers, `wake_at`, 5-field UTC crons, event conditions, and persisted Companion daemon jobs via `mochi schedule`) alongside parallel low-RAM `WebResearchAgent` workers backed by TinyFish, cost-controlled Exa, FreeLLMApi search, and opt-in local `RustXNG` metasearch with SSRF-guarded Readability Markdown fetching.
+- **Self-Evolving, Git-Versioned Extensions:** Unifies role-sliced Skills (`SKILL.md` + `roles/{companion,specifier,exploiter,executor,fact_agent}.md`), MCP servers (`stdio` + Streamable HTTP via `rmcp`, with fail-closed `confirm_new_mcps` approval), and Plugins inside a git repo (`<data_dir>/extensions/`) with 3-tier SQLite `FTS5` (`porter` + `trigram` + fuzzy) batch search, opt-in read-only mirroring of shared external folders (default: **None**), copy-on-edit preservation, and autonomous post-task self-improvement / `git revert` via `SystemEnhancer`.
 - **Simultaneous Multi-Provider Auth & Profiles:** Authenticate OpenCode Console, OpenRouter, and FreeLLMApi (`Auto` routing with tool-use filtering) side by side, assign exact `(provider, model)` pairs per agent role, and switch via named Model Profiles with zero silent provider fallback.
 
 ---
@@ -135,9 +135,10 @@ mochi status [--json]
 mochi probes [--json]
 mochi resolve "PASS — clean rhythm" --note "Spacing breathes well" [--wait]
 
-# Compile, validate, and run Rust Probes (shared by humans and sandboxed agents)
+# Compile, validate, and run Rust Probes & Adapters (shared by humans and sandboxed agents)
 mochi probe check probes/habit.rs [--req req_1 --input '{"count":1}']
 mochi probe run [--probe habit] [--json]
+mochi rust build adapters/habit.rs -o adapters/habit
 mochi run --spec probes/a.rs --spec probes/b.rs --parallel --task "Pass all probes"
 
 # Providers, Model Profiles, Config & Persona
@@ -159,7 +160,8 @@ mochi clone status | dataset | train [--dry-run] | serve [--daemon] | stop
 mochi rag query --text "Minimalist single-screen layout" [--project habit-tracker]
 mochi rag stats | compact
 
-# Web Research & Unified Extensions (Skills · MCP · Plugins)
+# Scheduling, Web Research & Unified Extensions (Skills · MCP · Plugins)
+mochi schedule list | cancel <id>
 mochi web search "rust 2024 edition" --category it --limit 6
 mochi web fetch https://doc.rust-lang.org/edition-guide
 mochi ext status | sources [list|enable|disable|add-dir|rm-dir] | sync | history | search "<query>" | adapt <url...> | policy
@@ -175,7 +177,7 @@ mochi uninstall [--all] [--yes]
 
 ## Benchmarks
 
-Mochi ships a unified Harbor benchmark runner covering **Terminal-Bench 4.1**, **FeatureBench Lite**, **SkillsBench**, and **GAIA**. See [benchmarks/README.md](benchmarks/README.md) for setup and execution instructions.
+Mochi ships a unified Harbor benchmark runner covering **Terminal-Bench 4.1**, **FeatureBench Lite**, **SkillsBench**, **GAIA**, and **CVE-Bench Hard** (reach goal). See [benchmarks/README.md](benchmarks/README.md) for setup and execution instructions.
 
 ---
 
@@ -183,14 +185,14 @@ Mochi ships a unified Harbor benchmark runner covering **Terminal-Bench 4.1**, *
 
 - **Usage Statistics (`mochi stats` / `/stats`):** Interactive TUI & CLI breakdown of tokens, cost, KV prompt-cache hit rates, Probe pass/hardening rates, User Clone impact, and shareable summary cards.
 - **Additional Built-in Themes:** Presets beyond Catppuccin Mocha (Catppuccin Latte/Macchiato, Tokyo Night, Gruvbox, Rose Pine, Nord).
-- **Prebuilt Releases & `mochi update`:** GitHub Actions release binaries (macOS arm64/x86_64, Linux) and in-place self-updates.
+- **Prebuilt Release Binaries & Automated Upgrades:** GitHub Actions release binaries (macOS arm64/x86_64, Linux) wired into `mochi update`.
 - **MCP OAuth 2.0 & Elicitation:** Browser PKCE auth for remote Streamable HTTP MCP servers and server-initiated structured user prompts.
 
 ---
 
 ## Contributing
 
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md) to get started.
 
 ## License
 

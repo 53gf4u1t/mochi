@@ -1,0 +1,58 @@
+# Changelog
+
+All notable changes to Mochi are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- **Multi-Agent Architecture (Align → Specify → Harden → Build → Judge):**
+  - **Companion** with plain-language alignment, two-beat **User Clone** personalization (`AskQuestion` + `Note`), Funnel → Laddering → Saturation pacing, tool-driven routing (`forward_to_specifier`, `ask_project_fact`, `manage_extension`, `schedule`), and non-sycophantic trade-off pushback.
+  - Project-persistent, strictly read-only **ProjectFactAgent** with kernel-sandboxed `bash` and async web research.
+  - Two-phase **Specifier** architecture: Phase-1 `SpecifierOrchestrator` (WHAT & partitioning) + persistent live-routable `ProbeHub` spawning `N` parallel Phase-2 Per-Probe Specifiers (WHY & compiled Rust 2024 verification oracles) paired with concurrent adversarial **Exploiter** hardening (`report_output_exploit` and throwaway-worktree `report_adapter_exploit`) and Decision Gate finalization.
+  - Parallel `git worktree` **Executors** with automatic **Merger Executor** reconciliation, Circuit Breaker + per-Probe **Appeal** adjudication, and a git-isolated **Fast Path** for localized edits.
+  - Universal OS-native Adapter contract (`{adapters_dir}/<probe_name>` accepting any executable binary or `#!` shebang script in any language) plus `mochi rust build <src.rs> -o <out>` exposing Mochi's warm shared Cargo crate pool (`//! @deps:` semver validation, `blake3` caching, automatic 30-day / 1.5 GB LRU pruning).
+- **Local User Clone & Hybrid Multimodal RAG:**
+  - Hybrid `USearch` int8 LSM-HNSW + SQLite `FTS5` (`porter unicode61`) RAG store with shared lazy `ragd` Unix-domain-socket embedding daemon (`NomicVL` ONNX CPU / `Qwen3-VL-Embedding-2B`), `BLAKE3` content-addressed media store, and continuous background QLoRA fine-tuning (`Qwen3.5-2B`, cross-platform MLX / CUDA / `llama-server`) with Feather / Balanced / Fast / Custom presets.
+  - High-stake subjective Judge escalation (with Decisions API or LLM verdict parser), `blake3` verdict caching, and zero-LLM-turn resume.
+- **Self-Evolving, Git-Versioned Extensions (`Skills` · `MCP` · `Plugins`):**
+  - Unified git-versioned `<data_dir>/extensions/` repository owned by dedicated **SystemEnhancer** (`mochi ext adapt`, autonomous post-task self-improvement, and automatic `git revert` on verified Probe regressions).
+  - Role-sliced Skills (`SKILL.md` + `roles/*.md`), `rmcp` MCP client (`stdio` + Streamable HTTP with fail-closed `confirm_new_mcps` approval), Plugin marketplaces, opt-in read-only sync from shared external folders (default: **None**) with copy-on-edit preservation, and 3-tier FTS5 (`porter` BM25 + SQLite `trigram` + `strsim` fuzzy) batch extension search (`search_extensions(queries[])`).
+- **Scheduling, Web Research & Multi-Provider Auth:**
+  - Unified native `schedule` tool (one-shot duration, RFC3339 `wake_at`, 5-field UTC `cron`, event conditions, and persisted Companion daemon jobs) plus `mochi schedule list|cancel`.
+  - Async `WebResearchAgent` worker pool backed by TinyFish Search & Batch Fetch (auto-escalating JS SPAs), Exa lite/auto, FreeLLMApi search, and opt-in local `RustXNG` metasearch with SSRF-guarded Readability Markdown fetching.
+  - Simultaneous multi-provider authentication (`auth.json` with `0600` permissions) for OpenCode Console (OAuth Device Flow & API key), OpenRouter, and FreeLLMApi (`Auto` routing with tool-use filtering), decoupled named Model Profiles, and explicit per-role `(provider, model)` assignment.
+- **Catppuccin Mocha TUI (`OpenTUI`) & Scriptable CLI:**
+  - Native Zig/Yoga 4-view workspace (`Chat`, `Probes`, `Clone`, `Settings`) with responsive 3-pane Workspace Tree, live sub-thread zoom/steering, Probes Progress rail, inline Question & Permission cards, unified fuzzy-ranked Model Picker, Command Palette (`Ctrl+P`), and Sessions Switcher (`Ctrl+S`).
+  - Full stateful CLI parity (`ask`, `answer`, `status`, `probes`, `resolve`, `probe check|run`, `rust build`, `ext`, `skill`, `mcp`, `plugin`, `web`, `schedule`, `clone`, `rag`, `chat`, `project`, `auth`, `profile`, `persona`, `setup`, `uninstall`), one-command `install.sh`, and `.tar.zst` cold conversation auto-archiving.
+- **Unified Harbor Benchmark Suite:**
+  - Reproducible Harbor runner (`benchmarks/run.py`) with cached Linux binary upload, code-hash-keyed resume, local `--path` dataset support, theoretical paid-counterpart cost & KV-cache telemetry for Terminal-Bench 4.1, FeatureBench Lite, SkillsBench, GAIA, and CVE-Bench Hard (reach goal).
+
+### Changed
+- **Prompts & Agent Pacing:** Standardized agent prompts on concise, modular ASD-STE100 rules (~80% internal, ~60% Companion; `<think>` unconstrained), universal parallel tool batching with reactive sleep-until-wakeup, first-principles leverage & limitation awareness, high-bar problem ownership (anti-satisficing), iterative depth-vs-speed pacing, and architectural Probe-splitting guidance.
+- **Turn Budgets:** Replaced hardcoded internal subagent step caps (`MAX_*_STEPS`) and panic budget notices with user-configured turn limits (`max_specifier_turns` / `max_executor_turns`, `0` = unlimited).
+- **Context & Transcripts:** Append-only OpenAI Responses / Chat Completions transcripts with immutable UTC `sent`/`delivered` metadata, model-driven `mark_prunable` suffix-optimal KV-cache GC, and kernel-read-only `*_full.jsonl` archives.
+- **Search:** Unified multi-token fuzzy & relevance ranking (`src/fuzzy.rs`, reusing `strsim`) across Model Picker, Command Palette, Sessions Switcher, and Extensions search; enabled `porter` stemming on Clone RAG FTS5 with automatic migration.
+- **Build Profile:** Configured `[profile.dev] debug = "line-tables-only"` to keep local `target/debug` artifacts compact.
+
+### Fixed
+- Guarded Exploiter against mutating read-only Probes even under `--no-sandbox` (automatic rollback + diagnostic) and removed legacy `worktree.rs` `state_dir` override that hid parallel worktree Adapters from the conversation directory.
+- Fixed Harbor task filtering (`-i` / `-x` with bare and `org/task` package patterns), artifact archiving depth (`-maxdepth 6` + `subconversations` fallback), and FreeLLMApi `host.docker.internal` container forwarding.
+- Fixed copy-on-edit extension sync so intentionally deleted or reverted synced extensions are never resurrected.
+- Removed arbitrary wall-clock `WEB_WAIT_TIMEOUT_SECS` on `sleep_until_next_result` and added panic-safe worker `Drop` guards.
+- Hardened SSE decoding, HTTP 200 error-body retries, truncated tool-call JSON recovery, and symlink/traversal validation across Skills, Plugins, MCPs, Archives, and `AgentBridge`.
+
+### Security
+- Kernel-enforced `procage` OS sandboxing (macOS Seatbelt / Linux Landlock) with single-file literal write grants for per-Probe Specifiers, scratchpad-only writes for Exploiters/FactAgent, and fail-closed network approval escalation.
+- Ephemeral per-session authenticated loopback `AgentBridge` (`127.0.0.1` + 256-bit bearer token) with strict read/write root containment for `probe check`, `probe run`, `rust build`, and extensions.
+- Fail-closed SSRF guard blocking loopback, private ranges, IPv6-mapped addresses, and redirect hops on `web_fetch`; fail-closed read-only MCP tool filtering requiring explicit `readOnlyHint: true`.
+
+### Performance
+- Unified TLS on `rustls`, lazy dynamic ONNX Runtime loading, sync CLI fast path (~11–12 ms startup, ~8–9 MB RSS), ~12 MB stripped LTO release binary, and O(1) append-only transcript persistence.
+
+### Removed
+- Eradicated hardcoded 12-language Adapter extension tables, `ts_runner_cmd()` interpreter guessing, extension denylists, and multi-directory Adapter fallback sprawl in favor of the universal executable/`#!` contract.
+
+[Unreleased]: https://github.com/53gf4u1t/mochi/commits/main
