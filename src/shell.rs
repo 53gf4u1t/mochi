@@ -56,7 +56,7 @@ async fn resolve_sandbox_escalation(
     extra_once: &mut Vec<PathBuf>,
     allow_network_once: &mut bool,
 ) -> std::result::Result<(), String> {
-    let want_net = denied_network && !policy.workspace_readonly && !policy.is_network_allowed();
+    let want_net = denied_network && !policy.is_network_allowed();
     if outside.is_empty() && !want_net {
         return Ok(());
     }
@@ -120,7 +120,7 @@ pub async fn run_bash_sandboxed_ms(
         workspace.as_ref(), command, clamped_ms, policy, &extra_once, allow_network_once,
     ).await?;
     let mut denied_banner: Option<String> = None;
-    let can_escalate_net = out.denied_network && !policy.workspace_readonly && !policy.is_network_allowed();
+    let can_escalate_net = out.denied_network && !policy.is_network_allowed();
     if policy.enabled && !out.timed_out && out.exit_code != Some(0) && (!out.denied_paths.is_empty() || can_escalate_net) {
         match resolve_sandbox_escalation(
             policy,

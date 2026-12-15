@@ -511,6 +511,7 @@ pub struct ResourceMeter {
     pub max_turns: usize,
     pub context_tokens: usize,
     pub context_limit: usize,
+    pub compaction_ratio: f32,
     pub cost_usd: f64,
     pub cached_tokens: u64,
     started_at: Instant,
@@ -523,10 +524,18 @@ impl ResourceMeter {
             max_turns,
             context_tokens: 0,
             context_limit,
+            compaction_ratio: 0.75,
             cost_usd: 0.0,
             cached_tokens: 0,
             started_at: Instant::now(),
         }
+    }
+    pub fn with_compaction_ratio(mut self, ratio: f32) -> Self {
+        self.compaction_ratio = ratio.clamp(0.1, 0.99);
+        self
+    }
+    pub fn compaction_threshold(&self) -> usize {
+        ((self.context_limit as f32) * self.compaction_ratio).max(1.0) as usize
     }
     pub fn add_cost(&mut self, delta: f64) {
         self.cost_usd += delta;
@@ -554,9 +563,10 @@ impl ResourceMeter {
             format!("Turn {}/{}", self.turn, self.max_turns)
         };
         format!(
-            "[{turn_str} | Context {}/{} | Cost ${:.4} | Time {}]",
+            "[{turn_str} | Context {}/{} (auto-cut @ {}) | Cost ${:.4} | Time {}]",
             fmt_commas(self.context_tokens),
             fmt_commas(self.context_limit),
+            fmt_commas(self.compaction_threshold()),
             self.cost_usd,
             time_str
         )

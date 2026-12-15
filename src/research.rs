@@ -46,6 +46,7 @@ pub struct ProjectFactAgent {
     compaction_ratio: f32,
     custom_compaction: bool,
     policy: SandboxPolicy,
+    approver: Option<Arc<dyn crate::sandbox::PermissionApprover>>,
     llm: Arc<dyn LlmClient>,
     transcript: Transcript,
     meter: ResourceMeter,
@@ -86,11 +87,16 @@ impl ProjectFactAgent {
         let prune_rule = freehand_pruning_rule(Some(&full_log_str));
         let pacing_rule = iterative_pacing_rule();
         let style = ste100_style_rule(80, None);
+        let net_note = if config.web_research_enabled {
+            "Outbound network is enabled in read-only `bash` and `web_research_*` for external docs or live service checks."
+        } else {
+            "Offline mode: stay local to workspace files and installed tools."
+        };
         // Project-scoped static instructions (zero per-conversation paths so KV-cache stays hot across conversations).
         let static_instructions = format!(
             "You are Mochi's persistent project-wide factual analyst serving Companion across all conversations in this project.\n\
              Reuse facts you already verified earlier in your transcript instead of re-exploring unchanged files. When Companion asks you to confirm a hypothesis from earlier turns, verify only what might have changed and confirm or correct it fast.\n\
-             Use `bash` (cwd=`{}`, probes=`{}`) to inspect files, search with `rg`/`grep`, check git state, or run quick Python/CLI checks. Never guess numbers or facts. Workspace, probes, and project metadata are kernel-enforced read-only; only hidden scratchpad (`{}`) and `/tmp` are writable.\n\
+             Use `bash` (cwd=`{}`, probes=`{}`) to inspect files, search with `rg`/`grep`, check git state, or run quick Python/CLI checks. Never guess numbers or facts. Workspace, probes, and project metadata are kernel-enforced read-only; only hidden scratchpad (`{}`) and `/tmp` are writable. {net_note}\n\
              Use `web_research_spawn`/`web_research_send`/`web_research_kill` for live external web or documentation lookups; reports arrive automatically when workers finish. Use `schedule` for async monitoring or delayed check-ins instead of `bash` `sleep`.\n\
              Audience rule: Companion CANNOT read code or inspect workspace files. Any explanation that depends on knowing code symbols, file internals, or unstated implementation details will confuse Companion. Give self-contained, direct answers in plain human language with all relevant facts included so Companion can answer the user accurately in one pass.\n\
              {pacing_rule}\n\
@@ -109,12 +115,14 @@ impl ProjectFactAgent {
             .with_workspace_readonly(true)
             .with_scratchpad_only_writes(true)
             .with_extensions_from_config(config, false);
+        policy.set_allow_network(config.web_research_enabled);
         if let Some(ro) = transcript.full_log_path() {
             policy = policy.with_extra_readonly_paths([ro.to_path_buf()]);
         }
         let _ = fs::create_dir_all(&policy.project_scratchpad);
         let context_limit = config.effective_context_budget(None);
-        let mut meter = ResourceMeter::new(config.max_specifier_turns, context_limit);
+        let mut meter = ResourceMeter::new(config.max_specifier_turns, context_limit)
+            .with_compaction_ratio(0.75);
         meter.context_tokens = transcript.estimated_tokens();
         Self {
             workspace: config.workspace_dir.clone(),
@@ -126,6 +134,7 @@ impl ProjectFactAgent {
             compaction_ratio: 0.75,
             custom_compaction: false,
             policy,
+            approver: None,
             llm,
             transcript,
             meter,
@@ -143,11 +152,17 @@ impl ProjectFactAgent {
         }
     }
 
+    pub fn with_approver(mut self, approver: Arc<dyn crate::sandbox::PermissionApprover>) -> Self {
+        self.approver = Some(approver);
+        self
+    }
+
     pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self {
         self.context_limit = context_limit.max(64);
         self.compaction_ratio = compaction_ratio;
         self.custom_compaction = true;
         self.meter.context_limit = self.context_limit;
+        self.meter.compaction_ratio = compaction_ratio;
         self
     }
 
@@ -181,7 +196,7 @@ impl ProjectFactAgent {
             self.context_limit,
             self.compaction_ratio,
             policy,
-            None,
+            self.approver.clone(),
             None,
         );
         drv.resolve_dynamic_context(
@@ -335,10 +350,11 @@ impl ProjectFactAgent {
                                 calls[start..idx].iter().zip(results)
                             {
                                 self.meter.context_tokens = self.transcript.estimated_tokens();
-                                self.transcript.push(ResponseItem::function_call_output(
+                                self.transcript.push_tagged_tool_output(
                                     cid,
-                                    format!("[call_id={cid}] {formatted}\n{}", self.meter.format()),
-                                ))?;
+                                    &formatted,
+                                    Some(&self.meter),
+                                )?;
                             }
                         }
                         Err(e) => {
@@ -364,7 +380,10 @@ impl ProjectFactAgent {
                 } else if is_schedule_tool(name) {
                     format!("{}\n{}", self.sched.handle_tool_call(args), self.meter.format())
                 } else if let Some(ext_out) = self.ext.try_handle_call(name, args).await {
-                    format!("{ext_out}\n{}", self.meter.format())
+                    self.transcript
+                        .push_tagged_tool_output(cid, &ext_out, Some(&self.meter))?;
+                    idx += 1;
+                    continue;
                 } else if let Some(web_out) = handle_web_research_call(&mut self.web, name, args) {
                     format!("{web_out}\n{}", self.meter.format())
                 } else {

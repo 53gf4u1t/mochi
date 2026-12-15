@@ -532,7 +532,8 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     assert!(phase1.contains("~80% ASD-STE100"));
 
     let phase2 = specifier_system_prompt("", "/ws", "api", "/p/api.rs", "/ps", "/cs", "/ca", "/e", "/ep", true, None);
-    assert!(phase2.contains("Verification tooling & Executor-enforcement protocol"));
+    assert!(phase2.contains("Verification & thinking protocol"));
+    assert!(phase2.contains("Stateful or sensitive targets"));
 
     let expl = exploiter_system_prompt("/ws", "api", "/p/api.rs", "/cs", "/ps", "/e", "/ep", None);
     assert!(expl.contains("Verification-breaking protocol"));
@@ -826,8 +827,8 @@ fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<()> {
     let comp_p = companion_system_prompt("");
     assert!(exec_p.contains("High-bar ownership") && exec_p.contains("keep-or-discard"));
     assert!(spec1_p.contains("Never box Phase-2 or Executor into a narrow HOW") && spec1_p.contains("worktree merge conflicts"));
-    assert!(spec2_p.contains("Enforce ambitious outcomes, not prescribed HOW") && spec2_p.contains("Local workspace files and execution are ground truth"));
-    assert!(exp_p.contains("Hunt B-work loopholes"));
+    assert!(spec2_p.contains("Enforce ambitious outcomes, not prescribed HOW") && spec2_p.contains("Local workspace files and live execution are ground truth"));
+    assert!(exp_p.contains("Hunt mediocre loopholes"));
     assert!(comp_p.contains("never be sycophantic"));
     Ok(())
 }

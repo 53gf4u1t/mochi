@@ -296,12 +296,12 @@ pub fn remove_skill(name: &str, data_dir: &Path) -> Result<bool> {
 pub fn read_skill_tool_def() -> ToolDefinition {
     ToolDefinition::function(
         "read_skill",
-        "Load the full SKILL.md instructions (or a referenced file inside scripts/, references/, or assets/) for an available skill.",
+        "Load the full SKILL.md instructions (or a referenced file inside scripts/, references/, or assets/) for a matched skill.",
         json!({
             "type": "object",
             "properties": {
-                "name": { "type": "string", "description": "Exact skill name from Available Skills" },
-                "file": { "type": "string", "description": "Optional relative path inside skill dir (empty for SKILL.md)" }
+                "name": { "type": "string", "description": "Exact skill name returned by `search_extensions`." },
+                "file": { "type": "string", "description": "Optional relative path inside the skill directory (empty string for SKILL.md)." }
             },
             "required": ["name", "file"],
             "additionalProperties": false
@@ -385,23 +385,23 @@ pub fn exec_read_skill_for_role(
 /// skill dumps in system prompts regardless of library size).
 pub fn format_skills_index_for(_skills: &[SkillEntry], _store: &ExtensionsStore, _role: AgentRole, via_cli: bool) -> String {
     if via_cli {
-        "\n\nExtensions (FTS5): run `mochi ext search \"<q1>\" [\"<q2>\" ...]` in `bash` when an installed extension may help (skip if `[Extensions: 0 installed]`); read matched skills via `mochi skill read <name> [--file <rel>]`.".into()
+        "\n\nExtensions: run `mochi ext search \"<q1>\" [\"<q2>\" ...]` in `bash` when an installed extension may help (skip if `[Extensions: 0 installed]`); read matched skills via `mochi skill read <name> [--file <rel>]`.".into()
     } else {
-        "\n\nExtensions (FTS5): call `search_extensions(queries)` once with all relevant terms when an installed extension may help (skip if `[Extensions: 0 installed]`); read matched skills via `read_skill(name, \"\")`.".into()
+        "\n\nExtensions: call `search_extensions(queries)` once with all relevant terms when an installed extension may help (skip if `[Extensions: 0 installed]`); read matched skills via `read_skill(name, \"\")`.".into()
     }
 }
 
 pub fn search_extensions_tool_def() -> ToolDefinition {
     ToolDefinition::function(
         "search_extensions",
-        "Batch-search Mochi's FTS5 index of enabled Skills, MCPs, and Plugins for your role. Pass all queries in one call (use `[\"\"]` to list installed extensions).",
+        "Search Mochi's installed Skills, MCP servers, and Plugins for your role. Pass all queries in one call (use `[\"\"]` to list installed extensions).",
         json!({
             "type": "object",
             "properties": {
                 "queries": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "One or more keyword or topic queries to search in a single call (empty string `\"\"` lists top installed extensions)."
+                    "description": "One or more keyword or topic queries to search in one call (empty string `\"\"` lists top installed extensions)."
                 }
             },
             "required": ["queries"],

@@ -177,6 +177,7 @@ impl SpecifierSession {
         self.compaction_ratio = compaction_ratio;
         self.custom_compaction = true;
         self.meter.context_limit = self.context_limit;
+        self.meter.compaction_ratio = compaction_ratio;
         self
     }
     pub fn self_prune_count(&self) -> usize {
@@ -398,13 +399,17 @@ impl SpecifierSession {
                 .iter()
                 .all(|(_, name, _)| is_web_research_tool(name) || name == "mark_prunable" || name == "search_extensions");
             for (call_id, name, args) in &calls {
-                if let Some(out) = handle_web_research_call(&mut self.web, name, args)
-                    .or(self.ext.try_handle_call(name, args).await)
-                {
+                if let Some(out) = handle_web_research_call(&mut self.web, name, args) {
                     self.transcript.push(ResponseItem::function_call_output(
                         call_id,
                         format!("{out}\n{}", self.meter.format()),
                     ))?;
+                    continue;
+                }
+                if let Some(out) = self.ext.try_handle_call(name, args).await {
+                    self.meter.context_tokens = self.transcript.estimated_tokens();
+                    self.transcript
+                        .push_tagged_tool_output(call_id, &out, Some(&self.meter))?;
                     continue;
                 }
                 match decode_action(name, args) {

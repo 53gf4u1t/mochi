@@ -255,7 +255,8 @@ impl<'a> ExecutorLoop<'a> {
             policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string());
         }
         let (mut meter, baseline) = (
-            ResourceMeter::new(self.config.max_executor_turns, self.context_limit),
+            ResourceMeter::new(self.config.max_executor_turns, self.context_limit)
+                .with_compaction_ratio(self.compaction_ratio),
             Some(snapshot_probe_hashes(&self.readonly_probe_paths)?),
         );
         let mut drv = FreehandDriver::new(&self.config.workspace_dir, self.config.max_timeout_sec, self.context_limit, self.compaction_ratio, policy, self.approver.clone(), baseline)
@@ -419,7 +420,7 @@ impl<'a> ExecutorLoop<'a> {
                     for (cid, (res, out)) in bash_ids.into_iter().zip(drv.exec_bash_parallel(&bash_cmds).await?) {
                         on_event(ExecutorEvent::BashExecuted { command: res.command, exit_code: res.exit_code, timed_out: res.timed_out });
                         meter.context_tokens = transcript.estimated_tokens();
-                        transcript.push(ResponseItem::function_call_output(&cid, format!("[call_id={cid}] {out}\n{}", meter.format())))?;
+                        transcript.push_tagged_tool_output(&cid, &out, Some(&meter))?;
                     }
                     drain_state_events(&state, on_event).await;
                     let esc = {

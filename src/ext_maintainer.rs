@@ -427,7 +427,8 @@ async fn run_enhancer_loop(
     let model = enhancer_model(cfg).to_string();
     let ctx_limit = cfg.effective_context_budget(None);
     let max_steps = if cfg.max_executor_turns == 0 { usize::MAX } else { cfg.max_executor_turns };
-    let mut meter = ResourceMeter::new(cfg.max_executor_turns, ctx_limit);
+    let mut meter = ResourceMeter::new(cfg.max_executor_turns, ctx_limit)
+        .with_compaction_ratio(0.75);
     let mut drv = FreehandDriver::new(
         &run_cwd,
         cfg.max_timeout_sec.min(180),
@@ -546,7 +547,8 @@ async fn run_enhancer_loop(
                 }
                 let outs = drv.exec_bash_parallel(&cmds).await?;
                 for (cid, (_, out)) in ids.into_iter().zip(outs) {
-                    transcript.push(ResponseItem::function_call_output(cid, format!("{out}\n{}", meter.format())))?;
+                    meter.context_tokens = transcript.estimated_tokens();
+                    transcript.push_tagged_tool_output(&cid, &out, Some(&meter))?;
                 }
                 continue;
             }

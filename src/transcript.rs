@@ -26,6 +26,8 @@ pub struct Transcript {
     full_log_path: Option<PathBuf>,
     marked_prunable: HashMap<String, Option<String>>,
     mark_housekeeping: HashMap<String, Vec<String>>,
+    call_handles: HashMap<String, String>,
+    next_handle: usize,
     pub compactions: usize,
     pub self_prune_count: usize,
     pub tokens_self_pruned: usize,
@@ -62,6 +64,8 @@ impl Transcript {
             full_log_path,
             marked_prunable: HashMap::new(),
             mark_housekeeping: HashMap::new(),
+            call_handles: HashMap::new(),
+            next_handle: 1,
             compactions: 0,
             self_prune_count: 0,
             tokens_self_pruned: 0,
@@ -118,10 +122,13 @@ impl Transcript {
                     full_log_path,
                     marked_prunable: HashMap::new(),
                     mark_housekeeping: HashMap::new(),
+                    call_handles: HashMap::new(),
+                    next_handle: 1,
                     compactions: 0,
                     self_prune_count: 0,
                     tokens_self_pruned: 0,
                 };
+                t.rebuild_call_handles();
                 if adjusted { t.flush_to_disk()?; }
                 t.seed_full_log_if_needed(false)?;
                 return Ok(t);
@@ -268,15 +275,65 @@ impl Transcript {
         crate::fs_util::atomic_write(path, buf)
     }
 
-    /// Records model-selected `call_id`s as prunable WITHOUT touching `self.items` (KV cache stays 100% warm).
+    /// Reconstructs short `[cN]` handle mappings from loaded transcript items so resumed runs
+    /// can prune earlier tool outputs by short handle and never collide on new handle numbers.
+    fn rebuild_call_handles(&mut self) {
+        self.call_handles.clear();
+        let mut max_n = 0usize;
+        for item in &self.items {
+            if let ResponseItem::FunctionCallOutput { call_id, output } = item
+                && let Some((handle, n)) = parse_leading_handle(output)
+            {
+                self.call_handles.insert(handle, call_id.clone());
+                max_n = max_n.max(n);
+            }
+        }
+        self.next_handle = max_n + 1;
+    }
+
+    /// Assigns a short sequential handle (`c1`, `c2`, ...) for `call_id`, prefixes the output
+    /// with `[cN] `, appends the `ResourceMeter` line when provided, and persists the item.
+    pub fn push_tagged_tool_output(
+        &mut self,
+        call_id: &str,
+        body: &str,
+        meter: Option<&crate::openai_types::ResourceMeter>,
+    ) -> Result<String> {
+        let handle = format!("c{}", self.next_handle);
+        self.next_handle += 1;
+        let text = match meter {
+            Some(m) => format!("[{handle}] {body}\n{}", m.format()),
+            None => format!("[{handle}] {body}"),
+        };
+        self.push(ResponseItem::function_call_output(call_id, text))?;
+        self.call_handles.insert(handle.clone(), call_id.to_string());
+        Ok(handle)
+    }
+
+    /// Records model-selected tool IDs (short handles like `c12` or raw `call_id`s) as prunable
+    /// WITHOUT touching `self.items` so prompt caching stays 100% warm until deferred GC.
     pub fn mark_prunable(&mut self, mark_call_id: &str, call_ids: &[String], note: Option<String>) -> usize {
         let existing: HashSet<&str> = self.items.iter().skip(1).filter_map(item_call_id).collect();
         let clean_note = note.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let mut added = Vec::new();
-        for cid in call_ids {
-            if existing.contains(cid.as_str()) && cid != mark_call_id {
-                self.marked_prunable.insert(cid.clone(), clean_note.clone());
-                added.push(cid.clone());
+        for raw_id in call_ids {
+            let trimmed = raw_id
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized_handle = trimmed.strip_prefix('#').unwrap_or(trimmed).to_ascii_lowercase();
+            let resolved = self
+                .call_handles
+                .get(&normalized_handle)
+                .map(String::as_str)
+                .unwrap_or(trimmed);
+            if existing.contains(resolved) && resolved != mark_call_id {
+                self.marked_prunable.insert(resolved.to_string(), clean_note.clone());
+                added.push(resolved.to_string());
             }
         }
         if !added.is_empty() && !mark_call_id.is_empty() {
@@ -390,7 +447,7 @@ impl Transcript {
     pub fn emergency_compact(&mut self, context_limit: usize, threshold_ratio: f32) -> Result<bool> {
         if !self.should_compact(context_limit, threshold_ratio) { return Ok(false); }
         let target_tokens = ((context_limit as f32) * (threshold_ratio * 0.75).max(0.25)).max(256.0) as usize;
-        let max_digest_chars = (target_tokens.saturating_mul(2)).clamp(512, 8192);
+        let max_digest_chars = (target_tokens.saturating_mul(2)).clamp(512, 12288);
         let mut tail_start = self.items.len().saturating_sub(4);
         while tail_start < self.items.len() && self.items[tail_start].is_function_call_output() { tail_start += 1; }
         let mut kept = Vec::with_capacity(self.items.len());
@@ -401,8 +458,7 @@ impl Transcript {
             kept.push(self.items[1].clone());
             kept_metas.push(self.metas.get(1).cloned().flatten());
         }
-        let mut digest = String::from("[EMERGENCY COMPACTED HISTORY]\n");
-        fn clip(s: &str) -> &str { match s.char_indices().nth(100) { Some((idx, _)) => &s[..idx], None => s } }
+        let mut digest = String::from("[AUTO-CUT HISTORY — earlier turns trimmed; full un-trimmed log remains readable on disk]\n");
         let mut omitted = 0usize;
         for item in self.items.iter().take(tail_start).skip(2) {
             if digest.len() >= max_digest_chars {
@@ -410,11 +466,13 @@ impl Transcript {
                 continue;
             }
             let (tag, body) = match item {
-                ResponseItem::Message { role: MessageRole::Developer, content } => ("dev", clip(content)),
-                ResponseItem::Message { role: MessageRole::User, content } => ("usr", clip(content)),
-                ResponseItem::Message { role: MessageRole::Assistant, content } => ("asst", clip(content)),
-                ResponseItem::FunctionCall { name, .. } => ("call", name.as_str()),
-                ResponseItem::FunctionCallOutput { output, .. } => ("out", clip(output)),
+                ResponseItem::Message { role: MessageRole::Developer, content } => ("dev", compact_snippet(content, 160)),
+                ResponseItem::Message { role: MessageRole::User, content } => ("usr", compact_snippet(content, 160)),
+                ResponseItem::Message { role: MessageRole::Assistant, content } => ("asst", compact_snippet(content, 200)),
+                ResponseItem::FunctionCall { name, arguments, .. } => {
+                    ("call", format!("{name} {}", compact_snippet(arguments, 180)))
+                }
+                ResponseItem::FunctionCallOutput { output, .. } => ("out", compact_tool_output_snippet(output, 220)),
                 ResponseItem::Reasoning { .. } => continue,
             };
             use std::fmt::Write as _;
@@ -441,10 +499,68 @@ impl Transcript {
         self.metas = kept_metas;
         self.marked_prunable.clear();
         self.mark_housekeeping.clear();
+        self.rebuild_call_handles();
         self.compactions += 1;
         self.flush_to_disk()?;
         Ok(true)
     }
+}
+
+fn parse_leading_handle(output: &str) -> Option<(String, usize)> {
+    let rest = output.strip_prefix("[c")?;
+    let end = rest.find(']')?;
+    let digits = &rest[..end];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: usize = digits.parse().ok()?;
+    Some((format!("c{n}"), n))
+}
+
+fn compact_snippet(raw: &str, max_chars: usize) -> String {
+    let flat: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}...", &flat[..idx]),
+        None => flat,
+    }
+}
+
+/// Preserves exit status and actual command output body in last-resort auto-cut summaries,
+/// stripping leading `[cN]` / `[call_id=...]` prefixes and SPDX/comment headers so earlier
+/// reads remain identifiable instead of becoming blank boilerplate.
+fn compact_tool_output_snippet(raw: &str, max_chars: usize) -> String {
+    let mut s = raw.trim_start();
+    if let Some(rest) = s.strip_prefix("[c")
+        && let Some(end) = rest.find(']')
+    {
+        s = rest[end + 1..].trim_start();
+    } else if let Some(rest) = s.strip_prefix("[call_id=")
+        && let Some(end) = rest.find(']')
+    {
+        s = rest[end + 1..].trim_start();
+    }
+    // Strip trailing resource meter line so it does not consume the snippet budget.
+    if let Some(meter_idx) = s.rfind("\n[Turn ") {
+        s = &s[..meter_idx];
+    }
+    // Skip leading comment/SPDX noise lines after `OUT:` if meaningful lines follow.
+    if let Some(out_idx) = s.find("OUT:") {
+        let header = s[..out_idx].trim();
+        let body = s[out_idx + 4..].trim();
+        let meaningful: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("# SPDX-") && !l.starts_with("// SPDX-"))
+            .take(4)
+            .collect();
+        let combined = if meaningful.is_empty() {
+            format!("{header} OUT: {body}")
+        } else {
+            format!("{header} OUT: {}", meaningful.join(" | "))
+        };
+        return compact_snippet(&combined, max_chars);
+    }
+    compact_snippet(s, max_chars)
 }
 
 fn item_call_id(item: &ResponseItem) -> Option<&str> {

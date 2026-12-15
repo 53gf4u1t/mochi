@@ -33,11 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Prompts & Agent Pacing:** Standardized agent prompts on concise, modular ASD-STE100 rules (~80% internal, ~60% Companion; `<think>` unconstrained), universal parallel tool batching with reactive sleep-until-wakeup, first-principles leverage & limitation awareness, high-bar problem ownership (anti-satisficing), iterative depth-vs-speed pacing, and architectural Probe-splitting guidance.
 - **Turn Budgets:** Replaced hardcoded internal subagent step caps (`MAX_*_STEPS`) and panic budget notices with user-configured turn limits (`max_specifier_turns` / `max_executor_turns`, `0` = unlimited).
-- **Context & Transcripts:** Append-only OpenAI Responses / Chat Completions transcripts with immutable UTC `sent`/`delivered` metadata, model-driven `mark_prunable` suffix-optimal KV-cache GC, and kernel-read-only `*_full.jsonl` archives.
+- **Context & Transcripts:** Append-only transcripts with immutable UTC `sent`/`delivered` metadata, compact sequential tool handles (`[c1]`, `[c2]`, ...) globally across all agents for frictionless `mark_prunable` pruning, honest `(auto-cut @ N)` thresholds in `ResourceMeter`, command-preserving fallback auto-cut, and kernel-read-only `*_full.jsonl` archives.
+- **Prompts & Tool Schemas:** Swept all agent prompts and tool schemas globally to remove internal jargon, ensure every tool parameter has clear descriptions, enforce empirical grounding without rigid templates, and articulate Phase-2's verification mindset for stateful/sensitive targets.
 - **Search:** Unified multi-token fuzzy & relevance ranking (`src/fuzzy.rs`, reusing `strsim`) across Model Picker, Command Palette, Sessions Switcher, and Extensions search; enabled `porter` stemming on Clone RAG FTS5 with automatic migration.
 - **Build Profile:** Configured `[profile.dev] debug = "line-tables-only"` to keep local `target/debug` artifacts compact.
 
 ### Fixed
+- Decoupled kernel filesystem read-only confinement from network access in `procage`/`shell.rs` so `ProjectFactAgent` and approved read-only agents can access live networks without weakening read-only filesystem guarantees.
 - Guarded Exploiter against mutating read-only Probes even under `--no-sandbox` (automatic rollback + diagnostic) and removed legacy `worktree.rs` `state_dir` override that hid parallel worktree Adapters from the conversation directory.
 - Fixed Harbor task filtering (`-i` / `-x` with bare and `org/task` package patterns), artifact archiving depth (`-maxdepth 6` + `subconversations` fallback), and FreeLLMApi `host.docker.internal` container forwarding.
 - Fixed copy-on-edit extension sync so intentionally deleted or reverted synced extensions are never resurrected.

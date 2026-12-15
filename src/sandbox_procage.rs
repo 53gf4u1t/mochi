@@ -114,7 +114,7 @@ pub fn build_procage_policy_with_net(
     } else {
         presets::build::v3(&abs_path(&policy.project_root)?)
     };
-    if !policy.workspace_readonly && (policy.is_network_allowed() || allow_network_once) {
+    if policy.is_network_allowed() || allow_network_once {
         p.net = Network::Ip;
     } else if let Some((_, port, _)) = &policy.bridge
         && let Ok(bp) = Port::new(*port)

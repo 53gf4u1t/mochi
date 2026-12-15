@@ -57,6 +57,7 @@ impl<'a> FreehandDriver<'a> {
         custom_compaction: bool,
         meter: &mut ResourceMeter,
     ) {
+        meter.compaction_ratio = self.compaction_ratio;
         if let Some(caps) = llm.model_caps(model).await {
             self.cache_read_ratio = caps.cache_read_ratio;
             if !custom_compaction && caps.context_length > 0 {

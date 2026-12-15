@@ -340,10 +340,10 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
         "concise", &ws.display().to_string(), "orders", &cfg.probes_dir().join("orders.rs").display().to_string(),
         "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, Some("/tmp/spec_orders_full.jsonl"),
     );
-    assert!(probe_prompt.contains("true specification oracle"));
+    assert!(probe_prompt.contains("true verification oracle"));
     assert!(probe_prompt.contains("//! @deps:"));
     assert!(probe_prompt.contains("/tmp/spec_orders_full.jsonl"));
-    assert!(probe_prompt.contains("Verification tooling & Executor-enforcement protocol"));
+    assert!(probe_prompt.contains("Verification & thinking protocol"));
     assert!(probe_prompt.contains("FAILS deterministically"));
 
     let exec_prompt = executor_system_prompt("concise", "[]", "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ad", "/tmp/ext", "/tmp/eph", true, 3, Some("/tmp/exec_full.jsonl"));
@@ -505,7 +505,7 @@ async fn per_probe_specifier_sandbox_locks_writes_to_single_assigned_probe_and_s
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn executor_sandbox_network_policy_upgrades_to_ip_on_approval_while_readonly_stays_none() -> Result<()> {
+fn sandbox_network_policy_fails_closed_by_default_and_decouples_from_workspace_readonly() -> Result<()> {
     use mochi::sandbox::{SandboxPolicy, build_procage_policy, build_procage_policy_with_net};
     use procage::policy::Network;
 
@@ -529,11 +529,16 @@ fn executor_sandbox_network_policy_upgrades_to_ip_on_approval_while_readonly_sta
     let persisted_p = build_procage_policy(&exec_pol, &[])?;
     assert!(matches!(persisted_p.net, Network::Ip), "expected persisted allow_network -> Network::Ip, got {:?}", persisted_p.net);
 
-    // 4. Read-only agent policy (Specifier/Exploiter/FactAgent) ALWAYS stays Network::None even if toggled!
+    // 4. Read-only agent policy (Specifier/Exploiter/FactAgent) fails closed to Network::None by default,
+    //    and decouples filesystem read-only from network when explicitly enabled or approved.
     let ro_pol = SandboxPolicy::from_config(&cfg).with_workspace_readonly(true);
+    let ro_default = build_procage_policy(&ro_pol, &[])?;
+    assert!(matches!(ro_default.net, Network::None), "default read-only policy must fail closed to Network::None, got {:?}", ro_default.net);
+    let ro_once = build_procage_policy_with_net(&ro_pol, &[], true)?;
+    assert!(matches!(ro_once.net, Network::Ip), "approved AllowOnce on read-only policy must allow Network::Ip, got {:?}", ro_once.net);
     ro_pol.set_allow_network(true);
-    let ro_p = build_procage_policy_with_net(&ro_pol, &[], true)?;
-    assert!(matches!(ro_p.net, Network::None), "read-only policy must always keep Network::None, got {:?}", ro_p.net);
+    let ro_allowed = build_procage_policy(&ro_pol, &[])?;
+    assert!(matches!(ro_allowed.net, Network::Ip), "explicitly enabled network on read-only policy (e.g. ProjectFactAgent) must allow Network::Ip, got {:?}", ro_allowed.net);
     Ok(())
 }
 

@@ -216,7 +216,7 @@ async fn execute_worker_loop(llm: &Arc<dyn LlmClient>, model: &str, session_id: 
         "You are a fast web extraction worker. Follow SEARCH PLAN and return ONLY observed facts, quotes, numbers, and source URLs matching REQUIRED REPORT FORMAT. Do not add unverified memory.\n\
          Rules:\n\
          1. Use `web_search` (`category`, `location`, `language`, `page` `0..=10`, `fresh=true` only for breaking/live info or after a stale miss).\n\
-         2. Once results give authoritative URLs, call `web_fetch` (single `url` or up to 10 `urls` in one batch). Default `format=\"markdown\"` + `render=false` tries fast local fetch and auto-escalates JS SPAs / Cloudflare pages; set `render=true` for known JS SPAs or `format=\"json\"`/`\"html\"` for structured DOM tables.\n\
+         2. Once results give authoritative URLs, call `web_fetch` (single `url` or up to 10 `urls` in one batch). Default `format=\"markdown\"` and `render=false` tries fast direct fetch and auto-escalates JavaScript-rendered pages; set `render=true` for dynamic pages or `format=\"json\"`/`\"html\"` for structured page data.\n\
          3. When evaluating options, libraries, or methods, dig past marketing landing pages: fetch issue trackers, release dates, practitioner discussions, benchmarks, and concrete failure modes or trade-offs.\n\
          4. Deliver a complete, self-contained answer so the caller does not need follow-up clarifications. Balance depth with speed: finish as soon as sources verify the needed facts instead of wandering. If a fact is absent, state 'Not found in fetched sources.'\n\
          {exec_rule}\n\
@@ -303,9 +303,9 @@ fn spill_history_to_disk(dir: &PathBuf, rid: &str, items: &[ResponseItem]) -> Re
 
 pub fn worker_web_tools() -> Vec<ToolDefinition> {
     vec![
-        ToolDefinition::function("web_search", "Unified web search (TinyFish free SERP + knowledge graph / Exa semantic & fresh / optional local RustXNG). Supports category, location, language, pagination, and live freshness.", json!({
+        ToolDefinition::function("web_search", "Search the web. Supports category, location, language, pagination, and live freshness.", json!({
             "type": "object", "properties": {
-                "query": { "type": "string" },
+                "query": { "type": "string", "description": "Search query." },
                 "category": { "type": "string", "enum": ALL_SEARCH_CATEGORIES, "description": "general, it, science, news, research paper, company, people, personal site, financial report, images/videos/music/files/maps." },
                 "fresh": { "type": "boolean", "description": "Default false. Set true ONLY for live/breaking/just-released info or after a stale miss." },
                 "location": { "type": "string", "description": "Optional country/region hint (e.g. 'US', 'GB', 'JP')." },
@@ -314,12 +314,12 @@ pub fn worker_web_tools() -> Vec<ToolDefinition> {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Max results (default 8)." }
             }, "required": ["query"], "additionalProperties": false
         })),
-        ToolDefinition::function("web_fetch", "Fetch 1 URL (`url`) or batch up to 10 URLs (`urls`) cleanly. Uses fast local Readability first with automatic TinyFish cloud-browser escalation for JS SPAs / Cloudflare pages, or direct cloud rendering via `render=true` / `format=\"json\"|\"html\"`.", json!({
+        ToolDefinition::function("web_fetch", "Fetch 1 URL (`url`) or up to 10 URLs (`urls`) in parallel. Uses fast direct fetch first and auto-escalates JavaScript-rendered pages; set `render=true` or `format=\"json\"|\"html\"` when needed.", json!({
             "type": "object", "properties": {
                 "url": { "type": "string", "description": "Single URL to fetch." },
                 "urls": { "type": "array", "items": { "type": "string" }, "maxItems": 10, "description": "Up to 10 URLs to fetch in parallel." },
-                "format": { "type": "string", "enum": ["markdown", "html", "json"], "description": "Output format (default 'markdown'; 'json' returns structured DOM tree via TinyFish)." },
-                "render": { "type": "boolean", "description": "Force cloud browser rendering via TinyFish (default false: fast local first + auto-escalation)." }
+                "format": { "type": "string", "enum": ["markdown", "html", "json"], "description": "Output format (default 'markdown'; 'json' returns structured page data)." },
+                "render": { "type": "boolean", "description": "Force browser rendering (default false: fast fetch first with automatic escalation)." }
             }, "additionalProperties": false
         })),
     ]
@@ -345,10 +345,15 @@ pub fn parent_web_research_tools() -> Vec<ToolDefinition> {
             "required": ["plan", "report_format"], "additionalProperties": false
         })),
         ToolDefinition::function("web_research_send", "Send a follow-up question to an already-completed web research thread when you need additional facts beyond its delivered report.", json!({
-            "type": "object", "properties": { "research_id": { "type": "string" }, "message": { "type": "string" } }, "required": ["research_id", "message"], "additionalProperties": false
+            "type": "object", "properties": {
+                "research_id": { "type": "string", "description": "Research worker ID returned by `web_research_spawn` (e.g. `wr-1`)." },
+                "message": { "type": "string", "description": "Follow-up question or extra facts needed from this research thread." }
+            }, "required": ["research_id", "message"], "additionalProperties": false
         })),
         ToolDefinition::function("web_research_kill", "Cancel a running web research worker and free its memory.", json!({
-            "type": "object", "properties": { "research_id": { "type": "string" } }, "required": ["research_id"], "additionalProperties": false
+            "type": "object", "properties": {
+                "research_id": { "type": "string", "description": "Research worker ID to cancel (e.g. `wr-1`)." }
+            }, "required": ["research_id"], "additionalProperties": false
         })),
     ]
 }

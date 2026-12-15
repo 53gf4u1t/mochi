@@ -96,12 +96,12 @@ fn done_tool(description: &str) -> ToolDefinition {
 pub(crate) fn mark_prunable_tool() -> ToolDefinition {
     ToolDefinition::function(
         "mark_prunable",
-        "Mark past tool call_ids whose verbose outputs are no longer needed so Mochi drops them at the KV-cache break-even point.",
+        "Mark finished tool outputs (using short IDs like `c12` shown at the start of each output) so Mochi removes those raw dumps later without breaking prompt caching and keeps your `note` in context. Batch alongside your next tool calls in the same turn for zero extra turns.",
         json!({
             "type": "object",
             "properties": {
-                "call_ids": { "type": "array", "items": { "type": "string" }, "description": "Past call_id strings whose outputs can be pruned." },
-                "note": { "type": ["string", "null"], "description": "Optional brief takeaway to preserve when those outputs are pruned." }
+                "call_ids": { "type": "array", "items": { "type": "string" }, "description": "Short output IDs (e.g. `c3`, `c4`) or raw call IDs whose raw outputs are no longer needed." },
+                "note": { "type": ["string", "null"], "description": "Concise distilled facts or findings to keep in context once those raw outputs are removed." }
             },
             "required": ["call_ids", "note"],
             "additionalProperties": false
@@ -217,7 +217,7 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "resolution": { "type": "string", "enum": ["probe_fixed", "escalate_to_user", "demand_elaboration"] },
+                    "resolution": { "type": "string", "enum": ["probe_fixed", "escalate_to_user", "demand_elaboration"], "description": "Adjudication decision: `probe_fixed` (after editing and verifying the Probe), `escalate_to_user`, or `demand_elaboration`." },
                     "explanation": { "type": ["string", "null"], "description": "Required when resolution=probe_fixed: what was fixed in probes/<name>.rs." },
                     "question": { "type": ["string", "null"], "description": "Required when resolution=escalate_to_user: question for the user." },
                     "contradiction": { "type": ["string", "null"], "description": "Required when resolution=escalate_to_user: logical contradiction/ambiguity." },
@@ -235,9 +235,16 @@ pub fn executor_tools() -> Vec<ToolDefinition> {
     CACHE.get_or_init(|| {
         let mut t = vec![
             bash_tool(), mark_prunable_tool(), schedule_tool_def(false),
-            ToolDefinition::function("submit_appeal", "Submit a logical Appeal to Specifier ONLY when a Probe is flawed/contradictory (is_executor_fault must be false).", json!({
+            ToolDefinition::function("submit_appeal", "Submit a structured Appeal to the owning Probe's Specifier ONLY when a Probe is flawed or contradictory (`is_executor_fault` must be false).", json!({
                 "type": "object",
-                "properties": { "probe_name": { "type": "string" }, "request_id": { "type": "string" }, "is_executor_fault": { "type": "boolean" }, "flaw_description": { "type": "string" }, "tried_and_failed": { "type": "array", "items": { "type": "string" } }, "logical_proof": { "type": "string" } },
+                "properties": {
+                    "probe_name": { "type": "string", "description": "Name of the Probe with the flaw." },
+                    "request_id": { "type": "string", "description": "Specific request ID inside that Probe." },
+                    "is_executor_fault": { "type": "boolean", "description": "Must be false; do not appeal your own implementation bugs." },
+                    "flaw_description": { "type": "string", "description": "Exact description of the Probe defect, ambiguity, or contradiction." },
+                    "tried_and_failed": { "type": "array", "items": { "type": "string" }, "description": "Concrete fixes or checks you already tried." },
+                    "logical_proof": { "type": "string", "description": "Concrete evidence (Probe stderr, Adapter output, and why valid behavior fails)." }
+                },
                 "required": ["probe_name", "request_id", "is_executor_fault", "flaw_description", "tried_and_failed", "logical_proof"], "additionalProperties": false
             })),
             done_tool("Finish execution after all Probes pass."),
@@ -252,27 +259,27 @@ pub fn exploiter_tools() -> Vec<ToolDefinition> {
     CACHE.get_or_init(|| vec![
         bash_tool(),
         mark_prunable_tool(),
-        ToolDefinition::function("report_output_exploit", "Fast bypass: submit a concrete, intentionally WRONG Adapter output JSON that STILL passes `--check <request_id>` (Mochi executes `<probe_bin> --check` mechanically before forwarding to Specifier).", json!({
+        ToolDefinition::function("report_output_exploit", "Fast bypass: submit an intentionally wrong Adapter output JSON that still passes `--check <request_id>`. Mochi verifies it mechanically before notifying Specifier.", json!({
             "type": "object",
             "properties": {
-                "why_wrong": { "type": "string", "description": "Concise explanation of why this output violates the Probe's @summary/@rationale/spec_code." },
-                "request_id": { "type": "string", "description": "Probe request id to exploit." },
-                "exploit_output_json": { "type": "string", "description": "Raw JSON string of the wrong Adapter output to pipe into `<probe_bin> --check <request_id>`." }
+                "why_wrong": { "type": "string", "description": "Why this output violates the Probe's stated requirement or quality bar." },
+                "request_id": { "type": "string", "description": "Probe request ID to test." },
+                "exploit_output_json": { "type": "string", "description": "Raw JSON string of the wrong Adapter output to pipe into `--check <request_id>`." }
             },
             "required": ["why_wrong", "request_id", "exploit_output_json"], "additionalProperties": false
         })),
-        ToolDefinition::function("report_adapter_exploit", "End-to-end bypass: submit a fake/wrong NDJSON Adapter script written in your scratchpad (plus optional setup_command to stage wrong files or side effects in an isolated detached git worktree / CoW workspace). Mochi runs the real ProbeRunner across ALL requests and auto-cleans the throwaway workspace.", json!({
+        ToolDefinition::function("report_adapter_exploit", "End-to-end bypass: submit a fake or wrong executable/`#!` NDJSON Adapter in your scratchpad (plus optional `setup_command` to stage wrong files in an isolated throwaway workspace). Mochi runs all Probe requests and cleans up automatically.", json!({
             "type": "object",
             "properties": {
-                "why_wrong": { "type": "string", "description": "Concise explanation of why this wrong implementation/Adapter violates the Probe's intent or workspace boundaries." },
-                "adapter_path": { "type": "string", "description": "Path to your fake NDJSON Adapter file inside your scratchpad (or /tmp)." },
-                "setup_command": { "type": "string", "description": "Optional shell command run inside the isolated throwaway workspace before ProbeRunner (e.g., to stage a wrong deliverable or pollute input/); pass empty string if none." }
+                "why_wrong": { "type": "string", "description": "Why this wrong implementation or Adapter violates the Probe's intent or workspace rules." },
+                "adapter_path": { "type": "string", "description": "Path to your fake NDJSON Adapter inside your scratchpad or `/tmp`." },
+                "setup_command": { "type": "string", "description": "Optional shell command run in the throwaway workspace before testing (empty string if none)." }
             },
             "required": ["why_wrong", "adapter_path", "setup_command"], "additionalProperties": false
         })),
-        ToolDefinition::function("finalize_probe", "Request to finalize and lock this Probe ONLY after you tried concrete attacks and can no longer break it easily. Reviewed by the Decision Model.", json!({
+        ToolDefinition::function("finalize_probe", "Request to lock this Probe ONLY after concrete attacks fail to break it. Reviewed before locking.", json!({
             "type": "object",
-            "properties": { "summary": { "type": "string", "description": "Concise summary (<=2000 chars) of concrete attacks you tried, why each failed, and why the Probe now holds." } },
+            "properties": { "summary": { "type": "string", "description": "Concise summary (<=2000 chars) of concrete attacks tried, why each failed, and why the Probe holds." } },
             "required": ["summary"], "additionalProperties": false
         })),
     ]).clone()

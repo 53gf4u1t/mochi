@@ -293,7 +293,7 @@ pub async fn stateful_resolve(
         let (sum, next_esc) = if esc.kind == "judge" {
             let ppath = cfg.probes_dir().join(format!("{}.rs", esc.probe_name));
             if ppath.exists() {
-                run_loaded_probes(cfg, settings, llm, vec![(ppath.clone(), load_rust_probe(&ppath, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?)], &format!("User Judge reply: {resolution} ({why}). The verdict is cached in SpecCache — run `mochi probe run` in `bash` FIRST before editing files; if all probes pass, call `done` immediately."), None).await?
+                run_loaded_probes(cfg, settings, llm, vec![(ppath.clone(), load_rust_probe(&ppath, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?)], &format!("User Judge reply: {resolution} ({why}). The verdict is already cached — run `mochi probe run` in `bash` first before editing files; if all probes pass, call `done` immediately."), None).await?
             } else {
                 ("Probe file not found to resume.".into(), None)
             }

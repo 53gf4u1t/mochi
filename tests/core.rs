@@ -134,13 +134,146 @@ async fn llm_resource_meter_tracks_cost_and_client_accepts_paid_models() -> Resu
         assert!(!sock.exists(), "ragd must unlink socket on clean shutdown");
     }
 
-    let mut meter = ResourceMeter::new(20, 1_000_000);
+    let mut meter = ResourceMeter::new(20, 1_000_000).with_compaction_ratio(0.75);
     meter.turn = 2;
     meter.context_tokens = 4_210;
     meter.add_cost(0.0125);
     assert!(meter.format().contains("Cost $0.0125"));
     assert!(meter.format().contains("4,210/1,000,000"));
+    assert!(meter.format().contains("auto-cut @ 750,000"));
     Ok(())
+}
+
+#[test]
+fn transcript_short_handles_reload_and_lossless_fallback_compaction() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("t.jsonl");
+    let mut t = Transcript::new("SYS", Some(path.clone()))?;
+    t.push(ResponseItem::user("investigate streaming bug"))?;
+    let meter = ResourceMeter::new(50, 100_000).with_compaction_ratio(0.75);
+
+    t.push(ResponseItem::function_call(
+        "call-long-uuid-aaaa-1111",
+        "bash",
+        r#"{"command":"cat /app/vllm/serving.py","timeout_sec":5}"#,
+    ))?;
+    let h1 = t.push_tagged_tool_output(
+        "call-long-uuid-aaaa-1111",
+        "BASH exit=0 (42ms) OUT:\n# SPDX-License-Identifier: Apache-2.0\ndef extract_reasoning_streaming(delta):\n    return delta",
+        Some(&meter),
+    )?;
+    assert_eq!(h1, "c1");
+
+    t.push(ResponseItem::function_call(
+        "call-long-uuid-bbbb-2222",
+        "bash",
+        r#"{"command":"pytest tests/test_stream.py","timeout_sec":10}"#,
+    ))?;
+    let h2 = t.push_tagged_tool_output(
+        "call-long-uuid-bbbb-2222",
+        "BASH exit=1 (88ms) OUT:\nFAILED test_split_think_tag: assertion error",
+        Some(&meter),
+    )?;
+    assert_eq!(h2, "c2");
+
+    // Reload from disk: handle map must rebuild cleanly and next handle must be c3.
+    let mut reloaded = Transcript::load_or_new("SYS", Some(path.clone()))?;
+    reloaded.push(ResponseItem::function_call(
+        "call-long-uuid-cccc-3333",
+        "bash",
+        r#"{"command":"ls","timeout_sec":5}"#,
+    ))?;
+    let h3 = reloaded.push_tagged_tool_output("call-long-uuid-cccc-3333", "BASH exit=0 OUT: ok", None)?;
+    assert_eq!(h3, "c3");
+
+    // Short handle variations (`c1`, `[C2]`, `#c3`) all resolve cleanly to their underlying call_ids.
+    assert_eq!(
+        reloaded.mark_prunable("call-mark", &["c1".into(), "[C2]".into(), "#c3".into()], Some("verified repro".into())),
+        3
+    );
+    let pruned = reloaded.collect_marked_if_optimal(0.15, 10, true)?.expect("forced prune reclaims marked handles");
+    assert!(pruned.tokens_saved > 0);
+    assert!(reloaded.input_items().iter().any(|it| it.text().contains("verified repro")));
+
+    // Safety-net fallback compaction must preserve FunctionCall arguments and skip SPDX boilerplate.
+    let mut fallback = Transcript::new("SYS", Some(dir.path().join("fb.jsonl")))?;
+    fallback.push(ResponseItem::user("goal"))?;
+    for i in 0..8 {
+        let cid = format!("call-uuid-{i}");
+        fallback.push(ResponseItem::function_call(
+            &cid,
+            "bash",
+            format!(r#"{{"command":"cat /app/vllm/file_{i}.py","timeout_sec":5}}"#),
+        ))?;
+        fallback.push_tagged_tool_output(
+            &cid,
+            &format!(
+                "BASH exit=0 (10ms) OUT:\n# SPDX-License-Identifier: Apache-2.0\nclass Parser{i}:\n    {}",
+                "payload ".repeat(120)
+            ),
+            Some(&meter),
+        )?;
+    }
+    assert!(fallback.emergency_compact(512, 0.5)?);
+    let digest = fallback.input_items().iter().find(|it| it.text().contains("AUTO-CUT HISTORY")).expect("auto-cut digest present").text();
+    assert!(digest.contains("cat /app/vllm/file_0.py"), "fallback digest must preserve bash command arguments: {digest}");
+    assert!(digest.contains("class Parser0"), "fallback digest must skip SPDX noise and keep meaningful output: {digest}");
+    assert!(!digest.contains("SPDX-License-Identifier"), "fallback digest should skip SPDX boilerplate: {digest}");
+    Ok(())
+}
+
+#[test]
+fn prompts_and_tool_schemas_are_jargon_free_and_complete() {
+    use mochi::prompts::*;
+    use mochi::research::research_tools;
+    use mochi::skills::{format_skills_index_for, read_skill_tool_def, search_extensions_tool_def};
+    use mochi::tools::*;
+    use mochi::web_research::{parent_web_research_tools, worker_web_tools};
+
+    let prompts = vec![
+        companion_system_prompt(""),
+        specifier_companion_system_prompt("", "/ws", "/probes", "/ps", "/cs", "/ca"),
+        specifier_system_prompt("", "/ws", "p", "/probes/p.rs", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/full.jsonl")),
+        exploiter_system_prompt("/ws", "p", "/probes/p.rs", "/cs", "/ps", "/ext", "/eph", Some("/full.jsonl")),
+        executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/ad", "/ext", "/eph", true, 5, Some("/full.jsonl")),
+        format_skills_index_for(&[], &mochi::ext_router::ExtensionsStore::default(), mochi::ext_router::AgentRole::Executor, true),
+        format_skills_index_for(&[], &mochi::ext_router::ExtensionsStore::default(), mochi::ext_router::AgentRole::Companion, false),
+    ];
+    let banned_jargon = ["KV-cache GC", "SpecCache", "B-work", "Decision Gate", "Decision Model", "ProbeRunner", "Available Skills", "FTS5"];
+    for text in &prompts {
+        for jargon in banned_jargon {
+            assert!(!text.contains(jargon), "found banned internal jargon `{jargon}` in prompt: {text}");
+        }
+    }
+
+    let mut all_tools = Vec::new();
+    all_tools.extend(companion_tools());
+    all_tools.extend(specifier_companion_tools());
+    all_tools.extend(specifier_tools());
+    all_tools.extend(specifier_adjudicate_tools());
+    all_tools.extend(executor_tools());
+    all_tools.extend(exploiter_tools());
+    all_tools.extend(system_enhancer_tools(true));
+    all_tools.extend(research_tools());
+    all_tools.extend(parent_web_research_tools());
+    all_tools.extend(worker_web_tools());
+    all_tools.push(search_extensions_tool_def());
+    all_tools.push(read_skill_tool_def());
+
+    for tool in &all_tools {
+        for jargon in banned_jargon {
+            assert!(!tool.description.contains(jargon), "found banned jargon `{jargon}` in tool `{}`", tool.name);
+        }
+        if let Some(props) = tool.parameters.get("properties").and_then(|v| v.as_object()) {
+            for (k, v) in props {
+                let desc = v.get("description").and_then(|d| d.as_str()).unwrap_or("");
+                assert!(!desc.trim().is_empty(), "tool `{}` property `{k}` must have a description", tool.name);
+                for jargon in banned_jargon {
+                    assert!(!desc.contains(jargon), "found banned jargon `{jargon}` in tool `{}` prop `{k}`", tool.name);
+                }
+            }
+        }
+    }
 }
 
 #[test]

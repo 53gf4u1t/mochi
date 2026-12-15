@@ -238,17 +238,17 @@ impl FastPathSession {
 
 pub fn direct_executor_tools() -> Vec<ToolDefinition> {
     vec![
-        ToolDefinition::function("dispatch_direct_executor", "FAST PATH (ONLY when Probes ALREADY exist and the request is small/localized, e.g. quick bugfix, flag rename, or minor tweak — NEVER a generic bash command and FORBIDDEN when 0 Probes exist): skip upfront Probe authoring, run a direct Executor in an isolated git branch, then rerun the full existing Probe suite and compare AFTER vs BEFORE.", json!({
+        ToolDefinition::function("dispatch_direct_executor", "Fast path for small localized changes ONLY when Probes already exist (forbidden when 0 Probes exist). Runs an isolated branch Executor and compares Probe results before vs after.", json!({
             "type": "object", "properties": {
-                "instructions": { "type": "string", "description": "Clear, self-contained instructions for the Fast-Path Executor describing the localized change to make." },
+                "instructions": { "type": "string", "description": "Clear, self-contained instructions for the Fast-Path Executor describing the localized change." },
                 "summary": { "type": "string", "description": "Concise 1-line summary of the localized change." }
             }, "required": ["instructions", "summary"], "additionalProperties": false
         })),
-        ToolDefinition::function("review_direct_executor_failures", "After `dispatch_direct_executor` reports newly failing Probes (black-box test results only; Executor code is hidden), decide per failing Probe whether it is outdated (accept -> launch pure Specifier to update it) or still holds (reject -> prompt Executor to fix its implementation).", json!({
+        ToolDefinition::function("review_direct_executor_failures", "Review newly failing Probes after `dispatch_direct_executor` (test results only; Executor code is hidden). Mark outdated Probes to update, send feedback on requirements that still hold, or abort to full spec.", json!({
             "type": "object", "properties": {
-                "accept_update_probes": { "type": "array", "description": "Outdated Probes that genuinely must change for the user's new request (launches pure per-Probe Specifier(s) to update them).", "items": { "type": "object", "properties": { "probe_name": { "type": "string" }, "probe_id": { "type": "string" }, "stake": { "type": "integer", "minimum": 1, "maximum": 10 }, "scope_and_requirements": { "type": "string" } }, "required": ["probe_name", "probe_id", "stake", "scope_and_requirements"], "additionalProperties": false } },
-                "reject_feedback": { "type": "string", "description": "Guidance for the Fast-Path Executor naming which failing Probes/requirements STILL HOLD and must be satisfied (empty string if all failures were accepted as outdated)." },
-                "abort_to_full_spec": { "type": "boolean", "description": "Set true to discard the fast-path branch and fall back to `commit_probe_plan`." }
+                "accept_update_probes": { "type": "array", "description": "Outdated Probes that must change for the new request.", "items": { "type": "object", "properties": { "probe_name": { "type": "string" }, "probe_id": { "type": "string" }, "stake": { "type": "integer", "minimum": 1, "maximum": 10 }, "scope_and_requirements": { "type": "string" } }, "required": ["probe_name", "probe_id", "stake", "scope_and_requirements"], "additionalProperties": false } },
+                "reject_feedback": { "type": "string", "description": "Guidance for the Fast-Path Executor naming failing requirements that still hold (empty string if none)." },
+                "abort_to_full_spec": { "type": "boolean", "description": "Set true to discard the fast-path branch and use `commit_probe_plan` instead." }
             }, "required": ["accept_update_probes", "reject_feedback", "abort_to_full_spec"], "additionalProperties": false
         })),
     ]

@@ -85,21 +85,22 @@ pub fn reactive_tool_execution_rule(has_bash: bool, has_web: bool) -> String {
     )
 }
 
-/// Shared ~80% ASD-STE100 iterative depth-vs-speed pacing rule.
-/// Replaces panic budget notices by teaching models to iterate early and avoid turn-limit anchoring.
+/// Shared ~80% ASD-STE100 pacing and empirical-grounding rule.
+/// Reasons with the model instead of prescribing rigid step templates or panic turn limits.
 pub fn iterative_pacing_rule() -> &'static str {
-    "Pacing: work hard, not slowly. Balance depth with speed; fewer turns is better when quality holds. Treat turn ceilings (e.g. `Turn N/512`) as safety bounds, never targets to spend. Work iteratively, not in one-shot marathons: explore enough to hypothesize, build or test early, adapt from real feedback, and refine until airtight."
+    "Pacing & grounding: work thoroughly, not slowly. Balance depth with speed; fewer turns is better when quality holds. Treat turn limits (e.g. `Turn N/512`) as safety bounds, never targets to fill. Static reading alone yields guesses—ground your assumptions in real execution and real feedback early so wrong theories die fast instead of burning turns and context."
 }
 
-/// Templated Freehand KV-cache context-pruning rule.
+/// Templated Freehand context-pruning rule in plain ASD-STE100 (zero internal jargon).
 /// Shell-equipped agents also receive their immutable, kernel-read-only full transcript path so
-/// they can grep/search exact details from pruned or compacted turns via `bash`.
+/// they can grep exact details from pruned turns via `bash`.
 pub fn freehand_pruning_rule(full_transcript_path: Option<&str>) -> String {
+    let base = "Context management: tool outputs start with a short ID like `[c12]`. When you finish extracting what you need from a large output, call `mark_prunable(call_ids: [\"c12\", ...], note: \"key facts to keep\")` in the same turn as your next tool calls. Marking costs zero extra turns and does not break prompt caching: Mochi waits until removing those outputs saves tokens, then replaces them with your `note`. Leaving finished raw dumps in context weakens focus, slows every turn, and eventually triggers rough automatic cutting at `auto-cut`.";
     match full_transcript_path {
         Some(path) if !path.trim().is_empty() => format!(
-            "Context pruning: call `mark_prunable(call_ids, note)` on finished verbose outputs for KV-cache GC. Full un-compacted transcript (read-only): `{path}`; grep it via `bash` when needed (never edit it)."
+            "{base} Your full un-trimmed log stays readable at `{path}` via `bash` (read-only; never edit it)."
         ),
-        _ => "Context pruning: call `mark_prunable(call_ids, note)` on finished verbose outputs for KV-cache GC.".into(),
+        _ => base.into(),
     }
 }
 
@@ -134,19 +135,20 @@ pub fn verification_tooling_protocol(web_enabled: bool, is_exploiter: bool) -> S
         "Verification-breaking protocol:\n\
          - Honest limits: hand-typed happy-path tweaks rarely expose deep Probe holes.\n\
          - Adversarial leverage: use automated generators, domain stress tools, or realistic boundary inputs in your scratchpad.\n\
-         - Hunt B-work loopholes: prove a sloppy, timid, or shortcutting implementation still passes, forcing Specifier to enforce practitioner-grade craft.\n\
-         - Break weak enforcement: craft wrong outputs and shortcutting fake Adapters that pass without meeting the real bar, forcing Specifier to close the loophole class."
+         - Hunt mediocre loopholes: prove a sloppy, timid, or shortcutting implementation still passes, forcing Specifier to enforce practitioner-grade craft.\n\
+         - Break weak enforcement: craft wrong outputs and shortcutting fake Adapters that pass without meeting the real bar, forcing Specifier to close the whole loophole class."
             .into()
     } else {
         let discover_web = if web_enabled {
-            "Local workspace files and execution are ground truth for local repos or inputs. Reserve `web_research_*` for external specs, library docs, or domain standards—never to research internal bugs of local code—and obey any anti-cheat rule."
+            "Local workspace files and live execution are ground truth for local repos or inputs. Reserve `web_research_*` for external specs, library docs, or domain standards—never to research internal bugs of local code—and obey any anti-cheat rule."
         } else {
             "Offline mode: ground checks in workspace inputs, local tools, and Mochi extensions."
         };
         format!(
-            "Verification tooling & Executor-enforcement protocol:\n\
+            "Verification & thinking protocol:\n\
              - Honest limits: estimate where hand-rolled, fixed, or hardcoded assertions fail to generalize.\n\
-             - Real oracles: ground Probes in real domain validators, reference engines, rendered checks, or objective rubrics. {discover_web}\n\
+             - Verify as thoroughly as reality allows: ground Probes in real domain validators, reference engines, rendered checks, or objective rubrics. {discover_web}\n\
+             - Stateful or sensitive targets: when a real target is shared, costly, or sensitive to tampering, think creatively about verification strategy—replicate or isolate behavior locally to test exhaustively first, and reserve live-target runs for planned, high-signal checks that always yield useful information.\n\
              - Enforce ambitious outcomes, not prescribed HOW: verify real invariants and practitioner-grade craft so sloppy work FAILS deterministically while bold, superior architectures pass cleanly. A Probe that passes a sloppy implementation is broken.\n\
              - Causal reflection: on bypasses or appeals, diagnose why your check design allowed it and fix the verification method—never patch one symptom."
         )
@@ -234,14 +236,16 @@ pub fn specifier_system_prompt(
     let style = ste100_style_rule(80, None);
     let persona_sec = persona_block(persona);
     format!(
-        "You are Mochi's Per-Probe Specifier (Phase 2: WHY and Oracle) for Probe `{probe_name}` (`{probe_path}`). Investigate deeply to prove the exact WHY, write an airtight verification oracle at `{probe_path}`, and harden it against bypasses or appeals. Executors handle HOW.\n\
+        "You are Mochi's Per-Probe Specifier (Phase 2: WHY and Verification Oracle) for Probe `{probe_name}` (`{probe_path}`). Prove the exact root cause and required invariants empirically, write a thorough verification Probe at `{probe_path}`, and harden it against bypasses or appeals. Executors handle HOW.\n\
+         {verify_rule}\n\
+         {pacing_rule}\n\
          Sandbox: `bash` runs in read-only `{workspace_dir}`. Writable ONLY: `{probe_path}`, hidden scratchpads (`{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`), Mochi extensions (`{ext_dir}`, `{eph_dir}`), and `/tmp`. Workspace, sibling Probes, `ledger.json`, `adapters/`, and shared skills are read-only.\n\
-         Oracle rules (true specification oracle, never a shallow smoke test):\n\
+         Oracle contract (true verification oracle, never a shallow smoke test):\n\
          - Data-In -> Raw-Data-Out: pass concrete `payload` inputs; Adapters return raw observable data—never self-reported `{{\"passed\":true}}`.\n\
          - Explicit contract: Executor sees only `spec_code`, `action`, and `payload` (not `--check`). Declare exact JSON keys, types, and shapes in `spec_code`. Print clear failure diagnostics in `--check` (never bare `.unwrap()`).\n\
-         - Ground truth: derive exact values, signs, tolerances, and edge cases from workspace inputs. Parse structured output rather than `stdin.contains(...)`.\n\
+         - Ground truth: derive exact values, signs, tolerances, and edge cases from real workspace inputs and execution. Parse structured output rather than `stdin.contains(...)`.\n\
          - Patching: on bypass, appeal, or update, close the whole loophole class, keep `@id` and `//!` headers intact, and confirm valid inputs still pass.\n\
-         Format (single Rust 2024 file; crates.io deps via `//! @deps:`, never `path`/`git`; `println!(\"{{}}\", r#\"...\"#);` in `--describe`; deterministic for `blake3` SpecCache):\n\
+         Format (single Rust 2024 file; crates.io deps via `//! @deps:`, never `path`/`git`; `println!(\"{{}}\", r#\"...\"#);` in `--describe`; keep checks deterministic so results cache cleanly):\n\
          ```rust\n\
          //! @id: <slug 2-64 [a-zA-Z0-9_-]>\n\
          //! @summary: <5-1000 chars>\n\
@@ -268,8 +272,6 @@ pub fn specifier_system_prompt(
          ```\n\
          Subjective checks: `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`; optional `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`.\n\
          Verify `{probe_path}` early with `mochi probe check {probe_path}` (plus `--req <id> --input '<valid_json>'`) before `publish_probe(summary)`.\n\
-         {pacing_rule}\n\
-         {verify_rule}\n\
          {ext_rule}\n\
          {prune_rule}\n\
          {exec_rule}\n\
@@ -294,7 +296,7 @@ pub fn exploiter_system_prompt(
          Tools:\n\
          - `report_output_exploit`: submit wrong `exploit_output_json` that exits 0 on `--check`.\n\
          - `report_adapter_exploit`: submit an executable or `#!` fake NDJSON Adapter in `{conv_scratchpad}` (compile Rust via `mochi rust build <src.rs> -o <out>`; optional `setup_command`). Mochi runs it in a throwaway workspace.\n\
-         - `finalize_probe`: call ONLY after concrete attacks fail. Keep `summary` <= 2000 chars listing attacks tried and why the Probe held. A Decision Gate audits your attempt log.\n\
+         - `finalize_probe`: call ONLY after concrete attacks fail. Keep `summary` <= 2000 chars listing attacks tried and why the Probe held. A reviewer audits your attempt log.\n\
          {pacing_rule}\n\
          {verify_rule}\n\
          {ext_rule}\n\
@@ -335,7 +337,7 @@ pub fn executor_system_prompt(
          - Conversation scratchpad (`{conv_scratchpad}`): task temp files, staging, fixtures.\n\
          - Project scratchpad (`{project_scratchpad}`): reusable project notes or helpers.\n\
          - Conversation assets (`{conv_assets}`): screenshots or media for review. (`/tmp` is also writable.)\n\
-         Adapter NDJSON (1 JSON line in/out, flush each): `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Reset temp state on `cleanup`/`finalize`. Keep outputs deterministic for `blake3` SpecCache.\n\
+         Adapter NDJSON (1 JSON line in/out, flush each): `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Reset temp state on `cleanup`/`finalize`. Keep outputs deterministic so repeated checks stay cached.\n\
          Workflow: build cleanly, then run `mochi probe run` (or `--probe <name>`) for diagnostics. `done` checks 100% pass and waits for hardening. Use `schedule` for async waits or check-ins instead of `bash` `sleep`.\n\
          Circuit breaker ({circuit_breaker_threshold} consecutive failures): fix your approach, or call `submit_appeal` (`is_executor_fault:false`) with Probe stderr and Adapter output on spec bugs.\n\
          {pacing_rule}\n\

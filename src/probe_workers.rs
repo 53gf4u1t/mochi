@@ -827,7 +827,7 @@ async fn run_exploiter_round(
                         Ok(results) => {
                             for (cid, (_, out)) in ids.into_iter().zip(results) {
                                 meter.context_tokens = transcript.estimated_tokens();
-                                let m = meter.format();
+                                meter.context_tokens = transcript.estimated_tokens();
                                 let final_out = if tampered {
                                     format!(
                                         "SANDBOX DENIED: `{}` is read-only and was restored. Run `mochi probe check {} --req <id> --input '<json>'` instead of editing or compiling it directly.\n{out}",
@@ -837,7 +837,7 @@ async fn run_exploiter_round(
                                 } else {
                                     out
                                 };
-                                transcript.push(ResponseItem::function_call_output(&cid, format!("[call_id={cid}] {final_out}\n{m}")))?;
+                                transcript.push_tagged_tool_output(&cid, &final_out, Some(&meter))?;
                             }
                         }
                         Err(e) => {
@@ -909,10 +909,10 @@ async fn run_exploiter_round(
                             let code = fs::read_to_string(ad_path).unwrap_or_default().chars().take(1500).collect::<String>();
                             transcript.push(ResponseItem::function_call_output(
                                 cid,
-                                format!("ADAPTER EXPLOIT VERIFIED: ProbeRunner passed 100% on wrong implementation!\n{summary}\nForwarding to Specifier."),
+                                format!("ADAPTER EXPLOIT VERIFIED: Probe checks passed 100% on wrong implementation!\n{summary}\nForwarding to Specifier."),
                             ))?;
                             return Ok(ExploiterTurnResult::VerifiedExploit(format!(
-                                "VERIFIED ADAPTER EXPLOIT on `{}` (full ProbeRunner passed on WRONG implementation!):\nWhy wrong: {why}\nSetup command: {setup}\nFake Adapter (`{ad_path}`):\n```\n{code}\n```\nProbeRunner output:\n{summary}",
+                                "VERIFIED ADAPTER EXPLOIT on `{}` (all Probe checks passed on WRONG implementation!):\nWhy wrong: {why}\nSetup command: {setup}\nFake Adapter (`{ad_path}`):\n```\n{code}\n```\nProbe output:\n{summary}",
                                 spec.name
                             )));
                         }
@@ -920,7 +920,7 @@ async fn run_exploiter_round(
                             audit.blocked_bypasses += 1;
                             transcript.push(ResponseItem::function_call_output(
                                 cid,
-                                format!("BLOCKED — ProbeRunner rejected your fake Adapter:\n{summary}\nTry another exploit or call `finalize_probe`.\n{budget}"),
+                                format!("BLOCKED — Probe rejected your fake Adapter:\n{summary}\nTry another bypass or call `finalize_probe`.\n{budget}"),
                             ))?;
                         }
                         Err(e) => transcript.push(ResponseItem::function_call_output(cid, format!("Adapter exploit error: {e}\n{budget}")))?,
@@ -941,7 +941,7 @@ async fn run_exploiter_round(
                     }
                     transcript.push(ResponseItem::function_call_output(
                         cid,
-                        format!("REJECTED by Decision Gate ({why}): Dig deeper with concrete bypass attempts before finalizing.\n{budget}"),
+                        format!("REJECTED by reviewer ({why}): try deeper concrete bypasses before finalizing.\n{budget}"),
                     ))?;
                 }
                 other => transcript.push(ResponseItem::function_call_output(cid, format!("Unknown tool `{other}`.\n{budget}")))?,
@@ -1082,8 +1082,7 @@ async fn run_specifier_turn(
                                     );
                                 }
                                 meter.context_tokens = transcript.estimated_tokens();
-                                let m = meter.format();
-                                transcript.push(ResponseItem::function_call_output(&cid, format!("[call_id={cid}] {out}\n{m}")))?;
+                                transcript.push_tagged_tool_output(&cid, &out, Some(&meter))?;
                             }
                         }
                         Err(e) => {
@@ -1269,8 +1268,7 @@ async fn run_specifier_appeal_turn(
                         Ok(results) => {
                             for (cid, (_, out)) in ids.into_iter().zip(results) {
                                 meter.context_tokens = transcript.estimated_tokens();
-                                let m = meter.format();
-                                transcript.push(ResponseItem::function_call_output(&cid, format!("[call_id={cid}] {out}\n{m}")))?;
+                                transcript.push_tagged_tool_output(&cid, &out, Some(&meter))?;
                             }
                         }
                         Err(e) => {
