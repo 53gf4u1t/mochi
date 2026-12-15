@@ -621,23 +621,16 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     let search_out = rt_handle
         .block_on(ext_rt.try_handle_call("search_extensions", r#"{"query":"gsea"}"#))
         .unwrap_or_default();
-    assert!(
-        search_out.contains("0 extensions are installed"),
-        "empty search must state 0 extensions installed, got: {search_out}"
-    );
+    assert_eq!(search_out, "0 extensions installed.");
     let read_out = rt_handle
         .block_on(ext_rt.try_handle_call("read_skill", r#"{"name":"data-analysis","file":""}"#))
         .unwrap_or_default();
-    assert!(
-        read_out.contains("0 skills are installed"),
-        "empty read_skill must state 0 skills installed, got: {read_out}"
-    );
-    // Phase-1 Specifier omits search_extensions/read_skill completely when 0 extensions exist.
+    assert_eq!(read_out, "0 skills installed.");
+    // Tool list stays 100% static (KV-cache-stable) even when 0 extensions are installed.
     let (_, spec_tools) = rt_handle.block_on(ext_rt.augment("sys".into(), Vec::new()));
-    assert!(
-        spec_tools.is_empty(),
-        "Phase-1 Specifier must not get search_extensions/read_skill when 0 extensions exist"
-    );
+    assert_eq!(spec_tools.len(), 2);
+    assert_eq!(spec_tools[0].name, "search_extensions");
+    assert_eq!(spec_tools[1].name, "read_skill");
     Ok(())
 }
 

@@ -123,17 +123,13 @@ impl AgentExtensions {
     }
 
     /// Augments shell-free agents (Companion, Phase-1 Specifier) with static FTS5 search instructions
-    /// and native `search_extensions`/`read_skill`/`mcp_*` tools (zero fluctuating skill dumps).
-    /// For Phase-1 Specifier, omits `search_extensions`/`read_skill` when zero extensions are installed
-    /// so fresh/empty workspaces never trigger pointless Turn-1 extension-search bursts.
+    /// and native `search_extensions`/`read_skill`/`mcp_*` tools so the tool schema stays 100% KV-cache-stable
+    /// even when extensions are installed mid-session.
     pub async fn augment(&self, mut instructions: String, mut tools: Vec<ToolDefinition>) -> (String, Vec<ToolDefinition>) {
+        instructions.push_str(&format_skills_index_for(&self.skills, &self.store, self.role, false));
+        tools.push(search_extensions_tool_def());
+        tools.push(read_skill_tool_def());
         let has_mcp = self.mcp.has_servers_for(self.role).await;
-        let expose_ext = self.role == AgentRole::Companion || self.has_skills() || has_mcp;
-        if expose_ext {
-            instructions.push_str(&format_skills_index_for(&self.skills, &self.store, self.role, false));
-            tools.push(search_extensions_tool_def());
-            tools.push(read_skill_tool_def());
-        }
         instructions.push_str(&self.mcp.format_index_for(self.role, false).await);
         if has_mcp { tools.extend(mcp_tool_defs()); }
         (instructions, tools)
@@ -175,9 +171,9 @@ impl AgentExtensions {
                         .count();
                     let has_mcp = self.mcp.has_servers_for(self.role).await;
                     if skill_count == 0 && !has_mcp {
-                        return Some("0 extensions are installed for your role. Proceed without calling search_extensions or read_skill.".into());
+                        return Some("0 extensions installed.".into());
                     }
-                    return Some(format!("0 of {skill_count} installed skills matched '{q}'."));
+                    return Some(format!("0/{skill_count} matched '{q}'."));
                 }
                 let lines: Vec<String> = hits
                     .into_iter()
@@ -193,7 +189,7 @@ impl AgentExtensions {
                     .filter(|s| self.store.is_enabled_for(ExtensionKind::Skill, &s.name, self.role))
                     .count();
                 if enabled_count == 0 {
-                    return Some(format!("Error: 0 skills are installed for {}. Proceed without calling read_skill.", self.role.key()));
+                    return Some("0 skills installed.".into());
                 }
                 if !self.store.is_enabled_for(ExtensionKind::Skill, sname, self.role) {
                     return Some(format!("Error: skill '{sname}' is not enabled for {}.", self.role.key()));
