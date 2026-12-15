@@ -46,12 +46,32 @@ impl RagStore {
              CREATE INDEX IF NOT EXISTS idx_clone_examples_indexed ON clone_examples(indexed);
              CREATE INDEX IF NOT EXISTS idx_clone_examples_project ON clone_examples(project);
              CREATE VIRTUAL TABLE IF NOT EXISTS clone_examples_fts USING fts5(
-                 prompt, reasoning, content='clone_examples', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+                 prompt, reasoning, content='clone_examples', content_rowid='id', tokenize='porter unicode61 remove_diacritics 2'
              );
              CREATE TRIGGER IF NOT EXISTS clone_examples_ai AFTER INSERT ON clone_examples BEGIN
                  INSERT INTO clone_examples_fts(rowid, prompt, reasoning) VALUES (new.id, new.prompt, new.reasoning);
              END;",
         )?;
+        let fts_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'clone_examples_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if fts_sql.as_deref().is_some_and(|s| !s.contains("porter")) {
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS clone_examples_ai;
+                 DROP TABLE IF EXISTS clone_examples_fts;
+                 CREATE VIRTUAL TABLE clone_examples_fts USING fts5(
+                     prompt, reasoning, content='clone_examples', content_rowid='id', tokenize='porter unicode61 remove_diacritics 2'
+                 );
+                 CREATE TRIGGER clone_examples_ai AFTER INSERT ON clone_examples BEGIN
+                     INSERT INTO clone_examples_fts(rowid, prompt, reasoning) VALUES (new.id, new.prompt, new.reasoning);
+                 END;
+                 INSERT INTO clone_examples_fts(clone_examples_fts) VALUES('rebuild');",
+            )?;
+        }
         let _ = conn.execute("ALTER TABLE clone_examples ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]'", []);
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM clone_examples", [], |r| r.get(0))?;
         let fts_n: i64 = conn.query_row("SELECT COUNT(*) FROM clone_examples_fts", [], |r| r.get(0)).unwrap_or(0);

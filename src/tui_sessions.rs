@@ -37,13 +37,27 @@ impl SessionsModalState {
     }
 
     pub fn filtered_items(&self) -> Vec<&SessionItem> {
-        let q = self.filter.trim().to_ascii_lowercase();
+        let q = self.filter.trim();
         if q.is_empty() { return self.items.iter().collect(); }
-        self.items.iter().filter(|it| {
-            it.project_name.to_ascii_lowercase().contains(&q)
-                || it.title.to_ascii_lowercase().contains(&q)
-                || it.conv_id.to_ascii_lowercase().contains(&q)
-        }).collect()
+        let mut scored: Vec<(f32, usize, &SessionItem)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, it)| {
+                let score = crate::fuzzy::score_fields_all(
+                    q,
+                    &[
+                        (&it.title, 4.0),
+                        (&it.project_name, 3.0),
+                        (&it.workspace_short, 1.5),
+                        (&it.conv_id, 1.0),
+                    ],
+                )?;
+                Some((score, idx, it))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, it)| it).collect()
     }
 }
 

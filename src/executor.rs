@@ -270,7 +270,7 @@ impl<'a> ExecutorLoop<'a> {
         }
         let instructions = ext.augment_for_bash(transcript.instructions().to_string()).await;
         meter.context_tokens = transcript.estimated_tokens();
-        let pre_exec_cue = "Before building, inspect the workspace and Mochi extensions, calibrate your unaided limits on each sub-problem, and stand on practitioner tools or prior art wherever they beat hand-rolling from scratch.";
+        let pre_exec_cue = "Before building, inspect the workspace and extensions, calibrate unaided limits, and stand on specialist tools. Own the underlying problem—aim far above a passable first draft.";
         let mut kickoff = if initial_prompt.trim().is_empty() {
             format!("Workspace: {}\nImplement deliverable + stdio Adapter(s) to pass all read-only Probes.\n{pre_exec_cue}{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format())
         } else {

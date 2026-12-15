@@ -643,6 +643,7 @@ fn compute_ext_fingerprint(
         roots.push(eph.to_path_buf());
     }
     let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ext_fts_trigram\0");
     hasher.update(workspace.to_string_lossy().as_bytes());
     hasher.update(b"\0");
     if let Some(eph) = conv_ephemeral {
@@ -688,6 +689,10 @@ fn open_ext_index_db(data_dir: &Path) -> Result<Connection> {
          CREATE VIRTUAL TABLE IF NOT EXISTS ext_fts USING fts5(
              kind, name, scope, roles, description, body,
              tokenize='porter unicode61'
+         );
+         CREATE VIRTUAL TABLE IF NOT EXISTS ext_trigram USING fts5(
+             kind, name, scope, roles, description, body,
+             tokenize='trigram'
          );",
     )?;
     Ok(conn)
@@ -757,9 +762,13 @@ pub fn search_extensions_fts_batch(
         let mcp_cfg = load_mcp_file(&extensions_mcp_path(data_dir));
         let tx = conn.unchecked_transaction()?;
         tx.execute("DELETE FROM ext_fts", [])?;
+        tx.execute("DELETE FROM ext_trigram", [])?;
         {
             let mut ins = tx.prepare(
                 "INSERT INTO ext_fts (kind, name, scope, roles, description, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            let mut ins_tri = tx.prepare(
+                "INSERT INTO ext_trigram (kind, name, scope, roles, description, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for sk in &skills {
                 let roles_csv = AgentRole::ALL
@@ -770,6 +779,7 @@ pub fn search_extensions_fts_batch(
                     .join(" ");
                 let body = read_skill_index_body(sk);
                 ins.execute(params!["skill", sk.name, sk.source, roles_csv, sk.description, body])?;
+                ins_tri.execute(params!["skill", sk.name, sk.source, roles_csv, sk.description, body])?;
             }
             for (name, spec) in &mcp_cfg.mcp_servers {
                 let roles_csv = AgentRole::ALL
@@ -784,11 +794,13 @@ pub fn search_extensions_fts_batch(
                     .or_else(|| spec.command.clone())
                     .unwrap_or_else(|| "MCP server".into());
                 ins.execute(params!["mcp", name, "mochi", roles_csv, desc, ""])?;
+                ins_tri.execute(params!["mcp", name, "mochi", roles_csv, desc, ""])?;
             }
             for p in store.plugins.values().filter(|p| p.enabled) {
                 let roles_csv = AgentRole::ALL.iter().map(|r| r.key()).collect::<Vec<_>>().join(" ");
                 let body = format!("skills: {} mcps: {}", p.skills.join(" "), p.mcps.join(" "));
                 ins.execute(params!["plugin", p.name, "plugin", roles_csv, p.description, body])?;
+                ins_tri.execute(params!["plugin", p.name, "plugin", roles_csv, p.description, body])?;
             }
         }
         tx.execute(
@@ -828,12 +840,21 @@ pub fn search_extensions_fts_batch(
          ORDER BY bm25(ext_fts, 1.0, 4.0, 0.5, 0.5, 3.0, 1.0)
          LIMIT ?2",
     )?;
+    let mut trigram_stmt = conn.prepare(
+        "SELECT kind, name, scope, roles, description
+         FROM ext_trigram
+         WHERE ext_trigram MATCH ?1
+         ORDER BY bm25(ext_trigram, 1.0, 4.0, 0.5, 0.5, 3.0, 1.0)
+         LIMIT ?2",
+    )?;
+    let mut cached_all_rows: Option<Vec<ExtSearchHit>> = None;
 
     for raw_q in effective_queries {
         if hits.len() >= limit {
             break;
         }
         let fts_q = build_safe_fts_query(raw_q);
+        // Tier 1: Porter-stemmed FTS5 BM25 across name (4.0), description (3.0), body (1.0), kind, scope.
         let mapped: Vec<(String, String, String, String, String)> = if fts_q.is_empty() {
             list_stmt
                 .query_map(params![lim * 3], |r| {
@@ -857,6 +878,74 @@ pub fn search_extensions_fts_batch(
                 hits.push(ExtSearchHit { kind: row.0, name: row.1, scope: row.2, description: row.4 });
                 if hits.len() >= limit {
                     break;
+                }
+            }
+        }
+
+        // Tier 2 (mid-word substrings, e.g. "graph" -> "flamegraph"): SQLite built-in FTS5 trigram.
+        if !raw_q.trim().is_empty() && hits.len() < limit {
+            let tri_q = build_safe_trigram_query(raw_q);
+            if !tri_q.is_empty() {
+                let tri_rows: Vec<(String, String, String, String, String)> = trigram_stmt
+                    .query_map(params![tri_q, lim * 3], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })?
+                    .flatten()
+                    .collect();
+                for row in tri_rows {
+                    if role_key.is_some_and(|rk| !row.3.split_whitespace().any(|t| t == rk)) {
+                        continue;
+                    }
+                    if seen.insert((row.0.clone(), row.1.clone())) {
+                        hits.push(ExtSearchHit { kind: row.0, name: row.1, scope: row.2, description: row.4 });
+                        if hits.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tier 3 (typo & subsequence tolerance, e.g. "postrgres" -> "postgresql"): strsim fuzzy scoring.
+        if !raw_q.trim().is_empty() && hits.len() < limit {
+            let rows = cached_all_rows.get_or_insert_with(|| {
+                let Ok(mut st) = conn.prepare("SELECT kind, name, scope, roles, description FROM ext_fts") else {
+                    return Vec::new();
+                };
+                let Ok(iter) = st.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                }) else {
+                    return Vec::new();
+                };
+                iter.flatten()
+                    .filter(|r| role_key.is_none_or(|rk| r.3.split_whitespace().any(|t| t == rk)))
+                    .map(|r| ExtSearchHit { kind: r.0, name: r.1, scope: r.2, description: r.4 })
+                    .collect()
+            });
+            let mut fuzzy_ranked: Vec<(f32, &ExtSearchHit)> = rows
+                .iter()
+                .filter(|r| !seen.contains(&(r.kind.clone(), r.name.clone())))
+                .filter_map(|r| {
+                    let s = crate::fuzzy::score_fields_any(
+                        raw_q,
+                        &[(&r.name, 4.0), (&r.description, 3.0)],
+                    );
+                    (s >= 1.20).then_some((s, r))
+                })
+                .collect();
+            fuzzy_ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, r) in fuzzy_ranked {
+                if seen.insert((r.kind.clone(), r.name.clone())) {
+                    hits.push(r.clone());
+                    if hits.len() >= limit {
+                        break;
+                    }
                 }
             }
         }
@@ -915,6 +1004,29 @@ fn build_safe_fts_query(raw: &str) -> String {
         if seen.insert(lo.clone()) {
             terms.push(format!("\"{lo}\"*"));
             if terms.len() >= 12 { break; }
+        }
+    }
+    terms.join(" OR ")
+}
+
+fn build_safe_trigram_query(raw: &str) -> String {
+    let stop: [&str; 22] = [
+        "the", "and", "for", "with", "that", "this", "from", "into", "your", "have",
+        "will", "what", "when", "where", "how", "make", "build", "create", "please", "need", "want", "use",
+    ];
+    let mut seen = BTreeSet::new();
+    let mut terms = Vec::new();
+    for tok in raw.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+        let lo = tok.trim_matches(|c| c == '-' || c == '_').to_lowercase();
+        if lo.chars().count() < 3 || stop.contains(&lo.as_str()) {
+            continue;
+        }
+        if seen.insert(lo.clone()) {
+            let escaped = lo.replace('"', "\"\"");
+            terms.push(format!("\"{escaped}\""));
+            if terms.len() >= 10 {
+                break;
+            }
         }
     }
     terms.join(" OR ")

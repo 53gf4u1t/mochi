@@ -163,17 +163,32 @@ impl ModelPickerState {
     }
 
     pub fn filtered_models(&self) -> Vec<&ModelOption> {
-        let q = self.search.trim().to_ascii_lowercase();
+        let q = self.search.trim();
         if q.is_empty() {
             return self.catalog.iter().collect();
         }
-        let tokens: Vec<&str> = q.split_whitespace().collect();
-        self.catalog.iter().filter(|m| {
-            let prov_lbl = UserSettings::provider_label_for(&m.provider);
-            let hay = format!("{} {} {} {} {}", m.name, m.id, m.provider, prov_lbl, if m.free { "free" } else { "paid" })
-                .to_ascii_lowercase();
-            tokens.iter().all(|t| hay.contains(t))
-        }).collect()
+        let mut scored: Vec<(f32, usize, &ModelOption)> = self
+            .catalog
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, m)| {
+                let prov_lbl = UserSettings::provider_label_for(&m.provider);
+                let tier = if m.free { "free" } else { "paid" };
+                let score = crate::fuzzy::score_fields_all(
+                    q,
+                    &[
+                        (&m.name, 4.0),
+                        (&m.id, 3.0),
+                        (prov_lbl, 2.0),
+                        (&m.provider, 1.5),
+                        (tier, 1.0),
+                    ],
+                )?;
+                Some((score, idx, m))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, m)| m).collect()
     }
 
     pub fn decider_row_offset(&self) -> usize {

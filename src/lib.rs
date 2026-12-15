@@ -26,6 +26,7 @@ pub mod ext_store;
 pub mod fast_path;
 pub mod freehand;
 pub mod fs_util;
+pub mod fuzzy;
 pub mod http_retry;
 pub mod ledger;
 pub mod llm;

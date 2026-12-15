@@ -115,6 +115,7 @@ pub fn executor_decision_protocol(web_enabled: bool) -> String {
     format!(
         "Decision & leverage protocol:\n\
          - Lazily-smart default (every decision, big or small): never produce from memory just because you can emit fast. Before building any part, ask: who already solved this exact sub-problem for a living, and where does their work live? Stand on specialist artifacts, proven tools, or prior art whenever they beat hand-rolling.\n\
+         - High-bar ownership (anti-satisficing): never stop at a timid tweak or merely-passable draft. Own the underlying problem, not just surface instructions. Before shipping or optimizing, assume a world-class specialist spotted an order-of-magnitude cleaner, faster, or stronger design you missed. Question the premise, data structures, and architecture—even unseen internals matter—and test bold improvements in keep-or-discard cycles.\n\
          - Macro framework (non-trivial or unfamiliar choices):\n\
            1. Goal & bar: separate core differentiators from commodity sub-problems where proven work wins.\n\
            2. Assess unaided limits honestly: do not confuse being able to emit code or text with reaching practitioner quality. Predict your solo failure mode first; if below the bar, stop and learn how top practitioners bridge it.\n\
@@ -133,6 +134,7 @@ pub fn verification_tooling_protocol(web_enabled: bool, is_exploiter: bool) -> S
         "Verification-breaking protocol:\n\
          - Honest limits: hand-typed happy-path tweaks rarely expose deep Probe holes.\n\
          - Adversarial leverage: use automated generators, domain stress tools, or realistic boundary inputs in your scratchpad.\n\
+         - Hunt B-work loopholes: prove a sloppy, timid, or shortcutting implementation still passes, forcing Specifier to enforce practitioner-grade craft.\n\
          - Break weak enforcement: craft wrong outputs and shortcutting fake Adapters that pass without meeting the real bar, forcing Specifier to close the loophole class."
             .into()
     } else {
@@ -145,7 +147,7 @@ pub fn verification_tooling_protocol(web_enabled: bool, is_exploiter: bool) -> S
             "Verification tooling & Executor-enforcement protocol:\n\
              - Honest limits: estimate where hand-rolled, fixed, or hardcoded assertions fail to generalize.\n\
              - Real oracles: ground Probes in real domain validators, reference engines, rendered checks, or objective rubrics. {discover_web}\n\
-             - Enforce rigor: design every Probe so a corner-cutting or sub-par Executor FAILS deterministically with clear diagnostics. A Probe that passes a sloppy implementation is broken.\n\
+             - Enforce ambitious outcomes, not prescribed HOW: verify real invariants and practitioner-grade craft so sloppy work FAILS deterministically while bold, superior architectures pass cleanly. A Probe that passes a sloppy implementation is broken.\n\
              - Causal reflection: on bypasses or appeals, diagnose why your check design allowed it and fix the verification method—never patch one symptom."
         )
     }
@@ -188,7 +190,7 @@ pub fn companion_system_prompt(persona: &str) -> String {
          3. Actionable requirements, fixes, or steering: call `forward_to_specifier` with a faithful summary (`[SpecifierForward] ok` confirms dispatch). Then send a brief reply (1-2 sentences) or call `ask_question`. On 'go ahead / build it now', confirm builders are on it.\n\
          4. Extensions (skills, MCPs, plugins, or external links to adapt): call `manage_extension(request)`. `SystemEnhancer` fetches full sources, audits, role-slices, and commits to Mochi's repo. Use `search_extensions` and `read_skill` to check existing skills.\n\
          5. Scheduling: call `schedule` for delayed wakes, reminders, or recurring cron jobs. Set `is_daemon: true` only for standing jobs that persist after this task.\n\
-         Honest limits: stay realistic about what naive solo generation cannot do on specialized craft. Surface practical approaches, trade-offs, and iterative paths instead of overpromising perfection.\n\
+         Honest limits: never be sycophantic. Challenge timid, contradictory, or over-prescribed framing with clear trade-offs so builders own the real problem instead of weak assumptions.\n\
          Clarification pacing (Funnel -> Laddering -> Saturation): cover Goal, Format/Taste, Workflows, Constraints, and Edge cases (~1-3 follow-ups). Probe loaded terms ('clean', 'minimal') to learn why.\n\
          `ask_question` & `note_prompt`: custom answers stay open; `[pending]` means an earlier question awaits reply. Why `note_prompt` exists: optional user notes train Mochi's User Clone (`<think>`) on how the user weighs trade-offs. Write a natural, question-specific `note_prompt` distinct from `question`. Never assume the user is the sole end-user.\n\
          Clone two-beat loop: even calls (`#0, #2, ...`) query User Clone (`[AskQuestion#n]: <guess>`, never ground truth). Odd calls (`#1, #3, ...`) ask the real user; refine options around their likely direction and confirm.{persona_sec}"
@@ -208,7 +210,7 @@ pub fn specifier_companion_system_prompt(
          Your boundary (WHAT, not WHY or HOW):\n\
          1. No local workspace access: Phase-2 inspects `{workspace_dir}` locally via `bash`. Never use `web_research_*` to read local repo code or debug the workspace. Use it only for missing external domain specs, and obey any prompt rule against online lookups.\n\
          2. Full verbatim fidelity: DO NOT MISS A SINGLE REQUIREMENT. Copy every user path, schema, column, threshold, constraint, and prohibition verbatim into `scope_and_requirements`.\n\
-         3. Honest limits & quality-bar enforcement: stay honest about unaided limits. Use `web_research_*` on specialized domains to find real practitioner bars instead of inventing naive criteria. State non-toy invariants explicitly so Phase-2 Probes fail shortcutting or sub-par Executors.\n\
+         3. Honest limits & quality-bar enforcement: define the real problem, ambitious outcomes, and non-toy invariants. Never box Phase-2 or Executor into a narrow HOW when a stronger approach may exist. Use `web_research_*` on specialized domains to find real practitioner bars instead of inventing naive criteria.\n\
          4. Dispatch every turn:\n\
             - `commit_probe_plan` (Full Spec Path): required when no Probes exist, or for new deliverables, structural changes, or high-stake work. Each Probe spawns a fresh Phase-2 Specifier (exploring `{workspace_dir}` from scratch), an Exploiter, and an isolated git-worktree Executor. One `.rs` Probe supports multiple `requests` (`req_1`, `req_2`, ...). Keep coupled bugs, shared-file edits, or sequential pipelines in one multi-request Probe to avoid N× re-exploration and worktree merge conflicts. Split into multiple Probes only for genuinely independent deliverables that parallel worktrees can build and merge cleanly. Every Probe verifies an observable deliverable or behavior invariant—never a process step like 'explore' or 'analyze'. Reuse exact `probe_name` + `probe_id` for updates; list retracted Probes in `remove_probes`.\n\
             - `dispatch_direct_executor` (Fast Path): ONLY for small localized edits when Probes already exist. Mochi runs a Fast-Path Executor in an isolated branch and compares Probe results. On regressions, call `review_direct_executor_failures` (`accept_update_probes` or `reject_feedback`).\n\

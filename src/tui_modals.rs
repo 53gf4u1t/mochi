@@ -55,9 +55,22 @@ const ALL_PALETTE: &[PaletteEntry] = &[
 ];
 
 pub fn palette_entries(query: &str) -> Vec<PaletteEntry> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = query.trim();
     if q.is_empty() { return ALL_PALETTE.to_vec(); }
-    ALL_PALETTE.iter().copied().filter(|e| e.label.to_ascii_lowercase().contains(&q) || e.badge.to_ascii_lowercase().contains(&q)).collect()
+    let mut scored: Vec<(f32, usize, PaletteEntry)> = ALL_PALETTE
+        .iter()
+        .copied()
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            let score = crate::fuzzy::score_fields_all(
+                q,
+                &[(e.label, 3.0), (e.badge, 2.0), (e.hint, 1.5)],
+            )?;
+            Some((score, idx, e))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, e)| e).collect()
 }
 
 pub fn hydrate_companion_session(

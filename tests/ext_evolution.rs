@@ -710,3 +710,124 @@ fn model_intent_copy_on_edit_and_intentional_deletion_not_resurrected() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<()> {
+    use mochi::model_picker::ModelPickerState;
+    use mochi::models_cache::ModelOption;
+    use mochi::prompts::{
+        companion_system_prompt, executor_system_prompt, exploiter_system_prompt,
+        specifier_companion_system_prompt, specifier_system_prompt,
+    };
+    use mochi::tui_modals::palette_entries;
+    use mochi::tui_sessions::{SessionItem, SessionsModalState};
+
+    // 1. Extensions search: BM25 + mid-word SQLite trigram + strsim typo tolerance + UTF-8 safety + zero gibberish false positives.
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    let data_dir = tmp.path().join("data");
+    let cfg_dir = tmp.path().join("cfg");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&cfg_dir)?;
+    let skills_root = data_dir.join("extensions/skills");
+    write_skill(
+        &skills_root,
+        "rust-profiling",
+        "Cargo flamegraph CPU profiling and café benchmark analysis",
+        "Inspect flamegraph stacks and allocation hotspots.",
+    )?;
+    write_skill(
+        &skills_root,
+        "pg-tuning",
+        "PostgreSQL query planner and index optimization",
+        "Use EXPLAIN ANALYZE and pg_stat_statements.",
+    )?;
+    let store = ExtensionsStore::default();
+
+    // Mid-word substring via SQLite trigram ("graph" inside "flamegraph")
+    let sub_hits = search_extensions_fts(&ws, &data_dir, None, &store, Some(AgentRole::Executor), "graph", 5)?;
+    assert!(
+        sub_hits.iter().any(|h| h.name == "rust-profiling"),
+        "trigram tier must match mid-word substring 'graph' -> 'flamegraph': {sub_hits:?}"
+    );
+    // Typo tolerance via strsim ("postrgres" -> "PostgreSQL", "flamgraph" -> "flamegraph")
+    let typo1 = search_extensions_fts(&ws, &data_dir, None, &store, Some(AgentRole::Executor), "postrgres", 5)?;
+    assert!(
+        typo1.first().is_some_and(|h| h.name == "pg-tuning"),
+        "fuzzy tier must match typo 'postrgres' -> pg-tuning: {typo1:?}"
+    );
+    let typo2 = search_extensions_fts(&ws, &data_dir, None, &store, Some(AgentRole::Executor), "flamgraph", 5)?;
+    assert!(
+        typo2.first().is_some_and(|h| h.name == "rust-profiling"),
+        "fuzzy tier must match typo 'flamgraph' -> rust-profiling: {typo2:?}"
+    );
+    // Multi-byte UTF-8 query safety & zero gibberish false positives
+    let utf8_hits = search_extensions_fts(&ws, &data_dir, None, &store, Some(AgentRole::Executor), "café", 5)?;
+    assert!(utf8_hits.iter().any(|h| h.name == "rust-profiling"));
+    let none_hits = search_extensions_fts(&ws, &data_dir, None, &store, Some(AgentRole::Executor), "zzzzqxj", 5)?;
+    assert!(none_hits.is_empty(), "gibberish must not false-positive: {none_hits:?}");
+
+    // 2. TUI Model Picker: punctuation folding ("gpt4"), subsequence ("clde snt"), and relevance ranking.
+    let mut picker = ModelPickerState::from_settings(&UserSettings::default(), None);
+    picker.catalog = vec![
+        ModelOption { id: "anthropic/claude-sonnet-4".into(), name: "Claude Sonnet 4".into(), provider: "openrouter".into(), free: false, context_label: "200k".into() },
+        ModelOption { id: "openai/gpt-4o".into(), name: "GPT-4o".into(), provider: "openrouter".into(), free: false, context_label: "128k".into() },
+        ModelOption { id: "meta/llama-gpt4-distill".into(), name: "Llama Distill".into(), provider: "openrouter".into(), free: true, context_label: "64k".into() },
+    ];
+    picker.search = "gpt4".into();
+    let m_gpt = picker.filtered_models();
+    assert_eq!(m_gpt.first().map(|m| m.id.as_str()), Some("openai/gpt-4o"), "exact/prefix GPT-4o must outrank buried id substring");
+    picker.search = "clde snt".into();
+    let m_claude = picker.filtered_models();
+    assert_eq!(m_claude.first().map(|m| m.id.as_str()), Some("anthropic/claude-sonnet-4"));
+
+    // 3. Command Palette: multi-token & fuzzy matching ("web exa", "clon")
+    let pal_web = palette_entries("web exa");
+    assert!(pal_web.iter().any(|e| e.id == "web_search"), "multi-token 'web exa' must match web_search: {pal_web:?}");
+    let pal_typo = palette_entries("extnsions");
+    assert!(pal_typo.iter().any(|e| e.id == "extensions"), "typo 'extnsions' must match extensions: {pal_typo:?}");
+
+    // 4. Sessions Modal: multi-token across project + title + workspace path
+    let mut sess = SessionsModalState {
+        items: vec![
+            SessionItem {
+                project_id: "p1".into(),
+                project_name: "mochi".into(),
+                workspace_short: "~/Development/mochi".into(),
+                conv_id: "c1".into(),
+                title: "Benchmark Audit".into(),
+                updated_at_ms: 1,
+                is_active: true,
+            },
+            SessionItem {
+                project_id: "p2".into(),
+                project_name: "ledger".into(),
+                workspace_short: "~/Work/finance".into(),
+                conv_id: "c2".into(),
+                title: "Quarterly Close".into(),
+                updated_at_ms: 2,
+                is_active: false,
+            },
+        ],
+        ..SessionsModalState::default()
+    };
+    sess.filter = "mochi audt".into();
+    let s_hits = sess.filtered_items();
+    assert_eq!(s_hits.len(), 1);
+    assert_eq!(s_hits[0].conv_id, "c1");
+    sess.filter = "finance".into();
+    assert_eq!(sess.filtered_items().first().map(|s| s.conv_id.as_str()), Some("c2"));
+
+    // 5. High-bar ownership & anti-satisficing prompt contracts across roles.
+    let exec_p = executor_system_prompt("", "", "/ps", "/cs", "/ca", "/ad", "/ext", "/eph", true, 5, None);
+    let spec1_p = specifier_companion_system_prompt("", "/ws", "/pr", "/ps", "/cs", "/ca");
+    let spec2_p = specifier_system_prompt("", "/ws", "p", "/pr/p.rs", "/ps", "/cs", "/ca", "/ext", "/eph", true, None);
+    let exp_p = exploiter_system_prompt("/ws", "p", "/pr/p.rs", "/cs", "/ps", "/ext", "/eph", None);
+    let comp_p = companion_system_prompt("");
+    assert!(exec_p.contains("High-bar ownership") && exec_p.contains("keep-or-discard"));
+    assert!(spec1_p.contains("Never box Phase-2 or Executor into a narrow HOW") && spec1_p.contains("worktree merge conflicts"));
+    assert!(spec2_p.contains("Enforce ambitious outcomes, not prescribed HOW") && spec2_p.contains("Local workspace files and execution are ground truth"));
+    assert!(exp_p.contains("Hunt B-work loopholes"));
+    assert!(comp_p.contains("never be sycophantic"));
+    Ok(())
+}
