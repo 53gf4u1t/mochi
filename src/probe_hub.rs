@@ -1,18 +1,21 @@
-use crate::circuit::{Appeal, AppealResolution};
+use crate::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use crate::clone::parse_clone_verdict;
 use crate::config::{DeciderKind, MochiConfig};
+use crate::ledger::LivingLedger;
 use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
 use crate::probe::ProbeSpec;
 use crate::probe_workers::{
     adjudicate_probe_appeal_standalone, run_planned_probe_lifecycle, run_probe_hardening_loop,
 };
+use crate::rust_probe::discover_probes_in_dir;
 use crate::session::sanitize_slug;
 use crate::tools::verdict_decider_tools;
-use anyhow::Result;
+use anyhow::{Context, Result};
+use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,9 +32,22 @@ pub struct ProbePlanItem {
     pub stake: u8,
     pub scope_and_requirements: String,
     /// Verbatim incoming user/task request attached structurally by Mochi's runtime so
-    /// global constraints and prohibitions can never be lost in Phase-1 summarization.
+    /// global constraints and prohibitions can never be lost in summarization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_request: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum PlanEvent {
+    TurnStarted { turn: usize, meter: String },
+    BashExecuted { command: String, exit_code: Option<i32>, timed_out: bool },
+    SelfPruned { turn: usize, before_tokens: usize, after_tokens: usize },
+    Compacted { count: usize },
+    FastPathStarted { summary: String },
+    FastPathReviewing { failing_count: usize },
+    HardeningStarted { probes: Vec<String> },
+    ValidationFailed { errors: Vec<String> },
+    Finished { summary: String, probes_found: usize },
 }
 
 /// Tracks authorized per-Probe Specifier writes so Executor's tamper-detection (`verify_hashes`)
@@ -157,7 +173,7 @@ impl ProbeHub {
         !self.workers.lock().is_empty()
     }
 
-    /// Spawns N parallel per-Probe sub-threads from `SpecifierOrchestrator`'s plan.
+    /// Spawns N parallel per-Probe Specifier-Exploiter loops from Companion's plan.
     pub fn spawn_from_plan(
         config: MochiConfig,
         llm: Arc<dyn LlmClient>,
@@ -169,7 +185,21 @@ impl ProbeHub {
         hub
     }
 
-    /// Applies an incremental or full Phase-1 Probe plan to this persistent `ProbeHub`:
+    /// Creates a `SpecifierAdjudicator` backed by this `ProbeHub` so Executor appeals route
+    /// directly to the owning Probe's Specifier-Exploiter loop (or standalone Specifier).
+    pub fn adjudicator(
+        self: &Arc<Self>,
+        config: MochiConfig,
+        llm: Arc<dyn LlmClient>,
+    ) -> HubAdjudicator {
+        HubAdjudicator {
+            config,
+            llm,
+            hub: Arc::clone(self),
+        }
+    }
+
+    /// Applies an incremental or full Probe plan from Companion to this persistent `ProbeHub`:
     /// - `remove_probes`: aborts running workers, removes channels, and deletes `probes/<slug>.rs`.
     /// - `upsert_probes`:
     ///   - if `probe_name` already has a live worker in this hub, routes the edit directly into its
@@ -453,7 +483,7 @@ impl ProbeHub {
         }
     }
 
-    /// Routes an Executor Appeal directly to the target Probe's Phase-2 Specifier:
+    /// Routes an Executor Appeal directly to the target Probe's Specifier:
     /// - If the Probe's `Specifier <-> Exploiter` worker is still live in this hub, wakes that
     ///   warm Per-Probe Specifier (and if fixed while hardening is ongoing, feeds the new Probe
     ///   revision to the running Exploiter for its remaining turns).
@@ -562,4 +592,111 @@ pub async fn evaluate_finalize_gate(
             .map(|(_, _, a)| *a)
             .unwrap_or(&txt),
     ))
+}
+
+/// Routes Executor Appeals directly to the owning Probe's Specifier-Exploiter loop (or standalone
+/// Specifier if its Exploiter already stopped).
+pub struct HubAdjudicator {
+    config: MochiConfig,
+    llm: Arc<dyn LlmClient>,
+    hub: Arc<ProbeHub>,
+}
+
+#[async_trait]
+impl SpecifierAdjudicator for HubAdjudicator {
+    async fn adjudicate(&self, appeal: &Appeal) -> Result<AppealResolution> {
+        self.hub.adjudicate_appeal(&self.config, &self.llm, appeal).await
+    }
+}
+
+/// Compact per-Probe snapshot keyed by stem for Companion's living-ledger delta sync.
+pub fn snapshot_probes_compact(probes_dir: &Path, ledger_path: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let ledger = LivingLedger::load(ledger_path).unwrap_or_default();
+    let Ok(rd) = std::fs::read_dir(probes_dir) else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let meta = ledger
+            .requirements
+            .iter()
+            .find(|r| r.probe_name.as_deref() == Some(stem))
+            .map(|r| {
+                format!(
+                    "@id={} | stake={} | [{}] {}",
+                    r.id,
+                    r.stake,
+                    r.status.badge(),
+                    r.summary.chars().take(120).collect::<String>()
+                )
+            })
+            .unwrap_or_else(|| "unreconciled".into());
+        out.insert(stem.to_string(), meta);
+    }
+    out
+}
+
+pub type LoadedProbes = Vec<(PathBuf, ProbeSpec)>;
+
+pub async fn validate_probes_dir(
+    config: &MochiConfig,
+    force: bool,
+    on_event: &mut (dyn FnMut(PlanEvent) + Send),
+) -> Result<(String, bool, Option<LoadedProbes>)> {
+    let (_, mut errs) = LivingLedger::reconcile_from_probes_dir(
+        &config.probes_dir(),
+        &LivingLedger::load(config.ledger_path()).unwrap_or_default(),
+    )?;
+    let (pdir, wdir, cdir) = (
+        config.probes_dir(),
+        config.workspace_dir.clone(),
+        config.cache_dir.join("probe_bins"),
+    );
+    let discovered =
+        match tokio::task::spawn_blocking(move || discover_probes_in_dir(&pdir, &wdir, &cdir))
+            .await
+            .context("discover probes panicked")?
+        {
+            Ok(p) => {
+                if p.is_empty() {
+                    errs.push(format!(
+                        "no .rs Probes found in {} — plan non-empty Probes via `commit_probe_plan`",
+                        config.probes_dir().display()
+                    ));
+                }
+                Some(p)
+            }
+            Err(e) => {
+                errs.push(format!("probe compile/describe error: {e:#}"));
+                None
+            }
+        };
+    let save_locked = || {
+        let pd = config.probes_dir();
+        LivingLedger::update_locked(&config.ledger_path(), |prev| {
+            Ok(LivingLedger::reconcile_from_probes_dir(&pd, &prev)?.0)
+        })
+    };
+    if errs.is_empty() {
+        save_locked()?;
+        Ok(("OK: Probes compiled and LivingLedger validated.".into(), true, discovered))
+    } else if force {
+        on_event(PlanEvent::ValidationFailed { errors: errs });
+        save_locked()?;
+        Ok(("Max steps reached.".into(), true, discovered))
+    } else {
+        on_event(PlanEvent::ValidationFailed { errors: errs.clone() });
+        Ok((
+            format!("LEDGER VALIDATION FAILED — fix Probe metadata/build errors:\n- {}", errs.join("\n- ")),
+            false,
+            None,
+        ))
+    }
 }

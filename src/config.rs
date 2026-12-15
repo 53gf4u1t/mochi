@@ -818,10 +818,11 @@ impl MochiConfig {
         let slug = sanitize_slug(thread);
         if self.conversation_id.is_some() { self.conversation_dir.join(format!("subconversations/executors/{slug}.jsonl")) } else { self.state_dir.join(format!("transcript-{slug}.jsonl")) }
     }
-    pub fn specifier_transcript_path(&self) -> PathBuf {
-        if self.conversation_id.is_some() { self.conversation_dir.join("subconversations/specifier.jsonl") } else { self.state_dir.join("specifier_transcript.jsonl") }
-    }
 }
 
+/// Maps a configured turn limit (`0` = unlimited) to a loop bound.
+pub fn effective_step_limit(configured: usize) -> usize {
+    if configured == 0 { usize::MAX } else { configured }
+}
 pub fn load_persona(path: impl AsRef<Path>) -> String { fs::read_to_string(path).unwrap_or_default() }
 pub fn save_persona(path: impl AsRef<Path>, content: &str) -> Result<()> { atomic_write(path, content) }

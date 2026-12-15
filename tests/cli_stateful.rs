@@ -15,35 +15,26 @@ async fn stateful_cli_ask_answer_and_judge_resolve_roundtrip() -> Result<()> {
     let settings = UserSettings { decider_kind: DeciderKind::Llm, ..Default::default() };
 
     let llm = Arc::new(MockLlmClient::new([
-        // 1. stateful_ask -> Companion calls forward_to_specifier, acknowledges briefly, then drafts Q1
-        ResponseItem::function_call("fwd1", "forward_to_specifier", r#"{"requirement":"Build a minimal habit tracker"}"#),
-        ResponseItem::assistant("Got it — sent directly to SpecifierOrchestrator."),
+        // 1. stateful_ask -> Companion asks clarifying Q1 directly (unified Companion, zero forward_to_specifier hop)
         ResponseItem::function_call("q1", "ask_question", r#"{"question":"Which layout feels cleanest?","options":["Single-screen grid","Split dashboard"],"multi_select":false,"note_prompt":"Why does that layout feel right?"}"#),
-        // 2. stateful_answer (Form 1) -> Companion drafts Q2 after packing Q1+A1+<think>
+        // 2. stateful_answer (Form 1) -> Companion ingests Q1+A1+<think> and drafts Q2
         ResponseItem::function_call("q2", "ask_question", r#"{"question":"How should streaks appear?","options":["Inline 7-day dots","Hidden toggle"],"multi_select":false,"note_prompt":"Why?"}"#),
         // 3. stateful_resolve -> LLM decider parses user verdict -> PASS
         ResponseItem::assistant("PASS"),
     ]));
 
-    // Step 1: `mochi ask` (Form 2) acknowledges, forwards raw Turn #0 directly (NOT Q1!), and saves Q1 locally
+    // Step 1: `mochi ask` asks clarifying Q1 and persists pending question locally
     let r1 = stateful_ask(&cfg, &settings, Arc::clone(&llm) as Arc<dyn LlmClient>, None, "Build a minimal habit tracker", false).await?;
-    assert!(r1.acknowledgement.as_deref().unwrap_or("").contains("Got it"));
     assert_eq!(r1.question.as_ref().unwrap().question, "Which layout feels cleanest?");
     let saved1 = PendingCliState::load(&cfg);
     assert_eq!(saved1.pending_question.as_ref().unwrap().options.len(), 2);
-    assert_eq!(saved1.pending_specifier_turns.len(), 1);
-    assert!(saved1.pending_specifier_turns[0].contains("Build a minimal habit tracker"));
-    assert!(!saved1.pending_specifier_turns[0].contains("Which layout feels cleanest?"), "Unanswered Q1 must NOT be sent to SpecifierOrchestrator early");
 
-    // Step 2: `mochi answer "1" --note "..."` (Form 1) packs full Q1+A1+<think> pair for SpecifierOrchestrator and drafts Q2
+    // Step 2: `mochi answer "1" --note "..."` (Form 1) records Q1+A1+<think> to QLoRA dataset & drafts Q2
     let r2 = stateful_answer(
         &cfg, &settings, Arc::clone(&llm) as Arc<dyn LlmClient>, None,
         "1", Some("Zero clutter keeps daily check-ins effortless".into()), false,
     ).await?;
     assert_eq!(r2.question.as_ref().unwrap().question, "How should streaks appear?");
-    let saved2 = PendingCliState::load(&cfg);
-    assert_eq!(saved2.pending_specifier_turns.len(), 2);
-    assert!(saved2.pending_specifier_turns[1].contains("Which layout feels cleanest?") && saved2.pending_specifier_turns[1].contains("Single-screen grid") && saved2.pending_specifier_turns[1].contains("Zero clutter"));
     let bd = dataset_breakdown(&cfg.training_jsonl_path())?;
     assert_eq!(bd.companion_qa, 1);
     assert_eq!(bd.with_causal_think, 1);

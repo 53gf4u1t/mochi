@@ -14,7 +14,6 @@ use crate::{
     rust_probe::load_rust_probe,
     sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover},
     session::SessionStore,
-    specifier::{Specifier, SpecifierSession},
     theme::ThemePalette,
     tui_state::PendingEscalation,
     worktree::{is_git_workspace, run_parallel_worktrees},
@@ -54,8 +53,6 @@ pub struct SavedEscalation {
 pub struct PendingCliState {
     pub pending_question: Option<ClarifyingQuestion>,
     pub pending_escalation: Option<SavedEscalation>,
-    #[serde(default)]
-    pub pending_specifier_turns: Vec<String>,
 }
 
 impl PendingCliState {
@@ -151,14 +148,15 @@ pub async fn stateful_ask_streaming(
     wait: bool,
     on_delta: Option<crate::llm::TextDeltaCallback>,
 ) -> Result<StatefulTurnReport> {
-    let mut orch = Companion::new(cfg.clone(), Arc::clone(&llm), clone);
+    let mut orch = Companion::new(cfg.clone(), Arc::clone(&llm), clone)
+        .with_approver(default_approver(cfg));
     let outcome = orch
         .handle_user_message(message, on_delta, None)
         .await?;
     let mut state = PendingCliState::load(cfg);
     let question = if let Some(q) = outcome.question {
         Some(q)
-    } else if !outcome.forwarded_requirements.is_empty() {
+    } else if outcome.plan_committed.is_some() {
         Some(orch.draft_next_question().await?)
     } else {
         None
@@ -166,15 +164,19 @@ pub async fn stateful_ask_streaming(
     if let Some(q) = &question {
         state.pending_question = Some(q.clone());
     }
-    state
-        .pending_specifier_turns
-        .extend(outcome.forwarded_requirements);
-    let spec_summary = if wait && !state.pending_specifier_turns.is_empty() {
-        let batch = std::mem::take(&mut state.pending_specifier_turns).join("\n\n---\n\n");
-        let (sum, esc) =
-            run_specifier_turn_and_executors(cfg, settings, Arc::clone(&llm), &batch).await?;
-        state.pending_escalation = esc;
-        Some(sum)
+    let spec_summary = if let Some(msg) = outcome.fast_path_summary {
+        Some(msg)
+    } else if wait && let Some(plan) = outcome.plan_committed {
+        if plan.probes.is_empty() {
+            Some(plan.summary)
+        } else {
+            let hub = orch.take_probe_hub();
+            let (sum, esc) =
+                run_loaded_probes(cfg, settings, Arc::clone(&llm), plan.probes, message, hub)
+                    .await?;
+            state.pending_escalation = esc;
+            Some(sum)
+        }
     } else {
         None
     };
@@ -202,7 +204,8 @@ pub async fn stateful_answer(
         .take()
         .context("No pending Companion question. Start with `mochi ask \"...\"`.")?;
     let conv_id = cfg.conversation_id.clone().unwrap_or_else(|| "cli".into());
-    let mut orch = Companion::new(cfg.clone(), Arc::clone(&llm), clone);
+    let mut orch = Companion::new(cfg.clone(), Arc::clone(&llm), clone)
+        .with_approver(default_approver(cfg));
     let ts = orch
         .ingest_user_answer(
             &pending,
@@ -227,11 +230,15 @@ pub async fn stateful_answer(
             media_paths: ts.media_paths.clone(),
         },
     );
-    state.pending_specifier_turns.push(ts.message_for_specifier);
-    let spec_summary = if wait {
-        let batch = std::mem::take(&mut state.pending_specifier_turns).join("\n\n---\n\n");
+    let spec_summary = if wait && orch.has_active_requirement() {
+        let answer_ctx = format!(
+            "User answered \"{}\": {} (note: {}). Update Probes if needed via `commit_probe_plan`.",
+            ts.question,
+            ts.response,
+            ts.note.as_deref().unwrap_or("(none)")
+        );
         let (sum, esc) =
-            run_specifier_turn_and_executors(cfg, settings, Arc::clone(&llm), &batch).await?;
+            run_headless_plan_and_executors(cfg, settings, Arc::clone(&llm), &answer_ctx).await?;
         state.pending_escalation = esc;
         Some(sum)
     } else {
@@ -298,7 +305,7 @@ pub async fn stateful_resolve(
                 ("Probe file not found to resume.".into(), None)
             }
         } else {
-            run_specifier_turn_and_executors(cfg, settings, llm, &format!("Contradiction Resolution ({}/{}):\nQuestion: {}\nResolution: {resolution}\n<think>\n{why}\n</think>", esc.probe_name, esc.request_id, esc.question)).await?
+            run_headless_plan_and_executors(cfg, settings, llm, &format!("Contradiction Resolution ({}/{}):\nQuestion: {}\nResolution: {resolution}\n<think>\n{why}\n</think>", esc.probe_name, esc.request_id, esc.question)).await?
         };
         state.pending_escalation = next_esc;
         out.push_str(&format!("\n{sum}"));
@@ -599,29 +606,22 @@ fn print_question(q: &ClarifyingQuestion) {
     );
 }
 
-async fn run_specifier_turn_and_executors(
+async fn run_headless_plan_and_executors(
     cfg: &MochiConfig,
     settings: &UserSettings,
     llm: Arc<dyn LlmClient>,
     turn_msg: &str,
 ) -> Result<(String, Option<SavedEscalation>)> {
-    let sess = Arc::new(tokio::sync::Mutex::new(
-        SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(default_approver(cfg)),
-    ));
-    let (_, specs) = sess
-        .lock()
-        .await
-        .ingest_companion_turn(turn_msg, &mut |_| {})
-        .await?;
-    if let Some(msg) = sess.lock().await.take_fast_path_summary() {
+    let mut comp = Companion::new(cfg.clone(), Arc::clone(&llm), None)
+        .with_headless(true)
+        .with_approver(default_approver(cfg));
+    let (_, specs) = comp.run_headless_plan(turn_msg, |_| {}).await?;
+    if let Some(msg) = comp.take_fast_path_summary() {
         return Ok((msg, None));
     }
-    let hub = sess.lock().await.take_probe_hub();
+    let hub = comp.take_probe_hub();
     if specs.is_empty() {
-        return Ok((
-            "SpecifierOrchestrator processed turn (no compiled probes yet).".into(),
-            None,
-        ));
+        return Ok(("Companion processed turn (no compiled probes yet).".into(), None));
     }
     run_loaded_probes(cfg, settings, llm, specs, turn_msg, hub).await
 }
@@ -635,10 +635,8 @@ async fn run_loaded_probes(
     active_hub: Option<Arc<ProbeHub>>,
 ) -> Result<(String, Option<SavedEscalation>)> {
     let approver = default_approver(cfg);
-    let sess = Arc::new(tokio::sync::Mutex::new(
-        SpecifierSession::new(cfg.clone(), Arc::clone(&llm))?.with_approver(Arc::clone(&approver)),
-    ));
-    let specifier = Arc::new(Specifier::from_session(sess));
+    let adjudicator_hub = active_hub.clone().unwrap_or_else(ProbeHub::new);
+    let specifier = Arc::new(adjudicator_hub.adjudicator(cfg.clone(), Arc::clone(&llm)));
     let judge = build_subjective_judge(cfg, settings, Arc::clone(&llm));
     if is_git_workspace(&cfg.workspace_dir) && specs.len() > 1 {
         let loaded: Vec<(Option<PathBuf>, ProbeSpec)> =

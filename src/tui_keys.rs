@@ -353,10 +353,6 @@ impl AppState {
                 self.companion_phase = CompanionPhase::DraftingQuestion;
                 Some(UiCommand::AnswerPendingQuestion { question, answer })
             }
-            RetryableAction::SpecifierTurn { turn_summary } => {
-                self.pipeline_phase = PipelinePhase::PlanningProbes;
-                Some(UiCommand::RetrySpecifierTurn { turn_summary })
-            }
         }
     }
 

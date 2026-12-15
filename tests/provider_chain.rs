@@ -271,13 +271,13 @@ fn tui_provider_error_card_surfaces_exact_error_and_switches_profile_or_model_or
         provider: "openrouter".into(),
         model: DEFAULT_EXECUTOR_MODEL.into(),
         error: "OpenRouter HTTP 402: insufficient credits".into(),
-        retry_action: Some(RetryableAction::SpecifierTurn { turn_summary: "retry spec".into() }),
+        retry_action: Some(RetryableAction::SendUserMessage("retry spec".into())),
     }));
     let _ = app.handle_key(KeyCode::Char('m'), Modifiers::NONE);
     assert!(app.quick_picker_open);
     assert_eq!(app.quick_picker.locked_role, Some(ModelRole::Executor));
     let retry_cmd = app.handle_key(KeyCode::Enter, Modifiers::NONE);
-    assert!(matches!(retry_cmd, Some(UiCommand::RetrySpecifierTurn { .. })));
+    assert!(matches!(retry_cmd, Some(UiCommand::SendUserMessage { .. })));
     assert!(!app.quick_picker_open);
 
     // 4) Pressing Esc on a model error stops cleanly without switching

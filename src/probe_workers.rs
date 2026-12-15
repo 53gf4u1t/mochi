@@ -30,9 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
-fn effective_step_limit(configured: usize) -> usize {
-    if configured == 0 { usize::MAX } else { configured }
-}
+use crate::config::effective_step_limit;
 
 enum ExploiterTurnResult {
     Finalized,
@@ -149,9 +147,9 @@ pub fn format_probe_assignment(
         .unwrap_or_default();
     if is_update {
         format!(
-            "[REQUIREMENT UPDATE FROM PHASE 1] Update Probe `{}` at `{}` (keep `@id: {}`, default `@stake: {}`).\n\
+            "[REQUIREMENT UPDATE FROM COMPANION] Update Probe `{}` at `{}` (keep `@id: {}`, default `@stake: {}`).\n\
              Workspace (read-only, cwd): {}{verbatim_req}\nUpdated Scope & Requirements (WHAT changed / is now required):\n{}{existing}\n\
-             Verify the exact root cause empirically by running live workspace code/inputs (never `cat` whole files—use `rg -n` and bounded slices), ground checks in real verification tools so sloppy Executors fail, update `{}`, and call `publish_probe(summary)`.",
+             Verify the exact root cause empirically by running live workspace code/inputs (never `cat` whole files—use `grep -rn`/`rg -n` and bounded slices), ground checks in real verification tools so sloppy Executors fail, update `{}`, and call `publish_probe(summary)`.",
             item.probe_name,
             probe_path.display(),
             item.probe_id,
@@ -164,7 +162,7 @@ pub fn format_probe_assignment(
         format!(
             "Author v1 of Probe `{}` at `{}` (`@id: {}`, default `@stake: {}`).\n\
              Workspace (read-only, cwd): {}{verbatim_req}\nAssigned Scope & Requirements (WHAT is needed / broken):\n{}{existing}\n\
-             Prove the exact root cause empirically by running live workspace code/inputs early (never `cat` whole files—use `rg -n` and bounded slices), ground checks in real verification tools so sloppy Executors fail, write `{}`, and call `publish_probe(summary)`.",
+             Prove the exact root cause empirically by running live workspace code/inputs early (never `cat` whole files—use `grep -rn`/`rg -n` and bounded slices), ground checks in real verification tools so sloppy Executors fail, write `{}`, and call `publish_probe(summary)`.",
             item.probe_name,
             probe_path.display(),
             item.probe_id,
@@ -176,10 +174,10 @@ pub fn format_probe_assignment(
     }
 }
 
-/// Phase-2 per-Probe lifecycle: `Specifier` starts clean, authors & publishes v1, unlocks matching
-/// Executor immediately via `v1_tx`, continues fighting `Exploiter` on the SAME warm Freehand
-/// transcript until finalized, AND stays listening on `update_rx` so Phase-1 edits route straight
-/// into this warm worker (`vN+1`) without re-spawning from scratch.
+/// Per-Probe Specifier-Exploiter lifecycle: `Specifier` starts clean, authors & publishes v1,
+/// unlocks matching Executor immediately via `v1_tx`, continues fighting `Exploiter` on the SAME
+/// warm Freehand transcript until finalized, AND stays listening on `update_rx` so Companion edits
+/// route straight into this warm worker (`vN+1`) without re-spawning from scratch.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_planned_probe_lifecycle(
     config: MochiConfig,
@@ -240,7 +238,7 @@ pub async fn run_planned_probe_lifecycle(
             &mut web,
             &probe_path,
             &v1_prompt,
-            "specifier_orchestrator",
+            "companion",
             crate::llm::now_unix_ms(),
             &mut spec_tx,
             &write_guard,
@@ -344,7 +342,7 @@ pub async fn run_planned_probe_lifecycle(
                 &mut web,
                 &probe_path,
                 &update_prompt,
-                "specifier_orchestrator",
+                "companion",
                 crate::llm::now_unix_ms(),
                 &mut spec_tx,
                 &write_guard,

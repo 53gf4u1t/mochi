@@ -27,7 +27,7 @@ fn cold_conversations_archive_to_tar_zst_and_transparently_unpack_on_demand() ->
 
     // Populate nested transcripts, probes, and ledger in cold conversation (repetitive JSONL compresses strongly).
     let orch_path = store.companion_transcript_path(&proj.id, &cold.id);
-    let spec_path = store.specifier_transcript_path(&proj.id, &cold.id);
+    let spec_path = store.conversation_dir(&proj.id, &cold.id).join("subconversations/specifier_layout.jsonl");
     let probe_path = store.conv_probes_dir(&proj.id, &cold.id).join("layout.rs");
     let big_jsonl = "{\"type\":\"message\",\"role\":\"user\",\"content\":\"Linear minimalist habit tracker with crisp clicks\"}\n".repeat(120);
     fs::write(&orch_path, &big_jsonl)?;

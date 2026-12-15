@@ -146,46 +146,9 @@ pub(crate) fn spawn_ui_command(
             }
             return;
         }
-        if let UiCommand::RetrySpecifierTurn { turn_summary } = cmd {
-            if let Some(btx) = bg_spec_tx {
-                let _ = btx.send(BgMsg::ReloadSettings);
-                let _ = btx.send(BgMsg::SpecifierTurn {
-                    config: config.with_settings(&settings),
-                    turn_summary,
-                    from: "companion".into(),
-                    sent_ms: crate::llm::now_unix_ms(),
-                });
-            }
-            return;
-        }
         if let UiCommand::SendThreadMessage { target, text, sent_ms } = cmd {
             let conv_id_ref = config.conversation_id.clone();
             match &target {
-                ThreadTarget::Specifier => {
-                    if let Some(btx) = bg_spec_tx {
-                        let _ = btx.send(BgMsg::SpecifierTurn {
-                            config: config.with_settings(&settings),
-                            turn_summary: format!("[Direct User Steering]: {text}"),
-                            from: "user".into(),
-                            sent_ms,
-                        });
-                        send_scoped(
-                            &proxy,
-                            conv_id_ref.as_deref(),
-                            UiUpdate::ThreadMessageDone {
-                                target,
-                                reply: "Delivered direct steering note to Specifier.".into(),
-                            },
-                        );
-                    } else {
-                        send_scoped(
-                            &proxy,
-                            conv_id_ref.as_deref(),
-                            UiUpdate::WorkerError("Specifier worker unavailable.".into()),
-                        );
-                    }
-                    return;
-                }
                 ThreadTarget::Executor { slug } => {
                     let slug_s = slug.clone();
                     if let Some(btx) = bg_spec_tx {
@@ -318,25 +281,23 @@ pub(crate) fn spawn_ui_command(
                         UiUpdate::ChatStreamDelta(delta.to_string()),
                     );
                 });
-                let on_forward: Option<Arc<dyn Fn(String) + Send + Sync>> = bg_spec_tx.map(|btx| {
+                let on_plan: Option<crate::companion::PlanDispatchCallback> = bg_spec_tx.map(|btx| {
                     let (fwd_px, fwd_conv, fwd_cfg) =
                         (proxy.clone(), scoped_conv.clone(), config.clone());
-                    Arc::new(move |msg: String| {
+                    Arc::new(move |plan: crate::companion::DispatchedPlan| {
                         send_scoped(
                             &fwd_px,
                             fwd_conv.as_deref(),
-                            UiUpdate::TurnForwarded(msg.clone()),
+                            UiUpdate::TurnForwarded(plan.summary.clone()),
                         );
-                        let _ = btx.send(BgMsg::SpecifierTurn {
+                        let _ = btx.send(BgMsg::ExecutePlan {
                             config: fwd_cfg.clone(),
-                            turn_summary: msg,
-                            from: "companion".into(),
-                            sent_ms: crate::llm::now_unix_ms(),
+                            plan,
                         });
-                    }) as Arc<dyn Fn(String) + Send + Sync>
+                    }) as crate::companion::PlanDispatchCallback
                 });
                 match orch
-                    .handle_user_message_at(&text, sent_ms, Some(on_delta), on_forward)
+                    .handle_user_message_at(&text, sent_ms, Some(on_delta), on_plan)
                     .await
                 {
                     Ok(outcome) => {
@@ -347,9 +308,14 @@ pub(crate) fn spawn_ui_command(
                                 UiUpdate::ChatLine(format!("Companion: {reply}")),
                             );
                         }
+                        if let Some(msg) = outcome.fast_path_summary {
+                            send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::ExecFinished(msg));
+                        }
                         if let Some(q) = outcome.question {
                             send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::QuestionReady(q));
-                        } else if !outcome.forwarded_requirements.is_empty() {
+                        } else if outcome.dispatched_plan_summary.is_some()
+                            || outcome.plan_committed.is_some()
+                        {
                             send_scoped(
                                 &proxy,
                                 scoped_conv.as_deref(),
@@ -435,17 +401,16 @@ pub(crate) fn spawn_ui_command(
                             index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec);
                         });
                         if orch.has_active_requirement() {
-                            send_scoped(
-                                &proxy,
-                                scoped_conv.as_deref(),
-                                UiUpdate::TurnForwarded(ts.message_for_specifier.clone()),
+                            let answer_ctx = format!(
+                                "User answered \"{}\": {} (note: {}). Update Probes via `commit_probe_plan` if this changes requirements.",
+                                ts.question,
+                                ts.response,
+                                ts.note.as_deref().unwrap_or("(none)")
                             );
                             if let Some(btx) = bg_spec_tx {
-                                let _ = btx.send(BgMsg::SpecifierTurn {
+                                let _ = btx.send(BgMsg::ResolveContradiction {
                                     config: config.clone(),
-                                    turn_summary: ts.message_for_specifier,
-                                    from: "companion".into(),
-                                    sent_ms: crate::llm::now_unix_ms(),
+                                    prompt: answer_ctx,
                                 });
                             }
                         }
@@ -520,7 +485,6 @@ pub(crate) fn spawn_ui_command(
             | UiCommand::FetchCatalog(_)
             | UiCommand::ProviderSwitched
             | UiCommand::CancelActiveWork
-            | UiCommand::RetrySpecifierTurn { .. }
             | UiCommand::SendThreadMessage { .. } => {}
         }
     })

@@ -69,8 +69,8 @@ async fn project_conversation_subconversation_hierarchy_and_cascade_delete() -> 
     let q = orch1.handle_user_message("Build my app", None, None).await?.question.expect("question");
     let _ = orch1.ingest_user_answer(&q, &UserAnswer::from_choice("None", Some("Local-first".into())), None, None, &proj_a.name, &c1.id).await?;
 
-    store.register_subconversation(&proj_a.id, &c1.id, "specifier", "specifier", "subconversations/specifier.jsonl")?;
-    fs::write(store.specifier_transcript_path(&proj_a.id, &c1.id), "{\"role\":\"system\",\"content\":\"s\"}\n")?;
+    store.register_subconversation(&proj_a.id, &c1.id, "specifier:p1", "specifier", "subconversations/specifier_p1.jsonl")?;
+    fs::write(store.conversation_dir(&proj_a.id, &c1.id).join("subconversations/specifier_p1.jsonl"), "{\"role\":\"system\",\"content\":\"s\"}\n")?;
     store.register_subconversation(&proj_a.id, &c1.id, "executor:p1", "executor", "subconversations/executors/p1.jsonl")?;
     fs::write(store.executor_transcript_path(&proj_a.id, &c1.id, "p1"), "{\"role\":\"user\",\"content\":\"hi\"}\n")?;
 
@@ -311,7 +311,7 @@ fn uninstall_flags_default_models_data_and_all() -> Result<()> {
 
 #[tokio::test]
 async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_workspace_writes() -> Result<()> {
-    use mochi::prompts::{executor_system_prompt, specifier_companion_system_prompt, specifier_system_prompt};
+    use mochi::prompts::{companion_system_prompt, executor_system_prompt, specifier_system_prompt};
     use mochi::sandbox::{SandboxBackend, SandboxPolicy, detect_sandbox_backend, run_caged_command};
 
     let tmp = tempdir()?;
@@ -326,33 +326,32 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     cfg.state_dir = cfg.conversation_dir.clone();
     fs::create_dir_all(cfg.probes_dir())?;
 
-    let orch_prompt = specifier_companion_system_prompt("concise", &ws.display().to_string());
-    assert!(orch_prompt.contains(&ws.display().to_string()));
-    assert!(orch_prompt.contains("DO NOT MISS A SINGLE REQUIREMENT"));
-    assert!(orch_prompt.contains("NEVER produce deliverables or write `.rs` Probe files yourself"));
-    assert!(orch_prompt.contains("Honest limits & quality-bar enforcement"));
-    assert!(orch_prompt.contains("Partition strictly from the stated requirements"));
-    assert!(!orch_prompt.contains("hidden scratchpads"));
+    let comp_prompt = companion_system_prompt(
+        "concise", &ws.display().to_string(), "/tmp/cs", "/tmp/ps", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, false, Some("/tmp/comp_full.jsonl"),
+    );
+    assert!(comp_prompt.contains(&ws.display().to_string()));
+    assert!(comp_prompt.contains("NEVER implement deliverables or write `.rs` Probes yourself"));
+    assert!(comp_prompt.contains("strictly offline"));
+    assert!(comp_prompt.contains("ALWAYS call `ask_project_fact`"));
+    assert!(comp_prompt.contains("/tmp/comp_full.jsonl"));
 
     let probe_prompt = specifier_system_prompt(
         "concise", &ws.display().to_string(), "orders", &cfg.probes_dir().join("orders.rs").display().to_string(),
         "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, Some("/tmp/spec_orders_full.jsonl"),
     );
-    assert!(probe_prompt.contains("Oracle contract:"));
+    assert!(probe_prompt.contains("Oracle:"));
     assert!(probe_prompt.contains("Data-In -> Raw-Data-Out"));
     assert!(probe_prompt.contains("//! @deps:"));
     assert!(probe_prompt.contains("/tmp/spec_orders_full.jsonl"));
-    assert!(probe_prompt.contains("Verification & thinking protocol"));
+    assert!(probe_prompt.contains("Verification protocol:"));
     assert!(probe_prompt.contains("FAILS deterministically"));
 
     let exec_prompt = executor_system_prompt("concise", "[]", "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ad", "/tmp/ext", "/tmp/eph", true, 3, Some("/tmp/exec_full.jsonl"));
-    assert!(exec_prompt.contains("Conversation scratchpad (`/tmp/cs`)"));
-    assert!(exec_prompt.contains("Project scratchpad (`/tmp/ps`)"));
-    assert!(exec_prompt.contains("invisible to the user unless they ask"));
+    assert!(exec_prompt.contains("/tmp/cs") && exec_prompt.contains("/tmp/ps") && exec_prompt.contains("invisible unless user asks"));
     assert!(exec_prompt.contains("/tmp/exec_full.jsonl"));
-    assert!(exec_prompt.contains("Decision & leverage protocol"));
+    assert!(exec_prompt.contains("Engineering protocol:"));
     assert!(exec_prompt.contains("Assess unaided limits honestly"));
-    assert!(exec_prompt.contains("Causal process reflection"));
+    assert!(exec_prompt.contains("Causal reflection:"));
 
     let policy = SandboxPolicy::from_config(&cfg).with_workspace_readonly(true);
     assert!(policy.workspace_readonly);

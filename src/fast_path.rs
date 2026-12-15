@@ -18,9 +18,9 @@ pub enum FastPathOutcome {
     Regressions { blackbox_report: String, failing_probes: Vec<String> },
 }
 
-/// Isolated git-worktree session for `SpecifierOrchestrator`'s fast path on small/localized changes.
+/// Isolated git-worktree session for Companion's fast path on small/localized changes.
 /// Keeps the Fast-Path Executor KV-cache-warm across review rejections and never exposes its code diff
-/// to `SpecifierOrchestrator` (only black-box BEFORE-vs-AFTER Probe regressions are returned).
+/// to Companion (only black-box BEFORE-vs-AFTER Probe regressions are returned).
 pub struct FastPathSession {
     base_config: MochiConfig,
     llm: Arc<dyn LlmClient>,
@@ -97,8 +97,8 @@ impl FastPathSession {
         Ok((sess, outcome))
     }
 
-    /// Applies `SpecifierOrchestrator`'s black-box review decision (`accept_update_probes` launches
-    /// pure Phase-2 `Specifier`(s); `reject_feedback` prompts the same warm Fast-Path Executor), then
+    /// Applies Companion's black-box review decision (`accept_update_probes` launches
+    /// per-Probe `Specifier`(s); `reject_feedback` prompts the same warm Fast-Path Executor), then
     /// reruns the Probe suite against the Fast-Path worktree until all newly failing tests pass cleanly.
     pub async fn apply_review(&mut self, accept_update_probes: Vec<ProbePlanItem>, reject_feedback: Option<&str>) -> Result<FastPathOutcome> {
         if !accept_update_probes.is_empty() {

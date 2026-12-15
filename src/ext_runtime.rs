@@ -5,13 +5,10 @@ use crate::{
     ext_router::{AgentRole, ExtensionKind, ExtensionsStore},
     ext_store::{format_task_extension_hints, search_extensions_fts_batch},
     mcp_client::McpManager,
-    mcp_config::mcp_tool_defs,
-    openai_types::ToolDefinition,
     sandbox::PermissionApprover,
     session::SessionStore,
     skills::{
-        SkillEntry, discover_skills_in, exec_read_skill_for_role, format_skills_index_for,
-        read_skill_tool_def, search_extensions_tool_def,
+        SkillEntry, discover_skills_in, exec_read_skill_for_role, format_skills_index_cli,
     },
 };
 
@@ -122,27 +119,14 @@ impl AgentExtensions {
         )
     }
 
-    /// Augments shell-free agents (Companion, Phase-1 Specifier) with static FTS5 search instructions
-    /// and native `search_extensions`/`read_skill`/`mcp_*` tools so the tool schema stays 100% KV-cache-stable
-    /// even when extensions are installed mid-session.
-    pub async fn augment(&self, mut instructions: String, mut tools: Vec<ToolDefinition>) -> (String, Vec<ToolDefinition>) {
-        instructions.push_str(&format_skills_index_for(&self.skills, &self.store, self.role, false));
-        tools.push(search_extensions_tool_def());
-        tools.push(read_skill_tool_def());
-        let has_mcp = self.mcp.has_servers_for(self.role).await;
-        instructions.push_str(&self.mcp.format_index_for(self.role, false).await);
-        if has_mcp { tools.extend(mcp_tool_defs()); }
-        (instructions, tools)
-    }
-
     /// Augments `bash`-equipped agents via Mochi CLI (`mochi ext search`, `mochi skill read`, `mochi mcp call/read`),
     /// adding zero extra LLM tool schemas while routing calls through the authenticated session bridge.
     /// Skips the static skills hint when `instructions` already embeds `extensions_workspace_rule`.
     pub async fn augment_for_bash(&self, mut instructions: String) -> String {
         if !instructions.contains("mochi ext search") {
-            instructions.push_str(&format_skills_index_for(&self.skills, &self.store, self.role, true));
+            instructions.push_str(format_skills_index_cli());
         }
-        instructions.push_str(&self.mcp.format_index_for(self.role, true).await);
+        instructions.push_str(&self.mcp.format_index_for(self.role).await);
         instructions
     }
 

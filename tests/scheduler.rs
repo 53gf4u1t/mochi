@@ -5,9 +5,9 @@ use mochi::{
     executor::{ExecutorLoop, ExecutorOutcome},
     llm::{MockLlmClient, ResponseItem},
     probe::ProbeSpec,
+    probe_hub::ProbeHub,
     scheduler::{CronExpr, ScheduleManager, ScheduleStore, ScheduleTrigger},
-    specifier::Specifier,
-    tools::{companion_tools, executor_tools, exploiter_tools, specifier_companion_tools, specifier_tools},
+    tools::{companion_tools, executor_tools, exploiter_tools, specifier_tools},
 };
 use serde_json::json;
 use std::str::FromStr;
@@ -43,12 +43,11 @@ fn cron_parser_handles_standard_expressions_leap_years_and_rejects_invalid() -> 
 
 #[test]
 fn schedule_tool_capability_boundaries_are_strict() {
-    assert!(companion_tools().iter().any(|t| t.name == "schedule"));
+    assert!(companion_tools(false, true).iter().any(|t| t.name == "schedule"));
     assert!(executor_tools().iter().any(|t| t.name == "schedule"));
     assert!(mochi::research::research_tools().iter().any(|t| t.name == "schedule"));
 
-    // Phase-1, Phase-2, Exploiter, WebResearch, SystemEnhancer MUST NOT get schedule
-    assert!(!specifier_companion_tools().iter().any(|t| t.name == "schedule"));
+    // Specifier, Exploiter, WebResearch, SystemEnhancer MUST NOT get schedule
     assert!(!specifier_tools().iter().any(|t| t.name == "schedule"));
     assert!(!exploiter_tools().iter().any(|t| t.name == "schedule"));
     assert!(!mochi::web_research::worker_web_tools().iter().any(|t| t.name == "schedule"));
@@ -162,7 +161,8 @@ async fn executor_sleeps_on_schedule_and_wakes_with_notification() -> Result<()>
             arguments: json!({"summary": "Woke from schedule and finished cleanly."}).to_string(),
         }],
     ]));
-    let spec = Specifier::new(cfg.clone(), std::sync::Arc::clone(&llm) as std::sync::Arc<dyn mochi::llm::LlmClient>)?;
+    let hub = ProbeHub::new();
+    let spec = hub.adjudicator(cfg.clone(), std::sync::Arc::clone(&llm) as std::sync::Arc<dyn mochi::llm::LlmClient>);
     let probes: Vec<ProbeSpec> = Vec::new();
     let mut exec = ExecutorLoop::new(&cfg, llm.as_ref(), probes, None, &spec);
     let mut events = Vec::new();

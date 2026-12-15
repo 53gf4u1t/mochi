@@ -262,11 +262,7 @@ impl McpManager {
         self.servers.values().any(|s| s.trusted && self.store.is_enabled_for(ExtensionKind::Mcp, &s.name, role))
     }
 
-    pub async fn format_index(&self, role: AgentRole) -> String {
-        self.format_index_for(role, false).await
-    }
-
-    pub async fn format_index_for(&self, role: AgentRole, via_cli: bool) -> String {
+    pub async fn format_index_for(&self, role: AgentRole) -> String {
         let cache = self.cache.lock().await;
         let mut lines = Vec::new();
         for s in self.servers.values().filter(|s| s.trusted && self.store.is_enabled_for(ExtensionKind::Mcp, &s.name, role)) {
@@ -278,14 +274,13 @@ impl McpManager {
                 };
                 if !tools.is_empty() || !res.is_empty() { lines.push(format!("- `{}`: tools [{}]{res}", s.name, tools.join(", "))); }
             } else {
-                let hint = if via_cli { "run `mochi mcp call`" } else { "call `mcp_call`" };
-                lines.push(format!("- `{}`: (schema uncached; {hint} directly)", s.name));
+                lines.push(format!("- `{}`: (schema uncached; run `mochi mcp call` directly)", s.name));
             }
         }
-        if lines.is_empty() { String::new() } else if via_cli {
-            format!("\n\nAvailable MCP Servers (run `mochi mcp call <server> <tool> '<json>'` / `mochi mcp read <server> <uri>` in `bash`):\n{}\n", lines.join("\n"))
+        if lines.is_empty() {
+            String::new()
         } else {
-            format!("\n\nAvailable MCP Servers (use `mcp_call` / `mcp_read_resource`):\n{}\n", lines.join("\n"))
+            format!("\n\nAvailable MCP Servers (run `mochi mcp call <server> <tool> '<json>'` / `mochi mcp read <server> <uri>` in `bash`):\n{}\n", lines.join("\n"))
         }
     }
 }

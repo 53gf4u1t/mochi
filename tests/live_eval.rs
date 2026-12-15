@@ -7,9 +7,9 @@ use mochi::embedder_policy::open_configured_embedder;
 use mochi::executor::{ExecutorEvent, ExecutorLoop};
 use mochi::llm::{LlmClient, ProviderClient};
 use mochi::companion::{Companion, UserAnswer};
+use mochi::probe_hub::ProbeHub;
 use mochi::rag::RagStore;
 use mochi::rust_probe::load_rust_probe;
-use mochi::specifier::Specifier;
 use std::fs;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -31,16 +31,16 @@ async fn live_full_system_eval() -> Result<()> {
     let ans = UserAnswer::from_choice("CLI with SQLite persistence, zero login", Some("Fast and minimal".into()));
     let turn = orch.ingest_user_answer(&q, &ans, None, None, "habit-tracker", "live").await?;
 
-    let mut spec_sess = mochi::specifier::SpecifierSession::new(cfg_a.clone(), Arc::clone(&llm))?;
-    let (_, probes) = spec_sess.ingest_companion_turn(&turn.message_for_specifier, &mut |_| {}).await?;
-    println!("Specifier created {} probes (default orch={DEFAULT_COMPANION_MODEL})", probes.len());
+    let mut planner = Companion::new(cfg_a.clone(), Arc::clone(&llm), None).with_headless(true);
+    let (_, probes) = planner.run_headless_plan(&format!("Build habit tracker: {}", turn.response), |_| {}).await?;
+    println!("Companion+Specifiers created {} probes (default comp={DEFAULT_COMPANION_MODEL})", probes.len());
     assert!(!probes.is_empty());
 
     let dir_b = tempdir()?;
     let mut cfg_b = MochiConfig::for_workspace(dir_b.path());
     cfg_b.persona_path = cfg_a.persona_path.clone();
     cfg_b.max_executor_turns = 8;
-    let specifier = Specifier::new(cfg_b.clone(), Arc::clone(&llm))?;
+    let specifier = ProbeHub::new().adjudicator(cfg_b.clone(), Arc::clone(&llm));
     let pf = cfg_b.probes_dir().join("habit_sqlite_probe.rs");
     fs::create_dir_all(cfg_b.probes_dir())?;
     fs::write(&pf, r####"//! @id: habit-sqlite

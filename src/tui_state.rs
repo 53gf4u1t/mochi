@@ -302,9 +302,6 @@ pub enum RetryableAction {
         question: ClarifyingQuestion,
         answer: UserAnswer,
     },
-    SpecifierTurn {
-        turn_summary: String,
-    },
 }
 
 #[derive(Debug, Clone)]
@@ -380,9 +377,6 @@ pub enum UiCommand {
         escalation: PendingEscalation,
         resolution: String,
         reasoning: String,
-    },
-    RetrySpecifierTurn {
-        turn_summary: String,
     },
     CancelActiveWork,
     ProviderSwitched,

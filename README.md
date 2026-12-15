@@ -68,31 +68,24 @@ mochi --new
 ```text
                     ┌──────────────────────────────────────────┐
                     │  You  <──>  Companion  <──>  User Clone  │
-                    │               │  (plain language)  ▲     │
-                    └───────────────┼────────────────────┼─────┘
-                                    │                    │ Q&A + Verdicts
-                    ┌───────────────┴──────────────┐     │ (QLoRA + Hybrid RAG)
-                    ▼                              ▼     │
-        ProjectFactAgent                  SpecifierOrchestrator
-        (persistent read-only               (Phase 1: WHAT &
-         workspace + web analyst)            Probe partitioning)
-                                                   │
-                              ┌────────────────────┴────────────────────┐
-                              ▼ (N parallel threads)                    ▼ (small localized edits)
-                   Per-Probe Specifier  <──>  Exploiter           Fast-Path Executor
-                   (Phase 2: WHY & .rs        (adversarial        (isolated git branch +
-                    Probe oracle)              hardening)          black-box regression check)
-                              │
-                              ▼ (read-only compiled Probes)
-                   Parallel git worktree Executors  ──>  Auto-Merge / Merger Executor
-                   (Phase 3: HOW + stdio Adapters)        (100% Probes verified together)
+                    │    (align + WHAT & Probe partitioning) ▲ │
+                    └───────────────┬────────────────────────┼─┘
+                                    │                        │ Q&A + Verdicts
+          ┌─────────────────────────┼────────────────────────┤ (QLoRA + Hybrid RAG)
+          ▼                         ▼ (N parallel loops)     ▼ (small localized edits)
+  ProjectFactAgent      Specifier  <──>  Exploiter      Fast-Path Executor
+  (persistent RO         (WHY & .rs       (adversarial   (isolated git branch +
+   workspace + web)       Probe oracle)    hardening)     black-box regression check)
+                                │
+                                ▼ (read-only compiled Probes)
+                  Parallel git worktree Executors  ──>  Auto-Merge / Merger Executor
+                  (HOW + stdio Adapters)                (100% Probes verified together)
 ```
 
 | Stage | Component | Responsibility |
 |---|---|---|
-| **Align** | **Companion** + **ProjectFactAgent** | Keeps dialogue jargon-free. Simple chat replies directly; factual questions route to a persistent read-only `ProjectFactAgent`; concrete requirements stream to `SpecifierOrchestrator`. |
-| **Specify** | **SpecifierOrchestrator** → **Per-Probe Specifiers** | Phase 1 partitions requirements cleanly without touching local files. Phase 2 investigates root causes in parallel, authors single-file Rust 2024 Probes (supporting crates.io via `//! @deps:`), and verifies them via `mochi probe check`. |
-| **Harden** | **Exploiter** + **Decision Gate** | Attacks each published Probe concurrently with intentionally wrong outputs and fake Adapters in throwaway workspaces while the warm Specifier patches loophole classes and pushes live Probe upgrades. |
+| **Align & Partition** | **Companion** + **ProjectFactAgent** | Keeps dialogue jargon-free, sees user images/inputs directly (strictly offline read-only `bash` for mandatory inputs & full transcript), routes codebase/implementation questions to persistent `ProjectFactAgent`, owns the living Probe plan, and dispatches either parallel `Specifier-Exploiter` loops (`commit_probe_plan`) or the git-isolated Fast Path (`dispatch_direct_executor`). |
+| **Specify & Harden** | **Specifier-Exploiter Loop** + **Decision Gate** | Per-Probe `Specifier` investigates root causes empirically via live execution, authors single-file Rust 2024 Probes (`//! @deps:`), and verifies via `mochi probe check` while `Exploiter` concurrently attacks published Probes with wrong outputs and fake Adapters in throwaway workspaces. |
 | **Build** | **Worktree Executors** + **Adapters** | Follow a first-principles leverage & **Build-vs-Reuse** protocol across code and non-code domains, implement deliverables inside isolated `git worktree`s alongside 1-to-1 OS-native executable/`#!` `stdio` NDJSON Adapters (including fast single-file Rust builds via `mochi rust build`), and verify via `mochi probe run`. Repeated failures trip the Circuit Breaker and route structured **Appeals** directly to the owning Probe's Specifier. |
 | **Evolve** | **SystemEnhancer** | Dedicated text-only agent owning Mochi's git-versioned extensions repo (`skills/`, `mcp.json`, `plugins/`). Clones and adapts external links into Mochi multi-agent role slices on request, promotes verified post-task workflows, and runs `git revert` if Probe telemetry detects a regression. |
 | **Judge** | **User Clone** + **Hybrid RAG** | Evaluates subjective checks using your `PERSONA.md`, multimodal `USearch` + SQLite `FTS5` RAG precedents (shared `ragd` daemon), and continuous background QLoRA fine-tuning (`Qwen3.5-2B`). High-stake uncertain checks escalate to you once and cache via `blake3`. |

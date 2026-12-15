@@ -25,7 +25,6 @@ pub enum ThreadTarget {
     #[default]
     Companion,
     ProjectFact,
-    Specifier,
     Executor {
         slug: String,
     },
@@ -40,7 +39,6 @@ impl ThreadTarget {
         match self {
             Self::Companion => "Companion".into(),
             Self::ProjectFact => "Fact Agent".into(),
-            Self::Specifier => "Specifier".into(),
             Self::Executor { slug } => {
                 if slug == "default" {
                     "Executor".into()
@@ -58,7 +56,7 @@ impl ThreadTarget {
     pub fn is_direct_steerable(&self) -> bool {
         matches!(
             self,
-            Self::Companion | Self::ProjectFact | Self::Specifier | Self::Executor { .. }
+            Self::Companion | Self::ProjectFact | Self::Executor { .. }
         )
     }
 
@@ -66,7 +64,6 @@ impl ThreadTarget {
         match self {
             Self::Companion => t.accent,
             Self::ProjectFact => t.blue,
-            Self::Specifier => t.lavender,
             Self::Executor { .. } => t.teal,
             Self::ProbeWorker {
                 role: WorkerRole::Specifier,
@@ -83,7 +80,6 @@ impl ThreadTarget {
         match self {
             Self::Companion => store.companion_transcript_path(pid, cid),
             Self::ProjectFact => store.project_dir(pid).join("project_fact.jsonl"),
-            Self::Specifier => store.specifier_transcript_path(pid, cid),
             Self::Executor { slug } => store.executor_transcript_path(pid, cid, slug),
             Self::ProbeWorker { role, probe_name } => {
                 let prefix = match role {
@@ -451,9 +447,6 @@ fn discover_conv_threads(
         core.push(ThreadTarget::ProjectFact);
     }
     let sub_dir = store.conversation_dir(pid, cid).join("subconversations");
-    if sub_dir.join("specifier.jsonl").exists() {
-        core.push(ThreadTarget::Specifier);
-    }
     let exec_dir = sub_dir.join("executors");
     if let Ok(rd) = fs::read_dir(&exec_dir) {
         let mut slugs: Vec<String> = rd
@@ -837,7 +830,7 @@ impl WorkspaceTreeRail {
                     } else {
                         match target {
                             ThreadTarget::Companion if comp_active => ThreadActivity::Live,
-                            ThreadTarget::Specifier if spec_active => ThreadActivity::Live,
+                            ThreadTarget::ProbeWorker { .. } if spec_active => ThreadActivity::Live,
                             ThreadTarget::Executor { .. } if exec_active => ThreadActivity::Live,
                             _ => ThreadActivity::Idle,
                         }

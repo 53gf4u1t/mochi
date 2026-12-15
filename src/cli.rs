@@ -6,6 +6,7 @@ use crate::{
     cli_stateful::{PendingCliState, SavedEscalation},
     clone::{CloneJudge, OptiqCloneClient},
     clone_data::{dataset_breakdown, record_contradiction_resolution},
+    companion::Companion,
     config::{
         DeciderKind, MochiConfig, ModelRole, PERSONA_WRITING_GUIDE, UserSettings, format_model_ref,
         load_persona, mask_api_key, parse_model_ref, save_persona,
@@ -15,7 +16,7 @@ use crate::{
     llm::{LlmClient, ResponseItem, ResponseRequest},
     model_picker::format_role_model_badge,
     probe::{CheckKind, SubjectiveEvaluator},
-    probe_hub::ProbeHub,
+    probe_hub::{PlanEvent, ProbeHub},
     probe_runner::ProbeRunner,
     provider_chain::{ProviderChainClient, format_provider_chain},
     rag::RagStore,
@@ -24,7 +25,6 @@ use crate::{
     sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover},
     session::SessionStore,
     setup::{check_readiness, ensure_clone_runtime_dir},
-    specifier::{Specifier, SpecifierEvent, SpecifierSession},
     worktree::{is_git_workspace, run_parallel_worktrees},
 };
 use anyhow::{Context, Result};
@@ -1258,39 +1258,35 @@ pub async fn run_headless_cmd(
         } else {
             Arc::new(DenyAllApprover)
         };
-        let spec_sess = Arc::new(tokio::sync::Mutex::new(
-            SpecifierSession::new(cur_cfg.clone(), Arc::clone(&llm))?
-                .with_approver(Arc::clone(&approver)),
-        ));
-        let specifier = Arc::new(Specifier::from_session(Arc::clone(&spec_sess)));
+        let mut companion = Companion::new(cur_cfg.clone(), Arc::clone(&llm), None)
+            .with_headless(true)
+            .with_approver(Arc::clone(&approver));
         let spec_t0 = std::time::Instant::now();
         let loaded_res: Result<Vec<(Option<PathBuf>, _)>> = if specs_in.is_empty() {
-            spec_sess
-                .lock()
-                .await
-                .ingest_companion_turn(task, &mut |ev| {
+            companion
+                .run_headless_plan(task, |ev| {
                     match ev {
-                        SpecifierEvent::TurnStarted { turn, meter } => {
-                            println!("[spec] Turn {turn}: {meter}")
+                        PlanEvent::TurnStarted { turn, meter } => {
+                            println!("[plan] Turn {turn}: {meter}")
                         }
-                        SpecifierEvent::HardeningStarted { probes } => println!(
-                            "[spec] Authoring {} probe(s): {}",
+                        PlanEvent::HardeningStarted { probes } => println!(
+                            "[plan] Authoring {} probe(s): {}",
                             probes.len(),
                             probes.join(", ")
                         ),
-                        SpecifierEvent::FastPathStarted { summary } => {
-                            println!("[spec] Fast path: {summary}")
+                        PlanEvent::FastPathStarted { summary } => {
+                            println!("[plan] Fast path: {summary}")
                         }
-                        SpecifierEvent::FastPathReviewing { failing_count } => {
-                            println!("[spec] Fast path reviewing {failing_count} regression(s)")
+                        PlanEvent::FastPathReviewing { failing_count } => {
+                            println!("[plan] Fast path reviewing {failing_count} regression(s)")
                         }
-                        SpecifierEvent::ValidationFailed { errors } => {
-                            println!("[spec] Validation failed: {}", errors.join(" | "))
+                        PlanEvent::ValidationFailed { errors } => {
+                            println!("[plan] Validation failed: {}", errors.join(" | "))
                         }
-                        SpecifierEvent::Finished {
+                        PlanEvent::Finished {
                             summary,
                             probes_found,
-                        } => println!("[spec] Done ({probes_found} probe(s)): {summary}"),
+                        } => println!("[plan] Done ({probes_found} probe(s)): {summary}"),
                         _ => {}
                     }
                     let _ = io::stdout().flush();
@@ -1342,14 +1338,11 @@ pub async fn run_headless_cmd(
                 return Err(e);
             }
         };
-        let (active_hub, fast_done, probes_only): (Option<Arc<ProbeHub>>, Option<String>, Vec<_>) = {
-            let mut g = spec_sess.lock().await;
-            (
-                g.take_probe_hub(),
-                g.take_fast_path_summary(),
-                loaded.iter().map(|(_, s)| s.clone()).collect(),
-            )
-        };
+        let active_hub = companion.take_probe_hub();
+        let fast_done = companion.take_fast_path_summary();
+        let probes_only: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
+        let adjudicator_hub = active_hub.clone().unwrap_or_else(ProbeHub::new);
+        let specifier = Arc::new(adjudicator_hub.adjudicator(cur_cfg.clone(), Arc::clone(&llm)));
         let (probes_total, judge, exec_t0) = (
             probes_only.len(),
             build_subjective_judge(&cur_cfg, &cur_settings, Arc::clone(&llm)),

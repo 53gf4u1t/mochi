@@ -1,5 +1,5 @@
 use crate::companion::{
-    CLONE_TOOL_PREFIX, ClarifyingQuestion, FORWARD_TOOL_PREFIX, PENDING_WIRE_NOTE,
+    CLONE_TOOL_PREFIX, ClarifyingQuestion, PENDING_WIRE_NOTE, PLAN_TOOL_PREFIX,
     SKIPPED_QUESTION_PREFIX, USER_ANSWER_PREFIX, find_pending_ask_call_id, load_history_records,
     parse_clarifying_question,
 };
@@ -112,11 +112,18 @@ pub fn hydrate_companion_session_with_meta(
                 }
                 continue;
             }
+            ResponseItem::Message {
+                role: crate::llm::MessageRole::Developer,
+                ..
+            } => continue,
             ResponseItem::FunctionCallOutput { output, .. }
                 if output.starts_with(FACT_TOOL_PREFIX)
-                    || output.starts_with(FORWARD_TOOL_PREFIX)
+                    || output.starts_with(PLAN_TOOL_PREFIX)
                     || output.starts_with(crate::ext_maintainer::EXT_TOOL_PREFIX)
                     || output.starts_with(SKIPPED_QUESTION_PREFIX)
+                    || output.starts_with("[c")
+                    || output.starts_with("ok (")
+                    || output.starts_with("rejected:")
                     || output == PENDING_WIRE_NOTE =>
             {
                 continue;
@@ -125,7 +132,15 @@ pub fn hydrate_companion_session_with_meta(
                 if matches!(
                     name.as_str(),
                     "ask_project_fact"
-                        | "forward_to_specifier"
+                        | "commit_probe_plan"
+                        | "dispatch_direct_executor"
+                        | "review_direct_executor_failures"
+                        | "bash"
+                        | "mark_prunable"
+                        | "schedule"
+                        | "web_research_spawn"
+                        | "web_research_send"
+                        | "web_research_kill"
                         | "manage_extension"
                         | "search_extensions"
                         | "read_skill"
@@ -165,13 +180,6 @@ pub fn hydrate_companion_session_with_meta(
             } => {
                 lines.push(format!("Comp: {content}"));
                 timestamps.push(crate::llm::format_bubble_timestamp(rec.meta.as_ref(), None));
-            }
-            ResponseItem::Message {
-                role: MessageRole::Developer,
-                content,
-            } => {
-                lines.push(format!("Sys: {content}"));
-                timestamps.push(None);
             }
             ResponseItem::FunctionCallOutput { output, .. } => {
                 last_clone_pred = None;

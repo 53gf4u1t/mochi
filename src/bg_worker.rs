@@ -2,6 +2,7 @@ use crate::bench_metrics::{CountingLlmClient, TokenUsageTotals};
 use crate::cache::{CacheEntry, SpecCache, now_unix_secs};
 use crate::clone::{CloneJudge, OptiqCloneClient, decide_verdict, parse_clone_verdict};
 use crate::clone_data::{record_contradiction_resolution, record_escalation_verdict_with_media};
+use crate::companion::{Companion, DispatchedPlan};
 use crate::config::{MochiConfig, ModelRole, UserSettings, load_persona, parse_model_ref};
 use crate::embedder::{DEFAULT_EMBED_DIM, Embedder};
 use crate::executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome};
@@ -9,29 +10,30 @@ use crate::ledger::{LivingLedger, RequirementStatus};
 use crate::llm::LlmClient;
 use crate::media::resolve_media_to_base64;
 use crate::probe::SubjectiveEvaluator;
-use crate::probe_hub::ProbeHub;
+use crate::probe_hub::{PlanEvent, ProbeHub};
 use crate::provider_chain::ProviderChainClient;
 use crate::rag::RagStore;
 use crate::ragd::SharedEmbedder;
 use crate::rust_probe::discover_probes_in_dir;
 use crate::sandbox::PermissionApprover;
-use crate::specifier::{Specifier, SpecifierEvent, SpecifierSession};
 use crate::tui_state::{
     PendingEscalation, PendingProviderError, PipelinePhase, RetryableAction, UiUpdate,
 };
 use crate::worktree::{is_git_workspace, run_parallel_worktrees};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::mpsc;
 
 pub type SharedRag = Arc<Mutex<Option<(RagStore, SharedEmbedder)>>>;
 
 pub enum BgMsg {
-    SpecifierTurn {
+    ExecutePlan {
         config: MochiConfig,
-        turn_summary: String,
-        from: String,
-        sent_ms: u64,
+        plan: DispatchedPlan,
+    },
+    ResolveContradiction {
+        config: MochiConfig,
+        prompt: String,
     },
     ResumeExecutor {
         config: MochiConfig,
@@ -205,18 +207,16 @@ pub async fn resolve_user_escalation(
         })
         .await;
         if let Some(btx) = bg_tx {
-            let turn_summary = format!(
+            let prompt = format!(
                 "User Escalation Resolution for Probe '{}/{}':\nQuestion: {}\nContradiction: {}\nResolution: {resolution}\n<think>\n{reasoning}\n</think>",
                 esc.probe_name, esc.request_id, esc.question, esc.contradiction
             );
-            let _ = btx.send(BgMsg::SpecifierTurn {
+            let _ = btx.send(BgMsg::ResolveContradiction {
                 config: config.clone(),
-                turn_summary,
-                from: "user".into(),
-                sent_ms: crate::llm::now_unix_ms(),
+                prompt,
             });
         }
-        "Recorded contradiction resolution, indexed into RAG, and forwarded to Specifier.".into()
+        "Recorded contradiction resolution, indexed into RAG, and queued Probe update.".into()
     }
 }
 
@@ -324,10 +324,10 @@ fn role_error(
     }
 }
 
-/// Persistent continuous background System->Specifier->Executor worker for TUI.
-/// Handles both Specifier turns and direct Executor resumes after User Judge verdicts.
+/// Persistent background pipeline worker for TUI: awaits Probe compilation from Companion's
+/// `commit_probe_plan`, handles contradiction resolutions, and executes parallel worktree waves.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_continuous_specifier_worker(
+pub fn spawn_background_pipeline_worker(
     mut rx: mpsc::UnboundedReceiver<BgMsg>,
     mut llm: Arc<dyn LlmClient>,
     mut settings: UserSettings,
@@ -370,8 +370,6 @@ pub fn spawn_continuous_specifier_worker(
         }
     });
     tokio::spawn(async move {
-        let mut active_conv: Option<String> = None;
-        let mut session: Option<Arc<AsyncMutex<SpecifierSession>>> = None;
         while let Some(msg) = rx.recv().await {
             if matches!(msg, BgMsg::ReloadSettings) {
                 if let Ok(fresh) = UserSettings::load_from(&config_path)
@@ -382,224 +380,227 @@ pub fn spawn_continuous_specifier_worker(
                         Arc::clone(&session_usage),
                     ));
                     settings = fresh;
-                    session = None;
                 }
                 continue;
             }
-            let (mut config, maybe_turn, resume_probe, kickoff_note) = match msg {
-                BgMsg::SpecifierTurn {
-                    config,
-                    turn_summary,
-                    from,
-                    sent_ms,
-                } => (config, Some((turn_summary, from, sent_ms)), None, String::new()),
+            let (mut config, maybe_plan, maybe_contra, resume_probe, kickoff_note) = match msg {
+                BgMsg::ExecutePlan { config, plan } => {
+                    (config, Some(plan), None, None, String::new())
+                }
+                BgMsg::ResolveContradiction { config, prompt } => {
+                    (config, None, Some(prompt), None, String::new())
+                }
                 BgMsg::ResumeExecutor {
                     config,
                     probe_name,
                     note,
-                } => (config, None, Some(probe_name), note),
+                } => (config, None, None, Some(probe_name), note),
                 BgMsg::ReloadSettings => unreachable!(),
             };
             config = config.with_settings(&settings);
             let scoped_conv = config.conversation_id.clone();
-            let conv_key = scoped_conv
-                .clone()
-                .unwrap_or_else(|| config.conversation_dir.display().to_string());
-            if active_conv.as_deref() != Some(conv_key.as_str()) || session.is_none() {
-                match SpecifierSession::new(config.clone(), Arc::clone(&llm)) {
-                    Ok(s) => {
-                        session = Some(Arc::new(AsyncMutex::new(
-                            s.with_approver(Arc::clone(&approver)),
-                        )));
-                        active_conv = Some(conv_key);
-                    }
-                    Err(e) => {
+
+            let work_fut = async {
+                let mut active_hub: Option<Arc<ProbeHub>> = None;
+                let mut fast_done: Option<String> = None;
+                let loaded = if let Some(plan) = maybe_plan {
+                    let total = plan.probe_names.len();
+                    for name in &plan.probe_names {
                         emit_scoped(
                             &ui_tx,
                             scoped_conv.as_deref(),
-                            UiUpdate::WorkerError(format!("Specifier init: {e}")),
+                            UiUpdate::ProbeStageUpdated {
+                                probe_name: name.clone(),
+                                stage: "HARDENING".into(),
+                            },
                         );
-                        continue;
                     }
-                }
-            }
-            let Some(sess_arc) = session.as_ref().map(Arc::clone) else {
-                continue;
-            };
-            let work_fut = async {
-            let loaded = if let Some((turn_summary, turn_from, turn_sent_ms)) = maybe_turn {
-                emit_scoped(
-                    &ui_tx,
-                    scoped_conv.as_deref(),
-                    UiUpdate::PipelinePhase(PipelinePhase::PlanningProbes),
-                );
-                let mut sess = sess_arc.lock().await;
-                match sess
-                    .ingest_companion_turn_at(&turn_summary, &turn_from, turn_sent_ms, &mut |ev| match ev {
-                        SpecifierEvent::FastPathStarted { summary } => {
+                    emit_scoped(
+                        &ui_tx,
+                        scoped_conv.as_deref(),
+                        UiUpdate::PipelinePhase(PipelinePhase::HardeningProbes {
+                            total,
+                            hardened: 0,
+                        }),
+                    );
+                    active_hub = Some(plan.hub);
+                    match ProbeHub::wait_ready(plan.waiters).await {
+                        Ok(authored) => {
+                            let pdir = config.probes_dir();
+                            let _ = LivingLedger::update_locked(&config.ledger_path(), |prev| {
+                                Ok(LivingLedger::reconcile_from_probes_dir(&pdir, &prev)?.0)
+                            });
+                            let (p2, w2, c2) = (
+                                config.probes_dir(),
+                                config.workspace_dir.clone(),
+                                config.cache_dir.join("probe_bins"),
+                            );
+                            tokio::task::spawn_blocking(move || discover_probes_in_dir(&p2, &w2, &c2))
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .unwrap_or(authored)
+                        }
+                        Err(e) => {
                             emit_scoped(
                                 &ui_tx,
                                 scoped_conv.as_deref(),
-                                UiUpdate::PipelinePhase(PipelinePhase::FastPathExecuting {
-                                    summary,
-                                }),
+                                UiUpdate::ProviderError(role_error(
+                                    &settings,
+                                    ModelRole::Specifier,
+                                    format!("Specifier error: {e}"),
+                                    None,
+                                )),
                             );
+                            return;
                         }
-                        SpecifierEvent::FastPathReviewing { failing_count } => {
-                            emit_scoped(
-                                &ui_tx,
-                                scoped_conv.as_deref(),
-                                UiUpdate::PipelinePhase(PipelinePhase::FastPathReviewing {
-                                    failing_count,
-                                }),
-                            );
-                        }
-                        SpecifierEvent::HardeningStarted { probes } => {
-                            let total = probes.len();
-                            for name in probes {
+                    }
+                } else if let Some(prompt) = maybe_contra {
+                    emit_scoped(
+                        &ui_tx,
+                        scoped_conv.as_deref(),
+                        UiUpdate::PipelinePhase(PipelinePhase::PlanningProbes),
+                    );
+                    let mut comp = Companion::new(config.clone(), Arc::clone(&llm), None)
+                        .with_headless(true)
+                        .with_approver(Arc::clone(&approver));
+                    let res = comp
+                        .run_headless_plan(&prompt, |ev| match ev {
+                            PlanEvent::HardeningStarted { probes } => {
+                                let total = probes.len();
+                                for name in probes {
+                                    emit_scoped(
+                                        &ui_tx,
+                                        scoped_conv.as_deref(),
+                                        UiUpdate::ProbeStageUpdated {
+                                            probe_name: name,
+                                            stage: "HARDENING".into(),
+                                        },
+                                    );
+                                }
                                 emit_scoped(
                                     &ui_tx,
                                     scoped_conv.as_deref(),
-                                    UiUpdate::ProbeStageUpdated {
-                                        probe_name: name,
-                                        stage: "HARDENING".into(),
-                                    },
+                                    UiUpdate::PipelinePhase(PipelinePhase::HardeningProbes {
+                                        total,
+                                        hardened: 0,
+                                    }),
                                 );
                             }
+                            PlanEvent::ValidationFailed { errors } => {
+                                emit_scoped(
+                                    &ui_tx,
+                                    scoped_conv.as_deref(),
+                                    UiUpdate::ExecEvent(ExecutorEvent::AppealResolved {
+                                        summary: format!(
+                                            "Specifier fixing {} Probe error(s): {}",
+                                            errors.len(),
+                                            errors.first().map(String::as_str).unwrap_or("")
+                                        ),
+                                    }),
+                                );
+                            }
+                            _ => {}
+                        })
+                        .await;
+                    active_hub = comp.take_probe_hub();
+                    fast_done = comp.take_fast_path_summary();
+                    match res {
+                        Ok((_, probes)) => probes,
+                        Err(e) => {
                             emit_scoped(
                                 &ui_tx,
                                 scoped_conv.as_deref(),
-                                UiUpdate::PipelinePhase(PipelinePhase::HardeningProbes {
-                                    total,
-                                    hardened: 0,
-                                }),
+                                UiUpdate::ProviderError(role_error(
+                                    &settings,
+                                    ModelRole::Specifier,
+                                    format!("Contradiction update error: {e}"),
+                                    None,
+                                )),
                             );
+                            return;
                         }
-                        SpecifierEvent::ValidationFailed { errors } => {
-                            emit_scoped(
-                                &ui_tx,
-                                scoped_conv.as_deref(),
-                                UiUpdate::ExecEvent(ExecutorEvent::AppealResolved {
-                                    summary: format!(
-                                        "Specifier fixing {} Probe metadata error(s): {}",
-                                        errors.len(),
-                                        errors.first().map(String::as_str).unwrap_or("")
-                                    ),
-                                }),
-                            );
-                        }
-                        SpecifierEvent::Finished {
-                            summary,
-                            probes_found,
-                        } => {
-                            emit_scoped(
-                                &ui_tx,
-                                scoped_conv.as_deref(),
-                                UiUpdate::ExecEvent(ExecutorEvent::AppealResolved {
-                                    summary: format!(
-                                        "Specifier updated ({probes_found} probes): {summary}"
-                                    ),
-                                }),
-                            );
-                        }
-                        _ => {}
-                    })
-                    .await
-                {
-                    Ok((_, probes)) => probes,
-                    Err(e) => {
-                        emit_scoped(
-                            &ui_tx,
-                            scoped_conv.as_deref(),
-                            UiUpdate::ProviderError(role_error(
-                                &settings,
-                                ModelRole::Specifier,
-                                format!("Specifier error: {e}"),
-                                Some(RetryableAction::SpecifierTurn { turn_summary }),
-                            )),
-                        );
-                        return;
                     }
-                }
-            } else {
-                let all = match discover_probes_in_dir(
-                    &config.probes_dir(),
-                    &config.workspace_dir,
-                    &config.cache_dir.join("probe_bins"),
-                ) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        emit_scoped(
-                            &ui_tx,
-                            scoped_conv.as_deref(),
-                            UiUpdate::WorkerError(format!("Reload probes: {e}")),
-                        );
-                        return;
+                } else {
+                    let all = match discover_probes_in_dir(
+                        &config.probes_dir(),
+                        &config.workspace_dir,
+                        &config.cache_dir.join("probe_bins"),
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            emit_scoped(
+                                &ui_tx,
+                                scoped_conv.as_deref(),
+                                UiUpdate::WorkerError(format!("Reload probes: {e}")),
+                            );
+                            return;
+                        }
+                    };
+                    match &resume_probe {
+                        Some(target) => all.into_iter().filter(|(_, s)| &s.name == target).collect(),
+                        None => all,
                     }
                 };
-                match &resume_probe {
-                    Some(target) => all.into_iter().filter(|(_, s)| &s.name == target).collect(),
-                    None => all,
+
+                let mut ledger = LivingLedger::load(config.ledger_path()).unwrap_or_default();
+                emit_scoped(
+                    &ui_tx,
+                    scoped_conv.as_deref(),
+                    UiUpdate::LedgerUpdated(ledger.clone()),
+                );
+                if let Some(msg) = fast_done {
+                    emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ExecFinished(msg));
+                    return;
                 }
-            };
-
-            let mut ledger = LivingLedger::load(config.ledger_path()).unwrap_or_default();
-            emit_scoped(
-                &ui_tx,
-                scoped_conv.as_deref(),
-                UiUpdate::LedgerUpdated(ledger.clone()),
-            );
-            if let Some(msg) = sess_arc.lock().await.take_fast_path_summary() {
-                emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ExecFinished(msg));
-                return;
-            }
-            if loaded.is_empty() {
+                if loaded.is_empty() {
+                    emit_scoped(
+                        &ui_tx,
+                        scoped_conv.as_deref(),
+                        UiUpdate::PipelinePhase(PipelinePhase::Idle),
+                    );
+                    return;
+                }
+                let probes: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
+                let names: Vec<&str> = probes.iter().map(|p| p.name.as_str()).collect();
                 emit_scoped(
                     &ui_tx,
                     scoped_conv.as_deref(),
-                    UiUpdate::PipelinePhase(PipelinePhase::Idle),
+                    UiUpdate::PhaseMilestone(format!(
+                        "✓ {} probe(s) compiled ({})",
+                        probes.len(),
+                        names.join(", ")
+                    )),
                 );
-                return;
-            }
-            let probes: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
-            let names: Vec<&str> = probes.iter().map(|p| p.name.as_str()).collect();
-            emit_scoped(
-                &ui_tx,
-                scoped_conv.as_deref(),
-                UiUpdate::PhaseMilestone(format!(
-                    "✓ {} probe(s) compiled ({})",
-                    probes.len(),
-                    names.join(", ")
-                )),
-            );
-            emit_scoped(
-                &ui_tx,
-                scoped_conv.as_deref(),
-                UiUpdate::ProbesGenerated(probes.clone()),
-            );
-            for p in &probes {
                 emit_scoped(
                     &ui_tx,
                     scoped_conv.as_deref(),
-                    UiUpdate::ProbeStageUpdated {
-                        probe_name: p.name.clone(),
-                        stage: "EXECUTING".into(),
-                    },
+                    UiUpdate::ProbesGenerated(probes.clone()),
                 );
-            }
-            emit_scoped(
-                &ui_tx,
-                scoped_conv.as_deref(),
-                UiUpdate::PipelinePhase(PipelinePhase::ExecutingWorktrees {
-                    total: probes.len(),
-                    completed: 0,
-                    active_detail: String::new(),
-                }),
-            );
-            let spec = Arc::new(Specifier::from_session(Arc::clone(&sess_arc)));
-            let judge = build_subjective_judge(&config, &settings, Arc::clone(&llm));
-
-            let active_hub = sess_arc.lock().await.take_probe_hub();
+                for p in &probes {
+                    emit_scoped(
+                        &ui_tx,
+                        scoped_conv.as_deref(),
+                        UiUpdate::ProbeStageUpdated {
+                            probe_name: p.name.clone(),
+                            stage: "EXECUTING".into(),
+                        },
+                    );
+                }
+                emit_scoped(
+                    &ui_tx,
+                    scoped_conv.as_deref(),
+                    UiUpdate::PipelinePhase(PipelinePhase::ExecutingWorktrees {
+                        total: probes.len(),
+                        completed: 0,
+                        active_detail: String::new(),
+                    }),
+                );
+                let hub_for_adj = active_hub
+                    .clone()
+                    .unwrap_or_else(ProbeHub::new);
+                let spec = Arc::new(hub_for_adj.adjudicator(config.clone(), Arc::clone(&llm)));
+                let judge = build_subjective_judge(&config, &settings, Arc::clone(&llm));
             if (loaded.len() > 1 || resume_probe.is_some())
                 && is_git_workspace(&config.workspace_dir)
             {
@@ -821,7 +822,6 @@ pub fn spawn_continuous_specifier_worker(
                 _ = cancel.notified() => {
                     emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::PipelinePhase(PipelinePhase::Idle));
                     emit_scoped(&ui_tx, scoped_conv.as_deref(), UiUpdate::ExecFinished("Stopped by user".into()));
-                    session = None;
                 }
                 _ = work_fut => {}
             }

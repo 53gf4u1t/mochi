@@ -1,11 +1,8 @@
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use crate::{
-    ext_router::{ExtensionKind, ExtensionsStore, RouteSubject},
-    openai_types::ToolDefinition,
-};
+use serde_json::Value;
+use crate::ext_router::{ExtensionKind, ExtensionsStore, RouteSubject};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerSpec {
@@ -172,34 +169,4 @@ pub fn mcp_route_subject(name: &str, cached: Option<&CachedMcpServer>) -> RouteS
         manifest_agents: None, allows_write: !all_ro, has_code_or_shell: true,
         is_read_only_mcp: Some(any_ro), tool_summary: summary,
     }
-}
-
-pub fn mcp_tool_defs() -> Vec<ToolDefinition> {
-    vec![
-        ToolDefinition::function(
-            "mcp_call", "Invoke a tool exposed by an available MCP server.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "server": { "type": "string", "description": "MCP server name" },
-                    "tool": { "type": "string", "description": "Tool name on that server" },
-                    "arguments_json": { "type": "string", "description": "JSON object string of tool arguments" }
-                },
-                "required": ["server", "tool", "arguments_json"],
-                "additionalProperties": false
-            }),
-        ),
-        ToolDefinition::function(
-            "mcp_read_resource", "Read a resource URI exposed by an available MCP server.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "server": { "type": "string", "description": "MCP server name" },
-                    "uri": { "type": "string", "description": "Resource URI from the MCP index" }
-                },
-                "required": ["server", "uri"],
-                "additionalProperties": false
-            }),
-        ),
-    ]
 }

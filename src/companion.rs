@@ -5,22 +5,44 @@ use crate::{
     embedder::Embedder,
     ext_router::AgentRole,
     ext_runtime::AgentExtensions,
-    llm::{LlmClient, ModelResponse, ResponseItem, ResponseRequest, ToolChoice},
+    fast_path::{FastPathOutcome, FastPathSession},
+    freehand::{FreehandDriver, normalize_tool_calls},
+    ledger::LivingLedger,
+    llm::{
+        ItemMeta, LlmClient, MessageRole, ModelResponse, ResourceMeter, ResponseItem,
+        ResponseRequest, ToolChoice, TranscriptRecord, now_unix_ms, stamp_message_with_meta,
+    },
     media::{ingest_image_ref, resolve_media_to_base64},
+    probe::SubjectiveEvaluator,
+    probe_hub::{
+        LoadedProbes, PlanEvent, ProbeHub, ProbePlanItem, ProbeReadyWaiter,
+        snapshot_probes_compact, validate_probes_dir,
+    },
     prompts::{companion_system_prompt, extract_json_value, strip_think_tags},
     rag::RagStore,
     research::{FACT_TOOL_PREFIX, ProjectFactAgent},
+    rust_probe::{discover_probes_in_dir, readonly_adapter_paths_in},
+    sandbox::{PermissionApprover, SandboxPolicy},
     scheduler::{ScheduleManager, ScheduleNotification, is_schedule_tool},
+    shell::default_cmd_timeout,
     tools::companion_tools,
+    transcript::Transcript,
+    web_research::{
+        WebResearchManager, WebToolkit, handle_web_research_call, is_web_research_tool,
+        sleep_until_next_result,
+    },
 };
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+const MAX_PROBE_AUTHOR_RETRIES: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClarifyingQuestion {
@@ -74,7 +96,6 @@ pub struct TurnSummary {
     pub question: String,
     pub response: String,
     pub note: Option<String>,
-    pub message_for_specifier: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media_paths: Vec<String>,
 }
@@ -93,23 +114,65 @@ struct AskQuestionArgs {
 fn default_note_prompt() -> String {
     "Why does that feel better to you? (optional reasoning for <think>)".into()
 }
+
+#[derive(Debug, Clone)]
+pub struct PlanCommitOutcome {
+    pub summary: String,
+    pub probes: LoadedProbes,
+}
+
+/// Async dispatch payload handed to TUI background runner when Companion commits a plan
+/// non-blockingly so Chat stays responsive while Specifier-Exploiter loops compile Probes.
+pub struct DispatchedPlan {
+    pub summary: String,
+    pub probe_names: Vec<String>,
+    pub waiters: Vec<ProbeReadyWaiter>,
+    pub hub: Arc<ProbeHub>,
+}
+
+pub type PlanDispatchCallback = Arc<dyn Fn(DispatchedPlan) + Send + Sync>;
+
 #[derive(Debug, Clone, Default)]
 pub struct CompanionTurnOutcome {
     pub reply: Option<String>,
-    pub forwarded_requirements: Vec<String>,
     pub question: Option<ClarifyingQuestion>,
+    pub plan_committed: Option<PlanCommitOutcome>,
+    pub fast_path_summary: Option<String>,
+    pub dispatched_plan_summary: Option<String>,
 }
 
 pub const CLONE_TOOL_PREFIX: &str = "[AskQuestion#";
 pub const USER_ANSWER_PREFIX: &str = "[AskQuestion -> User answer]: ";
-pub const FORWARD_TOOL_PREFIX: &str = "[SpecifierForward]";
+pub const PLAN_TOOL_PREFIX: &str = "[ProbePlan]";
 pub const SKIPPED_QUESTION_PREFIX: &str = "[User sent a new ";
 pub const PENDING_WIRE_NOTE: &str = "[pending]";
 
+#[derive(Debug, Deserialize)]
+struct CommitProbePlanArgs {
+    #[serde(alias = "probes")]
+    upsert_probes: Vec<ProbePlanItem>,
+    #[serde(default)]
+    remove_probes: Vec<String>,
+    summary: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DispatchDirectArgs {
+    instructions: String,
+    summary: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReviewDirectArgs {
+    #[serde(default)]
+    accept_update_probes: Vec<ProbePlanItem>,
+    #[serde(default)]
+    reject_feedback: String,
+    #[serde(default)]
+    abort_to_full_spec: bool,
+}
+
 /// Returns the still-unanswered `ask_question` call_id (if any) from `history`.
-/// A question remains pending until it receives a real user answer (either as its direct
-/// `FunctionCallOutput` or as a later chronological `USER_ANSWER_PREFIX` user message after
-/// an intervening chat message closed the earlier tool call with `PENDING_WIRE_NOTE`).
 pub(crate) fn find_pending_ask_call_id(history: &[ResponseItem]) -> Option<String> {
     let mut pending: Option<String> = None;
     for (i, item) in history.iter().enumerate() {
@@ -122,13 +185,14 @@ pub(crate) fn find_pending_ask_call_id(history: &[ResponseItem]) -> Option<Strin
                     pending = Some(call_id.clone());
                 }
             }
-            ResponseItem::FunctionCallOutput { call_id, output } => {
-                if pending.as_deref() == Some(call_id.as_str()) && output != PENDING_WIRE_NOTE {
-                    pending = None;
-                }
+            ResponseItem::FunctionCallOutput { call_id, output }
+                if output.starts_with(USER_ANSWER_PREFIX)
+                    && pending.as_deref() == Some(call_id.as_str()) =>
+            {
+                pending = None;
             }
             ResponseItem::Message {
-                role: crate::llm::MessageRole::User,
+                role: MessageRole::User,
                 content,
             } if content.starts_with(USER_ANSWER_PREFIX) => {
                 pending = None;
@@ -139,33 +203,16 @@ pub(crate) fn find_pending_ask_call_id(history: &[ResponseItem]) -> Option<Strin
     pending
 }
 
-pub(crate) fn parse_clarifying_question(
-    arguments: &str,
-    clone_prediction: Option<String>,
-) -> Option<ClarifyingQuestion> {
-    let val = extract_json_value(arguments).ok()?;
-    let args = serde_json::from_value::<AskQuestionArgs>(val).ok()?;
-    if args.question.trim().is_empty() {
-        return None;
-    }
-    Some(ClarifyingQuestion {
-        question: args.question,
-        options: args.options,
-        multi_select: args.multi_select,
-        note_prompt: args.note_prompt,
-        clone_prediction,
-    })
-}
-
+/// Wraps a streaming text-delta callback so `<think>...</think>` blocks never leak to the UI.
 fn wrap_think_stripping_delta(
     cb: crate::llm::TextDeltaCallback,
 ) -> crate::llm::TextDeltaCallback {
-    let filter_state = std::sync::Mutex::new((false, String::new()));
+    let state = std::sync::Mutex::new((false, String::new()));
     Arc::new(move |chunk: &str| {
-        let Ok(mut st) = filter_state.lock() else {
+        let Ok(mut guard) = state.lock() else {
             return;
         };
-        let (in_think, pending) = &mut *st;
+        let (in_think, pending) = &mut *guard;
         pending.push_str(chunk);
         loop {
             if *in_think {
@@ -204,19 +251,36 @@ fn wrap_think_stripping_delta(
     })
 }
 
+/// Unified Mochi Companion: aligns with the user + User Clone, answers codebase questions via
+/// persistent `ProjectFactAgent`, owns the living Probe plan (`commit_probe_plan` -> `ProbeHub`
+/// Specifier-Exploiter loops and `dispatch_direct_executor` Fast Path), and has strictly offline
+/// read-only workspace + RW scratchpads/assets `bash` solely for reading its full transcript and
+/// inspecting mandatory user inputs.
 pub struct Companion {
     config: MochiConfig,
     llm: Arc<dyn LlmClient>,
     clone: Option<Arc<dyn CloneBackend>>,
     persona: String,
-    history: Vec<ResponseItem>,
-    metas: Vec<Option<crate::llm::ItemMeta>>,
+    transcript: Transcript,
+    meter: ResourceMeter,
+    context_limit: usize,
+    compaction_ratio: f32,
+    custom_compaction: bool,
+    policy: SandboxPolicy,
+    approver: Option<Arc<dyn PermissionApprover>>,
+    evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
     turns_summarized: usize,
     ask_call_index: usize,
     pending_call_id: Option<String>,
     fact_agent: Option<ProjectFactAgent>,
+    web: WebResearchManager,
     sched: ScheduleManager,
+    ext: AgentExtensions,
+    active_hub: Arc<ProbeHub>,
+    fast_path_done: Option<String>,
+    last_probe_snapshot: Option<BTreeMap<String, String>>,
     ingested_attachments: HashSet<PathBuf>,
+    headless: bool,
 }
 
 impl Companion {
@@ -233,144 +297,364 @@ impl Companion {
             true,
         );
         let persona = load_persona(&config.persona_path);
-        if config.conversation_id.is_some() {
-            for d in [
-                config.project_scratchpad_dir(),
-                config.conv_scratchpad_dir(),
-                config.conv_assets_dir(),
-            ] {
-                let _ = fs::create_dir_all(d);
-            }
+        for d in [
+            config.probes_dir(),
+            config.project_scratchpad_dir(),
+            config.conv_scratchpad_dir(),
+            config.conv_assets_dir(),
+        ] {
+            let _ = fs::create_dir_all(d);
         }
-        let records = load_history_records(&config.companion_transcript_path());
-        let mut history = Vec::with_capacity(records.len());
-        let mut metas = Vec::with_capacity(records.len());
-        for rec in records {
-            history.push(rec.item);
-            metas.push(rec.meta);
+        let tpath = config.companion_transcript_path();
+        let full_log = Transcript::full_log_path_for(&tpath);
+        let full_log_str = full_log.to_string_lossy().into_owned();
+        let sys = build_companion_sys(&config, &persona, false, Some(&full_log_str));
+        let transcript = Transcript::load_or_new(sys.clone(), Some(tpath))
+            .unwrap_or_else(|_| Transcript::new(sys, None).expect("in-memory transcript"));
+        let init_limit = config.effective_context_budget(None);
+        let mut meter = ResourceMeter::new(config.max_specifier_turns, init_limit);
+        meter.context_tokens = transcript.estimated_tokens();
+
+        // Kernel-enforced boundary: read-only workspace + RW scratchpads/assets + strictly offline.
+        let mut policy = SandboxPolicy::from_config(&config)
+            .with_workspace_readonly(true)
+            .with_scratchpad_only_writes(true)
+            .with_extensions_from_config(&config, false);
+        policy.set_allow_network(false);
+        if let Some(full) = transcript.full_log_path() {
+            policy = policy.with_extra_readonly_paths([full.to_path_buf()]);
         }
-        let turns_summarized = history.iter().filter(|m| matches!(m, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(USER_ANSWER_PREFIX))).count();
-        let mut ask_call_index = history
+
+        let tk = WebToolkit::new(
+            UserSettings::data_dir(),
+            config.web_search_port,
+            config.web_search_url.clone(),
+        );
+        let web = WebResearchManager::new(
+            Arc::clone(&llm),
+            config.research_model.clone(),
+            tk,
+            Some(config.research_dir()),
+        )
+        .with_session_prefix(config.session_id("web_research", "companion"))
+        .with_max_steps(config.max_specifier_turns);
+        let ext = AgentExtensions::load_for_config(&config, AgentRole::Companion);
+
+        let turns_summarized = transcript
+            .items
             .iter()
-            .filter(
-                |m| matches!(m, ResponseItem::FunctionCall { name, .. } if name == "ask_question"),
-            )
+            .filter(|m| matches!(m, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(USER_ANSWER_PREFIX)))
+            .count();
+        let mut ask_call_index = transcript
+            .items
+            .iter()
+            .filter(|m| matches!(m, ResponseItem::FunctionCall { name, .. } if name == "ask_question"))
             .count();
         if !ask_call_index.is_multiple_of(2) {
             ask_call_index += 1;
         }
-        let pending_call_id = find_pending_ask_call_id(&history);
+        let pending_call_id = find_pending_ask_call_id(&transcript.items);
+
         Self {
             config,
             llm,
             clone,
             persona,
-            history,
-            metas,
+            transcript,
+            meter,
+            context_limit: init_limit,
+            compaction_ratio: 0.75,
+            custom_compaction: false,
+            policy,
+            approver: None,
+            evaluator: None,
             turns_summarized,
             ask_call_index,
             pending_call_id,
             fact_agent: None,
+            web,
             sched,
+            ext,
+            active_hub: ProbeHub::new(),
+            fast_path_done: None,
+            last_probe_snapshot: None,
             ingested_attachments: HashSet::new(),
+            headless: false,
         }
+    }
+
+    pub fn with_headless(mut self, headless: bool) -> Self {
+        self.headless = headless;
+        let full_str = self
+            .transcript
+            .full_log_path()
+            .map(|p| p.to_string_lossy().into_owned());
+        let sys = build_companion_sys(&self.config, &self.persona, headless, full_str.as_deref());
+        if let Some(ResponseItem::Message {
+            role: MessageRole::Developer,
+            content,
+        }) = self.transcript.items.first_mut()
+        {
+            *content = sys;
+        }
+        self
+    }
+
+    pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self {
+        self.approver = Some(approver);
+        self
+    }
+
+    pub fn with_evaluator(mut self, evaluator: Arc<dyn SubjectiveEvaluator>) -> Self {
+        self.evaluator = Some(evaluator);
+        self
+    }
+
+    pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self {
+        self.context_limit = context_limit.max(64);
+        self.compaction_ratio = compaction_ratio;
+        self.custom_compaction = true;
+        self.meter.context_limit = self.context_limit;
+        self.meter.compaction_ratio = compaction_ratio;
+        self
     }
 
     pub fn take_fired_schedules(&mut self) -> Vec<ScheduleNotification> {
         self.sched.drain_fired()
     }
     pub fn history(&self) -> &[ResponseItem] {
-        &self.history
+        // Expose non-developer items to preserve compatibility with chat display & tests.
+        if matches!(
+            self.transcript.items.first(),
+            Some(ResponseItem::Message {
+                role: MessageRole::Developer,
+                ..
+            })
+        ) {
+            &self.transcript.items[1..]
+        } else {
+            &self.transcript.items
+        }
     }
-    pub fn metas(&self) -> &[Option<crate::llm::ItemMeta>] {
-        &self.metas
+    pub fn metas(&self) -> &[Option<ItemMeta>] {
+        if matches!(
+            self.transcript.items.first(),
+            Some(ResponseItem::Message {
+                role: MessageRole::Developer,
+                ..
+            })
+        ) && self.transcript.metas.len() > 1
+        {
+            &self.transcript.metas[1..]
+        } else {
+            &self.transcript.metas
+        }
     }
     pub fn ask_call_index(&self) -> usize {
         self.ask_call_index
     }
-    fn push_item(&mut self, item: ResponseItem, meta: Option<crate::llm::ItemMeta>) {
-        self.history.push(item);
-        self.metas.push(meta);
+    pub fn self_prune_count(&self) -> usize {
+        self.transcript.self_prune_count
     }
-    fn extend_items(
-        &mut self,
-        items: impl IntoIterator<Item = ResponseItem>,
-        meta: Option<crate::llm::ItemMeta>,
-    ) {
-        for it in items {
-            self.history.push(it);
-            self.metas.push(meta.clone());
-        }
+    pub fn probe_hub(&self) -> Arc<ProbeHub> {
+        Arc::clone(&self.active_hub)
     }
-    fn push_user_stamped(&mut self, content: &str, sent_ms: u64) {
-        let deliv = crate::llm::now_unix_ms();
-        let eff_sent = if sent_ms == 0 { deliv } else { sent_ms };
-        let eff_deliv = deliv.max(eff_sent);
-        let stamped = crate::llm::stamp_message_with_meta(content, "user", eff_sent, eff_deliv);
-        self.push_item(
-            ResponseItem::user(stamped),
-            Some(crate::llm::ItemMeta::message("user", eff_sent, eff_deliv)),
-        );
+    pub fn take_probe_hub(&mut self) -> Option<Arc<ProbeHub>> {
+        self.active_hub.has_workers().then(|| Arc::clone(&self.active_hub))
     }
-    /// True once at least one engineering requirement has been forwarded to Specifier in this
-    /// conversation (or recorded in `LivingLedger`), preventing stray non-task Q&A answers
-    /// (e.g. `"I'm not sure yet"`) from waking Specifier prematurely.
+    pub fn take_fast_path_summary(&mut self) -> Option<String> {
+        self.fast_path_done.take()
+    }
     pub fn has_active_requirement(&self) -> bool {
-        self.history.iter().any(|it| {
-            matches!(it, ResponseItem::FunctionCall { name, .. } if name == "forward_to_specifier")
-        }) || crate::ledger::LivingLedger::load(self.config.ledger_path())
+        self.transcript.items.iter().any(|it| {
+            matches!(
+                it,
+                ResponseItem::FunctionCall { name, .. }
+                    if matches!(name.as_str(), "commit_probe_plan" | "dispatch_direct_executor")
+            )
+        }) || LivingLedger::load(self.config.ledger_path())
             .is_ok_and(|l| !l.requirements.is_empty())
+    }
+    pub fn save_history(&mut self) -> Result<()> {
+        self.transcript.flush_to_disk()
     }
     fn session_id(&self) -> String {
         self.config.session_id("companion", "main")
     }
-    pub fn save_history(&self) -> Result<()> {
-        #[derive(serde::Serialize)]
-        struct RecordRef<'a> {
-            #[serde(flatten)]
-            item: &'a ResponseItem,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            meta: Option<&'a crate::llm::ItemMeta>,
+    fn active_model(&self) -> &str {
+        if self.headless {
+            &self.config.specifier_model
+        } else {
+            &self.config.companion_model
         }
-        let mut buf = String::new();
-        for (idx, item) in self.history.iter().enumerate() {
-            let meta = self.metas.get(idx).and_then(|m| m.as_ref());
-            buf.push_str(&serde_json::to_string(&RecordRef { item, meta })?);
-            buf.push('\n');
-        }
-        crate::fs_util::atomic_write(self.config.companion_transcript_path(), buf)
     }
 
-    /// Closes an open pending `ask_question` with a one-time `PENDING_WIRE_NOTE` output BEFORE
-    /// pushing an intervening user message so the prefix stays 100% immutable (KV-cache safe),
-    /// while keeping `self.pending_call_id` open for the user to answer later.
+    /// Computes a compact delta of existing Probes since the previous turn so Companion stays
+    /// accurately synced without re-sending the entire LivingLedger on every message.
+    fn format_probe_inventory_delta(&mut self) -> String {
+        let current = snapshot_probes_compact(&self.config.probes_dir(), &self.config.ledger_path());
+        match &self.last_probe_snapshot {
+            None => {
+                self.last_probe_snapshot = Some(current.clone());
+                if current.is_empty() {
+                    "[Existing Probes: none]".into()
+                } else {
+                    let lines: Vec<String> = current
+                        .iter()
+                        .map(|(name, desc)| format!("- {name}.rs: {desc}"))
+                        .collect();
+                    format!("[Existing Probes ({}):\n{}]", current.len(), lines.join("\n"))
+                }
+            }
+            Some(prev) => {
+                let mut changes = Vec::new();
+                for (name, desc) in &current {
+                    match prev.get(name) {
+                        None => changes.push(format!("+ {name}.rs: {desc}")),
+                        Some(old) if old != desc => changes.push(format!("~ {name}.rs: {desc}")),
+                        _ => {}
+                    }
+                }
+                for name in prev.keys() {
+                    if !current.contains_key(name) {
+                        changes.push(format!("- {name}.rs (removed)"));
+                    }
+                }
+                self.last_probe_snapshot = Some(current);
+                if changes.is_empty() {
+                    String::new()
+                } else {
+                    format!("[Probe changes since last turn:\n{}]", changes.join("\n"))
+                }
+            }
+        }
+    }
+
     fn persist_pending_note_if_unclosed(&mut self) {
         let Some(cid) = self.pending_call_id.clone() else {
             return;
         };
-        let has_output = self.history.iter().any(|it| {
+        let has_output = self.transcript.items.iter().any(|it| {
             matches!(it, ResponseItem::FunctionCallOutput { call_id, .. } if call_id == &cid)
         });
         if !has_output {
-            self.push_item(
-                ResponseItem::function_call_output(cid, PENDING_WIRE_NOTE),
-                Some(crate::llm::ItemMeta::now()),
-            );
+            let _ = self
+                .transcript
+                .push(ResponseItem::function_call_output(cid, PENDING_WIRE_NOTE));
         }
     }
 
-    /// Routes a free-form user message cleanly:
-    /// - Simple interactions (greetings, thanks, quick chat) -> direct plain-language reply, zero tools.
-    /// - Codebase/project/web questions -> queries persistent Freehand `ProjectFactAgent` and replies directly.
-    /// - Engineering requirements/steering -> calls `forward_to_specifier` (triggering `on_forward` immediately),
-    ///   then either replies briefly or emits an `ask_question` refined through the two-beat Clone loop.
+    fn format_attachments_note(&self) -> String {
+        let mut attached: Vec<String> = fs::read_dir(self.config.conversation_dir.join("attachments"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .map(|p| p.display().to_string())
+            .collect();
+        attached.sort();
+        if attached.is_empty() {
+            String::new()
+        } else {
+            format!("\n[Attached files on disk: {}]", attached.join(", "))
+        }
+    }
+
+    async fn prepare_runtime<'a>(
+        &mut self,
+        ws: &'a Path,
+    ) -> (String, Vec<crate::openai_types::ToolDefinition>, FreehandDriver<'a>) {
+        self.policy.readonly_paths = readonly_adapter_paths_in(Some(&self.config.adapters_dir()), ws);
+        let mut drv = FreehandDriver::new(
+            ws,
+            self.config.max_timeout_sec,
+            self.context_limit,
+            self.compaction_ratio,
+            self.policy.clone(),
+            self.approver.clone(),
+            None,
+        );
+        let model = self.active_model().to_string();
+        drv.resolve_dynamic_context(
+            &self.config,
+            self.llm.as_ref(),
+            &model,
+            self.custom_compaction,
+            &mut self.meter,
+        )
+        .await;
+        self.context_limit = drv.context_limit;
+        let instructions = self
+            .ext
+            .augment_for_bash(self.transcript.instructions().to_string())
+            .await;
+        let tools = companion_tools(self.headless, self.config.web_research_enabled);
+        (instructions, tools, drv)
+    }
+
+    /// Headless autonomous planning (`mochi run --auto-spec --task ...`): partitions requirements
+    /// directly via `commit_probe_plan` (or `dispatch_direct_executor` Fast Path), awaits initial
+    /// per-Probe Specifier compilation, and returns `(summary, probes)`.
+    pub async fn run_headless_plan<F>(&mut self, task: &str, mut on_event: F) -> Result<(String, LoadedProbes)>
+    where
+        F: FnMut(PlanEvent) + Send,
+    {
+        self.headless = true;
+        let full_str = self
+            .transcript
+            .full_log_path()
+            .map(|p| p.to_string_lossy().into_owned());
+        let sys = build_companion_sys(&self.config, &self.persona, true, full_str.as_deref());
+        if let Some(ResponseItem::Message {
+            role: MessageRole::Developer,
+            content,
+        }) = self.transcript.items.first_mut()
+        {
+            *content = sys;
+        }
+        let outcome = self
+            .drive_turn(task, now_unix_ms(), None, None, &mut on_event)
+            .await?;
+        if let Some(plan) = outcome.plan_committed {
+            return Ok((plan.summary, plan.probes));
+        }
+        let pdir = self.config.probes_dir();
+        LivingLedger::update_locked(&self.config.ledger_path(), |prev| {
+            Ok(LivingLedger::reconcile_from_probes_dir(&pdir, &prev)?.0)
+        })?;
+        let (pdir2, wdir2, cdir2) = (
+            self.config.probes_dir(),
+            self.config.workspace_dir.clone(),
+            self.config.cache_dir.join("probe_bins"),
+        );
+        let probes = tokio::task::spawn_blocking(move || discover_probes_in_dir(&pdir2, &wdir2, &cdir2))
+            .await
+            .context("discover probes panicked")??;
+        let summary = outcome
+            .fast_path_summary
+            .or(outcome.reply)
+            .unwrap_or_else(|| "Probe plan complete.".into());
+        on_event(PlanEvent::Finished {
+            summary: summary.clone(),
+            probes_found: probes.len(),
+        });
+        Ok((summary, probes))
+    }
+
+    /// Routes an interactive user message cleanly:
+    /// - Casual chat -> plain text reply.
+    /// - Codebase/progress/data questions -> `ask_project_fact` -> plain text reply.
+    /// - Requirements/fixes/steering -> `commit_probe_plan` or `dispatch_direct_executor`
+    ///   (non-blocking via `on_plan` in TUI, or awaiting v1 compilation when `on_plan` is `None`),
+    ///   then brief reply or `ask_question`.
     pub async fn handle_user_message(
         &mut self,
         user_message: &str,
         on_delta: Option<crate::llm::TextDeltaCallback>,
-        on_forward: Option<Arc<dyn Fn(String) + Send + Sync>>,
+        on_plan: Option<PlanDispatchCallback>,
     ) -> Result<CompanionTurnOutcome> {
-        self.handle_user_message_at(user_message, crate::llm::now_unix_ms(), on_delta, on_forward)
+        self.handle_user_message_at(user_message, now_unix_ms(), on_delta, on_plan)
             .await
     }
 
@@ -379,64 +663,142 @@ impl Companion {
         user_message: &str,
         sent_ms: u64,
         on_delta: Option<crate::llm::TextDeltaCallback>,
-        on_forward: Option<Arc<dyn Fn(String) + Send + Sync>>,
+        on_plan: Option<PlanDispatchCallback>,
     ) -> Result<CompanionTurnOutcome> {
-        validate_model_id(&self.config.companion_model)?;
-        let had_prior_spec_forward = self.history.iter().any(|it| {
-            matches!(it, ResponseItem::FunctionCall { name, .. } if name == "forward_to_specifier")
-        });
-        // Persist a 2-token `[pending]` wire closure once so KV-cache never invalidates,
-        // while keeping the question alive for the user to answer later.
+        let mut noop = |_: PlanEvent| {};
+        self.drive_turn(user_message, sent_ms, on_delta, on_plan, &mut noop)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_turn(
+        &mut self,
+        user_message: &str,
+        sent_ms: u64,
+        on_delta: Option<crate::llm::TextDeltaCallback>,
+        on_plan: Option<PlanDispatchCallback>,
+        on_event: &mut (dyn FnMut(PlanEvent) + Send),
+    ) -> Result<CompanionTurnOutcome> {
+        let model = self.active_model().to_string();
+        validate_model_id(&model)?;
         self.persist_pending_note_if_unclosed();
         let _ = self.sched.notify_event("user");
         for fired in self.sched.drain_fired() {
-            let now = crate::llm::now_unix_ms();
-            self.push_item(
-                ResponseItem::user(fired.format_message()),
-                Some(crate::llm::ItemMeta::message("schedule", now, now)),
-            );
+            self.transcript
+                .push_user_stamped(&fired.format_message(), "schedule", now_unix_ms())?;
         }
-        self.push_user_stamped(user_message, sent_ms);
-        let _ = self.save_history();
 
-        let model_ctx = self
-            .llm
-            .model_context_window(&self.config.companion_model)
-            .await;
-        let budget = self.config.effective_context_budget(model_ctx);
-        let ext = AgentExtensions::load_for_config(&self.config, AgentRole::Companion);
-        let (instructions, tools) = ext
-            .augment(companion_system_prompt(&self.persona), companion_tools())
-            .await;
-        let sid = self.session_id();
-        let mut forwarded_requirements = Vec::new();
-
-        let max_rounds = if self.config.max_specifier_turns == 0 {
-            usize::MAX
+        let probe_delta = self.format_probe_inventory_delta();
+        let ext_hints = if self.transcript.items.len() <= 2 {
+            let h = self.ext.task_hints(user_message);
+            if h.is_empty() { String::new() } else { format!("\n{h}") }
         } else {
-            self.config.max_specifier_turns
+            String::new()
         };
-        for _round in 0..max_rounds {
-            let input = self.build_input_window(&instructions, budget);
-            let mut req = ResponseRequest::new(&self.config.companion_model, &input)
+        let attach_note = self.format_attachments_note();
+        let delta_block = if probe_delta.is_empty() {
+            String::new()
+        } else {
+            format!("\n{probe_delta}")
+        };
+        self.meter.context_tokens = self.transcript.estimated_tokens();
+        let user_body = format!(
+            "{user_message}{attach_note}{delta_block}{ext_hints}\n{}",
+            self.meter.format()
+        );
+        self.transcript.push_user_stamped(&user_body, "user", sent_ms)?;
+
+        let sid = self.session_id();
+        let ws_dir = self.config.workspace_dir.clone();
+        let (instructions, tools, drv) = self.prepare_runtime(&ws_dir).await;
+        let max_steps = crate::config::effective_step_limit(self.config.max_specifier_turns);
+        let mut fast_sess: Option<FastPathSession> = None;
+        let mut author_failures = 0usize;
+        let mut outcome = CompanionTurnOutcome::default();
+
+        for step in 1..=max_steps {
+            for n in self.web.drain_completed() {
+                let _ = self.sched.notify_event("web_research");
+                let wr_body = format!(
+                    "[WebResearch {} {}]:\n{}",
+                    n.research_id,
+                    if n.ok { "done" } else { "error" },
+                    n.report
+                );
+                self.transcript
+                    .push_user_stamped(&wr_body, "web_research", now_unix_ms())?;
+            }
+            for fired in self.sched.drain_fired() {
+                self.transcript
+                    .push_user_stamped(&fired.format_message(), "schedule", now_unix_ms())?;
+            }
+
+            self.meter.turn = step;
+            let (pruned, compacted) =
+                drv.maybe_gc_or_compact(&mut self.transcript, &self.meter, self.llm.as_ref())?;
+            if let Some(p) = pruned {
+                on_event(PlanEvent::SelfPruned {
+                    turn: step,
+                    before_tokens: p.before_tokens,
+                    after_tokens: p.after_tokens,
+                });
+            }
+            if let Some(c) = compacted {
+                on_event(PlanEvent::Compacted { count: c });
+            }
+            self.meter.context_tokens = self.transcript.estimated_tokens();
+            on_event(PlanEvent::TurnStarted {
+                turn: step,
+                meter: self.meter.format(),
+            });
+
+            let input = self.build_input_window(&instructions, self.context_limit);
+            let choice = if self.headless && self.web.active_count() == 0 {
+                ToolChoice::Required
+            } else {
+                ToolChoice::Auto
+            };
+            let mut req = ResponseRequest::new(&model, &input)
                 .with_instructions(&instructions)
-                .with_tools(&tools, ToolChoice::Auto)
+                .with_tools(&tools, choice)
                 .with_session_id(&sid);
             if let Some(cb) = &on_delta {
                 req = req.with_on_text_delta(wrap_think_stripping_delta(Arc::clone(cb)));
             }
             let resp = self.llm.respond(req).await?;
-            let eff_model = resp.effective_model(&self.config.companion_model);
-            let calls: Vec<(String, String, String)> = resp
-                .function_calls()
-                .into_iter()
-                .map(|(id, n, a)| (id.to_string(), n.to_string(), a.to_string()))
-                .collect();
+            self.meter.add_cost(resp.cost_usd);
+            self.meter.add_cached_tokens(resp.cached_tokens);
+            let eff_model = resp.effective_model(&model);
+            let (out_items, calls) = normalize_tool_calls(&resp, "comp", step);
 
             if calls.is_empty() {
+                if self.web.active_count() > 0
+                    && let Some(n) = sleep_until_next_result(&mut self.web).await
+                {
+                    let _ = self.sched.notify_event("web_research");
+                    let wr_body = format!(
+                        "[WebResearch {} {}]:\n{}",
+                        n.research_id,
+                        if n.ok { "done" } else { "error" },
+                        n.report
+                    );
+                    self.transcript
+                        .push_user_stamped(&wr_body, "web_research", now_unix_ms())?;
+                    continue;
+                }
+                if self.headless {
+                    self.transcript.push(ResponseItem::user(format!(
+                        "Call `commit_probe_plan` (or `dispatch_direct_executor`).\n{}",
+                        self.meter.format()
+                    )))?;
+                    continue;
+                }
                 let cleaned = strip_think_tags(&resp.output_text()).trim().to_string();
                 let reply = if cleaned.is_empty() {
-                    if !forwarded_requirements.is_empty() {
+                    if outcome.plan_committed.is_some()
+                        || outcome.dispatched_plan_summary.is_some()
+                        || outcome.fast_path_summary.is_some()
+                    {
                         Some("Got it — builders are on it.".into())
                     } else {
                         None
@@ -445,222 +807,534 @@ impl Companion {
                     Some(cleaned)
                 };
                 if let Some(r) = &reply {
-                    self.push_item(
-                        ResponseItem::assistant(r),
-                        Some(crate::llm::ItemMeta::assistant("companion", &eff_model)),
-                    );
+                    self.transcript.extend_assistant_output(
+                        vec![ResponseItem::assistant(r)],
+                        "companion",
+                        &eff_model,
+                    )?;
                 }
-                let _ = self.save_history();
-                return Ok(CompanionTurnOutcome {
-                    reply,
-                    forwarded_requirements,
-                    question: None,
-                });
+                outcome.reply = reply;
+                return Ok(outcome);
             }
 
-            let ask_call = calls.iter().find(|(_, n, _)| n == "ask_question").cloned();
-            let non_ask_calls: Vec<(String, String, String)> = calls
+            let ask_call = if self.headless {
+                None
+            } else {
+                calls.iter().find(|(_, n, _)| n == "ask_question").cloned()
+            };
+            let non_ask: Vec<(String, String, String)> = calls
                 .into_iter()
                 .filter(|(_, n, _)| n != "ask_question")
                 .collect();
 
-            if !non_ask_calls.is_empty() {
-                // Preserve Reasoning + FunctionCall items from this turn once.
-                self.extend_items(
-                    resp.output
-                        .iter()
-                        .filter(|it| {
-                            matches!(
-                                it,
-                                ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. }
-                            )
-                        })
-                        .cloned(),
-                    Some(crate::llm::ItemMeta::assistant("companion", &eff_model)),
-                );
-                for (cid, name, raw_args) in non_ask_calls {
-                    let out = self
-                        .exec_companion_side_call(
-                            &ext,
-                            &name,
-                            &raw_args,
-                            user_message,
-                            &mut forwarded_requirements,
-                            had_prior_spec_forward,
-                            on_forward.as_ref(),
-                        )
-                        .await;
-                    self.push_item(
-                        ResponseItem::function_call_output(cid, out),
-                        Some(crate::llm::ItemMeta::now()),
-                    );
+            if non_ask.is_empty() && ask_call.is_some() {
+                if !self.ask_call_index.is_multiple_of(2) {
+                    self.ask_call_index += 1;
                 }
-                if let Some((ask_cid, _, ask_raw)) = ask_call {
-                    if !self.ask_call_index.is_multiple_of(2) {
-                        self.ask_call_index += 1;
+                let even_idx = self.ask_call_index;
+                let (call_id1, parsed_draft, out_items1) = decode_ask_response(&resp, even_idx);
+                let q = self
+                    .complete_ask_question_two_beat(
+                        call_id1,
+                        parsed_draft,
+                        out_items1,
+                        even_idx,
+                        &instructions,
+                        &tools,
+                        self.context_limit,
+                        &sid,
+                    )
+                    .await;
+                outcome.question = Some(q);
+                return Ok(outcome);
+            }
+
+            self.transcript
+                .extend_assistant_output(out_items, "companion", &eff_model)?;
+            let only_async_calls = non_ask
+                .iter()
+                .all(|(_, n, _)| is_web_research_tool(n) || is_schedule_tool(n));
+            let mut async_dispatched = false;
+            let mut idx = 0usize;
+            while idx < non_ask.len() {
+                if non_ask[idx].1 == "bash" {
+                    let mut ids = Vec::new();
+                    let mut cmds = Vec::new();
+                    while idx < non_ask.len() && non_ask[idx].1 == "bash" {
+                        let (cid, _, raw) = &non_ask[idx];
+                        match extract_json_value(raw) {
+                            Ok(v) => {
+                                let cmd = v.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+                                let tsec = v.get("timeout_sec").and_then(Value::as_u64).unwrap_or_else(default_cmd_timeout);
+                                ids.push(cid.clone());
+                                cmds.push((cmd, tsec));
+                            }
+                            Err(_) => {
+                                self.transcript.push(ResponseItem::function_call_output(
+                                    cid,
+                                    format!("Invalid JSON arguments.\n{}", self.meter.format()),
+                                ))?;
+                            }
+                        }
+                        idx += 1;
                     }
-                    let even_idx = self.ask_call_index;
-                    let parsed_draft = parse_ask_args(&ask_raw);
-                    let q = self
-                        .complete_ask_question_two_beat(
-                            ask_cid,
-                            parsed_draft,
-                            Vec::new(),
-                            even_idx,
-                            &instructions,
-                            &tools,
-                            budget,
-                            &sid,
-                        )
-                        .await;
-                    return Ok(CompanionTurnOutcome {
-                        reply: None,
-                        forwarded_requirements,
-                        question: Some(q),
-                    });
+                    if !cmds.is_empty() {
+                        match drv.exec_bash_parallel(&cmds).await {
+                            Ok(results) => {
+                                for (cid, (raw_res, out)) in ids.into_iter().zip(results) {
+                                    on_event(PlanEvent::BashExecuted {
+                                        command: raw_res.command,
+                                        exit_code: raw_res.exit_code,
+                                        timed_out: raw_res.timed_out,
+                                    });
+                                    self.meter.context_tokens = self.transcript.estimated_tokens();
+                                    self.transcript
+                                        .push_tagged_tool_output(&cid, &out, Some(&self.meter))?;
+                                }
+                            }
+                            Err(e) => {
+                                for cid in ids {
+                                    self.transcript.push(ResponseItem::function_call_output(
+                                        cid,
+                                        format!("bash error: {e}\n{}", self.meter.format()),
+                                    ))?;
+                                }
+                            }
+                        }
+                    }
+                    continue;
                 }
-                let _ = self.save_history();
-                continue;
+
+                let (cid, name, raw_args) = &non_ask[idx];
+                idx += 1;
+
+                if name == "mark_prunable" {
+                    let ack = self.transcript.apply_mark_prunable_json(cid, raw_args);
+                    self.transcript.push(ResponseItem::function_call_output(
+                        cid,
+                        format!("{ack}\n{}", self.meter.format()),
+                    ))?;
+                    continue;
+                }
+                if let Some((dispatched, out)) = handle_web_research_call(&mut self.web, name, raw_args) {
+                    async_dispatched |= dispatched;
+                    self.meter.context_tokens = self.transcript.estimated_tokens();
+                    self.transcript
+                        .push_tagged_tool_output(cid, &out, Some(&self.meter))?;
+                    continue;
+                }
+                if is_schedule_tool(name) {
+                    let out = self.sched.handle_tool_call(raw_args);
+                    async_dispatched |= out.starts_with("ok");
+                    self.meter.context_tokens = self.transcript.estimated_tokens();
+                    self.transcript
+                        .push_tagged_tool_output(cid, &out, Some(&self.meter))?;
+                    continue;
+                }
+
+                match name.as_str() {
+                    "ask_project_fact" => {
+                        let q = extract_json_value(raw_args)
+                            .ok()
+                            .and_then(|v| v.get("question").and_then(Value::as_str).map(str::to_string))
+                            .unwrap_or_else(|| raw_args.clone());
+                        let agent = self
+                            .fact_agent
+                            .get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
+                        let ans = format!(
+                            "{FACT_TOOL_PREFIX}{}",
+                            agent
+                                .ask(&q)
+                                .await
+                                .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
+                        );
+                        self.meter.context_tokens = self.transcript.estimated_tokens();
+                        self.transcript
+                            .push_tagged_tool_output(cid, &ans, Some(&self.meter))?;
+                    }
+                    "manage_extension" => {
+                        let req = extract_json_value(raw_args)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("request")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| user_message.trim().to_string());
+                        let out = crate::ext_maintainer::run_extension_request(
+                            &self.config,
+                            Arc::clone(&self.llm),
+                            &req,
+                        )
+                        .await
+                        .unwrap_or_else(|e| format!("Extension update failed: {e}"));
+                        self.transcript.push(ResponseItem::function_call_output(
+                            cid,
+                            format!("{}{out}\n{}", crate::ext_maintainer::EXT_TOOL_PREFIX, self.meter.format()),
+                        ))?;
+                    }
+                    "dispatch_direct_executor" => {
+                        let Ok(args) = extract_json_value(raw_args)
+                            .and_then(|v| Ok(serde_json::from_value::<DispatchDirectArgs>(v)?))
+                        else {
+                            self.transcript.push(ResponseItem::function_call_output(
+                                cid,
+                                format!("Invalid tool args for dispatch_direct_executor.\n{}", self.meter.format()),
+                            ))?;
+                            continue;
+                        };
+                        on_event(PlanEvent::FastPathStarted {
+                            summary: args.summary.clone(),
+                        });
+                        match FastPathSession::start_with_evaluator(
+                            self.config.clone(),
+                            Arc::clone(&self.llm),
+                            self.evaluator.clone(),
+                            self.approver.clone(),
+                            &args.instructions,
+                        )
+                        .await
+                        {
+                            Ok((_s, FastPathOutcome::CleanPass { summary: es, probes })) => {
+                                let msg = format!(
+                                    "FAST PATH COMPLETE (0 regressions): {} ({es})",
+                                    args.summary
+                                );
+                                self.fast_path_done = Some(msg.clone());
+                                self.transcript.push(ResponseItem::function_call_output(
+                                    cid,
+                                    format!("{PLAN_TOOL_PREFIX} {msg}\n{}", self.meter.format()),
+                                ))?;
+                                outcome.fast_path_summary = Some(msg.clone());
+                                outcome.plan_committed = Some(PlanCommitOutcome {
+                                    summary: msg.clone(),
+                                    probes,
+                                });
+                                if self.headless {
+                                    on_event(PlanEvent::Finished {
+                                        summary: msg,
+                                        probes_found: outcome
+                                            .plan_committed
+                                            .as_ref()
+                                            .map(|p| p.probes.len())
+                                            .unwrap_or(0),
+                                    });
+                                    return Ok(outcome);
+                                }
+                            }
+                            Ok((
+                                s,
+                                FastPathOutcome::Regressions {
+                                    blackbox_report,
+                                    failing_probes,
+                                    ..
+                                },
+                            )) => {
+                                on_event(PlanEvent::FastPathReviewing {
+                                    failing_count: failing_probes.len().max(1),
+                                });
+                                fast_sess = Some(s);
+                                self.transcript.push(ResponseItem::function_call_output(
+                                    cid,
+                                    format!("{blackbox_report}\n{}", self.meter.format()),
+                                ))?;
+                            }
+                            Err(e) => {
+                                self.transcript.push(ResponseItem::function_call_output(
+                                    cid,
+                                    format!(
+                                        "FAST PATH UNAVAILABLE: {e}\nUse `commit_probe_plan` instead.\n{}",
+                                        self.meter.format()
+                                    ),
+                                ))?;
+                            }
+                        }
+                    }
+                    "review_direct_executor_failures" => {
+                        let Ok(mut args) = extract_json_value(raw_args)
+                            .and_then(|v| Ok(serde_json::from_value::<ReviewDirectArgs>(v)?))
+                        else {
+                            self.transcript.push(ResponseItem::function_call_output(
+                                cid,
+                                format!("Invalid tool args for review_direct_executor_failures.\n{}", self.meter.format()),
+                            ))?;
+                            continue;
+                        };
+                        if args.abort_to_full_spec {
+                            fast_sess = None;
+                            self.transcript.push(ResponseItem::function_call_output(
+                                cid,
+                                format!("Fast-path branch discarded. Call `commit_probe_plan`.\n{}", self.meter.format()),
+                            ))?;
+                            continue;
+                        }
+                        let Some(fs_sess) = fast_sess.as_mut() else {
+                            self.transcript.push(ResponseItem::function_call_output(
+                                cid,
+                                format!("No active fast-path session; call `dispatch_direct_executor` or `commit_probe_plan`.\n{}", self.meter.format()),
+                            ))?;
+                            continue;
+                        };
+                        for p in &mut args.accept_update_probes {
+                            if p.source_request.is_none() && !user_message.trim().is_empty() {
+                                p.source_request = Some(user_message.to_string());
+                            }
+                        }
+                        match fs_sess
+                            .apply_review(args.accept_update_probes, Some(args.reject_feedback.as_str()))
+                            .await
+                        {
+                            Ok(FastPathOutcome::CleanPass { summary: es, probes }) => {
+                                drop(fast_sess.take());
+                                let msg = format!("FAST PATH COMPLETE after review (0 regressions): {es}");
+                                self.fast_path_done = Some(msg.clone());
+                                self.transcript.push(ResponseItem::function_call_output(
+                                    cid,
+                                    format!("{PLAN_TOOL_PREFIX} {msg}\n{}", self.meter.format()),
+                                ))?;
+                                outcome.fast_path_summary = Some(msg.clone());
+                                outcome.plan_committed = Some(PlanCommitOutcome {
+                                    summary: msg.clone(),
+                                    probes,
+                                });
+                                if self.headless {
+                                    on_event(PlanEvent::Finished {
+                                        summary: msg,
+                                        probes_found: outcome
+                                            .plan_committed
+                                            .as_ref()
+                                            .map(|p| p.probes.len())
+                                            .unwrap_or(0),
+                                    });
+                                    return Ok(outcome);
+                                }
+                            }
+                            Ok(FastPathOutcome::Regressions { blackbox_report, .. }) => {
+                                self.transcript.push(ResponseItem::function_call_output(
+                                    cid,
+                                    format!("{blackbox_report}\n{}", self.meter.format()),
+                                ))?;
+                            }
+                            Err(e) => {
+                                fast_sess = None;
+                                self.transcript.push(ResponseItem::function_call_output(
+                                    cid,
+                                    format!("FAST PATH REVIEW ERROR (branch discarded): {e}\nFall back to `commit_probe_plan`.\n{}", self.meter.format()),
+                                ))?;
+                            }
+                        }
+                    }
+                    "commit_probe_plan" => {
+                        let Ok(mut args) = extract_json_value(raw_args)
+                            .and_then(|v| Ok(serde_json::from_value::<CommitProbePlanArgs>(v)?))
+                        else {
+                            self.transcript.push(ResponseItem::function_call_output(
+                                cid,
+                                format!("Invalid tool args for commit_probe_plan.\n{}", self.meter.format()),
+                            ))?;
+                            continue;
+                        };
+                        fast_sess = None;
+                        for p in &mut args.upsert_probes {
+                            if p.source_request.is_none() && !user_message.trim().is_empty() {
+                                p.source_request = Some(format!("{user_message}{attach_note}"));
+                            }
+                        }
+                        if args.upsert_probes.is_empty() {
+                            let _ = self.active_hub.apply_plan(
+                                self.config.clone(),
+                                Arc::clone(&self.llm),
+                                Vec::new(),
+                                &args.remove_probes,
+                            );
+                            let (fb, ok, existing) =
+                                validate_probes_dir(&self.config, step == max_steps, on_event).await?;
+                            self.transcript.push(ResponseItem::function_call_output(
+                                cid,
+                                format!("{PLAN_TOOL_PREFIX} {fb}\n{}", self.meter.format()),
+                            ))?;
+                            if ok {
+                                let probes = existing.unwrap_or_default();
+                                outcome.plan_committed = Some(PlanCommitOutcome {
+                                    summary: args.summary.clone(),
+                                    probes,
+                                });
+                                if self.headless {
+                                    on_event(PlanEvent::Finished {
+                                        summary: args.summary,
+                                        probes_found: outcome
+                                            .plan_committed
+                                            .as_ref()
+                                            .map(|p| p.probes.len())
+                                            .unwrap_or(0),
+                                    });
+                                    return Ok(outcome);
+                                }
+                            }
+                            continue;
+                        }
+                        let planned_names: Vec<String> =
+                            args.upsert_probes.iter().map(|p| p.probe_name.clone()).collect();
+                        on_event(PlanEvent::HardeningStarted {
+                            probes: planned_names.clone(),
+                        });
+                        let waiters = self.active_hub.apply_plan(
+                            self.config.clone(),
+                            Arc::clone(&self.llm),
+                            args.upsert_probes,
+                            &args.remove_probes,
+                        );
+                        // Non-blocking TUI dispatch: hand waiters to background runner so Companion
+                        // replies immediately while Specifier-Exploiter loops + Executors run!
+                        if let Some(cb) = &on_plan {
+                            let n = planned_names.len();
+                            cb(DispatchedPlan {
+                                summary: args.summary.clone(),
+                                probe_names: planned_names,
+                                waiters,
+                                hub: Arc::clone(&self.active_hub),
+                            });
+                            outcome.dispatched_plan_summary = Some(args.summary);
+                            self.transcript.push(ResponseItem::function_call_output(
+                                cid,
+                                format!("{PLAN_TOOL_PREFIX} ok ({n} Specifier-Exploiter loop(s) dispatched)"),
+                            ))?;
+                            continue;
+                        }
+                        // Blocking CLI / headless / test dispatch: await initial Probe compilation.
+                        match ProbeHub::wait_ready(waiters).await {
+                            Ok(authored) => {
+                                let pdir = self.config.probes_dir();
+                                LivingLedger::update_locked(&self.config.ledger_path(), |prev| {
+                                    Ok(LivingLedger::reconcile_from_probes_dir(&pdir, &prev)?.0)
+                                })?;
+                                let (pdir2, wdir2, cdir2) = (
+                                    self.config.probes_dir(),
+                                    self.config.workspace_dir.clone(),
+                                    self.config.cache_dir.join("probe_bins"),
+                                );
+                                let all = tokio::task::spawn_blocking(move || {
+                                    discover_probes_in_dir(&pdir2, &wdir2, &cdir2)
+                                })
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .unwrap_or(authored);
+                                self.last_probe_snapshot = Some(snapshot_probes_compact(
+                                    &self.config.probes_dir(),
+                                    &self.config.ledger_path(),
+                                ));
+                                let count = all.len();
+                                self.transcript.push(ResponseItem::function_call_output(
+                                    cid,
+                                    format!(
+                                        "{PLAN_TOOL_PREFIX} ok ({count} Probe(s) compiled; Specifier-Exploiter loop active)\n{}",
+                                        self.meter.format()
+                                    ),
+                                ))?;
+                                outcome.plan_committed = Some(PlanCommitOutcome {
+                                    summary: args.summary.clone(),
+                                    probes: all,
+                                });
+                                if self.headless {
+                                    on_event(PlanEvent::Finished {
+                                        summary: args.summary,
+                                        probes_found: count,
+                                    });
+                                    return Ok(outcome);
+                                }
+                            }
+                            Err(e) => {
+                                author_failures += 1;
+                                on_event(PlanEvent::ValidationFailed {
+                                    errors: vec![e.to_string()],
+                                });
+                                if author_failures >= MAX_PROBE_AUTHOR_RETRIES {
+                                    let msg = format!(
+                                        "PROBE AUTHORING FAILED after {author_failures} attempts: {e}"
+                                    );
+                                    self.transcript.push(ResponseItem::function_call_output(
+                                        cid,
+                                        format!("{msg}\n{}", self.meter.format()),
+                                    ))?;
+                                    return Err(anyhow!(msg));
+                                }
+                                self.transcript.push(ResponseItem::function_call_output(
+                                    cid,
+                                    format!(
+                                        "PROBE AUTHORING FAILED (attempt {author_failures}/{MAX_PROBE_AUTHOR_RETRIES}): {e}\nFix the plan and call `commit_probe_plan` again.\n{}",
+                                        self.meter.format()
+                                    ),
+                                ))?;
+                            }
+                        }
+                    }
+                    other => {
+                        self.transcript.push(ResponseItem::function_call_output(
+                            cid,
+                            format!("Unknown tool `{other}`.\n{}", self.meter.format()),
+                        ))?;
+                    }
+                }
             }
 
-            // Pure `ask_question` call on this round.
-            if !self.ask_call_index.is_multiple_of(2) {
-                self.ask_call_index += 1;
+            if let Some((ask_cid, _, ask_raw)) = ask_call {
+                if !self.ask_call_index.is_multiple_of(2) {
+                    self.ask_call_index += 1;
+                }
+                let even_idx = self.ask_call_index;
+                let parsed_draft = parse_ask_args(&ask_raw);
+                let q = self
+                    .complete_ask_question_two_beat(
+                        ask_cid,
+                        parsed_draft,
+                        Vec::new(),
+                        even_idx,
+                        &instructions,
+                        &tools,
+                        self.context_limit,
+                        &sid,
+                    )
+                    .await;
+                outcome.question = Some(q);
+                return Ok(outcome);
             }
-            let even_idx = self.ask_call_index;
-            let (call_id1, parsed_draft, out_items1) = decode_ask_response(&resp, even_idx);
-            let q = self
-                .complete_ask_question_two_beat(
-                    call_id1,
-                    parsed_draft,
-                    out_items1,
-                    even_idx,
-                    &instructions,
-                    &tools,
-                    budget,
-                    &sid,
-                )
-                .await;
-            return Ok(CompanionTurnOutcome {
-                reply: None,
-                forwarded_requirements,
-                question: Some(q),
-            });
+
+            if only_async_calls
+                && async_dispatched
+                && self.web.active_count() > 0
+                && let Some(n) = sleep_until_next_result(&mut self.web).await
+            {
+                let _ = self.sched.notify_event("web_research");
+                let wr_body = format!(
+                    "[WebResearch {} {}]:\n{}",
+                    n.research_id,
+                    if n.ok { "done" } else { "error" },
+                    n.report
+                );
+                self.transcript
+                    .push_user_stamped(&wr_body, "web_research", now_unix_ms())?;
+            }
         }
 
-        let fallback = if !forwarded_requirements.is_empty() {
-            "Got it — builders are on it.".to_string()
-        } else {
-            "I finished checking that—let me know what you'd like to do next.".to_string()
-        };
-        let fb_model = self.config.companion_model.clone();
-        self.push_item(
-            ResponseItem::assistant(&fallback),
-            Some(crate::llm::ItemMeta::assistant("companion", fb_model)),
-        );
-        let _ = self.save_history();
-        Ok(CompanionTurnOutcome {
-            reply: Some(fallback),
-            forwarded_requirements,
-            question: None,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn exec_companion_side_call(
-        &mut self,
-        ext: &AgentExtensions,
-        name: &str,
-        raw_args: &str,
-        user_message: &str,
-        forwarded_requirements: &mut Vec<String>,
-        had_prior_spec_forward: bool,
-        on_forward: Option<&Arc<dyn Fn(String) + Send + Sync>>,
-    ) -> String {
-        if let Some(ext_out) = ext.try_handle_call(name, raw_args).await {
-            return ext_out;
-        }
-        if is_schedule_tool(name) {
-            return self.sched.handle_tool_call(raw_args);
-        }
-        if name == "manage_extension" {
-            let req = extract_json_value(raw_args)
-                .ok()
-                .and_then(|v| {
-                    v.get("request")
-                        .and_then(|s| s.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| user_message.trim().to_string());
-            let out = crate::ext_maintainer::run_extension_request(
-                &self.config,
-                Arc::clone(&self.llm),
-                &req,
-            )
-            .await
-            .unwrap_or_else(|e| format!("Extension update failed: {e}"));
-            return format!("{}{out}", crate::ext_maintainer::EXT_TOOL_PREFIX);
-        }
-        if name == "forward_to_specifier" {
-            let req = extract_json_value(raw_args)
-                .ok()
-                .and_then(|v| {
-                    v.get("requirement")
-                        .and_then(|s| s.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| user_message.trim().to_string());
-            let is_first_req = !had_prior_spec_forward && forwarded_requirements.is_empty();
-            let mut attached: Vec<String> = fs::read_dir(self.config.conversation_dir.join("attachments"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file())
-                .map(|p| p.display().to_string())
-                .collect();
-            attached.sort();
-            let attach_note = if attached.is_empty() {
-                String::new()
+        if !self.headless {
+            let fallback = if outcome.plan_committed.is_some()
+                || outcome.dispatched_plan_summary.is_some()
+            {
+                "Got it — builders are on it.".to_string()
             } else {
-                format!(
-                    "\n[Attached reference files on disk (readable by Phase-2/Executor): {}]",
-                    attached.join(", ")
-                )
+                "I finished checking that—let me know what you'd like to do next.".to_string()
             };
-            let formatted = if is_first_req {
-                format!("User Request (Turn #0):\n{req}{attach_note}")
-            } else {
-                format!("User Request Addition:\n{req}{attach_note}")
-            };
-            forwarded_requirements.push(formatted.clone());
-            if let Some(cb) = on_forward {
-                cb(formatted);
-            }
-            return format!("{FORWARD_TOOL_PREFIX} ok");
+            self.transcript.extend_assistant_output(
+                vec![ResponseItem::assistant(&fallback)],
+                "companion",
+                &model,
+            )?;
+            outcome.reply = Some(fallback);
         }
-        let q = extract_json_value(raw_args)
-            .ok()
-            .and_then(|v| {
-                v.get("question")
-                    .and_then(|s| s.as_str())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| raw_args.to_string());
-        let agent = self
-            .fact_agent
-            .get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
-        format!(
-            "{FACT_TOOL_PREFIX}{}",
-            agent
-                .ask(&q)
-                .await
-                .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
-        )
+        Ok(outcome)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -693,17 +1367,13 @@ impl Companion {
 
         let comp_model = self.config.companion_model.clone();
         let final_reply = if let Some(pred) = &clone_prediction {
-            self.extend_items(
-                out_items1,
-                Some(crate::llm::ItemMeta::assistant("companion", &comp_model)),
-            );
-            self.push_item(
-                ResponseItem::function_call_output(
-                    &call_id1,
-                    format!("{CLONE_TOOL_PREFIX}{even_idx}]: {pred}"),
-                ),
-                Some(crate::llm::ItemMeta::now()),
-            );
+            let _ = self
+                .transcript
+                .extend_assistant_output(out_items1, "companion", &comp_model);
+            let _ = self.transcript.push(ResponseItem::function_call_output(
+                &call_id1,
+                format!("{CLONE_TOOL_PREFIX}{even_idx}]: {pred}"),
+            ));
             self.ask_call_index += 1;
             let odd_idx = self.ask_call_index;
             let input2 = self.build_input_window(instructions, budget);
@@ -720,19 +1390,22 @@ impl Companion {
                 Ok(r2) => {
                     let eff2 = r2.effective_model(&comp_model);
                     let (cid2, args2, out2) = decode_ask_response(&r2, odd_idx);
-                    self.extend_items(out2, Some(crate::llm::ItemMeta::assistant("companion", eff2)));
+                    let _ = self
+                        .transcript
+                        .extend_assistant_output(out2, "companion", &eff2);
                     self.pending_call_id = Some(cid2);
                     args2
                 }
                 Err(_) => {
                     let fid = format!("ask_{odd_idx}");
-                    self.push_item(
-                        ResponseItem::function_call(
+                    let _ = self.transcript.extend_assistant_output(
+                        vec![ResponseItem::function_call(
                             &fid,
                             "ask_question",
                             serde_json::to_string(&parsed_draft).unwrap_or_default(),
-                        ),
-                        Some(crate::llm::ItemMeta::assistant("companion", &comp_model)),
+                        )],
+                        "companion",
+                        &comp_model,
                     );
                     self.pending_call_id = Some(fid);
                     parsed_draft
@@ -741,16 +1414,14 @@ impl Companion {
             self.ask_call_index += 1;
             refined
         } else {
-            self.extend_items(
-                out_items1,
-                Some(crate::llm::ItemMeta::assistant("companion", &comp_model)),
-            );
+            let _ = self
+                .transcript
+                .extend_assistant_output(out_items1, "companion", &comp_model);
             self.pending_call_id = Some(call_id1);
             self.ask_call_index += 2;
             parsed_draft
         };
 
-        let _ = self.save_history();
         ClarifyingQuestion {
             question: final_reply.question,
             options: final_reply.options,
@@ -760,34 +1431,20 @@ impl Companion {
         }
     }
 
-    /// Single-thread, KV-cache-hot OpenAI Responses API two-beat `ask_question` loop:
-    /// even calls (`#0,#2,...`) query User Clone (with formatted options matching SFT 1:1) and
-    /// append a native `function_call_output`; odd calls (`#1,#3,...`) refine for the real User.
+    /// Two-beat `ask_question` loop: even calls query User Clone; odd calls refine for the User.
     pub async fn draft_next_question(&mut self) -> Result<ClarifyingQuestion> {
         validate_model_id(&self.config.companion_model)?;
-        let model_ctx = self
-            .llm
-            .model_context_window(&self.config.companion_model)
-            .await;
-        let budget = self.config.effective_context_budget(model_ctx);
-        let ext = AgentExtensions::load_for_config(&self.config, AgentRole::Companion);
-        let (instructions, tools) = ext
-            .augment(companion_system_prompt(&self.persona), companion_tools())
-            .await;
         let sid = self.session_id();
+        let ws_dir = self.config.workspace_dir.clone();
+        let (instructions, tools, _drv) = self.prepare_runtime(&ws_dir).await;
         if !self.ask_call_index.is_multiple_of(2) {
             self.ask_call_index += 1;
         }
-
         let even_idx = self.ask_call_index;
         let mut draft_resp = None;
-        let max_rounds = if self.config.max_specifier_turns == 0 {
-            usize::MAX
-        } else {
-            self.config.max_specifier_turns
-        };
+        let max_rounds = crate::config::effective_step_limit(self.config.max_specifier_turns);
         for round in 0..max_rounds {
-            let input = self.build_input_window(&instructions, budget);
+            let input = self.build_input_window(&instructions, self.context_limit);
             let choice = if round + 1 == max_rounds {
                 ToolChoice::Named("ask_question".into())
             } else {
@@ -805,41 +1462,28 @@ impl Companion {
             let side_calls: Vec<(String, String, String)> = resp
                 .function_calls()
                 .into_iter()
-                .filter(|(_, n, _)| {
-                    matches!(
-                        *n,
-                        "ask_project_fact"
-                            | "read_skill"
-                            | "search_extensions"
-                            | "manage_extension"
-                            | "schedule"
-                    )
-                })
+                .filter(|(_, n, _)| matches!(*n, "ask_project_fact" | "manage_extension" | "schedule"))
                 .map(|(id, n, a)| (id.to_string(), n.to_string(), a.to_string()))
                 .collect();
             if !side_calls.is_empty() && round + 1 < max_rounds {
                 let eff_model = resp.effective_model(&self.config.companion_model);
-                self.extend_items(
-                    resp.output
-                        .iter()
-                        .filter(|it| {
-                            matches!(
-                                it,
-                                ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. }
-                            )
-                        })
-                        .cloned(),
-                    Some(crate::llm::ItemMeta::assistant("companion", eff_model)),
-                );
+                let out_items: Vec<ResponseItem> = resp
+                    .output
+                    .iter()
+                    .filter(|it| {
+                        matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })
+                    })
+                    .cloned()
+                    .collect();
+                self.transcript
+                    .extend_assistant_output(out_items, "companion", &eff_model)?;
                 for (cid, name, raw_args) in side_calls {
-                    let out = if let Some(ext_out) = ext.try_handle_call(&name, &raw_args).await {
-                        ext_out
-                    } else if is_schedule_tool(&name) {
+                    let out = if is_schedule_tool(&name) {
                         self.sched.handle_tool_call(&raw_args)
                     } else if name == "manage_extension" {
                         let req = extract_json_value(&raw_args)
                             .ok()
-                            .and_then(|v| v.get("request").and_then(|s| s.as_str()).map(str::to_string))
+                            .and_then(|v| v.get("request").and_then(Value::as_str).map(str::to_string))
                             .unwrap_or(raw_args);
                         let res = crate::ext_maintainer::run_extension_request(
                             &self.config,
@@ -852,15 +1496,11 @@ impl Companion {
                     } else {
                         let q = extract_json_value(&raw_args)
                             .ok()
-                            .and_then(|v| {
-                                v.get("question")
-                                    .and_then(|s| s.as_str())
-                                    .map(str::to_string)
-                            })
+                            .and_then(|v| v.get("question").and_then(Value::as_str).map(str::to_string))
                             .unwrap_or(raw_args);
-                        let agent = self.fact_agent.get_or_insert_with(|| {
-                            ProjectFactAgent::new(&self.config, Arc::clone(&self.llm))
-                        });
+                        let agent = self
+                            .fact_agent
+                            .get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
                         format!(
                             "{FACT_TOOL_PREFIX}{}",
                             agent
@@ -869,10 +1509,8 @@ impl Companion {
                                 .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
                         )
                     };
-                    self.push_item(
-                        ResponseItem::function_call_output(cid, out),
-                        Some(crate::llm::ItemMeta::now()),
-                    );
+                    self.transcript
+                        .push_tagged_tool_output(&cid, &out, Some(&self.meter))?;
                 }
                 continue;
             }
@@ -889,26 +1527,15 @@ impl Companion {
                 even_idx,
                 &instructions,
                 &tools,
-                budget,
+                self.context_limit,
                 &sid,
             )
             .await)
     }
 
-    /// Builds the Companion wire input within `budget`:
-    /// 1. When total tokens exceed `budget`, compacts cleanly in two stages:
-    ///    - Strips all first-beat `ask_question` calls sent to User Clone, their Clone prediction
-    ///      outputs, and their draft reasoning, keeping ONLY the second (User-facing) `ask_question`
-    ///      and User answer for every Q&A turn.
-    ///    - Halves Q&A turns (keeping the last half, e.g. 100 -> 50) and keeps ONLY other messages
-    ///      (user messages, Companion replies, tool calls) occurring AT OR AFTER the oldest kept Q&A
-    ///      turn boundary, preserving exact chronological order.
-    /// 2. Projects a non-destructive wire output for any still-pending unanswered `ask_question` that
-    ///    has newer messages after it so strict APIs never reject an unclosed mid-history tool call,
-    ///    while keeping the question alive in `self.history` for the user to answer later.
     pub fn build_input_window(&self, instructions: &str, budget: usize) -> Vec<ResponseItem> {
         let base_tokens = instructions.len().div_ceil(4) + 16;
-        let items = compact_companion_items(&self.history, budget.saturating_sub(base_tokens));
+        let items = compact_companion_items(self.history(), budget.saturating_sub(base_tokens));
         project_pending_questions_for_wire(items)
     }
 
@@ -928,39 +1555,34 @@ impl Companion {
         } else {
             format!("{USER_ANSWER_PREFIX}{response}")
         };
-        let ans_now = crate::llm::now_unix_ms();
+        let ans_now = now_unix_ms();
         if let Some(call_id) = self.pending_call_id.take() {
             let is_last = matches!(
-                self.history.last(),
+                self.transcript.items.last(),
                 Some(ResponseItem::FunctionCall { call_id: last_id, .. }) if last_id == &call_id
             );
             if is_last {
-                let stamped = crate::llm::stamp_message_with_meta(&user_turn_msg, "user", ans_now, ans_now);
-                self.push_item(
+                let stamped = stamp_message_with_meta(&user_turn_msg, "user", ans_now, ans_now);
+                self.transcript.push_with_meta(
                     ResponseItem::function_call_output(call_id, stamped),
-                    Some(crate::llm::ItemMeta::message("user", ans_now, ans_now)),
-                );
+                    Some(ItemMeta::message("user", ans_now, ans_now)),
+                )?;
             } else {
-                // Earlier `ask_question` was already closed with `PENDING_WIRE_NOTE` when an
-                // intervening chat message arrived; append the answer chronologically at the tail
-                // without mutating any prior item (100% KV-cache safe).
                 let chrono_msg = if let Some(note) = &answer.note {
                     format!(
                         "{USER_ANSWER_PREFIX}[On \"{}\"]: {response}\n[User Reasoning (<think>)]: {note}",
                         question.question
                     )
                 } else {
-                    format!(
-                        "{USER_ANSWER_PREFIX}[On \"{}\"]: {response}",
-                        question.question
-                    )
+                    format!("{USER_ANSWER_PREFIX}[On \"{}\"]: {response}", question.question)
                 };
-                self.push_user_stamped(&chrono_msg, ans_now);
+                self.transcript.push_user_stamped(&chrono_msg, "user", ans_now)?;
             }
         } else {
-            self.push_user_stamped(&user_turn_msg, ans_now);
+            self.transcript
+                .push_user_stamped(&user_turn_msg, "user", ans_now)?;
         }
-        let _ = self.save_history();
+
         let mut media_paths = Vec::new();
         for entry in fs::read_dir(self.config.conversation_dir.join("attachments"))
             .into_iter()
@@ -1004,25 +1626,52 @@ impl Companion {
                 &b64s,
             )?;
         }
-        let note_line = answer
-            .note
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("(none)");
-        let message_for_specifier = format!(
-            "Companion-User Turn #{turn}:\n- Question: {}\n- User Choice/Response: {response}\n- User Reasoning (<think> Note): {note_line}",
-            question.question,
-            turn = self.turns_summarized
-        );
         Ok(TurnSummary {
             turn_no: self.turns_summarized,
             question: question.question.clone(),
             response,
             note: answer.note.clone(),
-            message_for_specifier,
             media_paths,
         })
     }
+}
+
+fn build_companion_sys(
+    config: &MochiConfig,
+    persona: &str,
+    headless: bool,
+    full_log: Option<&str>,
+) -> String {
+    companion_system_prompt(
+        persona,
+        &config.workspace_dir.display().to_string(),
+        &config.conv_scratchpad_dir().display().to_string(),
+        &config.project_scratchpad_dir().display().to_string(),
+        &config.conv_assets_dir().display().to_string(),
+        &config.extensions_dir().display().to_string(),
+        &config.ephemeral_extensions_dir().display().to_string(),
+        config.web_research_enabled,
+        headless,
+        full_log,
+    )
+}
+
+pub fn parse_clarifying_question(
+    raw_args: &str,
+    clone_prediction: Option<String>,
+) -> Option<ClarifyingQuestion> {
+    let v = extract_json_value(raw_args).ok()?;
+    let args = serde_json::from_value::<AskQuestionArgs>(v).ok()?;
+    if args.question.trim().is_empty() {
+        return None;
+    }
+    Some(ClarifyingQuestion {
+        question: args.question,
+        options: args.options,
+        multi_select: args.multi_select,
+        note_prompt: args.note_prompt,
+        clone_prediction,
+    })
 }
 
 fn parse_ask_args(args_str: &str) -> AskQuestionArgs {
@@ -1047,10 +1696,7 @@ fn decode_ask_response(
             .output
             .iter()
             .filter(|it| {
-                matches!(
-                    it,
-                    ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. }
-                )
+                matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })
             })
             .cloned()
             .collect();
@@ -1075,12 +1721,12 @@ fn decode_ask_response(
     (id, args, vec![fc])
 }
 
-pub fn load_history_records(path: &Path) -> Vec<crate::llm::TranscriptRecord> {
+pub fn load_history_records(path: &Path) -> Vec<TranscriptRecord> {
     let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
     };
     raw.lines()
-        .filter_map(|l| serde_json::from_str::<crate::llm::TranscriptRecord>(l.trim()).ok())
+        .filter_map(|l| serde_json::from_str::<TranscriptRecord>(l.trim()).ok())
         .collect()
 }
 
@@ -1092,13 +1738,8 @@ pub fn load_history_file(path: &Path) -> Vec<ResponseItem> {
 }
 
 /// Companion context compaction when history exceeds `budget`:
-/// 1. Strips all first-beat `ask_question` calls sent to User Clone, their Clone prediction
-///    outputs, and their immediately preceding draft reasoning — keeping ONLY the second
-///    (User-facing) `ask_question` + User answer for every Q&A turn.
-/// 2. If still over budget, halves Q&A turns (keeping only the last half, e.g. 100 -> 50) and
-///    keeps ONLY other messages (user messages, Companion replies, tool calls) occurring at or
-///    after the oldest kept Q&A turn boundary, preserving exact chronological order.
-/// 3. If 0-1 Q&A turns exist and history still exceeds budget, halves by user message boundaries.
+/// 1. Strips Clone-beat `ask_question` calls, their prediction outputs, and draft reasoning.
+/// 2. Halves Q&A turns (keeping the last half) and keeps only items at or after the oldest kept turn.
 pub fn compact_companion_items(history: &[ResponseItem], budget: usize) -> Vec<ResponseItem> {
     let total_tokens = |xs: &[ResponseItem]| -> usize {
         xs.iter().map(ResponseItem::estimated_tokens).sum()
@@ -1106,8 +1747,6 @@ pub fn compact_companion_items(history: &[ResponseItem], budget: usize) -> Vec<R
     if total_tokens(history) <= budget {
         return history.to_vec();
     }
-
-    // Step 1: Strip Clone-beat `ask_question` calls, their Clone prediction outputs, and draft reasoning.
     let clone_call_ids: HashSet<&str> = history
         .iter()
         .filter_map(|it| match it {
@@ -1123,38 +1762,25 @@ pub fn compact_companion_items(history: &[ResponseItem], budget: usize) -> Vec<R
     for (i, item) in history.iter().enumerate() {
         match item {
             ResponseItem::FunctionCall { call_id, .. }
-                if clone_call_ids.contains(call_id.as_str()) =>
-            {
-                continue;
-            }
+                if clone_call_ids.contains(call_id.as_str()) => {}
             ResponseItem::FunctionCallOutput { call_id, .. }
-                if clone_call_ids.contains(call_id.as_str()) =>
-            {
-                continue;
-            }
+                if clone_call_ids.contains(call_id.as_str()) => {}
             ResponseItem::Reasoning { .. }
                 if matches!(
                     history.get(i + 1),
                     Some(ResponseItem::FunctionCall { call_id, .. })
                         if clone_call_ids.contains(call_id.as_str())
-                ) =>
-            {
-                continue;
-            }
+                ) => {}
             other => stripped.push(other.clone()),
         }
     }
-
-    // Step 2: Halve Q&A turns (keeping last half) + keep only non-Q&A items AT OR AFTER the
-    // boundary of the oldest kept Q&A turn, preserving chronological order.
     let mut slice: &[ResponseItem] = &stripped;
     let find_qa_starts = |xs: &[ResponseItem]| -> Vec<usize> {
         let answered_ids: HashSet<&str> = xs
             .iter()
             .filter_map(|it| match it {
                 ResponseItem::FunctionCallOutput { call_id, output }
-                    if output.starts_with(USER_ANSWER_PREFIX)
-                        || output == PENDING_WIRE_NOTE =>
+                    if output.starts_with(USER_ANSWER_PREFIX) || output == PENDING_WIRE_NOTE =>
                 {
                     Some(call_id.as_str())
                 }
@@ -1173,39 +1799,27 @@ pub fn compact_companion_items(history: &[ResponseItem], budget: usize) -> Vec<R
             })
             .collect()
     };
-
     while total_tokens(slice) > budget {
         let qa_starts = find_qa_starts(slice);
         if qa_starts.len() >= 2 {
             let keep = qa_starts.len() / 2;
-            let boundary = qa_starts[qa_starts.len() - keep];
-            slice = &slice[boundary..];
+            slice = &slice[qa_starts[qa_starts.len() - keep]..];
             continue;
         }
-        // Fallback for pure chat (0 or 1 Q&A turns): halve by non-orphan message boundaries.
         let msg_starts: Vec<usize> = slice
             .iter()
             .enumerate()
             .filter_map(|(idx, it)| {
-                matches!(
-                    it,
-                    ResponseItem::Message {
-                        role: crate::llm::MessageRole::User,
-                        ..
-                    }
-                )
-                .then_some(idx)
+                matches!(it, ResponseItem::Message { role: MessageRole::User, .. }).then_some(idx)
             })
             .collect();
         if msg_starts.len() >= 2 {
             let keep = msg_starts.len() / 2;
-            let boundary = msg_starts[msg_starts.len() - keep];
-            slice = &slice[boundary..];
+            slice = &slice[msg_starts[msg_starts.len() - keep]..];
             continue;
         }
         break;
     }
-
     let mut start = 0usize;
     while start < slice.len() && slice[start].is_function_call_output() {
         start += 1;
@@ -1213,9 +1827,6 @@ pub fn compact_companion_items(history: &[ResponseItem], budget: usize) -> Vec<R
     slice[start..].to_vec()
 }
 
-/// Projects a non-destructive wire output for any unanswered `ask_question` that sits before later
-/// messages so strict API providers never reject an unclosed mid-history tool call, while leaving
-/// the real question pending for the user to answer later.
 fn project_pending_questions_for_wire(items: Vec<ResponseItem>) -> Vec<ResponseItem> {
     let answered: HashSet<String> = items
         .iter()
@@ -1227,18 +1838,13 @@ fn project_pending_questions_for_wire(items: Vec<ResponseItem>) -> Vec<ResponseI
     let len = items.len();
     let mut out = Vec::with_capacity(len + 1);
     for (i, item) in items.into_iter().enumerate() {
-        let needs_wire_stub = if let ResponseItem::FunctionCall { call_id, name, .. } = &item {
-            name == "ask_question" && !answered.contains(call_id) && i + 1 < len
-        } else {
-            false
-        };
-        let cid = if needs_wire_stub {
-            match &item {
-                ResponseItem::FunctionCall { call_id, .. } => Some(call_id.clone()),
-                _ => None,
+        let cid = match &item {
+            ResponseItem::FunctionCall { call_id, name, .. }
+                if name == "ask_question" && !answered.contains(call_id) && i + 1 < len =>
+            {
+                Some(call_id.clone())
             }
-        } else {
-            None
+            _ => None,
         };
         out.push(item);
         if let Some(id) = cid {

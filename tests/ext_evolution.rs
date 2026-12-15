@@ -26,7 +26,7 @@ use mochi::{
     mcp_config::{McpConfigFile, McpServerSpec, save_mcp_file},
     sandbox::{AllowAllApprover, DenyAllApprover, SandboxBackend, SandboxPolicy, detect_sandbox_backend, run_caged_command},
     session::SessionStore,
-    skills::{discover_skills, discover_skills_in, exec_read_skill_for_role, format_skills_index_for},
+    skills::{discover_skills, discover_skills_in, exec_read_skill_for_role, format_skills_index_cli},
 };
 use serde_json::json;
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
@@ -170,10 +170,8 @@ fn role_sliced_skills_and_single_universal_fts5_scale_and_concurrency() -> Resul
     assert!(exp_text.contains("scripts/check_wacc.py"));
     assert!(!exp_text.contains("Ask user about WACC"));
 
-    // Single universal FTS5 prompt is 100% static (exact byte equality at 0 vs 40 skills -> KV-cache safe!).
-    let p_empty = format_skills_index_for(&[], &store, AgentRole::Executor, true);
-    let p_forty = format_skills_index_for(&discovered, &store, AgentRole::Executor, true);
-    assert_eq!(p_empty, p_forty, "system prompt must remain 100% static regardless of extension count");
+    // Single universal FTS5 CLI prompt hint is 100% static (KV-cache safe regardless of extension count).
+    assert!(format_skills_index_cli().contains("mochi ext search"));
 
     // FTS5 BM25 returns exact top match & supports concurrent threads with zero SQLITE_BUSY!
     let hits = search_extensions_fts(&ws, &data_dir, Some(&eph_dir), &store, Some(AgentRole::Executor), "discounted cash flow", 5)?;
@@ -498,17 +496,17 @@ fn concurrent_extensions_repo_init_never_hits_git_index_lock_race() -> Result<()
 fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     use mochi::prompts::{
         companion_system_prompt, executor_decision_protocol, exploiter_system_prompt,
-        specifier_companion_system_prompt, specifier_system_prompt, verification_tooling_protocol,
+        specifier_system_prompt, verification_tooling_protocol,
     };
     use mochi::transcript::Transcript;
 
     // 1. Role-weighted protocols attack root biases from first principles without rigid example menus.
     let exec_proto = executor_decision_protocol(true);
     assert!(exec_proto.contains("Lazily-smart default"));
-    assert!(exec_proto.contains("who already solved this exact sub-problem for a living"));
-    assert!(exec_proto.contains("do not confuse being able to emit code or text with reaching practitioner quality"));
-    assert!(exec_proto.contains("Causal process reflection"));
-    assert!(exec_proto.contains("dated starting baselines"));
+    assert!(exec_proto.contains("who already solved this for a living"));
+    assert!(exec_proto.contains("Assess unaided limits honestly"));
+    assert!(exec_proto.contains("Causal reflection"));
+    assert!(exec_proto.contains("baselines, not monopolies"));
     assert!(
         !exec_proto.contains("UI/prompt/asset libraries"),
         "executor protocol must avoid stuffed parenthetical example menus"
@@ -516,27 +514,25 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
 
     let spec_v = verification_tooling_protocol(true, false);
     assert!(spec_v.contains("FAILS deterministically"));
-    assert!(spec_v.contains("A Probe that passes a sloppy implementation is broken."));
-    assert!(spec_v.contains("hand-rolled, fixed, or hardcoded assertions"));
+    assert!(spec_v.contains("fixed/hardcoded checks fail to generalize"));
 
     let expl_v = verification_tooling_protocol(false, true);
-    assert!(expl_v.contains("Verification-breaking protocol"));
-    assert!(expl_v.contains("shortcutting fake Adapters"));
+    assert!(expl_v.contains("Breaking protocol:"));
+    assert!(expl_v.contains("shortcutting output/Adapter"));
 
-    let comp = companion_system_prompt("");
+    let comp = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/e", "/ep", true, false, Some("/full.jsonl"));
     assert!(comp.contains("Honest limits:"));
     assert!(comp.contains("~60% ASD-STE100"));
+    assert!(comp.contains("strictly offline"));
+    assert!(comp.contains("ask_project_fact"));
 
-    let phase1 = specifier_companion_system_prompt("", "/ws");
-    assert!(phase1.contains("Honest limits & quality-bar enforcement"));
-    assert!(phase1.contains("~80% ASD-STE100"));
-
-    let phase2 = specifier_system_prompt("", "/ws", "api", "/p/api.rs", "/ps", "/cs", "/ca", "/e", "/ep", true, None);
-    assert!(phase2.contains("Verification & thinking protocol"));
-    assert!(phase2.contains("Stateful or sensitive targets"));
+    let spec = specifier_system_prompt("", "/ws", "api", "/p/api.rs", "/ps", "/cs", "/ca", "/e", "/ep", true, None);
+    assert!(spec.contains("Verification protocol:"));
+    assert!(spec.contains("replicate locally first"));
+    assert!(spec.len() < 3_800, "Specifier system prompt must stay ultra-lean (<3.8 KB), got {} bytes", spec.len());
 
     let expl = exploiter_system_prompt("/ws", "api", "/p/api.rs", "/cs", "/ps", "/e", "/ep", None);
-    assert!(expl.contains("Verification-breaking protocol"));
+    assert!(expl.contains("Breaking protocol:"));
 
     // 2. PostTaskEvolutionTrigger::from_conversation parses real TranscriptRecord logs accurately
     //    (no false positives from system prompts or prefix-matching skill names).
@@ -628,11 +624,9 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
         .block_on(ext_rt.try_handle_call("read_skill", r#"{"name":"data-analysis","file":""}"#))
         .unwrap_or_default();
     assert_eq!(read_out, "0 skills installed.");
-    // Tool list stays 100% static (KV-cache-stable) even when 0 extensions are installed.
-    let (_, spec_tools) = rt_handle.block_on(ext_rt.augment("sys".into(), Vec::new()));
-    assert_eq!(spec_tools.len(), 2);
-    assert_eq!(spec_tools[0].name, "search_extensions");
-    assert_eq!(spec_tools[1].name, "read_skill");
+    // Universal CLI extension prompt stays static with zero duplicated footers.
+    let aug_once = rt_handle.block_on(ext_rt.augment_for_bash("sys".into()));
+    assert!(aug_once.contains("mochi ext search"));
 
     // 4. Batch `search_extensions(queries: [...])` executes multiple queries in 1 call and deduplicates hits.
     let batch_tmp = tempdir()?;
@@ -718,7 +712,7 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
     use mochi::models_cache::ModelOption;
     use mochi::prompts::{
         companion_system_prompt, executor_system_prompt, exploiter_system_prompt,
-        specifier_companion_system_prompt, specifier_system_prompt,
+        specifier_system_prompt,
     };
     use mochi::tui_modals::palette_entries;
     use mochi::tui_sessions::{SessionItem, SessionsModalState};
@@ -819,54 +813,38 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
     sess.filter = "finance".into();
     assert_eq!(sess.filtered_items().first().map(|s| s.conv_id.as_str()), Some("c2"));
 
-    // 5. High-bar ownership & anti-satisficing prompt contracts across roles.
+    // 5. High-bar ownership, merged Companion boundaries, and ultra-lean prompts across all roles.
     let exec_p = executor_system_prompt("", "", "/ps", "/cs", "/ca", "/ad", "/ext", "/eph", true, 5, None);
-    let spec1_p = specifier_companion_system_prompt("", "/ws");
-    let spec2_p = specifier_system_prompt("", "/ws", "p", "/pr/p.rs", "/ps", "/cs", "/ca", "/ext", "/eph", true, None);
+    let spec_p = specifier_system_prompt("", "/ws", "p", "/pr/p.rs", "/ps", "/cs", "/ca", "/ext", "/eph", true, None);
     let exp_p = exploiter_system_prompt("/ws", "p", "/pr/p.rs", "/cs", "/ps", "/ext", "/eph", None);
-    let comp_p = companion_system_prompt("");
+    let comp_p = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/full.jsonl"));
     assert!(exec_p.contains("High-bar ownership") && exec_p.contains("keep-or-discard"));
-    assert!(spec1_p.contains("Never box Phase-2 or Executor into a narrow HOW") && spec1_p.contains("worktree merge conflicts"));
-    assert!(spec2_p.contains("Enforce ambitious outcomes, not prescribed HOW") && spec2_p.contains("Local workspace files and live execution are ground truth"));
-    assert!(exp_p.contains("Hunt mediocre loopholes"));
-    assert!(comp_p.contains("never be sycophantic"));
+    assert!(comp_p.contains("never be sycophantic") && comp_p.contains("merge conflicts"));
+    assert!(spec_p.contains("Enforce ambitious outcomes") && spec_p.contains("Local files and live execution are ground truth"));
+    assert!(exp_p.contains("sloppy, timid, or shortcutting"));
 
-    // 6. Universal agent-isolation mental model, small-or-large per-turn pruning, and live-exec Phase-2 framing.
-    for p in [&comp_p, &spec1_p, &spec2_p, &exp_p, &exec_p] {
-        assert!(p.contains("Agent isolation: other agents do not share your memory"), "every agent prompt must teach isolation");
+    // 6. Universal isolation, permanent-delete pruning framing, live-exec Specifier, and zero Phase 1/2 leftovers.
+    for p in [&comp_p, &spec_p, &exp_p, &exec_p] {
+        assert!(p.contains("Isolation: other agents do not see your memory"), "every agent prompt must teach isolation");
+        assert!(p.contains("PERMANENTLY DELETES") && p.contains("NOT a progress checkpoint") && p.contains("note: null"));
+        assert!(!p.contains("Phase 1") && !p.contains("Phase 2") && !p.contains("Phase 3"), "Phase 1/2/3 must be eradicated");
     }
-    for p in [&spec1_p, &spec2_p, &exp_p, &exec_p] {
-        assert!(p.contains("small or large") && p.contains("note: null"), "pruning rule must cover every finished output, not only large dumps");
-        assert!(p.contains("do NOT mark an output while you still need its lines"), "pruning rule must prevent premature self-amnesia");
-        assert!(!p.contains("from a large output"), "must not restrict pruning to large outputs only");
-    }
-    assert!(spec2_p.contains("you CAN and MUST run workspace code"));
-    assert!(spec2_p.contains("Never `cat` whole files"));
-    assert!(spec2_p.contains("end your turn with NO tool calls to sleep"));
-    assert_eq!(
-        spec2_p.matches("mochi ext search").count(),
-        1,
-        "Phase-2 prompt must include exactly one extension discovery clause"
-    );
-    let aug_spec2 = mochi::ext_runtime::AgentExtensions::load_for_config(
+    assert!(spec_p.contains("RUN live workspace code"));
+    assert!(spec_p.contains("Never `cat` whole files"));
+    assert!(spec_p.contains("end your turn with NO tool calls to sleep"));
+    assert_eq!(spec_p.matches("mochi ext search").count(), 1);
+    let aug_spec = mochi::ext_runtime::AgentExtensions::load_for_config(
         &MochiConfig::for_workspace(tmp.path()),
         mochi::ext_router::AgentRole::Specifier,
     )
-    .augment_for_bash(spec2_p.clone())
+    .augment_for_bash(spec_p.clone())
     .await;
-    assert_eq!(
-        aug_spec2.matches("mochi ext search").count(),
-        1,
-        "augment_for_bash must NOT append a duplicate Extensions footer"
-    );
-    assert!(!spec1_p.contains("shared-file edits"), "Phase 1 must not be asked to judge repo file layout");
-    assert!(spec1_p.contains("Partition strictly from the stated requirements"));
-    assert!(comp_p.contains("cannot see images") || comp_p.contains("CANNOT see images"));
-    let fwd_tool = mochi::tools::companion_tools()
-        .into_iter()
-        .find(|t| t.name == "forward_to_specifier")
-        .unwrap();
-    assert!(fwd_tool.description.contains("CANNOT see your chat, images"));
+    assert_eq!(aug_spec.matches("mochi ext search").count(), 1, "augment_for_bash must NOT duplicate Extensions footer");
+    assert!(comp_p.contains("ALWAYS call `ask_project_fact`") && comp_p.contains("strictly offline"));
+    let comp_tools = mochi::tools::companion_tools(false, true);
+    assert!(!comp_tools.iter().any(|t| t.name == "forward_to_specifier"));
+    assert!(comp_tools.iter().any(|t| t.name == "commit_probe_plan"));
+    assert!(comp_tools.iter().any(|t| t.name == "bash"));
     let web_spawn = mochi::web_research::parent_web_research_tools()
         .into_iter()
         .find(|t| t.name == "web_research_spawn")

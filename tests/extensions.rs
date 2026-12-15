@@ -177,7 +177,7 @@ async fn rmcp_stdio_client_annotations_resources_trust_and_fact_readonly_guard()
     assert!(res.contains("Mochi clean architecture notes"));
 
     // Index omits mutating tool for FactAgent
-    let fact_idx = mgr.format_index(AgentRole::FactAgent).await;
+    let fact_idx = mgr.format_index_for(AgentRole::FactAgent).await;
     assert!(fact_idx.contains("read_docs") && !fact_idx.contains("delete_item") && fact_idx.contains("doc://architecture"));
     Ok(())
 }

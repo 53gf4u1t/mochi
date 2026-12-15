@@ -61,7 +61,6 @@ pub mod setup_wizard;
 pub mod setup_wizard_ui;
 pub mod shell;
 pub mod skills;
-pub mod specifier;
 pub mod theme;
 pub mod tinyfish;
 pub mod tools;

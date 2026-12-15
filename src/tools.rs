@@ -4,68 +4,97 @@ use crate::web_research::parent_web_research_tools;
 use serde_json::json;
 use std::sync::OnceLock;
 
-pub fn companion_tools() -> Vec<ToolDefinition> {
-    static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
-    CACHE.get_or_init(|| vec![
-        ToolDefinition::function(
+pub fn companion_tools(headless: bool, web_enabled: bool) -> Vec<ToolDefinition> {
+    let mut t = Vec::with_capacity(13);
+    if !headless {
+        t.push(ToolDefinition::function(
             "ask_question",
-            "Ask ONE clarifying question with recommended options and a reasoning note_prompt. Even calls query the User Clone; odd calls go to the real User.",
+            "Ask ONE clarifying question with options and a `note_prompt`. Even calls query User Clone; odd calls ask the real User.",
             json!({
                 "type": "object",
                 "properties": {
                     "question": { "type": "string", "description": "One clear, jargon-free question phrased naturally for the user." },
                     "options": { "type": "array", "items": { "type": "string" }, "description": "Recommended options (custom user answer is always enabled)." },
                     "multi_select": { "type": "boolean", "description": "True for checkboxes, false for single-choice." },
-                    "note_prompt": { "type": "string", "description": "Short, natural follow-up prompt (distinct from `question`) inviting the user to share their reasoning or context so the User Clone can learn how they think." }
+                    "note_prompt": { "type": "string", "description": "Short prompt (distinct from `question`) inviting user reasoning so User Clone learns their trade-offs." }
                 },
                 "required": ["question", "options", "multi_select", "note_prompt"],
                 "additionalProperties": false
             }),
-        ),
+        ));
+    }
+    t.extend([
         ToolDefinition::function(
             "ask_project_fact",
-            "Ask Mochi's persistent, strictly read-only ProjectFactAgent a factual question about workspace files, spreadsheets, documents, data, probes, progress, or live web info. ProjectFactAgent does not see your chat with the user—make every question self-contained.",
+            "Ask persistent read-only ProjectFactAgent a factual question about workspace code, implementation, progress, or live web info. ProjectFactAgent does not see your chat—make every question self-contained.",
             json!({
                 "type": "object",
                 "properties": {
-                    "question": { "type": "string", "description": "Self-contained factual question or jargon-simplification follow-up for ProjectFactAgent, including relevant context, hypotheses, and any active rules or bans." }
+                    "question": { "type": "string", "description": "Self-contained factual question or jargon-simplification follow-up, including hypotheses and active rules/bans." }
                 },
                 "required": ["question"],
                 "additionalProperties": false
             }),
         ),
         ToolDefinition::function(
-            "forward_to_specifier",
-            "Forward a concrete deliverable requirement, task request, fix, revision, or steering instruction from the user to Mochi's background Specifier & Executor builders. Specifier receives ONLY this text—it CANNOT see your chat, images, screenshots, mockups, or attachments. Translate every visual detail (style, layout, palette, typography, spacing, likes/dislikes) into concrete prose alongside every verbatim path, schema, constraint, and prohibition. Do NOT call this for casual greetings, simple chat, or purely factual questions.",
+            "commit_probe_plan",
+            "Commit the complete, non-overlapping Probe plan covering 100% of requirements and dispatch parallel Specifier-Exploiter loops and Executors.",
             json!({
                 "type": "object",
                 "properties": {
-                    "requirement": { "type": "string", "description": "Self-contained summary of the user's requirement, addition, or steering change for Specifier, including complete prose descriptions of any images/style references the user showed you plus all verbatim constraints and prohibitions." }
+                    "upsert_probes": {
+                        "type": "array",
+                        "description": "Observable deliverable or behavior-invariant Probes to create or edit in parallel (never process steps like explore/analyze); omit unchanged Probes.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "probe_name": { "type": "string", "description": "Filename stem [a-z0-9_-] for `probes/<probe_name>.rs`. Reuse existing name to route updates to its live Specifier." },
+                                "probe_id": { "type": "string", "description": "Stable `@id` slug (keep unchanged when editing an existing Probe)." },
+                                "stake": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Default importance stake (1-10)." },
+                                "scope_and_requirements": { "type": "string", "description": "Self-contained statement of WHAT must be delivered or fixed. Each Specifier starts fresh—include all verbatim requirements, visual/style details, paths, attachment paths, schemas, constraints, prohibitions, and quality bars." }
+                            },
+                            "required": ["probe_name", "probe_id", "stake", "scope_and_requirements"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "remove_probes": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Probe stems retracted by the user to delete from `probes/` (empty array if none)."
+                    },
+                    "summary": { "type": "string", "description": "Concise summary of the complete Probe partition." }
                 },
-                "required": ["requirement"],
+                "required": ["upsert_probes", "remove_probes", "summary"],
                 "additionalProperties": false
             }),
         ),
         ToolDefinition::function(
             "manage_extension",
-            "Ask Mochi's SystemEnhancer (with full bash + git + web access to Mochi's extensions repo) to inspect, install, clone & adapt external skills/MCPs/plugins into Mochi's multi-agent roles, improve an existing extension, or revert a bad change. SystemEnhancer does not see your chat—make the request self-contained.",
+            "Ask SystemEnhancer (full bash+git+web access to Mochi's extensions repo) to install, adapt, improve, or revert skills/MCPs/plugins. Self-contained request required.",
             json!({
                 "type": "object",
                 "properties": {
-                    "request": { "type": "string", "description": "Self-contained user request including URLs, local paths, extension names, active constraints, and desired Mochi behavior." }
+                    "request": { "type": "string", "description": "Self-contained request with URLs, paths, names, constraints, and desired behavior." }
                 },
                 "required": ["request"],
                 "additionalProperties": false
             }),
         ),
+        bash_tool(),
+        mark_prunable_tool(),
         schedule_tool_def(true),
-    ]).clone()
+    ]);
+    t.extend(crate::fast_path::direct_executor_tools());
+    if web_enabled {
+        t.extend(parent_web_research_tools());
+    }
+    t
 }
 
 pub(crate) fn bash_tool() -> ToolDefinition {
     ToolDefinition::function(
         "bash",
-        "Run a sandboxed bash command in the workspace with a self-chosen timeout in seconds. Batch independent commands in one turn to run them concurrently. Never `cat` whole files or dump raw logs; use `rg -n`, line-bounded slices (`sed -n`/`head`), or short scripts that print only derived facts.",
+        "Run a sandboxed bash command with a timeout in seconds. Batch independent commands in one turn. Never `cat` whole files or dump raw logs; use `grep -rn`/`rg -n`, bounded `sed -n`/`head` slices, or short scripts printing derived facts.",
         json!({
             "type": "object",
             "properties": {
@@ -96,12 +125,12 @@ fn done_tool(description: &str) -> ToolDefinition {
 pub(crate) fn mark_prunable_tool() -> ToolDefinition {
     ToolDefinition::function(
         "mark_prunable",
-        "Drop finished tool outputs (small or large, via short IDs like `c1`, `c2`) once you truly no longer need their verbatim text. Never drop code/data you are still actively diagnosing; when dropping a useful output, put exact reusable facts (paths, symbols, line numbers, verified findings) in `note`, or pass `null` for dead ends and superseded outputs. Batch with your next tool calls in the same turn.",
+        "PERMANENTLY DELETE finished `[cN]` outputs from your view (NOT a progress checkpoint). Drop dead ends/listings/errors with `note: null`; drop finished code/data reads only after recording exact durable facts (paths, symbols, lines) in `note`. Never mark outputs you still need to examine.",
         json!({
             "type": "object",
             "properties": {
-                "call_ids": { "type": "array", "items": { "type": "string" }, "description": "Short output IDs (e.g. `c1`, `c2`) whose outputs you finished using and will not need to re-read." },
-                "note": { "type": ["string", "null"], "description": "Exact durable facts to keep (paths, symbols, line numbers, verified behavior), or `null` to drop dead-end, empty, or superseded outputs completely." }
+                "call_ids": { "type": "array", "items": { "type": "string" }, "description": "Short IDs (e.g. `c1`, `c2`) whose raw text you will never need again." },
+                "note": { "type": ["string", "null"], "description": "Exact durable facts to keep (paths, symbols, line numbers, verified findings), or `null` to drop dead ends completely." }
             },
             "required": ["call_ids", "note"],
             "additionalProperties": false
@@ -119,50 +148,6 @@ pub fn system_enhancer_tools(web_enabled: bool) -> Vec<ToolDefinition> {
         t.extend(parent_web_research_tools());
     }
     t
-}
-
-pub fn specifier_companion_tools() -> Vec<ToolDefinition> {
-    static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut t = vec![
-            mark_prunable_tool(),
-            ToolDefinition::function(
-                "commit_probe_plan",
-                "Commit the complete, non-overlapping Probe plan covering 100% of requirements and dispatch N parallel per-Probe Specifiers.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "upsert_probes": {
-                            "type": "array",
-                            "description": "Observable deliverable or behavior-invariant Probes to create or edit in parallel (never process steps like explore/analyze); omit unchanged Probes.",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "probe_name": { "type": "string", "description": "Filename stem [a-z0-9_-] for `probes/<probe_name>.rs`. Reuse an existing name to route an update to that Probe's live Specifier; use a new name to spawn a new Specifier." },
-                                    "probe_id": { "type": "string", "description": "Stable `@id` slug (keep unchanged when editing an existing Probe)." },
-                                    "stake": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Default importance stake (1-10)." },
-                                    "scope_and_requirements": { "type": "string", "description": "Self-contained statement of WHAT must be delivered or fixed. Each Per-Probe Specifier starts fresh with no memory of Phase 1—include all verbatim user requirements, visual/style details, any user-mentioned paths/schemas/attachments, constraints, prohibitions, and external domain causes or quality bars to verify." }
-                                },
-                                "required": ["probe_name", "probe_id", "stake", "scope_and_requirements"],
-                                "additionalProperties": false
-                            }
-                        },
-                        "remove_probes": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Probe names (stems) retracted by the user to delete from `probes/` (empty array if none)."
-                        },
-                        "summary": { "type": "string", "description": "Concise summary of the complete Probe partition." }
-                    },
-                    "required": ["upsert_probes", "remove_probes", "summary"],
-                    "additionalProperties": false
-                }),
-            ),
-        ];
-        t.extend(crate::fast_path::direct_executor_tools());
-        t.extend(parent_web_research_tools());
-        t
-    }).clone()
 }
 
 pub fn specifier_tools() -> Vec<ToolDefinition> {

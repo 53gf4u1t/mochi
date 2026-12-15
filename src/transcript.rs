@@ -312,16 +312,18 @@ impl Transcript {
 
     /// Records model-selected tool IDs (short handles like `c12` or raw `call_id`s) as prunable
     /// WITHOUT touching `self.items` so prompt caching stays 100% warm until deferred GC.
-    /// Marks `call_ids` for deferred KV-cache-optimal pruning, returning `(marked_count, rejected_ids)`.
+    /// Marks `call_ids` for deferred KV-cache-optimal pruning, returning
+    /// `(marked_count, already_marked_ids, invalid_ids)`.
     pub fn mark_prunable_checked(
         &mut self,
         mark_call_id: &str,
         call_ids: &[String],
         note: Option<String>,
-    ) -> (usize, Vec<String>) {
+    ) -> (usize, Vec<String>, Vec<String>) {
         let existing: HashSet<&str> = self.items.iter().skip(1).filter_map(item_call_id).collect();
         let clean_note = note.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let mut added = Vec::new();
+        let mut already = Vec::new();
         let mut rejected = Vec::new();
         for raw_id in call_ids {
             let trimmed = raw_id
@@ -339,8 +341,12 @@ impl Transcript {
                 .map(String::as_str)
                 .unwrap_or(trimmed);
             if existing.contains(resolved) && resolved != mark_call_id {
-                self.marked_prunable.insert(resolved.to_string(), clean_note.clone());
-                added.push(resolved.to_string());
+                if self.marked_prunable.contains_key(resolved) {
+                    already.push(trimmed.to_string());
+                } else {
+                    self.marked_prunable.insert(resolved.to_string(), clean_note.clone());
+                    added.push(resolved.to_string());
+                }
             } else {
                 rejected.push(trimmed.to_string());
             }
@@ -348,33 +354,40 @@ impl Transcript {
         if !added.is_empty() && !mark_call_id.is_empty() {
             self.mark_housekeeping.insert(mark_call_id.to_string(), added.clone());
         }
-        (added.len(), rejected)
+        (added.len(), already, rejected)
     }
 
     pub fn mark_prunable(&mut self, mark_call_id: &str, call_ids: &[String], note: Option<String>) -> usize {
         self.mark_prunable_checked(mark_call_id, call_ids, note).0
     }
 
-    /// Validates, marks, and formats a lean tool ack (or explicit rejection on invalid IDs).
+    /// Validates, marks, and formats a lean tool ack (or explicit rejection on invalid/already-marked IDs).
     pub fn apply_mark_prunable(&mut self, mark_call_id: &str, call_ids: &[String], note: Option<String>) -> String {
         if call_ids.is_empty() {
             return "rejected: pass one or more [cN] call_ids.".into();
         }
-        let (n, rejected) = self.mark_prunable_checked(mark_call_id, call_ids, note);
+        let (n, already, rejected) = self.mark_prunable_checked(mark_call_id, call_ids, note);
         if n == 0 {
-            return format!(
-                "rejected: unknown or already-pruned call_id(s): {}",
-                rejected.join(", ")
-            );
+            let mut parts = Vec::new();
+            if !already.is_empty() {
+                parts.push(format!("already marked: {}", already.join(", ")));
+            }
+            if !rejected.is_empty() {
+                parts.push(format!("unknown or already-pruned: {}", rejected.join(", ")));
+            }
+            return format!("rejected: {}", parts.join("; "));
         }
-        if rejected.is_empty() {
+        let mut extra = Vec::new();
+        if !already.is_empty() {
+            extra.push(format!("already marked: {}", already.join(", ")));
+        }
+        if !rejected.is_empty() {
+            extra.push(format!("rejected unknown: {}", rejected.join(", ")));
+        }
+        if extra.is_empty() {
             format!("ok ({n} marked, {} pending)", self.pending_marked_count())
         } else {
-            format!(
-                "ok ({n} marked, {} pending; rejected unknown: {})",
-                self.pending_marked_count(),
-                rejected.join(", ")
-            )
+            format!("ok ({n} marked, {} pending; {})", self.pending_marked_count(), extra.join("; "))
         }
     }
 
@@ -406,15 +419,6 @@ impl Transcript {
         let alpha = cache_read_ratio.clamp(0.05, 0.95);
         let horizon = remaining_turns.clamp(1, 12) as f32;
 
-        // Compute the last non-housekeeping index so a standalone `mark_prunable` at the tail
-        // is never erased (which would leave the transcript ending on an already-handled prior
-        // `user` message and cause the model to replay its previous turn).
-        let last_real_idx = self
-            .items
-            .iter()
-            .rposition(|it| !item_call_id(it).is_some_and(|id| self.mark_housekeeping.contains_key(id)))
-            .unwrap_or(0);
-
         // O(N) reverse suffix-sum pass: compute (waste_k, kept_suffix_k, note_tokens_k) for every marked index.
         let mut best: Option<(usize, f32)> = None;
         let (mut waste, mut kept_suffix, mut note_tokens) = (0usize, 0usize, 0usize);
@@ -432,8 +436,8 @@ impl Transcript {
                 {
                     note_tokens += (n.len() / 4).max(1) + 4;
                 }
-            } else if k < last_real_idx && cid.is_some_and(|id| self.mark_housekeeping.contains_key(id)) {
-                // Non-tail housekeeping `mark_prunable` items are removed alongside their targets; don't penalize kept_suffix.
+            } else if cid.is_some_and(|id| self.mark_housekeeping.contains_key(id)) {
+                // Housekeeping `mark_prunable` items are removed alongside their targets; don't penalize kept_suffix.
                 continue;
             } else {
                 kept_suffix += tok;
@@ -468,21 +472,16 @@ impl Transcript {
             .filter_map(item_call_id)
             .filter(|id| !pruned_ids.contains(*id))
             .collect();
-        // Collect housekeeping pairs only when all their targets are gone AND at least one real
-        // turn occurred after them (`max_pos < last_real_idx`).
+        // Always collect all housekeeping `mark_prunable` pairs whose targets are gone so they never
+        // duplicate notes or accumulate in the prefix as a few-shot loop pattern.
         let hk_ids: HashSet<String> = self.mark_housekeeping.iter()
-            .filter(|(hk, targets)| {
-                targets.iter().all(|t| !remaining_ids.contains(t.as_str()))
-                    && self
-                        .items
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, it)| item_call_id(it) == Some(hk.as_str()))
-                        .map(|(i, _)| i)
-                        .max()
-                        .is_some_and(|max_pos| max_pos < last_real_idx)
-            })
+            .filter(|(_, targets)| targets.iter().all(|t| !remaining_ids.contains(t.as_str())))
             .map(|(hk, _)| hk.clone()).collect();
+        let tail_was_hk = self
+            .items
+            .last()
+            .and_then(item_call_id)
+            .is_some_and(|id| hk_ids.contains(id));
 
         let before_tokens = self.estimated_tokens();
         let mut notes = Vec::new();
@@ -496,13 +495,25 @@ impl Transcript {
         next.extend(self.items[..cut_k].iter().cloned());
         next_metas.extend(self.metas[..cut_k].iter().cloned());
         if !notes.is_empty() {
-            next.push(ResponseItem::user(format!("[Pruned {} marked tool calls: {}]", pruned_ids.len(), notes.join("; "))));
+            next.push(ResponseItem::user(format!("[Pruned {} marked outputs: {}]", pruned_ids.len(), notes.join("; "))));
             next_metas.push(Some(ItemMeta::now()));
         }
+        let mut kept_after_cut = 0usize;
         for (item, meta) in self.items[cut_k..].iter().zip(self.metas[cut_k..].iter()) {
             if let Some(id) = item_call_id(item) && (pruned_ids.contains(id) || hk_ids.contains(id)) { continue; }
+            kept_after_cut += 1;
             next.push(item.clone());
             next_metas.push(meta.clone());
+        }
+        // If the tail was a standalone `mark_prunable` call and earlier items (e.g. a WebResearch
+        // report) remained after `cut_k`, append a crisp 1-line cue so the transcript never ends
+        // back on an already-handled prior message and triggers a turn replay.
+        if tail_was_hk && (kept_after_cut > 0 || notes.is_empty()) {
+            next.push(ResponseItem::user(format!(
+                "[Pruned {} marked outputs; continue with next step.]",
+                pruned_ids.len()
+            )));
+            next_metas.push(Some(ItemMeta::now()));
         }
         self.items = next;
         self.metas = next_metas;

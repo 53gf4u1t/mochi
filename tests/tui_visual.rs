@@ -472,16 +472,15 @@ fn opentui_setup_wizard_renders_all_steps_with_intuitive_shortcuts_and_zero_alt(
 
 #[test]
 fn agent_prompts_enforce_pragmatic_asd_ste100_without_constraining_think() {
-    let orch = mochi::prompts::companion_system_prompt("concise");
-    let spec_orch = mochi::prompts::specifier_companion_system_prompt("p", "/w");
+    let comp = mochi::prompts::companion_system_prompt("concise", "/w", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/t/comp_full.jsonl"));
     let spec = mochi::prompts::specifier_system_prompt("p", "/w", "demo", "/p/demo.rs", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/t/spec_full.jsonl"));
     let exp = mochi::prompts::exploiter_system_prompt("/w", "demo", "/p/demo.rs", "/cs", "/ps", "/ext", "/eph", Some("/t/exp_full.jsonl"));
     let exec = mochi::prompts::executor_system_prompt("p", "[]", "/ps", "/cs", "/ca", "/a", "/ext", "/eph", true, 5, Some("/t/exec_full.jsonl"));
 
-    assert!(orch.contains("ASD-STE100") && orch.contains("leave `<think>` unconstrained"));
-    for (name, p) in [("spec_orch", spec_orch), ("spec", spec), ("exp", exp), ("exec", exec)] {
+    assert!(comp.contains("ASD-STE100") && comp.contains("`<think>` unconstrained"));
+    for (name, p) in [("spec", spec), ("exp", exp), ("exec", exec)] {
         assert!(p.contains("80% ASD-STE100"), "{name} missing 80% ASD-STE100 directive");
-        assert!(p.contains("leave `<think>` unconstrained"), "{name} must not constrain <think>");
+        assert!(p.contains("`<think>` unconstrained"), "{name} must not constrain <think>");
     }
 }
 
@@ -904,7 +903,7 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     let sub_a1 = store_w.conversation_dir(&p_a.id, &c_a1.id).join("subconversations");
     fs::create_dir_all(sub_a1.join("executors"))?;
     fs::write(
-        sub_a1.join("specifier.jsonl"),
+        sub_a1.join("executors/core.jsonl"),
         format!(
             "{}\n{}\n{}\n{}\n",
             serde_json::to_string(&ResponseItem::user("Add responsive 3-pane Chat workspace and live Probes progress rail."))?,
@@ -949,7 +948,7 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     u160w.sync(&w_st);
     save_cap("50_chat_wide_3pane_160x42", &a160w.render())?;
 
-    w_st.zoom_thread(mochi::tui_workspace_tree::ThreadTarget::Specifier);
+    w_st.zoom_thread(mochi::tui_workspace_tree::ThreadTarget::Executor { slug: "core".into() });
     w_st.zoomed_entries.push(mochi::tui_workspace_tree::ThreadDisplayEntry::User {
         text: "Make sure narrow terminals (<104 cols) auto-hide both rails cleanly.".into(),
         timestamp: Some("13:20Z".into()),
@@ -1042,7 +1041,7 @@ fn tui_sessions_switcher_renders_cleanly_and_switches_archived() -> Result<()> {
 
 #[test]
 fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_work() -> Result<()> {
-    use mochi::companion::{CLONE_TOOL_PREFIX, FORWARD_TOOL_PREFIX, PENDING_WIRE_NOTE};
+    use mochi::companion::{CLONE_TOOL_PREFIX, PENDING_WIRE_NOTE};
     use mochi::llm::ResponseItem;
     use mochi::tui_state::{ActiveView, ChatFocus};
 
@@ -1057,8 +1056,8 @@ fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_
     // - a two-beat ask_question where the final odd call is UNANSWERED (even with `[pending]` + intervening chat)
     let items = vec![
         ResponseItem::user("Build a habit tracker"),
-        ResponseItem::function_call("fwd1", "forward_to_specifier", r#"{"requirement":"Build a habit tracker"}"#),
-        ResponseItem::function_call_output("fwd1", format!("{FORWARD_TOOL_PREFIX} ok")),
+        ResponseItem::function_call("plan1", "commit_probe_plan", r#"{"upsert_probes":[],"remove_probes":[],"summary":"Habit tracker"}"#),
+        ResponseItem::function_call_output("plan1", format!("{} ok", mochi::companion::PLAN_TOOL_PREFIX)),
         ResponseItem::assistant("Got it — builders are starting."),
         ResponseItem::function_call("ask_0", "ask_question", r#"{"question":"Draft?","options":["A","B"],"multi_select":false,"note_prompt":"Why?"}"#),
         ResponseItem::function_call_output("ask_0", format!("{CLONE_TOOL_PREFIX}0]: Single-screen daily grid")),
@@ -1148,7 +1147,7 @@ fn chat_workspace_3pane_tree_zoom_direct_steer_and_responsive_rails() -> Result<
     let sub = store.conversation_dir(&p1.id, &c1.id).join("subconversations");
     fs::create_dir_all(sub.join("executors"))?;
     fs::write(
-        sub.join("specifier.jsonl"),
+        sub.join("executors/core.jsonl"),
         format!(
             "{}\n{}\n{}\n",
             serde_json::to_string(&ResponseItem::user("Build a tree"))?,
@@ -1208,13 +1207,13 @@ fn chat_workspace_3pane_tree_zoom_direct_steer_and_responsive_rails() -> Result<
     assert_eq!(st.probe_cursor, 0);
     st.switch_view(ActiveView::Chat);
 
-    // 5. Zoom into Specifier thread renders stream-capped tool chip + accepts direct steering + Esc exits
-    st.zoom_thread(ThreadTarget::Specifier);
+    // 5. Zoom into Executor thread renders stream-capped tool chip + accepts direct steering + Esc exits
+    st.zoom_thread(ThreadTarget::Executor { slug: "core".into() });
     assert!(st.is_zoomed_thread());
     assert!(st.zoomed_entries.iter().any(|e| matches!(e, mochi::tui_workspace_tree::ThreadDisplayEntry::ToolChip { tool, ok: true, .. } if tool == "bash")));
     st.input = "Focus on responsive breakpoints".into();
     let cmd = st.submit_chat_input().expect("direct steer command");
-    assert!(matches!(cmd, UiCommand::SendThreadMessage { target: ThreadTarget::Specifier, text, .. } if text == "Focus on responsive breakpoints"));
+    assert!(matches!(cmd, UiCommand::SendThreadMessage { target: ThreadTarget::Executor { slug }, text, .. } if slug == "core" && text == "Focus on responsive breakpoints"));
 
     // 6. Adversarial: read-only finalized ProbeWorker refuses direct steering (fail closed!)
     st.zoom_thread(ThreadTarget::ProbeWorker { role: WorkerRole::Specifier, probe_name: "core".into() });

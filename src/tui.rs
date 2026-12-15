@@ -1,7 +1,7 @@
 use crate::archive::spawn_periodic_archive_sweeper;
 use crate::banner::{ExitReceipt, print_exit_receipt};
 use crate::bench_metrics::{CountingLlmClient, TokenUsageTotals};
-use crate::bg_worker::{BgMsg, SharedRag, spawn_continuous_specifier_worker};
+use crate::bg_worker::{BgMsg, SharedRag, spawn_background_pipeline_worker};
 use crate::clone_trainer::spawn_continuous_clone_trainer;
 use crate::config::{MochiConfig, ModelRole, UserSettings};
 use crate::llm::LlmClient;
@@ -1452,7 +1452,7 @@ fn run_tui_sync(
                     conversation_id: cfg_now.conversation_id.clone(),
                 });
                 let _e = rt2.enter();
-                spawn_continuous_specifier_worker(
+                spawn_background_pipeline_worker(
                     brx,
                     llm,
                     s,

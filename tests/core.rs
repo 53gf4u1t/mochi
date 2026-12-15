@@ -17,7 +17,7 @@ use mochi::prompts::{executor_system_prompt, extract_json_value, companion_syste
 use mochi::rag::RagStore;
 use mochi::sandbox::SandboxPolicy;
 use mochi::shell::{run_bash_sandboxed, run_bash_sandboxed_ms, snapshot_probe_hashes, truncate_head_tail};
-use mochi::specifier::Specifier;
+use mochi::probe_hub::ProbeHub;
 use mochi::transcript::Transcript;
 use mochi::tui_state::{ActiveView, AppState, ChatFocus, UiCommand};
 use std::fs;
@@ -226,18 +226,17 @@ fn transcript_short_handles_reload_and_lossless_fallback_compaction() -> Result<
 fn prompts_and_tool_schemas_are_jargon_free_and_complete() {
     use mochi::prompts::*;
     use mochi::research::research_tools;
-    use mochi::skills::{format_skills_index_for, read_skill_tool_def, search_extensions_tool_def};
+    use mochi::skills::format_skills_index_cli;
     use mochi::tools::*;
     use mochi::web_research::{parent_web_research_tools, worker_web_tools};
 
     let prompts = vec![
-        companion_system_prompt(""),
-        specifier_companion_system_prompt("", "/ws"),
+        companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/full.jsonl")),
+        companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, true, Some("/full.jsonl")),
         specifier_system_prompt("", "/ws", "p", "/probes/p.rs", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/full.jsonl")),
         exploiter_system_prompt("/ws", "p", "/probes/p.rs", "/cs", "/ps", "/ext", "/eph", Some("/full.jsonl")),
         executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/ad", "/ext", "/eph", true, 5, Some("/full.jsonl")),
-        format_skills_index_for(&[], &mochi::ext_router::ExtensionsStore::default(), mochi::ext_router::AgentRole::Executor, true),
-        format_skills_index_for(&[], &mochi::ext_router::ExtensionsStore::default(), mochi::ext_router::AgentRole::Companion, false),
+        format_skills_index_cli().to_string(),
     ];
     let banned_jargon = ["KV-cache GC", "SpecCache", "B-work", "Decision Gate", "Decision Model", "ProbeRunner", "Available Skills", "FTS5"];
     for text in &prompts {
@@ -247,8 +246,7 @@ fn prompts_and_tool_schemas_are_jargon_free_and_complete() {
     }
 
     let mut all_tools = Vec::new();
-    all_tools.extend(companion_tools());
-    all_tools.extend(specifier_companion_tools());
+    all_tools.extend(companion_tools(false, true));
     all_tools.extend(specifier_tools());
     all_tools.extend(specifier_adjudicate_tools());
     all_tools.extend(executor_tools());
@@ -257,8 +255,6 @@ fn prompts_and_tool_schemas_are_jargon_free_and_complete() {
     all_tools.extend(research_tools());
     all_tools.extend(parent_web_research_tools());
     all_tools.extend(worker_web_tools());
-    all_tools.push(search_extensions_tool_def());
-    all_tools.push(read_skill_tool_def());
 
     for tool in &all_tools {
         for jargon in banned_jargon {
@@ -324,10 +320,10 @@ fn prompts_strip_think_and_format_contracts() -> Result<()> {
     assert_eq!(strip_think_tags("a<think>b</think>c"), "ac");
     let v = extract_json_value("<think>hmm</think>\n```json\n[1,2]\n```")?;
     assert_eq!(v.as_array().map(|a| a.len()), Some(2));
-    let orch_p = companion_system_prompt("Linear");
+    let orch_p = companion_system_prompt("Linear", ".", ".mochi/cs", ".mochi/ps", ".mochi/ca", ".mochi/ext", ".mochi/eph", true, false, Some(".mochi/comp_full.jsonl"));
     assert!(orch_p.contains("trade-offs") && orch_p.contains("Funnel") && orch_p.contains("Laddering") && orch_p.contains("Saturation"));
     let exec_p = executor_system_prompt("Linear", "[]", ".mochi/sp", ".mochi/csp", ".mochi/a", ".mochi/adapters", ".mochi/ext", ".mochi/eph", true, 5, Some(".mochi/exec_full.jsonl"));
-    assert!(exec_p.contains(".mochi/exec_full.jsonl") && exec_p.contains("read-only") && exec_p.contains("mochi probe run") && exec_p.contains("5 consecutive failures"));
+    assert!(exec_p.contains(".mochi/exec_full.jsonl") && exec_p.contains("Read-only Probes") && exec_p.contains("mochi probe run") && exec_p.contains("5 consecutive failures"));
     Ok(())
 }
 
@@ -366,14 +362,16 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
     {
         let calls = llm.recorded_calls();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].tools.len(), 7);
-        assert_eq!(calls[0].tools[0].name, "ask_question");
-        assert_eq!(calls[0].tools[1].name, "ask_project_fact");
-        assert_eq!(calls[0].tools[2].name, "forward_to_specifier");
-        assert_eq!(calls[0].tools[3].name, "manage_extension");
-        assert_eq!(calls[0].tools[4].name, "schedule");
-        assert_eq!(calls[0].tools[5].name, "search_extensions");
-        assert_eq!(calls[0].tools[6].name, "read_skill");
+        let tnames: Vec<&str> = calls[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(tnames.contains(&"ask_question"));
+        assert!(tnames.contains(&"ask_project_fact"));
+        assert!(tnames.contains(&"commit_probe_plan"));
+        assert!(tnames.contains(&"dispatch_direct_executor"));
+        assert!(tnames.contains(&"bash"));
+        assert!(tnames.contains(&"mark_prunable"));
+        assert!(tnames.contains(&"manage_extension"));
+        assert!(tnames.contains(&"schedule"));
+        assert!(!tnames.contains(&"forward_to_specifier"), "forward_to_specifier must be eradicated");
         assert!(calls[0].tools.iter().all(|t| t.strict));
         assert_eq!(calls[0].tools.len(), calls[1].tools.len());
         assert!(calls[0].instructions.is_some());
@@ -403,11 +401,10 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
         &q, &ans,
         Some((&mut store, &BasisEmbedder)), Some(&cfg.training_jsonl_path()), "habit-tracker", "chat-1",
     ).await?;
-    assert!(!cfg.ledger_path().exists(), "Ledger belongs to Specifier/Probes, not Companion");
-    assert!(!summary.message_for_specifier.contains("Project Goal"), "Goal must not be repeated");
+    assert!(!cfg.ledger_path().exists(), "Ledger is reconciled when Probes are committed");
     assert_eq!(store.count()?, 1);
     assert_eq!(summary.turn_no, 1);
-    assert!(summary.message_for_specifier.contains("User Reasoning (<think> Note): Fits my 1-screen focus"));
+    assert_eq!(summary.note.as_deref(), Some("Fits my 1-screen focus without switching panes"));
     assert_eq!(DEFAULT_CLONE_MODEL, "mlx-community/Qwen3.5-2B-OptiQ-4bit");
 
     // Reloading Companion & calling draft_next_question does NOT duplicate user history & preserves turn count
@@ -564,7 +561,7 @@ fn main() {
         ResponseItem::function_call("sp_2", "adjudicate_appeal", r#"{"resolution":"probe_fixed","explanation":"fixed on disk","question":null,"contradiction":null,"guidance":null}"#),
         ResponseItem::function_call("sp_3", "adjudicate_appeal", r#"{"resolution":"demand_elaboration","explanation":null,"question":null,"contradiction":null,"guidance":"Prove why count cannot be 1"}"#),
     ]));
-    let spec = Specifier::new(cfg, llm)?;
+    let spec = ProbeHub::new().adjudicator(cfg, llm);
     let appeal = Appeal {
         probe_name: "p".into(), request_id: "r1".into(), is_executor_fault: false,
         flaw_description: "wrong".into(), tried_and_failed: vec!["tried".into()], logical_proof: "contradiction proven".into(),
@@ -855,38 +852,45 @@ async fn mark_prunable_rejects_invalid_ids_and_preserves_tail_turn_across_gc() -
     let ack = tx.apply_mark_prunable("m_tail", &["c1".into(), "c999".into()], Some("parser entry at L42".into()));
     assert!(ack.contains("ok (1 marked, 1 pending") && ack.contains("rejected unknown: c999"), "got: {ack}");
     tx.push(ResponseItem::function_call_output("m_tail", ack))?;
+    // Re-marking an already-marked ID is explicitly rejected instead of returning ok.
+    let re_ack = tx.apply_mark_prunable("m_dup", &["c1".into()], None);
+    assert!(re_ack.starts_with("rejected:") && re_ack.contains("already marked: c1"), "got: {re_ack}");
 
-    // 3. GC prunes c1, but MUST preserve the tail `mark_prunable` turn so the transcript does NOT
-    // collapse backward onto `[WebResearch wr-1 done]` and cause a duplicate-turn replay!
+    // 3. GC prunes c1 AND collects `m_tail` (zero duplicate note / zero few-shot `mark_prunable` pileup),
+    // while appending a 1-line cue at the tail so the transcript does NOT end back on `[WebResearch wr-1 done]`.
     let pruned = tx.collect_marked_if_optimal(0.25, 12, false)?.expect("12KB waste must prune");
     assert!(pruned.tokens_saved > 2_000);
     assert!(
-        matches!(tx.items.last(), Some(ResponseItem::FunctionCallOutput { call_id, .. }) if call_id == "m_tail"),
-        "tail mark_prunable must remain at the end until a real subsequent turn occurs; got: {:?}",
+        !tx.items.iter().any(|it| matches!(it, ResponseItem::FunctionCall { call_id, .. } if call_id == "m_tail")),
+        "housekeeping mark_prunable must be collected so it never duplicates notes or creates a few-shot loop"
+    );
+    assert!(
+        matches!(tx.items.last(), Some(ResponseItem::Message { role: mochi::llm::MessageRole::User, content }) if content.contains("continue with next step")),
+        "standalone tail prune with kept items after cut must append a 1-line continuation cue; got: {:?}",
         tx.items.last()
     );
     assert!(
         tx.items.iter().any(|it| matches!(it, ResponseItem::Message { content, .. } if content.contains("parser entry at L42"))),
-        "prune note must be preserved"
+        "prune note must be preserved once"
     );
 
-    // 4. Once a subsequent real turn arrives and another GC runs, old `m_tail` IS cleaned up automatically.
+    // 4. When standalone `mark_prunable` prunes the entire tail (zero kept items after cut_k),
+    // ONLY the single `[Pruned ...: <note>]` sits at the tail (no duplicate note, no extra cue).
     tx.push(ResponseItem::function_call("c_next", "bash", r#"{"command":"python3 repro.py","timeout_sec":5}"#))?;
     tx.push_tagged_tool_output("c_next", &"b".repeat(12_000), None)?;
     tx.push(ResponseItem::function_call("m_next", "mark_prunable", r#"{"call_ids":["c2"],"note":"repro ok"}"#))?;
     let ack2 = tx.apply_mark_prunable("m_next", &["c2".into()], Some("repro ok".into()));
     tx.push(ResponseItem::function_call_output("m_next", ack2))?;
-    tx.push(ResponseItem::function_call("c_after", "bash", r#"{"command":"echo done","timeout_sec":5}"#))?;
-    tx.push_tagged_tool_output("c_after", "done", None)?;
 
     assert!(tx.collect_marked_if_optimal(0.25, 12, false)?.is_some());
     assert!(
         !tx.items.iter().any(|it| matches!(it, ResponseItem::FunctionCall { call_id, .. } if call_id == "m_next")),
-        "non-tail housekeeping mark_prunable (`m_next`, followed by `c_after`) must be collected automatically"
+        "housekeeping mark_prunable (`m_next`) must be collected cleanly"
     );
     assert!(
-        tx.items.iter().any(|it| matches!(it, ResponseItem::FunctionCall { call_id, .. } if call_id == "m_tail")),
-        "earlier prefix before `cut_k` (`m_tail`) stays intact to preserve KV cache"
+        matches!(tx.items.last(), Some(ResponseItem::Message { role: mochi::llm::MessageRole::User, content }) if content.contains("repro ok") && !content.contains("continue with next step")),
+        "pure tail prune puts the note once at the tail with zero duplication; got: {:?}",
+        tx.items.last()
     );
     Ok(())
 }

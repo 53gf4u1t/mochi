@@ -387,11 +387,6 @@ impl ProjectFactAgent {
                         .push_tagged_tool_output(cid, &s_out, Some(&self.meter))?;
                     idx += 1;
                     continue;
-                } else if let Some(ext_out) = self.ext.try_handle_call(name, args).await {
-                    self.transcript
-                        .push_tagged_tool_output(cid, &ext_out, Some(&self.meter))?;
-                    idx += 1;
-                    continue;
                 } else if let Some((dispatched, web_out)) = handle_web_research_call(&mut self.web, name, args) {
                     async_dispatched |= dispatched;
                     self.transcript

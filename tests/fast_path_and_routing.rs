@@ -3,9 +3,8 @@ use mochi::bench_metrics::CountingLlmClient;
 use mochi::config::MochiConfig;
 use mochi::ledger::{LivingLedger, RequirementStatus};
 use mochi::llm::{LlmClient, MockLlmClient, ResponseItem};
-use mochi::companion::{Companion, PENDING_WIRE_NOTE, UserAnswer};
+use mochi::companion::{Companion, DispatchedPlan, PENDING_WIRE_NOTE, PlanDispatchCallback, UserAnswer};
 use mochi::probe::{ProbeReport, RequestOutcome};
-use mochi::specifier::SpecifierSession;
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -99,18 +98,18 @@ async fn fast_path_is_forbidden_when_no_probes_exist_yet() -> Result<()> {
     let probe_path = cfg.probes_dir().join("calc.rs");
     let write_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), val_probe_src("42"));
     let mock = Arc::new(MockLlmClient::new([
-        // SpecifierOrchestrator attempts fast path with 0 Probes -> MUST be rejected!
+        // Companion attempts fast path with 0 Probes -> MUST be rejected!
         ResponseItem::function_call("fp0", "dispatch_direct_executor", json!({"instructions": "edit value.txt", "summary": "quick tweak"}).to_string()),
         // Falls back cleanly to commit_probe_plan
         ResponseItem::function_call("cp1", "commit_probe_plan", json!({"upsert_probes": [{"probe_name": "calc", "probe_id": "calc-val", "stake": 8, "scope_and_requirements": "Verify value.txt == 42"}], "remove_probes": [], "summary": "plan calc"}).to_string()),
-        // Phase-2 Specifier authors calc.rs
+        // Specifier authors calc.rs
         ResponseItem::function_call("s1", "bash", json!({"command": write_cmd, "timeout_sec": 10}).to_string()),
         ResponseItem::function_call("s2", "publish_probe", json!({"summary": "v1 calc"}).to_string()),
     ]));
-    let mut sess = SpecifierSession::new(cfg, mock as Arc<dyn LlmClient>)?;
-    let (_, probes) = sess.ingest_companion_turn("Check value.txt is 42", &mut |_| {}).await?;
+    let mut comp = Companion::new(cfg, mock as Arc<dyn LlmClient>, None).with_headless(true);
+    let (_, probes) = comp.run_headless_plan("Check value.txt is 42", |_| {}).await?;
     assert_eq!(probes.len(), 1);
-    assert!(sess.take_fast_path_summary().is_none());
+    assert!(comp.take_fast_path_summary().is_none());
     Ok(())
 }
 
@@ -126,21 +125,21 @@ async fn fast_path_clean_pass_merges_isolated_branch_and_skips_specifier() -> Re
     write_calc_adapter(&cfg);
 
     let mock = Arc::new(MockLlmClient::new([
-        // SpecifierOrchestrator chooses fast path
+        // Companion chooses fast path
         ResponseItem::function_call("fp1", "dispatch_direct_executor", json!({"instructions": "Create note.txt with hello", "summary": "Add note.txt"}).to_string()),
         // Fast-Path Executor runs in isolated git branch
         ResponseItem::function_call("fe1", "bash", json!({"command": "echo hello > note.txt", "timeout_sec": 10}).to_string()),
         ResponseItem::function_call("fe2", "done", json!({"summary": "Created note.txt"}).to_string()),
     ]));
     let counting = Arc::new(CountingLlmClient::new(mock as Arc<dyn LlmClient>));
-    let mut sess = SpecifierSession::new(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>)?;
-    let (summary, probes) = sess.ingest_companion_turn("Add note.txt with hello", &mut |_| {}).await?;
+    let mut comp = Companion::new(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>, None).with_headless(true);
+    let (summary, probes) = comp.run_headless_plan("Add note.txt with hello", |_| {}).await?;
     assert!(summary.contains("FAST PATH COMPLETE"));
-    assert!(sess.take_fast_path_summary().is_some());
+    assert!(comp.take_fast_path_summary().is_some());
     assert_eq!(probes.len(), 1);
     assert_eq!(fs::read_to_string(ws.join("note.txt"))?.trim(), "hello");
 
-    // Zero Phase-2 Specifier or Exploiter calls were made; LivingLedger recorded latest PASS
+    // Zero Specifier or Exploiter calls were made; LivingLedger recorded latest PASS
     let traces = counting.traces();
     assert!(!traces.iter().any(|t| t.session == "specifier" || t.session == "exploiter"));
     assert!(LivingLedger::load(cfg.ledger_path())?.probe_results["calc"].passed);
@@ -164,20 +163,20 @@ async fn fast_path_reject_resumes_warm_executor_and_accept_launches_pure_specifi
 
     let update_probe_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), val_probe_src("100"));
     let mock = Arc::new(MockLlmClient::new([
-        // 1. SpecifierOrchestrator dispatches fast path to change value from 42 -> 100
+        // 1. Companion dispatches fast path to change value from 42 -> 100
         ResponseItem::function_call("fp1", "dispatch_direct_executor", json!({"instructions": "Update value.txt from 42 to 100", "summary": "Set value=100"}).to_string()),
         // 2. Fast-Path Executor mistakenly sets 99 first -> Probe `calc` fails (42 -> FAIL)
         ResponseItem::function_call("fe1", "bash", json!({"command": "printf '99' > value.txt", "timeout_sec": 10}).to_string()),
         ResponseItem::function_call("fe2", "done", json!({"summary": "Updated value.txt"}).to_string()),
-        // 3. SpecifierOrchestrator accepts that old Probe (42) is outdated AND launches pure Specifier to update Probe to 100
+        // 3. Companion accepts that old Probe (42) is outdated AND launches pure Specifier to update Probe to 100
         ResponseItem::function_call("rv1", "review_direct_executor_failures", json!({
             "accept_update_probes": [{"probe_name": "calc", "probe_id": "calc-val", "stake": 8, "scope_and_requirements": "Verify value.txt equals 100"}],
             "reject_feedback": "", "abort_to_full_spec": false
         }).to_string()),
-        // 4. Pure Phase-2 Specifier updates probes/calc.rs to check 100 (zero Exploiter calls!)
+        // 4. Pure Specifier updates probes/calc.rs to check 100 (zero Exploiter calls!)
         ResponseItem::function_call("sp1", "bash", json!({"command": update_probe_cmd, "timeout_sec": 10}).to_string()),
         ResponseItem::function_call("sp2", "publish_probe", json!({"summary": "Updated calc probe to expect 100"}).to_string()),
-        // 5. Re-run against Fast-Path worktree STILL fails (99 != 100) -> SpecifierOrchestrator rejects and prompts SAME warm Executor
+        // 5. Re-run against Fast-Path worktree STILL fails (99 != 100) -> Companion rejects and prompts SAME warm Executor
         ResponseItem::function_call("rv2", "review_direct_executor_failures", json!({
             "accept_update_probes": [], "reject_feedback": "Probe calc now requires value 100; fix value.txt.", "abort_to_full_spec": false
         }).to_string()),
@@ -186,8 +185,8 @@ async fn fast_path_reject_resumes_warm_executor_and_accept_launches_pure_specifi
         ResponseItem::function_call("fe4", "done", json!({"summary": "Fixed value.txt to 100"}).to_string()),
     ]));
     let counting = Arc::new(CountingLlmClient::new(mock as Arc<dyn LlmClient>));
-    let mut sess = SpecifierSession::new(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>)?;
-    let (summary, _) = sess.ingest_companion_turn("Change value.txt from 42 to 100", &mut |_| {}).await?;
+    let mut comp = Companion::new(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>, None).with_headless(true);
+    let (summary, _) = comp.run_headless_plan("Change value.txt from 42 to 100", |_| {}).await?;
     assert!(summary.contains("FAST PATH COMPLETE after review"));
     assert_eq!(fs::read_to_string(ws.join("value.txt"))?.trim(), "100");
     assert!(fs::read_to_string(&probe_path)?.contains("100"));
@@ -203,20 +202,27 @@ async fn fast_path_reject_resumes_warm_executor_and_accept_launches_pure_specifi
 }
 
 #[tokio::test]
-async fn companion_forward_and_qa_pair_keep_clean_history() -> Result<()> {
+async fn companion_plan_dispatch_and_qa_pair_keep_clean_history() -> Result<()> {
     let tmp = tempdir()?;
     let cfg = MochiConfig::for_workspace(tmp.path());
+    let plan1 = json!({"upsert_probes": [{"probe_name": "dash", "probe_id": "dash", "stake": 7, "scope_and_requirements": "Build a minimal dashboard"}], "remove_probes": [], "summary": "Dashboard"}).to_string();
+    let plan2 = json!({"upsert_probes": [{"probe_name": "dash", "probe_id": "dash", "stake": 7, "scope_and_requirements": "Build a minimal dashboard with CSV export"}], "remove_probes": [], "summary": "CSV export"}).to_string();
     let mock = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("f1", "forward_to_specifier", r#"{"requirement":"Build a minimal dashboard"}"#),
+        ResponseItem::function_call("p1", "commit_probe_plan", plan1),
         ResponseItem::assistant("Got it — builders are on it."),
         ResponseItem::function_call("q1", "ask_question", r#"{"question":"Dark or light theme?","options":["Dark","Light"],"multi_select":false,"note_prompt":"Why?"}"#),
-        ResponseItem::function_call("f2", "forward_to_specifier", r#"{"requirement":"Also add CSV export"}"#),
+        ResponseItem::function_call("p2", "commit_probe_plan", plan2),
         ResponseItem::assistant("Added CSV export to the build."),
     ]));
+    let dispatched = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let cb: PlanDispatchCallback = {
+        let d = Arc::clone(&dispatched);
+        Arc::new(move |plan: DispatchedPlan| d.lock().unwrap().push(plan.summary))
+    };
     let mut orch = Companion::new(cfg, mock as Arc<dyn LlmClient>, None);
 
-    let out1 = orch.handle_user_message("Build a minimal dashboard", None, None).await?;
-    assert_eq!(out1.forwarded_requirements.len(), 1);
+    let out1 = orch.handle_user_message("Build a minimal dashboard", None, Some(Arc::clone(&cb))).await?;
+    assert_eq!(out1.dispatched_plan_summary.as_deref(), Some("Dashboard"));
     assert!(out1.reply.as_deref().unwrap_or("").contains("Got it"));
 
     // Companion can freely ask proactive questions afterward
@@ -224,17 +230,18 @@ async fn companion_forward_and_qa_pair_keep_clean_history() -> Result<()> {
     assert_eq!(q1.question, "Dark or light theme?");
 
     // Follow-up message while question is pending persists `[pending]` once (KV-cache safe)
-    let out2 = orch.handle_user_message("Also add CSV export", None, None).await?;
-    assert_eq!(out2.forwarded_requirements.len(), 1);
+    let out2 = orch.handle_user_message("Also add CSV export", None, Some(Arc::clone(&cb))).await?;
+    assert_eq!(out2.dispatched_plan_summary.as_deref(), Some("CSV export"));
     assert!(out2.reply.as_deref().unwrap_or("").contains("CSV export"));
     let prefix_before_answer = orch.history().to_vec();
 
     // Answering later ONLY appends at tail without mutating any earlier item!
     let ts = orch.ingest_user_answer(&q1, &UserAnswer::from_choice("Dark", Some("Easier on eyes".into())), None, None, "proj", "chat1").await?;
     assert_eq!(&orch.history()[..prefix_before_answer.len()], &prefix_before_answer[..], "answering pending question must NEVER mutate earlier history (KV-cache safety)");
-    assert!(ts.message_for_specifier.contains("Dark or light theme?"));
-    assert!(ts.message_for_specifier.contains("Dark"));
-    assert!(ts.message_for_specifier.contains("Easier on eyes"));
+    assert_eq!(ts.question, "Dark or light theme?");
+    assert_eq!(ts.response, "Dark");
+    assert_eq!(ts.note.as_deref(), Some("Easier on eyes"));
+    assert_eq!(dispatched.lock().unwrap().len(), 2);
     Ok(())
 }
 
@@ -261,42 +268,38 @@ async fn companion_routes_simple_chat_questions_and_requirements_with_project_pe
         "ProjectFactAgent transcript must be unique per project, shared across conversations"
     );
 
-    // 1. Simple greeting -> handled directly by Companion, ZERO tool calls, ZERO Specifier forwards
-    let forwarded = Arc::new(Mutex::new(Vec::<String>::new()));
-    let fwd_cb = {
-        let f = Arc::clone(&forwarded);
-        Arc::new(move |m: String| f.lock().unwrap().push(m)) as Arc<dyn Fn(String) + Send + Sync>
+    // 1. Simple greeting -> handled directly by Companion, ZERO tool calls, ZERO Probe dispatches
+    let dispatched = Arc::new(Mutex::new(Vec::<String>::new()));
+    let plan_cb: PlanDispatchCallback = {
+        let d = Arc::clone(&dispatched);
+        Arc::new(move |plan: DispatchedPlan| d.lock().unwrap().push(plan.summary))
     };
     let mock1 = Arc::new(MockLlmClient::new([
         ResponseItem::assistant("Hi! What would you like to build or explore today?"),
     ]));
     let mut comp1 = Companion::new(cfg1.clone(), Arc::clone(&mock1) as Arc<dyn LlmClient>, None);
-    let out_hi = comp1.handle_user_message("hi", None, Some(Arc::clone(&fwd_cb))).await?;
+    let out_hi = comp1.handle_user_message("hi", None, Some(Arc::clone(&plan_cb))).await?;
     assert_eq!(out_hi.reply.as_deref(), Some("Hi! What would you like to build or explore today?"));
-    assert!(out_hi.forwarded_requirements.is_empty());
+    assert!(out_hi.dispatched_plan_summary.is_none());
     assert!(out_hi.question.is_none());
-    assert!(forwarded.lock().unwrap().is_empty(), "greeting must NOT wake Specifier");
+    assert!(dispatched.lock().unwrap().is_empty(), "greeting must NOT dispatch Probes");
 
-    // 2. Codebase question -> routes to persistent ProjectFactAgent (which uses read-only tools + mark_prunable), NOT Specifier
+    // 2. Codebase question -> routes to persistent ProjectFactAgent (NOT Companion bash or Specifier)
     let mock2 = Arc::new(MockLlmClient::new([
-        // Companion calls ask_project_fact
         ResponseItem::function_call("cf1", "ask_project_fact", r#"{"question":"What database are we using?"}"#),
-        // ProjectFactAgent inspects Cargo.toml via sandboxed bash
         ResponseItem::function_call("pf1", "bash", r#"{"command":"head -n 10 Cargo.toml","timeout_sec":10}"#),
-        // ProjectFactAgent prunes noisy output in Freehand style and answers
         ResponseItem::function_call("pf_prune", "mark_prunable", r#"{"call_ids":["pf1"],"note":"Cargo.toml uses rusqlite"}"#),
         ResponseItem::assistant("The project uses a local SQLite database via rusqlite."),
-        // Companion relays plain-language answer to user
         ResponseItem::assistant("This project stores data locally in SQLite."),
     ]));
     let mut comp2 = Companion::new(cfg1.clone(), Arc::clone(&mock2) as Arc<dyn LlmClient>, None);
-    let out_q = comp2.handle_user_message("what database are we using?", None, Some(Arc::clone(&fwd_cb))).await?;
+    let out_q = comp2.handle_user_message("what database are we using?", None, Some(Arc::clone(&plan_cb))).await?;
     assert_eq!(out_q.reply.as_deref(), Some("This project stores data locally in SQLite."));
-    assert!(out_q.forwarded_requirements.is_empty());
-    assert!(forwarded.lock().unwrap().is_empty(), "codebase question must NOT wake Specifier");
+    assert!(out_q.dispatched_plan_summary.is_none());
+    assert!(dispatched.lock().unwrap().is_empty(), "codebase question must NOT dispatch Probes");
     assert!(cfg1.fact_agent_transcript_path().exists(), "ProjectFactAgent must persist transcript to disk");
 
-    // 3. Second conversation in SAME project reloads the EXACT same ProjectFactAgent transcript (reuses knowledge!)
+    // 3. Second conversation in SAME project reloads the EXACT same ProjectFactAgent transcript
     let mock_c2_fact = Arc::new(MockLlmClient::new([
         ResponseItem::assistant("Still SQLite, as checked earlier."),
     ]));
@@ -310,38 +313,40 @@ async fn companion_routes_simple_chat_questions_and_requirements_with_project_pe
         "reloaded ProjectFactAgent must carry prior project findings into conversation 2"
     );
 
-    // 4. Concrete requirement -> Companion calls forward_to_specifier -> live callback fires immediately!
-    let mock3 = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("fwd1", "forward_to_specifier", r#"{"requirement":"Build a clean habit tracker like Linear"}"#),
-        ResponseItem::assistant("Got it — builders are starting on your habit tracker now."),
-    ]));
-    let mut comp3 = Companion::new(cfg1.clone(), Arc::clone(&mock3) as Arc<dyn LlmClient>, None);
-    let out_req = comp3.handle_user_message("Build a clean habit tracker like Linear", None, Some(Arc::clone(&fwd_cb))).await?;
-    assert_eq!(out_req.forwarded_requirements.len(), 1);
-    assert_eq!(forwarded.lock().unwrap().len(), 1);
-    assert!(forwarded.lock().unwrap()[0].contains("Build a clean habit tracker like Linear"));
-    assert_eq!(out_req.reply.as_deref(), Some("Got it — builders are starting on your habit tracker now."));
-
-    // 5. Attached visual reference files in conversation_dir/attachments/ are automatically listed on forward!
+    // 4. Concrete requirement -> Companion directly calls commit_probe_plan + attaches reference files!
     let att_dir = cfg1.conversation_dir.join("attachments");
     fs::create_dir_all(&att_dir)?;
     fs::write(att_dir.join("style_ref.png"), b"png-bytes")?;
+    let plan_args = json!({
+        "upsert_probes": [{"probe_name": "habit_ui", "probe_id": "habit-ui", "stake": 8, "scope_and_requirements": "Build a clean habit tracker matching style_ref.png"}],
+        "remove_probes": [],
+        "summary": "Habit tracker UI"
+    }).to_string();
+    let mock3 = Arc::new(MockLlmClient::new([
+        ResponseItem::function_call("plan1", "commit_probe_plan", plan_args),
+        ResponseItem::assistant("Got it — builders are starting on your habit tracker now."),
+    ]));
+    let mut comp3 = Companion::new(cfg1.clone(), Arc::clone(&mock3) as Arc<dyn LlmClient>, None);
+    let out_req = comp3.handle_user_message("Build a clean habit tracker matching this style image", None, Some(Arc::clone(&plan_cb))).await?;
+    assert_eq!(out_req.dispatched_plan_summary.as_deref(), Some("Habit tracker UI"));
+    assert_eq!(dispatched.lock().unwrap().len(), 1);
+    assert_eq!(out_req.reply.as_deref(), Some("Got it — builders are starting on your habit tracker now."));
+    let comp3_calls = mock3.recorded_calls();
+    assert!(
+        comp3_calls[0].input.iter().any(|it| format!("{it:?}").contains("style_ref.png")),
+        "attached files on disk must be surfaced directly to Companion"
+    );
+
+    // 5. Companion's offline bash reads mandatory user inputs in workspace/assets and CANNOT mutate workspace files!
     let mock4 = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call(
-            "fwd2",
-            "forward_to_specifier",
-            r#"{"requirement":"Minimal dark editorial website with warm serif headings and generous whitespace"}"#,
-        ),
-        ResponseItem::assistant("Forwarded your style direction and reference image."),
+        ResponseItem::function_call("b1", "bash", r#"{"command":"head -n 2 Cargo.toml","timeout_sec":10}"#),
+        ResponseItem::function_call("b2", "bash", r#"{"command":"touch forbidden.txt","timeout_sec":10}"#),
+        ResponseItem::assistant("Checked input safely."),
     ]));
     let mut comp4 = Companion::new(cfg1.clone(), Arc::clone(&mock4) as Arc<dyn LlmClient>, None);
-    let out_att = comp4
-        .handle_user_message("Build a site matching this style image", None, Some(Arc::clone(&fwd_cb)))
-        .await?;
-    assert_eq!(out_att.forwarded_requirements.len(), 1);
-    assert!(out_att.forwarded_requirements[0].contains("Minimal dark editorial website"));
-    assert!(out_att.forwarded_requirements[0].contains("[Attached reference files on disk"));
-    assert!(out_att.forwarded_requirements[0].contains("style_ref.png"));
+    let out_bash = comp4.handle_user_message("Check input headers", None, None).await?;
+    assert_eq!(out_bash.reply.as_deref(), Some("Checked input safely."));
+    assert!(!ws.join("forbidden.txt").exists(), "Companion sandbox must block workspace writes");
     Ok(())
 }
 

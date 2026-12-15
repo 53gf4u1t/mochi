@@ -77,7 +77,7 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
     let v1_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), weak_probe_src());
     let v2_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
 
-    // Phase 2 lifecycle: Specifier goes FIRST (v1), then Exploiter attacks -> SAME Specifier patches v2 -> Decision Gate rejects then approves:
+    // Specifier-Exploiter lifecycle: Specifier goes FIRST (v1), then Exploiter attacks -> SAME Specifier patches v2 -> Decision Gate rejects then approves:
     let mock = Arc::new(
         MockLlmClient::new([
             // 1. Specifier authors v1 calc.rs and publishes it
@@ -112,7 +112,7 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
     let first_spec_input = serde_json::to_string(&mock.recorded_calls()[0].input)?;
     assert!(
         first_spec_input.contains("Do not use online solutions."),
-        "Phase-2 Per-Probe Specifier must receive verbatim global constraints structurally"
+        "Per-Probe Specifier must receive verbatim global constraints structurally"
     );
 
     let names = vec!["calc".to_string()];
@@ -443,13 +443,13 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
     assert_eq!(alpha_traces.len(), 4, "warm alpha worker should handle both v1 (2 calls) and live v2 edit (2 calls)");
     assert!(
         alpha_traces[1..].iter().all(|t| t.prefix_stable == Some(true)),
-        "warm alpha worker must preserve KV-cache prefix across live Phase-1 edits"
+        "warm alpha worker must preserve KV-cache prefix across live Companion edits"
     );
 
     // Verify transcripts: alpha has BOTH original assignment + live update; beta started clean without alpha clutter.
     let alpha_log = fs::read_to_string(cfg.conversation_dir.join("subconversations/specifier_alpha.jsonl"))?;
     assert!(alpha_log.contains("Verify Q3 revenue rollup matches ledger"));
-    assert!(alpha_log.contains("[REQUIREMENT UPDATE FROM PHASE 1]") && alpha_log.contains("reject non-exact totals"));
+    assert!(alpha_log.contains("[REQUIREMENT UPDATE FROM COMPANION]") && alpha_log.contains("reject non-exact totals"));
 
     let beta_log = fs::read_to_string(cfg.conversation_dir.join("subconversations/specifier_beta.jsonl"))?;
     assert!(beta_log.contains("Verify balance sheet reconciliation equals zero"));
@@ -500,19 +500,20 @@ async fn probe_plan_item_serde_and_wait_ready_fails_closed_on_unpublished_probe(
 }
 
 #[tokio::test]
-async fn phase1_toolset_omits_bash_and_web_research_enabled_gates_web_tools() -> Result<()> {
-    use mochi::specifier::SpecifierSession;
-    use mochi::tools::specifier_companion_tools;
+async fn companion_toolset_and_web_research_enabled_gates_web_tools() -> Result<()> {
+    use mochi::companion::Companion;
+    use mochi::tools::companion_tools;
 
-    let names: Vec<String> = specifier_companion_tools().into_iter().map(|t| t.name).collect();
-    assert!(!names.contains(&"bash".to_string()), "Phase 1 must NOT expose local bash");
-    assert!(names.contains(&"web_research_spawn".to_string()), "Phase 1 must keep web_research_spawn");
-    assert!(names.contains(&"mark_prunable".to_string()), "Phase 1 must keep mark_prunable");
+    let names: Vec<String> = companion_tools(false, true).into_iter().map(|t| t.name).collect();
+    assert!(names.contains(&"bash".to_string()), "Unified Companion has offline read-only bash");
+    assert!(names.contains(&"web_research_spawn".to_string()));
+    assert!(names.contains(&"mark_prunable".to_string()));
     assert!(names.contains(&"commit_probe_plan".to_string()));
     assert!(names.contains(&"dispatch_direct_executor".to_string()));
     assert!(names.contains(&"review_direct_executor_failures".to_string()));
+    assert!(!names.contains(&"forward_to_specifier".to_string()));
 
-    // Verify `web_research_enabled = false` strips web_research_* from Phase 1 AND Phase 2 requests.
+    // Verify `web_research_enabled = false` strips web_research_* from Companion AND Specifier requests.
     let tmp = tempdir()?;
     let ws = tmp.path().join("ws");
     fs::create_dir_all(&ws)?;
@@ -531,8 +532,8 @@ async fn phase1_toolset_omits_bash_and_web_research_enabled_gates_web_tools() ->
         ResponseItem::function_call("s1", "bash", json!({"command": write_cmd, "timeout_sec": 15}).to_string()),
         ResponseItem::function_call("s2", "publish_probe", json!({"summary": "v1"}).to_string()),
     ]));
-    let mut sess = SpecifierSession::new(cfg, Arc::clone(&mock) as Arc<dyn LlmClient>)?;
-    let _ = sess.ingest_companion_turn("Build calc", &mut |_| {}).await?;
+    let mut comp = Companion::new(cfg, Arc::clone(&mock) as Arc<dyn LlmClient>, None).with_headless(true);
+    let _ = comp.run_headless_plan("Build calc", |_| {}).await?;
     let calls = mock.recorded_calls();
     assert!(calls.len() >= 2);
     for (idx, req) in calls.iter().enumerate() {
@@ -543,10 +544,7 @@ async fn phase1_toolset_omits_bash_and_web_research_enabled_gates_web_tools() ->
             tnames
         );
     }
-    assert!(
-        !calls[0].tools.iter().any(|t| t.name == "bash"),
-        "Phase 1 request must never include bash tool"
-    );
+    assert!(calls[0].tools.iter().any(|t| t.name == "bash"));
     Ok(())
 }
 
@@ -554,7 +552,6 @@ async fn phase1_toolset_omits_bash_and_web_research_enabled_gates_web_tools() ->
 async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_specifier() -> Result<()> {
     use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
     use mochi::llm::MockReply;
-    use mochi::specifier::Specifier;
 
     // 1. Same-turn `[publish_probe, bash]` ordering: bash writes file first so publish_probe succeeds!
     let tmp = tempdir()?;
@@ -587,7 +584,7 @@ async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_
     assert_eq!(ready[0].1.name, "calc");
 
     // 2. Standalone / post-hardening Appeal routes straight to Per-Probe Specifier (`specifier_calc.jsonl`)
-    //    WITHOUT waking Phase-1 Orchestrator or restarting Exploiter!
+    //    WITHOUT waking Companion or restarting Exploiter!
     let fix_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
     let appeal_llm = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("ap_bash", "bash", json!({"command": fix_cmd, "timeout_sec": 15}).to_string()),
@@ -599,7 +596,7 @@ async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_
             "guidance": null
         }).to_string()),
     ]));
-    let spec = Specifier::new(cfg.clone(), Arc::clone(&appeal_llm) as Arc<dyn LlmClient>)?;
+    let spec = ProbeHub::new().adjudicator(cfg.clone(), Arc::clone(&appeal_llm) as Arc<dyn LlmClient>);
     let res = spec
         .adjudicate(&Appeal {
             probe_name: "calc".into(),

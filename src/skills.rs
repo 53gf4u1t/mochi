@@ -1,9 +1,8 @@
 use std::{collections::{BTreeMap, HashSet}, fs, io::Read, path::{Component, Path, PathBuf}, process::Command};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use serde_json::json;
 use walkdir::WalkDir;
-use crate::{ext_router::{AgentRole, ExtensionKind, ExtensionsStore, RouteSubject}, openai_types::ToolDefinition};
+use crate::ext_router::{AgentRole, ExtensionKind, ExtensionsStore, RouteSubject};
 
 const MAX_READ_SKILL_CHARS: usize = 12_000;
 const MAX_READ_SKILL_BYTES: u64 = 128 * 1024;
@@ -293,22 +292,6 @@ pub fn remove_skill(name: &str, data_dir: &Path) -> Result<bool> {
     Ok(removed)
 }
 
-pub fn read_skill_tool_def() -> ToolDefinition {
-    ToolDefinition::function(
-        "read_skill",
-        "Load the full SKILL.md instructions (or a referenced file inside scripts/, references/, or assets/) for a matched skill.",
-        json!({
-            "type": "object",
-            "properties": {
-                "name": { "type": "string", "description": "Exact skill name returned by `search_extensions`." },
-                "file": { "type": "string", "description": "Optional relative path inside the skill directory (empty string for SKILL.md)." }
-            },
-            "required": ["name", "file"],
-            "additionalProperties": false
-        }),
-    )
-}
-
 pub fn exec_read_skill(skills: &[SkillEntry], name: &str, file: Option<&str>) -> String {
     exec_read_skill_for_role(skills, None, name, file)
 }
@@ -381,31 +364,8 @@ pub fn exec_read_skill_for_role(
     }
 }
 
-/// Static, KV-cache-safe prompt clause for single-path FTS5 extension discovery (zero fluctuating
-/// skill dumps in system prompts regardless of library size).
-pub fn format_skills_index_for(_skills: &[SkillEntry], _store: &ExtensionsStore, _role: AgentRole, via_cli: bool) -> String {
-    if via_cli {
-        "\n\nExtensions: run `mochi ext search \"<q1>\" [\"<q2>\" ...]` in `bash` when an installed extension may help (skip if `[Extensions: 0 installed]`); read matched skills via `mochi skill read <name> [--file <rel>]`.".into()
-    } else {
-        "\n\nExtensions: call `search_extensions(queries)` once with all relevant terms when an installed extension may help (skip if `[Extensions: 0 installed]`); read matched skills via `read_skill(name, \"\")`.".into()
-    }
-}
-
-pub fn search_extensions_tool_def() -> ToolDefinition {
-    ToolDefinition::function(
-        "search_extensions",
-        "Search Mochi's installed Skills, MCP servers, and Plugins for your role. Pass all queries in one call (use `[\"\"]` to list installed extensions).",
-        json!({
-            "type": "object",
-            "properties": {
-                "queries": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "One or more keyword or topic queries to search in one call (empty string `\"\"` lists top installed extensions)."
-                }
-            },
-            "required": ["queries"],
-            "additionalProperties": false
-        }),
-    )
+/// Static, KV-cache-safe CLI extension discovery hint (used when a prompt does not already embed
+/// `extensions_workspace_rule`).
+pub fn format_skills_index_cli() -> &'static str {
+    "\n\nExtensions: run `mochi ext search \"<q1>\" [\"<q2>\" ...]` in `bash` (skip if `[Extensions: 0 installed]`); read matched skills via `mochi skill read <name> [--file <rel>]`."
 }
