@@ -152,7 +152,7 @@ fn format_probe_assignment(
         format!(
             "[REQUIREMENT UPDATE FROM PHASE 1] Update Probe `{}` at `{}` (keep `@id: {}`, default `@stake: {}`).\n\
              Workspace (read-only, cwd): {}\nUpdated Scope & Requirements (WHAT changed / is now required):\n{}{existing}\n\
-             Investigate the exact WHY as needed, update `{}`, and call `publish_probe(summary)`.",
+             Investigate the exact WHY as needed, ground checks in real domain verification tools/oracles so shortcutting or sub-par Executors fail deterministically, update `{}`, and call `publish_probe(summary)`.",
             item.probe_name,
             probe_path.display(),
             item.probe_id,
@@ -165,7 +165,7 @@ fn format_probe_assignment(
         format!(
             "Author v1 of Probe `{}` at `{}` (`@id: {}`, default `@stake: {}`).\n\
              Workspace (read-only, cwd): {}\nAssigned Scope & Requirements (WHAT is needed / broken):\n{}{existing}\n\
-             Investigate deeply to prove the exact WHY, write `{}`, and call `publish_probe(summary)`.",
+             Investigate deeply to prove the exact WHY, ground checks in real domain verification tools/oracles so shortcutting or sub-par Executors fail deterministically, write `{}`, and call `publish_probe(summary)`.",
             item.probe_name,
             probe_path.display(),
             item.probe_id,
@@ -674,7 +674,7 @@ async fn run_exploiter_vs_specifier(
         round += 1;
         let finding = match outcome {
             Ok(ExploiterTurnResult::VerifiedExploit(proof)) => format!(
-                "{proof}\nPatch `{}` to reject this entire loophole class and call `publish_probe`.",
+                "{proof}\nRun a counterfactual check on why your verification method allowed this bypass, strengthen the underlying oracle/check design in `{}` to reject the entire loophole class (including shortcutting Executors), and call `publish_probe`.",
                 probe_path.display()
             ),
             _ => break,

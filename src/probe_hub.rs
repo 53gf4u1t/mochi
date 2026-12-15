@@ -519,9 +519,9 @@ pub async fn evaluate_finalize_gate(
          Exploiter's Finalization Summary:\n{summary}",
         audit.bash_runs, audit.blocked_bypasses, audit.exploits_patched
     );
-    let instructions = "Decide if Exploiter ran concrete, evidence-backed attacks and proved this Probe resists bypasses. Reject zero/minimal checks or shallow summaries.";
-    let t_crit = "Approve: Exploiter ran real concrete attacks (Audit Receipt + summary) and showed the Probe holds";
-    let f_crit = "Reject: shallow summary, minimal checks, or obvious untested loopholes";
+    let instructions = "Decide if Exploiter ran concrete, tool-backed or boundary-probing attacks (including shortcutting or low-quality bypass attempts) and proved this Probe resists bypasses. Reject zero/minimal checks, manual happy-path tweaks, or shallow summaries.";
+    let t_crit = "Approve: Exploiter ran real concrete attacks (Audit Receipt + summary) testing realistic failure modes and shortcuts, proving the Probe holds";
+    let f_crit = "Reject: shallow summary, minimal checks, or obvious untested loopholes where a shortcutting Executor could pass";
     if config.decider_kind == DeciderKind::Decision
         && let Ok(Some((approved, prob))) = llm
             .decide_noul(

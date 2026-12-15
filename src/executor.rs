@@ -268,10 +268,11 @@ impl<'a> ExecutorLoop<'a> {
         }
         let instructions = ext.augment_for_bash(transcript.instructions().to_string()).await;
         meter.context_tokens = transcript.estimated_tokens();
+        let pre_exec_cue = "Before building, inspect the workspace and Mochi extensions, calibrate your unaided limits on each sub-problem, and stand on practitioner tools or prior art wherever they beat hand-rolling from scratch.";
         let mut kickoff = if initial_prompt.trim().is_empty() {
-            format!("Workspace: {}\nImplement deliverable + stdio Adapter(s) to pass all read-only Probes.{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format())
+            format!("Workspace: {}\nImplement deliverable + stdio Adapter(s) to pass all read-only Probes.\n{pre_exec_cue}{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format())
         } else {
-            format!("{initial_prompt}\nWorkspace: {}{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format())
+            format!("{initial_prompt}\nWorkspace: {}\n{pre_exec_cue}{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format())
         };
         let ext_hints = ext.task_hints(&format!("{initial_prompt} {contracts}"));
         if !ext_hints.is_empty() {
@@ -555,7 +556,7 @@ impl<'a> ExecutorLoop<'a> {
                 return Ok(DoneGate::Escalated(e, p_sum));
             }
             if !ok {
-                return Ok(DoneGate::Rejected(format!("DONE REJECTED — probes not passing yet:\n{p_sum}\nFix failing checks before `done`.")));
+                return Ok(DoneGate::Rejected(format!("DONE REJECTED — probes not passing yet:\n{p_sum}\nRun a counterfactual check on why your process missed these checks (limitation blindness, skipped reuse/tooling, unverified assumption, or deferred inspection) and fix the root cause before calling `done`.")));
             }
         }
         while let Some(hub) = self.probe_hub.clone() {
@@ -590,7 +591,7 @@ impl<'a> ExecutorLoop<'a> {
                 return Ok(DoneGate::Escalated(e, p_sum));
             }
             if !ok {
-                return Ok(DoneGate::Rejected(format!("DONE REJECTED — Probe hardened while you worked:\n{note}\n{p_sum}\nFix failing checks before `done`.")));
+                return Ok(DoneGate::Rejected(format!("DONE REJECTED — Probe hardened while you worked:\n{note}\n{p_sum}\nRun a counterfactual check on why your process missed these hardened invariants (limitation blindness, skipped reuse/tooling, unverified assumption, or deferred inspection) and fix the root cause before calling `done`.")));
             }
         }
         let _ = &mut need;
@@ -738,7 +739,7 @@ async fn run_probes_into_state(
                     streak,
                 });
                 tripped.push(format!(
-                    "CIRCUIT_BREAKER_TRIPPED on '{}/{}' after {streak} consecutive failures ({}). Fix code or call `submit_appeal`.",
+                    "CIRCUIT_BREAKER_TRIPPED on '{}/{}' after {streak} consecutive failures ({}). Stop repeating this approach: diagnose whether you hit an unaided limitation (requiring external tools or research), a flawed process assumption, or a genuine Probe defect (call `submit_appeal` with exact stderr and Adapter output).",
                     report.probe_name,
                     o.request_id,
                     history.join("; ")
@@ -755,6 +756,9 @@ async fn run_probes_into_state(
         }
     }
     let clean_pass = all_ok && judge_esc.is_none();
+    if !json && !clean_pass {
+        all_text.push_str("[Reflect: run a counterfactual check on your process—limitation blindness, skipped leverage/tooling, unverified assumption, or deferred inspection—before retrying.]\n");
+    }
     if probe_filter.is_none() {
         st.last_probes_passed = clean_pass;
     }

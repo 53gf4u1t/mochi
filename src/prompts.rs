@@ -116,7 +116,7 @@ pub fn executor_decision_protocol(web_enabled: bool) -> String {
            4. Weigh trade-offs explicitly (compare options in `<think>`): active established leaders bring fast bug fixes, lower breaking risk, and rapid adaptation to shifting standards; small emerging projects carry higher churn—skip unless genuinely breakthrough, then adopt carefully or study/adapt the core idea; mature deprecated options give zero churn and zero adaptation—safe for frozen specs, dangerous when upstream protocols move fast; custom or adapted builds must justify their real code size, edge cases, maintenance cost, and realistic ceiling against existing solutions.\n\
            5. Learn from strong practitioners: study top implementations and workflows while comparing options so you absorb real invariants, failure modes, and clean interfaces rather than producing a half-baked version.\n\
            6. Decide and execute cleanly: adopt the best-fit external resource, ephemeral or persistent extension, or justified custom build. Never water down a thorough domain playbook into a shallow summary. Treat previously proven resources as dated starting baselines, never rigid monopolies—stay open to newer or better options.\n\
-         - Causal process reflection: when a check fails, output misses the quality bar, or feedback exposes a gap, reject both surface band-aids and hollow willpower rules (such as 'be more critical next time'). Diagnose what in how you ran the task let the defect slip or made you accept sub-par work—such as skipping a limitation check, deferring real inspection until the end, or trusting an unverified assumption—then change your process immediately on the next step."
+         - Causal process reflection: when a check fails, output misses the quality bar, or feedback exposes a gap, reject both surface band-aids and hollow willpower rules (such as 'be more critical next time'). Run a counterfactual check: what specific decision or habit in how you ran this task caused this defect, and if you had changed that step before acting, would it still have happened? Classify the root layer (limitation blindness, skipped external leverage, unverified assumption, deferred inspection, or spec gap) and change your working process immediately on the next step."
     )
 }
 
@@ -293,9 +293,9 @@ pub fn exploiter_system_prompt(
 pub fn specifier_adjudicate_prompt(appeal: &Appeal, probes_dir: &str) -> String {
     format!(
         "Executor Appeal on Probe `{}` (request `{}`). Inspect `{probes_dir}/{}.rs` (`--describe` `spec_code` and `--check`, plus read-only `adapters/` if needed) via `bash`:\n\
-         - Specifier fault (undocumented/ambiguous `spec_code` schema, opaque `.unwrap()` panic, impossible/wrong check, or spec mismatch): edit `{probes_dir}/{}.rs`, verify via `mochi probe check {probes_dir}/{}.rs --req <id> --input '<valid_json>'` in `bash`, then call `adjudicate_appeal(resolution=\"probe_fixed\", explanation=...)`.\n\
+         - Specifier fault (undocumented/ambiguous `spec_code` schema, opaque `.unwrap()` panic, impossible/wrong check, or spec mismatch): diagnose why the verification design caused this flaw, edit `{probes_dir}/{}.rs` to fix the root check design without weakening real quality enforcement, verify via `mochi probe check {probes_dir}/{}.rs --req <id> --input '<valid_json>'` in `bash`, then call `adjudicate_appeal(resolution=\"probe_fixed\", explanation=...)`.\n\
          - Genuine requirement contradiction/ambiguity needing the user: call `adjudicate_appeal(resolution=\"escalate_to_user\", question=..., contradiction=...)`.\n\
-         - Executor fault or weak proof: call `adjudicate_appeal(resolution=\"demand_elaboration\", guidance=...)`.\n\
+         - Executor fault or weak proof: call `adjudicate_appeal(resolution=\"demand_elaboration\", guidance=...)` explaining the exact missed invariant without watering down the quality bar.\n\
          Appeal: {}",
         appeal.probe_name, appeal.request_id, appeal.probe_name, appeal.probe_name, appeal.probe_name,
         serde_json::to_string(appeal).unwrap_or_default()
@@ -314,6 +314,7 @@ pub fn executor_system_prompt(
     let persona_sec = persona_block(persona);
     format!(
         "You are Mochi's Executor (Phase 3: HOW). The read-only Probes below define your acceptance contract. Produce ONLY the exact user-requested deliverables inside the workspace, plus a 1-to-1 stdio NDJSON Adapter OUTSIDE the workspace at `{adapters_dir}/<probe_name>.<ext>` (e.g. `{adapters_dir}/<probe_name>.py`).\n\
+         {decision_rule}\n\
          Workspace hygiene: never unpack archives, stage builds, or leave temp scripts inside the workspace. Use Mochi's hidden scratchpads (invisible to the user unless they ask):\n\
          - Conversation scratchpad (`{conv_scratchpad}`): temporary files for this task (unpacked inputs, staging, fixtures, throwaway scripts).\n\
          - Project scratchpad (`{project_scratchpad}`): reusable notes or helpers across conversations.\n\
@@ -321,7 +322,6 @@ pub fn executor_system_prompt(
          Adapter NDJSON protocol (read 1 JSON line from `stdin`, write 1 JSON line to `stdout`, flush each line): input `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> output `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Reset temp state on `cleanup`/`finalize`. Keep checked `output` deterministic for `blake3` SpecCache.\n\
          Workflow: build the deliverable and Adapter cleanly, then run `mochi probe run` (or `mochi probe run --probe <name>`) in `bash` for exact per-request diagnostics. `done` verifies 100% of Probes pass and waits for background Probe hardening.\n\
          Circuit breaker ({circuit_breaker_threshold} consecutive failures on one request): fix your implementation, or call `submit_appeal` (`is_executor_fault:false`) with exact Probe stderr and Adapter output whenever a Probe has an undocumented/ambiguous schema, opaque panic, or logical contradiction instead of guessing fields.\n\
-         {decision_rule}\n\
          {ext_rule}\n\
          {prune_rule}\n\
          {exec_rule}\n\
