@@ -605,5 +605,32 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
         "must match exact skills via structured calls without prefix false-positive on `shader`"
     );
     assert!(should_run_post_task_evolution(&cfg, &rich));
+
+    // 3. When 0 extensions are installed, search_extensions and read_skill say so explicitly
+    //    (preventing multi-turn guessing loops).
+    let empty_tmp = tempdir()?;
+    let empty_ws = empty_tmp.path().join("ws");
+    let empty_data = empty_tmp.path().join("data");
+    fs::create_dir_all(&empty_ws)?;
+    let empty_store = SessionStore::new(empty_data.clone());
+    let empty_proj = empty_store.ensure_project(&empty_ws)?;
+    let empty_conv = empty_store.create_conversation(&empty_proj.id, Some("Empty"))?;
+    let empty_cfg = MochiConfig::for_workspace(&empty_ws).with_conversation(&empty_store, &empty_proj, &empty_conv);
+    let rt_handle = tokio::runtime::Runtime::new()?;
+    let ext_rt = mochi::ext_runtime::AgentExtensions::load_for_config(&empty_cfg, AgentRole::Specifier);
+    let search_out = rt_handle
+        .block_on(ext_rt.try_handle_call("search_extensions", r#"{"query":"gsea"}"#))
+        .unwrap_or_default();
+    assert!(
+        search_out.contains("0 extensions are installed"),
+        "empty search must state 0 extensions installed, got: {search_out}"
+    );
+    let read_out = rt_handle
+        .block_on(ext_rt.try_handle_call("read_skill", r#"{"name":"data-analysis","file":""}"#))
+        .unwrap_or_default();
+    assert!(
+        read_out.contains("0 skills are installed"),
+        "empty read_skill must state 0 skills installed, got: {read_out}"
+    );
     Ok(())
 }

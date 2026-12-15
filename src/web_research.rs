@@ -13,7 +13,7 @@ use tokio::{sync::{Mutex, Semaphore, mpsc}, task::JoinHandle};
 const MAX_CONCURRENT_WORKERS: usize = 6;
 const MAX_WORKER_STEPS: usize = 6;
 const MAX_THREADS_IN_RAM: usize = 16;
-pub const WEB_WAIT_TIMEOUT_SECS: u64 = 45;
+pub const WEB_WAIT_TIMEOUT_SECS: u64 = 300;
 
 pub fn is_web_research_tool(name: &str) -> bool {
     matches!(name, "web_research_spawn" | "web_research_send" | "web_research_kill")

@@ -142,7 +142,21 @@ impl AgentExtensions {
                 )
                 .unwrap_or_default();
                 if hits.is_empty() {
-                    return Some("No matching extensions found for your role.".into());
+                    let live_skills = discover_skills_in(
+                        &self.workspace,
+                        &self.data_dir,
+                        self.conv_ephemeral.as_deref(),
+                        &self.store,
+                    );
+                    let skill_count = live_skills
+                        .iter()
+                        .filter(|s| self.store.is_enabled_for(ExtensionKind::Skill, &s.name, self.role))
+                        .count();
+                    let has_mcp = self.mcp.has_servers_for(self.role).await;
+                    if skill_count == 0 && !has_mcp {
+                        return Some("0 extensions are installed for your role. Proceed without calling search_extensions or read_skill.".into());
+                    }
+                    return Some(format!("0 of {skill_count} installed skills matched '{q}'."));
                 }
                 let lines: Vec<String> = hits
                     .into_iter()
@@ -152,11 +166,17 @@ impl AgentExtensions {
             }
             "read_skill" => {
                 let sname = args.get("name").and_then(Value::as_str).unwrap_or("");
+                let live_skills = discover_skills_in(&self.workspace, &self.data_dir, self.conv_ephemeral.as_deref(), &self.store);
+                let enabled_count = live_skills
+                    .iter()
+                    .filter(|s| self.store.is_enabled_for(ExtensionKind::Skill, &s.name, self.role))
+                    .count();
+                if enabled_count == 0 {
+                    return Some(format!("Error: 0 skills are installed for {}. Proceed without calling read_skill.", self.role.key()));
+                }
                 if !self.store.is_enabled_for(ExtensionKind::Skill, sname, self.role) {
                     return Some(format!("Error: skill '{sname}' is not enabled for {}.", self.role.key()));
                 }
-                // Re-discover dynamically so newly staged ephemeral or adapted skills are readable immediately!
-                let live_skills = discover_skills_in(&self.workspace, &self.data_dir, self.conv_ephemeral.as_deref(), &self.store);
                 Some(exec_read_skill_for_role(&live_skills, Some(self.role), sname, args.get("file").and_then(Value::as_str)))
             }
             "mcp_call" => {

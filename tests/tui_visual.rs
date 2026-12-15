@@ -476,10 +476,10 @@ fn agent_prompts_enforce_pragmatic_asd_ste100_without_constraining_think() {
     let exp = mochi::prompts::exploiter_system_prompt("/w", "demo", "/p/demo.rs", "/cs", "/ps", "/ext", "/eph", Some("/t/exp_full.jsonl"));
     let exec = mochi::prompts::executor_system_prompt("p", "[]", "/ps", "/cs", "/ca", "/a", "/ext", "/eph", true, 5, Some("/t/exec_full.jsonl"));
 
-    assert!(orch.contains("ASD-STE100") && orch.contains("leave internal <think> reasoning unconstrained"));
+    assert!(orch.contains("ASD-STE100") && orch.contains("leave `<think>` unconstrained"));
     for (name, p) in [("spec_orch", spec_orch), ("spec", spec), ("exp", exp), ("exec", exec)] {
         assert!(p.contains("80% ASD-STE100"), "{name} missing 80% ASD-STE100 directive");
-        assert!(p.contains("leave internal <think> reasoning unconstrained"), "{name} must not constrain <think>");
+        assert!(p.contains("leave `<think>` unconstrained"), "{name} must not constrain <think>");
     }
 }
 
