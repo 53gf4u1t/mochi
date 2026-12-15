@@ -621,6 +621,33 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     assert!(kv_t.collect_marked_if_optimal(0.15, 12, true)?.is_some());
     assert_eq!(kv_t.pending_marked_count(), 0);
 
+    // Cross-module integration: FreehandDriver::maybe_gc_or_compact -> CountingLlmClient::record_self_prune -> live mochi_metrics.json
+    let metrics_path = dir.path().join("mochi_metrics.json");
+    let mock_llm: Arc<dyn LlmClient> = Arc::new(MockLlmClient::new(Vec::<&str>::new()));
+    let counter = mochi::bench_metrics::CountingLlmClient::new(mock_llm).with_live_sink(
+        metrics_path.clone(),
+        std::time::Instant::now(),
+        "test-model".into(),
+        dir.path().to_path_buf(),
+    );
+    let mut sub_tx = Transcript::new("SYS", Some(dir.path().join(".mochi/sub_prune.jsonl")))?;
+    sub_tx.push(ResponseItem::user("req"))?;
+    sub_tx.push(ResponseItem::function_call("c_big", "bash", r#"{"command":"cat x","timeout_sec":5}"#))?;
+    sub_tx.push(ResponseItem::function_call_output("c_big", "z".repeat(10_000)))?;
+    assert_eq!(sub_tx.mark_prunable("m_big", &["c_big".into()], Some("distilled".into())), 1);
+    let mut meter = mochi::llm::ResourceMeter::new(64, 100_000);
+    meter.turn = 2;
+    let (pruned_ev, _) = drv.maybe_gc_or_compact(&mut sub_tx, &meter, &counter)?;
+    assert!(pruned_ev.is_some());
+    assert_eq!(counter.snapshot().self_prunes, 1);
+    let live_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&metrics_path)?)?;
+    assert_eq!(live_json["self_prunes"].as_u64(), Some(1), "live mochi_metrics.json must reflect subagent self_prunes");
+    let built = mochi::bench_metrics::BenchMetrics::build(
+        "done".into(), "test-model".into(), 2, 0, 1, 1, &counter.snapshot(), counter.traces(),
+        std::time::Instant::now(), 0, 0, dir.path(),
+    );
+    assert_eq!(built.self_prunes, 1, "BenchMetrics::build must aggregate cross-agent self_prunes");
+
     let cfg = MochiConfig::for_workspace(dir.path());
     let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));
     assert!(ui.wizard.active);
