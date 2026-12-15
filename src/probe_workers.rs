@@ -131,7 +131,7 @@ fn format_worker_meter(meter: &ResourceMeter, final_action: &str) -> String {
     }
 }
 
-fn format_probe_assignment(
+pub fn format_probe_assignment(
     item: &ProbePlanItem,
     probe_path: &Path,
     workspace_dir: &Path,
@@ -148,10 +148,21 @@ fn format_probe_assignment(
             )
         })
         .unwrap_or_default();
+    let verbatim_req = item
+        .source_request
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            format!(
+                "\nOriginal Request & Global Constraints (verbatim — obey every constraint and prohibition, including any rule against online lookups):\n{s}"
+            )
+        })
+        .unwrap_or_default();
     if is_update {
         format!(
             "[REQUIREMENT UPDATE FROM PHASE 1] Update Probe `{}` at `{}` (keep `@id: {}`, default `@stake: {}`).\n\
-             Workspace (read-only, cwd): {}\nUpdated Scope & Requirements (WHAT changed / is now required):\n{}{existing}\n\
+             Workspace (read-only, cwd): {}{verbatim_req}\nUpdated Scope & Requirements (WHAT changed / is now required):\n{}{existing}\n\
              Investigate the exact WHY as needed, ground checks in real domain verification tools/oracles so shortcutting or sub-par Executors fail deterministically, update `{}`, and call `publish_probe(summary)`.",
             item.probe_name,
             probe_path.display(),
@@ -164,7 +175,7 @@ fn format_probe_assignment(
     } else {
         format!(
             "Author v1 of Probe `{}` at `{}` (`@id: {}`, default `@stake: {}`).\n\
-             Workspace (read-only, cwd): {}\nAssigned Scope & Requirements (WHAT is needed / broken):\n{}{existing}\n\
+             Workspace (read-only, cwd): {}{verbatim_req}\nAssigned Scope & Requirements (WHAT is needed / broken):\n{}{existing}\n\
              Investigate deeply to prove the exact WHY, ground checks in real domain verification tools/oracles so shortcutting or sub-par Executors fail deterministically, write `{}`, and call `publish_probe(summary)`.",
             item.probe_name,
             probe_path.display(),

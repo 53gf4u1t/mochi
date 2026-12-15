@@ -132,7 +132,7 @@ pub fn specifier_companion_tools() -> Vec<ToolDefinition> {
                     "properties": {
                         "upsert_probes": {
                             "type": "array",
-                            "description": "Probes to create (new) or edit/refine (existing) in parallel (non-overlapping scopes); omit unchanged Probes.",
+                            "description": "Observable deliverable or behavior-invariant Probes to create or edit in parallel (never process steps like explore/analyze); omit unchanged Probes.",
                             "items": {
                                 "type": "object",
                                 "properties": {

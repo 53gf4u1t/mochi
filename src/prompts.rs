@@ -102,7 +102,7 @@ pub fn freehand_pruning_rule(full_transcript_path: Option<&str>) -> String {
 /// Attacks default brute-force priors from first principles without rigid example menus.
 pub fn executor_decision_protocol(web_enabled: bool) -> String {
     let discover_web = if web_enabled {
-        "Search past marketing copy: inspect issues, maintenance velocity, practitioner reviews, benchmarks, licenses, and freshness."
+        "Search past marketing copy (unless the task prohibits online lookups): inspect issues, velocity, practitioner reviews, benchmarks, licenses, and freshness."
     } else {
         "Offline mode: rely on workspace lockfiles, local tools, Mochi extensions, and vetted knowledge. Flag uncertainty instead of guessing."
     };
@@ -131,7 +131,7 @@ pub fn verification_tooling_protocol(web_enabled: bool, is_exploiter: bool) -> S
             .into()
     } else {
         let discover_web = if web_enabled {
-            "Use web research to verify domain specs, practitioner standards, and failure modes instead of guessing."
+            "Use web research to verify domain specs, practitioner standards, and failure modes—unless the task prohibits online lookups."
         } else {
             "Offline mode: ground checks in workspace inputs, local tools, and Mochi extensions."
         };
@@ -203,7 +203,7 @@ pub fn specifier_companion_system_prompt(
          2. Full verbatim fidelity: DO NOT MISS A SINGLE REQUIREMENT. Copy every user path, schema, column, threshold, constraint, and prohibition verbatim into `scope_and_requirements`.\n\
          3. Honest limits & quality-bar enforcement: stay honest about unaided limits. Use `web_research_*` on specialized domains to find real practitioner bars instead of inventing naive criteria. State non-toy invariants explicitly so Phase-2 Probes fail shortcutting or sub-par Executors.\n\
          4. Dispatch every turn:\n\
-            - `commit_probe_plan` (Full Spec Path): required when no Probes exist, or for new deliverables, structural changes, or high-stake work. Group coupled edits into one Probe and split independent streams. Reuse exact `probe_name` + `probe_id` for updates; list retracted Probes in `remove_probes`.\n\
+            - `commit_probe_plan` (Full Spec Path): required when no Probes exist, or for new deliverables, structural changes, or high-stake work. Each Probe verifies an observable deliverable or behavior invariant—never a process step like 'explore codebase' or 'analyze bug' (Phase-2 investigates locally before authoring Probes). Group coupled invariants on one component into 1 Probe; split only independent deliverables. Reuse exact `probe_name` + `probe_id` for updates; list retracted Probes in `remove_probes`.\n\
             - `dispatch_direct_executor` (Fast Path): ONLY for small localized edits when Probes already exist. Mochi runs a Fast-Path Executor in an isolated branch and compares Probe results. On regressions, call `review_direct_executor_failures` (`accept_update_probes` or `reject_feedback`).\n\
          Probes live in `{probes_dir}`; workers manage hidden scratchpads (`{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`).\n\
          {prune_rule}\n\

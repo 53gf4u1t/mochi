@@ -501,6 +501,12 @@ impl SpecifierSession {
                             ))?;
                             continue;
                         };
+                        let mut accept_update_probes = accept_update_probes;
+                        for p in &mut accept_update_probes {
+                            if p.source_request.is_none() && !turn_summary.trim().is_empty() {
+                                p.source_request = Some(turn_summary.to_string());
+                            }
+                        }
                         match fs
                             .apply_review(accept_update_probes, Some(reject_feedback.as_str()))
                             .await
@@ -538,11 +544,16 @@ impl SpecifierSession {
                         }
                     }
                     Ok(SpecifierOrchestratorAction::CommitProbePlan {
-                        upsert_probes,
+                        mut upsert_probes,
                         remove_probes,
                         summary,
                     }) => {
                         fast_sess = None;
+                        for p in &mut upsert_probes {
+                            if p.source_request.is_none() && !turn_summary.trim().is_empty() {
+                                p.source_request = Some(turn_summary.to_string());
+                            }
+                        }
                         if upsert_probes.is_empty() {
                             let _ = self.active_hub.apply_plan(
                                 self.config.clone(),

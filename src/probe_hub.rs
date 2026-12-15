@@ -28,6 +28,10 @@ pub struct ProbePlanItem {
     pub probe_id: String,
     pub stake: u8,
     pub scope_and_requirements: String,
+    /// Verbatim incoming user/task request attached structurally by Mochi's runtime so
+    /// global constraints and prohibitions can never be lost in Phase-1 summarization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_request: Option<String>,
 }
 
 /// Tracks authorized per-Probe Specifier writes so Executor's tamper-detection (`verify_hashes`)

@@ -103,11 +103,17 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
     let plan = vec![ProbePlanItem {
         probe_name: "calc".into(), probe_id: "calc-probe".into(), stake: 8,
         scope_and_requirements: "Verify calculator returns exact answer 42".into(),
+        source_request: Some("Compute 42 locally. Do not use online solutions.".into()),
     }];
     let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>, plan);
     let v1_probes = hub.wait_initial_probes().await?;
     assert_eq!(v1_probes.len(), 1);
     assert_eq!(v1_probes[0].1.name, "calc");
+    let first_spec_input = serde_json::to_string(&mock.recorded_calls()[0].input)?;
+    assert!(
+        first_spec_input.contains("Do not use online solutions."),
+        "Phase-2 Per-Probe Specifier must receive verbatim global constraints structurally"
+    );
 
     let names = vec!["calc".to_string()];
     let mut seen: HashMap<String, u64> = HashMap::from([("calc".into(), 1)]);
@@ -294,6 +300,7 @@ async fn phase2_specifier_receives_step_budget_warning_and_publishes_past_old_16
         probe_id: "calc-exact".into(),
         stake: 8,
         scope_and_requirements: "Return exact 42".into(),
+        source_request: None,
     }];
     let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&mock) as Arc<dyn LlmClient>, plan);
     let specs = hub.wait_initial_probes().await?;
@@ -381,6 +388,7 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
             probe_id: "alpha-probe".into(),
             stake: 8,
             scope_and_requirements: "Verify Q3 revenue rollup matches ledger".into(),
+            source_request: None,
         }],
         &[],
     );
@@ -403,12 +411,14 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
                 probe_id: "alpha-probe".into(),
                 stake: 9,
                 scope_and_requirements: "Also reject non-exact totals (must equal 42)".into(),
+                source_request: None,
             },
             ProbePlanItem {
                 probe_name: "beta".into(),
                 probe_id: "beta-probe".into(),
                 stake: 9,
                 scope_and_requirements: "Verify balance sheet reconciliation equals zero".into(),
+                source_request: None,
             },
         ],
         &[],
@@ -568,6 +578,7 @@ async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_
             probe_id: "calc-probe".into(),
             stake: 7,
             scope_and_requirements: "Verify calc".into(),
+            source_request: None,
         }],
         &[],
     );
