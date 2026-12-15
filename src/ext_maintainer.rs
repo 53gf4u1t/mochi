@@ -8,7 +8,8 @@ use crate::{
     llm::{LlmClient, MessageRole, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice, TranscriptRecord},
     prompts::{
         executor_decision_protocol, extensions_workspace_rule, extract_json_value,
-        freehand_pruning_rule, persona_block, reactive_tool_execution_rule, ste100_style_rule,
+        freehand_pruning_rule, iterative_pacing_rule, persona_block, reactive_tool_execution_rule,
+        ste100_style_rule,
     },
     sandbox::SandboxPolicy,
     shell::default_cmd_timeout,
@@ -30,8 +31,6 @@ use std::{
 };
 
 pub const EXT_TOOL_PREFIX: &str = "[ExtensionUpdate]: ";
-const MAX_ADAPT_STEPS: usize = 24;
-const MAX_EVOLVE_STEPS: usize = 16;
 const MAX_INSPECT_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -331,6 +330,7 @@ fn system_enhancer_prompt(
     full_transcript_path: Option<&str>,
 ) -> String {
     let decision = executor_decision_protocol(web_enabled);
+    let pacing = iterative_pacing_rule();
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
     let prune = freehand_pruning_rule(full_transcript_path);
     let exec = reactive_tool_execution_rule(true, web_enabled);
@@ -353,6 +353,7 @@ fn system_enhancer_prompt(
          - Check `git status`/`git diff`; commit with Conventional Commits (`adapt/feat/fix/revert(skill|mcp/<name>): ...`).\n\
          - Failed/unverified tasks: NEVER promote new skills; only `git revert --no-edit <sha>` if transcripts prove a regression.\n\
          - Call `done(summary)` (or `done(\"no-op\")` if no change is warranted).\n\
+         {pacing}\n\
          {decision}\n\
          {ext_rule}\n\
          {prune}\n\
@@ -366,7 +367,6 @@ async fn run_enhancer_loop(
     llm: Arc<dyn LlmClient>,
     prompt: &str,
     from: &str,
-    max_steps: usize,
     allow_web_and_net: bool,
     extra_ro_paths: Vec<PathBuf>,
 ) -> Result<String> {
@@ -426,7 +426,8 @@ async fn run_enhancer_loop(
 
     let model = enhancer_model(cfg).to_string();
     let ctx_limit = cfg.effective_context_budget(None);
-    let mut meter = ResourceMeter::new(max_steps, ctx_limit);
+    let max_steps = if cfg.max_executor_turns == 0 { usize::MAX } else { cfg.max_executor_turns };
+    let mut meter = ResourceMeter::new(cfg.max_executor_turns, ctx_limit);
     let mut drv = FreehandDriver::new(
         &run_cwd,
         cfg.max_timeout_sec.min(180),
@@ -452,7 +453,8 @@ async fn run_enhancer_loop(
                 tk,
                 Some(cfg.research_dir()),
             )
-            .with_session_prefix(cfg.project_session_id("web_research", "system_enhancer")),
+            .with_session_prefix(cfg.project_session_id("web_research", "system_enhancer"))
+            .with_max_steps(cfg.max_specifier_turns),
         )
     } else {
         None
@@ -609,7 +611,7 @@ pub async fn run_extension_request(
         ext_dir.display(),
         if recent.is_empty() { "(none yet)".into() } else { recent }
     );
-    let summary = run_enhancer_loop(cfg, llm, &prompt, "companion", MAX_ADAPT_STEPS, true, Vec::new()).await?;
+    let summary = run_enhancer_loop(cfg, llm, &prompt, "companion", true, Vec::new()).await?;
     // Ensure any uncommitted valid changes inside Mochi's extensions repo are recorded cleanly.
     let _ = git_commit_if_dirty(&ext_dir, "adapt(extensions): apply requested extension update");
     Ok(summary)
@@ -655,7 +657,7 @@ pub async fn run_post_task_evolution(
     }
 
     let mode_directive = if trigger.probes_passed {
-        "Task outcome: PROBES PASSED (verified). Inspect ephemeral extensions, `*_full.jsonl` agent transcripts, Probes, and companion user-feedback logs. Apply strict curation—never promote one-off task scripts or noisy clutter. Run counterfactual causal reflection: trace what structural process root cause drove any struggle, Exploit bypass, appeal, or user critique (reject hollow willpower rules like 'be more critical'); distill unaided limitation traps and dated (`YYYY-MM`) proven vs underperforming tools, sources, or techniques framed with explore-vs-exploit openness (dated baselines, never rigid lock-in). Promote or refine skills inside `$MOCHI_EXTENSIONS_DIR` and commit with a Conventional Commit (`feat(...)` / `fix(...)`) ONLY if the insight genuinely generalizes across future tasks; otherwise make zero changes and call `done(\"no-op\")`."
+        "Task outcome: PROBES PASSED (verified). Inspect ephemeral extensions, `*_full.jsonl` agent transcripts, Probes, and companion user-feedback logs. Apply strict curation—never promote one-off task scripts or noisy clutter. Run counterfactual causal reflection: trace the process root cause behind struggles, bypasses, appeals, or user critiques. Reject hollow willpower rules ('be more critical'). Distill limitation traps and dated (`YYYY-MM`) proven vs underperforming tools as open baselines, never rigid lock-in. Promote or refine skills inside `$MOCHI_EXTENSIONS_DIR` with Conventional Commits (`feat(...)` / `fix(...)`) only when reusable. Otherwise make zero changes and call `done(\"no-op\")`."
     } else {
         "Task outcome: PROBES FAILED (unverified). DO NOT promote any new skills or unverified workflows! Inspect whether a recent commit in `$MOCHI_EXTENSIONS_DIR` actively misled the agents and caused the failure. Only if proven by transcript evidence, run `git revert --no-edit <sha>` (or commit a clean `revert(...)` fix). Otherwise make zero changes and call `done(\"no-op\")`."
     };
@@ -701,7 +703,6 @@ pub async fn run_post_task_evolution(
         llm,
         &prompt,
         "post_task_evolution",
-        MAX_EVOLVE_STEPS,
         false,
         ro_paths,
     )

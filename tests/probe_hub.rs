@@ -267,7 +267,7 @@ async fn report_adapter_exploit_runs_in_detached_git_worktree_and_cleans_up_comp
 }
 
 #[tokio::test]
-async fn phase2_specifier_receives_step_budget_warning_and_publishes_past_old_16_step_cap() -> Result<()> {
+async fn phase2_specifier_honors_configured_turn_limit_past_old_32_step_cap() -> Result<()> {
     use mochi::probe_hub::ProbePlanItem;
     use mochi::web_research::{WebResearchManager, WebToolkit};
 
@@ -278,12 +278,13 @@ async fn phase2_specifier_receives_step_budget_warning_and_publishes_past_old_16
     cfg.project_id = Some("p_step".into());
     cfg.conversation_id = Some("c_step".into());
     cfg.max_hardening_rounds = 0;
+    cfg.max_specifier_turns = 64;
     fs::create_dir_all(cfg.probes_dir())?;
     let probe_path = cfg.probes_dir().join("calc.rs");
 
-    // 27 exploration steps (> old 16-step cap!), then write probe on step 28 and publish on step 29
+    // 34 exploration steps (> old hardcoded 32-step cap!), then write probe on step 35 and publish on step 36.
     let mut replies = Vec::new();
-    for i in 1..=27 {
+    for i in 1..=34 {
         replies.push(ResponseItem::function_call(
             format!("b{i}"),
             "bash",
@@ -291,8 +292,8 @@ async fn phase2_specifier_receives_step_budget_warning_and_publishes_past_old_16
         ));
     }
     let write_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
-    replies.push(ResponseItem::function_call("b28", "bash", json!({"command": write_cmd, "timeout_sec": 15}).to_string()));
-    replies.push(ResponseItem::function_call("pub", "publish_probe", json!({"summary": "Published after step budget warning"}).to_string()));
+    replies.push(ResponseItem::function_call("b35", "bash", json!({"command": write_cmd, "timeout_sec": 15}).to_string()));
+    replies.push(ResponseItem::function_call("pub", "publish_probe", json!({"summary": "Published past old 32-step cap"}).to_string()));
 
     let mock = Arc::new(MockLlmClient::new(replies));
     let plan = vec![ProbePlanItem {
@@ -307,17 +308,16 @@ async fn phase2_specifier_receives_step_budget_warning_and_publishes_past_old_16
     assert_eq!(specs.len(), 1);
 
     let calls = mock.recorded_calls();
-    assert!(calls.len() >= 29);
+    assert!(calls.len() >= 36);
     let step2_input = serde_json::to_string(&calls[1].input)?;
     assert!(
-        step2_input.contains("[Turn 1/32 | Context "),
-        "step 1 output must include Freehand Turn/Context/Cost/Time meter: {step2_input}"
+        step2_input.contains("[Turn 1/64 | Context "),
+        "step 1 output must honor configured max_specifier_turns: {step2_input}"
     );
-    let step28_input = serde_json::to_string(&calls[27].input)?;
+    let step35_input = serde_json::to_string(&calls[34].input)?;
     assert!(
-        step28_input.contains("WARNING: Only 5 turn(s) left")
-            && step28_input.contains("URGENT BUDGET NOTICE: Only 5 turn(s) remaining"),
-        "step 27 output must include both meter warning and explicit user-role urgent notice: {step28_input}"
+        !step35_input.contains("URGENT BUDGET NOTICE") && !step35_input.contains("WARNING: Only "),
+        "panic budget notices must be completely removed: {step35_input}"
     );
 
     // Verify reactive wakeup on async web_research_spawn completion

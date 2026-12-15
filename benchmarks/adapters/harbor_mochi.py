@@ -212,7 +212,10 @@ class MochiHarborAdapter(BaseInstalledAgent):
         """Snapshot Mochi probes, adapters, ledger & subconversations into `/logs/agent/mochi_artifacts/`."""
         archive_cmd = (
             "mkdir -p /logs/agent/mochi_artifacts; "
-            "CONV_DIR=$(find /var/lib/mochi-bench/data -maxdepth 4 -name 'ledger.json' -printf '%h\\n' 2>/dev/null | head -n 1 || true); "
+            "CONV_DIR=$(find /var/lib/mochi-bench/data -maxdepth 6 -name 'ledger.json' -printf '%h\\n' 2>/dev/null | head -n 1 || true); "
+            "if [ -z \"$CONV_DIR\" ]; then "
+            "  CONV_DIR=$(find /var/lib/mochi-bench/data -maxdepth 6 -type d -name 'subconversations' -printf '%h\\n' 2>/dev/null | head -n 1 || true); "
+            "fi; "
             "if [ -n \"$CONV_DIR\" ] && [ -d \"$CONV_DIR\" ]; then "
             "  cp -a \"$CONV_DIR/ledger.json\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/probes\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "

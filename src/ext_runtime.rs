@@ -3,7 +3,7 @@ use serde_json::Value;
 use crate::{
     config::{MochiConfig, UserSettings},
     ext_router::{AgentRole, ExtensionKind, ExtensionsStore},
-    ext_store::{format_task_extension_hints, search_extensions_fts},
+    ext_store::{format_task_extension_hints, search_extensions_fts_batch},
     mcp_client::McpManager,
     mcp_config::mcp_tool_defs,
     openai_types::ToolDefinition,
@@ -147,33 +147,32 @@ impl AgentExtensions {
         let args: Value = serde_json::from_str(args_str).unwrap_or(Value::Null);
         match name {
             "search_extensions" => {
-                let q = args.get("query").and_then(Value::as_str).unwrap_or("");
-                let hits = search_extensions_fts(
+                let queries: Vec<String> = args
+                    .get("queries")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let (hits, total) = search_extensions_fts_batch(
                     &self.workspace,
                     &self.data_dir,
                     self.conv_ephemeral.as_deref(),
                     &self.store,
                     Some(self.role),
-                    q,
-                    10,
+                    &queries,
+                    15,
                 )
                 .unwrap_or_default();
                 if hits.is_empty() {
-                    let live_skills = discover_skills_in(
-                        &self.workspace,
-                        &self.data_dir,
-                        self.conv_ephemeral.as_deref(),
-                        &self.store,
-                    );
-                    let skill_count = live_skills
-                        .iter()
-                        .filter(|s| self.store.is_enabled_for(ExtensionKind::Skill, &s.name, self.role))
-                        .count();
                     let has_mcp = self.mcp.has_servers_for(self.role).await;
-                    if skill_count == 0 && !has_mcp {
+                    if total == 0 && !has_mcp {
                         return Some("0 extensions installed.".into());
                     }
-                    return Some(format!("0/{skill_count} matched '{q}'."));
+                    return Some(format!("0/{total} matched."));
                 }
                 let lines: Vec<String> = hits
                     .into_iter()

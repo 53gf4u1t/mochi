@@ -2,7 +2,7 @@ use crate::{
     cache::SpecCache, config::MochiConfig, freehand::normalize_tool_calls,
     ledger::{LivingLedger, ProbeRunSnapshot}, llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice},
     openai_types::ToolDefinition, probe::{ProbeReport, ProbeSpec, SubjectiveEvaluator}, probe_hub::{ProbeHub, ProbePlanItem},
-    probe_runner::ProbeRunner, prompts::{extract_json_value, reactive_tool_execution_rule, ste100_style_rule}, rust_probe::discover_probes_in_dir,
+    probe_runner::ProbeRunner, prompts::{extract_json_value, iterative_pacing_rule, reactive_tool_execution_rule, ste100_style_rule}, rust_probe::discover_probes_in_dir,
     sandbox::{PermissionApprover, SandboxPolicy}, session::sanitize_slug,
     shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, run_bash_parallel_sandboxed, run_bash_sandboxed}, tools::bash_tool,
     worktree::{WorktreeGuard, is_git_workspace, resolve_repo_root, run_git, stage_and_commit_if_dirty},
@@ -12,7 +12,6 @@ use serde_json::json;
 use std::{collections::{BTreeMap, HashSet}, fs, path::PathBuf, process::Command, sync::{Arc, atomic::{AtomicU64, Ordering}}};
 
 static FAST_WT_SEQ: AtomicU64 = AtomicU64::new(0);
-const MAX_FAST_EXEC_STEPS: usize = 20;
 
 pub enum FastPathOutcome {
     CleanPass { summary: String, probes: Vec<(PathBuf, ProbeSpec)> },
@@ -129,17 +128,23 @@ impl FastPathSession {
             .with_extensions_from_config(&wt_cfg, true)
             .with_extra_readonly_paths(probe_paths);
         let exec_rule = reactive_tool_execution_rule(true, false);
+        let pacing_rule = iterative_pacing_rule();
         let style = ste100_style_rule(80, None);
         let sys = format!(
-            "You are Mochi's Fast-Path Executor in an isolated workspace branch (`{}`). Apply the requested localized change cleanly and call `done(summary)` when finished. Probes in `{}` are read-only; Mochi re-runs the full Probe suite automatically after `done`. Stay lazily smart even on small edits: reuse existing project helpers and proven tools instead of hand-rolling fragile shortcuts, and fix root causes rather than patching symptoms.\n{exec_rule}\n{style}",
+            "You are Mochi's Fast-Path Executor in an isolated workspace branch (`{}`). Apply the requested localized change cleanly and call `done(summary)` when finished. Probes in `{}` are read-only; Mochi re-runs the full Probe suite automatically after `done`. Stay lazily smart on small edits: reuse existing helpers and proven tools instead of fragile shortcuts. Fix root causes rather than patching symptoms.\n{pacing_rule}\n{exec_rule}\n{style}",
             self.work_dir.display(), self.base_config.probes_dir().display()
         );
         let tools = fast_executor_tools();
         let sid = self.base_config.session_id("executor", "fast_path");
-        let mut meter = ResourceMeter::new(MAX_FAST_EXEC_STEPS, self.base_config.effective_context_budget(None));
+        let max_steps = if self.base_config.max_executor_turns == 0 {
+            usize::MAX
+        } else {
+            self.base_config.max_executor_turns
+        };
+        let mut meter = ResourceMeter::new(self.base_config.max_executor_turns, self.base_config.effective_context_budget(None));
         self.exec_hist.push(ResponseItem::user(format!("{prompt}\n{}", meter.format())));
 
-        for step in 1..=MAX_FAST_EXEC_STEPS {
+        for step in 1..=max_steps {
             meter.turn = step;
             meter.context_tokens = self.exec_hist.iter().map(ResponseItem::estimated_tokens).sum();
             let reply = self.llm.respond(ResponseRequest::new(&self.base_config.executor_model, &self.exec_hist).with_instructions(&sys).with_tools(&tools, ToolChoice::Required).with_session_id(&sid)).await?;
@@ -189,7 +194,7 @@ impl FastPathSession {
                 }
             }
         }
-        Err(anyhow!("Fast-Path Executor reached step limit ({MAX_FAST_EXEC_STEPS}) without calling `done`."))
+        Err(anyhow!("Fast-Path Executor reached configured turn limit ({max_steps}) without calling `done`."))
     }
 
     async fn verify_suite(&mut self) -> Result<FastPathOutcome> {

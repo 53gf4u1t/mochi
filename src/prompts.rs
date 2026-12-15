@@ -85,6 +85,12 @@ pub fn reactive_tool_execution_rule(has_bash: bool, has_web: bool) -> String {
     )
 }
 
+/// Shared ~80% ASD-STE100 iterative depth-vs-speed pacing rule.
+/// Replaces panic budget notices by teaching models to iterate early and avoid turn-limit anchoring.
+pub fn iterative_pacing_rule() -> &'static str {
+    "Pacing: work hard, not slowly. Balance depth with speed; fewer turns is better when quality holds. Treat turn ceilings (e.g. `Turn N/512`) as safety bounds, never targets to spend. Work iteratively, not in one-shot marathons: explore enough to hypothesize, build or test early, adapt from real feedback, and refine until airtight."
+}
+
 /// Templated Freehand KV-cache context-pruning rule.
 /// Shell-equipped agents also receive their immutable, kernel-read-only full transcript path so
 /// they can grep/search exact details from pruned or compacted turns via `bash`.
@@ -131,7 +137,7 @@ pub fn verification_tooling_protocol(web_enabled: bool, is_exploiter: bool) -> S
             .into()
     } else {
         let discover_web = if web_enabled {
-            "Use web research to verify domain specs, practitioner standards, and failure modes—unless the task prohibits online lookups."
+            "Local workspace files and execution are ground truth for local repos or inputs. Reserve `web_research_*` for external specs, library docs, or domain standards—never to research internal bugs of local code—and obey any anti-cheat rule."
         } else {
             "Offline mode: ground checks in workspace inputs, local tools, and Mochi extensions."
         };
@@ -204,8 +210,9 @@ pub fn specifier_companion_system_prompt(
          2. Full verbatim fidelity: DO NOT MISS A SINGLE REQUIREMENT. Copy every user path, schema, column, threshold, constraint, and prohibition verbatim into `scope_and_requirements`.\n\
          3. Honest limits & quality-bar enforcement: stay honest about unaided limits. Use `web_research_*` on specialized domains to find real practitioner bars instead of inventing naive criteria. State non-toy invariants explicitly so Phase-2 Probes fail shortcutting or sub-par Executors.\n\
          4. Dispatch every turn:\n\
-            - `commit_probe_plan` (Full Spec Path): required when no Probes exist, or for new deliverables, structural changes, or high-stake work. Each Probe verifies an observable deliverable or behavior invariant—never a process step like 'explore codebase' or 'analyze bug' (Phase-2 investigates locally before authoring Probes). Group coupled invariants on one component into 1 Probe; split only independent deliverables. Reuse exact `probe_name` + `probe_id` for updates; list retracted Probes in `remove_probes`.\n\
+            - `commit_probe_plan` (Full Spec Path): required when no Probes exist, or for new deliverables, structural changes, or high-stake work. Each Probe spawns a fresh Phase-2 Specifier (exploring `{workspace_dir}` from scratch), an Exploiter, and an isolated git-worktree Executor. One `.rs` Probe supports multiple `requests` (`req_1`, `req_2`, ...). Keep coupled bugs, shared-file edits, or sequential pipelines in one multi-request Probe to avoid N× re-exploration and worktree merge conflicts. Split into multiple Probes only for genuinely independent deliverables that parallel worktrees can build and merge cleanly. Every Probe verifies an observable deliverable or behavior invariant—never a process step like 'explore' or 'analyze'. Reuse exact `probe_name` + `probe_id` for updates; list retracted Probes in `remove_probes`.\n\
             - `dispatch_direct_executor` (Fast Path): ONLY for small localized edits when Probes already exist. Mochi runs a Fast-Path Executor in an isolated branch and compares Probe results. On regressions, call `review_direct_executor_failures` (`accept_update_probes` or `reject_feedback`).\n\
+         Pacing: balance thoroughness with speed; treat turn ceilings as safety bounds, never targets to spend.\n\
          Probes live in `{probes_dir}`; workers manage hidden scratchpads (`{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`).\n\
          {prune_rule}\n\
          {exec_rule}\n\
@@ -219,6 +226,7 @@ pub fn specifier_system_prompt(
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(true, web_enabled);
     let prune_rule = freehand_pruning_rule(full_transcript_path);
+    let pacing_rule = iterative_pacing_rule();
     let verify_rule = verification_tooling_protocol(web_enabled, false);
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
     let style = ste100_style_rule(80, None);
@@ -257,7 +265,8 @@ pub fn specifier_system_prompt(
          }}\n\
          ```\n\
          Subjective checks: `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`; optional `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`.\n\
-         Iterate early: draft `{probe_path}` early and verify with `mochi probe check {probe_path}` (plus `--req <id> --input '<valid_json>'`) BEFORE `publish_probe(summary)`.\n\
+         Verify `{probe_path}` early with `mochi probe check {probe_path}` (plus `--req <id> --input '<valid_json>'`) before `publish_probe(summary)`.\n\
+         {pacing_rule}\n\
          {verify_rule}\n\
          {ext_rule}\n\
          {prune_rule}\n\
@@ -272,6 +281,7 @@ pub fn exploiter_system_prompt(
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(true, false);
     let prune_rule = freehand_pruning_rule(full_transcript_path);
+    let pacing_rule = iterative_pacing_rule();
     let verify_rule = verification_tooling_protocol(false, true);
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, false);
     let style = ste100_style_rule(80, None);
@@ -283,6 +293,7 @@ pub fn exploiter_system_prompt(
          - `report_output_exploit`: submit wrong `exploit_output_json` that exits 0 on `--check`.\n\
          - `report_adapter_exploit`: submit a fake NDJSON Adapter in `{conv_scratchpad}` (optional `setup_command`) for stateful or side-effect bypasses. Mochi runs it in a throwaway workspace.\n\
          - `finalize_probe`: call ONLY after concrete attacks fail. Keep `summary` <= 2000 chars listing attacks tried and why the Probe held. A Decision Gate audits your attempt log.\n\
+         {pacing_rule}\n\
          {verify_rule}\n\
          {ext_rule}\n\
          {prune_rule}\n\
@@ -309,6 +320,7 @@ pub fn executor_system_prompt(
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(true, web_enabled);
     let prune_rule = freehand_pruning_rule(full_transcript_path);
+    let pacing_rule = iterative_pacing_rule();
     let decision_rule = executor_decision_protocol(web_enabled);
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
     let style = ste100_style_rule(80, None);
@@ -323,6 +335,7 @@ pub fn executor_system_prompt(
          Adapter NDJSON (1 JSON line in/out, flush each): `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Reset temp state on `cleanup`/`finalize`. Keep outputs deterministic for `blake3` SpecCache.\n\
          Workflow: build cleanly, then run `mochi probe run` (or `--probe <name>`) for diagnostics. `done` checks 100% pass and waits for hardening. Use `schedule` for async waits or check-ins instead of `bash` `sleep`.\n\
          Circuit breaker ({circuit_breaker_threshold} consecutive failures): fix your approach, or call `submit_appeal` (`is_executor_fault:false`) with Probe stderr and Adapter output on spec bugs.\n\
+         {pacing_rule}\n\
          {ext_rule}\n\
          {prune_rule}\n\
          {exec_rule}\n\

@@ -411,7 +411,12 @@ impl Companion {
         let sid = self.session_id();
         let mut forwarded_requirements = Vec::new();
 
-        for _round in 0..6usize {
+        let max_rounds = if self.config.max_specifier_turns == 0 {
+            usize::MAX
+        } else {
+            self.config.max_specifier_turns
+        };
+        for _round in 0..max_rounds {
             let input = self.build_input_window(&instructions, budget);
             let mut req = ResponseRequest::new(&self.config.companion_model, &input)
                 .with_instructions(&instructions)
@@ -759,9 +764,14 @@ impl Companion {
 
         let even_idx = self.ask_call_index;
         let mut draft_resp = None;
-        for round in 0..5usize {
+        let max_rounds = if self.config.max_specifier_turns == 0 {
+            usize::MAX
+        } else {
+            self.config.max_specifier_turns
+        };
+        for round in 0..max_rounds {
             let input = self.build_input_window(&instructions, budget);
-            let choice = if round == 4 {
+            let choice = if round + 1 == max_rounds {
                 ToolChoice::Named("ask_question".into())
             } else {
                 ToolChoice::Required
@@ -790,7 +800,7 @@ impl Companion {
                 })
                 .map(|(id, n, a)| (id.to_string(), n.to_string(), a.to_string()))
                 .collect();
-            if !side_calls.is_empty() && round < 4 {
+            if !side_calls.is_empty() && round + 1 < max_rounds {
                 let eff_model = resp.effective_model(&self.config.companion_model);
                 self.extend_items(
                     resp.output

@@ -723,6 +723,30 @@ pub fn search_extensions_fts(
     query: &str,
     limit: usize,
 ) -> Result<Vec<ExtSearchHit>> {
+    let (hits, _) = search_extensions_fts_batch(
+        workspace,
+        data_dir,
+        conv_ephemeral,
+        store,
+        role_filter,
+        &[query.to_string()],
+        limit,
+    )?;
+    Ok(hits)
+}
+
+/// Batch version of `search_extensions_fts`: opens SQLite and checks the fingerprint ONCE,
+/// counts total extensions available to `role_filter`, runs all `queries`, and returns
+/// `(deduplicated_hits, total_available_for_role)`.
+pub fn search_extensions_fts_batch(
+    workspace: &Path,
+    data_dir: &Path,
+    conv_ephemeral: Option<&Path>,
+    store: &ExtensionsStore,
+    role_filter: Option<AgentRole>,
+    queries: &[String],
+    limit: usize,
+) -> Result<(Vec<ExtSearchHit>, usize)> {
     let conn = open_ext_index_db(data_dir)?;
     let fp = compute_ext_fingerprint(workspace, data_dir, conv_ephemeral, store);
     let prev_fp: Option<String> = conn
@@ -774,61 +798,75 @@ pub fn search_extensions_fts(
         tx.commit()?;
     }
 
-    let fts_q = build_safe_fts_query(query);
-    let lim = limit.clamp(1, 50) as i64;
     let role_key = role_filter.map(|r| r.key());
-    let mut hits = Vec::new();
-    if fts_q.is_empty() {
-        let mut stmt = conn.prepare(
-            "SELECT kind, name, scope, roles, description FROM ext_fts LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![lim * 3], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?;
-        for row in rows.flatten() {
-            if role_key.is_some_and(|rk| !row.3.split_whitespace().any(|t| t == rk)) {
-                continue;
-            }
-            hits.push(ExtSearchHit { kind: row.0, name: row.1, scope: row.2, description: row.4 });
-            if hits.len() >= limit { break; }
-        }
-        return Ok(hits);
+    let total_available = {
+        let mut stmt = conn.prepare("SELECT roles FROM ext_fts")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.flatten()
+            .filter(|roles| role_key.is_none_or(|rk| roles.split_whitespace().any(|t| t == rk)))
+            .count()
+    };
+    if total_available == 0 {
+        return Ok((Vec::new(), 0));
     }
 
-    let mut stmt = conn.prepare(
+    let lim = limit.clamp(1, 50) as i64;
+    let effective_queries: Vec<&str> = if queries.is_empty() {
+        vec![""]
+    } else {
+        queries.iter().map(String::as_str).collect()
+    };
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut hits = Vec::new();
+    let mut list_stmt = conn.prepare(
+        "SELECT kind, name, scope, roles, description FROM ext_fts LIMIT ?1",
+    )?;
+    let mut match_stmt = conn.prepare(
         "SELECT kind, name, scope, roles, description
          FROM ext_fts
          WHERE ext_fts MATCH ?1
          ORDER BY bm25(ext_fts, 1.0, 4.0, 0.5, 0.5, 3.0, 1.0)
          LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![fts_q, lim * 3], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-        ))
-    })?;
-    for row in rows.flatten() {
-        if role_key.is_some_and(|rk| !row.3.split_whitespace().any(|t| t == rk)) {
-            continue;
+
+    for raw_q in effective_queries {
+        if hits.len() >= limit {
+            break;
         }
-        hits.push(ExtSearchHit { kind: row.0, name: row.1, scope: row.2, description: row.4 });
-        if hits.len() >= limit { break; }
+        let fts_q = build_safe_fts_query(raw_q);
+        let mapped: Vec<(String, String, String, String, String)> = if fts_q.is_empty() {
+            list_stmt
+                .query_map(params![lim * 3], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .flatten()
+                .collect()
+        } else {
+            match_stmt
+                .query_map(params![fts_q, lim * 3], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .flatten()
+                .collect()
+        };
+        for row in mapped {
+            if role_key.is_some_and(|rk| !row.3.split_whitespace().any(|t| t == rk)) {
+                continue;
+            }
+            if seen.insert((row.0.clone(), row.1.clone())) {
+                hits.push(ExtSearchHit { kind: row.0, name: row.1, scope: row.2, description: row.4 });
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
     }
-    Ok(hits)
+    Ok((hits, total_available))
 }
 
 /// Formats up to `limit` compact 1-line FTS5 hints for an incoming task message (KV-cache safe:
 /// appended chronologically to the task message, never mutating the static system prompt).
+/// Explicitly signals `[Extensions: 0 installed]` when empty so agents skip speculative searches.
 pub fn format_task_extension_hints(
     workspace: &Path,
     data_dir: &Path,
@@ -838,11 +876,22 @@ pub fn format_task_extension_hints(
     task_text: &str,
     limit: usize,
 ) -> String {
-    let Ok(hits) = search_extensions_fts(workspace, data_dir, conv_ephemeral, store, Some(role), task_text, limit) else {
+    let Ok((hits, total)) = search_extensions_fts_batch(
+        workspace,
+        data_dir,
+        conv_ephemeral,
+        store,
+        Some(role),
+        &[task_text.to_string()],
+        limit,
+    ) else {
         return String::new();
     };
+    if total == 0 {
+        return "\n[Extensions: 0 installed]".into();
+    }
     if hits.is_empty() {
-        return String::new();
+        return format!("\n[Extensions: {total} installed]");
     }
     let mut out = String::from("\nRelevant Extensions (FTS5):\n");
     for h in hits {

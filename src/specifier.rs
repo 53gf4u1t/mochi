@@ -146,7 +146,8 @@ impl SpecifierSession {
             tk,
             Some(config.research_dir()),
         )
-        .with_session_prefix(config.session_id("web_research", "specifier_orchestrator"));
+        .with_session_prefix(config.session_id("web_research", "specifier_orchestrator"))
+        .with_max_steps(config.max_specifier_turns);
         let ext = AgentExtensions::load_for_config(&config, AgentRole::Specifier);
         Ok(Self {
             config,

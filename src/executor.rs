@@ -140,7 +140,8 @@ impl<'a> ExecutorLoop<'a> {
         );
         self.web = Some(
             WebResearchManager::new(llm, self.config.research_model.clone(), tk, Some(self.config.research_dir()))
-                .with_session_prefix(self.config.session_id("web_research", &format!("exec-{stem}"))),
+                .with_session_prefix(self.config.session_id("web_research", &format!("exec-{stem}")))
+                .with_max_steps(self.config.max_specifier_turns),
         );
         self
     }

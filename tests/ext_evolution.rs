@@ -606,8 +606,8 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     );
     assert!(should_run_post_task_evolution(&cfg, &rich));
 
-    // 3. When 0 extensions are installed, search_extensions and read_skill say so explicitly
-    //    (preventing multi-turn guessing loops).
+    // 3. When 0 extensions are installed, task_hints, search_extensions(queries), and read_skill
+    //    say so explicitly (preventing multi-turn guessing loops and parallel fan-out).
     let empty_tmp = tempdir()?;
     let empty_ws = empty_tmp.path().join("ws");
     let empty_data = empty_tmp.path().join("data");
@@ -618,8 +618,9 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     let empty_cfg = MochiConfig::for_workspace(&empty_ws).with_conversation(&empty_store, &empty_proj, &empty_conv);
     let rt_handle = tokio::runtime::Runtime::new()?;
     let ext_rt = mochi::ext_runtime::AgentExtensions::load_for_config(&empty_cfg, AgentRole::Specifier);
+    assert_eq!(ext_rt.task_hints("gsea pathway"), "\n[Extensions: 0 installed]");
     let search_out = rt_handle
-        .block_on(ext_rt.try_handle_call("search_extensions", r#"{"query":"gsea"}"#))
+        .block_on(ext_rt.try_handle_call("search_extensions", r#"{"queries":["gsea","bioinformatics"]}"#))
         .unwrap_or_default();
     assert_eq!(search_out, "0 extensions installed.");
     let read_out = rt_handle
@@ -631,6 +632,31 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     assert_eq!(spec_tools.len(), 2);
     assert_eq!(spec_tools[0].name, "search_extensions");
     assert_eq!(spec_tools[1].name, "read_skill");
+
+    // 4. Batch `search_extensions(queries: [...])` executes multiple queries in 1 call and deduplicates hits.
+    let batch_tmp = tempdir()?;
+    let batch_ws = batch_tmp.path().join("ws");
+    let batch_data = batch_tmp.path().join("data");
+    let batch_cfg_dir = batch_tmp.path().join("cfg");
+    fs::create_dir_all(&batch_ws)?;
+    fs::create_dir_all(&batch_cfg_dir)?;
+    let skills_root = batch_data.join("extensions/skills");
+    write_skill(&skills_root, "alpha-rust", "Rust cargo profiling and flamegraphs", "Use cargo-flamegraph.")?;
+    write_skill(&skills_root, "beta-sql", "PostgreSQL index tuning and EXPLAIN plans", "Check pg_stat_statements.")?;
+    let batch_ext = mochi::ext_runtime::AgentExtensions::load(&batch_ws, &batch_cfg_dir, &batch_data, &[], AgentRole::Specifier);
+    let batch_out = rt_handle
+        .block_on(batch_ext.try_handle_call(
+            "search_extensions",
+            r#"{"queries":["flamegraph","postgresql","cargo profiling"]}"#,
+        ))
+        .unwrap_or_default();
+    assert!(batch_out.contains("alpha-rust"), "batch output missing alpha-rust: {batch_out}");
+    assert!(batch_out.contains("beta-sql"), "batch output missing beta-sql: {batch_out}");
+    assert_eq!(
+        batch_out.matches("`alpha-rust`").count(),
+        1,
+        "duplicate matches across batched queries must be deduplicated: {batch_out}"
+    );
     Ok(())
 }
 

@@ -11,7 +11,6 @@ use std::{collections::{HashMap, VecDeque}, fs::{self, OpenOptions}, io::Write, 
 use tokio::{sync::{Mutex, Semaphore, mpsc}, task::JoinHandle};
 
 const MAX_CONCURRENT_WORKERS: usize = 6;
-const MAX_WORKER_STEPS: usize = 6;
 const MAX_THREADS_IN_RAM: usize = 16;
 
 pub fn is_web_research_tool(name: &str) -> bool {
@@ -56,16 +55,17 @@ struct WorkerSlot {
 /// Parent-owned async manager for spawning, messaging, killing, and auto-receiving cheap WebResearchAgent tasks.
 pub struct WebResearchManager {
     llm: Arc<dyn LlmClient>, model: String, toolkit: WebToolkit, spill_dir: Option<PathBuf>, session_prefix: String,
-    sem: Arc<Semaphore>, next_id: AtomicUsize, slots: HashMap<String, WorkerSlot>,
+    max_steps: usize, sem: Arc<Semaphore>, next_id: AtomicUsize, slots: HashMap<String, WorkerSlot>,
     lru_order: VecDeque<String>, tx: mpsc::UnboundedSender<ResearchNotification>, rx: mpsc::UnboundedReceiver<ResearchNotification>,
 }
 
 impl WebResearchManager {
     pub fn new(llm: Arc<dyn LlmClient>, model: String, toolkit: WebToolkit, spill_dir: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        Self { llm, model, toolkit, spill_dir, session_prefix: "mochi:global:default:web_research:worker".into(), sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WORKERS)), next_id: AtomicUsize::new(1), slots: HashMap::new(), lru_order: VecDeque::new(), tx, rx }
+        Self { llm, model, toolkit, spill_dir, session_prefix: "mochi:global:default:web_research:worker".into(), max_steps: 0, sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WORKERS)), next_id: AtomicUsize::new(1), slots: HashMap::new(), lru_order: VecDeque::new(), tx, rx }
     }
     pub fn with_session_prefix(mut self, prefix: impl Into<String>) -> Self { self.session_prefix = prefix.into(); self }
+    pub fn with_max_steps(mut self, max_steps: usize) -> Self { self.max_steps = max_steps; self }
     pub fn active_count(&self) -> usize { self.slots.values().filter(|s| s.running.load(Ordering::Relaxed)).count() }
 
     pub fn spawn(&mut self, plan: &str, report_format: &str) -> Result<String> {
@@ -94,7 +94,7 @@ impl WebResearchManager {
         }
         let ctx = WorkerCtx {
             rid: research_id.to_string(), session_id: format!("{}-{research_id}", self.session_prefix), llm: Arc::clone(&self.llm), model: self.model.clone(),
-            tk: self.toolkit.clone(), sem: Arc::clone(&self.sem), history: Arc::clone(&slot.history),
+            tk: self.toolkit.clone(), max_steps: self.max_steps, sem: Arc::clone(&self.sem), history: Arc::clone(&slot.history),
             running: Arc::clone(&slot.running), tx: self.tx.clone(), spill_dir: self.spill_dir.clone(),
         };
         ctx.running.store(true, Ordering::Relaxed);
@@ -156,7 +156,7 @@ impl WebResearchManager {
 
     fn launch_worker(&self, rid: String, history: Arc<Mutex<Vec<ResponseItem>>>, running: Arc<std::sync::atomic::AtomicBool>) -> JoinHandle<()> {
         let session_id = format!("{}-{rid}", self.session_prefix);
-        let ctx = WorkerCtx { rid, session_id, llm: Arc::clone(&self.llm), model: self.model.clone(), tk: self.toolkit.clone(), sem: Arc::clone(&self.sem), history, running, tx: self.tx.clone(), spill_dir: self.spill_dir.clone() };
+        let ctx = WorkerCtx { rid, session_id, llm: Arc::clone(&self.llm), model: self.model.clone(), tk: self.toolkit.clone(), max_steps: self.max_steps, sem: Arc::clone(&self.sem), history, running, tx: self.tx.clone(), spill_dir: self.spill_dir.clone() };
         tokio::spawn(async move { run_worker_task(ctx).await; })
     }
 }
@@ -164,7 +164,7 @@ impl WebResearchManager {
 impl Drop for WebResearchManager { fn drop(&mut self) { self.kill_all(); } }
 
 struct WorkerCtx {
-    rid: String, session_id: String, llm: Arc<dyn LlmClient>, model: String, tk: WebToolkit, sem: Arc<Semaphore>,
+    rid: String, session_id: String, llm: Arc<dyn LlmClient>, model: String, tk: WebToolkit, max_steps: usize, sem: Arc<Semaphore>,
     history: Arc<Mutex<Vec<ResponseItem>>>, running: Arc<std::sync::atomic::AtomicBool>,
     tx: mpsc::UnboundedSender<ResearchNotification>, spill_dir: Option<PathBuf>,
 }
@@ -197,7 +197,7 @@ async fn run_worker_task(ctx: WorkerCtx) {
         delivered: false,
     };
     let _permit = match ctx.sem.acquire_owned().await { Ok(p) => p, Err(_) => return };
-    let res = execute_worker_loop(&ctx.llm, &ctx.model, &ctx.session_id, &ctx.tk, &ctx.history).await;
+    let res = execute_worker_loop(&ctx.llm, &ctx.model, &ctx.session_id, &ctx.tk, ctx.max_steps, &ctx.history).await;
     if let Some(dir) = &ctx.spill_dir { let _ = spill_history_to_disk(dir, &ctx.rid, &ctx.history.lock().await); }
     ctx.running.store(false, Ordering::Relaxed);
     let notif = match res {
@@ -208,7 +208,7 @@ async fn run_worker_task(ctx: WorkerCtx) {
     guard.delivered = true;
 }
 
-async fn execute_worker_loop(llm: &Arc<dyn LlmClient>, model: &str, session_id: &str, tk: &WebToolkit, history: &Arc<Mutex<Vec<ResponseItem>>>) -> Result<String> {
+async fn execute_worker_loop(llm: &Arc<dyn LlmClient>, model: &str, session_id: &str, tk: &WebToolkit, max_steps: usize, history: &Arc<Mutex<Vec<ResponseItem>>>) -> Result<String> {
     let tools = worker_web_tools();
     let exec_rule = reactive_tool_execution_rule(false, true);
     let style = ste100_style_rule(80, None);
@@ -218,11 +218,12 @@ async fn execute_worker_loop(llm: &Arc<dyn LlmClient>, model: &str, session_id: 
          1. Use `web_search` (`category`, `location`, `language`, `page` `0..=10`, `fresh=true` only for breaking/live info or after a stale miss).\n\
          2. Once results give authoritative URLs, call `web_fetch` (single `url` or up to 10 `urls` in one batch). Default `format=\"markdown\"` + `render=false` tries fast local fetch and auto-escalates JS SPAs / Cloudflare pages; set `render=true` for known JS SPAs or `format=\"json\"`/`\"html\"` for structured DOM tables.\n\
          3. When evaluating options, libraries, or methods, dig past marketing landing pages: fetch issue trackers, release dates, practitioner discussions, benchmarks, and concrete failure modes or trade-offs.\n\
-         4. Deliver a complete, self-contained answer so the caller does not need follow-up clarifications. If a fact is absent, state 'Not found in fetched sources.'\n\
+         4. Deliver a complete, self-contained answer so the caller does not need follow-up clarifications. Balance depth with speed: finish as soon as sources verify the needed facts instead of wandering. If a fact is absent, state 'Not found in fetched sources.'\n\
          {exec_rule}\n\
          {style}"
     );
-    for _ in 0..MAX_WORKER_STEPS {
+    let step_limit = if max_steps == 0 { usize::MAX } else { max_steps };
+    for _ in 0..step_limit {
         let snap = history.lock().await.clone();
         let resp = llm.respond(
             ResponseRequest::new(model, &snap).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto).with_session_id(session_id),

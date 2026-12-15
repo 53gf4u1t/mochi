@@ -7,7 +7,7 @@ use crate::{
     ext_router::{AgentRole, ExtensionRoute, ExtensionsStore, auto_route},
     ext_store::{
         ensure_extensions_repo, extensions_mcp_path, git_commit_if_dirty, git_commit_count,
-        git_history, search_extensions_fts, sync_from_settings,
+        git_history, search_extensions_fts_batch, sync_from_settings,
     },
     mcp_client::McpManager,
     mcp_config::{McpSchemaCache, McpServerSpec, discover_mcp_servers, is_tool_read_only, load_mcp_file, mcp_route_subject, save_mcp_file},
@@ -53,8 +53,9 @@ pub enum ExtCommands {
     },
     /// Search enabled Skills, MCPs, and Plugins via Mochi's FTS5 index
     Search {
-        query: String,
-        #[arg(long, default_value_t = 10)]
+        /// One or more keyword/topic queries (empty lists top installed extensions)
+        queries: Vec<String>,
+        #[arg(long, default_value_t = 15)]
         limit: usize,
     },
     /// Clone/fetch and adapt external skills, MCPs, or plugins for Mochi's multi-agent roles via SystemEnhancer
@@ -594,12 +595,12 @@ pub async fn run_ext_cli(
             }
             println!();
         }
-        ExtCommands::Search { query, limit } => {
+        ExtCommands::Search { queries, limit } => {
             if let Some((addr, token)) = crate::agent_bridge::bridge_env() {
                 let resp = crate::agent_bridge::call_bridge(
                     &addr,
                     &token,
-                    crate::agent_bridge::BridgeOp::ExtSearch { query },
+                    crate::agent_bridge::BridgeOp::ExtSearch { queries },
                 )
                 .await?;
                 println!("{}", resp.output);
@@ -608,9 +609,13 @@ pub async fn run_ext_cli(
                 }
                 return Ok(());
             }
-            let hits = search_extensions_fts(ws, data_dir, None, &store, None, &query, limit)?;
+            let (hits, total) = search_extensions_fts_batch(ws, data_dir, None, &store, None, &queries, limit)?;
+            if total == 0 {
+                f.info("0 extensions installed.");
+                return Ok(());
+            }
             if hits.is_empty() {
-                f.info("No matching extensions found.");
+                f.info(format!("0/{total} extensions matched."));
                 return Ok(());
             }
             for h in hits {

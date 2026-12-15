@@ -6,7 +6,8 @@ use crate::ledger::LivingLedger;
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::openai_types::ToolDefinition;
 use crate::prompts::{
-    extract_json_value, freehand_pruning_rule, reactive_tool_execution_rule, ste100_style_rule,
+    extract_json_value, freehand_pruning_rule, iterative_pacing_rule, reactive_tool_execution_rule,
+    ste100_style_rule,
 };
 use crate::sandbox::SandboxPolicy;
 use crate::scheduler::{ScheduleManager, is_schedule_tool, schedule_tool_def};
@@ -24,7 +25,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const FACT_TOOL_PREFIX: &str = "[ProjectFact]: ";
-const MAX_FACT_STEPS: usize = 24;
 
 pub fn research_tools() -> Vec<ToolDefinition> {
     vec![bash_tool(), mark_prunable_tool(), schedule_tool_def(false)]
@@ -73,7 +73,8 @@ impl ProjectFactAgent {
             tk,
             Some(project_research_dir),
         )
-        .with_session_prefix(config.project_session_id("web_research", "fact"));
+        .with_session_prefix(config.project_session_id("web_research", "fact"))
+        .with_max_steps(config.max_specifier_turns);
         let ext = AgentExtensions::load_for_config(config, AgentRole::FactAgent);
         let transcript_path = config.fact_agent_transcript_path();
         if let Some(parent) = transcript_path.parent() {
@@ -83,6 +84,7 @@ impl ProjectFactAgent {
         let full_log_str = full_log_path.to_string_lossy().into_owned();
         let exec_rule = reactive_tool_execution_rule(true, config.web_research_enabled);
         let prune_rule = freehand_pruning_rule(Some(&full_log_str));
+        let pacing_rule = iterative_pacing_rule();
         let style = ste100_style_rule(80, None);
         // Project-scoped static instructions (zero per-conversation paths so KV-cache stays hot across conversations).
         let static_instructions = format!(
@@ -91,6 +93,7 @@ impl ProjectFactAgent {
              Use `bash` (cwd=`{}`, probes=`{}`) to inspect files, search with `rg`/`grep`, check git state, or run quick Python/CLI checks. Never guess numbers or facts. Workspace, probes, and project metadata are kernel-enforced read-only; only hidden scratchpad (`{}`) and `/tmp` are writable.\n\
              Use `web_research_spawn`/`web_research_send`/`web_research_kill` for live external web or documentation lookups; reports arrive automatically when workers finish. Use `schedule` for async monitoring or delayed check-ins instead of `bash` `sleep`.\n\
              Audience rule: Companion CANNOT read code or inspect workspace files. Any explanation that depends on knowing code symbols, file internals, or unstated implementation details will confuse Companion. Give self-contained, direct answers in plain human language with all relevant facts included so Companion can answer the user accurately in one pass.\n\
+             {pacing_rule}\n\
              {prune_rule}\n\
              {exec_rule}\n\
              {style}",
@@ -111,7 +114,7 @@ impl ProjectFactAgent {
         }
         let _ = fs::create_dir_all(&policy.project_scratchpad);
         let context_limit = config.effective_context_budget(None);
-        let mut meter = ResourceMeter::new(MAX_FACT_STEPS, context_limit);
+        let mut meter = ResourceMeter::new(config.max_specifier_turns, context_limit);
         meter.context_tokens = transcript.estimated_tokens();
         Self {
             workspace: config.workspace_dir.clone(),
@@ -190,7 +193,7 @@ impl ProjectFactAgent {
         )
         .await;
         self.context_limit = drv.context_limit;
-        self.meter.max_turns = MAX_FACT_STEPS;
+        self.meter.max_turns = self.config.max_specifier_turns;
         self.meter.turn = 0;
 
         let mut tools = research_tools();
@@ -234,7 +237,12 @@ impl ProjectFactAgent {
         self.transcript
             .push_user_stamped(&ask_body, from, sent_ms)?;
 
-        for step in 1..=MAX_FACT_STEPS {
+        let max_steps = if self.config.max_specifier_turns == 0 {
+            usize::MAX
+        } else {
+            self.config.max_specifier_turns
+        };
+        for step in 1..=max_steps {
             for n in self.web.drain_completed() {
                 let _ = self.sched.notify_event("web_research");
                 let wr_body = format!(

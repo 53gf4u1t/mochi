@@ -343,7 +343,8 @@ async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_sta
         tk,
         Some(tmp.path().join("research")),
     )
-    .with_session_prefix(cfg.session_id("web_research", "specifier"));
+    .with_session_prefix(cfg.session_id("web_research", "specifier"))
+    .with_max_steps(6);
 
     let id1 = mgr.spawn("step-budget plan", "bullets")?;
     let n1 = mgr.wait_for_next().await.expect("wr-1 notif");

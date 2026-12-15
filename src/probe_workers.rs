@@ -30,9 +30,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
-const MAX_INITIAL_SPEC_STEPS: usize = 32;
-const MAX_SPECIFIER_PATCH_STEPS: usize = 16;
-const MAX_EXPLOITER_STEPS: usize = 16;
+fn effective_step_limit(configured: usize) -> usize {
+    if configured == 0 { usize::MAX } else { configured }
+}
 
 enum ExploiterTurnResult {
     Finalized,
@@ -117,18 +117,6 @@ async fn prepare_specifier_worker(
         spec_tx,
         existed_before,
     })
-}
-
-fn format_worker_meter(meter: &ResourceMeter, final_action: &str) -> String {
-    let rem = meter.remaining_turns();
-    if meter.max_turns > 0 && rem > 0 && rem <= 5 {
-        format!(
-            "{} | WARNING: Only {rem} turn(s) left — stop exploring and call `{final_action}` NOW.",
-            meter.format()
-        )
-    } else {
-        meter.format()
-    }
 }
 
 pub fn format_probe_assignment(
@@ -232,7 +220,8 @@ pub async fn run_planned_probe_lifecycle(
         tk,
         Some(config.research_dir()),
     )
-    .with_session_prefix(config.session_id("web_research", &format!("spec-{}", item.probe_name)));
+    .with_session_prefix(config.session_id("web_research", &format!("spec-{}", item.probe_name)))
+    .with_max_steps(config.max_specifier_turns);
 
     let resuming_existing = existed_before && prev_version > 0;
     let mut v1_prompt = format_probe_assignment(&item, &probe_path, &config.workspace_dir, resuming_existing);
@@ -253,7 +242,6 @@ pub async fn run_planned_probe_lifecycle(
             &v1_prompt,
             "specifier_orchestrator",
             crate::llm::now_unix_ms(),
-            MAX_INITIAL_SPEC_STEPS,
             &mut spec_tx,
             &write_guard,
         )
@@ -320,7 +308,6 @@ pub async fn run_planned_probe_lifecycle(
                             &spec_policy,
                             &probe_path,
                             &appeal_req.appeal,
-                            MAX_SPECIFIER_PATCH_STEPS,
                             &mut spec_tx,
                             &write_guard,
                         )
@@ -359,7 +346,6 @@ pub async fn run_planned_probe_lifecycle(
                 &update_prompt,
                 "specifier_orchestrator",
                 crate::llm::now_unix_ms(),
-                MAX_SPECIFIER_PATCH_STEPS,
                 &mut spec_tx,
                 &write_guard,
             )
@@ -425,7 +411,8 @@ pub async fn run_probe_hardening_loop(
         tk,
         Some(config.research_dir()),
     )
-    .with_session_prefix(config.session_id("web_research", &format!("spec-{}", spec.name)));
+    .with_session_prefix(config.session_id("web_research", &format!("spec-{}", spec.name)))
+    .with_max_steps(config.max_specifier_turns);
     let (mut version, _, _) = run_exploiter_vs_specifier(
         &config,
         Arc::clone(&llm),
@@ -455,7 +442,6 @@ pub async fn run_probe_hardening_loop(
             &spec_policy,
             &probe_path,
             &appeal_req.appeal,
-            MAX_SPECIFIER_PATCH_STEPS,
             &mut spec_tx,
             &write_guard,
         )
@@ -502,7 +488,6 @@ pub async fn adjudicate_probe_appeal_standalone(
         &spec_policy,
         &probe_path,
         appeal,
-        MAX_SPECIFIER_PATCH_STEPS,
         &mut spec_tx,
         write_guard,
     )
@@ -598,7 +583,6 @@ async fn run_exploiter_vs_specifier(
                 spec_policy,
                 probe_path,
                 &appeal_req.appeal,
-                MAX_SPECIFIER_PATCH_STEPS,
                 spec_tx,
                 write_guard,
             )
@@ -656,7 +640,6 @@ async fn run_exploiter_vs_specifier(
                     spec_policy,
                     probe_path,
                     &appeal_req.appeal,
-                    MAX_SPECIFIER_PATCH_STEPS,
                     spec_tx,
                     write_guard,
                 )
@@ -701,7 +684,6 @@ async fn run_exploiter_vs_specifier(
             &finding,
             "exploiter",
             crate::llm::now_unix_ms(),
-            MAX_SPECIFIER_PATCH_STEPS,
             spec_tx,
             write_guard,
         )
@@ -756,7 +738,8 @@ async fn run_exploiter_round(
 ) -> Result<ExploiterTurnResult> {
     let tools = exploiter_tools();
     let init_limit = config.effective_context_budget(None);
-    let mut meter = ResourceMeter::new(MAX_EXPLOITER_STEPS, init_limit);
+    let max_steps = effective_step_limit(config.max_specifier_turns);
+    let mut meter = ResourceMeter::new(config.max_specifier_turns, init_limit);
     let mut drv = FreehandDriver::new(
         &config.workspace_dir,
         config.max_timeout_sec.min(120),
@@ -768,7 +751,7 @@ async fn run_exploiter_round(
     );
     drv.resolve_dynamic_context(config, llm, &config.specifier_model, false, &mut meter).await;
 
-    for step in 1..=MAX_EXPLOITER_STEPS {
+    for step in 1..=max_steps {
         meter.turn = step;
         let _ = drv.maybe_gc_or_compact(transcript, &meter)?;
         meter.context_tokens = transcript.estimated_tokens();
@@ -792,7 +775,7 @@ async fn run_exploiter_round(
             "finalize_probe" => 2u8,
             _ => 0u8,
         });
-        let budget = format_worker_meter(&meter, "report_output_exploit/report_adapter_exploit/finalize_probe");
+        let budget = meter.format();
         if calls.is_empty() {
             transcript.push(ResponseItem::user(format!(
                 "Call `bash`, `mark_prunable`, `report_output_exploit`, `report_adapter_exploit`, or `finalize_probe`.\n{budget}"
@@ -826,7 +809,7 @@ async fn run_exploiter_round(
                         Ok(results) => {
                             for (cid, (_, out)) in ids.into_iter().zip(results) {
                                 meter.context_tokens = transcript.estimated_tokens();
-                                let m = format_worker_meter(&meter, "report_output_exploit/report_adapter_exploit/finalize_probe");
+                                let m = meter.format();
                                 transcript.push(ResponseItem::function_call_output(&cid, format!("[call_id={cid}] {out}\n{m}")))?;
                             }
                         }
@@ -953,7 +936,6 @@ async fn run_specifier_turn(
     prompt: &str,
     from: &str,
     sent_ms: u64,
-    max_steps: usize,
     transcript: &mut Transcript,
     write_guard: &ProbeWriteGuard,
 ) -> Result<(ProbeSpec, String)> {
@@ -962,7 +944,8 @@ async fn run_specifier_turn(
         tools.retain(|t| !is_web_research_tool(&t.name));
     }
     let init_limit = config.effective_context_budget(None);
-    let mut meter = ResourceMeter::new(max_steps, init_limit);
+    let max_steps = effective_step_limit(config.max_specifier_turns);
+    let mut meter = ResourceMeter::new(config.max_specifier_turns, init_limit);
     let mut drv = FreehandDriver::new(
         &config.workspace_dir,
         config.max_timeout_sec.min(180),
@@ -1015,7 +998,7 @@ async fn run_specifier_turn(
         // Always execute same-turn `bash` edits BEFORE `publish_probe` so a single turn that
         // emits `[publish_probe, bash]` (model tool-order drift) still writes the file first.
         calls.sort_by_key(|(_, name, _)| if name == "publish_probe" { 1u8 } else { 0u8 });
-        let budget = format_worker_meter(&meter, "publish_probe");
+        let budget = meter.format();
         if calls.is_empty() {
             if web.active_count() > 0
                 && let Some(n) = sleep_until_next_result(web).await
@@ -1072,7 +1055,7 @@ async fn run_specifier_turn(
                                     );
                                 }
                                 meter.context_tokens = transcript.estimated_tokens();
-                                let m = format_worker_meter(&meter, "publish_probe");
+                                let m = meter.format();
                                 transcript.push(ResponseItem::function_call_output(&cid, format!("[call_id={cid}] {out}\n{m}")))?;
                             }
                         }
@@ -1161,15 +1144,6 @@ async fn run_specifier_turn(
             );
             transcript.push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
         }
-        let rem = max_steps.saturating_sub(step);
-        let probe_unwritten = fs::metadata(probe_path).map(|m| m.len() == 0).unwrap_or(true);
-        if (rem == 5 || rem == 2) && probe_unwritten {
-            transcript.push(ResponseItem::user(format!(
-                "URGENT BUDGET NOTICE: Only {rem} turn(s) remaining and `{}` has NOT been written yet. Stop exploring immediately, write `{}` via `bash`, and call `publish_probe(summary)` now.",
-                probe_path.display(),
-                probe_path.display()
-            )))?;
-        }
     }
     let stem = probe_path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
     let detail = last_error.unwrap_or_else(|| "never called publish_probe".into());
@@ -1187,13 +1161,13 @@ async fn run_specifier_appeal_turn(
     policy: &SandboxPolicy,
     probe_path: &Path,
     appeal: &Appeal,
-    max_steps: usize,
     transcript: &mut Transcript,
     write_guard: &ProbeWriteGuard,
 ) -> Result<AppealResolution> {
     let tools = specifier_adjudicate_tools();
     let init_limit = config.effective_context_budget(None);
-    let mut meter = ResourceMeter::new(max_steps, init_limit);
+    let max_steps = effective_step_limit(config.max_specifier_turns);
+    let mut meter = ResourceMeter::new(config.max_specifier_turns, init_limit);
     let mut drv = FreehandDriver::new(
         &config.workspace_dir,
         config.max_timeout_sec.min(180),
@@ -1233,7 +1207,7 @@ async fn run_specifier_appeal_turn(
             transcript.extend_assistant_output(out_items, "specifier", &eff_model)?;
         }
         calls.sort_by_key(|(_, name, _)| if name == "adjudicate_appeal" { 1u8 } else { 0u8 });
-        let budget = format_worker_meter(&meter, "adjudicate_appeal");
+        let budget = meter.format();
         if calls.is_empty() {
             transcript.push(ResponseItem::user(format!(
                 "Call `bash`, `mark_prunable`, or `adjudicate_appeal`.\n{budget}"
@@ -1268,7 +1242,7 @@ async fn run_specifier_appeal_turn(
                         Ok(results) => {
                             for (cid, (_, out)) in ids.into_iter().zip(results) {
                                 meter.context_tokens = transcript.estimated_tokens();
-                                let m = format_worker_meter(&meter, "adjudicate_appeal");
+                                let m = meter.format();
                                 transcript.push(ResponseItem::function_call_output(&cid, format!("[call_id={cid}] {out}\n{m}")))?;
                             }
                         }
