@@ -615,10 +615,27 @@ impl Companion {
                 })
                 .unwrap_or_else(|| user_message.trim().to_string());
             let is_first_req = !had_prior_spec_forward && forwarded_requirements.is_empty();
-            let formatted = if is_first_req {
-                format!("User Request (Turn #0):\n{req}")
+            let mut attached: Vec<String> = fs::read_dir(self.config.conversation_dir.join("attachments"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .map(|p| p.display().to_string())
+                .collect();
+            attached.sort();
+            let attach_note = if attached.is_empty() {
+                String::new()
             } else {
-                format!("User Request Addition:\n{req}")
+                format!(
+                    "\n[Attached reference files on disk (readable by Phase-2/Executor): {}]",
+                    attached.join(", ")
+                )
+            };
+            let formatted = if is_first_req {
+                format!("User Request (Turn #0):\n{req}{attach_note}")
+            } else {
+                format!("User Request Addition:\n{req}{attach_note}")
             };
             forwarded_requirements.push(formatted.clone());
             if let Some(cb) = on_forward {

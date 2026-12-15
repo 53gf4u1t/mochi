@@ -321,6 +321,27 @@ async fn companion_routes_simple_chat_questions_and_requirements_with_project_pe
     assert_eq!(forwarded.lock().unwrap().len(), 1);
     assert!(forwarded.lock().unwrap()[0].contains("Build a clean habit tracker like Linear"));
     assert_eq!(out_req.reply.as_deref(), Some("Got it — builders are starting on your habit tracker now."));
+
+    // 5. Attached visual reference files in conversation_dir/attachments/ are automatically listed on forward!
+    let att_dir = cfg1.conversation_dir.join("attachments");
+    fs::create_dir_all(&att_dir)?;
+    fs::write(att_dir.join("style_ref.png"), b"png-bytes")?;
+    let mock4 = Arc::new(MockLlmClient::new([
+        ResponseItem::function_call(
+            "fwd2",
+            "forward_to_specifier",
+            r#"{"requirement":"Minimal dark editorial website with warm serif headings and generous whitespace"}"#,
+        ),
+        ResponseItem::assistant("Forwarded your style direction and reference image."),
+    ]));
+    let mut comp4 = Companion::new(cfg1.clone(), Arc::clone(&mock4) as Arc<dyn LlmClient>, None);
+    let out_att = comp4
+        .handle_user_message("Build a site matching this style image", None, Some(Arc::clone(&fwd_cb)))
+        .await?;
+    assert_eq!(out_att.forwarded_requirements.len(), 1);
+    assert!(out_att.forwarded_requirements[0].contains("Minimal dark editorial website"));
+    assert!(out_att.forwarded_requirements[0].contains("[Attached reference files on disk"));
+    assert!(out_att.forwarded_requirements[0].contains("style_ref.png"));
     Ok(())
 }
 

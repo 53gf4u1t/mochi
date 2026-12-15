@@ -473,7 +473,7 @@ fn opentui_setup_wizard_renders_all_steps_with_intuitive_shortcuts_and_zero_alt(
 #[test]
 fn agent_prompts_enforce_pragmatic_asd_ste100_without_constraining_think() {
     let orch = mochi::prompts::companion_system_prompt("concise");
-    let spec_orch = mochi::prompts::specifier_companion_system_prompt("p", "/w", "/p", "/ps", "/cs", "/ca");
+    let spec_orch = mochi::prompts::specifier_companion_system_prompt("p", "/w");
     let spec = mochi::prompts::specifier_system_prompt("p", "/w", "demo", "/p/demo.rs", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/t/spec_full.jsonl"));
     let exp = mochi::prompts::exploiter_system_prompt("/w", "demo", "/p/demo.rs", "/cs", "/ps", "/ext", "/eph", Some("/t/exp_full.jsonl"));
     let exec = mochi::prompts::executor_system_prompt("p", "[]", "/ps", "/cs", "/ca", "/a", "/ext", "/eph", true, 5, Some("/t/exec_full.jsonl"));

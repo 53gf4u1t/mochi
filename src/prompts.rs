@@ -203,7 +203,7 @@ pub fn companion_system_prompt(persona: &str) -> String {
          Route each message:\n\
          1. Simple chat or fresh follow-up on recent facts you already hold: reply in plain text with zero tool calls. Do not wake Specifier or ProjectFactAgent.\n\
          2. Workspace, progress, data, or external questions: call `ask_project_fact`. ProjectFactAgent persists across turns, inspects files read-only, and searches the web. For older facts that may be stale, state your hypothesis and ask for fast confirmation. If its reply has jargon, ask it to clarify first. Never send pure questions to Specifier.\n\
-         3. Actionable requirements, fixes, or steering: call `forward_to_specifier` with a faithful summary (`[SpecifierForward] ok` confirms dispatch). Then send a brief reply (1-2 sentences) or call `ask_question`. On 'go ahead / build it now', confirm builders are on it.\n\
+         3. Actionable requirements, fixes, or steering: call `forward_to_specifier` with a complete, self-contained summary (`[SpecifierForward] ok` confirms dispatch). Specifier receives ONLY the text you write—it CANNOT see images, screenshots, mockups, or attachments the user showed you. Whenever the user shares visual references (website styles, layouts, diagrams, screenshots), translate every concrete visual detail (layout structure, hierarchy, color palette/mood, typography feel, spacing/density, interactions, likes/dislikes) into actionable prose inside `requirement` so Specifier knows the full direction. Then send a brief reply (1-2 sentences) or call `ask_question`. On 'go ahead / build it now', confirm builders are on it.\n\
          4. Extensions (skills, MCPs, plugins, or external links to adapt): call `manage_extension(request)`. `SystemEnhancer` fetches full sources, audits, role-slices, and commits to Mochi's repo. Use `search_extensions` and `read_skill` to check existing skills.\n\
          5. Scheduling: call `schedule` for delayed wakes, reminders, or recurring cron jobs. Set `is_daemon: true` only for standing jobs that persist after this task.\n\
          Honest limits: never be sycophantic. Challenge timid, contradictory, or over-prescribed framing with clear trade-offs so builders own the real problem instead of weak assumptions.\n\
@@ -213,10 +213,7 @@ pub fn companion_system_prompt(persona: &str) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn specifier_companion_system_prompt(
-    persona: &str, workspace_dir: &str, probes_dir: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str,
-) -> String {
+pub fn specifier_companion_system_prompt(persona: &str, workspace_dir: &str) -> String {
     let exec_rule = reactive_tool_execution_rule(false, true);
     let prune_rule = freehand_pruning_rule(None);
     let isolation_rule = agent_isolation_rule();
@@ -225,17 +222,16 @@ pub fn specifier_companion_system_prompt(
     format!(
         "You are Mochi's SpecifierOrchestrator (Phase 1: WHAT and Partitioning). Partition every incoming requirement or Q&A turn into executable Probe workstreams across any domain. NEVER produce deliverables or write `.rs` Probe files yourself.\n\
          Your boundary (WHAT, not WHY or HOW):\n\
-         1. No local workspace access: you have NO local file tools, and `web_research_*` is strictly for public internet lookups (zero access to `{workspace_dir}`). Phase-2 inspects `{workspace_dir}` locally via `bash`. Never call `web_research_*` to inspect local repo paths or debug workspace code; use it only for missing external domain specs while obeying every rule against online lookups.\n\
-         2. Full verbatim fidelity: DO NOT MISS A SINGLE REQUIREMENT. Copy every user path, schema, column, threshold, constraint, and prohibition verbatim into `scope_and_requirements`.\n\
+         1. No local workspace access: you have NO local file tools, and `web_research_*` is strictly for public internet lookups (zero access to `{workspace_dir}`). Phase-2 inspects `{workspace_dir}` and any attached reference files locally via `bash`. Never call `web_research_*` to inspect local repo paths or debug workspace code; use it only for missing external domain specs or standards while obeying every rule against online lookups.\n\
+         2. Full verbatim fidelity: DO NOT MISS A SINGLE REQUIREMENT. Copy every user requirement, visual/style description, user-mentioned path, attached file path, schema, column, threshold, constraint, and prohibition verbatim into `scope_and_requirements`.\n\
          3. Honest limits & quality-bar enforcement: define the real problem, ambitious outcomes, and non-toy invariants. Never box Phase-2 or Executor into a narrow HOW when a stronger approach may exist. Use `web_research_*` on specialized domains to find real practitioner bars instead of inventing naive criteria.\n\
          4. Dispatch every turn:\n\
-            - `commit_probe_plan` (Full Spec Path): required when no Probes exist, or for new deliverables, structural changes, or high-stake work. Each Probe spawns a fresh Phase-2 Specifier (exploring `{workspace_dir}` from scratch), an Exploiter, and an isolated git-worktree Executor. One `.rs` Probe supports multiple `requests` (`req_1`, `req_2`, ...). Keep coupled bugs, shared-file edits, or sequential pipelines in one multi-request Probe to avoid N× re-exploration and worktree merge conflicts. Split into multiple Probes only for genuinely independent deliverables that parallel worktrees can build and merge cleanly. Every Probe verifies an observable deliverable or behavior invariant—never a process step like 'explore' or 'analyze'. Reuse exact `probe_name` + `probe_id` for updates; list retracted Probes in `remove_probes`.\n\
+            - `commit_probe_plan` (Full Spec Path): required when no Probes exist, or for new deliverables, structural changes, or high-stake work. Each Probe spawns a fresh Phase-2 Specifier (which explores `{workspace_dir}` and inputs from scratch), an Exploiter, and an isolated git-worktree Executor. One `.rs` Probe supports multiple `requests` (`req_1`, `req_2`, ...). Partition strictly from the stated requirements (WHAT)—never try to inspect the repo to guess file layout. When multiple symptoms or requirements target the same system, subsystem, or sequential workflow, keep them in ONE multi-request Probe to avoid N× re-exploration and worktree merge conflicts. Split into multiple Probes ONLY when the requirements themselves clearly describe independent deliverables that parallel worktrees can build and merge cleanly. Every Probe verifies an observable deliverable or behavior invariant—never a process step like 'explore' or 'analyze'. Reuse exact `probe_name` + `probe_id` for updates; list retracted Probes in `remove_probes`.\n\
             - `dispatch_direct_executor` (Fast Path): ONLY for small localized edits when Probes already exist. Mochi runs a Fast-Path Executor in an isolated branch and compares Probe results. On regressions, call `review_direct_executor_failures` (`accept_update_probes` or `reject_feedback`).\n\
          {isolation_rule}\n\
          {prune_rule}\n\
          {exec_rule}\n\
          Pacing: balance thoroughness with speed; treat turn ceilings as safety bounds, never targets to spend.\n\
-         Probes live in `{probes_dir}`; workers manage hidden scratchpads (`{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`).\n\
          {style}{persona_sec}"
     )
 }

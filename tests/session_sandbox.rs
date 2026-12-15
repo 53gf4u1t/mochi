@@ -326,15 +326,13 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     cfg.state_dir = cfg.conversation_dir.clone();
     fs::create_dir_all(cfg.probes_dir())?;
 
-    let orch_prompt = specifier_companion_system_prompt(
-        "concise", &ws.display().to_string(), &cfg.probes_dir().display().to_string(),
-        "/tmp/ps", "/tmp/cs", "/tmp/ca",
-    );
+    let orch_prompt = specifier_companion_system_prompt("concise", &ws.display().to_string());
     assert!(orch_prompt.contains(&ws.display().to_string()));
     assert!(orch_prompt.contains("DO NOT MISS A SINGLE REQUIREMENT"));
     assert!(orch_prompt.contains("NEVER produce deliverables or write `.rs` Probe files yourself"));
     assert!(orch_prompt.contains("Honest limits & quality-bar enforcement"));
-    assert!(orch_prompt.contains("hidden scratchpads"));
+    assert!(orch_prompt.contains("Partition strictly from the stated requirements"));
+    assert!(!orch_prompt.contains("hidden scratchpads"));
 
     let probe_prompt = specifier_system_prompt(
         "concise", &ws.display().to_string(), "orders", &cfg.probes_dir().join("orders.rs").display().to_string(),

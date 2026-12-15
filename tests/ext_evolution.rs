@@ -527,7 +527,7 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     assert!(comp.contains("Honest limits:"));
     assert!(comp.contains("~60% ASD-STE100"));
 
-    let phase1 = specifier_companion_system_prompt("", "/ws", "/p", "/ps", "/cs", "/ca");
+    let phase1 = specifier_companion_system_prompt("", "/ws");
     assert!(phase1.contains("Honest limits & quality-bar enforcement"));
     assert!(phase1.contains("~80% ASD-STE100"));
 
@@ -821,7 +821,7 @@ fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<()> {
 
     // 5. High-bar ownership & anti-satisficing prompt contracts across roles.
     let exec_p = executor_system_prompt("", "", "/ps", "/cs", "/ca", "/ad", "/ext", "/eph", true, 5, None);
-    let spec1_p = specifier_companion_system_prompt("", "/ws", "/pr", "/ps", "/cs", "/ca");
+    let spec1_p = specifier_companion_system_prompt("", "/ws");
     let spec2_p = specifier_system_prompt("", "/ws", "p", "/pr/p.rs", "/ps", "/cs", "/ca", "/ext", "/eph", true, None);
     let exp_p = exploiter_system_prompt("/ws", "p", "/pr/p.rs", "/cs", "/ps", "/ext", "/eph", None);
     let comp_p = companion_system_prompt("");
@@ -841,6 +841,14 @@ fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<()> {
     }
     assert!(spec2_p.contains("you CAN and SHOULD execute workspace code"));
     assert!(spec2_p.contains("Keep `bash` output surgical"));
+    assert!(!spec1_p.contains("shared-file edits"), "Phase 1 must not be asked to judge repo file layout");
+    assert!(spec1_p.contains("Partition strictly from the stated requirements"));
+    assert!(comp_p.contains("cannot see images") || comp_p.contains("CANNOT see images"));
+    let fwd_tool = mochi::tools::companion_tools()
+        .into_iter()
+        .find(|t| t.name == "forward_to_specifier")
+        .unwrap();
+    assert!(fwd_tool.description.contains("CANNOT see your chat, images"));
     let web_spawn = mochi::web_research::parent_web_research_tools()
         .into_iter()
         .find(|t| t.name == "web_research_spawn")

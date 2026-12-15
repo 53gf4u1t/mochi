@@ -36,11 +36,11 @@ pub fn companion_tools() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "forward_to_specifier",
-            "Forward a concrete deliverable requirement, task request, fix, revision, or steering instruction from the user to Mochi's background Specifier & Executor builders. Specifier does not see your chat—include every path, schema, constraint, and prohibition verbatim. Do NOT call this for casual greetings, simple chat, or purely factual questions.",
+            "Forward a concrete deliverable requirement, task request, fix, revision, or steering instruction from the user to Mochi's background Specifier & Executor builders. Specifier receives ONLY this text—it CANNOT see your chat, images, screenshots, mockups, or attachments. Translate every visual detail (style, layout, palette, typography, spacing, likes/dislikes) into concrete prose alongside every verbatim path, schema, constraint, and prohibition. Do NOT call this for casual greetings, simple chat, or purely factual questions.",
             json!({
                 "type": "object",
                 "properties": {
-                    "requirement": { "type": "string", "description": "Self-contained summary of the user's requirement, addition, or steering change for Specifier, including all verbatim constraints and prohibitions." }
+                    "requirement": { "type": "string", "description": "Self-contained summary of the user's requirement, addition, or steering change for Specifier, including complete prose descriptions of any images/style references the user showed you plus all verbatim constraints and prohibitions." }
                 },
                 "required": ["requirement"],
                 "additionalProperties": false
@@ -141,7 +141,7 @@ pub fn specifier_companion_tools() -> Vec<ToolDefinition> {
                                     "probe_name": { "type": "string", "description": "Filename stem [a-z0-9_-] for `probes/<probe_name>.rs`. Reuse an existing name to route an update to that Probe's live Specifier; use a new name to spawn a new Specifier." },
                                     "probe_id": { "type": "string", "description": "Stable `@id` slug (keep unchanged when editing an existing Probe)." },
                                     "stake": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Default importance stake (1-10)." },
-                                    "scope_and_requirements": { "type": "string", "description": "Self-contained statement of WHAT must be delivered or fixed. Each Per-Probe Specifier starts fresh with no memory of Phase 1—include all verbatim user requirements, schemas, paths, constraints, prohibitions, and failure modes to enforce." }
+                                    "scope_and_requirements": { "type": "string", "description": "Self-contained statement of WHAT must be delivered or fixed. Each Per-Probe Specifier starts fresh with no memory of Phase 1—include all verbatim user requirements, visual/style details, any user-mentioned paths/schemas/attachments, constraints, prohibitions, and external domain causes or quality bars to verify." }
                                 },
                                 "required": ["probe_name", "probe_id", "stake", "scope_and_requirements"],
                                 "additionalProperties": false

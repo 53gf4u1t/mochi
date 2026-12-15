@@ -111,10 +111,6 @@ impl SpecifierSession {
         let sys = specifier_companion_system_prompt(
             &persona,
             &config.workspace_dir.display().to_string(),
-            &config.probes_dir().display().to_string(),
-            &config.project_scratchpad_dir().display().to_string(),
-            &config.conv_scratchpad_dir().display().to_string(),
-            &config.conv_assets_dir().display().to_string(),
         );
         let transcript = Transcript::load_or_new(sys, Some(spec_tpath))?;
         if let Some(pid) = &config.project_id

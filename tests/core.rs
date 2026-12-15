@@ -232,7 +232,7 @@ fn prompts_and_tool_schemas_are_jargon_free_and_complete() {
 
     let prompts = vec![
         companion_system_prompt(""),
-        specifier_companion_system_prompt("", "/ws", "/probes", "/ps", "/cs", "/ca"),
+        specifier_companion_system_prompt("", "/ws"),
         specifier_system_prompt("", "/ws", "p", "/probes/p.rs", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/full.jsonl")),
         exploiter_system_prompt("/ws", "p", "/probes/p.rs", "/cs", "/ps", "/ext", "/eph", Some("/full.jsonl")),
         executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/ad", "/ext", "/eph", true, 5, Some("/full.jsonl")),
