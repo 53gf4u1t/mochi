@@ -558,9 +558,10 @@ async fn run_exploiter_vs_specifier(
         exp_policy.bridge = spec_policy.bridge.clone();
     }
     let mut init_exp = format!(
-        "Target Probe `{probe_name}` v{version} (`{}`):\n```rust\n{}\n```\nBreak this Probe by submitting a wrong Adapter output that still passes `--check`.",
+        "Target Probe `{probe_name}` v{version} (`{}`):\n```rust\n{}\n```\nTest candidate bypasses via `mochi probe check {} --req <id> --input '<json>'` (Probes use `//! @deps:` compiled by Mochi, not `rustc`/`cargo`), then submit verified bypasses via `report_output_exploit` or `report_adapter_exploit`.",
         probe_path.display(),
-        fs::read_to_string(probe_path).unwrap_or_default()
+        fs::read_to_string(probe_path).unwrap_or_default(),
+        probe_path.display()
     );
     let exp_hints = exp_ext.task_hints(&init_exp);
     if !exp_hints.is_empty() {
@@ -622,6 +623,7 @@ async fn run_exploiter_vs_specifier(
                 &exp_sid,
                 &exp_policy,
                 &exp_scratch,
+                probe_path,
                 &spec,
                 version,
                 &mut exp_tx,
@@ -731,6 +733,7 @@ async fn run_exploiter_round(
     sid: &str,
     policy: &SandboxPolicy,
     exp_scratch: &Path,
+    probe_path: &Path,
     spec: &ProbeSpec,
     version: u64,
     transcript: &mut Transcript,
@@ -805,12 +808,36 @@ async fn run_exploiter_round(
                 }
                 if !cmds.is_empty() {
                     audit.bash_runs += cmds.len();
-                    match drv.exec_bash_parallel(&cmds).await {
+                    let probe_backup = fs::read(probe_path).ok();
+                    let bash_res = drv.exec_bash_parallel(&cmds).await;
+                    let mut tampered = false;
+                    if let Some(orig) = &probe_backup {
+                        let cur = fs::read(probe_path).ok();
+                        if cur.as_deref() != Some(orig.as_slice()) {
+                            tampered = true;
+                            if let Some(parent) = probe_path.parent() {
+                                let _ = fs::create_dir_all(parent);
+                                let _ = fs::remove_file(parent.join("Cargo.toml"));
+                                let _ = fs::remove_dir_all(parent.join("src"));
+                            }
+                            let _ = crate::fs_util::atomic_write(probe_path, orig);
+                        }
+                    }
+                    match bash_res {
                         Ok(results) => {
                             for (cid, (_, out)) in ids.into_iter().zip(results) {
                                 meter.context_tokens = transcript.estimated_tokens();
                                 let m = meter.format();
-                                transcript.push(ResponseItem::function_call_output(&cid, format!("[call_id={cid}] {out}\n{m}")))?;
+                                let final_out = if tampered {
+                                    format!(
+                                        "SANDBOX DENIED: `{}` is read-only and was restored. Run `mochi probe check {} --req <id> --input '<json>'` instead of editing or compiling it directly.\n{out}",
+                                        probe_path.display(),
+                                        probe_path.display()
+                                    )
+                                } else {
+                                    out
+                                };
+                                transcript.push(ResponseItem::function_call_output(&cid, format!("[call_id={cid}] {final_out}\n{m}")))?;
                             }
                         }
                         Err(e) => {

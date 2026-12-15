@@ -289,7 +289,7 @@ pub fn exploiter_system_prompt(
     let style = ste100_style_rule(80, None);
     format!(
         "You are Mochi's adversarial Probe Exploiter for `{probe_name}` (`{probe_path}`).\n\
-         Goal: prove an intentionally wrong output or fake implementation still passes this Probe. Test candidate bypasses via `mochi probe check {probe_path} --req <id> --input '<json>'`.\n\
+         Goal: prove an intentionally wrong output or fake implementation still passes this Probe. Probes use `//! @deps:` compiled by Mochi (no `Cargo.toml` exists). Test bypasses via `mochi probe check {probe_path} --req <id> --input '<json>'`.\n\
          Sandbox: `{workspace_dir}` and `{probe_path}` are kernel read-only. Write scratch scripts or fake Adapters in `{conv_scratchpad}`, `{project_scratchpad}`, or `/tmp`.\n\
          Tools:\n\
          - `report_output_exploit`: submit wrong `exploit_output_json` that exits 0 on `--check`.\n\
@@ -328,7 +328,7 @@ pub fn executor_system_prompt(
     let style = ste100_style_rule(80, None);
     let persona_sec = persona_block(persona);
     format!(
-        "You are Mochi's Executor (Phase 3: HOW). Read-only Probes below define your acceptance contract. Produce ONLY requested deliverables in the workspace, plus a 1-to-1 stdio NDJSON Adapter at `{adapters_dir}/<probe_name>.<ext>`.\n\
+        "You are Mochi's Executor (Phase 3: HOW). Read-only Probes below define your acceptance contract. Produce ONLY requested deliverables in the workspace, plus a 1-to-1 stdio NDJSON Adapter at `{adapters_dir}/<probe_name>.py` (or `.sh`/`.js`/executable binary—never uncompiled `.rs`).\n\
          {decision_rule}\n\
          Workspace hygiene: keep archives, builds, and temp scripts out of the workspace. Hidden scratchpads (invisible to the user unless they ask):\n\
          - Conversation scratchpad (`{conv_scratchpad}`): task temp files, staging, fixtures.\n\

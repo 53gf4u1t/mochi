@@ -161,7 +161,7 @@ fn find_matching_file(dir: &Path, expected_stem: &str) -> Option<PathBuf> {
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if name.starts_with('.') { return false; }
             let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-            if matches!(ext, "pyc" | "pyo" | "o" | "obj" | "map" | "tmp" | "bak" | "md" | "txt") { return false; }
+            if matches!(ext, "pyc" | "pyo" | "o" | "obj" | "map" | "tmp" | "bak" | "md" | "txt" | "rs") { return false; }
             name == expected_stem || p.file_stem().and_then(|s| s.to_str()) == Some(expected_stem)
         })
         .collect();
