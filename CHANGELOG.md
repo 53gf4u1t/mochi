@@ -44,23 +44,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Guarded Exploiter against mutating read-only Probes even under `--no-sandbox` (automatic rollback + diagnostic) and removed legacy `worktree.rs` `state_dir` override that hid parallel worktree Adapters from the conversation directory.
 - Fixed Harbor task filtering (`-i` / `-x` with bare and `org/task` package patterns), artifact archiving depth (`-maxdepth 6` + `subconversations` fallback), and FreeLLMApi `host.docker.internal` container forwarding.
 - Fixed copy-on-edit extension sync so intentionally deleted or reverted synced extensions are never resurrected.
+- Fixed standalone `mark_prunable` tail erasure in `Transcript::collect_marked_if_optimal` (preserving the tail housekeeping turn until a subsequent real turn occurs so agents never replay the prior turn), added explicit invalid/unknown `call_id` rejection feedback in `apply_mark_prunable`, deduplicated both running and completed `web_research_spawn` plans, prevented failed/polling `web_research_*` calls from triggering auto-sleep across all 5 agent loops, tagged `web_research_*`/`schedule` tool outputs with `[cN]` handles, removed duplicate `Extensions:` prompt footers in `augment_for_bash`, and tightened Phase-2's empirical-first / no-whole-file-`cat` prompt contract.
 
 ### Removed
 - Removed the Chat Completions API client path for OpenRouter and OpenCode (both API key and OAuth now use `/v1/responses` exclusively with per-session prompt caching); kept a minimal Chat Completions path strictly for FreeLLMApi because FreeLLMApi's `/v1/responses` shim drops upstream KV prompt caching.
 - Removed unnecessary OpenCode client/org spoofing (`x-opencode-client`, `x-opencode-org-id`, `org_id`/`org_name`/`/api/orgs` lookup, hardcoded `ses_*` session IDs, and `workspace_dir` payload rewriting) while keeping OpenCode OAuth device-code login and automatic token refresh.
 - Removed redundant/single-use provider endpoint and workspace helper wrappers across `config.rs`, `provider_chain.rs`, `llm.rs`, `models_cache.rs`, `cli.rs`, `tui_state.rs`, and `bg_worker.rs`.
 - Removed arbitrary wall-clock `WEB_WAIT_TIMEOUT_SECS` on `sleep_until_next_result` and added panic-safe worker `Drop` guards.
-- Hardened SSE decoding, HTTP 200 error-body retries, truncated tool-call JSON recovery, and symlink/traversal validation across Skills, Plugins, MCPs, Archives, and `AgentBridge`.
+- Eradicated hardcoded 12-language Adapter extension tables, `ts_runner_cmd()` interpreter guessing, extension denylists, and multi-directory Adapter fallback sprawl in favor of the universal executable/`#!` contract.
 
 ### Security
+- Hardened SSE decoding, HTTP 200 error-body retries, truncated tool-call JSON recovery, and symlink/traversal validation across Skills, Plugins, MCPs, Archives, and `AgentBridge`.
 - Kernel-enforced `procage` OS sandboxing (macOS Seatbelt / Linux Landlock) with single-file literal write grants for per-Probe Specifiers, scratchpad-only writes for Exploiters/FactAgent, and fail-closed network approval escalation.
 - Ephemeral per-session authenticated loopback `AgentBridge` (`127.0.0.1` + 256-bit bearer token) with strict read/write root containment for `probe check`, `probe run`, `rust build`, and extensions.
 - Fail-closed SSRF guard blocking loopback, private ranges, IPv6-mapped addresses, and redirect hops on `web_fetch`; fail-closed read-only MCP tool filtering requiring explicit `readOnlyHint: true`.
 
 ### Performance
 - Unified TLS on `rustls`, lazy dynamic ONNX Runtime loading, sync CLI fast path (~11–12 ms startup, ~8–9 MB RSS), ~12 MB stripped LTO release binary, and O(1) append-only transcript persistence.
-
-### Removed
-- Eradicated hardcoded 12-language Adapter extension tables, `ts_runner_cmd()` interpreter guessing, extension denylists, and multi-directory Adapter fallback sprawl in favor of the universal executable/`#!` contract.
 
 [Unreleased]: https://github.com/53gf4u1t/mochi/commits/main

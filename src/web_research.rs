@@ -70,12 +70,19 @@ impl WebResearchManager {
 
     pub fn spawn(&mut self, plan: &str, report_format: &str) -> Result<String> {
         let plan_norm = plan.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-        if let Some((existing_id, _)) = self
+        if let Some((existing_id, slot)) = self
             .slots
             .iter()
-            .find(|(_, s)| s.running.load(Ordering::Relaxed) && s.plan_norm == plan_norm)
+            .find(|(_, s)| s.plan_norm == plan_norm)
         {
-            return Ok(format!("{existing_id} (already running — wait for automatic delivery)"));
+            if slot.running.load(Ordering::Relaxed) {
+                return Err(anyhow!(
+                    "duplicate: research '{existing_id}' is already running for this plan; end your turn with NO tool calls to sleep until its report arrives"
+                ));
+            }
+            return Err(anyhow!(
+                "duplicate: research '{existing_id}' already completed for this plan; reuse its delivered report or call `web_research_send(\"{existing_id}\", ...)` with a specific new follow-up question"
+            ));
         }
         let id = format!("wr-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let prompt = format!("SEARCH PLAN:\n{plan}\n\nREQUIRED REPORT FORMAT & PURPOSE:\n{report_format}");
@@ -90,7 +97,7 @@ impl WebResearchManager {
     pub fn send(&mut self, research_id: &str, message: &str) -> Result<String> {
         let slot = self.slots.get_mut(research_id).ok_or_else(|| anyhow!("unknown research_id '{research_id}'"))?;
         if slot.running.load(Ordering::Relaxed) {
-            return Err(anyhow!("research '{research_id}' is still running; its report will arrive automatically when done, or call `web_research_kill` to stop it"));
+            return Err(anyhow!("research '{research_id}' is still running; end your turn with NO tool calls to sleep until its report arrives (never poll), or call `web_research_kill` to stop it"));
         }
         let ctx = WorkerCtx {
             rid: research_id.to_string(), session_id: format!("{}-{research_id}", self.session_prefix), llm: Arc::clone(&self.llm), model: self.model.clone(),
@@ -325,29 +332,35 @@ pub fn worker_web_tools() -> Vec<ToolDefinition> {
     ]
 }
 
-pub fn handle_web_research_call(mgr: &mut WebResearchManager, name: &str, args: &str) -> Option<String> {
+/// Handles `web_research_spawn` / `web_research_send` / `web_research_kill`.
+/// Returns `Some((dispatched_ok, output))` where `dispatched_ok` is `true` only when a spawn or
+/// follow-up actually started work (so invalid/duplicate/polling errors never trigger auto-sleep).
+pub fn handle_web_research_call(mgr: &mut WebResearchManager, name: &str, args: &str) -> Option<(bool, String)> {
     if !matches!(name, "web_research_spawn" | "web_research_send" | "web_research_kill") { return None; }
-    let Ok(v) = extract_json_value(args) else { return Some(format!("Invalid JSON args for {name}")); };
+    let Ok(v) = extract_json_value(args) else { return Some((false, format!("Invalid JSON args for {name}"))); };
     Some(match name {
         "web_research_spawn" => match mgr.spawn(v.get("plan").and_then(|x| x.as_str()).unwrap_or(""), v.get("report_format").and_then(|x| x.as_str()).unwrap_or("Concise factual bullets with source URLs.")) {
-            Ok(id) => format!("ok ({id})"),
-            Err(e) => format!("web_research_spawn error: {e}"),
+            Ok(id) => (true, format!("ok ({id})")),
+            Err(e) => (false, format!("web_research_spawn error: {e}")),
         },
-        "web_research_send" => mgr.send(v.get("research_id").and_then(|x| x.as_str()).unwrap_or(""), v.get("message").and_then(|x| x.as_str()).unwrap_or("")).unwrap_or_else(|e| format!("web_research_send error: {e}")),
-        _ => mgr.kill(v.get("research_id").and_then(|x| x.as_str()).unwrap_or("")),
+        "web_research_send" => match mgr.send(v.get("research_id").and_then(|x| x.as_str()).unwrap_or(""), v.get("message").and_then(|x| x.as_str()).unwrap_or("")) {
+            Ok(out) => (true, out),
+            Err(e) => (false, format!("web_research_send error: {e}")),
+        },
+        _ => (false, mgr.kill(v.get("research_id").and_then(|x| x.as_str()).unwrap_or(""))),
     })
 }
 
 pub fn parent_web_research_tools() -> Vec<ToolDefinition> {
     vec![
-        ToolDefinition::function("web_research_spawn", "Start an async background web-research worker for live external web or documentation lookups (never for local files). This worker starts completely fresh and sees ONLY what you pass in `plan` and `report_format` (no chat history, workspace files, or rules). Split broad topics into focused parallel calls; Mochi wakes you automatically with each worker's full report.", json!({
+        ToolDefinition::function("web_research_spawn", "Start an async background web-research worker for live external web or documentation lookups (never for local files or debugging workspace code). This worker starts fresh and sees ONLY what you pass in `plan` and `report_format`. Split broad topics into parallel calls; when you have no local work left, end your turn with NO tool calls to sleep until reports arrive automatically.", json!({
             "type": "object", "properties": {
                 "plan": { "type": "string", "description": "Self-contained search/fetch plan. Include all needed context, versions, and every active rule or ban (such as forbidden sources or anti-cheat rules) because this worker has no access to your history. Note if live freshness (`fresh=true`) or a specific source category is needed." },
                 "report_format": { "type": "string", "description": "Exact facts needed and desired report format." }
             },
             "required": ["plan", "report_format"], "additionalProperties": false
         })),
-        ToolDefinition::function("web_research_send", "Send a follow-up question to an already-completed web research thread when you need additional facts beyond its delivered report.", json!({
+        ToolDefinition::function("web_research_send", "Send a specific NEW follow-up question to an already-completed web research thread when you need additional facts beyond its delivered report. Never call this to check status or poll a running worker.", json!({
             "type": "object", "properties": {
                 "research_id": { "type": "string", "description": "Research worker ID returned by `web_research_spawn` (e.g. `wr-1`)." },
                 "message": { "type": "string", "description": "Self-contained follow-up question or extra facts needed from this research thread, including any new rules or constraints." }

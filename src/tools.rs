@@ -65,7 +65,7 @@ pub fn companion_tools() -> Vec<ToolDefinition> {
 pub(crate) fn bash_tool() -> ToolDefinition {
     ToolDefinition::function(
         "bash",
-        "Run a sandboxed bash command in the workspace with a self-chosen timeout in seconds. Batch independent commands in one turn to run them concurrently. Keep stdout surgical: use targeted searches, bounded line ranges, or short scripts that print only the derived answer instead of dumping whole files or raw logs.",
+        "Run a sandboxed bash command in the workspace with a self-chosen timeout in seconds. Batch independent commands in one turn to run them concurrently. Never `cat` whole files or dump raw logs; use `rg -n`, line-bounded slices (`sed -n`/`head`), or short scripts that print only derived facts.",
         json!({
             "type": "object",
             "properties": {

@@ -312,10 +312,17 @@ impl Transcript {
 
     /// Records model-selected tool IDs (short handles like `c12` or raw `call_id`s) as prunable
     /// WITHOUT touching `self.items` so prompt caching stays 100% warm until deferred GC.
-    pub fn mark_prunable(&mut self, mark_call_id: &str, call_ids: &[String], note: Option<String>) -> usize {
+    /// Marks `call_ids` for deferred KV-cache-optimal pruning, returning `(marked_count, rejected_ids)`.
+    pub fn mark_prunable_checked(
+        &mut self,
+        mark_call_id: &str,
+        call_ids: &[String],
+        note: Option<String>,
+    ) -> (usize, Vec<String>) {
         let existing: HashSet<&str> = self.items.iter().skip(1).filter_map(item_call_id).collect();
         let clean_note = note.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let mut added = Vec::new();
+        let mut rejected = Vec::new();
         for raw_id in call_ids {
             let trimmed = raw_id
                 .trim()
@@ -334,15 +341,44 @@ impl Transcript {
             if existing.contains(resolved) && resolved != mark_call_id {
                 self.marked_prunable.insert(resolved.to_string(), clean_note.clone());
                 added.push(resolved.to_string());
+            } else {
+                rejected.push(trimmed.to_string());
             }
         }
         if !added.is_empty() && !mark_call_id.is_empty() {
             self.mark_housekeeping.insert(mark_call_id.to_string(), added.clone());
         }
-        added.len()
+        (added.len(), rejected)
     }
 
-    /// Parses raw `mark_prunable` JSON args, marks matching call IDs, and returns a lean ack.
+    pub fn mark_prunable(&mut self, mark_call_id: &str, call_ids: &[String], note: Option<String>) -> usize {
+        self.mark_prunable_checked(mark_call_id, call_ids, note).0
+    }
+
+    /// Validates, marks, and formats a lean tool ack (or explicit rejection on invalid IDs).
+    pub fn apply_mark_prunable(&mut self, mark_call_id: &str, call_ids: &[String], note: Option<String>) -> String {
+        if call_ids.is_empty() {
+            return "rejected: pass one or more [cN] call_ids.".into();
+        }
+        let (n, rejected) = self.mark_prunable_checked(mark_call_id, call_ids, note);
+        if n == 0 {
+            return format!(
+                "rejected: unknown or already-pruned call_id(s): {}",
+                rejected.join(", ")
+            );
+        }
+        if rejected.is_empty() {
+            format!("ok ({n} marked, {} pending)", self.pending_marked_count())
+        } else {
+            format!(
+                "ok ({n} marked, {} pending; rejected unknown: {})",
+                self.pending_marked_count(),
+                rejected.join(", ")
+            )
+        }
+    }
+
+    /// Parses raw `mark_prunable` JSON args, validates & marks matching call IDs, and returns a lean ack.
     pub fn apply_mark_prunable_json(&mut self, mark_call_id: &str, raw_args: &str) -> String {
         let val = crate::prompts::extract_json_value(raw_args).unwrap_or_default();
         let call_ids: Vec<String> = val
@@ -351,8 +387,7 @@ impl Transcript {
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
         let note = val.get("note").and_then(serde_json::Value::as_str).map(str::to_string);
-        let n = self.mark_prunable(mark_call_id, &call_ids, note);
-        format!("ok ({n} marked, {} pending)", self.pending_marked_count())
+        self.apply_mark_prunable(mark_call_id, &call_ids, note)
     }
 
     /// Suffix-optimal KV-cache garbage collector:
@@ -371,6 +406,15 @@ impl Transcript {
         let alpha = cache_read_ratio.clamp(0.05, 0.95);
         let horizon = remaining_turns.clamp(1, 12) as f32;
 
+        // Compute the last non-housekeeping index so a standalone `mark_prunable` at the tail
+        // is never erased (which would leave the transcript ending on an already-handled prior
+        // `user` message and cause the model to replay its previous turn).
+        let last_real_idx = self
+            .items
+            .iter()
+            .rposition(|it| !item_call_id(it).is_some_and(|id| self.mark_housekeeping.contains_key(id)))
+            .unwrap_or(0);
+
         // O(N) reverse suffix-sum pass: compute (waste_k, kept_suffix_k, note_tokens_k) for every marked index.
         let mut best: Option<(usize, f32)> = None;
         let (mut waste, mut kept_suffix, mut note_tokens) = (0usize, 0usize, 0usize);
@@ -388,8 +432,8 @@ impl Transcript {
                 {
                     note_tokens += (n.len() / 4).max(1) + 4;
                 }
-            } else if cid.is_some_and(|id| self.mark_housekeeping.contains_key(id)) {
-                // Housekeeping `mark_prunable` items are removed alongside their targets; don't penalize kept_suffix.
+            } else if k < last_real_idx && cid.is_some_and(|id| self.mark_housekeeping.contains_key(id)) {
+                // Non-tail housekeeping `mark_prunable` items are removed alongside their targets; don't penalize kept_suffix.
                 continue;
             } else {
                 kept_suffix += tok;
@@ -420,8 +464,24 @@ impl Transcript {
             .filter_map(item_call_id)
             .filter(|id| self.marked_prunable.contains_key(*id))
             .map(str::to_string).collect();
+        let remaining_ids: HashSet<&str> = self.items.iter()
+            .filter_map(item_call_id)
+            .filter(|id| !pruned_ids.contains(*id))
+            .collect();
+        // Collect housekeeping pairs only when all their targets are gone AND at least one real
+        // turn occurred after them (`max_pos < last_real_idx`).
         let hk_ids: HashSet<String> = self.mark_housekeeping.iter()
-            .filter(|(_, targets)| targets.iter().all(|t| pruned_ids.contains(t)))
+            .filter(|(hk, targets)| {
+                targets.iter().all(|t| !remaining_ids.contains(t.as_str()))
+                    && self
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, it)| item_call_id(it) == Some(hk.as_str()))
+                        .map(|(i, _)| i)
+                        .max()
+                        .is_some_and(|max_pos| max_pos < last_real_idx)
+            })
             .map(|(hk, _)| hk.clone()).collect();
 
         let before_tokens = self.estimated_tokens();

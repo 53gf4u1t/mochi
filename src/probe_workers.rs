@@ -151,7 +151,7 @@ pub fn format_probe_assignment(
         format!(
             "[REQUIREMENT UPDATE FROM PHASE 1] Update Probe `{}` at `{}` (keep `@id: {}`, default `@stake: {}`).\n\
              Workspace (read-only, cwd): {}{verbatim_req}\nUpdated Scope & Requirements (WHAT changed / is now required):\n{}{existing}\n\
-             Investigate the exact WHY as needed, ground checks in real domain verification tools/oracles so shortcutting or sub-par Executors fail deterministically, update `{}`, and call `publish_probe(summary)`.",
+             Verify the exact root cause empirically by running live workspace code/inputs (never `cat` whole files—use `rg -n` and bounded slices), ground checks in real verification tools so sloppy Executors fail, update `{}`, and call `publish_probe(summary)`.",
             item.probe_name,
             probe_path.display(),
             item.probe_id,
@@ -164,7 +164,7 @@ pub fn format_probe_assignment(
         format!(
             "Author v1 of Probe `{}` at `{}` (`@id: {}`, default `@stake: {}`).\n\
              Workspace (read-only, cwd): {}{verbatim_req}\nAssigned Scope & Requirements (WHAT is needed / broken):\n{}{existing}\n\
-             Investigate deeply to prove the exact WHY, ground checks in real domain verification tools/oracles so shortcutting or sub-par Executors fail deterministically, write `{}`, and call `publish_probe(summary)`.",
+             Prove the exact root cause empirically by running live workspace code/inputs early (never `cat` whole files—use `rg -n` and bounded slices), ground checks in real verification tools so sloppy Executors fail, write `{}`, and call `publish_probe(summary)`.",
             item.probe_name,
             probe_path.display(),
             item.probe_id,
@@ -1045,6 +1045,7 @@ async fn run_specifier_turn(
             continue;
         }
         let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name));
+        let mut async_dispatched = false;
         let mut idx = 0usize;
         while idx < calls.len() {
             // Execute all batched `bash` tool calls concurrently!
@@ -1097,8 +1098,10 @@ async fn run_specifier_turn(
 
             let (cid, name, args) = &calls[idx];
             idx += 1;
-            if let Some(out) = handle_web_research_call(web, name, args) {
-                transcript.push(ResponseItem::function_call_output(cid, format!("{out}\n{budget}")))?;
+            if let Some((dispatched, out)) = handle_web_research_call(web, name, args) {
+                async_dispatched |= dispatched;
+                meter.context_tokens = transcript.estimated_tokens();
+                transcript.push_tagged_tool_output(cid, &out, Some(&meter))?;
                 continue;
             }
             let Ok(v) = extract_json_value(args) else {
@@ -1157,8 +1160,10 @@ async fn run_specifier_turn(
             }
         }
 
-        // Reactive wakeup: if this turn ONLY spawned/managed async web research, sleep until first result arrives.
+        // Reactive wakeup: sleep only if this turn ONLY ran async web research AND at least one
+        // call actually dispatched work (so polling/duplicate errors never get rewarded with sleep).
         if only_async_calls
+            && async_dispatched
             && web.active_count() > 0
             && let Some(n) = sleep_until_next_result(web).await
         {

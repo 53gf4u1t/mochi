@@ -327,6 +327,7 @@ impl ProjectFactAgent {
             }
 
             let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name) || is_schedule_tool(name));
+            let mut async_dispatched = false;
             let mut idx = 0usize;
             while idx < calls.len() {
                 if calls[idx].1 == "bash" {
@@ -380,14 +381,23 @@ impl ProjectFactAgent {
                         self.meter.format()
                     )
                 } else if is_schedule_tool(name) {
-                    format!("{}\n{}", self.sched.handle_tool_call(args), self.meter.format())
+                    let s_out = self.sched.handle_tool_call(args);
+                    async_dispatched |= s_out.starts_with("ok");
+                    self.transcript
+                        .push_tagged_tool_output(cid, &s_out, Some(&self.meter))?;
+                    idx += 1;
+                    continue;
                 } else if let Some(ext_out) = self.ext.try_handle_call(name, args).await {
                     self.transcript
                         .push_tagged_tool_output(cid, &ext_out, Some(&self.meter))?;
                     idx += 1;
                     continue;
-                } else if let Some(web_out) = handle_web_research_call(&mut self.web, name, args) {
-                    format!("{web_out}\n{}", self.meter.format())
+                } else if let Some((dispatched, web_out)) = handle_web_research_call(&mut self.web, name, args) {
+                    async_dispatched |= dispatched;
+                    self.transcript
+                        .push_tagged_tool_output(cid, &web_out, Some(&self.meter))?;
+                    idx += 1;
+                    continue;
                 } else {
                     format!(
                         "Unknown tool '{name}'. Use `bash`, `mark_prunable`, or `web_research_*`.\n{}",
@@ -398,7 +408,7 @@ impl ProjectFactAgent {
                     .push(ResponseItem::function_call_output(cid, out))?;
                 idx += 1;
             }
-            if only_async_calls {
+            if only_async_calls && async_dispatched {
                 let web_active = self.web.active_count() > 0;
                 let sched_active = self.sched.active_count() > 0;
                 let woke = match (web_active, sched_active) {

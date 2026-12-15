@@ -338,7 +338,8 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
         "concise", &ws.display().to_string(), "orders", &cfg.probes_dir().join("orders.rs").display().to_string(),
         "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, Some("/tmp/spec_orders_full.jsonl"),
     );
-    assert!(probe_prompt.contains("true verification oracle"));
+    assert!(probe_prompt.contains("Oracle contract:"));
+    assert!(probe_prompt.contains("Data-In -> Raw-Data-Out"));
     assert!(probe_prompt.contains("//! @deps:"));
     assert!(probe_prompt.contains("/tmp/spec_orders_full.jsonl"));
     assert!(probe_prompt.contains("Verification & thinking protocol"));

@@ -831,3 +831,105 @@ async fn bash_preserves_normal_outputs_verbatim_and_spills_oversized_losslessly(
     assert!(saved.contains("SENTINEL_MIDDLE_UTF8_日本語_🎯_LINE_0800"), "middle UTF-8 bytes recovered intact");
     Ok(())
 }
+
+#[tokio::test]
+async fn mark_prunable_rejects_invalid_ids_and_preserves_tail_turn_across_gc() -> Result<()> {
+    let dir = tempdir()?;
+    let mut tx = Transcript::new("SYS", Some(dir.path().join(".mochi/tail_gc.jsonl")))?;
+    tx.push(ResponseItem::user("fix streaming bug"))?;
+    tx.push(ResponseItem::function_call("c_read1", "bash", r#"{"command":"rg -n think","timeout_sec":5}"#))?;
+    tx.push_tagged_tool_output("c_read1", &"a".repeat(12_000), None)?;
+    tx.push(ResponseItem::user("[WebResearch wr-1 done]:\nSummary of issues."))?;
+
+    // 1. Invalid / empty / self call_ids are explicitly rejected in tool output.
+    assert!(tx.apply_mark_prunable("m_empty", &[], None).starts_with("rejected:"));
+    assert!(tx.apply_mark_prunable("m_bad", &["c999".into()], None).starts_with("rejected:"));
+    assert!(tx.apply_mark_prunable("m_self", &["m_self".into()], None).starts_with("rejected:"));
+
+    // 2. Mixed valid + unknown marks the valid one and explicitly reports the rejected ID.
+    tx.push(ResponseItem::function_call(
+        "m_tail",
+        "mark_prunable",
+        r#"{"call_ids":["c1","c999"],"note":"parser entry at L42"}"#,
+    ))?;
+    let ack = tx.apply_mark_prunable("m_tail", &["c1".into(), "c999".into()], Some("parser entry at L42".into()));
+    assert!(ack.contains("ok (1 marked, 1 pending") && ack.contains("rejected unknown: c999"), "got: {ack}");
+    tx.push(ResponseItem::function_call_output("m_tail", ack))?;
+
+    // 3. GC prunes c1, but MUST preserve the tail `mark_prunable` turn so the transcript does NOT
+    // collapse backward onto `[WebResearch wr-1 done]` and cause a duplicate-turn replay!
+    let pruned = tx.collect_marked_if_optimal(0.25, 12, false)?.expect("12KB waste must prune");
+    assert!(pruned.tokens_saved > 2_000);
+    assert!(
+        matches!(tx.items.last(), Some(ResponseItem::FunctionCallOutput { call_id, .. }) if call_id == "m_tail"),
+        "tail mark_prunable must remain at the end until a real subsequent turn occurs; got: {:?}",
+        tx.items.last()
+    );
+    assert!(
+        tx.items.iter().any(|it| matches!(it, ResponseItem::Message { content, .. } if content.contains("parser entry at L42"))),
+        "prune note must be preserved"
+    );
+
+    // 4. Once a subsequent real turn arrives and another GC runs, old `m_tail` IS cleaned up automatically.
+    tx.push(ResponseItem::function_call("c_next", "bash", r#"{"command":"python3 repro.py","timeout_sec":5}"#))?;
+    tx.push_tagged_tool_output("c_next", &"b".repeat(12_000), None)?;
+    tx.push(ResponseItem::function_call("m_next", "mark_prunable", r#"{"call_ids":["c2"],"note":"repro ok"}"#))?;
+    let ack2 = tx.apply_mark_prunable("m_next", &["c2".into()], Some("repro ok".into()));
+    tx.push(ResponseItem::function_call_output("m_next", ack2))?;
+    tx.push(ResponseItem::function_call("c_after", "bash", r#"{"command":"echo done","timeout_sec":5}"#))?;
+    tx.push_tagged_tool_output("c_after", "done", None)?;
+
+    assert!(tx.collect_marked_if_optimal(0.25, 12, false)?.is_some());
+    assert!(
+        !tx.items.iter().any(|it| matches!(it, ResponseItem::FunctionCall { call_id, .. } if call_id == "m_next")),
+        "non-tail housekeeping mark_prunable (`m_next`, followed by `c_after`) must be collected automatically"
+    );
+    assert!(
+        tx.items.iter().any(|it| matches!(it, ResponseItem::FunctionCall { call_id, .. } if call_id == "m_tail")),
+        "earlier prefix before `cut_k` (`m_tail`) stays intact to preserve KV cache"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Result<()> {
+    use mochi::web_research::{WebResearchManager, WebToolkit, handle_web_research_call};
+
+    let dir = tempdir()?;
+    let mock_llm: Arc<dyn LlmClient> = Arc::new(MockLlmClient::new(vec!["Final synthesized report."]));
+    let tk = WebToolkit::new(dir.path().to_path_buf(), 0, None);
+    let mut mgr = WebResearchManager::new(mock_llm, "mock-model".into(), tk, Some(dir.path().join("research")));
+
+    // 1. First spawn succeeds and signals dispatched_ok == true.
+    let (ok1, out1) = handle_web_research_call(
+        &mut mgr,
+        "web_research_spawn",
+        r#"{"plan":"Check DeepSeek R1 streaming spec","report_format":"Bullets"}"#,
+    )
+    .expect("handled");
+    assert!(ok1 && out1 == "ok (wr-1)", "unexpected: ({ok1}, {out1})");
+
+    // 2. Duplicate spawn with equivalent whitespace/casing while running OR completed MUST reject with dispatched_ok == false!
+    let done_notif = mgr.wait_for_next().await.expect("worker finishes");
+    assert_eq!(done_notif.research_id, "wr-1");
+    assert!(done_notif.ok);
+
+    let (ok_dup, out_dup) = handle_web_research_call(
+        &mut mgr,
+        "web_research_spawn",
+        r#"{"plan":"  check  deepseek r1   streaming spec ","report_format":"Bullets"}"#,
+    )
+    .expect("handled");
+    assert!(!ok_dup, "completed duplicate spawn must NOT report dispatched_ok=true");
+    assert!(out_dup.contains("duplicate") && out_dup.contains("wr-1"), "got: {out_dup}");
+
+    // 3. Unknown research_id on send returns dispatched_ok == false.
+    let (ok_bad, out_bad) = handle_web_research_call(
+        &mut mgr,
+        "web_research_send",
+        r#"{"research_id":"wr-99","message":"Any results yet?"}"#,
+    )
+    .expect("handled");
+    assert!(!ok_bad && out_bad.contains("unknown research_id"));
+    Ok(())
+}

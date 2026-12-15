@@ -712,8 +712,8 @@ fn model_intent_copy_on_edit_and_intentional_deletion_not_resurrected() -> Resul
     Ok(())
 }
 
-#[test]
-fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<()> {
+#[tokio::test]
+async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<()> {
     use mochi::model_picker::ModelPickerState;
     use mochi::models_cache::ModelOption;
     use mochi::prompts::{
@@ -840,8 +840,25 @@ fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<()> {
         assert!(p.contains("do NOT mark an output while you still need its lines"), "pruning rule must prevent premature self-amnesia");
         assert!(!p.contains("from a large output"), "must not restrict pruning to large outputs only");
     }
-    assert!(spec2_p.contains("you CAN and SHOULD execute workspace code"));
-    assert!(spec2_p.contains("Keep `bash` output surgical"));
+    assert!(spec2_p.contains("you CAN and MUST run workspace code"));
+    assert!(spec2_p.contains("Never `cat` whole files"));
+    assert!(spec2_p.contains("end your turn with NO tool calls to sleep"));
+    assert_eq!(
+        spec2_p.matches("mochi ext search").count(),
+        1,
+        "Phase-2 prompt must include exactly one extension discovery clause"
+    );
+    let aug_spec2 = mochi::ext_runtime::AgentExtensions::load_for_config(
+        &MochiConfig::for_workspace(tmp.path()),
+        mochi::ext_router::AgentRole::Specifier,
+    )
+    .augment_for_bash(spec2_p.clone())
+    .await;
+    assert_eq!(
+        aug_spec2.matches("mochi ext search").count(),
+        1,
+        "augment_for_bash must NOT append a duplicate Extensions footer"
+    );
     assert!(!spec1_p.contains("shared-file edits"), "Phase 1 must not be asked to judge repo file layout");
     assert!(spec1_p.contains("Partition strictly from the stated requirements"));
     assert!(comp_p.contains("cannot see images") || comp_p.contains("CANNOT see images"));

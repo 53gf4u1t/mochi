@@ -530,6 +530,8 @@ async fn run_enhancer_loop(
             continue;
         }
 
+        let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name));
+        let mut async_dispatched = false;
         let mut done_hit = false;
         let mut idx = 0usize;
         while idx < calls.len() {
@@ -562,12 +564,14 @@ async fn run_enhancer_loop(
                 let msg = transcript.apply_mark_prunable_json(cid, raw_args);
                 transcript.push(ResponseItem::function_call_output(cid.clone(), format!("{msg}\n{}", meter.format())))?;
             } else if is_web_research_tool(name) {
-                let out = match &mut web {
+                let (dispatched, out) = match &mut web {
                     Some(w) => handle_web_research_call(w, name, raw_args)
-                        .unwrap_or_else(|| format!("Web research tool `{name}` failed.")),
-                    None => "Web research is disabled (`--no-web` or offline evolution pass).".into(),
+                        .unwrap_or_else(|| (false, format!("Web research tool `{name}` failed."))),
+                    None => (false, "Web research is disabled (`--no-web` or offline evolution pass).".into()),
                 };
-                transcript.push(ResponseItem::function_call_output(cid.clone(), format!("{out}\n{}", meter.format())))?;
+                async_dispatched |= dispatched;
+                meter.context_tokens = transcript.estimated_tokens();
+                transcript.push_tagged_tool_output(cid, &out, Some(&meter))?;
             } else if name == "done" {
                 final_summary = v
                     .get("summary")
@@ -583,6 +587,20 @@ async fn run_enhancer_loop(
         }
         if done_hit {
             break;
+        }
+        if only_async_calls
+            && async_dispatched
+            && let Some(w) = &mut web
+            && w.active_count() > 0
+            && let Some(n) = sleep_until_next_result(w).await
+        {
+            let body = format!(
+                "[WebResearch {} {}]:\n{}",
+                n.research_id,
+                if n.ok { "done" } else { "error" },
+                n.report
+            );
+            transcript.push_user_stamped(&body, "web_research", crate::llm::now_unix_ms())?;
         }
     }
 

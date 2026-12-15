@@ -393,6 +393,7 @@ impl<'a> ExecutorLoop<'a> {
             });
 
             let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name) || is_schedule_tool(name));
+            let mut async_dispatched = false;
             let mut idx = 0usize;
             while idx < calls.len() {
                 let (mut bash_ids, mut bash_cmds) = (Vec::new(), Vec::new());
@@ -449,13 +450,15 @@ impl<'a> ExecutorLoop<'a> {
                 idx += 1;
                 if is_schedule_tool(name) {
                     let out = sched.handle_tool_call(args);
+                    async_dispatched |= out.starts_with("ok");
                     meter.context_tokens = transcript.estimated_tokens();
-                    transcript.push(ResponseItem::function_call_output(call_id, format!("{out}\n{}", meter.format())))?;
+                    transcript.push_tagged_tool_output(call_id, &out, Some(&meter))?;
                     continue;
                 }
-                if let Some(out) = self.web.as_mut().and_then(|w| handle_web_research_call(w, name, args)) {
+                if let Some((dispatched, out)) = self.web.as_mut().and_then(|w| handle_web_research_call(w, name, args)) {
+                    async_dispatched |= dispatched;
                     meter.context_tokens = transcript.estimated_tokens();
-                    transcript.push(ResponseItem::function_call_output(call_id, format!("{out}\n{}", meter.format())))?;
+                    transcript.push_tagged_tool_output(call_id, &out, Some(&meter))?;
                     continue;
                 }
                 let action = match decode_executor_call(name, args) {
@@ -469,11 +472,9 @@ impl<'a> ExecutorLoop<'a> {
                 };
                 let feedback = match action {
                     ExecutorAction::Bash { .. } => unreachable!(),
-                    ExecutorAction::MarkPrunable { call_ids, note } => format!(
-                        "ok ({} marked, {} pending)",
-                        transcript.mark_prunable(call_id, &call_ids, note),
-                        transcript.pending_marked_count()
-                    ),
+                    ExecutorAction::MarkPrunable { call_ids, note } => {
+                        transcript.apply_mark_prunable(call_id, &call_ids, note)
+                    }
                     ExecutorAction::SubmitAppeal { appeal } => {
                         let res = {
                             let mut st = state.lock().await;
@@ -526,6 +527,7 @@ impl<'a> ExecutorLoop<'a> {
                 transcript.push(ResponseItem::function_call_output(call_id, format!("{feedback}\n{}", meter.format())))?;
             }
             if only_async_calls
+                && async_dispatched
                 && (self.web.as_ref().is_some_and(|w| w.active_count() > 0) || sched.active_count() > 0)
                 && let Some(ev) = sleep_until_async_event(self.web.as_mut(), &mut sched).await
             {

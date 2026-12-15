@@ -137,8 +137,11 @@ impl AgentExtensions {
 
     /// Augments `bash`-equipped agents via Mochi CLI (`mochi ext search`, `mochi skill read`, `mochi mcp call/read`),
     /// adding zero extra LLM tool schemas while routing calls through the authenticated session bridge.
+    /// Skips the static skills hint when `instructions` already embeds `extensions_workspace_rule`.
     pub async fn augment_for_bash(&self, mut instructions: String) -> String {
-        instructions.push_str(&format_skills_index_for(&self.skills, &self.store, self.role, true));
+        if !instructions.contains("mochi ext search") {
+            instructions.push_str(&format_skills_index_for(&self.skills, &self.store, self.role, true));
+        }
         instructions.push_str(&self.mcp.format_index_for(self.role, true).await);
         instructions
     }

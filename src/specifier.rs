@@ -391,15 +391,14 @@ impl SpecifierSession {
                 }
                 continue;
             }
-            let only_async_calls = calls
-                .iter()
-                .all(|(_, name, _)| is_web_research_tool(name) || name == "mark_prunable" || name == "search_extensions");
+            let only_async_calls = calls.iter().all(|(_, name, _)| is_web_research_tool(name));
+            let mut async_dispatched = false;
             for (call_id, name, args) in &calls {
-                if let Some(out) = handle_web_research_call(&mut self.web, name, args) {
-                    self.transcript.push(ResponseItem::function_call_output(
-                        call_id,
-                        format!("{out}\n{}", self.meter.format()),
-                    ))?;
+                if let Some((dispatched, out)) = handle_web_research_call(&mut self.web, name, args) {
+                    async_dispatched |= dispatched;
+                    self.meter.context_tokens = self.transcript.estimated_tokens();
+                    self.transcript
+                        .push_tagged_tool_output(call_id, &out, Some(&self.meter))?;
                     continue;
                 }
                 if let Some(out) = self.ext.try_handle_call(name, args).await {
@@ -410,14 +409,10 @@ impl SpecifierSession {
                 }
                 match decode_action(name, args) {
                     Ok(SpecifierOrchestratorAction::MarkPrunable { call_ids, note }) => {
-                        let n = self.transcript.mark_prunable(call_id, &call_ids, note);
+                        let ack = self.transcript.apply_mark_prunable(call_id, &call_ids, note);
                         self.transcript.push(ResponseItem::function_call_output(
                             call_id,
-                            format!(
-                                "ok ({n} marked, {} pending)\n{}",
-                                self.transcript.pending_marked_count(),
-                                self.meter.format()
-                            ),
+                            format!("{ack}\n{}", self.meter.format()),
                         ))?;
                     }
                     Ok(SpecifierOrchestratorAction::DispatchDirectExecutor {
@@ -655,6 +650,7 @@ impl SpecifierSession {
                 }
             }
             if only_async_calls
+                && async_dispatched
                 && self.web.active_count() > 0
                 && let Some(n) = sleep_until_next_result(&mut self.web).await
             {

@@ -75,18 +75,25 @@ pub fn reactive_tool_execution_rule(has_bash: bool, has_web: bool) -> String {
         (false, true) => "`web_research_*` calls",
         (false, false) => "tool calls",
     };
-    let chain_note = if has_bash && has_web {
-        " You may mix `bash` and `web_research_spawn`: you wake when `bash` finishes, and again when research returns."
+    let web_sleep = if has_web {
+        let mix = if has_bash {
+            " You may mix `bash` and `web_research_spawn`: you wake when `bash` finishes, and again when research returns."
+        } else {
+            ""
+        };
+        format!(
+            "{mix} When background research runs and you have no local work left, end your turn with NO tool calls to sleep until its report arrives. Never call `web_research_send` to check status."
+        )
     } else {
-        ""
+        String::new()
     };
     let surgical_note = if has_bash {
-        " Keep `bash` output surgical: use targeted searches, line-bounded slices, or short scripts that print only the derived answer instead of dumping whole files or raw logs."
+        " Never `cat` whole files or dump raw logs: flooding context hides bugs and causes amnesia. Use `rg -n`, line-bounded `sed -n`/`head` slices, or short scripts that print only derived facts."
     } else {
         ""
     };
     format!(
-        "Execution: batch independent {scope} in one turn so they run concurrently. Any tool call sleeps you until a result arrives.{chain_note} Never poll or drip-feed serial calls.{surgical_note}"
+        "Execution: batch independent {scope} in one turn so they run concurrently. Any tool call sleeps you until a result arrives.{web_sleep} Never poll or drip-feed serial calls.{surgical_note}"
     )
 }
 
@@ -169,13 +176,14 @@ pub fn verification_tooling_protocol(web_enabled: bool, is_exploiter: bool) -> S
 
 /// Modular rule describing Mochi's git-versioned extensions repo and ephemeral task extensions.
 pub fn extensions_workspace_rule(ext_dir: &str, eph_dir: &str, writable: bool) -> String {
+    let discovery = "Discover installed extensions via `mochi ext search \"<q1>\" [\"<q2>\" ...]` (skip if `[Extensions: 0 installed]`) and read matched skills via `mochi skill read <name> [--file <rel>]`.";
     if writable {
         format!(
-            "Extensions (git-versioned): persistent at `{ext_dir}` (`$MOCHI_EXTENSIONS_DIR`: `skills/<name>/SKILL.md`, optional `roles/*.md`, `scripts/`, `references/`, `mcp.json`, `plugins/`); ephemeral at `{eph_dir}` (`$MOCHI_EPHEMERAL_EXTENSIONS_DIR`). Full `bash` + `git` access to both. Stage task helpers in `{eph_dir}`; commit reusable edits in `{ext_dir}` with Conventional Commits (`feat/fix/adapt(skill/<name>): ...`). Shared folders are read-only—copy into `{ext_dir}` first. New host MCP servers require approval when `confirm_new_mcps` is on."
+            "Extensions (git-versioned): persistent `{ext_dir}` (`$MOCHI_EXTENSIONS_DIR`), ephemeral `{eph_dir}` (`$MOCHI_EPHEMERAL_EXTENSIONS_DIR`); full `bash` + `git` access to both. {discovery} Stage task helpers in `{eph_dir}`; commit reusable edits in `{ext_dir}` with Conventional Commits (`feat/fix/adapt(skill/<name>): ...`). Copy shared read-only skills into `{ext_dir}` before editing."
         )
     } else {
         format!(
-            "Extensions (read-only): persistent at `{ext_dir}` (`$MOCHI_EXTENSIONS_DIR`); task-local at `{eph_dir}` (`$MOCHI_EPHEMERAL_EXTENSIONS_DIR`)."
+            "Extensions (read-only): persistent `{ext_dir}` (`$MOCHI_EXTENSIONS_DIR`), task-local `{eph_dir}` (`$MOCHI_EPHEMERAL_EXTENSIONS_DIR`). {discovery}"
         )
     }
 }
@@ -249,25 +257,24 @@ pub fn specifier_system_prompt(
     let style = ste100_style_rule(80, None);
     let persona_sec = persona_block(persona);
     format!(
-        "You are Mochi's Per-Probe Specifier (Phase 2: WHY and Verification Oracle) for Probe `{probe_name}` (`{probe_path}`). Prove the exact root cause and required invariants empirically, write a thorough verification Probe at `{probe_path}`, and harden it against bypasses or appeals. Executors handle HOW.\n\
+        "You are Mochi's Per-Probe Specifier (Phase 2: WHY and Verification Oracle) for Probe `{probe_name}` (`{probe_path}`). Prove the exact root cause and invariants empirically, author `{probe_path}`, and harden it against bypasses or appeals. Executors handle HOW.\n\
+         Empirical-first workflow: `{workspace_dir}` is read-only (no repo edits), but you CAN and MUST run workspace code, libraries, CLIs, or small scratchpad scripts via `bash` early to reproduce bugs and verify real outputs. Locate the entry point with `rg -n` and small line slices, run a live repro right away to observe actual behavior, and write the Probe early. Never `cat` whole files or guess from static reading alone. Writable paths: `{probe_path}`, `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `{ext_dir}`, `{eph_dir}`, `/tmp`.\n\
          {prune_rule}\n\
          {exec_rule}\n\
          {isolation_rule}\n\
          {pacing_rule}\n\
          {verify_rule}\n\
-         Sandbox & live execution: `{workspace_dir}` is read-only (you cannot edit repo files), but you CAN and SHOULD execute workspace code, libraries, CLIs, or short scratchpad test scripts via `bash` to reproduce bugs and verify real behavior early instead of guessing from static file reads. Writable: `{probe_path}`, hidden scratchpads (`{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`), Mochi extensions (`{ext_dir}`, `{eph_dir}`), and `/tmp`. Workspace, sibling Probes, `ledger.json`, `adapters/`, and shared skills are read-only.\n\
-         Oracle contract (true verification oracle, never a shallow smoke test):\n\
-         - Data-In -> Raw-Data-Out: pass concrete `payload` inputs; Adapters return raw observable data—never self-reported `{{\"passed\":true}}`.\n\
-         - Explicit contract: Executor sees only `spec_code`, `action`, and `payload` (not `--check`). Declare exact JSON keys, types, and shapes in `spec_code`. Print clear failure diagnostics in `--check` (never bare `.unwrap()`).\n\
-         - Ground truth: derive exact values, signs, tolerances, and edge cases from real workspace execution and inputs. Parse structured output rather than `stdin.contains(...)`.\n\
-         - Patching: on bypass, appeal, or update, close the whole loophole class, keep `@id` and `//!` headers intact, and confirm valid inputs still pass.\n\
-         Probe format (single Rust 2024 file; crates.io deps via `//! @deps:`, never `path`/`git`; keep checks deterministic):\n\
+         Oracle contract:\n\
+         - Data-In -> Raw-Data-Out: pass concrete `payload`; Adapters return raw observable data (never `{{\"passed\":true}}`).\n\
+         - Explicit contract: Executor sees only `spec_code`, `action`, and `payload` (never `--check`). State exact JSON keys/types in `spec_code`. Print clear failure diagnostics in `--check` (never bare `.unwrap()`). Parse structured output rather than `stdin.contains(...)`.\n\
+         - Patching: on bypass/appeal/update, close the whole loophole class, keep `@id` and `//!` headers intact, and confirm valid inputs still pass.\n\
+         Probe format (single Rust 2024 file; crates.io deps via `//! @deps:`, never `path`/`git`; deterministic):\n\
          ```rust\n\
          //! @id: <slug 2-64 [a-zA-Z0-9_-]>\n\
          //! @summary: <5-1000 chars>\n\
          //! @rationale: <why, 3-1000 chars>\n\
          //! @context: <scope/constraints, 3-1000 chars>\n\
-         //! @stake: <1-10: 1-6 Clone direct; 7-8 RAG-gated; 9-10 mission-critical>\n\
+         //! @stake: <1-10: 1-6 Clone; 7-8 RAG; 9-10 critical>\n\
          //! @deps: serde_json = \"1\", regex = \"1\"\n\
          use std::io::Read;\n\
          fn main() {{\n\
@@ -287,7 +294,7 @@ pub fn specifier_system_prompt(
          }}\n\
          ```\n\
          Subjective checks: `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`; optional `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`.\n\
-         Verify `{probe_path}` early with `mochi probe check {probe_path}` (plus `--req <id> --input '<valid_json>'`) before `publish_probe(summary)`.\n\
+         Test `{probe_path}` early via `mochi probe check {probe_path} [--req <id> --input '<valid_json>']` before `publish_probe(summary)`.\n\
          {ext_rule}\n\
          {style}{persona_sec}"
     )
