@@ -988,6 +988,11 @@ pub fn mount_mochi_ui(
                     s.chat_history = hist;
                     match act {
                         WizardAction::StartBootstrap => Some(UiCommand::RunSetupBootstrap),
+                        WizardAction::StartOAuthLogin => Some(UiCommand::RunOAuthLogin {
+                            cancel: s.wizard.oauth_cancel.clone().unwrap_or_else(|| {
+                                Arc::new(std::sync::atomic::AtomicBool::new(false))
+                            }),
+                        }),
                         WizardAction::FetchCatalog => {
                             Some(UiCommand::FetchCatalog(s.wizard.catalog_providers()))
                         }
@@ -1510,7 +1515,7 @@ fn run_tui_sync(
         let (st, ui2) = (Rc::clone(&state), Rc::clone(&ui));
         move |_cx| {
             let mut s = st.borrow_mut();
-            let wiz_anim = s.wizard.bootstrapping;
+            let wiz_anim = s.wizard.bootstrapping || s.wizard.oauth_in_progress;
             let live_anim =
                 s.companion_phase != CompanionPhase::Idle || s.pipeline_phase.is_active();
             if wiz_anim {

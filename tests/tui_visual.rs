@@ -545,7 +545,8 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     let app = TestApp::with_options(132, 38, AppOptions::default().with_theme(st.theme.to_opentui_theme()));
     let ui = MochiUi::build(&app, &st.theme);
 
-    // 1. Setup Wizard screens
+    // 1. Setup Wizard screens (with OAuth env flag on so we see all 4 auth methods!)
+    unsafe { std::env::set_var(mochi::auth::OPENCODE_OAUTH_ENV, "1"); }
     st.wizard.active = true;
     for (fname, step) in [
         ("01_wizard_providers", mochi::setup_wizard::WizardStep::ProviderKey),

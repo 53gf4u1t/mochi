@@ -1,5 +1,5 @@
 use crate::fs_util::{atomic_write, atomic_write_private};
-use crate::auth::AuthStore;
+use crate::auth::{AuthStore, OauthTokens, ProviderCredential};
 use crate::session::{ConversationMeta, ProjectMeta, SessionStore, canonicalize_abs, sanitize_slug};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -309,6 +309,7 @@ pub struct UserSettings {
     #[serde(default)] pub freellmapi_url: Option<String>, #[serde(default = "d_true")] pub freellmapi_search_enabled: bool,
     #[serde(default)] pub rustxng_enabled: bool,
     #[serde(skip)] pub auth: AuthStore,
+    #[serde(skip)] pub auth_path: Option<PathBuf>,
     #[serde(default = "d_orch", alias = "orchestrator_model")] pub companion_model: String, #[serde(default = "d_spec")] pub specifier_model: String,
     #[serde(default = "d_exec")] pub executor_model: String, #[serde(default = "d_decider")] pub decider_model: String,
     #[serde(default)] pub decider_kind: DeciderKind, #[serde(default = "d_research")] pub research_model: String,
@@ -352,7 +353,7 @@ fn d_cb() -> usize { 5 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize 
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
-            provider: d_prov(), openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, exa_enabled: true, tinyfish_api_key: None, tinyfish_enabled: true, freellmapi_url: None, freellmapi_search_enabled: true, rustxng_enabled: false, auth: AuthStore::default(), companion_model: d_orch(), specifier_model: d_spec(),
+            provider: d_prov(), openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, exa_enabled: true, tinyfish_api_key: None, tinyfish_enabled: true, freellmapi_url: None, freellmapi_search_enabled: true, rustxng_enabled: false, auth: AuthStore::default(), auth_path: None, companion_model: d_orch(), specifier_model: d_spec(),
             executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision, research_model: d_research(),
             enhancer_model: d_spec(),
             active_profile: None, profiles: BTreeMap::new(), extensions: ExtensionsSettings::default(),
@@ -639,12 +640,13 @@ impl UserSettings {
         let auth_path = Self::auth_file_path_for(path);
         let auth = AuthStore::load(&auth_path)?;
         if !path.exists() {
-            let mut s = UserSettings { auth, ..Default::default() };
+            let mut s = UserSettings { auth, auth_path: Some(auth_path), ..Default::default() };
             s.ensure_default_profile();
             return Ok(s);
         }
         let mut s: Self = serde_json::from_str(&fs::read_to_string(path).with_context(|| format!("read user config {}", path.display()))?).context("parse user config JSON")?;
         s.auth = auth;
+        s.auth_path = Some(auth_path);
         s.ensure_default_profile();
         s.validate()?; Ok(s)
     }
@@ -652,6 +654,14 @@ impl UserSettings {
         self.validate()?;
         self.auth.save(Self::auth_file_path_for(path.as_ref()))?;
         atomic_write_private(path, serde_json::to_string_pretty(self)?)
+    }
+    pub fn credential_for(&self, provider: &str) -> Option<ProviderCredential> {
+        let prov = normalize_provider(provider);
+        let store_path = self.auth_path.clone().unwrap_or_else(Self::auth_file_path);
+        if let Some(cred) = self.auth.runtime_credential(prov, &store_path) {
+            return Some(cred);
+        }
+        self.api_key_for(prov).map(ProviderCredential::api_key)
     }
     pub fn api_key_for(&self, provider: &str) -> Option<String> {
         let prov = normalize_provider(provider);
@@ -663,13 +673,11 @@ impl UserSettings {
         };
         trimmed_or_env(legacy, Self::provider_env_var(prov))
     }
-    pub fn masked_key_for(&self, provider: &str) -> Option<String> {
-        self.api_key_for(provider).map(|k| mask_api_key(&k))
-    }
-    pub fn has_credential_for(&self, provider: &str) -> bool { self.api_key_for(provider).is_some() }
+    pub fn has_credential_for(&self, provider: &str) -> bool { self.credential_for(provider).is_some() }
     /// Returns true if at least one provider (OpenCode, OpenRouter, or FreeLLMApi) is authenticated.
     pub fn has_any_credential(&self) -> bool { Self::ALL_PROVIDERS.iter().any(|p| self.has_credential_for(p)) }
     pub fn set_api_key_for(&mut self, provider: &str, key: String) { self.clear_inline_api_key(provider); self.auth.set_api_key(provider, key); }
+    pub fn set_oauth_for(&mut self, provider: &str, tokens: &OauthTokens) { self.clear_inline_api_key(provider); self.auth.set_oauth(provider, tokens); }
     pub fn set_api_key(&mut self, key: String) { let p = self.provider.clone(); self.set_api_key_for(&p, key); }
     pub fn clear_inline_api_key(&mut self, provider: &str) {
         match normalize_provider(provider) {

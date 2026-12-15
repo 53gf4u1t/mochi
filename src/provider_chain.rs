@@ -81,7 +81,7 @@ impl ProviderChainClient {
         });
         let mut clients: HashMap<String, Arc<dyn LlmClient>> = HashMap::new();
         for prov in UserSettings::ALL_PROVIDERS {
-            let Some(api_key) = settings.api_key_for(prov) else {
+            let Some(cred) = settings.credential_for(prov) else {
                 continue;
             };
             let ep = if prov == settings.active_provider() {
@@ -91,7 +91,7 @@ impl ProviderChainClient {
             } else {
                 settings.responses_endpoint_for(prov)
             };
-            let mut client = ProviderClient::with_endpoint(api_key, ep)
+            let mut client = ProviderClient::with_credential(cred, ep)
                 .with_provider_label(UserSettings::provider_label_for(prov));
             if let Some(dec) = custom_decisions {
                 client = client.with_decisions_endpoint(dec);
@@ -150,8 +150,8 @@ pub fn format_provider_chain(s: &UserSettings) -> String {
     UserSettings::ALL_PROVIDERS
         .iter()
         .map(|p| {
-            let status = match s.masked_key_for(p) {
-                Some(mask) => format!("Connected · {mask}"),
+            let status = match s.credential_for(p) {
+                Some(cred) => format!("Connected · {}", cred.summary()),
                 None => "Not signed in".into(),
             };
             format!("{} [{status}]", UserSettings::provider_label_for(p))

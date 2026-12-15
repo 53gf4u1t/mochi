@@ -111,6 +111,21 @@ pub(crate) fn spawn_ui_command(
             }
             return;
         }
+        if let UiCommand::RunOAuthLogin { cancel } = cmd {
+            let px = proxy.clone();
+            let result = crate::auth::run_device_login(
+                None,
+                Some(&cancel),
+                &move |url: &str, code: &str| {
+                    crate::auth::open_browser(url);
+                    let _ = px.send(UiUpdate::OAuthCode(url.to_string(), code.to_string()));
+                },
+            )
+            .await
+            .map_err(|e| e.to_string());
+            let _ = proxy.send(UiUpdate::OAuthDone(result));
+            return;
+        }
         if let UiCommand::FetchCatalog(provs) = cmd {
             let models = crate::models_cache::fetch_catalogs_for_providers(&provs).await;
             if !models.is_empty() {
@@ -501,6 +516,7 @@ pub(crate) fn spawn_ui_command(
             UiCommand::ManageChat(_)
             | UiCommand::ReplyPermission(_)
             | UiCommand::RunSetupBootstrap
+            | UiCommand::RunOAuthLogin { .. }
             | UiCommand::FetchCatalog(_)
             | UiCommand::ProviderSwitched
             | UiCommand::CancelActiveWork

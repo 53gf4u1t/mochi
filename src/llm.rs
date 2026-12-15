@@ -1,3 +1,4 @@
+use crate::auth::ProviderCredential;
 use crate::config::{
     DEFAULT_OPENCODE_DECISIONS_URL, DEFAULT_OPENCODE_MODELS_URL,
     DEFAULT_OPENROUTER_DECISIONS_URL, DEFAULT_OPENROUTER_MODELS_URL, DEFAULT_OPENROUTER_URL,
@@ -454,7 +455,7 @@ async fn read_responses_payload(
 
 pub struct ProviderClient {
     http: Client,
-    api_key: String,
+    credential: ProviderCredential,
     endpoint: String,
     provider_label: Option<&'static str>,
     decisions_override: Option<String>,
@@ -469,9 +470,13 @@ impl ProviderClient {
     }
 
     pub fn with_endpoint(api_key: impl Into<String>, endpoint: impl Into<String>) -> Self {
+        Self::with_credential(ProviderCredential::api_key(api_key), endpoint)
+    }
+
+    pub fn with_credential(credential: ProviderCredential, endpoint: impl Into<String>) -> Self {
         Self {
             http: crate::fs_util::shared_http().clone(),
-            api_key: api_key.into(),
+            credential,
             endpoint: endpoint.into(),
             provider_label: None,
             decisions_override: None,
@@ -479,6 +484,10 @@ impl ProviderClient {
             cache_ctrl_unsupported: Mutex::new(HashSet::new()),
             stream_unsupported: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn credential(&self) -> &ProviderCredential {
+        &self.credential
     }
 
     pub fn with_provider_label(mut self, label: &'static str) -> Self {
@@ -492,7 +501,11 @@ impl ProviderClient {
     }
 
     fn is_opencode(&self) -> bool {
-        is_opencode_url(&self.endpoint)
+        self.provider_label == Some("OpenCode") || is_opencode_url(&self.endpoint)
+    }
+
+    fn is_opencode_oauth(&self) -> bool {
+        self.is_opencode() && self.credential.is_oauth()
     }
 
     fn is_freellmapi(&self) -> bool {
@@ -547,7 +560,12 @@ impl ProviderClient {
         DEFAULT_OPENROUTER_DECISIONS_URL.into()
     }
 
-    fn post_req(&self, url: &str, session_id: Option<&str>) -> reqwest::RequestBuilder {
+    fn post_req(
+        &self,
+        url: &str,
+        session_id: Option<&str>,
+        bearer: &str,
+    ) -> reqwest::RequestBuilder {
         let ck = session_id.map(compact_cache_key);
         let hsid = session_id.map(|s| {
             if s.len() <= 256 {
@@ -559,14 +577,22 @@ impl ProviderClient {
         let mut r = self
             .http
             .post(url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
+            .header("Authorization", format!("Bearer {bearer}"))
             .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi")
             .header("X-Title", "Mochi")
             .header("Content-Type", "application/json");
         if let Some(sid) = hsid {
             r = r.header("x-session-id", sid);
+            if self.is_opencode() {
+                // Sticky per-session KV-cache affinity on OpenCode's inference gateway.
+                r = r.header("x-session-affinity", sid);
+            }
         }
         r
+    }
+
+    fn credential_is_empty(&self) -> bool {
+        matches!(&self.credential, ProviderCredential::ApiKey(k) if k.trim().is_empty())
     }
 
     fn empty_key_error(&self) -> anyhow::Error {
@@ -592,14 +618,17 @@ impl ProviderClient {
             .await
     }
 
-    /// Enables prompt `cache_control: {"type": "ephemeral"}` across explicit-cache, cache-read,
-    /// and `:free` models, relying on runtime HTTP 400 auto-downgrade if an endpoint rejects it.
+    /// Enables prompt `cache_control: {"type": "ephemeral"}` across OpenRouter cache-capable
+    /// models and OpenCode OAuth subscriptions, relying on HTTP 400 auto-downgrade if rejected.
     pub fn should_send_cache_control(&self, model: &str, caps: Option<ModelCaps>) -> bool {
         if self.is_freellmapi()
-            || self.is_opencode()
+            || (self.is_opencode() && !self.credential.is_oauth())
             || self.cache_ctrl_unsupported.lock().unwrap().contains(model)
         {
             return false;
+        }
+        if self.is_opencode_oauth() {
+            return true;
         }
         match caps {
             Some(c) => c.supports_cache_write || c.supports_cache_read || model.ends_with(":free"),
@@ -612,7 +641,7 @@ impl ProviderClient {
 impl LlmClient for ProviderClient {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
         validate_model_id(req.model)?;
-        if self.api_key.trim().is_empty() {
+        if self.credential_is_empty() {
             return Err(self.empty_key_error());
         }
 
@@ -621,14 +650,16 @@ impl LlmClient for ProviderClient {
         let mut use_stream = !self.stream_unsupported.lock().unwrap().contains(req.model);
         let mut tc_override: Option<ToolChoice> = None;
         let mut body_retries = 0usize;
+        let mut oauth_refreshed = false;
 
         let cache_key = req.session_id.map(compact_cache_key);
         let url = self.inference_endpoint();
 
         for _ in 0..8 {
+            let bearer = self.credential.bearer().await?;
             let resp = send_with_retries(
                 || {
-                    let mut rb = self.post_req(&url, req.session_id);
+                    let mut rb = self.post_req(&url, req.session_id, &bearer);
                     if self.is_freellmapi() && !req.tools.is_empty() {
                         rb = rb.header("X-FreeLLM-Task-Type", "code");
                     }
@@ -672,6 +703,14 @@ impl LlmClient for ProviderClient {
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
                 let lo = body.to_ascii_lowercase();
+                if matches!(status.as_u16(), 401 | 403)
+                    && self.credential.is_oauth()
+                    && !oauth_refreshed
+                {
+                    oauth_refreshed = true;
+                    self.credential.force_refresh().await?;
+                    continue;
+                }
                 if status.as_u16() == 400 && use_stream && lo.contains("stream") {
                     self.stream_unsupported
                         .lock()
@@ -776,7 +815,7 @@ impl LlmClient for ProviderClient {
         session_id: Option<&str>,
     ) -> Result<Option<HashMap<String, f32>>> {
         validate_model_id(model)?;
-        if self.api_key.trim().is_empty() {
+        if self.credential_is_empty() {
             return Err(self.empty_key_error());
         }
         let qmap: serde_json::Map<String, Value> = questions
@@ -794,12 +833,22 @@ impl LlmClient for ProviderClient {
             .collect();
         let payload = serde_json::json!({ "model": model, "state": state, "questions": qmap });
         let ep = self.decisions_endpoint();
-        let resp = send_with_retries(
-            || self.post_req(&ep, session_id).json(&payload),
+        let bearer = self.credential.bearer().await?;
+        let mut resp = send_with_retries(
+            || self.post_req(&ep, session_id, &bearer).json(&payload),
             &format!("{} Decisions ({model})", self.provider_name()),
             &RETRY_BACKOFFS_SECS,
         )
         .await?;
+        if matches!(resp.status().as_u16(), 401 | 403) && self.credential.is_oauth() {
+            let bearer = self.credential.force_refresh().await?;
+            resp = send_with_retries(
+                || self.post_req(&ep, session_id, &bearer).json(&payload),
+                &format!("{} Decisions ({model})", self.provider_name()),
+                &RETRY_BACKOFFS_SECS,
+            )
+            .await?;
+        }
         if !resp.status().is_success() {
             if self.is_freellmapi() {
                 // If no decision model key is enabled in FreeLLMApi, fall back cleanly to LLM mode.

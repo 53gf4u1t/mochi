@@ -215,7 +215,7 @@ impl ConfigPaneWidget {
                             w.auth_summary_for(prov)
                         }
                     } else if *prov == "opencode" {
-                        "Add your OpenCode API key".into()
+                        "Choose browser OAuth or an API key".into()
                     } else if *prov == "freellmapi" {
                         format!("Local free-tier gateway ({}) · exposes Auto model", w.freellmapi_url)
                     } else {
@@ -238,20 +238,53 @@ impl ConfigPaneWidget {
                 let prov = w.editing_provider.as_str();
                 let lbl = UserSettings::provider_label_for(prov);
                 let actions = w.provider_actions();
-                let (has_cred, mask) = (w.has_cred_for(prov), w.key_mask_for(prov));
+                let (has_cred, is_oauth, mask) = (w.has_cred_for(prov), w.is_oauth_for(prov), w.key_mask_for(prov));
                 self.card_title.set_text(format!("Providers  ›  {lbl}").fg(t.text).bold());
-                let sub = if has_cred {
+                let sub = if prov == "opencode" {
+                    format!(
+                        "{}  ·  Choose one method (setting one replaces the other)",
+                        if has_cred { format!("● {}", w.auth_summary_for(prov)) } else { "○ Not signed in".into() }
+                    )
+                } else if has_cred {
                     format!("● {}", w.auth_summary_for(prov))
                 } else {
                     "○ Not signed in".into()
                 };
                 self.card_sub.set_text(sub.fg(t.subtext0));
+                let spin = SPINNER[w.spinner_tick % SPINNER.len()];
+                let oauth_prompt = w.oauth_prompt.as_deref().unwrap_or("Approve sign-in in your browser");
+                let oauth_acct = mask.strip_prefix("OAuth (").and_then(|s| s.strip_suffix(')')).unwrap_or(mask);
                 for (i, act) in actions.into_iter().enumerate().take(MAX_WIZARD_CARDS) {
                     let (title, badge, desc): (String, RowBadge<'_>, String) = match act {
-                        ProviderAction::EditKey if has_cred => (
+                        ProviderAction::OAuthLogin if w.oauth_in_progress => (
+                            format!("{spin} Waiting for browser approval…"),
+                            RowBadge::Pill("Waiting", t.yellow),
+                            oauth_prompt.into(),
+                        ),
+                        ProviderAction::OAuthLogin if is_oauth => (
+                            "Sign in with browser (OAuth)".into(),
+                            RowBadge::Pill("Active", t.green),
+                            format!("Account: {oauth_acct} · select to re-authenticate"),
+                        ),
+                        ProviderAction::OAuthLogin if has_cred => (
+                            "Sign in with browser (OAuth)".into(),
+                            RowBadge::Pill("Switch", t.blue),
+                            "Replaces your OpenCode API key with browser OAuth".into(),
+                        ),
+                        ProviderAction::OAuthLogin => (
+                            "Sign in with browser (OAuth)".into(),
+                            RowBadge::Pill("Recommended", t.accent),
+                            "Authenticate via OpenCode Console (saved 0600)".into(),
+                        ),
+                        ProviderAction::EditKey if has_cred && !is_oauth => (
                             "Set or update API key".into(),
                             RowBadge::Pill("Active", t.green),
                             format!("Current key: {mask} (stored 0600)"),
+                        ),
+                        ProviderAction::EditKey if prov == "opencode" && is_oauth => (
+                            "Use API key instead".into(),
+                            RowBadge::Pill("Switch", t.yellow),
+                            "Replaces browser OAuth with an OpenCode API key".into(),
                         ),
                         ProviderAction::EditKey => (
                             "Set or update API key".into(),
@@ -264,9 +297,9 @@ impl ConfigPaneWidget {
                             format!("Current: {} (default http://127.0.0.1:31415)", w.freellmapi_url),
                         ),
                         ProviderAction::SignOut => (
-                            "Remove API key".into(),
+                            if is_oauth { "Sign out (OAuth)".into() } else { "Remove API key".into() },
                             RowBadge::Pill("Remove", t.red),
-                            "Delete saved API key from local auth store".into(),
+                            "Delete saved credential from local auth store".into(),
                         ),
                         ProviderAction::ToggleEnabled => continue,
                     };

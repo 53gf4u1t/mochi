@@ -293,3 +293,85 @@ fn tui_provider_error_card_surfaces_exact_error_and_switches_profile_or_model_or
     assert!(app.pending_provider_error.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn opencode_oauth_uses_responses_api_with_prompt_caching_and_no_spoof_headers() -> Result<()> {
+    use mochi::auth::{OAuthSession, OauthTokens, ProviderCredential};
+    use std::sync::Mutex;
+
+    // 1) Verify should_send_cache_control: enabled for OpenCode OAuth, disabled for OpenCode API key
+    let dir = tempdir()?;
+    let auth_path = dir.path().join("auth.json");
+    let tokens = OauthTokens {
+        access: "tok-initial".into(),
+        refresh: "ref-1".into(),
+        expires_at: mochi::auth::now_ms() + 3_600_000,
+        server: "http://127.0.0.1:1".into(),
+        account_id: Some("acct-1".into()),
+        email: Some("dev@example.com".into()),
+    };
+    let oauth_cred = ProviderCredential::OAuth(Arc::new(OAuthSession::new(tokens.clone(), auth_path.clone())));
+    let oc_oauth = ProviderClient::with_credential(oauth_cred, DEFAULT_OPENCODE_URL);
+    assert!(oc_oauth.should_send_cache_control("muse-ember-1.1", None));
+
+    let oc_key = ProviderClient::with_endpoint("oc-key", DEFAULT_OPENCODE_URL);
+    assert!(!oc_key.should_send_cache_control("muse-ember-1.1", None));
+
+    // 2) Live local HTTP test: OAuth client hits /v1/responses, refreshes on 401, sends
+    //    real per-session x-session-id + prompt_cache_key + cache_control, and sends ZERO
+    //    x-opencode-client / x-opencode-org-id / hardcoded ses_ headers!
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_bg = Arc::clone(&captured);
+    tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok((mut s, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 16384];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            cap_bg.lock().unwrap().push(raw.clone());
+            let first = raw.lines().next().unwrap_or("");
+            let resp = if first.starts_with("POST /auth/device/token") {
+                let b = r#"{"access_token":"tok-refreshed","refresh_token":"ref-2","expires_in":3600}"#;
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+            } else if raw.contains("Authorization: Bearer tok-initial") || raw.contains("authorization: Bearer tok-initial") {
+                let b = r#"{"error":"expired"}"#;
+                format!("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+            } else {
+                let b = r#"{"status":"completed","model":"muse-ember-1.1","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"cached ok"}]}],"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":80},"output_tokens":5}}"#;
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+            };
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut tok2 = tokens;
+    tok2.server = format!("http://{addr}");
+    let cred2 = ProviderCredential::OAuth(Arc::new(OAuthSession::new(tok2, auth_path)));
+    let client = ProviderClient::with_credential(cred2, format!("http://{addr}/v1/responses"))
+        .with_provider_label("OpenCode");
+    let items = [ResponseItem::user("hi")];
+    let mut req = ResponseRequest::new("muse-ember-1.1", &items);
+    req.session_id = Some("mochi:proj:conv:specifier");
+    let out = client.respond(req).await?;
+    assert_eq!(out.output_text(), "cached ok");
+    assert_eq!(out.cached_tokens, 80);
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 3, "expected initial 401 -> token refresh -> retry 200");
+    assert!(reqs[0].starts_with("POST /v1/responses "));
+    assert!(reqs[1].starts_with("POST /auth/device/token "));
+    assert!(reqs[2].starts_with("POST /v1/responses "));
+    let final_lo = reqs[2].to_ascii_lowercase();
+    assert!(final_lo.contains("authorization: bearer tok-refreshed"));
+    assert!(final_lo.contains("x-session-id: mochi:proj:conv:specifier"));
+    assert!(final_lo.contains("x-session-affinity: mochi:proj:conv:specifier"));
+    assert!(reqs[2].contains("\"prompt_cache_key\":\"mochi:proj:conv:specifier\""));
+    assert!(reqs[2].contains("\"cache_control\":{\"type\":\"ephemeral\"}"));
+    assert!(!final_lo.contains("x-opencode-client"));
+    assert!(!final_lo.contains("x-opencode-org-id"));
+    assert!(!final_lo.contains("ses_d8cab860cffe"));
+    assert!(!reqs[0].contains("/chat/completions"));
+    Ok(())
+}

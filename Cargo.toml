@@ -33,6 +33,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 ipnet = "2.12"
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 libc = "0.2"
+open = "5"
 opentui = { version = "0.9.17", default-features = false, features = ["static", "tokio"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
 parking_lot = "0.12"

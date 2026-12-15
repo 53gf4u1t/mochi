@@ -123,6 +123,7 @@ impl AppState {
             }
             return match act {
                 WizardAction::StartBootstrap => Some(UiCommand::RunSetupBootstrap),
+                WizardAction::StartOAuthLogin => Some(UiCommand::RunOAuthLogin { cancel: self.wizard.oauth_cancel.clone().unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))) }),
                 WizardAction::FetchCatalog => Some(UiCommand::FetchCatalog(self.wizard.catalog_providers())),
                 _ if reloaded => Some(UiCommand::ProviderSwitched),
                 _ => None,
@@ -940,6 +941,11 @@ impl AppState {
                 Some(UiCommand::ProviderSwitched)
             }
             WizardAction::StartBootstrap => Some(UiCommand::RunSetupBootstrap),
+            WizardAction::StartOAuthLogin => Some(UiCommand::RunOAuthLogin {
+                cancel: self.wizard.oauth_cancel.clone().unwrap_or_else(|| {
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+                }),
+            }),
             WizardAction::FetchCatalog => Some(UiCommand::FetchCatalog(self.wizard.catalog_providers())),
             _ => Some(UiCommand::ProviderSwitched),
         }

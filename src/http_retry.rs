@@ -153,7 +153,7 @@ impl UiError {
                 hint: "Wait a moment and retry, or switch models in Settings → Profiles (Ctrl+T or /settings).".into(),
             };
         }
-        if has_code("401") || has_code("403") || lo.contains("api key") || lo.contains("openrouter_api_key") || lo.contains("opencode_api_key") || lo.contains("freellmapi_api_key") || lo.contains("credential") || lo.contains("signed out") {
+        if has_code("401") || has_code("403") || lo.contains("api key") || lo.contains("openrouter_api_key") || lo.contains("opencode_api_key") || lo.contains("freellmapi_api_key") || lo.contains("credential") || lo.contains("signed out") || lo.contains("oauth") {
             return Self {
                 badge: "AUTH".into(),
                 title: "Provider credentials missing or rejected".into(),

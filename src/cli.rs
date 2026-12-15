@@ -126,8 +126,12 @@ pub enum AuthCommands {
         provider: Option<String>,
         #[arg(long)]
         api_key: Option<String>,
+        #[arg(long, hide = true)]
+        oauth: bool,
         #[arg(long)]
         server: Option<String>,
+        #[arg(long, hide = true)]
+        no_browser: bool,
     },
     Logout {
         #[arg(value_parser = ["opencode", "openrouter", "freellmapi"])]
@@ -137,9 +141,28 @@ pub enum AuthCommands {
     },
 }
 
+fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime")
+        .block_on(fut)
+}
+
 fn credential_description(settings: &UserSettings, provider: &str) -> String {
     if let Some(k) = settings.auth.api_key(provider) {
         return format!("API key {}", mask_api_key(&k));
+    }
+    if provider == "opencode"
+        && crate::auth::opencode_oauth_enabled()
+        && let Some(t) = settings.auth.oauth_tokens(provider)
+    {
+        let label = t
+            .email
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "account".into());
+        return format!("OAuth ({label})");
     }
     let legacy = match provider {
         "opencode" => settings.opencode_api_key.as_deref(),
@@ -281,42 +304,82 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
         AuthCommands::Login {
             provider,
             api_key,
+            oauth,
             server,
+            no_browser,
         } => {
             let target = provider.clone().unwrap_or_else(|| next.provider.clone());
-            let key = match api_key {
-                Some(k) => k,
-                None => {
-                    print!(
-                        "  {} API key (hidden): ",
-                        UserSettings::provider_label_for(&target)
+            if oauth {
+                if !crate::auth::opencode_oauth_enabled() {
+                    anyhow::bail!(
+                        "OpenCode OAuth is not available in this build. Set {}=1 to enable the dev preview.",
+                        crate::auth::OPENCODE_OAUTH_ENV
                     );
-                    io::stdout().flush()?;
-                    let k = crate::setup::read_secret_line()?;
-                    println!();
-                    k
                 }
-            };
-            let key = key.trim().to_string();
-            if key.is_empty() {
-                anyhow::bail!("empty API key; login cancelled");
+                if target != "opencode" {
+                    anyhow::bail!("OAuth login is only supported for opencode (got '{target}')");
+                }
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let tokens = block_on(crate::auth::run_device_login(
+                    server.as_deref(),
+                    Some(&cancel),
+                    &move |url: &str, code: &str| {
+                        f.heading("OpenCode Sign-In");
+                        f.kv("URL", url);
+                        f.kv("Code", format!("{}{code}{}", f.bold, f.reset));
+                        println!();
+                        if !no_browser {
+                            crate::auth::open_browser(url);
+                        }
+                    },
+                ))?;
+                let was_empty = !next.has_any_credential();
+                next.set_oauth_for("opencode", &tokens);
+                if was_empty {
+                    next.apply_provider_defaults("opencode");
+                }
+                next.save_to(cfg_path)?;
+                match &tokens.email {
+                    Some(e) if !e.is_empty() => f.ok(format!(
+                        "Signed in to OpenCode ({e}) — API key cleared for single-method consistency"
+                    )),
+                    _ => f.ok("Signed in to OpenCode (OAuth)"),
+                }
+            } else {
+                let key = match api_key {
+                    Some(k) => k,
+                    None => {
+                        print!(
+                            "  {} API key (hidden): ",
+                            UserSettings::provider_label_for(&target)
+                        );
+                        io::stdout().flush()?;
+                        let k = crate::setup::read_secret_line()?;
+                        println!();
+                        k
+                    }
+                };
+                let key = key.trim().to_string();
+                if key.is_empty() {
+                    anyhow::bail!("empty API key; login cancelled");
+                }
+                let was_empty = !next.has_any_credential();
+                if target == "freellmapi"
+                    && let Some(u) = server.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    next.freellmapi_url = Some(u.to_string());
+                }
+                next.set_api_key_for(&target, key);
+                if was_empty {
+                    next.apply_provider_defaults(&target);
+                }
+                next.save_to(cfg_path)?;
+                f.ok(format!(
+                    "Saved {} API key in {} (0600)",
+                    UserSettings::provider_label_for(&target),
+                    UserSettings::auth_file_path_for(cfg_path).display()
+                ));
             }
-            let was_empty = !next.has_any_credential();
-            if target == "freellmapi"
-                && let Some(u) = server.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            {
-                next.freellmapi_url = Some(u.to_string());
-            }
-            next.set_api_key_for(&target, key);
-            if was_empty {
-                next.apply_provider_defaults(&target);
-            }
-            next.save_to(cfg_path)?;
-            f.ok(format!(
-                "Saved {} API key in {} (0600)",
-                UserSettings::provider_label_for(&target),
-                UserSettings::auth_file_path_for(cfg_path).display()
-            ));
         }
         AuthCommands::Logout { provider, all } => {
             let targets: Vec<String> = if all {
