@@ -830,5 +830,21 @@ fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<()> {
     assert!(spec2_p.contains("Enforce ambitious outcomes, not prescribed HOW") && spec2_p.contains("Local workspace files and live execution are ground truth"));
     assert!(exp_p.contains("Hunt mediocre loopholes"));
     assert!(comp_p.contains("never be sycophantic"));
+
+    // 6. Universal agent-isolation mental model, small-or-large per-turn pruning, and live-exec Phase-2 framing.
+    for p in [&comp_p, &spec1_p, &spec2_p, &exp_p, &exec_p] {
+        assert!(p.contains("Agent isolation: other agents do not share your memory"), "every agent prompt must teach isolation");
+    }
+    for p in [&spec1_p, &spec2_p, &exp_p, &exec_p] {
+        assert!(p.contains("small or large") && p.contains("`note: null`"), "pruning rule must cover every finished output, not only large dumps");
+        assert!(!p.contains("from a large output"), "must not restrict pruning to large outputs only");
+    }
+    assert!(spec2_p.contains("you CAN and SHOULD execute workspace code"));
+    assert!(spec2_p.contains("Keep `bash` output surgical"));
+    let web_spawn = mochi::web_research::parent_web_research_tools()
+        .into_iter()
+        .find(|t| t.name == "web_research_spawn")
+        .unwrap();
+    assert!(web_spawn.description.contains("sees ONLY what you pass"));
     Ok(())
 }

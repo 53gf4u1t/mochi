@@ -6,8 +6,8 @@ use crate::ledger::LivingLedger;
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::openai_types::ToolDefinition;
 use crate::prompts::{
-    extract_json_value, freehand_pruning_rule, iterative_pacing_rule, reactive_tool_execution_rule,
-    ste100_style_rule,
+    agent_isolation_rule, extract_json_value, freehand_pruning_rule, iterative_pacing_rule,
+    reactive_tool_execution_rule, ste100_style_rule,
 };
 use crate::sandbox::SandboxPolicy;
 use crate::scheduler::{ScheduleManager, is_schedule_tool, schedule_tool_def};
@@ -85,6 +85,7 @@ impl ProjectFactAgent {
         let full_log_str = full_log_path.to_string_lossy().into_owned();
         let exec_rule = reactive_tool_execution_rule(true, config.web_research_enabled);
         let prune_rule = freehand_pruning_rule(Some(&full_log_str));
+        let isolation_rule = agent_isolation_rule();
         let pacing_rule = iterative_pacing_rule();
         let style = ste100_style_rule(80, None);
         let net_note = if config.web_research_enabled {
@@ -95,13 +96,14 @@ impl ProjectFactAgent {
         // Project-scoped static instructions (zero per-conversation paths so KV-cache stays hot across conversations).
         let static_instructions = format!(
             "You are Mochi's persistent project-wide factual analyst serving Companion across all conversations in this project.\n\
+             {prune_rule}\n\
+             {exec_rule}\n\
+             {isolation_rule}\n\
+             {pacing_rule}\n\
              Reuse facts you already verified earlier in your transcript instead of re-exploring unchanged files. When Companion asks you to confirm a hypothesis from earlier turns, verify only what might have changed and confirm or correct it fast.\n\
              Use `bash` (cwd=`{}`, probes=`{}`) to inspect files, search with `rg`/`grep`, check git state, or run quick Python/CLI checks. Never guess numbers or facts. Workspace, probes, and project metadata are kernel-enforced read-only; only hidden scratchpad (`{}`) and `/tmp` are writable. {net_note}\n\
              Use `web_research_spawn`/`web_research_send`/`web_research_kill` for live external web or documentation lookups; reports arrive automatically when workers finish. Use `schedule` for async monitoring or delayed check-ins instead of `bash` `sleep`.\n\
              Audience rule: Companion CANNOT read code or inspect workspace files. Any explanation that depends on knowing code symbols, file internals, or unstated implementation details will confuse Companion. Give self-contained, direct answers in plain human language with all relevant facts included so Companion can answer the user accurately in one pass.\n\
-             {pacing_rule}\n\
-             {prune_rule}\n\
-             {exec_rule}\n\
              {style}",
             config.workspace_dir.display(),
             config.probes_dir().display(),

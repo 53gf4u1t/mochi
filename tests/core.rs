@@ -751,3 +751,50 @@ fn continuous_clone_trainer_presets_ema_smoothing_and_tui_modal() -> Result<()> 
     assert_eq!(ui.clone_metrics.state, "paused");
     Ok(())
 }
+
+#[tokio::test]
+async fn bash_preserves_normal_outputs_verbatim_and_spills_oversized_losslessly() -> Result<()> {
+    let dir = tempdir()?;
+    let scratch = dir.path().join("conv_scratch");
+    fs::create_dir_all(&scratch)?;
+    let mut pol = SandboxPolicy::disabled(dir.path());
+    pol.conv_scratchpad = scratch.clone();
+
+    // 1) Normal ~24 KiB output (above old 12 KiB cap, well below 64 KiB inline limit) returns 100% verbatim!
+    let normal_file = dir.path().join("medium.txt");
+    let mut normal_body = String::new();
+    for i in 0..400 {
+        normal_body.push_str(&format!("line-{i:04}: payload-alpha-beta-gamma-delta-epsilon-zeta\n"));
+    }
+    assert!(normal_body.len() > 20_000 && normal_body.len() < mochi::shell::INLINE_OUTPUT_LIMIT_BYTES);
+    fs::write(&normal_file, &normal_body)?;
+    let res = run_bash_sandboxed(dir.path(), "cat medium.txt", 5, 10, &pol, None).await?;
+    assert_eq!(res.exit_code, Some(0));
+    assert!(res.stdout.contains("line-0200: payload-alpha-beta"), "middle lines must never be truncated for normal outputs");
+    assert!(!res.stdout.contains("omitted") && !res.stdout.contains("truncated"));
+
+    // 2) Oversized ~90 KiB output (with multi-byte UTF-8 + unique middle sentinel) spills losslessly to scratchpad!
+    let big_file = dir.path().join("huge.txt");
+    let mut big_body = String::new();
+    for i in 0..1600 {
+        if i == 800 {
+            big_body.push_str("SENTINEL_MIDDLE_UTF8_日本語_🎯_LINE_0800\n");
+        } else {
+            big_body.push_str(&format!("row-{i:04}: αβγδ-0123456789-abcdefghijklmnopqrstuvwxyz-end\n"));
+        }
+    }
+    assert!(big_body.len() > mochi::shell::INLINE_OUTPUT_LIMIT_BYTES);
+    fs::write(&big_file, &big_body)?;
+    let big_res = run_bash_sandboxed(dir.path(), "cat huge.txt", 5, 10, &pol, None).await?;
+    assert_eq!(big_res.exit_code, Some(0));
+    assert!(big_res.stdout.contains("row-0000:"), "head preserved");
+    assert!(big_res.stdout.contains("row-1599:"), "tail preserved");
+    assert!(big_res.stdout.contains("full captured output saved to `"), "must report exact spill file path");
+    let spill_start = big_res.stdout.find("saved to `").unwrap() + "saved to `".len();
+    let spill_end = spill_start + big_res.stdout[spill_start..].find('`').unwrap();
+    let spill_path = &big_res.stdout[spill_start..spill_end];
+    let saved = fs::read_to_string(spill_path)?;
+    assert_eq!(saved.len(), big_body.len(), "spilled file must preserve 100% of captured bytes");
+    assert!(saved.contains("SENTINEL_MIDDLE_UTF8_日本語_🎯_LINE_0800"), "middle UTF-8 bytes recovered intact");
+    Ok(())
+}

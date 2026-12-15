@@ -7,9 +7,9 @@ use crate::{
     freehand::{FreehandDriver, normalize_tool_calls},
     llm::{LlmClient, MessageRole, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice, TranscriptRecord},
     prompts::{
-        executor_decision_protocol, extensions_workspace_rule, extract_json_value,
-        freehand_pruning_rule, iterative_pacing_rule, persona_block, reactive_tool_execution_rule,
-        ste100_style_rule,
+        agent_isolation_rule, executor_decision_protocol, extensions_workspace_rule,
+        extract_json_value, freehand_pruning_rule, iterative_pacing_rule, persona_block,
+        reactive_tool_execution_rule, ste100_style_rule,
     },
     sandbox::SandboxPolicy,
     shell::default_cmd_timeout,
@@ -330,6 +330,7 @@ fn system_enhancer_prompt(
     full_transcript_path: Option<&str>,
 ) -> String {
     let decision = executor_decision_protocol(web_enabled);
+    let isolation = agent_isolation_rule();
     let pacing = iterative_pacing_rule();
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
     let prune = freehand_pruning_rule(full_transcript_path);
@@ -338,6 +339,10 @@ fn system_enhancer_prompt(
     let persona_sec = persona_block(persona);
     format!(
         "You are Mochi's SystemEnhancer. You own Mochi's git-versioned extensions repo (`{ext_dir}`) and review ephemeral extensions (`{eph_dir}`). Workspace (`{workspace_dir}`) and shared skill folders are kernel read-only.\n\
+         {prune}\n\
+         {exec}\n\
+         {isolation}\n\
+         {pacing}\n\
          Role slices:\n\
          - `roles/companion.md`: user alignment, honest limits, and clarifying questions ONLY (no code/shell).\n\
          - `roles/specifier.md`: root-cause checks, domain invariants, and verification rules failing sloppy Executors.\n\
@@ -353,11 +358,8 @@ fn system_enhancer_prompt(
          - Check `git status`/`git diff`; commit with Conventional Commits (`adapt/feat/fix/revert(skill|mcp/<name>): ...`).\n\
          - Failed/unverified tasks: NEVER promote new skills; only `git revert --no-edit <sha>` if transcripts prove a regression.\n\
          - Call `done(summary)` (or `done(\"no-op\")` if no change is warranted).\n\
-         {pacing}\n\
          {decision}\n\
          {ext_rule}\n\
-         {prune}\n\
-         {exec}\n\
          {style}{persona_sec}"
     )
 }

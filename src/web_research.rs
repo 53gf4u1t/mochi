@@ -213,12 +213,12 @@ async fn execute_worker_loop(llm: &Arc<dyn LlmClient>, model: &str, session_id: 
     let exec_rule = reactive_tool_execution_rule(false, true);
     let style = ste100_style_rule(80, None);
     let instructions = format!(
-        "You are a fast web extraction worker. Follow SEARCH PLAN and return ONLY observed facts, quotes, numbers, and source URLs matching REQUIRED REPORT FORMAT. Do not add unverified memory.\n\
+        "You are a fast web extraction worker. Follow SEARCH PLAN and strictly obey every rule, constraint, or forbidden source stated in it. Return ONLY observed facts, quotes, numbers, and source URLs matching REQUIRED REPORT FORMAT. Do not add unverified memory.\n\
          Rules:\n\
          1. Use `web_search` (`category`, `location`, `language`, `page` `0..=10`, `fresh=true` only for breaking/live info or after a stale miss).\n\
-         2. Once results give authoritative URLs, call `web_fetch` (single `url` or up to 10 `urls` in one batch). Default `format=\"markdown\"` and `render=false` tries fast direct fetch and auto-escalates JavaScript-rendered pages; set `render=true` for dynamic pages or `format=\"json\"`/`\"html\"` for structured page data.\n\
+         2. Once results give authoritative URLs, call `web_fetch` (single `url` or up to 10 `urls` in one batch). Default `format=\"markdown\"` and `render=false` tries fast direct fetch and auto-escalates JavaScript-rendered pages; set `render=true` for dynamic pages or `format=\"json\"`/`\"html\"` for structured page data. Never fetch a URL or domain barred by SEARCH PLAN.\n\
          3. When evaluating options, libraries, or methods, dig past marketing landing pages: fetch issue trackers, release dates, practitioner discussions, benchmarks, and concrete failure modes or trade-offs.\n\
-         4. Deliver a complete, self-contained answer so the caller does not need follow-up clarifications. Balance depth with speed: finish as soon as sources verify the needed facts instead of wandering. If a fact is absent, state 'Not found in fetched sources.'\n\
+         4. The caller cannot see your search or fetch history—deliver a complete, self-contained answer so the caller needs no follow-up. Balance depth with speed: finish as soon as sources verify the needed facts instead of wandering. If a fact is absent, state 'Not found in fetched sources.'\n\
          {exec_rule}\n\
          {style}"
     );
@@ -340,14 +340,17 @@ pub fn handle_web_research_call(mgr: &mut WebResearchManager, name: &str, args: 
 
 pub fn parent_web_research_tools() -> Vec<ToolDefinition> {
     vec![
-        ToolDefinition::function("web_research_spawn", "Start an async background web-research worker for live external web or documentation lookups (never for local files). Split broad topics into focused parallel calls; Mochi wakes you automatically with each worker's full report.", json!({
-            "type": "object", "properties": { "plan": { "type": "string", "description": "Exact search/fetch plan. Note if live freshness (`fresh=true`) or a specific source category is needed." }, "report_format": { "type": "string", "description": "Exact facts needed and desired report format." } },
+        ToolDefinition::function("web_research_spawn", "Start an async background web-research worker for live external web or documentation lookups (never for local files). This worker starts completely fresh and sees ONLY what you pass in `plan` and `report_format` (no chat history, workspace files, or rules). Split broad topics into focused parallel calls; Mochi wakes you automatically with each worker's full report.", json!({
+            "type": "object", "properties": {
+                "plan": { "type": "string", "description": "Self-contained search/fetch plan. Include all needed context, versions, and every active rule or ban (such as forbidden sources or anti-cheat rules) because this worker has no access to your history. Note if live freshness (`fresh=true`) or a specific source category is needed." },
+                "report_format": { "type": "string", "description": "Exact facts needed and desired report format." }
+            },
             "required": ["plan", "report_format"], "additionalProperties": false
         })),
         ToolDefinition::function("web_research_send", "Send a follow-up question to an already-completed web research thread when you need additional facts beyond its delivered report.", json!({
             "type": "object", "properties": {
                 "research_id": { "type": "string", "description": "Research worker ID returned by `web_research_spawn` (e.g. `wr-1`)." },
-                "message": { "type": "string", "description": "Follow-up question or extra facts needed from this research thread." }
+                "message": { "type": "string", "description": "Self-contained follow-up question or extra facts needed from this research thread, including any new rules or constraints." }
             }, "required": ["research_id", "message"], "additionalProperties": false
         })),
         ToolDefinition::function("web_research_kill", "Cancel a running web research worker and free its memory.", json!({

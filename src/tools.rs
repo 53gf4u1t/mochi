@@ -24,11 +24,11 @@ pub fn companion_tools() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "ask_project_fact",
-            "Ask Mochi's persistent, strictly read-only ProjectFactAgent a factual question about workspace files, spreadsheets, documents, data, probes, progress, or live web info. Call again to ask follow-up clarifications until all internal jargon is removed.",
+            "Ask Mochi's persistent, strictly read-only ProjectFactAgent a factual question about workspace files, spreadsheets, documents, data, probes, progress, or live web info. ProjectFactAgent does not see your chat with the user—make every question self-contained.",
             json!({
                 "type": "object",
                 "properties": {
-                    "question": { "type": "string", "description": "Factual question or jargon-simplification follow-up for the persistent ProjectFactAgent." }
+                    "question": { "type": "string", "description": "Self-contained factual question or jargon-simplification follow-up for ProjectFactAgent, including relevant context, hypotheses, and any active rules or bans." }
                 },
                 "required": ["question"],
                 "additionalProperties": false
@@ -36,11 +36,11 @@ pub fn companion_tools() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "forward_to_specifier",
-            "Forward a concrete deliverable requirement, task request, fix, revision, or steering instruction from the user to Mochi's background Specifier & Executor builders. Do NOT call this for casual greetings, simple chat, or purely factual questions.",
+            "Forward a concrete deliverable requirement, task request, fix, revision, or steering instruction from the user to Mochi's background Specifier & Executor builders. Specifier does not see your chat—include every path, schema, constraint, and prohibition verbatim. Do NOT call this for casual greetings, simple chat, or purely factual questions.",
             json!({
                 "type": "object",
                 "properties": {
-                    "requirement": { "type": "string", "description": "Clear, complete summary of the user's requirement, addition, or steering change for Specifier." }
+                    "requirement": { "type": "string", "description": "Self-contained summary of the user's requirement, addition, or steering change for Specifier, including all verbatim constraints and prohibitions." }
                 },
                 "required": ["requirement"],
                 "additionalProperties": false
@@ -48,11 +48,11 @@ pub fn companion_tools() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "manage_extension",
-            "Ask Mochi's SystemEnhancer (with full bash + git + web access to Mochi's extensions repo) to inspect, install, clone & adapt external skills/MCPs/plugins into Mochi's multi-agent roles, improve an existing extension, or revert a bad change.",
+            "Ask Mochi's SystemEnhancer (with full bash + git + web access to Mochi's extensions repo) to inspect, install, clone & adapt external skills/MCPs/plugins into Mochi's multi-agent roles, improve an existing extension, or revert a bad change. SystemEnhancer does not see your chat—make the request self-contained.",
             json!({
                 "type": "object",
                 "properties": {
-                    "request": { "type": "string", "description": "Complete user request including URLs, local paths, extension names, and desired Mochi behavior." }
+                    "request": { "type": "string", "description": "Self-contained user request including URLs, local paths, extension names, active constraints, and desired Mochi behavior." }
                 },
                 "required": ["request"],
                 "additionalProperties": false
@@ -65,7 +65,7 @@ pub fn companion_tools() -> Vec<ToolDefinition> {
 pub(crate) fn bash_tool() -> ToolDefinition {
     ToolDefinition::function(
         "bash",
-        "Run a sandboxed bash command in the workspace with a self-chosen timeout in seconds. Batch independent commands in one turn to run them concurrently.",
+        "Run a sandboxed bash command in the workspace with a self-chosen timeout in seconds. Batch independent commands in one turn to run them concurrently. Keep stdout surgical: use targeted searches, bounded line ranges, or short scripts that print only the derived answer instead of dumping whole files or raw logs.",
         json!({
             "type": "object",
             "properties": {
@@ -96,12 +96,12 @@ fn done_tool(description: &str) -> ToolDefinition {
 pub(crate) fn mark_prunable_tool() -> ToolDefinition {
     ToolDefinition::function(
         "mark_prunable",
-        "Mark finished tool outputs (using short IDs like `c12` shown at the start of each output) so Mochi removes those raw dumps later without breaking prompt caching and keeps your `note` in context. Batch alongside your next tool calls in the same turn for zero extra turns.",
+        "Drop ANY finished tool outputs (small or large, via short IDs like `c1`, `c2`) once you no longer need them verbatim. Pass a terse `note` for durable facts to keep, or `null` to drop dead ends and superseded outputs cleanly. Batch with your next tool calls in the same turn (zero extra turns, zero prompt-cache penalty).",
         json!({
             "type": "object",
             "properties": {
-                "call_ids": { "type": "array", "items": { "type": "string" }, "description": "Short output IDs (e.g. `c3`, `c4`) or raw call IDs whose raw outputs are no longer needed." },
-                "note": { "type": ["string", "null"], "description": "Concise distilled facts or findings to keep in context once those raw outputs are removed." }
+                "call_ids": { "type": "array", "items": { "type": "string" }, "description": "Short output IDs (e.g. `c1`, `c2`) whose outputs you finished reading and no longer need verbatim." },
+                "note": { "type": ["string", "null"], "description": "Terse durable facts to keep from those outputs, or `null` to drop dead-end, empty, or superseded outputs completely." }
             },
             "required": ["call_ids", "note"],
             "additionalProperties": false
@@ -141,7 +141,7 @@ pub fn specifier_companion_tools() -> Vec<ToolDefinition> {
                                     "probe_name": { "type": "string", "description": "Filename stem [a-z0-9_-] for `probes/<probe_name>.rs`. Reuse an existing name to route an update to that Probe's live Specifier; use a new name to spawn a new Specifier." },
                                     "probe_id": { "type": "string", "description": "Stable `@id` slug (keep unchanged when editing an existing Probe)." },
                                     "stake": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Default importance stake (1-10)." },
-                                    "scope_and_requirements": { "type": "string", "description": "Complete statement of WHAT must be delivered or fixed for this slice, including all verbatim user requirements, schemas, paths, constraints/prohibitions, and potential failure modes to enforce." }
+                                    "scope_and_requirements": { "type": "string", "description": "Self-contained statement of WHAT must be delivered or fixed. Each Per-Probe Specifier starts fresh with no memory of Phase 1—include all verbatim user requirements, schemas, paths, constraints, prohibitions, and failure modes to enforce." }
                                 },
                                 "required": ["probe_name", "probe_id", "stake", "scope_and_requirements"],
                                 "additionalProperties": false
@@ -235,15 +235,15 @@ pub fn executor_tools() -> Vec<ToolDefinition> {
     CACHE.get_or_init(|| {
         let mut t = vec![
             bash_tool(), mark_prunable_tool(), schedule_tool_def(false),
-            ToolDefinition::function("submit_appeal", "Submit a structured Appeal to the owning Probe's Specifier ONLY when a Probe is flawed or contradictory (`is_executor_fault` must be false).", json!({
+            ToolDefinition::function("submit_appeal", "Submit a structured Appeal to the owning Probe's Specifier ONLY when a Probe is flawed or contradictory (`is_executor_fault` must be false). Specifier cannot see your private bash history—include complete evidence.", json!({
                 "type": "object",
                 "properties": {
                     "probe_name": { "type": "string", "description": "Name of the Probe with the flaw." },
                     "request_id": { "type": "string", "description": "Specific request ID inside that Probe." },
                     "is_executor_fault": { "type": "boolean", "description": "Must be false; do not appeal your own implementation bugs." },
-                    "flaw_description": { "type": "string", "description": "Exact description of the Probe defect, ambiguity, or contradiction." },
+                    "flaw_description": { "type": "string", "description": "Self-contained description of the Probe defect, ambiguity, or contradiction." },
                     "tried_and_failed": { "type": "array", "items": { "type": "string" }, "description": "Concrete fixes or checks you already tried." },
-                    "logical_proof": { "type": "string", "description": "Concrete evidence (Probe stderr, Adapter output, and why valid behavior fails)." }
+                    "logical_proof": { "type": "string", "description": "Self-contained evidence (exact Probe stderr, Adapter output, commands run, and why valid behavior fails)." }
                 },
                 "required": ["probe_name", "request_id", "is_executor_fault", "flaw_description", "tried_and_failed", "logical_proof"], "additionalProperties": false
             })),

@@ -240,7 +240,7 @@ pub fn direct_executor_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::function("dispatch_direct_executor", "Fast path for small localized changes ONLY when Probes already exist (forbidden when 0 Probes exist). Runs an isolated branch Executor and compares Probe results before vs after.", json!({
             "type": "object", "properties": {
-                "instructions": { "type": "string", "description": "Clear, self-contained instructions for the Fast-Path Executor describing the localized change." },
+                "instructions": { "type": "string", "description": "Clear, self-contained instructions for the Fast-Path Executor (which does not see your history), including exact scope and active constraints." },
                 "summary": { "type": "string", "description": "Concise 1-line summary of the localized change." }
             }, "required": ["instructions", "summary"], "additionalProperties": false
         })),

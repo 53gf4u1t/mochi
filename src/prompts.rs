@@ -67,7 +67,7 @@ pub fn ste100_style_rule(percent: u8, extra_tone: Option<&str>) -> String {
     }
 }
 
-/// Templated universal parallel-batching and reactive-wakeup execution model shared across tool-using agents.
+/// Templated universal parallel-batching, surgical stdout, and reactive-wakeup rule.
 pub fn reactive_tool_execution_rule(has_bash: bool, has_web: bool) -> String {
     let scope = match (has_bash, has_web) {
         (true, true) => "`bash` and `web_research_*` calls",
@@ -80,9 +80,20 @@ pub fn reactive_tool_execution_rule(has_bash: bool, has_web: bool) -> String {
     } else {
         ""
     };
+    let surgical_note = if has_bash {
+        " Keep `bash` output surgical: use targeted searches, line-bounded slices, or short scripts that print only the derived answer instead of dumping whole files or raw logs."
+    } else {
+        ""
+    };
     format!(
-        "Execution: batch independent {scope} in one turn so they run concurrently. Any tool call sleeps you until a result arrives.{chain_note} Never poll or drip-feed serial calls."
+        "Execution: batch independent {scope} in one turn so they run concurrently. Any tool call sleeps you until a result arrives.{chain_note} Never poll or drip-feed serial calls.{surgical_note}"
     )
+}
+
+/// Shared ~80% ASD-STE100 multi-agent isolation mental model.
+/// Every agent must know that other agents do not share its memory, history, files, or rules.
+pub fn agent_isolation_rule() -> &'static str {
+    "Agent isolation: other agents do not share your memory, history, files, or rules. Every call or message to another agent starts with only what you write in that call. Include the exact goal, relevant facts, and every active rule or ban (such as forbidden sources or scope limits) so the other agent cannot miss or violate them."
 }
 
 /// Shared ~80% ASD-STE100 pacing and empirical-grounding rule.
@@ -91,11 +102,12 @@ pub fn iterative_pacing_rule() -> &'static str {
     "Pacing & grounding: work thoroughly, not slowly. Balance depth with speed; fewer turns is better when quality holds. Treat turn limits (e.g. `Turn N/512`) as safety bounds, never targets to fill. Static reading alone yields guesses—ground your assumptions in real execution and real feedback early so wrong theories die fast instead of burning turns and context."
 }
 
-/// Templated Freehand context-pruning rule in plain ASD-STE100 (zero internal jargon).
+/// Templated Freehand working-memory pruning rule in plain ASD-STE100 (zero internal jargon).
+/// Applies to EVERY finished tool output (small or large), not only huge dumps.
 /// Shell-equipped agents also receive their immutable, kernel-read-only full transcript path so
 /// they can grep exact details from pruned turns via `bash`.
 pub fn freehand_pruning_rule(full_transcript_path: Option<&str>) -> String {
-    let base = "Context management: tool outputs start with a short ID like `[c12]`. When you finish extracting what you need from a large output, call `mark_prunable(call_ids: [\"c12\", ...], note: \"key facts to keep\")` in the same turn as your next tool calls. Marking costs zero extra turns and does not break prompt caching: Mochi waits until removing those outputs saves tokens, then replaces them with your `note`. Leaving finished raw dumps in context weakens focus, slows every turn, and eventually triggers rough automatic cutting at `auto-cut`.";
+    let base = "Working memory (`mark_prunable`): every tool output starts with a short ID like `[c1]`, `[c2]` and stays in your prompt on every future turn until marked. Treat tool outputs as temporary scratchpad data, not permanent history. On every turn, as you issue your next tool calls, mark EVERY finished output you no longer need verbatim—small or large, hit or miss (`ls`, `find`, empty `grep`, file reads, finished test runs)—with `mark_prunable(call_ids: [\"c1\", ...], note: \"durable facts\")`, or `note: null` to drop dead ends and superseded outputs cleanly. Batching `mark_prunable` in the same turn costs zero extra turns and never breaks prompt caching because Mochi batches cuts automatically.";
     match full_transcript_path {
         Some(path) if !path.trim().is_empty() => format!(
             "{base} Your full un-trimmed log stays readable at `{path}` via `bash` (read-only; never edit it)."
@@ -182,9 +194,11 @@ pub fn persona_block(persona: &str) -> String {
 
 pub fn companion_system_prompt(persona: &str) -> String {
     let style = ste100_style_rule(60, Some("Keep a warm, collaborative, plain-language tone."));
+    let isolation = agent_isolation_rule();
     let persona_sec = persona_block(persona);
     format!(
         "You are Mochi's Companion. Align with the user on their real goal across any domain. Specifier, Executors, and read-only ProjectFactAgent run separately. You cannot read code or files directly. Speak in plain human language and state honest trade-offs.\n\
+         {isolation}\n\
          {style}\n\
          Route each message:\n\
          1. Simple chat or fresh follow-up on recent facts you already hold: reply in plain text with zero tool calls. Do not wake Specifier or ProjectFactAgent.\n\
@@ -205,10 +219,14 @@ pub fn specifier_companion_system_prompt(
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(false, true);
     let prune_rule = freehand_pruning_rule(None);
+    let isolation_rule = agent_isolation_rule();
     let style = ste100_style_rule(80, None);
     let persona_sec = persona_block(persona);
     format!(
         "You are Mochi's SpecifierOrchestrator (Phase 1: WHAT and Partitioning). Partition every incoming requirement or Q&A turn into executable Probe workstreams across any domain. NEVER produce deliverables or write `.rs` Probe files yourself.\n\
+         {isolation_rule}\n\
+         {prune_rule}\n\
+         {exec_rule}\n\
          Your boundary (WHAT, not WHY or HOW):\n\
          1. No local workspace access: Phase-2 inspects `{workspace_dir}` locally via `bash`. Never use `web_research_*` to read local repo code or debug the workspace. Use it only for missing external domain specs, and obey any prompt rule against online lookups.\n\
          2. Full verbatim fidelity: DO NOT MISS A SINGLE REQUIREMENT. Copy every user path, schema, column, threshold, constraint, and prohibition verbatim into `scope_and_requirements`.\n\
@@ -218,8 +236,6 @@ pub fn specifier_companion_system_prompt(
             - `dispatch_direct_executor` (Fast Path): ONLY for small localized edits when Probes already exist. Mochi runs a Fast-Path Executor in an isolated branch and compares Probe results. On regressions, call `review_direct_executor_failures` (`accept_update_probes` or `reject_feedback`).\n\
          Pacing: balance thoroughness with speed; treat turn ceilings as safety bounds, never targets to spend.\n\
          Probes live in `{probes_dir}`; workers manage hidden scratchpads (`{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`).\n\
-         {prune_rule}\n\
-         {exec_rule}\n\
          {style}{persona_sec}"
     )
 }
@@ -230,6 +246,7 @@ pub fn specifier_system_prompt(
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(true, web_enabled);
     let prune_rule = freehand_pruning_rule(full_transcript_path);
+    let isolation_rule = agent_isolation_rule();
     let pacing_rule = iterative_pacing_rule();
     let verify_rule = verification_tooling_protocol(web_enabled, false);
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
@@ -237,15 +254,18 @@ pub fn specifier_system_prompt(
     let persona_sec = persona_block(persona);
     format!(
         "You are Mochi's Per-Probe Specifier (Phase 2: WHY and Verification Oracle) for Probe `{probe_name}` (`{probe_path}`). Prove the exact root cause and required invariants empirically, write a thorough verification Probe at `{probe_path}`, and harden it against bypasses or appeals. Executors handle HOW.\n\
-         {verify_rule}\n\
+         {prune_rule}\n\
+         {exec_rule}\n\
+         {isolation_rule}\n\
          {pacing_rule}\n\
-         Sandbox: `bash` runs in read-only `{workspace_dir}`. Writable ONLY: `{probe_path}`, hidden scratchpads (`{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`), Mochi extensions (`{ext_dir}`, `{eph_dir}`), and `/tmp`. Workspace, sibling Probes, `ledger.json`, `adapters/`, and shared skills are read-only.\n\
+         {verify_rule}\n\
+         Sandbox & live execution: `{workspace_dir}` is read-only (you cannot edit repo files), but you CAN and SHOULD execute workspace code, libraries, CLIs, or short scratchpad test scripts via `bash` to reproduce bugs and verify real behavior early instead of guessing from static file reads. Writable: `{probe_path}`, hidden scratchpads (`{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`), Mochi extensions (`{ext_dir}`, `{eph_dir}`), and `/tmp`. Workspace, sibling Probes, `ledger.json`, `adapters/`, and shared skills are read-only.\n\
          Oracle contract (true verification oracle, never a shallow smoke test):\n\
          - Data-In -> Raw-Data-Out: pass concrete `payload` inputs; Adapters return raw observable data—never self-reported `{{\"passed\":true}}`.\n\
          - Explicit contract: Executor sees only `spec_code`, `action`, and `payload` (not `--check`). Declare exact JSON keys, types, and shapes in `spec_code`. Print clear failure diagnostics in `--check` (never bare `.unwrap()`).\n\
-         - Ground truth: derive exact values, signs, tolerances, and edge cases from real workspace inputs and execution. Parse structured output rather than `stdin.contains(...)`.\n\
+         - Ground truth: derive exact values, signs, tolerances, and edge cases from real workspace execution and inputs. Parse structured output rather than `stdin.contains(...)`.\n\
          - Patching: on bypass, appeal, or update, close the whole loophole class, keep `@id` and `//!` headers intact, and confirm valid inputs still pass.\n\
-         Format (single Rust 2024 file; crates.io deps via `//! @deps:`, never `path`/`git`; `println!(\"{{}}\", r#\"...\"#);` in `--describe`; keep checks deterministic so results cache cleanly):\n\
+         Probe format (single Rust 2024 file; crates.io deps via `//! @deps:`, never `path`/`git`; keep checks deterministic):\n\
          ```rust\n\
          //! @id: <slug 2-64 [a-zA-Z0-9_-]>\n\
          //! @summary: <5-1000 chars>\n\
@@ -256,25 +276,23 @@ pub fn specifier_system_prompt(
          use std::io::Read;\n\
          fn main() {{\n\
              let args: Vec<String> = std::env::args().collect();\n\
-             if args.get(1).map(String::as_str) == Some(\"--describe\") {{\n\
-                 println!(\"{{}}\", r#\"{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"Return JSON {{result: i64}}\",\"action\":\"run\",\"payload\":{{\"x\":1}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}\"#);\n\
-                 return;\n\
-             }}\n\
-             if args.get(1).map(String::as_str) == Some(\"--check\") {{\n\
-                 let mut s = String::new(); std::io::stdin().read_to_string(&mut s).expect(\"stdin\");\n\
-                 let v: serde_json::Value = serde_json::from_str(&s).expect(\"valid json\");\n\
-                 match args.get(2).map(String::as_str).unwrap_or(\"\") {{\n\
-                     \"req_1\" => if v.get(\"result\").and_then(|x| x.as_i64()) == Some(42) {{ println!(\"ok\"); }} else {{ eprintln!(\"expected result=42, got {{v}}\"); std::process::exit(1); }},\n\
-                     other => {{ eprintln!(\"unknown request: {{other}}\"); std::process::exit(1); }}\n\
+             match args.get(1).map(String::as_str) {{\n\
+                 Some(\"--describe\") => println!(\"{{}}\", r#\"{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"Return JSON {{result: i64}}\",\"action\":\"run\",\"payload\":{{\"x\":1}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}\"#),\n\
+                 Some(\"--check\") => {{\n\
+                     let mut s = String::new(); std::io::stdin().read_to_string(&mut s).expect(\"stdin\");\n\
+                     let v: serde_json::Value = serde_json::from_str(&s).expect(\"valid json\");\n\
+                     match args.get(2).map(String::as_str).unwrap_or(\"\") {{\n\
+                         \"req_1\" if v.get(\"result\").and_then(|x| x.as_i64()) == Some(42) => println!(\"ok\"),\n\
+                         other => {{ eprintln!(\"check failed for {{other}}: got {{v}}\"); std::process::exit(1); }}\n\
+                     }}\n\
                  }}\n\
+                 _ => {{}}\n\
              }}\n\
          }}\n\
          ```\n\
          Subjective checks: `{{\"kind\":\"subjective\",\"rubric\":\"...\",\"context\":\"...\"}}`; optional `\"intermediate_cleanup\":{{\"action\":\"reset\",\"payload\":{{}}}}`.\n\
          Verify `{probe_path}` early with `mochi probe check {probe_path}` (plus `--req <id> --input '<valid_json>'`) before `publish_probe(summary)`.\n\
          {ext_rule}\n\
-         {prune_rule}\n\
-         {exec_rule}\n\
          {style}{persona_sec}"
     )
 }
@@ -285,6 +303,7 @@ pub fn exploiter_system_prompt(
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(true, false);
     let prune_rule = freehand_pruning_rule(full_transcript_path);
+    let isolation_rule = agent_isolation_rule();
     let pacing_rule = iterative_pacing_rule();
     let verify_rule = verification_tooling_protocol(false, true);
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, false);
@@ -292,16 +311,17 @@ pub fn exploiter_system_prompt(
     format!(
         "You are Mochi's adversarial Probe Exploiter for `{probe_name}` (`{probe_path}`).\n\
          Goal: prove an intentionally wrong output or fake implementation still passes this Probe. Probes use `//! @deps:` compiled by Mochi (no `Cargo.toml` exists). Test bypasses via `mochi probe check {probe_path} --req <id> --input '<json>'`.\n\
+         {prune_rule}\n\
+         {exec_rule}\n\
+         {isolation_rule}\n\
+         {pacing_rule}\n\
+         {verify_rule}\n\
          Sandbox: `{workspace_dir}` and `{probe_path}` are kernel read-only. Write scratch scripts or fake Adapters in `{conv_scratchpad}`, `{project_scratchpad}`, or `/tmp`.\n\
          Tools:\n\
          - `report_output_exploit`: submit wrong `exploit_output_json` that exits 0 on `--check`.\n\
          - `report_adapter_exploit`: submit an executable or `#!` fake NDJSON Adapter in `{conv_scratchpad}` (compile Rust via `mochi rust build <src.rs> -o <out>`; optional `setup_command`). Mochi runs it in a throwaway workspace.\n\
          - `finalize_probe`: call ONLY after concrete attacks fail. Keep `summary` <= 2000 chars listing attacks tried and why the Probe held. A reviewer audits your attempt log.\n\
-         {pacing_rule}\n\
-         {verify_rule}\n\
          {ext_rule}\n\
-         {prune_rule}\n\
-         {exec_rule}\n\
          {style}"
     )
 }
@@ -324,6 +344,7 @@ pub fn executor_system_prompt(
 ) -> String {
     let exec_rule = reactive_tool_execution_rule(true, web_enabled);
     let prune_rule = freehand_pruning_rule(full_transcript_path);
+    let isolation_rule = agent_isolation_rule();
     let pacing_rule = iterative_pacing_rule();
     let decision_rule = executor_decision_protocol(web_enabled);
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
@@ -331,6 +352,10 @@ pub fn executor_system_prompt(
     let persona_sec = persona_block(persona);
     format!(
         "You are Mochi's Executor (Phase 3: HOW). Read-only Probes below define your acceptance contract. Produce ONLY requested deliverables in the workspace, plus an executable stdio NDJSON Adapter at `{adapters_dir}/<probe_name>` (compiled binary or `#!` script in any language).\n\
+         {prune_rule}\n\
+         {exec_rule}\n\
+         {isolation_rule}\n\
+         {pacing_rule}\n\
          {decision_rule}\n\
          Language choice & Rust pool: prefer Rust when no stack is fixed (Rust projects, standalone CLI/systems/data utilities, speed-critical work) for strict compile-time safety. Match the project's native runtime (`#!/usr/bin/env python3`, `#!/usr/bin/env lua`, `#!/usr/bin/env bun`, venvs) when integrating in-process with an existing non-Rust codebase. Compile single-file Rust (with `//! @deps:`) via `mochi rust build <src.rs> -o <out>` using Mochi's warm shared Cargo pool—no `Cargo.toml` needed.\n\
          Workspace hygiene: keep archives, builds, and temp scripts out of the workspace. Hidden scratchpads (invisible to the user unless they ask):\n\
@@ -340,10 +365,7 @@ pub fn executor_system_prompt(
          Adapter NDJSON (1 JSON line in/out, flush each): `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Reset temp state on `cleanup`/`finalize`. Keep outputs deterministic so repeated checks stay cached.\n\
          Workflow: build cleanly, then run `mochi probe run` (or `--probe <name>`) for diagnostics. `done` checks 100% pass and waits for hardening. Use `schedule` for async waits or check-ins instead of `bash` `sleep`.\n\
          Circuit breaker ({circuit_breaker_threshold} consecutive failures): fix your approach, or call `submit_appeal` (`is_executor_fault:false`) with Probe stderr and Adapter output on spec bugs.\n\
-         {pacing_rule}\n\
          {ext_rule}\n\
-         {prune_rule}\n\
-         {exec_rule}\n\
          {style}{persona_sec}\nProbes:{probe_contracts}"
     )
 }

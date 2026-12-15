@@ -1,6 +1,5 @@
 use crate::sandbox::{SandboxBackend, SandboxPolicy, canonicalize_best_effort};
 use anyhow::{Result, anyhow};
-use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -9,8 +8,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-const MAX_STREAM_HEAD: usize = 8 * 1024;
-const MAX_STREAM_TAIL: usize = 16 * 1024;
+/// Hard RAM safety ceiling per pipe stream (prevents OOM on runaway commands while
+/// preserving normal outputs intact for lossless scratchpad spillover in `shell.rs`).
+const MAX_PIPE_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CagedRunOutput {
@@ -18,6 +18,8 @@ pub struct CagedRunOutput {
     pub timed_out: bool,
     pub stdout_bytes: Vec<u8>,
     pub stderr_bytes: Vec<u8>,
+    pub stdout_dropped: usize,
+    pub stderr_dropped: usize,
     pub denied_paths: Vec<PathBuf>,
     pub denied_network: bool,
     pub violation_notes: Vec<String>,
@@ -37,44 +39,30 @@ pub fn detect_sandbox_backend() -> SandboxBackend {
     })
 }
 
-/// Streams an async pipe keeping at most `head + tail` bytes in memory (prevents OOM on noisy commands).
-async fn read_bounded_stream<R: AsyncRead + Unpin>(mut reader: R, head_cap: usize, tail_cap: usize) -> Result<Vec<u8>> {
-    let mut head = Vec::with_capacity(head_cap.min(4096));
-    let mut tail: VecDeque<u8> = VecDeque::new();
+/// Streams an async pipe keeping up to `max_bytes` verbatim in RAM, draining any excess
+/// bytes past the safety cap so child processes never block on full pipes.
+async fn read_capped_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, usize)> {
+    let mut out = Vec::with_capacity(4096.min(max_bytes));
     let mut dropped = 0usize;
     let mut buf = [0u8; 8192];
     loop {
         let n = reader.read(&mut buf).await?;
-        if n == 0 { break; }
-        let mut slice = &buf[..n];
-        if head.len() < head_cap {
-            let take = (head_cap - head.len()).min(slice.len());
-            head.extend_from_slice(&slice[..take]);
-            slice = &slice[take..];
+        if n == 0 {
+            break;
         }
-        if !slice.is_empty() && tail_cap > 0 {
-            if slice.len() >= tail_cap {
-                dropped += tail.len() + (slice.len() - tail_cap);
-                tail.clear();
-                tail.extend(&slice[slice.len() - tail_cap..]);
-            } else {
-                let overflow = (tail.len() + slice.len()).saturating_sub(tail_cap);
-                if overflow > 0 {
-                    tail.drain(..overflow);
-                    dropped += overflow;
-                }
-                tail.extend(slice);
-            }
+        let rem = max_bytes.saturating_sub(out.len());
+        if rem > 0 {
+            let take = rem.min(n);
+            out.extend_from_slice(&buf[..take]);
+            dropped = dropped.saturating_add(n - take);
         } else {
-            dropped += slice.len();
+            dropped = dropped.saturating_add(n);
         }
     }
-    if dropped > 0 {
-        let marker = format!("\n... [stream truncated {dropped} bytes] ...\n");
-        head.extend_from_slice(marker.as_bytes());
-    }
-    head.extend(tail);
-    Ok(head)
+    Ok((out, dropped))
 }
 
 fn mochi_bin_dir() -> Option<PathBuf> {
@@ -275,14 +263,14 @@ pub async fn run_caged_command_with_net(
         let err_rx = child.stderr.take().expect("piped");
         let io_fut = async {
             tokio::try_join!(
-                read_bounded_stream(out_rx, MAX_STREAM_HEAD, MAX_STREAM_TAIL),
-                read_bounded_stream(err_rx, MAX_STREAM_HEAD, MAX_STREAM_TAIL),
+                read_capped_stream(out_rx, MAX_PIPE_CAPTURE_BYTES),
+                read_capped_stream(err_rx, MAX_PIPE_CAPTURE_BYTES),
             )
         };
         let res = tokio::time::timeout(Duration::from_millis(timeout_ms), async { tokio::join!(io_fut, child.wait()) }).await;
         match res {
             Ok((io_res, wait_res)) => {
-                let (stdout_bytes, stderr_bytes) = io_res?;
+                let ((stdout_bytes, stdout_dropped), (stderr_bytes, stderr_dropped)) = io_res?;
                 let status = wait_res?;
                 let (mut denied_paths, mut denied_network, mut violation_notes) = (Vec::new(), false, Vec::new());
                 for v in child.violations().iter() {
@@ -298,11 +286,11 @@ pub async fn run_caged_command_with_net(
                     if let Some(sug) = procage::suggest(&procage_pol, v) { violation_notes.push(format!("{}: {sug}", v.operation)); }
                 }
                 let _ = child.kill_all().await;
-                Ok(CagedRunOutput { exit_code: status.code(), timed_out: false, stdout_bytes, stderr_bytes, denied_paths, denied_network, violation_notes })
+                Ok(CagedRunOutput { exit_code: status.code(), timed_out: false, stdout_bytes, stderr_bytes, stdout_dropped, stderr_dropped, denied_paths, denied_network, violation_notes })
             }
             Err(_) => {
                 let _ = child.kill_all().await;
-                Ok(CagedRunOutput { exit_code: None, timed_out: true, stdout_bytes: Vec::new(), stderr_bytes: format!("command timed out after {timeout_ms}ms and was killed").into_bytes(), denied_paths: Vec::new(), denied_network: false, violation_notes: Vec::new() })
+                Ok(CagedRunOutput { exit_code: None, timed_out: true, stdout_bytes: Vec::new(), stderr_bytes: format!("command timed out after {timeout_ms}ms and was killed").into_bytes(), stdout_dropped: 0, stderr_dropped: 0, denied_paths: Vec::new(), denied_network: false, violation_notes: Vec::new() })
             }
         }
     }
@@ -336,19 +324,19 @@ async fn run_uncaged(workspace: &Path, command: &str, timeout_ms: u64, policy: &
     let err_rx = child.stderr().take().expect("piped");
     let io_fut = async {
         tokio::try_join!(
-            read_bounded_stream(out_rx, MAX_STREAM_HEAD, MAX_STREAM_TAIL),
-            read_bounded_stream(err_rx, MAX_STREAM_HEAD, MAX_STREAM_TAIL),
+            read_capped_stream(out_rx, MAX_PIPE_CAPTURE_BYTES),
+            read_capped_stream(err_rx, MAX_PIPE_CAPTURE_BYTES),
         )
     };
     match tokio::time::timeout(Duration::from_millis(timeout_ms), async { tokio::join!(io_fut, child.wait()) }).await {
         Ok((io_res, wait_res)) => {
-            let (stdout_bytes, stderr_bytes) = io_res?;
+            let ((stdout_bytes, stdout_dropped), (stderr_bytes, stderr_dropped)) = io_res?;
             let status = wait_res?;
-            Ok(CagedRunOutput { exit_code: status.code(), timed_out: false, stdout_bytes, stderr_bytes, denied_paths: Vec::new(), denied_network: false, violation_notes: Vec::new() })
+            Ok(CagedRunOutput { exit_code: status.code(), timed_out: false, stdout_bytes, stderr_bytes, stdout_dropped, stderr_dropped, denied_paths: Vec::new(), denied_network: false, violation_notes: Vec::new() })
         }
         Err(_) => {
             let _ = Box::into_pin(child.kill()).await;
-            Ok(CagedRunOutput { exit_code: None, timed_out: true, stdout_bytes: Vec::new(), stderr_bytes: format!("command timed out after {timeout_ms}ms and was killed").into_bytes(), denied_paths: Vec::new(), denied_network: false, violation_notes: Vec::new() })
+            Ok(CagedRunOutput { exit_code: None, timed_out: true, stdout_bytes: Vec::new(), stderr_bytes: format!("command timed out after {timeout_ms}ms and was killed").into_bytes(), stdout_dropped: 0, stderr_dropped: 0, denied_paths: Vec::new(), denied_network: false, violation_notes: Vec::new() })
         }
     }
 }
