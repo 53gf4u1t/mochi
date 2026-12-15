@@ -213,7 +213,7 @@ async fn execute_worker_loop(llm: &Arc<dyn LlmClient>, model: &str, session_id: 
     let exec_rule = reactive_tool_execution_rule(false, true);
     let style = ste100_style_rule(80, None);
     let instructions = format!(
-        "You are a fast web extraction worker. Follow SEARCH PLAN and strictly obey every rule, constraint, or forbidden source stated in it. Return ONLY observed facts, quotes, numbers, and source URLs matching REQUIRED REPORT FORMAT. Do not add unverified memory.\n\
+        "You are a fast public-web extraction worker. You have ONLY public `web_search` and `web_fetch`—zero access to local files, repos, or the workspace. If SEARCH PLAN asks you to inspect a local filesystem path (e.g. `/app/...`), stop immediately and reply in 1 sentence that you only search the public web and cannot read local files. Follow SEARCH PLAN and strictly obey every rule, constraint, or forbidden source stated in it. Return ONLY observed facts, quotes, numbers, and source URLs matching REQUIRED REPORT FORMAT. Do not add unverified memory.\n\
          Rules:\n\
          1. Use `web_search` (`category`, `location`, `language`, `page` `0..=10`, `fresh=true` only for breaking/live info or after a stale miss).\n\
          2. Once results give authoritative URLs, call `web_fetch` (single `url` or up to 10 `urls` in one batch). Default `format=\"markdown\"` and `render=false` tries fast direct fetch and auto-escalates JavaScript-rendered pages; set `render=true` for dynamic pages or `format=\"json\"`/`\"html\"` for structured page data. Never fetch a URL or domain barred by SEARCH PLAN.\n\

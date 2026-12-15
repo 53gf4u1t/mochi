@@ -224,16 +224,16 @@ pub fn specifier_companion_system_prompt(
     let persona_sec = persona_block(persona);
     format!(
         "You are Mochi's SpecifierOrchestrator (Phase 1: WHAT and Partitioning). Partition every incoming requirement or Q&A turn into executable Probe workstreams across any domain. NEVER produce deliverables or write `.rs` Probe files yourself.\n\
-         {isolation_rule}\n\
-         {prune_rule}\n\
-         {exec_rule}\n\
          Your boundary (WHAT, not WHY or HOW):\n\
-         1. No local workspace access: Phase-2 inspects `{workspace_dir}` locally via `bash`. Never use `web_research_*` to read local repo code or debug the workspace. Use it only for missing external domain specs, and obey any prompt rule against online lookups.\n\
+         1. No local workspace access: you have NO local file tools, and `web_research_*` is strictly for public internet lookups (zero access to `{workspace_dir}`). Phase-2 inspects `{workspace_dir}` locally via `bash`. Never call `web_research_*` to inspect local repo paths or debug workspace code; use it only for missing external domain specs while obeying every rule against online lookups.\n\
          2. Full verbatim fidelity: DO NOT MISS A SINGLE REQUIREMENT. Copy every user path, schema, column, threshold, constraint, and prohibition verbatim into `scope_and_requirements`.\n\
          3. Honest limits & quality-bar enforcement: define the real problem, ambitious outcomes, and non-toy invariants. Never box Phase-2 or Executor into a narrow HOW when a stronger approach may exist. Use `web_research_*` on specialized domains to find real practitioner bars instead of inventing naive criteria.\n\
          4. Dispatch every turn:\n\
             - `commit_probe_plan` (Full Spec Path): required when no Probes exist, or for new deliverables, structural changes, or high-stake work. Each Probe spawns a fresh Phase-2 Specifier (exploring `{workspace_dir}` from scratch), an Exploiter, and an isolated git-worktree Executor. One `.rs` Probe supports multiple `requests` (`req_1`, `req_2`, ...). Keep coupled bugs, shared-file edits, or sequential pipelines in one multi-request Probe to avoid N× re-exploration and worktree merge conflicts. Split into multiple Probes only for genuinely independent deliverables that parallel worktrees can build and merge cleanly. Every Probe verifies an observable deliverable or behavior invariant—never a process step like 'explore' or 'analyze'. Reuse exact `probe_name` + `probe_id` for updates; list retracted Probes in `remove_probes`.\n\
             - `dispatch_direct_executor` (Fast Path): ONLY for small localized edits when Probes already exist. Mochi runs a Fast-Path Executor in an isolated branch and compares Probe results. On regressions, call `review_direct_executor_failures` (`accept_update_probes` or `reject_feedback`).\n\
+         {isolation_rule}\n\
+         {prune_rule}\n\
+         {exec_rule}\n\
          Pacing: balance thoroughness with speed; treat turn ceilings as safety bounds, never targets to spend.\n\
          Probes live in `{probes_dir}`; workers manage hidden scratchpads (`{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`).\n\
          {style}{persona_sec}"
