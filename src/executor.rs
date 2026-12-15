@@ -315,7 +315,7 @@ impl<'a> ExecutorLoop<'a> {
                 }
             }
             meter.turn = turn;
-            let (pruned, compacted) = drv.maybe_gc_or_compact(&mut transcript, &meter)?;
+            let (pruned, compacted) = drv.maybe_gc_or_compact(&mut transcript, &meter, self.llm)?;
             if let Some(st) = pruned {
                 on_event(ExecutorEvent::SelfPruned { turn, before_tokens: st.before_tokens, after_tokens: st.after_tokens, edit_number: st.edit_number });
             }

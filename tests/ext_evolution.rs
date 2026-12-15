@@ -836,7 +836,8 @@ fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<()> {
         assert!(p.contains("Agent isolation: other agents do not share your memory"), "every agent prompt must teach isolation");
     }
     for p in [&spec1_p, &spec2_p, &exp_p, &exec_p] {
-        assert!(p.contains("small or large") && p.contains("`note: null`"), "pruning rule must cover every finished output, not only large dumps");
+        assert!(p.contains("small or large") && p.contains("note: null"), "pruning rule must cover every finished output, not only large dumps");
+        assert!(p.contains("do NOT mark an output while you still need its lines"), "pruning rule must prevent premature self-amnesia");
         assert!(!p.contains("from a large output"), "must not restrict pruning to large outputs only");
     }
     assert!(spec2_p.contains("you CAN and SHOULD execute workspace code"));

@@ -276,7 +276,7 @@ impl ProjectFactAgent {
                     .push_user_stamped(&s.format_message(), "schedule", crate::llm::now_unix_ms())?;
             }
             self.meter.turn = step;
-            let _ = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter)?;
+            let _ = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter, self.llm.as_ref())?;
             self.meter.context_tokens = self.transcript.estimated_tokens();
             let resp = self
                 .llm

@@ -14,6 +14,7 @@ pub struct TokenUsageTotals {
     #[serde(default)] pub reasoning_tokens: usize,
     #[serde(default)] pub failed_calls: usize,
     #[serde(default)] pub decider_calls: usize,
+    #[serde(default)] pub self_prunes: usize,
     pub cost_usd: f64,
     #[serde(default)] pub llm_wait_ms: u64,
 }
@@ -88,7 +89,7 @@ impl CountingLlmClient {
         let Some(sink) = &self.live_sink else { return; };
         let usage = self.snapshot();
         let traces = self.traces();
-        let m = BenchMetrics::build("in_progress".into(), sink.model.clone(), traces.len(), 0, 0, 0, &usage, traces, sink.started, 0, 0, &sink.transcript_dir);
+        let m = BenchMetrics::build("in_progress".into(), sink.model.clone(), traces.len(), usage.self_prunes, 0, 0, &usage, traces, sink.started, 0, 0, &sink.transcript_dir);
         let _ = m.write_json(&sink.path);
     }
 
@@ -166,6 +167,12 @@ impl LlmClient for CountingLlmClient {
 
     async fn model_caps(&self, model: &str) -> Option<ModelCaps> { self.inner.model_caps(model).await }
 
+    fn record_self_prune(&self) {
+        self.totals.lock().unwrap_or_else(|e| e.into_inner()).self_prunes += 1;
+        self.inner.record_self_prune();
+        self.flush_live();
+    }
+
     async fn decide_noul(&self, model: &str, state: Value, instructions: &str, true_crit: &str, false_crit: &str, session_id: Option<&str>) -> Result<Option<(bool, f32)>> {
         let sid = session_id.unwrap_or("anon");
         let t0 = Instant::now();
@@ -208,7 +215,7 @@ impl BenchMetrics {
         let warm_pct = if warm_in == 0 { 0.0 } else { ((warm_cached as f64 / warm_in as f64) * 1000.0).round() / 10.0 };
         let prefix_breaks = calls.iter().filter(|c| c.error.is_none() && c.prefix_stable == Some(false)).count();
         Self {
-            outcome, model, turns, self_prunes, probes_total, probes_passed,
+            outcome, model, turns, self_prunes: self_prunes.max(usage.self_prunes), probes_total, probes_passed,
             llm_calls: usage.llm_calls, failed_calls: usage.failed_calls, decider_calls: usage.decider_calls,
             input_tokens: usage.input_tokens, cached_tokens: usage.cached_tokens,
             cache_hit_pct: (usage.cache_hit_pct() * 100.0).round() / 100.0,

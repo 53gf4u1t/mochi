@@ -96,12 +96,12 @@ fn done_tool(description: &str) -> ToolDefinition {
 pub(crate) fn mark_prunable_tool() -> ToolDefinition {
     ToolDefinition::function(
         "mark_prunable",
-        "Drop ANY finished tool outputs (small or large, via short IDs like `c1`, `c2`) once you no longer need them verbatim. Pass a terse `note` for durable facts to keep, or `null` to drop dead ends and superseded outputs cleanly. Batch with your next tool calls in the same turn (zero extra turns, zero prompt-cache penalty).",
+        "Drop finished tool outputs (small or large, via short IDs like `c1`, `c2`) once you truly no longer need their verbatim text. Never drop code/data you are still actively diagnosing; when dropping a useful output, put exact reusable facts (paths, symbols, line numbers, verified findings) in `note`, or pass `null` for dead ends and superseded outputs. Batch with your next tool calls in the same turn.",
         json!({
             "type": "object",
             "properties": {
-                "call_ids": { "type": "array", "items": { "type": "string" }, "description": "Short output IDs (e.g. `c1`, `c2`) whose outputs you finished reading and no longer need verbatim." },
-                "note": { "type": ["string", "null"], "description": "Terse durable facts to keep from those outputs, or `null` to drop dead-end, empty, or superseded outputs completely." }
+                "call_ids": { "type": "array", "items": { "type": "string" }, "description": "Short output IDs (e.g. `c1`, `c2`) whose outputs you finished using and will not need to re-read." },
+                "note": { "type": ["string", "null"], "description": "Exact durable facts to keep (paths, symbols, line numbers, verified behavior), or `null` to drop dead-end, empty, or superseded outputs completely." }
             },
             "required": ["call_ids", "note"],
             "additionalProperties": false

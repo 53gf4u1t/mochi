@@ -285,8 +285,8 @@ async fn freellmapi_exposes_only_auto_routes_responses_and_parses_search() -> Re
     assert!(s.is_freellmapi_search_active());
     assert!(s.active_search_summary().contains("FreeLLMApi"));
 
-    // 3. Mock local FreeLLMApi HTTP server testing `/v1/responses` (tool-only filter),
-    //    `X-Routed-Via`, `/v1/decisions` fallback, and `/v1/search`.
+    // 3. Mock local FreeLLMApi HTTP server testing `/v1/chat/completions` (tool-only filter +
+    //    prompt_cache_key + cached_tokens), `X-Routed-Via`, `/v1/decisions` fallback, and `/v1/search`.
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let srv = tokio::spawn(async move {
@@ -297,23 +297,27 @@ async fn freellmapi_exposes_only_auto_routes_responses_and_parses_search() -> Re
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let req_lo = req.to_ascii_lowercase();
             let first_line = req.lines().next().unwrap_or("");
-            if first_line.starts_with("POST /v1/responses") {
+            if first_line.starts_with("POST /v1/chat/completions") {
                 assert!(req_lo.contains("authorization: bearer freellmapi-test-key"));
                 assert!(!req_lo.contains("x-opencode-client"));
                 assert!(!req_lo.contains("x-opencode-org-id"));
                 assert!(req.contains("\"model\":\"auto\""));
                 assert!(req.contains("\"tools\":"));
+                assert!(req.contains("\"messages\":"));
                 assert!(!req.contains("\"cache_control\""));
                 let body = json!({
-                    "id": "resp_1",
+                    "id": "chatcmpl_1",
                     "model": "auto",
-                    "status": "completed",
-                    "output": [{
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": "hello from auto"}]
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "hello from auto"},
+                        "finish_reason": "stop"
                     }],
-                    "usage": {"input_tokens": 12, "output_tokens": 5}
+                    "usage": {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 5,
+                        "prompt_tokens_details": {"cached_tokens": 80}
+                    }
                 })
                 .to_string();
                 let resp = format!(
@@ -366,6 +370,7 @@ async fn freellmapi_exposes_only_auto_routes_responses_and_parses_search() -> Re
         )
         .await?;
     assert_eq!(resp.output_text(), "hello from auto");
+    assert_eq!(resp.cached_tokens, 80);
     assert_eq!(resp.routed_model.as_deref(), Some("groq/llama-3.3-70b-versatile"));
     assert_eq!(resp.effective_model("auto"), "groq/llama-3.3-70b-versatile");
 

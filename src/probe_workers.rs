@@ -756,7 +756,7 @@ async fn run_exploiter_round(
 
     for step in 1..=max_steps {
         meter.turn = step;
-        let _ = drv.maybe_gc_or_compact(transcript, &meter)?;
+        let _ = drv.maybe_gc_or_compact(transcript, &meter, llm)?;
         meter.context_tokens = transcript.estimated_tokens();
         let resp = llm
             .respond(
@@ -999,7 +999,7 @@ async fn run_specifier_turn(
             transcript.push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
         }
         meter.turn = step;
-        let _ = drv.maybe_gc_or_compact(transcript, &meter)?;
+        let _ = drv.maybe_gc_or_compact(transcript, &meter, llm)?;
         meter.context_tokens = transcript.estimated_tokens();
 
         let choice = if web.active_count() > 0 {
@@ -1214,7 +1214,7 @@ async fn run_specifier_appeal_turn(
 
     for step in 1..=max_steps {
         meter.turn = step;
-        let _ = drv.maybe_gc_or_compact(transcript, &meter)?;
+        let _ = drv.maybe_gc_or_compact(transcript, &meter, llm)?;
         meter.context_tokens = transcript.estimated_tokens();
 
         let resp = llm

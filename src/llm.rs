@@ -103,6 +103,308 @@ struct ReasoningTokensDetails {
     reasoning_tokens: u32,
 }
 
+// --- FreeLLMApi Chat Completions Wire Types (FreeLLMApi's /v1/responses shim drops KV caching) ---
+
+#[derive(Serialize)]
+struct ChatCompletionsReq<'a> {
+    model: &'a str,
+    messages: Vec<ChatMessage<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<ChatToolDefinition<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<ChatToolChoice<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    temperature: f32,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ChatToolDefinition<'a> {
+    r#type: &'a str,
+    function: ChatFunctionDef<'a>,
+}
+
+#[derive(Serialize)]
+struct ChatFunctionDef<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    description: &'a str,
+    parameters: &'a Value,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    strict: bool,
+}
+
+impl<'a> From<&'a ToolDefinition> for ChatToolDefinition<'a> {
+    fn from(t: &'a ToolDefinition) -> Self {
+        Self {
+            r#type: &t.kind,
+            function: ChatFunctionDef {
+                name: &t.name,
+                description: &t.description,
+                parameters: &t.parameters,
+                strict: t.strict,
+            },
+        }
+    }
+}
+
+enum ChatToolChoice<'a> {
+    Auto,
+    None,
+    Required,
+    Named(&'a str),
+}
+
+impl<'a> From<&'a ToolChoice> for ChatToolChoice<'a> {
+    fn from(tc: &'a ToolChoice) -> Self {
+        match tc {
+            ToolChoice::Auto => Self::Auto,
+            ToolChoice::None => Self::None,
+            ToolChoice::Required => Self::Required,
+            ToolChoice::Named(name) => Self::Named(name),
+        }
+    }
+}
+
+impl Serialize for ChatToolChoice<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => s.serialize_str("auto"),
+            Self::None => s.serialize_str("none"),
+            Self::Required => s.serialize_str("required"),
+            Self::Named(name) => {
+                serde_json::json!({ "type": "function", "function": { "name": name } }).serialize(s)
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ChatReqToolCall<'a> {
+    id: &'a str,
+    r#type: &'static str,
+    function: ChatReqToolCallFn<'a>,
+}
+
+#[derive(Serialize)]
+struct ChatReqToolCallFn<'a> {
+    name: &'a str,
+    arguments: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChatMessage<'a> {
+    role: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<ChatReqToolCall<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionsResp {
+    #[serde(default)]
+    choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<ChatUsage>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+#[derive(Deserialize, Default)]
+struct ChatChoice {
+    #[serde(default)]
+    message: Option<ChatMessageResp>,
+    #[serde(default)]
+    delta: Option<ChatMessageResp>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct ChatRespToolCall {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    function: ChatRespToolCallFn,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct ChatRespToolCallFn {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    arguments: String,
+}
+
+#[derive(Deserialize, Default)]
+struct ChatMessageResp {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ChatRespToolCall>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct ChatUsage {
+    #[serde(default)]
+    prompt_tokens: u32,
+    #[serde(default)]
+    completion_tokens: u32,
+    #[serde(default)]
+    prompt_tokens_details: Option<CachedTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<ReasoningTokensDetails>,
+    #[serde(default)]
+    cost: Option<f64>,
+}
+
+fn build_chat_messages<'a>(input: &'a [ResponseItem]) -> Vec<ChatMessage<'a>> {
+    let mut messages = Vec::with_capacity(input.len());
+    for item in input {
+        match item {
+            ResponseItem::Message { role, content } => {
+                let role_str = match role {
+                    MessageRole::User => "user",
+                    MessageRole::Assistant => "assistant",
+                    MessageRole::Developer => "system",
+                };
+                messages.push(ChatMessage {
+                    role: role_str,
+                    content: Some(content.as_str()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                });
+            }
+            ResponseItem::FunctionCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                let tc = ChatReqToolCall {
+                    id: call_id,
+                    r#type: "function",
+                    function: ChatReqToolCallFn { name, arguments },
+                };
+                if let Some(prev) = messages.last_mut()
+                    && prev.role == "assistant"
+                    && let Some(calls) = &mut prev.tool_calls
+                {
+                    calls.push(tc);
+                } else {
+                    messages.push(ChatMessage {
+                        role: "assistant",
+                        content: None,
+                        tool_calls: Some(vec![tc]),
+                        tool_call_id: None,
+                    });
+                }
+            }
+            ResponseItem::FunctionCallOutput { call_id, output } => {
+                messages.push(ChatMessage {
+                    role: "tool",
+                    content: Some(output.as_str()),
+                    tool_calls: None,
+                    tool_call_id: Some(call_id),
+                });
+            }
+            ResponseItem::Reasoning { .. } => {}
+        }
+    }
+    messages
+}
+
+fn prepare_freellmapi_chat_input(req: &ResponseRequest<'_>) -> Vec<ResponseItem> {
+    let mut input = Vec::with_capacity(req.input.len() + 1);
+    input.extend_from_slice(req.input);
+    if let Some(sys_text) = req.instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ResponseItem::Message {
+            role: MessageRole::Developer,
+            content,
+        }) = input.first_mut()
+        {
+            if content.trim() != sys_text {
+                *content = format!("{sys_text}\n\n{content}");
+            }
+        } else {
+            input.insert(
+                0,
+                ResponseItem::Message {
+                    role: MessageRole::Developer,
+                    content: sys_text.to_string(),
+                },
+            );
+        }
+    }
+    input
+}
+
+fn chat_resp_to_model_response(
+    parsed: ChatCompletionsResp,
+    req_model: &str,
+) -> std::result::Result<ModelResponse, Value> {
+    if let Some(err_val) = parsed.error {
+        return Err(err_val);
+    }
+    let usage = parsed.usage.unwrap_or_default();
+    let (content, tool_calls, finish_reason) = match parsed.choices.into_iter().next() {
+        Some(c) => {
+            let msg = c.message.or(c.delta).unwrap_or_default();
+            (msg.content.unwrap_or_default(), msg.tool_calls, c.finish_reason)
+        }
+        None => (String::new(), Vec::new(), None),
+    };
+    let mut output = Vec::with_capacity(tool_calls.len() + 1);
+    if !content.is_empty() || tool_calls.is_empty() {
+        output.push(ResponseItem::Message {
+            role: MessageRole::Assistant,
+            content,
+        });
+    }
+    for (idx, tc) in tool_calls.into_iter().enumerate() {
+        if !tc.function.name.is_empty() {
+            output.push(ResponseItem::FunctionCall {
+                call_id: if tc.id.is_empty() {
+                    format!("call_{idx}")
+                } else {
+                    tc.id
+                },
+                name: tc.function.name,
+                arguments: if tc.function.arguments.is_empty() {
+                    "{}".into()
+                } else {
+                    tc.function.arguments
+                },
+            });
+        }
+    }
+    Ok(ModelResponse {
+        output,
+        input_tokens: usage.prompt_tokens,
+        cached_tokens: usage
+            .prompt_tokens_details
+            .map(|d| d.cached_tokens)
+            .unwrap_or(0),
+        output_tokens: usage.completion_tokens,
+        reasoning_tokens: usage
+            .completion_tokens_details
+            .map(|d| d.reasoning_tokens)
+            .unwrap_or(0),
+        cost_usd: usage.cost.unwrap_or(0.0),
+        model: parsed.model.unwrap_or_else(|| req_model.to_string()),
+        routed_model: None,
+        incomplete_reason: (finish_reason.as_deref() == Some("length"))
+            .then(|| "max_output_tokens".into()),
+    })
+}
+
 fn freellmapi_dummy_tools() -> &'static [ToolDefinition] {
     static DUMMY: OnceLock<[ToolDefinition; 1]> = OnceLock::new();
     DUMMY.get_or_init(|| {
@@ -143,6 +445,9 @@ pub trait LlmClient: Send + Sync {
     ) -> Result<Option<HashMap<String, f32>>> {
         Ok(None)
     }
+
+    /// Records a Freehand self-prune event for live/final metrics aggregation across subagents.
+    fn record_self_prune(&self) {}
 
     /// Single-question convenience wrapper over `decide_noul_batch`.
     async fn decide_noul(
@@ -267,6 +572,25 @@ fn responses_resp_to_model_response(
 
 // --- Bounded Responses API SSE / JSON Stream Reader ---
 
+trait SseAccumulator: Default {
+    type Output: serde::de::DeserializeOwned;
+    fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>);
+    fn finish(self, raw_fallback: &str) -> std::result::Result<(Self::Output, bool), String>;
+}
+
+fn parse_sse_data_line<'a>(raw_line: &'a str, saw_sse_data: &mut bool) -> Option<&'a str> {
+    let line = raw_line.trim();
+    if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
+        return None;
+    }
+    let data = line.strip_prefix("data:").map(str::trim)?;
+    *saw_sse_data = true;
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    Some(data)
+}
+
 #[derive(Default)]
 struct SseResponsesState {
     final_resp: Option<ResponsesApiResp>,
@@ -277,19 +601,13 @@ struct SseResponsesState {
     emitted_delta: bool,
 }
 
-impl SseResponsesState {
+impl SseAccumulator for SseResponsesState {
+    type Output = ResponsesApiResp;
+
     fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>) {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
-            return;
-        }
-        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+        let Some(data) = parse_sse_data_line(raw_line, &mut self.saw_sse_data) else {
             return;
         };
-        self.saw_sse_data = true;
-        if data.is_empty() || data == "[DONE]" {
-            return;
-        }
         let Ok(v) = serde_json::from_str::<Value>(data) else {
             return;
         };
@@ -384,10 +702,128 @@ impl SseResponsesState {
     }
 }
 
-async fn read_responses_payload(
+#[derive(Default)]
+struct SseChatState {
+    text_deltas: String,
+    tool_calls: Vec<ChatRespToolCall>,
+    usage: Option<ChatUsage>,
+    model: Option<String>,
+    finish_reason: Option<String>,
+    sse_error: Option<Value>,
+    saw_sse_data: bool,
+    emitted_delta: bool,
+}
+
+impl SseAccumulator for SseChatState {
+    type Output = ChatCompletionsResp;
+
+    fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>) {
+        let Some(data) = parse_sse_data_line(raw_line, &mut self.saw_sse_data) else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            self.sse_error = Some(err.clone());
+            return;
+        }
+        if let Some(m) = v.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.model = Some(m.to_string());
+        }
+        if let Some(u_val) = v.get("usage").filter(|u| !u.is_null())
+            && let Ok(u) = serde_json::from_value::<ChatUsage>(u_val.clone())
+        {
+            self.usage = Some(u);
+        }
+        if let Some(choices) = v.get("choices").and_then(Value::as_array) {
+            for choice in choices {
+                if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                    self.finish_reason = Some(fr.to_string());
+                }
+                if let Some(delta) = choice.get("delta") {
+                    if let Some(content) = delta.get("content").and_then(Value::as_str)
+                        && !content.is_empty()
+                    {
+                        self.text_deltas.push_str(content);
+                        self.emitted_delta = true;
+                        if let Some(cb) = on_delta {
+                            cb(content);
+                        }
+                    }
+                    if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                        for tc in tcs {
+                            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            if self.tool_calls.len() <= idx {
+                                self.tool_calls
+                                    .resize_with(idx + 1, ChatRespToolCall::default);
+                            }
+                            let slot = &mut self.tool_calls[idx];
+                            if let Some(id) = tc.get("id").and_then(Value::as_str)
+                                && !id.is_empty()
+                            {
+                                slot.id = id.to_string();
+                            }
+                            if let Some(f) = tc.get("function") {
+                                if let Some(n) = f.get("name").and_then(Value::as_str) {
+                                    slot.function.name.push_str(n);
+                                }
+                                if let Some(a) = f.get("arguments").and_then(Value::as_str) {
+                                    slot.function.arguments.push_str(a);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self, raw_fallback: &str) -> std::result::Result<(ChatCompletionsResp, bool), String> {
+        let emitted = self.emitted_delta;
+        if let Some(err) = self.sse_error {
+            return Ok((
+                ChatCompletionsResp {
+                    choices: Vec::new(),
+                    usage: self.usage,
+                    model: self.model,
+                    error: Some(err),
+                },
+                emitted,
+            ));
+        }
+        if self.saw_sse_data {
+            return Ok((
+                ChatCompletionsResp {
+                    choices: vec![ChatChoice {
+                        message: Some(ChatMessageResp {
+                            content: (!self.text_deltas.is_empty()).then_some(self.text_deltas),
+                            tool_calls: self.tool_calls,
+                        }),
+                        delta: None,
+                        finish_reason: self.finish_reason.or_else(|| Some("stop".into())),
+                    }],
+                    usage: self.usage,
+                    model: self.model,
+                    error: None,
+                },
+                emitted,
+            ));
+        }
+        let trimmed = raw_fallback.trim();
+        if trimmed.starts_with('{') {
+            return serde_json::from_str::<ChatCompletionsResp>(trimmed)
+                .map(|r| (r, false))
+                .map_err(|e| e.to_string());
+        }
+        Err("SSE stream ended without a completed response event".into())
+    }
+}
+
+async fn read_streaming_payload<S: SseAccumulator>(
     mut resp: reqwest::Response,
     on_delta: Option<&TextDeltaCallback>,
-) -> Result<std::result::Result<(ResponsesApiResp, bool), (String, String)>> {
+) -> Result<std::result::Result<(S::Output, bool), (String, String)>> {
     let is_sse = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -410,18 +846,18 @@ async fn read_responses_payload(
         let raw = String::from_utf8_lossy(&buf).into_owned();
         let trimmed = raw.trim();
         if trimmed.starts_with('{') {
-            return Ok(serde_json::from_str::<ResponsesApiResp>(trimmed)
+            return Ok(serde_json::from_str::<S::Output>(trimmed)
                 .map(|r| (r, false))
                 .map_err(|e| (e.to_string(), raw)));
         }
-        let mut acc = SseResponsesState::default();
+        let mut acc = S::default();
         for line in raw.lines() {
             acc.ingest_line(line, on_delta);
         }
         return Ok(acc.finish(&raw).map_err(|e| (e, raw)));
     }
 
-    let mut acc = SseResponsesState::default();
+    let mut acc = S::default();
     let mut line_buf = Vec::with_capacity(4096);
     let mut preview = String::new();
     while let Some(chunk) = resp.chunk().await? {
@@ -524,8 +960,14 @@ impl ProviderClient {
     }
 
     fn inference_endpoint(&self) -> String {
-        if self.is_freellmapi() && !self.endpoint.ends_with("/responses") {
-            return format!("{}/v1/responses", self.endpoint.trim_end_matches('/'));
+        if self.is_freellmapi() {
+            if let Some(prefix) = self.endpoint.strip_suffix("/responses") {
+                return format!("{prefix}/chat/completions");
+            }
+            if self.endpoint.ends_with("/chat/completions") {
+                return self.endpoint.clone();
+            }
+            return format!("{}/v1/chat/completions", self.endpoint.trim_end_matches('/'));
         }
         self.endpoint.clone()
     }
@@ -534,8 +976,10 @@ impl ProviderClient {
         if self.is_opencode() {
             return DEFAULT_OPENCODE_MODELS_URL.into();
         }
-        if let Some(p) = self.endpoint.strip_suffix("/responses") {
-            return format!("{p}/models");
+        for suffix in ["/responses", "/chat/completions"] {
+            if let Some(p) = self.endpoint.strip_suffix(suffix) {
+                return format!("{p}/models");
+            }
         }
         DEFAULT_OPENROUTER_MODELS_URL.into()
     }
@@ -545,11 +989,12 @@ impl ProviderClient {
             return ov.clone();
         }
         if self.is_freellmapi() {
-            let base = self
-                .endpoint
-                .strip_suffix("/v1/responses")
-                .unwrap_or_else(|| self.endpoint.trim_end_matches('/'));
-            return format!("{base}/v1/decisions");
+            for suffix in ["/v1/responses", "/v1/chat/completions"] {
+                if let Some(p) = self.endpoint.strip_suffix(suffix) {
+                    return format!("{p}/v1/decisions");
+                }
+            }
+            return format!("{}/v1/decisions", self.endpoint.trim_end_matches('/'));
         }
         if self.is_opencode() {
             return DEFAULT_OPENCODE_DECISIONS_URL.into();
@@ -653,7 +1098,9 @@ impl LlmClient for ProviderClient {
         let mut oauth_refreshed = false;
 
         let cache_key = req.session_id.map(compact_cache_key);
+        let use_chat = self.is_freellmapi();
         let url = self.inference_endpoint();
+        let chat_input = use_chat.then(|| prepare_freellmapi_chat_input(&req));
 
         for _ in 0..8 {
             let bearer = self.credential.bearer().await?;
@@ -663,36 +1110,59 @@ impl LlmClient for ProviderClient {
                     if self.is_freellmapi() && !req.tools.is_empty() {
                         rb = rb.header("X-FreeLLM-Task-Type", "code");
                     }
-                    // FreeLLMApi only enforces `supports_tools == true` when `tools` is non-empty,
-                    // so include a non-callable dummy tool + `tool_choice: none` on tool-free turns.
-                    let (wire_tools, wire_choice) = if !req.tools.is_empty() {
-                        (
-                            Some(req.tools),
-                            tc_override.as_ref().or(req.tool_choice.as_ref()),
-                        )
-                    } else if self.is_freellmapi() {
-                        (
-                            Some(freellmapi_dummy_tools()),
-                            Some(tc_override.as_ref().unwrap_or(&ToolChoice::None)),
-                        )
+                    if let Some(chat_items) = &chat_input {
+                        // FreeLLMApi only enforces `supports_tools == true` when `tools` is non-empty,
+                        // so include a non-callable dummy tool + `tool_choice: none` on tool-free turns.
+                        let (wire_tools, wire_choice) = if !req.tools.is_empty() {
+                            (
+                                req.tools,
+                                tc_override
+                                    .as_ref()
+                                    .or(req.tool_choice.as_ref())
+                                    .map(ChatToolChoice::from),
+                            )
+                        } else {
+                            (
+                                freellmapi_dummy_tools(),
+                                Some(
+                                    tc_override
+                                        .as_ref()
+                                        .map(ChatToolChoice::from)
+                                        .unwrap_or(ChatToolChoice::None),
+                                ),
+                            )
+                        };
+                        let chat_tools: Vec<ChatToolDefinition<'_>> =
+                            wire_tools.iter().map(ChatToolDefinition::from).collect();
+                        rb.json(&ChatCompletionsReq {
+                            model: req.model,
+                            messages: build_chat_messages(chat_items),
+                            tools: Some(chat_tools),
+                            tool_choice: wire_choice,
+                            max_tokens: req.max_output_tokens,
+                            temperature: 0.2,
+                            stream: use_stream,
+                            prompt_cache_key: cache_key.as_deref(),
+                        })
                     } else {
-                        (None, None)
-                    };
-                    rb.json(&ResponsesApiReq {
-                        model: req.model,
-                        instructions: req.instructions,
-                        input: req.input,
-                        tools: wire_tools,
-                        tool_choice: wire_choice,
-                        max_output_tokens: req.max_output_tokens,
-                        temperature: 0.2,
-                        store: false,
-                        stream: use_stream,
-                        cache_control: send_cc.then_some(CacheControl {
-                            r#type: "ephemeral",
-                        }),
-                        prompt_cache_key: cache_key.as_deref(),
-                    })
+                        rb.json(&ResponsesApiReq {
+                            model: req.model,
+                            instructions: req.instructions,
+                            input: req.input,
+                            tools: (!req.tools.is_empty()).then_some(req.tools),
+                            tool_choice: (!req.tools.is_empty())
+                                .then_some(tc_override.as_ref().or(req.tool_choice.as_ref()))
+                                .flatten(),
+                            max_output_tokens: req.max_output_tokens,
+                            temperature: 0.2,
+                            store: false,
+                            stream: use_stream,
+                            cache_control: send_cc.then_some(CacheControl {
+                                r#type: "ephemeral",
+                            }),
+                            prompt_cache_key: cache_key.as_deref(),
+                        })
+                    }
                 },
                 &format!("{} ({})", self.provider_name(), req.model),
                 &RETRY_BACKOFFS_SECS,
@@ -744,10 +1214,15 @@ impl LlmClient for ProviderClient {
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let parsed_outcome =
-                read_responses_payload(resp, req.on_text_delta.as_ref())
+            let parsed_outcome = if use_chat {
+                read_streaming_payload::<SseChatState>(resp, req.on_text_delta.as_ref())
                     .await
-                    .map(|r| r.map(|(p, em)| (responses_resp_to_model_response(p, req.model), em)));
+                    .map(|r| r.map(|(p, em)| (chat_resp_to_model_response(p, req.model), em)))
+            } else {
+                read_streaming_payload::<SseResponsesState>(resp, req.on_text_delta.as_ref())
+                    .await
+                    .map(|r| r.map(|(p, em)| (responses_resp_to_model_response(p, req.model), em)))
+            };
 
             let (model_res, emitted_deltas) = match parsed_outcome {
                 Ok(Ok(pair)) => pair,
@@ -759,9 +1234,10 @@ impl LlmClient for ProviderClient {
                     continue;
                 }
                 Ok(Err((e, raw_preview))) => {
+                    let kind = if use_chat { "Chat" } else { "Responses" };
                     let preview: String = raw_preview.chars().take(200).collect();
                     return Err(anyhow!(
-                        "parse {} Responses payload: {e} (body: {preview})",
+                        "parse {} {kind} payload: {e} (body: {preview})",
                         self.provider_name()
                     ));
                 }

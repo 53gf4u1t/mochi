@@ -277,7 +277,7 @@ impl SpecifierSession {
                 .push_user_stamped(&wr_body, "web_research", crate::llm::now_unix_ms())?;
         }
         self.meter.turn = step;
-        let (pruned, compacted) = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter)?;
+        let (pruned, compacted) = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter, self.llm.as_ref())?;
         if let Some(st) = pruned {
             on_event(SpecifierEvent::SelfPruned {
                 turn: step,

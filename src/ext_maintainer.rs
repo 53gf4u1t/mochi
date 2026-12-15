@@ -482,7 +482,7 @@ async fn run_enhancer_loop(
             }
         }
         meter.turn = step;
-        let _ = drv.maybe_gc_or_compact(&mut transcript, &meter)?;
+        let _ = drv.maybe_gc_or_compact(&mut transcript, &meter, llm.as_ref())?;
         meter.context_tokens = transcript.estimated_tokens();
 
         let choice = if web.as_ref().is_some_and(|w| w.active_count() > 0) {

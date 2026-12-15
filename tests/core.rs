@@ -607,12 +607,18 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     kv_t.push(ResponseItem::function_call_output("c_tail", "x".repeat(8_000)))?; // huge tail waste
     assert_eq!(kv_t.mark_prunable("c_mark1", &["c_early".into()], Some("checked dir".into())), 1);
     assert!(kv_t.collect_marked_if_optimal(0.10, 10, false)?.is_none(), "early small mark must NOT break warm KV cache");
+    // Small tail mark (~300 tokens) must wait & batch because B_block=2048 cache-block invalidation exceeds saving!
+    kv_t.push(ResponseItem::function_call("c_small_tail", "bash", r#"{"command":"ls","timeout_sec":5}"#))?;
+    kv_t.push(ResponseItem::function_call_output("c_small_tail", "y".repeat(1_200)))?;
+    assert_eq!(kv_t.mark_prunable("c_mark_small", &["c_small_tail".into()], None), 1);
+    assert!(kv_t.collect_marked_if_optimal(0.15, 12, false)?.is_none(), "small tail mark must batch instead of breaking KV block");
+    // Heavy tail waste (~2,000+ tokens) crosses B_block=2048 break-even and prunes cleanly in one batch!
     assert_eq!(kv_t.mark_prunable("c_mark2", &["c_tail".into()], Some("read big log".into())), 1);
-    let pruned = kv_t.collect_marked_if_optimal(0.10, 10, false)?.expect("heavy tail mark crosses KV break-even");
+    let pruned = kv_t.collect_marked_if_optimal(0.15, 12, false)?.expect("heavy tail mark crosses KV break-even");
     assert!(pruned.tokens_saved > 1_500);
-    assert_eq!(kv_t.pending_marked_count(), 1, "c_early stays preserved while tail c_tail was GC'd");
+    assert_eq!(kv_t.pending_marked_count(), 1, "c_early stays preserved while tail batch was GC'd");
     // Forced GC reclaims remaining early mark cleanly
-    assert!(kv_t.collect_marked_if_optimal(0.10, 10, true)?.is_some());
+    assert!(kv_t.collect_marked_if_optimal(0.15, 12, true)?.is_some());
     assert_eq!(kv_t.pending_marked_count(), 0);
 
     let cfg = MochiConfig::for_workspace(dir.path());

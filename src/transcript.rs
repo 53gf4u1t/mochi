@@ -357,27 +357,40 @@ impl Transcript {
 
     /// Suffix-optimal KV-cache garbage collector:
     /// For each candidate cut-start `k` (earliest untouched prefix `0..k` stays 100% KV-cached),
-    /// computes `net_saving = H * alpha * waste_k - (1 - alpha) * kept_suffix_k` and prunes
-    /// starting at the best `k` once `net_saving > 0` (or earliest mark when `force` is true).
+    /// accounts for true net waste (`waste - note_tokens`), excludes `mark_housekeeping` items
+    /// (which are deleted on cut) from `kept_suffix`, and includes real KV-cache block
+    /// invalidation cost (`CACHE_BLOCK_TOKENS = 2048`) so small tail marks naturally batch.
     pub fn collect_marked_if_optimal(
         &mut self,
         cache_read_ratio: f32,
         remaining_turns: usize,
         force: bool,
     ) -> Result<Option<SelfPruneStats>> {
+        const CACHE_BLOCK_TOKENS: usize = 2048;
         if self.marked_prunable.is_empty() { return Ok(None); }
         let alpha = cache_read_ratio.clamp(0.05, 0.95);
         let horizon = remaining_turns.clamp(1, 12) as f32;
 
-        // O(N) reverse suffix-sum pass: compute (waste_k, kept_suffix_k) for every marked index.
+        // O(N) reverse suffix-sum pass: compute (waste_k, kept_suffix_k, note_tokens_k) for every marked index.
         let mut best: Option<(usize, f32)> = None;
-        let (mut waste, mut kept_suffix) = (0usize, 0usize);
+        let (mut waste, mut kept_suffix, mut note_tokens) = (0usize, 0usize, 0usize);
+        let mut seen_notes: HashSet<&str> = HashSet::new();
         for k in (1..self.items.len()).rev() {
             let item = &self.items[k];
             let tok = item.estimated_tokens();
-            let is_marked = item_call_id(item).is_some_and(|id| self.marked_prunable.contains_key(id));
-            if is_marked {
+            let cid = item_call_id(item);
+            if let Some(id) = cid
+                && let Some(maybe_note) = self.marked_prunable.get(id)
+            {
                 waste += tok;
+                if let Some(n) = maybe_note.as_deref()
+                    && seen_notes.insert(n)
+                {
+                    note_tokens += (n.len() / 4).max(1) + 4;
+                }
+            } else if cid.is_some_and(|id| self.mark_housekeeping.contains_key(id)) {
+                // Housekeeping `mark_prunable` items are removed alongside their targets; don't penalize kept_suffix.
+                continue;
             } else {
                 kept_suffix += tok;
                 continue;
@@ -387,8 +400,12 @@ impl Transcript {
                 best = Some((k, 0.0));
                 continue;
             }
-            if waste < 200 { continue; }
-            let net_saving = (horizon * alpha * waste as f32) - ((1.0 - alpha) * kept_suffix as f32);
+            let overhead = if seen_notes.is_empty() { 0 } else { note_tokens + 12 };
+            let net_waste = waste.saturating_sub(overhead);
+            if net_waste == 0 { continue; }
+            let net_saving = (horizon * alpha * net_waste as f32)
+                - ((1.0 - alpha) * (kept_suffix + CACHE_BLOCK_TOKENS) as f32)
+                - overhead as f32;
             if net_saving > 0.0 && best.is_none_or(|(_, s)| net_saving >= s) {
                 best = Some((k, net_saving));
             }
