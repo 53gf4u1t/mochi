@@ -976,14 +976,14 @@ async fn companion_ask_project_fact_back_and_forth_jargon_stripping() -> Result<
         "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
         "boundaries": {"requirements": ["Identify database technology"], "prohibitions": [], "non_goals": []},
         "acceptance": {"expected_output": "Short factual answer", "done_when": ["Database identified from codebase"]},
-        "contingency": {"if_blocked": null}
+        "contingency": null
     }).to_string();
     let q2 = serde_json::json!({
         "mission": {"objective": "Explain SQLite WAL mode in plain non-technical language", "why": "User needs jargon-free explanation"},
         "situation": {"known_facts": ["Codebase uses SQLite WAL mode"], "hypotheses": [], "artifacts": []},
         "boundaries": {"requirements": ["Translate to plain user impact"], "prohibitions": [], "non_goals": []},
         "acceptance": {"expected_output": "Plain language summary", "done_when": ["No technical jargon remains"]},
-        "contingency": {"if_blocked": null}
+        "contingency": null
     }).to_string();
     let llm = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("f1", "ask_project_fact", q1),

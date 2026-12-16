@@ -93,7 +93,7 @@ fn mdp_json(objective: &str, why: &str, expected: &str, done_when: &str) -> serd
         "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
         "boundaries": {"requirements": [objective], "prohibitions": [], "non_goals": []},
         "acceptance": {"expected_output": expected, "done_when": [done_when]},
-        "contingency": {"if_blocked": null}
+        "contingency": null
     })
 }
 

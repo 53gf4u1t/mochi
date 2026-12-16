@@ -217,7 +217,7 @@ fn extract_parent_prohibitions(contract_toml: &str) -> Vec<String> {
 
 fn has_populated_optional_fields(pkt: &DelegationPacket) -> bool {
     !pkt.boundaries.non_goals.is_empty()
-        || pkt.contingency.if_blocked.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || pkt.contingency.as_deref().is_some_and(|s| !s.trim().is_empty())
 }
 
 fn compact_packet_json(pkt: &DelegationPacket) -> Value {
@@ -242,10 +242,10 @@ fn compact_packet_json(pkt: &DelegationPacket) -> Value {
     }
     m.insert("expected_output".into(), json!(pkt.acceptance.expected_output));
     m.insert("done_when".into(), json!(pkt.acceptance.done_when));
-    if let Some(ref b) = pkt.contingency.if_blocked
+    if let Some(ref b) = pkt.contingency
         && !b.trim().is_empty()
     {
-        m.insert("if_blocked".into(), json!(b));
+        m.insert("contingency".into(), json!(b));
     }
     Value::Object(m)
 }
@@ -1129,9 +1129,9 @@ pub async fn guard_commit_probe_plan(
     if any_optional_populated {
         modes.push(FailureModeSpec {
             id: "filler_check",
-            question: "Inspect optional fields (non_goals, if_blocked) in proposed_plan.probes for concrete specifics versus generic filler.",
+            question: "Inspect optional fields (non_goals, contingency) in proposed_plan.probes for concrete specifics versus generic filler.",
             pass_label: "concrete_task_specific",
-            pass_crit: "Populated non_goals or if_blocked state specific real exclusions or concrete fallback rules",
+            pass_crit: "Populated non_goals or contingency state specific real exclusions or concrete fallback rules",
             fail_label: "generic_platitude_filler",
             fail_crit: "Contains generic hollow filler such as 'try alternative method', 'be careful', or 'handle errors properly'",
             reinforcement: "Blocked [filler_check]: Leave conditional fields empty (`[]` or `null`) whenever they do not genuinely apply. Never pad sections with generic platitudes or hollow boilerplate.",
@@ -1190,9 +1190,9 @@ pub async fn guard_ask_project_fact(
     if has_populated_optional_fields(&pkt) {
         modes.push(FailureModeSpec {
             id: "filler_check",
-            question: "Inspect optional fields (non_goals, if_blocked) in proposed_delegation for concrete specifics versus generic filler.",
+            question: "Inspect optional fields (non_goals, contingency) in proposed_delegation for concrete specifics versus generic filler.",
             pass_label: "concrete_task_specific",
-            pass_crit: "Populated non_goals or if_blocked state specific real exclusions or concrete fallback rules",
+            pass_crit: "Populated non_goals or contingency state specific real exclusions or concrete fallback rules",
             fail_label: "generic_platitude_filler",
             fail_crit: "Contains hollow generic filler such as 'try alternative method', 'be careful', or 'handle errors properly'",
             reinforcement: "Blocked [filler_check]: Use `[]` or `null` for conditional sections that do not apply instead of padding with generic platitudes.",
@@ -1323,7 +1323,7 @@ pub async fn guard_dispatch_direct_executor(
     if has_populated_optional_fields(&pkt) {
         modes.push(FailureModeSpec {
             id: "filler_check",
-            question: "Inspect optional fields (hypotheses, non_goals, if_blocked) for concrete substance versus generic filler.",
+            question: "Inspect optional fields (non_goals, contingency) for concrete substance versus generic filler.",
             pass_label: "concrete_task_specific",
             pass_crit: "Concrete task-specific substance only",
             fail_label: "generic_platitude_filler",
@@ -1432,7 +1432,7 @@ pub async fn guard_manage_extension(
     if has_populated_optional_fields(&pkt) {
         modes.push(FailureModeSpec {
             id: "filler_check",
-            question: "Inspect optional fields (hypotheses, non_goals, if_blocked) for concrete substance versus generic filler.",
+            question: "Inspect optional fields (non_goals, contingency) for concrete substance versus generic filler.",
             pass_label: "concrete_task_specific",
             pass_crit: "Concrete substance only",
             fail_label: "generic_platitude_filler",
@@ -1533,7 +1533,7 @@ pub async fn guard_web_research_spawn(
     if has_populated_optional_fields(&pkt) {
         modes.push(FailureModeSpec {
             id: "filler_check",
-            question: "Inspect optional fields (hypotheses, non_goals, if_blocked) for concrete substance versus generic filler.",
+            question: "Inspect optional fields (non_goals, contingency) for concrete substance versus generic filler.",
             pass_label: "concrete_task_specific",
             pass_crit: "Concrete task-specific substance only",
             fail_label: "generic_platitude_filler",
@@ -2158,7 +2158,7 @@ pub async fn guard_web_fetch(
 mod tests {
     use super::*;
     use crate::protocol::{
-        AcceptanceSection, BoundariesSection, ContingencySection, MissionSection, SituationSection,
+        AcceptanceSection, BoundariesSection, MissionSection, SituationSection,
     };
 
     #[test]
@@ -2182,13 +2182,13 @@ mod tests {
                 expected_output: "Compiled Rust Probe verifying both failure classes".into(),
                 done_when: vec!["Unfixed codebase fails Probe; fixed codebase passes".into()],
             },
-            contingency: ContingencySection { if_blocked: None },
+            contingency: None,
         };
         let toml_s = pkt.to_toml_string().unwrap();
         assert!(toml_s.contains("[mission]"));
         assert!(toml_s.contains("[boundaries]"));
         assert!(toml_s.contains("prohibitions ="));
-        assert!(!toml_s.contains("if_blocked"));
+        assert!(!toml_s.contains("contingency"));
         let back = DelegationPacket::from_toml_str(&toml_s).unwrap();
         assert_eq!(back, pkt);
         assert!(pkt.validate_stage1().is_ok());

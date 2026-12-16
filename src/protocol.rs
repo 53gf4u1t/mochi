@@ -34,14 +34,15 @@ const SCHEMA_ECHO_MARKERS: &[&str] = &[
     "why the prior report did not resolve this gap",
 ];
 
-/// Primary cross-agent delegation contract (SMEAC / Commander's Intent x I-PASS x A2A).
+/// Primary cross-agent delegation contract (mission, situation, boundaries, acceptance, optional contingency).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DelegationPacket {
     pub mission: MissionSection,
     pub situation: SituationSection,
     pub boundaries: BoundariesSection,
     pub acceptance: AcceptanceSection,
-    pub contingency: ContingencySection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contingency: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -75,12 +76,6 @@ pub struct AcceptanceSection {
     pub expected_output: String,
     #[serde(default)]
     pub done_when: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct ContingencySection {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub if_blocked: Option<String>,
 }
 
 /// Warm-thread follow-up delta contract (FIPA query-ref) for `web_research_send`.
@@ -272,7 +267,7 @@ impl DelegationPacket {
             situation: SituationSection::default(),
             boundaries: BoundariesSection { requirements: vec![obj], prohibitions: vec![], non_goals: vec![] },
             acceptance: AcceptanceSection { expected_output: expected_output.into(), done_when: vec![done_when.into()] },
-            contingency: ContingencySection::default(),
+            contingency: None,
         }
     }
 
@@ -282,7 +277,7 @@ impl DelegationPacket {
         let Some(obj) = v.as_object() else {
             return Err(vec!["Delegation packet must be a JSON object.".into()]);
         };
-        require_object_keys(obj, "", &["mission", "situation", "boundaries", "acceptance", "contingency"], &mut errs);
+        require_object_keys(obj, "", &["mission", "situation", "boundaries", "acceptance"], &mut errs);
         if let Some(m) = obj.get("mission").and_then(Value::as_object) {
             require_object_keys(m, "mission.", &["objective", "why"], &mut errs);
         } else {
@@ -303,10 +298,11 @@ impl DelegationPacket {
         } else {
             errs.push("`acceptance` must be an object.".into());
         }
-        if let Some(c) = obj.get("contingency").and_then(Value::as_object) {
-            require_object_keys(c, "contingency.", &["if_blocked"], &mut errs);
-        } else {
-            errs.push("`contingency` must be an object.".into());
+        if let Some(raw_c) = obj.get("contingency")
+            && !raw_c.is_null()
+            && !raw_c.is_string()
+        {
+            errs.push("`contingency` must be a string or null.".into());
         }
         if !errs.is_empty() {
             return Err(errs);
@@ -337,14 +333,14 @@ impl DelegationPacket {
         validate_string_list("boundaries.non_goals", &self.boundaries.non_goals, false, errs);
         validate_core_text("acceptance.expected_output", &self.acceptance.expected_output, 8, errs);
         validate_string_list("acceptance.done_when", &self.acceptance.done_when, true, errs);
-        if let Some(fb) = &self.contingency.if_blocked {
+        if let Some(fb) = &self.contingency {
             let t = fb.trim();
             if is_placeholder_sentinel(t) {
-                errs.push("`contingency.if_blocked` uses a placeholder; pass `null` when no special fallback applies.".into());
+                errs.push("`contingency` uses a placeholder; pass `null` when no special fallback applies.".into());
             } else if is_schema_echo(t) {
-                errs.push("`contingency.if_blocked` echoes schema boilerplate.".into());
+                errs.push("`contingency` echoes schema boilerplate.".into());
             } else if t.len() < 8 {
-                errs.push("`contingency.if_blocked` is too brief; pass `null` or state a concrete fallback.".into());
+                errs.push("`contingency` is too brief; pass `null` or state a concrete fallback.".into());
             }
         }
     }
@@ -494,13 +490,8 @@ pub fn delegation_schema_properties() -> serde_json::Map<String, Value> {
         "additionalProperties": false
     }));
     m.insert("contingency".into(), json!({
-        "type": "object",
-        "description": "Optional fallback guidance if blocked or a key assumption fails.",
-        "properties": {
-            "if_blocked": { "type": ["string", "null"], "description": "Non-obvious fallback if blocked or assumption fails (null if none)." }
-        },
-        "required": ["if_blocked"],
-        "additionalProperties": false
+        "type": ["string", "null"],
+        "description": "Default null. Only write a specific backup rule if blocked; otherwise pass null."
     }));
     m
 }

@@ -302,7 +302,7 @@ fn main() {
             "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
             "boundaries": {"requirements": ["Compile zero-dependency Rust probe"], "prohibitions": [], "non_goals": []},
             "acceptance": {"expected_output": "Compiled probe binary", "done_when": ["smoke_rs_probe.rs compiles and passes --describe"]},
-            "contingency": {"if_blocked": null}
+            "contingency": null
         }],
         "remove_probes": [],
         "summary": "Planned smoke_rs_probe covering all requirements"

@@ -938,7 +938,7 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
         "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
         "boundaries": {"requirements": ["Cite official docs"], "prohibitions": [], "non_goals": []},
         "acceptance": {"expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"]},
-        "contingency": {"if_blocked": null}
+        "contingency": null
     }).to_string();
     let (ok1, out1) = handle_web_research_call_guarded(
         GuardAgent::Specifier,
@@ -963,7 +963,7 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
         "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
         "boundaries": {"requirements": ["Cite official docs"], "prohibitions": [], "non_goals": []},
         "acceptance": {"expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"]},
-        "contingency": {"if_blocked": null}
+        "contingency": null
     }).to_string();
     let (ok_dup, out_dup) = handle_web_research_call_guarded(
         GuardAgent::Specifier,

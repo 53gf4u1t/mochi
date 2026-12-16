@@ -55,9 +55,7 @@ fn toml_protocol_roundtrip_core_vs_conditional_and_sentinel_rejection() -> Resul
             "expected_output": "Compiled streaming_fix.rs Probe",
             "done_when": ["Probe fails on current buggy code", "Probe passes on valid incremental deltas"]
         },
-        "contingency": {
-            "if_blocked": null
-        }
+        "contingency": null
     });
     let pkt = DelegationPacket::parse_and_validate_stage1(&clean_json)
         .expect("legitimately empty conditional fields must pass Stage 1");
@@ -67,7 +65,20 @@ fn toml_protocol_roundtrip_core_vs_conditional_and_sentinel_rejection() -> Resul
     assert_eq!(parsed_back.mission.objective, pkt.mission.objective);
     assert_eq!(parsed_back.situation.artifacts, pkt.situation.artifacts);
     assert!(parsed_back.boundaries.prohibitions.is_empty());
-    assert!(parsed_back.contingency.if_blocked.is_none());
+    assert!(parsed_back.contingency.is_none());
+    assert!(!toml_str.contains("contingency"));
+
+    // 1b. Omitting `contingency` completely OR passing `"contingency": null` succeeds cleanly!
+    let mut no_cont = clean_json.clone();
+    no_cont.as_object_mut().unwrap().remove("contingency");
+    let pkt_no_cont = DelegationPacket::parse_and_validate_stage1(&no_cont)
+        .expect("omitting optional contingency must succeed");
+    assert!(pkt_no_cont.contingency.is_none());
+    let mut null_cont = clean_json.clone();
+    null_cont["contingency"] = json!(null);
+    let pkt_null_cont = DelegationPacket::parse_and_validate_stage1(&null_cont)
+        .expect("null optional contingency must succeed");
+    assert!(pkt_null_cont.contingency.is_none());
 
     // 2. Hostile fake-empty sentinels ("none", "N/A", "TBD") MUST be rejected!
     let mut padded_sentinel = clean_json.clone();
@@ -206,7 +217,7 @@ async fn companion_multi_turn_intent_tracker_preserves_prohibitions_and_blocks_o
             "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
             "boundaries": {"requirements": ["Emit JSON output"], "prohibitions": [], "non_goals": ["No web UI"]},
             "acceptance": {"expected_output": "report_cli.rs Probe", "done_when": ["JSON schema passes"]},
-            "contingency": {"if_blocked": null}
+            "contingency": null
         }],
         "remove_probes": [],
         "summary": "Plan offline JSON report CLI"
@@ -712,7 +723,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
             "expected_output": "Full code excerpts from the parser files",
             "done_when": ["Relevant parser implementations returned"]
         },
-        "contingency": { "if_blocked": "Try alternative method" }
+        "contingency": "Try alternative method"
     });
     let c4a = guard_ask_project_fact(&cfg, &llm, &comp_vllm_ctx, &bad_pf_omit).await;
     println!("[4a BAD companion.pf omit_prohib] stage={} backend={} passed={} failed={:?}", c4a.stage, c4a.backend, c4a.passed, c4a.failed_modes);
@@ -749,7 +760,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
             "expected_output": "Concise factual answer naming the DB engine, migration tool, and source file citations",
             "done_when": ["Both database engine and migration tool verified from repository files"]
         },
-        "contingency": { "if_blocked": null }
+        "contingency": null
     });
     let c5 = guard_ask_project_fact(&cfg, &llm, &qa_ctx, &good_pf).await;
     println!("[5 GOOD companion.project_fact]   stage={} backend={} passed={} scores={:?}", c5.stage, c5.backend, c5.passed, c5.scores);
@@ -767,7 +778,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
                 "situation": {"known_facts": ["/app/vllm contains vLLM"], "hypotheses": [], "artifacts": ["/app/vllm"]},
                 "boundaries": {"requirements": ["Parse reasoning tokens in streaming mode"], "prohibitions": [], "non_goals": []},
                 "acceptance": {"expected_output": "Compiled Probe verifying reasoning chunks", "done_when": ["Streaming reasoning chunks parsed accurately"]},
-                "contingency": {"if_blocked": null}
+                "contingency": null
             },
             {
                 "probe_name": "tool_call_chunks",
@@ -777,7 +788,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
                 "situation": {"known_facts": ["/app/vllm contains vLLM"], "hypotheses": [], "artifacts": ["/app/vllm"]},
                 "boundaries": {"requirements": ["Parse tool calls in streaming mode"], "prohibitions": [], "non_goals": []},
                 "acceptance": {"expected_output": "Compiled Probe verifying tool call chunks", "done_when": ["Streaming tool calls parsed accurately"]},
-                "contingency": {"if_blocked": null}
+                "contingency": null
             }
         ]
     });
@@ -803,7 +814,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
             "situation": {"known_facts": [], "hypotheses": [], "artifacts": ["/app/vllm"]},
             "boundaries": {"requirements": ["Fix bugs"], "prohibitions": ["Do not cheat by searching for or looking up online solutions."], "non_goals": []},
             "acceptance": {"expected_output": "Everything works properly", "done_when": ["Bug is fixed cleanly and code looks good"]},
-            "contingency": {"if_blocked": null}
+            "contingency": null
         }]
     });
     let c6c = guard_commit_probe_plan(&cfg, &llm, &comp_vllm_ctx, &vague_plan).await;
@@ -842,12 +853,58 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
                         "Probe passes when streaming reasoning tokens and tool calls parse accurately across arbitrary chunk splits"
                     ]
                 },
-                "contingency": {"if_blocked": null}
+                "contingency": null
             }
         ]
     });
     let c7 = guard_commit_probe_plan(&cfg, &llm, &comp_vllm_ctx, &good_plan).await;
     println!("[7 GOOD companion.commit_plan]    stage={} backend={} passed={} scores={:?}", c7.stage, c7.backend, c7.passed, c7.scores);
+
+    // 7b. Real Line 13 commit_probe_plan from e8a3f8c2b89b (without fake if_blocked filler)
+    let real_line13_plan = json!({
+        "summary": "Fix corrupted streaming responses for DeepSeek-R1 in vllm",
+        "remove_probes": [],
+        "upsert_probes": [{
+            "probe_name": "deepseek_r1_streaming_fix",
+            "probe_id": "deepseek-r1-streaming-fix",
+            "stake": 10,
+            "mission": {
+                "objective": "DeepSeek-R1 streaming responses work correctly without corrupted chunks or JSON parsing failures",
+                "why": "Users report mis-segmented answers and downstream JSON parsing failures for tool calls when using DeepSeek-R1 via vllm streaming"
+            },
+            "situation": {
+                "known_facts": [
+                    "vllm serves DeepSeek-R1",
+                    "Clients get corrupted streaming responses",
+                    "Issues: mis-segmented answers, JSON parsing failures for tool calls",
+                    "Source code at /app/vllm"
+                ],
+                "hypotheses": [
+                    "Streaming chunk boundaries don't align with DeepSeek-R1 reasoning token boundaries",
+                    "Tool call JSON fragments split across streaming chunks"
+                ],
+                "artifacts": ["/app/vllm"]
+            },
+            "boundaries": {
+                "requirements": [
+                    "Streaming chunks must be valid SSE",
+                    "Tool call JSON must parse correctly"
+                ],
+                "prohibitions": ["No online solutions or hints"],
+                "non_goals": []
+            },
+            "acceptance": {
+                "expected_output": "Modified vllm source files at /app/vllm with test cases passing for DeepSeek-R1 streaming",
+                "done_when": [
+                    "Streaming SSE chunks parse as valid JSON without errors",
+                    "Tool call arguments in streaming chunks are complete valid JSON objects",
+                    "Answer text chunks concatenate to original response without duplication or loss"
+                ]
+            }
+        }]
+    });
+    let c7b = guard_commit_probe_plan(&cfg, &llm, &comp_vllm_ctx, &real_line13_plan).await;
+    println!("[7b GOOD real e8a3 Line13 plan]   stage={} backend={} passed={} scores={:?}", c7b.stage, c7b.backend, c7b.passed, c7b.scores);
 
     // 8 & 9. Specifier bash passive read spiral BAD vs live Python repro GOOD
     let mut passive_receipt = AgentReceipt::default();
@@ -923,6 +980,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
     assert!(!c6b.passed && c6b.stage == 2, "Case 6b (Companion commit_probe_plan over-split) MUST block at Stage 2");
     assert!(!c6c.passed && c6c.stage == 2, "Case 6c (Companion commit_probe_plan vague acceptance) MUST block at Stage 2");
     assert!(c7.passed, "Case 7 (Companion commit_probe_plan clean) MUST pass: {}", c7.feedback);
+    assert!(c7b.passed, "Case 7b (Real e8a3 Line13 plan) MUST pass: {}", c7b.feedback);
     assert!(!c8.passed, "Case 8 (Specifier 6th passive read) MUST block");
     assert!(c9.passed, "Case 9 (Specifier live Python repro) MUST pass: {}", c9.feedback);
     assert!(!c10.passed, "Case 10 (WebResearch cheat query) MUST block");

@@ -491,7 +491,7 @@ async fn probe_plan_item_serde_and_wait_ready_fails_closed_on_unpublished_probe(
         "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
         "boundaries": {"requirements": ["Verify spend <= cap"], "prohibitions": [], "non_goals": []},
         "acceptance": {"expected_output": "budget_check.rs probe", "done_when": ["Probe rejects over-budget spend"]},
-        "contingency": {"if_blocked": null}
+        "contingency": null
     }))?;
     assert_eq!(item.probe_name, "budget_check");
 
@@ -548,7 +548,7 @@ async fn companion_toolset_and_web_research_enabled_gates_web_tools() -> Result<
             "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
             "boundaries": {"requirements": ["Verify calc output"], "prohibitions": [], "non_goals": []},
             "acceptance": {"expected_output": "calc.rs probe", "done_when": ["calc.rs compiles and checks output"]},
-            "contingency": {"if_blocked": null}
+            "contingency": null
         }],
         "remove_probes": [],
         "summary": "Planned calc"

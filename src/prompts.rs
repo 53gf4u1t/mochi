@@ -89,7 +89,7 @@ pub fn reactive_tool_execution_rule(has_bash: bool, has_web: bool) -> String {
 
 /// Shared multi-agent isolation and structured-packet discipline.
 pub fn agent_isolation_rule() -> &'static str {
-    "Isolation: other agents do not see your history, memory, files, or rules. Fill delegation fields cleanly (mission, situation, boundaries, acceptance, contingency); leave optional lists/fields empty (`[]`/`null`) when genuinely absent instead of padding filler."
+    "Isolation: other agents do not see your history, memory, files, or rules. Fill delegation fields cleanly (mission, situation, boundaries, acceptance; pass `contingency: null` unless a real backup rule applies) and leave empty lists as `[]` instead of padding filler."
 }
 
 /// Shared pacing and empirical-grounding rule.
