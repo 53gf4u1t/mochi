@@ -120,9 +120,11 @@ async fn fast_path_is_forbidden_when_no_probes_exist_yet() -> Result<()> {
     let write_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), val_probe_src("42"));
     let mut fp_bad = mdp_json("edit value.txt", "quick tweak", "updated value.txt", "value.txt updated");
     fp_bad.as_object_mut().unwrap().insert("summary".into(), json!("quick tweak"));
+    let fold_t1 = ResponseItem::function_call("uf0", "update_intent_state", r#"{"goals":["Check value.txt is 42"],"requirements":[],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#);
     let mock = Arc::new(MockLlmClient::new([
         // Companion attempts fast path with 0 Probes -> MUST be rejected!
         ResponseItem::function_call("fp0", "dispatch_direct_executor", fp_bad.to_string()),
+        fold_t1,
         // Falls back cleanly to commit_probe_plan
         ResponseItem::function_call("cp1", "commit_probe_plan", json!({"upsert_probes": [probe_item_json("calc", "calc-val", 8, "Verify value.txt == 42")], "remove_probes": [], "summary": "plan calc"}).to_string()),
         // Specifier authors calc.rs
@@ -149,9 +151,11 @@ async fn fast_path_clean_pass_merges_isolated_branch_and_skips_specifier() -> Re
 
     let mut fp_ok = mdp_json("Create note.txt with hello", "Add note without breaking calc", "note.txt", "note.txt contains hello and calc passes");
     fp_ok.as_object_mut().unwrap().insert("summary".into(), json!("Add note.txt"));
+    let fold_t1 = ResponseItem::function_call("uf1", "update_intent_state", r#"{"goals":["Add note.txt with hello"],"requirements":[],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#);
     let mock = Arc::new(MockLlmClient::new([
         // Companion chooses fast path
         ResponseItem::function_call("fp1", "dispatch_direct_executor", fp_ok.to_string()),
+        fold_t1,
         // Fast-Path Executor runs in isolated git branch
         ResponseItem::function_call("fe1", "bash", json!({"command": "echo hello > note.txt", "timeout_sec": 10, "reason": "create note.txt deliverable"}).to_string()),
         ResponseItem::function_call("fe2", "done", json!({"summary": "Created note.txt with hello", "reason": "deliverable written and ready for probe verification"}).to_string()),
@@ -189,9 +193,11 @@ async fn fast_path_reject_resumes_warm_executor_and_accept_launches_pure_specifi
     let update_probe_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), val_probe_src("100"));
     let mut fp_req = mdp_json("Update value.txt from 42 to 100", "User requested new value 100", "value.txt == 100", "value.txt contains 100");
     fp_req.as_object_mut().unwrap().insert("summary".into(), json!("Set value=100"));
+    let fold_t1 = ResponseItem::function_call("uf2", "update_intent_state", r#"{"goals":["Change value.txt from 42 to 100"],"requirements":[],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#);
     let mock = Arc::new(MockLlmClient::new([
         // 1. Companion dispatches fast path to change value from 42 -> 100
         ResponseItem::function_call("fp1", "dispatch_direct_executor", fp_req.to_string()),
+        fold_t1,
         // 2. Fast-Path Executor mistakenly sets 99 first -> Probe `calc` fails (42 -> FAIL)
         ResponseItem::function_call("fe1", "bash", json!({"command": "printf '99' > value.txt", "timeout_sec": 10, "reason": "update value.txt to requested value"}).to_string()),
         ResponseItem::function_call("fe2", "done", json!({"summary": "Updated value.txt in fast path", "reason": "value.txt written and ready for probe run"}).to_string()),
@@ -236,6 +242,14 @@ async fn companion_plan_dispatch_and_qa_pair_keep_clean_history() -> Result<()> 
     let cfg = MochiConfig::for_workspace(tmp.path());
     let plan1 = json!({"upsert_probes": [probe_item_json("dash", "dash", 7, "Build a minimal dashboard")], "remove_probes": [], "summary": "Dashboard"}).to_string();
     let plan2 = json!({"upsert_probes": [probe_item_json("dash", "dash", 7, "Build a minimal dashboard with CSV export")], "remove_probes": [], "summary": "CSV export"}).to_string();
+    let fold_turn1 = ResponseItem::function_call("uf0", "update_intent_state", json!({
+        "goals": ["Build a minimal dashboard"],
+        "requirements": ["Minimal dashboard"],
+        "prohibitions": [],
+        "non_goals": [],
+        "artifacts": [],
+        "superseded": []
+    }).to_string());
     let fold_turn2 = ResponseItem::function_call("uf1", "update_intent_state", json!({
         "goals": ["Build a minimal dashboard with CSV export"],
         "requirements": ["Minimal dashboard", "CSV export"],
@@ -246,6 +260,7 @@ async fn companion_plan_dispatch_and_qa_pair_keep_clean_history() -> Result<()> 
     }).to_string());
     let mock = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("p1", "commit_probe_plan", plan1),
+        fold_turn1,
         ResponseItem::assistant("Got it — builders are on it."),
         ResponseItem::function_call("q1", "ask_question", r#"{"question":"Dark or light theme?","options":["Dark","Light"],"multi_select":false,"note_prompt":"Why does this theme feel easier on your eyes?","reason":"clarify visual theme preference for dashboard"}"#),
         ResponseItem::function_call("p2", "commit_probe_plan", plan2),
@@ -508,8 +523,10 @@ async fn companion_keeps_pending_question_alive_when_user_chats_and_fact_agent_i
     // 2. Pending question stays open if user sends another message, and can be answered later cleanly!
     let tmp = tempdir()?;
     let cfg = MochiConfig::for_workspace(tmp.path());
+    let fold_t1 = ResponseItem::function_call("uf_t1", "update_intent_state", r#"{"goals":["Build me a dashboard"],"requirements":[],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#);
     let llm = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("q1", "ask_question", r#"{"question":"Pick a theme?","options":["Light","Dark"],"multi_select":false,"note_prompt":"What feels easiest on your eyes?","reason":"clarify dashboard theme preference before building"}"#),
+        fold_t1,
         ResponseItem::assistant("Sure, no rush — happy to chat whenever."),
     ]));
     let mut comp = Companion::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, None);
@@ -517,7 +534,8 @@ async fn companion_keeps_pending_question_alive_when_user_chats_and_fact_agent_i
     let chat = comp.handle_user_message("Wait, just saying hi first", None, None).await?;
     assert_eq!(chat.reply.as_deref(), Some("Sure, no rush — happy to chat whenever."));
     // Wire call 2 saw lean `[pending]` stub persisted once (KV-cache safe)
-    let wire_str = format!("{:?}", llm.recorded_calls()[1].input);
+    let comp_calls: Vec<_> = llm.recorded_calls().into_iter().filter(|c| !c.session_id.as_deref().unwrap_or("").contains("intent_tracker")).collect();
+    let wire_str = format!("{:?}", comp_calls[1].input);
     assert!(wire_str.contains(PENDING_WIRE_NOTE));
     let prefix_before = comp.history().to_vec();
     // Real history still keeps the question pending on reload!

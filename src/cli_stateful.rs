@@ -14,7 +14,7 @@ use crate::{
     rust_probe::load_rust_probe,
     sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover},
     session::SessionStore,
-    system_log::{SystemEventKind, SystemLogLlmClient},
+    system_log::SystemLogLlmClient,
     theme::ThemePalette,
     tui_state::PendingEscalation,
     worktree::{is_git_workspace, run_parallel_worktrees},
@@ -439,15 +439,6 @@ pub async fn run_ask_cmd(
     wait: bool,
     json_out: bool,
 ) -> Result<()> {
-    crate::system_log::emit(
-        cfg.project_id.as_deref(),
-        cfg.conversation_id.as_deref(),
-        SystemEventKind::UserMessage {
-            channel: "cli_ask".into(),
-            chars: message.len(),
-            attachments: 0,
-        },
-    );
     let (llm, clone) = build_live_clients(cfg, settings)?;
     if json_out {
         return print_turn_report(

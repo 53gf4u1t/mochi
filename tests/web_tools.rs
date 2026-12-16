@@ -409,11 +409,11 @@ async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_sta
     assert!(fact_traces.iter().all(|t| t.session == "project_fact" && t.session_id == "mochi:p1:project:project_fact:main"));
     assert_eq!(fact_traces[1].prefix_stable, Some(true));
 
-    // 3. SystemLogLlmClient::decide_noul records canonical role + full session_id trace
+    // 3. SystemLogLlmClient::decide_one records canonical role + full session_id trace
     let mock_dec = Arc::new(MockLlmClient::new(Vec::<ResponseItem>::new()).with_decisions([(true, 0.94)]));
     let counting_dec = SystemLogLlmClient::new(mock_dec as Arc<dyn mochi::llm::LlmClient>);
     let sid = cfg.session_id("clone_verdict", "esc-req_7");
-    let dec = counting_dec.decide_noul("perplexity/pplx-decider-v1.3:free", serde_json::json!("looks great"), "approve?", "yes", "no", Some(&sid)).await?;
+    let dec = counting_dec.decide_one("perplexity/pplx-decider-v1.3:free", serde_json::json!("looks great"), "approve?", "yes", "no", Some(&sid)).await?;
     assert_eq!(dec, Some((true, 0.94)));
     let dec_traces = counting_dec.traces();
     assert_eq!(dec_traces.len(), 1);

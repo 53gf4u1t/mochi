@@ -1098,8 +1098,7 @@ impl Companion {
                             .get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
                         let ans = format!(
                             "{FACT_TOOL_PREFIX}{}",
-                            agent
-                                .ask_packet(&pkt, "companion", now_unix_ms())
+                            Box::pin(agent.ask_packet(&pkt, "companion", now_unix_ms()))
                                 .await
                                 .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
                         );
@@ -1126,11 +1125,11 @@ impl Companion {
                             continue;
                         };
                         let req_toml = pkt.to_toml_string().unwrap_or_else(|_| user_message.trim().to_string());
-                        let out = crate::ext_maintainer::run_extension_request(
+                        let out = Box::pin(crate::ext_maintainer::run_extension_request(
                             &self.config,
                             Arc::clone(&self.llm),
                             &req_toml,
-                        )
+                        ))
                         .await
                         .unwrap_or_else(|e| format!("Extension update failed: {e}"));
                         self.transcript.push(ResponseItem::function_call_output(
@@ -1667,11 +1666,11 @@ impl Companion {
                             gv.feedback
                         } else if let Ok(pkt) = DelegationPacket::parse_and_validate_stage1(&v) {
                             let req = pkt.to_toml_string().unwrap_or(raw_args);
-                            let res = crate::ext_maintainer::run_extension_request(
+                            let res = Box::pin(crate::ext_maintainer::run_extension_request(
                                 &self.config,
                                 Arc::clone(&self.llm),
                                 &req,
-                            )
+                            ))
                             .await
                             .unwrap_or_else(|e| format!("Extension update failed: {e}"));
                             format!("{}{res}", crate::ext_maintainer::EXT_TOOL_PREFIX)
@@ -1688,8 +1687,7 @@ impl Companion {
                                 .get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
                             format!(
                                 "{FACT_TOOL_PREFIX}{}",
-                                agent
-                                    .ask_packet(&pkt, "companion", now_unix_ms())
+                                Box::pin(agent.ask_packet(&pkt, "companion", now_unix_ms()))
                                     .await
                                     .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
                             )

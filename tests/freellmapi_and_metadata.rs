@@ -2,7 +2,7 @@ use anyhow::Result;
 use mochi::companion::{Companion, load_history_records};
 use mochi::config::{DEFAULT_FREELLMAPI_URL, FREELLMAPI_MODEL, MochiConfig, UserSettings};
 use mochi::llm::{
-    ItemMeta, LlmClient, ProviderClient, ResponseItem, ResponseRequest, ToolChoice,
+    DecisionChoice, ItemMeta, LlmClient, ProviderClient, ResponseItem, ResponseRequest, ToolChoice,
     ToolDefinition, TranscriptRecord, format_bubble_timestamp, format_utc_datetime,
     split_message_meta_footer, stamp_message_with_meta,
 };
@@ -381,7 +381,12 @@ async fn freellmapi_exposes_only_auto_routes_responses_and_parses_search() -> Re
 
     // Decider calls `/v1/decisions` and falls back cleanly to Ok(None) if no decision key is enabled.
     let dec = client
-        .decide_noul_batch("auto", json!("prompt"), &[("A", "a", "x", "y")], None)
+        .decide_batch(
+            "auto",
+            json!({"text": "prompt"}),
+            &[DecisionChoice { id: "A", instructions: "a", pass_label: "pass", pass_criteria: "x", fail_label: "fail", fail_criteria: "y" }],
+            None,
+        )
         .await?;
     assert!(dec.is_none());
 

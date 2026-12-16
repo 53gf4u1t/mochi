@@ -188,14 +188,14 @@ async fn openrouter_parses_incomplete_max_output_tokens_and_executor_recovers_cl
                 })
             }
         }
-        async fn decide_noul_batch(
+        async fn decide_batch(
             &self,
             _model: &str,
             _state: Value,
-            questions: &[(&str, &str, &str, &str)],
+            questions: &[mochi::llm::DecisionChoice<'_>],
             _session_id: Option<&str>,
         ) -> Result<Option<std::collections::HashMap<String, f32>>> {
-            Ok(Some(questions.iter().map(|(k, ..)| ((*k).to_string(), 0.95)).collect()))
+            Ok(Some(questions.iter().map(|q| (q.id.to_string(), 0.95)).collect()))
         }
     }
     let dir = tempdir()?;

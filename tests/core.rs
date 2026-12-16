@@ -340,8 +340,10 @@ impl CloneBackend for RecordingClone {
 async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Result<()> {
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
+    let fold_t1 = ResponseItem::function_call("uf_t1", "update_intent_state", r#"{"goals":["Clean and minimal, not like Notion"],"requirements":[],"prohibitions":[],"non_goals":["Not like Notion"],"artifacts":[],"superseded":[]}"#);
     let llm = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("call_0", "ask_question", r#"{"question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"note_prompt":"Why does Notion slow you down?","reason":"clarify specific clutter pain points before planning"}"#),
+        fold_t1,
         ResponseItem::function_call("call_1", "ask_question", r#"{"question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"note_prompt":"Why does this layout feel better to you?","reason":"confirm layout structure preference with user"}"#),
         ResponseItem::function_call("call_2", "ask_question", r#"{"question":"How should missed days feel visually?","options":["Subtle gray dot","Rolling consistency %"],"multi_select":false,"note_prompt":"Why does that feel better to you?","reason":"clarify missed-day visual treatment"}"#),
     ]));
@@ -360,7 +362,7 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
     assert!(!cfg.ledger_path().exists(), "Companion must NEVER write ledger.json");
     // Verify Call #2 continues Call #1's exact KV-cache-hot prefix + native Responses function_call_output + sticky session_id!
     {
-        let calls = llm.recorded_calls();
+        let calls: Vec<_> = llm.recorded_calls().into_iter().filter(|c| !c.session_id.as_deref().unwrap_or("").contains("intent_tracker")).collect();
         assert_eq!(calls.len(), 2);
         let tnames: Vec<&str> = calls[0].tools.iter().map(|t| t.name.as_str()).collect();
         assert!(tnames.contains(&"ask_question"));

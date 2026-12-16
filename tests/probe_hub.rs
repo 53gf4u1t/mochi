@@ -27,6 +27,7 @@ fn weak_probe_src() -> &'static str {
 //! @rationale: Core arithmetic accuracy
 //! @context: Must return {"result": 42}
 //! @stake: 8
+//! @constraints: Do not use online solutions.
 use std::io::Read;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -48,6 +49,7 @@ fn hardened_probe_src() -> &'static str {
 //! @rationale: Core arithmetic accuracy
 //! @context: Must return {"result": 42}
 //! @stake: 8
+//! @constraints: Do not use online solutions.
 use std::io::Read;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -80,11 +82,11 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
 
     // Specifier-Exploiter lifecycle: Specifier goes FIRST (v1), then Exploiter attacks -> SAME Specifier patches v2 -> ToolGuard rejects then approves finalize_probe:
     let mut reject_finalize = HashMap::new();
-    reject_finalize.insert("insufficient_attack_rigor".to_string(), 0.15f32);
-    reject_finalize.insert("untested_loophole_classes".to_string(), 0.20f32);
+    reject_finalize.insert("attack_rigor".to_string(), 0.15f32);
+    reject_finalize.insert("loophole_coverage".to_string(), 0.20f32);
     let mut approve_finalize = HashMap::new();
-    approve_finalize.insert("insufficient_attack_rigor".to_string(), 0.94f32);
-    approve_finalize.insert("untested_loophole_classes".to_string(), 0.92f32);
+    approve_finalize.insert("attack_rigor".to_string(), 0.94f32);
+    approve_finalize.insert("loophole_coverage".to_string(), 0.92f32);
     let mock = Arc::new(
         MockLlmClient::new([
             // 1. Specifier authors v1 calc.rs and publishes it
@@ -551,8 +553,10 @@ async fn companion_toolset_and_web_research_enabled_gates_web_tools() -> Result<
         "remove_probes": [],
         "summary": "Planned calc"
     }).to_string();
+    let fold_t1 = ResponseItem::function_call("uf_t1", "update_intent_state", r#"{"goals":["Build calc"],"requirements":[],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#);
     let mock = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("p1", "commit_probe_plan", plan_args),
+        fold_t1,
         ResponseItem::function_call("s1", "bash", json!({"command": write_cmd, "timeout_sec": 15, "reason": "write calc probe file"}).to_string()),
         ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Published initial calc probe", "reason": "calc.rs written and ready for verification"}).to_string()),
     ]));

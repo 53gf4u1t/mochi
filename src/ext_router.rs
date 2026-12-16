@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use crate::{config::{DeciderKind, UserSettings}, llm::{LlmClient, ResponseItem, ResponseRequest}, provider_chain::ProviderChainClient};
+use crate::{config::{DeciderKind, UserSettings}, llm::{DecisionChoice, LlmClient, ResponseItem, ResponseRequest}, provider_chain::ProviderChainClient};
 
 pub const DECIDER_ROUTE_THRESHOLD: f32 = 0.55;
 
@@ -193,8 +193,24 @@ async fn classify_remote(s: &RouteSubject, allowed: &[AgentRole], settings: &Use
     let sid = format!("mochi:global:ext:ext_router:{}", if slug.is_empty() { "ext" } else { &slug });
     let state = format!("Extension: {} ({:?})\nDescription: {}\nTools/Notes: {}", s.name, s.kind, s.description, s.tool_summary);
     if settings.decider_kind == DeciderKind::Decision {
-        let qs: Vec<(&str, &str, &str, &str)> = allowed.iter().map(|&r| (r.key(), role_prompt(r), "Clearly useful for this agent's role", "Not relevant or inappropriate for this agent")).collect();
-        if let Ok(Some(map)) = chain.decide_noul_batch(&settings.decider_model, json!(state), &qs, Some(&sid)).await {
+        let state_json = json!({
+            "extension": s.name,
+            "kind": format!("{:?}", s.kind),
+            "description": s.description,
+            "tools_or_notes": s.tool_summary,
+        });
+        let qs: Vec<DecisionChoice<'_>> = allowed
+            .iter()
+            .map(|&r| DecisionChoice {
+                id: r.key(),
+                instructions: role_prompt(r),
+                pass_label: "useful_for_role",
+                pass_criteria: "Clearly useful for this agent's role",
+                fail_label: "not_relevant",
+                fail_criteria: "Not relevant or inappropriate for this agent",
+            })
+            .collect();
+        if let Ok(Some(map)) = chain.decide_batch(&settings.decider_model, state_json, &qs, Some(&sid)).await {
             let (mut picked, mut scores) = (Vec::new(), Vec::new());
             for &r in allowed {
                 let p = map.get(r.key()).copied().unwrap_or(0.0);

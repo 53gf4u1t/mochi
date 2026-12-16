@@ -1236,15 +1236,6 @@ pub async fn run_headless_cmd(
     if let Some(p) = log_out {
         sys_log.add_mirror(p.to_path_buf())?;
     }
-    sys_log.record(
-        cfg.project_id.as_deref(),
-        cfg.conversation_id.as_deref(),
-        SystemEventKind::UserMessage {
-            channel: "cli_run".into(),
-            chars: task.len(),
-            attachments: 0,
-        },
-    );
     let mut cur_settings = settings.clone();
     let mut cur_cfg = cfg.clone();
     loop {

@@ -280,15 +280,6 @@ pub(crate) fn spawn_ui_command(
             .unwrap_or_else(|| "tui".into());
         match cmd {
             UiCommand::SendUserMessage { text, sent_ms } => {
-                crate::system_log::emit(
-                    config.project_id.as_deref(),
-                    config.conversation_id.as_deref(),
-                    SystemEventKind::UserMessage {
-                        channel: "tui_companion".into(),
-                        chars: text.len(),
-                        attachments: 0,
-                    },
-                );
                 let _turn_guard = companion_lock.lock().await;
                 let mut orch = Companion::new(config.clone(), llm, clone_opt);
                 send_scoped(

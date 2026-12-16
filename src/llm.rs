@@ -420,6 +420,19 @@ fn freellmapi_dummy_tools() -> &'static [ToolDefinition] {
 
 // --- Client Trait ---
 
+/// One binary semantic classification question evaluated via System-One / Decisions `type: "choice"`.
+/// Using explicit competing semantic labels (`pass_label` vs `fail_label`) avoids System-1 `noul`
+/// acquiescence bias and returns calibrated `probabilities[pass_label] ∈ [0.0, 1.0]`.
+#[derive(Debug, Clone, Copy)]
+pub struct DecisionChoice<'a> {
+    pub id: &'a str,
+    pub instructions: &'a str,
+    pub pass_label: &'a str,
+    pub pass_criteria: &'a str,
+    pub fail_label: &'a str,
+    pub fail_criteria: &'a str,
+}
+
 #[async_trait]
 pub trait LlmClient: Send + Sync {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse>;
@@ -435,12 +448,13 @@ pub trait LlmClient: Send + Sync {
             .filter(|&n| n > 0)
     }
 
-    /// Queries System-One / Decisions API with one or more `noul` questions in a single request.
-    async fn decide_noul_batch(
+    /// Queries System-One / Decisions API with one or more `type: "choice"` questions in a single request.
+    /// Returns a map from each question `id` to `probabilities[pass_label]` (`0.0..=1.0`).
+    async fn decide_batch(
         &self,
         _model: &str,
         _state: Value,
-        _questions: &[(&str, &str, &str, &str)],
+        _questions: &[DecisionChoice<'_>],
         _session_id: Option<&str>,
     ) -> Result<Option<HashMap<String, f32>>> {
         Ok(None)
@@ -452,23 +466,26 @@ pub trait LlmClient: Send + Sync {
     /// Records a ToolGuard Stage-1 or Stage-2 verdict event into the unified system log.
     fn record_guard_event(&self, _ev: crate::system_log::GuardEventRecord) {}
 
-    /// Single-question convenience wrapper over `decide_noul_batch`.
-    async fn decide_noul(
+    /// Single-question convenience wrapper over `decide_batch`.
+    async fn decide_one(
         &self,
         model: &str,
         state: Value,
         instructions: &str,
-        true_crit: &str,
-        false_crit: &str,
+        pass_criteria: &str,
+        fail_criteria: &str,
         session_id: Option<&str>,
     ) -> Result<Option<(bool, f32)>> {
+        let q = DecisionChoice {
+            id: "verdict",
+            instructions,
+            pass_label: "pass",
+            pass_criteria,
+            fail_label: "fail",
+            fail_criteria,
+        };
         Ok(self
-            .decide_noul_batch(
-                model,
-                state,
-                &[("verdict", instructions, true_crit, false_crit)],
-                session_id,
-            )
+            .decide_batch(model, state, &[q], session_id)
             .await?
             .and_then(|m| m.get("verdict").copied())
             .map(|p| (p >= 0.5, p)))
@@ -1286,11 +1303,11 @@ impl LlmClient for ProviderClient {
         self.load_catalog().await.get(model).copied()
     }
 
-    async fn decide_noul_batch(
+    async fn decide_batch(
         &self,
         model: &str,
         state: Value,
-        questions: &[(&str, &str, &str, &str)],
+        questions: &[DecisionChoice<'_>],
         session_id: Option<&str>,
     ) -> Result<Option<HashMap<String, f32>>> {
         validate_model_id(model)?;
@@ -1299,13 +1316,16 @@ impl LlmClient for ProviderClient {
         }
         let qmap: serde_json::Map<String, Value> = questions
             .iter()
-            .map(|(k, ins, t, f)| {
+            .map(|q| {
+                let mut crit = serde_json::Map::new();
+                crit.insert(q.pass_label.to_string(), Value::String(q.pass_criteria.to_string()));
+                crit.insert(q.fail_label.to_string(), Value::String(q.fail_criteria.to_string()));
                 (
-                    (*k).to_string(),
+                    q.id.to_string(),
                     serde_json::json!({
-                        "type": "noul",
-                        "instructions": ins,
-                        "criteria": { "true": t, "false": f },
+                        "type": "choice",
+                        "instructions": q.instructions,
+                        "criteria": Value::Object(crit),
                     }),
                 )
             })
@@ -1345,19 +1365,21 @@ impl LlmClient for ProviderClient {
             .await
             .with_context(|| format!("parse {} Decisions JSON", self.provider_name()))?;
         let mut out = HashMap::with_capacity(questions.len());
-        for (k, _, _, _) in questions {
+        for q in questions {
+            let id = q.id;
+            let pl = q.pass_label;
             let p = val
-                .pointer(&format!("/answers/{k}/noul"))
-                .or_else(|| val.pointer(&format!("/results/{k}/probabilities/true")))
-                .or_else(|| val.pointer(&format!("/answers/{k}/probabilities/true")))
-                .or_else(|| val.pointer(&format!("/questions/{k}/true")))
+                .pointer(&format!("/answers/{id}/probabilities/{pl}"))
+                .or_else(|| val.pointer(&format!("/results/{id}/probabilities/{pl}")))
+                .or_else(|| val.pointer(&format!("/answers/{id}/noul")))
+                .or_else(|| val.pointer(&format!("/answers/{id}/probabilities/true")))
                 .and_then(Value::as_f64);
             if let Some(v) = p {
-                out.insert((*k).to_string(), v as f32);
+                out.insert(id.to_string(), v as f32);
             }
         }
         if out.is_empty() {
-            return Err(anyhow!("missing noul answers in {val}"));
+            return Err(anyhow!("missing decision choice answers in {val}"));
         }
         Ok(Some(out))
     }
@@ -1512,11 +1534,11 @@ impl LlmClient for MockLlmClient {
         })
     }
 
-    async fn decide_noul_batch(
+    async fn decide_batch(
         &self,
         _model: &str,
         _state: Value,
-        questions: &[(&str, &str, &str, &str)],
+        questions: &[DecisionChoice<'_>],
         session_id: Option<&str>,
     ) -> Result<Option<HashMap<String, f32>>> {
         let is_guard = session_id.is_some_and(|s| s.contains(":tool_guard:"));
@@ -1536,7 +1558,7 @@ impl LlmClient for MockLlmClient {
             }
             if let Some(p) = *self.default_guard_score.lock().unwrap() {
                 return Ok(Some(
-                    questions.iter().map(|(k, ..)| ((*k).to_string(), p)).collect(),
+                    questions.iter().map(|q| (q.id.to_string(), p)).collect(),
                 ));
             }
             return Ok(None);
@@ -1544,7 +1566,7 @@ impl LlmClient for MockLlmClient {
         Ok(self.decisions.lock().unwrap().pop_front().map(|(_, p)| {
             questions
                 .iter()
-                .map(|(k, ..)| ((*k).to_string(), p))
+                .map(|q| (q.id.to_string(), p))
                 .collect()
         }))
     }

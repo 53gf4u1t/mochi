@@ -202,10 +202,10 @@ async fn three_tier_multi_agent_router_safety_and_mock_decider() -> Result<()> {
             let _ = sock.read(&mut buf).await;
             let body = serde_json::json!({
                 "results": {
-                    "companion": { "probabilities": { "true": 0.89, "false": 0.11 } },
-                    "fact_agent":   { "probabilities": { "true": 0.15, "false": 0.85 } },
-                    "specifier":    { "probabilities": { "true": 0.72, "false": 0.28 } },
-                    "executor":     { "probabilities": { "true": 0.20, "false": 0.80 } }
+                    "companion": { "probabilities": { "useful_for_role": 0.89, "not_relevant": 0.11 } },
+                    "fact_agent":   { "probabilities": { "useful_for_role": 0.15, "not_relevant": 0.85 } },
+                    "specifier":    { "probabilities": { "useful_for_role": 0.72, "not_relevant": 0.28 } },
+                    "executor":     { "probabilities": { "useful_for_role": 0.20, "not_relevant": 0.80 } }
                 }
             }).to_string();
             let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());

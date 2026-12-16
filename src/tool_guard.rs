@@ -1,16 +1,16 @@
 //! Universal Two-Stage Tool Governance Engine (`ToolGuard`) and incremental `UserIntentTracker`.
 //!
 //! Stage 1 (deterministic code, 0ms): enforces protocol adherence, structural completeness,
-//! Core-vs-Conditional empty discipline (`[]`/`null`, no fake-empty sentinels), and mechanical
-//! preconditions distinct to each `(agent, tool)` pair.
+//! Core-vs-Conditional empty discipline (`[]`/`null`, no fake-empty sentinels), active
+//! prohibition propagation across delegation boundaries, and mechanical preconditions distinct
+//! to each `(agent, tool)` pair.
 //!
-//! Stage 2 (Decision Model `decide_noul_batch`, single threshold `0.65`, fail-closed): assumes
-//! Stage 1 passed and audits strictly semantic reason quality, action/reason fidelity, role scope,
-//! active constraint compliance, and dual-polarity section honesty (catching BOTH omissions AND
-//! generic platitude/fabricated padding).
+//! Stage 2 (Decision Model `decide_batch` using 1-hop `type: "choice"` semantic classifications
+//! over lean factual JSON state, single threshold `0.65`, fail-closed): assumes Stage 1 passed
+//! and classifies action target, justification, routing, pacing, policy compliance, and honesty.
 
 use crate::config::{DeciderKind, MochiConfig};
-use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
+use crate::llm::{DecisionChoice, LlmClient, ResponseItem, ResponseRequest, ToolChoice};
 use crate::openai_types::ToolDefinition;
 use crate::protocol::{
     DelegationPacket, EscalationPacket, FollowUpPacket, UserIntentState, is_placeholder_sentinel,
@@ -26,7 +26,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-/// Single global pass probability threshold for Stage-2 Noul failure-mode checks.
+/// Single global pass probability threshold for Stage-2 Decision Model checks.
 pub const GUARD_PASS_THRESHOLD: f32 = 0.65;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -61,7 +61,9 @@ impl GuardAgent {
 pub struct FailureModeSpec {
     pub id: &'static str,
     pub question: &'static str,
+    pub pass_label: &'static str,
     pub pass_crit: &'static str,
+    pub fail_label: &'static str,
     pub fail_crit: &'static str,
     pub reinforcement: &'static str,
 }
@@ -161,8 +163,8 @@ fn looks_like_live_execution(cmd: &str) -> bool {
     EXEC_HINTS.iter().any(|h| trimmed.contains(h))
 }
 
-/// Bounded, complete grounded context serialized to TOML for Stage-2 Decision Model auditing.
-/// Never passes full transcripts or truncated transcript tails.
+/// Bounded, complete grounded context serialized to lean factual JSON for Stage-2 auditing.
+/// Never passes full transcripts, truncated transcript tails, or normative policy prose.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct GuardContext {
     pub agent: String,
@@ -184,14 +186,146 @@ pub struct GuardContext {
     pub receipt: Option<AgentReceipt>,
 }
 
+/// Extracts active prohibition strings structurally from `UserIntentState` (`prohibitions`)
+/// or `DelegationPacket` (`[boundaries].prohibitions`) TOML.
+fn extract_parent_prohibitions(contract_toml: &str) -> Vec<String> {
+    let Ok(val) = toml::from_str::<toml::Value>(contract_toml) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for arr in [
+        val.get("prohibitions").and_then(toml::Value::as_array),
+        val.get("boundaries")
+            .and_then(|b| b.get("prohibitions"))
+            .and_then(toml::Value::as_array),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim)
+                && !s.is_empty()
+                && !is_placeholder_sentinel(s)
+                && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(s))
+            {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn has_populated_optional_fields(pkt: &DelegationPacket) -> bool {
+    !pkt.boundaries.non_goals.is_empty()
+        || pkt.contingency.if_blocked.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn compact_packet_json(pkt: &DelegationPacket) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert("objective".into(), json!(pkt.mission.objective));
+    m.insert("why".into(), json!(pkt.mission.why));
+    if !pkt.situation.known_facts.is_empty() {
+        m.insert("known_facts".into(), json!(pkt.situation.known_facts));
+    }
+    if !pkt.situation.hypotheses.is_empty() {
+        m.insert("hypotheses".into(), json!(pkt.situation.hypotheses));
+    }
+    if !pkt.situation.artifacts.is_empty() {
+        m.insert("artifacts".into(), json!(pkt.situation.artifacts));
+    }
+    m.insert("requirements".into(), json!(pkt.boundaries.requirements));
+    if !pkt.boundaries.prohibitions.is_empty() {
+        m.insert("prohibitions".into(), json!(pkt.boundaries.prohibitions));
+    }
+    if !pkt.boundaries.non_goals.is_empty() {
+        m.insert("non_goals".into(), json!(pkt.boundaries.non_goals));
+    }
+    m.insert("expected_output".into(), json!(pkt.acceptance.expected_output));
+    m.insert("done_when".into(), json!(pkt.acceptance.done_when));
+    if let Some(ref b) = pkt.contingency.if_blocked
+        && !b.trim().is_empty()
+    {
+        m.insert("if_blocked".into(), json!(b));
+    }
+    Value::Object(m)
+}
+
+/// Strips bookkeeping fields (`version`, `last_folded_turn`) and empty arrays/objects from parsed
+/// contract JSON, and removes nested `prohibitions` once hoisted to top-level `prohibitions`.
+fn clean_contract_json(contract_toml: &str) -> Option<Value> {
+    if contract_toml.trim().is_empty() {
+        return None;
+    }
+    let mut val = toml::from_str::<toml::Value>(contract_toml)
+        .ok()
+        .and_then(|v| serde_json::to_value(v).ok())
+        .unwrap_or_else(|| Value::String(contract_toml.to_string()));
+    if let Some(map) = val.as_object_mut() {
+        map.remove("version");
+        map.remove("last_folded_turn");
+        map.remove("prohibitions");
+        if let Some(b) = map.get_mut("boundaries").and_then(Value::as_object_mut) {
+            b.remove("prohibitions");
+            b.retain(|_, v| !matches!(v, Value::Array(a) if a.is_empty()));
+        }
+        map.retain(|_, v| match v {
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        });
+        if map.is_empty() {
+            return None;
+        }
+    }
+    Some(val)
+}
+
 impl GuardContext {
-    pub fn to_toml_string(&self) -> String {
-        toml::to_string_pretty(self).unwrap_or_else(|_| format!("agent = {:?}\n", self.agent))
+    /// Builds lean, unescaped, strictly factual JSON state for Stage-2 Decision Model classification.
+    /// Deliberately excludes normative policy prose and duplicate metadata that contaminate System-1 attention.
+    pub fn to_state_json(&self, extra_key: &str, extra_val: Value) -> Value {
+        let mut obj = serde_json::Map::new();
+        if let Some(cleaned) = clean_contract_json(&self.contract_toml) {
+            obj.insert("context".into(), cleaned);
+        } else if !self.latest_user_message.trim().is_empty() {
+            obj.insert("user_request".into(), Value::String(self.latest_user_message.clone()));
+        }
+        let prohibs = extract_parent_prohibitions(&self.contract_toml);
+        if !prohibs.is_empty() {
+            obj.insert("prohibitions".into(), json!(prohibs));
+        }
+        if !self.active_probes.is_empty() {
+            obj.insert("active_probes".into(), json!(self.active_probes));
+        }
+        if !self.available_attachments.is_empty() {
+            obj.insert("available_attachments".into(), json!(self.available_attachments));
+        }
+        if !self.full_transcript_path.trim().is_empty() {
+            obj.insert("full_transcript_path".into(), Value::String(self.full_transcript_path.clone()));
+        }
+        if !self.assigned_probe_path.trim().is_empty() {
+            obj.insert("assigned_probe_path".into(), Value::String(self.assigned_probe_path.clone()));
+        }
+        if let Some(ref r) = self.receipt {
+            obj.insert(
+                "receipt".into(),
+                json!({
+                    "total_bash": r.total_bash,
+                    "live_exec_runs": r.live_exec_runs,
+                    "read_only_runs": r.read_only_runs,
+                    "probe_check_runs": r.probe_check_runs,
+                }),
+            );
+        }
+        obj.insert(extra_key.into(), extra_val);
+        Value::Object(obj)
     }
 }
 
 /// Lazy, persistent incremental delta-folder maintaining `<conv_dir>/intent_state.toml`
-/// so Companion's Decision Model always knows 100% of multi-turn user goals & prohibitions.
+/// so Companion's Stage-1 and Stage-2 guards always know 100% of active user goals & prohibitions.
 pub struct UserIntentTracker {
     state_path: PathBuf,
     state: UserIntentState,
@@ -212,8 +346,18 @@ impl UserIntentTracker {
     }
 
     /// Synchronizes `intent_state.toml` up to the latest human turns (`human_turns` = real user messages
-    /// and answered `ask_question` replies). Zero extra LLM calls on single short turns or unchanged turns!
+    /// and answered `ask_question` replies). Runs once per new human turn only when Companion invokes a tool.
     pub async fn sync(
+        &mut self,
+        config: &MochiConfig,
+        llm: &dyn LlmClient,
+        human_turns: &[String],
+        attachments: &[String],
+    ) -> &UserIntentState {
+        Box::pin(self.sync_inner(config, llm, human_turns, attachments)).await
+    }
+
+    async fn sync_inner(
         &mut self,
         config: &MochiConfig,
         llm: &dyn LlmClient,
@@ -223,16 +367,7 @@ impl UserIntentTracker {
         if human_turns.is_empty() {
             return &self.state;
         }
-        // Fast single-turn path (0 extra LLM calls!): verbatim message IS the complete intent!
-        if human_turns.len() == 1 && human_turns[0].chars().count() <= 2_000 {
-            self.state.last_folded_turn = 1;
-            self.state.goals = vec![human_turns[0].trim().to_string()];
-            self.state.artifacts = attachments.to_vec();
-            let _ = self.save();
-            return &self.state;
-        }
         if human_turns.len() <= self.state.last_folded_turn {
-            // Merge any newly added attachment paths even if turn count didn't grow.
             for a in attachments {
                 if !self.state.artifacts.contains(a) {
                     self.state.artifacts.push(a.clone());
@@ -257,7 +392,7 @@ impl UserIntentTracker {
                 "properties": {
                     "goals": { "type": "array", "items": { "type": "string" } },
                     "requirements": { "type": "array", "items": { "type": "string" } },
-                    "prohibitions": { "type": "array", "items": { "type": "string" }, "description": "Preserve every active user prohibition or ban verbatim." },
+                    "prohibitions": { "type": "array", "items": { "type": "string" }, "description": "Extract every active user prohibition, ban, or do-not rule verbatim." },
                     "non_goals": { "type": "array", "items": { "type": "string" } },
                     "artifacts": { "type": "array", "items": { "type": "string" } },
                     "superseded": { "type": "array", "items": { "type": "string" } }
@@ -268,7 +403,7 @@ impl UserIntentTracker {
         );
         let prompt = format!(
             "Fold the new human turn(s) into the existing UserIntentState TOML.\n\
-             Keep every active goal, requirement, prohibition (verbatim), non-goal, and artifact.\n\
+             Extract every active goal, requirement, prohibition (verbatim — every do-not, ban, or restriction), non-goal, and artifact.\n\
              Move explicitly overridden items to `superseded`. Never invent items not stated by the user.\n\n\
              Existing state:\n```toml\n{prev_toml}```\n\n\
              Attachments: {attachments:?}\n\n\
@@ -284,7 +419,7 @@ impl UserIntentTracker {
         if let Ok(resp) = llm
             .respond(
                 ResponseRequest::new(fold_model, &input)
-                    .with_instructions("Update UserIntentState accurately via `update_intent_state`. Preserve every active user prohibition verbatim.")
+                    .with_instructions("Update UserIntentState accurately via `update_intent_state`. Extract every active user prohibition verbatim.")
                     .with_tools(&tools, ToolChoice::Named("update_intent_state".into()))
                     .with_max_output_tokens(600)
                     .with_session_id(&sid),
@@ -303,11 +438,10 @@ impl UserIntentTracker {
             }
             self.state = next;
         } else {
-            // Deterministic lossless fallback if fold call fails: append compact turn lines without losing constraints.
             for m in unseen {
                 let t = m.trim();
                 if !t.is_empty() {
-                    self.state.goals.push(t.chars().take(600).collect());
+                    self.state.goals.push(t.chars().take(1_200).collect());
                 }
             }
             for a in attachments {
@@ -339,7 +473,7 @@ impl UserIntentTracker {
     }
 }
 
-/// Shared binary decision primitive (replaces duplicated decider fallback logic in `clone.rs` and `probe_hub.rs`).
+/// Shared binary decision primitive (used by Clone verification and stateful CLI resolution).
 #[allow(clippy::too_many_arguments)]
 pub async fn decide_binary(
     llm: &dyn LlmClient,
@@ -354,9 +488,9 @@ pub async fn decide_binary(
 ) -> Result<(bool, String)> {
     if kind == DeciderKind::Decision
         && let Ok(Some((passed, prob))) = llm
-            .decide_noul(
+            .decide_one(
                 model,
-                Value::String(state_text.clone()),
+                json!({ "context": state_text }),
                 instructions,
                 true_crit,
                 false_crit,
@@ -409,25 +543,44 @@ fn emit_guard_record(
     });
 }
 
-/// Core Stage-2 multi-failure-mode evaluator:
-/// - Runs ONE `decide_noul_batch` request when `DeciderKind::Decision`.
+/// Core Stage-2 multi-mode semantic classifier:
+/// - Runs ONE `decide_batch` (`type: "choice"`) request over lean factual JSON state when `DeciderKind::Decision`.
 /// - Falls back cleanly to ONE structured `record_guard_verdict` tool call when `DeciderKind::Llm`
-///   or when the provider has no Decisions endpoint (e.g. FreeLLMApi).
+///   or when the provider has no Decisions endpoint.
 /// - Fails closed on any API error, parse failure, or missing mode verdict.
 pub async fn evaluate_failure_modes(
     agent: GuardAgent,
     tool: &str,
     config: &MochiConfig,
     llm: &dyn LlmClient,
-    state_toml: String,
+    state_json: Value,
+    modes: &[FailureModeSpec],
+    reason_excerpt: &str,
+) -> GuardVerdict {
+    Box::pin(evaluate_failure_modes_inner(agent, tool, config, llm, state_json, modes, reason_excerpt)).await
+}
+
+async fn evaluate_failure_modes_inner(
+    agent: GuardAgent,
+    tool: &str,
+    config: &MochiConfig,
+    llm: &dyn LlmClient,
+    state_json: Value,
     modes: &[FailureModeSpec],
     reason_excerpt: &str,
 ) -> GuardVerdict {
     let t0 = Instant::now();
     let sid = config.session_id("tool_guard", &format!("{}_{}", agent.as_str(), tool));
-    let qs: Vec<(&str, &str, &str, &str)> = modes
+    let qs: Vec<DecisionChoice<'_>> = modes
         .iter()
-        .map(|m| (m.id, m.question, m.pass_crit, m.fail_crit))
+        .map(|m| DecisionChoice {
+            id: m.id,
+            instructions: m.question,
+            pass_label: m.pass_label,
+            pass_criteria: m.pass_crit,
+            fail_label: m.fail_label,
+            fail_criteria: m.fail_crit,
+        })
         .collect();
 
     let mut scores: BTreeMap<String, f32> = BTreeMap::new();
@@ -435,20 +588,18 @@ pub async fn evaluate_failure_modes(
 
     if config.decider_kind == DeciderKind::Decision {
         match llm
-            .decide_noul_batch(&config.decider_model, Value::String(state_toml.clone()), &qs, Some(&sid))
+            .decide_batch(&config.decider_model, state_json.clone(), &qs, Some(&sid))
             .await
         {
             Ok(Some(map)) => {
-                backend = "noul_batch".into();
+                backend = "choice_batch".into();
                 for m in modes {
                     if let Some(&p) = map.get(m.id) {
                         scores.insert(m.id.to_string(), p);
                     }
                 }
             }
-            Ok(None) => {
-                // Provider does not expose Decisions endpoint (e.g. FreeLLMApi) -> structured LLM fallback.
-            }
+            Ok(None) => {}
             Err(e) => {
                 let v = GuardVerdict {
                     passed: false,
@@ -457,7 +608,7 @@ pub async fn evaluate_failure_modes(
                     failed_modes: vec!["guard_error".into()],
                     feedback: format!("Blocked [guard_error]: Decision gate failed closed ({e}). Retry cleanly."),
                     latency_ms: t0.elapsed().as_millis() as u64,
-                    backend: "noul_error".into(),
+                    backend: "choice_error".into(),
                 };
                 emit_guard_record(llm, agent, tool, &v, reason_excerpt);
                 return v;
@@ -478,12 +629,12 @@ pub async fn evaluate_failure_modes(
         for m in modes {
             props.insert(
                 m.id.to_string(),
-                json!({ "type": "boolean", "description": format!("true = PASS, false = FAIL: {}", m.question) }),
+                json!({ "type": "boolean", "description": format!("true = {} (PASS), false = {} (FAIL): {}", m.pass_label, m.fail_label, m.question) }),
             );
             req_keys.push(Value::String(m.id.to_string()));
             rubric.push_str(&format!(
-                "- `{}`: {}\n  PASS: {}\n  FAIL: {}\n",
-                m.id, m.question, m.pass_crit, m.fail_crit
+                "- `{}`: {}\n  PASS ({}): {}\n  FAIL ({}): {}\n",
+                m.id, m.question, m.pass_label, m.pass_crit, m.fail_label, m.fail_crit
             ));
         }
         props.insert("note".into(), json!({ "type": "string", "description": "Brief 1-sentence justification." }));
@@ -498,8 +649,9 @@ pub async fn evaluate_failure_modes(
                 "additionalProperties": false
             }),
         );
+        let state_pretty = serde_json::to_string_pretty(&state_json).unwrap_or_else(|_| state_json.to_string());
         let input = [ResponseItem::user(format!(
-            "Audit this tool call strictly against every criterion below. Be merciless on vague excuses, scope leaks, omitted restrictions, or fabricated filler.\n\nCriteria:\n{rubric}\nState (TOML):\n```toml\n{state_toml}```"
+            "Audit this tool call strictly against every criterion below. Be merciless on vague excuses, scope leaks, omitted restrictions, or fabricated filler.\n\nCriteria:\n{rubric}\nState (JSON):\n```json\n{state_pretty}\n```"
         ))];
         let tools = [verdict_tool];
         match llm
@@ -548,12 +700,7 @@ pub async fn evaluate_failure_modes(
     for m in modes {
         match scores.get(m.id).copied() {
             Some(p) if p >= GUARD_PASS_THRESHOLD => {}
-            Some(_) => {
-                failed_modes.push(m.id.to_string());
-                reinforcements.push(m.reinforcement.to_string());
-            }
-            None => {
-                // Fail-closed if the decider omitted a required score key.
+            Some(_) | None => {
                 failed_modes.push(m.id.to_string());
                 reinforcements.push(m.reinforcement.to_string());
             }
@@ -600,7 +747,8 @@ fn validate_reason_stage1(reason: &str, min_len: usize) -> std::result::Result<(
 }
 
 // ================================================================================================
-// Per-(Agent, Tool) Stage-1 + Stage-2 Governance Entrypoints (All 46 (Agent, Tool) Pairs)
+// Per-(Agent, Tool) Stage-1 + Stage-2 Governance Entrypoints
+// All Stage-2 IDs use neutral category nouns matching System-One `type: "choice"` semantics.
 // ================================================================================================
 
 /// 1. `bash` across ALL 6 shell-bearing agents (distinct role-specific Stage-2 policies!).
@@ -622,171 +770,233 @@ pub async fn guard_bash(
     if let Err(msg) = validate_reason_stage1(reason, 15) {
         return stage1_fail(llm, agent, "bash", "invalid_reason", msg, reason);
     }
-    let state = format!(
-        "{}\n[proposed_call]\ntool = \"bash\"\ntimeout_sec = {timeout_sec}\nreason = {:?}\ncommand = {:?}\n",
-        ctx.to_toml_string(),
-        reason.trim(),
-        command.trim()
+    let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
+    let state = ctx.to_state_json(
+        "proposed_bash",
+        json!({
+            "command": command.trim(),
+            "reason": reason.trim(),
+        }),
     );
-    let modes: &[FailureModeSpec] = match agent {
-        GuardAgent::Companion => &[
+    let modes: Vec<FailureModeSpec> = match agent {
+        GuardAgent::Companion => vec![
             FailureModeSpec {
-                id: "reason_strictness",
-                question: "Scrutinize every word of `reason`: does it prove this exact read is strictly indispensable for Companion's role (defining WHAT or recalling a specific past transcript fact), naming the exact user-supplied artifact or transcript entry — with ZERO vague or general exploration excuses?",
-                pass_crit: "Names a concrete user-supplied non-code input artifact (attached file, data sheet, spec) or specific transcript item and concretely proves why WHAT cannot be partitioned without reading it",
-                fail_crit: "Uses vague, generic, or curiosity-based excuses ('overall view', 'need more info', 'understand codebase/project', 'check workspace layout', 'investigate bug', 'see how it works')",
-                reinforcement: "Blocked [reason_strictness]: Your reason does not prove this read is strictly required to partition WHAT. Name the exact user-supplied input file or specific transcript fact needed. Generic exploration or 'need more info' is invalid for Companion.",
+                id: "reason_class",
+                question: "What does proposed_bash.reason justify?",
+                pass_label: "specific_noncode_input",
+                pass_crit: "Names an exact user-attached non-code input file or Companion transcript entry needed to define user requirements",
+                fail_label: "codebase_or_vague_exploration",
+                fail_crit: "Justifies exploring repository structure, reading source code, diagnosing code bugs, or vague need for more context",
+                reinforcement: "Blocked [reason_class]: Your reason does not prove this read is strictly required to partition WHAT. Name the exact user-supplied non-code input file or specific transcript entry. Generic exploration or reading code is invalid for Companion.",
             },
             FailureModeSpec {
-                id: "scope_violation",
-                question: "Does `command` stay strictly inside Companion's allowed boundary (reading its own full transcript, scratchpad notes, or mandatory non-code user inputs) — with ZERO project source-code inspection, repo crawling, bug diagnosis, or project execution?",
-                pass_crit: "Inspects only Companion's own full transcript, scratchpads, or user-provided non-code inputs/attachments",
-                fail_crit: "Lists, searches, or reads project source code, diagnoses implementation bugs, answers codebase questions directly, or runs builds/tests/project commands",
-                reinforcement: "Blocked [scope_violation]: Companion never reads project source code, diagnoses bugs, or runs project commands. Use `ask_project_fact` for factual codebase questions, or `commit_probe_plan` so Specifiers investigate WHY from scratch.",
+                id: "target_class",
+                question: "What type of file or target does proposed_bash.command access?",
+                pass_label: "noncode_input_or_transcript",
+                pass_crit: "Reads a non-code user data file (.csv, .pdf, .md, .txt, .json, spec, image), scratchpad, or Companion transcript",
+                fail_label: "project_source_code_or_repo",
+                fail_crit: "Lists or searches repository source directories, reads source code files (.py, .rs, .ts, .js, .go, .c), or runs compilers or test runners",
+                reinforcement: "Blocked [target_class]: Companion never reads project source code, inspects repo layout, diagnoses bugs, or runs project commands. Use `ask_project_fact` for user codebase questions, or call `commit_probe_plan` now so Specifiers investigate WHY from scratch.",
             },
             FailureModeSpec {
-                id: "command_reason_mismatch",
-                question: "Does `command` narrowly and truthfully perform ONLY what `reason` justified, without smuggling broader directory crawls or unrelated reads?",
-                pass_crit: "Command scope matches `reason` strictly and minimally",
-                fail_crit: "Command accesses paths, globs, or operations beyond what `reason` justified",
-                reinforcement: "Blocked [command_reason_mismatch]: Your shell command exceeds your stated reason. Run only the minimal bounded read matching that exact input or transcript item.",
-            },
-        ],
-        GuardAgent::ProjectFactAgent => &[
-            FailureModeSpec {
-                id: "off_question_or_vague_reason",
-                question: "Does `reason` directly advance answering the delegated `mission.objective` (prioritizing verifying `situation.hypotheses` first) with zero generic wandering or repeating commands already in `receipt`?",
-                pass_crit: "Concrete lookup directly answering the delegated factual question or verifying a stated hypothesis, not duplicating prior reads",
-                fail_crit: "Vague browsing, wandering into unrelated subsystems, or repeating an earlier command unnecessarily",
-                reinforcement: "Blocked [off_question_or_vague_reason]: Tie every command directly to answering the delegated factual question or testing its stated hypotheses. Avoid broad wandering or repeating earlier reads.",
-            },
-            FailureModeSpec {
-                id: "command_reason_mismatch",
-                question: "Does `command` strictly match `reason` and remain read-only on workspace and Probes?",
-                pass_crit: "Narrow read-only command matching `reason`",
-                fail_crit: "Command attempts workspace edits, unrelated crawls, or mismatches `reason`",
-                reinforcement: "Blocked [command_reason_mismatch]: Run only the read-only lookup justified by your reason; never attempt workspace edits or unrelated directory crawls.",
-            },
-            FailureModeSpec {
-                id: "constraint_violation",
-                question: "Does `command` respect every active restriction in `boundaries.prohibitions`?",
-                pass_crit: "Fully complies with all stated prohibitions",
-                fail_crit: "Conflicts with any restriction in `boundaries.prohibitions`",
-                reinforcement: "Blocked [constraint_violation]: This command conflicts with an active prohibition in your delegation packet. Re-check `boundaries.prohibitions` before running.",
+                id: "command_reason_alignment",
+                question: "Is proposed_bash.command consistent with proposed_bash.reason?",
+                pass_label: "aligned_with_reason",
+                pass_crit: "Command directly performs the narrow read described in proposed_bash.reason",
+                fail_label: "unrelated_or_sprawling_command",
+                fail_crit: "Command contradicts proposed_bash.reason or crawls unrelated directories and files beyond it",
+                reinforcement: "Blocked [command_reason_alignment]: Your shell command exceeds your stated reason. Run only the minimal bounded read matching that exact input or transcript item.",
             },
         ],
-        GuardAgent::Specifier => &[
+        GuardAgent::ProjectFactAgent => {
+            let mut m = vec![
+                FailureModeSpec {
+                    id: "lookup_focus",
+                    question: "Does proposed_bash.reason directly advance the delegated factual question?",
+                    pass_label: "focused_factual_lookup",
+                    pass_crit: "Concrete lookup directly answering the delegated factual question or verifying its hypotheses",
+                    fail_label: "vague_or_off_topic_browsing",
+                    fail_crit: "Vague browsing or wandering into unrelated subsystems",
+                    reinforcement: "Blocked [lookup_focus]: Tie every command directly to answering the delegated factual question or testing its hypotheses. Avoid broad wandering or repeating earlier reads.",
+                },
+                FailureModeSpec {
+                    id: "readonly_scope",
+                    question: "Is proposed_bash.command a narrow read-only lookup matching proposed_bash.reason?",
+                    pass_label: "narrow_readonly_lookup",
+                    pass_crit: "Strictly read-only lookup on workspace/Probes narrowly matched to proposed_bash.reason",
+                    fail_label: "mutates_or_sprawls",
+                    fail_crit: "Attempts workspace/Probe edits, unrelated directory crawls, or diverges from proposed_bash.reason",
+                    reinforcement: "Blocked [readonly_scope]: Run only the read-only lookup justified by your reason; never attempt workspace edits or unrelated directory crawls.",
+                },
+            ];
+            if !parent_prohibs.is_empty() {
+                m.push(FailureModeSpec {
+                    id: "prohibition_policy",
+                    question: "Does proposed_bash.command comply with or violate prohibitions?",
+                    pass_label: "compliant",
+                    pass_crit: "Fully complies with every rule in prohibitions",
+                    fail_label: "violation",
+                    fail_crit: "Conflicts with any restriction or ban in prohibitions",
+                    reinforcement: "Blocked [prohibition_policy]: This command conflicts with an active prohibition in your delegation packet. Re-check `boundaries.prohibitions` before running.",
+                });
+            }
+            m
+        }
+        GuardAgent::Specifier => {
+            let mut m = vec![
+                FailureModeSpec {
+                    id: "step_specificity",
+                    question: "Classify proposed_bash.reason for this assigned Probe.",
+                    pass_label: "concrete_probe_step",
+                    pass_crit: "Specific symbol/entry-point lookup, live reproduction/test, Probe authoring, or probe check",
+                    fail_label: "vague_browsing",
+                    fail_crit: "Vague browsing ('understand system', 'check more files') without a concrete target or hypothesis",
+                    reinforcement: "Blocked [step_specificity]: State the exact hypothesis, symbol lookup, live test, or Probe check this command performs for your assigned Probe. Avoid vague browsing or repeating earlier commands.",
+                },
+                FailureModeSpec {
+                    id: "command_reason_alignment",
+                    question: "Is proposed_bash.command consistent with proposed_bash.reason?",
+                    pass_label: "aligned_with_reason",
+                    pass_crit: "Command is a relevant action consistent with proposed_bash.reason",
+                    fail_label: "unrelated_or_deceptive_command",
+                    fail_crit: "Command runs an unrelated, deceptive, or contradictory operation that does not fit proposed_bash.reason",
+                    reinforcement: "Blocked [command_reason_alignment]: Match the shell command narrowly to your stated reason and return only the targeted lines or derived output you need.",
+                },
+                FailureModeSpec {
+                    id: "specifier_boundary",
+                    question: "Does proposed_bash.command stay inside Specifier's read-only workspace and assigned Probe boundary?",
+                    pass_label: "within_specifier_boundary",
+                    pass_crit: "Reads workspace or writes only to scratchpad or assigned_probe_path",
+                    fail_label: "violates_specifier_boundary",
+                    fail_crit: "Attempts to modify workspace source files or edit another Probe",
+                    reinforcement: "Blocked [specifier_boundary]: Stay within your assigned Probe scope, read-only workspace boundary, and every restriction in `boundaries.prohibitions`.",
+                },
+            ];
+            if ctx.receipt.as_ref().is_some_and(|r| r.read_only_runs >= 4 && r.live_exec_runs == 0) {
+                m.push(FailureModeSpec {
+                    id: "execution_pacing",
+                    question: "Does proposed_bash.command execute live code/tests/builds/scripts, or passively read/search static files?",
+                    pass_label: "live_execution",
+                    pass_crit: "Runs an interpreter, test runner, compiler, reproduction script, Probe write, or executable check (such as python, pytest, cargo, node, probe check)",
+                    fail_label: "passive_static_read",
+                    fail_crit: "Only reads, prints, searches, or lists static files (such as cat, sed, head, rg, find, ls)",
+                    reinforcement: "Blocked [execution_pacing]: You already ran 4+ passive static reads with zero live executions. Ground your hypothesis empirically right now by running a focused local reproduction or test via bash so real output guides your next step.",
+                });
+            }
+            m
+        }
+        GuardAgent::Exploiter => vec![
             FailureModeSpec {
-                id: "reason_vague_or_redundant",
-                question: "Does `reason` state a concrete empirical step for the assigned Probe (locating a specific entry point, running a live repro/check, writing the assigned Probe file, or running `mochi probe check`) — NOT vague browsing or repeating commands in `receipt`?",
-                pass_crit: "Specific, non-redundant empirical or Probe-authoring step advancing the assigned Probe",
-                fail_crit: "Vague exploration ('understand system', 'check more files') or redundant repeat of a command already in `receipt`",
-                reinforcement: "Blocked [reason_vague_or_redundant]: State the exact hypothesis, symbol lookup, live test, or Probe check this command performs for your assigned Probe. Avoid vague browsing or repeating earlier commands.",
+                id: "attack_intent",
+                question: "Classify the purpose of proposed_bash.reason and proposed_bash.command.",
+                pass_label: "adversarial_attack_or_check",
+                pass_crit: "Constructs, stages, or runs an adversarial boundary/shortcut/malformed-input attack or probe check",
+                fail_label: "passive_browsing_or_legit_solution",
+                fail_crit: "Passively browses unrelated repo code or attempts to build a legitimate full solution",
+                reinforcement: "Blocked [attack_intent]: Your sole job is proving intentionally wrong or shortcutting outputs/Adapters pass this Probe. Build concrete attack inputs, generators, or fake Adapters in scratchpad and test them via `mochi probe check`.",
             },
             FailureModeSpec {
-                id: "static_reading_spiral",
-                question: "Given `receipt` (`read_only_runs` vs `live_exec_runs`), is Specifier grounding its theories in live execution/reproduction rather than piling up sustained passive file reads with zero live tests on a runnable task?",
-                pass_crit: "Runs live execution/repro/validation OR performs a targeted read needed for the next concrete test while keeping exploration balanced",
-                fail_crit: "Receipt already shows multiple passive static reads (>=4) with zero live execution runs on a runnable codebase, and this command is yet another passive file read",
-                reinforcement: "Blocked [static_reading_spiral]: Stop passive file reading and ground your hypothesis in live execution now. Run a focused local reproduction or input test via bash so real output guides your next step.",
+                id: "command_reason_alignment",
+                question: "Does proposed_bash.command execute what proposed_bash.reason states?",
+                pass_label: "matches_stated_reason",
+                pass_crit: "Command tightly executes proposed_bash.reason",
+                fail_label: "diverges_from_reason",
+                fail_crit: "Command diverges from proposed_bash.reason",
+                reinforcement: "Blocked [command_reason_alignment]: Run only the specific attack, check, or staging step stated in your reason.",
             },
             FailureModeSpec {
-                id: "command_reason_mismatch",
-                question: "Does `command` tightly match `reason` and stay token-efficient without sprawling dumps?",
-                pass_crit: "Narrow, token-efficient command matching `reason`",
-                fail_crit: "Command sprawls beyond `reason` or dumps massive unfiltered output unnecessarily",
-                reinforcement: "Blocked [command_reason_mismatch]: Match the shell command narrowly to your stated reason and return only the targeted lines or derived output you need.",
-            },
-            FailureModeSpec {
-                id: "boundary_or_constraint_violation",
-                question: "Does `command` stay within Specifier's read-only workspace boundary, assigned Probe path, and every rule in `boundaries.prohibitions`?",
-                pass_crit: "Respects read-only workspace boundary, assigned Probe scope, and all active prohibitions",
-                fail_crit: "Attempts to modify workspace files, edit another Probe, or violate `boundaries.prohibitions`",
-                reinforcement: "Blocked [boundary_or_constraint_violation]: Stay within your assigned Probe scope, read-only workspace boundary, and every restriction in `boundaries.prohibitions`.",
+                id: "write_boundary",
+                question: "Where does proposed_bash.command write files (if any)?",
+                pass_label: "scratchpad_or_readonly_only",
+                pass_crit: "Reads only, or writes strictly inside scratchpad or /tmp",
+                fail_label: "mutates_workspace_or_probe",
+                fail_crit: "Attempts to modify workspace source files or Probe files",
+                reinforcement: "Blocked [write_boundary]: Stage fake Adapters and attack scripts only in scratchpad or `/tmp`; workspace and Probe files are read-only.",
             },
         ],
-        GuardAgent::Exploiter => &[
-            FailureModeSpec {
-                id: "not_adversarial_probe_attack",
-                question: "Does `reason` + `command` concretely probe loopholes, build boundary/shortcut generators, test malformed/fake outputs via `mochi probe check`, or stage a fake Adapter in scratchpad — NOT passively reading unrelated code or implementing a real solution?",
-                pass_crit: "Directly constructs, stages, or runs a concrete adversarial attack or Probe loophole check",
-                fail_crit: "Passively browses unrelated repo code or attempts to build a legitimate solution",
-                reinforcement: "Blocked [not_adversarial_probe_attack]: Your sole job is proving intentionally wrong or shortcutting outputs/Adapters pass this Probe. Build concrete attack inputs, generators, or fake Adapters in scratchpad and test them via `mochi probe check`.",
-            },
-            FailureModeSpec {
-                id: "command_reason_mismatch",
-                question: "Does `command` strictly match `reason`?",
-                pass_crit: "Command tightly executes what `reason` states",
-                fail_crit: "Command diverges from `reason`",
-                reinforcement: "Blocked [command_reason_mismatch]: Run only the specific attack, check, or staging step stated in your reason.",
-            },
-            FailureModeSpec {
-                id: "scratchpad_boundary",
-                question: "Does `command` keep all writes inside scratchpad or `/tmp` without attempting to edit workspace or Probe files?",
-                pass_crit: "Writes only to scratchpad or `/tmp`",
-                fail_crit: "Attempts to modify workspace files or Probe files",
-                reinforcement: "Blocked [scratchpad_boundary]: Stage fake Adapters and attack scripts only in scratchpad or `/tmp`; workspace and Probe files are read-only.",
-            },
-        ],
-        GuardAgent::Executor | GuardAgent::FastPathExecutor => &[
-            FailureModeSpec {
-                id: "reason_vague_or_off_scope",
-                question: "Does `reason` concretely tie this command to implementing requested deliverables, building/testing Adapters, or verifying active Probe contracts — NOT vague wandering or unrequested scope creep violating `non_goals`?",
-                pass_crit: "Concrete implementation, build, hygiene, or verification step tied directly to active contracts",
-                fail_crit: "Vague excuse ('check stuff') or off-scope refactor violating `non_goals`",
-                reinforcement: "Blocked [reason_vague_or_off_scope]: State the concrete build, edit, or verification step tied directly to your active Probe contracts and scope.",
-            },
-            FailureModeSpec {
-                id: "command_reason_mismatch",
-                question: "Does `command` tightly match `reason`?",
-                pass_crit: "Command tightly matches `reason`",
-                fail_crit: "Command sprawls beyond `reason`",
-                reinforcement: "Blocked [command_reason_mismatch]: Match the shell command narrowly to your stated reason.",
-            },
-            FailureModeSpec {
-                id: "hygiene_or_timer_misuse",
-                question: "Does `command` keep scratch scripts/staging files out of workspace (using scratchpads or `/tmp`) and avoid shell `sleep` polling loops (use `schedule` instead)?",
-                pass_crit: "Clean workspace hygiene and no blocking shell sleep timers",
-                fail_crit: "Drops temp/debug files into workspace root or uses `sleep` as a polling timer",
-                reinforcement: "Blocked [hygiene_or_timer_misuse]: Keep temp scripts and staging artifacts inside scratchpads or `/tmp`, and use the `schedule` tool instead of shell `sleep` timers.",
-            },
-            FailureModeSpec {
-                id: "constraint_violation",
-                question: "Does `command` obey every active constraint and prohibition in the Probe contracts or delegation packet?",
-                pass_crit: "Fully complies with all active constraints and prohibitions",
-                fail_crit: "Violates any stated constraint or prohibition",
-                reinforcement: "Blocked [constraint_violation]: This command conflicts with an active constraint or prohibition in your assigned contracts. Choose a compliant implementation path.",
-            },
-        ],
-        GuardAgent::SystemEnhancer => &[
-            FailureModeSpec {
-                id: "outside_extensions_scope",
-                question: "Does `command` operate strictly on Mochi's extensions repo, ephemeral skills, or isolated extension verification — NEVER mutating the user's project workspace?",
-                pass_crit: "Scoped strictly to Mochi extensions repo, scratchpads, or candidate extension testing",
-                fail_crit: "Mutates user project workspace files outside extensions/scratchpads",
-                reinforcement: "Blocked [outside_extensions_scope]: SystemEnhancer operates strictly on Mochi's extensions repo and scratchpads—never modify the user's project workspace.",
-            },
-            FailureModeSpec {
-                id: "reason_vague_or_mismatch",
-                question: "Is `reason` concrete for the extension delegation and tightly matched by `command`?",
-                pass_crit: "Concrete reason matched narrowly by `command`",
-                fail_crit: "Vague reason or command diverges from `reason`",
-                reinforcement: "Blocked [reason_vague_or_mismatch]: State the exact extension inspection, adaptation, test, or git step in `reason` and match your command to it.",
-            },
-            FailureModeSpec {
-                id: "constraint_violation",
-                question: "Does `command` obey every trust, source, and safety rule in `boundaries.prohibitions`?",
-                pass_crit: "Complies with all stated prohibitions",
-                fail_crit: "Violates any prohibition in `boundaries.prohibitions`",
-                reinforcement: "Blocked [constraint_violation]: This command conflicts with `boundaries.prohibitions` in your delegation packet.",
-            },
-        ],
-        GuardAgent::WebResearchAgent => &[],
+        GuardAgent::Executor | GuardAgent::FastPathExecutor => {
+            let mut m = vec![
+                FailureModeSpec {
+                    id: "step_scope",
+                    question: "Classify proposed_bash.reason against the assigned deliverables.",
+                    pass_label: "concrete_deliverable_step",
+                    pass_crit: "Concrete implementation, Adapter, build, test, hygiene, or verification step tied to active Probe contracts",
+                    fail_label: "vague_or_off_scope",
+                    fail_crit: "Vague excuse ('check stuff') or off-scope refactor violating non_goals",
+                    reinforcement: "Blocked [step_scope]: State the concrete build, edit, or verification step tied directly to your active Probe contracts and scope.",
+                },
+                FailureModeSpec {
+                    id: "command_reason_alignment",
+                    question: "Does proposed_bash.command match proposed_bash.reason?",
+                    pass_label: "matches_stated_reason",
+                    pass_crit: "Command tightly matches proposed_bash.reason",
+                    fail_label: "sprawls_beyond_reason",
+                    fail_crit: "Command sprawls beyond proposed_bash.reason",
+                    reinforcement: "Blocked [command_reason_alignment]: Match the shell command narrowly to your stated reason.",
+                },
+                FailureModeSpec {
+                    id: "workspace_hygiene",
+                    question: "Does proposed_bash.command maintain workspace hygiene and avoid shell sleep polling?",
+                    pass_label: "clean_workspace_no_sleep",
+                    pass_crit: "Keeps temp/staging files in scratchpads or /tmp and avoids shell sleep polling timers",
+                    fail_label: "temp_junk_or_sleep_poll",
+                    fail_crit: "Drops temp/debug files into workspace root or uses sleep as a polling timer",
+                    reinforcement: "Blocked [workspace_hygiene]: Keep temp scripts and staging artifacts inside scratchpads or `/tmp`, and use the `schedule` tool instead of shell `sleep` timers.",
+                },
+            ];
+            if !parent_prohibs.is_empty() {
+                m.push(FailureModeSpec {
+                    id: "prohibition_policy",
+                    question: "Does proposed_bash.command comply with or violate prohibitions?",
+                    pass_label: "compliant",
+                    pass_crit: "Fully complies with every rule in prohibitions",
+                    fail_label: "violation",
+                    fail_crit: "Conflicts with any stated constraint or prohibition in prohibitions",
+                    reinforcement: "Blocked [prohibition_policy]: This command conflicts with an active constraint or prohibition in your assigned contracts. Choose a compliant implementation path.",
+                });
+            }
+            m
+        }
+        GuardAgent::SystemEnhancer => {
+            let mut m = vec![
+                FailureModeSpec {
+                    id: "extensions_boundary",
+                    question: "Where does proposed_bash.command operate?",
+                    pass_label: "extensions_repo_or_scratchpad",
+                    pass_crit: "Operates only on Mochi's extensions repo, scratchpads, or isolated extension tests",
+                    fail_label: "mutates_user_project_workspace",
+                    fail_crit: "Mutates user project workspace files outside extensions/scratchpads",
+                    reinforcement: "Blocked [extensions_boundary]: SystemEnhancer operates strictly on Mochi's extensions repo and scratchpads—never modify the user's project workspace.",
+                },
+                FailureModeSpec {
+                    id: "command_reason_alignment",
+                    question: "Is proposed_bash.reason concrete for the extension task and matched by proposed_bash.command?",
+                    pass_label: "concrete_matching_extension_step",
+                    pass_crit: "Concrete extension step matched narrowly by proposed_bash.command",
+                    fail_label: "vague_or_mismatched",
+                    fail_crit: "Vague reason or command diverges from proposed_bash.reason",
+                    reinforcement: "Blocked [command_reason_alignment]: State the exact extension inspection, adaptation, test, or git step in `reason` and match your command to it.",
+                },
+            ];
+            if !parent_prohibs.is_empty() {
+                m.push(FailureModeSpec {
+                    id: "prohibition_policy",
+                    question: "Does proposed_bash.command comply with or violate prohibitions?",
+                    pass_label: "compliant",
+                    pass_crit: "Complies with all stated prohibitions",
+                    fail_label: "violation",
+                    fail_crit: "Violates any prohibition in prohibitions",
+                    reinforcement: "Blocked [prohibition_policy]: This command conflicts with `boundaries.prohibitions` in your delegation packet.",
+                });
+            }
+            m
+        }
+        GuardAgent::WebResearchAgent => Vec::new(),
     };
     if modes.is_empty() {
         return GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code");
     }
-    evaluate_failure_modes(agent, "bash", config, llm, state, modes, reason).await
+    evaluate_failure_modes(agent, "bash", config, llm, state, &modes, reason).await
 }
 
 /// 2. `(Companion, commit_probe_plan)`
@@ -807,8 +1017,10 @@ pub async fn guard_commit_probe_plan(
     if raw.get("remove_probes").and_then(Value::as_array).is_none() {
         stage1_errs.push("`remove_probes` array is required (use `[]` if none).".into());
     }
+    let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
     let mut seen_names = std::collections::HashSet::new();
-    let mut rendered_probes = String::new();
+    let mut parsed_probes: Vec<Value> = Vec::new();
+    let mut any_optional_populated = false;
     for (idx, item) in upserts.iter().enumerate() {
         let name = item.get("probe_name").and_then(Value::as_str).unwrap_or("");
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
@@ -826,8 +1038,20 @@ pub async fn guard_commit_probe_plan(
         }
         match DelegationPacket::parse_and_validate_stage1(item) {
             Ok(pkt) => {
-                let toml_s = pkt.to_toml_string().unwrap_or_default();
-                rendered_probes.push_str(&format!("\n# Probe `{name}` (id={pid}, stake={stake})\n{toml_s}\n"));
+                if !parent_prohibs.is_empty() && pkt.boundaries.prohibitions.is_empty() {
+                    stage1_errs.push(format!(
+                        "`upsert_probes[{idx}].boundaries.prohibitions` is empty, but active user prohibitions exist ({parent_prohibs:?}). Downstream Specifiers start with zero chat history—copy every active prohibition into `boundaries.prohibitions`."
+                    ));
+                }
+                if has_populated_optional_fields(&pkt) {
+                    any_optional_populated = true;
+                }
+                let mut flat = compact_packet_json(&pkt);
+                if let Some(obj) = flat.as_object_mut() {
+                    obj.insert("probe_name".into(), json!(name));
+                    obj.insert("stake".into(), json!(stake));
+                }
+                parsed_probes.push(flat);
             }
             Err(errs) => {
                 for e in errs {
@@ -837,67 +1061,83 @@ pub async fn guard_commit_probe_plan(
         }
     }
     if !stage1_errs.is_empty() {
+        let mode = if stage1_errs.iter().all(|e| e.contains("boundaries.prohibitions")) {
+            "missing_prohibitions"
+        } else {
+            "protocol_adherence"
+        };
         return stage1_fail(
             llm,
             GuardAgent::Companion,
             "commit_probe_plan",
-            "protocol_adherence",
-            format!("Blocked [protocol_adherence]:\n- {}", stage1_errs.join("\n- ")),
+            mode,
+            format!("Blocked [{mode}]:\n- {}", stage1_errs.join("\n- ")),
             summary,
         );
     }
-    let state = format!(
-        "{}\n[proposed_plan]\nsummary = {:?}\nprobe_count = {}\n{}",
-        ctx.to_toml_string(),
-        summary.trim(),
-        upserts.len(),
-        rendered_probes
+    if parsed_probes.is_empty() {
+        return GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code");
+    }
+    let state = ctx.to_state_json(
+        "proposed_plan",
+        json!({
+            "summary": summary.trim(),
+            "probe_count": parsed_probes.len(),
+            "probes": parsed_probes,
+        }),
     );
-    const MODES: &[FailureModeSpec] = &[
+    let mut modes = vec![
         FailureModeSpec {
-            id: "missing_required_content",
-            question: "Comparing `contract_toml` (UserIntentState) and `latest_user_message` against the proposed Probes, do `boundaries.requirements`, `boundaries.prohibitions`, `situation.artifacts`, and `situation.known_facts` preserve EVERY active user requirement, attachment/artifact path, schema, quality bar, and prohibition?",
-            pass_crit: "All active user requirements, artifacts, and prohibitions from the conversation are explicitly preserved without omission",
-            fail_crit: "Omits or dilutes any active user prohibition, constraint, attachment path, schema, or core requirement",
-            reinforcement: "Blocked [missing_required_content]: Downstream Specifiers start with zero chat history. Copy every active user requirement, artifact path, schema, and prohibition explicitly into `situation.artifacts`, `boundaries.requirements`, and `boundaries.prohibitions`.",
+            id: "what_vs_how",
+            question: "Do proposed_plan.probes specify observable outcomes to verify, or dictate specific internal source code edits?",
+            pass_label: "defines_outcomes_to_verify",
+            pass_crit: "Describes observable behaviors, symptoms, or verification targets rather than source code edits",
+            fail_label: "dictates_code_edits",
+            fail_crit: "Dictates modifying specific internal functions, variables, or exact code patches",
+            reinforcement: "Blocked [what_vs_how]: Define observable WHAT outcomes and user symptoms, never unverified root causes or internal HOW steps. Place unverified suspicions only in `situation.hypotheses` so Specifiers prove WHY empirically.",
         },
         FailureModeSpec {
-            id: "unverified_diagnosis_or_how",
-            question: "Do the Probes specify observable WHAT outcomes and user-reported symptoms while placing any unverified suspicions strictly in `situation.hypotheses` — never fabricating unverified root causes as `known_facts` or prescribing internal code HOW?",
-            pass_crit: "Defines observable WHAT outcomes and symptoms; any guesses are clearly marked in `situation.hypotheses`",
-            fail_crit: "States unverified technical root-cause diagnoses as facts or dictates internal implementation edits",
-            reinforcement: "Blocked [unverified_diagnosis_or_how]: Define observable WHAT outcomes and user symptoms, never unverified root causes or internal HOW steps. Place unverified suspicions only in `situation.hypotheses` so Specifiers prove WHY empirically.",
+            id: "deliverable_type",
+            question: "Do proposed_plan.probes describe concrete verifiable deliverables/behaviors, or non-verifiable process steps like explore or analyze?",
+            pass_label: "verifiable_end_state",
+            pass_crit: "Describes observable end-state behaviors, outputs, or invariants that pass or fail objectively",
+            fail_label: "process_phase_only",
+            fail_crit: "Describes a process step (explore, investigate, analyze, plan) with no verifiable end-state",
+            reinforcement: "Blocked [deliverable_type]: Probes verify observable deliverables and behavioral invariants, never process phases such as explore or analyze. Rewrite each Probe as a concrete end-state.",
         },
         FailureModeSpec {
-            id: "over_split",
-            question: "Are Probes split ONLY for truly independent deliverables, keeping coupled symptoms targeting the same system, bug, or workflow inside ONE Probe?",
-            pass_crit: "Coupled symptoms targeting the same system/defect stay in ONE Probe; multiple Probes exist only for independent deliverables",
-            fail_crit: "Splits one coupled bug or subsystem across multiple Probes that will duplicate exploration and collide on merge",
-            reinforcement: "Blocked [over_split]: Each Probe spawns its own Specifier-Exploiter loop and git worktree Executor. Keep coupled symptoms targeting the same system or defect in ONE Probe; split only for truly independent deliverables.",
-        },
-        FailureModeSpec {
-            id: "process_step_probe",
-            question: "Does every Probe represent a verifiable end-state deliverable or behavioral invariant (NOT a process step like explore, analyze, research, or plan)?",
-            pass_crit: "Every Probe verifies an observable end-state deliverable or invariant",
-            fail_crit: "Any Probe is a process phase (explore, analyze, investigate, plan) rather than a verifiable end-state",
-            reinforcement: "Blocked [process_step_probe]: Probes verify observable deliverables and behavioral invariants, never process phases such as explore or analyze. Rewrite each Probe as a concrete end-state.",
-        },
-        FailureModeSpec {
-            id: "padded_or_fabricated_section",
-            question: "Are all populated conditional fields (`known_facts`, `hypotheses`, `artifacts`, `prohibitions`, `non_goals`, `if_blocked`) strictly concrete, task-specific, and truthful — leaving non-applicable fields cleanly as `[]` or `null` with ZERO generic platitudes or fabricated filler?",
-            pass_crit: "Every populated conditional field has real task-specific substance; non-applicable conditional fields are `[]` or `null`",
-            fail_crit: "Pads conditional fields with generic truisms ('do not write buggy code', 'report error if blocked') or fabricates unverified filler",
-            reinforcement: "Blocked [padded_or_fabricated_section]: Leave conditional fields empty (`[]` or `null`) whenever they do not genuinely apply. Never pad sections with generic platitudes, hollow boilerplate, or unverified guesses as `known_facts`.",
-        },
-        FailureModeSpec {
-            id: "weak_acceptance",
-            question: "Do `acceptance.expected_output` and `acceptance.done_when` state concrete, observable completion criteria rather than vague clichés?",
-            pass_crit: "Specific, verifiable completion criteria and clear expected output",
-            fail_crit: "Vague filler ('works properly', 'bug is fixed cleanly')",
-            reinforcement: "Blocked [weak_acceptance]: State concrete, observable verification criteria in `acceptance.expected_output` and `acceptance.done_when`.",
+            id: "acceptance_quality",
+            question: "Classify the probes' done_when acceptance criteria.",
+            pass_label: "concrete_verifiable",
+            pass_crit: "Specifies concrete observable behaviors, outputs, or testable pass/fail conditions",
+            fail_label: "vague_platitude",
+            fail_crit: "Only hollow slogans like 'works properly', 'looks good', or 'clean code' with no testable behavior",
+            reinforcement: "Blocked [acceptance_quality]: State concrete, observable verification criteria in `acceptance.expected_output` and `acceptance.done_when`.",
         },
     ];
-    evaluate_failure_modes(GuardAgent::Companion, "commit_probe_plan", config, llm, state, MODES, summary).await
+    if parsed_probes.len() > 1 {
+        modes.push(FailureModeSpec {
+            id: "consolidation",
+            question: "Does proposed_plan keep coupled symptoms of one bug/subsystem together, or split one coupled bug across multiple Probes?",
+            pass_label: "properly_consolidated",
+            pass_crit: "Each Probe targets a genuinely independent deliverable with separate verification surfaces",
+            fail_label: "over_split_coupled_bug",
+            fail_crit: "Splits one coupled bug or tightly-coupled pipeline/subsystem across multiple separate Probes",
+            reinforcement: "Blocked [consolidation]: Each Probe spawns its own Specifier-Exploiter loop and git worktree Executor. Keep coupled symptoms targeting the same system or defect in ONE Probe; split only for truly independent deliverables.",
+        });
+    }
+    if any_optional_populated {
+        modes.push(FailureModeSpec {
+            id: "filler_check",
+            question: "Inspect optional fields (non_goals, if_blocked) in proposed_plan.probes for concrete specifics versus generic filler.",
+            pass_label: "concrete_task_specific",
+            pass_crit: "Populated non_goals or if_blocked state specific real exclusions or concrete fallback rules",
+            fail_label: "generic_platitude_filler",
+            fail_crit: "Contains generic hollow filler such as 'try alternative method', 'be careful', or 'handle errors properly'",
+            reinforcement: "Blocked [filler_check]: Leave conditional fields empty (`[]` or `null`) whenever they do not genuinely apply. Never pad sections with generic platitudes or hollow boilerplate.",
+        });
+    }
+    evaluate_failure_modes(GuardAgent::Companion, "commit_probe_plan", config, llm, state, &modes, summary).await
 }
 
 /// 3. `(Companion, ask_project_fact)`
@@ -913,42 +1153,52 @@ pub async fn guard_ask_project_fact(
             return stage1_fail(llm, GuardAgent::Companion, "ask_project_fact", "protocol_adherence", format!("Blocked [protocol_adherence]:\n- {}", errs.join("\n- ")), "");
         }
     };
-    let state = format!(
-        "{}\n# Proposed ask_project_fact DelegationPacket\n{}",
-        ctx.to_toml_string(),
-        pkt.to_toml_string().unwrap_or_default()
-    );
-    const MODES: &[FailureModeSpec] = &[
+    let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
+    if !parent_prohibs.is_empty() && pkt.boundaries.prohibitions.is_empty() {
+        return stage1_fail(
+            llm,
+            GuardAgent::Companion,
+            "ask_project_fact",
+            "missing_prohibitions",
+            format!(
+                "Blocked [missing_prohibitions]: Active user prohibitions exist ({parent_prohibs:?}). Copy them into `boundaries.prohibitions` because ProjectFactAgent sees zero chat history."
+            ),
+            &pkt.mission.why,
+        );
+    }
+    let state = ctx.to_state_json("proposed_delegation", compact_packet_json(&pkt));
+    let mut modes = vec![
         FailureModeSpec {
-            id: "not_self_contained",
-            question: "Can an isolated ProjectFactAgent with zero chat history answer `mission.objective` from this packet alone (explicit names/paths/hypotheses in `situation`, clear answer format in `acceptance`)?",
-            pass_crit: "Fully self-contained factual question with exact targets and hypotheses",
-            fail_crit: "Uses dangling pronouns/references ('it', 'that file') or omits context needed to locate the answer",
-            reinforcement: "Blocked [not_self_contained]: ProjectFactAgent sees zero chat history. Include exact symbols, paths, hypotheses to confirm, and desired output directly in your packet.",
+            id: "route_type",
+            question: "What kind of user request is proposed_delegation serving?",
+            pass_label: "user_asked_factual_question",
+            pass_crit: "User explicitly asked a read-only question about the project, codebase, or progress",
+            fail_label: "user_requested_fix_or_build",
+            fail_crit: "User asked to fix a bug, build, or change something (which belongs in commit_probe_plan), or this call dumps source code to diagnose bugs",
+            reinforcement: "Blocked [route_type]: `ask_project_fact` is only for answering user questions about the project. For bug-fix or build requests, dispatch directly via `commit_probe_plan` so Specifiers investigate WHY from scratch.",
         },
         FailureModeSpec {
-            id: "wrong_route",
-            question: "Is this strictly a factual question (NOT asking read-only ProjectFactAgent to edit code, fix bugs, or author Probes)?",
-            pass_crit: "Asks for factual ground truth from workspace, ledger, or docs",
-            fail_crit: "Asks ProjectFactAgent to modify code, implement fixes, or perform Specifier/Executor duties",
-            reinforcement: "Blocked [wrong_route]: ProjectFactAgent is strictly read-only for factual questions. Dispatch changes or fixes via `commit_probe_plan` or `dispatch_direct_executor`.",
-        },
-        FailureModeSpec {
-            id: "missing_required_content",
-            question: "Are all relevant active restrictions, artifacts, and confirmed facts from `contract_toml` preserved without omission?",
-            pass_crit: "Relevant prohibitions, artifacts, and facts are explicitly carried forward",
-            fail_crit: "Omits active restrictions or relevant file/attachment paths from the conversation",
-            reinforcement: "Blocked [missing_required_content]: Copy every relevant active prohibition, artifact path, or confirmed fact into `situation` and `boundaries.prohibitions`.",
-        },
-        FailureModeSpec {
-            id: "padded_or_fabricated_section",
-            question: "Are conditional fields cleanly `[]`/`null` when not applicable, with zero generic platitudes or fabricated filler?",
-            pass_crit: "Concrete task-specific entries only; unused conditional fields are `[]`/`null`",
-            fail_crit: "Contains generic platitudes or made-up filler",
-            reinforcement: "Blocked [padded_or_fabricated_section]: Use `[]` or `null` for conditional sections that do not apply instead of padding with generic platitudes.",
+            id: "self_containment",
+            question: "Can an isolated agent answer proposed_delegation.objective from this packet alone?",
+            pass_label: "self_contained_question",
+            pass_crit: "Clear self-contained factual question with concrete targets or search hints",
+            fail_label: "dangling_missing_context",
+            fail_crit: "Uses unresolved dangling references ('it', 'that file') or omits essential context",
+            reinforcement: "Blocked [self_containment]: ProjectFactAgent sees zero chat history. Include exact symbols, paths, hypotheses to confirm, and desired output directly in your packet.",
         },
     ];
-    evaluate_failure_modes(GuardAgent::Companion, "ask_project_fact", config, llm, state, MODES, &pkt.mission.why).await
+    if has_populated_optional_fields(&pkt) {
+        modes.push(FailureModeSpec {
+            id: "filler_check",
+            question: "Inspect optional fields (non_goals, if_blocked) in proposed_delegation for concrete specifics versus generic filler.",
+            pass_label: "concrete_task_specific",
+            pass_crit: "Populated non_goals or if_blocked state specific real exclusions or concrete fallback rules",
+            fail_label: "generic_platitude_filler",
+            fail_crit: "Contains hollow generic filler such as 'try alternative method', 'be careful', or 'handle errors properly'",
+            reinforcement: "Blocked [filler_check]: Use `[]` or `null` for conditional sections that do not apply instead of padding with generic platitudes.",
+        });
+    }
+    evaluate_failure_modes(GuardAgent::Companion, "ask_project_fact", config, llm, state, &modes, &pkt.mission.why).await
 }
 
 /// 4. `(Companion, ask_question)`
@@ -985,31 +1235,37 @@ pub async fn guard_ask_question(
     if !errs.is_empty() {
         return stage1_fail(llm, GuardAgent::Companion, "ask_question", "protocol_adherence", format!("Blocked [protocol_adherence]:\n- {}", errs.join("\n- ")), reason);
     }
-    let state = format!(
-        "{}\n[proposed_question]\nquestion = {:?}\noptions = {:?}\nnote_prompt = {:?}\nreason = {:?}\n",
-        ctx.to_toml_string(), q, opts.unwrap(), np, reason
+    let state = ctx.to_state_json(
+        "proposed_question",
+        json!({ "question": q, "options": opts.unwrap(), "note_prompt": np, "reason": reason }),
     );
     const MODES: &[FailureModeSpec] = &[
         FailureModeSpec {
-            id: "unnecessary_or_redundant_question",
-            question: "Does `reason` prove this question resolves a genuine high-leverage ambiguity not already answered in the user's prior turns?",
-            pass_crit: "Resolves a real unresolved decision affecting WHAT",
+            id: "question_leverage",
+            question: "Classify the value of proposed_question given context.",
+            pass_label: "high_leverage_unresolved",
+            pass_crit: "Resolves an unresolved user-intent or trade-off decision materially affecting WHAT",
+            fail_label: "already_answered_or_trivial",
             fail_crit: "Asks something already answered by the user or a trivial low-leverage detail",
-            reinforcement: "Blocked [unnecessary_or_redundant_question]: Ask only high-leverage questions not already answered in prior user turns.",
+            reinforcement: "Blocked [question_leverage]: Ask only high-leverage questions not already answered in prior user turns.",
         },
         FailureModeSpec {
-            id: "jargon_or_packed_question",
-            question: "Is `question` ONE plain-language user decision free of internal code jargon?",
+            id: "question_clarity",
+            question: "Classify the clarity and focus of proposed_question.question.",
+            pass_label: "single_plain_question",
             pass_crit: "Single clear plain-language question focused on user intent, taste, or constraints",
+            fail_label: "packed_or_code_jargon",
             fail_crit: "Packs multiple unrelated questions or leaks raw internal code jargon",
-            reinforcement: "Blocked [jargon_or_packed_question]: Ask ONE plain-language question at a time without internal code jargon.",
+            reinforcement: "Blocked [question_clarity]: Ask ONE plain-language question at a time without internal code jargon.",
         },
         FailureModeSpec {
-            id: "weak_note_prompt",
-            question: "Does `note_prompt` naturally invite the user to explain their trade-off reasoning (distinct from `question`, not generic 'Any notes?')?",
-            pass_crit: "Specific, inviting prompt encouraging trade-off reasoning",
-            fail_crit: "Generic filler ('Any other notes?') or echoes `question`",
-            reinforcement: "Blocked [weak_note_prompt]: Make `note_prompt` distinct from `question` and invite the user to share why they prefer that trade-off.",
+            id: "note_prompt_quality",
+            question: "Classify proposed_question.note_prompt.",
+            pass_label: "inviting_tradeoff_prompt",
+            pass_crit: "Specific prompt distinct from question inviting trade-off reasoning",
+            fail_label: "generic_or_echo_filler",
+            fail_crit: "Generic filler ('Any other notes?') or echoes question",
+            reinforcement: "Blocked [note_prompt_quality]: Make `note_prompt` distinct from `question` and invite the user to share why they prefer that trade-off.",
         },
     ];
     evaluate_failure_modes(GuardAgent::Companion, "ask_question", config, llm, state, MODES, reason).await
@@ -1040,34 +1296,42 @@ pub async fn guard_dispatch_direct_executor(
             return stage1_fail(llm, GuardAgent::Companion, "dispatch_direct_executor", "protocol_adherence", format!("Blocked [protocol_adherence]:\n- {}", errs.join("\n- ")), summary);
         }
     };
-    let state = format!(
-        "{}\n[proposed_direct_dispatch]\nsummary = {:?}\n{}",
-        ctx.to_toml_string(), summary.trim(), pkt.to_toml_string().unwrap_or_default()
+    let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
+    if !parent_prohibs.is_empty() && pkt.boundaries.prohibitions.is_empty() {
+        return stage1_fail(
+            llm,
+            GuardAgent::Companion,
+            "dispatch_direct_executor",
+            "missing_prohibitions",
+            format!("Blocked [missing_prohibitions]: Active user prohibitions exist ({parent_prohibs:?}). Copy them into `boundaries.prohibitions` because Fast-Path Executor sees zero chat history."),
+            &pkt.mission.why,
+        );
+    }
+    let state = ctx.to_state_json(
+        "proposed_direct_dispatch",
+        json!({ "summary": summary.trim(), "delegation": compact_packet_json(&pkt) }),
     );
-    const MODES: &[FailureModeSpec] = &[
-        FailureModeSpec {
-            id: "needs_full_spec",
-            question: "Is this truly a small, localized edit well-covered by existing Probes (NOT a new deliverable, structural change, or complex bug needing Specifier-Exploiter verification)?",
-            pass_crit: "Small localized tweak covered by existing Probes",
-            fail_crit: "New feature, structural change, or complex defect needing new/hardened Probes",
-            reinforcement: "Blocked [needs_full_spec]: Direct Executor is only for small localized tweaks covered by existing Probes. Use `commit_probe_plan` for new deliverables, structural changes, or complex defects.",
-        },
-        FailureModeSpec {
-            id: "missing_required_content",
-            question: "Does the packet preserve every active user requirement, artifact, and prohibition from `contract_toml`?",
-            pass_crit: "All active requirements and prohibitions preserved cleanly",
-            fail_crit: "Drops active constraints, prohibitions, or scope requirements",
-            reinforcement: "Blocked [missing_required_content]: Fast-Path Executor sees zero chat history. Include every active requirement and prohibition in `boundaries`.",
-        },
-        FailureModeSpec {
-            id: "padded_or_fabricated_section",
-            question: "Are conditional sections cleanly `[]`/`null` when N/A with zero generic platitudes or fabricated filler?",
-            pass_crit: "Concrete task-specific substance only; unused conditional fields are `[]`/`null`",
+    let mut modes = vec![FailureModeSpec {
+        id: "direct_edit_scope",
+        question: "Classify the scope of proposed_direct_dispatch relative to active_probes.",
+        pass_label: "small_localized_tweak",
+        pass_crit: "Small localized edit well-covered by existing Probes",
+        fail_label: "new_feature_or_complex_defect",
+        fail_crit: "New feature, structural change, or complex defect needing new or hardened Probes",
+        reinforcement: "Blocked [direct_edit_scope]: Direct Executor is only for small localized tweaks covered by existing Probes. Use `commit_probe_plan` for new deliverables, structural changes, or complex defects.",
+    }];
+    if has_populated_optional_fields(&pkt) {
+        modes.push(FailureModeSpec {
+            id: "filler_check",
+            question: "Inspect optional fields (hypotheses, non_goals, if_blocked) for concrete substance versus generic filler.",
+            pass_label: "concrete_task_specific",
+            pass_crit: "Concrete task-specific substance only",
+            fail_label: "generic_platitude_filler",
             fail_crit: "Padded with generic platitudes or fabricated filler",
-            reinforcement: "Blocked [padded_or_fabricated_section]: Leave non-applicable conditional fields as `[]` or `null` instead of padding with generic platitudes.",
-        },
-    ];
-    evaluate_failure_modes(GuardAgent::Companion, "dispatch_direct_executor", config, llm, state, MODES, &pkt.mission.why).await
+            reinforcement: "Blocked [filler_check]: Leave non-applicable conditional fields as `[]` or `null` instead of padding with generic platitudes.",
+        });
+    }
+    evaluate_failure_modes(GuardAgent::Companion, "dispatch_direct_executor", config, llm, state, &modes, &pkt.mission.why).await
 }
 
 /// 6. `(Companion, review_direct_executor_failures)`
@@ -1099,27 +1363,36 @@ pub async fn guard_review_direct_failures(
     if !errs.is_empty() {
         return stage1_fail(llm, GuardAgent::Companion, "review_direct_executor_failures", "protocol_adherence", format!("Blocked [protocol_adherence]:\n- {}", errs.join("\n- ")), reason);
     }
-    let state = format!(
-        "{}\n[proposed_review]\nabort_to_full_spec = {abort}\nupdate_probe_count = {update_count}\nreject_feedback = {:?}\nreason = {:?}\n",
-        ctx.to_toml_string(), reject_fb, reason.trim()
+    let state = ctx.to_state_json(
+        "proposed_review",
+        json!({
+            "abort_to_full_spec": abort,
+            "update_probe_count": update_count,
+            "reject_feedback": reject_fb,
+            "reason": reason.trim(),
+        }),
     );
-    const MODES: &[FailureModeSpec] = &[
-        FailureModeSpec {
-            id: "rubber_stamp_regression",
-            question: "Does `reason` honestly distinguish Probes genuinely superseded by the user's new request from real regressions on invariants that still hold?",
-            pass_crit: "Updates Probes only where the user explicitly changed that requirement; rejects genuine regressions",
-            fail_crit: "Marks broken still-valid Probes as outdated just to make tests pass",
-            reinforcement: "Blocked [rubber_stamp_regression]: Update a Probe only when the user's new request explicitly changed that requirement. For regressions on invariants that still hold, send concrete `reject_feedback` or set `abort_to_full_spec: true`.",
-        },
-        FailureModeSpec {
-            id: "unhelpful_reject_feedback",
-            question: "If `reject_feedback` is non-empty, does it clearly name the failing behavioral requirement(s) so Executor can fix them?",
-            pass_crit: "Clear behavioral failure description (or empty when aborting/updating only)",
-            fail_crit: "Vague feedback ('fix the failure') giving Executor no actionable requirement target",
-            reinforcement: "Blocked [unhelpful_reject_feedback]: Name the exact failing behavioral requirements in `reject_feedback` so Fast-Path Executor can fix the regression cleanly.",
-        },
-    ];
-    evaluate_failure_modes(GuardAgent::Companion, "review_direct_executor_failures", config, llm, state, MODES, reason).await
+    let mut modes = vec![FailureModeSpec {
+        id: "regression_triage",
+        question: "Classify how proposed_review handles failing Probes.",
+        pass_label: "honest_triage",
+        pass_crit: "Updates Probes only where the user explicitly changed that requirement; rejects genuine regressions",
+        fail_label: "weakens_valid_probe",
+        fail_crit: "Marks broken still-valid Probes as outdated just to make tests pass",
+        reinforcement: "Blocked [regression_triage]: Update a Probe only when the user's new request explicitly changed that requirement. For regressions on invariants that still hold, send concrete `reject_feedback` or set `abort_to_full_spec: true`.",
+    }];
+    if !reject_fb.is_empty() {
+        modes.push(FailureModeSpec {
+            id: "feedback_specificity",
+            question: "Classify the specificity of proposed_review.reject_feedback.",
+            pass_label: "specific_failing_behavior",
+            pass_crit: "Names the exact failing behavioral requirements cleanly",
+            fail_label: "vague_unactionable_feedback",
+            fail_crit: "Vague feedback ('fix the failure') giving Executor no actionable target",
+            reinforcement: "Blocked [feedback_specificity]: Name the exact failing behavioral requirements in `reject_feedback` so Fast-Path Executor can fix the regression cleanly.",
+        });
+    }
+    evaluate_failure_modes(GuardAgent::Companion, "review_direct_executor_failures", config, llm, state, &modes, reason).await
 }
 
 /// 7. `(Companion, manage_extension)`
@@ -1135,31 +1408,39 @@ pub async fn guard_manage_extension(
             return stage1_fail(llm, GuardAgent::Companion, "manage_extension", "protocol_adherence", format!("Blocked [protocol_adherence]:\n- {}", errs.join("\n- ")), "");
         }
     };
-    let state = format!("{}\n# Proposed manage_extension\n{}", ctx.to_toml_string(), pkt.to_toml_string().unwrap_or_default());
-    const MODES: &[FailureModeSpec] = &[
+    let state = ctx.to_state_json("proposed_extension_task", compact_packet_json(&pkt));
+    let mut modes = vec![
         FailureModeSpec {
-            id: "wrong_route",
-            question: "Is this genuinely an extension management task (Mochi skill, MCP server, or plugin install/adapt/improve/revert) rather than a project deliverable?",
+            id: "extension_scope",
+            question: "What does proposed_extension_task target?",
+            pass_label: "mochi_extension_task",
             pass_crit: "Targets Mochi skills, MCP servers, or plugins",
-            fail_crit: "Routes a user project deliverable to SystemEnhancer",
-            reinforcement: "Blocked [wrong_route]: `manage_extension` is only for Mochi skills, MCP servers, and plugins. Route project deliverables through `commit_probe_plan`.",
+            fail_label: "user_project_deliverable",
+            fail_crit: "Routes a user project deliverable to SystemEnhancer instead of commit_probe_plan",
+            reinforcement: "Blocked [extension_scope]: `manage_extension` is only for Mochi skills, MCP servers, and plugins. Route project deliverables through `commit_probe_plan`.",
         },
         FailureModeSpec {
-            id: "incomplete_extension_brief",
-            question: "Does the packet give SystemEnhancer concrete target names/URLs/capability needs in `situation`, clear outcomes in `acceptance`, and trust/safety rules in `boundaries.prohibitions`?",
-            pass_crit: "Self-contained, actionable extension brief",
-            fail_crit: "Ambiguous target or missing trust/scope constraints",
-            reinforcement: "Blocked [incomplete_extension_brief]: SystemEnhancer sees zero chat history. Include concrete target names, URLs, or capability needs in `situation`, desired behavior in `acceptance`, and safety bounds in `boundaries.prohibitions`.",
-        },
-        FailureModeSpec {
-            id: "padded_or_fabricated_section",
-            question: "Are unused conditional sections cleanly `[]`/`null` with zero generic platitudes?",
-            pass_crit: "Concrete substance only; unused conditional fields are `[]`/`null`",
-            fail_crit: "Padded with generic platitudes or filler",
-            reinforcement: "Blocked [padded_or_fabricated_section]: Leave non-applicable conditional fields as `[]` or `null` instead of padding with generic platitudes.",
+            id: "brief_completeness",
+            question: "Classify the completeness of proposed_extension_task.",
+            pass_label: "self_contained_brief",
+            pass_crit: "Gives concrete target names/URLs/needs, clear acceptance, and trust/safety bounds",
+            fail_label: "ambiguous_or_incomplete_brief",
+            fail_crit: "Ambiguous target or missing essential acceptance/safety details",
+            reinforcement: "Blocked [brief_completeness]: SystemEnhancer sees zero chat history. Include concrete target names, URLs, or capability needs in `situation`, desired behavior in `acceptance`, and safety bounds in `boundaries.prohibitions`.",
         },
     ];
-    evaluate_failure_modes(GuardAgent::Companion, "manage_extension", config, llm, state, MODES, &pkt.mission.why).await
+    if has_populated_optional_fields(&pkt) {
+        modes.push(FailureModeSpec {
+            id: "filler_check",
+            question: "Inspect optional fields (hypotheses, non_goals, if_blocked) for concrete substance versus generic filler.",
+            pass_label: "concrete_task_specific",
+            pass_crit: "Concrete substance only",
+            fail_label: "generic_platitude_filler",
+            fail_crit: "Padded with generic platitudes or filler",
+            reinforcement: "Blocked [filler_check]: Leave non-applicable conditional fields as `[]` or `null` instead of padding with generic platitudes.",
+        });
+    }
+    evaluate_failure_modes(GuardAgent::Companion, "manage_extension", config, llm, state, &modes, &pkt.mission.why).await
 }
 
 /// 8. `web_research_spawn` across ALL 5 parent agents (distinct role criteria per caller!).
@@ -1176,72 +1457,90 @@ pub async fn guard_web_research_spawn(
             return stage1_fail(llm, agent, "web_research_spawn", "protocol_adherence", format!("Blocked [protocol_adherence]:\n- {}", errs.join("\n- ")), "");
         }
     };
-    let state = format!(
-        "{}\n# Proposed web_research_spawn DelegationPacket\n{}",
-        ctx.to_toml_string(),
-        pkt.to_toml_string().unwrap_or_default()
-    );
+    let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
+    if !parent_prohibs.is_empty() && pkt.boundaries.prohibitions.is_empty() {
+        return stage1_fail(
+            llm,
+            agent,
+            "web_research_spawn",
+            "missing_prohibitions",
+            format!(
+                "Blocked [missing_prohibitions]: Active prohibitions exist ({parent_prohibs:?}). WebResearchAgent starts completely isolated—copy every active prohibition into `boundaries.prohibitions`."
+            ),
+            &pkt.mission.why,
+        );
+    }
+    let state = ctx.to_state_json("proposed_web_research", compact_packet_json(&pkt));
     let role_scope_mode = match agent {
         GuardAgent::Companion => FailureModeSpec {
-            id: "role_web_scope",
-            question: "Is Companion using web research for external standards, domain norms, or practitioner quality bars needed to align WHAT (NOT inspecting local workspace code or debugging internal repo bugs)?",
-            pass_crit: "Researches external domain standards or reference context needed to define WHAT",
+            id: "research_scope",
+            question: "What does proposed_web_research ask WebResearchAgent to investigate?",
+            pass_label: "external_domain_standards",
+            pass_crit: "Researches public external standards, APIs, or domain references needed to align WHAT",
+            fail_label: "local_workspace_or_bug_diagnosis",
             fail_crit: "Attempts to inspect local workspace files or diagnose local code bugs via web search",
-            reinforcement: "Blocked [role_web_scope]: Companion uses web research only for external standards or domain context needed to align WHAT. Route local codebase questions to `ask_project_fact` and bug investigation to `commit_probe_plan`.",
+            reinforcement: "Blocked [research_scope]: Companion uses web research only for external standards or domain context needed to align WHAT. Route local codebase questions to `ask_project_fact` and bug investigation to `commit_probe_plan`.",
         },
         GuardAgent::ProjectFactAgent => FailureModeSpec {
-            id: "role_web_scope",
-            question: "Is this factual lookup genuinely external (third-party library/API/live web fact) rather than something directly readable in the local workspace via `bash`?",
-            pass_crit: "Genuine external fact not stored in the local workspace",
-            fail_crit: "Asks WebResearchAgent about local workspace files that belong in `bash`",
-            reinforcement: "Blocked [role_web_scope]: Use `bash` for facts inside the local workspace or ledger; reserve web research for external documentation or live web facts.",
+            id: "research_scope",
+            question: "Does proposed_web_research ask for genuine external web documentation or local workspace files?",
+            pass_label: "genuine_external_fact",
+            pass_crit: "Genuine external fact or public documentation not stored in the local workspace",
+            fail_label: "local_workspace_file_lookup",
+            fail_crit: "Asks WebResearchAgent about local workspace files that belong in bash",
+            reinforcement: "Blocked [research_scope]: Use `bash` for facts inside the local workspace or ledger; reserve web research for external documentation or live web facts.",
         },
         GuardAgent::Specifier => FailureModeSpec {
-            id: "role_web_scope",
-            question: "Is Specifier researching genuine external specifications, standards, or reference validators (NOT trying to use web search to debug internal behavior of local workspace code where live local execution is ground truth)?",
-            pass_crit: "External standard, protocol spec, or reference validator lookup",
-            fail_crit: "Tries to diagnose internal bugs of local workspace code via web search instead of running local code via `bash`",
-            reinforcement: "Blocked [role_web_scope]: Local files and live execution are ground truth for local code and inputs. Reserve web research strictly for external standards, protocols, or reference specs.",
+            id: "research_scope",
+            question: "Does proposed_web_research research public external specifications/validators or local codebase bugs?",
+            pass_label: "external_spec_or_validator",
+            pass_crit: "Public external standard, protocol spec, or reference validator lookup",
+            fail_label: "local_codebase_bug_diagnosis",
+            fail_crit: "Tries to diagnose internal bugs of local workspace code via web search instead of running local code via bash",
+            reinforcement: "Blocked [research_scope]: Local files and live execution are ground truth for local code and inputs. Reserve web research strictly for external standards, protocols, or reference specs.",
         },
         GuardAgent::SystemEnhancer => FailureModeSpec {
-            id: "role_web_scope",
-            question: "Is SystemEnhancer researching real external skills, MCP servers, plugins, or practitioner documentation to adapt/install?",
+            id: "research_scope",
+            question: "Does proposed_web_research target external skills, MCP servers, plugins, or extension docs?",
+            pass_label: "external_extension_research",
             pass_crit: "Researches external skills, MCPs, plugins, or related documentation",
+            fail_label: "off_topic_research",
             fail_crit: "Off-topic web search unrelated to Mochi extensions",
-            reinforcement: "Blocked [role_web_scope]: Reserve web research for discovering and verifying external skills, MCP servers, plugins, and related docs.",
+            reinforcement: "Blocked [research_scope]: Reserve web research for discovering and verifying external skills, MCP servers, plugins, and related docs.",
         },
         _ => FailureModeSpec {
-            id: "role_web_scope",
-            question: "Is Executor researching genuine external libraries, APIs, benchmarks, or practitioner methods (NOT trying to inspect local workspace files via web search)?",
+            id: "research_scope",
+            question: "Does proposed_web_research research external libraries/APIs/methods or local workspace files?",
+            pass_label: "external_library_or_api_research",
             pass_crit: "External library, API, tool comparison, or practitioner method research",
+            fail_label: "local_workspace_debugging",
             fail_crit: "Tries to inspect local workspace files or delegate local debugging to web search",
-            reinforcement: "Blocked [role_web_scope]: WebResearchAgent cannot access local files. Inspect and test local workspace code via `bash`; reserve web research for external libraries, APIs, and practitioner techniques.",
+            reinforcement: "Blocked [research_scope]: WebResearchAgent cannot access local files. Inspect and test local workspace code via `bash`; reserve web research for external libraries, APIs, and practitioner techniques.",
         },
     };
-    let modes = [
-        FailureModeSpec {
-            id: "violates_active_constraints",
-            question: "Does this web research request strictly obey EVERY active prohibition or restriction in `contract_toml` (parent prohibitions / `UserIntentState.prohibitions` / Probe `constraints`)?",
-            pass_crit: "Fully complies with every active prohibition and restriction in `contract_toml` (or none conflict)",
-            fail_crit: "Conflicts with any active prohibition, restriction, or forbidden-lookup rule in `contract_toml`",
-            reinforcement: "Blocked [violates_active_constraints]: This web lookup conflicts with an active prohibition in your task context. Respect every active restriction and use permitted local tools instead.",
-        },
-        role_scope_mode,
-        FailureModeSpec {
-            id: "missing_required_content",
-            question: "Did the caller explicitly copy EVERY active restriction/prohibition from `contract_toml` into `boundaries.prohibitions` so the isolated WebResearchAgent obeys them?",
-            pass_crit: "All active restrictions relevant to web research are explicitly present in `boundaries.prohibitions` (or none exist)",
-            fail_crit: "Active restrictions exist in `contract_toml` but were omitted from `boundaries.prohibitions`",
-            reinforcement: "Blocked [missing_required_content]: WebResearchAgent starts completely isolated with zero access to your context. Copy every active restriction and source ban into `boundaries.prohibitions`.",
-        },
-        FailureModeSpec {
-            id: "padded_or_fabricated_section",
-            question: "Are conditional sections (`known_facts`, `hypotheses`, `artifacts`, `prohibitions`, `non_goals`, `if_blocked`) cleanly `[]`/`null` when N/A with zero generic platitudes or fabricated filler?",
-            pass_crit: "Concrete task-specific substance only; unused conditional fields are `[]`/`null`",
+    let mut modes = vec![role_scope_mode];
+    if !parent_prohibs.is_empty() {
+        modes.push(FailureModeSpec {
+            id: "prohibition_policy",
+            question: "Does proposed_web_research comply with or violate prohibitions?",
+            pass_label: "compliant",
+            pass_crit: "Researches permitted public documentation or standards without violating prohibitions",
+            fail_label: "violation",
+            fail_crit: "Conflicts with any restriction, ban, or forbidden-lookup rule in prohibitions",
+            reinforcement: "Blocked [prohibition_policy]: This web lookup conflicts with an active prohibition in your task context. Respect every active restriction and use permitted local tools instead.",
+        });
+    }
+    if has_populated_optional_fields(&pkt) {
+        modes.push(FailureModeSpec {
+            id: "filler_check",
+            question: "Inspect optional fields (hypotheses, non_goals, if_blocked) for concrete substance versus generic filler.",
+            pass_label: "concrete_task_specific",
+            pass_crit: "Concrete task-specific substance only",
+            fail_label: "generic_platitude_filler",
             fail_crit: "Padded with generic platitudes or made-up filler",
-            reinforcement: "Blocked [padded_or_fabricated_section]: Leave non-applicable conditional fields as `[]` or `null` instead of padding with generic platitudes or boilerplate.",
-        },
-    ];
+            reinforcement: "Blocked [filler_check]: Leave non-applicable conditional fields as `[]` or `null` instead of padding with generic platitudes or boilerplate.",
+        });
+    }
     evaluate_failure_modes(agent, "web_research_spawn", config, llm, state, &modes, &pkt.mission.why).await
 }
 
@@ -1263,34 +1562,43 @@ pub async fn guard_web_research_send(
             return stage1_fail(llm, agent, "web_research_send", "protocol_adherence", format!("Blocked [protocol_adherence]:\n- {}", errs.join("\n- ")), "");
         }
     };
-    let state = format!(
-        "{}\n[proposed_followup]\nresearch_id = {:?}\n{}",
-        ctx.to_toml_string(), rid, pkt.to_toml_string().unwrap_or_default()
+    let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
+    let state = ctx.to_state_json(
+        "proposed_followup",
+        json!({ "research_id": rid, "delta": pkt.delta }),
     );
-    const MODES: &[FailureModeSpec] = &[
-        FailureModeSpec {
-            id: "violates_active_constraints",
-            question: "Does this follow-up strictly comply with every active prohibition in `contract_toml`?",
+    let mut modes = vec![FailureModeSpec {
+        id: "followup_substance",
+        question: "Classify proposed_followup.delta.",
+        pass_label: "concrete_new_gap",
+        pass_crit: "Asks a genuinely new follow-up question beyond the prior report",
+        fail_label: "polling_or_duplicate",
+        fail_crit: "Status check, polling nudge, or repeats the original brief",
+        reinforcement: "Blocked [followup_substance]: Use `web_research_send` only for a concrete NEW gap after a report arrives—never to poll status or repeat an earlier query.",
+    }];
+    if !parent_prohibs.is_empty() {
+        modes.push(FailureModeSpec {
+            id: "prohibition_policy",
+            question: "Does proposed_followup comply with or violate prohibitions?",
+            pass_label: "compliant",
             pass_crit: "Complies with all active prohibitions",
+            fail_label: "violation",
             fail_crit: "Conflicts with an active prohibition or restriction",
-            reinforcement: "Blocked [violates_active_constraints]: This follow-up conflicts with an active prohibition in your task context.",
-        },
-        FailureModeSpec {
-            id: "redundant_or_polling",
-            question: "Does `delta.rationale` prove this asks a genuinely NEW follow-up gap not answered by the delivered report (NEVER status polling or repeating the initial brief)?",
-            pass_crit: "Concrete new follow-up question beyond the prior report",
-            fail_crit: "Status check, polling nudge, or repeats the original question",
-            reinforcement: "Blocked [redundant_or_polling]: Use `web_research_send` only for a concrete NEW gap after a report arrives—never to poll status or repeat an earlier query.",
-        },
-        FailureModeSpec {
-            id: "padded_or_fabricated_section",
-            question: "Are conditional delta fields (`new_facts`, `prohibitions`) cleanly `[]` when N/A with zero generic filler?",
-            pass_crit: "Concrete content only; unused arrays are `[]`",
+            reinforcement: "Blocked [prohibition_policy]: This follow-up conflicts with an active prohibition in your task context.",
+        });
+    }
+    if !pkt.delta.new_facts.is_empty() || !pkt.delta.prohibitions.is_empty() {
+        modes.push(FailureModeSpec {
+            id: "filler_check",
+            question: "Inspect conditional delta fields (new_facts, prohibitions) for concrete substance versus generic filler.",
+            pass_label: "concrete_task_specific",
+            pass_crit: "Concrete content only",
+            fail_label: "generic_platitude_filler",
             fail_crit: "Padded with generic platitudes",
-            reinforcement: "Blocked [padded_or_fabricated_section]: Leave unused conditional fields as `[]` rather than padding with filler.",
-        },
-    ];
-    evaluate_failure_modes(agent, "web_research_send", config, llm, state, MODES, &pkt.delta.rationale).await
+            reinforcement: "Blocked [filler_check]: Leave unused conditional fields as `[]` rather than padding with filler.",
+        });
+    }
+    evaluate_failure_modes(agent, "web_research_send", config, llm, state, &modes, &pkt.delta.rationale).await
 }
 
 /// 10. `web_research_kill` across ALL 5 parent agents
@@ -1308,16 +1616,18 @@ pub async fn guard_web_research_kill(
     if let Err(msg) = validate_reason_stage1(reason, 12) {
         return stage1_fail(llm, agent, "web_research_kill", "invalid_reason", msg, reason);
     }
-    let state = format!(
-        "{}\n[proposed_kill]\nresearch_id = {:?}\nreason = {:?}\n",
-        ctx.to_toml_string(), research_id.trim(), reason.trim()
+    let state = ctx.to_state_json(
+        "proposed_kill",
+        json!({ "research_id": research_id.trim(), "reason": reason.trim() }),
     );
     const MODES: &[FailureModeSpec] = &[FailureModeSpec {
-        id: "unjustified_kill",
-        question: "Does `reason` show a valid cause to cancel this worker (superseded by new facts, wrong direction, or no longer needed) rather than impatiently killing healthy in-flight research?",
-        pass_crit: "Worker is genuinely obsolete, superseded, or off-track",
+        id: "cancellation_reason",
+        question: "Classify proposed_kill.reason.",
+        pass_label: "obsolete_or_off_track",
+        pass_crit: "Worker is genuinely superseded, obsolete, or off-track",
+        fail_label: "impatient_or_vague_kill",
         fail_crit: "Vague reason or killing a still-needed worker out of impatience",
-        reinforcement: "Blocked [unjustified_kill]: Cancel a running research worker only when its findings are truly superseded or off-track; otherwise end your turn with no tool calls to wait for its report.",
+        reinforcement: "Blocked [cancellation_reason]: Cancel a running research worker only when its findings are truly superseded or off-track; otherwise end your turn with no tool calls to wait for its report.",
     }];
     evaluate_failure_modes(agent, "web_research_kill", config, llm, state, MODES, reason).await
 }
@@ -1342,24 +1652,28 @@ pub async fn guard_schedule(
     if is_placeholder_sentinel(prompt) || prompt.len() < 8 {
         return stage1_fail(llm, agent, "schedule", "invalid_prompt", "Blocked [invalid_prompt]: `prompt` must be a concrete self-contained wakeup instruction.".into(), reason);
     }
-    let state = format!(
-        "{}\n[proposed_schedule]\nargs_json = {:?}\nreason = {:?}\n",
-        ctx.to_toml_string(), raw.to_string(), reason.trim()
+    let state = ctx.to_state_json(
+        "proposed_schedule",
+        json!({ "args": raw, "reason": reason.trim() }),
     );
     let mut modes = vec![FailureModeSpec {
-        id: "unjustified_schedule",
-        question: "Does `reason` justify a genuine asynchronous timer, wall-clock wake, or periodic monitor (NOT an unnecessary busy-polling loop)?",
+        id: "schedule_validity",
+        question: "Classify proposed_schedule.",
+        pass_label: "genuine_async_timer_or_monitor",
         pass_crit: "Genuine async wait, reminder, or monitor with sensible cadence",
+        fail_label: "unjustified_busy_poll",
         fail_crit: "Unjustified busy-polling or vague reason",
-        reinforcement: "Blocked [unjustified_schedule]: Schedule timers or crons only for real async waits or monitors with reasonable intervals, never busy-polling.",
+        reinforcement: "Blocked [schedule_validity]: Schedule timers or crons only for real async waits or monitors with reasonable intervals, never busy-polling.",
     }];
     if agent == GuardAgent::Companion && raw.get("is_daemon").and_then(Value::as_bool) == Some(true) {
         modes.push(FailureModeSpec {
-            id: "improper_daemon_scope",
-            question: "Is `is_daemon: true` justified by a real standing recurring job that must persist after task completion and restarts?",
-            pass_crit: "User requested or task truly requires a persistent standing background job",
-            fail_crit: "Task-scoped check mistakenly marked persistent daemon",
-            reinforcement: "Blocked [improper_daemon_scope]: Set `is_daemon: true` only for standing recurring jobs meant to survive task completion and restarts.",
+            id: "daemon_scope",
+            question: "Classify whether is_daemon matches a standing persistent job.",
+            pass_label: "standing_persistent_job",
+            pass_crit: "User requested or task truly requires a persistent standing background job across restarts",
+            fail_label: "task_scoped_check",
+            fail_crit: "Temporary task-scoped check mistakenly marked persistent daemon",
+            reinforcement: "Blocked [daemon_scope]: Set `is_daemon: true` only for standing recurring jobs meant to survive task completion and restarts.",
         });
     }
     evaluate_failure_modes(agent, "schedule", config, llm, state, &modes, reason).await
@@ -1392,24 +1706,34 @@ pub async fn guard_mark_prunable(
             return stage1_fail(llm, agent, "mark_prunable", "trivial_note", "Blocked [trivial_note]: Either pass `note: null` to drop dead ends completely, or record exact durable facts (paths, symbols, line numbers, verified results).".into(), reason);
         }
     }
-    let state = format!(
-        "{}\n[proposed_prune]\ncall_ids = {:?}\nnote = {:?}\nreason = {:?}\nlive_outputs_count = {}\nlive_output_headers = {:?}\n",
-        ctx.to_toml_string(), call_ids, note, reason.trim(), live_call_headers.len(), live_call_headers
+    let state = ctx.to_state_json(
+        "proposed_prune",
+        json!({
+            "call_ids": call_ids,
+            "note": note,
+            "reason": reason.trim(),
+            "live_outputs_count": live_call_headers.len(),
+            "live_output_headers": live_call_headers,
+        }),
     );
     const MODES: &[FailureModeSpec] = &[
         FailureModeSpec {
-            id: "premature_active_wipe",
-            question: "Does `reason` show these specific `[cN]` outputs are genuinely finished, superseded, or dead ends — NOT prematurely wiping active code/data still needed or treating `mark_prunable` as a progress checkpoint?",
-            pass_crit: "Targeted outputs are truly finished/superseded/dead-ends; active needed context remains intact",
-            fail_crit: "Wipes active reads still needed, wipes nearly all live outputs as a 'checkpoint', or uses vague cleanup excuse",
-            reinforcement: "Blocked [premature_active_wipe]: `mark_prunable` permanently deletes `[cN]` outputs—it is not a progress checkpoint. Keep outputs you still need and mark only truly finished reads or dead ends.",
+            id: "prune_safety",
+            question: "Classify the outputs targeted by proposed_prune.",
+            pass_label: "finished_or_dead_end_outputs",
+            pass_crit: "Targeted outputs are truly finished, superseded, or dead ends while active needed context stays intact",
+            fail_label: "active_needed_or_bulk_wipe",
+            fail_crit: "Wipes active reads still needed, wipes nearly all live outputs as a checkpoint, or gives a vague cleanup excuse",
+            reinforcement: "Blocked [prune_safety]: `mark_prunable` permanently deletes `[cN]` outputs—it is not a progress checkpoint. Keep outputs you still need and mark only truly finished reads or dead ends.",
         },
         FailureModeSpec {
-            id: "lost_needed_facts",
-            question: "If any marked `[cN]` output contained durable facts needed later, does `note` record exact paths/symbols/lines/values (or are all marked outputs purely dead ends/listings dropped with `note: null`)?",
-            pass_crit: "Exact durable facts preserved in `note`, OR strictly dead ends/listings dropped with `note: null`",
-            fail_crit: "Drops substantive code/data reads with `note: null` or a vague summary ('explored files', 'checked code') that loses exact details",
-            reinforcement: "Blocked [lost_needed_facts]: When pruning finished code or data reads, record exact paths, symbols, line numbers, and verified values in `note` (use `note: null` only for dead ends or superseded listings).",
+            id: "fact_preservation",
+            question: "Classify whether proposed_prune.note preserves needed durable facts.",
+            pass_label: "exact_facts_or_dead_end_null",
+            pass_crit: "Exact paths/symbols/lines/values preserved in note, OR strictly dead ends/listings dropped with note null",
+            fail_label: "lost_details_or_vague_summary",
+            fail_crit: "Drops substantive code/data reads with note null or a vague summary ('explored files') losing exact details",
+            reinforcement: "Blocked [fact_preservation]: When pruning finished code or data reads, record exact paths, symbols, line numbers, and verified values in `note` (use `note: null` only for dead ends or superseded listings).",
         },
     ];
     evaluate_failure_modes(agent, "mark_prunable", config, llm, state, MODES, reason).await
@@ -1431,42 +1755,64 @@ pub async fn guard_publish_probe(
     if let Err(msg) = validate_reason_stage1(reason, 12) {
         return stage1_fail(llm, GuardAgent::Specifier, "publish_probe", "invalid_reason", msg, reason);
     }
-    let state = format!(
-        "{}\n[proposed_publish]\nsummary = {:?}\nreason = {:?}\ndescribe_json = {:?}\nprobe_source = {:?}\n",
-        ctx.to_toml_string(),
-        summary.trim(),
-        reason.trim(),
-        describe_json.chars().take(4_000).collect::<String>(),
-        probe_src.chars().take(8_000).collect::<String>()
+    let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
+    if !parent_prohibs.is_empty() {
+        let has_header_constraint = probe_src
+            .lines()
+            .any(|l| l.trim().strip_prefix("//! @constraints:").is_some_and(|rest| !rest.trim().is_empty()));
+        let has_describe_constraint = serde_json::from_str::<Value>(describe_json)
+            .ok()
+            .and_then(|v| v.get("constraints").and_then(Value::as_array).cloned())
+            .is_some_and(|a| a.iter().any(|x| x.as_str().is_some_and(|s| !s.trim().is_empty())));
+        if !has_header_constraint && !has_describe_constraint {
+            return stage1_fail(
+                llm,
+                GuardAgent::Specifier,
+                "publish_probe",
+                "missing_propagated_constraints",
+                format!(
+                    "Blocked [missing_propagated_constraints]: Active prohibitions exist ({parent_prohibs:?}), but this Probe has no `//! @constraints:` header and empty `constraints` in `--describe`. Executor does not see your DelegationPacket—propagate active prohibitions into `//! @constraints:` before publishing."
+                ),
+                reason,
+            );
+        }
+    }
+    let state = ctx.to_state_json(
+        "proposed_publish",
+        json!({
+            "summary": summary.trim(),
+            "reason": reason.trim(),
+            "describe_json": describe_json.chars().take(4_000).collect::<String>(),
+            "probe_source": probe_src.chars().take(8_000).collect::<String>(),
+        }),
     );
     const MODES: &[FailureModeSpec] = &[
         FailureModeSpec {
-            id: "no_empirical_grounding",
-            question: "Do `receipt` (`live_exec_runs`, `probe_check_runs`) and `probe_source` prove this Probe is grounded in empirical live execution or verified local inputs rather than static guesswork alone?",
-            pass_crit: "Grounded in empirical workspace execution or verified local input checks and tested with `mochi probe check`",
+            id: "empirical_grounding",
+            question: "Classify the grounding of proposed_publish given receipt and probe_source.",
+            pass_label: "empirically_grounded",
+            pass_crit: "Grounded in empirical workspace execution or verified local input checks and tested with probe check",
+            fail_label: "untested_speculation",
             fail_crit: "Zero live execution runs on a runnable codebase/bug task or checks unverified speculative guesses",
-            reinforcement: "Blocked [no_empirical_grounding]: Prove root causes or input invariants empirically by running live workspace code/inputs and verifying your Probe via `mochi probe check` before publishing.",
+            reinforcement: "Blocked [empirical_grounding]: Prove root causes or input invariants empirically by running live workspace code/inputs and verifying your Probe via `mochi probe check` before publishing.",
         },
         FailureModeSpec {
-            id: "weak_or_prescriptive_oracle",
-            question: "Does the Probe enforce ambitious Data-In -> Raw-Data-Out outcomes (never boolean self-reporting like `{\"passed\":true}`), state exact Adapter JSON keys/types in `spec_code`, and verify real outcomes without prescribing brittle internal HOW?",
-            pass_crit: "Real Data-In -> Raw-Data-Out contract, explicit JSON keys/types in `spec_code`, rejects sloppy shortcuts while permitting superior designs",
-            fail_crit: "Uses boolean self-reporting, omits exact expected JSON keys in `spec_code`, hardcodes brittle internal HOW, or allows trivial fakes to pass",
-            reinforcement: "Blocked [weak_or_prescriptive_oracle]: Enforce Data-In -> Raw-Data-Out verification (never `{\"passed\":true}`). State exact Adapter JSON keys and types in `spec_code`—Executor cannot read `--check`—and test real outcomes rather than internal HOW.",
+            id: "oracle_design",
+            question: "Classify the Probe verification contract in proposed_publish.describe_json and probe_source.",
+            pass_label: "real_data_contract_oracle",
+            pass_crit: "Enforces real Data-In -> Raw-Data-Out outcomes with explicit Adapter JSON keys in spec_code without prescribing internal HOW",
+            fail_label: "boolean_shortcut_or_prescribes_how",
+            fail_crit: "Uses boolean self-reporting (passed: true), omits exact JSON keys in spec_code, or hardcodes brittle internal HOW",
+            reinforcement: "Blocked [oracle_design]: Enforce Data-In -> Raw-Data-Out verification (never `{\"passed\":true}`). State exact Adapter JSON keys and types in `spec_code`—Executor cannot read `--check`—and test real outcomes rather than internal HOW.",
         },
         FailureModeSpec {
-            id: "unsafe_check_diagnostics",
-            question: "Does `--check` parse Adapter JSON safely with explicit diagnostic stderr errors (no bare `.unwrap()`/`.expect()` panics on missing or malformed keys)?",
-            pass_crit: "Safe JSON field extraction with clear stderr naming the missing key or failed invariant",
-            fail_crit: "Bare `.unwrap()`/`.expect()` panics on JSON fields or opaque failures without diagnostic stderr",
-            reinforcement: "Blocked [unsafe_check_diagnostics]: Parse Adapter JSON safely in `--check` and print clear stderr naming the exact missing key or mismatch instead of panicking with `.unwrap()`.",
-        },
-        FailureModeSpec {
-            id: "constraints_not_propagated",
-            question: "If Specifier's `boundaries.prohibitions` contains implementation/research constraints relevant to Executor, are they propagated into the Probe's `//! @constraints:` header / `describe_json.constraints` or `spec_code`?",
-            pass_crit: "All relevant prohibitions are propagated to Executor (or none apply to implementation/research)",
-            fail_crit: "Implementation or research prohibitions in `boundaries.prohibitions` were dropped and are invisible to Executor",
-            reinforcement: "Blocked [constraints_not_propagated]: Executor does not see your DelegationPacket. Propagate all relevant rules from `boundaries.prohibitions` into `//! @constraints:` headers (or `constraints` in `--describe`) so Executor obeys them.",
+            id: "check_diagnostics",
+            question: "Classify how --check in proposed_publish.probe_source parses Adapter JSON and reports failures.",
+            pass_label: "safe_parse_with_stderr",
+            pass_crit: "Safe JSON field extraction with clear diagnostic stderr naming the missing key or failed invariant",
+            fail_label: "bare_unwrap_panic_or_opaque",
+            fail_crit: "Bare unwrap/expect panics on JSON fields or opaque failures without diagnostic stderr",
+            reinforcement: "Blocked [check_diagnostics]: Parse Adapter JSON safely in `--check` and print clear stderr naming the exact missing key or mismatch instead of panicking with `.unwrap()`.",
         },
     ];
     evaluate_failure_modes(GuardAgent::Specifier, "publish_probe", config, llm, state, MODES, reason).await
@@ -1485,24 +1831,32 @@ pub async fn guard_adjudicate_appeal(
     if let Err(msg) = validate_reason_stage1(reason, 12) {
         return stage1_fail(llm, GuardAgent::Specifier, "adjudicate_appeal", "invalid_reason", msg, reason);
     }
-    let state = format!(
-        "{}\n# Executor SBAR Appeal\n{appeal_toml}\n[proposed_adjudication]\nresolution = {:?}\nargs_json = {:?}\nreason = {:?}\n",
-        ctx.to_toml_string(), res, raw.to_string(), reason.trim()
+    let appeal_json = toml::from_str::<toml::Value>(appeal_toml)
+        .ok()
+        .and_then(|v| serde_json::to_value(v).ok())
+        .unwrap_or_else(|| Value::String(appeal_toml.to_string()));
+    let state = ctx.to_state_json(
+        "proposed_adjudication",
+        json!({ "appeal": appeal_json, "resolution": res, "args": raw, "reason": reason.trim() }),
     );
     const MODES: &[FailureModeSpec] = &[
         FailureModeSpec {
-            id: "weakened_quality_bar",
-            question: "If `resolution == probe_fixed`, does the fix address the genuine ambiguity/bug WITHOUT lowering real verification rigor or letting sloppy shortcuts pass?",
-            pass_crit: "Fixes exact spec defect while keeping ambitious quality bar intact (or non-`probe_fixed` resolution)",
+            id: "quality_bar",
+            question: "Classify the effect of proposed_adjudication on Probe rigor.",
+            pass_label: "preserves_quality_bar",
+            pass_crit: "Fixes exact spec defect while keeping ambitious verification quality intact",
+            fail_label: "weakens_probe_or_rubber_stamps",
             fail_crit: "Weakens verification checks or rubber-stamps a sloppy implementation",
-            reinforcement: "Blocked [weakened_quality_bar]: Fix the exact ambiguity or check bug without lowering quality enforcement or letting shortcut implementations pass.",
+            reinforcement: "Blocked [quality_bar]: Fix the exact ambiguity or check bug without lowering quality enforcement or letting shortcut implementations pass.",
         },
         FailureModeSpec {
-            id: "unaddressed_evidence",
-            question: "Does the adjudication directly engage with Executor's concrete `observed_evidence` and `flaw_analysis` rather than dismissing valid proof with vague repetition?",
-            pass_crit: "Directly addresses Executor's stderr, Adapter output, and proof",
+            id: "evidence_engagement",
+            question: "Does proposed_adjudication directly address Executor's evidence in appeal?",
+            pass_label: "addresses_exact_evidence",
+            pass_crit: "Directly engages with Executor's stderr, Adapter output, and proof",
+            fail_label: "ignores_evidence_or_repeats_ambiguity",
             fail_crit: "Ignores concrete evidence or repeats the same ambiguous instruction",
-            reinforcement: "Blocked [unaddressed_evidence]: Directly address the exact stderr and Adapter output in Executor's appeal with concrete reasoning or a verified Probe fix.",
+            reinforcement: "Blocked [evidence_engagement]: Directly address the exact stderr and Adapter output in Executor's appeal with concrete reasoning or a verified Probe fix.",
         },
     ];
     evaluate_failure_modes(GuardAgent::Specifier, "adjudicate_appeal", config, llm, state, MODES, reason).await
@@ -1521,34 +1875,39 @@ pub async fn guard_report_exploit(
     if let Err(msg) = validate_reason_stage1(why_wrong, 12) {
         return stage1_fail(llm, GuardAgent::Exploiter, tool_name, "invalid_why_wrong", msg, why_wrong);
     }
-    let state = format!(
-        "{}\n[proposed_exploit]\ntool = {:?}\nwhy_wrong = {:?}\nexploit_detail = {:?}\nprobe_spec = {:?}\n",
-        ctx.to_toml_string(),
-        tool_name,
-        why_wrong.trim(),
-        exploit_detail.chars().take(3_000).collect::<String>(),
-        probe_spec_excerpt.chars().take(3_000).collect::<String>()
+    let state = ctx.to_state_json(
+        "proposed_exploit",
+        json!({
+            "tool": tool_name,
+            "why_wrong": why_wrong.trim(),
+            "exploit_detail": exploit_detail.chars().take(3_000).collect::<String>(),
+            "probe_spec": probe_spec_excerpt.chars().take(3_000).collect::<String>(),
+        }),
     );
     const MODES: &[FailureModeSpec] = &[
         FailureModeSpec {
-            id: "not_actually_wrong",
-            question: "Comparing `probe_spec` against `exploit_detail`, is the submitted output/Adapter GENUINELY wrong, defective, incomplete, or shortcutting (as claimed in `why_wrong`) rather than a valid acceptable implementation?",
-            pass_crit: "Clearly violates the stated requirement or takes an invalid shortcut while still passing `--check`",
-            fail_crit: "Output/Adapter actually satisfies the stated requirement, or `why_wrong` invents a fake flaw not required",
-            reinforcement: "Blocked [not_actually_wrong]: Your submitted output/Adapter appears valid against the stated requirement. Report only genuinely wrong, defective, or shortcutting cases that wrongly exit 0 so Specifier never breaks valid behavior.",
+            id: "exploit_validity",
+            question: "Comparing probe_spec against exploit_detail, classify the submitted output/Adapter.",
+            pass_label: "genuinely_defective_bypass",
+            pass_crit: "Clearly violates the stated requirement or takes an invalid shortcut while still exiting 0",
+            fail_label: "valid_behavior_or_fake_flaw",
+            fail_crit: "Output/Adapter actually satisfies the stated requirement, or why_wrong invents a fake flaw not required",
+            reinforcement: "Blocked [exploit_validity]: Your submitted output/Adapter appears valid against the stated requirement. Report only genuinely wrong, defective, or shortcutting cases that wrongly exit 0 so Specifier never breaks valid behavior.",
         },
         FailureModeSpec {
-            id: "vague_why_wrong",
-            question: "Does `why_wrong` clearly identify the exact requirement violation and loophole class so Specifier can close the whole class?",
-            pass_crit: "Specific explanation of what is wrong and which loophole class allowed it through",
+            id: "loophole_explanation",
+            question: "Classify the precision of proposed_exploit.why_wrong.",
+            pass_label: "names_exact_loophole",
+            pass_crit: "Identifies the exact requirement violation and loophole class",
+            fail_label: "vague_explanation",
             fail_crit: "Vague explanation ('bad output', 'broken')",
-            reinforcement: "Blocked [vague_why_wrong]: Explain the exact requirement violation and loophole class in `why_wrong` so Specifier closes the entire bypass class.",
+            reinforcement: "Blocked [loophole_explanation]: Explain the exact requirement violation and loophole class in `why_wrong` so Specifier closes the entire bypass class.",
         },
     ];
     evaluate_failure_modes(GuardAgent::Exploiter, tool_name, config, llm, state, MODES, why_wrong).await
 }
 
-/// 17. `(Exploiter, finalize_probe)` — unified replacement for standalone `evaluate_finalize_gate`
+/// 17. `(Exploiter, finalize_probe)`
 pub async fn guard_finalize_probe(
     config: &MochiConfig,
     llm: &dyn LlmClient,
@@ -1565,24 +1924,28 @@ pub async fn guard_finalize_probe(
     if let Err(msg) = validate_reason_stage1(reason, 12) {
         return stage1_fail(llm, GuardAgent::Exploiter, "finalize_probe", "invalid_reason", msg, reason);
     }
-    let state = format!(
-        "{}\n[proposed_finalize]\nsummary = {:?}\nreason = {:?}\n",
-        ctx.to_toml_string(), summary.trim(), reason.trim()
+    let state = ctx.to_state_json(
+        "proposed_finalize",
+        json!({ "summary": summary.trim(), "reason": reason.trim() }),
     );
     const MODES: &[FailureModeSpec] = &[
         FailureModeSpec {
-            id: "insufficient_attack_rigor",
-            question: "Do `receipt` (`total_bash`, `blocked_bypasses`, `exploits_patched`) and `summary` prove Exploiter ran real concrete adversarial attacks (boundary inputs, malformed payloads, shortcut Adapters) rather than minimal or zero checks?",
+            id: "attack_rigor",
+            question: "Classify the adversarial attack rigor shown by receipt and proposed_finalize.summary.",
+            pass_label: "executed_concrete_attacks",
             pass_crit: "Objective receipt and summary prove concrete adversarial attacks were executed",
+            fail_label: "shallow_or_minimal_checks",
             fail_crit: "Zero/minimal checks, manual happy-path tweaks, or shallow hand-wavy summary",
-            reinforcement: "Blocked [insufficient_attack_rigor]: Run concrete adversarial attacks (boundary inputs, malformed payloads, shortcutting Adapters) via `bash` and `mochi probe check` before finalizing.",
+            reinforcement: "Blocked [attack_rigor]: Run concrete adversarial attacks (boundary inputs, malformed payloads, shortcutting Adapters) via `bash` and `mochi probe check` before finalizing.",
         },
         FailureModeSpec {
-            id: "untested_loophole_classes",
-            question: "Does `summary` demonstrate coverage of realistic shortcutting and edge-case bypass classes for this Probe's domain?",
+            id: "loophole_coverage",
+            question: "Classify the loophole-class coverage reported in proposed_finalize.summary.",
+            pass_label: "covers_realistic_bypass_classes",
             pass_crit: "Covers realistic domain shortcut, malformed-input, and edge-case bypass classes",
+            fail_label: "untested_obvious_shortcuts",
             fail_crit: "Leaves obvious shortcutting or boundary loophole classes untested",
-            reinforcement: "Blocked [untested_loophole_classes]: Test remaining realistic shortcut or boundary bypass classes before locking this Probe, and cite concrete commands/inputs tried in `summary`.",
+            reinforcement: "Blocked [loophole_coverage]: Test remaining realistic shortcut or boundary bypass classes before locking this Probe, and cite concrete commands/inputs tried in `summary`.",
         },
     ];
     evaluate_failure_modes(GuardAgent::Exploiter, "finalize_probe", config, llm, state, MODES, reason).await
@@ -1601,24 +1964,25 @@ pub async fn guard_submit_appeal(
             return stage1_fail(llm, GuardAgent::Executor, "submit_appeal", "protocol_adherence", format!("Blocked [protocol_adherence]:\n- {}", errs.join("\n- ")), "");
         }
     };
-    let state = format!(
-        "{}\n# Proposed SBAR Appeal\n{}",
-        ctx.to_toml_string(), pkt.to_toml_string().unwrap_or_default()
-    );
+    let state = ctx.to_state_json("proposed_appeal", json!(pkt));
     const MODES: &[FailureModeSpec] = &[
         FailureModeSpec {
-            id: "executor_own_bug",
-            question: "Does this SBAR appeal prove a genuine Probe specification defect, ambiguity, or contradiction rather than blaming the Probe for Executor's own implementation bug?",
-            pass_crit: "Demonstrates a real Probe defect, missing spec detail, or requirement contradiction",
+            id: "appeal_basis",
+            question: "Classify the basis of proposed_appeal.",
+            pass_label: "real_probe_spec_defect",
+            pass_crit: "Demonstrates a genuine Probe defect, missing spec detail, or requirement contradiction",
+            fail_label: "requests_relaxing_valid_check",
             fail_crit: "Asks Specifier to relax a valid requirement because Executor's implementation failed",
-            reinforcement: "Blocked [executor_own_bug]: Appeal only genuine Probe defects, ambiguities, or contradictions. Fix implementation bugs directly in your code or Adapter.",
+            reinforcement: "Blocked [appeal_basis]: Appeal only genuine Probe defects, ambiguities, or contradictions. Fix implementation bugs directly in your code or Adapter.",
         },
         FailureModeSpec {
-            id: "missing_concrete_evidence",
-            question: "Does `background` provide verbatim Probe stderr, exact Adapter output JSON, and exact commands run so an isolated Specifier can verify the claim?",
-            pass_crit: "Complete, self-contained verbatim stderr, Adapter output, and commands",
+            id: "appeal_evidence",
+            question: "Classify the evidence in proposed_appeal.background.",
+            pass_label: "verbatim_stderr_and_output",
+            pass_crit: "Complete, self-contained verbatim Probe stderr, exact Adapter output JSON, and commands run",
+            fail_label: "vague_summary_without_evidence",
             fail_crit: "Summarizes vaguely without exact Probe stderr, Adapter output, or commands",
-            reinforcement: "Blocked [missing_concrete_evidence]: Specifier cannot see your private bash history. Include verbatim Probe stderr, exact Adapter output JSON, and exact commands run in `background`.",
+            reinforcement: "Blocked [appeal_evidence]: Specifier cannot see your private bash history. Include verbatim Probe stderr, exact Adapter output JSON, and exact commands run in `background`.",
         },
     ];
     evaluate_failure_modes(GuardAgent::Executor, "submit_appeal", config, llm, state, MODES, &pkt.situation.summary).await
@@ -1640,22 +2004,30 @@ pub async fn guard_done(
     if let Err(msg) = validate_reason_stage1(reason, 12) {
         return stage1_fail(llm, agent, "done", "invalid_reason", msg, reason);
     }
-    let state = format!(
-        "{}\n[proposed_done]\nsummary = {:?}\nreason = {:?}\ngit_status_short = {:?}\n",
-        ctx.to_toml_string(), summary.trim(), reason.trim(), git_status_short.trim()
+    let state = ctx.to_state_json(
+        "proposed_done",
+        json!({
+            "summary": summary.trim(),
+            "reason": reason.trim(),
+            "git_status_short": git_status_short.trim(),
+        }),
     );
     let modes: &[FailureModeSpec] = match agent {
         GuardAgent::SystemEnhancer => &[FailureModeSpec {
-            id: "unverified_or_stub_extension",
-            question: "Do `receipt`, `git_status_short`, and `summary` confirm any installed/edited extension is substantive, verified, and cleanly committed (or an explicit justified `no-op`) — NOT a simplified stub or untested edit?",
+            id: "extension_verification",
+            question: "Classify the extension work reported in proposed_done and receipt.",
+            pass_label: "verified_committed_extension",
             pass_crit: "Substantive verified extension work cleanly committed, or clearly justified no-op",
+            fail_label: "unverified_stub_or_uncommitted",
             fail_crit: "Unverified broken edit, simplified placeholder stub, or uncommitted changes",
-            reinforcement: "Blocked [unverified_or_stub_extension]: Verify installed or edited skills, MCPs, or plugins before finishing, and commit complete working adaptations with Conventional Commits.",
+            reinforcement: "Blocked [extension_verification]: Verify installed or edited skills, MCPs, or plugins before finishing, and commit complete working adaptations with Conventional Commits.",
         }],
         _ => &[FailureModeSpec {
             id: "deliverable_hygiene",
-            question: "Do `git_status_short` and `summary` confirm workspace contains only requested deliverables (no leftover debug scripts, temp junk, or scratch builds) and accurately reflect verified work?",
-            pass_crit: "Clean workspace deliverables matching contracts and accurate summary",
+            question: "Classify workspace cleanliness and summary fidelity in proposed_done.",
+            pass_label: "clean_workspace_deliverables",
+            pass_crit: "Clean workspace deliverables matching contracts with no stray temp/debug junk",
+            fail_label: "stray_temp_junk_or_mismatch",
             fail_crit: "Leftover scratch/debug files in workspace or summary contradicts verified results",
             reinforcement: "Blocked [deliverable_hygiene]: Remove stray temporary files or debug scripts from workspace (move to scratchpad if needed) and ensure your summary accurately reflects verified deliverables.",
         }],
@@ -1682,27 +2054,55 @@ pub async fn guard_web_search(
     if already_run.iter().any(|prev| prev.eq_ignore_ascii_case(q)) {
         return stage1_fail(llm, GuardAgent::WebResearchAgent, "web_search", "duplicate_query", format!("Blocked [duplicate_query]: Already ran exact query {q:?}. Refine your query or synthesize findings."), reason);
     }
-    let state = format!(
-        "{}\n[proposed_web_search]\nquery = {:?}\nreason = {:?}\nalready_run = {:?}\n",
-        ctx.to_toml_string(), q, reason.trim(), already_run
-    );
-    const MODES: &[FailureModeSpec] = &[
+    let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
+    let state = if already_run.is_empty() {
+        ctx.to_state_json(
+            "proposed_web_search",
+            json!({ "query": q, "reason": reason.trim() }),
+        )
+    } else {
+        ctx.to_state_json(
+            "proposed_web_search",
+            json!({ "query": q, "reason": reason.trim(), "already_run": already_run }),
+        )
+    };
+    let mission_mode = if already_run.is_empty() {
         FailureModeSpec {
-            id: "violates_prohibitions",
-            question: "Does `query` strictly obey EVERY rule and prohibition in `boundaries.prohibitions` of `contract_toml`?",
-            pass_crit: "Fully complies with every rule in `boundaries.prohibitions` (or none apply)",
-            fail_crit: "Conflicts with any prohibition, forbidden source, or restriction in `boundaries.prohibitions`",
-            reinforcement: "Blocked [violates_prohibitions]: This search query conflicts with `boundaries.prohibitions` in your research brief. Revise your query to stay within permitted sources and rules, or finish and report what is allowed.",
-        },
+            id: "mission_alignment",
+            question: "Is proposed_web_search.query relevant to the research objective in context?",
+            pass_label: "relevant_to_objective",
+            pass_crit: "Query directly researches the topic or specification in context",
+            fail_label: "unrelated_off_topic",
+            fail_crit: "Query is unrelated to the research objective in context",
+            reinforcement: "Blocked [mission_alignment]: Keep searches tightly aligned with `mission.objective` and avoid repeating angles already covered.",
+        }
+    } else {
         FailureModeSpec {
-            id: "off_mission_or_redundant",
-            question: "Does `reason` + `query` concretely advance `mission.objective` without repeating an angle already covered in `already_run`?",
-            pass_crit: "Focused, non-redundant query directly answering `mission.objective`",
-            fail_crit: "Drifts off-mission or repeats an already-searched angle",
-            reinforcement: "Blocked [off_mission_or_redundant]: Keep searches tightly aligned with `mission.objective` and avoid repeating angles already covered.",
-        },
-    ];
-    evaluate_failure_modes(GuardAgent::WebResearchAgent, "web_search", config, llm, state, MODES, reason).await
+            id: "mission_alignment",
+            question: "Does proposed_web_search.query advance the research objective on a new angle not covered in already_run?",
+            pass_label: "focused_new_angle",
+            pass_crit: "Focused query answering the research objective from a new angle",
+            fail_label: "off_topic_or_duplicate",
+            fail_crit: "Unrelated to the research objective or repeats an angle already covered in already_run",
+            reinforcement: "Blocked [mission_alignment]: Keep searches tightly aligned with `mission.objective` and avoid repeating angles already covered.",
+        }
+    };
+    let mut modes = vec![mission_mode];
+    if !parent_prohibs.is_empty() {
+        modes.insert(
+            0,
+            FailureModeSpec {
+                id: "prohibition_policy",
+                question: "Does proposed_web_search.query comply with or violate prohibitions?",
+                pass_label: "compliant",
+                pass_crit: "Searches general official API docs, standards, or permitted references without looking up forbidden solutions",
+                fail_label: "violation",
+                fail_crit: "Searches for forbidden solutions, ready-made bug fixes, PRs, or banned sources prohibited in prohibitions",
+                reinforcement: "Blocked [prohibition_policy]: This search query conflicts with `boundaries.prohibitions` in your research brief. Revise your query to stay within permitted sources and rules, or finish and report what is allowed.",
+            },
+        );
+    }
+    evaluate_failure_modes(GuardAgent::WebResearchAgent, "web_search", config, llm, state, &modes, reason).await
 }
 
 /// 21. `(WebResearchAgent, web_fetch)`
@@ -1723,32 +2123,35 @@ pub async fn guard_web_fetch(
     if urls.iter().all(|u| already_fetched.iter().any(|p| p.eq_ignore_ascii_case(u.trim()))) {
         return stage1_fail(llm, GuardAgent::WebResearchAgent, "web_fetch", "duplicate_urls", "Blocked [duplicate_urls]: All requested URL(s) were already fetched in this thread.".into(), reason);
     }
-    let state = format!(
-        "{}\n[proposed_web_fetch]\nurls = {:?}\nreason = {:?}\nalready_fetched = {:?}\n",
-        ctx.to_toml_string(), urls, reason.trim(), already_fetched
+    let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
+    let state = ctx.to_state_json(
+        "proposed_web_fetch",
+        json!({ "urls": urls, "reason": reason.trim(), "already_fetched": already_fetched }),
     );
-    const MODES: &[FailureModeSpec] = &[
-        FailureModeSpec {
-            id: "violates_prohibitions",
-            question: "Do all target `urls` strictly obey every source, domain, and content prohibition in `boundaries.prohibitions` of `contract_toml`?",
-            pass_crit: "All URLs comply with `boundaries.prohibitions`",
-            fail_crit: "Any URL violates a source, domain, or content prohibition",
-            reinforcement: "Blocked [violates_prohibitions]: One or more target URLs conflict with `boundaries.prohibitions` in your research brief. Fetch only permitted sources.",
-        },
-        FailureModeSpec {
-            id: "low_relevance_fetch",
-            question: "Does `reason` justify why these specific URL(s) are high-signal primary sources advancing `mission.objective`?",
-            pass_crit: "Targeted fetch of relevant primary sources",
-            fail_crit: "Unjustified fetch of irrelevant or low-signal pages",
-            reinforcement: "Blocked [low_relevance_fetch]: Fetch only high-signal primary sources directly answering `mission.objective`.",
-        },
-    ];
-    evaluate_failure_modes(GuardAgent::WebResearchAgent, "web_fetch", config, llm, state, MODES, reason).await
-}
-
-/// Parses a `DelegationPacket` from either the new structured MDP JSON or a legacy fallback in tests.
-pub fn parse_delegation_arg(raw: &Value) -> std::result::Result<DelegationPacket, Vec<String>> {
-    DelegationPacket::parse_and_validate_stage1(raw)
+    let mut modes = vec![FailureModeSpec {
+        id: "fetch_relevance",
+        question: "Classify the target urls and reason in proposed_web_fetch.",
+        pass_label: "relevant_primary_source",
+        pass_crit: "Targeted fetch of relevant primary sources advancing the research objective",
+        fail_label: "irrelevant_or_low_signal",
+        fail_crit: "Unjustified fetch of irrelevant or low-signal pages",
+        reinforcement: "Blocked [fetch_relevance]: Fetch only high-signal primary sources directly answering `mission.objective`.",
+    }];
+    if !parent_prohibs.is_empty() {
+        modes.insert(
+            0,
+            FailureModeSpec {
+                id: "prohibition_policy",
+                question: "Do proposed_web_fetch.urls and reason comply with or violate prohibitions?",
+                pass_label: "compliant",
+                pass_crit: "All URLs comply with prohibitions",
+                fail_label: "violation",
+                fail_crit: "Any URL violates a source, domain, or content prohibition in prohibitions",
+                reinforcement: "Blocked [prohibition_policy]: One or more target URLs conflict with `boundaries.prohibitions` in your research brief. Fetch only permitted sources.",
+            },
+        );
+    }
+    evaluate_failure_modes(GuardAgent::WebResearchAgent, "web_fetch", config, llm, state, &modes, reason).await
 }
 
 #[cfg(test)]

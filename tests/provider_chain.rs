@@ -6,7 +6,7 @@ use mochi::config::{
     DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENCODE_URL, OPENCODE_DECIDER_MODEL,
     OPENCODE_EXECUTOR_MODEL, OPENCODE_COMPANION_MODEL, OPENCODE_RESEARCH_MODEL, UserSettings,
 };
-use mochi::llm::{LlmClient, MockLlmClient, ModelResponse, ProviderClient, ResponseItem, ResponseRequest};
+use mochi::llm::{DecisionChoice, LlmClient, MockLlmClient, ModelResponse, ProviderClient, ResponseItem, ResponseRequest};
 use mochi::models_cache::load_or_fetch_catalog;
 use mochi::provider_chain::{ProviderChainClient, format_provider_chain, map_model_for_provider};
 use mochi::setup_wizard::{SetupWizardState, handle_wizard_key};
@@ -33,7 +33,7 @@ struct FailingClient(&'static str);
 #[async_trait]
 impl LlmClient for FailingClient {
     async fn respond(&self, _req: ResponseRequest<'_>) -> Result<ModelResponse> { Err(anyhow!("{}", self.0)) }
-    async fn decide_noul_batch(&self, _m: &str, _s: Value, _q: &[(&str, &str, &str, &str)], _sid: Option<&str>) -> Result<Option<std::collections::HashMap<String, f32>>> {
+    async fn decide_batch(&self, _m: &str, _s: Value, _q: &[DecisionChoice<'_>], _sid: Option<&str>) -> Result<Option<std::collections::HashMap<String, f32>>> {
         Err(anyhow!("{}", self.0))
     }
 }
@@ -123,7 +123,7 @@ async fn multi_provider_direct_router_routes_each_role_and_never_falls_back() ->
     assert_eq!(r2.output_text(), "ok from openrouter");
     assert_eq!(or_mock.recorded_calls()[0].model, DEFAULT_EXECUTOR_MODEL);
 
-    let dec = router.decide_noul(&format!("openrouter:{DEFAULT_DECIDER_MODEL}"), json!("state"), "ok?", "yes", "no", None).await?;
+    let dec = router.decide_one(&format!("openrouter:{DEFAULT_DECIDER_MODEL}"), json!("state"), "ok?", "yes", "no", None).await?;
     assert_eq!(dec, Some((true, 0.92)));
 
     // Failure on OpenCode returns exact verbatim OpenCode error — ZERO silent fallback to OpenRouter!
@@ -168,11 +168,11 @@ async fn opencode_models_catalog_and_systemone_noul_parsing() -> Result<()> {
 
     let dec_body = json!({
         "model": OPENCODE_DECIDER_MODEL,
-        "answers": { "verdict": { "type": "noul", "noul": 0.91 } }
+        "answers": { "verdict": { "type": "choice", "choice": "pass", "probabilities": { "pass": 0.91, "fail": 0.09 } } }
     }).to_string();
     let base2 = spawn_http_once(dec_body).await;
     let client = ProviderClient::with_endpoint("oc-key", format!("{base2}/api/v1/responses"));
-    let dec = client.decide_noul(OPENCODE_DECIDER_MODEL, json!("ctx"), "Approve?", "yes", "no", Some("mochi:p:c:probe_gate:x")).await?;
+    let dec = client.decide_one(OPENCODE_DECIDER_MODEL, json!("ctx"), "Approve?", "yes", "no", Some("mochi:p:c:probe_gate:x")).await?;
     assert_eq!(dec, Some((true, 0.91)));
     Ok(())
 }

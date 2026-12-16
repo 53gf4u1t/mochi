@@ -307,9 +307,11 @@ fn main() {
         "remove_probes": [],
         "summary": "Planned smoke_rs_probe covering all requirements"
     }).to_string();
+    let fold_t1 = mochi::llm::ResponseItem::function_call("uf_t1", "update_intent_state", r#"{"goals":["Build zero-dependency Rust probe checks"],"requirements":["Fast compile"],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#);
     let mock = Arc::new(MockLlmClient::new([
         // Companion commits probe plan directly
         mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_plan", "commit_probe_plan", plan_args)),
+        mochi::llm::MockReply::from(fold_t1),
         // Per-Probe Specifier runs 2 parallel bash calls, marks noisy output prunable, writes bad metadata -> rejected -> fixes -> publishes valid v1:
         mochi::llm::MockReply(vec![
             mochi::llm::ResponseItem::function_call("s_ls1", "bash", serde_json::json!({"command": "echo inspect_ok", "timeout_sec": 5, "reason": "check workspace readiness"}).to_string()),
@@ -337,7 +339,7 @@ fn main() {
     assert!(probes[0].1.probe_binary.is_some());
     // Verify Companion saw [Existing Probes], Specifier ran BOTH same-turn parallel bash calls, and received LEDGER VALIDATION FAILED!
     assert!(events.iter().any(|e| matches!(e, PlanEvent::Finished { probes_found: 1, .. })));
-    let calls = mock.recorded_calls();
+    let calls: Vec<_> = mock.recorded_calls().into_iter().filter(|c| !c.session_id.as_deref().unwrap_or("").contains("intent_tracker")).collect();
     assert!(calls[0].tools.iter().any(|t| t.name == "bash"), "Unified Companion has offline read-only bash");
     assert!(calls[0].input[0].text().contains("[Existing Probes: none]"));
     let p2_turn2_in = &calls[2].input;

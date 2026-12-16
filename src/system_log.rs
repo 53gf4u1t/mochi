@@ -3,7 +3,7 @@
 //! verdicts, tool executions, Fast-Output budget spills, self-prunes, Probe lifecycle events,
 //! UserIntentState folds, and run summaries (RSS/CPU/token/cache/guard totals).
 
-use crate::llm::{LlmClient, ModelCaps, ModelResponse, ResponseRequest};
+use crate::llm::{DecisionChoice, LlmClient, ModelCaps, ModelResponse, ResponseRequest};
 use anyhow::Result;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -103,7 +103,7 @@ impl TokenUsageTotals {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmCallTrace {
-    pub seq: usize,
+    pub call_seq: usize,
     pub session: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_id: String,
@@ -500,8 +500,8 @@ struct RunContext {
     conversation_id: Option<String>,
 }
 
-/// Transparent `LlmClient` wrapper that records EVERY LLM `respond`, `decide_noul`,
-/// `decide_noul_batch`, `ToolGuard`, and `SelfPrune` event directly into `SystemLog`.
+/// Transparent `LlmClient` wrapper that records EVERY LLM `respond`, `decide_batch`,
+/// `ToolGuard`, and `SelfPrune` event directly into `SystemLog`.
 pub struct SystemLogLlmClient {
     inner: Arc<dyn LlmClient>,
     log: Arc<SystemLog>,
@@ -743,14 +743,14 @@ impl LlmClient for SystemLogLlmClient {
         let resp = match res {
             Ok(r) => r,
             Err(e) => {
-                let seq = {
+                let call_seq = {
                     let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
                     t.failed_calls += 1;
                     t.llm_wait_ms += latency_ms;
                     t.llm_calls + t.failed_calls
                 };
                 let trace = LlmCallTrace {
-                    seq, session: role_tag, session_id: sid.to_string(), model: req_model,
+                    call_seq, session: role_tag, session_id: sid.to_string(), model: req_model,
                     latency_ms, input_items, input_tokens: 0, cached_tokens: 0, cache_hit_pct: 0.0,
                     output_tokens: 0, reasoning_tokens: 0, cost_usd: 0.0, prefix_stable,
                     error: Some(e.to_string()),
@@ -768,7 +768,7 @@ impl LlmClient for SystemLogLlmClient {
             resp.reasoning_tokens as usize,
         );
         let pct = if in_t == 0 { 0.0 } else { (cached_t as f64 / in_t as f64) * 100.0 };
-        let seq = {
+        let call_seq = {
             let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
             t.llm_calls += 1;
             t.input_tokens += in_t;
@@ -780,7 +780,7 @@ impl LlmClient for SystemLogLlmClient {
             t.llm_calls
         };
         let trace = LlmCallTrace {
-            seq, session: role_tag, session_id: sid.to_string(), model: resp.model.clone(),
+            call_seq, session: role_tag, session_id: sid.to_string(), model: resp.model.clone(),
             latency_ms, input_items, input_tokens: in_t, cached_tokens: cached_t,
             cache_hit_pct: (pct * 10.0).round() / 10.0, output_tokens: out_t,
             reasoning_tokens: reas_t, cost_usd: resp.cost_usd, prefix_stable, error: None,
@@ -815,21 +815,21 @@ impl LlmClient for SystemLogLlmClient {
         self.inner.record_guard_event(ev);
     }
 
-    async fn decide_noul_batch(
+    async fn decide_batch(
         &self,
         model: &str,
         state: Value,
-        questions: &[(&str, &str, &str, &str)],
+        questions: &[DecisionChoice<'_>],
         session_id: Option<&str>,
     ) -> Result<Option<HashMap<String, f32>>> {
         let sid = session_id.unwrap_or("anon");
         let t0 = Instant::now();
-        let out = self.inner.decide_noul_batch(model, state, questions, session_id).await;
+        let out = self.inner.decide_batch(model, state, questions, session_id).await;
         if matches!(out, Ok(None)) {
             return Ok(None);
         }
         let latency_ms = t0.elapsed().as_millis() as u64;
-        let seq = {
+        let call_seq = {
             let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
             t.llm_calls += 1;
             t.decider_calls += 1;
@@ -844,7 +844,7 @@ impl LlmClient for SystemLogLlmClient {
             .unwrap_or_default();
         let err_str = out.as_ref().err().map(|e| e.to_string());
         let trace = LlmCallTrace {
-            seq, session: parse_session_role(sid).to_string(), session_id: sid.to_string(),
+            call_seq, session: parse_session_role(sid).to_string(), session_id: sid.to_string(),
             model: model.to_string(), latency_ms, input_items: questions.len(), input_tokens: 0,
             cached_tokens: 0, cache_hit_pct: 0.0, output_tokens: 0, reasoning_tokens: 0,
             cost_usd: 0.0, prefix_stable: None, error: err_str.clone(),
@@ -858,29 +858,11 @@ impl LlmClient for SystemLogLlmClient {
             mode_count: questions.len(),
             latency_ms,
             scores,
-            backend: "noul".into(),
+            backend: "choice".into(),
             error: err_str,
         });
         self.emit_live_summary();
         out
-    }
-
-    async fn decide_noul(
-        &self,
-        model: &str,
-        state: Value,
-        instructions: &str,
-        true_crit: &str,
-        false_crit: &str,
-        session_id: Option<&str>,
-    ) -> Result<Option<(bool, f32)>> {
-        let Some(map) = self
-            .decide_noul_batch(model, state, &[("q", instructions, true_crit, false_crit)], session_id)
-            .await?
-        else {
-            return Ok(None);
-        };
-        Ok(map.get("q").copied().map(|p| (p >= 0.5, p)))
     }
 }
 
