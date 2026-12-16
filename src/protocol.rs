@@ -178,12 +178,42 @@ pub fn is_schema_echo(s: &str) -> bool {
     SCHEMA_ECHO_MARKERS.iter().any(|m| lo.contains(m))
 }
 
-fn validate_core_text(field: &str, val: &str, min_len: usize, errs: &mut Vec<String>) {
+#[derive(Default)]
+struct Stage1Errors {
+    errs: Vec<String>,
+    echoed: Vec<String>,
+}
+
+impl Stage1Errors {
+    fn push(&mut self, msg: String) {
+        self.errs.push(msg);
+    }
+    fn push_echo(&mut self, field: String) {
+        self.echoed.push(field);
+    }
+    fn finish(mut self) -> Vec<String> {
+        if !self.echoed.is_empty() {
+            let summary = format!(
+                "You copied tool schema descriptions verbatim instead of supplying real values (echoed: {}). Fill concrete values for your actual task, or switch to a different tool (such as `bash`) if this tool is not what you need.",
+                self.echoed.join(", ")
+            );
+            // When 3+ fields copy schema descriptions verbatim, suppress noisy secondary field errors
+            // and return one crisp directive so the model recovers immediately instead of looping.
+            if self.echoed.len() >= 3 {
+                return vec![summary];
+            }
+            self.errs.insert(0, summary);
+        }
+        self.errs
+    }
+}
+
+fn validate_core_text(field: &str, val: &str, min_len: usize, errs: &mut Stage1Errors) {
     let t = val.trim();
     if is_placeholder_sentinel(t) {
         errs.push(format!("`{field}` is required and cannot be empty or a placeholder."));
     } else if is_schema_echo(t) {
-        errs.push(format!("`{field}` echoes schema description boilerplate instead of real content."));
+        errs.push_echo(field.to_string());
     } else if t.len() < min_len {
         errs.push(format!("`{field}` is too brief ({} chars < {min_len}); state concrete detail.", t.len()));
     }
@@ -193,7 +223,7 @@ fn validate_string_list(
     field: &str,
     items: &[String],
     require_non_empty: bool,
-    errs: &mut Vec<String>,
+    errs: &mut Stage1Errors,
 ) {
     if require_non_empty && items.is_empty() {
         errs.push(format!("`{field}` requires at least one concrete entry."));
@@ -213,7 +243,7 @@ fn validate_string_list(
             continue;
         }
         if is_schema_echo(t) {
-            errs.push(format!("`{field}[{idx}]` echoes schema boilerplate."));
+            errs.push_echo(format!("{field}[{idx}]"));
             continue;
         }
         if !seen.insert(t.to_ascii_lowercase()) {
@@ -222,11 +252,11 @@ fn validate_string_list(
     }
 }
 
-fn validate_artifact_entries(items: &[String], errs: &mut Vec<String>) {
+fn validate_artifact_entries(items: &[String], errs: &mut Stage1Errors) {
     validate_string_list("situation.artifacts", items, false, errs);
     for (idx, raw) in items.iter().enumerate() {
         let t = raw.trim();
-        if is_placeholder_sentinel(t) {
+        if is_placeholder_sentinel(t) || is_schema_echo(t) {
             continue;
         }
         let spaces = t.chars().filter(|c| c.is_whitespace()).count();
@@ -312,18 +342,21 @@ impl DelegationPacket {
             Ok(p) => p,
             Err(e) => return Err(vec![format!("Invalid DelegationPacket field types: {e}")]),
         };
-        packet.validate_stage1_struct(&mut errs);
-        if errs.is_empty() { Ok(packet) } else { Err(errs) }
+        let mut s1 = Stage1Errors::default();
+        packet.validate_stage1_struct(&mut s1);
+        let final_errs = s1.finish();
+        if final_errs.is_empty() { Ok(packet) } else { Err(final_errs) }
     }
 
     /// Validates an already-deserialized `DelegationPacket` against Stage-1 rules.
     pub fn validate_stage1(&self) -> std::result::Result<(), Vec<String>> {
-        let mut errs = Vec::new();
-        self.validate_stage1_struct(&mut errs);
-        if errs.is_empty() { Ok(()) } else { Err(errs) }
+        let mut s1 = Stage1Errors::default();
+        self.validate_stage1_struct(&mut s1);
+        let final_errs = s1.finish();
+        if final_errs.is_empty() { Ok(()) } else { Err(final_errs) }
     }
 
-    fn validate_stage1_struct(&self, errs: &mut Vec<String>) {
+    fn validate_stage1_struct(&self, errs: &mut Stage1Errors) {
         validate_core_text("mission.objective", &self.mission.objective, 8, errs);
         validate_core_text("mission.why", &self.mission.why, 8, errs);
         validate_string_list("situation.known_facts", &self.situation.known_facts, false, errs);
@@ -339,7 +372,7 @@ impl DelegationPacket {
             if is_placeholder_sentinel(t) {
                 errs.push("`contingency` uses a placeholder; pass `null` when no special fallback applies.".into());
             } else if is_schema_echo(t) {
-                errs.push("`contingency` echoes schema boilerplate.".into());
+                errs.push_echo("contingency".into());
             } else if t.len() < 8 {
                 errs.push("`contingency` is too brief; pass `null` or state a concrete fallback.".into());
             }
@@ -379,12 +412,14 @@ impl FollowUpPacket {
             Ok(p) => p,
             Err(e) => return Err(vec![format!("Invalid FollowUpPacket field types: {e}")]),
         };
-        validate_core_text("delta.objective", &delta.objective, 8, &mut errs);
-        validate_core_text("delta.rationale", &delta.rationale, 8, &mut errs);
-        validate_string_list("delta.new_facts", &delta.new_facts, false, &mut errs);
-        validate_string_list("delta.requirements", &delta.requirements, true, &mut errs);
-        validate_string_list("delta.prohibitions", &delta.prohibitions, false, &mut errs);
-        if errs.is_empty() { Ok(Self { delta }) } else { Err(errs) }
+        let mut s1 = Stage1Errors::default();
+        validate_core_text("delta.objective", &delta.objective, 8, &mut s1);
+        validate_core_text("delta.rationale", &delta.rationale, 8, &mut s1);
+        validate_string_list("delta.new_facts", &delta.new_facts, false, &mut s1);
+        validate_string_list("delta.requirements", &delta.requirements, true, &mut s1);
+        validate_string_list("delta.prohibitions", &delta.prohibitions, false, &mut s1);
+        let final_errs = s1.finish();
+        if final_errs.is_empty() { Ok(Self { delta }) } else { Err(final_errs) }
     }
 
     pub fn to_toml_string(&self) -> Result<String> {
@@ -422,18 +457,20 @@ impl EscalationPacket {
             Ok(p) => p,
             Err(e) => return Err(vec![format!("Invalid EscalationPacket field types: {e}")]),
         };
+        let mut s1 = Stage1Errors::default();
         if packet.situation.is_executor_fault {
-            errs.push("`situation.is_executor_fault` must be false; fix implementation bugs instead of appealing.".into());
+            s1.push("`situation.is_executor_fault` must be false; fix implementation bugs instead of appealing.".into());
         }
-        validate_core_text("situation.probe_name", &packet.situation.probe_name, 1, &mut errs);
-        validate_core_text("situation.request_id", &packet.situation.request_id, 1, &mut errs);
-        validate_core_text("situation.summary", &packet.situation.summary, 10, &mut errs);
-        validate_string_list("background.commands_run", &packet.background.commands_run, true, &mut errs);
-        validate_string_list("background.tried_and_failed", &packet.background.tried_and_failed, true, &mut errs);
-        validate_core_text("background.observed_evidence", &packet.background.observed_evidence, 20, &mut errs);
-        validate_core_text("assessment.flaw_analysis", &packet.assessment.flaw_analysis, 20, &mut errs);
-        validate_core_text("recommendation.requested_resolution", &packet.recommendation.requested_resolution, 10, &mut errs);
-        if errs.is_empty() { Ok(packet) } else { Err(errs) }
+        validate_core_text("situation.probe_name", &packet.situation.probe_name, 1, &mut s1);
+        validate_core_text("situation.request_id", &packet.situation.request_id, 1, &mut s1);
+        validate_core_text("situation.summary", &packet.situation.summary, 10, &mut s1);
+        validate_string_list("background.commands_run", &packet.background.commands_run, true, &mut s1);
+        validate_string_list("background.tried_and_failed", &packet.background.tried_and_failed, true, &mut s1);
+        validate_core_text("background.observed_evidence", &packet.background.observed_evidence, 20, &mut s1);
+        validate_core_text("assessment.flaw_analysis", &packet.assessment.flaw_analysis, 20, &mut s1);
+        validate_core_text("recommendation.requested_resolution", &packet.recommendation.requested_resolution, 10, &mut s1);
+        let final_errs = s1.finish();
+        if final_errs.is_empty() { Ok(packet) } else { Err(final_errs) }
     }
 
     pub fn to_toml_string(&self) -> Result<String> {

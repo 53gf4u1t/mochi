@@ -786,7 +786,7 @@ async fn run_exploiter_round(
             .respond(
                 ResponseRequest::new(&config.specifier_model, transcript.input_items())
                     .with_instructions(sys)
-                    .with_tools(&tools, ToolChoice::Required)
+                    .with_tools(&tools, ToolChoice::Auto)
                     .with_session_id(sid),
             )
             .await?;
@@ -1090,16 +1090,11 @@ async fn run_specifier_turn(
         let _ = drv.maybe_gc_or_compact(transcript, &meter, llm)?;
         meter.context_tokens = transcript.estimated_tokens();
 
-        let choice = if web.active_count() > 0 {
-            ToolChoice::Auto
-        } else {
-            ToolChoice::Required
-        };
         let resp = llm
             .respond(
                 ResponseRequest::new(&config.specifier_model, transcript.input_items())
                     .with_instructions(sys)
-                    .with_tools(&tools, choice)
+                    .with_tools(&tools, ToolChoice::Auto)
                     .with_session_id(sid),
             )
             .await?;
@@ -1349,7 +1344,7 @@ async fn run_specifier_appeal_turn(
             .respond(
                 ResponseRequest::new(&config.specifier_model, transcript.input_items())
                     .with_instructions(sys)
-                    .with_tools(&tools, ToolChoice::Required)
+                    .with_tools(&tools, ToolChoice::Auto)
                     .with_session_id(sid),
             )
             .await?;

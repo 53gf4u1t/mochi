@@ -92,6 +92,12 @@ pub enum ConfigCommands {
         #[arg(long)]
         disable_tinyfish: bool,
         #[arg(long)]
+        firecrawl_api_key: Option<String>,
+        #[arg(long)]
+        enable_firecrawl: bool,
+        #[arg(long)]
+        disable_firecrawl: bool,
+        #[arg(long)]
         exa_api_key: Option<String>,
         #[arg(long)]
         enable_exa: bool,
@@ -533,6 +539,9 @@ pub fn run_config_cmd(
             tinyfish_api_key,
             enable_tinyfish,
             disable_tinyfish,
+            firecrawl_api_key,
+            enable_firecrawl,
+            disable_firecrawl,
             exa_api_key,
             enable_exa,
             disable_exa,
@@ -603,6 +612,18 @@ pub fn run_config_cmd(
             }
             if disable_tinyfish {
                 next.tinyfish_enabled = false;
+            }
+            if let Some(k) = firecrawl_api_key {
+                next.firecrawl_api_key = (!k.trim().is_empty()).then_some(k.trim().to_string());
+                if next.firecrawl_api_key.is_some() {
+                    next.firecrawl_enabled = Some(true);
+                }
+            }
+            if enable_firecrawl {
+                next.firecrawl_enabled = Some(true);
+            }
+            if disable_firecrawl {
+                next.firecrawl_enabled = Some(false);
             }
             if let Some(k) = exa_api_key {
                 next.exa_api_key = (!k.trim().is_empty()).then_some(k.trim().to_string());
@@ -712,6 +733,15 @@ pub fn run_config_cmd(
                     )
                 })
                 .unwrap_or_else(|| "unset".into());
+            let fc_m = match settings.resolve_firecrawl_api_key() {
+                Some(k) => format!(
+                    "{} ({})",
+                    mask_api_key(&k),
+                    if settings.is_firecrawl_active() { "on" } else { "off" }
+                ),
+                None if settings.is_firecrawl_active() => "keyless (on)".into(),
+                None => "unset".into(),
+            };
             let exa_m = settings
                 .resolve_exa_api_key()
                 .map(|k| {
@@ -768,7 +798,7 @@ pub fn run_config_cmd(
             f.kv(
                 "Web Search",
                 format!(
-                    "{}  (TinyFish: {tf_m} · Exa: {exa_m} · FreeLLMApi: {fl_m} · RustXNG: {rx_m})",
+                    "{}  (TinyFish: {tf_m} · Firecrawl: {fc_m} · Exa: {exa_m} · FreeLLMApi: {fl_m} · RustXNG: {rx_m})",
                     settings.active_search_summary()
                 ),
             );

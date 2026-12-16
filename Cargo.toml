@@ -30,6 +30,7 @@ hashlink = "0.12"
 hf-hub = { version = "0.5", default-features = false, features = ["ureq", "rustls-tls"] }
 html-escape = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+infer = { version = "0.22", default-features = false, features = ["alloc"] }
 ipnet = "2.12"
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 libc = "0.2"

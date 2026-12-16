@@ -306,6 +306,7 @@ pub struct UserSettings {
     #[serde(default)] pub openrouter_api_key: Option<String>, #[serde(default)] pub opencode_api_key: Option<String>,
     #[serde(default)] pub exa_api_key: Option<String>, #[serde(default = "d_true")] pub exa_enabled: bool,
     #[serde(default)] pub tinyfish_api_key: Option<String>, #[serde(default = "d_true")] pub tinyfish_enabled: bool,
+    #[serde(default)] pub firecrawl_api_key: Option<String>, #[serde(default)] pub firecrawl_enabled: Option<bool>,
     #[serde(default)] pub freellmapi_url: Option<String>, #[serde(default = "d_true")] pub freellmapi_search_enabled: bool,
     #[serde(default)] pub rustxng_enabled: bool,
     #[serde(skip)] pub auth: AuthStore,
@@ -353,7 +354,7 @@ fn d_cb() -> usize { 5 } fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize 
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
-            provider: d_prov(), openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, exa_enabled: true, tinyfish_api_key: None, tinyfish_enabled: true, freellmapi_url: None, freellmapi_search_enabled: true, rustxng_enabled: false, auth: AuthStore::default(), auth_path: None, companion_model: d_orch(), specifier_model: d_spec(),
+            provider: d_prov(), openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, exa_enabled: true, tinyfish_api_key: None, tinyfish_enabled: true, firecrawl_api_key: None, firecrawl_enabled: None, freellmapi_url: None, freellmapi_search_enabled: true, rustxng_enabled: false, auth: AuthStore::default(), auth_path: None, companion_model: d_orch(), specifier_model: d_spec(),
             executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision, research_model: d_research(),
             enhancer_model: d_spec(),
             active_profile: None, profiles: BTreeMap::new(), extensions: ExtensionsSettings::default(),
@@ -715,12 +716,25 @@ impl UserSettings {
     pub fn resolve_tinyfish_api_key(&self) -> Option<String> {
         trimmed_or_env(self.tinyfish_api_key.as_deref(), "TINYFISH_API_KEY")
     }
+    pub fn resolve_firecrawl_api_key(&self) -> Option<String> {
+        trimmed_or_env(self.firecrawl_api_key.as_deref(), "FIRECRAWL_API_KEY")
+    }
     pub fn is_tinyfish_active(&self) -> bool { self.tinyfish_enabled && self.resolve_tinyfish_api_key().is_some() }
+    /// Active when explicitly enabled (supports keyless tier with omitted `Authorization` header)
+    /// OR when auto (`None`) and a `FIRECRAWL_API_KEY` / saved key is configured.
+    /// Explicitly disabled (`Some(false)`) stays off even when `FIRECRAWL_API_KEY` is in the environment.
+    pub fn is_firecrawl_active(&self) -> bool {
+        match self.firecrawl_enabled {
+            Some(v) => v,
+            None => self.resolve_firecrawl_api_key().is_some(),
+        }
+    }
     pub fn is_exa_active(&self) -> bool { self.exa_enabled && self.resolve_exa_api_key().is_some() }
     pub fn is_rustxng_active(&self) -> bool { self.rustxng_enabled || self.web_search_url.is_some() }
     pub fn active_search_summary(&self) -> String {
         let mut parts = Vec::new();
         if self.is_tinyfish_active() { parts.push("TinyFish"); }
+        if self.is_firecrawl_active() { parts.push("Firecrawl"); }
         if self.is_exa_active() { parts.push("Exa"); }
         if self.is_freellmapi_search_active() { parts.push("FreeLLMApi"); }
         if self.is_rustxng_active() { parts.push("RustXNG"); }

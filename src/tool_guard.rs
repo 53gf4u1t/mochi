@@ -752,6 +752,17 @@ async fn evaluate_failure_modes_inner(
     verdict
 }
 
+pub fn record_stage1_block(
+    llm: &dyn LlmClient,
+    agent: GuardAgent,
+    tool: &str,
+    mode: &str,
+    msg: String,
+    reason: &str,
+) -> GuardVerdict {
+    stage1_fail(llm, agent, tool, mode, msg, reason)
+}
+
 fn stage1_fail(llm: &dyn LlmClient, agent: GuardAgent, tool: &str, mode: &str, msg: String, reason: &str) -> GuardVerdict {
     let v = GuardVerdict::block_stage1(mode, msg);
     emit_guard_record(llm, agent, tool, &v, reason);
@@ -1712,7 +1723,7 @@ pub async fn guard_schedule(
         return stage1_fail(llm, agent, "schedule", "invalid_reason", msg, reason);
     }
     let prompt = raw.get("prompt").and_then(Value::as_str).unwrap_or("").trim();
-    if is_placeholder_sentinel(prompt) || prompt.len() < 8 {
+    if is_placeholder_sentinel(prompt) || is_schema_echo(prompt) || prompt.len() < 8 {
         return stage1_fail(llm, agent, "schedule", "invalid_prompt", "Blocked [invalid_prompt]: `prompt` must be a concrete self-contained wakeup instruction.".into(), reason);
     }
     let state = ctx.to_state_json(
@@ -1753,9 +1764,57 @@ pub async fn guard_mark_prunable(
     note: Option<&str>,
     reason: &str,
     live_call_headers: &[String],
+    valid_new_ids: &[String],
+    already_marked_ids: &[String],
+    unknown_ids: &[String],
 ) -> GuardVerdict {
     if call_ids.is_empty() {
         return stage1_fail(llm, agent, "mark_prunable", "empty_call_ids", "Blocked [empty_call_ids]: `call_ids` must list at least one `[cN]` ID.".into(), reason);
+    }
+    if !unknown_ids.is_empty() {
+        let live_handles: Vec<&str> = live_call_headers
+            .iter()
+            .filter_map(|h| h.split_whitespace().next())
+            .collect();
+        let live_str = if live_handles.is_empty() {
+            "(none)".to_string()
+        } else {
+            live_handles.join(", ")
+        };
+        return stage1_fail(
+            llm,
+            agent,
+            "mark_prunable",
+            "unknown_call_ids",
+            format!(
+                "Blocked [unknown_call_ids]: Unknown, future, or already-pruned call_ids: {}. Currently live handles: {live_str}.",
+                unknown_ids.join(", ")
+            ),
+            reason,
+        );
+    }
+    if valid_new_ids.is_empty() && already_marked_ids.is_empty() {
+        return stage1_fail(
+            llm,
+            agent,
+            "mark_prunable",
+            "empty_call_ids",
+            "Blocked [empty_call_ids]: `call_ids` must list at least one valid non-blank `[cN]` ID.".into(),
+            reason,
+        );
+    }
+    if valid_new_ids.is_empty() && !already_marked_ids.is_empty() {
+        return stage1_fail(
+            llm,
+            agent,
+            "mark_prunable",
+            "already_marked",
+            format!(
+                "Blocked [already_marked]: Requested call_ids are already marked prunable ({}). Do not re-mark them.",
+                already_marked_ids.join(", ")
+            ),
+            reason,
+        );
     }
     if let Err(msg) = validate_reason_stage1(reason, 12) {
         return stage1_fail(llm, agent, "mark_prunable", "invalid_reason", msg, reason);

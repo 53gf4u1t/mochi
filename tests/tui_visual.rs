@@ -194,7 +194,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     state.settings_section = mochi::tui_views_extra::SEC_SEARCH;
     ui.sync(&state);
     let web_txt = app.render().text();
-    assert!(web_txt.contains("Web Search") && web_txt.contains("TinyFish") && web_txt.contains("Exa") && web_txt.contains("RustXNG"), "missing inline web search:\n{web_txt}");
+    assert!(web_txt.contains("Web Search") && web_txt.contains("TinyFish") && web_txt.contains("Firecrawl") && web_txt.contains("Exa") && web_txt.contains("RustXNG"), "missing inline web search:\n{web_txt}");
 
     // Appearance: live flavor switch Mocha -> Latte -> Mocha persisted to theme.json
     state.settings_section = mochi::tui_views_extra::SEC_APPEARANCE;

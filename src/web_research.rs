@@ -4,19 +4,22 @@ use crate::{
     llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice},
     openai_types::ToolDefinition,
     prompts::{extract_json_value, reactive_tool_execution_rule, ste100_style_rule},
-    protocol::{DelegationPacket, FollowUpPacket, delegation_packet_schema, followup_delta_schema},
+    protocol::{
+        DelegationPacket, FollowUpPacket, delegation_packet_schema, followup_delta_schema,
+        is_placeholder_sentinel, is_schema_echo,
+    },
     system_log::{self, SystemEventKind},
     tinyfish::TinyFetchFormat,
     tool_guard::{
         GuardAgent, GuardContext, guard_web_fetch, guard_web_research_kill,
-        guard_web_research_send, guard_web_research_spawn, guard_web_search,
+        guard_web_research_send, guard_web_research_spawn, guard_web_search, record_stage1_block,
     },
     web_fetch::{FetchOptions, WebFetcher},
     web_search::{RustXngClient, SearchOptions},
 };
 use anyhow::{Result, anyhow};
 use futures::future::join_all;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, OpenOptions},
@@ -141,25 +144,47 @@ impl WebResearchManager {
         self.slots.values().filter(|s| s.running.load(Ordering::Relaxed)).count()
     }
 
-    pub fn spawn_packet(&mut self, pkt: &DelegationPacket) -> Result<String> {
-        let toml_text = pkt.to_toml_string()?;
-        let plan_norm = pkt
-            .mission
-            .objective
+    fn normalize_objective(objective: &str) -> String {
+        objective
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
-            .to_ascii_lowercase();
-        if let Some((existing_id, slot)) = self.slots.iter().find(|(_, s)| s.plan_norm == plan_norm) {
-            if slot.running.load(Ordering::Relaxed) {
-                return Err(anyhow!(
-                    "duplicate: research '{existing_id}' is already running for this objective; end your turn with NO tool calls to sleep until its report arrives"
-                ));
-            }
-            return Err(anyhow!(
+            .to_ascii_lowercase()
+    }
+
+    pub fn check_duplicate_objective(&self, objective: &str) -> Option<String> {
+        let plan_norm = Self::normalize_objective(objective);
+        if plan_norm.is_empty() {
+            return None;
+        }
+        let (existing_id, slot) = self.slots.iter().find(|(_, s)| s.plan_norm == plan_norm)?;
+        if slot.running.load(Ordering::Relaxed) {
+            Some(format!(
+                "duplicate: research '{existing_id}' is already running for this objective; end your turn with NO tool calls to sleep until its report arrives"
+            ))
+        } else {
+            Some(format!(
                 "duplicate: research '{existing_id}' already completed for this objective; reuse its delivered report or call `web_research_send` with a new FollowUpPacket"
+            ))
+        }
+    }
+
+    pub fn check_send_target(&self, research_id: &str) -> Result<()> {
+        let slot = self.slots.get(research_id).ok_or_else(|| anyhow!("unknown research_id '{research_id}'"))?;
+        if slot.running.load(Ordering::Relaxed) {
+            return Err(anyhow!(
+                "research '{research_id}' is still running; end your turn with NO tool calls to sleep until its report arrives (never poll), or call `web_research_kill` to stop it"
             ));
         }
+        Ok(())
+    }
+
+    pub fn spawn_packet(&mut self, pkt: &DelegationPacket) -> Result<String> {
+        let toml_text = pkt.to_toml_string()?;
+        if let Some(dup_msg) = self.check_duplicate_objective(&pkt.mission.objective) {
+            return Err(anyhow!("{dup_msg}"));
+        }
+        let plan_norm = Self::normalize_objective(&pkt.mission.objective);
         let id = format!("wr-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let prompt = format!("DELEGATION PACKET (TOML):\n```toml\n{toml_text}```");
         let history = Arc::new(Mutex::new(vec![ResponseItem::user(prompt)]));
@@ -178,12 +203,8 @@ impl WebResearchManager {
     }
 
     pub fn send_packet(&mut self, research_id: &str, pkt: &FollowUpPacket) -> Result<String> {
+        self.check_send_target(research_id)?;
         let slot = self.slots.get_mut(research_id).ok_or_else(|| anyhow!("unknown research_id '{research_id}'"))?;
-        if slot.running.load(Ordering::Relaxed) {
-            return Err(anyhow!(
-                "research '{research_id}' is still running; end your turn with NO tool calls to sleep until its report arrives (never poll), or call `web_research_kill` to stop it"
-            ));
-        }
         let delta_toml = pkt.to_toml_string()?;
         let msg = format!("FOLLOW-UP DELTA (TOML):\n```toml\n{delta_toml}```");
         let ctx = WorkerCtx {
@@ -209,6 +230,10 @@ impl WebResearchManager {
         }));
         self.touch_lru(research_id);
         Ok(format!("ok ({research_id})"))
+    }
+
+    pub fn has_slot(&self, research_id: &str) -> bool {
+        self.slots.contains_key(research_id)
     }
 
     pub fn kill(&mut self, research_id: &str) -> String {
@@ -636,6 +661,23 @@ pub async fn handle_web_research_call_guarded(
     };
     Some(match name {
         "web_research_spawn" => {
+            // Stage-1 0ms duplicate objective check BEFORE spending a Stage-2 Decision API call.
+            if let Some(obj) = v.pointer("/mission/objective").and_then(Value::as_str)
+                && !is_placeholder_sentinel(obj)
+                && !is_schema_echo(obj)
+                && let Some(dup_msg) = mgr.check_duplicate_objective(obj)
+            {
+                let why = v.pointer("/mission/why").and_then(Value::as_str).unwrap_or("");
+                let verdict = record_stage1_block(
+                    llm,
+                    agent,
+                    "web_research_spawn",
+                    "duplicate_objective",
+                    format!("Blocked [duplicate_objective]: {dup_msg}"),
+                    why,
+                );
+                return Some((false, verdict.feedback));
+            }
             let verdict = guard_web_research_spawn(agent, config, llm, gctx, &v).await;
             if !verdict.passed {
                 return Some((false, verdict.feedback));
@@ -649,11 +691,30 @@ pub async fn handle_web_research_call_guarded(
             }
         }
         "web_research_send" => {
+            // Stage-1 0ms target validation BEFORE spending a Stage-2 Decision API call.
+            let rid = v.get("research_id").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if !rid.is_empty()
+                && let Err(e) = mgr.check_send_target(rid)
+            {
+                let why = v
+                    .pointer("/delta/rationale")
+                    .or_else(|| v.get("rationale"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let verdict = record_stage1_block(
+                    llm,
+                    agent,
+                    "web_research_send",
+                    "invalid_research_target",
+                    format!("Blocked [invalid_research_target]: {e}"),
+                    why,
+                );
+                return Some((false, verdict.feedback));
+            }
             let verdict = guard_web_research_send(agent, config, llm, gctx, &v).await;
             if !verdict.passed {
                 return Some((false, verdict.feedback));
             }
-            let rid = v.get("research_id").and_then(|x| x.as_str()).unwrap_or("");
             let Ok(pkt) = FollowUpPacket::parse_and_validate_stage1(&v) else {
                 return Some((false, "Invalid FollowUpPacket".into()));
             };
@@ -663,8 +724,19 @@ pub async fn handle_web_research_call_guarded(
             }
         }
         _ => {
-            let rid = v.get("research_id").and_then(|x| x.as_str()).unwrap_or("");
+            let rid = v.get("research_id").and_then(|x| x.as_str()).unwrap_or("").trim();
             let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("");
+            if !rid.is_empty() && !mgr.has_slot(rid) {
+                let verdict = record_stage1_block(
+                    llm,
+                    agent,
+                    "web_research_kill",
+                    "unknown_research_id",
+                    format!("Blocked [unknown_research_id]: not found: {rid}"),
+                    reason,
+                );
+                return Some((false, verdict.feedback));
+            }
             let verdict = guard_web_research_kill(agent, config, llm, gctx, rid, reason).await;
             if !verdict.passed {
                 return Some((false, verdict.feedback));

@@ -23,6 +23,7 @@ pub mod ext_router;
 pub mod ext_runtime;
 pub mod ext_store;
 pub mod fast_path;
+pub mod firecrawl;
 pub mod freehand;
 pub mod fs_util;
 pub mod fuzzy;

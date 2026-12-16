@@ -350,19 +350,16 @@ impl Transcript {
         out
     }
 
-    /// Records model-selected tool IDs (short handles like `c12` or raw `call_id`s) as prunable
-    /// WITHOUT touching `self.items` so prompt caching stays 100% warm until deferred GC.
-    /// Marks `call_ids` for deferred KV-cache-optimal pruning, returning
-    /// `(marked_count, already_marked_ids, invalid_ids)`.
-    pub fn mark_prunable_checked(
-        &mut self,
+    /// Classifies requested `call_ids` against currently live unpruned outputs without mutating state.
+    /// Returns `(valid_new_resolved_ids, already_marked_ids, unknown_or_pruned_ids)`.
+    pub fn preview_mark_prunable(
+        &self,
         mark_call_id: &str,
         call_ids: &[String],
-        note: Option<String>,
-    ) -> (usize, Vec<String>, Vec<String>) {
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
         let existing: HashSet<&str> = self.items.iter().skip(1).filter_map(item_call_id).collect();
-        let clean_note = note.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let mut added = Vec::new();
+        let mut valid_new = Vec::new();
+        let mut seen_new = HashSet::new();
         let mut already = Vec::new();
         let mut rejected = Vec::new();
         for raw_id in call_ids {
@@ -381,15 +378,32 @@ impl Transcript {
                 .map(String::as_str)
                 .unwrap_or(trimmed);
             if existing.contains(resolved) && resolved != mark_call_id {
-                if self.marked_prunable.contains_key(resolved) {
+                if self.marked_prunable.contains_key(resolved) || !seen_new.insert(resolved) {
                     already.push(trimmed.to_string());
                 } else {
-                    self.marked_prunable.insert(resolved.to_string(), clean_note.clone());
-                    added.push(resolved.to_string());
+                    valid_new.push(resolved.to_string());
                 }
             } else {
                 rejected.push(trimmed.to_string());
             }
+        }
+        (valid_new, already, rejected)
+    }
+
+    /// Records model-selected tool IDs (short handles like `c12` or raw `call_id`s) as prunable
+    /// WITHOUT touching `self.items` so prompt caching stays 100% warm until deferred GC.
+    /// Marks `call_ids` for deferred KV-cache-optimal pruning, returning
+    /// `(marked_count, already_marked_ids, invalid_ids)`.
+    pub fn mark_prunable_checked(
+        &mut self,
+        mark_call_id: &str,
+        call_ids: &[String],
+        note: Option<String>,
+    ) -> (usize, Vec<String>, Vec<String>) {
+        let clean_note = note.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let (added, already, rejected) = self.preview_mark_prunable(mark_call_id, call_ids);
+        for resolved in &added {
+            self.marked_prunable.insert(resolved.clone(), clean_note.clone());
         }
         if !added.is_empty() && !mark_call_id.is_empty() {
             self.mark_housekeeping.insert(mark_call_id.to_string(), added.clone());

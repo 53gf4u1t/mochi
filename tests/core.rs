@@ -927,9 +927,14 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
 
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
-    let mock_llm: Arc<dyn LlmClient> = Arc::new(MockLlmClient::new(vec!["Final synthesized report."]));
+    let mock_llm = Arc::new(MockLlmClient::new(vec!["Final synthesized report."]));
     let tk = WebToolkit::new(dir.path().to_path_buf(), 0, None);
-    let mut mgr = WebResearchManager::new(Arc::clone(&mock_llm), "mock-model".into(), tk, Some(dir.path().join("research")));
+    let mut mgr = WebResearchManager::new(
+        Arc::clone(&mock_llm) as Arc<dyn LlmClient>,
+        "mock-model".into(),
+        tk,
+        Some(dir.path().join("research")),
+    );
     let gctx = GuardContext { agent: "specifier".into(), contract_toml: "test task".into(), ..Default::default() };
 
     // 1. First spawn succeeds and signals dispatched_ok == true.
@@ -965,6 +970,7 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
         "acceptance": {"expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"]},
         "contingency": null
     }).to_string();
+    let calls_before_dup = mock_llm.recorded_calls().len();
     let (ok_dup, out_dup) = handle_web_research_call_guarded(
         GuardAgent::Specifier,
         &cfg,
@@ -978,8 +984,13 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
     .expect("handled");
     assert!(!ok_dup, "completed duplicate spawn must NOT report dispatched_ok=true");
     assert!(out_dup.contains("duplicate") && out_dup.contains("wr-1"), "got: {out_dup}");
+    assert_eq!(
+        mock_llm.recorded_calls().len(),
+        calls_before_dup,
+        "duplicate web_research_spawn must reject at Stage 1 (0ms) with ZERO Stage-2 calls"
+    );
 
-    // 3. Unknown research_id on send returns dispatched_ok == false.
+    // 3. Unknown research_id on send and kill rejects at Stage 1 (0ms) with dispatched_ok == false.
     let send_bad = serde_json::json!({
         "research_id": "wr-99",
         "delta": {"objective": "Check additional schema fields", "rationale": "Need missing field details", "new_facts": [], "requirements": ["Return missing field details"], "prohibitions": []}
@@ -996,5 +1007,28 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
     .await
     .expect("handled");
     assert!(!ok_bad && out_bad.contains("unknown research_id"));
+    assert_eq!(
+        mock_llm.recorded_calls().len(),
+        calls_before_dup,
+        "unknown research_id send must reject at Stage 1 (0ms) with ZERO Stage-2 calls"
+    );
+
+    let kill_bad = serde_json::json!({
+        "research_id": "wr-99",
+        "reason": "no longer needed for verification"
+    }).to_string();
+    let (ok_kill, out_kill) = handle_web_research_call_guarded(
+        GuardAgent::Specifier,
+        &cfg,
+        mock_llm.as_ref(),
+        &gctx,
+        &mut mgr,
+        "web_research_kill",
+        &kill_bad,
+    )
+    .await
+    .expect("handled");
+    assert!(!ok_kill && out_kill.contains("wr-99"));
+    assert_eq!(mock_llm.recorded_calls().len(), calls_before_dup);
     Ok(())
 }

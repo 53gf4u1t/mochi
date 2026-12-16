@@ -230,7 +230,7 @@ impl FastPathSession {
                 .respond(
                     ResponseRequest::new(&self.base_config.executor_model, &self.exec_hist)
                         .with_instructions(&sys)
-                        .with_tools(&tools, ToolChoice::Required)
+                        .with_tools(&tools, ToolChoice::Auto)
                         .with_session_id(&sid),
                 )
                 .await?;

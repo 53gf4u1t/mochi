@@ -157,7 +157,6 @@ impl ToolDefinition {
 pub enum ToolChoice {
     Auto,
     None,
-    Required,
     Named(String),
 }
 
@@ -166,7 +165,6 @@ impl Serialize for ToolChoice {
         match self {
             Self::Auto => s.serialize_str("auto"),
             Self::None => s.serialize_str("none"),
-            Self::Required => s.serialize_str("required"),
             Self::Named(name) => serde_json::json!({"type": "function", "name": name}).serialize(s),
         }
     }

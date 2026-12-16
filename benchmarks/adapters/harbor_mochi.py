@@ -65,6 +65,7 @@ def _load_mochi_config_keys() -> dict[str, str]:
                         ("freellmapi_url", "FREELLMAPI_URL"),
                         ("exa_api_key", "EXA_API_KEY"),
                         ("tinyfish_api_key", "TINYFISH_API_KEY"),
+                        ("firecrawl_api_key", "FIRECRAWL_API_KEY"),
                     ):
                         if data.get(field) and env_key not in out:
                             out[env_key] = str(data[field])
@@ -168,6 +169,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
             "FREELLMAPI_URL",
             "EXA_API_KEY",
             "TINYFISH_API_KEY",
+            "FIRECRAWL_API_KEY",
         ):
             val = os.environ.get(key) or saved_keys.get(key)
             if val:

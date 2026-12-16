@@ -472,7 +472,7 @@ impl ConfigPaneWidget {
         for r in &self.option_rows { r.hide(); }
         let pad_x = if avail_w < 68 { 1 } else { 2 };
         let show_desc = avail_h >= 24;
-        let pad_y = avail_h >= 34;
+        let pad_y = avail_h >= 42;
         match w.search_view {
             ProviderSubView::List => {
                 self.card_title.set_text("Web Search & Fetch".fg(t.text).bold());
@@ -492,7 +492,27 @@ impl ConfigPaneWidget {
                 };
                 self.option_rows[0].set(t, w.search_cursor == 0, focused, pad_x, show_desc, pad_y, "TinyFish", tf_badge, tf_desc);
 
-                let exa_key = w.search_has_key(1);
+                let fc_key = w.search_has_key(1);
+                let fc_active = w.is_firecrawl_active();
+                let fc_badge = if fc_active && fc_key {
+                    RowBadge::Pill("Enabled", t.green)
+                } else if fc_active {
+                    RowBadge::Pill("Keyless", t.green)
+                } else if w.firecrawl_enabled == Some(false) {
+                    RowBadge::Muted("Disabled")
+                } else {
+                    RowBadge::Muted("Optional")
+                };
+                let fc_desc = if fc_key {
+                    format!("Search + JS/PDF/DOCX Markdown scrape · key {}", w.firecrawl_key_mask)
+                } else if fc_active {
+                    "Keyless mode enabled · search + JS/PDF/DOCX scrape (add key for higher limits)".into()
+                } else {
+                    "Search + JS/PDF/DOCX Markdown scrape (enable keyless or add firecrawl.dev key)".into()
+                };
+                self.option_rows[1].set(t, w.search_cursor == 1, focused, pad_x, show_desc, pad_y, "Firecrawl", fc_badge, fc_desc);
+
+                let exa_key = w.search_has_key(2);
                 let ex_badge = if w.exa_enabled && exa_key {
                     RowBadge::Pill("Enabled", t.green)
                 } else if !w.exa_enabled {
@@ -505,9 +525,9 @@ impl ConfigPaneWidget {
                 } else {
                     "Semantic & entity search (papers, companies, people, fresh)".into()
                 };
-                self.option_rows[1].set(t, w.search_cursor == 1, focused, pad_x, show_desc, pad_y, "Exa", ex_badge, ex_desc);
+                self.option_rows[2].set(t, w.search_cursor == 2, focused, pad_x, show_desc, pad_y, "Exa", ex_badge, ex_desc);
 
-                let fl_key = w.search_has_key(2);
+                let fl_key = w.search_has_key(3);
                 let fl_badge = if w.freellmapi_search_enabled && fl_key {
                     RowBadge::Pill("Enabled", t.green)
                 } else if !w.freellmapi_search_enabled {
@@ -520,7 +540,7 @@ impl ConfigPaneWidget {
                 } else {
                     "Connect FreeLLMApi in Providers to enable · direct keys add richer filters"
                 };
-                self.option_rows[2].set(t, w.search_cursor == 2, focused, pad_x, show_desc, pad_y, "FreeLLMApi", fl_badge, fl_desc);
+                self.option_rows[3].set(t, w.search_cursor == 3, focused, pad_x, show_desc, pad_y, "FreeLLMApi", fl_badge, fl_desc);
 
                 let rx_badge = if w.rustxng_enabled && w.readiness.rustxng_installed {
                     RowBadge::Pill("Ready", t.green)
@@ -534,19 +554,27 @@ impl ConfigPaneWidget {
                 } else {
                     "Local zero-key metasearch — select to enable lazy installation"
                 };
-                self.option_rows[3].set(t, w.search_cursor == 3, focused, pad_x, show_desc, pad_y, "RustXNG (Local)", rx_badge, rx_desc);
+                self.option_rows[4].set(t, w.search_cursor == 4, focused, pad_x, show_desc, pad_y, "RustXNG (Local)", rx_badge, rx_desc);
             }
             ProviderSubView::Configure => {
                 let lbl = w.search_engine_label();
-                let is_tf = w.search_cursor == 0;
-                let enabled = if is_tf { w.tinyfish_enabled } else { w.exa_enabled };
-                let mask = if is_tf { &w.tinyfish_key_mask } else { &w.exa_key_mask };
+                let (enabled, mask) = match w.search_cursor {
+                    0 => (w.tinyfish_enabled, &w.tinyfish_key_mask),
+                    1 => (w.is_firecrawl_active(), &w.firecrawl_key_mask),
+                    _ => (w.exa_enabled, &w.exa_key_mask),
+                };
                 let has_key = w.search_has_key(w.search_cursor);
                 self.card_title.set_text(format!("Web Search  ›  {lbl}").fg(t.text).bold());
                 self.card_sub.set_text(
                     format!(
                         "{}  ·  {}",
-                        if has_key { format!("API key ({mask})") } else { "No API key set".into() },
+                        if has_key {
+                            format!("API key ({mask})")
+                        } else if w.search_cursor == 1 && enabled {
+                            "Keyless tier".into()
+                        } else {
+                            "No API key set".into()
+                        },
                         if enabled { "Enabled" } else { "Disabled" }
                     )
                     .fg(t.subtext0),
@@ -561,16 +589,16 @@ impl ConfigPaneWidget {
                         ProviderAction::EditKey => (
                             "Set API key".into(),
                             RowBadge::Muted("Not set"),
-                            if is_tf {
-                                "Free key from tinyfish.ai (or TINYFISH_API_KEY env)".into()
-                            } else {
-                                "Key from exa.ai (or EXA_API_KEY env)".into()
+                            match w.search_cursor {
+                                0 => "Free key from tinyfish.ai (or TINYFISH_API_KEY env)".into(),
+                                1 => "Key from firecrawl.dev (or FIRECRAWL_API_KEY env; optional for keyless)".into(),
+                                _ => "Key from exa.ai (or EXA_API_KEY env)".into(),
                             },
                         ),
                         ProviderAction::ToggleEnabled => (
                             if enabled { format!("Disable {lbl}") } else { format!("Enable {lbl}") },
                             if enabled { RowBadge::Pill("ON", t.green) } else { RowBadge::Pill("OFF", t.yellow) },
-                            "Include or exclude this engine from web search routing".into(),
+                            "Include or exclude this engine from web search & fetch routing".into(),
                         ),
                         _ => (
                             "Remove API key".into(),

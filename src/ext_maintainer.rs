@@ -490,16 +490,11 @@ async fn run_enhancer_loop(
         let _ = drv.maybe_gc_or_compact(&mut transcript, &meter, llm.as_ref())?;
         meter.context_tokens = transcript.estimated_tokens();
 
-        let choice = if web.as_ref().is_some_and(|w| w.active_count() > 0) {
-            ToolChoice::Auto
-        } else {
-            ToolChoice::Required
-        };
         let resp = llm
             .respond(
                 ResponseRequest::new(&model, transcript.input_items())
                     .with_instructions(&sys)
-                    .with_tools(&tools, choice)
+                    .with_tools(&tools, ToolChoice::Auto)
                     .with_session_id(&sid),
             )
             .await?;

@@ -395,6 +395,7 @@ async fn freellmapi_exposes_only_auto_routes_responses_and_parses_search() -> Re
     let search = RustXngClient::new(tmp.path().to_path_buf(), 18888, None)
         .with_exa(None, None)
         .with_tinyfish(None, None)
+        .with_firecrawl(false, None, None)
         .with_rustxng_enabled(false)
         .with_freellmapi(
             Some("freellmapi-test-key".into()),
@@ -478,7 +479,7 @@ async fn live_freellmapi_inspect_openapi_responses_and_search() -> Result<()> {
     let resp = client
         .respond(
             ResponseRequest::new("auto", &input)
-                .with_tools(&[tool], ToolChoice::Required)
+                .with_tools(&[tool], ToolChoice::Auto)
                 .with_max_output_tokens(128),
         )
         .await?;
@@ -507,6 +508,7 @@ async fn live_freellmapi_inspect_openapi_responses_and_search() -> Result<()> {
     let search = RustXngClient::new(tmp.path().to_path_buf(), 18888, None)
         .with_exa(None, None)
         .with_tinyfish(None, None)
+        .with_firecrawl(false, None, None)
         .with_rustxng_enabled(false)
         .with_freellmapi(Some(key), Some(format!("{base}/v1/search")));
     let sres = search
@@ -514,5 +516,176 @@ async fn live_freellmapi_inspect_openapi_responses_and_search() -> Result<()> {
         .await?;
     println!("LIVE SEARCH: {} hits (first={:?})", sres.hits.len(), sres.hits.first().map(|r| &r.url));
     assert!(!sres.hits.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_completions_preserves_reasoning_roundtrip_and_freehand_keeps_reasoning() -> Result<()> {
+    use mochi::freehand::normalize_tool_calls;
+    use mochi::openai_types::ModelResponse;
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let captured_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let cap_bg = Arc::clone(&captured_bodies);
+
+    let srv = tokio::spawn(async move {
+        for req_idx in 0..3 {
+            let Ok((mut sock, _)) = listener.accept().await else { break; };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 { break; }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdrs = String::from_utf8_lossy(&raw[..hdr_end]).to_ascii_lowercase();
+                    let cl: usize = hdrs
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if raw.len() >= hdr_end + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let req_str = String::from_utf8_lossy(&raw);
+            let body_s = req_str.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(body_s) {
+                cap_bg.lock().await.push(v);
+            }
+            if req_idx == 0 {
+                let sse = concat!(
+                    "data: {\"id\":\"c1\",\"model\":\"deepseek/r1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Step 1: inspect \"}}]}\n\n",
+                    "data: {\"id\":\"c1\",\"model\":\"deepseek/r1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"tokenizer IDs.\"}}]}\n\n",
+                    "data: {\"id\":\"c1\",\"model\":\"deepseek/r1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else if req_idx == 1 {
+                let body = json!({
+                    "id": "c2",
+                    "model": "deepseek/r1",
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "reasoning": "Confirmed directory contents cleanly.",
+                            "content": "Done."
+                        },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else {
+                let body = json!({
+                    "id": "c3",
+                    "model": "deepseek/r1",
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "OK" },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let client = ProviderClient::with_endpoint("fl-key", format!("http://{addr}/v1/responses"))
+        .with_provider_label("FreeLLMApi");
+    let tool = ToolDefinition::function(
+        "bash",
+        "Run shell",
+        json!({"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"], "additionalProperties": false}),
+    );
+
+    let turn1_input = [ResponseItem::user("check files")];
+    let r1 = client
+        .respond(ResponseRequest::new("auto", &turn1_input).with_tools(std::slice::from_ref(&tool), ToolChoice::Auto))
+        .await?;
+    assert!(
+        matches!(r1.output.first(), Some(ResponseItem::Reasoning { content: Some(c), .. }) if c[0]["text"] == "Step 1: inspect tokenizer IDs."),
+        "SSE reasoning_content must become ResponseItem::Reasoning before tool call, got: {:?}",
+        r1.output
+    );
+    assert_eq!(r1.function_calls().len(), 1);
+
+    let mut turn2_input = vec![ResponseItem::user("check files")];
+    turn2_input.extend(r1.output.clone());
+    turn2_input.push(ResponseItem::function_call_output("call_1", "README.md"));
+    let r2 = client
+        .respond(ResponseRequest::new("auto", &turn2_input).with_tools(std::slice::from_ref(&tool), ToolChoice::Auto))
+        .await?;
+    assert!(
+        matches!(r2.output.first(), Some(ResponseItem::Reasoning { content: Some(c), .. }) if c[0]["text"] == "Confirmed directory contents cleanly."),
+        "non-streaming fallback `reasoning` field must become ResponseItem::Reasoning, got: {:?}",
+        r2.output
+    );
+
+    let turn3_input = vec![
+        ResponseItem::user("next"),
+        ResponseItem::Reasoning {
+            id: None,
+            summary: vec![],
+            content: Some(vec![json!({"type": "reasoning_text", "text": "Plan A"})]),
+            encrypted_content: None,
+        },
+        ResponseItem::assistant("Running check"),
+        ResponseItem::function_call("call_2", "bash", r#"{"cmd":"pwd"}"#),
+        ResponseItem::function_call_output("call_2", "/app"),
+    ];
+    let _ = client
+        .respond(ResponseRequest::new("auto", &turn3_input).with_tools(&[tool], ToolChoice::Auto))
+        .await?;
+    srv.await?;
+
+    let reqs = captured_bodies.lock().await;
+    assert_eq!(reqs.len(), 3);
+    let msgs2 = reqs[1]["messages"].as_array().expect("messages array");
+    let asst2 = msgs2.iter().find(|m| m["role"] == "assistant").expect("assistant msg");
+    assert_eq!(asst2["reasoning_content"], "Step 1: inspect tokenizer IDs.");
+    assert_eq!(asst2["tool_calls"][0]["id"], "call_1");
+    assert!(msgs2.iter().filter(|m| m["role"] != "assistant").all(|m| m.get("reasoning_content").is_none()));
+
+    let msgs3 = reqs[2]["messages"].as_array().expect("messages array");
+    let assts3: Vec<_> = msgs3.iter().filter(|m| m["role"] == "assistant").collect();
+    assert_eq!(assts3.len(), 1, "assistant text + tool_call must merge into one ChatMessage");
+    assert_eq!(assts3[0]["reasoning_content"], "Plan A");
+    assert_eq!(assts3[0]["content"], "Running check");
+    assert_eq!(assts3[0]["tool_calls"][0]["id"], "call_2");
+
+    let fake_reply = ModelResponse {
+        output: vec![
+            ResponseItem::Reasoning {
+                id: Some("rs_1".into()),
+                summary: vec![],
+                content: Some(vec![json!({"type": "reasoning_text", "text": "keep me"})]),
+                encrypted_content: None,
+            },
+            ResponseItem::assistant(r#"{"action":"bash","command":"pwd"}"#),
+        ],
+        ..Default::default()
+    };
+    let (norm_items, norm_calls) = normalize_tool_calls(&fake_reply, "exec", 1);
+    assert_eq!(norm_calls.len(), 1);
+    assert!(
+        matches!(norm_items.first(), Some(ResponseItem::Reasoning { id: Some(id), .. }) if id == "rs_1"),
+        "normalize_tool_calls text-JSON fallback must preserve Reasoning items: {norm_items:?}"
+    );
     Ok(())
 }

@@ -1,5 +1,6 @@
 use crate::{
     config::UserSettings,
+    firecrawl::{FIRECRAWL_SCRAPE_URL, scrape_firecrawl},
     tinyfish::{TINYFISH_FETCH_URL, TinyFetchFormat, TinyFetchItem, fetch_tinyfish_batch, should_escalate_to_tinyfish},
     web_search::BoundedLru,
 };
@@ -34,6 +35,7 @@ pub struct FetchedPage {
     pub author: Option<String>,
     pub published_date: Option<String>,
     pub rendered: bool,
+    pub provider: Option<String>,
     pub truncated: bool,
     pub cached: bool,
 }
@@ -41,7 +43,11 @@ pub struct FetchedPage {
 impl FetchedPage {
     pub fn format_compact(&self) -> String {
         let mut tags = Vec::new();
-        if self.rendered { tags.push("tinyfish"); }
+        if let Some(p) = &self.provider {
+            tags.push(p.as_str());
+        } else if self.rendered {
+            tags.push("cloud");
+        }
         if self.cached { tags.push("cached"); }
         let tag = if tags.is_empty() { String::new() } else { format!(" [{}]", tags.join(", ")) };
         let trunc = if self.truncated { "\n[truncated to protect context window]" } else { "" };
@@ -57,7 +63,45 @@ impl FetchedPage {
     }
 }
 
-type CachedFetch = (String, String, String, Option<String>, Option<String>, bool, bool);
+#[derive(Clone)]
+struct CachedFetch {
+    url: String,
+    title: String,
+    markdown: String,
+    author: Option<String>,
+    published_date: Option<String>,
+    rendered: bool,
+    provider: Option<String>,
+    truncated: bool,
+}
+
+impl CachedFetch {
+    fn from_page(p: &FetchedPage) -> Self {
+        Self {
+            url: p.url.clone(),
+            title: p.title.clone(),
+            markdown: p.markdown.clone(),
+            author: p.author.clone(),
+            published_date: p.published_date.clone(),
+            rendered: p.rendered,
+            provider: p.provider.clone(),
+            truncated: p.truncated,
+        }
+    }
+    fn into_cached_page(self) -> FetchedPage {
+        FetchedPage {
+            url: self.url,
+            title: self.title,
+            markdown: self.markdown,
+            author: self.author,
+            published_date: self.published_date,
+            rendered: self.rendered,
+            provider: self.provider,
+            truncated: self.truncated,
+            cached: true,
+        }
+    }
+}
 
 /// DNS resolver that validates every resolved IP at connect time (prevents DNS-rebinding TOCTOU SSRF).
 struct SafeDnsResolver {
@@ -89,7 +133,7 @@ impl reqwest::dns::Resolve for SafeDnsResolver {
     }
 }
 
-/// Fast, SSRF-hardened local web fetcher + TinyFish cloud-browser batch/multi-format escalation.
+/// Fast, SSRF-hardened local web fetcher + universal cloud extraction chain (TinyFish -> Firecrawl).
 pub struct WebFetcher {
     http: reqwest::Client,
     cache: Mutex<BoundedLru<String, CachedFetch>>,
@@ -99,20 +143,65 @@ pub struct WebFetcher {
     allow_loopback: bool,
     tinyfish_api_key: Option<String>,
     tinyfish_url: String,
+    firecrawl_enabled: bool,
+    firecrawl_api_key: Option<String>,
+    firecrawl_url: String,
 }
 
 impl Default for WebFetcher {
     fn default() -> Self {
-        let tf_key = UserSettings::load_from(UserSettings::config_file_path())
-            .ok().filter(|s| s.is_tinyfish_active()).and_then(|s| s.resolve_tinyfish_api_key());
-        Self::new(DEFAULT_MAX_CHARS, false).with_tinyfish(tf_key, None)
+        let settings = UserSettings::load_from(UserSettings::config_file_path()).ok();
+        let tf_key = settings
+            .as_ref()
+            .filter(|s| s.is_tinyfish_active())
+            .and_then(|s| s.resolve_tinyfish_api_key());
+        let fc_enabled = settings.as_ref().is_some_and(UserSettings::is_firecrawl_active);
+        let fc_key = settings.as_ref().and_then(UserSettings::resolve_firecrawl_api_key);
+        Self::new(DEFAULT_MAX_CHARS, false)
+            .with_tinyfish(tf_key, None)
+            .with_firecrawl(fc_enabled, fc_key, None)
     }
 }
 
 enum LocalFetchOutcome {
     Done(FetchedPage),
-    EscalateToTinyfish { idx: usize, canonical: String, cache_key: String, fallback: Result<FetchedPage> },
+    Escalate { idx: usize, canonical: String, cache_key: String, fallback: Result<FetchedPage> },
     Err(anyhow::Error),
+}
+
+struct CloudFetchJob {
+    idx: usize,
+    canonical: String,
+    cache_key: String,
+    fallback: Option<Result<FetchedPage>>,
+    last_err: Option<String>,
+}
+
+struct CloudPageInput {
+    final_url: String,
+    title: String,
+    author: Option<String>,
+    published_date: Option<String>,
+    format: TinyFetchFormat,
+    content: String,
+    provider: &'static str,
+}
+
+/// Universally distinguishes valid UTF-8 text from non-text binary payloads using `infer` magic bytes
+/// plus strict UTF-8 validation (handling trailing incomplete multi-byte characters at `MAX_RAW_BYTES`).
+fn decode_text_or_binary(raw: &[u8], capped: bool) -> std::result::Result<String, Option<String>> {
+    if let Some(kind) = infer::get(raw)
+        && kind.matcher_type() != infer::MatcherType::Text
+    {
+        return Err(Some(kind.mime_type().to_string()));
+    }
+    match std::str::from_utf8(raw) {
+        Ok(s) => Ok(s.to_string()),
+        Err(e) if capped && e.error_len().is_none() => {
+            Ok(std::str::from_utf8(&raw[..e.valid_up_to()]).unwrap_or("").to_string())
+        }
+        Err(_) => Err(None),
+    }
 }
 
 impl WebFetcher {
@@ -135,6 +224,9 @@ impl WebFetcher {
             allow_loopback,
             tinyfish_api_key: None,
             tinyfish_url: TINYFISH_FETCH_URL.into(),
+            firecrawl_enabled: false,
+            firecrawl_api_key: None,
+            firecrawl_url: FIRECRAWL_SCRAPE_URL.into(),
         }
     }
 
@@ -142,6 +234,17 @@ impl WebFetcher {
         self.tinyfish_api_key = api_key.filter(|s| !s.trim().is_empty());
         if let Some(ep) = endpoint { self.tinyfish_url = ep; }
         self
+    }
+
+    pub fn with_firecrawl(mut self, enabled: bool, api_key: Option<String>, endpoint: Option<String>) -> Self {
+        self.firecrawl_enabled = enabled;
+        self.firecrawl_api_key = api_key.filter(|s| !s.trim().is_empty());
+        if let Some(ep) = endpoint { self.firecrawl_url = ep; }
+        self
+    }
+
+    fn has_cloud_extractor(&self) -> bool {
+        self.tinyfish_api_key.is_some() || self.firecrawl_enabled
     }
 
     async fn acquire_host_slot(&self, host: &str) {
@@ -190,43 +293,80 @@ impl WebFetcher {
         if !resp.status().is_success() {
             let code = resp.status().as_u16();
             let err = anyhow!("HTTP {} fetching {final_str}", resp.status());
-            if should_escalate_to_tinyfish(Some(code), "", "") && self.tinyfish_api_key.is_some() {
-                return LocalFetchOutcome::EscalateToTinyfish { idx, canonical, cache_key, fallback: Err(err) };
+            if should_escalate_to_tinyfish(Some(code), "", "") && self.has_cloud_extractor() {
+                return LocalFetchOutcome::Escalate { idx, canonical, cache_key, fallback: Err(err) };
             }
             return LocalFetchOutcome::Err(err);
         }
         let ct = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
         let mut raw = Vec::with_capacity(64 * 1024);
+        let mut capped = false;
         loop {
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
-                    let take = chunk.len().min(MAX_RAW_BYTES.saturating_sub(raw.len()));
-                    raw.extend_from_slice(&chunk[..take]);
-                    if raw.len() >= MAX_RAW_BYTES { break; }
+                    let remain = MAX_RAW_BYTES.saturating_sub(raw.len());
+                    if chunk.len() > remain {
+                        raw.extend_from_slice(&chunk[..remain]);
+                        capped = true;
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk);
+                    if raw.len() >= MAX_RAW_BYTES {
+                        capped = true;
+                        break;
+                    }
                 }
                 Ok(None) => break,
                 Err(e) => return LocalFetchOutcome::Err(anyhow!("read response chunk: {e}")),
             }
         }
-        let body = String::from_utf8_lossy(&raw).into_owned();
+
+        let body = match decode_text_or_binary(&raw, capped) {
+            Ok(text) => text,
+            Err(detected_mime) => {
+                let mime = detected_mime
+                    .or_else(|| (!ct.is_empty()).then(|| ct.split(';').next().unwrap_or("").trim().to_string()))
+                    .unwrap_or_else(|| "application/octet-stream".into());
+                let size_str = if capped { format!("{}+", raw.len()) } else { raw.len().to_string() };
+                let page = FetchedPage {
+                    url: final_str,
+                    title: String::new(),
+                    markdown: format!(
+                        "[Non-text binary content: MIME `{mime}`, {size_str} bytes. Local HTML extraction cannot parse binary payloads directly; enable TinyFish or Firecrawl in `mochi setup` -> Search to extract documents (PDF, DOCX, etc.) to Markdown.]"
+                    ),
+                    author: None,
+                    published_date: None,
+                    rendered: false,
+                    provider: None,
+                    truncated: false,
+                    cached: false,
+                };
+                if self.has_cloud_extractor() {
+                    return LocalFetchOutcome::Escalate { idx, canonical, cache_key, fallback: Ok(page) };
+                }
+                self.cache.lock().put(cache_key, CachedFetch::from_page(&page));
+                return LocalFetchOutcome::Done(page);
+            }
+        };
         drop(raw);
 
-        let is_html = ct.contains("html") || body.trim_start().starts_with('<');
+        let is_html = ct.contains("html")
+            || (!ct.contains("xml") && !ct.contains("json") && body.trim_start().starts_with('<'));
         let (title, cleaned) = if is_html && opts.format == TinyFetchFormat::Markdown {
             extract_readable_markdown(&body, &final_str)
         } else {
             (String::new(), body.clone())
         };
-        let needs_escalation = is_html && should_escalate_to_tinyfish(None, &body, &cleaned) && self.tinyfish_api_key.is_some();
+        let needs_escalation = is_html && should_escalate_to_tinyfish(None, &body, &cleaned) && self.has_cloud_extractor();
         let (markdown, truncated) = cap_chars(&cleaned, self.max_chars);
         let page = FetchedPage {
-            url: final_str.clone(), title: title.clone(), markdown: markdown.clone(),
-            author: None, published_date: None, rendered: false, truncated, cached: false,
+            url: final_str, title, markdown,
+            author: None, published_date: None, rendered: false, provider: None, truncated, cached: false,
         };
         if needs_escalation {
-            return LocalFetchOutcome::EscalateToTinyfish { idx, canonical, cache_key, fallback: Ok(page) };
+            return LocalFetchOutcome::Escalate { idx, canonical, cache_key, fallback: Ok(page) };
         }
-        self.cache.lock().put(cache_key, (final_str, title, markdown, None, None, false, truncated));
+        self.cache.lock().put(cache_key, CachedFetch::from_page(&page));
         LocalFetchOutcome::Done(page)
     }
 
@@ -238,37 +378,40 @@ impl WebFetcher {
         let parsed = validate_safe_url(raw_url, self.allow_loopback).await?;
         let canonical = parsed.to_string();
         let cache_key = format!("{}:{}:{}", opts.format.as_str(), opts.render, canonical);
-        if let Some((final_url, title, markdown, author, published_date, rendered, truncated)) = self.cache.lock().get(&cache_key) {
-            return Ok(FetchedPage { url: final_url, title, markdown, author, published_date, rendered, truncated, cached: true });
+        if let Some(entry) = self.cache.lock().get(&cache_key) {
+            return Ok(entry.into_cached_page());
         }
-        if (opts.render || opts.format != TinyFetchFormat::Markdown) && let Some(tf_key) = &self.tinyfish_api_key {
-            let batch = fetch_tinyfish_batch(crate::fs_util::shared_http(), &self.tinyfish_url, tf_key, std::slice::from_ref(&canonical), opts.format).await?;
-            if let Some(item) = batch.results.into_iter().next() {
-                return Ok(self.cache_and_build_tinyfish(&cache_key, item));
-            }
-            if let Some((_, err)) = batch.errors.into_iter().next() {
-                return Err(anyhow!("TinyFish fetch failed for {canonical}: {err}"));
-            }
+        if (opts.render || opts.format != TinyFetchFormat::Markdown) && self.has_cloud_extractor() {
+            let mut results = self
+                .fetch_via_cloud(
+                    vec![CloudFetchJob { idx: 0, canonical, cache_key, fallback: None, last_err: None }],
+                    opts,
+                )
+                .await;
+            return results
+                .pop()
+                .map(|(_, r)| r)
+                .unwrap_or_else(|| Err(anyhow!("cloud fetch returned no result")));
         }
         match self.fetch_local_once(0, parsed, cache_key, opts).await {
             LocalFetchOutcome::Done(page) => Ok(page),
             LocalFetchOutcome::Err(e) => Err(e),
-            LocalFetchOutcome::EscalateToTinyfish { canonical, cache_key, fallback, .. } => {
-                if let Some(tf_key) = &self.tinyfish_api_key
-                    && let Ok(batch) = fetch_tinyfish_batch(crate::fs_util::shared_http(), &self.tinyfish_url, tf_key, std::slice::from_ref(&canonical), opts.format).await
-                    && let Some(item) = batch.results.into_iter().next()
-                {
-                    return Ok(self.cache_and_build_tinyfish(&cache_key, item));
-                }
-                if let Ok(ref page) = fallback {
-                    self.cache.lock().put(cache_key, (page.url.clone(), page.title.clone(), page.markdown.clone(), None, None, false, page.truncated));
-                }
-                fallback
+            LocalFetchOutcome::Escalate { canonical, cache_key, fallback, .. } => {
+                let mut results = self
+                    .fetch_via_cloud(
+                        vec![CloudFetchJob { idx: 0, canonical, cache_key, fallback: Some(fallback), last_err: None }],
+                        opts,
+                    )
+                    .await;
+                results
+                    .pop()
+                    .map(|(_, r)| r)
+                    .unwrap_or_else(|| Err(anyhow!("cloud escalation returned no result")))
             }
         }
     }
 
-    /// True parallel multi-URL batch fetch (up to 4 concurrent local fetches + single batched TinyFish POST).
+    /// True parallel multi-URL batch fetch (up to 4 concurrent local fetches + universal TinyFish -> Firecrawl escalation).
     pub async fn fetch_batch(&self, raw_urls: &[String], opts: FetchOptions) -> Vec<Result<FetchedPage>> {
         if raw_urls.len() <= 1 {
             return match raw_urls.first() {
@@ -283,8 +426,8 @@ impl WebFetcher {
                 Ok(parsed) => {
                     let canonical = parsed.to_string();
                     let ck = format!("{}:{}:{}", opts.format.as_str(), opts.render, canonical);
-                    if let Some((fu, title, md, author, pub_d, rend, trunc)) = self.cache.lock().get(&ck) {
-                        out[i] = Some(Ok(FetchedPage { url: fu, title, markdown: md, author, published_date: pub_d, rendered: rend, truncated: trunc, cached: true }));
+                    if let Some(entry) = self.cache.lock().get(&ck) {
+                        out[i] = Some(Ok(entry.into_cached_page()));
                     } else {
                         validated.push((i, parsed, canonical, ck));
                     }
@@ -292,75 +435,194 @@ impl WebFetcher {
                 Err(e) => out[i] = Some(Err(e)),
             }
         }
-        if !validated.is_empty() && (opts.render || opts.format != TinyFetchFormat::Markdown)
-            && let Some(tf_key) = &self.tinyfish_api_key
-        {
-            let batch_urls: Vec<String> = validated.iter().map(|(_, _, u, _)| u.clone()).collect();
-            match fetch_tinyfish_batch(crate::fs_util::shared_http(), &self.tinyfish_url, tf_key, &batch_urls, opts.format).await {
-                Ok(batch) => {
-                    let mut by_url: HashMap<String, TinyFetchItem> = batch.results.into_iter().map(|it| (it.url.clone(), it)).collect();
-                    let err_by_url: HashMap<String, String> = batch.errors.into_iter().collect();
-                    for (idx, _, canonical, ck) in validated {
-                        if let Some(item) = by_url.remove(&canonical) {
-                            out[idx] = Some(Ok(self.cache_and_build_tinyfish(&ck, item)));
-                        } else {
-                            let msg = err_by_url.get(&canonical).cloned().unwrap_or_else(|| "missing from TinyFish batch".into());
-                            out[idx] = Some(Err(anyhow!("TinyFish fetch failed for {canonical}: {msg}")));
-                        }
-                    }
-                }
-                Err(e) => for (idx, _, _, _) in validated { out[idx] = Some(Err(anyhow!("{e}"))); },
+        if !validated.is_empty() && (opts.render || opts.format != TinyFetchFormat::Markdown) && self.has_cloud_extractor() {
+            let jobs = validated
+                .into_iter()
+                .map(|(idx, _, canonical, cache_key)| CloudFetchJob { idx, canonical, cache_key, fallback: None, last_err: None })
+                .collect();
+            for (idx, res) in self.fetch_via_cloud(jobs, opts).await {
+                out[idx] = Some(res);
             }
             return out.into_iter().map(|r| r.unwrap_or_else(|| Err(anyhow!("unfilled fetch slot")))).collect();
         }
-        // True concurrent local fetch, then batch all escalated URLs into ONE TinyFish POST!
+        // True concurrent local fetch, then escalate blocked/SPA/binary URLs through the cloud extractor chain.
         let local_results: Vec<(usize, LocalFetchOutcome)> = stream::iter(validated)
             .map(|(idx, parsed, _, ck)| async move { (idx, self.fetch_local_once(idx, parsed, ck, opts).await) })
             .buffer_unordered(4)
             .collect()
             .await;
 
-        let mut escalated: Vec<(usize, String, String, Result<FetchedPage>)> = Vec::new();
+        let mut escalated: Vec<CloudFetchJob> = Vec::new();
         for (idx, outcome) in local_results {
             match outcome {
                 LocalFetchOutcome::Done(page) => out[idx] = Some(Ok(page)),
                 LocalFetchOutcome::Err(e) => out[idx] = Some(Err(e)),
-                LocalFetchOutcome::EscalateToTinyfish { idx, canonical, cache_key, fallback } => {
-                    escalated.push((idx, canonical, cache_key, fallback));
+                LocalFetchOutcome::Escalate { idx, canonical, cache_key, fallback } => {
+                    escalated.push(CloudFetchJob { idx, canonical, cache_key, fallback: Some(fallback), last_err: None });
                 }
             }
         }
-        if !escalated.is_empty() && let Some(tf_key) = &self.tinyfish_api_key {
-            let urls: Vec<String> = escalated.iter().map(|(_, u, _, _)| u.clone()).collect();
-            let mut by_url: HashMap<String, TinyFetchItem> = fetch_tinyfish_batch(crate::fs_util::shared_http(), &self.tinyfish_url, tf_key, &urls, opts.format)
-                .await
-                .map(|b| b.results.into_iter().map(|it| (it.url.clone(), it)).collect())
-                .unwrap_or_default();
-            for (idx, canonical, ck, fallback) in escalated {
-                if let Some(item) = by_url.remove(&canonical) {
-                    out[idx] = Some(Ok(self.cache_and_build_tinyfish(&ck, item)));
-                } else {
-                    if let Ok(ref page) = fallback {
-                        self.cache.lock().put(ck, (page.url.clone(), page.title.clone(), page.markdown.clone(), None, None, false, page.truncated));
-                    }
-                    out[idx] = Some(fallback);
-                }
+        if !escalated.is_empty() {
+            for (idx, res) in self.fetch_via_cloud(escalated, opts).await {
+                out[idx] = Some(res);
             }
         }
         out.into_iter().map(|r| r.unwrap_or_else(|| Err(anyhow!("unfilled fetch slot")))).collect()
     }
 
-    fn cache_and_build_tinyfish(&self, cache_key: &str, item: TinyFetchItem) -> FetchedPage {
+    /// Universal cloud-extractor chain: TinyFish batch fetch first (if configured), then Firecrawl `/v2/scrape`
+    /// for any unresolved URLs (if active), falling back cleanly to the provided local result or explicit error.
+    async fn fetch_via_cloud(
+        &self,
+        mut remaining: Vec<CloudFetchJob>,
+        opts: FetchOptions,
+    ) -> Vec<(usize, Result<FetchedPage>)> {
+        let mut resolved: HashMap<usize, Result<FetchedPage>> = HashMap::with_capacity(remaining.len());
+
+        // 1. TinyFish Batch Fetch (single batched POST for up to 10 URLs).
+        if !remaining.is_empty()
+            && let Some(tf_key) = &self.tinyfish_api_key
+        {
+            let urls: Vec<String> = remaining.iter().map(|j| j.canonical.clone()).collect();
+            match fetch_tinyfish_batch(crate::fs_util::shared_http(), &self.tinyfish_url, tf_key, &urls, opts.format).await {
+                Ok(batch) => {
+                    let mut by_url: HashMap<String, TinyFetchItem> =
+                        batch.results.into_iter().map(|it| (it.url.clone(), it)).collect();
+                    let err_by_url: HashMap<String, String> = batch.errors.into_iter().collect();
+                    let mut next_rem = Vec::new();
+                    for mut job in remaining {
+                        if let Some(item) = by_url.remove(&job.canonical)
+                            && !infer::get(item.content.as_bytes())
+                                .is_some_and(|k| k.matcher_type() != infer::MatcherType::Text)
+                        {
+                            resolved.insert(
+                                job.idx,
+                                Ok(self.cache_and_build_cloud(
+                                    &job.cache_key,
+                                    CloudPageInput {
+                                        final_url: item.final_url,
+                                        title: item.title,
+                                        author: item.author,
+                                        published_date: item.published_date,
+                                        format: item.format,
+                                        content: item.content,
+                                        provider: "tinyfish",
+                                    },
+                                )),
+                            );
+                        } else {
+                            let err = err_by_url
+                                .get(&job.canonical)
+                                .cloned()
+                                .unwrap_or_else(|| "missing or binary response from TinyFish".into());
+                            job.last_err = Some(format!("TinyFish fetch failed for {}: {err}", job.canonical));
+                            next_rem.push(job);
+                        }
+                    }
+                    remaining = next_rem;
+                }
+                Err(e) => {
+                    let msg = format!("{e}");
+                    for job in &mut remaining {
+                        job.last_err = Some(msg.clone());
+                    }
+                }
+            }
+        }
+
+        // 2. Firecrawl `/v2/scrape` for any URLs not resolved by TinyFish (concurrent up to 4).
+        if !remaining.is_empty() && self.firecrawl_enabled {
+            let fc_key = self.firecrawl_api_key.clone();
+            let fc_url = self.firecrawl_url.clone();
+            let scraped: Vec<_> = stream::iter(remaining)
+                .map(|job| {
+                    let fc_key = fc_key.clone();
+                    let fc_url = fc_url.clone();
+                    async move {
+                        let res = scrape_firecrawl(
+                            crate::fs_util::shared_http(),
+                            &fc_url,
+                            fc_key.as_deref(),
+                            &job.canonical,
+                            opts.format,
+                        )
+                        .await;
+                        (job, res)
+                    }
+                })
+                .buffer_unordered(4)
+                .collect()
+                .await;
+
+            let mut next_rem = Vec::new();
+            for (mut job, res) in scraped {
+                match res {
+                    Ok(item) => {
+                        resolved.insert(
+                            job.idx,
+                            Ok(self.cache_and_build_cloud(
+                                &job.cache_key,
+                                CloudPageInput {
+                                    final_url: item.final_url,
+                                    title: item.title,
+                                    author: item.author,
+                                    published_date: item.published_date,
+                                    format: item.format,
+                                    content: item.content,
+                                    provider: "firecrawl",
+                                },
+                            )),
+                        );
+                    }
+                    Err(fc_err) => {
+                        job.last_err = Some(match job.last_err {
+                            Some(p) => format!("{p}; {fc_err}"),
+                            None => format!("{fc_err}"),
+                        });
+                        next_rem.push(job);
+                    }
+                }
+            }
+            remaining = next_rem;
+        }
+
+        // 3. Final fallback for anything unresolved.
+        for job in remaining {
+            let res = match job.fallback {
+                Some(Ok(page)) => {
+                    self.cache.lock().put(job.cache_key, CachedFetch::from_page(&page));
+                    Ok(page)
+                }
+                Some(Err(e)) => Err(e),
+                None => Err(anyhow!(
+                    "{}",
+                    job.last_err.unwrap_or_else(|| format!("Cloud fetch failed for {}", job.canonical))
+                )),
+            };
+            resolved.insert(job.idx, res);
+        }
+
+        let mut out: Vec<(usize, Result<FetchedPage>)> = resolved.into_iter().collect();
+        out.sort_by_key(|(idx, _)| *idx);
+        out
+    }
+
+    fn cache_and_build_cloud(&self, cache_key: &str, item: CloudPageInput) -> FetchedPage {
         let body = if item.format == TinyFetchFormat::Markdown { collapse_blank_lines(&item.content) } else { item.content };
         let (markdown, truncated) = cap_chars(&body, self.max_chars);
-        self.cache.lock().put(
-            cache_key.to_string(),
-            (item.final_url.clone(), item.title.clone(), markdown.clone(), item.author.clone(), item.published_date.clone(), true, truncated),
-        );
-        FetchedPage {
-            url: item.final_url, title: item.title, markdown, author: item.author,
-            published_date: item.published_date, rendered: true, truncated, cached: false,
-        }
+        let page = FetchedPage {
+            url: item.final_url,
+            title: item.title,
+            markdown,
+            author: item.author,
+            published_date: item.published_date,
+            rendered: true,
+            provider: Some(item.provider.into()),
+            truncated,
+            cached: false,
+        };
+        self.cache.lock().put(cache_key.to_string(), CachedFetch::from_page(&page));
+        page
     }
 }
 

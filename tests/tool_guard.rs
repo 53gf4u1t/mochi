@@ -90,11 +90,43 @@ fn toml_protocol_roundtrip_core_vs_conditional_and_sentinel_rejection() -> Resul
         "fake-empty sentinel must fail Stage 1, got: {errs:?}"
     );
 
-    // 3. Schema-echo boilerplate MUST be rejected!
+    // 3. Schema-echo boilerplate MUST be rejected, and multi-field schema echo collapses into ONE crisp directive!
     let mut echo_pkt = clean_json.clone();
     echo_pkt["mission"]["objective"] = json!("Concrete end-state or question (WHAT, not HOW).");
     let errs_echo = DelegationPacket::parse_and_validate_stage1(&echo_pkt).unwrap_err();
     assert!(!errs_echo.is_empty(), "schema-echo objective must be rejected");
+    let full_echo = json!({
+        "mission": {
+            "objective": "Concrete end-state or question (WHAT, not HOW).",
+            "why": "Higher-level purpose guiding judgment on surprises."
+        },
+        "situation": {
+            "known_facts": ["Verified facts or symptoms already confirmed ([] if none)."],
+            "hypotheses": ["Unverified candidate leads to test ([] if none; never invent)."],
+            "artifacts": ["Exact file, attachment, or URL references ([] if none)."]
+        },
+        "boundaries": {
+            "requirements": ["Must-hold requirements and invariants."],
+            "prohibitions": ["Hard constraints and forbidden actions ([] if none)."],
+            "non_goals": ["Explicit out-of-scope boundaries ([] if none)."]
+        },
+        "acceptance": {
+            "expected_output": "Exact deliverable format and contents expected back.",
+            "done_when": ["Measurable checks defining completion."]
+        },
+        "contingency": null
+    });
+    let errs_full_echo = DelegationPacket::parse_and_validate_stage1(&full_echo).unwrap_err();
+    assert_eq!(
+        errs_full_echo.len(),
+        1,
+        "full-packet schema echo must collapse into one crisp directive, got: {errs_full_echo:?}"
+    );
+    assert!(
+        errs_full_echo[0].contains("copied tool schema descriptions verbatim") && errs_full_echo[0].contains("`bash`"),
+        "collapsed schema-echo directive must guide agent cleanly: {:?}",
+        errs_full_echo[0]
+    );
 
     // 4. Prose sentences stuffed into `situation.artifacts` MUST be rejected!
     let mut bad_art = clean_json.clone();
@@ -256,6 +288,51 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
     let v_short = guard_bash(GuardAgent::Companion, &cfg, &noop_llm, &gctx, "ls -la", 10, "check").await;
     assert!(!v_short.passed && v_short.stage == 1);
     assert_eq!(noop_llm.recorded_calls().len(), 0);
+
+    // 1b. Stage 1 `mark_prunable` rejects unknown, future, and already-marked IDs at 0ms (0 Decision/LLM calls)
+    let mut tx = mochi::transcript::Transcript::new("sys", Some(tmp.path().join("prune_tx.jsonl")))?;
+    tx.push(ResponseItem::user("investigate"))?;
+    tx.push(ResponseItem::function_call("raw_1", "bash", r#"{"command":"ls"}"#))?;
+    let h1 = tx.push_tagged_tool_output("raw_1", "Cargo.toml", None)?;
+    assert_eq!(h1, "c1");
+    let bad_prune = mochi::freehand::apply_guarded_mark_prunable(
+        GuardAgent::Specifier,
+        &cfg,
+        &noop_llm,
+        &gctx,
+        &mut tx,
+        "m_bad",
+        &json!({
+            "call_ids": ["c1", "c99"],
+            "note": "verified Cargo.toml exists",
+            "reason": "finished inspecting directory listing"
+        })
+        .to_string(),
+    )
+    .await;
+    assert!(
+        bad_prune.contains("unknown_call_ids") && bad_prune.contains("c99") && bad_prune.contains("[c1]"),
+        "unknown call_id must fail Stage 1 listing live handles: {bad_prune}"
+    );
+    assert_eq!(noop_llm.recorded_calls().len(), 0, "unknown mark_prunable ID must spend 0 Stage-2 calls");
+    assert_eq!(tx.mark_prunable("m_seed", &["c1".into()], None), 1);
+    let dup_prune = mochi::freehand::apply_guarded_mark_prunable(
+        GuardAgent::Specifier,
+        &cfg,
+        &noop_llm,
+        &gctx,
+        &mut tx,
+        "m_dup",
+        &json!({
+            "call_ids": ["c1"],
+            "note": null,
+            "reason": "re-marking an already marked output"
+        })
+        .to_string(),
+    )
+    .await;
+    assert!(dup_prune.contains("already_marked"), "already-marked ID must fail Stage 1: {dup_prune}");
+    assert_eq!(noop_llm.recorded_calls().len(), 0, "already-marked mark_prunable must spend 0 Stage-2 calls");
 
     // 2. Stage 2 blocks Companion bash when inspecting source code -> bash NEVER runs!
     let mut reject_scope = HashMap::new();

@@ -816,14 +816,9 @@ impl Companion {
             });
 
             let input = self.build_input_window(&instructions, self.context_limit);
-            let choice = if self.headless && self.web.active_count() == 0 {
-                ToolChoice::Required
-            } else {
-                ToolChoice::Auto
-            };
             let mut req = ResponseRequest::new(&model, &input)
                 .with_instructions(&instructions)
-                .with_tools(&tools, choice)
+                .with_tools(&tools, ToolChoice::Auto)
                 .with_session_id(&sid);
             if let Some(cb) = &on_delta {
                 req = req.with_on_text_delta(wrap_think_stripping_delta(Arc::clone(cb)));
@@ -850,6 +845,10 @@ impl Companion {
                     continue;
                 }
                 if self.headless {
+                    if !out_items.is_empty() && resp.incomplete_reason.as_deref() != Some("max_output_tokens") {
+                        self.transcript
+                            .extend_assistant_output(out_items, "companion", &eff_model)?;
+                    }
                     self.transcript.push(ResponseItem::user(format!(
                         "Call `commit_probe_plan` (or `dispatch_direct_executor`).\n{}",
                         self.meter.format()
@@ -1593,7 +1592,7 @@ impl Companion {
             let choice = if round + 1 == max_rounds {
                 ToolChoice::Named("ask_question".into())
             } else {
-                ToolChoice::Required
+                ToolChoice::Auto
             };
             let resp = self
                 .llm

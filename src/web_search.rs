@@ -1,6 +1,7 @@
 use crate::{
     config::UserSettings,
     exa::{EXA_EXCLUSIVE_CATEGORIES, EXA_SEARCH_URL, normalize_exa_category, rustxng_exa_overlay, search_exa},
+    firecrawl::{FIRECRAWL_SEARCH_URL, FirecrawlSearchOptions, search_firecrawl},
     setup::resources_dir,
     tinyfish::{TINYFISH_SEARCH_URL, TinySearchOptions, search_tinyfish},
 };
@@ -124,11 +125,12 @@ struct DaemonState { child: Option<Child> }
 
 type CachedSearch = (Vec<SearchHit>, Option<String>);
 
-/// Unified web search client: Exa (semantic/entity/fresh) + TinyFish (free primary SERP) + FreeLLMApi + opt-in lazy RustXNG.
+/// Unified web search client: Exa (semantic/entity/fresh) + TinyFish (free primary SERP) + Firecrawl v2 + FreeLLMApi + opt-in lazy RustXNG.
 pub struct RustXngClient {
     data_dir: PathBuf, port: u16, external_url: Option<String>,
     exa_api_key: Option<String>, exa_url: String,
     tinyfish_api_key: Option<String>, tinyfish_url: String,
+    firecrawl_enabled: bool, firecrawl_api_key: Option<String>, firecrawl_url: String,
     freellmapi_api_key: Option<String>, freellmapi_search_url: String,
     rustxng_enabled: bool,
     http: reqwest::Client,
@@ -143,6 +145,8 @@ impl RustXngClient {
         let settings = UserSettings::load_from(UserSettings::config_file_path()).ok();
         let exa_api_key = settings.as_ref().filter(|s| s.is_exa_active()).and_then(|s| s.resolve_exa_api_key());
         let tinyfish_api_key = settings.as_ref().filter(|s| s.is_tinyfish_active()).and_then(|s| s.resolve_tinyfish_api_key());
+        let firecrawl_enabled = settings.as_ref().is_some_and(UserSettings::is_firecrawl_active);
+        let firecrawl_api_key = settings.as_ref().and_then(UserSettings::resolve_firecrawl_api_key);
         let freellmapi_api_key = settings.as_ref().filter(|s| s.is_freellmapi_search_active()).and_then(|s| s.api_key_for("freellmapi"));
         let freellmapi_search_url = settings
             .as_ref()
@@ -153,6 +157,7 @@ impl RustXngClient {
             data_dir, port, external_url: external_url.filter(|u| !u.trim().is_empty()),
             exa_api_key, exa_url: EXA_SEARCH_URL.into(),
             tinyfish_api_key, tinyfish_url: TINYFISH_SEARCH_URL.into(),
+            firecrawl_enabled, firecrawl_api_key, firecrawl_url: FIRECRAWL_SEARCH_URL.into(),
             freellmapi_api_key, freellmapi_search_url,
             rustxng_enabled, http,
             daemon: tokio::sync::Mutex::new(DaemonState { child: None }),
@@ -169,6 +174,12 @@ impl RustXngClient {
     pub fn with_tinyfish(mut self, api_key: Option<String>, endpoint: Option<String>) -> Self {
         self.tinyfish_api_key = api_key.filter(|s| !s.trim().is_empty());
         if let Some(ep) = endpoint { self.tinyfish_url = ep; }
+        self
+    }
+    pub fn with_firecrawl(mut self, enabled: bool, api_key: Option<String>, endpoint: Option<String>) -> Self {
+        self.firecrawl_enabled = enabled;
+        self.firecrawl_api_key = api_key.filter(|s| !s.trim().is_empty());
+        if let Some(ep) = endpoint { self.firecrawl_url = ep; }
         self
     }
     pub fn with_freellmapi(mut self, api_key: Option<String>, endpoint: Option<String>) -> Self {
@@ -193,7 +204,7 @@ impl RustXngClient {
     async fn ensure_daemon(&self) -> Result<()> {
         if self.external_url.is_some() { return Ok(()); }
         if !self.rustxng_enabled {
-            return Err(anyhow!("RustXNG is disabled. Enable TinyFish (free), Exa, or RustXNG in `mochi setup` -> Search."));
+            return Err(anyhow!("RustXNG is disabled. Enable TinyFish (free), Firecrawl, Exa, or RustXNG in `mochi setup` -> Search."));
         }
         let mut st = self.daemon.lock().await;
         if let Some(child) = &mut st.child && child.try_wait()?.is_none() { return Ok(()); }
@@ -279,7 +290,7 @@ impl RustXngClient {
                     return Ok(SearchResponse { query: q.into(), category: label.into(), hits: res.hits, knowledge_graph: res.knowledge_graph, cached: false });
                 }
                 Err(tf_err) => {
-                    if self.freellmapi_api_key.is_none() && !self.rustxng_enabled && self.external_url.is_none() {
+                    if !self.firecrawl_enabled && self.freellmapi_api_key.is_none() && !self.rustxng_enabled && self.external_url.is_none() {
                         if let Some(exa_key) = &self.exa_api_key {
                             let hits = search_exa(&self.http, &self.exa_url, exa_key, q, limit.clamp(1, 10), fresh, exa_cat).await?;
                             if !fresh { self.cache.lock().unwrap().put(key, (hits.clone(), None)); }
@@ -290,7 +301,31 @@ impl RustXngClient {
                 }
             }
         }
-        // 3. FreeLLMApi unified gateway search (`POST /v1/search`) when authenticated & enabled.
+        // 3. Firecrawl v2 Search (`POST /v2/search`, supports keyed and keyless tiers).
+        if self.firecrawl_enabled {
+            let _permit = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;
+            self.acquire_rate_slot().await;
+            let srcs: &[&str] = if label == "news" { &["news"] } else { &["web"] };
+            let fc_opts = FirecrawlSearchOptions {
+                sources: Some(srcs),
+                tbs: fresh.then_some("qdr:w"),
+                location: opts.location,
+                country: None,
+                limit: limit.clamp(1, 10),
+            };
+            match search_firecrawl(&self.http, &self.firecrawl_url, self.firecrawl_api_key.as_deref(), q, &fc_opts).await {
+                Ok(hits) => {
+                    if !fresh { self.cache.lock().unwrap().put(key, (hits.clone(), None)); }
+                    return Ok(SearchResponse { query: q.into(), category: label.into(), hits, knowledge_graph: None, cached: false });
+                }
+                Err(fc_err) => {
+                    if self.freellmapi_api_key.is_none() && !self.rustxng_enabled && self.external_url.is_none() && self.exa_api_key.is_none() {
+                        return Err(fc_err);
+                    }
+                }
+            }
+        }
+        // 4. FreeLLMApi unified gateway search (`POST /v1/search`) when authenticated & enabled.
         if let Some(fl_key) = &self.freellmapi_api_key {
             let _permit = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;
             self.acquire_rate_slot().await;
@@ -328,7 +363,7 @@ impl RustXngClient {
             if !fresh { self.cache.lock().unwrap().put(key, (hits.clone(), None)); }
             return Ok(SearchResponse { query: q.into(), category: label.into(), hits, knowledge_graph: None, cached: false });
         }
-        Err(anyhow!("No web search engine enabled. Run `mochi setup` -> Search to enable TinyFish (free), Exa, FreeLLMApi, or local RustXNG."))
+        Err(anyhow!("No web search engine enabled. Run `mochi setup` -> Search to enable TinyFish (free), Firecrawl, Exa, FreeLLMApi, or local RustXNG."))
     }
 }
 

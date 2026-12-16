@@ -468,6 +468,7 @@ pub async fn run_web_cli(action: WebCommands, cfg_dir: &Path, data_dir: &Path) -
             let client = RustXngClient::new(data_dir.to_path_buf(), settings.web_search_port, settings.web_search_url.clone())
                 .with_exa(settings.is_exa_active().then(|| settings.resolve_exa_api_key()).flatten(), None)
                 .with_tinyfish(settings.is_tinyfish_active().then(|| settings.resolve_tinyfish_api_key()).flatten(), None)
+                .with_firecrawl(settings.is_firecrawl_active(), settings.resolve_firecrawl_api_key(), None)
                 .with_freellmapi(
                     settings.is_freellmapi_search_active().then(|| settings.api_key_for("freellmapi")).flatten(),
                     Some(settings.freellmapi_search_endpoint()),
@@ -479,7 +480,9 @@ pub async fn run_web_cli(action: WebCommands, cfg_dir: &Path, data_dir: &Path) -
         WebCommands::Fetch { urls, format, render } => {
             let format = crate::tinyfish::TinyFetchFormat::parse(format.as_deref());
             let tf_key = settings.is_tinyfish_active().then(|| settings.resolve_tinyfish_api_key()).flatten();
-            let fetcher = WebFetcher::new(DEFAULT_MAX_CHARS, false).with_tinyfish(tf_key, None);
+            let fetcher = WebFetcher::new(DEFAULT_MAX_CHARS, false)
+                .with_tinyfish(tf_key, None)
+                .with_firecrawl(settings.is_firecrawl_active(), settings.resolve_firecrawl_api_key(), None);
             let opts = crate::web_fetch::FetchOptions { format, render };
             for (idx, res) in fetcher.fetch_batch(&urls, opts).await.into_iter().enumerate() {
                 if idx > 0 { println!("\n---\n"); }

@@ -163,7 +163,7 @@ enum Commands {
     Mcp { #[command(subcommand)] action: Option<McpCommands> },
     /// Manage Plugins & Marketplaces
     Plugin { #[command(subcommand)] action: Option<PluginCommands> },
-    /// Query web search (TinyFish / Exa / RustXNG) or fetch clean Markdown
+    /// Query web search (TinyFish / Firecrawl / Exa / RustXNG) or fetch clean Markdown
     Web { #[command(subcommand)] action: WebCommands },
     /// Inspect or cancel standing scheduled timers & recurring crons
     Schedule { #[command(subcommand)] action: Option<ScheduleCommands> },

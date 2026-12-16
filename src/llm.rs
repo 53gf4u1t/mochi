@@ -155,7 +155,6 @@ impl<'a> From<&'a ToolDefinition> for ChatToolDefinition<'a> {
 enum ChatToolChoice<'a> {
     Auto,
     None,
-    Required,
     Named(&'a str),
 }
 
@@ -164,7 +163,6 @@ impl<'a> From<&'a ToolChoice> for ChatToolChoice<'a> {
         match tc {
             ToolChoice::Auto => Self::Auto,
             ToolChoice::None => Self::None,
-            ToolChoice::Required => Self::Required,
             ToolChoice::Named(name) => Self::Named(name),
         }
     }
@@ -175,7 +173,6 @@ impl Serialize for ChatToolChoice<'_> {
         match self {
             Self::Auto => s.serialize_str("auto"),
             Self::None => s.serialize_str("none"),
-            Self::Required => s.serialize_str("required"),
             Self::Named(name) => {
                 serde_json::json!({ "type": "function", "function": { "name": name } }).serialize(s)
             }
@@ -201,6 +198,8 @@ struct ChatMessage<'a> {
     role: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<ChatReqToolCall<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -250,6 +249,10 @@ struct ChatMessageResp {
     #[serde(default)]
     content: Option<String>,
     #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
     tool_calls: Vec<ChatRespToolCall>,
 }
 
@@ -267,19 +270,65 @@ struct ChatUsage {
     cost: Option<f64>,
 }
 
+fn extract_reasoning_text(summary: &[Value], content: Option<&[Value]>) -> Option<String> {
+    let join_blocks = |items: &[Value]| -> String {
+        items
+            .iter()
+            .filter_map(|v| {
+                v.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| v.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if let Some(blocks) = content {
+        let txt = join_blocks(blocks);
+        if !txt.trim().is_empty() {
+            return Some(txt);
+        }
+    }
+    let sum = join_blocks(summary);
+    (!sum.trim().is_empty()).then_some(sum)
+}
+
+fn append_reasoning(dst: &mut Option<String>, next: String) {
+    match dst {
+        Some(existing) => {
+            existing.push('\n');
+            existing.push_str(&next);
+        }
+        None => *dst = Some(next),
+    }
+}
+
 fn build_chat_messages<'a>(input: &'a [ResponseItem]) -> Vec<ChatMessage<'a>> {
-    let mut messages = Vec::with_capacity(input.len());
+    let mut messages: Vec<ChatMessage<'a>> = Vec::with_capacity(input.len());
+    let mut pending_reasoning: Option<String> = None;
     for item in input {
         match item {
+            ResponseItem::Reasoning { summary, content, .. } => {
+                if let Some(rt) = extract_reasoning_text(summary, content.as_deref()) {
+                    append_reasoning(&mut pending_reasoning, rt);
+                }
+            }
             ResponseItem::Message { role, content } => {
-                let role_str = match role {
-                    MessageRole::User => "user",
-                    MessageRole::Assistant => "assistant",
-                    MessageRole::Developer => "system",
+                let (role_str, reasoning_content) = match role {
+                    MessageRole::User => {
+                        pending_reasoning = None;
+                        ("user", None)
+                    }
+                    MessageRole::Assistant => ("assistant", pending_reasoning.take()),
+                    MessageRole::Developer => {
+                        pending_reasoning = None;
+                        ("system", None)
+                    }
                 };
                 messages.push(ChatMessage {
                     role: role_str,
                     content: Some(content.as_str()),
+                    reasoning_content,
                     tool_calls: None,
                     tool_call_id: None,
                 });
@@ -296,27 +345,31 @@ fn build_chat_messages<'a>(input: &'a [ResponseItem]) -> Vec<ChatMessage<'a>> {
                 };
                 if let Some(prev) = messages.last_mut()
                     && prev.role == "assistant"
-                    && let Some(calls) = &mut prev.tool_calls
                 {
-                    calls.push(tc);
+                    if let Some(rt) = pending_reasoning.take() {
+                        append_reasoning(&mut prev.reasoning_content, rt);
+                    }
+                    prev.tool_calls.get_or_insert_with(Vec::new).push(tc);
                 } else {
                     messages.push(ChatMessage {
                         role: "assistant",
                         content: None,
+                        reasoning_content: pending_reasoning.take(),
                         tool_calls: Some(vec![tc]),
                         tool_call_id: None,
                     });
                 }
             }
             ResponseItem::FunctionCallOutput { call_id, output } => {
+                pending_reasoning = None;
                 messages.push(ChatMessage {
                     role: "tool",
                     content: Some(output.as_str()),
+                    reasoning_content: None,
                     tool_calls: None,
                     tool_call_id: Some(call_id),
                 });
             }
-            ResponseItem::Reasoning { .. } => {}
         }
     }
     messages
@@ -355,14 +408,26 @@ fn chat_resp_to_model_response(
         return Err(err_val);
     }
     let usage = parsed.usage.unwrap_or_default();
-    let (content, tool_calls, finish_reason) = match parsed.choices.into_iter().next() {
+    let (content, reasoning_text, tool_calls, finish_reason) = match parsed.choices.into_iter().next() {
         Some(c) => {
             let msg = c.message.or(c.delta).unwrap_or_default();
-            (msg.content.unwrap_or_default(), msg.tool_calls, c.finish_reason)
+            let rc = msg
+                .reasoning_content
+                .filter(|s| !s.is_empty())
+                .or_else(|| msg.reasoning.filter(|s| !s.is_empty()));
+            (msg.content.unwrap_or_default(), rc, msg.tool_calls, c.finish_reason)
         }
-        None => (String::new(), Vec::new(), None),
+        None => (String::new(), None, Vec::new(), None),
     };
-    let mut output = Vec::with_capacity(tool_calls.len() + 1);
+    let mut output = Vec::with_capacity(tool_calls.len() + 2);
+    if let Some(rt) = reasoning_text {
+        output.push(ResponseItem::Reasoning {
+            id: None,
+            summary: Vec::new(),
+            content: Some(vec![serde_json::json!({ "type": "reasoning_text", "text": rt })]),
+            encrypted_content: None,
+        });
+    }
     if !content.is_empty() || tool_calls.is_empty() {
         output.push(ResponseItem::Message {
             role: MessageRole::Assistant,
@@ -726,6 +791,7 @@ impl SseAccumulator for SseResponsesState {
 #[derive(Default)]
 struct SseChatState {
     text_deltas: String,
+    reasoning_deltas: String,
     tool_calls: Vec<ChatRespToolCall>,
     usage: Option<ChatUsage>,
     model: Option<String>,
@@ -763,6 +829,14 @@ impl SseAccumulator for SseChatState {
                     self.finish_reason = Some(fr.to_string());
                 }
                 if let Some(delta) = choice.get("delta") {
+                    if let Some(rc) = delta
+                        .get("reasoning_content")
+                        .or_else(|| delta.get("reasoning"))
+                        .and_then(Value::as_str)
+                        && !rc.is_empty()
+                    {
+                        self.reasoning_deltas.push_str(rc);
+                    }
                     if let Some(content) = delta.get("content").and_then(Value::as_str)
                         && !content.is_empty()
                     {
@@ -819,6 +893,9 @@ impl SseAccumulator for SseChatState {
                     choices: vec![ChatChoice {
                         message: Some(ChatMessageResp {
                             content: (!self.text_deltas.is_empty()).then_some(self.text_deltas),
+                            reasoning_content: (!self.reasoning_deltas.is_empty())
+                                .then_some(self.reasoning_deltas),
+                            reasoning: None,
                             tool_calls: self.tool_calls,
                         }),
                         delta: None,
@@ -1200,7 +1277,6 @@ impl LlmClient for ProviderClient {
         let caps = self.model_caps(req.model).await;
         let mut send_cc = self.should_send_cache_control(req.model, caps);
         let mut use_stream = !self.stream_unsupported.lock().unwrap().contains(req.model);
-        let mut tc_override: Option<ToolChoice> = None;
         let mut body_retries = 0usize;
         let mut oauth_refreshed = false;
 
@@ -1221,23 +1297,9 @@ impl LlmClient for ProviderClient {
                         // FreeLLMApi only enforces `supports_tools == true` when `tools` is non-empty,
                         // so include a non-callable dummy tool + `tool_choice: none` on tool-free turns.
                         let (wire_tools, wire_choice) = if !req.tools.is_empty() {
-                            (
-                                req.tools,
-                                tc_override
-                                    .as_ref()
-                                    .or(req.tool_choice.as_ref())
-                                    .map(ChatToolChoice::from),
-                            )
+                            (req.tools, req.tool_choice.as_ref().map(ChatToolChoice::from))
                         } else {
-                            (
-                                freellmapi_dummy_tools(),
-                                Some(
-                                    tc_override
-                                        .as_ref()
-                                        .map(ChatToolChoice::from)
-                                        .unwrap_or(ChatToolChoice::None),
-                                ),
-                            )
+                            (freellmapi_dummy_tools(), Some(ChatToolChoice::None))
                         };
                         let chat_tools: Vec<ChatToolDefinition<'_>> =
                             wire_tools.iter().map(ChatToolDefinition::from).collect();
@@ -1258,7 +1320,7 @@ impl LlmClient for ProviderClient {
                             input: req.input,
                             tools: (!req.tools.is_empty()).then_some(req.tools),
                             tool_choice: (!req.tools.is_empty())
-                                .then_some(tc_override.as_ref().or(req.tool_choice.as_ref()))
+                                .then_some(req.tool_choice.as_ref())
                                 .flatten(),
                             max_output_tokens: req.max_output_tokens,
                             temperature: 0.2,
@@ -1302,10 +1364,6 @@ impl LlmClient for ProviderClient {
                         .unwrap()
                         .insert(req.model.to_string());
                     send_cc = false;
-                    continue;
-                }
-                if status.as_u16() == 400 && tc_override.is_none() && lo.contains("tool_choice") {
-                    tc_override = Some(ToolChoice::Auto);
                     continue;
                 }
                 return Err(anyhow!(

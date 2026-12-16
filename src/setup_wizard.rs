@@ -67,6 +67,7 @@ pub struct SetupWizardState {
     pub editing_profile: String, pub profile_name_input: String,
     pub search_view: ProviderSubView, pub search_cursor: usize, pub search_action_cursor: usize,
     pub tinyfish_enabled: bool, pub tinyfish_key_mask: String,
+    pub firecrawl_enabled: Option<bool>, pub firecrawl_key_mask: String,
     pub exa_enabled: bool, pub exa_key_mask: String,
     pub freellmapi_search_enabled: bool,
     pub rustxng_enabled: bool,
@@ -111,6 +112,8 @@ impl SetupWizardState {
             search_view: ProviderSubView::List, search_cursor: 0, search_action_cursor: 0,
             tinyfish_enabled: s.tinyfish_enabled,
             tinyfish_key_mask: s.resolve_tinyfish_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into()),
+            firecrawl_enabled: s.firecrawl_enabled,
+            firecrawl_key_mask: s.resolve_firecrawl_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into()),
             exa_enabled: s.exa_enabled,
             exa_key_mask: s.resolve_exa_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into()),
             freellmapi_search_enabled: s.freellmapi_search_enabled,
@@ -158,8 +161,9 @@ impl SetupWizardState {
     pub fn set_active_text_input(&mut self, v: String) {
         if self.is_editing_profile_name() { self.profile_name_input = v; } else { self.api_key_input = v; }
     }
-    pub fn search_engine_label(&self) -> &'static str { match self.search_cursor { 0 => "TinyFish", 1 => "Exa", 2 => "FreeLLMApi", _ => "RustXNG" } }
-    pub fn search_has_key(&self, idx: usize) -> bool { match idx { 0 => self.tinyfish_key_mask != "Not set", 1 => self.exa_key_mask != "Not set", 2 => self.has_cred_for("freellmapi"), _ => true } }
+    pub fn search_engine_label(&self) -> &'static str { match self.search_cursor { 0 => "TinyFish", 1 => "Firecrawl", 2 => "Exa", 3 => "FreeLLMApi", _ => "RustXNG" } }
+    pub fn search_has_key(&self, idx: usize) -> bool { match idx { 0 => self.tinyfish_key_mask != "Not set", 1 => self.firecrawl_key_mask != "Not set", 2 => self.exa_key_mask != "Not set", 3 => self.has_cred_for("freellmapi"), _ => true } }
+    pub fn is_firecrawl_active(&self) -> bool { self.firecrawl_enabled.unwrap_or_else(|| self.search_has_key(1)) }
     pub fn search_actions(&self) -> Vec<ProviderAction> {
         let mut out = vec![ProviderAction::EditKey, ProviderAction::ToggleEnabled];
         if self.search_has_key(self.search_cursor) { out.push(ProviderAction::SignOut); }
@@ -168,8 +172,9 @@ impl SetupWizardState {
     pub fn active_search_summary(&self) -> String {
         let mut parts = Vec::new();
         if self.tinyfish_enabled && self.search_has_key(0) { parts.push("TinyFish"); }
-        if self.exa_enabled && self.search_has_key(1) { parts.push("Exa"); }
-        if self.freellmapi_search_enabled && self.search_has_key(2) { parts.push("FreeLLMApi"); }
+        if self.is_firecrawl_active() { parts.push("Firecrawl"); }
+        if self.exa_enabled && self.search_has_key(2) { parts.push("Exa"); }
+        if self.freellmapi_search_enabled && self.search_has_key(3) { parts.push("FreeLLMApi"); }
         if self.rustxng_enabled { parts.push("RustXNG"); }
         if parts.is_empty() { "None configured".into() } else { parts.join(" · ") }
     }
@@ -270,7 +275,8 @@ impl SetupWizardState {
         if !typed.is_empty() {
             if self.step == WizardStep::Search {
                 if self.search_cursor == 0 { s.tinyfish_api_key = Some(typed); s.tinyfish_enabled = true; self.tinyfish_enabled = true; }
-                else if self.search_cursor == 1 { s.exa_api_key = Some(typed); s.exa_enabled = true; self.exa_enabled = true; }
+                else if self.search_cursor == 1 { s.firecrawl_api_key = Some(typed); s.firecrawl_enabled = Some(true); self.firecrawl_enabled = Some(true); }
+                else if self.search_cursor == 2 { s.exa_api_key = Some(typed); s.exa_enabled = true; self.exa_enabled = true; }
             } else if self.editing_endpoint {
                 s.freellmapi_url = Some(typed);
                 self.editing_endpoint = false;
@@ -292,7 +298,9 @@ impl SetupWizardState {
     pub fn clear_selected_search_key(&mut self) {
         let mut s = UserSettings::load_from(&self.config_path).unwrap_or_default();
         let lbl = self.search_engine_label();
-        if self.search_cursor == 0 { s.tinyfish_api_key = None; } else if self.search_cursor == 1 { s.exa_api_key = None; }
+        if self.search_cursor == 0 { s.tinyfish_api_key = None; }
+        else if self.search_cursor == 1 { s.firecrawl_api_key = None; }
+        else if self.search_cursor == 2 { s.exa_api_key = None; }
         match self.finish_persist(s) {
             Ok(_) => self.push_toast(ToastItem::info(format!("Removed {lbl} API key"))),
             Err(e) => self.push_toast(ToastItem::error("Failed to update settings", e.to_string())),
@@ -306,7 +314,7 @@ impl SetupWizardState {
             let _ = s.update_profile(&self.editing_profile, prof);
         }
         s.clone_tune.apply_preset(self.clone_preset);
-        s.tinyfish_enabled = self.tinyfish_enabled; s.exa_enabled = self.exa_enabled; s.freellmapi_search_enabled = self.freellmapi_search_enabled; s.rustxng_enabled = self.rustxng_enabled;
+        s.tinyfish_enabled = self.tinyfish_enabled; s.firecrawl_enabled = self.firecrawl_enabled; s.exa_enabled = self.exa_enabled; s.freellmapi_search_enabled = self.freellmapi_search_enabled; s.rustxng_enabled = self.rustxng_enabled;
         s.extensions = self.extensions.clone();
         s.save_to(&self.config_path)?;
         self.opencode_key_mask = s.credential_for("opencode").map(|c| c.summary()).unwrap_or_else(|| "Not signed in".into());
@@ -315,6 +323,7 @@ impl SetupWizardState {
         self.freellmapi_key_mask = s.credential_for("freellmapi").map(|c| c.summary()).unwrap_or_else(|| "Not signed in".into());
         self.freellmapi_url = s.freellmapi_base_url();
         self.tinyfish_key_mask = s.resolve_tinyfish_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into());
+        self.firecrawl_key_mask = s.resolve_firecrawl_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into());
         self.exa_key_mask = s.resolve_exa_api_key().map(|k| crate::config::mask_api_key(&k)).unwrap_or_else(|| "Not set".into());
         let editing_other = self.is_filtering_models() && !self.editing_profile_is_active();
         self.picker.sync_from_settings(&s);
@@ -663,14 +672,14 @@ fn handle_search_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
     match w.search_view {
         ProviderSubView::List => match code {
             KeyCode::Up => w.search_cursor = w.search_cursor.saturating_sub(1),
-            KeyCode::Down => w.search_cursor = (w.search_cursor + 1).min(3),
+            KeyCode::Down => w.search_cursor = (w.search_cursor + 1).min(4),
             KeyCode::Right => { let _ = w.persist_settings(); w.step = WizardStep::Extensions; }
             KeyCode::Enter => {
-                if w.search_cursor == 2 {
+                if w.search_cursor == 3 {
                     w.freellmapi_search_enabled = !w.freellmapi_search_enabled;
                     let msg = if w.freellmapi_search_enabled { "FreeLLMApi search enabled" } else { "FreeLLMApi search disabled" };
                     persist_toast(w, msg);
-                } else if w.search_cursor == 3 {
+                } else if w.search_cursor == 4 {
                     w.rustxng_enabled = !w.rustxng_enabled;
                     let msg = if w.rustxng_enabled { "RustXNG enabled (installs lazily on first use or in Runtime)" } else { "RustXNG disabled" };
                     persist_toast(w, msg);
@@ -690,7 +699,11 @@ fn handle_search_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
                     Some(ProviderAction::EditKey) => { w.search_view = ProviderSubView::EditKey; w.api_key_input.clear(); }
                     Some(ProviderAction::ToggleEnabled) => {
                         let lbl = w.search_engine_label();
-                        let on = if w.search_cursor == 0 { w.tinyfish_enabled = !w.tinyfish_enabled; w.tinyfish_enabled } else { w.exa_enabled = !w.exa_enabled; w.exa_enabled };
+                        let on = match w.search_cursor {
+                            0 => { w.tinyfish_enabled = !w.tinyfish_enabled; w.tinyfish_enabled }
+                            1 => { let next = !w.is_firecrawl_active(); w.firecrawl_enabled = Some(next); next }
+                            _ => { w.exa_enabled = !w.exa_enabled; w.exa_enabled }
+                        };
                         persist_toast(w, &format!("{lbl} {}", if on { "enabled" } else { "disabled" }));
                     }
                     Some(ProviderAction::SignOut) => { w.clear_selected_search_key(); w.search_action_cursor = 0; }

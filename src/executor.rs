@@ -346,17 +346,12 @@ impl<'a> ExecutorLoop<'a> {
             });
             on_event(ExecutorEvent::TurnStarted { turn, meter: meter.format() });
             let has_pending_async = self.web.as_ref().is_some_and(|w| w.active_count() > 0) || sched.active_count() > 0;
-            let choice = if has_pending_async {
-                ToolChoice::Auto
-            } else {
-                ToolChoice::Required
-            };
             let reply = self
                 .llm
                 .respond(
                     ResponseRequest::new(&self.config.executor_model, transcript.input_items())
                         .with_instructions(&instructions)
-                        .with_tools(&tools, choice)
+                        .with_tools(&tools, ToolChoice::Auto)
                         .with_session_id(&sid),
                 )
                 .await?;

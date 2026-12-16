@@ -220,7 +220,21 @@ pub async fn apply_guarded_mark_prunable(
     let note = v.get("note").and_then(Value::as_str);
     let reason = v.get("reason").and_then(Value::as_str).unwrap_or("");
     let live_headers = transcript.live_call_headers();
-    let verdict = guard_mark_prunable(agent, config, llm, gctx, &call_ids, note, reason, &live_headers).await;
+    let (valid_new, already_marked, unknown_ids) = transcript.preview_mark_prunable(call_id, &call_ids);
+    let verdict = guard_mark_prunable(
+        agent,
+        config,
+        llm,
+        gctx,
+        &call_ids,
+        note,
+        reason,
+        &live_headers,
+        &valid_new,
+        &already_marked,
+        &unknown_ids,
+    )
+    .await;
     if !verdict.passed {
         return verdict.feedback;
     }
@@ -258,7 +272,12 @@ pub fn normalize_tool_calls(reply: &ModelResponse, prefix: &str, step: usize) ->
     let text = reply.output_text();
     if let Ok(val) = extract_json_value(&text) && let Some(act) = val.get("action").and_then(|v| v.as_str()) {
         let (cid, args) = (format!("{prefix}_{step}"), val.to_string());
-        return (vec![ResponseItem::function_call(&cid, act, &args)], vec![(cid, act.to_string(), args)]);
+        let mut out: Vec<ResponseItem> = sanitized
+            .into_iter()
+            .filter(|it| matches!(it, ResponseItem::Reasoning { .. }))
+            .collect();
+        out.push(ResponseItem::function_call(&cid, act, &args));
+        return (out, vec![(cid, act.to_string(), args)]);
     }
     (sanitized, Vec::new())
 }

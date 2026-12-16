@@ -69,6 +69,7 @@ async fn rustxng_categories_dedupe_tracking_strip_and_lru_cache() -> Result<()> 
     let tmp = tempdir()?;
     let client = RustXngClient::new(tmp.path().to_path_buf(), 18999, Some(base))
         .with_tinyfish(None, None)
+        .with_firecrawl(false, None, None)
         .with_exa(None, None)
         .with_freellmapi(None, None);
     let r1 = client.search("ghostty config", Some("it"), 6).await?;
@@ -225,6 +226,8 @@ async fn exa_lite_default_fresh_auto_upgrade_and_cost_guards() -> Result<()> {
 
     let tmp = tempdir()?;
     let client = RustXngClient::new(tmp.path().to_path_buf(), 18997, None)
+        .with_tinyfish(None, None)
+        .with_firecrawl(false, None, None)
         .with_exa(Some("exa-test-key".into()), Some(format!("http://{addr}/search")));
     // 1. Exa-exclusive category with fresh=false -> stays on cheap `lite`, caps numResults <= 10, no maxAgeHours
     let r1 = client.search_with_options("attention paper", Some("research paper"), 25, false).await?;
@@ -457,6 +460,7 @@ async fn tinyfish_search_full_features_batch_fetch_escalation_and_optin_rustxng(
     let client = RustXngClient::new(dir.path().to_path_buf(), 19999, None)
         .with_exa(None, None)
         .with_tinyfish(Some("tf_key_test".into()), Some(format!("http://{search_addr}/search")))
+        .with_firecrawl(false, None, None)
         .with_rustxng_enabled(false);
     let r = client.search_full("tinyfish", SearchOptions {
         category: Some("news"), limit: 5, fresh: false, location: Some("US"), language: Some("en"), page: Some(2),
@@ -550,5 +554,174 @@ async fn tinyfish_search_full_features_batch_fetch_escalation_and_optin_rustxng(
     s.rustxng_enabled = true;
     let r_on = check_readiness(&dir.path().join("cfg.json"), dir.path(), &s);
     assert!(r_on.missing_items().iter().any(|m| m.contains("RustXNG")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn firecrawl_v2_search_scrape_keyless_and_universal_binary_web_fetcher() -> Result<()> {
+    use mochi::config::UserSettings;
+    use mochi::web_fetch::WebFetcher;
+    use mochi::web_search::{RustXngClient, SearchOptions};
+
+    // 1. UserSettings Firecrawl auto/keyed/keyless/fail-closed semantics
+    let mut s = UserSettings::default();
+    assert!(!s.is_firecrawl_active(), "default with no key must stay inactive");
+    s.firecrawl_api_key = Some("fc-test-key".into());
+    assert!(s.is_firecrawl_active(), "saved key activates Firecrawl in auto mode");
+    s.firecrawl_enabled = Some(false);
+    assert!(!s.is_firecrawl_active(), "explicit disable must override key (fail-closed)");
+    s.firecrawl_api_key = None;
+    s.firecrawl_enabled = Some(true);
+    assert!(s.is_firecrawl_active(), "explicit enable activates keyless Firecrawl");
+
+    // 2. Mock Origin serving real binary PDF (%PDF-1.5 + non-UTF-8), PNG, plain JSON, and 403 page
+    let origin = TcpListener::bind("127.0.0.1:0").await?;
+    let origin_addr = origin.local_addr()?;
+    tokio::spawn(async move {
+        let mut pdf_bytes = b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n1 0 obj << /Type /Catalog >> endobj\n".to_vec();
+        pdf_bytes.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x80, 0x99]);
+        let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0xFF];
+        let json_bytes = br#"{"status":"ok","items":[1,2,3]}"#;
+        for _ in 0..16 {
+            let Ok((mut sock, _)) = origin.accept().await else { break; };
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.contains("GET /paper.pdf") {
+                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", pdf_bytes.len());
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&pdf_bytes).await;
+            } else if req.contains("GET /logo.png") {
+                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png_bytes.len());
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(png_bytes).await;
+            } else if req.contains("GET /data.json") {
+                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", json_bytes.len());
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(json_bytes).await;
+            } else {
+                let b = b"Just a moment";
+                let hdr = format!("HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(b).await;
+            }
+        }
+    });
+
+    // 3. Mock Firecrawl v2 server validating Authorization presence (keyed) vs omission (keyless)
+    let fc_srv = TcpListener::bind("127.0.0.1:0").await?;
+    let fc_addr = fc_srv.local_addr()?;
+    let fc_headers = Arc::new(tokio::sync::Mutex::new(Vec::<(String, bool, serde_json::Value)>::new()));
+    let fc_hdr_bg = Arc::clone(&fc_headers);
+    tokio::spawn(async move {
+        for _ in 0..10 {
+            let Ok((mut sock, _)) = fc_srv.accept().await else { break; };
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first = req.lines().next().unwrap_or("").to_string();
+            let has_auth = req.to_ascii_lowercase().contains("\r\nauthorization:");
+            let body_s = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            let v: serde_json::Value = serde_json::from_str(body_s).unwrap_or_default();
+            fc_hdr_bg.lock().await.push((first.clone(), has_auth, v.clone()));
+
+            let resp_body = if first.starts_with("POST /v2/search") {
+                serde_json::json!({
+                    "success": true,
+                    "data": {
+                        "web": [{"url": "https://docs.firecrawl.dev/v2?utm_source=x", "title": "Firecrawl v2 Docs", "description": "Search and scrape Markdown"}],
+                        "news": [{"url": "https://news.example.com/fc", "title": "Firecrawl News", "snippet": "PDF parsing upgrade", "source": "DevNews", "date": "2026-05-01"}]
+                    }
+                })
+                .to_string()
+            } else if v["url"].as_str().is_some_and(|u| u.contains("/logo.png")) {
+                serde_json::json!({"success": false, "error": "unsupported binary image"}).to_string()
+            } else {
+                serde_json::json!({
+                    "success": true,
+                    "data": {
+                        "markdown": "# Extracted Paper\n\nTable 1: Verified Markdown from Firecrawl.",
+                        "metadata": {"title": "Extracted Paper", "sourceURL": v["url"], "author": "DeepSeek"}
+                    }
+                })
+                .to_string()
+            };
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // 4. Mock TinyFish that fails `/paper.pdf` so we verify TinyFish -> Firecrawl universal fallback!
+    let tf_srv = TcpListener::bind("127.0.0.1:0").await?;
+    let tf_addr = tf_srv.local_addr()?;
+    tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = tf_srv.accept().await else { break; };
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body_s = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            let v: serde_json::Value = serde_json::from_str(body_s).unwrap_or_default();
+            let u = v["urls"][0].as_str().unwrap_or("");
+            let out = serde_json::json!({"results": [], "errors": [{"url": u, "error": "binary_pdf_unsupported"}]}).to_string();
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // A. Unconfigured local WebFetcher: NEVER dumps raw binary bytes; returns clean structured MIME metadata; JSON stays untouched.
+    let local_only = WebFetcher::new(10_000, true);
+    let pdf_meta = local_only.fetch(&format!("http://{origin_addr}/paper.pdf")).await?;
+    assert!(!pdf_meta.markdown.contains("%PDF-"), "raw PDF bytes must NEVER enter context: {}", pdf_meta.markdown);
+    assert!(pdf_meta.markdown.contains("application/pdf"), "detected MIME must be reported: {}", pdf_meta.markdown);
+    let png_meta = local_only.fetch(&format!("http://{origin_addr}/logo.png")).await?;
+    assert!(png_meta.markdown.contains("image/png"), "detected PNG MIME must be reported: {}", png_meta.markdown);
+    let json_page = local_only.fetch(&format!("http://{origin_addr}/data.json")).await?;
+    assert!(json_page.markdown.contains(r#""status":"ok""#), "UTF-8 JSON must return directly: {}", json_page.markdown);
+
+    // B. Keyed Firecrawl Search (sends Authorization header + tbs + country) & Keyless Firecrawl Scrape (omits Authorization header!).
+    let dir = tempdir()?;
+    let fc_search = RustXngClient::new(dir.path().to_path_buf(), 19998, None)
+        .with_exa(None, None)
+        .with_tinyfish(None, None)
+        .with_freellmapi(None, None)
+        .with_rustxng_enabled(false)
+        .with_firecrawl(true, Some("fc-live-key".into()), Some(format!("http://{fc_addr}/v2/search")));
+    let sr = fc_search
+        .search_full("firecrawl v2", SearchOptions { category: Some("news"), limit: 5, fresh: true, location: Some("us"), ..Default::default() })
+        .await?;
+    assert_eq!(sr.hits.len(), 2);
+    assert_eq!(sr.hits[0].engine, "firecrawl:news");
+    assert_eq!(sr.hits[1].url, "https://docs.firecrawl.dev/v2");
+
+    // C. Keyless Firecrawl WebFetcher: PDF & 403 escalate to Firecrawl without Authorization header; unsupported PNG falls back cleanly to metadata!
+    let fc_fetcher = WebFetcher::new(10_000, true)
+        .with_firecrawl(true, None, Some(format!("http://{fc_addr}/v2/scrape")));
+    let pdf_md = fc_fetcher.fetch(&format!("http://{origin_addr}/paper.pdf")).await?;
+    assert!(pdf_md.rendered && pdf_md.provider.as_deref() == Some("firecrawl"));
+    assert!(pdf_md.format_compact().contains("[firecrawl]"));
+    assert!(pdf_md.markdown.contains("Table 1: Verified Markdown from Firecrawl."));
+    let blocked_md = fc_fetcher.fetch(&format!("http://{origin_addr}/blocked")).await?;
+    assert!(blocked_md.rendered && blocked_md.markdown.contains("Verified Markdown"));
+    let png_fb = fc_fetcher.fetch(&format!("http://{origin_addr}/logo.png")).await?;
+    assert!(!png_fb.rendered && png_fb.markdown.contains("image/png"), "failed scrape on binary must fall back to clean metadata: {}", png_fb.markdown);
+
+    // D. Universal TinyFish -> Firecrawl fallback chain: TinyFish fails PDF, Firecrawl rescues it seamlessly!
+    let chain_fetcher = WebFetcher::new(10_000, true)
+        .with_tinyfish(Some("tf-key".into()), Some(format!("http://{tf_addr}/fetch")))
+        .with_firecrawl(true, Some("fc-key".into()), Some(format!("http://{fc_addr}/v2/scrape")));
+    let rescued = chain_fetcher.fetch(&format!("http://{origin_addr}/paper.pdf")).await?;
+    assert!(rescued.rendered && rescued.provider.as_deref() == Some("firecrawl"));
+    assert!(rescued.markdown.contains("Table 1: Verified Markdown"));
+
+    let logged = fc_headers.lock().await;
+    // Call 0: keyed search -> Authorization present, country="US", tbs="qdr:w"
+    assert!(logged[0].1, "keyed Firecrawl search MUST send Authorization header");
+    assert_eq!(logged[0].2["country"], "US");
+    assert_eq!(logged[0].2["tbs"], "qdr:w");
+    // Call 1: keyless scrape -> Authorization header MUST be omitted!
+    assert!(!logged[1].1, "keyless Firecrawl scrape MUST omit Authorization header");
+    // Last call: keyed chain scrape -> Authorization present
+    assert!(logged.last().unwrap().1, "keyed chain scrape MUST send Authorization header");
     Ok(())
 }

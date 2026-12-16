@@ -42,7 +42,7 @@ const ALL_PALETTE: &[PaletteEntry] = &[
     PaletteEntry { id: "profile", label: "Switch Profile — Fast preset switching", badge: "PROFILE", hint: "/profile" },
     PaletteEntry { id: "setup", label: "Setup Wizard — Full Guided Walkthrough", badge: "SETUP", hint: "/setup" },
     PaletteEntry { id: "persona", label: "Edit Persona — Standing Preferences", badge: "EDIT", hint: "" },
-    PaletteEntry { id: "web_search", label: "Web Search — TinyFish, Exa & RustXNG", badge: "WEB", hint: "" },
+    PaletteEntry { id: "web_search", label: "Web Search — TinyFish, Firecrawl, Exa & RustXNG", badge: "WEB", hint: "" },
     PaletteEntry { id: "extensions", label: "Extensions — Plugins, Skills & MCP", badge: "EXT", hint: "" },
     PaletteEntry { id: "toggle_decider", label: "Toggle Judge Decider (Decision API / LLM)", badge: "CONFIG", hint: "" },
     PaletteEntry { id: "toggle_pause", label: "Pause / Resume Continuous Clone Trainer", badge: "CLONE", hint: "" },

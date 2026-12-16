@@ -214,13 +214,19 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::Search);
 
-    // Step 3 (Search): configure TinyFish API key & verify RustXNG stays opt-in (off by default)
+    // Step 3 (Search): configure TinyFish API key, toggle Firecrawl keyless ON, & verify RustXNG stays opt-in (off by default)
     assert!(!w.rustxng_enabled);
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter); // open TinyFish Configure
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter); // open Set API key
     for ch in "tf_test_key_987654".chars() { handle_wizard_key(&mut w, &mut log, KeyCode::Char(ch)); }
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter); // save TinyFish key
     assert_eq!(w.search_view, mochi::setup_wizard::ProviderSubView::List);
+    handle_wizard_key(&mut w, &mut log, KeyCode::Down); // select Firecrawl
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter); // open Firecrawl Configure
+    handle_wizard_key(&mut w, &mut log, KeyCode::Down); // select Enable Firecrawl (keyless)
+    handle_wizard_key(&mut w, &mut log, KeyCode::Enter); // toggle keyless Firecrawl ON
+    assert!(w.is_firecrawl_active());
+    handle_wizard_key(&mut w, &mut log, KeyCode::Escape); // back to Search list
     handle_wizard_key(&mut w, &mut log, KeyCode::Right);
     assert_eq!(w.step, WizardStep::Extensions);
     // Step 4 (Extensions): all shared discovery defaults OFF; auto_evolve & confirm_new_mcps default ON.
@@ -253,7 +259,7 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     assert_eq!(saved.auth.api_key("openrouter").as_deref(), Some("sk-or-v1-testkey123456"));
     assert_eq!(saved.openrouter_api_key, None);
     assert_eq!(saved.tinyfish_api_key.as_deref(), Some("tf_test_key_987654"));
-    assert!(saved.tinyfish_enabled && !saved.rustxng_enabled);
+    assert!(saved.tinyfish_enabled && saved.is_firecrawl_active() && !saved.rustxng_enabled);
     assert_eq!(saved.companion_model, "openrouter:anthropic/claude-sonnet-4");
     assert_eq!(saved.decider_kind, DeciderKind::Llm);
     assert_eq!(saved.clone_tune.preset, CloneTunePreset::Balanced);
