@@ -194,8 +194,10 @@ async fn openrouter_parses_incomplete_max_output_tokens_and_executor_recovers_cl
             _state: Value,
             questions: &[mochi::llm::DecisionChoice<'_>],
             _session_id: Option<&str>,
-        ) -> Result<Option<std::collections::HashMap<String, f32>>> {
-            Ok(Some(questions.iter().map(|q| (q.id.to_string(), 0.95)).collect()))
+        ) -> Result<Option<mochi::llm::DecisionBatch>> {
+            Ok(Some(mochi::llm::DecisionBatch::from_scores(
+                questions.iter().map(|q| (q.id.to_string(), 0.95)).collect(),
+            )))
         }
     }
     let dir = tempdir()?;

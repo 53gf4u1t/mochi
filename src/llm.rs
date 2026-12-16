@@ -499,6 +499,25 @@ pub struct DecisionChoice<'a> {
     pub fail_criteria: &'a str,
 }
 
+/// Calibrated per-question scores plus the underlying routed Decision model (e.g. `aisense/clef`).
+#[derive(Debug, Clone, Default)]
+pub struct DecisionBatch {
+    pub scores: HashMap<String, f32>,
+    pub routed_model: Option<String>,
+}
+
+impl DecisionBatch {
+    pub fn from_scores(scores: HashMap<String, f32>) -> Self {
+        Self { scores, routed_model: None }
+    }
+    pub fn effective_model<'a>(&'a self, requested: &'a str) -> &'a str {
+        self.routed_model
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(requested)
+    }
+}
+
 #[async_trait]
 pub trait LlmClient: Send + Sync {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse>;
@@ -515,14 +534,14 @@ pub trait LlmClient: Send + Sync {
     }
 
     /// Queries System-One / Decisions API with one or more `type: "choice"` questions in a single request.
-    /// Returns a map from each question `id` to `probabilities[pass_label]` (`0.0..=1.0`).
+    /// Returns per-question `probabilities[pass_label]` (`0.0..=1.0`) plus the underlying routed model.
     async fn decide_batch(
         &self,
         _model: &str,
         _state: Value,
         _questions: &[DecisionChoice<'_>],
         _session_id: Option<&str>,
-    ) -> Result<Option<HashMap<String, f32>>> {
+    ) -> Result<Option<DecisionBatch>> {
         Ok(None)
     }
 
@@ -553,7 +572,7 @@ pub trait LlmClient: Send + Sync {
         Ok(self
             .decide_batch(model, state, &[q], session_id)
             .await?
-            .and_then(|m| m.get("verdict").copied())
+            .and_then(|b| b.scores.get("verdict").copied())
             .map(|p| (p >= 0.5, p)))
     }
 }
@@ -1187,7 +1206,7 @@ impl ProviderClient {
         session_id: Option<&str>,
         ep: &str,
         bearer: &str,
-    ) -> Result<Option<HashMap<String, f32>>> {
+    ) -> Result<Option<DecisionBatch>> {
         let qmap: serde_json::Map<String, Value> = questions
             .iter()
             .map(|q| {
@@ -1238,10 +1257,23 @@ impl ProviderClient {
                 self.provider_name()
             ));
         }
+        let routed_hdr = resp
+            .headers()
+            .get("x-routed-via")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let val: Value = resp
             .json()
             .await
             .with_context(|| format!("parse {} Decisions JSON", self.provider_name()))?;
+        let routed_model = routed_hdr.or_else(|| {
+            val.get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                .map(str::to_string)
+        });
         let mut out = HashMap::with_capacity(questions.len());
         for q in questions {
             let id = q.id;
@@ -1259,7 +1291,7 @@ impl ProviderClient {
         if out.is_empty() {
             return Err(anyhow!("missing decision choice answers in {val}"));
         }
-        Ok(Some(out))
+        Ok(Some(DecisionBatch { scores: out, routed_model }))
     }
 }
 
@@ -1454,13 +1486,13 @@ impl LlmClient for ProviderClient {
         state: Value,
         questions: &[DecisionChoice<'_>],
         session_id: Option<&str>,
-    ) -> Result<Option<HashMap<String, f32>>> {
+    ) -> Result<Option<DecisionBatch>> {
         validate_model_id(model)?;
         if self.credential_is_empty() {
             return Err(self.empty_key_error());
         }
         if questions.is_empty() {
-            return Ok(Some(HashMap::new()));
+            return Ok(Some(DecisionBatch::default()));
         }
         let ep = self.decisions_endpoint();
         let bearer = self.credential.bearer().await?;
@@ -1474,13 +1506,17 @@ impl LlmClient for ProviderClient {
             .map(|chunk| self.decide_batch_chunk(model, &state, chunk, session_id, &ep, &bearer));
         let results = join_all(futs).await;
         let mut merged = HashMap::with_capacity(questions.len());
+        let mut routed_model = None;
         for res in results {
             let Some(part) = res? else {
                 return Ok(None);
             };
-            merged.extend(part);
+            if routed_model.is_none() {
+                routed_model = part.routed_model;
+            }
+            merged.extend(part.scores);
         }
-        Ok(Some(merged))
+        Ok(Some(DecisionBatch { scores: merged, routed_model }))
     }
 }
 
@@ -1639,7 +1675,7 @@ impl LlmClient for MockLlmClient {
         _state: Value,
         questions: &[DecisionChoice<'_>],
         session_id: Option<&str>,
-    ) -> Result<Option<HashMap<String, f32>>> {
+    ) -> Result<Option<DecisionBatch>> {
         let is_guard = session_id.is_some_and(|s| s.contains(":tool_guard:"));
         if is_guard {
             if let Some(sid) = session_id {
@@ -1648,25 +1684,27 @@ impl LlmClient for MockLlmClient {
                     if sid.contains(sub.as_str())
                         && let Some(next) = q.pop_front()
                     {
-                        return next.map_err(|e| anyhow!(e));
+                        return next.map(|o| o.map(DecisionBatch::from_scores)).map_err(|e| anyhow!(e));
                     }
                 }
             }
             if let Some(next) = self.guard_maps.lock().unwrap().pop_front() {
-                return next.map_err(|e| anyhow!(e));
+                return next.map(|o| o.map(DecisionBatch::from_scores)).map_err(|e| anyhow!(e));
             }
             if let Some(p) = *self.default_guard_score.lock().unwrap() {
-                return Ok(Some(
+                return Ok(Some(DecisionBatch::from_scores(
                     questions.iter().map(|q| (q.id.to_string(), p)).collect(),
-                ));
+                )));
             }
             return Ok(None);
         }
         Ok(self.decisions.lock().unwrap().pop_front().map(|(_, p)| {
-            questions
-                .iter()
-                .map(|q| (q.id.to_string(), p))
-                .collect()
+            DecisionBatch::from_scores(
+                questions
+                    .iter()
+                    .map(|q| (q.id.to_string(), p))
+                    .collect(),
+            )
         }))
     }
 }

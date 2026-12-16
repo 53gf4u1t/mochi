@@ -3,7 +3,7 @@
 //! verdicts, tool executions, Fast-Output budget spills, self-prunes, Probe lifecycle events,
 //! UserIntentState folds, and run summaries (RSS/CPU/token/cache/guard totals).
 
-use crate::llm::{DecisionChoice, LlmClient, ModelCaps, ModelResponse, ResponseRequest};
+use crate::llm::{DecisionBatch, DecisionChoice, LlmClient, ModelCaps, ModelResponse, ResponseRequest};
 use anyhow::Result;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -821,7 +821,7 @@ impl LlmClient for SystemLogLlmClient {
         state: Value,
         questions: &[DecisionChoice<'_>],
         session_id: Option<&str>,
-    ) -> Result<Option<HashMap<String, f32>>> {
+    ) -> Result<Option<DecisionBatch>> {
         let sid = session_id.unwrap_or("anon");
         let t0 = Instant::now();
         let out = self.inner.decide_batch(model, state, questions, session_id).await;
@@ -836,16 +836,23 @@ impl LlmClient for SystemLogLlmClient {
             t.llm_wait_ms += latency_ms;
             t.llm_calls
         };
+        let eff_model = out
+            .as_ref()
+            .ok()
+            .and_then(|o| o.as_ref())
+            .map(|b| b.effective_model(model))
+            .unwrap_or(model)
+            .to_string();
         let scores: BTreeMap<String, f32> = out
             .as_ref()
             .ok()
             .and_then(|o| o.as_ref())
-            .map(|m| m.iter().map(|(k, &v)| (k.clone(), v)).collect())
+            .map(|b| b.scores.iter().map(|(k, &v)| (k.clone(), v)).collect())
             .unwrap_or_default();
         let err_str = out.as_ref().err().map(|e| e.to_string());
         let trace = LlmCallTrace {
             call_seq, session: parse_session_role(sid).to_string(), session_id: sid.to_string(),
-            model: model.to_string(), latency_ms, input_items: questions.len(), input_tokens: 0,
+            model: eff_model.clone(), latency_ms, input_items: questions.len(), input_tokens: 0,
             cached_tokens: 0, cache_hit_pct: 0.0, output_tokens: 0, reasoning_tokens: 0,
             cost_usd: 0.0, prefix_stable: None, error: err_str.clone(),
         };
@@ -854,7 +861,7 @@ impl LlmClient for SystemLogLlmClient {
         self.log.record(pid, cid, SystemEventKind::DeciderCall {
             session: parse_session_role(sid).to_string(),
             session_id: sid.to_string(),
-            model: model.to_string(),
+            model: eff_model,
             mode_count: questions.len(),
             latency_ms,
             scores,

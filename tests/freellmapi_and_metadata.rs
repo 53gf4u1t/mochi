@@ -687,5 +687,61 @@ async fn chat_completions_preserves_reasoning_roundtrip_and_freehand_keeps_reaso
         matches!(norm_items.first(), Some(ResponseItem::Reasoning { id: Some(id), .. }) if id == "rs_1"),
         "normalize_tool_calls text-JSON fallback must preserve Reasoning items: {norm_items:?}"
     );
+
+    // Decisions API `x-routed-via` must propagate into `DecisionBatch.routed_model` AND `SystemEventKind::DeciderCall.model`.
+    let dec_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let dec_addr = dec_listener.local_addr()?;
+    let dec_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = dec_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = json!({
+                "model": "clef",
+                "answers": { "check_a": { "probabilities": { "yes": 0.92, "no": 0.08 } } }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Routed-Via: aisense/clef\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let dec_tmp = tempfile::tempdir()?;
+    let log_path = dec_tmp.path().join("sys.jsonl");
+    let log = Arc::new(mochi::system_log::SystemLog::new(Some(log_path.clone()), None));
+    let inner = Arc::new(
+        ProviderClient::with_endpoint("fl-key", format!("http://{dec_addr}/v1/responses"))
+            .with_provider_label("FreeLLMApi"),
+    );
+    let logged = mochi::system_log::SystemLogLlmClient::with_shared_and_log(
+        inner,
+        Arc::new(std::sync::Mutex::new(mochi::system_log::TokenUsageTotals::default())),
+        Arc::clone(&log),
+    );
+    let dec_batch = logged
+        .decide_batch(
+            "auto",
+            json!({"text": "sample"}),
+            &[DecisionChoice {
+                id: "check_a",
+                instructions: "ok?",
+                pass_label: "yes",
+                pass_criteria: "valid",
+                fail_label: "no",
+                fail_criteria: "invalid",
+            }],
+            Some("mochi:p:c:tool_guard:specifier_bash"),
+        )
+        .await?
+        .expect("decision batch");
+    dec_srv.await?;
+    assert_eq!(dec_batch.routed_model.as_deref(), Some("aisense/clef"));
+    assert!(dec_batch.scores["check_a"] > 0.9);
+    let evs = mochi::system_log::read_system_log(&log_path)?;
+    assert!(
+        evs.iter().any(|e| matches!(&e.kind, mochi::system_log::SystemEventKind::DeciderCall { model, .. } if model == "aisense/clef")),
+        "DeciderCall must log routed underlying model `aisense/clef`, got: {evs:?}"
+    );
     Ok(())
 }

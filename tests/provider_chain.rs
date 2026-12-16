@@ -33,7 +33,7 @@ struct FailingClient(&'static str);
 #[async_trait]
 impl LlmClient for FailingClient {
     async fn respond(&self, _req: ResponseRequest<'_>) -> Result<ModelResponse> { Err(anyhow!("{}", self.0)) }
-    async fn decide_batch(&self, _m: &str, _s: Value, _q: &[DecisionChoice<'_>], _sid: Option<&str>) -> Result<Option<std::collections::HashMap<String, f32>>> {
+    async fn decide_batch(&self, _m: &str, _s: Value, _q: &[DecisionChoice<'_>], _sid: Option<&str>) -> Result<Option<mochi::llm::DecisionBatch>> {
         Err(anyhow!("{}", self.0))
     }
 }

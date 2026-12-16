@@ -4,7 +4,7 @@ use crate::config::{
     OPENCODE_DECIDER_MODEL, OPENCODE_EXECUTOR_MODEL, OPENCODE_RESEARCH_MODEL, UserSettings,
     parse_model_ref,
 };
-use crate::llm::{DecisionChoice, LlmClient, ModelCaps, ModelResponse, ProviderClient, ResponseRequest};
+use crate::llm::{DecisionBatch, DecisionChoice, LlmClient, ModelCaps, ModelResponse, ProviderClient, ResponseRequest};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -189,7 +189,7 @@ impl LlmClient for ProviderChainClient {
         state: Value,
         questions: &[DecisionChoice<'_>],
         session_id: Option<&str>,
-    ) -> Result<Option<HashMap<String, f32>>> {
+    ) -> Result<Option<DecisionBatch>> {
         let (prov, wire_model, client) = self.resolve_target(model)?;
         client
             .decide_batch(&wire_model, state, questions, session_id)

@@ -210,10 +210,10 @@ async fn classify_remote(s: &RouteSubject, allowed: &[AgentRole], settings: &Use
                 fail_criteria: "Not relevant or inappropriate for this agent",
             })
             .collect();
-        if let Ok(Some(map)) = chain.decide_batch(&settings.decider_model, state_json, &qs, Some(&sid)).await {
+        if let Ok(Some(batch)) = chain.decide_batch(&settings.decider_model, state_json, &qs, Some(&sid)).await {
             let (mut picked, mut scores) = (Vec::new(), Vec::new());
             for &r in allowed {
-                let p = map.get(r.key()).copied().unwrap_or(0.0);
+                let p = batch.scores.get(r.key()).copied().unwrap_or(0.0);
                 scores.push(format!("{}={:.2}", r.badge(), p));
                 if p >= DECIDER_ROUTE_THRESHOLD { picked.push(r); }
             }

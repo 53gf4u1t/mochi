@@ -405,7 +405,11 @@ impl UserIntentTracker {
             return &self.state;
         }
         let unseen = &human_turns[self.state.last_folded_turn..];
-        let prev_toml = self.state.to_toml_string().unwrap_or_default();
+        let prev_toml = if self.state.version == 0 && self.state.last_folded_turn == 0 {
+            UserIntentState::default().to_toml_string().unwrap_or_default()
+        } else {
+            self.state.to_toml_string().unwrap_or_default()
+        };
         let delta_text = unseen
             .iter()
             .enumerate()
@@ -467,10 +471,15 @@ impl UserIntentTracker {
             }
             self.state = next;
         } else {
+            // Transient fold failure: preserve raw user turns in `goals` without advancing `last_folded_turn`,
+            // so the next turn retries structured prohibition extraction instead of silently dropping prohibitions.
             for m in unseen {
                 let t = m.trim();
                 if !t.is_empty() {
-                    self.state.goals.push(t.chars().take(1_200).collect());
+                    let clipped: String = t.chars().take(1_200).collect();
+                    if !self.state.goals.contains(&clipped) {
+                        self.state.goals.push(clipped);
+                    }
                 }
             }
             for a in attachments {
@@ -478,7 +487,6 @@ impl UserIntentTracker {
                     self.state.artifacts.push(a.clone());
                 }
             }
-            self.state.last_folded_turn = human_turns.len();
         }
         let _ = self.save();
         system_log::emit(
@@ -620,10 +628,10 @@ async fn evaluate_failure_modes_inner(
             .decide_batch(&config.decider_model, state_json.clone(), &qs, Some(&sid))
             .await
         {
-            Ok(Some(map)) => {
+            Ok(Some(batch)) => {
                 backend = "choice_batch".into();
                 for m in modes {
-                    if let Some(&p) = map.get(m.id) {
+                    if let Some(&p) = batch.scores.get(m.id) {
                         scores.insert(m.id.to_string(), p);
                     }
                 }
@@ -888,10 +896,10 @@ pub async fn guard_bash(
                     id: "step_specificity",
                     question: "Classify proposed_bash.command and proposed_bash.reason for this assigned Probe.",
                     pass_label: "targeted_probe_action",
-                    pass_crit: "Targeted file/module/keyword search for the Probe topic (e.g. searching for streaming, tool calls, or error terms), specific file/symbol inspection, live reproduction or test, Probe authoring, or probe check",
+                    pass_crit: "Reads a specific task-relevant file, report, header, source file, or line slice; searches code (grep, rg, or find piped to grep) for a task-specific keyword or symbol; runs a live reproduction, build, or test; or authors/checks the Probe",
                     fail_label: "unfocused_repo_browsing",
-                    fail_crit: "Unfocused directory listing or generic repo browsing (e.g. listing root directory or dumping arbitrary files to 'understand codebase structure/layout') with no task-specific keyword, symbol, or test",
-                    reinforcement: "Blocked [step_specificity]: Generic directory listing or repo browsing (like `ls` or 'explore structure') is not allowed. Search for a task-specific keyword, module, or symbol (for example `rg -l` / `grep -l` on a relevant term), inspect a specific file, run a live reproduction, or check your Probe.",
+                    fail_crit: "Lists directories or enumerates filenames just to browse repository layout (ls, tree, bare find with no keyword/symbol search, pwd, or trivial echo) with no specific task file, keyword, symbol, or test",
+                    reinforcement: "Blocked [step_specificity]: Blind directory listing or repo browsing (like `ls`, `find` without a task keyword, or `pwd`) is not allowed. Read a specific task-relevant file/slice, search for a concrete keyword or symbol (`rg -l`), run a live reproduction or test, or check your Probe.",
                 },
                 FailureModeSpec {
                     id: "command_reason_alignment",
