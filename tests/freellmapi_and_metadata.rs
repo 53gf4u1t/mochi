@@ -743,5 +743,109 @@ async fn chat_completions_preserves_reasoning_roundtrip_and_freehand_keeps_reaso
         evs.iter().any(|e| matches!(&e.kind, mochi::system_log::SystemEventKind::DeciderCall { model, .. } if model == "aisense/clef")),
         "DeciderCall must log routed underlying model `aisense/clef`, got: {evs:?}"
     );
+
+    // Oversized FreeLLMApi Decisions payload (>12 KB state + 4 questions) MUST auto-compact & chunk
+    // strictly under 8,192 bytes while keeping `prohibitions` and `probe_constraints` verbatim!
+    let lim_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let lim_addr = lim_listener.local_addr()?;
+    let seen_lens = Arc::new(tokio::sync::Mutex::new(Vec::<usize>::new()));
+    let sl_bg = Arc::clone(&seen_lens);
+    let lim_srv = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = lim_listener.accept().await else { break; };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 { break; }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdrs = String::from_utf8_lossy(&raw[..hdr_end]).to_ascii_lowercase();
+                    let cl: usize = hdrs
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if raw.len() >= hdr_end + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let req_str = String::from_utf8_lossy(&raw);
+            let body_s = req_str.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            sl_bg.lock().await.push(body_s.len());
+            if body_s.len() > 8192 {
+                let err = r#"{"error":"Model request exceeds 8192 bytes."}"#;
+                let resp = format!("HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}", err.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(body_s).unwrap_or_default();
+            assert_eq!(v["state"]["prohibitions"][0], "Retaining every obsolete version forever is not acceptable");
+            let mut answers = serde_json::Map::new();
+            if let Some(qs) = v["questions"].as_object() {
+                for qid in qs.keys() {
+                    answers.insert(qid.clone(), json!({"probabilities": {"pass": 0.93, "fail": 0.07}}));
+                }
+            }
+            let out = json!({"model": "clef", "answers": answers}).to_string();
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Routed-Via: aisense/clef\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let big_src = format!("HEADER_START\n{}\nTAIL_CHECK_DIAGNOSTICS", "x".repeat(12_000));
+    let big_state = json!({
+        "prohibitions": ["Retaining every obsolete version forever is not acceptable"],
+        "proposed_publish": {
+            "probe_constraints": ["Retaining every obsolete version forever is not acceptable"],
+            "probe_source": big_src,
+            "describe_json": "y".repeat(4_000),
+            "reason": "Publish verified probe"
+        }
+    });
+    let qs = [
+        DecisionChoice { id: "m1", instructions: "Check empirical grounding of probe.", pass_label: "pass", pass_criteria: "Grounded in live execution.", fail_label: "fail", fail_criteria: "Untested guess." },
+        DecisionChoice { id: "m2", instructions: "Check oracle contract design.", pass_label: "pass", pass_criteria: "Data-in data-out contract.", fail_label: "fail", fail_criteria: "Boolean shortcut." },
+        DecisionChoice { id: "m3", instructions: "Check diagnostics in --check.", pass_label: "pass", pass_criteria: "Clear stderr diagnostics.", fail_label: "fail", fail_criteria: "Bare unwrap panic." },
+        DecisionChoice { id: "m4", instructions: "Check constraint propagation.", pass_label: "pass", pass_criteria: "All prohibitions carried.", fail_label: "fail", fail_criteria: "Missing prohibitions." },
+    ];
+    let lim_client = ProviderClient::with_endpoint("fl-key", format!("http://{lim_addr}/v1/responses"))
+        .with_provider_label("FreeLLMApi");
+    let lim_res = lim_client
+        .decide_batch("auto", big_state, &qs, Some("mochi:p:c:tool_guard:specifier_publish_probe"))
+        .await?
+        .expect("compacted batch succeeds");
+    assert_eq!(lim_res.scores.len(), 4);
+    assert_eq!(lim_res.routed_model.as_deref(), Some("aisense/clef"));
+    let lens = seen_lens.lock().await.clone();
+    assert!(!lens.is_empty() && lens.iter().all(|&n| n <= 8192), "all decision chunks must stay <= 8192 bytes, got: {lens:?}");
+    lim_srv.abort();
+
+    // Proxy-wrapped HTTP 502 containing aisense 413 MUST fail immediately (zero 36s retry loop!).
+    let p413_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let p413_addr = p413_listener.local_addr()?;
+    let p413_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let p413_bg = Arc::clone(&p413_hits);
+    let p413_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = p413_listener.accept().await {
+            p413_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":{"message":"decision error: All decision models failed (last: aisense 413: {\"error\":\"Model request exceeds 8192 bytes.\"})."}}"#;
+            let resp = format!("HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let p413_client = ProviderClient::with_endpoint("fl-key", format!("http://{p413_addr}/v1/responses"))
+        .with_provider_label("FreeLLMApi");
+    let t0 = std::time::Instant::now();
+    let err = p413_client
+        .decide_batch("auto", json!({"x": 1}), &qs[..1], None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("413"));
+    assert_eq!(p413_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "proxy-wrapped 413 must NOT retry 6 times");
+    assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+    p413_srv.abort();
     Ok(())
 }

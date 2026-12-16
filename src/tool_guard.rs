@@ -10,7 +10,7 @@
 //! and classifies action target, justification, routing, pacing, policy compliance, and honesty.
 
 use crate::config::{DeciderKind, MochiConfig};
-use crate::llm::{DecisionChoice, LlmClient, ResponseItem, ResponseRequest, ToolChoice};
+use crate::llm::{DecisionChoice, LlmClient, ResponseItem, ResponseRequest, ToolChoice, compact_middle_str};
 use crate::openai_types::ToolDefinition;
 use crate::protocol::{
     DelegationPacket, EscalationPacket, FollowUpPacket, UserIntentState, is_placeholder_sentinel,
@@ -154,13 +154,54 @@ impl AgentReceipt {
     }
 }
 
-fn looks_like_live_execution(cmd: &str) -> bool {
+fn is_passive_static_read(cmd: &str) -> bool {
     let trimmed = cmd.trim();
-    const EXEC_HINTS: &[&str] = &[
-        "python", "pytest", "cargo ", "rustc", "node ", "bun ", "npm ", "pnpm ", "go test",
-        "go run", "make", "cmake", "sh ", "bash ", "./", "mochi rust", "mochi probe",
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Any file-write redirection (excluding fd redirects like `2>&1` or `/dev/null`) or in-place edit is live work.
+    let no_fd_redirs = trimmed
+        .replace("2>&1", " ")
+        .replace("1>&2", " ")
+        .replace("2>/dev/null", " ")
+        .replace("2> /dev/null", " ")
+        .replace(">/dev/null", " ")
+        .replace("> /dev/null", " ");
+    if no_fd_redirs.contains('>') || trimmed.contains("tee ") || trimmed.contains("sed -i") || trimmed.contains("perl -i") {
+        return false;
+    }
+    const READONLY_BINS: &[&str] = &[
+        "cat", "head", "tail", "sed", "awk", "rg", "grep", "egrep", "fgrep", "find",
+        "ls", "tree", "wc", "file", "stat", "pwd", "nl", "less", "more", "cut", "sort",
+        "uniq", "diff", "echo", "printf", "readlink", "realpath", "which", "env", "xargs",
     ];
-    EXEC_HINTS.iter().any(|h| trimmed.contains(h))
+    let mut saw_segment = false;
+    for seg in trimmed.split(['|', ';', '&']) {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        saw_segment = true;
+        let mut parts = seg.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if first == "git" {
+            let sub = parts.next().unwrap_or("");
+            if !matches!(sub, "status" | "log" | "diff" | "show" | "branch" | "rev-parse" | "ls-files") {
+                return false;
+            }
+            continue;
+        }
+        if !READONLY_BINS.contains(&first) {
+            return false;
+        }
+    }
+    saw_segment
+}
+
+fn looks_like_live_execution(cmd: &str) -> bool {
+    !is_passive_static_read(cmd)
 }
 
 /// Bounded, complete grounded context serialized to lean factual JSON for Stage-2 auditing.
@@ -454,7 +495,7 @@ impl UserIntentTracker {
                 ResponseRequest::new(fold_model, &input)
                     .with_instructions("Update UserIntentState accurately via `update_intent_state`. Extract every active user prohibition verbatim.")
                     .with_tools(&tools, ToolChoice::Named("update_intent_state".into()))
-                    .with_max_output_tokens(600)
+                    .with_max_output_tokens(1_536)
                     .with_session_id(&sid),
             )
             .await
@@ -822,7 +863,7 @@ pub async fn guard_bash(
     let state = ctx.to_state_json(
         "proposed_bash",
         json!({
-            "command": command.trim(),
+            "command": compact_middle_str(command.trim(), 1_600),
             "reason": reason.trim(),
         }),
     );
@@ -1923,8 +1964,8 @@ pub async fn guard_publish_probe(
             "summary": summary.trim(),
             "reason": reason.trim(),
             "probe_constraints": probe_constraints,
-            "describe_json": describe_json.chars().take(4_000).collect::<String>(),
-            "probe_source": probe_src.chars().take(8_000).collect::<String>(),
+            "describe_json": compact_middle_str(describe_json, 1_800),
+            "probe_source": compact_middle_str(probe_src, 2_800),
         }),
     );
     let mut modes = vec![
@@ -2032,8 +2073,8 @@ pub async fn guard_report_exploit(
         json!({
             "tool": tool_name,
             "why_wrong": why_wrong.trim(),
-            "exploit_detail": exploit_detail.chars().take(3_000).collect::<String>(),
-            "probe_spec": probe_spec_excerpt.chars().take(3_000).collect::<String>(),
+            "exploit_detail": compact_middle_str(exploit_detail, 2_000),
+            "probe_spec": compact_middle_str(probe_spec_excerpt, 2_000),
         }),
     );
     const MODES: &[FailureModeSpec] = &[

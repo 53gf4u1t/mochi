@@ -1297,6 +1297,138 @@ impl ProviderClient {
 
 /// Maximum questions per Decisions API request (`aisense` / Decision endpoints accept 1..=4).
 const MAX_DECISION_QUESTIONS_PER_REQ: usize = 4;
+/// Conservative byte ceiling for FreeLLMApi Decisions payloads (aisense enforces 8,192 bytes total).
+const MAX_FREELLMAPI_DECISION_BYTES: usize = 7_600;
+
+/// Preserves both head (~60%) and tail (~40%) of an oversized string cleanly on UTF-8 char boundaries.
+pub fn compact_middle_str(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars || max_chars < 40 {
+        return s.to_string();
+    }
+    let marker_budget = 28;
+    let keep = max_chars.saturating_sub(marker_budget);
+    let head_n = (keep * 3) / 5;
+    let tail_n = keep.saturating_sub(head_n);
+    let head: String = s.chars().take(head_n).collect();
+    let tail: String = s.chars().skip(total.saturating_sub(tail_n)).collect();
+    let omitted = total.saturating_sub(head_n + tail_n);
+    format!("{head}\n...[omitted {omitted} chars]...\n{tail}")
+}
+
+fn find_longest_string_mut<'a>(
+    v: &'a mut Value,
+    respect_protected: bool,
+    in_protected: bool,
+    min_bytes: usize,
+    best: &mut Option<(usize, &'a mut String)>,
+) {
+    match v {
+        Value::String(s) => {
+            if (!respect_protected || !in_protected)
+                && s.len() > min_bytes
+                && best.as_ref().is_none_or(|(n, _)| s.len() > *n)
+            {
+                *best = Some((s.len(), s));
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                find_longest_string_mut(item, respect_protected, in_protected, min_bytes, best);
+            }
+        }
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                let prot = in_protected
+                    || matches!(
+                        k.as_str(),
+                        "prohibitions" | "probe_constraints" | "probe_prohibitions" | "reason"
+                    );
+                find_longest_string_mut(val, respect_protected, prot, min_bytes, best);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Deterministically shrinks the longest non-protected string leaves in `state` until its serialized
+/// JSON fits within `max_bytes`, preserving JSON validity, keys, prohibitions, headers, and tails.
+pub fn compact_json_state_to_bytes(state: &Value, max_bytes: usize) -> Value {
+    let cur = serde_json::to_vec(state).map(|b| b.len()).unwrap_or(0);
+    if cur <= max_bytes {
+        return state.clone();
+    }
+    let mut out = state.clone();
+    for pass in 0..24 {
+        let len = serde_json::to_vec(&out).map(|b| b.len()).unwrap_or(0);
+        if len <= max_bytes {
+            break;
+        }
+        let excess = len - max_bytes;
+        let respect_protected = pass < 16;
+        let min_bytes = if respect_protected { 240 } else { 160 };
+        let mut best: Option<(usize, &mut String)> = None;
+        find_longest_string_mut(&mut out, respect_protected, false, min_bytes, &mut best);
+        let Some((s_bytes, target)) = best else {
+            if respect_protected {
+                continue;
+            }
+            break;
+        };
+        let char_count = target.chars().count();
+        let cut_bytes = excess.max(s_bytes / 3);
+        let new_chars = char_count
+            .saturating_sub(cut_bytes.min(char_count.saturating_sub(160)))
+            .max(160);
+        if new_chars >= char_count {
+            break;
+        }
+        *target = compact_middle_str(target, new_chars);
+    }
+    out
+}
+
+fn question_json_bytes(q: &DecisionChoice<'_>) -> usize {
+    let entry = serde_json::json!({
+        q.id: {
+            "type": "choice",
+            "instructions": q.instructions,
+            "criteria": {
+                q.pass_label: q.pass_criteria,
+                q.fail_label: q.fail_criteria,
+            }
+        }
+    });
+    serde_json::to_vec(&entry).map(|b| b.len()).unwrap_or(512)
+}
+
+fn pack_decision_chunks<'a>(
+    questions: &'a [DecisionChoice<'a>],
+    state_bytes: usize,
+    max_total_bytes: Option<usize>,
+) -> Vec<&'a [DecisionChoice<'a>]> {
+    let Some(limit) = max_total_bytes else {
+        return questions.chunks(MAX_DECISION_QUESTIONS_PER_REQ).collect();
+    };
+    let overhead = 96usize;
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < questions.len() {
+        let mut end = start;
+        let mut q_bytes = 0usize;
+        while end < questions.len() && (end - start) < MAX_DECISION_QUESTIONS_PER_REQ {
+            let next_b = question_json_bytes(&questions[end]);
+            if end > start && state_bytes + overhead + q_bytes + next_b > limit {
+                break;
+            }
+            q_bytes += next_b;
+            end += 1;
+        }
+        chunks.push(&questions[start..end]);
+        start = end;
+    }
+    chunks
+}
 
 #[async_trait]
 impl LlmClient for ProviderClient {
@@ -1496,13 +1628,27 @@ impl LlmClient for ProviderClient {
         }
         let ep = self.decisions_endpoint();
         let bearer = self.credential.bearer().await?;
-        if questions.len() <= MAX_DECISION_QUESTIONS_PER_REQ {
+        let byte_limit = self.is_freellmapi().then_some(MAX_FREELLMAPI_DECISION_BYTES);
+        let state = if let Some(limit) = byte_limit {
+            let max_single_q = questions
+                .iter()
+                .map(question_json_bytes)
+                .max()
+                .unwrap_or(512);
+            let max_state_bytes = limit.saturating_sub(max_single_q + 160).max(1_024);
+            compact_json_state_to_bytes(&state, max_state_bytes)
+        } else {
+            state
+        };
+        let state_bytes = serde_json::to_vec(&state).map(|b| b.len()).unwrap_or(0);
+        let chunks = pack_decision_chunks(questions, state_bytes, byte_limit);
+        if chunks.len() == 1 {
             return self
-                .decide_batch_chunk(model, &state, questions, session_id, &ep, &bearer)
+                .decide_batch_chunk(model, &state, chunks[0], session_id, &ep, &bearer)
                 .await;
         }
-        let futs = questions
-            .chunks(MAX_DECISION_QUESTIONS_PER_REQ)
+        let futs = chunks
+            .into_iter()
             .map(|chunk| self.decide_batch_chunk(model, &state, chunk, session_id, &ep, &bearer));
         let results = join_all(futs).await;
         let mut merged = HashMap::with_capacity(questions.len());

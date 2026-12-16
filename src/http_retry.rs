@@ -65,6 +65,11 @@ where
                 let snippet = read_bounded_error_text(resp).await;
                 let msg = extract_provider_message(&snippet);
                 last_err = format!("HTTP {code}: {msg}");
+                // Proxy-wrapped deterministic 413 payload-size errors will never succeed on retry.
+                let lo = snippet.to_ascii_lowercase();
+                if lo.contains("413") && (lo.contains("exceeds") || lo.contains("too large") || lo.contains("bytes")) {
+                    return Err(anyhow!("{label} failed ({last_err})"));
+                }
                 if attempt < backoffs.len() {
                     tokio::time::sleep(jittered(delay)).await;
                     continue;

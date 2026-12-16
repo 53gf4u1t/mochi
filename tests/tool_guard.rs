@@ -1264,7 +1264,17 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
 #[tokio::test]
 async fn guard_state_preserves_receipt_fields_and_executor_constraints_and_headless_prompt() -> Result<()> {
     let mut rec = AgentReceipt::default();
+    rec.record_bash("cat /app/crash_report.txt", Some(0), 2335);
+    rec.record_bash("rg LastPublishedSequence /app/src", Some(0), 400);
+    rec.record_bash("git diff HEAD", Some(0), 300);
+    assert_eq!(rec.read_only_runs, 3);
+    assert_eq!(rec.live_exec_runs, 0);
+    rec.record_bash("g++ -std=c++20 /app/src/lsm_db.cc -o /tmp/test_bin && /tmp/test_bin", Some(0), 120);
+    rec.record_bash("/app/mvcc_lsm_stress 2>&1 | head -50", Some(0), 85);
+    rec.record_bash("cat > /tmp/probes/fix.rs << 'EOF'\nfn main() {}\nEOF", Some(0), 20);
     rec.record_bash("mochi probe check /tmp/p.rs --req r1 --input '{}'", Some(1), 120);
+    assert_eq!(rec.read_only_runs, 3, "only pure static reads increment read_only_runs");
+    assert_eq!(rec.live_exec_runs, 4, "C++/binary execution, file authoring, and probe check all count universally as live execution");
     rec.blocked_bypasses = 2;
     rec.exploits_patched = 1;
     rec.last_probe_summary = "Hardened JSON key checks".into();
@@ -1280,7 +1290,7 @@ async fn guard_state_preserves_receipt_fields_and_executor_constraints_and_headl
     assert_eq!(st["receipt"]["blocked_bypasses"], json!(2));
     assert_eq!(st["receipt"]["exploits_patched"], json!(1));
     assert_eq!(st["receipt"]["last_probe_summary"], json!("Hardened JSON key checks"));
-    assert_eq!(st["receipt"]["recent_commands"].as_array().map(|a| a.len()), Some(1));
+    assert_eq!(st["receipt"]["recent_commands"].as_array().map(|a| a.len()), Some(5));
 
     // Headless Companion sends headless instructions (zero ask_question) to the LLM AND persists them on disk.
     let tmp = tempdir()?;
