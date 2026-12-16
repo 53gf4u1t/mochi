@@ -726,6 +726,8 @@ async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() ->
             stake: 8,
             check: CheckKind::RustCheck,
         }],
+        summary: None,
+        context: None,
         constraints: vec![],
         probe_binary: None,
         probe_source_hash: None,
@@ -750,6 +752,9 @@ async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() ->
 
     // 2. Repeating identical `done` 6x with missing adapter MUST name exact probe/path,
     //    inject escalating user redirect on repeat #2+, and abort cleanly at 6 (not spin 20 turns!).
+    let plan1 = ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
+    let recon = ResponseItem::function_call("b1", "bash", serde_json::json!({"command": "echo check", "timeout_sec": 5, "reason": "inspect workspace files before fixing"}).to_string());
+    let plan2 = ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
     let done_call = || {
         ResponseItem::function_call(
             "call_done",
@@ -757,15 +762,20 @@ async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() ->
             serde_json::json!({"reason": "finished everything", "summary": "all done"}).to_string(),
         )
     };
-    let llm = MockLlmClient::new((0..10).map(|_| done_call()));
+    let mut seq: Vec<mochi::llm::MockReply> = vec![
+        vec![plan1, recon].into(),
+        vec![plan2, done_call()].into(),
+    ];
+    seq.extend((0..8).map(|_| done_call().into()));
+    let llm = MockLlmClient::new(seq);
     let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe], None, &NoopSpec);
     let err = exec.run("Fix the bug", &mut |_| {}).await.expect_err("must break 6x rejected done loop");
     let err_s = format!("{err:#}");
     assert!(err_s.contains("6 consecutive times"), "unexpected error: {err_s}");
     assert!(err_s.contains("mvcc-lsm-visibility-fix"), "must name exact missing probe: {err_s}");
     assert!(!err_s.contains("<probe_name>"), "must never emit literal <probe_name>: {err_s}");
-    assert_eq!(llm.recorded_calls().len(), 6, "must stop exactly on 6th consecutive rejected done");
-    let last_input = &llm.recorded_calls()[5].input;
+    assert_eq!(llm.recorded_calls().len(), 7, "must stop exactly on 6th consecutive rejected done (1 recon turn + 6 done turns)");
+    let last_input = &llm.recorded_calls()[6].input;
     assert!(
         last_input.iter().any(|it| matches!(it, ResponseItem::Message { content, .. } if content.contains("STOP calling `done`"))),
         "must inject user-role redirect after repeated rejected done calls"

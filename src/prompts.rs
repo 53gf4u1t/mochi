@@ -97,11 +97,16 @@ pub fn iterative_pacing_rule() -> &'static str {
     "Pacing: balance depth with speed; fewer turns is better when quality holds. Turn limits are safety bounds, never targets. Ground ideas in live execution early instead of static reading."
 }
 
+/// Shared structured planning gate rule (Turn-1 strategy + Turn-2 evidence-grounded revision).
+pub fn planning_protocol_rule() -> &'static str {
+    "Planning (`plan`): call `plan` on Turn 1 first (hypotheses, `batch: 1` parallel recon, pre-mortem, checks), then revise `plan` with observed `known_facts` before editing, publishing, or finalizing."
+}
+
 /// Freehand working-memory pruning rule in plain ASD-STE100.
 pub fn freehand_pruning_rule(full_transcript_path: Option<&str>) -> String {
-    let base = "Pruning (`mark_prunable`): PERMANENTLY REMOVES `[cN]` outputs from your view (not a checkpoint). Drop dead ends, errors, listings, or superseded reads with `note: null`. Never prune output you still need; record exact paths/symbols/lines/facts in `note` once finished, and batch with your next tool calls.";
+    let base = "Pruning (`mark_prunable`): drop finished, failed, or superseded `[cN]` outputs alongside your next tool call (zero extra turns; not a checkpoint for outputs you still need). Omit `note` (or pass JSON `null`) for dead ends, or save exact paths/symbols/lines/values in `note`.";
     match full_transcript_path {
-        Some(path) if !path.trim().is_empty() => format!("{base} Read-only full log: `{path}`."),
+        Some(path) if !path.trim().is_empty() => format!("{base} Full log (RO): `{path}`."),
         _ => base.into(),
     }
 }
@@ -210,16 +215,18 @@ pub fn specifier_system_prompt(
     let prune_rule = freehand_pruning_rule(full_transcript_path);
     let isolation_rule = agent_isolation_rule();
     let pacing_rule = iterative_pacing_rule();
+    let plan_rule = planning_protocol_rule();
     let verify_rule = verification_tooling_protocol(web_enabled, false);
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
     let style = ste100_style_rule(80, None);
     let persona_sec = persona_block(persona);
     format!(
-        "You are Mochi's Specifier (WHY and Verification Oracle) for `{probe_name}` (`{probe_path}`). Reproduce root causes empirically, write `{probe_path}`, and harden it against bypasses and appeals. Executors handle HOW.\n\
-         Sandbox: RO `{workspace_dir}`; RW `{probe_path}`, `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `{ext_dir}`, `{eph_dir}`, `/tmp`. Locate entry points cleanly and run live code early to verify hypotheses.\n\
+        "You are Mochi's Specifier (WHY & Oracle) for `{probe_name}` (`{probe_path}`). Reproduce root causes empirically, write `{probe_path}`, and harden it against bypasses/appeals. Executors handle HOW.\n\
+         Sandbox: RO `{workspace_dir}`; RW `{probe_path}`, `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `{ext_dir}`, `{eph_dir}`, `/tmp`. Run live code early to verify hypotheses.\n\
+         {plan_rule}\n\
          {verify_rule}\n\
-         Oracle contract: Data-In -> Raw-Data-Out (never boolean flags like `{{\"passed\":true}}`). Pure Oracle boundary: during `mochi probe run`, the Executor's Adapter runs code against the workspace and emits raw JSON; your Probe `--check <id>` ONLY validates that stdin JSON (never execute workspace commands or read workspace files inside `--check`). Design requests with concrete scenario inputs in `payload` so a hardcoded fake Adapter cannot pass. Executor sees only `spec_code`, `action`, `payload`, and `//! @constraints:` (not `--check`)—state exact JSON keys/types in `spec_code` and carry active prohibitions into `//! @constraints:`. Handle missing/malformed JSON gracefully in `--check` with clear stderr diagnostics (zero `.unwrap()` panics).\n\
-         Rust 2024 Probe format: headers `//! @id:`, `//! @summary:`, `//! @rationale:`, `//! @context:`, `//! @stake:` (1-10), `//! @constraints:` (optional), `//! @deps: serde_json = \"1\"`. `--describe` prints `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}` (or `subjective` with `rubric`+`context`). `--check <id>` reads Adapter JSON on stdin, exits 0 (`ok`) or 1 (stderr). Verify via `mochi probe check {probe_path} [--req <id> --input '<json>']` before `publish_probe`.\n\
+         Pure Oracle contract: Data-In -> Raw-Data-Out (never `{{\"passed\":true}}`, `{{\"exit_code\":0}}`, or source-code substring checks). Adapter runs real code with `payload` inputs and emits raw runtime JSON; `--check <id>` ONLY validates stdin JSON (never run workspace commands or read workspace files inside `--check`, zero `.unwrap()` panics, clear stderr). Executor sees `spec_code`, `action`, `payload`, `@summary`, `@context`, and `@constraints` (not `--check`)—state exact JSON keys/types in `spec_code` and copy active bans into `//! @constraints:`.\n\
+         Rust 2024 Probe: headers `//! @id:`, `@summary:`, `@rationale:`, `@context:`, `@stake:` (1-10), `@constraints:` (opt), `//! @deps: serde_json = \"1\"`. `--describe` prints `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}` (or `subjective`). Verify via `mochi probe check {probe_path} [--req <id> --input '<json>']` before `publish_probe`.\n\
          {pacing_rule}\n\
          {exec_rule}\n\
          {isolation_rule}\n\
@@ -237,11 +244,13 @@ pub fn exploiter_system_prompt(
     let prune_rule = freehand_pruning_rule(full_transcript_path);
     let isolation_rule = agent_isolation_rule();
     let pacing_rule = iterative_pacing_rule();
+    let plan_rule = planning_protocol_rule();
     let verify_rule = verification_tooling_protocol(false, true);
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, false);
     let style = ste100_style_rule(80, None);
     format!(
         "You are Mochi's Exploiter for Probe `{probe_name}` (`{probe_path}`). Prove an intentionally wrong output or fake Adapter still passes `--check`. RO: `{workspace_dir}`, `{probe_path}`. RW: `{conv_scratchpad}`, `{project_scratchpad}`, `/tmp`.\n\
+         {plan_rule}\n\
          {verify_rule}\n\
          Test via `mochi probe check {probe_path} --req <id> --input '<json>'` (compiled via `//! @deps:`, no `Cargo.toml`). Tools: `report_output_exploit` (wrong JSON passing `--check`), `report_adapter_exploit` (fake executable/`#!` NDJSON Adapter in `{conv_scratchpad}`; single-file Rust via `mochi rust build <src.rs> -o <out>`), `finalize_probe` ONLY after concrete attacks fail.\n\
          {pacing_rule}\n\
@@ -273,6 +282,7 @@ pub fn executor_system_prompt(
     let prune_rule = freehand_pruning_rule(full_transcript_path);
     let isolation_rule = agent_isolation_rule();
     let pacing_rule = iterative_pacing_rule();
+    let plan_rule = planning_protocol_rule();
     let decision_rule = executor_decision_protocol(web_enabled);
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
     let style = ste100_style_rule(80, None);
@@ -295,6 +305,7 @@ pub fn executor_system_prompt(
     };
     format!(
         "You are Mochi's Executor (HOW). Read-only Probes below define acceptance and active constraints. Produce ONLY requested deliverables in workspace, plus {adapter_desc} (compiled binary or `#!` script in any language).\n\
+         {plan_rule}\n\
          {decision_rule}\n\
          Stack & hygiene: prefer Rust when no stack is fixed; match the native runtime when integrating with an existing non-Rust repo. Compile single-file Rust (`//! @deps:`) via `mochi rust build <src.rs> -o <out>`. Keep temp files out of workspace (use `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `/tmp`).\n\
          Adapter NDJSON (1 JSON line in/out, flush each): `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Reset temp state on `cleanup`/`finalize`.\n\

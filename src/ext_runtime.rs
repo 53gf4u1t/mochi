@@ -1,199 +1,70 @@
-use std::{path::{Path, PathBuf}, sync::Arc};
-use serde_json::Value;
 use crate::{
-    config::{MochiConfig, UserSettings},
-    ext_router::{AgentRole, ExtensionKind, ExtensionsStore},
-    ext_store::{format_task_extension_hints, search_extensions_fts_batch},
-    mcp_client::McpManager,
-    sandbox::PermissionApprover,
-    session::SessionStore,
-    skills::{
-        SkillEntry, discover_skills_in, exec_read_skill_for_role, format_skills_index_cli,
-    },
+    config::{MochiConfig, UserSettings}, ext_router::{AgentRole, ExtensionKind, ExtensionsStore},
+    ext_store::{format_task_extension_hints, search_extensions_fts_batch}, mcp_client::McpManager,
+    sandbox::PermissionApprover, session::SessionStore,
+    skills::{SkillEntry, discover_skills_in, exec_read_skill_for_role, format_skills_index_cli},
 };
+use serde_json::Value;
+use std::{path::{Path, PathBuf}, sync::Arc};
 
-/// Unified per-agent runtime view over Skills + MCP + Plugins (single universal FTS5 discovery path).
 #[derive(Clone)]
 pub struct AgentExtensions {
-    pub role: AgentRole,
-    workspace: PathBuf,
-    data_dir: PathBuf,
-    conv_ephemeral: Option<PathBuf>,
-    skills: Vec<SkillEntry>,
-    store: ExtensionsStore,
-    mcp: Arc<McpManager>,
+    pub role: AgentRole, workspace: PathBuf, data_dir: PathBuf, conv_ephemeral: Option<PathBuf>,
+    skills: Vec<SkillEntry>, store: ExtensionsStore, mcp: Arc<McpManager>,
 }
 
 impl AgentExtensions {
-    pub fn load_for_config(cfg: &MochiConfig, role: AgentRole) -> Self {
-        Self::load_for_config_with_approver(cfg, role, None)
-    }
-
-    pub fn load_for_config_with_approver(
-        cfg: &MochiConfig,
-        role: AgentRole,
-        approver: Option<Arc<dyn PermissionApprover>>,
-    ) -> Self {
-        let config_dir = UserSettings::config_dir();
-        let data_dir = cfg.resolved_data_dir();
-        let es = &cfg.extensions_settings;
-        let has_shared_sync = es.sync_user_agents_skills
-            || es.sync_project_shared_skills
-            || es.sync_project_mcp
-            || es.sync_external_plugins
-            || !es.custom_discovery_dirs.is_empty()
-            || crate::ext_store::extensions_root(&data_dir).join(".sync_manifest.json").is_file();
-        if has_shared_sync {
-            let _ = crate::ext_store::sync_shared_extensions(
-                &cfg.workspace_dir,
-                &data_dir,
-                Some(&config_dir),
-                es,
-            );
-        }
+    pub fn load_for_config(cfg: &MochiConfig, role: AgentRole) -> Self { Self::load_for_config_with_approver(cfg, role, None) }
+    pub fn load_for_config_with_approver(cfg: &MochiConfig, role: AgentRole, approver: Option<Arc<dyn PermissionApprover>>) -> Self {
+        let (config_dir, data_dir, es) = (UserSettings::config_dir(), cfg.resolved_data_dir(), &cfg.extensions_settings);
+        let has_sync = es.sync_user_agents_skills || es.sync_project_shared_skills || es.sync_project_mcp || es.sync_external_plugins
+            || !es.custom_discovery_dirs.is_empty() || crate::ext_store::extensions_root(&data_dir).join(".sync_manifest.json").is_file();
+        if has_sync { let _ = crate::ext_store::sync_shared_extensions(&cfg.workspace_dir, &data_dir, Some(&config_dir), es); }
         let trusted = SessionStore::from_project_data_dir(&cfg.project_data_dir)
-            .and_then(|s| cfg.project_id.as_deref().and_then(|pid| s.load_project(pid).ok()))
-            .map(|p| p.trusted_mcp_servers)
-            .unwrap_or_default();
-        let conv_eph = Some(cfg.ephemeral_extensions_dir());
-        Self::load_with_options(
-            &cfg.workspace_dir,
-            &config_dir,
-            &data_dir,
-            conv_eph.as_deref(),
-            &trusted,
-            role,
-            cfg.extensions_settings.confirm_new_mcps,
-            approver,
-        )
+            .and_then(|s| cfg.project_id.as_deref().and_then(|pid| s.load_project(pid).ok())).map(|p| p.trusted_mcp_servers).unwrap_or_default();
+        Self::load_with_options(&cfg.workspace_dir, &config_dir, &data_dir, Some(&cfg.ephemeral_extensions_dir()), &trusted, role, es.confirm_new_mcps, approver)
     }
-
     pub fn load(workspace: &Path, config_dir: &Path, data_dir: &Path, trusted: &[String], role: AgentRole) -> Self {
         Self::load_with_options(workspace, config_dir, data_dir, None, trusted, role, false, None)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn load_with_options(
-        workspace: &Path,
-        config_dir: &Path,
-        data_dir: &Path,
-        conv_ephemeral: Option<&Path>,
-        trusted: &[String],
-        role: AgentRole,
-        confirm_new_mcps: bool,
-        approver: Option<Arc<dyn PermissionApprover>>,
+        workspace: &Path, config_dir: &Path, data_dir: &Path, conv_ephemeral: Option<&Path>,
+        trusted: &[String], role: AgentRole, confirm_new_mcps: bool, approver: Option<Arc<dyn PermissionApprover>>,
     ) -> Self {
         let store = ExtensionsStore::load_from(&ExtensionsStore::path_in(config_dir));
         let skills = discover_skills_in(workspace, data_dir, conv_ephemeral, &store);
-        let mcp = Arc::new(
-            McpManager::new(
-                workspace.to_path_buf(), config_dir.to_path_buf(), data_dir.to_path_buf(), store.clone(), trusted,
-            )
-            .with_confirm_new_mcps(confirm_new_mcps, approver),
-        );
-        Self {
-            role,
-            workspace: workspace.to_path_buf(),
-            data_dir: data_dir.to_path_buf(),
-            conv_ephemeral: conv_ephemeral.map(Path::to_path_buf),
-            skills,
-            store,
-            mcp,
-        }
+        let mcp = Arc::new(McpManager::new(workspace.to_path_buf(), config_dir.to_path_buf(), data_dir.to_path_buf(), store.clone(), trusted).with_confirm_new_mcps(confirm_new_mcps, approver));
+        Self { role, workspace: workspace.to_path_buf(), data_dir: data_dir.to_path_buf(), conv_ephemeral: conv_ephemeral.map(Path::to_path_buf), skills, store, mcp }
     }
-
-    pub fn has_skills(&self) -> bool {
-        self.skills.iter().any(|s| self.store.is_enabled_for(ExtensionKind::Skill, &s.name, self.role))
-    }
-
-    /// Chronological, KV-cache-safe FTS5 extension hint block for an opening task/message.
-    pub fn task_hints(&self, task_text: &str) -> String {
-        format_task_extension_hints(
-            &self.workspace,
-            &self.data_dir,
-            self.conv_ephemeral.as_deref(),
-            &self.store,
-            self.role,
-            task_text,
-            5,
-        )
-    }
-
-    /// Augments `bash`-equipped agents via Mochi CLI (`mochi ext search`, `mochi skill read`, `mochi mcp call/read`),
-    /// adding zero extra LLM tool schemas while routing calls through the authenticated session bridge.
-    /// Skips the static skills hint when `instructions` already embeds `extensions_workspace_rule`.
+    pub fn has_skills(&self) -> bool { self.skills.iter().any(|s| self.store.is_enabled_for(ExtensionKind::Skill, &s.name, self.role)) }
+    pub fn task_hints(&self, task_text: &str) -> String { format_task_extension_hints(&self.workspace, &self.data_dir, self.conv_ephemeral.as_deref(), &self.store, self.role, task_text, 5) }
     pub async fn augment_for_bash(&self, mut instructions: String) -> String {
-        if !instructions.contains("mochi ext search") {
-            instructions.push_str(format_skills_index_cli());
-        }
+        if !instructions.contains("mochi ext search") { instructions.push_str(format_skills_index_cli()); }
         instructions.push_str(&self.mcp.format_index_for(self.role).await);
         instructions
     }
-
     pub async fn try_handle_call(&self, name: &str, args_str: &str) -> Option<String> {
         let args: Value = serde_json::from_str(args_str).unwrap_or(Value::Null);
+        let s = |k| args.get(k).and_then(Value::as_str).unwrap_or("");
         match name {
             "search_extensions" => {
-                let queries: Vec<String> = args
-                    .get("queries")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let (hits, total) = search_extensions_fts_batch(
-                    &self.workspace,
-                    &self.data_dir,
-                    self.conv_ephemeral.as_deref(),
-                    &self.store,
-                    Some(self.role),
-                    &queries,
-                    15,
-                )
-                .unwrap_or_default();
-                if hits.is_empty() {
-                    let has_mcp = self.mcp.has_servers_for(self.role).await;
-                    if total == 0 && !has_mcp {
-                        return Some("0 extensions installed.".into());
-                    }
-                    return Some(format!("0/{total} matched."));
-                }
-                let lines: Vec<String> = hits
-                    .into_iter()
-                    .map(|h| format!("- [{} · {}] `{}`: {}", h.kind, h.scope, h.name, h.description))
-                    .collect();
-                Some(lines.join("\n"))
+                let queries: Vec<String> = args.get("queries").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
+                let (hits, total) = search_extensions_fts_batch(&self.workspace, &self.data_dir, self.conv_ephemeral.as_deref(), &self.store, Some(self.role), &queries, 15).unwrap_or_default();
+                if hits.is_empty() { return Some(if total == 0 && !self.mcp.has_servers_for(self.role).await { "0 extensions installed.".into() } else { format!("0/{total} matched.") }); }
+                Some(hits.into_iter().map(|h| format!("- [{} · {}] `{}`: {}", h.kind, h.scope, h.name, h.description)).collect::<Vec<_>>().join("\n"))
             }
             "read_skill" => {
-                let sname = args.get("name").and_then(Value::as_str).unwrap_or("");
-                let live_skills = discover_skills_in(&self.workspace, &self.data_dir, self.conv_ephemeral.as_deref(), &self.store);
-                let enabled_count = live_skills
-                    .iter()
-                    .filter(|s| self.store.is_enabled_for(ExtensionKind::Skill, &s.name, self.role))
-                    .count();
-                if enabled_count == 0 {
-                    return Some("0 skills installed.".into());
-                }
-                if !self.store.is_enabled_for(ExtensionKind::Skill, sname, self.role) {
-                    return Some(format!("Error: skill '{sname}' is not enabled for {}.", self.role.key()));
-                }
-                Some(exec_read_skill_for_role(&live_skills, Some(self.role), sname, args.get("file").and_then(Value::as_str)))
+                let (sname, live) = (s("name"), discover_skills_in(&self.workspace, &self.data_dir, self.conv_ephemeral.as_deref(), &self.store));
+                if !live.iter().any(|sk| self.store.is_enabled_for(ExtensionKind::Skill, &sk.name, self.role)) { return Some("0 skills installed.".into()); }
+                if !self.store.is_enabled_for(ExtensionKind::Skill, sname, self.role) { return Some(format!("Error: skill '{sname}' is not enabled for {}.", self.role.key())); }
+                Some(exec_read_skill_for_role(&live, Some(self.role), sname, args.get("file").and_then(Value::as_str)))
             }
             "mcp_call" => {
-                let server = args.get("server").and_then(Value::as_str).unwrap_or("");
-                let tool = args.get("tool").and_then(Value::as_str).unwrap_or("");
-                let raw = args.get("arguments_json").and_then(Value::as_str).unwrap_or("{}");
-                let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| Value::Object(Default::default()));
-                Some(self.mcp.call_tool(server, tool, parsed, self.role).await)
+                let parsed = serde_json::from_str(args.get("arguments_json").and_then(Value::as_str).unwrap_or("{}")).unwrap_or_else(|_| Value::Object(Default::default()));
+                Some(self.mcp.call_tool(s("server"), s("tool"), parsed, self.role).await)
             }
-            "mcp_read_resource" => {
-                let server = args.get("server").and_then(Value::as_str).unwrap_or("");
-                let uri = args.get("uri").and_then(Value::as_str).unwrap_or("");
-                Some(self.mcp.read_resource(server, uri, self.role).await)
-            }
+            "mcp_read_resource" => Some(self.mcp.read_resource(s("server"), s("uri"), self.role).await),
             _ => None,
         }
     }

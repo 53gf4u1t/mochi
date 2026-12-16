@@ -1,4 +1,5 @@
 pub mod agent_bridge;
+pub mod agent_runtime;
 pub mod archive;
 pub mod auth;
 pub mod banner;

@@ -143,24 +143,31 @@ async fn executor_sleeps_on_schedule_and_wakes_with_notification() -> Result<()>
     cfg.web_research_enabled = false;
 
     let llm = std::sync::Arc::new(MockLlmClient::new(vec![
-        // Turn 1: Executor sets a 1s async timer and sleeps automatically.
+        // Turn 1: Executor submits Turn-1 plan + recon bash in parallel.
+        vec![
+            ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
+            ResponseItem::function_call("b1", "bash", json!({"command": "echo check", "timeout_sec": 5, "reason": "check initial workspace status"}).to_string()),
+        ],
+        // Turn 2: Executor sets a 1s async timer and sleeps automatically.
         vec![ResponseItem::FunctionCall {
             call_id: "s1".into(),
             name: "schedule".into(),
             arguments: json!({
-                "action": "set", "duration_sec": 1, "wake_at": null, "cron": null,
+                "action": "set", "duration_sec": 1,
                 "prompt": "verify background task finished", "timer_condition": "never",
-                "max_iterations": null, "exact_timing": null, "schedule_id": null,
                 "reason": "wait 1s asynchronously for background verification"
             })
             .to_string(),
         }],
-        // Turn 2: Woken with `[Schedule sched-1 fired]`, calls `done`.
-        vec![ResponseItem::FunctionCall {
-            call_id: "d1".into(),
-            name: "done".into(),
-            arguments: json!({"summary": "Woke from schedule and finished cleanly.", "reason": "scheduled task check completed with zero pending work"}).to_string(),
-        }],
+        // Turn 3: Woken with `[Schedule sched-1 fired]`, submits Turn-2 plan + `done`.
+        vec![
+            ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
+            ResponseItem::FunctionCall {
+                call_id: "d1".into(),
+                name: "done".into(),
+                arguments: json!({"summary": "Woke from schedule and finished cleanly.", "reason": "scheduled task check completed with zero pending work"}).to_string(),
+            },
+        ],
     ]));
     let hub = ProbeHub::new();
     let spec = hub.adjudicator(cfg.clone(), std::sync::Arc::clone(&llm) as std::sync::Arc<dyn mochi::llm::LlmClient>);
@@ -170,13 +177,17 @@ async fn executor_sleeps_on_schedule_and_wakes_with_notification() -> Result<()>
     let out = exec.run("Test schedule wake", &mut |e| events.push(e)).await?;
     assert!(matches!(out, ExecutorOutcome::Done { .. }), "got: {out:?}");
 
-    // Confirm Turn 2's LLM input contained the automatic `[Schedule sched-1 fired]` wakeup!
+    // Confirm Turn 3's LLM input contained the automatic `[Schedule sched-1 fired]` wakeup!
     let calls = llm.recorded_calls();
-    assert_eq!(calls.len(), 2);
-    let turn2_json = serde_json::to_string(&calls[1].input)?;
+    assert_eq!(calls.len(), 3);
     assert!(
-        turn2_json.contains("[Schedule sched-1 fired") && turn2_json.contains("verify background task finished"),
-        "Executor Turn 2 must receive automatic schedule wakeup notification"
+        calls[2].input.iter().any(|it| it.text().contains("Schedule sched-1 fired")),
+        "Turn 3 must include wakeup notification"
+    );
+    let turn3_json = serde_json::to_string(&calls[2].input)?;
+    assert!(
+        turn3_json.contains("[Schedule sched-1 fired") && turn3_json.contains("verify background task finished"),
+        "Executor Turn 3 must receive automatic schedule wakeup notification"
     );
     let _ = Appeal {
         probe_name: String::new(),

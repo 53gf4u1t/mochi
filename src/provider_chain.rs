@@ -1,62 +1,41 @@
 use crate::config::{
     DEFAULT_COMPANION_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_OPENCODE_URL,
     DEFAULT_OPENROUTER_URL, DEFAULT_RESEARCH_MODEL, OPENCODE_COMPANION_MODEL,
-    OPENCODE_DECIDER_MODEL, OPENCODE_EXECUTOR_MODEL, OPENCODE_RESEARCH_MODEL, UserSettings,
-    parse_model_ref,
+    OPENCODE_DECIDER_MODEL, OPENCODE_EXECUTOR_MODEL, OPENCODE_RESEARCH_MODEL, UserSettings, parse_model_ref,
 };
 use crate::llm::{DecisionBatch, DecisionChoice, LlmClient, ModelCaps, ModelResponse, ProviderClient, ResponseRequest};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde_json::Value;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 /// Maps legacy unqualified default model IDs across providers when constructing presets;
 /// explicit `provider:model` refs pass through directly to their target provider.
 pub fn map_model_for_provider(model: &str, provider: &str) -> String {
     let bare = crate::config::bare_model_id(model);
-    match provider {
-        "opencode" => match bare {
-            DEFAULT_COMPANION_MODEL | "nvidia/nemotron-3.5-super-vl:free" => {
-                OPENCODE_COMPANION_MODEL
-            }
-            DEFAULT_EXECUTOR_MODEL => OPENCODE_EXECUTOR_MODEL,
-            DEFAULT_RESEARCH_MODEL => OPENCODE_RESEARCH_MODEL,
-            DEFAULT_DECIDER_MODEL => OPENCODE_DECIDER_MODEL,
-            other => other,
-        },
-        "openrouter" => match bare {
-            OPENCODE_COMPANION_MODEL => "nvidia/nemotron-3.5-super-vl:free",
-            OPENCODE_EXECUTOR_MODEL => DEFAULT_EXECUTOR_MODEL,
-            OPENCODE_RESEARCH_MODEL => DEFAULT_RESEARCH_MODEL,
-            OPENCODE_DECIDER_MODEL => DEFAULT_DECIDER_MODEL,
-            other => other,
-        },
+    match (provider, bare) {
+        ("opencode", DEFAULT_COMPANION_MODEL | "nvidia/nemotron-3.5-super-vl:free") => OPENCODE_COMPANION_MODEL,
+        ("opencode", DEFAULT_EXECUTOR_MODEL) => OPENCODE_EXECUTOR_MODEL,
+        ("opencode", DEFAULT_RESEARCH_MODEL) => OPENCODE_RESEARCH_MODEL,
+        ("opencode", DEFAULT_DECIDER_MODEL) => OPENCODE_DECIDER_MODEL,
+        ("openrouter", OPENCODE_COMPANION_MODEL) => "nvidia/nemotron-3.5-super-vl:free",
+        ("openrouter", OPENCODE_EXECUTOR_MODEL) => DEFAULT_EXECUTOR_MODEL,
+        ("openrouter", OPENCODE_RESEARCH_MODEL) => DEFAULT_RESEARCH_MODEL,
+        ("openrouter", OPENCODE_DECIDER_MODEL) => DEFAULT_DECIDER_MODEL,
         _ => bare,
-    }
-    .to_string()
+    }.to_string()
 }
 
-/// Multi-provider direct `LlmClient` router — **ZERO priority, ZERO auto-fallback**.
-///
-/// Every authenticated provider (OpenRouter, OpenCode, or both simultaneously) is registered once.
-/// Each request targets the exact `(provider, model)` declared on that role; if that provider is
-/// not authenticated or fails after transient retries, the exact verbatim error is returned
-/// immediately so the user can change that role's model, switch to another Profile, retry, or stop.
+/// Multi-provider direct `LlmClient` router — zero priority, zero auto-fallback.
+/// Each request targets the exact `(provider, model)` declared on that role and returns verbatim errors.
 pub struct ProviderChainClient {
     default_provider: String,
     clients: HashMap<String, Arc<dyn LlmClient>>,
 }
 
 impl ProviderChainClient {
-    pub fn from_map(
-        default_provider: impl Into<String>,
-        clients: HashMap<String, Arc<dyn LlmClient>>,
-    ) -> Self {
-        Self {
-            default_provider: default_provider.into(),
-            clients,
-        }
+    pub fn from_map(default_provider: impl Into<String>, clients: HashMap<String, Arc<dyn LlmClient>>) -> Self {
+        Self { default_provider: default_provider.into(), clients }
     }
 
     pub fn from_settings(settings: &UserSettings, custom_endpoint: Option<&str>) -> Option<Self> {
@@ -64,118 +43,60 @@ impl ProviderChainClient {
     }
 
     pub fn from_settings_with_decisions(
-        settings: &UserSettings,
-        custom_endpoint: Option<&str>,
-        custom_decisions: Option<&str>,
+        settings: &UserSettings, custom_endpoint: Option<&str>, custom_decisions: Option<&str>,
     ) -> Option<Self> {
         Self::build(settings, custom_endpoint, custom_decisions)
     }
 
-    fn build(
-        settings: &UserSettings,
-        custom_endpoint: Option<&str>,
-        custom_decisions: Option<&str>,
-    ) -> Option<Self> {
-        let use_custom = custom_endpoint.filter(|u| {
-            !u.is_empty() && *u != DEFAULT_OPENROUTER_URL && *u != DEFAULT_OPENCODE_URL
-        });
-        let mut clients: HashMap<String, Arc<dyn LlmClient>> = HashMap::new();
-        for prov in UserSettings::ALL_PROVIDERS {
-            let Some(cred) = settings.credential_for(prov) else {
-                continue;
-            };
-            let ep = if prov == settings.active_provider() {
-                use_custom
-                    .map(str::to_string)
-                    .unwrap_or_else(|| settings.responses_endpoint_for(prov))
-            } else {
-                settings.responses_endpoint_for(prov)
-            };
-            let mut client = ProviderClient::with_credential(cred, ep)
-                .with_provider_label(UserSettings::provider_label_for(prov));
-            if let Some(dec) = custom_decisions {
-                client = client.with_decisions_endpoint(dec);
-            }
-            clients.insert(prov.to_string(), Arc::new(client));
-        }
-        if clients.is_empty() {
-            return None;
-        }
-        let default_provider = if clients.contains_key(settings.active_provider()) {
-            settings.active_provider().to_string()
-        } else {
-            clients
-                .keys()
-                .next()
-                .cloned()
-                .unwrap_or_else(|| settings.active_provider().to_string())
-        };
-        Some(Self {
-            default_provider,
-            clients,
-        })
+    fn build(settings: &UserSettings, custom_endpoint: Option<&str>, custom_decisions: Option<&str>) -> Option<Self> {
+        let custom = custom_endpoint.filter(|u| !u.is_empty() && *u != DEFAULT_OPENROUTER_URL && *u != DEFAULT_OPENCODE_URL);
+        let active = settings.active_provider();
+        let clients: HashMap<String, Arc<dyn LlmClient>> = UserSettings::ALL_PROVIDERS.iter().filter_map(|&prov| {
+            let cred = settings.credential_for(prov)?;
+            let ep = custom.filter(|_| prov == active)
+                .map_or_else(|| settings.responses_endpoint_for(prov), str::to_string);
+            let mut client = ProviderClient::with_credential(cred, ep).with_provider_label(UserSettings::provider_label_for(prov));
+            if let Some(dec) = custom_decisions { client = client.with_decisions_endpoint(dec); }
+            Some((prov.to_string(), Arc::new(client) as Arc<dyn LlmClient>))
+        }).collect();
+        if clients.is_empty() { return None; }
+        let default_provider = if clients.contains_key(active) { active.to_string() }
+            else { clients.keys().next().cloned().unwrap_or_else(|| active.to_string()) };
+        Some(Self { default_provider, clients })
     }
 
-    pub fn provider_name(&self) -> &str {
-        &self.default_provider
-    }
+    pub fn provider_name(&self) -> &str { &self.default_provider }
 
-    fn resolve_target<'a>(
-        &'a self,
-        model: &'a str,
-    ) -> Result<(&'a str, String, &'a Arc<dyn LlmClient>)> {
+    fn resolve_target<'a>(&'a self, model: &'a str) -> Result<(&'a str, String, &'a Arc<dyn LlmClient>)> {
         let (prov, bare) = parse_model_ref(model, &self.default_provider);
-        let wire_model = if model.starts_with("opencode:")
-            || model.starts_with("openrouter:")
-            || model.starts_with("freellmapi:")
-            || prov == "freellmapi"
-        {
-            bare.to_string()
-        } else {
-            map_model_for_provider(bare, prov)
-        };
-        let Some(client) = self.clients.get(prov) else {
-            return Err(anyhow!(
-                "{} is not signed in (required by model `{wire_model}`). Sign in to {} or pick a model from a signed-in provider.",
-                UserSettings::provider_label_for(prov),
-                UserSettings::provider_label_for(prov)
-            ));
-        };
+        let explicit = ["opencode:", "openrouter:", "freellmapi:"].iter().any(|p| model.starts_with(p));
+        let wire_model = if explicit || prov == "freellmapi" { bare.to_string() } else { map_model_for_provider(bare, prov) };
+        let label = UserSettings::provider_label_for(prov);
+        let client = self.clients.get(prov).ok_or_else(|| anyhow!(
+            "{label} is not signed in (required by model `{wire_model}`). Sign in to {label} or pick a model from a signed-in provider."
+        ))?;
         Ok((prov, wire_model, client))
     }
 }
 
-/// Formats connected provider status for CLI/TUI summaries (all providers can be authenticated at once).
+/// Formats connected provider status for CLI/TUI summaries.
 pub fn format_provider_chain(s: &UserSettings) -> String {
-    UserSettings::ALL_PROVIDERS
-        .iter()
-        .map(|p| {
-            let status = match s.credential_for(p) {
-                Some(cred) => format!("Connected · {}", cred.summary()),
-                None => "Not signed in".into(),
-            };
-            format!("{} [{status}]", UserSettings::provider_label_for(p))
-        })
-        .collect::<Vec<_>>()
-        .join("  ·  ")
+    UserSettings::ALL_PROVIDERS.iter().map(|p| {
+        let status = s.credential_for(p).map_or_else(|| "Not signed in".into(), |c| format!("Connected · {}", c.summary()));
+        format!("{} [{status}]", UserSettings::provider_label_for(p))
+    }).collect::<Vec<_>>().join("  ·  ")
 }
 
 #[async_trait]
 impl LlmClient for ProviderChainClient {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
         let (prov, wire_model, client) = self.resolve_target(req.model)?;
-        let mut sub = ResponseRequest::new(&wire_model, req.input);
-        sub.instructions = req.instructions;
-        sub.tools = req.tools;
-        sub.tool_choice = req.tool_choice.clone();
-        sub.max_output_tokens = req.max_output_tokens;
-        sub.session_id = req.session_id;
-        client.respond(sub).await.map_err(|e| {
-            anyhow!(
-                "{} ({wire_model}): {e}",
-                UserSettings::provider_label_for(prov)
-            )
-        })
+        let sub = ResponseRequest {
+            model: &wire_model, instructions: req.instructions, input: req.input, tools: req.tools,
+            tool_choice: req.tool_choice, max_output_tokens: req.max_output_tokens,
+            session_id: req.session_id, on_text_delta: req.on_text_delta,
+        };
+        client.respond(sub).await.map_err(|e| anyhow!("{} ({wire_model}): {e}", UserSettings::provider_label_for(prov)))
     }
 
     async fn model_caps(&self, model: &str) -> Option<ModelCaps> {
@@ -184,21 +105,10 @@ impl LlmClient for ProviderChainClient {
     }
 
     async fn decide_batch(
-        &self,
-        model: &str,
-        state: Value,
-        questions: &[DecisionChoice<'_>],
-        session_id: Option<&str>,
+        &self, model: &str, state: Value, questions: &[DecisionChoice<'_>], session_id: Option<&str>,
     ) -> Result<Option<DecisionBatch>> {
         let (prov, wire_model, client) = self.resolve_target(model)?;
-        client
-            .decide_batch(&wire_model, state, questions, session_id)
-            .await
-            .map_err(|e| {
-                anyhow!(
-                    "{} ({wire_model}): {e}",
-                    UserSettings::provider_label_for(prov)
-                )
-            })
+        client.decide_batch(&wire_model, state, questions, session_id).await
+            .map_err(|e| anyhow!("{} ({wire_model}): {e}", UserSettings::provider_label_for(prov)))
     }
 }

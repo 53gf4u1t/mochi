@@ -374,7 +374,7 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
         assert!(tnames.contains(&"manage_extension"));
         assert!(tnames.contains(&"schedule"));
         assert!(!tnames.contains(&"forward_to_specifier"), "forward_to_specifier must be eradicated");
-        assert!(calls[0].tools.iter().all(|t| t.strict));
+        assert!(calls[0].tools.iter().all(|t| t.strict == mochi::openai_types::schema_is_openai_strict(&t.parameters)));
         assert_eq!(calls[0].tools.len(), calls[1].tools.len());
         assert!(calls[0].instructions.is_some());
         assert_eq!(calls[0].instructions, calls[1].instructions);

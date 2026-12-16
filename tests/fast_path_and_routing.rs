@@ -123,13 +123,19 @@ async fn fast_path_is_forbidden_when_no_probes_exist_yet() -> Result<()> {
     let fold_t1 = ResponseItem::function_call("uf0", "update_intent_state", r#"{"goals":["Check value.txt is 42"],"requirements":[],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#);
     let mock = Arc::new(MockLlmClient::new([
         // Companion attempts fast path with 0 Probes -> MUST be rejected!
-        ResponseItem::function_call("fp0", "dispatch_direct_executor", fp_bad.to_string()),
-        fold_t1,
+        mochi::llm::MockReply::from(ResponseItem::function_call("fp0", "dispatch_direct_executor", fp_bad.to_string())),
+        mochi::llm::MockReply::from(fold_t1),
         // Falls back cleanly to commit_probe_plan
-        ResponseItem::function_call("cp1", "commit_probe_plan", json!({"upsert_probes": [probe_item_json("calc", "calc-val", 8, "Verify value.txt == 42")], "remove_probes": [], "summary": "plan calc"}).to_string()),
+        mochi::llm::MockReply::from(ResponseItem::function_call("cp1", "commit_probe_plan", json!({"upsert_probes": [probe_item_json("calc", "calc-val", 8, "Verify value.txt == 42")], "remove_probes": [], "summary": "plan calc"}).to_string())),
         // Specifier authors calc.rs
-        ResponseItem::function_call("s1", "bash", json!({"command": write_cmd, "timeout_sec": 10, "reason": "write calc probe source"}).to_string()),
-        ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Published initial calc probe checking 42", "reason": "calc.rs written and ready for compilation"}).to_string()),
+        vec![
+            ResponseItem::function_call("sp0", "plan", mochi::protocol::sample_plan_json(false, &[])),
+            ResponseItem::function_call("s1", "bash", json!({"command": write_cmd, "timeout_sec": 10, "reason": "write calc probe source"}).to_string()),
+        ].into(),
+        vec![
+            ResponseItem::function_call("sp2", "plan", mochi::protocol::sample_plan_json(true, &[])),
+            ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Published initial calc probe checking 42", "reason": "calc.rs written and ready for compilation"}).to_string()),
+        ].into(),
     ]));
     let mut comp = Companion::new(cfg, mock as Arc<dyn LlmClient>, None).with_headless(true);
     let (_, probes) = comp.run_headless_plan("Check value.txt is 42", |_| {}).await?;
@@ -196,28 +202,34 @@ async fn fast_path_reject_resumes_warm_executor_and_accept_launches_pure_specifi
     let fold_t1 = ResponseItem::function_call("uf2", "update_intent_state", r#"{"goals":["Change value.txt from 42 to 100"],"requirements":[],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#);
     let mock = Arc::new(MockLlmClient::new([
         // 1. Companion dispatches fast path to change value from 42 -> 100
-        ResponseItem::function_call("fp1", "dispatch_direct_executor", fp_req.to_string()),
-        fold_t1,
+        mochi::llm::MockReply::from(ResponseItem::function_call("fp1", "dispatch_direct_executor", fp_req.to_string())),
+        mochi::llm::MockReply::from(fold_t1),
         // 2. Fast-Path Executor mistakenly sets 99 first -> Probe `calc` fails (42 -> FAIL)
-        ResponseItem::function_call("fe1", "bash", json!({"command": "printf '99' > value.txt", "timeout_sec": 10, "reason": "update value.txt to requested value"}).to_string()),
-        ResponseItem::function_call("fe2", "done", json!({"summary": "Updated value.txt in fast path", "reason": "value.txt written and ready for probe run"}).to_string()),
+        mochi::llm::MockReply::from(ResponseItem::function_call("fe1", "bash", json!({"command": "printf '99' > value.txt", "timeout_sec": 10, "reason": "update value.txt to requested value"}).to_string())),
+        mochi::llm::MockReply::from(ResponseItem::function_call("fe2", "done", json!({"summary": "Updated value.txt in fast path", "reason": "value.txt written and ready for probe run"}).to_string())),
         // 3. Companion accepts that old Probe (42) is outdated AND launches pure Specifier to update Probe to 100
-        ResponseItem::function_call("rv1", "review_direct_executor_failures", json!({
+        mochi::llm::MockReply::from(ResponseItem::function_call("rv1", "review_direct_executor_failures", json!({
             "accept_update_probes": [probe_item_json("calc", "calc-val", 8, "Verify value.txt equals 100")],
             "reject_feedback": "", "abort_to_full_spec": false,
             "reason": "old probe expected 42 while user changed target to 100"
-        }).to_string()),
+        }).to_string())),
         // 4. Pure Specifier updates probes/calc.rs to check 100 (zero Exploiter calls!)
-        ResponseItem::function_call("sp1", "bash", json!({"command": update_probe_cmd, "timeout_sec": 10, "reason": "update calc probe to expect 100"}).to_string()),
-        ResponseItem::function_call("sp2", "publish_probe", json!({"summary": "Updated calc probe to expect 100", "reason": "updated calc.rs to enforce 100 cleanly"}).to_string()),
+        vec![
+            ResponseItem::function_call("sp0", "plan", mochi::protocol::sample_plan_json(false, &[])),
+            ResponseItem::function_call("sp1", "bash", json!({"command": update_probe_cmd, "timeout_sec": 10, "reason": "update calc probe to expect 100"}).to_string()),
+        ].into(),
+        vec![
+            ResponseItem::function_call("sp1b", "plan", mochi::protocol::sample_plan_json(true, &[])),
+            ResponseItem::function_call("sp2", "publish_probe", json!({"summary": "Updated calc probe to expect 100", "reason": "updated calc.rs to enforce 100 cleanly"}).to_string()),
+        ].into(),
         // 5. Re-run against Fast-Path worktree STILL fails (99 != 100) -> Companion rejects and prompts SAME warm Executor
-        ResponseItem::function_call("rv2", "review_direct_executor_failures", json!({
+        mochi::llm::MockReply::from(ResponseItem::function_call("rv2", "review_direct_executor_failures", json!({
             "accept_update_probes": [], "reject_feedback": "Probe calc now requires value 100; fix value.txt.", "abort_to_full_spec": false,
             "reason": "executor wrote 99 instead of 100; return feedback to fix value.txt"
-        }).to_string()),
+        }).to_string())),
         // 6. SAME warm Fast-Path Executor fixes value.txt -> 100 -> suite passes cleanly and merges!
-        ResponseItem::function_call("fe3", "bash", json!({"command": "printf '100' > value.txt", "timeout_sec": 10, "reason": "fix value.txt to match 100"}).to_string()),
-        ResponseItem::function_call("fe4", "done", json!({"summary": "Fixed value.txt to 100", "reason": "value.txt updated to exact 100 required by calc probe"}).to_string()),
+        mochi::llm::MockReply::from(ResponseItem::function_call("fe3", "bash", json!({"command": "printf '100' > value.txt", "timeout_sec": 10, "reason": "fix value.txt to match 100"}).to_string())),
+        mochi::llm::MockReply::from(ResponseItem::function_call("fe4", "done", json!({"summary": "Fixed value.txt to 100", "reason": "value.txt updated to exact 100 required by calc probe"}).to_string())),
     ]));
     let counting = Arc::new(SystemLogLlmClient::new(mock as Arc<dyn LlmClient>));
     let mut comp = Companion::new(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>, None).with_headless(true);

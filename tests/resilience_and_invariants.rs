@@ -174,16 +174,29 @@ async fn openrouter_parses_incomplete_max_output_tokens_and_executor_recovers_cl
     impl LlmClient for IncompleteOnceLlm {
         async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
             self.seen.lock().unwrap().push(req.input.to_vec());
-            if self.n.fetch_add(1, Ordering::SeqCst) == 0 {
+            let k = self.n.fetch_add(1, Ordering::SeqCst);
+            if k == 0 {
                 Ok(ModelResponse {
                     output: vec![ResponseItem::Reasoning { id: Some("dead_stub".into()), summary: vec![], content: None, encrypted_content: None }],
                     input_tokens: 200, cached_tokens: 0, output_tokens: 16384, reasoning_tokens: 16384, cost_usd: 0.0,
                     model: req.model.into(), routed_model: None, incomplete_reason: Some("max_output_tokens".into()),
                 })
+            } else if k == 1 {
+                Ok(ModelResponse {
+                    output: vec![
+                        ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
+                        ResponseItem::function_call("b1", "bash", r#"{"command":"echo ok","timeout_sec":5,"reason":"inspect workspace after recovery"}"#),
+                    ],
+                    input_tokens: 220, cached_tokens: 180, output_tokens: 40, reasoning_tokens: 0, cost_usd: 0.0,
+                    model: req.model.into(), routed_model: None, incomplete_reason: None,
+                })
             } else {
                 Ok(ModelResponse {
-                    output: vec![ResponseItem::function_call("c1", "done", r#"{"summary":"Completed task cleanly after recovery","reason":"verified completion with zero remaining work"}"#)],
-                    input_tokens: 220, cached_tokens: 180, output_tokens: 20, reasoning_tokens: 0, cost_usd: 0.0,
+                    output: vec![
+                        ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
+                        ResponseItem::function_call("c1", "done", r#"{"summary":"Completed task cleanly after recovery","reason":"verified completion with zero remaining work"}"#),
+                    ],
+                    input_tokens: 260, cached_tokens: 200, output_tokens: 40, reasoning_tokens: 0, cost_usd: 0.0,
                     model: req.model.into(), routed_model: None, incomplete_reason: None,
                 })
             }
@@ -203,7 +216,7 @@ async fn openrouter_parses_incomplete_max_output_tokens_and_executor_recovers_cl
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let llm = IncompleteOnceLlm { n: AtomicUsize::new(0), seen: std::sync::Mutex::new(vec![]) };
-    let spec = ProbeSpec { name: "p".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] };
+    let spec = ProbeSpec { name: "p".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), summary: None, context: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] };
     let mut exec = ExecutorLoop::new(&cfg, &llm, vec![spec], None, &NoopSpec);
     let out = exec.run("task", &mut |_| {}).await?;
     assert!(matches!(out, ExecutorOutcome::Done { .. }));
@@ -306,13 +319,27 @@ fn freehand_sanitizes_truncated_tool_json_and_all_tool_schemas_are_openai_strict
         for t in &tools {
             assert!(!t.name.is_empty() && !t.description.is_empty(), "{suite_name}: empty tool name/desc");
             assert!(names.insert(t.name.clone()), "{suite_name}: duplicate tool '{}'", t.name);
-            assert!(t.strict, "{suite_name}.{}: must set strict=true", t.name);
+            assert_eq!(
+                t.strict,
+                mochi::openai_types::schema_is_openai_strict(&t.parameters),
+                "{suite_name}.{}: `strict` must accurately match schema strictness",
+                t.name
+            );
             assert_eq!(t.parameters.get("additionalProperties"), Some(&Value::Bool(false)), "{suite_name}.{}: additionalProperties must be false", t.name);
             let props = t.parameters.get("properties").and_then(Value::as_object).expect("properties object");
             let req: HashSet<&str> = t.parameters.get("required").and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-            for k in props.keys() {
-                assert!(req.contains(k.as_str()), "{suite_name}.{}: strict schema requires property '{k}' in `required`", t.name);
+            for r in &req {
+                assert!(props.contains_key(*r), "{suite_name}.{}: required key '{r}' missing from properties", t.name);
+            }
+            for (k, v) in props {
+                let is_nullable = v.get("type").and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("null")));
+                assert!(
+                    !(is_nullable && req.contains(k.as_str())),
+                    "{suite_name}.{}: optional nullable property '{k}' must NOT be in `required` (prevents open-weights parsers emitting literal \"None\")",
+                    t.name
+                );
             }
         }
     }
@@ -426,11 +453,17 @@ async fn worktree_monorepo_subdir_isolation_and_post_merge_regression_check() ->
 
     let cfg = MochiConfig::for_workspace(&sub);
     let probes = vec![
-        (None, ProbeSpec { name: "sub_p".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "sub_p".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), summary: None, context: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
     let llm = Arc::new(MockLlmClient::new([
-        r#"{"action":"bash","command":"pwd > where.txt && echo ok > out.txt","timeout_sec":5,"reason":"record subdir CWD and deliverable"}"#,
-        r#"{"action":"done","summary":"sub done cleanly","reason":"created out.txt and where.txt inside monorepo subdir"}"#,
+        vec![
+            ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
+            ResponseItem::function_call("b1", "bash", r#"{"command":"pwd > where.txt && echo ok > out.txt","timeout_sec":5,"reason":"record subdir CWD and deliverable"}"#),
+        ],
+        vec![
+            ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
+            ResponseItem::function_call("d1", "done", r#"{"summary":"sub done cleanly","reason":"created out.txt and where.txt inside monorepo subdir"}"#),
+        ],
     ]));
     let results = run_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "write in subdir", 1, None, None).await?;
     assert!(results[0].merged);

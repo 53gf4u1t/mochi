@@ -368,21 +368,27 @@ async fn system_enhancer_promotes_verified_skill_skips_unverified_and_reverts_re
 
     // 2. Verified pass (`probes_passed = true`) -> SystemEnhancer promotes ephemeral skill & commits cleanly!
     let mock_promote = Arc::new(MockLlmClient::new(vec![
-        vec![ResponseItem::FunctionCall {
-            call_id: "c1".into(),
-            name: "bash".into(),
-            arguments: json!({
-                "command": "cp -R \"$MOCHI_EPHEMERAL_EXTENSIONS_DIR/skills/csv-reconcile\" \"$MOCHI_EXTENSIONS_DIR/skills/csv-reconcile\" && git -C \"$MOCHI_EXTENSIONS_DIR\" add -A && git -C \"$MOCHI_EXTENSIONS_DIR\" commit -m 'feat(skill/csv-reconcile): promote verified CSV workflow'",
-                "timeout_sec": 30,
-                "reason": "promote verified csv-reconcile ephemeral skill into persistent git repo"
-            })
-            .to_string(),
-        }],
-        vec![ResponseItem::FunctionCall {
-            call_id: "c2".into(),
-            name: "done".into(),
-            arguments: json!({"summary": "Promoted verified csv-reconcile skill.", "reason": "verified promotion committed cleanly to extensions git repo"}).to_string(),
-        }],
+        vec![
+            ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
+            ResponseItem::FunctionCall {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                arguments: json!({
+                    "command": "cp -R \"$MOCHI_EPHEMERAL_EXTENSIONS_DIR/skills/csv-reconcile\" \"$MOCHI_EXTENSIONS_DIR/skills/csv-reconcile\" && git -C \"$MOCHI_EXTENSIONS_DIR\" add -A && git -C \"$MOCHI_EXTENSIONS_DIR\" commit -m 'feat(skill/csv-reconcile): promote verified CSV workflow'",
+                    "timeout_sec": 30,
+                    "reason": "promote verified csv-reconcile ephemeral skill into persistent git repo"
+                })
+                .to_string(),
+            },
+        ],
+        vec![
+            ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
+            ResponseItem::FunctionCall {
+                call_id: "c2".into(),
+                name: "done".into(),
+                arguments: json!({"summary": "Promoted verified csv-reconcile skill.", "reason": "verified promotion committed cleanly to extensions git repo"}).to_string(),
+            },
+        ],
     ]));
     let pass_trigger = PostTaskEvolutionTrigger {
         probes_passed: true,
@@ -404,21 +410,27 @@ async fn system_enhancer_promotes_verified_skill_skips_unverified_and_reverts_re
 
     // 3. Regression on a subsequent run using `csv-reconcile` -> SystemEnhancer runs `git revert --no-edit HEAD`!
     let mock_revert = Arc::new(MockLlmClient::new(vec![
-        vec![ResponseItem::FunctionCall {
-            call_id: "r1".into(),
-            name: "bash".into(),
-            arguments: json!({
-                "command": "git -C \"$MOCHI_EXTENSIONS_DIR\" revert --no-edit HEAD",
-                "timeout_sec": 30,
-                "reason": "revert regressive csv-reconcile commit after probe failure"
-            })
-            .to_string(),
-        }],
-        vec![ResponseItem::FunctionCall {
-            call_id: "r2".into(),
-            name: "done".into(),
-            arguments: json!({"summary": "Reverted regressive csv-reconcile commit.", "reason": "git revert succeeded and cleaned regression"}).to_string(),
-        }],
+        vec![
+            ResponseItem::function_call("rp1", "plan", mochi::protocol::sample_plan_json(false, &[])),
+            ResponseItem::FunctionCall {
+                call_id: "r1".into(),
+                name: "bash".into(),
+                arguments: json!({
+                    "command": "git -C \"$MOCHI_EXTENSIONS_DIR\" revert --no-edit HEAD",
+                    "timeout_sec": 30,
+                    "reason": "revert regressive csv-reconcile commit after probe failure"
+                })
+                .to_string(),
+            },
+        ],
+        vec![
+            ResponseItem::function_call("rp2", "plan", mochi::protocol::sample_plan_json(true, &[])),
+            ResponseItem::FunctionCall {
+                call_id: "r2".into(),
+                name: "done".into(),
+                arguments: json!({"summary": "Reverted regressive csv-reconcile commit.", "reason": "git revert succeeded and cleaned regression"}).to_string(),
+            },
+        ],
     ]));
     let reg_trigger = PostTaskEvolutionTrigger {
         probes_passed: false,
@@ -824,10 +836,10 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
     assert!(spec_p.contains("Enforce ambitious outcomes") && spec_p.contains("live code early"));
     assert!(exp_p.contains("sloppy or shortcutting"));
 
-    // 6. Universal isolation, permanent-delete pruning framing, token-efficiency reasoning (NO `cat` command bans!), and zero Phase 1/2 leftovers.
+    // 6. Universal isolation, calm zero-extra-turn pruning framing, token-efficiency reasoning (NO `cat` command bans!), and zero Phase 1/2 leftovers.
     for p in [&comp_p, &spec_p, &exp_p, &exec_p] {
         assert!(p.contains("Isolation: downstream agents do not see your chat history"), "every agent prompt must teach isolation");
-        assert!(p.contains("PERMANENTLY REMOVES") && p.contains("not a checkpoint") && p.contains("note: null"));
+        assert!(p.contains("mark_prunable") && p.contains("not a checkpoint") && p.contains("null"));
         assert!(p.contains("Save tokens on every tool call"), "must reason about token efficiency");
         assert!(!p.contains("Never `cat`"), "must not hardcode cat command bans");
         assert!(!p.contains("Phase 1") && !p.contains("Phase 2") && !p.contains("Phase 3"), "Phase 1/2/3 must be eradicated");
