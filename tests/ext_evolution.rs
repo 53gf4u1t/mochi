@@ -826,7 +826,7 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
 
     // 6. Universal isolation, permanent-delete pruning framing, token-efficiency reasoning (NO `cat` command bans!), and zero Phase 1/2 leftovers.
     for p in [&comp_p, &spec_p, &exp_p, &exec_p] {
-        assert!(p.contains("Isolation: other agents do not see your history"), "every agent prompt must teach isolation");
+        assert!(p.contains("Isolation: downstream agents do not see your chat history"), "every agent prompt must teach isolation");
         assert!(p.contains("PERMANENTLY REMOVES") && p.contains("not a checkpoint") && p.contains("note: null"));
         assert!(p.contains("Save tokens on every tool call"), "must reason about token efficiency");
         assert!(!p.contains("Never `cat`"), "must not hardcode cat command bans");

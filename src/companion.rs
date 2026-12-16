@@ -291,7 +291,6 @@ pub struct Companion {
     intent_tracker: UserIntentTracker,
     human_turns: Vec<String>,
     receipt: AgentReceipt,
-    recent_guard_rejections: Vec<String>,
     headless: bool,
 }
 
@@ -411,25 +410,22 @@ impl Companion {
             intent_tracker,
             human_turns,
             receipt: AgentReceipt::default(),
-            recent_guard_rejections: Vec::new(),
             headless: false,
         }
     }
 
-    pub fn with_headless(mut self, headless: bool) -> Self {
-        self.headless = headless;
+    fn refresh_system_prompt(&mut self) {
         let full_str = self
             .transcript
             .full_log_path()
             .map(|p| p.to_string_lossy().into_owned());
-        let sys = build_companion_sys(&self.config, &self.persona, headless, full_str.as_deref());
-        if let Some(ResponseItem::Message {
-            role: MessageRole::Developer,
-            content,
-        }) = self.transcript.items.first_mut()
-        {
-            *content = sys;
-        }
+        let sys = build_companion_sys(&self.config, &self.persona, self.headless, full_str.as_deref());
+        let _ = self.transcript.set_instructions(sys);
+    }
+
+    pub fn with_headless(mut self, headless: bool) -> Self {
+        self.headless = headless;
+        self.refresh_system_prompt();
         self
     }
 
@@ -622,17 +618,9 @@ impl Companion {
                 .full_log_path()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            recent_guard_rejections: self.recent_guard_rejections.clone(),
             receipt: Some(self.receipt.clone()),
             ..Default::default()
         }
-    }
-
-    fn note_guard_rejection(&mut self, tool: &str, modes: &[String]) {
-        if self.recent_guard_rejections.len() >= 4 {
-            self.recent_guard_rejections.remove(0);
-        }
-        self.recent_guard_rejections.push(format!("{tool}: {}", modes.join(",")));
     }
 
     async fn prepare_runtime<'a>(
@@ -675,18 +663,7 @@ impl Companion {
         F: FnMut(PlanEvent) + Send,
     {
         self.headless = true;
-        let full_str = self
-            .transcript
-            .full_log_path()
-            .map(|p| p.to_string_lossy().into_owned());
-        let sys = build_companion_sys(&self.config, &self.persona, true, full_str.as_deref());
-        if let Some(ResponseItem::Message {
-            role: MessageRole::Developer,
-            content,
-        }) = self.transcript.items.first_mut()
-        {
-            *content = sys;
-        }
+        self.refresh_system_prompt();
         let outcome = self
             .drive_turn(task, now_unix_ms(), None, None, &mut on_event)
             .await?;
@@ -918,7 +895,6 @@ impl Companion {
                 let ask_val = extract_json_value(ask_raw).unwrap_or_else(|_| serde_json::json!({}));
                 let gv = guard_ask_question(&self.config, self.llm.as_ref(), &gctx, &ask_val).await;
                 if !gv.passed {
-                    self.note_guard_rejection("ask_question", &gv.failed_modes);
                     self.transcript.extend_assistant_output(out_items, "companion", &eff_model)?;
                     self.transcript.push(ResponseItem::function_call_output(
                         ask_cid,
@@ -996,8 +972,6 @@ impl Companion {
                                             exit_code: raw_res.exit_code,
                                             timed_out: raw_res.timed_out,
                                         });
-                                    } else {
-                                        self.note_guard_rejection("bash", &["blocked".into()]);
                                     }
                                     self.meter.context_tokens = self.transcript.estimated_tokens();
                                     self.transcript
@@ -1065,7 +1039,6 @@ impl Companion {
                         async_dispatched |= o.starts_with("ok");
                         o
                     } else {
-                        self.note_guard_rejection("schedule", &gv.failed_modes);
                         gv.feedback
                     };
                     self.meter.context_tokens = self.transcript.estimated_tokens();
@@ -1079,7 +1052,6 @@ impl Companion {
                         let v = extract_json_value(raw_args).unwrap_or_else(|_| serde_json::json!({}));
                         let gv = guard_ask_project_fact(&self.config, self.llm.as_ref(), &gctx, &v).await;
                         if !gv.passed {
-                            self.note_guard_rejection("ask_project_fact", &gv.failed_modes);
                             self.transcript.push(ResponseItem::function_call_output(
                                 cid,
                                 format!("{}\n{}", gv.feedback, self.meter.format()),
@@ -1110,7 +1082,6 @@ impl Companion {
                         let v = extract_json_value(raw_args).unwrap_or_else(|_| serde_json::json!({}));
                         let gv = guard_manage_extension(&self.config, self.llm.as_ref(), &gctx, &v).await;
                         if !gv.passed {
-                            self.note_guard_rejection("manage_extension", &gv.failed_modes);
                             self.transcript.push(ResponseItem::function_call_output(
                                 cid,
                                 format!("{}\n{}", gv.feedback, self.meter.format()),
@@ -1142,7 +1113,6 @@ impl Companion {
                         let existing_probes = snapshot_probes_compact(&self.config.probes_dir(), &self.config.ledger_path()).len();
                         let gv = guard_dispatch_direct_executor(&self.config, self.llm.as_ref(), &gctx, existing_probes, &v).await;
                         if !gv.passed {
-                            self.note_guard_rejection("dispatch_direct_executor", &gv.failed_modes);
                             self.transcript.push(ResponseItem::function_call_output(
                                 cid,
                                 format!("{}\n{}", gv.feedback, self.meter.format()),
@@ -1227,7 +1197,6 @@ impl Companion {
                         let v = extract_json_value(raw_args).unwrap_or_else(|_| serde_json::json!({}));
                         let gv = guard_review_direct_failures(&self.config, self.llm.as_ref(), &gctx, &v).await;
                         if !gv.passed {
-                            self.note_guard_rejection("review_direct_executor_failures", &gv.failed_modes);
                             self.transcript.push(ResponseItem::function_call_output(
                                 cid,
                                 format!("{}\n{}", gv.feedback, self.meter.format()),
@@ -1304,7 +1273,6 @@ impl Companion {
                         let v = extract_json_value(raw_args).unwrap_or_else(|_| serde_json::json!({}));
                         let gv = guard_commit_probe_plan(&self.config, self.llm.as_ref(), &gctx, &v).await;
                         if !gv.passed {
-                            self.note_guard_rejection("commit_probe_plan", &gv.failed_modes);
                             self.transcript.push(ResponseItem::function_call_output(
                                 cid,
                                 format!("{}\n{}", gv.feedback, self.meter.format()),

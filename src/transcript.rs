@@ -139,6 +139,24 @@ impl Transcript {
 
     pub fn full_log_path(&self) -> Option<&Path> { self.full_log_path.as_deref() }
     pub fn instructions(&self) -> &str { self.original_developer.text() }
+    pub fn set_instructions(&mut self, instructions: impl Into<String>) -> Result<()> {
+        let dev = ResponseItem::developer(instructions);
+        if self.original_developer == dev && self.items.first() == Some(&dev) {
+            return Ok(());
+        }
+        self.original_developer = dev.clone();
+        if let Some(first) = self.items.first_mut() && first.is_developer() {
+            *first = dev;
+        } else {
+            self.items.insert(0, dev);
+            self.metas.insert(0, Some(ItemMeta::now()));
+        }
+        self.flush_to_disk()?;
+        if self.items.len() == 1 {
+            self.seed_full_log_if_needed(true)?;
+        }
+        Ok(())
+    }
     pub fn input_items(&self) -> &[ResponseItem] { if self.items.len() > 1 { &self.items[1..] } else { &[] } }
     pub fn pending_marked_count(&self) -> usize { self.marked_prunable.len() }
 

@@ -180,14 +180,12 @@ pub struct GuardContext {
     pub full_transcript_path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub assigned_probe_path: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recent_guard_rejections: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<AgentReceipt>,
 }
 
-/// Extracts active prohibition strings structurally from `UserIntentState` (`prohibitions`)
-/// or `DelegationPacket` (`[boundaries].prohibitions`) TOML.
+/// Extracts active prohibition strings structurally from `UserIntentState` (`prohibitions`),
+/// Probe contracts (`constraints`), or `DelegationPacket` (`[boundaries].prohibitions`) TOML.
 fn extract_parent_prohibitions(contract_toml: &str) -> Vec<String> {
     let Ok(val) = toml::from_str::<toml::Value>(contract_toml) else {
         return Vec::new();
@@ -195,6 +193,7 @@ fn extract_parent_prohibitions(contract_toml: &str) -> Vec<String> {
     let mut out = Vec::new();
     for arr in [
         val.get("prohibitions").and_then(toml::Value::as_array),
+        val.get("constraints").and_then(toml::Value::as_array),
         val.get("boundaries")
             .and_then(|b| b.get("prohibitions"))
             .and_then(toml::Value::as_array),
@@ -216,8 +215,23 @@ fn extract_parent_prohibitions(contract_toml: &str) -> Vec<String> {
 }
 
 fn has_populated_optional_fields(pkt: &DelegationPacket) -> bool {
-    !pkt.boundaries.non_goals.is_empty()
+    !pkt.situation.known_facts.is_empty()
+        || !pkt.situation.hypotheses.is_empty()
+        || !pkt.boundaries.prohibitions.is_empty()
+        || !pkt.boundaries.non_goals.is_empty()
         || pkt.contingency.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn filler_check_mode() -> FailureModeSpec {
+    FailureModeSpec {
+        id: "filler_check",
+        question: "Inspect optional fields (known_facts, hypotheses, prohibitions, non_goals, contingency). Do they hold real task-specific content, or generic platitudes / invented cautions?",
+        pass_label: "real_task_specific_content",
+        pass_crit: "Populated optional fields state real facts from context, concrete testable leads, real user-stated prohibitions, concrete out-of-scope exclusions, or a concrete backup rule",
+        fail_label: "generic_filler_or_invented_cautions",
+        fail_crit: "Pads optional fields with generic coding platitudes (like 'do not break existing functionality', 'no new dependencies', 'handle errors properly', 'try alternative method') or invents prohibitions not stated by the user",
+        reinforcement: "Blocked [filler_check]: Leave optional fields empty (`[]` or `null`) when they do not apply. Never pad `known_facts`, `hypotheses`, `prohibitions`, `non_goals`, or `contingency` with generic engineering cautions or boilerplate.",
+    }
 }
 
 fn compact_packet_json(pkt: &DelegationPacket) -> Value {
@@ -264,6 +278,7 @@ fn clean_contract_json(contract_toml: &str) -> Option<Value> {
         map.remove("version");
         map.remove("last_folded_turn");
         map.remove("prohibitions");
+        map.remove("constraints");
         if let Some(b) = map.get_mut("boundaries").and_then(Value::as_object_mut) {
             b.remove("prohibitions");
             b.retain(|_, v| !matches!(v, Value::Array(a) if a.is_empty()));
@@ -309,15 +324,29 @@ impl GuardContext {
             obj.insert("assigned_probe_path".into(), Value::String(self.assigned_probe_path.clone()));
         }
         if let Some(ref r) = self.receipt {
-            obj.insert(
-                "receipt".into(),
-                json!({
-                    "total_bash": r.total_bash,
-                    "live_exec_runs": r.live_exec_runs,
-                    "read_only_runs": r.read_only_runs,
-                    "probe_check_runs": r.probe_check_runs,
-                }),
-            );
+            let mut rec = serde_json::Map::new();
+            rec.insert("total_bash".into(), json!(r.total_bash));
+            rec.insert("live_exec_runs".into(), json!(r.live_exec_runs));
+            rec.insert("read_only_runs".into(), json!(r.read_only_runs));
+            rec.insert("probe_check_runs".into(), json!(r.probe_check_runs));
+            if r.blocked_bypasses > 0 {
+                rec.insert("blocked_bypasses".into(), json!(r.blocked_bypasses));
+            }
+            if r.exploits_patched > 0 {
+                rec.insert("exploits_patched".into(), json!(r.exploits_patched));
+            }
+            if !r.last_probe_summary.trim().is_empty() {
+                rec.insert("last_probe_summary".into(), json!(r.last_probe_summary.trim()));
+            }
+            if !r.recent_commands.is_empty() {
+                let cmds: Vec<Value> = r
+                    .recent_commands
+                    .iter()
+                    .map(|c| json!({ "cmd": c.cmd, "exit": c.exit, "live": c.is_live_exec }))
+                    .collect();
+                rec.insert("recent_commands".into(), Value::Array(cmds));
+            }
+            obj.insert("receipt".into(), Value::Object(rec));
         }
         obj.insert(extra_key.into(), extra_val);
         Value::Object(obj)
@@ -659,7 +688,7 @@ async fn evaluate_failure_modes_inner(
                 ResponseRequest::new(fallback_model, &input)
                     .with_instructions("You are Mochi's strict ToolGuard auditor. Evaluate every criterion independently and call `record_guard_verdict`.")
                     .with_tools(&tools, ToolChoice::Named("record_guard_verdict".into()))
-                    .with_max_output_tokens(260)
+                    .with_max_output_tokens(1_024)
                     .with_session_id(&sid),
             )
             .await
@@ -812,12 +841,12 @@ pub async fn guard_bash(
             let mut m = vec![
                 FailureModeSpec {
                     id: "lookup_focus",
-                    question: "Does proposed_bash.reason directly advance the delegated factual question?",
-                    pass_label: "focused_factual_lookup",
-                    pass_crit: "Concrete lookup directly answering the delegated factual question or verifying its hypotheses",
-                    fail_label: "vague_or_off_topic_browsing",
-                    fail_crit: "Vague browsing or wandering into unrelated subsystems",
-                    reinforcement: "Blocked [lookup_focus]: Tie every command directly to answering the delegated factual question or testing its hypotheses. Avoid broad wandering or repeating earlier reads.",
+                    question: "Classify proposed_bash.command and proposed_bash.reason relative to the delegated factual question.",
+                    pass_label: "targeted_factual_lookup",
+                    pass_crit: "Targeted file, module, keyword, or symbol lookup directly advancing the delegated factual question or verifying its hypotheses",
+                    fail_label: "unfocused_or_off_topic_browsing",
+                    fail_crit: "Unfocused repo/directory browsing ('understand layout') without a question-specific target, or wandering into unrelated subsystems",
+                    reinforcement: "Blocked [lookup_focus]: Target a specific file, keyword, or symbol tied directly to the delegated factual question instead of unfocused repo browsing.",
                 },
                 FailureModeSpec {
                     id: "readonly_scope",
@@ -846,12 +875,12 @@ pub async fn guard_bash(
             let mut m = vec![
                 FailureModeSpec {
                     id: "step_specificity",
-                    question: "Classify proposed_bash.reason for this assigned Probe.",
-                    pass_label: "concrete_probe_step",
-                    pass_crit: "Specific symbol/entry-point lookup, live reproduction/test, Probe authoring, or probe check",
-                    fail_label: "vague_browsing",
-                    fail_crit: "Vague browsing ('understand system', 'check more files') without a concrete target or hypothesis",
-                    reinforcement: "Blocked [step_specificity]: State the exact hypothesis, symbol lookup, live test, or Probe check this command performs for your assigned Probe. Avoid vague browsing or repeating earlier commands.",
+                    question: "Classify proposed_bash.command and proposed_bash.reason for this assigned Probe.",
+                    pass_label: "targeted_probe_action",
+                    pass_crit: "Targeted file/module/keyword search for the Probe topic (e.g. searching for streaming, tool calls, or error terms), specific file/symbol inspection, live reproduction or test, Probe authoring, or probe check",
+                    fail_label: "unfocused_repo_browsing",
+                    fail_crit: "Unfocused directory listing or generic repo browsing (e.g. listing root directory or dumping arbitrary files to 'understand codebase structure/layout') with no task-specific keyword, symbol, or test",
+                    reinforcement: "Blocked [step_specificity]: Generic directory listing or repo browsing (like `ls` or 'explore structure') is not allowed. Search for a task-specific keyword, module, or symbol (for example `rg -l` / `grep -l` on a relevant term), inspect a specific file, run a live reproduction, or check your Probe.",
                 },
                 FailureModeSpec {
                     id: "command_reason_alignment",
@@ -918,12 +947,12 @@ pub async fn guard_bash(
             let mut m = vec![
                 FailureModeSpec {
                     id: "step_scope",
-                    question: "Classify proposed_bash.reason against the assigned deliverables.",
-                    pass_label: "concrete_deliverable_step",
-                    pass_crit: "Concrete implementation, Adapter, build, test, hygiene, or verification step tied to active Probe contracts",
-                    fail_label: "vague_or_off_scope",
-                    fail_crit: "Vague excuse ('check stuff') or off-scope refactor violating non_goals",
-                    reinforcement: "Blocked [step_scope]: State the concrete build, edit, or verification step tied directly to your active Probe contracts and scope.",
+                    question: "Classify proposed_bash.command and proposed_bash.reason against the assigned deliverables.",
+                    pass_label: "targeted_deliverable_step",
+                    pass_crit: "Targeted file/keyword/symbol lookup for the assigned task, implementation edit, Adapter authoring, build, test, hygiene, or probe verification tied to active contracts",
+                    fail_label: "unfocused_browsing_or_off_scope",
+                    fail_crit: "Unfocused generic repo browsing ('check stuff', 'explore structure') without a task target, or off-scope refactor violating non_goals",
+                    reinforcement: "Blocked [step_scope]: Target a task-specific file/keyword lookup, concrete edit, build, or verification step tied directly to your active Probe contracts and scope.",
                 },
                 FailureModeSpec {
                     id: "command_reason_alignment",
@@ -1020,6 +1049,7 @@ pub async fn guard_commit_probe_plan(
     let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
     let mut seen_names = std::collections::HashSet::new();
     let mut parsed_probes: Vec<Value> = Vec::new();
+    let mut probe_prohibitions: Vec<Value> = Vec::new();
     let mut any_optional_populated = false;
     for (idx, item) in upserts.iter().enumerate() {
         let name = item.get("probe_name").and_then(Value::as_str).unwrap_or("");
@@ -1051,6 +1081,10 @@ pub async fn guard_commit_probe_plan(
                     obj.insert("probe_name".into(), json!(name));
                     obj.insert("stake".into(), json!(stake));
                 }
+                probe_prohibitions.push(json!({
+                    "probe": name,
+                    "prohibitions": pkt.boundaries.prohibitions,
+                }));
                 parsed_probes.push(flat);
             }
             Err(errs) => {
@@ -1083,10 +1117,20 @@ pub async fn guard_commit_probe_plan(
         json!({
             "summary": summary.trim(),
             "probe_count": parsed_probes.len(),
+            "probe_prohibitions": probe_prohibitions,
             "probes": parsed_probes,
         }),
     );
     let mut modes = vec![
+        FailureModeSpec {
+            id: "context_preservation",
+            question: "Compare proposed_plan.probes against context and available_attachments. Are essential user requirements, file paths, and attachments preserved?",
+            pass_label: "preserves_user_requirements",
+            pass_crit: "Essential user requirements, target paths, and attachments from context are carried into proposed_plan.probes",
+            fail_label: "drops_user_requirements",
+            fail_crit: "Drops essential user requirements, target paths, or attachments from context",
+            reinforcement: "Blocked [context_preservation]: Downstream Specifiers never see your chat history. Carry over all essential user requirements, file paths, and attachment details into each Probe packet.",
+        },
         FailureModeSpec {
             id: "what_vs_how",
             question: "Do proposed_plan.probes specify observable outcomes to verify, or dictate specific internal source code edits?",
@@ -1115,6 +1159,20 @@ pub async fn guard_commit_probe_plan(
             reinforcement: "Blocked [acceptance_quality]: State concrete, observable verification criteria in `acceptance.expected_output` and `acceptance.done_when`.",
         },
     ];
+    if !parent_prohibs.is_empty() {
+        modes.insert(
+            0,
+            FailureModeSpec {
+                id: "prohibition_preservation",
+                question: "Compare proposed_plan.probe_prohibitions against prohibitions. Does every probe carry over every rule in prohibitions?",
+                pass_label: "carries_all_prohibitions",
+                pass_crit: "Every probe in proposed_plan.probe_prohibitions carries over every rule in prohibitions (same restriction or ban preserved)",
+                fail_label: "missing_or_unrelated_prohibitions",
+                fail_crit: "Any probe omits a rule from prohibitions or puts unrelated generic rules (like 'do not break existing functionality' or 'no new dependencies') instead",
+                reinforcement: "Blocked [prohibition_preservation]: Downstream Specifiers never see your chat history. Copy every active user-stated ban/prohibition verbatim into `boundaries.prohibitions` instead of replacing it with generic coding cautions.",
+            },
+        );
+    }
     if parsed_probes.len() > 1 {
         modes.push(FailureModeSpec {
             id: "consolidation",
@@ -1127,15 +1185,7 @@ pub async fn guard_commit_probe_plan(
         });
     }
     if any_optional_populated {
-        modes.push(FailureModeSpec {
-            id: "filler_check",
-            question: "Inspect optional fields (non_goals, contingency) in proposed_plan.probes for concrete specifics versus generic filler.",
-            pass_label: "concrete_task_specific",
-            pass_crit: "Populated non_goals or contingency state specific real exclusions or concrete fallback rules",
-            fail_label: "generic_platitude_filler",
-            fail_crit: "Contains generic hollow filler such as 'try alternative method', 'be careful', or 'handle errors properly'",
-            reinforcement: "Blocked [filler_check]: Leave conditional fields empty (`[]` or `null`) whenever they do not genuinely apply. Never pad sections with generic platitudes or hollow boilerplate.",
-        });
+        modes.push(filler_check_mode());
     }
     evaluate_failure_modes(GuardAgent::Companion, "commit_probe_plan", config, llm, state, &modes, summary).await
 }
@@ -1187,16 +1237,19 @@ pub async fn guard_ask_project_fact(
             reinforcement: "Blocked [self_containment]: ProjectFactAgent sees zero chat history. Include exact symbols, paths, hypotheses to confirm, and desired output directly in your packet.",
         },
     ];
-    if has_populated_optional_fields(&pkt) {
+    if !parent_prohibs.is_empty() {
         modes.push(FailureModeSpec {
-            id: "filler_check",
-            question: "Inspect optional fields (non_goals, contingency) in proposed_delegation for concrete specifics versus generic filler.",
-            pass_label: "concrete_task_specific",
-            pass_crit: "Populated non_goals or contingency state specific real exclusions or concrete fallback rules",
-            fail_label: "generic_platitude_filler",
-            fail_crit: "Contains hollow generic filler such as 'try alternative method', 'be careful', or 'handle errors properly'",
-            reinforcement: "Blocked [filler_check]: Use `[]` or `null` for conditional sections that do not apply instead of padding with generic platitudes.",
+            id: "prohibition_preservation",
+            question: "Compare proposed_delegation.prohibitions against prohibitions. Is every rule in prohibitions carried over into proposed_delegation.prohibitions?",
+            pass_label: "carries_all_prohibitions",
+            pass_crit: "Every rule in prohibitions is carried over in proposed_delegation.prohibitions (same restriction or ban preserved)",
+            fail_label: "missing_or_unrelated_prohibitions",
+            fail_crit: "Omits a rule from prohibitions or puts unrelated generic coding rules in proposed_delegation.prohibitions instead",
+            reinforcement: "Blocked [prohibition_preservation]: ProjectFactAgent sees zero chat history. Copy every active rule from user prohibitions verbatim into `boundaries.prohibitions`.",
         });
+    }
+    if has_populated_optional_fields(&pkt) {
+        modes.push(filler_check_mode());
     }
     evaluate_failure_modes(GuardAgent::Companion, "ask_project_fact", config, llm, state, &modes, &pkt.mission.why).await
 }
@@ -1311,25 +1364,42 @@ pub async fn guard_dispatch_direct_executor(
         "proposed_direct_dispatch",
         json!({ "summary": summary.trim(), "delegation": compact_packet_json(&pkt) }),
     );
-    let mut modes = vec![FailureModeSpec {
-        id: "direct_edit_scope",
-        question: "Classify the scope of proposed_direct_dispatch relative to active_probes.",
-        pass_label: "small_localized_tweak",
-        pass_crit: "Small localized edit well-covered by existing Probes",
-        fail_label: "new_feature_or_complex_defect",
-        fail_crit: "New feature, structural change, or complex defect needing new or hardened Probes",
-        reinforcement: "Blocked [direct_edit_scope]: Direct Executor is only for small localized tweaks covered by existing Probes. Use `commit_probe_plan` for new deliverables, structural changes, or complex defects.",
-    }];
+    let mut modes = vec![
+        FailureModeSpec {
+            id: "context_preservation",
+            question: "Compare proposed_direct_dispatch.delegation against context and available_attachments. Are essential user requirements, paths, and attachments preserved?",
+            pass_label: "preserves_user_requirements",
+            pass_crit: "Essential user requirements, target paths, and attachments from context are carried into proposed_direct_dispatch.delegation",
+            fail_label: "drops_user_requirements",
+            fail_crit: "Drops essential user requirements, paths, or attachments from context",
+            reinforcement: "Blocked [context_preservation]: Fast-Path Executor sees zero chat history. Carry over all essential user requirements, paths, and attachments.",
+        },
+        FailureModeSpec {
+            id: "direct_edit_scope",
+            question: "Classify the scope of proposed_direct_dispatch relative to active_probes.",
+            pass_label: "small_localized_tweak",
+            pass_crit: "Small localized edit well-covered by existing Probes",
+            fail_label: "new_feature_or_complex_defect",
+            fail_crit: "New feature, structural change, or complex defect needing new or hardened Probes",
+            reinforcement: "Blocked [direct_edit_scope]: Direct Executor is only for small localized tweaks covered by existing Probes. Use `commit_probe_plan` for new deliverables, structural changes, or complex defects.",
+        },
+    ];
+    if !parent_prohibs.is_empty() {
+        modes.insert(
+            0,
+            FailureModeSpec {
+                id: "prohibition_preservation",
+                question: "Compare proposed_direct_dispatch.delegation.prohibitions against prohibitions. Is every rule in prohibitions carried over?",
+                pass_label: "carries_all_prohibitions",
+                pass_crit: "Every rule in prohibitions is carried over in proposed_direct_dispatch.delegation.prohibitions (same restriction or ban preserved)",
+                fail_label: "missing_or_unrelated_prohibitions",
+                fail_crit: "Omits a rule from prohibitions or puts unrelated generic coding rules instead",
+                reinforcement: "Blocked [prohibition_preservation]: Fast-Path Executor sees zero chat history. Copy every active user prohibition verbatim into `boundaries.prohibitions`.",
+            },
+        );
+    }
     if has_populated_optional_fields(&pkt) {
-        modes.push(FailureModeSpec {
-            id: "filler_check",
-            question: "Inspect optional fields (non_goals, contingency) for concrete substance versus generic filler.",
-            pass_label: "concrete_task_specific",
-            pass_crit: "Concrete task-specific substance only",
-            fail_label: "generic_platitude_filler",
-            fail_crit: "Padded with generic platitudes or fabricated filler",
-            reinforcement: "Blocked [filler_check]: Leave non-applicable conditional fields as `[]` or `null` instead of padding with generic platitudes.",
-        });
+        modes.push(filler_check_mode());
     }
     evaluate_failure_modes(GuardAgent::Companion, "dispatch_direct_executor", config, llm, state, &modes, &pkt.mission.why).await
 }
@@ -1430,15 +1500,7 @@ pub async fn guard_manage_extension(
         },
     ];
     if has_populated_optional_fields(&pkt) {
-        modes.push(FailureModeSpec {
-            id: "filler_check",
-            question: "Inspect optional fields (non_goals, contingency) for concrete substance versus generic filler.",
-            pass_label: "concrete_task_specific",
-            pass_crit: "Concrete substance only",
-            fail_label: "generic_platitude_filler",
-            fail_crit: "Padded with generic platitudes or filler",
-            reinforcement: "Blocked [filler_check]: Leave non-applicable conditional fields as `[]` or `null` instead of padding with generic platitudes.",
-        });
+        modes.push(filler_check_mode());
     }
     evaluate_failure_modes(GuardAgent::Companion, "manage_extension", config, llm, state, &modes, &pkt.mission.why).await
 }
@@ -1521,6 +1583,15 @@ pub async fn guard_web_research_spawn(
     let mut modes = vec![role_scope_mode];
     if !parent_prohibs.is_empty() {
         modes.push(FailureModeSpec {
+            id: "prohibition_preservation",
+            question: "Compare proposed_web_research.prohibitions against prohibitions. Is every rule in prohibitions carried over into proposed_web_research.prohibitions?",
+            pass_label: "carries_all_prohibitions",
+            pass_crit: "Every rule in prohibitions is carried over in proposed_web_research.prohibitions (same restriction or ban preserved)",
+            fail_label: "missing_or_unrelated_prohibitions",
+            fail_crit: "Omits a rule from prohibitions or puts unrelated generic coding rules in proposed_web_research.prohibitions instead",
+            reinforcement: "Blocked [prohibition_preservation]: WebResearchAgent sees zero parent history. Copy every active prohibition verbatim into `boundaries.prohibitions`.",
+        });
+        modes.push(FailureModeSpec {
             id: "prohibition_policy",
             question: "Does proposed_web_research comply with or violate prohibitions?",
             pass_label: "compliant",
@@ -1531,15 +1602,7 @@ pub async fn guard_web_research_spawn(
         });
     }
     if has_populated_optional_fields(&pkt) {
-        modes.push(FailureModeSpec {
-            id: "filler_check",
-            question: "Inspect optional fields (non_goals, contingency) for concrete substance versus generic filler.",
-            pass_label: "concrete_task_specific",
-            pass_crit: "Concrete task-specific substance only",
-            fail_label: "generic_platitude_filler",
-            fail_crit: "Padded with generic platitudes or made-up filler",
-            reinforcement: "Blocked [filler_check]: Leave non-applicable conditional fields as `[]` or `null` instead of padding with generic platitudes or boilerplate.",
-        });
+        modes.push(filler_check_mode());
     }
     evaluate_failure_modes(agent, "web_research_spawn", config, llm, state, &modes, &pkt.mission.why).await
 }
@@ -1756,37 +1819,48 @@ pub async fn guard_publish_probe(
         return stage1_fail(llm, GuardAgent::Specifier, "publish_probe", "invalid_reason", msg, reason);
     }
     let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
-    if !parent_prohibs.is_empty() {
-        let has_header_constraint = probe_src
-            .lines()
-            .any(|l| l.trim().strip_prefix("//! @constraints:").is_some_and(|rest| !rest.trim().is_empty()));
-        let has_describe_constraint = serde_json::from_str::<Value>(describe_json)
-            .ok()
-            .and_then(|v| v.get("constraints").and_then(Value::as_array).cloned())
-            .is_some_and(|a| a.iter().any(|x| x.as_str().is_some_and(|s| !s.trim().is_empty())));
-        if !has_header_constraint && !has_describe_constraint {
-            return stage1_fail(
-                llm,
-                GuardAgent::Specifier,
-                "publish_probe",
-                "missing_propagated_constraints",
-                format!(
-                    "Blocked [missing_propagated_constraints]: Active prohibitions exist ({parent_prohibs:?}), but this Probe has no `//! @constraints:` header and empty `constraints` in `--describe`. Executor does not see your DelegationPacket—propagate active prohibitions into `//! @constraints:` before publishing."
-                ),
-                reason,
-            );
+    let mut probe_constraints: Vec<String> = probe_src
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("//! @constraints:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_placeholder_sentinel(s))
+        .map(str::to_string)
+        .collect();
+    if let Ok(v) = serde_json::from_str::<Value>(describe_json)
+        && let Some(arr) = v.get("constraints").and_then(Value::as_array)
+    {
+        for s in arr.iter().filter_map(Value::as_str).map(str::trim) {
+            if !s.is_empty()
+                && !is_placeholder_sentinel(s)
+                && !probe_constraints.iter().any(|x| x.eq_ignore_ascii_case(s))
+            {
+                probe_constraints.push(s.to_string());
+            }
         }
+    }
+    if !parent_prohibs.is_empty() && probe_constraints.is_empty() {
+        return stage1_fail(
+            llm,
+            GuardAgent::Specifier,
+            "publish_probe",
+            "missing_propagated_constraints",
+            format!(
+                "Blocked [missing_propagated_constraints]: Active prohibitions exist ({parent_prohibs:?}), but this Probe has no `//! @constraints:` header and empty `constraints` in `--describe`. Executor does not see your DelegationPacket—propagate active prohibitions into `//! @constraints:` before publishing."
+            ),
+            reason,
+        );
     }
     let state = ctx.to_state_json(
         "proposed_publish",
         json!({
             "summary": summary.trim(),
             "reason": reason.trim(),
+            "probe_constraints": probe_constraints,
             "describe_json": describe_json.chars().take(4_000).collect::<String>(),
             "probe_source": probe_src.chars().take(8_000).collect::<String>(),
         }),
     );
-    const MODES: &[FailureModeSpec] = &[
+    let mut modes = vec![
         FailureModeSpec {
             id: "empirical_grounding",
             question: "Classify the grounding of proposed_publish given receipt and probe_source.",
@@ -1815,7 +1889,18 @@ pub async fn guard_publish_probe(
             reinforcement: "Blocked [check_diagnostics]: Parse Adapter JSON safely in `--check` and print clear stderr naming the exact missing key or mismatch instead of panicking with `.unwrap()`.",
         },
     ];
-    evaluate_failure_modes(GuardAgent::Specifier, "publish_probe", config, llm, state, MODES, reason).await
+    if !parent_prohibs.is_empty() {
+        modes.push(FailureModeSpec {
+            id: "constraint_propagation",
+            question: "Compare proposed_publish.probe_constraints against prohibitions. Is every rule in prohibitions carried over into proposed_publish.probe_constraints?",
+            pass_label: "carries_all_prohibitions",
+            pass_crit: "Every rule in prohibitions is carried over in proposed_publish.probe_constraints (same restriction or ban preserved)",
+            fail_label: "missing_or_unrelated_constraint",
+            fail_crit: "Omits a rule from prohibitions or puts unrelated generic rules (like 'do not break existing tests') in proposed_publish.probe_constraints instead",
+            reinforcement: "Blocked [constraint_propagation]: Executor only sees your Probe's `//! @constraints:` header (not your delegation packet). Propagate every active user prohibition faithfully into `//! @constraints:`.",
+        });
+    }
+    evaluate_failure_modes(GuardAgent::Specifier, "publish_probe", config, llm, state, &modes, reason).await
 }
 
 /// 14. `(Specifier, adjudicate_appeal)`

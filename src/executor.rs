@@ -425,14 +425,22 @@ impl<'a> ExecutorLoop<'a> {
                     let st = state.lock().await;
                     st.probes.iter().map(|p| p.name.clone()).collect()
                 };
+                let mut contract_tbl = toml::Table::new();
+                contract_tbl.insert(
+                    "active_probes".into(),
+                    toml::Value::Array(probe_names_snap.iter().cloned().map(toml::Value::String).collect()),
+                );
+                contract_tbl.insert(
+                    "prohibitions".into(),
+                    toml::Value::Array(active_constraints.into_iter().map(toml::Value::String).collect()),
+                );
+                contract_tbl.insert(
+                    "probe_contracts_excerpt".into(),
+                    toml::Value::String(contracts.chars().take(2_500).collect()),
+                );
                 let gctx = GuardContext {
                     agent: GuardAgent::Executor.as_str().into(),
-                    contract_toml: format!(
-                        "active_probes = {:?}\nconstraints = {:?}\nprobe_contracts_excerpt = {:?}\n",
-                        probe_names_snap,
-                        active_constraints,
-                        contracts.chars().take(2_500).collect::<String>()
-                    ),
+                    contract_toml: toml::to_string(&contract_tbl).unwrap_or_default(),
                     active_probes: probe_names_snap,
                     full_transcript_path: exec_full_tx.clone(),
                     receipt: Some(receipt.clone()),

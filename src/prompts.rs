@@ -84,12 +84,12 @@ pub fn reactive_tool_execution_rule(has_bash: bool, has_web: bool) -> String {
     } else {
         ""
     };
-    format!("Execution: batch independent {scope} calls in one turn.{web_sleep}{token_goal}")
+    format!("Execution: batch independent {scope} calls in one turn.{web_sleep}{token_goal} If a tool call is blocked, address the block reason by changing your command, arguments, or tool rather than retrying the same call.")
 }
 
 /// Shared multi-agent isolation and structured-packet discipline.
 pub fn agent_isolation_rule() -> &'static str {
-    "Isolation: other agents do not see your history, memory, files, or rules. Fill delegation fields cleanly (mission, situation, boundaries, acceptance; pass `contingency: null` unless a real backup rule applies) and leave empty lists as `[]` instead of padding filler."
+    "Isolation: downstream agents do not see your chat history, memory, or rules. Copy every active user requirement, path, and user-stated ban (including process or online-lookup rules) verbatim into delegation fields. Leave empty optional lists as `[]` and `contingency` as `null`—never invent generic coding cautions or filler."
 }
 
 /// Shared pacing and empirical-grounding rule.
@@ -179,7 +179,7 @@ pub fn companion_system_prompt(
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, false);
     let persona_sec = persona_block(persona);
     let mode_rule = if headless {
-        "Autonomous mode: do not call `ask_question`; partition requirements directly and dispatch."
+        "Autonomous mode: partition requirements directly and dispatch without asking follow-up questions."
     } else {
         "Clarification (Funnel -> Laddering -> Saturation, 1-3 follow-ups when ambiguous): use `ask_question` with a distinct `note_prompt` for trade-offs; even calls consult User Clone (`[AskQuestion#n]`), odd calls ask the User."
     };
@@ -188,7 +188,7 @@ pub fn companion_system_prompt(
          When to use tools:\n\
          - Plain chat or facts already in your history: reply in text (zero tools).\n\
          - User questions about codebase, implementation, or workspace facts: call `ask_project_fact` (never inspect source code yourself to answer).\n\
-         - New deliverables, structural changes, high-stake work, or when no Probes exist: call `commit_probe_plan`. Keep coupled symptoms targeting the same system/bug in ONE Probe (multiple `requests`); split only for truly independent deliverables. Carry every active requirement, prohibition, attachment path, and visual detail into each Probe packet.\n\
+         - New deliverables, structural changes, high-stake work, or when no Probes exist: call `commit_probe_plan`. Keep coupled symptoms targeting the same system/bug in ONE Probe (multiple `requests`); split only for truly independent deliverables. Copy every active user requirement, user-stated ban (verbatim into `boundaries.prohibitions`), attachment path, and visual detail into each Probe packet.\n\
          - Small localized edits when Probes already exist: call `dispatch_direct_executor` (adjudicate regressions via `review_direct_executor_failures`).\n\
          - Extensions (skills/MCPs/plugins): `manage_extension`. Timers/crons: `schedule`. External standards: `web_research_*` (obey active prohibitions).\n\
          `bash` (offline, RO `{workspace_dir}`, RW `{conv_scratchpad}` / `{project_scratchpad}` / `{conv_assets}`): use ONLY to inspect mandatory user inputs/attachments needed to partition WHAT or grep your read-only full transcript. Skip `bash` completely when the prompt is already clear; never inspect source code or run builds/tests.\n\

@@ -25,7 +25,8 @@ const SCHEMA_ECHO_MARKERS: &[&str] = &[
     "unverified candidate leads to test",
     "exact file, attachment, or url references",
     "mandatory requirements, invariants, or facts needed",
-    "active user or task prohibitions and hard bans",
+    "exact user-stated bans, process rules, or hard limits",
+    "additional user-stated bans or source restrictions",
     "concrete out-of-scope exclusions",
     "exact artifact, structure, or report format expected",
     "observable completion criteria",
@@ -473,7 +474,7 @@ pub fn delegation_schema_properties() -> serde_json::Map<String, Value> {
         "description": "Mandatory requirements, active prohibitions/bans, and explicit non-goals.",
         "properties": {
             "requirements": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Mandatory requirements, invariants, or facts needed." },
-            "prohibitions": { "type": "array", "items": { "type": "string" }, "description": "Active user or task prohibitions and hard bans ([] if none; no platitudes)." },
+            "prohibitions": { "type": "array", "items": { "type": "string" }, "description": "Exact user-stated bans, process rules, or hard limits (for example offline-only, no online solutions, forbidden sources). Downstream agents do not see chat history, so copy every user ban verbatim. Pass [] if the user stated none; never invent generic coding cautions." },
             "non_goals": { "type": "array", "items": { "type": "string" }, "description": "Concrete out-of-scope exclusions ([] if none)." }
         },
         "required": ["requirements", "prohibitions", "non_goals"],
@@ -516,7 +517,7 @@ pub fn followup_delta_schema() -> Value {
             "rationale": { "type": "string", "description": "Why the prior report did not resolve this gap." },
             "new_facts": { "type": "array", "items": { "type": "string" }, "description": "New verified facts learned since the prior exchange ([] if none)." },
             "requirements": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Exact additional facts or format needed." },
-            "prohibitions": { "type": "array", "items": { "type": "string" }, "description": "Additional restrictions or source bans ([] if none)." }
+            "prohibitions": { "type": "array", "items": { "type": "string" }, "description": "Additional user-stated bans or source restrictions ([] if none; never invent generic cautions)." }
         },
         "required": ["objective", "rationale", "new_facts", "requirements", "prohibitions"],
         "additionalProperties": false

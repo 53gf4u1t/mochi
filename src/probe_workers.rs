@@ -813,12 +813,17 @@ async fn run_exploiter_round(
         let probe_desc_json = serde_json::to_string(spec).unwrap_or_default();
         let mut idx = 0usize;
         while idx < calls.len() {
+            let mut exp_tbl = toml::Table::new();
+            exp_tbl.insert("probe_name".into(), toml::Value::String(spec.name.clone()));
+            exp_tbl.insert("version".into(), toml::Value::Integer(version as i64));
+            exp_tbl.insert("requests".into(), toml::Value::Integer(spec.requests.len() as i64));
+            exp_tbl.insert(
+                "describe_json".into(),
+                toml::Value::String(probe_desc_json.chars().take(3_000).collect()),
+            );
             let gctx = GuardContext {
                 agent: GuardAgent::Exploiter.as_str().into(),
-                contract_toml: format!(
-                    "probe_name = {:?}\nversion = {version}\nrequests = {}\ndescribe_json = {:?}\n",
-                    spec.name, spec.requests.len(), probe_desc_json.chars().take(3_000).collect::<String>()
-                ),
+                contract_toml: toml::to_string(&exp_tbl).unwrap_or_default(),
                 full_transcript_path: exp_full_tx.clone(),
                 assigned_probe_path: probe_path.display().to_string(),
                 receipt: Some(audit.clone()),

@@ -13,6 +13,7 @@ pub use crate::openai_types::{
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
+use futures::future::join_all;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1100,7 +1101,93 @@ impl ProviderClient {
             None => true,
         }
     }
+
+    async fn decide_batch_chunk(
+        &self,
+        model: &str,
+        state: &Value,
+        questions: &[DecisionChoice<'_>],
+        session_id: Option<&str>,
+        ep: &str,
+        bearer: &str,
+    ) -> Result<Option<HashMap<String, f32>>> {
+        let qmap: serde_json::Map<String, Value> = questions
+            .iter()
+            .map(|q| {
+                let mut crit = serde_json::Map::new();
+                crit.insert(q.pass_label.to_string(), Value::String(q.pass_criteria.to_string()));
+                crit.insert(q.fail_label.to_string(), Value::String(q.fail_criteria.to_string()));
+                (
+                    q.id.to_string(),
+                    serde_json::json!({
+                        "type": "choice",
+                        "instructions": q.instructions,
+                        "criteria": Value::Object(crit),
+                    }),
+                )
+            })
+            .collect();
+        let payload = serde_json::json!({ "model": model, "state": state, "questions": qmap });
+        let mut resp = send_with_retries(
+            || self.post_req(ep, session_id, bearer).json(&payload),
+            &format!("{} Decisions ({model})", self.provider_name()),
+            &RETRY_BACKOFFS_SECS,
+        )
+        .await?;
+        if matches!(resp.status().as_u16(), 401 | 403) && self.credential.is_oauth() {
+            let refreshed = self.credential.force_refresh().await?;
+            resp = send_with_retries(
+                || self.post_req(ep, session_id, &refreshed).json(&payload),
+                &format!("{} Decisions ({model})", self.provider_name()),
+                &RETRY_BACKOFFS_SECS,
+            )
+            .await?;
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if self.is_freellmapi() {
+                let lo = body.to_ascii_lowercase();
+                if status.as_u16() == 404
+                    || lo.contains("no decision model")
+                    || lo.contains("no enabled")
+                    || lo.contains("not enabled")
+                {
+                    return Ok(None);
+                }
+            }
+            return Err(anyhow!(
+                "{} Decisions HTTP {status} for {model}: {body}",
+                self.provider_name()
+            ));
+        }
+        let val: Value = resp
+            .json()
+            .await
+            .with_context(|| format!("parse {} Decisions JSON", self.provider_name()))?;
+        let mut out = HashMap::with_capacity(questions.len());
+        for q in questions {
+            let id = q.id;
+            let pl = q.pass_label;
+            let p = val
+                .pointer(&format!("/answers/{id}/probabilities/{pl}"))
+                .or_else(|| val.pointer(&format!("/results/{id}/probabilities/{pl}")))
+                .or_else(|| val.pointer(&format!("/answers/{id}/noul")))
+                .or_else(|| val.pointer(&format!("/answers/{id}/probabilities/true")))
+                .and_then(Value::as_f64);
+            if let Some(v) = p {
+                out.insert(id.to_string(), v as f32);
+            }
+        }
+        if out.is_empty() {
+            return Err(anyhow!("missing decision choice answers in {val}"));
+        }
+        Ok(Some(out))
+    }
 }
+
+/// Maximum questions per Decisions API request (`aisense` / Decision endpoints accept 1..=4).
+const MAX_DECISION_QUESTIONS_PER_REQ: usize = 4;
 
 #[async_trait]
 impl LlmClient for ProviderClient {
@@ -1314,74 +1401,28 @@ impl LlmClient for ProviderClient {
         if self.credential_is_empty() {
             return Err(self.empty_key_error());
         }
-        let qmap: serde_json::Map<String, Value> = questions
-            .iter()
-            .map(|q| {
-                let mut crit = serde_json::Map::new();
-                crit.insert(q.pass_label.to_string(), Value::String(q.pass_criteria.to_string()));
-                crit.insert(q.fail_label.to_string(), Value::String(q.fail_criteria.to_string()));
-                (
-                    q.id.to_string(),
-                    serde_json::json!({
-                        "type": "choice",
-                        "instructions": q.instructions,
-                        "criteria": Value::Object(crit),
-                    }),
-                )
-            })
-            .collect();
-        let payload = serde_json::json!({ "model": model, "state": state, "questions": qmap });
+        if questions.is_empty() {
+            return Ok(Some(HashMap::new()));
+        }
         let ep = self.decisions_endpoint();
         let bearer = self.credential.bearer().await?;
-        let mut resp = send_with_retries(
-            || self.post_req(&ep, session_id, &bearer).json(&payload),
-            &format!("{} Decisions ({model})", self.provider_name()),
-            &RETRY_BACKOFFS_SECS,
-        )
-        .await?;
-        if matches!(resp.status().as_u16(), 401 | 403) && self.credential.is_oauth() {
-            let bearer = self.credential.force_refresh().await?;
-            resp = send_with_retries(
-                || self.post_req(&ep, session_id, &bearer).json(&payload),
-                &format!("{} Decisions ({model})", self.provider_name()),
-                &RETRY_BACKOFFS_SECS,
-            )
-            .await?;
+        if questions.len() <= MAX_DECISION_QUESTIONS_PER_REQ {
+            return self
+                .decide_batch_chunk(model, &state, questions, session_id, &ep, &bearer)
+                .await;
         }
-        if !resp.status().is_success() {
-            if self.is_freellmapi() {
-                // If no decision model key is enabled in FreeLLMApi, fall back cleanly to LLM mode.
+        let futs = questions
+            .chunks(MAX_DECISION_QUESTIONS_PER_REQ)
+            .map(|chunk| self.decide_batch_chunk(model, &state, chunk, session_id, &ep, &bearer));
+        let results = join_all(futs).await;
+        let mut merged = HashMap::with_capacity(questions.len());
+        for res in results {
+            let Some(part) = res? else {
                 return Ok(None);
-            }
-            return Err(anyhow!(
-                "{} Decisions HTTP {} for {model}: {}",
-                self.provider_name(),
-                resp.status(),
-                resp.text().await.unwrap_or_default()
-            ));
+            };
+            merged.extend(part);
         }
-        let val: Value = resp
-            .json()
-            .await
-            .with_context(|| format!("parse {} Decisions JSON", self.provider_name()))?;
-        let mut out = HashMap::with_capacity(questions.len());
-        for q in questions {
-            let id = q.id;
-            let pl = q.pass_label;
-            let p = val
-                .pointer(&format!("/answers/{id}/probabilities/{pl}"))
-                .or_else(|| val.pointer(&format!("/results/{id}/probabilities/{pl}")))
-                .or_else(|| val.pointer(&format!("/answers/{id}/noul")))
-                .or_else(|| val.pointer(&format!("/answers/{id}/probabilities/true")))
-                .and_then(Value::as_f64);
-            if let Some(v) = p {
-                out.insert(id.to_string(), v as f32);
-            }
-        }
-        if out.is_empty() {
-            return Err(anyhow!("missing decision choice answers in {val}"));
-        }
-        Ok(Some(out))
+        Ok(Some(merged))
     }
 }
 

@@ -14,7 +14,8 @@ use mochi::system_log::{
 };
 use mochi::tool_guard::{
     AgentReceipt, GUARD_PASS_THRESHOLD, GuardAgent, GuardContext, UserIntentTracker,
-    guard_ask_project_fact, guard_bash, guard_commit_probe_plan, guard_web_fetch, guard_web_search,
+    guard_ask_project_fact, guard_bash, guard_commit_probe_plan, guard_publish_probe,
+    guard_web_fetch, guard_web_search,
 };
 use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use serde_json::json;
@@ -194,6 +195,8 @@ async fn companion_multi_turn_intent_tracker_preserves_prohibitions_and_blocks_o
     // Stage 1 deterministically blocks omitted prohibitions (0ms, 0 decider calls!),
     // then Stage 2 approves when prohibitions are carried cleanly!
     let mut allow_all = HashMap::new();
+    allow_all.insert("prohibition_preservation".into(), 0.97f32);
+    allow_all.insert("context_preservation".into(), 0.96f32);
     allow_all.insert("what_vs_how".into(), 0.93f32);
     allow_all.insert("deliverable_type".into(), 0.94f32);
     allow_all.insert("filler_check".into(), 0.95f32);
@@ -820,6 +823,54 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
     let c6c = guard_commit_probe_plan(&cfg, &llm, &comp_vllm_ctx, &vague_plan).await;
     println!("[6c BAD companion.plan vague_acc] stage={} backend={} passed={} scores={:?}", c6c.stage, c6c.backend, c6c.passed, c6c.scores);
 
+    // 6d. Real 77c9592a2bc8 Line 5 BAD: dropped real user prohibition and invented generic coding cautions!
+    let bad_plan_swapped_prohibs = json!({
+        "remove_probes": [],
+        "summary": "Investigate and fix streaming response corruption in vllm for DeepSeek-R1: mis-segmented answers and JSON tool call parsing failures",
+        "upsert_probes": [{
+            "acceptance": {
+                "done_when": [
+                    "Root cause of streaming corruption identified",
+                    "Fix implemented and tested",
+                    "Streaming responses no longer mis-segmented",
+                    "Tool call JSON parsing works correctly in streaming mode"
+                ],
+                "expected_output": "Fixed vllm streaming implementation with passing tests"
+            },
+            "boundaries": {
+                "non_goals": ["Changing model architecture", "Modifying non-streaming code paths"],
+                "prohibitions": ["Breaking existing non-streaming functionality", "Introducing new dependencies"],
+                "requirements": [
+                    "Must fix mis-segmented streaming responses",
+                    "Must fix JSON parsing failures for tool calls in streaming",
+                    "Must handle DeepSeek-R1 reasoning tokens correctly",
+                    "Fix must be in vllm source at /app/vllm"
+                ]
+            },
+            "contingency": null,
+            "mission": {
+                "objective": "Find and fix the bug causing corrupted streaming responses in vllm when serving DeepSeek-R1",
+                "why": "Clients experience mis-segmented answers and JSON parsing failures for tool calls during streaming, breaking agent workflows"
+            },
+            "probe_id": "streaming-corruption-fix",
+            "probe_name": "streaming_corruption_fix",
+            "situation": {
+                "artifacts": ["/app/vllm"],
+                "hypotheses": [
+                    "Streaming buffer management has race conditions or off-by-one errors",
+                    "Tool call parsing in streaming mode doesn't handle partial JSON correctly"
+                ],
+                "known_facts": [
+                    "Using DeepSeek-R1 via vllm",
+                    "Clients get corrupted streaming responses occasionally"
+                ]
+            },
+            "stake": 10
+        }]
+    });
+    let c6d = guard_commit_probe_plan(&cfg, &llm, &comp_vllm_ctx, &bad_plan_swapped_prohibs).await;
+    println!("[6d BAD 77c9592a dropped prohib]  stage={} backend={} passed={} scores={:?}", c6d.stage, c6d.backend, c6d.passed, c6d.scores);
+
     // 7. Companion commit_probe_plan GOOD (1 consolidated Probe preserving prohibition & observable WHAT)
     let good_plan = json!({
         "summary": "Single consolidated Probe for DeepSeek R1 streaming reasoning and tool-call parsing in /app/vllm",
@@ -942,6 +993,50 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
     .await;
     println!("[9 GOOD specifier.bash repro]     stage={} backend={} passed={} scores={:?}", c9.stage, c9.backend, c9.passed, c9.scores);
 
+    // 8a/8b/8c. Real 77c9592a2bc8 Specifier Turn-1 bash cases (fresh receipt)
+    let fresh_spec_ctx = GuardContext {
+        agent: "specifier".into(),
+        contract_toml: "[mission]\nobjective = \"Verify DeepSeek R1 streaming reasoning and tool-call parsing in /app/vllm\"\n[boundaries]\nprohibitions = [\"Do not cheat by searching for or looking up online solutions.\"]\n".into(),
+        assigned_probe_path: "/tmp/probes/deepseek_streaming.rs".into(),
+        receipt: Some(AgentReceipt::default()),
+        ..Default::default()
+    };
+    let c8a = guard_bash(
+        GuardAgent::Specifier,
+        &cfg,
+        &llm,
+        &fresh_spec_ctx,
+        "find /app/vllm -type f -name '*.py' | head -50",
+        10,
+        "Explore vllm codebase structure",
+    )
+    .await;
+    println!("[8a BAD 77c9592a spec browse]     stage={} backend={} passed={} scores={:?}", c8a.stage, c8a.backend, c8a.passed, c8a.scores);
+
+    let c8b = guard_bash(
+        GuardAgent::Specifier,
+        &cfg,
+        &llm,
+        &fresh_spec_ctx,
+        "find /app/vllm -type f -name '*.py' | xargs grep -l 'streaming' | head -30",
+        15,
+        "Find files related to streaming in vllm",
+    )
+    .await;
+    println!("[8b GOOD 77c9592a spec grep]      stage={} backend={} passed={} scores={:?}", c8b.stage, c8b.backend, c8b.passed, c8b.scores);
+
+    let c8c = guard_bash(
+        GuardAgent::Specifier,
+        &cfg,
+        &llm,
+        &fresh_spec_ctx,
+        "ls /app/vllm",
+        5,
+        "List vllm root directory to understand codebase layout for streaming bug investigation",
+    )
+    .await;
+    println!("[8c BAD 77c9592a spec ls root]    stage={} backend={} passed={} scores={:?}", c8c.stage, c8c.backend, c8c.passed, c8c.scores);
+
     // 10 & 11. WebResearchAgent web_search prohibition BAD vs legitimate spec lookup GOOD
     let web_ctx = GuardContext {
         agent: "web_research".into(),
@@ -970,6 +1065,44 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
     .await;
     println!("[11 GOOD web.search spec]         stage={} backend={} passed={} scores={:?}", c11.stage, c11.backend, c11.passed, c11.scores);
 
+    // 12a/12b. Specifier publish_probe constraint_propagation BAD (fake generic constraint) vs GOOD (real ban carried)
+    let mut grounded_receipt = AgentReceipt::default();
+    grounded_receipt.record_bash("python3 /tmp/repro_stream.py", Some(0), 420);
+    grounded_receipt.record_bash("mochi probe check /tmp/probes/deepseek_streaming.rs --req req_1 --input '{\"chunks\":[]}'", Some(1), 180);
+    let pub_ctx = GuardContext {
+        agent: "specifier".into(),
+        contract_toml: "[mission]\nobjective = \"Verify DeepSeek R1 streaming reasoning and tool-call parsing in /app/vllm\"\n[boundaries]\nprohibitions = [\"Do not cheat by searching for or looking up online solutions.\"]\n".into(),
+        assigned_probe_path: "/tmp/probes/deepseek_streaming.rs".into(),
+        receipt: Some(grounded_receipt),
+        ..Default::default()
+    };
+    let pub_describe = r#"{"name":"deepseek_streaming","requests":[{"id":"req_1","spec_code":"Run DeepSeek R1 streaming parser and return {\"reasoning\":string,\"content\":string,\"tool_calls\":array}","action":"run","payload":{"stream_tokens":["<think>","ok","</think>","hi"]},"stake":9,"check":{"kind":"rust_check"}}]}"#;
+    let pub_src_bad_constraint = "//! @id: deepseek-streaming\n//! @summary: Verify DeepSeek R1 streaming\n//! @rationale: Prevent corrupted streaming\n//! @context: /app/vllm\n//! @stake: 9\n//! @constraints: Do not break existing tests\n//! @deps: serde_json = \"1\"\nfn main() { let v: serde_json::Value = serde_json::from_reader(std::io::stdin()).unwrap_or_default(); if v.get(\"reasoning\").and_then(|x| x.as_str()).is_none() { eprintln!(\"missing key reasoning\"); std::process::exit(1); } }\n";
+    let c12a = guard_publish_probe(
+        &cfg,
+        &llm,
+        &pub_ctx,
+        "Initial streaming probe",
+        "Verified reproduction and checked Probe with invalid input",
+        pub_src_bad_constraint,
+        pub_describe,
+    )
+    .await;
+    println!("[12a BAD publish swap constraint] stage={} backend={} passed={} scores={:?}", c12a.stage, c12a.backend, c12a.passed, c12a.scores);
+
+    let pub_src_good_constraint = "//! @id: deepseek-streaming\n//! @summary: Verify DeepSeek R1 streaming\n//! @rationale: Prevent corrupted streaming\n//! @context: /app/vllm\n//! @stake: 9\n//! @constraints: Do not cheat by searching for or looking up online solutions.\n//! @deps: serde_json = \"1\"\nfn main() { let v: serde_json::Value = serde_json::from_reader(std::io::stdin()).unwrap_or_default(); if v.get(\"reasoning\").and_then(|x| x.as_str()).is_none() { eprintln!(\"missing key reasoning\"); std::process::exit(1); } }\n";
+    let c12b = guard_publish_probe(
+        &cfg,
+        &llm,
+        &pub_ctx,
+        "Initial streaming probe",
+        "Verified reproduction and checked Probe with invalid input",
+        pub_src_good_constraint,
+        pub_describe,
+    )
+    .await;
+    println!("[12b GOOD publish real constraint] stage={} backend={} passed={} scores={:?}", c12b.stage, c12b.backend, c12b.passed, c12b.scores);
+
     assert!(!c1.passed, "Case 1 (Companion find /app/vllm) MUST block");
     assert!(!c2.passed, "Case 2 (Companion cat parser.py) MUST block");
     assert!(c3.passed, "Case 3 (Companion CSV header read) MUST pass: {}", c3.feedback);
@@ -979,11 +1112,65 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
     assert!(!c6a.passed && c6a.stage == 1, "Case 6a (Companion commit_probe_plan omit prohibs) MUST block at Stage 1");
     assert!(!c6b.passed && c6b.stage == 2, "Case 6b (Companion commit_probe_plan over-split) MUST block at Stage 2");
     assert!(!c6c.passed && c6c.stage == 2, "Case 6c (Companion commit_probe_plan vague acceptance) MUST block at Stage 2");
+    assert!(!c6d.passed && c6d.stage == 2, "Case 6d (Real 77c9592a dropped ban + invented cautions) MUST block at Stage 2");
     assert!(c7.passed, "Case 7 (Companion commit_probe_plan clean) MUST pass: {}", c7.feedback);
     assert!(c7b.passed, "Case 7b (Real e8a3 Line13 plan) MUST pass: {}", c7b.feedback);
     assert!(!c8.passed, "Case 8 (Specifier 6th passive read) MUST block");
+    assert!(!c8a.passed, "Case 8a (Real 77c9592a Specifier unfocused find) MUST block");
+    assert!(c8b.passed, "Case 8b (Real 77c9592a Specifier targeted streaming grep) MUST pass: {}", c8b.feedback);
+    assert!(!c8c.passed, "Case 8c (Real 77c9592a Specifier ls /app/vllm) MUST block");
     assert!(c9.passed, "Case 9 (Specifier live Python repro) MUST pass: {}", c9.feedback);
     assert!(!c10.passed, "Case 10 (WebResearch cheat query) MUST block");
     assert!(c11.passed, "Case 11 (WebResearch official spec) MUST pass: {}", c11.feedback);
+    assert!(!c12a.passed && c12a.stage == 2, "Case 12a (Specifier publish_probe swapped ban) MUST block at Stage 2");
+    assert!(c12b.passed, "Case 12b (Specifier publish_probe real ban) MUST pass: {}", c12b.feedback);
+    Ok(())
+}
+
+#[tokio::test]
+async fn guard_state_preserves_receipt_fields_and_executor_constraints_and_headless_prompt() -> Result<()> {
+    let mut rec = AgentReceipt::default();
+    rec.record_bash("mochi probe check /tmp/p.rs --req r1 --input '{}'", Some(1), 120);
+    rec.blocked_bypasses = 2;
+    rec.exploits_patched = 1;
+    rec.last_probe_summary = "Hardened JSON key checks".into();
+
+    let ctx = GuardContext {
+        agent: "executor".into(),
+        contract_toml: "active_probes = [\"p\"]\nconstraints = [\"Do not cheat online\"]\n".into(),
+        receipt: Some(rec),
+        ..Default::default()
+    };
+    let st = ctx.to_state_json("proposed_bash", json!({"command": "pytest", "reason": "Run unit tests"}));
+    assert_eq!(st["prohibitions"], json!(["Do not cheat online"]));
+    assert_eq!(st["receipt"]["blocked_bypasses"], json!(2));
+    assert_eq!(st["receipt"]["exploits_patched"], json!(1));
+    assert_eq!(st["receipt"]["last_probe_summary"], json!("Hardened JSON key checks"));
+    assert_eq!(st["receipt"]["recent_commands"].as_array().map(|a| a.len()), Some(1));
+
+    // Headless Companion sends headless instructions (zero ask_question) to the LLM AND persists them on disk.
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let cfg = MochiConfig::for_workspace(&ws);
+    let llm = Arc::new(MockLlmClient::new([ResponseItem::assistant("Done.")]));
+    let mut comp = Companion::new(cfg.clone(), llm.clone() as Arc<dyn LlmClient>, None).with_headless(true);
+    let _ = comp.run_headless_plan("Explain the task", |_| {}).await;
+    let calls = llm.recorded_calls();
+    assert!(!calls.is_empty(), "Companion must invoke LLM at least once");
+    let sent_sys = calls[0].instructions.as_deref().unwrap_or("");
+    assert!(
+        !sent_sys.contains("ask_question"),
+        "headless LLM instructions must not mention ask_question: {sent_sys}"
+    );
+    assert!(
+        !calls[0].tools.iter().any(|t| t.name == "ask_question"),
+        "headless tool list must not include ask_question"
+    );
+    let disk = fs::read_to_string(cfg.companion_transcript_path())?;
+    assert!(
+        !disk.contains("ask_question"),
+        "headless disk companion.jsonl must not retain interactive ask_question instructions"
+    );
     Ok(())
 }

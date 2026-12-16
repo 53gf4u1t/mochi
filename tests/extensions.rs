@@ -193,19 +193,23 @@ async fn three_tier_multi_agent_router_safety_and_mock_decider() -> Result<()> {
     assert!(!allowed.contains(&AgentRole::FactAgent));
     assert!(allowed.contains(&AgentRole::Specifier) && allowed.contains(&AgentRole::Executor));
 
-    // Mock OpenRouter Decisions API returning multi-noul calibrated scores
+    // Mock Decisions API returning calibrated choice scores across <=4-question chunked requests
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
+    let req_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let req_count_srv = std::sync::Arc::clone(&req_count);
     tokio::spawn(async move {
-        if let Ok((mut sock, _)) = listener.accept().await {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            req_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut buf = [0u8; 8192];
             let _ = sock.read(&mut buf).await;
             let body = serde_json::json!({
                 "results": {
-                    "companion": { "probabilities": { "useful_for_role": 0.89, "not_relevant": 0.11 } },
-                    "fact_agent":   { "probabilities": { "useful_for_role": 0.15, "not_relevant": 0.85 } },
-                    "specifier":    { "probabilities": { "useful_for_role": 0.72, "not_relevant": 0.28 } },
-                    "executor":     { "probabilities": { "useful_for_role": 0.20, "not_relevant": 0.80 } }
+                    "companion":  { "probabilities": { "useful_for_role": 0.89, "not_relevant": 0.11 } },
+                    "fact_agent": { "probabilities": { "useful_for_role": 0.15, "not_relevant": 0.85 } },
+                    "specifier":  { "probabilities": { "useful_for_role": 0.72, "not_relevant": 0.28 } },
+                    "exploiter":  { "probabilities": { "useful_for_role": 0.12, "not_relevant": 0.88 } },
+                    "executor":   { "probabilities": { "useful_for_role": 0.20, "not_relevant": 0.80 } }
                 }
             }).to_string();
             let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -223,6 +227,7 @@ async fn three_tier_multi_agent_router_safety_and_mock_decider() -> Result<()> {
     let route = auto_route(&ux_subj, None, "user", &settings, Some(&format!("http://{addr}/decisions"))).await;
     assert_eq!(route.agents, vec![AgentRole::Companion, AgentRole::Specifier]);
     assert!(route.rationale.contains("decider("));
+    assert!(req_count.load(std::sync::atomic::Ordering::SeqCst) >= 2, "5-role decision batch must chunk <=4 questions per request");
 
     // Read-only MCP subject permits FactAgent + Specifier + Executor, NEVER Companion
     let mcp_subj = mcp_route_subject("docs", None);
