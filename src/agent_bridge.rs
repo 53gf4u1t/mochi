@@ -1,7 +1,9 @@
 use crate::config::MochiConfig;
 use crate::ext_runtime::AgentExtensions;
 use crate::ledger::parse_probe_metadata_comments;
-use crate::rust_probe::{compile_rust_probe, load_rust_probe, run_rust_check};
+use crate::rust_probe::{
+    compile_rust_probe, load_rust_probe, run_rust_check, validate_rust_probe_purity,
+};
 use crate::sandbox::canonicalize_best_effort;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -514,6 +516,15 @@ pub async fn check_probe_locally(
             bail!("{msg}");
         }
         return Ok(msg);
+    }
+
+    let purity_errs = validate_rust_probe_purity(&bin_path, &spec).await?;
+    if !purity_errs.is_empty() {
+        bail!(
+            "Probe purity/safety check failed for {}:\n- {}",
+            probe_path.display(),
+            purity_errs.join("\n- ")
+        );
     }
 
     Ok(format!(

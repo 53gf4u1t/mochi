@@ -488,7 +488,7 @@ async fn run_enhancer_loop(
         }
         meter.turn = step;
         let _ = drv.maybe_gc_or_compact(&mut transcript, &meter, llm.as_ref())?;
-        meter.context_tokens = transcript.estimated_tokens();
+        transcript.sync_meter(&mut meter);
 
         let resp = llm
             .respond(
@@ -559,7 +559,7 @@ async fn run_enhancer_loop(
                     .exec_guarded_bash_batch(GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, &mut receipt, &batch)
                     .await?;
                 for ((cid, ..), (_, out)) in batch.into_iter().zip(outs) {
-                    meter.context_tokens = transcript.estimated_tokens();
+                    transcript.sync_meter(&mut meter);
                     transcript.push_tagged_tool_output(&cid, &out, Some(&meter))?;
                 }
                 continue;
@@ -570,6 +570,7 @@ async fn run_enhancer_loop(
             let v = extract_json_value(raw_args).unwrap_or_else(|_| json!({}));
             if name == "mark_prunable" {
                 let msg = apply_guarded_mark_prunable(GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, &mut transcript, cid, raw_args).await;
+                transcript.sync_meter(&mut meter);
                 transcript.push(ResponseItem::function_call_output(cid.clone(), format!("{msg}\n{}", meter.format())))?;
             } else if is_web_research_tool(name) {
                 let (dispatched, out) = match &mut web {
@@ -580,7 +581,7 @@ async fn run_enhancer_loop(
                 };
                 if dispatched { receipt.web_spawns += 1; }
                 async_dispatched |= dispatched;
-                meter.context_tokens = transcript.estimated_tokens();
+                transcript.sync_meter(&mut meter);
                 transcript.push_tagged_tool_output(cid, &out, Some(&meter))?;
             } else if name == "done" {
                 let summary = v.get("summary").and_then(|s| s.as_str()).unwrap_or("").trim();

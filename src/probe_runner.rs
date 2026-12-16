@@ -171,8 +171,7 @@ impl ProbeRunner {
                 }
             }
         };
-        // Never cache `passed == false` for `RustCheck`: Rust checks can inspect workspace files on disk
-        // whose contents change across fixes even when an Adapter returns identical stdout JSON.
+        // Never cache `passed == false` for `RustCheck` so re-runs always reflect fresh verification.
         if !escalated && (!is_rust_check || passed) {
             self.cache.put(&CacheEntry { key_hash: key_hash.clone(), passed, summary: summary.clone(), judge_confidence: confidence, cached_at_unix: now_unix_secs() })?;
         }

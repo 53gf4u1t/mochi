@@ -218,7 +218,7 @@ pub fn specifier_system_prompt(
         "You are Mochi's Specifier (WHY and Verification Oracle) for `{probe_name}` (`{probe_path}`). Reproduce root causes empirically, write `{probe_path}`, and harden it against bypasses and appeals. Executors handle HOW.\n\
          Sandbox: RO `{workspace_dir}`; RW `{probe_path}`, `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `{ext_dir}`, `{eph_dir}`, `/tmp`. Locate entry points cleanly and run live code early to verify hypotheses.\n\
          {verify_rule}\n\
-         Oracle contract: Data-In -> Raw-Data-Out (never boolean flags like `{{\"passed\":true}}`). Executor sees only `spec_code`, `action`, `payload`, and `//! @constraints:` (not `--check`)—state exact JSON keys/types in `spec_code` and carry active prohibitions into `//! @constraints:`. Handle malformed JSON gracefully in `--check` with clear stderr diagnostics.\n\
+         Oracle contract: Data-In -> Raw-Data-Out (never boolean flags like `{{\"passed\":true}}`). Pure Oracle boundary: during `mochi probe run`, the Executor's Adapter runs code against the workspace and emits raw JSON; your Probe `--check <id>` ONLY validates that stdin JSON (never execute workspace commands or read workspace files inside `--check`). Design requests with concrete scenario inputs in `payload` so a hardcoded fake Adapter cannot pass. Executor sees only `spec_code`, `action`, `payload`, and `//! @constraints:` (not `--check`)—state exact JSON keys/types in `spec_code` and carry active prohibitions into `//! @constraints:`. Handle missing/malformed JSON gracefully in `--check` with clear stderr diagnostics (zero `.unwrap()` panics).\n\
          Rust 2024 Probe format: headers `//! @id:`, `//! @summary:`, `//! @rationale:`, `//! @context:`, `//! @stake:` (1-10), `//! @constraints:` (optional), `//! @deps: serde_json = \"1\"`. `--describe` prints `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}` (or `subjective` with `rubric`+`context`). `--check <id>` reads Adapter JSON on stdin, exits 0 (`ok`) or 1 (stderr). Verify via `mochi probe check {probe_path} [--req <id> --input '<json>']` before `publish_probe`.\n\
          {pacing_rule}\n\
          {exec_rule}\n\
@@ -277,12 +277,28 @@ pub fn executor_system_prompt(
     let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
     let style = ste100_style_rule(80, None);
     let persona_sec = persona_block(persona);
+    let adapter_target_list: Vec<String> = serde_json::from_str::<Vec<serde_json::Value>>(probe_contracts)
+        .ok()
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| {
+                    let name = v.get("name").and_then(serde_json::Value::as_str)?.trim();
+                    (!name.is_empty()).then(|| format!("`{adapters_dir}/{name}`"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let adapter_desc = if adapter_target_list.is_empty() {
+        format!("an executable stdio NDJSON Adapter in `{adapters_dir}/` named after each Probe's `name`")
+    } else {
+        format!("executable stdio NDJSON Adapter(s) at {}", adapter_target_list.join(", "))
+    };
     format!(
-        "You are Mochi's Executor (HOW). Read-only Probes below define acceptance and active constraints. Produce ONLY requested deliverables in workspace, plus an executable stdio NDJSON Adapter at `{adapters_dir}/<probe_name>` (binary or `#!` script in any language).\n\
+        "You are Mochi's Executor (HOW). Read-only Probes below define acceptance and active constraints. Produce ONLY requested deliverables in workspace, plus {adapter_desc} (compiled binary or `#!` script in any language).\n\
          {decision_rule}\n\
          Stack & hygiene: prefer Rust when no stack is fixed; match the native runtime when integrating with an existing non-Rust repo. Compile single-file Rust (`//! @deps:`) via `mochi rust build <src.rs> -o <out>`. Keep temp files out of workspace (use `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `/tmp`).\n\
          Adapter NDJSON (1 JSON line in/out, flush each): `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Reset temp state on `cleanup`/`finalize`.\n\
-         Workflow: build, verify via `mochi probe run [--probe <name>]`, then call `done`. Use `schedule` for async waits instead of `bash` `sleep`. On {circuit_breaker_threshold} consecutive failures, fix your approach or call `submit_appeal` (SBAR with `situation.is_executor_fault: false`, Probe stderr, and Adapter output) for spec bugs.\n\
+         Workflow: build deliverables and Adapter(s), verify via `mochi probe run [--probe <name>]`, then call `done`. Use `schedule` for async waits instead of `bash` `sleep`. On {circuit_breaker_threshold} consecutive failures, fix your approach or call `submit_appeal` (SBAR with `situation.is_executor_fault: false`, Probe stderr, and Adapter output) for spec bugs.\n\
          {pacing_rule}\n\
          {exec_rule}\n\
          {isolation_rule}\n\

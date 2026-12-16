@@ -1,5 +1,5 @@
 use crate::ledger::{probe_header_constraints, probe_header_stake};
-use crate::probe::{DEFAULT_STAKE, ProbeSpec};
+use crate::probe::{CheckKind, DEFAULT_STAKE, ProbeSpec};
 use crate::probe_crates::{compile_probe_with_deps, parse_probe_deps};
 use anyhow::{Context, Result, anyhow};
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
@@ -269,11 +269,20 @@ async fn read_capped_async<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> V
 }
 
 pub async fn run_rust_check(binary: &Path, request_id: &str, adapter_output: &Value, timeout_ms: u64) -> Result<(bool, String)> {
+    // Isolate pure `--check` execution in a fresh empty temp dir with workspace env vars stripped
+    // so Rust probes cannot accidentally rely on CWD or `MOCHI_*` workspace paths.
+    let isolated_cwd = tempfile::tempdir().context("create isolated temp dir for rust check")?;
     let mut wrap = CommandWrap::with_new(binary, |cmd| {
         cmd.args(["--check", request_id])
+            .current_dir(isolated_cwd.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("MOCHI_") {
+                cmd.env_remove(k);
+            }
+        }
     });
     #[cfg(unix)]
     wrap.wrap(ProcessGroup::leader());
@@ -303,11 +312,71 @@ pub async fn run_rust_check(binary: &Path, request_id: &str, adapter_output: &Va
             return Err(anyhow!("rust probe check `{request_id}` timed out after {timeout_ms}ms"));
         }
     };
-    let msg = String::from_utf8_lossy(if stdout.is_empty() { &stderr } else { &stdout }).trim().to_string();
+    let out_s = String::from_utf8_lossy(&stdout).trim().to_string();
+    let err_s = String::from_utf8_lossy(&stderr).trim().to_string();
+    let msg = if status.success() {
+        if out_s.is_empty() { err_s } else { out_s }
+    } else if err_s.is_empty() {
+        out_s
+    } else if out_s.is_empty() {
+        err_s
+    } else {
+        format!("{err_s}\n{out_s}")
+    };
     let summary = if msg.is_empty() {
         format!("rust check `{request_id}` exited {}", status.code().unwrap_or(-1))
     } else {
         msg
     };
     Ok((status.success(), summary))
+}
+
+/// Mechanical Stage-1 purity & panic gate for every `RustCheck` request in a Probe:
+/// - `spec.name` and `spec.requests` must be non-empty.
+/// - Every `RustCheck` MUST reject empty `{}` and bogus `{"__mochi_invalid_probe_input__": true}`
+///   JSON cleanly (non-zero exit) without panicking (`panicked at`), proving `--check` validates
+///   real Adapter JSON from stdin rather than passing vacuously or crashing on missing fields.
+pub async fn validate_rust_probe_purity(binary: &Path, spec: &ProbeSpec) -> Result<Vec<String>> {
+    let mut errs = Vec::new();
+    if spec.name.trim().is_empty() {
+        errs.push("`--describe` returned an empty `name`.".into());
+    }
+    if spec.requests.is_empty() {
+        errs.push("`--describe` returned zero `requests`.".into());
+        return Ok(errs);
+    }
+    let sentinel_inputs: [(&str, Value); 2] = [
+        ("empty `{}`", serde_json::json!({})),
+        ("bogus `{\"__mochi_invalid_probe_input__\":true}`", serde_json::json!({"__mochi_invalid_probe_input__": true})),
+    ];
+    for req in &spec.requests {
+        if !matches!(req.check, CheckKind::RustCheck) {
+            continue;
+        }
+        for (label, input) in &sentinel_inputs {
+            match run_rust_check(binary, &req.id, input, 5_000).await {
+                Ok((true, _)) => {
+                    errs.push(format!(
+                        "RustCheck `{}` exited 0 on {label} — `--check` must validate real Adapter JSON fields from stdin rather than ignoring stdin or passing vacuously.",
+                        req.id
+                    ));
+                    break;
+                }
+                Ok((false, msg)) if msg.contains("panicked at") => {
+                    let preview: String = msg.chars().take(180).collect();
+                    errs.push(format!(
+                        "RustCheck `{}` panicked on {label} ({preview}). Parse missing/malformed Adapter JSON safely without `.unwrap()` and exit 1 with a clear stderr message.",
+                        req.id
+                    ));
+                    break;
+                }
+                Ok((false, _)) => {}
+                Err(e) => {
+                    errs.push(format!("RustCheck `{}` failed to run on {label}: {e:#}", req.id));
+                    break;
+                }
+            }
+        }
+    }
+    Ok(errs)
 }

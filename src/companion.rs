@@ -324,7 +324,7 @@ impl Companion {
             .unwrap_or_else(|_| Transcript::new(sys, None).expect("in-memory transcript"));
         let init_limit = config.effective_context_budget(None);
         let mut meter = ResourceMeter::new(config.max_specifier_turns, init_limit);
-        meter.context_tokens = transcript.estimated_tokens();
+        transcript.sync_meter(&mut meter);
 
         // Kernel-enforced boundary: read-only workspace + RW scratchpads/assets + strictly offline.
         let mut policy = SandboxPolicy::from_config(&config)
@@ -764,7 +764,7 @@ impl Companion {
                 attachments: self.list_attachment_paths().len(),
             },
         );
-        self.meter.context_tokens = self.transcript.estimated_tokens();
+        self.transcript.sync_meter(&mut self.meter);
         let user_body = format!(
             "{user_message}{attach_note}{delta_block}{ext_hints}\n{}",
             self.meter.format()
@@ -809,7 +809,7 @@ impl Companion {
             if let Some(c) = compacted {
                 on_event(PlanEvent::Compacted { count: c });
             }
-            self.meter.context_tokens = self.transcript.estimated_tokens();
+            self.transcript.sync_meter(&mut self.meter);
             on_event(PlanEvent::TurnStarted {
                 turn: step,
                 meter: self.meter.format(),
@@ -972,7 +972,7 @@ impl Companion {
                                             timed_out: raw_res.timed_out,
                                         });
                                     }
-                                    self.meter.context_tokens = self.transcript.estimated_tokens();
+                                    self.transcript.sync_meter(&mut self.meter);
                                     self.transcript
                                         .push_tagged_tool_output(&cid, &out, Some(&self.meter))?;
                                 }
@@ -1004,6 +1004,7 @@ impl Companion {
                         raw_args,
                     )
                     .await;
+                    self.transcript.sync_meter(&mut self.meter);
                     self.transcript.push(ResponseItem::function_call_output(
                         cid,
                         format!("{ack}\n{}", self.meter.format()),
@@ -1025,7 +1026,7 @@ impl Companion {
                         self.receipt.web_spawns += 1;
                     }
                     async_dispatched |= dispatched;
-                    self.meter.context_tokens = self.transcript.estimated_tokens();
+                    self.transcript.sync_meter(&mut self.meter);
                     self.transcript
                         .push_tagged_tool_output(cid, &out, Some(&self.meter))?;
                     continue;
@@ -1040,7 +1041,7 @@ impl Companion {
                     } else {
                         gv.feedback
                     };
-                    self.meter.context_tokens = self.transcript.estimated_tokens();
+                    self.transcript.sync_meter(&mut self.meter);
                     self.transcript
                         .push_tagged_tool_output(cid, &out, Some(&self.meter))?;
                     continue;
@@ -1073,7 +1074,7 @@ impl Companion {
                                 .await
                                 .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
                         );
-                        self.meter.context_tokens = self.transcript.estimated_tokens();
+                        self.transcript.sync_meter(&mut self.meter);
                         self.transcript
                             .push_tagged_tool_output(cid, &ans, Some(&self.meter))?;
                     }

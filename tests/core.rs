@@ -553,9 +553,15 @@ async fn specifier_adjudicates_and_circuit_breaker_trips() -> Result<()> {
 //! @rationale: Specifier fixed faulty expectation on disk
 //! @context: Core adjudication test
 //! @stake: 6
+use std::io::Read;
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--describe") {
-        println!("{}", r#"{"name":"p","adapter_cmd":[],"resource_version":"v2","requests":[]}"#);
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"p","adapter_cmd":[],"resource_version":"v2","requests":[{"id":"r1","spec_code":"output contains ok","action":"run","payload":{},"stake":6,"check":{"kind":"rust_check"}}]}"#);
+    } else if args.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new();
+        let _ = std::io::stdin().read_to_string(&mut s);
+        if s.contains("\"ok\":true") { println!("ok"); } else { eprintln!("missing ok:true"); std::process::exit(1); }
     }
 }
 "####;

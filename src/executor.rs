@@ -219,7 +219,7 @@ impl<'a> ExecutorLoop<'a> {
         let mut precheck_note = String::new();
         if !transcript.input_items().is_empty()
             && !self.probes.is_empty()
-            && self.all_adapters_ready(&self.probes)
+            && self.missing_adapters(&self.probes).is_empty()
             && let Ok((summary, all_ok, esc)) = run_probes_into_state(
                 &state,
                 &runner,
@@ -282,7 +282,7 @@ impl<'a> ExecutorLoop<'a> {
             tools.retain(|t| !is_web_research_tool(&t.name));
         }
         let instructions = ext.augment_for_bash(transcript.instructions().to_string()).await;
-        meter.context_tokens = transcript.estimated_tokens();
+        transcript.sync_meter(&mut meter);
         let pre_exec_cue = "Before building, inspect the workspace and extensions, calibrate unaided limits, and stand on specialist tools. Own the underlying problem—aim far above a passable first draft.";
         let mut kickoff = if initial_prompt.trim().is_empty() {
             format!("Workspace: {}\nImplement deliverable + stdio Adapter(s) to pass all read-only Probes.\n{pre_exec_cue}{precheck_note}\n{}", self.config.workspace_dir.display(), meter.format())
@@ -304,6 +304,7 @@ impl<'a> ExecutorLoop<'a> {
         );
         let max_turns = if self.config.max_executor_turns == 0 { usize::MAX } else { self.config.max_executor_turns };
         let mut receipt = AgentReceipt::default();
+        let mut consecutive_rejected_done = 0usize;
         let exec_full_tx = transcript.full_log_path().map(|p| p.display().to_string()).unwrap_or_default();
         for turn in 1..=max_turns {
             if let Some(w) = &mut self.web {
@@ -336,7 +337,7 @@ impl<'a> ExecutorLoop<'a> {
             if let Some(count) = compacted {
                 on_event(ExecutorEvent::Compacted { count });
             }
-            meter.context_tokens = transcript.estimated_tokens();
+            transcript.sync_meter(&mut meter);
             system_log::emit(self.config.project_id.as_deref(), self.config.conversation_id.as_deref(), SystemEventKind::AgentTurn {
                 agent: GuardAgent::Executor.as_str().into(),
                 session_id: sid.clone(),
@@ -386,7 +387,7 @@ impl<'a> ExecutorLoop<'a> {
                 if reply.incomplete_reason.as_deref() != Some("max_output_tokens") {
                     transcript.extend_assistant_output(out_items, "executor", &eff_model)?;
                 }
-                meter.context_tokens = transcript.estimated_tokens();
+                transcript.sync_meter(&mut meter);
                 let passed_now = state.lock().await.last_probes_passed;
                 let hint = if reply.incomplete_reason.as_deref() == Some("max_output_tokens") {
                     "Previous response hit max_output_tokens mid-reasoning; keep reasoning concise and emit a tool call now."
@@ -448,12 +449,12 @@ impl<'a> ExecutorLoop<'a> {
                             bash_batch.push((calls[idx].0.clone(), command, timeout_sec, reason));
                         }
                         Ok(_) => {
-                            meter.context_tokens = transcript.estimated_tokens();
+                            transcript.sync_meter(&mut meter);
                             transcript.push(ResponseItem::function_call_output(&calls[idx].0, format!("Unexpected action payload for `bash`.\n{}", meter.format())))?;
                         }
                         Err(err) => {
                             on_event(ExecutorEvent::ParseError { turn, error: err.to_string() });
-                            meter.context_tokens = transcript.estimated_tokens();
+                            transcript.sync_meter(&mut meter);
                             transcript.push(ResponseItem::function_call_output(&calls[idx].0, format!("Invalid tool args ({err}).\n{}", meter.format())))?;
                         }
                     }
@@ -467,9 +468,10 @@ impl<'a> ExecutorLoop<'a> {
                         .await?;
                     for ((cid, ..), (res_opt, out)) in bash_batch.into_iter().zip(results) {
                         if let Some(res) = res_opt {
+                            consecutive_rejected_done = 0;
                             on_event(ExecutorEvent::BashExecuted { command: res.command, exit_code: res.exit_code, timed_out: res.timed_out });
                         }
-                        meter.context_tokens = transcript.estimated_tokens();
+                        transcript.sync_meter(&mut meter);
                         transcript.push_tagged_tool_output(&cid, &out, Some(&meter))?;
                     }
                     drain_state_events(&state, on_event).await;
@@ -507,7 +509,7 @@ impl<'a> ExecutorLoop<'a> {
                     } else {
                         gv.feedback
                     };
-                    meter.context_tokens = transcript.estimated_tokens();
+                    transcript.sync_meter(&mut meter);
                     transcript.push_tagged_tool_output(call_id, &out, Some(&meter))?;
                     continue;
                 }
@@ -521,13 +523,13 @@ impl<'a> ExecutorLoop<'a> {
                     };
                     if dispatched { receipt.web_spawns += 1; }
                     async_dispatched |= dispatched;
-                    meter.context_tokens = transcript.estimated_tokens();
+                    transcript.sync_meter(&mut meter);
                     transcript.push_tagged_tool_output(call_id, &out, Some(&meter))?;
                     continue;
                 }
                 if name == "mark_prunable" {
                     let fb = apply_guarded_mark_prunable(GuardAgent::Executor, self.config, self.llm, &gctx, &mut transcript, call_id, args).await;
-                    meter.context_tokens = transcript.estimated_tokens();
+                    transcript.sync_meter(&mut meter);
                     transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", meter.format())))?;
                     continue;
                 }
@@ -535,16 +537,17 @@ impl<'a> ExecutorLoop<'a> {
                     let v = extract_json_value(args).unwrap_or_else(|_| serde_json::json!({}));
                     let gv = guard_submit_appeal(self.config, self.llm, &gctx, &v).await;
                     if !gv.passed {
-                        meter.context_tokens = transcript.estimated_tokens();
+                        transcript.sync_meter(&mut meter);
                         transcript.push(ResponseItem::function_call_output(call_id, format!("{}\n{}", gv.feedback, meter.format())))?;
                         continue;
                     }
                     let Ok(pkt) = EscalationPacket::parse_and_validate_stage1(&v) else {
-                        meter.context_tokens = transcript.estimated_tokens();
+                        transcript.sync_meter(&mut meter);
                         transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid SBAR EscalationPacket.\n{}", meter.format())))?;
                         continue;
                     };
                     let appeal = Appeal::from_escalation_packet(pkt);
+                    consecutive_rejected_done = 0;
                     receipt.appeal_count += 1;
                     let res = {
                         let mut st = state.lock().await;
@@ -570,7 +573,7 @@ impl<'a> ExecutorLoop<'a> {
                         drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?);
                         st.last_probes_passed = false;
                     }
-                    meter.context_tokens = transcript.estimated_tokens();
+                    transcript.sync_meter(&mut meter);
                     transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", meter.format())))?;
                     continue;
                 }
@@ -578,12 +581,12 @@ impl<'a> ExecutorLoop<'a> {
                     Ok(a) => a,
                     Err(err) => {
                         on_event(ExecutorEvent::ParseError { turn, error: err.to_string() });
-                        meter.context_tokens = transcript.estimated_tokens();
+                        transcript.sync_meter(&mut meter);
                         transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({err}).\n{}", meter.format())))?;
                         continue;
                     }
                 };
-                let feedback = match action {
+                let (feedback, done_rejected) = match action {
                     ExecutorAction::Bash { .. } | ExecutorAction::MarkPrunable { .. } | ExecutorAction::SubmitAppeal { .. } => unreachable!(),
                     ExecutorAction::Done { summary, reason } => {
                         match self
@@ -600,7 +603,7 @@ impl<'a> ExecutorLoop<'a> {
                                     .unwrap_or_default();
                                 let gv = guard_done(GuardAgent::Executor, self.config, self.llm, &gctx, &summary, &reason, &git_st).await;
                                 if !gv.passed {
-                                    gv.feedback
+                                    (gv.feedback, true)
                                 } else {
                                     transcript.push(ResponseItem::function_call_output(call_id, "ok"))?;
                                     return Ok(done_outcome(summary, turn, &transcript));
@@ -610,16 +613,40 @@ impl<'a> ExecutorLoop<'a> {
                                 transcript.push(ResponseItem::function_call_output(call_id, format!("{msg}\nPaused for user Judge verdict.")))?;
                                 return Ok(escalated_outcome(e, turn));
                             }
-                            Ok(DoneGate::Rejected(msg)) => msg,
+                            Ok(DoneGate::Rejected(msg)) => (msg, true),
                             Err(e) => {
                                 state.lock().await.last_probes_passed = false;
-                                format!("DONE REJECTED — probe error: {e}")
+                                (format!("DONE REJECTED — probe error: {e}"), true)
                             }
                         }
                     }
                 };
-                meter.context_tokens = transcript.estimated_tokens();
-                transcript.push(ResponseItem::function_call_output(call_id, format!("{feedback}\n{}", meter.format())))?;
+                if done_rejected {
+                    consecutive_rejected_done += 1;
+                    let final_fb = if consecutive_rejected_done >= 2 {
+                        format!(
+                            "REPEATED REJECTION #{consecutive_rejected_done}: You called `done` {consecutive_rejected_done} times in a row without running `bash` or `submit_appeal`.\n{feedback}"
+                        )
+                    } else {
+                        feedback.clone()
+                    };
+                    transcript.sync_meter(&mut meter);
+                    transcript.push(ResponseItem::function_call_output(call_id, format!("{final_fb}\n{}", meter.format())))?;
+                    if consecutive_rejected_done >= 6 {
+                        return Err(anyhow!(
+                            "Executor repeated rejected `done` {consecutive_rejected_done} consecutive times without taking corrective action (last rejection: {feedback})"
+                        ));
+                    }
+                    if consecutive_rejected_done >= 2 {
+                        transcript.push(ResponseItem::user(format!(
+                            "STOP calling `done`. Your last {consecutive_rejected_done} `done` calls were rejected with zero `bash` actions in between. Read the rejection above and run `bash` NOW to fix the exact missing Adapter or failing check before calling `done` again.\n{}",
+                            meter.format()
+                        )))?;
+                    }
+                } else {
+                    transcript.sync_meter(&mut meter);
+                    transcript.push(ResponseItem::function_call_output(call_id, format!("{feedback}\n{}", meter.format())))?;
+                }
             }
             if only_async_calls
                 && async_dispatched
@@ -641,9 +668,20 @@ impl<'a> ExecutorLoop<'a> {
         Ok(ExecutorOutcome::MaxTurnsReached { turns: self.config.max_executor_turns })
     }
 
-    fn all_adapters_ready(&self, probes: &[ProbeSpec]) -> bool {
+    fn missing_adapters(&self, probes: &[ProbeSpec]) -> Vec<(String, PathBuf, Vec<String>)> {
         let ad = self.config.adapters_dir();
-        probes.iter().all(|p| !p.adapter_cmd.is_empty() || discover_adapter_in(Some(&ad), &self.config.workspace_dir, &p.name).is_ok())
+        probes
+            .iter()
+            .filter(|p| {
+                !p.requests.is_empty()
+                    && p.adapter_cmd.is_empty()
+                    && discover_adapter_in(Some(&ad), &self.config.workspace_dir, &p.name).is_err()
+            })
+            .map(|p| {
+                let req_ids = p.requests.iter().map(|r| r.id.clone()).collect();
+                (p.name.clone(), ad.join(&p.name), req_ids)
+            })
+            .collect()
     }
 
     async fn try_finalize_done(
@@ -669,11 +707,22 @@ impl<'a> ExecutorLoop<'a> {
         };
         if need {
             let probes_snap = state.lock().await.probes.clone();
-            if !self.all_adapters_ready(&probes_snap) {
+            let missing = self.missing_adapters(&probes_snap);
+            if !missing.is_empty() {
+                let details: Vec<String> = missing
+                    .iter()
+                    .map(|(name, path, reqs)| {
+                        format!(
+                            "- Probe `{name}`: create executable Adapter at `{}` handling request(s) [{}] (compile via `mochi rust build <src.rs> -o {}` or write an executable `#!` script).",
+                            path.display(),
+                            reqs.join(", "),
+                            path.display(),
+                        )
+                    })
+                    .collect();
                 return Ok(DoneGate::Rejected(format!(
-                    "DONE REJECTED — missing executable Adapter at `{}/<probe_name>`. Build a binary (`mochi rust build <src.rs> -o {}/<probe_name>`) or `#!` script and run `mochi probe run`.",
-                    self.config.adapters_dir().display(),
-                    self.config.adapters_dir().display()
+                    "DONE REJECTED — missing executable Adapter(s):\n{}\nUse `bash` to create the Adapter(s) and verify via `mochi probe run` before calling `done`.",
+                    details.join("\n")
                 )));
             }
             let (p_sum, ok, esc) = run_probes_into_state(

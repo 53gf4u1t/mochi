@@ -135,7 +135,7 @@ impl ProjectFactAgent {
         let context_limit = config.effective_context_budget(None);
         let mut meter = ResourceMeter::new(config.max_specifier_turns, context_limit)
             .with_compaction_ratio(0.75);
-        meter.context_tokens = transcript.estimated_tokens();
+        transcript.sync_meter(&mut meter);
         Self {
             workspace: config.workspace_dir.clone(),
             ledger_path: config.ledger_path(),
@@ -263,7 +263,7 @@ impl ProjectFactAgent {
             _ => String::new(),
         };
 
-        self.meter.context_tokens = self.transcript.estimated_tokens();
+        self.transcript.sync_meter(&mut self.meter);
         let ext_hints = self.ext.task_hints(question);
         let ask_body = format!("{ledger_prefix}Question: {question}{ext_hints}\n{}", self.meter.format());
         self.transcript
@@ -294,7 +294,7 @@ impl ProjectFactAgent {
             }
             self.meter.turn = step;
             let _ = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter, self.llm.as_ref())?;
-            self.meter.context_tokens = self.transcript.estimated_tokens();
+            self.transcript.sync_meter(&mut self.meter);
             system_log::emit(self.config.project_id.as_deref(), self.config.conversation_id.as_deref(), SystemEventKind::AgentTurn {
                 agent: GuardAgent::ProjectFactAgent.as_str().into(),
                 session_id: self.session_id.clone(),
@@ -375,13 +375,13 @@ impl ProjectFactAgent {
                     match drv.exec_guarded_bash_batch(GuardAgent::ProjectFactAgent, &self.config, self.llm.as_ref(), &gctx, &mut receipt, &batch).await {
                         Ok(results) => {
                             for ((cid, _, _), (_, formatted)) in calls[start..idx].iter().zip(results) {
-                                self.meter.context_tokens = self.transcript.estimated_tokens();
+                                self.transcript.sync_meter(&mut self.meter);
                                 self.transcript.push_tagged_tool_output(cid, &formatted, Some(&self.meter))?;
                             }
                         }
                         Err(e) => {
                             for (cid, _, _) in &calls[start..idx] {
-                                self.meter.context_tokens = self.transcript.estimated_tokens();
+                                self.transcript.sync_meter(&mut self.meter);
                                 self.transcript.push(ResponseItem::function_call_output(
                                     cid,
                                     format!("bash error: {e}\n{}", self.meter.format()),
@@ -392,9 +392,10 @@ impl ProjectFactAgent {
                     continue;
                 }
                 let (cid, name, args) = &calls[idx];
-                self.meter.context_tokens = self.transcript.estimated_tokens();
+                self.transcript.sync_meter(&mut self.meter);
                 let out = if name == "mark_prunable" {
                     let msg = apply_guarded_mark_prunable(GuardAgent::ProjectFactAgent, &self.config, self.llm.as_ref(), &gctx, &mut self.transcript, cid, args).await;
+                    self.transcript.sync_meter(&mut self.meter);
                     format!("{msg}\n{}", self.meter.format())
                 } else if is_schedule_tool(name) {
                     let v = extract_json_value(args).unwrap_or_else(|_| json!({}));

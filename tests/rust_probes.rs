@@ -547,3 +547,251 @@ fn main() {
     assert!(report.all_passed(), "compiled Rust adapter failed ProbeRunner: {}", report.format_summary());
     Ok(())
 }
+
+#[tokio::test]
+async fn probe_purity_gate_rejects_vacuous_and_panicking_checks_and_baseline_pin_isolates_exploiter() -> Result<()> {
+    use mochi::agent_bridge::check_probe_locally;
+    use mochi::exploit_sandbox::{ExploitWorkspaceGuard, capture_baseline_rev};
+    use mochi::rust_probe::{run_rust_check, validate_rust_probe_purity};
+    use mochi::worktree::ensure_workspace_git_repo;
+    use std::process::Command;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    let bin_dir = tmp.path().join("bins");
+    let probes_dir = tmp.path().join("probes");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&probes_dir)?;
+
+    // 1. Vacuous probe ignoring stdin & exiting 0 on `{}` MUST be rejected!
+    let vacuous_rs = probes_dir.join("vacuous.rs");
+    fs::write(
+        &vacuous_rs,
+        r##"//! @id: vacuous
+//! @summary: Vacuous probe that ignores stdin
+//! @rationale: Tests mechanical purity gate
+//! @context: Must fail Stage 1 purity check
+//! @stake: 5
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"vacuous","requests":[{"id":"r1","spec_code":"val","action":"run","payload":{},"stake":5,"check":{"kind":"rust_check"}}]}"#);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--check") {
+        println!("always ok");
+    }
+}
+"##,
+    )?;
+    let vac_spec = load_rust_probe(&vacuous_rs, &ws, &bin_dir)?;
+    let vac_errs = validate_rust_probe_purity(vac_spec.probe_binary.as_deref().unwrap(), &vac_spec).await?;
+    assert!(!vac_errs.is_empty() && vac_errs[0].contains("exited 0"), "vacuous probe must fail purity gate: {vac_errs:?}");
+    let vac_cli = check_probe_locally(&vacuous_rs, &ws, &bin_dir, None, None).await;
+    assert!(vac_cli.is_err(), "mochi probe check must fail vacuous probe");
+
+    // 2. Panicking probe calling `.unwrap()` on missing JSON key MUST be rejected!
+    let panic_rs = probes_dir.join("panicky.rs");
+    fs::write(
+        &panic_rs,
+        r##"//! @id: panicky
+//! @summary: Probe that panics on missing JSON key
+//! @rationale: Tests mechanical panic gate
+//! @context: Must fail Stage 1 purity check
+//! @stake: 5
+//! @deps: serde_json = "1"
+use std::io::Read;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"panicky","requests":[{"id":"r1","spec_code":"val","action":"run","payload":{},"stake":5,"check":{"kind":"rust_check"}}]}"#);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        let _x = v.get("required_key").unwrap().as_i64().unwrap();
+    }
+}
+"##,
+    )?;
+    let pan_spec = load_rust_probe(&panic_rs, &ws, &bin_dir)?;
+    let pan_errs = validate_rust_probe_purity(pan_spec.probe_binary.as_deref().unwrap(), &pan_spec).await?;
+    assert!(!pan_errs.is_empty() && pan_errs[0].contains("panicked"), "panicking probe must fail purity gate: {pan_errs:?}");
+
+    // 3. Genuine pure stdin probe: rejects `{}` cleanly with stderr, passes valid JSON, and sees NO workspace files/env!
+    let pure_rs = probes_dir.join("pure_oracle.rs");
+    fs::write(
+        &pure_rs,
+        r##"//! @id: pure-oracle
+//! @summary: Pure stdin JSON validator
+//! @rationale: Tests pure Data-In -> Raw-Data-Out check
+//! @context: Rejects missing keys cleanly and validates isolated execution
+//! @stake: 5
+//! @deps: serde_json = "1"
+use std::io::Read;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"pure-oracle","requests":[{"id":"r1","spec_code":"output {answer: int == 42}","action":"compute","payload":{"x":21},"stake":5,"check":{"kind":"rust_check"}}]}"#);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--check") {
+        if std::env::var_os("MOCHI_PROJECT_DIR").is_some() {
+            eprintln!("MOCHI_PROJECT_DIR leaked into pure check");
+            std::process::exit(1);
+        }
+        let mut s = String::new();
+        let _ = std::io::stdin().read_to_string(&mut s);
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else {
+            eprintln!("invalid JSON");
+            std::process::exit(1);
+        };
+        match v.get("answer").and_then(|x| x.as_i64()) {
+            Some(42) => println!("ok"),
+            other => {
+                eprintln!("expected answer=42, got {other:?}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+"##,
+    )?;
+    let pure_spec = load_rust_probe(&pure_rs, &ws, &bin_dir)?;
+    let pure_bin = pure_spec.probe_binary.as_deref().unwrap();
+    let pure_errs = validate_rust_probe_purity(pure_bin, &pure_spec).await?;
+    assert!(pure_errs.is_empty(), "pure stdin probe must pass purity gate: {pure_errs:?}");
+    let (ok, _) = run_rust_check(pure_bin, "r1", &serde_json::json!({"answer": 42}), 5_000).await?;
+    assert!(ok, "pure probe must accept valid stdin JSON");
+    let ok_cli = check_probe_locally(&pure_rs, &ws, &bin_dir, None, None).await?;
+    assert!(ok_cli.contains("ok: compiled"), "got: {ok_cli}");
+
+    // 4. Baseline SHA pinning isolates Exploiter worktree even after main workspace commits!
+    fs::write(ws.join("target.txt"), "BROKEN\n")?;
+    ensure_workspace_git_repo(&ws)?;
+    let base_sha = capture_baseline_rev(&ws).expect("baseline git SHA");
+    fs::write(ws.join("target.txt"), "FIXED\n")?;
+    let st = Command::new("git")
+        .arg("-C").arg(&ws)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-am", "executor fix"])
+        .status()?;
+    assert!(st.success());
+    let guard = ExploitWorkspaceGuard::create_at_rev(&ws, &tmp.path().join("exp_scratch"), Some(&base_sha))?;
+    assert_eq!(
+        fs::read_to_string(guard.workspace_dir().join("target.txt"))?.trim(),
+        "BROKEN",
+        "pinned Exploiter worktree must stay on pre-Executor baseline SHA even after main workspace commits"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() -> Result<()> {
+    use async_trait::async_trait;
+    use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
+    use mochi::config::MochiConfig;
+    use mochi::executor::ExecutorLoop;
+    use mochi::llm::{MockLlmClient, ResourceMeter, ResponseItem};
+    use mochi::probe::{CheckKind, ProbeRequest, ProbeSpec};
+    use mochi::prompts::executor_system_prompt;
+    use mochi::transcript::Transcript;
+
+    struct NoopSpec;
+    #[async_trait]
+    impl SpecifierAdjudicator for NoopSpec {
+        async fn adjudicate(&self, _: &Appeal) -> Result<AppealResolution> { unreachable!() }
+    }
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.sandbox_enabled = false;
+    cfg.max_executor_turns = 20;
+
+    let probe = ProbeSpec {
+        name: "mvcc-lsm-visibility-fix".into(),
+        adapter_cmd: vec![],
+        resource_version: "v1".into(),
+        requests: vec![ProbeRequest {
+            id: "repro_passes".into(),
+            spec_code: "Returns raw trace".into(),
+            action: "run".into(),
+            payload: serde_json::json!({}),
+            intermediate_cleanup: None,
+            timeout_sec: 5,
+            timeout_ms: None,
+            stake: 8,
+            check: CheckKind::RustCheck,
+        }],
+        constraints: vec![],
+        probe_binary: None,
+        probe_source_hash: None,
+    };
+
+    // 1. Prompt lists exact adapter target path, NEVER literal `<probe_name>`.
+    let sys = executor_system_prompt(
+        "",
+        &serde_json::to_string(&[&probe])?,
+        "/ps",
+        "/cs",
+        "/ca",
+        &cfg.adapters_dir().display().to_string(),
+        "/ext",
+        "/eph",
+        false,
+        5,
+        None,
+    );
+    assert!(sys.contains("adapters/mvcc-lsm-visibility-fix"), "prompt must name exact adapter path: {sys}");
+    assert!(!sys.contains("<probe_name>"), "prompt must never contain literal <probe_name>: {sys}");
+
+    // 2. Repeating identical `done` 6x with missing adapter MUST name exact probe/path,
+    //    inject escalating user redirect on repeat #2+, and abort cleanly at 6 (not spin 20 turns!).
+    let done_call = || {
+        ResponseItem::function_call(
+            "call_done",
+            "done",
+            serde_json::json!({"reason": "finished everything", "summary": "all done"}).to_string(),
+        )
+    };
+    let llm = MockLlmClient::new((0..10).map(|_| done_call()));
+    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe], None, &NoopSpec);
+    let err = exec.run("Fix the bug", &mut |_| {}).await.expect_err("must break 6x rejected done loop");
+    let err_s = format!("{err:#}");
+    assert!(err_s.contains("6 consecutive times"), "unexpected error: {err_s}");
+    assert!(err_s.contains("mvcc-lsm-visibility-fix"), "must name exact missing probe: {err_s}");
+    assert!(!err_s.contains("<probe_name>"), "must never emit literal <probe_name>: {err_s}");
+    assert_eq!(llm.recorded_calls().len(), 6, "must stop exactly on 6th consecutive rejected done");
+    let last_input = &llm.recorded_calls()[5].input;
+    assert!(
+        last_input.iter().any(|it| matches!(it, ResponseItem::Message { content, .. } if content.contains("STOP calling `done`"))),
+        "must inject user-role redirect after repeated rejected done calls"
+    );
+
+    // 3. ResourceMeter + Transcript::sync_meter displays live unmarked outputs once >= 6 and clears immediately after mark_prunable!
+    let mut tx = Transcript::load_or_new("sys", None)?;
+    let mut meter = ResourceMeter::new(50, 100_000);
+    for i in 1..=6 {
+        let cid = format!("raw_{i}");
+        tx.push(ResponseItem::function_call(&cid, "bash", r#"{"command":"echo ok"}"#))?;
+        tx.push_tagged_tool_output(&cid, "output line", Some(&meter))?;
+    }
+    tx.sync_meter(&mut meter);
+    let line_before = meter.format();
+    assert!(
+        line_before.contains("Live outputs: 6") && line_before.contains("mark_prunable"),
+        "meter must show live output pressure at >= 6 outputs: {line_before}"
+    );
+    let ack = tx.apply_mark_prunable("m1", &["c1".into(), "c2".into(), "c3".into(), "c4".into()], None);
+    assert!(ack.starts_with("ok (4 marked"), "ack={ack}");
+    tx.sync_meter(&mut meter);
+    let line_after = meter.format();
+    assert!(
+        !line_after.contains("Live outputs:"),
+        "meter must drop prune cue immediately after marking outputs prunable: {line_after}"
+    );
+    Ok(())
+}

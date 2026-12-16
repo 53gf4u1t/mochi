@@ -287,9 +287,15 @@ fn main() {
 //! @rationale: Fast compile and standalone binary execution
 //! @context: Core harness verification
 //! @stake: 9
+use std::io::Read;
 fn main() {
-  if std::env::args().nth(1).as_deref() == Some("--describe") {
-    println!("{}", r#"{"name":"smoke_rs_probe","adapter_cmd":["echo"],"resource_version":"v1","requests":[]}"#);
+  let args: Vec<String> = std::env::args().collect();
+  if args.get(1).map(String::as_str) == Some("--describe") {
+    println!("{}", r#"{"name":"smoke_rs_probe","adapter_cmd":["echo"],"resource_version":"v1","requests":[{"id":"r1","spec_code":"output contains ok","action":"run","payload":{},"stake":9,"check":{"kind":"rust_check"}}]}"#);
+  } else if args.get(1).map(String::as_str) == Some("--check") {
+    let mut s = String::new();
+    let _ = std::io::stdin().read_to_string(&mut s);
+    if s.contains("\"ok\":true") { println!("ok"); } else { eprintln!("missing ok:true"); std::process::exit(1); }
   }
 }
 "####;

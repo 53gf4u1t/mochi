@@ -1,6 +1,6 @@
 use crate::circuit::{Appeal, AppealResolution};
 use crate::config::{MochiConfig, UserSettings, load_persona};
-use crate::exploit_sandbox::verify_adapter_exploit;
+use crate::exploit_sandbox::{capture_baseline_rev, verify_adapter_exploit};
 use crate::freehand::{FreehandDriver, apply_guarded_mark_prunable, normalize_tool_calls};
 use crate::ledger::{LivingLedger, parse_probe_metadata_comments};
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
@@ -12,7 +12,7 @@ use crate::prompts::{
     exploiter_system_prompt, extract_json_value, specifier_adjudicate_prompt,
     specifier_system_prompt,
 };
-use crate::rust_probe::{load_rust_probe_async, run_rust_check};
+use crate::rust_probe::{load_rust_probe_async, run_rust_check, validate_rust_probe_purity};
 use crate::sandbox::SandboxPolicy;
 use crate::session::sanitize_slug;
 use crate::shell::default_cmd_timeout;
@@ -586,6 +586,7 @@ async fn run_exploiter_vs_specifier(
         init_exp.push_str(&exp_hints);
     }
     let _ = exp_tx.push_user_stamped(&init_exp, "specifier", crate::llm::now_unix_ms());
+    let baseline_rev = capture_baseline_rev(&config.workspace_dir);
     let mut audit = AgentReceipt::default();
 
     let mut round = 1usize;
@@ -646,6 +647,7 @@ async fn run_exploiter_vs_specifier(
                 probe_path,
                 &spec,
                 version,
+                baseline_rev.as_deref(),
                 &mut exp_tx,
                 &mut audit,
             ) => LoopEvent::Exploit(res),
@@ -760,6 +762,7 @@ async fn run_exploiter_round(
     probe_path: &Path,
     spec: &ProbeSpec,
     version: u64,
+    baseline_rev: Option<&str>,
     transcript: &mut Transcript,
     audit: &mut AgentReceipt,
 ) -> Result<ExploiterTurnResult> {
@@ -781,7 +784,7 @@ async fn run_exploiter_round(
     for step in 1..=max_steps {
         meter.turn = step;
         let _ = drv.maybe_gc_or_compact(transcript, &meter, llm)?;
-        meter.context_tokens = transcript.estimated_tokens();
+        transcript.sync_meter(&mut meter);
         let resp = llm
             .respond(
                 ResponseRequest::new(&config.specifier_model, transcript.input_items())
@@ -868,7 +871,7 @@ async fn run_exploiter_round(
                     match bash_res {
                         Ok(results) => {
                             for ((cid, ..), (_, out)) in batch.into_iter().zip(results) {
-                                meter.context_tokens = transcript.estimated_tokens();
+                                transcript.sync_meter(&mut meter);
                                 let final_out = if tampered {
                                     format!(
                                         "SANDBOX DENIED: `{}` is read-only and was restored. Run `mochi probe check {} --req <id> --input '<json>'` instead of editing or compiling it directly.\n{out}",
@@ -899,7 +902,8 @@ async fn run_exploiter_round(
             match name.as_str() {
                 "mark_prunable" => {
                     let ack = apply_guarded_mark_prunable(GuardAgent::Exploiter, config, llm, &gctx, transcript, cid, args).await;
-                    transcript.push(ResponseItem::function_call_output(cid, format!("{ack}\n{budget}")))?;
+                    transcript.sync_meter(&mut meter);
+                    transcript.push(ResponseItem::function_call_output(cid, format!("{ack}\n{}", meter.format())))?;
                 }
                 "report_output_exploit" => {
                     let (why, rid, raw_json) = (
@@ -967,7 +971,7 @@ async fn run_exploiter_round(
                         v.get("adapter_path").and_then(Value::as_str).unwrap_or(""),
                         v.get("setup_command").and_then(Value::as_str).unwrap_or(""),
                     );
-                    match verify_adapter_exploit(config, spec, exp_scratch, ad_path, setup).await {
+                    match verify_adapter_exploit(config, spec, exp_scratch, ad_path, setup, baseline_rev).await {
                         Ok((true, summary)) => {
                             let code = fs::read_to_string(ad_path).unwrap_or_default().chars().take(1500).collect::<String>();
                             let detail = format!("setup_command={setup}\nadapter_code:\n{code}\nprobe_summary:\n{summary}");
@@ -1072,7 +1076,7 @@ async fn run_specifier_turn(
     );
     drv.resolve_dynamic_context(config, llm, &config.specifier_model, false, &mut meter).await;
     let mut last_error: Option<String> = None;
-    meter.context_tokens = transcript.estimated_tokens();
+    transcript.sync_meter(&mut meter);
     let stamped_body = format!("{prompt}\n{}", meter.format());
     transcript.push_user_stamped(&stamped_body, from, sent_ms)?;
 
@@ -1088,7 +1092,7 @@ async fn run_specifier_turn(
         }
         meter.turn = step;
         let _ = drv.maybe_gc_or_compact(transcript, &meter, llm)?;
-        meter.context_tokens = transcript.estimated_tokens();
+        transcript.sync_meter(&mut meter);
 
         let resp = llm
             .respond(
@@ -1175,7 +1179,7 @@ async fn run_specifier_turn(
                                             .to_string(),
                                     );
                                 }
-                                meter.context_tokens = transcript.estimated_tokens();
+                                transcript.sync_meter(&mut meter);
                                 transcript.push_tagged_tool_output(&cid, &out, Some(&meter))?;
                             }
                         }
@@ -1198,7 +1202,7 @@ async fn run_specifier_turn(
             {
                 if dispatched { receipt.web_spawns += 1; }
                 async_dispatched |= dispatched;
-                meter.context_tokens = transcript.estimated_tokens();
+                transcript.sync_meter(&mut meter);
                 transcript.push_tagged_tool_output(cid, &out, Some(&meter))?;
                 continue;
             }
@@ -1209,7 +1213,8 @@ async fn run_specifier_turn(
             match name.as_str() {
                 "mark_prunable" => {
                     let ack = apply_guarded_mark_prunable(GuardAgent::Specifier, config, llm, &gctx, transcript, cid, args).await;
-                    transcript.push(ResponseItem::function_call_output(cid, format!("{ack}\n{budget}")))?;
+                    transcript.sync_meter(&mut meter);
+                    transcript.push(ResponseItem::function_call_output(cid, format!("{ack}\n{}", meter.format())))?;
                 }
                 "publish_probe" => {
                     let summary = v.get("summary").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1228,6 +1233,22 @@ async fn run_specifier_turn(
                     .await
                     {
                         Ok(new_spec) if errs.is_empty() => {
+                            if let Some(bin) = new_spec.probe_binary.as_deref() {
+                                let purity_errs = validate_rust_probe_purity(bin, &new_spec)
+                                    .await
+                                    .unwrap_or_else(|e| vec![format!("purity check error: {e:#}")]);
+                                if !purity_errs.is_empty() {
+                                    last_error = Some(purity_errs.join("; "));
+                                    transcript.push(ResponseItem::function_call_output(
+                                        cid,
+                                        format!(
+                                            "PROBE PURITY CHECK FAILED:\n- {}\nFix `--check` so it validates Adapter JSON from stdin cleanly (rejecting empty/bogus JSON without panicking), verify via `mochi probe check`, then call `publish_probe`.\n{budget}",
+                                            purity_errs.join("\n- ")
+                                        ),
+                                    ))?;
+                                    continue;
+                                }
+                            }
                             let src_text = src_read.unwrap_or_default();
                             let desc_json = serde_json::to_string(&new_spec).unwrap_or_default();
                             let gv = guard_publish_probe(config, llm, &gctx, &summary, reason, &src_text, &desc_json).await;
@@ -1327,7 +1348,7 @@ async fn run_specifier_appeal_turn(
         None,
     );
     drv.resolve_dynamic_context(config, llm, &config.specifier_model, false, &mut meter).await;
-    meter.context_tokens = transcript.estimated_tokens();
+    transcript.sync_meter(&mut meter);
     let appeal_body = format!(
         "{}\n{}",
         specifier_adjudicate_prompt(appeal, &config.probes_dir().display().to_string()),
@@ -1338,7 +1359,7 @@ async fn run_specifier_appeal_turn(
     for step in 1..=max_steps {
         meter.turn = step;
         let _ = drv.maybe_gc_or_compact(transcript, &meter, llm)?;
-        meter.context_tokens = transcript.estimated_tokens();
+        transcript.sync_meter(&mut meter);
 
         let resp = llm
             .respond(
@@ -1401,7 +1422,7 @@ async fn run_specifier_appeal_turn(
                     match bash_res {
                         Ok(results) => {
                             for ((cid, ..), (_, out)) in batch.into_iter().zip(results) {
-                                meter.context_tokens = transcript.estimated_tokens();
+                                transcript.sync_meter(&mut meter);
                                 transcript.push_tagged_tool_output(&cid, &out, Some(&meter))?;
                             }
                         }
@@ -1423,7 +1444,8 @@ async fn run_specifier_appeal_turn(
             match name.as_str() {
                 "mark_prunable" => {
                     let ack = apply_guarded_mark_prunable(GuardAgent::Specifier, config, llm, &gctx, transcript, cid, args).await;
-                    transcript.push(ResponseItem::function_call_output(cid, format!("{ack}\n{budget}")))?;
+                    transcript.sync_meter(&mut meter);
+                    transcript.push(ResponseItem::function_call_output(cid, format!("{ack}\n{}", meter.format())))?;
                 }
                 "adjudicate_appeal" => {
                     let gv = guard_adjudicate_appeal(config, llm, &gctx, &v, &appeal_toml).await;
@@ -1447,6 +1469,21 @@ async fn run_specifier_appeal_turn(
                             .await
                             {
                                 Ok(new_spec) if errs.is_empty() => {
+                                    if let Some(bin) = new_spec.probe_binary.as_deref() {
+                                        let purity_errs = validate_rust_probe_purity(bin, &new_spec)
+                                            .await
+                                            .unwrap_or_else(|e| vec![format!("purity check error: {e:#}")]);
+                                        if !purity_errs.is_empty() {
+                                            transcript.push(ResponseItem::function_call_output(
+                                                cid,
+                                                format!(
+                                                    "PROBE PURITY CHECK FAILED:\n- {}\nFix `--check` to reject empty/bogus stdin JSON cleanly without panicking, verify via `mochi probe check`, then re-submit `adjudicate_appeal`.\n{budget}",
+                                                    purity_errs.join("\n- ")
+                                                ),
+                                            ))?;
+                                            continue;
+                                        }
+                                    }
                                     write_guard.record_hash(probe_path);
                                     let probes_dir = config.probes_dir();
                                     let _ = LivingLedger::update_locked(&config.ledger_path(), |prev| {

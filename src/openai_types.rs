@@ -510,6 +510,8 @@ pub struct ResourceMeter {
     pub context_tokens: usize,
     pub context_limit: usize,
     pub compaction_ratio: f32,
+    pub live_outputs: usize,
+    pub live_output_tokens: usize,
     pub cost_usd: f64,
     pub cached_tokens: u64,
     started_at: Instant,
@@ -523,6 +525,8 @@ impl ResourceMeter {
             context_tokens: 0,
             context_limit,
             compaction_ratio: 0.75,
+            live_outputs: 0,
+            live_output_tokens: 0,
             cost_usd: 0.0,
             cached_tokens: 0,
             started_at: Instant::now(),
@@ -560,8 +564,17 @@ impl ResourceMeter {
         } else {
             format!("Turn {}/{}", self.turn, self.max_turns)
         };
+        let prune_hint = if self.live_outputs >= 6 || self.live_output_tokens >= 4_000 {
+            format!(
+                " | Live outputs: {} (~{} tok) — prune finished [cN] via mark_prunable",
+                self.live_outputs,
+                fmt_commas(self.live_output_tokens)
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "[{turn_str} | Context {}/{} (auto-cut @ {}) | Cost ${:.4} | Time {}]",
+            "[{turn_str} | Context {}/{} (auto-cut @ {}){prune_hint} | Cost ${:.4} | Time {}]",
             fmt_commas(self.context_tokens),
             fmt_commas(self.context_limit),
             fmt_commas(self.compaction_threshold()),

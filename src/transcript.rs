@@ -309,6 +309,31 @@ impl Transcript {
         self.next_handle = max_n + 1;
     }
 
+    /// Counts live unmarked `[cN]` tool outputs currently sitting in context and their estimated
+    /// token footprint (excluding outputs already scheduled via `mark_prunable`).
+    pub fn live_prunable_stats(&self) -> (usize, usize) {
+        let mut count = 0usize;
+        let mut tokens = 0usize;
+        for item in &self.items {
+            if let ResponseItem::FunctionCallOutput { call_id, output } = item
+                && !self.marked_prunable.contains_key(call_id.as_str())
+                && parse_leading_handle(output).is_some()
+            {
+                count += 1;
+                tokens += item.estimated_tokens();
+            }
+        }
+        (count, tokens)
+    }
+
+    /// Synchronizes `ResourceMeter`'s context tokens and live unmarked output counters from this transcript.
+    pub fn sync_meter(&self, meter: &mut crate::openai_types::ResourceMeter) {
+        meter.context_tokens = self.estimated_tokens();
+        let (live_outputs, live_output_tokens) = self.live_prunable_stats();
+        meter.live_outputs = live_outputs;
+        meter.live_output_tokens = live_output_tokens;
+    }
+
     /// Assigns a short sequential handle (`c1`, `c2`, ...) for `call_id`, prefixes the output
     /// with `[cN] `, appends the `ResourceMeter` line when provided, and persists the item.
     pub fn push_tagged_tool_output(
@@ -320,7 +345,15 @@ impl Transcript {
         let handle = format!("c{}", self.next_handle);
         self.next_handle += 1;
         let text = match meter {
-            Some(m) => format!("[{handle}] {body}\n{}", m.format()),
+            Some(m) => {
+                let mut m_now = m.clone();
+                self.sync_meter(&mut m_now);
+                let body_tok = body.len().div_ceil(4);
+                m_now.context_tokens = m_now.context_tokens.saturating_add(body_tok);
+                m_now.live_outputs += 1;
+                m_now.live_output_tokens = m_now.live_output_tokens.saturating_add(body_tok);
+                format!("[{handle}] {body}\n{}", m_now.format())
+            }
             None => format!("[{handle}] {body}"),
         };
         self.push(ResponseItem::function_call_output(call_id, text))?;
@@ -328,7 +361,7 @@ impl Transcript {
         Ok(handle)
     }
 
-    /// Returns compact 1-line headers of all currently live unpruned `[cN]` tool outputs
+    /// Returns compact 1-line headers of all currently live unmarked `[cN]` tool outputs
     /// so `ToolGuard::guard_mark_prunable` can audit wipe-all / lost-facts risks cleanly.
     pub fn live_call_headers(&self) -> Vec<String> {
         let mut call_names: HashMap<&str, (&str, &str)> = HashMap::new();
@@ -340,6 +373,7 @@ impl Transcript {
         let mut out = Vec::new();
         for item in &self.items {
             if let ResponseItem::FunctionCallOutput { call_id, output } = item
+                && !self.marked_prunable.contains_key(call_id.as_str())
                 && let Some((handle, _)) = parse_leading_handle(output)
             {
                 let (name, args) = call_names.get(call_id.as_str()).copied().unwrap_or(("tool", ""));

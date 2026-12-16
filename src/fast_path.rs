@@ -220,6 +220,7 @@ impl FastPathSession {
         let sid = self.base_config.session_id("executor", "fast_path");
         let max_steps = if self.base_config.max_executor_turns == 0 { usize::MAX } else { self.base_config.max_executor_turns };
         let mut meter = ResourceMeter::new(self.base_config.max_executor_turns, self.base_config.effective_context_budget(None));
+        let mut consecutive_rejected_done = 0usize;
         self.exec_hist.push(ResponseItem::user(format!("{prompt}\n{}", meter.format())));
 
         for step in 1..=max_steps {
@@ -283,6 +284,7 @@ impl FastPathSession {
                         for (orig_i, res) in allowed_indices.into_iter().zip(exec_res) {
                             let out = match res {
                                 Ok(r) => {
+                                    consecutive_rejected_done = 0;
                                     let txt = r.format_compact();
                                     self.receipt.record_bash(&r.command, r.exit_code, txt.len());
                                     system_log::emit(self.base_config.project_id.as_deref(), self.base_config.conversation_id.as_deref(), SystemEventKind::ToolExec {
@@ -324,7 +326,28 @@ impl FastPathSession {
                         let gctx = self.guard_ctx();
                         let gv = guard_done(GuardAgent::FastPathExecutor, &self.base_config, self.llm.as_ref(), &gctx, summary, reason, &git_st).await;
                         if !gv.passed {
-                            self.exec_hist.push(ResponseItem::function_call_output(cid, format!("{}\n{}", gv.feedback, meter.format())));
+                            consecutive_rejected_done += 1;
+                            let fb = if consecutive_rejected_done >= 2 {
+                                format!(
+                                    "REPEATED REJECTION #{consecutive_rejected_done}: You called `done` {consecutive_rejected_done} times without running `bash`.\n{}",
+                                    gv.feedback
+                                )
+                            } else {
+                                gv.feedback.clone()
+                            };
+                            self.exec_hist.push(ResponseItem::function_call_output(cid, format!("{fb}\n{}", meter.format())));
+                            if consecutive_rejected_done >= 6 {
+                                return Err(anyhow!(
+                                    "Fast-Path Executor repeated rejected `done` {consecutive_rejected_done} consecutive times without taking corrective action (last rejection: {})",
+                                    gv.feedback
+                                ));
+                            }
+                            if consecutive_rejected_done >= 2 {
+                                self.exec_hist.push(ResponseItem::user(format!(
+                                    "STOP calling `done`. Run `bash` NOW to fix the rejection above before calling `done` again.\n{}",
+                                    meter.format()
+                                )));
+                            }
                             continue;
                         }
                         self.last_exec_summary = summary.to_string();
