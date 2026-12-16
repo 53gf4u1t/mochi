@@ -373,14 +373,15 @@ async fn system_enhancer_promotes_verified_skill_skips_unverified_and_reverts_re
             name: "bash".into(),
             arguments: json!({
                 "command": "cp -R \"$MOCHI_EPHEMERAL_EXTENSIONS_DIR/skills/csv-reconcile\" \"$MOCHI_EXTENSIONS_DIR/skills/csv-reconcile\" && git -C \"$MOCHI_EXTENSIONS_DIR\" add -A && git -C \"$MOCHI_EXTENSIONS_DIR\" commit -m 'feat(skill/csv-reconcile): promote verified CSV workflow'",
-                "timeout_sec": 30
+                "timeout_sec": 30,
+                "reason": "promote verified csv-reconcile ephemeral skill into persistent git repo"
             })
             .to_string(),
         }],
         vec![ResponseItem::FunctionCall {
             call_id: "c2".into(),
             name: "done".into(),
-            arguments: json!({"summary": "Promoted verified csv-reconcile skill."}).to_string(),
+            arguments: json!({"summary": "Promoted verified csv-reconcile skill.", "reason": "verified promotion committed cleanly to extensions git repo"}).to_string(),
         }],
     ]));
     let pass_trigger = PostTaskEvolutionTrigger {
@@ -408,14 +409,15 @@ async fn system_enhancer_promotes_verified_skill_skips_unverified_and_reverts_re
             name: "bash".into(),
             arguments: json!({
                 "command": "git -C \"$MOCHI_EXTENSIONS_DIR\" revert --no-edit HEAD",
-                "timeout_sec": 30
+                "timeout_sec": 30,
+                "reason": "revert regressive csv-reconcile commit after probe failure"
             })
             .to_string(),
         }],
         vec![ResponseItem::FunctionCall {
             call_id: "r2".into(),
             name: "done".into(),
-            arguments: json!({"summary": "Reverted regressive csv-reconcile commit."}).to_string(),
+            arguments: json!({"summary": "Reverted regressive csv-reconcile commit.", "reason": "git revert succeeded and cleaned regression"}).to_string(),
         }],
     ]));
     let reg_trigger = PostTaskEvolutionTrigger {
@@ -503,32 +505,31 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     // 1. Role-weighted protocols attack root biases from first principles without rigid example menus.
     let exec_proto = executor_decision_protocol(true);
     assert!(exec_proto.contains("Lazily-smart default"));
-    assert!(exec_proto.contains("who already solved this for a living"));
-    assert!(exec_proto.contains("Assess unaided limits honestly"));
+    assert!(exec_proto.contains("already solved it well"));
+    assert!(exec_proto.contains("estimate unaided limits"));
     assert!(exec_proto.contains("Causal reflection"));
-    assert!(exec_proto.contains("baselines, not monopolies"));
     assert!(
         !exec_proto.contains("UI/prompt/asset libraries"),
         "executor protocol must avoid stuffed parenthetical example menus"
     );
 
     let spec_v = verification_tooling_protocol(true, false);
-    assert!(spec_v.contains("FAILS deterministically"));
-    assert!(spec_v.contains("fixed/hardcoded checks fail to generalize"));
+    assert!(spec_v.contains("fails deterministically"));
+    assert!(spec_v.contains("brittle hardcoded checks"));
 
     let expl_v = verification_tooling_protocol(false, true);
     assert!(expl_v.contains("Breaking protocol:"));
-    assert!(expl_v.contains("shortcutting output/Adapter"));
+    assert!(expl_v.contains("fake Adapters"));
 
     let comp = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/e", "/ep", true, false, Some("/full.jsonl"));
-    assert!(comp.contains("Honest limits:"));
+    assert!(comp.contains("Challenge weak or contradictory framing"));
     assert!(comp.contains("~60% ASD-STE100"));
-    assert!(comp.contains("strictly offline"));
+    assert!(comp.contains("offline"));
     assert!(comp.contains("ask_project_fact"));
 
     let spec = specifier_system_prompt("", "/ws", "api", "/p/api.rs", "/ps", "/cs", "/ca", "/e", "/ep", true, None);
     assert!(spec.contains("Verification protocol:"));
-    assert!(spec.contains("replicate locally first"));
+    assert!(spec.contains("Replicate shared/sensitive targets locally"));
     assert!(spec.len() < 3_800, "Specifier system prompt must stay ultra-lean (<3.8 KB), got {} bytes", spec.len());
 
     let expl = exploiter_system_prompt("/ws", "api", "/p/api.rs", "/cs", "/ps", "/e", "/ep", None);
@@ -813,25 +814,26 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
     sess.filter = "finance".into();
     assert_eq!(sess.filtered_items().first().map(|s| s.conv_id.as_str()), Some("c2"));
 
-    // 5. High-bar ownership, merged Companion boundaries, and ultra-lean prompts across all roles.
+    // 5. High-bar ownership, merged Companion boundaries, and ultra-lean progressive-disclosure prompts across all roles.
     let exec_p = executor_system_prompt("", "", "/ps", "/cs", "/ca", "/ad", "/ext", "/eph", true, 5, None);
     let spec_p = specifier_system_prompt("", "/ws", "p", "/pr/p.rs", "/ps", "/cs", "/ca", "/ext", "/eph", true, None);
     let exp_p = exploiter_system_prompt("/ws", "p", "/pr/p.rs", "/cs", "/ps", "/ext", "/eph", None);
     let comp_p = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/full.jsonl"));
-    assert!(exec_p.contains("High-bar ownership") && exec_p.contains("keep-or-discard"));
-    assert!(comp_p.contains("never be sycophantic") && comp_p.contains("merge conflicts"));
-    assert!(spec_p.contains("Enforce ambitious outcomes") && spec_p.contains("Local files and live execution are ground truth"));
-    assert!(exp_p.contains("sloppy, timid, or shortcutting"));
+    assert!(exec_p.contains("High-bar ownership") && exec_p.contains("bold gains"));
+    assert!(comp_p.contains("Challenge weak or contradictory framing") && comp_p.contains("ONE Probe"));
+    assert!(spec_p.contains("Enforce ambitious outcomes") && spec_p.contains("live code early"));
+    assert!(exp_p.contains("sloppy or shortcutting"));
 
-    // 6. Universal isolation, permanent-delete pruning framing, live-exec Specifier, and zero Phase 1/2 leftovers.
+    // 6. Universal isolation, permanent-delete pruning framing, token-efficiency reasoning (NO `cat` command bans!), and zero Phase 1/2 leftovers.
     for p in [&comp_p, &spec_p, &exp_p, &exec_p] {
-        assert!(p.contains("Isolation: other agents do not see your memory"), "every agent prompt must teach isolation");
-        assert!(p.contains("PERMANENTLY DELETES") && p.contains("NOT a progress checkpoint") && p.contains("note: null"));
+        assert!(p.contains("Isolation: other agents do not see your history"), "every agent prompt must teach isolation");
+        assert!(p.contains("PERMANENTLY REMOVES") && p.contains("not a checkpoint") && p.contains("note: null"));
+        assert!(p.contains("Save tokens on every tool call"), "must reason about token efficiency");
+        assert!(!p.contains("Never `cat`"), "must not hardcode cat command bans");
         assert!(!p.contains("Phase 1") && !p.contains("Phase 2") && !p.contains("Phase 3"), "Phase 1/2/3 must be eradicated");
     }
-    assert!(spec_p.contains("RUN live workspace code"));
-    assert!(spec_p.contains("Never `cat` whole files"));
-    assert!(spec_p.contains("end your turn with NO tool calls to sleep"));
+    assert!(spec_p.contains("//! @constraints:"));
+    assert!(spec_p.contains("end your turn with zero tool calls to wait"));
     assert_eq!(spec_p.matches("mochi ext search").count(), 1);
     let aug_spec = mochi::ext_runtime::AgentExtensions::load_for_config(
         &MochiConfig::for_workspace(tmp.path()),
@@ -840,7 +842,7 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
     .augment_for_bash(spec_p.clone())
     .await;
     assert_eq!(aug_spec.matches("mochi ext search").count(), 1, "augment_for_bash must NOT duplicate Extensions footer");
-    assert!(comp_p.contains("ALWAYS call `ask_project_fact`") && comp_p.contains("strictly offline"));
+    assert!(comp_p.contains("call `ask_project_fact`") && comp_p.contains("offline"));
     let comp_tools = mochi::tools::companion_tools(false, true);
     assert!(!comp_tools.iter().any(|t| t.name == "forward_to_specifier"));
     assert!(comp_tools.iter().any(|t| t.name == "commit_probe_plan"));

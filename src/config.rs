@@ -653,7 +653,26 @@ impl UserSettings {
     pub fn save_to(&self, path: impl AsRef<Path>) -> Result<()> {
         self.validate()?;
         self.auth.save(Self::auth_file_path_for(path.as_ref()))?;
-        atomic_write_private(path, serde_json::to_string_pretty(self)?)
+        let res = atomic_write_private(path.as_ref(), serde_json::to_string_pretty(self)?);
+        if res.is_ok() {
+            crate::system_log::emit(
+                None,
+                None,
+                crate::system_log::SystemEventKind::SettingsChanged {
+                    field: "user_settings".into(),
+                    old_summary: String::new(),
+                    new_summary: format!(
+                        "provider={} profile={} companion={} executor={}",
+                        self.provider,
+                        self.active_profile_name(),
+                        self.companion_model,
+                        self.executor_model
+                    ),
+                    source: path.as_ref().display().to_string(),
+                },
+            );
+        }
+        res
     }
     pub fn credential_for(&self, provider: &str) -> Option<ProviderCredential> {
         let prov = normalize_provider(provider);

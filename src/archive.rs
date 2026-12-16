@@ -44,6 +44,7 @@ pub fn is_conversation_archived(store: &SessionStore, pid: &str, cid: &str) -> b
 
 /// Compresses `conv_dir` into a verified `.tar.zst` archive atomically, then removes `conv_dir`.
 pub fn archive_conversation_dir(conv_dir: &Path, archive_path: &Path, level: i32) -> Result<ArchiveStats> {
+    let t0 = std::time::Instant::now();
     let _lock = lock_conversation(conv_dir)?;
     if !conv_dir.is_dir() {
         anyhow::bail!("conversation directory does not exist: {}", conv_dir.display());
@@ -70,6 +71,17 @@ pub fn archive_conversation_dir(conv_dir: &Path, archive_path: &Path, level: i32
     fs::rename(&tmp, archive_path).with_context(|| format!("commit archive {}", archive_path.display()))?;
     let bytes_after = fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
     fs::remove_dir_all(conv_dir).with_context(|| format!("remove archived source dir {}", conv_dir.display()))?;
+    crate::system_log::emit(
+        None,
+        None,
+        crate::system_log::SystemEventKind::ArchiveEvent {
+            action: "archive".into(),
+            target: archive_path.display().to_string(),
+            bytes: bytes_after,
+            duration_ms: t0.elapsed().as_millis() as u64,
+            ok: true,
+        },
+    );
     Ok(ArchiveStats { bytes_before, bytes_after })
 }
 

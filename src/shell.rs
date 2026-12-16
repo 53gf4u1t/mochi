@@ -12,9 +12,11 @@ use std::time::Instant;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-/// Generous inline return threshold (64 KiB): normal reads, diffs, and test runs return intact.
-/// Only genuinely oversized outputs spill losslessly to a readable file in the scratchpad.
+/// Generous inline return threshold (64 KiB) for slow commands (>2s); fast commands (<=2s)
+/// returning massive walls (>32 KiB) are withheld and spilled losslessly to keep context lean.
 pub const INLINE_OUTPUT_LIMIT_BYTES: usize = 64 * 1024;
+pub const FAST_OUTPUT_WINDOW_MS: u128 = 2_000;
+pub const FAST_OUTPUT_CHAR_BUDGET: usize = 32 * 1024;
 const SPILL_HEAD_BYTES: usize = 12 * 1024;
 const SPILL_TAIL_BYTES: usize = 12 * 1024;
 pub(crate) const MAX_BATCH_CONCURRENCY: usize = 12;
@@ -24,6 +26,8 @@ static SPILL_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct BashToolResult {
     pub command: String, pub timeout_ms: u64, pub exit_code: Option<i32>, pub timed_out: bool,
     pub stdout: String, pub stderr: String, pub elapsed_ms: u128,
+    #[serde(default)]
+    pub withheld_budget: bool,
 }
 
 impl BashToolResult {
@@ -203,21 +207,90 @@ pub async fn run_bash_sandboxed_ms(
             &mut allow_network_once,
         ).await {
             Ok(()) => {
+                crate::system_log::emit(
+                    None,
+                    None,
+                    crate::system_log::SystemEventKind::SandboxEvent {
+                        agent: "sandbox".into(),
+                        command: command.chars().take(160).collect(),
+                        denied_paths: out.denied_paths.len(),
+                        denied_network: can_escalate_net,
+                        decision: "escalated_allowed".into(),
+                    },
+                );
                 out = run_caged_command_with_net(
                     workspace.as_ref(), command, clamped_ms, policy, &extra_once, allow_network_once,
                 ).await?;
             }
             Err(msg) => {
+                crate::system_log::emit(
+                    None,
+                    None,
+                    crate::system_log::SystemEventKind::SandboxEvent {
+                        agent: "sandbox".into(),
+                        command: command.chars().take(160).collect(),
+                        denied_paths: out.denied_paths.len(),
+                        denied_network: can_escalate_net,
+                        decision: "denied".into(),
+                    },
+                );
                 denied_banner = Some(msg);
             }
         }
     }
-    let mut stderr = format_or_spill_stream(
-        &String::from_utf8_lossy(&out.stderr_bytes),
-        out.stderr_dropped,
-        "stderr",
-        policy,
-    );
+    let elapsed_ms = started.elapsed().as_millis();
+    let stdout_raw = String::from_utf8_lossy(&out.stdout_bytes);
+    let stderr_raw = String::from_utf8_lossy(&out.stderr_bytes);
+    let combined_chars = stdout_raw.chars().count().saturating_add(stderr_raw.chars().count());
+    if !out.timed_out
+        && elapsed_ms <= FAST_OUTPUT_WINDOW_MS
+        && (combined_chars > FAST_OUTPUT_CHAR_BUDGET || out.stdout_dropped > 0 || out.stderr_dropped > 0)
+    {
+        let spill_root = if !policy.conv_scratchpad.as_os_str().is_empty() {
+            policy.conv_scratchpad.join("cmd_outputs")
+        } else if !policy.project_scratchpad.as_os_str().is_empty() {
+            policy.project_scratchpad.join("cmd_outputs")
+        } else {
+            std::env::temp_dir().join("mochi_cmd_outputs")
+        };
+        let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let spill_path = spill_root.join(format!("{}-{seq}-withheld.txt", std::process::id()));
+        let mut combined = String::with_capacity(stdout_raw.len() + stderr_raw.len() + 32);
+        if !stdout_raw.is_empty() {
+            combined.push_str(&stdout_raw);
+        }
+        if !stderr_raw.is_empty() {
+            if !combined.is_empty() { combined.push_str("\n--- STDERR ---\n"); }
+            combined.push_str(&stderr_raw);
+        }
+        let saved = fs::create_dir_all(&spill_root)
+            .and_then(|_| fs::write(&spill_path, combined.as_bytes()))
+            .is_ok();
+        let total_lines = combined.lines().count();
+        let saved_note = if saved {
+            format!("; full output saved to `{}`", spill_path.display())
+        } else {
+            String::new()
+        };
+        let mut notice = format!(
+            "[Output withheld: {combined_chars} chars ({total_lines} lines) returned in {elapsed_ms}ms > {FAST_OUTPUT_CHAR_BUDGET} char fast-command budget{saved_note}. Return only needed lines, slices, or derived facts to keep context token-efficient.]"
+        );
+        if let Some(msg) = denied_banner {
+            notice.push('\n');
+            notice.push_str(&msg);
+        }
+        return Ok(BashToolResult {
+            command: command.into(),
+            timeout_ms: clamped_ms,
+            exit_code: out.exit_code,
+            timed_out: out.timed_out,
+            stdout: String::new(),
+            stderr: notice,
+            elapsed_ms,
+            withheld_budget: true,
+        });
+    }
+    let mut stderr = format_or_spill_stream(&stderr_raw, out.stderr_dropped, "stderr", policy);
     if let Some(msg) = denied_banner {
         if !stderr.is_empty() { stderr.push('\n'); }
         stderr.push_str(&msg);
@@ -225,15 +298,10 @@ pub async fn run_bash_sandboxed_ms(
     if !out.timed_out && out.exit_code != Some(0) && !out.violation_notes.is_empty() {
         stderr.push_str(&format!("\n[procage sandbox denials: {}]", out.violation_notes.join("; ")));
     }
-    let stdout = format_or_spill_stream(
-        &String::from_utf8_lossy(&out.stdout_bytes),
-        out.stdout_dropped,
-        "stdout",
-        policy,
-    );
+    let stdout = format_or_spill_stream(&stdout_raw, out.stdout_dropped, "stdout", policy);
     Ok(BashToolResult {
         command: command.into(), timeout_ms: clamped_ms, exit_code: out.exit_code, timed_out: out.timed_out,
-        stdout, stderr, elapsed_ms: started.elapsed().as_millis(),
+        stdout, stderr, elapsed_ms, withheld_budget: false,
     })
 }
 

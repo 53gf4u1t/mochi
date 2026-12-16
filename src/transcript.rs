@@ -310,6 +310,28 @@ impl Transcript {
         Ok(handle)
     }
 
+    /// Returns compact 1-line headers of all currently live unpruned `[cN]` tool outputs
+    /// so `ToolGuard::guard_mark_prunable` can audit wipe-all / lost-facts risks cleanly.
+    pub fn live_call_headers(&self) -> Vec<String> {
+        let mut call_names: HashMap<&str, (&str, &str)> = HashMap::new();
+        for item in &self.items {
+            if let ResponseItem::FunctionCall { call_id, name, arguments } = item {
+                call_names.insert(call_id.as_str(), (name.as_str(), arguments.as_str()));
+            }
+        }
+        let mut out = Vec::new();
+        for item in &self.items {
+            if let ResponseItem::FunctionCallOutput { call_id, output } = item
+                && let Some((handle, _)) = parse_leading_handle(output)
+            {
+                let (name, args) = call_names.get(call_id.as_str()).copied().unwrap_or(("tool", ""));
+                let arg_preview: String = args.chars().take(72).collect();
+                out.push(format!("[{handle}] {name}({arg_preview}) -> {} chars", output.len()));
+            }
+        }
+        out
+    }
+
     /// Records model-selected tool IDs (short handles like `c12` or raw `call_id`s) as prunable
     /// WITHOUT touching `self.items` so prompt caching stays 100% warm until deferred GC.
     /// Marks `call_ids` for deferred KV-cache-optimal pruning, returning

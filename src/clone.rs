@@ -1,11 +1,10 @@
 use crate::config::{DeciderKind, UserSettings};
 use crate::embedder::Embedder;
-use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
+use crate::llm::LlmClient;
 use crate::media::{ingest_images_from_json, read_verified_local_image_data_url, resolve_media_to_base64, resolve_media_to_data_url};
 use crate::probe::{JudgeOutcome, SubjectiveEvaluator};
 use crate::prompts::{extract_json_value, strip_think_tags};
 use crate::rag::{RagStore, SimilarExample};
-use crate::tools::verdict_decider_tools;
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use regex::Regex;
@@ -187,19 +186,19 @@ pub async fn decide_verdict(
 ) -> Result<(bool, String)> {
     let sid = session_id.unwrap_or("mochi:global:default:clone_verdict:default");
     let state_text = format!("Rubric: {rubric}\nRespondent ({respondent}) reply:\n{response_text}");
-    if kind == DeciderKind::Decision && let Ok(Some((passed, prob))) = llm.decide_noul(
-        model, Value::String(state_text.clone()), "Does the respondent approve (PASS) the deliverable against the rubric?",
-        "The respondent approves, passes, or accepts the deliverable", "The respondent rejects, fails, dislikes, or requests changes to the deliverable", Some(sid),
-    ).await {
-        return Ok((passed, format!("p={prob:.2}: {}", response_text.trim().chars().take(180).collect::<String>())));
-    }
-    let llm_model = if kind == DeciderKind::Llm { model } else { fallback_llm };
-    let (tools, input) = (verdict_decider_tools(), [ResponseItem::user(state_text)]);
-    let resp = llm.respond(ResponseRequest::new(llm_model, &input)
-        .with_instructions("Classify whether the respondent approves (PASS) or rejects/requests changes (FAIL) for the rubric. Call `decide_verdict`.")
-        .with_tools(&tools, ToolChoice::Named("decide_verdict".into())).with_max_output_tokens(256).with_session_id(sid)).await?;
-    let text = resp.output_text();
-    Ok(parse_clone_verdict(resp.function_calls().first().map(|(_, _, a)| *a).unwrap_or(&text)))
+    let (passed, detail) = crate::tool_guard::decide_binary(
+        llm,
+        model,
+        kind,
+        fallback_llm,
+        state_text,
+        "Does the respondent approve (PASS) the deliverable against the rubric?",
+        "The respondent approves, passes, or accepts the deliverable",
+        "The respondent rejects, fails, dislikes, or requests changes to the deliverable",
+        sid,
+    )
+    .await?;
+    Ok((passed, format!("{detail}: {}", response_text.trim().chars().take(180).collect::<String>())))
 }
 
 /// Extracts `data:image/...` URIs and existing local image paths (as base64 data URIs) from Adapter output JSON.

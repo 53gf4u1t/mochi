@@ -1,6 +1,5 @@
 use crate::{
     banner::CliFmt,
-    bench_metrics::{BenchMetrics, CountingLlmClient},
     bg_worker::build_subjective_judge,
     cache::SpecCache,
     cli_stateful::{PendingCliState, SavedEscalation},
@@ -25,6 +24,10 @@ use crate::{
     sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover},
     session::SessionStore,
     setup::{check_readiness, ensure_clone_runtime_dir},
+    system_log::{
+        SystemEventKind, SystemLogLlmClient, default_log_path, global_log,
+        read_system_log_filtered, summarize_system_log,
+    },
     worktree::{is_git_workspace, run_parallel_worktrees},
 };
 use anyhow::{Context, Result};
@@ -1227,8 +1230,21 @@ pub async fn run_headless_cmd(
     specs_in: &[PathBuf],
     parallel: bool,
     auto_spec: bool,
-    metrics_out: Option<&Path>,
+    log_out: Option<&Path>,
 ) -> Result<()> {
+    let sys_log = global_log();
+    if let Some(p) = log_out {
+        sys_log.add_mirror(p.to_path_buf())?;
+    }
+    sys_log.record(
+        cfg.project_id.as_deref(),
+        cfg.conversation_id.as_deref(),
+        SystemEventKind::UserMessage {
+            channel: "cli_run".into(),
+            chars: task.len(),
+            attachments: 0,
+        },
+    );
     let mut cur_settings = settings.clone();
     let mut cur_cfg = cfg.clone();
     loop {
@@ -1238,16 +1254,22 @@ pub async fn run_headless_cmd(
                 .context(
                     "No provider credentials found. Run `mochi auth login` or `mochi setup`.",
                 )?;
-        let c_raw = CountingLlmClient::new(Arc::new(chain));
-        let counter = Arc::new(match metrics_out {
-            Some(p) => c_raw.with_live_sink(
-                p.to_path_buf(),
+        let counter = Arc::new(
+            SystemLogLlmClient::with_shared_and_log(
+                Arc::new(chain),
+                Arc::new(std::sync::Mutex::new(
+                    crate::system_log::TokenUsageTotals::default(),
+                )),
+                Arc::clone(&sys_log),
+            )
+            .with_run_context(
                 started,
                 cur_cfg.executor_model.clone(),
                 cur_cfg.conversation_dir.clone(),
+                cur_cfg.project_id.clone(),
+                cur_cfg.conversation_id.clone(),
             ),
-            None => c_raw,
-        });
+        );
         let llm: Arc<dyn LlmClient> = counter.clone();
         let approver: Arc<dyn PermissionApprover> = if !auto_spec && io::stdin().is_terminal() {
             Arc::new(TerminalApprover {
@@ -1318,23 +1340,18 @@ pub async fn run_headless_cmd(
                     cur_settings = next_settings;
                     continue;
                 }
-                if let Some(p) = metrics_out {
-                    let _ = BenchMetrics::build(
-                        format!("error: {e}"),
-                        cur_cfg.executor_model.clone(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        &counter.snapshot(),
-                        counter.traces(),
-                        started,
-                        spec_ms,
-                        0,
-                        &cur_cfg.conversation_dir,
-                    )
-                    .write_json(p);
-                }
+                counter.emit_summary(
+                    format!("error: {e}"),
+                    cur_cfg.executor_model.clone(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    started,
+                    spec_ms,
+                    0,
+                    &cur_cfg.conversation_dir,
+                );
                 return Err(e);
             }
         };
@@ -1408,23 +1425,18 @@ pub async fn run_headless_cmd(
                         cur_settings = next_settings;
                         continue;
                     }
-                    if let Some(p) = metrics_out {
-                        let _ = BenchMetrics::build(
-                            format!("error: {e}"),
-                            cur_cfg.executor_model.clone(),
-                            0,
-                            0,
-                            probes_total,
-                            0,
-                            &counter.snapshot(),
-                            counter.traces(),
-                            started,
-                            spec_ms,
-                            exec_t0.elapsed().as_millis() as u64,
-                            &cur_cfg.conversation_dir,
-                        )
-                        .write_json(p);
-                    }
+                    counter.emit_summary(
+                        format!("error: {e}"),
+                        cur_cfg.executor_model.clone(),
+                        0,
+                        0,
+                        probes_total,
+                        0,
+                        started,
+                        spec_ms,
+                        exec_t0.elapsed().as_millis() as u64,
+                        &cur_cfg.conversation_dir,
+                    );
                     return Err(e);
                 }
             }
@@ -1527,45 +1539,35 @@ pub async fn run_headless_cmd(
                         cur_settings = next_settings;
                         continue;
                     }
-                    if let Some(p) = metrics_out {
-                        let _ = BenchMetrics::build(
-                            format!("error: {e}"),
-                            cur_cfg.executor_model.clone(),
-                            0,
-                            0,
-                            probes_total,
-                            0,
-                            &counter.snapshot(),
-                            counter.traces(),
-                            started,
-                            spec_ms,
-                            exec_t0.elapsed().as_millis() as u64,
-                            &cur_cfg.conversation_dir,
-                        )
-                        .write_json(p);
-                    }
+                    counter.emit_summary(
+                        format!("error: {e}"),
+                        cur_cfg.executor_model.clone(),
+                        0,
+                        0,
+                        probes_total,
+                        0,
+                        started,
+                        spec_ms,
+                        exec_t0.elapsed().as_millis() as u64,
+                        &cur_cfg.conversation_dir,
+                    );
                     return Err(e);
                 }
             }
         };
         let exec_ms = exec_t0.elapsed().as_millis() as u64;
-        if let Some(out_path) = metrics_out {
-            BenchMetrics::build(
-                outcome_s,
-                cur_cfg.executor_model.clone(),
-                turns,
-                self_prunes,
-                probes_total,
-                probes_passed,
-                &counter.snapshot(),
-                counter.traces(),
-                started,
-                spec_ms,
-                exec_ms,
-                &cur_cfg.conversation_dir,
-            )
-            .write_json(out_path)?;
-        }
+        counter.emit_summary(
+            outcome_s,
+            cur_cfg.executor_model.clone(),
+            turns,
+            self_prunes,
+            probes_total,
+            probes_passed,
+            started,
+            spec_ms,
+            exec_ms,
+            &cur_cfg.conversation_dir,
+        );
         return Ok(());
     }
 }
@@ -1670,12 +1672,13 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
     let mut cur_settings = settings.clone();
     loop {
         let cur_cfg = cfg.clone().with_settings(&cur_settings);
-        let Some(client) =
+        let Some(raw_client) =
             ProviderChainClient::from_settings(&cur_settings, Some(&cur_cfg.openrouter_url))
         else {
             f.warn("No provider credentials configured. Run `mochi setup` or `mochi auth login`.");
             return Ok(());
         };
+        let client = SystemLogLlmClient::new(Arc::new(raw_client));
         f.heading(&format!(
             "Provider Smoke Test · {}",
             cur_settings.active_profile_name()
@@ -1749,4 +1752,145 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
         println!();
         return Ok(());
     }
+}
+
+/// Inspects the unified System Log (`<data_dir>/logs/system.jsonl` or `--file`).
+pub fn run_log_cmd(
+    tail: usize,
+    kind: Option<&str>,
+    agent: Option<&str>,
+    summary: bool,
+    json_out: bool,
+    file: Option<&Path>,
+) -> Result<()> {
+    let path = file
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_log_path(&UserSettings::data_dir()));
+    let max_tail = if summary || tail == 0 { None } else { Some(tail) };
+    let events = read_system_log_filtered(&path, kind, agent, max_tail)?;
+    if summary {
+        let agg = summarize_system_log(&events);
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&agg)?);
+        } else {
+            let f = CliFmt::auto();
+            f.heading("Mochi System Log Summary");
+            f.kv("File", path.display());
+            f.kv("Events", agg["total_events"].as_u64().unwrap_or(0));
+            if let Some(ms) = agg["startup_ms"].as_u64() {
+                f.kv("Last startup", format!("{ms}ms"));
+            }
+            f.kv(
+                "LLM / Decider",
+                format!(
+                    "{} LLM calls · {} Decider calls · {} in ({:.1}% cached) · {} out · ${:.4}",
+                    agg["llm_calls"].as_u64().unwrap_or(0),
+                    agg["decider_calls"].as_u64().unwrap_or(0),
+                    agg["input_tokens"].as_u64().unwrap_or(0),
+                    agg["cache_hit_pct"].as_f64().unwrap_or(0.0),
+                    agg["output_tokens"].as_u64().unwrap_or(0),
+                    agg["cost_usd"].as_f64().unwrap_or(0.0),
+                ),
+            );
+            let gs = &agg["guard_summary"];
+            f.kv(
+                "ToolGuard",
+                format!(
+                    "{} checks · {} allowed · {} stage1 blocked · {} stage2 blocked",
+                    gs["total_checks"].as_u64().unwrap_or(0),
+                    gs["allowed"].as_u64().unwrap_or(0),
+                    gs["stage1_blocked"].as_u64().unwrap_or(0),
+                    gs["stage2_blocked"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(modes) = gs["by_mode_failures"].as_object()
+                && !modes.is_empty()
+            {
+                let top: Vec<String> = modes.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                f.kv("Guard modes", top.join(", "));
+            }
+            println!();
+        }
+        return Ok(());
+    }
+    if json_out {
+        for ev in &events {
+            println!("{}", serde_json::to_string(ev)?);
+        }
+        return Ok(());
+    }
+    let f = CliFmt::auto();
+    if events.is_empty() {
+        f.info(format!("No matching system log events in {}", path.display()));
+        return Ok(());
+    }
+    for ev in &events {
+        let kind_s = ev.kind.kind_name();
+        let agent_s = ev.kind.agent_name().unwrap_or("-");
+        let detail = match &ev.kind {
+            SystemEventKind::Startup { mode, init_ms, settings_ms, .. } => {
+                format!("mode={mode} init={init_ms}ms settings={settings_ms}ms")
+            }
+            SystemEventKind::Shutdown { exit_code, wall_ms, resources } => {
+                format!("exit={exit_code} wall={wall_ms}ms rss={:.1}MB", resources.self_peak_rss_mb)
+            }
+            SystemEventKind::CliCommand { command, ok, duration_ms, detail } => {
+                format!("{command} ok={ok} {duration_ms}ms {detail}")
+            }
+            SystemEventKind::TuiEvent { action, tab, detail } => {
+                format!("{action} [{tab}] {detail}")
+            }
+            SystemEventKind::SettingsChanged { field, old_summary, new_summary, source } => {
+                format!("{field}: {old_summary} -> {new_summary} ({source})")
+            }
+            SystemEventKind::AuthEvent { provider, action, ok, detail } => {
+                format!("{provider} {action} ok={ok} {detail}")
+            }
+            SystemEventKind::DownloadEvent { target, status, bytes, duration_ms, .. } => {
+                format!("{target} {status} {bytes}B {duration_ms}ms")
+            }
+            SystemEventKind::ExtensionEvent { action, kind, name, ok, detail } => {
+                format!("{action} {kind}:{name} ok={ok} {detail}")
+            }
+            SystemEventKind::SandboxEvent { command, denied_paths, denied_network, decision, .. } => {
+                format!("{decision} denied_paths={denied_paths} net={denied_network} cmd={}", command.chars().take(60).collect::<String>())
+            }
+            SystemEventKind::ToolGuard(g) => {
+                format!(
+                    "tool={} stage={} {} scores={:?} {}ms {}",
+                    g.tool,
+                    g.stage,
+                    if g.passed { "ALLOW" } else { "BLOCK" },
+                    g.scores,
+                    g.latency_ms,
+                    if g.failed_modes.is_empty() { String::new() } else { format!("failed={:?}", g.failed_modes) },
+                )
+            }
+            SystemEventKind::LlmCall(c) => {
+                format!(
+                    "model={} in={} cached={}({:.0}%) out={} {}ms ${:.4}{}",
+                    c.model, c.input_tokens, c.cached_tokens, c.cache_hit_pct, c.output_tokens, c.latency_ms, c.cost_usd,
+                    c.error.as_deref().map(|e| format!(" err={e}")).unwrap_or_default()
+                )
+            }
+            SystemEventKind::DeciderCall { model, mode_count, latency_ms, scores, backend, .. } => {
+                format!("{backend} model={model} modes={mode_count} {latency_ms}ms scores={scores:?}")
+            }
+            SystemEventKind::ToolExec { tool, ok, duration_ms, out_chars, withheld_budget, .. } => {
+                format!("{tool} ok={ok} {duration_ms}ms out={out_chars}c{}", if *withheld_budget { " [budget_withheld]" } else { "" })
+            }
+            SystemEventKind::RunSummary(s) => {
+                format!(
+                    "outcome={} turns={} probes={}/{} llm={} decider={} cached={:.1}% cost=${:.4} wall={:.1}s",
+                    s.outcome, s.turns, s.probes_passed, s.probes_total, s.llm_calls, s.decider_calls, s.cache_hit_pct, s.cost_usd, s.wall_sec
+                )
+            }
+            other => serde_json::to_string(other).unwrap_or_default(),
+        };
+        println!(
+            "{} {:<18} {:<14} {}",
+            ev.ts, kind_s, agent_s, detail
+        );
+    }
+    Ok(())
 }

@@ -151,7 +151,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
         else:
             clean_model = raw_model
         max_turns = os.environ.get("MOCHI_MAX_TURNS", "512")
-        metrics_remote = "/logs/agent/mochi_metrics.json"
+        log_remote = "/logs/agent/system.jsonl"
 
         saved_keys = _load_mochi_config_keys()
         # Keep Mochi config & data outside `/tmp` so benchmark cleanup/scratch scripts cannot touch
@@ -198,7 +198,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
             f"mochi --workspace . --new run --auto-spec --no-sandbox {no_web_flag}"
             f"--model {shlex.quote(clean_model)} "
             f"--max-turns {shlex.quote(max_turns)} "
-            f"--metrics-out {shlex.quote(metrics_remote)} "
+            f"--log-out {shlex.quote(log_remote)} "
             f"--task {shlex.quote(instruction)} "
             "2>&1 | tee /logs/agent/mochi_stdout.log"
         )
@@ -218,6 +218,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
             "fi; "
             "if [ -n \"$CONV_DIR\" ] && [ -d \"$CONV_DIR\" ]; then "
             "  cp -a \"$CONV_DIR/ledger.json\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
+            "  cp -a \"$CONV_DIR/intent_state.toml\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/probes\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/adapters\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/subconversations\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
@@ -231,18 +232,32 @@ class MochiHarborAdapter(BaseInstalledAgent):
             pass
 
     def populate_context_post_run(self, context: AgentContext) -> None:
-        metrics_path = Path(self.logs_dir) / "mochi_metrics.json"
-        if not metrics_path.is_file():
+        log_path = Path(self.logs_dir) / "system.jsonl"
+        if not log_path.is_file():
             return
+        data: dict[str, Any] = {}
         try:
-            data: dict[str, Any] = json.loads(metrics_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            with log_path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(ev, dict) and ev.get("event") == "run_summary":
+                        data = ev
+        except OSError:
+            return
+        if not data:
             return
         context.n_input_tokens = int(data.get("input_tokens", 0))
         context.n_cache_tokens = int(data.get("cached_tokens", 0))
         context.n_output_tokens = int(data.get("output_tokens", 0))
         context.cost_usd = float(data.get("cost_usd", 0.0))
         timings = data.get("timings") or {}
+        gs = data.get("guard_summary") or {}
         context.metadata = {
             **(context.metadata or {}),
             "mochi_outcome": data.get("outcome"),
@@ -256,6 +271,9 @@ class MochiHarborAdapter(BaseInstalledAgent):
             "mochi_self_prunes": data.get("self_prunes"),
             "mochi_probes_passed": data.get("probes_passed"),
             "mochi_probes_total": data.get("probes_total"),
+            "mochi_guard_checks": gs.get("total_checks"),
+            "mochi_guard_stage1_blocked": gs.get("stage1_blocked"),
+            "mochi_guard_stage2_blocked": gs.get("stage2_blocked"),
             "mochi_wall_ms": timings.get("wall_ms", data.get("wall_ms")),
             "mochi_specifier_ms": timings.get("specifier_ms", data.get("specifier_ms")),
             "mochi_executor_ms": timings.get("executor_ms", data.get("executor_ms")),

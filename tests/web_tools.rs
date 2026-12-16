@@ -1,6 +1,7 @@
 use anyhow::Result;
 use mochi::llm::{LlmClient, MockLlmClient, ResponseItem};
 use mochi::web_fetch::{WebFetcher, extract_readable_markdown, validate_safe_url};
+use mochi::protocol::{DelegationPacket, FollowUpPacket};
 use mochi::web_research::{WebResearchManager, WebToolkit};
 use mochi::web_search::{BoundedLru, RustXngClient, VALID_CATEGORIES, normalize_category, strip_tracking_params};
 use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -155,22 +156,37 @@ async fn web_research_manager_spawn_push_delivery_send_and_kill() -> Result<()> 
 
     let tmp = tempdir()?;
     let llm: Arc<dyn LlmClient> = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("s1", "web_search", r#"{"query":"rust 2024","category":"it","limit":4}"#),
+        ResponseItem::function_call("s1", "web_search", r#"{"query":"rust 2024","category":"it","limit":4,"reason":"check Rust 2024 highlights"}"#),
         ResponseItem::assistant("- Rust 2024 stabilized let-chains (https://doc.rust-lang.org/edition-guide)."),
         ResponseItem::assistant("Follow-up confirmed: edition = \"2024\" in Cargo.toml."),
     ]));
     let toolkit = WebToolkit::new(tmp.path().to_path_buf(), 18998, Some(base));
     let mut mgr = WebResearchManager::new(llm, "nvidia/nemotron-3.5-lightning:free".into(), toolkit, Some(tmp.path().join("research")));
 
-    let rid = mgr.spawn("Search rust 2024 edition highlights", "Bullet list with URLs")?;
+    let pkt = DelegationPacket::simple(
+        "Search rust 2024 edition highlights",
+        "Verify Rust 2024 language updates",
+        "Bullet list with URLs",
+        "Key highlights verified with official URLs",
+    );
+    let rid = mgr.spawn_packet(&pkt)?;
     let note = mgr.wait_for_next().await.expect("completion pushed automatically");
     assert_eq!(note.research_id, rid);
     assert!(note.ok);
     assert!(note.report.contains("let-chains"));
     assert!(tmp.path().join("research").join(format!("{rid}.jsonl")).is_file());
 
-    // Continue existing thread via send()
-    let ack = mgr.send(&rid, "Also confirm Cargo.toml edition syntax")?;
+    // Continue existing thread via send_packet()
+    let fup = FollowUpPacket {
+        delta: mochi::protocol::FollowUpDelta {
+            objective: "Also confirm Cargo.toml edition syntax".into(),
+            rationale: "Need exact manifest value".into(),
+            new_facts: vec![],
+            requirements: vec![],
+            prohibitions: vec![],
+        },
+    };
+    let ack = mgr.send_packet(&rid, &fup)?;
     assert!(ack.contains(&rid), "unexpected ack: {ack}");
     let note2 = mgr.wait_for_next().await.expect("follow-up completion pushed");
     assert!(note2.report.contains("2024"));
@@ -270,7 +286,7 @@ async fn http_retry_recovers_after_transient_503_and_formats_friendly_ui_error()
 
 #[test]
 fn canonical_session_ids_role_parsing_and_compact_cache_keys() {
-    use mochi::bench_metrics::parse_session_role;
+    use mochi::system_log::parse_session_role;
     use mochi::config::MochiConfig;
     use mochi::llm::compact_cache_key;
 
@@ -311,7 +327,7 @@ fn canonical_session_ids_role_parsing_and_compact_cache_keys() {
 
 #[tokio::test]
 async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_stable_kv_prefix() -> Result<()> {
-    use mochi::bench_metrics::CountingLlmClient;
+    use mochi::system_log::SystemLogLlmClient;
     use mochi::config::MochiConfig;
     use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
     use mochi::openai_types::ToolChoice;
@@ -335,7 +351,7 @@ async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_sta
     replies.push(ResponseItem::assistant("Quick report from wr-2."));
 
     let mock_wr = Arc::new(MockLlmClient::new(replies));
-    let counting_wr = Arc::new(CountingLlmClient::new(Arc::clone(&mock_wr) as Arc<dyn mochi::llm::LlmClient>));
+    let counting_wr = Arc::new(SystemLogLlmClient::new(Arc::clone(&mock_wr) as Arc<dyn mochi::llm::LlmClient>));
     let tk = WebToolkit::new(tmp.path().join("data"), 19991, None);
     let mut mgr = WebResearchManager::new(
         Arc::clone(&counting_wr) as Arc<dyn mochi::llm::LlmClient>,
@@ -346,11 +362,11 @@ async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_sta
     .with_session_prefix(cfg.session_id("web_research", "specifier"))
     .with_max_steps(6);
 
-    let id1 = mgr.spawn("step-budget plan", "bullets")?;
+    let id1 = mgr.spawn_packet(&DelegationPacket::simple("step-budget plan", "test step budget", "bullets", "report ready"))?;
     let n1 = mgr.wait_for_next().await.expect("wr-1 notif");
     assert!(n1.ok && n1.research_id == id1 && n1.report.contains("wr-1"));
 
-    let id2 = mgr.spawn("quick plan", "bullets")?;
+    let id2 = mgr.spawn_packet(&DelegationPacket::simple("quick plan", "test quick synthesis", "bullets", "report ready"))?;
     let n2 = mgr.wait_for_next().await.expect("wr-2 notif");
     assert!(n2.ok && n2.research_id == id2 && n2.report.contains("wr-2"));
 
@@ -374,7 +390,7 @@ async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_sta
         ResponseItem::assistant("Answer one."),
         ResponseItem::assistant("Answer two."),
     ]));
-    let counting_fact = Arc::new(CountingLlmClient::new(Arc::clone(&mock_fact) as Arc<dyn mochi::llm::LlmClient>));
+    let counting_fact = Arc::new(SystemLogLlmClient::new(Arc::clone(&mock_fact) as Arc<dyn mochi::llm::LlmClient>));
     let mut fact_agent = ProjectFactAgent::new(&cfg, Arc::clone(&counting_fact) as Arc<dyn mochi::llm::LlmClient>);
     let _ = fact_agent.ask("What files exist?").await?;
     let mut ledger = LivingLedger::default();
@@ -393,9 +409,9 @@ async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_sta
     assert!(fact_traces.iter().all(|t| t.session == "project_fact" && t.session_id == "mochi:p1:project:project_fact:main"));
     assert_eq!(fact_traces[1].prefix_stable, Some(true));
 
-    // 3. CountingLlmClient::decide_noul records canonical role + full session_id trace
+    // 3. SystemLogLlmClient::decide_noul records canonical role + full session_id trace
     let mock_dec = Arc::new(MockLlmClient::new(Vec::<ResponseItem>::new()).with_decisions([(true, 0.94)]));
-    let counting_dec = CountingLlmClient::new(mock_dec as Arc<dyn mochi::llm::LlmClient>);
+    let counting_dec = SystemLogLlmClient::new(mock_dec as Arc<dyn mochi::llm::LlmClient>);
     let sid = cfg.session_id("clone_verdict", "esc-req_7");
     let dec = counting_dec.decide_noul("perplexity/pplx-decider-v1.3:free", serde_json::json!("looks great"), "approve?", "yes", "no", Some(&sid)).await?;
     assert_eq!(dec, Some((true, 0.94)));

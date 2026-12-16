@@ -154,6 +154,30 @@ pub fn probe_header_stake(src: &str) -> Option<u8> {
     reqs.into_iter().map(|r| r.stake).max()
 }
 
+/// Extracts optional `//! @constraints:` lines declared in a Rust Probe header (propagated to Executor).
+pub fn probe_header_constraints(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let trimmed = line.trim();
+        let Some(body) = trimmed.strip_prefix("//!").map(str::trim) else {
+            if !trimmed.is_empty() && !trimmed.starts_with("//") { break; }
+            continue;
+        };
+        if let Some(after_at) = body.strip_prefix('@')
+            && let Some((k, v)) = after_at.split_once(':')
+            && k.trim().eq_ignore_ascii_case("constraints")
+        {
+            for part in v.split(';') {
+                let t = part.trim();
+                if !t.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                    out.push(t.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 struct DraftBlock { start_line: usize, id: Option<String>, summary: Option<String>, rationale: Option<String>, context: Option<String>, stake_raw: Option<String>, seen_keys: HashSet<String> }
 
@@ -186,8 +210,8 @@ pub fn parse_probe_metadata_comments(source: &str, probe_name: &str) -> (Vec<Req
         };
         let key = raw_key.trim().to_ascii_lowercase();
         let val = raw_val.trim();
-        if key == "deps" {
-            // Optional Rust crate dependencies (`//! @deps: serde_json = "1"`) are parsed & validated by `probe_crates`.
+        if key == "deps" || key == "constraints" {
+            // Optional Rust crate dependencies (`//! @deps:`) and Executor constraints (`//! @constraints:`).
             continue;
         }
         if key == "id" {
@@ -198,7 +222,7 @@ pub fn parse_probe_metadata_comments(source: &str, probe_name: &str) -> (Vec<Req
             continue;
         }
         if !matches!(key.as_str(), "summary" | "rationale" | "context" | "stake") {
-            errors.push(format!("probe '{probe_name}.rs' line {line_no}: unknown metadata key '@{key}' (allowed: @id, @summary, @rationale, @context, @stake, @deps)"));
+            errors.push(format!("probe '{probe_name}.rs' line {line_no}: unknown metadata key '@{key}' (allowed: @id, @summary, @rationale, @context, @stake, @deps, @constraints)"));
             continue;
         }
         let slot = current.get_or_insert_with(|| DraftBlock { start_line: line_no, ..Default::default() });

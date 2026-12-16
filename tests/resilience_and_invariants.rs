@@ -1,7 +1,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use mochi::banner::{ExitReceipt, format_exit_receipt};
-use mochi::bench_metrics::{CountingLlmClient, TokenUsageTotals};
+use mochi::system_log::{SystemEventKind, SystemLog, SystemLogLlmClient, TokenUsageTotals, read_system_log};
 use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use mochi::config::MochiConfig;
 use mochi::embedder::Embedder;
@@ -182,17 +182,26 @@ async fn openrouter_parses_incomplete_max_output_tokens_and_executor_recovers_cl
                 })
             } else {
                 Ok(ModelResponse {
-                    output: vec![ResponseItem::function_call("c1", "done", r#"{"summary":"done cleanly"}"#)],
+                    output: vec![ResponseItem::function_call("c1", "done", r#"{"summary":"Completed task cleanly after recovery","reason":"verified completion with zero remaining work"}"#)],
                     input_tokens: 220, cached_tokens: 180, output_tokens: 20, reasoning_tokens: 0, cost_usd: 0.0,
                     model: req.model.into(), routed_model: None, incomplete_reason: None,
                 })
             }
         }
+        async fn decide_noul_batch(
+            &self,
+            _model: &str,
+            _state: Value,
+            questions: &[(&str, &str, &str, &str)],
+            _session_id: Option<&str>,
+        ) -> Result<Option<std::collections::HashMap<String, f32>>> {
+            Ok(Some(questions.iter().map(|(k, ..)| ((*k).to_string(), 0.95)).collect()))
+        }
     }
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let llm = IncompleteOnceLlm { n: AtomicUsize::new(0), seen: std::sync::Mutex::new(vec![]) };
-    let spec = ProbeSpec { name: "p".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] };
+    let spec = ProbeSpec { name: "p".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] };
     let mut exec = ExecutorLoop::new(&cfg, &llm, vec![spec], None, &NoopSpec);
     let out = exec.run("task", &mut |_| {}).await?;
     assert!(matches!(out, ExecutorOutcome::Done { .. }));
@@ -223,9 +232,14 @@ async fn bench_metrics_detects_prefix_breaks_and_accounts_failed_llm_wait() -> R
         }
     }
     let tmp_sink = tempdir()?;
-    let live_path = tmp_sink.path().join("live_metrics.json");
-    let counter = CountingLlmClient::new(Arc::new(FailOn4thLlm { n: AtomicUsize::new(0) }))
-        .with_live_sink(live_path.clone(), std::time::Instant::now(), "m".into(), tmp_sink.path().to_path_buf());
+    let live_path = tmp_sink.path().join("system.jsonl");
+    let sys_log = Arc::new(SystemLog::new(Some(live_path.clone()), None));
+    let counter = SystemLogLlmClient::with_shared_and_log(
+        Arc::new(FailOn4thLlm { n: AtomicUsize::new(0) }),
+        Arc::new(std::sync::Mutex::new(TokenUsageTotals::default())),
+        sys_log,
+    )
+    .with_run_context(std::time::Instant::now(), "m".into(), tmp_sink.path().to_path_buf(), None, None);
     let i1 = [ResponseItem::user("a")];
     let i2 = [ResponseItem::user("a"), ResponseItem::assistant("ok"), ResponseItem::user("b")];
     let i3 = [ResponseItem::user("MUTATED_PREFIX"), ResponseItem::assistant("ok"), ResponseItem::user("b")];
@@ -245,11 +259,15 @@ async fn bench_metrics_detects_prefix_breaks_and_accounts_failed_llm_wait() -> R
     assert_eq!(snap.reasoning_tokens, 12);
     assert_eq!(snap.failed_calls, 1);
     assert!(snap.llm_wait_ms >= 35, "failed call wait time must count toward llm_wait_ms, got {}", snap.llm_wait_ms);
-    let live_json: Value = serde_json::from_str(&fs::read_to_string(&live_path)?)?;
-    assert_eq!(live_json["outcome"], "in_progress");
-    assert_eq!(live_json["llm_calls"], 3);
-    assert_eq!(live_json["failed_calls"], 1);
-    assert_eq!(live_json["reasoning_tokens"], 12);
+    let logged = read_system_log(&live_path)?;
+    let last_summary = logged.iter().rev().find_map(|e| match &e.kind {
+        SystemEventKind::RunSummary(s) => Some(s),
+        _ => None,
+    }).expect("live RunSummary in system.jsonl");
+    assert_eq!(last_summary.outcome, "in_progress");
+    assert_eq!(last_summary.llm_calls, 3);
+    assert_eq!(last_summary.failed_calls, 1);
+    assert_eq!(last_summary.reasoning_tokens, 12);
     Ok(())
 }
 
@@ -406,11 +424,11 @@ async fn worktree_monorepo_subdir_isolation_and_post_merge_regression_check() ->
 
     let cfg = MochiConfig::for_workspace(&sub);
     let probes = vec![
-        (None, ProbeSpec { name: "sub_p".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] }),
+        (None, ProbeSpec { name: "sub_p".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
     let llm = Arc::new(MockLlmClient::new([
-        r#"{"action":"bash","command":"pwd > where.txt && echo ok > out.txt","timeout_sec":5}"#,
-        r#"{"action":"done","summary":"sub done"}"#,
+        r#"{"action":"bash","command":"pwd > where.txt && echo ok > out.txt","timeout_sec":5,"reason":"record subdir CWD and deliverable"}"#,
+        r#"{"action":"done","summary":"sub done cleanly","reason":"created out.txt and where.txt inside monorepo subdir"}"#,
     ]));
     let results = run_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "write in subdir", 1, None, None).await?;
     assert!(results[0].merged);

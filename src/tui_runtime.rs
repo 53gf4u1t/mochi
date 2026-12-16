@@ -1,4 +1,4 @@
-use crate::bench_metrics::{CountingLlmClient, TokenUsageTotals};
+use crate::system_log::{SystemEventKind, SystemLogLlmClient, TokenUsageTotals};
 use crate::bg_worker::{BgMsg, RagRecord, SharedRag, index_rag_realtime, resolve_user_escalation};
 use crate::clone::{CloneBackend, OptiqCloneClient};
 use crate::companion::Companion;
@@ -190,8 +190,17 @@ pub(crate) fn spawn_ui_command(
                         );
                         return;
                     };
-                    let counting = Arc::new(CountingLlmClient::new(Arc::new(llm_client)));
+                    let counting = Arc::new(SystemLogLlmClient::new(Arc::new(llm_client)));
                     let run_cfg = config.with_settings(&settings);
+                    crate::system_log::emit(
+                        run_cfg.project_id.as_deref(),
+                        run_cfg.conversation_id.as_deref(),
+                        SystemEventKind::UserMessage {
+                            channel: "tui_project_fact".into(),
+                            chars: text.len(),
+                            attachments: 0,
+                        },
+                    );
                     let mut agent = crate::research::ProjectFactAgent::new(&run_cfg, counting);
                     match agent.ask_at(&text, "user", sent_ms).await {
                         Ok(reply) => send_scoped(
@@ -251,10 +260,15 @@ pub(crate) fn spawn_ui_command(
             return;
         };
         let config = config.with_settings(&settings);
-        let llm: Arc<dyn LlmClient> = Arc::new(CountingLlmClient::with_shared(
-            Arc::new(chain),
-            session_usage,
-        ));
+        let llm: Arc<dyn LlmClient> = Arc::new(
+            SystemLogLlmClient::with_shared(Arc::new(chain), session_usage).with_run_context(
+                std::time::Instant::now(),
+                config.companion_model.clone(),
+                config.conversation_dir.clone(),
+                config.project_id.clone(),
+                config.conversation_id.clone(),
+            ),
+        );
         let clone_opt: Option<Arc<dyn CloneBackend>> = Some(Arc::new(OptiqCloneClient::new(
             config.clone_url.clone(),
             config.clone_model.clone(),
@@ -266,6 +280,15 @@ pub(crate) fn spawn_ui_command(
             .unwrap_or_else(|| "tui".into());
         match cmd {
             UiCommand::SendUserMessage { text, sent_ms } => {
+                crate::system_log::emit(
+                    config.project_id.as_deref(),
+                    config.conversation_id.as_deref(),
+                    SystemEventKind::UserMessage {
+                        channel: "tui_companion".into(),
+                        chars: text.len(),
+                        attachments: 0,
+                    },
+                );
                 let _turn_guard = companion_lock.lock().await;
                 let mut orch = Companion::new(config.clone(), llm, clone_opt);
                 send_scoped(

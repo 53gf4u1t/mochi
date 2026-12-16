@@ -162,18 +162,18 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
         cfg.adapters_dir().display(),
     );
     let llm = MockLlmClient::new([
-        serde_json::json!({"action":"bash","command":write_adapter,"timeout_sec":10}).to_string(),
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#.into(),
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#.into(),
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#.into(),
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#.into(),
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#.into(),
-        r#"{"action":"submit_appeal","appeal":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":true,"flaw_description":"my bug","tried_and_failed":["retry"],"logical_proof":"my code failed"}}"#.into(),
-        r#"{"action":"submit_appeal","appeal":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":false,"flaw_description":"Probe expects count==0 after 1 add","tried_and_failed":["Verified add increments"],"logical_proof":"Adding 1 item implies count==1, contradicting count==0"}}"#.into(),
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#.into(),
-        r#"{"action":"bash","command":"python3 -c \"print('x'*4000)\"","timeout_sec":5}"#.into(),
-        r#"{"action":"mark_prunable","call_ids":["exec_10"],"note":"discarded verbose output"}"#.into(),
-        r#"{"action":"done","summary":"Passed probes after appeal & automatic KV GC"}"#.into(),
+        serde_json::json!({"action":"bash","command":write_adapter,"timeout_sec":10,"reason":"write habit adapter script"}).to_string(),
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 1"}"#.into(),
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 2"}"#.into(),
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 3"}"#.into(),
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 4"}"#.into(),
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 5"}"#.into(),
+        r#"{"action":"submit_appeal","situation":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":true,"summary":"my bug in adapter"},"background":{"tried_and_failed":["retry adapter run"],"commands_run":["mochi probe run"],"observed_evidence":"my code failed with wrong count"},"assessment":{"flaw_analysis":"my code failed to increment properly"},"recommendation":{"requested_resolution":"fix my code directly"}}"#.into(),
+        r#"{"action":"submit_appeal","situation":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":false,"summary":"Probe expects count==0 after 1 add"},"background":{"tried_and_failed":["Verified add increments count to 1"],"commands_run":["mochi probe run"],"observed_evidence":"expected count=0, got {\"count\":1}"},"assessment":{"flaw_analysis":"Adding 1 item implies count==1, contradicting probe expectation count==0"},"recommendation":{"requested_resolution":"Update probe check to expect count==1"}}"#.into(),
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"verify fixed probe passes"}"#.into(),
+        r#"{"action":"bash","command":"python3 -c \"print('x'*4000)\"","timeout_sec":5,"reason":"generate large output for prune test"}"#.into(),
+        r#"{"action":"mark_prunable","call_ids":["exec_10"],"note":"discarded verbose output","reason":"drop noisy python output no longer needed"}"#.into(),
+        r#"{"action":"done","summary":"Passed probes after appeal & automatic KV GC","reason":"all probe checks passed cleanly after probe fix"}"#.into(),
     ]);
 
     let specifier = BugFixingSpecifier { appeals_seen: AtomicUsize::new(0), fixed_probe_path: probe_file.clone(), workspace: dir.path().to_path_buf(), bin_dir };
@@ -218,7 +218,7 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
     let judge: Arc<dyn mochi::probe::SubjectiveEvaluator> = Arc::new(CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Minimal", 0.75));
     let probe = ProbeSpec {
         name: "taste_probe".into(), adapter_cmd: vec![], resource_version: "v1".into(),
-        probe_binary: None, probe_source_hash: None,
+        probe_binary: None, probe_source_hash: None, constraints: vec![],
         requests: vec![ProbeRequest {
             id: "hero_vibe".into(), spec_code: "judge hero vibe".into(), action: "add".into(),
             payload: serde_json::json!({"name": "hero"}), intermediate_cleanup: None,
@@ -229,8 +229,8 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
 
     // Run 1: Executor writes partial_work.txt inside its worktree, then pauses on Judge EscalatedToUser!
     let llm1 = Arc::new(MockLlmClient::new([
-        r#"{"action":"bash","command":"echo wip_saved > partial_work.txt","timeout_sec":5}"#,
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30}"#,
+        r#"{"action":"bash","command":"echo wip_saved > partial_work.txt","timeout_sec":5,"reason":"write partial deliverable to worktree"}"#,
+        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe to trigger subjective judge check"}"#,
     ]));
     let r1 = run_parallel_worktrees(&cfg, llm1, vec![(None, probe.clone())], Some(Arc::clone(&judge)), Arc::new(NoopSpec), "Verify taste", 1, None, None).await?;
     let (esc_q, esc_c, esc_key) = match &r1[0].outcome {
@@ -298,7 +298,11 @@ fn main() {
     let plan_args = serde_json::json!({
         "upsert_probes": [{
             "probe_name": "smoke_rs_probe", "probe_id": "smoke-rust-probe", "stake": 9,
-            "scope_and_requirements": "Verify zero-dependency Rust probe check"
+            "mission": {"objective": "Verify zero-dependency Rust probe check", "why": "Fast compile and deterministic check"},
+            "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
+            "boundaries": {"requirements": ["Compile zero-dependency Rust probe"], "prohibitions": [], "non_goals": []},
+            "acceptance": {"expected_output": "Compiled probe binary", "done_when": ["smoke_rs_probe.rs compiles and passes --describe"]},
+            "contingency": {"if_blocked": null}
         }],
         "remove_probes": [],
         "summary": "Planned smoke_rs_probe covering all requirements"
@@ -308,14 +312,14 @@ fn main() {
         mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_plan", "commit_probe_plan", plan_args)),
         // Per-Probe Specifier runs 2 parallel bash calls, marks noisy output prunable, writes bad metadata -> rejected -> fixes -> publishes valid v1:
         mochi::llm::MockReply(vec![
-            mochi::llm::ResponseItem::function_call("s_ls1", "bash", serde_json::json!({"command": "echo inspect_ok", "timeout_sec": 5}).to_string()),
-            mochi::llm::ResponseItem::function_call("s_ls2", "bash", serde_json::json!({"command": "python3 -c \"print('parallel_ok ' + 'z'*4000)\"", "timeout_sec": 5}).to_string()),
+            mochi::llm::ResponseItem::function_call("s_ls1", "bash", serde_json::json!({"command": "echo inspect_ok", "timeout_sec": 5, "reason": "check workspace readiness"}).to_string()),
+            mochi::llm::ResponseItem::function_call("s_ls2", "bash", serde_json::json!({"command": "python3 -c \"print('parallel_ok ' + 'z'*4000)\"", "timeout_sec": 5, "reason": "inspect parallel output"}).to_string()),
         ]),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_mark", "mark_prunable", r#"{"call_ids":["s_ls2"],"note":"parallel check done"}"#)),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_bad", "bash", serde_json::json!({"command": bad_cmd, "timeout_sec": 10}).to_string())),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_pub1", "publish_probe", r#"{"summary":"Premature v1 with bad metadata"}"#)),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_fix", "bash", serde_json::json!({"command": fix_cmd, "timeout_sec": 10}).to_string())),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_pub2", "publish_probe", r#"{"summary":"Fixed metadata and compiled smoke_rs_probe.rs"}"#)),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_mark", "mark_prunable", r#"{"call_ids":["s_ls2"],"note":"parallel check done","reason":"noisy output no longer needed"}"#)),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_bad", "bash", serde_json::json!({"command": bad_cmd, "timeout_sec": 10, "reason": "write initial probe source"}).to_string())),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_pub1", "publish_probe", r#"{"summary":"Premature v1 with bad metadata","reason":"testing ledger validation failure handling"}"#)),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_fix", "bash", serde_json::json!({"command": fix_cmd, "timeout_sec": 10, "reason": "fix probe metadata headers"}).to_string())),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_pub2", "publish_probe", r#"{"summary":"Fixed metadata and compiled smoke_rs_probe.rs","reason":"metadata headers corrected and probe compiles cleanly"}"#)),
     ]));
 
     let mut comp = Companion::new(cfg.clone(), Arc::clone(&mock) as Arc<dyn mochi::llm::LlmClient>, None)
@@ -365,16 +369,16 @@ async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<
 
     let cfg = MochiConfig::for_workspace(ws);
     let probes = vec![
-        (None, ProbeSpec { name: "probe_alpha".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] }),
-        (None, ProbeSpec { name: "probe_beta".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] }),
+        (None, ProbeSpec { name: "probe_alpha".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_beta".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
 
     // Queue 2 turns each for 2 concurrent ExecutorLoops running in isolated worktrees
     let llm = Arc::new(MockLlmClient::new([
-        r#"{"action":"bash","command":"echo alpha > alpha.txt","timeout_sec":5}"#,
-        r#"{"action":"bash","command":"echo beta > beta.txt","timeout_sec":5}"#,
-        r#"{"action":"done","summary":"alpha done"}"#,
-        r#"{"action":"done","summary":"beta done"}"#,
+        r#"{"action":"bash","command":"echo alpha > alpha.txt","timeout_sec":5,"reason":"create alpha deliverable"}"#,
+        r#"{"action":"bash","command":"echo beta > beta.txt","timeout_sec":5,"reason":"create beta deliverable"}"#,
+        r#"{"action":"done","summary":"alpha done cleanly","reason":"alpha.txt created and verified in worktree"}"#,
+        r#"{"action":"done","summary":"beta done cleanly","reason":"beta.txt created and verified in worktree"}"#,
     ]));
 
     let results = run_parallel_worktrees(
@@ -408,20 +412,20 @@ async fn workflow_parallel_worktree_conflict_resolved_by_merger_executor() -> Re
 
     let cfg = MochiConfig::for_workspace(ws);
     let probes = vec![
-        (None, ProbeSpec { name: "probe_one".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] }),
-        (None, ProbeSpec { name: "probe_two".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] }),
+        (None, ProbeSpec { name: "probe_one".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_two".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
 
     // 2 sequential worktrees (max_parallel=1 so mock turn order is deterministic) both edit shared.txt -> merge conflict
     // -> Merger Executor runs automatically to reconcile both changes and call done!
     let llm = Arc::new(MockLlmClient::new([
-        r#"{"action":"bash","command":"echo alpha > shared.txt","timeout_sec":5}"#,
-        r#"{"action":"done","summary":"one done"}"#,
-        r#"{"action":"bash","command":"echo beta > shared.txt","timeout_sec":5}"#,
-        r#"{"action":"done","summary":"two done"}"#,
+        r#"{"action":"bash","command":"echo alpha > shared.txt","timeout_sec":5,"reason":"write alpha to shared.txt"}"#,
+        r#"{"action":"done","summary":"one done cleanly","reason":"alpha written to shared.txt in worktree"}"#,
+        r#"{"action":"bash","command":"echo beta > shared.txt","timeout_sec":5,"reason":"write beta to shared.txt"}"#,
+        r#"{"action":"done","summary":"two done cleanly","reason":"beta written to shared.txt in worktree"}"#,
         // Merger Executor turns:
-        r#"{"action":"bash","command":"printf 'alpha\nbeta\n' > shared.txt","timeout_sec":5}"#,
-        r#"{"action":"done","summary":"merged alpha and beta cleanly"}"#,
+        r#"{"action":"bash","command":"printf 'alpha\nbeta\n' > shared.txt","timeout_sec":5,"reason":"merge alpha and beta lines"}"#,
+        r#"{"action":"done","summary":"merged alpha and beta cleanly","reason":"resolved conflict in shared.txt preserving both lines"}"#,
     ]));
 
     let results = run_parallel_worktrees(

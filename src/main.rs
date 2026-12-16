@@ -2,9 +2,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mochi::cli::{
     AuthCommands, CloneCommands, ConfigCommands, PersonaCommands, ProbeCommands, ProfileCommands,
-    RagCommands, run_auth_cmd, run_clone_cmd, run_config_cmd, run_headless_cmd, run_persona_cmd,
-    run_probe_check_cmd, run_probe_cmd, run_profile_cmd, run_rag_cmd, run_rust_build_cmd,
-    run_smoke_cmd, run_update_cmd,
+    RagCommands, run_auth_cmd, run_clone_cmd, run_config_cmd, run_headless_cmd, run_log_cmd,
+    run_persona_cmd, run_probe_check_cmd, run_probe_cmd, run_profile_cmd, run_rag_cmd,
+    run_rust_build_cmd, run_smoke_cmd, run_update_cmd,
 };
 use mochi::cli_stateful::{
     ThemeCommands, run_answer_cmd, run_ask_cmd, run_probes_cmd, run_resolve_cmd, run_status_cmd,
@@ -134,7 +134,23 @@ enum Commands {
         #[arg(long)] model: Option<String>,
         #[arg(long)] no_sandbox: bool,
         #[arg(long)] no_web: bool,
-        #[arg(long)] metrics_out: Option<PathBuf>,
+        /// Optional mirror file path for the unified system log (JSONL)
+        #[arg(long)] log_out: Option<PathBuf>,
+    },
+    /// Inspect the unified System Log (startup timings, TUI/CLI actions, LLM/Decider calls, ToolGuard verdicts)
+    Log {
+        /// Number of most recent matching events to display (0 for all)
+        #[arg(long, default_value_t = 40)] tail: usize,
+        /// Filter by event kind (e.g. startup, llm_call, decider_call, tool_guard, tui_event, settings_changed)
+        #[arg(long)] kind: Option<String>,
+        /// Filter by agent/session name substring
+        #[arg(long)] agent: Option<String>,
+        /// Show aggregate summary instead of individual events
+        #[arg(long)] summary: bool,
+        /// Output raw JSON / JSONL
+        #[arg(long)] json: bool,
+        /// Inspect an explicit system.jsonl file path instead of the default system log
+        #[arg(long)] file: Option<PathBuf>,
     },
     /// Send 1 small connectivity ping each to configured Companion and Executor models
     Smoke,
@@ -186,7 +202,19 @@ fn block_on_lean<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<
 }
 
 fn main() {
-    if let Err(e) = run_main() {
+    mochi::system_log::mark_process_boot();
+    let res = run_main();
+    let exit_code = i32::from(res.is_err());
+    mochi::system_log::emit(
+        None,
+        None,
+        mochi::system_log::SystemEventKind::Shutdown {
+            exit_code,
+            wall_ms: mochi::system_log::process_uptime_ms(),
+            resources: mochi::system_log::capture_resource_profile(),
+        },
+    );
+    if let Err(e) = res {
         let f = mochi::banner::CliFmt::stderr();
         f.err(format!("{e:#}"));
         std::process::exit(1);
@@ -261,19 +289,84 @@ fn try_run_via_bridge(cmd: &Commands) -> Option<Result<()>> {
     }))
 }
 
+fn cmd_mode_label(cmd: &Commands) -> &'static str {
+    match cmd {
+        Commands::Tui => "tui",
+        Commands::Ask { .. } => "ask",
+        Commands::Answer { .. } => "answer",
+        Commands::Status { .. } => "status",
+        Commands::Probes { .. } => "probes",
+        Commands::Resolve { .. } => "resolve",
+        Commands::Theme { .. } => "theme",
+        Commands::Setup { .. } => "setup",
+        Commands::Config { .. } => "config",
+        Commands::Auth { .. } => "auth",
+        Commands::Profile { .. } => "profile",
+        Commands::Persona { .. } => "persona",
+        Commands::Clone { .. } => "clone",
+        Commands::Chat { .. } => "chat",
+        Commands::Project { .. } => "project",
+        Commands::Update { .. } => "update",
+        Commands::Uninstall { .. } => "uninstall",
+        Commands::Probe { .. } => "probe",
+        Commands::Rust { .. } => "rust",
+        Commands::Rag { .. } => "rag",
+        Commands::Run { .. } => "run",
+        Commands::Log { .. } => "log",
+        Commands::Smoke => "smoke",
+        Commands::Ext { .. } => "ext",
+        Commands::Skill { .. } => "skill",
+        Commands::Mcp { .. } => "mcp",
+        Commands::Plugin { .. } => "plugin",
+        Commands::Web { .. } => "web",
+        Commands::Schedule { .. } => "schedule",
+        Commands::Ragd { .. } => "ragd",
+    }
+}
+
 fn run_main() -> Result<()> {
     let cli = Cli::parse();
     let cmd = cli.command.unwrap_or(Commands::Tui);
     if let Some(res) = try_run_via_bridge(&cmd) {
         return res;
     }
+    let mirror_log = match &cmd {
+        Commands::Run { log_out, .. } => log_out.clone(),
+        _ => None,
+    };
+    let data_dir = UserSettings::data_dir();
+    if !matches!(cmd, Commands::Log { .. }) {
+        mochi::system_log::init_global_log(
+            mochi::system_log::default_log_path(&data_dir),
+            mirror_log,
+        );
+    }
+    let settings_t0 = std::time::Instant::now();
     let cfg_path = UserSettings::config_file_path();
     let settings = UserSettings::load_from(&cfg_path)?;
+    let settings_ms = settings_t0.elapsed().as_millis() as u64;
+    let init_t0 = std::time::Instant::now();
     let store = SessionStore::default_global();
     let cfg = MochiConfig::for_workspace(&cli.workspace)
         .with_settings(&settings)
         .with_global_user_store();
     cfg.validate()?;
+    let git_init_ms = init_t0.elapsed().as_millis() as u64;
+    let mode_label = cmd_mode_label(&cmd);
+    if !matches!(cmd, Commands::Log { .. }) {
+        mochi::system_log::emit(
+            cfg.project_id.as_deref(),
+            cfg.conversation_id.as_deref(),
+            mochi::system_log::SystemEventKind::Startup {
+                mode: mode_label.into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                workspace: cli.workspace.display().to_string(),
+                init_ms: mochi::system_log::process_uptime_ms(),
+                settings_ms,
+                git_init_ms,
+            },
+        );
+    }
 
     let attach = |cfg: MochiConfig| -> Result<MochiConfig> {
         let start_new = cli.new && !cli.continue_conv;
@@ -284,6 +377,7 @@ fn run_main() -> Result<()> {
     let skip_hw_prompt = matches!(
         cmd,
         Commands::Ragd { .. }
+            | Commands::Log { .. }
             | Commands::Probe { .. }
             | Commands::Rust { .. }
             | Commands::Setup { .. }
@@ -300,10 +394,12 @@ fn run_main() -> Result<()> {
             | Commands::Resolve { json: true, .. }
     );
     if !skip_hw_prompt {
-        prompt_hardware_embedder_mismatch(&UserSettings::data_dir(), settings.embed_dim);
+        prompt_hardware_embedder_mismatch(&data_dir, settings.embed_dim);
     }
 
-    match cmd {
+    let cmd_t0 = std::time::Instant::now();
+    let is_log_cmd = matches!(cmd, Commands::Log { .. });
+    let result = match cmd {
         Commands::Tui => block_on_lean(run_tui(attach(cfg)?, settings, cfg_path)),
         Commands::Ask { message, wait, json } => block_on_lean(async { run_ask_cmd(&attach(cfg)?, &settings, &message, wait, json).await }),
         Commands::Answer { choice, note, wait, json } => block_on_lean(async { run_answer_cmd(&attach(cfg)?, &settings, &choice, note, wait, json).await }),
@@ -382,7 +478,7 @@ fn run_main() -> Result<()> {
             run_rust_build_cmd(&c, &src, &out).await
         }),
         Commands::Rag { action } => run_rag_cmd(&cfg, &settings, action),
-        Commands::Run { task, spec, parallel, auto_spec, max_turns, model, no_sandbox, no_web, metrics_out } => block_on_lean(async {
+        Commands::Run { task, spec, parallel, auto_spec, max_turns, model, no_sandbox, no_web, log_out } => block_on_lean(async {
             let mut c = attach(cfg)?;
             if let Some(t) = max_turns { c.max_executor_turns = t; c.max_specifier_turns = t; }
             if let Some(m) = model {
@@ -395,8 +491,11 @@ fn run_main() -> Result<()> {
             }
             if no_sandbox { c.sandbox_enabled = false; }
             if no_web { c.web_research_enabled = false; }
-            run_headless_cmd(&c, &settings, &task, &spec, parallel, auto_spec, metrics_out.as_deref()).await
+            run_headless_cmd(&c, &settings, &task, &spec, parallel, auto_spec, log_out.as_deref()).await
         }),
+        Commands::Log { tail, kind, agent, summary, json, file } => {
+            run_log_cmd(tail, kind.as_deref(), agent.as_deref(), summary, json, file.as_deref())
+        }
         Commands::Smoke => block_on_lean(run_smoke_cmd(&cfg, &settings)),
         Commands::Ext { action } => block_on_lean(async { run_ext_cli(action, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
         Commands::Skill { action } => block_on_lean(async { run_skill_cli(action, &cli.workspace, &UserSettings::config_dir(), &UserSettings::data_dir()).await }),
@@ -431,5 +530,18 @@ fn run_main() -> Result<()> {
         Commands::Ragd { dim, idle_secs } => {
             mochi::ragd::run_ragd_server(&UserSettings::data_dir(), &mochi::embedder::default_model_cache_dir(), dim, idle_secs)
         }
+    };
+    if !is_log_cmd {
+        mochi::system_log::emit(
+            None,
+            None,
+            mochi::system_log::SystemEventKind::CliCommand {
+                command: mode_label.into(),
+                ok: result.is_ok(),
+                duration_ms: cmd_t0.elapsed().as_millis() as u64,
+                detail: result.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default(),
+            },
+        );
     }
+    result
 }

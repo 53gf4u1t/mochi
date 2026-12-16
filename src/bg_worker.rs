@@ -1,4 +1,4 @@
-use crate::bench_metrics::{CountingLlmClient, TokenUsageTotals};
+use crate::system_log::{SystemEventKind, SystemLogLlmClient, TokenUsageTotals};
 use crate::cache::{CacheEntry, SpecCache, now_unix_secs};
 use crate::clone::{CloneJudge, OptiqCloneClient, decide_verdict, parse_clone_verdict};
 use crate::clone_data::{record_contradiction_resolution, record_escalation_verdict_with_media};
@@ -359,6 +359,16 @@ pub fn spawn_background_pipeline_worker(
                     continue;
                 };
                 for e in fired {
+                    crate::system_log::emit(
+                        None,
+                        e.conversation_id.as_deref(),
+                        SystemEventKind::ScheduleEvent {
+                            action: "fired".into(),
+                            schedule_id: e.id.clone(),
+                            kind: format!("{:?}", e.trigger),
+                            detail: e.prompt.chars().take(120).collect(),
+                        },
+                    );
                     let preview: String = e.prompt.chars().take(120).collect();
                     emit_scoped(
                         &ui_tx_sched,
@@ -375,10 +385,20 @@ pub fn spawn_background_pipeline_worker(
                 if let Ok(fresh) = UserSettings::load_from(&config_path)
                     && let Some(chain) = ProviderChainClient::from_settings(&fresh, None)
                 {
-                    llm = Arc::new(CountingLlmClient::with_shared(
+                    llm = Arc::new(SystemLogLlmClient::with_shared(
                         Arc::new(chain),
                         Arc::clone(&session_usage),
                     ));
+                    crate::system_log::emit(
+                        None,
+                        None,
+                        SystemEventKind::SettingsChanged {
+                            field: "bg_worker_reload".into(),
+                            old_summary: settings.active_provider().into(),
+                            new_summary: fresh.active_provider().into(),
+                            source: "bg_worker".into(),
+                        },
+                    );
                     settings = fresh;
                 }
                 continue;

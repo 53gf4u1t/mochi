@@ -225,15 +225,46 @@ impl AuthStore {
     pub fn set_api_key(&mut self, provider: &str, key: String) {
         self.providers
             .insert(provider.into(), StoredCredential::ApiKey { key });
+        crate::system_log::emit(
+            None,
+            None,
+            crate::system_log::SystemEventKind::AuthEvent {
+                provider: provider.into(),
+                action: "set_api_key".into(),
+                ok: true,
+                detail: "api_key_updated".into(),
+            },
+        );
     }
 
     pub fn set_oauth(&mut self, provider: &str, tokens: &OauthTokens) {
         self.providers
             .insert(provider.into(), StoredCredential::from(tokens));
+        crate::system_log::emit(
+            None,
+            None,
+            crate::system_log::SystemEventKind::AuthEvent {
+                provider: provider.into(),
+                action: "set_oauth".into(),
+                ok: true,
+                detail: "oauth_tokens_updated".into(),
+            },
+        );
     }
 
     pub fn remove(&mut self, provider: &str) -> Option<StoredCredential> {
-        self.providers.remove(provider)
+        let removed = self.providers.remove(provider);
+        crate::system_log::emit(
+            None,
+            None,
+            crate::system_log::SystemEventKind::AuthEvent {
+                provider: provider.into(),
+                action: "logout".into(),
+                ok: removed.is_some(),
+                detail: if removed.is_some() { "removed" } else { "not_found" }.into(),
+            },
+        );
+        removed
     }
 
     /// Build the runtime credential for request clients. OAuth is ignored unless gated on.

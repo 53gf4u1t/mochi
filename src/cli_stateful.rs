@@ -14,6 +14,7 @@ use crate::{
     rust_probe::load_rust_probe,
     sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover},
     session::SessionStore,
+    system_log::{SystemEventKind, SystemLogLlmClient},
     theme::ThemePalette,
     tui_state::PendingEscalation,
     worktree::{is_git_workspace, run_parallel_worktrees},
@@ -438,6 +439,15 @@ pub async fn run_ask_cmd(
     wait: bool,
     json_out: bool,
 ) -> Result<()> {
+    crate::system_log::emit(
+        cfg.project_id.as_deref(),
+        cfg.conversation_id.as_deref(),
+        SystemEventKind::UserMessage {
+            channel: "cli_ask".into(),
+            chars: message.len(),
+            attachments: 0,
+        },
+    );
     let (llm, clone) = build_live_clients(cfg, settings)?;
     if json_out {
         return print_turn_report(
@@ -503,9 +513,16 @@ pub async fn run_resolve_cmd(
 
 fn build_live_clients(cfg: &MochiConfig, settings: &UserSettings) -> Result<LiveClients> {
     let chain = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url))
-    .context("No enabled provider credentials found. Run `mochi auth login` or `mochi setup`.")?;
+        .context("No enabled provider credentials found. Run `mochi auth login` or `mochi setup`.")?;
+    let logged = SystemLogLlmClient::new(Arc::new(chain)).with_run_context(
+        std::time::Instant::now(),
+        cfg.companion_model.clone(),
+        cfg.conversation_dir.clone(),
+        cfg.project_id.clone(),
+        cfg.conversation_id.clone(),
+    );
     Ok((
-        Arc::new(chain),
+        Arc::new(logged),
         Some(Arc::new(OptiqCloneClient::new(
             cfg.clone_url.clone(),
             cfg.clone_model.clone(),

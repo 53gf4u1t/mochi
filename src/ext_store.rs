@@ -626,6 +626,17 @@ pub fn sync_shared_extensions(
     save_sync_manifest(&ext_dir, &manifest)?;
     if report.has_changes() {
         let _ = git_commit_if_dirty_unlocked(&ext_dir, &format!("chore(sync): {}", report.summary()));
+        crate::system_log::emit(
+            None,
+            None,
+            crate::system_log::SystemEventKind::ExtensionEvent {
+                action: "sync".into(),
+                kind: "shared".into(),
+                name: "extensions".into(),
+                ok: true,
+                detail: report.summary(),
+            },
+        );
     }
     Ok(report)
 }

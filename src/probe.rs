@@ -67,6 +67,9 @@ pub struct ProbeSpec {
     #[serde(default = "default_resource_version")]
     pub resource_version: String,
     pub requests: Vec<ProbeRequest>,
+    /// Active task prohibitions/constraints propagated to Executor and its ToolGuard.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_binary: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

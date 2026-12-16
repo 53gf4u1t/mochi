@@ -168,6 +168,17 @@ impl AppState {
     }
 
     pub fn switch_view(&mut self, next: ActiveView) {
+        if self.view != next {
+            crate::system_log::emit(
+                None,
+                None,
+                crate::system_log::SystemEventKind::TuiEvent {
+                    action: "switch_view".into(),
+                    tab: format!("{next:?}"),
+                    detail: format!("{:?}->{next:?}", self.view),
+                },
+            );
+        }
         if self.view == ActiveView::Settings && self.editing_persona && next != ActiveView::Settings {
             let _ = save_persona(&self.persona_path, &self.persona_text);
             self.editing_persona = false;

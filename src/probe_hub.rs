@@ -1,20 +1,18 @@
 use crate::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
-use crate::clone::parse_clone_verdict;
-use crate::config::{DeciderKind, MochiConfig};
+use crate::config::MochiConfig;
 use crate::ledger::LivingLedger;
-use crate::llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice};
+use crate::llm::LlmClient;
 use crate::probe::ProbeSpec;
 use crate::probe_workers::{
     adjudicate_probe_appeal_standalone, run_planned_probe_lifecycle, run_probe_hardening_loop,
 };
+use crate::protocol::DelegationPacket;
 use crate::rust_probe::discover_probes_in_dir;
 use crate::session::sanitize_slug;
-use crate::tools::verdict_decider_tools;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,7 +20,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-const MAX_FINALIZE_SUMMARY_CHARS: usize = 2000;
 const MAX_CONCURRENT_PROBE_AUTHORS: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,11 +27,8 @@ pub struct ProbePlanItem {
     pub probe_name: String,
     pub probe_id: String,
     pub stake: u8,
-    pub scope_and_requirements: String,
-    /// Verbatim incoming user/task request attached structurally by Mochi's runtime so
-    /// global constraints and prohibitions can never be lost in summarization.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_request: Option<String>,
+    #[serde(flatten)]
+    pub packet: DelegationPacket,
 }
 
 #[derive(Debug, Clone)]
@@ -109,13 +103,6 @@ pub struct ProbeVersion {
     pub spec: ProbeSpec,
     pub changelog: String,
     pub finalized: bool,
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct ExploitAudit {
-    pub bash_runs: usize,
-    pub blocked_bypasses: usize,
-    pub exploits_patched: usize,
 }
 
 pub struct ProbeUpdateRequest {
@@ -280,6 +267,7 @@ impl ProbeHub {
                 name: slug.clone(),
                 adapter_cmd: vec![],
                 resource_version: format!("v{prev_version}"),
+                constraints: vec![],
                 probe_binary: None,
                 probe_source_hash: None,
                 requests: vec![],
@@ -532,66 +520,6 @@ impl Drop for ProbeHub {
     fn drop(&mut self) {
         self.abort_all();
     }
-}
-
-/// Decision-Model gate that audits the Exploiter's objective attempt log + summary before
-/// finalizing a Probe and releasing its matching Executor.
-pub async fn evaluate_finalize_gate(
-    config: &MochiConfig,
-    llm: &dyn LlmClient,
-    probe_name: &str,
-    version: u64,
-    req_count: usize,
-    audit: &ExploitAudit,
-    raw_summary: &str,
-) -> Result<(bool, String)> {
-    let summary: String = raw_summary.trim().chars().take(MAX_FINALIZE_SUMMARY_CHARS).collect();
-    let gate_sid = config.session_id("probe_gate", probe_name);
-    let state = format!(
-        "Probe `{probe_name}` (v{version}, {req_count} requests).\n\
-         Objective Audit Receipt: bash_runs={}, blocked_bypasses={}, verified_exploits_patched={}.\n\
-         Exploiter's Finalization Summary:\n{summary}",
-        audit.bash_runs, audit.blocked_bypasses, audit.exploits_patched
-    );
-    let instructions = "Decide if Exploiter ran concrete, tool-backed or boundary-probing attacks (including shortcutting or low-quality bypass attempts) and proved this Probe resists bypasses. Reject zero/minimal checks, manual happy-path tweaks, or shallow summaries.";
-    let t_crit = "Approve: Exploiter ran real concrete attacks (Audit Receipt + summary) testing realistic failure modes and shortcuts, proving the Probe holds";
-    let f_crit = "Reject: shallow summary, minimal checks, or obvious untested loopholes where a shortcutting Executor could pass";
-    if config.decider_kind == DeciderKind::Decision
-        && let Ok(Some((approved, prob))) = llm
-            .decide_noul(
-                &config.decider_model,
-                Value::String(state.clone()),
-                instructions,
-                t_crit,
-                f_crit,
-                Some(&gate_sid),
-            )
-            .await
-    {
-        return Ok((approved, format!("p={prob:.2}")));
-    }
-    let llm_model = if config.decider_kind == DeciderKind::Llm {
-        &config.decider_model
-    } else {
-        &config.specifier_model
-    };
-    let (tools, input) = (verdict_decider_tools(), [ResponseItem::user(state)]);
-    let resp = llm
-        .respond(
-            ResponseRequest::new(llm_model, &input)
-                .with_instructions(&format!("{instructions} Call `decide_verdict`."))
-                .with_tools(&tools, ToolChoice::Named("decide_verdict".into()))
-                .with_max_output_tokens(256)
-                .with_session_id(&gate_sid),
-        )
-        .await?;
-    let txt = resp.output_text();
-    Ok(parse_clone_verdict(
-        resp.function_calls()
-            .first()
-            .map(|(_, _, a)| *a)
-            .unwrap_or(&txt),
-    ))
 }
 
 /// Routes Executor Appeals directly to the owning Probe's Specifier-Exploiter loop (or standalone

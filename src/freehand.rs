@@ -4,8 +4,12 @@ use crate::probe_hub::ProbeWriteGuard;
 use crate::prompts::extract_json_value;
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
 use crate::shell::{BashToolResult, run_bash_parallel_sandboxed, run_bash_sandboxed};
+use crate::system_log::{self, SystemEventKind};
+use crate::tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_bash, guard_mark_prunable};
 use crate::transcript::{SelfPruneStats, Transcript};
 use anyhow::{Context, Result, anyhow};
+use futures::future::join_all;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -91,6 +95,57 @@ impl<'a> FreehandDriver<'a> {
         Ok((pruned, compacted))
     }
 
+    /// Guards a same-turn batch of `bash` calls concurrently (`join_all`), executes only approved
+    /// commands in parallel, records into `receipt` + `SystemLog`, and returns `(Option<BashToolResult>, formatted)`
+    /// in the exact original call order.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec_guarded_bash_batch(
+        &self,
+        agent: GuardAgent,
+        config: &MochiConfig,
+        llm: &dyn LlmClient,
+        gctx: &GuardContext,
+        receipt: &mut AgentReceipt,
+        batch: &[(String, String, u64, String)], // (call_id, command, timeout_sec, reason)
+    ) -> Result<Vec<(Option<BashToolResult>, String)>> {
+        let verdicts = join_all(batch.iter().map(|(_, cmd, tsec, reason)| {
+            guard_bash(agent, config, llm, gctx, cmd, *tsec, reason)
+        }))
+        .await;
+        let mut allowed_indices = Vec::new();
+        let mut allowed_cmds = Vec::new();
+        let mut out: Vec<Option<(Option<BashToolResult>, String)>> = vec![None; batch.len()];
+        for (i, v) in verdicts.into_iter().enumerate() {
+            if v.passed {
+                allowed_indices.push(i);
+                allowed_cmds.push((batch[i].1.clone(), batch[i].2));
+            } else {
+                out[i] = Some((None, v.feedback));
+            }
+        }
+        if !allowed_cmds.is_empty() {
+            let results = self.exec_bash_parallel(&allowed_cmds).await?;
+            for (orig_i, (res, formatted)) in allowed_indices.into_iter().zip(results) {
+                receipt.record_bash(&res.command, res.exit_code, formatted.len());
+                system_log::emit(
+                    config.project_id.as_deref(),
+                    config.conversation_id.as_deref(),
+                    SystemEventKind::ToolExec {
+                        agent: agent.as_str().into(),
+                        tool: "bash".into(),
+                        call_id: batch[orig_i].0.clone(),
+                        ok: res.exit_code == Some(0) && !res.timed_out,
+                        duration_ms: res.elapsed_ms as u64,
+                        out_chars: formatted.len(),
+                        withheld_budget: res.withheld_budget,
+                    },
+                );
+                out[orig_i] = Some((Some(res), formatted));
+            }
+        }
+        Ok(out.into_iter().map(|x| x.unwrap_or((None, String::new()))).collect())
+    }
+
     /// Executes one or more same-turn `bash` calls concurrently (capped at `MAX_BATCH_CONCURRENCY`),
     /// preserving input order and verifying read-only Probe hashes.
     pub async fn exec_bash_parallel(&self, commands: &[(String, u64)]) -> Result<Vec<(BashToolResult, String)>> {
@@ -142,6 +197,34 @@ impl<'a> FreehandDriver<'a> {
         }
         Ok(())
     }
+}
+
+/// Shared Stage-1 + Stage-2 guarded `mark_prunable` helper for all Freehand agents.
+pub async fn apply_guarded_mark_prunable(
+    agent: GuardAgent,
+    config: &MochiConfig,
+    llm: &dyn LlmClient,
+    gctx: &GuardContext,
+    transcript: &mut Transcript,
+    call_id: &str,
+    args_json: &str,
+) -> String {
+    let Ok(v) = extract_json_value(args_json) else {
+        return "rejected: invalid JSON args for mark_prunable".into();
+    };
+    let call_ids: Vec<String> = v
+        .get("call_ids")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let note = v.get("note").and_then(Value::as_str);
+    let reason = v.get("reason").and_then(Value::as_str).unwrap_or("");
+    let live_headers = transcript.live_call_headers();
+    let verdict = guard_mark_prunable(agent, config, llm, gctx, &call_ids, note, reason, &live_headers).await;
+    if !verdict.passed {
+        return verdict.feedback;
+    }
+    transcript.apply_mark_prunable_json(call_id, args_json)
 }
 
 fn sanitize_tool_args(raw: &str) -> String {

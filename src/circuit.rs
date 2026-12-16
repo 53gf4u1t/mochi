@@ -1,4 +1,5 @@
 use crate::probe::ProbeSpec;
+use crate::protocol::EscalationPacket;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,32 @@ pub struct Appeal {
     pub flaw_description: String,
     pub tried_and_failed: Vec<String>,
     pub logical_proof: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands_run: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub observed_evidence: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub requested_resolution: String,
+}
+
+impl Appeal {
+    pub fn from_escalation_packet(pkt: EscalationPacket) -> Self {
+        Self {
+            probe_name: pkt.situation.probe_name,
+            request_id: pkt.situation.request_id,
+            is_executor_fault: pkt.situation.is_executor_fault,
+            flaw_description: pkt.situation.summary,
+            tried_and_failed: pkt.background.tried_and_failed,
+            logical_proof: pkt.assessment.flaw_analysis,
+            commands_run: pkt.background.commands_run,
+            observed_evidence: pkt.background.observed_evidence,
+            requested_resolution: pkt.recommendation.requested_resolution,
+        }
+    }
+
+    pub fn to_toml_string(&self) -> String {
+        toml::to_string_pretty(self).unwrap_or_else(|_| serde_json::to_string(self).unwrap_or_default())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

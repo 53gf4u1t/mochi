@@ -77,6 +77,10 @@ pub fn schedule_tool_def(allow_daemon: bool) -> ToolDefinition {
         "schedule_id": {
             "type": ["string", "null"],
             "description": "Schedule ID to cancel (required for action='cancel')."
+        },
+        "reason": {
+            "type": ["string", "null"],
+            "description": "Why this timer, wake, or cron is needed (required for action='set')."
         }
     });
     if allow_daemon && let Some(obj) = props.as_object_mut() {
@@ -98,6 +102,7 @@ pub fn schedule_tool_def(allow_daemon: bool) -> ToolDefinition {
         "max_iterations",
         "exact_timing",
         "schedule_id",
+        "reason",
     ];
     if allow_daemon {
         required.push("is_daemon");
@@ -464,9 +469,25 @@ impl ScheduleStore {
     pub fn upsert(&self, entry: ScheduleEntry) -> Result<()> {
         let _lock = self.lock_file()?;
         let mut data = self.load_unlocked();
+        let ev_id = entry.id.clone();
+        let ev_kind = format!("{:?}", entry.trigger);
+        let ev_conv = entry.conversation_id.clone();
         data.entries.retain(|e| e.id != entry.id);
         data.entries.push(entry);
-        self.save_unlocked(&data)
+        let res = self.save_unlocked(&data);
+        if res.is_ok() {
+            crate::system_log::emit(
+                None,
+                ev_conv.as_deref(),
+                crate::system_log::SystemEventKind::ScheduleEvent {
+                    action: "upsert".into(),
+                    schedule_id: ev_id,
+                    kind: ev_kind,
+                    detail: String::new(),
+                },
+            );
+        }
+        res
     }
 
     pub fn remove(&self, id: &str) -> Result<bool> {
@@ -477,6 +498,16 @@ impl ScheduleStore {
         let removed = data.entries.len() < before;
         if removed {
             self.save_unlocked(&data)?;
+            crate::system_log::emit(
+                None,
+                None,
+                crate::system_log::SystemEventKind::ScheduleEvent {
+                    action: "cancel".into(),
+                    schedule_id: id.into(),
+                    kind: "daemon".into(),
+                    detail: "removed".into(),
+                },
+            );
         }
         Ok(removed)
     }

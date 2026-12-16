@@ -94,6 +94,8 @@ mochi --new
 
 ## Highlights
 
+- **Universal Tool Governance & Structured TOML Handoffs:** Every tool call across all 7 agents passes a two-stage `ToolGuard` (deterministic Stage-1 protocol & completeness validation + parallel Stage-2 Decision Model intent/scope audit with fail-closed `0.65` gating and surgical failure-mode reinforcements). Inter-agent delegations (`DelegationPacket`, `FollowUpPacket`, SBAR `EscalationPacket`) and Companion's incremental `intent_state.toml` render as canonical parsable TOML, with active user prohibitions propagated mechanically into Probe `//! @constraints:` headers.
+- **Unified System Log (`system.jsonl`):** One append-only structured log (`<data_dir>/logs/system.jsonl` + `--log-out <path>` mirroring) captures startup timings, CLI/TUI events, settings/auth changes, downloads, sandbox escalations, LLM calls, Decision Model batch scores, `ToolGuard` verdicts, tool executions, and run summaries — inspectable via `mochi log [--summary] [--kind] [--agent] [--tail] [--json]`.
 - **Catppuccin Mocha TUI (`OpenTUI`):** Native Zig/Yoga 4-view workspace (`Chat`, `Probes`, `Clone`, `Settings`) with a live Project → Conversation → Thread navigation tree, real-time Probe progress rail, Markdown streaming, unified fuzzy/typo-tolerant search across pickers, `Ctrl+P` Command Palette, `Ctrl+T` tabs, `Ctrl+S` sessions, and `Ctrl+/` help.
 - **OS Kernel Sandboxing & Authenticated Loopback Bridge:** Commands execute inside `procage` OS sandboxes with capability-scoped read/write boundaries. Sandboxed agents talk to host-side unified `cargo` compilation (`mochi probe check`, `mochi rust build`), live `ProbeRunner` verification, and warm MCP servers over an ephemeral per-session `127.0.0.1` loopback bridge with a 256-bit bearer token — zero outbound internet unless explicitly approved by the user.
 - **KV-Cache-Optimal Context & Full Un-Compacted Transcripts:** Append-only transcripts with immutable UTC `sent`/`delivered` message metadata, model-driven `mark_prunable` suffix-optimal garbage collection, kernel-read-only un-compacted `*_full.jsonl` archives searchable via `rg`/`grep`, and automatic `.tar.zst` cold conversation archiving.
@@ -132,7 +134,8 @@ mochi resolve "PASS — clean rhythm" --note "Spacing breathes well" [--wait]
 mochi probe check probes/habit.rs [--req req_1 --input '{"count":1}']
 mochi probe run [--probe habit] [--json]
 mochi rust build adapters/habit.rs -o adapters/habit
-mochi run --spec probes/a.rs --spec probes/b.rs --parallel --task "Pass all probes"
+mochi run --spec probes/a.rs --spec probes/b.rs --parallel --log-out ./system.jsonl --task "Pass all probes"
+mochi log [--tail 40] [--kind tool_guard] [--agent companion] [--summary] [--json] [--file ./system.jsonl]
 
 # Providers, Model Profiles, Config & Persona
 mochi auth status | login [opencode|openrouter|freellmapi] [--oauth] [--server <url>] | logout [opencode|openrouter|freellmapi|--all]

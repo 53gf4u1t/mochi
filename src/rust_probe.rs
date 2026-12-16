@@ -1,4 +1,4 @@
-use crate::ledger::probe_header_stake;
+use crate::ledger::{probe_header_constraints, probe_header_stake};
 use crate::probe::{DEFAULT_STAKE, ProbeSpec};
 use crate::probe_crates::{compile_probe_with_deps, parse_probe_deps};
 use anyhow::{Context, Result, anyhow};
@@ -94,6 +94,7 @@ pub fn load_rust_probe(rs_path: &Path, workspace: &Path, cache_bin_dir: &Path) -
     }
     let src = fs::read_to_string(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
     let default_stake = probe_header_stake(&src).unwrap_or(DEFAULT_STAKE);
+    let header_constraints = probe_header_constraints(&src);
     let (bin_path, source_hash) = compile_rust_probe(rs_path, cache_bin_dir)?;
     let (ok, stdout, stderr) = run_describe_bounded(&bin_path, workspace)?;
     if !ok {
@@ -102,6 +103,11 @@ pub fn load_rust_probe(rs_path: &Path, workspace: &Path, cache_bin_dir: &Path) -
     }
     let mut spec: ProbeSpec = serde_json::from_slice(&stdout)
         .with_context(|| format!("parse `--describe` JSON from {}", rs_path.display()))?;
+    for c in header_constraints {
+        if !spec.constraints.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
+            spec.constraints.push(c);
+        }
+    }
     for req in &mut spec.requests {
         if req.stake == 0 {
             req.stake = default_stake;

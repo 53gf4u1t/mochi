@@ -1,7 +1,7 @@
 use crate::config::{MochiConfig, UserSettings};
 use crate::ext_router::AgentRole;
 use crate::ext_runtime::AgentExtensions;
-use crate::freehand::{FreehandDriver, normalize_tool_calls};
+use crate::freehand::{FreehandDriver, apply_guarded_mark_prunable, normalize_tool_calls};
 use crate::ledger::LivingLedger;
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice};
 use crate::openai_types::ToolDefinition;
@@ -9,13 +9,16 @@ use crate::prompts::{
     agent_isolation_rule, extract_json_value, freehand_pruning_rule, iterative_pacing_rule,
     reactive_tool_execution_rule, ste100_style_rule,
 };
+use crate::protocol::DelegationPacket;
 use crate::sandbox::SandboxPolicy;
 use crate::scheduler::{ScheduleManager, is_schedule_tool, schedule_tool_def};
 use crate::shell::default_cmd_timeout;
-use crate::tools::{bash_tool, mark_prunable_tool};
+use crate::system_log::{self, SystemEventKind};
+use crate::tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_schedule};
+use crate::tools::{bash_tool_with_reason, mark_prunable_tool};
 use crate::transcript::Transcript;
 use crate::web_research::{
-    WebResearchManager, WebToolkit, handle_web_research_call, is_web_research_tool,
+    WebResearchManager, WebToolkit, handle_web_research_call_guarded, is_web_research_tool,
     parent_web_research_tools, sleep_until_next_result,
 };
 use anyhow::Result;
@@ -27,7 +30,14 @@ use std::sync::Arc;
 pub const FACT_TOOL_PREFIX: &str = "[ProjectFact]: ";
 
 pub fn research_tools() -> Vec<ToolDefinition> {
-    vec![bash_tool(), mark_prunable_tool(), schedule_tool_def(false)]
+    vec![
+        bash_tool_with_reason(
+            "Run a sandboxed read-only bash command to verify facts for the delegated question.",
+            "Exact fact, file, symbol, or hypothesis this read verifies for mission.objective.",
+        ),
+        mark_prunable_tool(),
+        schedule_tool_def(false),
+    ]
 }
 
 /// Persistent Freehand factual Q&A subagent queried by the code-blind Companion.
@@ -74,6 +84,7 @@ impl ProjectFactAgent {
             tk,
             Some(project_research_dir),
         )
+        .with_config(config.clone())
         .with_session_prefix(config.project_session_id("web_research", "fact"))
         .with_max_steps(config.max_specifier_turns);
         let ext = AgentExtensions::load_for_config(config, AgentRole::FactAgent);
@@ -93,17 +104,16 @@ impl ProjectFactAgent {
         } else {
             "Offline mode: stay local to workspace files and installed tools."
         };
-        // Project-scoped static instructions (zero per-conversation paths so KV-cache stays hot across conversations).
+        // Project-scoped static instructions (lean progressive disclosure; ToolGuard handles detailed rejections).
         let static_instructions = format!(
-            "You are Mochi's persistent project-wide factual analyst serving Companion across all conversations in this project.\n\
+            "You are Mochi's persistent project-wide read-only factual analyst serving Companion across all conversations.\n\
+             Workspace (`{}`), probes (`{}`), and metadata are read-only; writable: `{}` and `/tmp`. {net_note}\n\
+             Tools: `bash` (local files/git/quick checks; design commands to stay token-efficient—return only matching lines or derived facts), `web_research_*` (external docs/live web facts), `schedule` (async waits), `mark_prunable` (permanently drop finished `[cN]` outputs).\n\
+             Reuse verified facts from your transcript and verify Companion's stated hypotheses first. Companion cannot read code—return self-contained plain-language facts.\n\
              {prune_rule}\n\
              {exec_rule}\n\
              {isolation_rule}\n\
              {pacing_rule}\n\
-             Reuse facts you already verified earlier in your transcript instead of re-exploring unchanged files. When Companion asks you to confirm a hypothesis from earlier turns, verify only what might have changed and confirm or correct it fast.\n\
-             Use `bash` (cwd=`{}`, probes=`{}`) to inspect files, search with `rg`/`grep`, check git state, or run quick Python/CLI checks. Never guess numbers or facts. Workspace, probes, and project metadata are kernel-enforced read-only; only hidden scratchpad (`{}`) and `/tmp` are writable. {net_note}\n\
-             Use `web_research_spawn`/`web_research_send`/`web_research_kill` for live external web or documentation lookups; reports arrive automatically when workers finish. Use `schedule` for async monitoring or delayed check-ins instead of `bash` `sleep`.\n\
-             Audience rule: Companion CANNOT read code or inspect workspace files. Any explanation that depends on knowing code symbols, file internals, or unstated implementation details will confuse Companion. Give self-contained, direct answers in plain human language with all relevant facts included so Companion can answer the user accurately in one pass.\n\
              {style}",
             config.workspace_dir.display(),
             config.probes_dir().display(),
@@ -178,6 +188,11 @@ impl ProjectFactAgent {
 
     pub async fn ask(&mut self, question: &str) -> Result<String> {
         self.ask_at(question, "companion", crate::llm::now_unix_ms()).await
+    }
+
+    pub async fn ask_packet(&mut self, packet: &DelegationPacket, from: &str, sent_ms: u64) -> Result<String> {
+        let toml_text = packet.to_toml_string()?;
+        self.ask_at(&format!("DELEGATION PACKET (TOML):\n```toml\n{toml_text}```"), from, sent_ms).await
     }
 
     pub async fn ask_at(&mut self, question: &str, from: &str, sent_ms: u64) -> Result<String> {
@@ -259,6 +274,8 @@ impl ProjectFactAgent {
         } else {
             self.config.max_specifier_turns
         };
+        let mut receipt = AgentReceipt::default();
+        let full_tx_str = self.transcript.full_log_path().map(|p| p.display().to_string()).unwrap_or_default();
         for step in 1..=max_steps {
             for n in self.web.drain_completed() {
                 let _ = self.sched.notify_event("web_research");
@@ -278,6 +295,13 @@ impl ProjectFactAgent {
             self.meter.turn = step;
             let _ = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter, self.llm.as_ref())?;
             self.meter.context_tokens = self.transcript.estimated_tokens();
+            system_log::emit(self.config.project_id.as_deref(), self.config.conversation_id.as_deref(), SystemEventKind::AgentTurn {
+                agent: GuardAgent::ProjectFactAgent.as_str().into(),
+                session_id: self.session_id.clone(),
+                turn: step,
+                context_tokens: self.meter.context_tokens,
+                context_limit: self.meter.context_limit,
+            });
             let resp = self
                 .llm
                 .respond(
@@ -330,34 +354,29 @@ impl ProjectFactAgent {
             let mut async_dispatched = false;
             let mut idx = 0usize;
             while idx < calls.len() {
+                let gctx = GuardContext {
+                    agent: GuardAgent::ProjectFactAgent.as_str().into(),
+                    contract_toml: question.to_string(),
+                    full_transcript_path: full_tx_str.clone(),
+                    receipt: Some(receipt.clone()),
+                    ..Default::default()
+                };
                 if calls[idx].1 == "bash" {
                     let start = idx;
-                    let mut cmds = Vec::new();
+                    let mut batch = Vec::new();
                     while idx < calls.len() && calls[idx].1 == "bash" {
                         let val = extract_json_value(&calls[idx].2).unwrap_or_else(|_| json!({}));
-                        let cmd = val
-                            .get("command")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let tsec = val
-                            .get("timeout_sec")
-                            .and_then(Value::as_u64)
-                            .unwrap_or_else(default_cmd_timeout);
-                        cmds.push((cmd, tsec));
+                        let cmd = val.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+                        let tsec = val.get("timeout_sec").and_then(Value::as_u64).unwrap_or_else(default_cmd_timeout);
+                        let reason = val.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
+                        batch.push((calls[idx].0.clone(), cmd, tsec, reason));
                         idx += 1;
                     }
-                    match drv.exec_bash_parallel(&cmds).await {
+                    match drv.exec_guarded_bash_batch(GuardAgent::ProjectFactAgent, &self.config, self.llm.as_ref(), &gctx, &mut receipt, &batch).await {
                         Ok(results) => {
-                            for ((cid, _, _), (_, formatted)) in
-                                calls[start..idx].iter().zip(results)
-                            {
+                            for ((cid, _, _), (_, formatted)) in calls[start..idx].iter().zip(results) {
                                 self.meter.context_tokens = self.transcript.estimated_tokens();
-                                self.transcript.push_tagged_tool_output(
-                                    cid,
-                                    &formatted,
-                                    Some(&self.meter),
-                                )?;
+                                self.transcript.push_tagged_tool_output(cid, &formatted, Some(&self.meter))?;
                             }
                         }
                         Err(e) => {
@@ -375,32 +394,34 @@ impl ProjectFactAgent {
                 let (cid, name, args) = &calls[idx];
                 self.meter.context_tokens = self.transcript.estimated_tokens();
                 let out = if name == "mark_prunable" {
-                    format!(
-                        "{}\n{}",
-                        self.transcript.apply_mark_prunable_json(cid, args),
-                        self.meter.format()
-                    )
+                    let msg = apply_guarded_mark_prunable(GuardAgent::ProjectFactAgent, &self.config, self.llm.as_ref(), &gctx, &mut self.transcript, cid, args).await;
+                    format!("{msg}\n{}", self.meter.format())
                 } else if is_schedule_tool(name) {
-                    let s_out = self.sched.handle_tool_call(args);
-                    async_dispatched |= s_out.starts_with("ok");
-                    self.transcript
-                        .push_tagged_tool_output(cid, &s_out, Some(&self.meter))?;
+                    let v = extract_json_value(args).unwrap_or_else(|_| json!({}));
+                    let gv = guard_schedule(GuardAgent::ProjectFactAgent, &self.config, self.llm.as_ref(), &gctx, &v).await;
+                    let s_out = if gv.passed {
+                        let o = self.sched.handle_tool_call(args);
+                        async_dispatched |= o.starts_with("ok");
+                        o
+                    } else {
+                        gv.feedback
+                    };
+                    self.transcript.push_tagged_tool_output(cid, &s_out, Some(&self.meter))?;
                     idx += 1;
                     continue;
-                } else if let Some((dispatched, web_out)) = handle_web_research_call(&mut self.web, name, args) {
+                } else if let Some((dispatched, web_out)) = handle_web_research_call_guarded(GuardAgent::ProjectFactAgent, &self.config, self.llm.as_ref(), &gctx, &mut self.web, name, args).await {
+                    if dispatched { receipt.web_spawns += 1; }
                     async_dispatched |= dispatched;
-                    self.transcript
-                        .push_tagged_tool_output(cid, &web_out, Some(&self.meter))?;
+                    self.transcript.push_tagged_tool_output(cid, &web_out, Some(&self.meter))?;
                     idx += 1;
                     continue;
                 } else {
                     format!(
-                        "Unknown tool '{name}'. Use `bash`, `mark_prunable`, or `web_research_*`.\n{}",
+                        "Unknown tool '{name}'. Use `bash`, `mark_prunable`, `schedule`, or `web_research_*`.\n{}",
                         self.meter.format()
                     )
                 };
-                self.transcript
-                    .push(ResponseItem::function_call_output(cid, out))?;
+                self.transcript.push(ResponseItem::function_call_output(cid, out))?;
                 idx += 1;
             }
             if only_async_calls && async_dispatched {

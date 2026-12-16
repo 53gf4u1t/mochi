@@ -1,6 +1,6 @@
 use crate::archive::spawn_periodic_archive_sweeper;
 use crate::banner::{ExitReceipt, print_exit_receipt};
-use crate::bench_metrics::{CountingLlmClient, TokenUsageTotals};
+use crate::system_log::{SystemEventKind, SystemLogLlmClient, TokenUsageTotals};
 use crate::bg_worker::{BgMsg, SharedRag, spawn_background_pipeline_worker};
 use crate::clone_trainer::spawn_continuous_clone_trainer;
 use crate::config::{MochiConfig, ModelRole, UserSettings};
@@ -1402,8 +1402,9 @@ fn run_tui_sync(
     });
 
     let on_cmd: Rc<RefCell<dyn FnMut(UiCommand)>> = Rc::new(RefCell::new({
-        let (cfg_rc, cp, ui_tx2, prx, ptx, srag, btx_rc, usage, rt2, preplies, comp_lock, bg_can, handles) = (
+        let (cfg_rc, st_cmd, cp, ui_tx2, prx, ptx, srag, btx_rc, usage, rt2, preplies, comp_lock, bg_can, handles) = (
             Rc::clone(&cur_cfg),
+            Rc::clone(&state),
             config_path.clone(),
             ui_tx.clone(),
             proxy.clone(),
@@ -1419,12 +1420,30 @@ fn run_tui_sync(
         );
         move |cmd: UiCommand| {
             if let UiCommand::ReplyPermission(dec) = cmd {
+                crate::system_log::emit(
+                    cfg_rc.borrow().project_id.as_deref(),
+                    cfg_rc.borrow().conversation_id.as_deref(),
+                    SystemEventKind::TuiEvent {
+                        action: "permission_reply".into(),
+                        tab: format!("{:?}", st_cmd.borrow().view),
+                        detail: format!("{dec:?}"),
+                    },
+                );
                 if let Some(tx) = preplies.borrow_mut().pop_front() {
                     let _ = tx.send(dec);
                 }
                 return;
             }
             if matches!(cmd, UiCommand::CancelActiveWork) {
+                crate::system_log::emit(
+                    cfg_rc.borrow().project_id.as_deref(),
+                    cfg_rc.borrow().conversation_id.as_deref(),
+                    SystemEventKind::TuiEvent {
+                        action: "cancel_active_work".into(),
+                        tab: format!("{:?}", st_cmd.borrow().view),
+                        detail: "user_cancelled".into(),
+                    },
+                );
                 for h in handles.borrow_mut().drain(..) {
                     h.abort();
                 }
@@ -1440,10 +1459,16 @@ fn run_tui_sync(
                 && let Some(chain) = ProviderChainClient::from_settings(&s, None)
             {
                 let (btx, brx) = mpsc::unbounded_channel();
-                let llm: Arc<dyn LlmClient> = Arc::new(CountingLlmClient::with_shared(
-                    Arc::new(chain),
-                    Arc::clone(&usage),
-                ));
+                let llm: Arc<dyn LlmClient> = Arc::new(
+                    SystemLogLlmClient::with_shared(Arc::new(chain), Arc::clone(&usage))
+                        .with_run_context(
+                            std::time::Instant::now(),
+                            cfg_now.executor_model.clone(),
+                            cfg_now.conversation_dir.clone(),
+                            cfg_now.project_id.clone(),
+                            cfg_now.conversation_id.clone(),
+                        ),
+                );
                 let approver: Arc<dyn PermissionApprover> = Arc::new(TuiPermissionApprover {
                     proxy: prx.clone(),
                     prompt_tx: ptx.clone(),
@@ -1494,6 +1519,15 @@ fn run_tui_sync(
                 config: new_cfg, ..
             } = upd
             {
+                crate::system_log::emit(
+                    new_cfg.project_id.as_deref(),
+                    new_cfg.conversation_id.as_deref(),
+                    SystemEventKind::TuiEvent {
+                        action: "conversation_loaded".into(),
+                        tab: format!("{:?}", st.borrow().view),
+                        detail: new_cfg.conversation_title.clone(),
+                    },
+                );
                 *cfg_rc.borrow_mut() = (**new_cfg).clone();
             }
             while let Ok(tx) = perm_rx.try_recv() {
@@ -1530,6 +1564,15 @@ fn run_tui_sync(
         }
     });
 
+    crate::system_log::emit(
+        cur_cfg.borrow().project_id.as_deref(),
+        cur_cfg.borrow().conversation_id.as_deref(),
+        SystemEventKind::TuiEvent {
+            action: "tui_mounted".into(),
+            tab: format!("{:?}", state.borrow().view),
+            detail: cur_cfg.borrow().conversation_title.clone(),
+        },
+    );
     app.run()
         .map_err(|e| anyhow::anyhow!("OpenTUI error: {e}"))?;
     let usage = session_usage.lock().map(|u| u.clone()).unwrap_or_default();
@@ -1540,6 +1583,15 @@ fn run_tui_sync(
         .iter()
         .filter(|l| l.starts_with("User:"))
         .count();
+    crate::system_log::emit(
+        cfg_end.project_id.as_deref(),
+        cfg_end.conversation_id.as_deref(),
+        SystemEventKind::TuiEvent {
+            action: "tui_exit".into(),
+            tab: format!("{:?}", state.borrow().view),
+            detail: format!("turns={turns} llm_calls={} cost=${:.4}", usage.llm_calls, usage.cost_usd),
+        },
+    );
     print_exit_receipt(&ExitReceipt {
         project_name: &cfg_end.project_name,
         conv_title: &cfg_end.conversation_title,

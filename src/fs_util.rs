@@ -75,6 +75,11 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
 
 /// Synchronously streams a URL into `dest` via `ureq` + atomic `NamedTempFile` (safe for multi-GB downloads).
 pub fn download_to_file_sync(url: &str, dest: &Path, bearer: Option<&str>) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    let target = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dest.display().to_string());
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -84,15 +89,44 @@ pub fn download_to_file_sync(url: &str, dest: &Path, bearer: Option<&str>) -> Re
     if let Some(tok) = bearer {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
-    let resp = req.call().with_context(|| format!("fetch {url}"))?;
+    let resp = match req.call() {
+        Ok(r) => r,
+        Err(e) => {
+            crate::system_log::emit(
+                None,
+                None,
+                crate::system_log::SystemEventKind::DownloadEvent {
+                    target,
+                    url: url.into(),
+                    status: "error".into(),
+                    bytes: 0,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                    detail: e.to_string(),
+                },
+            );
+            return Err(anyhow::Error::new(e).context(format!("fetch {url}")));
+        }
+    };
     let mut tmp = NamedTempFile::new_in(parent)
         .with_context(|| format!("create part file in {}", parent.display()))?;
     let mut reader = resp.into_body().into_reader();
-    std::io::copy(&mut reader, &mut tmp)
+    let bytes = std::io::copy(&mut reader, &mut tmp)
         .with_context(|| format!("stream {url} to {}", dest.display()))?;
     tmp.as_file().sync_all()?;
     tmp.persist(dest)
         .map_err(|e| anyhow::anyhow!("commit {}: {}", dest.display(), e.error))?;
+    crate::system_log::emit(
+        None,
+        None,
+        crate::system_log::SystemEventKind::DownloadEvent {
+            target,
+            url: url.into(),
+            status: "ok".into(),
+            bytes,
+            duration_ms: t0.elapsed().as_millis() as u64,
+            detail: dest.display().to_string(),
+        },
+    );
     Ok(())
 }
 

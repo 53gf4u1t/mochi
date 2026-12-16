@@ -258,6 +258,18 @@ pub fn spawn_continuous_clone_trainer(
                 line = lines.next_line() => match line {
                     Ok(Some(raw)) => if let Ok(ev) = serde_json::from_str::<TrainerTelemetry>(raw.trim()) {
                         let _ = crate::fs_util::atomic_write(&telem_path, raw.trim());
+                        if matches!(ev.state.as_str(), "training" | "completed" | "error" | "paused") {
+                            crate::system_log::emit(
+                                None,
+                                None,
+                                crate::system_log::SystemEventKind::CloneEvent {
+                                    action: ev.state.clone(),
+                                    samples: ev.examples,
+                                    duration_ms: 0,
+                                    detail: ev.message.clone(),
+                                },
+                            );
+                        }
                         let _ = tx.send(ev);
                     },
                     _ => break,

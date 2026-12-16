@@ -54,7 +54,7 @@ tempfile = "3.27"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "process", "time", "io-util", "sync"] }
 tokio-util = "0.7"
-toml = { version = "0.8", default-features = false, features = ["parse"] }
+toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
 ureq = { version = "3.6", default-features = false, features = ["rustls", "json"] }
 url = "2.5"
 usearch = { version = "2.26", default-features = false }

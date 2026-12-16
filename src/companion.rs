@@ -6,7 +6,7 @@ use crate::{
     ext_router::AgentRole,
     ext_runtime::AgentExtensions,
     fast_path::{FastPathOutcome, FastPathSession},
-    freehand::{FreehandDriver, normalize_tool_calls},
+    freehand::{FreehandDriver, apply_guarded_mark_prunable, normalize_tool_calls},
     ledger::LivingLedger,
     llm::{
         ItemMeta, LlmClient, MessageRole, ModelResponse, ResourceMeter, ResponseItem,
@@ -19,16 +19,23 @@ use crate::{
         snapshot_probes_compact, validate_probes_dir,
     },
     prompts::{companion_system_prompt, extract_json_value, strip_think_tags},
+    protocol::DelegationPacket,
     rag::RagStore,
     research::{FACT_TOOL_PREFIX, ProjectFactAgent},
     rust_probe::{discover_probes_in_dir, readonly_adapter_paths_in},
     sandbox::{PermissionApprover, SandboxPolicy},
     scheduler::{ScheduleManager, ScheduleNotification, is_schedule_tool},
     shell::default_cmd_timeout,
+    system_log::{self, SystemEventKind},
+    tool_guard::{
+        AgentReceipt, GuardAgent, GuardContext, UserIntentTracker, guard_ask_project_fact,
+        guard_ask_question, guard_commit_probe_plan, guard_dispatch_direct_executor,
+        guard_manage_extension, guard_review_direct_failures, guard_schedule,
+    },
     tools::companion_tools,
     transcript::Transcript,
     web_research::{
-        WebResearchManager, WebToolkit, handle_web_research_call, is_web_research_tool,
+        WebResearchManager, WebToolkit, handle_web_research_call_guarded, is_web_research_tool,
         sleep_until_next_result,
     },
 };
@@ -158,8 +165,9 @@ struct CommitProbePlanArgs {
 
 #[derive(Debug, Deserialize)]
 struct DispatchDirectArgs {
-    instructions: String,
     summary: String,
+    #[serde(flatten)]
+    packet: DelegationPacket,
 }
 
 #[derive(Debug, Deserialize)]
@@ -280,6 +288,10 @@ pub struct Companion {
     fast_path_done: Option<String>,
     last_probe_snapshot: Option<BTreeMap<String, String>>,
     ingested_attachments: HashSet<PathBuf>,
+    intent_tracker: UserIntentTracker,
+    human_turns: Vec<String>,
+    receipt: AgentReceipt,
+    recent_guard_rejections: Vec<String>,
     headless: bool,
 }
 
@@ -336,9 +348,26 @@ impl Companion {
             tk,
             Some(config.research_dir()),
         )
+        .with_config(config.clone())
         .with_session_prefix(config.session_id("web_research", "companion"))
         .with_max_steps(config.max_specifier_turns);
         let ext = AgentExtensions::load_for_config(&config, AgentRole::Companion);
+        let intent_tracker = UserIntentTracker::load_or_new(&config.conversation_dir);
+        let human_turns: Vec<String> = transcript
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                ResponseItem::Message { role: MessageRole::User, content }
+                    if !content.starts_with("[WebResearch ") && !content.starts_with("[Schedule ") =>
+                {
+                    Some(content.clone())
+                }
+                ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(USER_ANSWER_PREFIX) => {
+                    Some(output.clone())
+                }
+                _ => None,
+            })
+            .collect();
 
         let turns_summarized = transcript
             .items
@@ -379,6 +408,10 @@ impl Companion {
             fast_path_done: None,
             last_probe_snapshot: None,
             ingested_attachments: HashSet::new(),
+            intent_tracker,
+            human_turns,
+            receipt: AgentReceipt::default(),
+            recent_guard_rejections: Vec::new(),
             headless: false,
         }
     }
@@ -544,7 +577,7 @@ impl Companion {
         }
     }
 
-    fn format_attachments_note(&self) -> String {
+    fn list_attachment_paths(&self) -> Vec<String> {
         let mut attached: Vec<String> = fs::read_dir(self.config.conversation_dir.join("attachments"))
             .into_iter()
             .flatten()
@@ -554,11 +587,52 @@ impl Companion {
             .map(|p| p.display().to_string())
             .collect();
         attached.sort();
+        attached
+    }
+
+    fn format_attachments_note(&self) -> String {
+        let attached = self.list_attachment_paths();
         if attached.is_empty() {
             String::new()
         } else {
             format!("\n[Attached files on disk: {}]", attached.join(", "))
         }
+    }
+
+    async fn build_guard_ctx(&mut self, latest_user_msg: &str) -> GuardContext {
+        let attachments = self.list_attachment_paths();
+        let intent_toml = self
+            .intent_tracker
+            .sync(&self.config, self.llm.as_ref(), &self.human_turns, &attachments)
+            .await
+            .to_toml_string()
+            .unwrap_or_default();
+        let probes: Vec<String> = snapshot_probes_compact(&self.config.probes_dir(), &self.config.ledger_path())
+            .into_iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        GuardContext {
+            agent: GuardAgent::Companion.as_str().into(),
+            contract_toml: intent_toml,
+            latest_user_message: latest_user_msg.trim().to_string(),
+            active_probes: probes,
+            available_attachments: attachments,
+            full_transcript_path: self
+                .transcript
+                .full_log_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            recent_guard_rejections: self.recent_guard_rejections.clone(),
+            receipt: Some(self.receipt.clone()),
+            ..Default::default()
+        }
+    }
+
+    fn note_guard_rejection(&mut self, tool: &str, modes: &[String]) {
+        if self.recent_guard_rejections.len() >= 4 {
+            self.recent_guard_rejections.remove(0);
+        }
+        self.recent_guard_rejections.push(format!("{tool}: {}", modes.join(",")));
     }
 
     async fn prepare_runtime<'a>(
@@ -701,6 +775,18 @@ impl Companion {
         } else {
             format!("\n{probe_delta}")
         };
+        if !user_message.trim().is_empty() {
+            self.human_turns.push(user_message.trim().to_string());
+        }
+        system_log::emit(
+            self.config.project_id.as_deref(),
+            self.config.conversation_id.as_deref(),
+            SystemEventKind::UserMessage {
+                channel: if self.headless { "headless" } else { "chat" }.into(),
+                chars: user_message.len(),
+                attachments: self.list_attachment_paths().len(),
+            },
+        );
         self.meter.context_tokens = self.transcript.estimated_tokens();
         let user_body = format!(
             "{user_message}{attach_note}{delta_block}{ext_hints}\n{}",
@@ -827,7 +913,19 @@ impl Companion {
                 .filter(|(_, n, _)| n != "ask_question")
                 .collect();
 
-            if non_ask.is_empty() && ask_call.is_some() {
+            if non_ask.is_empty() && let Some((ask_cid, _, ask_raw)) = &ask_call {
+                let gctx = self.build_guard_ctx(user_message).await;
+                let ask_val = extract_json_value(ask_raw).unwrap_or_else(|_| serde_json::json!({}));
+                let gv = guard_ask_question(&self.config, self.llm.as_ref(), &gctx, &ask_val).await;
+                if !gv.passed {
+                    self.note_guard_rejection("ask_question", &gv.failed_modes);
+                    self.transcript.extend_assistant_output(out_items, "companion", &eff_model)?;
+                    self.transcript.push(ResponseItem::function_call_output(
+                        ask_cid,
+                        format!("{}\n{}", gv.feedback, self.meter.format()),
+                    ))?;
+                    continue;
+                }
                 if !self.ask_call_index.is_multiple_of(2) {
                     self.ask_call_index += 1;
                 }
@@ -857,17 +955,17 @@ impl Companion {
             let mut async_dispatched = false;
             let mut idx = 0usize;
             while idx < non_ask.len() {
+                let gctx = self.build_guard_ctx(user_message).await;
                 if non_ask[idx].1 == "bash" {
-                    let mut ids = Vec::new();
-                    let mut cmds = Vec::new();
+                    let mut batch = Vec::new();
                     while idx < non_ask.len() && non_ask[idx].1 == "bash" {
                         let (cid, _, raw) = &non_ask[idx];
                         match extract_json_value(raw) {
                             Ok(v) => {
                                 let cmd = v.get("command").and_then(Value::as_str).unwrap_or("").to_string();
                                 let tsec = v.get("timeout_sec").and_then(Value::as_u64).unwrap_or_else(default_cmd_timeout);
-                                ids.push(cid.clone());
-                                cmds.push((cmd, tsec));
+                                let reason = v.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
+                                batch.push((cid.clone(), cmd, tsec, reason));
                             }
                             Err(_) => {
                                 self.transcript.push(ResponseItem::function_call_output(
@@ -878,22 +976,36 @@ impl Companion {
                         }
                         idx += 1;
                     }
-                    if !cmds.is_empty() {
-                        match drv.exec_bash_parallel(&cmds).await {
+                    if !batch.is_empty() {
+                        match drv
+                            .exec_guarded_bash_batch(
+                                GuardAgent::Companion,
+                                &self.config,
+                                self.llm.as_ref(),
+                                &gctx,
+                                &mut self.receipt,
+                                &batch,
+                            )
+                            .await
+                        {
                             Ok(results) => {
-                                for (cid, (raw_res, out)) in ids.into_iter().zip(results) {
-                                    on_event(PlanEvent::BashExecuted {
-                                        command: raw_res.command,
-                                        exit_code: raw_res.exit_code,
-                                        timed_out: raw_res.timed_out,
-                                    });
+                                for ((cid, ..), (raw_res_opt, out)) in batch.into_iter().zip(results) {
+                                    if let Some(raw_res) = raw_res_opt {
+                                        on_event(PlanEvent::BashExecuted {
+                                            command: raw_res.command,
+                                            exit_code: raw_res.exit_code,
+                                            timed_out: raw_res.timed_out,
+                                        });
+                                    } else {
+                                        self.note_guard_rejection("bash", &["blocked".into()]);
+                                    }
                                     self.meter.context_tokens = self.transcript.estimated_tokens();
                                     self.transcript
                                         .push_tagged_tool_output(&cid, &out, Some(&self.meter))?;
                                 }
                             }
                             Err(e) => {
-                                for cid in ids {
+                                for (cid, ..) in batch {
                                     self.transcript.push(ResponseItem::function_call_output(
                                         cid,
                                         format!("bash error: {e}\n{}", self.meter.format()),
@@ -909,14 +1021,36 @@ impl Companion {
                 idx += 1;
 
                 if name == "mark_prunable" {
-                    let ack = self.transcript.apply_mark_prunable_json(cid, raw_args);
+                    let ack = apply_guarded_mark_prunable(
+                        GuardAgent::Companion,
+                        &self.config,
+                        self.llm.as_ref(),
+                        &gctx,
+                        &mut self.transcript,
+                        cid,
+                        raw_args,
+                    )
+                    .await;
                     self.transcript.push(ResponseItem::function_call_output(
                         cid,
                         format!("{ack}\n{}", self.meter.format()),
                     ))?;
                     continue;
                 }
-                if let Some((dispatched, out)) = handle_web_research_call(&mut self.web, name, raw_args) {
+                if let Some((dispatched, out)) = handle_web_research_call_guarded(
+                    GuardAgent::Companion,
+                    &self.config,
+                    self.llm.as_ref(),
+                    &gctx,
+                    &mut self.web,
+                    name,
+                    raw_args,
+                )
+                .await
+                {
+                    if dispatched {
+                        self.receipt.web_spawns += 1;
+                    }
                     async_dispatched |= dispatched;
                     self.meter.context_tokens = self.transcript.estimated_tokens();
                     self.transcript
@@ -924,8 +1058,16 @@ impl Companion {
                     continue;
                 }
                 if is_schedule_tool(name) {
-                    let out = self.sched.handle_tool_call(raw_args);
-                    async_dispatched |= out.starts_with("ok");
+                    let v = extract_json_value(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+                    let gv = guard_schedule(GuardAgent::Companion, &self.config, self.llm.as_ref(), &gctx, &v).await;
+                    let out = if gv.passed {
+                        let o = self.sched.handle_tool_call(raw_args);
+                        async_dispatched |= o.starts_with("ok");
+                        o
+                    } else {
+                        self.note_guard_rejection("schedule", &gv.failed_modes);
+                        gv.feedback
+                    };
                     self.meter.context_tokens = self.transcript.estimated_tokens();
                     self.transcript
                         .push_tagged_tool_output(cid, &out, Some(&self.meter))?;
@@ -934,17 +1076,30 @@ impl Companion {
 
                 match name.as_str() {
                     "ask_project_fact" => {
-                        let q = extract_json_value(raw_args)
-                            .ok()
-                            .and_then(|v| v.get("question").and_then(Value::as_str).map(str::to_string))
-                            .unwrap_or_else(|| raw_args.clone());
+                        let v = extract_json_value(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+                        let gv = guard_ask_project_fact(&self.config, self.llm.as_ref(), &gctx, &v).await;
+                        if !gv.passed {
+                            self.note_guard_rejection("ask_project_fact", &gv.failed_modes);
+                            self.transcript.push(ResponseItem::function_call_output(
+                                cid,
+                                format!("{}\n{}", gv.feedback, self.meter.format()),
+                            ))?;
+                            continue;
+                        }
+                        let Ok(pkt) = DelegationPacket::parse_and_validate_stage1(&v) else {
+                            self.transcript.push(ResponseItem::function_call_output(
+                                cid,
+                                format!("Invalid DelegationPacket for ask_project_fact.\n{}", self.meter.format()),
+                            ))?;
+                            continue;
+                        };
                         let agent = self
                             .fact_agent
                             .get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
                         let ans = format!(
                             "{FACT_TOOL_PREFIX}{}",
                             agent
-                                .ask(&q)
+                                .ask_packet(&pkt, "companion", now_unix_ms())
                                 .await
                                 .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
                         );
@@ -953,20 +1108,28 @@ impl Companion {
                             .push_tagged_tool_output(cid, &ans, Some(&self.meter))?;
                     }
                     "manage_extension" => {
-                        let req = extract_json_value(raw_args)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("request")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string)
-                            })
-                            .unwrap_or_else(|| user_message.trim().to_string());
+                        let v = extract_json_value(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+                        let gv = guard_manage_extension(&self.config, self.llm.as_ref(), &gctx, &v).await;
+                        if !gv.passed {
+                            self.note_guard_rejection("manage_extension", &gv.failed_modes);
+                            self.transcript.push(ResponseItem::function_call_output(
+                                cid,
+                                format!("{}\n{}", gv.feedback, self.meter.format()),
+                            ))?;
+                            continue;
+                        }
+                        let Ok(pkt) = DelegationPacket::parse_and_validate_stage1(&v) else {
+                            self.transcript.push(ResponseItem::function_call_output(
+                                cid,
+                                format!("Invalid DelegationPacket for manage_extension.\n{}", self.meter.format()),
+                            ))?;
+                            continue;
+                        };
+                        let req_toml = pkt.to_toml_string().unwrap_or_else(|_| user_message.trim().to_string());
                         let out = crate::ext_maintainer::run_extension_request(
                             &self.config,
                             Arc::clone(&self.llm),
-                            &req,
+                            &req_toml,
                         )
                         .await
                         .unwrap_or_else(|e| format!("Extension update failed: {e}"));
@@ -976,9 +1139,18 @@ impl Companion {
                         ))?;
                     }
                     "dispatch_direct_executor" => {
-                        let Ok(args) = extract_json_value(raw_args)
-                            .and_then(|v| Ok(serde_json::from_value::<DispatchDirectArgs>(v)?))
-                        else {
+                        let v = extract_json_value(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+                        let existing_probes = snapshot_probes_compact(&self.config.probes_dir(), &self.config.ledger_path()).len();
+                        let gv = guard_dispatch_direct_executor(&self.config, self.llm.as_ref(), &gctx, existing_probes, &v).await;
+                        if !gv.passed {
+                            self.note_guard_rejection("dispatch_direct_executor", &gv.failed_modes);
+                            self.transcript.push(ResponseItem::function_call_output(
+                                cid,
+                                format!("{}\n{}", gv.feedback, self.meter.format()),
+                            ))?;
+                            continue;
+                        }
+                        let Ok(args) = serde_json::from_value::<DispatchDirectArgs>(v) else {
                             self.transcript.push(ResponseItem::function_call_output(
                                 cid,
                                 format!("Invalid tool args for dispatch_direct_executor.\n{}", self.meter.format()),
@@ -993,7 +1165,7 @@ impl Companion {
                             Arc::clone(&self.llm),
                             self.evaluator.clone(),
                             self.approver.clone(),
-                            &args.instructions,
+                            &args.packet,
                         )
                         .await
                         {
@@ -1053,9 +1225,17 @@ impl Companion {
                         }
                     }
                     "review_direct_executor_failures" => {
-                        let Ok(mut args) = extract_json_value(raw_args)
-                            .and_then(|v| Ok(serde_json::from_value::<ReviewDirectArgs>(v)?))
-                        else {
+                        let v = extract_json_value(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+                        let gv = guard_review_direct_failures(&self.config, self.llm.as_ref(), &gctx, &v).await;
+                        if !gv.passed {
+                            self.note_guard_rejection("review_direct_executor_failures", &gv.failed_modes);
+                            self.transcript.push(ResponseItem::function_call_output(
+                                cid,
+                                format!("{}\n{}", gv.feedback, self.meter.format()),
+                            ))?;
+                            continue;
+                        }
+                        let Ok(args) = serde_json::from_value::<ReviewDirectArgs>(v) else {
                             self.transcript.push(ResponseItem::function_call_output(
                                 cid,
                                 format!("Invalid tool args for review_direct_executor_failures.\n{}", self.meter.format()),
@@ -1077,11 +1257,6 @@ impl Companion {
                             ))?;
                             continue;
                         };
-                        for p in &mut args.accept_update_probes {
-                            if p.source_request.is_none() && !user_message.trim().is_empty() {
-                                p.source_request = Some(user_message.to_string());
-                            }
-                        }
                         match fs_sess
                             .apply_review(args.accept_update_probes, Some(args.reject_feedback.as_str()))
                             .await
@@ -1127,9 +1302,17 @@ impl Companion {
                         }
                     }
                     "commit_probe_plan" => {
-                        let Ok(mut args) = extract_json_value(raw_args)
-                            .and_then(|v| Ok(serde_json::from_value::<CommitProbePlanArgs>(v)?))
-                        else {
+                        let v = extract_json_value(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+                        let gv = guard_commit_probe_plan(&self.config, self.llm.as_ref(), &gctx, &v).await;
+                        if !gv.passed {
+                            self.note_guard_rejection("commit_probe_plan", &gv.failed_modes);
+                            self.transcript.push(ResponseItem::function_call_output(
+                                cid,
+                                format!("{}\n{}", gv.feedback, self.meter.format()),
+                            ))?;
+                            continue;
+                        }
+                        let Ok(args) = serde_json::from_value::<CommitProbePlanArgs>(v) else {
                             self.transcript.push(ResponseItem::function_call_output(
                                 cid,
                                 format!("Invalid tool args for commit_probe_plan.\n{}", self.meter.format()),
@@ -1137,11 +1320,6 @@ impl Companion {
                             continue;
                         };
                         fast_sess = None;
-                        for p in &mut args.upsert_probes {
-                            if p.source_request.is_none() && !user_message.trim().is_empty() {
-                                p.source_request = Some(format!("{user_message}{attach_note}"));
-                            }
-                        }
                         if args.upsert_probes.is_empty() {
                             let _ = self.active_hub.apply_plan(
                                 self.config.clone(),
@@ -1478,41 +1656,70 @@ impl Companion {
                 self.transcript
                     .extend_assistant_output(out_items, "companion", &eff_model)?;
                 for (cid, name, raw_args) in side_calls {
+                    let gctx = self.build_guard_ctx("").await;
+                    let v = extract_json_value(&raw_args).unwrap_or_else(|_| serde_json::json!({}));
                     let out = if is_schedule_tool(&name) {
-                        self.sched.handle_tool_call(&raw_args)
+                        let gv = guard_schedule(GuardAgent::Companion, &self.config, self.llm.as_ref(), &gctx, &v).await;
+                        if gv.passed { self.sched.handle_tool_call(&raw_args) } else { gv.feedback }
                     } else if name == "manage_extension" {
-                        let req = extract_json_value(&raw_args)
-                            .ok()
-                            .and_then(|v| v.get("request").and_then(Value::as_str).map(str::to_string))
-                            .unwrap_or(raw_args);
-                        let res = crate::ext_maintainer::run_extension_request(
-                            &self.config,
-                            Arc::clone(&self.llm),
-                            &req,
-                        )
-                        .await
-                        .unwrap_or_else(|e| format!("Extension update failed: {e}"));
-                        format!("{}{res}", crate::ext_maintainer::EXT_TOOL_PREFIX)
+                        let gv = guard_manage_extension(&self.config, self.llm.as_ref(), &gctx, &v).await;
+                        if !gv.passed {
+                            gv.feedback
+                        } else if let Ok(pkt) = DelegationPacket::parse_and_validate_stage1(&v) {
+                            let req = pkt.to_toml_string().unwrap_or(raw_args);
+                            let res = crate::ext_maintainer::run_extension_request(
+                                &self.config,
+                                Arc::clone(&self.llm),
+                                &req,
+                            )
+                            .await
+                            .unwrap_or_else(|e| format!("Extension update failed: {e}"));
+                            format!("{}{res}", crate::ext_maintainer::EXT_TOOL_PREFIX)
+                        } else {
+                            "Invalid DelegationPacket for manage_extension.".into()
+                        }
                     } else {
-                        let q = extract_json_value(&raw_args)
-                            .ok()
-                            .and_then(|v| v.get("question").and_then(Value::as_str).map(str::to_string))
-                            .unwrap_or(raw_args);
-                        let agent = self
-                            .fact_agent
-                            .get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
-                        format!(
-                            "{FACT_TOOL_PREFIX}{}",
-                            agent
-                                .ask(&q)
-                                .await
-                                .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
-                        )
+                        let gv = guard_ask_project_fact(&self.config, self.llm.as_ref(), &gctx, &v).await;
+                        if !gv.passed {
+                            gv.feedback
+                        } else if let Ok(pkt) = DelegationPacket::parse_and_validate_stage1(&v) {
+                            let agent = self
+                                .fact_agent
+                                .get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
+                            format!(
+                                "{FACT_TOOL_PREFIX}{}",
+                                agent
+                                    .ask_packet(&pkt, "companion", now_unix_ms())
+                                    .await
+                                    .unwrap_or_else(|e| format!("Fact check unavailable: {e}"))
+                            )
+                        } else {
+                            "Invalid DelegationPacket for ask_project_fact.".into()
+                        }
                     };
                     self.transcript
                         .push_tagged_tool_output(&cid, &out, Some(&self.meter))?;
                 }
                 continue;
+            }
+            if let Some((qcid, _, qargs)) = resp.function_calls().into_iter().find(|(_, n, _)| *n == "ask_question") {
+                let qcid = qcid.to_string();
+                let qargs = qargs.to_string();
+                let gctx = self.build_guard_ctx("").await;
+                let v = extract_json_value(&qargs).unwrap_or_else(|_| serde_json::json!({}));
+                let gv = guard_ask_question(&self.config, self.llm.as_ref(), &gctx, &v).await;
+                if !gv.passed && round + 1 < max_rounds {
+                    let eff_model = resp.effective_model(&self.config.companion_model);
+                    let out_items: Vec<ResponseItem> = resp
+                        .output
+                        .iter()
+                        .filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. }))
+                        .cloned()
+                        .collect();
+                    self.transcript.extend_assistant_output(out_items, "companion", &eff_model)?;
+                    self.transcript.push_tagged_tool_output(&qcid, &gv.feedback, Some(&self.meter))?;
+                    continue;
+                }
             }
             draft_resp = Some(resp);
             break;
@@ -1550,6 +1757,21 @@ impl Companion {
     ) -> Result<TurnSummary> {
         let (response, thinking) = (answer.formatted_response(), answer.thinking_text(""));
         self.turns_summarized += 1;
+        let human_qa = if let Some(note) = &answer.note {
+            format!("Q: {}\nUser answer: {response}\nUser reasoning: {note}", question.question)
+        } else {
+            format!("Q: {}\nUser answer: {response}", question.question)
+        };
+        self.human_turns.push(human_qa);
+        system_log::emit(
+            self.config.project_id.as_deref(),
+            self.config.conversation_id.as_deref(),
+            SystemEventKind::UserMessage {
+                channel: "ask_question_answer".into(),
+                chars: response.len() + thinking.len(),
+                attachments: 0,
+            },
+        );
         let user_turn_msg = if let Some(note) = &answer.note {
             format!("{USER_ANSWER_PREFIX}{response}\n[User Reasoning (<think>)]: {note}")
         } else {

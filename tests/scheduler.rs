@@ -150,7 +150,8 @@ async fn executor_sleeps_on_schedule_and_wakes_with_notification() -> Result<()>
             arguments: json!({
                 "action": "set", "duration_sec": 1, "wake_at": null, "cron": null,
                 "prompt": "verify background task finished", "timer_condition": "never",
-                "max_iterations": null, "exact_timing": null, "schedule_id": null
+                "max_iterations": null, "exact_timing": null, "schedule_id": null,
+                "reason": "wait 1s asynchronously for background verification"
             })
             .to_string(),
         }],
@@ -158,7 +159,7 @@ async fn executor_sleeps_on_schedule_and_wakes_with_notification() -> Result<()>
         vec![ResponseItem::FunctionCall {
             call_id: "d1".into(),
             name: "done".into(),
-            arguments: json!({"summary": "Woke from schedule and finished cleanly."}).to_string(),
+            arguments: json!({"summary": "Woke from schedule and finished cleanly.", "reason": "scheduled task check completed with zero pending work"}).to_string(),
         }],
     ]));
     let hub = ProbeHub::new();
@@ -183,7 +184,10 @@ async fn executor_sleeps_on_schedule_and_wakes_with_notification() -> Result<()>
         is_executor_fault: false,
         flaw_description: String::new(),
         tried_and_failed: vec![],
+        commands_run: vec![],
+        observed_evidence: String::new(),
         logical_proof: String::new(),
+        requested_resolution: String::new(),
     };
     Ok(())
 }

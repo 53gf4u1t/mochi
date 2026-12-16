@@ -201,4 +201,8 @@ impl LlmClient for ProviderChainClient {
                 )
             })
     }
+
+    fn record_guard_event(&self, ev: crate::system_log::GuardEventRecord) {
+        crate::system_log::emit(None, None, crate::system_log::SystemEventKind::ToolGuard(ev));
+    }
 }

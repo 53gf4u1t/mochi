@@ -449,6 +449,9 @@ pub trait LlmClient: Send + Sync {
     /// Records a Freehand self-prune event for live/final metrics aggregation across subagents.
     fn record_self_prune(&self) {}
 
+    /// Records a ToolGuard Stage-1 or Stage-2 verdict event into the unified system log.
+    fn record_guard_event(&self, _ev: crate::system_log::GuardEventRecord) {}
+
     /// Single-question convenience wrapper over `decide_noul_batch`.
     async fn decide_noul(
         &self,
@@ -1407,9 +1410,15 @@ impl From<Vec<ResponseItem>> for MockReply {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+type GuardMapResult = std::result::Result<Option<HashMap<String, f32>>, String>;
+
+#[cfg(any(test, feature = "test-support"))]
 pub struct MockLlmClient {
     responses: Mutex<VecDeque<MockReply>>,
     decisions: Mutex<VecDeque<(bool, f32)>>,
+    guard_maps: Mutex<VecDeque<GuardMapResult>>,
+    guard_maps_for: Mutex<HashMap<String, VecDeque<GuardMapResult>>>,
+    default_guard_score: Mutex<Option<f32>>,
     calls: Mutex<Vec<RecordedCall>>,
 }
 
@@ -1423,12 +1432,43 @@ impl MockLlmClient {
         Self {
             responses: Mutex::new(responses.into_iter().map(Into::into).collect()),
             decisions: Mutex::new(VecDeque::new()),
+            guard_maps: Mutex::new(VecDeque::new()),
+            guard_maps_for: Mutex::new(HashMap::new()),
+            default_guard_score: Mutex::new(Some(0.95)),
             calls: Mutex::new(Vec::new()),
         }
     }
 
     pub fn with_decisions<I: IntoIterator<Item = (bool, f32)>>(self, items: I) -> Self {
         *self.decisions.lock().unwrap() = items.into_iter().collect();
+        self
+    }
+
+    /// Queues exact per-failure-mode probability maps (or `Ok(None)` / `Err(msg)`) for `:tool_guard:` calls.
+    pub fn with_guard_maps<I: IntoIterator<Item = Result<Option<HashMap<String, f32>>, String>>>(
+        self,
+        items: I,
+    ) -> Self {
+        *self.guard_maps.lock().unwrap() = items.into_iter().collect();
+        self
+    }
+
+    /// Queues per-tool-guard responses scoped to `:tool_guard:` session IDs containing `session_substr`.
+    pub fn with_guard_maps_for<I: IntoIterator<Item = Result<Option<HashMap<String, f32>>, String>>>(
+        self,
+        session_substr: impl Into<String>,
+        items: I,
+    ) -> Self {
+        self.guard_maps_for
+            .lock()
+            .unwrap()
+            .insert(session_substr.into(), items.into_iter().collect());
+        self
+    }
+
+    /// Overrides the fallback Noul score for `:tool_guard:` calls (`None` forces LLM `record_guard_verdict` fallback).
+    pub fn with_default_guard_score(self, score: Option<f32>) -> Self {
+        *self.default_guard_score.lock().unwrap() = score;
         self
     }
 
@@ -1477,8 +1517,30 @@ impl LlmClient for MockLlmClient {
         _model: &str,
         _state: Value,
         questions: &[(&str, &str, &str, &str)],
-        _session_id: Option<&str>,
+        session_id: Option<&str>,
     ) -> Result<Option<HashMap<String, f32>>> {
+        let is_guard = session_id.is_some_and(|s| s.contains(":tool_guard:"));
+        if is_guard {
+            if let Some(sid) = session_id {
+                let mut scoped = self.guard_maps_for.lock().unwrap();
+                for (sub, q) in scoped.iter_mut() {
+                    if sid.contains(sub.as_str())
+                        && let Some(next) = q.pop_front()
+                    {
+                        return next.map_err(|e| anyhow!(e));
+                    }
+                }
+            }
+            if let Some(next) = self.guard_maps.lock().unwrap().pop_front() {
+                return next.map_err(|e| anyhow!(e));
+            }
+            if let Some(p) = *self.default_guard_score.lock().unwrap() {
+                return Ok(Some(
+                    questions.iter().map(|(k, ..)| ((*k).to_string(), p)).collect(),
+                ));
+            }
+            return Ok(None);
+        }
         Ok(self.decisions.lock().unwrap().pop_front().map(|(_, p)| {
             questions
                 .iter()

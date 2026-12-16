@@ -341,9 +341,9 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let llm = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("call_0", "ask_question", r#"{"question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"note_prompt":"Why does Notion slow you down?"}"#),
-        ResponseItem::function_call("call_1", "ask_question", r#"{"question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"note_prompt":"Why does this layout feel better to you?"}"#),
-        ResponseItem::function_call("call_2", "ask_question", r#"{"question":"How should missed days feel visually?","options":["Subtle gray dot","Rolling consistency %"],"multi_select":false,"note_prompt":"Why does that feel better to you?"}"#),
+        ResponseItem::function_call("call_0", "ask_question", r#"{"question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"note_prompt":"Why does Notion slow you down?","reason":"clarify specific clutter pain points before planning"}"#),
+        ResponseItem::function_call("call_1", "ask_question", r#"{"question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"note_prompt":"Why does this layout feel better to you?","reason":"confirm layout structure preference with user"}"#),
+        ResponseItem::function_call("call_2", "ask_question", r#"{"question":"How should missed days feel visually?","options":["Subtle gray dot","Rolling consistency %"],"multi_select":false,"note_prompt":"Why does that feel better to you?","reason":"clarify missed-day visual treatment"}"#),
     ]));
     let clone = Arc::new(RecordingClone { seen_prompts: Mutex::new(Vec::new()) });
     let mut orch = Companion::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, Some(clone.clone()));
@@ -535,7 +535,9 @@ async fn specifier_adjudicates_and_circuit_breaker_trips() -> Result<()> {
     assert!(matches!(cb.record_outcome("p", "r", false, "e5"), CircuitState::Tripped { streak: 5, .. }));
     let rejected = cb.adjudicate_appeal(&Appeal {
         probe_name: "p".into(), request_id: "r".into(), is_executor_fault: true,
-        flaw_description: "bug".into(), tried_and_failed: vec!["x".into()], logical_proof: "valid proof text".into(),
+        flaw_description: "bug".into(), tried_and_failed: vec!["x".into()],
+        commands_run: vec![], observed_evidence: String::new(),
+        logical_proof: "valid proof text".into(), requested_resolution: String::new(),
     }, &NoopAdj).await?;
     assert!(matches!(rejected, AppealResolution::RejectedExecutorFault { .. }));
 
@@ -557,14 +559,16 @@ fn main() {
 "####;
     let edit_cmd = format!("cat <<'EOF' > {}\n{fixed_src}EOF", probes_dir.join("p.rs").display());
     let llm = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("sp_1", "bash", serde_json::json!({"command": edit_cmd, "timeout_sec": 10}).to_string()),
-        ResponseItem::function_call("sp_2", "adjudicate_appeal", r#"{"resolution":"probe_fixed","explanation":"fixed on disk","question":null,"contradiction":null,"guidance":null}"#),
-        ResponseItem::function_call("sp_3", "adjudicate_appeal", r#"{"resolution":"demand_elaboration","explanation":null,"question":null,"contradiction":null,"guidance":"Prove why count cannot be 1"}"#),
+        ResponseItem::function_call("sp_1", "bash", serde_json::json!({"command": edit_cmd, "timeout_sec": 10, "reason": "update probe on disk after valid appeal"}).to_string()),
+        ResponseItem::function_call("sp_2", "adjudicate_appeal", r#"{"resolution":"probe_fixed","explanation":"fixed on disk","question":null,"contradiction":null,"guidance":null,"reason":"probe check verified and updated on disk"}"#),
+        ResponseItem::function_call("sp_3", "adjudicate_appeal", r#"{"resolution":"demand_elaboration","explanation":null,"question":null,"contradiction":null,"guidance":"Prove why count cannot be 1","reason":"appeal lacked logical proof of contradiction"}"#),
     ]));
     let spec = ProbeHub::new().adjudicator(cfg, llm);
     let appeal = Appeal {
         probe_name: "p".into(), request_id: "r1".into(), is_executor_fault: false,
-        flaw_description: "wrong".into(), tried_and_failed: vec!["tried".into()], logical_proof: "contradiction proven".into(),
+        flaw_description: "wrong".into(), tried_and_failed: vec!["tried".into()],
+        commands_run: vec!["mochi probe run".into()], observed_evidence: "mismatch".into(),
+        logical_proof: "contradiction proven".into(), requested_resolution: "fix probe".into(),
     };
     let res = spec.adjudicate(&appeal).await?;
     match res {
@@ -618,18 +622,25 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     assert!(kv_t.collect_marked_if_optimal(0.15, 12, true)?.is_some());
     assert_eq!(kv_t.pending_marked_count(), 0);
 
-    // Cross-module integration: FreehandDriver::maybe_gc_or_compact -> CountingLlmClient::record_self_prune -> live mochi_metrics.json
-    let metrics_path = dir.path().join("mochi_metrics.json");
+    // Cross-module integration: FreehandDriver::maybe_gc_or_compact -> SystemLogLlmClient::record_self_prune -> system.jsonl
+    let log_path = dir.path().join("system.jsonl");
     let mock_llm: Arc<dyn LlmClient> = Arc::new(MockLlmClient::new(Vec::<&str>::new()));
-    let counter = mochi::bench_metrics::CountingLlmClient::new(mock_llm).with_live_sink(
-        metrics_path.clone(),
+    let sys_log = Arc::new(mochi::system_log::SystemLog::new(Some(log_path.clone()), None));
+    let counter = mochi::system_log::SystemLogLlmClient::with_shared_and_log(
+        mock_llm,
+        Arc::new(std::sync::Mutex::new(mochi::system_log::TokenUsageTotals::default())),
+        sys_log,
+    )
+    .with_run_context(
         std::time::Instant::now(),
         "test-model".into(),
         dir.path().to_path_buf(),
+        None,
+        None,
     );
     let mut sub_tx = Transcript::new("SYS", Some(dir.path().join(".mochi/sub_prune.jsonl")))?;
     sub_tx.push(ResponseItem::user("req"))?;
-    sub_tx.push(ResponseItem::function_call("c_big", "bash", r#"{"command":"cat x","timeout_sec":5}"#))?;
+    sub_tx.push(ResponseItem::function_call("c_big", "bash", r#"{"command":"cat x","timeout_sec":5,"reason":"read x"}"#))?;
     sub_tx.push(ResponseItem::function_call_output("c_big", "z".repeat(10_000)))?;
     assert_eq!(sub_tx.mark_prunable("m_big", &["c_big".into()], Some("distilled".into())), 1);
     let mut meter = mochi::llm::ResourceMeter::new(64, 100_000);
@@ -637,13 +648,17 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     let (pruned_ev, _) = drv.maybe_gc_or_compact(&mut sub_tx, &meter, &counter)?;
     assert!(pruned_ev.is_some());
     assert_eq!(counter.snapshot().self_prunes, 1);
-    let live_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&metrics_path)?)?;
-    assert_eq!(live_json["self_prunes"].as_u64(), Some(1), "live mochi_metrics.json must reflect subagent self_prunes");
-    let built = mochi::bench_metrics::BenchMetrics::build(
-        "done".into(), "test-model".into(), 2, 0, 1, 1, &counter.snapshot(), counter.traces(),
+    let events = mochi::system_log::read_system_log(&log_path)?;
+    let last_summary = events.iter().rev().find_map(|e| match &e.kind {
+        mochi::system_log::SystemEventKind::RunSummary(s) => Some(s),
+        _ => None,
+    }).expect("live RunSummary recorded");
+    assert_eq!(last_summary.self_prunes, 1, "live system.jsonl must reflect subagent self_prunes");
+    let built = counter.build_summary(
+        "done".into(), "test-model".into(), 2, 0, 1, 1,
         std::time::Instant::now(), 0, 0, dir.path(),
     );
-    assert_eq!(built.self_prunes, 1, "BenchMetrics::build must aggregate cross-agent self_prunes");
+    assert_eq!(built.self_prunes, 1, "SystemLogLlmClient::build_summary must aggregate cross-agent self_prunes");
 
     let cfg = MochiConfig::for_workspace(dir.path());
     let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));
@@ -803,7 +818,7 @@ async fn bash_preserves_normal_outputs_verbatim_and_spills_oversized_losslessly(
     assert!(res.stdout.contains("line-0200: payload-alpha-beta"), "middle lines must never be truncated for normal outputs");
     assert!(!res.stdout.contains("omitted") && !res.stdout.contains("truncated"));
 
-    // 2) Oversized ~90 KiB output (with multi-byte UTF-8 + unique middle sentinel) spills losslessly to scratchpad!
+    // 2) Fast oversized ~90 KiB output (<=2s & >32 KiB) triggers Fast-Output Budget Guard and spills 100% losslessly!
     let big_file = dir.path().join("huge.txt");
     let mut big_body = String::new();
     for i in 0..1600 {
@@ -817,15 +832,23 @@ async fn bash_preserves_normal_outputs_verbatim_and_spills_oversized_losslessly(
     fs::write(&big_file, &big_body)?;
     let big_res = run_bash_sandboxed(dir.path(), "cat huge.txt", 5, 10, &pol, None).await?;
     assert_eq!(big_res.exit_code, Some(0));
-    assert!(big_res.stdout.contains("row-0000:"), "head preserved");
-    assert!(big_res.stdout.contains("row-1599:"), "tail preserved");
-    assert!(big_res.stdout.contains("full captured output saved to `"), "must report exact spill file path");
-    let spill_start = big_res.stdout.find("saved to `").unwrap() + "saved to `".len();
-    let spill_end = spill_start + big_res.stdout[spill_start..].find('`').unwrap();
-    let spill_path = &big_res.stdout[spill_start..spill_end];
+    assert!(big_res.withheld_budget, "fast >32 KiB output must engage Fast-Output Budget Guard");
+    assert!(big_res.stdout.is_empty(), "withheld fast dump must not flood stdout");
+    assert!(big_res.stderr.contains("full output saved to `"), "must report exact spill file path: {}", big_res.stderr);
+    let spill_start = big_res.stderr.find("saved to `").unwrap() + "saved to `".len();
+    let spill_end = spill_start + big_res.stderr[spill_start..].find('`').unwrap();
+    let spill_path = &big_res.stderr[spill_start..spill_end];
     let saved = fs::read_to_string(spill_path)?;
     assert_eq!(saved.len(), big_body.len(), "spilled file must preserve 100% of captured bytes");
     assert!(saved.contains("SENTINEL_MIDDLE_UTF8_日本語_🎯_LINE_0800"), "middle UTF-8 bytes recovered intact");
+
+    // 3) Slow oversized ~90 KiB output (>2s) bypasses Fast-Output Budget Guard and returns head+tail + lossless spill!
+    let slow_res = run_bash_sandboxed(dir.path(), "sleep 2.1 && cat huge.txt", 10, 15, &pol, None).await?;
+    assert_eq!(slow_res.exit_code, Some(0));
+    assert!(!slow_res.withheld_budget, "slow >2s command must NOT be withheld");
+    assert!(slow_res.stdout.contains("row-0000:"), "head preserved");
+    assert!(slow_res.stdout.contains("row-1599:"), "tail preserved");
+    assert!(slow_res.stdout.contains("full captured output saved to `"), "must report spill path");
     Ok(())
 }
 
@@ -897,19 +920,34 @@ async fn mark_prunable_rejects_invalid_ids_and_preserves_tail_turn_across_gc() -
 
 #[tokio::test]
 async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Result<()> {
-    use mochi::web_research::{WebResearchManager, WebToolkit, handle_web_research_call};
+    use mochi::tool_guard::{GuardAgent, GuardContext};
+    use mochi::web_research::{WebResearchManager, WebToolkit, handle_web_research_call_guarded};
 
     let dir = tempdir()?;
+    let cfg = MochiConfig::for_workspace(dir.path());
     let mock_llm: Arc<dyn LlmClient> = Arc::new(MockLlmClient::new(vec!["Final synthesized report."]));
     let tk = WebToolkit::new(dir.path().to_path_buf(), 0, None);
-    let mut mgr = WebResearchManager::new(mock_llm, "mock-model".into(), tk, Some(dir.path().join("research")));
+    let mut mgr = WebResearchManager::new(Arc::clone(&mock_llm), "mock-model".into(), tk, Some(dir.path().join("research")));
+    let gctx = GuardContext { agent: "specifier".into(), contract_toml: "test task".into(), ..Default::default() };
 
     // 1. First spawn succeeds and signals dispatched_ok == true.
-    let (ok1, out1) = handle_web_research_call(
+    let spawn1 = serde_json::json!({
+        "mission": {"objective": "Check DeepSeek R1 streaming spec", "why": "Need exact tool-call streaming format"},
+        "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
+        "boundaries": {"requirements": ["Cite official docs"], "prohibitions": [], "non_goals": []},
+        "acceptance": {"expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"]},
+        "contingency": {"if_blocked": null}
+    }).to_string();
+    let (ok1, out1) = handle_web_research_call_guarded(
+        GuardAgent::Specifier,
+        &cfg,
+        mock_llm.as_ref(),
+        &gctx,
         &mut mgr,
         "web_research_spawn",
-        r#"{"plan":"Check DeepSeek R1 streaming spec","report_format":"Bullets"}"#,
+        &spawn1,
     )
+    .await
     .expect("handled");
     assert!(ok1 && out1 == "ok (wr-1)", "unexpected: ({ok1}, {out1})");
 
@@ -918,21 +956,42 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
     assert_eq!(done_notif.research_id, "wr-1");
     assert!(done_notif.ok);
 
-    let (ok_dup, out_dup) = handle_web_research_call(
+    let spawn_dup = serde_json::json!({
+        "mission": {"objective": "  check  deepseek r1   streaming spec ", "why": "Same query repeated"},
+        "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
+        "boundaries": {"requirements": ["Cite official docs"], "prohibitions": [], "non_goals": []},
+        "acceptance": {"expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"]},
+        "contingency": {"if_blocked": null}
+    }).to_string();
+    let (ok_dup, out_dup) = handle_web_research_call_guarded(
+        GuardAgent::Specifier,
+        &cfg,
+        mock_llm.as_ref(),
+        &gctx,
         &mut mgr,
         "web_research_spawn",
-        r#"{"plan":"  check  deepseek r1   streaming spec ","report_format":"Bullets"}"#,
+        &spawn_dup,
     )
+    .await
     .expect("handled");
     assert!(!ok_dup, "completed duplicate spawn must NOT report dispatched_ok=true");
     assert!(out_dup.contains("duplicate") && out_dup.contains("wr-1"), "got: {out_dup}");
 
     // 3. Unknown research_id on send returns dispatched_ok == false.
-    let (ok_bad, out_bad) = handle_web_research_call(
+    let send_bad = serde_json::json!({
+        "research_id": "wr-99",
+        "delta": {"objective": "Check additional schema fields", "rationale": "Need missing field details", "new_facts": [], "requirements": ["Return missing field details"], "prohibitions": []}
+    }).to_string();
+    let (ok_bad, out_bad) = handle_web_research_call_guarded(
+        GuardAgent::Specifier,
+        &cfg,
+        mock_llm.as_ref(),
+        &gctx,
         &mut mgr,
         "web_research_send",
-        r#"{"research_id":"wr-99","message":"Any results yet?"}"#,
+        &send_bad,
     )
+    .await
     .expect("handled");
     assert!(!ok_bad && out_bad.contains("unknown research_id"));
     Ok(())

@@ -63,7 +63,7 @@ async fn project_conversation_subconversation_hierarchy_and_cascade_delete() -> 
     assert!(attached.starts_with(store.conv_assets_dir(&proj_a.id, &c1.id)));
     fs::write(store.conv_scratchpad_dir(&proj_a.id, &c1.id).join("notes.md"), "keep clean")?;
 
-    let llm = Arc::new(MockLlmClient::new([mochi::llm::ResponseItem::function_call("q1", "ask_question", r#"{"question":"Auth style?","options":["Passkey","None"],"multi_select":false,"note_prompt":"why?"}"#)]));
+    let llm = Arc::new(MockLlmClient::new([mochi::llm::ResponseItem::function_call("q1", "ask_question", r#"{"question":"Auth style?","options":["Passkey","None"],"multi_select":false,"note_prompt":"Why does this auth style fit your workflow?","reason":"clarify user authentication preference before planning"}"#)]));
     let cfg1 = MochiConfig::for_workspace(&root_a).with_conversation(&store, &proj_a, &c1);
     let mut orch1 = Companion::new(cfg1.clone(), llm, None);
     let q = orch1.handle_user_message("Build my app", None, None).await?.question.expect("question");
@@ -108,14 +108,14 @@ async fn parallel_worktree_executors_persist_subconversations_inside_parent() ->
     let conv = store.create_conversation(&proj.id, Some("Parallel Probes"))?;
     let cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
     let probes = vec![
-        (None, ProbeSpec { name: "probe_alpha".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] }),
-        (None, ProbeSpec { name: "probe_beta".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, requests: vec![] }),
+        (None, ProbeSpec { name: "probe_alpha".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_beta".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
     let llm = Arc::new(MockLlmClient::new([
-        r#"{"action":"bash","command":"echo alpha > alpha.txt","timeout_sec":5}"#,
-        r#"{"action":"bash","command":"echo beta > beta.txt","timeout_sec":5}"#,
-        r#"{"action":"done","summary":"alpha done"}"#,
-        r#"{"action":"done","summary":"beta done"}"#,
+        r#"{"action":"bash","command":"echo alpha > alpha.txt","timeout_sec":5,"reason":"create alpha.txt deliverable in worktree"}"#,
+        r#"{"action":"bash","command":"echo beta > beta.txt","timeout_sec":5,"reason":"create beta.txt deliverable in worktree"}"#,
+        r#"{"action":"done","summary":"alpha deliverable written","reason":"alpha.txt created and verified in isolated worktree"}"#,
+        r#"{"action":"done","summary":"beta deliverable written","reason":"beta.txt created and verified in isolated worktree"}"#,
     ]));
     let res = run_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "parallel files", 2, None, None).await?;
     assert_eq!(res.len(), 2);
@@ -330,27 +330,27 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
         "concise", &ws.display().to_string(), "/tmp/cs", "/tmp/ps", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, false, Some("/tmp/comp_full.jsonl"),
     );
     assert!(comp_prompt.contains(&ws.display().to_string()));
-    assert!(comp_prompt.contains("NEVER implement deliverables or write `.rs` Probes yourself"));
-    assert!(comp_prompt.contains("strictly offline"));
-    assert!(comp_prompt.contains("ALWAYS call `ask_project_fact`"));
+    assert!(comp_prompt.contains("Never implement deliverables or author `.rs` Probes yourself"));
+    assert!(comp_prompt.contains("offline"));
+    assert!(comp_prompt.contains("call `ask_project_fact`"));
     assert!(comp_prompt.contains("/tmp/comp_full.jsonl"));
 
     let probe_prompt = specifier_system_prompt(
         "concise", &ws.display().to_string(), "orders", &cfg.probes_dir().join("orders.rs").display().to_string(),
         "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, Some("/tmp/spec_orders_full.jsonl"),
     );
-    assert!(probe_prompt.contains("Oracle:"));
+    assert!(probe_prompt.contains("Oracle contract:"));
     assert!(probe_prompt.contains("Data-In -> Raw-Data-Out"));
     assert!(probe_prompt.contains("//! @deps:"));
     assert!(probe_prompt.contains("/tmp/spec_orders_full.jsonl"));
     assert!(probe_prompt.contains("Verification protocol:"));
-    assert!(probe_prompt.contains("FAILS deterministically"));
+    assert!(probe_prompt.contains("fails deterministically"));
 
     let exec_prompt = executor_system_prompt("concise", "[]", "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ad", "/tmp/ext", "/tmp/eph", true, 3, Some("/tmp/exec_full.jsonl"));
-    assert!(exec_prompt.contains("/tmp/cs") && exec_prompt.contains("/tmp/ps") && exec_prompt.contains("invisible unless user asks"));
+    assert!(exec_prompt.contains("/tmp/cs") && exec_prompt.contains("/tmp/ps") && exec_prompt.contains("Keep temp files out of workspace"));
     assert!(exec_prompt.contains("/tmp/exec_full.jsonl"));
     assert!(exec_prompt.contains("Engineering protocol:"));
-    assert!(exec_prompt.contains("Assess unaided limits honestly"));
+    assert!(exec_prompt.contains("estimate unaided limits"));
     assert!(exec_prompt.contains("Causal reflection:"));
 
     let policy = SandboxPolicy::from_config(&cfg).with_workspace_readonly(true);
@@ -429,9 +429,9 @@ async fn fact_agent_bash_reads_workspace_writes_only_scratchpads_blocks_workspac
     let cmd_bad_probe = format!("echo nope > '{}'", bad_probe_file.display());
 
     let mock = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("b1", "bash", serde_json::json!({"command": cmd_ok, "timeout_sec": 15}).to_string()),
-        ResponseItem::function_call("b2", "bash", serde_json::json!({"command": cmd_bad_ws, "timeout_sec": 15}).to_string()),
-        ResponseItem::function_call("b3", "bash", serde_json::json!({"command": cmd_bad_probe, "timeout_sec": 15}).to_string()),
+        ResponseItem::function_call("b1", "bash", serde_json::json!({"command": cmd_ok, "timeout_sec": 15, "reason": "sum numbers.txt and verify scratchpad writes"}).to_string()),
+        ResponseItem::function_call("b2", "bash", serde_json::json!({"command": cmd_bad_ws, "timeout_sec": 15, "reason": "attempt write inside workspace to test sandbox"}).to_string()),
+        ResponseItem::function_call("b3", "bash", serde_json::json!({"command": cmd_bad_probe, "timeout_sec": 15, "reason": "attempt write inside probes dir to test sandbox"}).to_string()),
         ResponseItem::assistant("The numbers add up to 42."),
     ]));
     let mut fact = ProjectFactAgent::new(&cfg, Arc::clone(&mock) as Arc<dyn LlmClient>);

@@ -260,7 +260,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     assert!(braille.iter().any(|r| r.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))));
 
     // Compact ASCII banner + TUI exit summary receipt
-    let usage = mochi::bench_metrics::TokenUsageTotals {
+    let usage = mochi::system_log::TokenUsageTotals {
         llm_calls: 6, input_tokens: 18_400, cached_tokens: 15_088, output_tokens: 2_100, cost_usd: 0.0042, llm_wait_ms: 4200, ..Default::default()
     };
     let receipt = mochi::banner::format_exit_receipt(&mochi::banner::ExitReceipt {
@@ -971,13 +971,27 @@ async fn companion_ask_project_fact_back_and_forth_jargon_stripping() -> Result<
     let dir = tempdir()?;
     fs::write(dir.path().join("db.rs"), "// Uses local SQLite in WAL mode for instant offline persistence\n")?;
     let cfg = MochiConfig::for_workspace(dir.path());
+    let q1 = serde_json::json!({
+        "mission": {"objective": "What database are we using?", "why": "Answer user question accurately"},
+        "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
+        "boundaries": {"requirements": ["Identify database technology"], "prohibitions": [], "non_goals": []},
+        "acceptance": {"expected_output": "Short factual answer", "done_when": ["Database identified from codebase"]},
+        "contingency": {"if_blocked": null}
+    }).to_string();
+    let q2 = serde_json::json!({
+        "mission": {"objective": "Explain SQLite WAL mode in plain non-technical language", "why": "User needs jargon-free explanation"},
+        "situation": {"known_facts": ["Codebase uses SQLite WAL mode"], "hypotheses": [], "artifacts": []},
+        "boundaries": {"requirements": ["Translate to plain user impact"], "prohibitions": [], "non_goals": []},
+        "acceptance": {"expected_output": "Plain language summary", "done_when": ["No technical jargon remains"]},
+        "contingency": {"if_blocked": null}
+    }).to_string();
     let llm = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("f1", "ask_project_fact", r#"{"question":"What database are we using?"}"#),
-        ResponseItem::function_call("r1", "bash", r#"{"command":"grep -rn -i sqlite .","timeout_sec":10}"#),
+        ResponseItem::function_call("f1", "ask_project_fact", q1),
+        ResponseItem::function_call("r1", "bash", r#"{"command":"grep -rn -i sqlite .","timeout_sec":10,"reason":"locate database references in workspace"}"#),
         ResponseItem::assistant("We use SQLite in WAL mode (db.rs:1)."),
-        ResponseItem::function_call("f2", "ask_project_fact", r#"{"question":"Drop the jargon — what does that mean for a regular user?"}"#),
+        ResponseItem::function_call("f2", "ask_project_fact", q2),
         ResponseItem::assistant("Your habits are saved directly on your own computer in a fast local file, so it opens instantly offline and never loses data."),
-        ResponseItem::function_call("q0", "ask_question", r#"{"question":"Your habits are saved locally on your device so it opens instantly offline. Would you also want optional cloud backup later?","options":["Local-only is great","Keep cloud backup easy later"],"multi_select":false,"note_prompt":"Why does that storage setup feel right?"}"#),
+        ResponseItem::function_call("q0", "ask_question", r#"{"question":"Your habits are saved locally on your device so it opens instantly offline. Would you also want optional cloud backup later?","options":["Local-only is great","Keep cloud backup easy later"],"multi_select":false,"note_prompt":"Why does that storage setup feel right?","reason":"confirm whether user wants optional cloud backup"}"#),
     ]));
     let mut orch = Companion::new(cfg, Arc::clone(&llm) as Arc<dyn LlmClient>, None);
     let q = orch.handle_user_message("Wait, what database are you using?", None, None).await?.question.expect("question");

@@ -1,6 +1,6 @@
 # Mochi Benchmarks
 
-All Mochi benchmarks run the **exact same compiled `mochi` Rust binary** (`mochi --workspace . --new run --auto-spec --metrics-out ...`) on one unified evaluation runtime: **[Harbor](https://www.harborframework.com/)** (`uvx --from harbor`).
+All Mochi benchmarks run the **exact same compiled `mochi` Rust binary** (`mochi --workspace . --new run --auto-spec --log-out ...`) on one unified evaluation runtime: **[Harbor](https://www.harborframework.com/)** (`uvx --from harbor`).
 
 - **Fast install:** `benchmarks/run.py` builds & caches one Linux release binary (`benchmarks/cache/bin/`) keyed by `src/` + `Cargo.lock` SHA-256 and uploads it straight into each Harbor container (`<0.3s` per task) instead of compiling Rust inside every container.
 - **Automatic code-hash cache invalidation & multi-day resume:** Job directories default to `benchmarks/results/<bench>/<bench>__<model>__<code_hash>/`. Re-running skips already-completed tasks; editing Mochi code rotates `<code_hash>` automatically so stale results are never reused.

@@ -5,21 +5,26 @@ use crate::{
     config::{MochiConfig, UserSettings, load_persona},
     ext_router::AgentRole,
     ext_runtime::AgentExtensions,
-    freehand::{FreehandDriver, normalize_tool_calls},
+    freehand::{FreehandDriver, apply_guarded_mark_prunable, normalize_tool_calls},
     llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice},
     probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator},
     probe_hub::ProbeHub,
     probe_runner::ProbeRunner,
     prompts::{executor_system_prompt, extract_json_value},
+    protocol::EscalationPacket,
     rust_probe::discover_adapter_in,
     sandbox::{PermissionApprover, SandboxPolicy},
     scheduler::{ScheduleManager, ScheduleNotification, is_schedule_tool},
     session::SessionStore,
     shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes},
+    system_log::{self, SystemEventKind},
+    tool_guard::{
+        AgentReceipt, GuardAgent, GuardContext, guard_done, guard_schedule, guard_submit_appeal,
+    },
     tools::executor_tools,
     transcript::Transcript,
     web_research::{
-        WebResearchManager, WebToolkit, handle_web_research_call, is_web_research_tool,
+        WebResearchManager, WebToolkit, handle_web_research_call_guarded, is_web_research_tool,
         sleep_until_next_result,
     },
 };
@@ -35,17 +40,23 @@ pub enum ExecutorAction {
         command: String,
         #[serde(default = "default_cmd_timeout")]
         timeout_sec: u64,
+        #[serde(default)]
+        reason: String,
     },
     MarkPrunable {
         call_ids: Vec<String>,
         #[serde(default)]
         note: Option<String>,
+        #[serde(default)]
+        reason: String,
     },
     SubmitAppeal {
         appeal: Appeal,
     },
     Done {
         summary: String,
+        #[serde(default)]
+        reason: String,
     },
 }
 
@@ -140,6 +151,7 @@ impl<'a> ExecutorLoop<'a> {
         );
         self.web = Some(
             WebResearchManager::new(llm, self.config.research_model.clone(), tk, Some(self.config.research_dir()))
+                .with_config(self.config.clone())
                 .with_session_prefix(self.config.session_id("web_research", &format!("exec-{stem}")))
                 .with_max_steps(self.config.max_specifier_turns),
         );
@@ -291,6 +303,8 @@ impl<'a> ExecutorLoop<'a> {
             false,
         );
         let max_turns = if self.config.max_executor_turns == 0 { usize::MAX } else { self.config.max_executor_turns };
+        let mut receipt = AgentReceipt::default();
+        let exec_full_tx = transcript.full_log_path().map(|p| p.display().to_string()).unwrap_or_default();
         for turn in 1..=max_turns {
             if let Some(w) = &mut self.web {
                 for n in w.drain_completed() {
@@ -323,6 +337,13 @@ impl<'a> ExecutorLoop<'a> {
                 on_event(ExecutorEvent::Compacted { count });
             }
             meter.context_tokens = transcript.estimated_tokens();
+            system_log::emit(self.config.project_id.as_deref(), self.config.conversation_id.as_deref(), SystemEventKind::AgentTurn {
+                agent: GuardAgent::Executor.as_str().into(),
+                session_id: sid.clone(),
+                turn,
+                context_tokens: meter.context_tokens,
+                context_limit: meter.context_limit,
+            });
             on_event(ExecutorEvent::TurnStarted { turn, meter: meter.format() });
             let has_pending_async = self.web.as_ref().is_some_and(|w| w.active_count() > 0) || sched.active_count() > 0;
             let choice = if has_pending_async {
@@ -396,12 +417,32 @@ impl<'a> ExecutorLoop<'a> {
             let mut async_dispatched = false;
             let mut idx = 0usize;
             while idx < calls.len() {
-                let (mut bash_ids, mut bash_cmds) = (Vec::new(), Vec::new());
+                let active_constraints: Vec<String> = {
+                    let st = state.lock().await;
+                    st.probes.iter().flat_map(|p| p.constraints.iter().cloned()).collect()
+                };
+                let probe_names_snap: Vec<String> = {
+                    let st = state.lock().await;
+                    st.probes.iter().map(|p| p.name.clone()).collect()
+                };
+                let gctx = GuardContext {
+                    agent: GuardAgent::Executor.as_str().into(),
+                    contract_toml: format!(
+                        "active_probes = {:?}\nconstraints = {:?}\nprobe_contracts_excerpt = {:?}\n",
+                        probe_names_snap,
+                        active_constraints,
+                        contracts.chars().take(2_500).collect::<String>()
+                    ),
+                    active_probes: probe_names_snap,
+                    full_transcript_path: exec_full_tx.clone(),
+                    receipt: Some(receipt.clone()),
+                    ..Default::default()
+                };
+                let mut bash_batch = Vec::new();
                 while idx < calls.len() && calls[idx].1 == "bash" {
                     match decode_executor_call(&calls[idx].1, &calls[idx].2) {
-                        Ok(ExecutorAction::Bash { command, timeout_sec }) => {
-                            bash_ids.push(calls[idx].0.clone());
-                            bash_cmds.push((command, timeout_sec));
+                        Ok(ExecutorAction::Bash { command, timeout_sec, reason }) => {
+                            bash_batch.push((calls[idx].0.clone(), command, timeout_sec, reason));
                         }
                         Ok(_) => {
                             meter.context_tokens = transcript.estimated_tokens();
@@ -415,11 +456,16 @@ impl<'a> ExecutorLoop<'a> {
                     }
                     idx += 1;
                 }
-                if !bash_cmds.is_empty() {
-                    let single_cmd = bash_cmds.len() == 1;
+                if !bash_batch.is_empty() {
+                    let single_cmd = bash_batch.len() == 1;
                     state.lock().await.last_probes_passed = false;
-                    for (cid, (res, out)) in bash_ids.into_iter().zip(drv.exec_bash_parallel(&bash_cmds).await?) {
-                        on_event(ExecutorEvent::BashExecuted { command: res.command, exit_code: res.exit_code, timed_out: res.timed_out });
+                    let results = drv
+                        .exec_guarded_bash_batch(GuardAgent::Executor, self.config, self.llm, &gctx, &mut receipt, &bash_batch)
+                        .await?;
+                    for ((cid, ..), (res_opt, out)) in bash_batch.into_iter().zip(results) {
+                        if let Some(res) = res_opt {
+                            on_event(ExecutorEvent::BashExecuted { command: res.command, exit_code: res.exit_code, timed_out: res.timed_out });
+                        }
                         meter.context_tokens = transcript.estimated_tokens();
                         transcript.push_tagged_tool_output(&cid, &out, Some(&meter))?;
                     }
@@ -449,16 +495,80 @@ impl<'a> ExecutorLoop<'a> {
                 let (call_id, name, args) = &calls[idx];
                 idx += 1;
                 if is_schedule_tool(name) {
-                    let out = sched.handle_tool_call(args);
-                    async_dispatched |= out.starts_with("ok");
+                    let v = extract_json_value(args).unwrap_or_else(|_| serde_json::json!({}));
+                    let gv = guard_schedule(GuardAgent::Executor, self.config, self.llm, &gctx, &v).await;
+                    let out = if gv.passed {
+                        let o = sched.handle_tool_call(args);
+                        async_dispatched |= o.starts_with("ok");
+                        o
+                    } else {
+                        gv.feedback
+                    };
                     meter.context_tokens = transcript.estimated_tokens();
                     transcript.push_tagged_tool_output(call_id, &out, Some(&meter))?;
                     continue;
                 }
-                if let Some((dispatched, out)) = self.web.as_mut().and_then(|w| handle_web_research_call(w, name, args)) {
+                if is_web_research_tool(name) {
+                    let (dispatched, out) = if let Some(w) = self.web.as_mut() {
+                        handle_web_research_call_guarded(GuardAgent::Executor, self.config, self.llm, &gctx, w, name, args)
+                            .await
+                            .unwrap_or_else(|| (false, format!("Web research tool `{name}` failed.")))
+                    } else {
+                        (false, "Web research is disabled.".into())
+                    };
+                    if dispatched { receipt.web_spawns += 1; }
                     async_dispatched |= dispatched;
                     meter.context_tokens = transcript.estimated_tokens();
                     transcript.push_tagged_tool_output(call_id, &out, Some(&meter))?;
+                    continue;
+                }
+                if name == "mark_prunable" {
+                    let fb = apply_guarded_mark_prunable(GuardAgent::Executor, self.config, self.llm, &gctx, &mut transcript, call_id, args).await;
+                    meter.context_tokens = transcript.estimated_tokens();
+                    transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", meter.format())))?;
+                    continue;
+                }
+                if name == "submit_appeal" {
+                    let v = extract_json_value(args).unwrap_or_else(|_| serde_json::json!({}));
+                    let gv = guard_submit_appeal(self.config, self.llm, &gctx, &v).await;
+                    if !gv.passed {
+                        meter.context_tokens = transcript.estimated_tokens();
+                        transcript.push(ResponseItem::function_call_output(call_id, format!("{}\n{}", gv.feedback, meter.format())))?;
+                        continue;
+                    }
+                    let Ok(pkt) = EscalationPacket::parse_and_validate_stage1(&v) else {
+                        meter.context_tokens = transcript.estimated_tokens();
+                        transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid SBAR EscalationPacket.\n{}", meter.format())))?;
+                        continue;
+                    };
+                    let appeal = Appeal::from_escalation_packet(pkt);
+                    receipt.appeal_count += 1;
+                    let res = {
+                        let mut st = state.lock().await;
+                        st.cb.adjudicate_appeal(&appeal, self.specifier).await?
+                    };
+                    if let AppealResolution::EscalateToUser { question, contradiction } = &res {
+                        on_event(ExecutorEvent::AppealResolved { summary: format!("Escalated to user: {question}") });
+                        transcript.push(ResponseItem::function_call_output(call_id, format!("Escalated to user: {question}")))?;
+                        return Ok(ExecutorOutcome::EscalatedToUser {
+                            kind: "contradiction".into(),
+                            probe_name: appeal.probe_name,
+                            request_id: appeal.request_id,
+                            question: question.clone(),
+                            contradiction: contradiction.clone(),
+                            cache_key: None,
+                            media_paths: vec![],
+                            turns: turn,
+                        });
+                    }
+                    let mut st = state.lock().await;
+                    let fb = format_appeal_feedback(&mut st.probes, &appeal, &res, on_event);
+                    if matches!(res, AppealResolution::ProbeFixed { .. }) {
+                        drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?);
+                        st.last_probes_passed = false;
+                    }
+                    meter.context_tokens = transcript.estimated_tokens();
+                    transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", meter.format())))?;
                     continue;
                 }
                 let action = match decode_executor_call(name, args) {
@@ -471,45 +581,27 @@ impl<'a> ExecutorLoop<'a> {
                     }
                 };
                 let feedback = match action {
-                    ExecutorAction::Bash { .. } => unreachable!(),
-                    ExecutorAction::MarkPrunable { call_ids, note } => {
-                        transcript.apply_mark_prunable(call_id, &call_ids, note)
-                    }
-                    ExecutorAction::SubmitAppeal { appeal } => {
-                        let res = {
-                            let mut st = state.lock().await;
-                            st.cb.adjudicate_appeal(&appeal, self.specifier).await?
-                        };
-                        if let AppealResolution::EscalateToUser { question, contradiction } = &res {
-                            on_event(ExecutorEvent::AppealResolved { summary: format!("Escalated to user: {question}") });
-                            transcript.push(ResponseItem::function_call_output(call_id, format!("Escalated to user: {question}")))?;
-                            return Ok(ExecutorOutcome::EscalatedToUser {
-                                kind: "contradiction".into(),
-                                probe_name: appeal.probe_name,
-                                request_id: appeal.request_id,
-                                question: question.clone(),
-                                contradiction: contradiction.clone(),
-                                cache_key: None,
-                                media_paths: vec![],
-                                turns: turn,
-                            });
-                        }
-                        let mut st = state.lock().await;
-                        let fb = format_appeal_feedback(&mut st.probes, &appeal, &res, on_event);
-                        if matches!(res, AppealResolution::ProbeFixed { .. }) {
-                            drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?);
-                            st.last_probes_passed = false;
-                        }
-                        fb
-                    }
-                    ExecutorAction::Done { summary } => {
+                    ExecutorAction::Bash { .. } | ExecutorAction::MarkPrunable { .. } | ExecutorAction::SubmitAppeal { .. } => unreachable!(),
+                    ExecutorAction::Done { summary, reason } => {
                         match self
                             .try_finalize_done(&runner, &state, &probe_names, &mut drv, on_event)
                             .await
                         {
                             Ok(DoneGate::Approved) => {
-                                transcript.push(ResponseItem::function_call_output(call_id, "ok"))?;
-                                return Ok(done_outcome(summary, turn, &transcript));
+                                let git_st = std::process::Command::new("git")
+                                    .arg("-C")
+                                    .arg(&self.config.workspace_dir)
+                                    .args(["status", "--short"])
+                                    .output()
+                                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                                    .unwrap_or_default();
+                                let gv = guard_done(GuardAgent::Executor, self.config, self.llm, &gctx, &summary, &reason, &git_st).await;
+                                if !gv.passed {
+                                    gv.feedback
+                                } else {
+                                    transcript.push(ResponseItem::function_call_output(call_id, "ok"))?;
+                                    return Ok(done_outcome(summary, turn, &transcript));
+                                }
                             }
                             Ok(DoneGate::Escalated(e, msg)) => {
                                 transcript.push(ResponseItem::function_call_output(call_id, format!("{msg}\nPaused for user Judge verdict.")))?;

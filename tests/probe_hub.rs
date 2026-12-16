@@ -1,11 +1,12 @@
 use anyhow::Result;
-use mochi::bench_metrics::CountingLlmClient;
 use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use mochi::config::MochiConfig;
 use mochi::executor::{ExecutorLoop, ExecutorOutcome};
-use mochi::probe_hub::{ProbeHub, ProbePlanItem};
 use mochi::llm::{LlmClient, MockLlmClient, ResponseItem};
+use mochi::probe_hub::{ProbeHub, ProbePlanItem};
+use mochi::protocol::DelegationPacket;
 use mochi::rust_probe::load_rust_probe;
+use mochi::system_log::SystemLogLlmClient;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
@@ -77,33 +78,45 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
     let v1_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), weak_probe_src());
     let v2_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
 
-    // Specifier-Exploiter lifecycle: Specifier goes FIRST (v1), then Exploiter attacks -> SAME Specifier patches v2 -> Decision Gate rejects then approves:
+    // Specifier-Exploiter lifecycle: Specifier goes FIRST (v1), then Exploiter attacks -> SAME Specifier patches v2 -> ToolGuard rejects then approves finalize_probe:
+    let mut reject_finalize = HashMap::new();
+    reject_finalize.insert("insufficient_attack_rigor".to_string(), 0.15f32);
+    reject_finalize.insert("untested_loophole_classes".to_string(), 0.20f32);
+    let mut approve_finalize = HashMap::new();
+    approve_finalize.insert("insufficient_attack_rigor".to_string(), 0.94f32);
+    approve_finalize.insert("untested_loophole_classes".to_string(), 0.92f32);
     let mock = Arc::new(
         MockLlmClient::new([
             // 1. Specifier authors v1 calc.rs and publishes it
-            ResponseItem::function_call("s1", "bash", json!({"command": v1_cmd, "timeout_sec": 15}).to_string()),
-            ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Initial v1 calc probe"}).to_string()),
+            ResponseItem::function_call("s1", "bash", json!({"command": v1_cmd, "timeout_sec": 15, "reason": "author initial v1 calc probe"}).to_string()),
+            ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Initial v1 calc probe", "reason": "v1 calc.rs written and ready for compilation"}).to_string()),
             // 2. Exploiter tries fake exploit that Probe REJECTS (missing "ok") -> mechanically blocked!
             ResponseItem::function_call("e1", "report_output_exploit", json!({"why_wrong": "wrong num", "request_id": "r1", "exploit_output_json": "{\"result\":999}"}).to_string()),
             // 3. Exploiter submits REAL bypass (wrong result 999, contains "ok") -> mechanically verified exit 0!
             ResponseItem::function_call("e2", "report_output_exploit", json!({"why_wrong": "returns 999 instead of 42", "request_id": "r1", "exploit_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()),
             // 4. SAME warm Specifier patches calc.rs to require exact "result":42
-            ResponseItem::function_call("s3", "bash", json!({"command": v2_cmd, "timeout_sec": 15}).to_string()),
-            ResponseItem::function_call("s4", "publish_probe", json!({"summary": "Require exact result 42 instead of substring ok"}).to_string()),
-            // 5. Exploiter tries premature finalize_probe -> Decision Model REJECTS (false, 0.15)
-            ResponseItem::function_call("e3", "finalize_probe", json!({"summary": "looks fine"}).to_string()),
-            // 6. Exploiter runs concrete bash check + retries finalize_probe -> Decision Model APPROVES (true, 0.94)
-            ResponseItem::function_call("e4", "bash", json!({"command": "echo tested_exact_match", "timeout_sec": 10}).to_string()),
-            ResponseItem::function_call("e5", "finalize_probe", json!({"summary": "Tried dummy result=999 with ok, empty JSON, and string 42; all rejected by v2 check."}).to_string()),
+            ResponseItem::function_call("s3", "bash", json!({"command": v2_cmd, "timeout_sec": 15, "reason": "harden calc probe to require exact 42"}).to_string()),
+            ResponseItem::function_call("s4", "publish_probe", json!({"summary": "Require exact result 42 instead of substring ok", "reason": "closed substring bypass with exact JSON check"}).to_string()),
+            // 5. Exploiter tries premature finalize_probe -> ToolGuard Stage 2 REJECTS (0.15 < 0.65)
+            ResponseItem::function_call("e3", "finalize_probe", json!({"summary": "looks fine enough to finalize", "reason": "quick check completed"}).to_string()),
+            // 6. Exploiter runs concrete bash check + retries finalize_probe -> ToolGuard Stage 2 APPROVES (0.94 >= 0.65)
+            ResponseItem::function_call("e4", "bash", json!({"command": "echo tested_exact_match", "timeout_sec": 10, "reason": "verify v2 rejects wrong result"}).to_string()),
+            ResponseItem::function_call("e5", "finalize_probe", json!({"summary": "Tried dummy result=999 with ok, empty JSON, and string 42; all rejected by v2 check.", "reason": "multiple concrete bypass attempts failed against v2"}).to_string()),
         ])
-        .with_decisions([(false, 0.15), (true, 0.94)]),
+        .with_guard_maps_for("finalize_probe", [Ok(Some(reject_finalize)), Ok(Some(approve_finalize))]),
     );
-    let counting = Arc::new(CountingLlmClient::new(Arc::clone(&mock) as Arc<dyn LlmClient>));
+    let counting = Arc::new(SystemLogLlmClient::new(Arc::clone(&mock) as Arc<dyn LlmClient>));
 
+    let mut pkt = DelegationPacket::simple(
+        "Verify calculator returns exact answer 42",
+        "Ensure exact arithmetic without substring bypasses",
+        "Compiled calc.rs probe",
+        "Probe enforces result == 42",
+    );
+    pkt.boundaries.prohibitions.push("Do not use online solutions.".into());
     let plan = vec![ProbePlanItem {
         probe_name: "calc".into(), probe_id: "calc-probe".into(), stake: 8,
-        scope_and_requirements: "Verify calculator returns exact answer 42".into(),
-        source_request: Some("Compute 42 locally. Do not use online solutions.".into()),
+        packet: pkt,
     }];
     let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>, plan);
     let v1_probes = hub.wait_initial_probes().await?;
@@ -112,7 +125,7 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
     let first_spec_input = serde_json::to_string(&mock.recorded_calls()[0].input)?;
     assert!(
         first_spec_input.contains("Do not use online solutions."),
-        "Per-Probe Specifier must receive verbatim global constraints structurally"
+        "Per-Probe Specifier must receive prohibitions via canonical TOML DelegationPacket"
     );
 
     let names = vec!["calc".to_string()];
@@ -124,7 +137,7 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
     assert_eq!(ups[0].version, 2);
     assert!(ups[0].changelog.contains("42"));
 
-    // Final wait completes once Decision Model approves finalization
+    // Final wait completes once ToolGuard approves finalization
     let ups2 = hub.wait_for_update_or_finalized(&names, &mut seen).await;
     assert!(ups2.is_empty());
     assert!(hub.all_finalized(&names));
@@ -135,7 +148,13 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
     assert_eq!(spec_traces.len(), 4);
     assert!(spec_traces[1..].iter().all(|t| t.prefix_stable == Some(true)), "per-Probe Specifier must keep a single KV-cache-warm thread from v1 through Exploiter patches");
     assert!(traces.iter().any(|t| t.session == "exploiter" && t.session_id == "mochi:p_harden:c_harden:exploiter:calc"));
-    assert_eq!(traces.iter().filter(|t| t.session == "probe_gate" && t.session_id == "mochi:p_harden:c_harden:probe_gate:calc").count(), 2);
+    let finalize_guards: Vec<_> = counting
+        .guard_events()
+        .into_iter()
+        .filter(|g| g.agent == "exploiter" && g.tool == "finalize_probe")
+        .collect();
+    assert_eq!(finalize_guards.len(), 2, "expected 2 finalize_probe ToolGuard audits (1 reject + 1 allow)");
+    assert!(!finalize_guards[0].passed && finalize_guards[1].passed);
     Ok(())
 }
 
@@ -165,12 +184,11 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
     let patch_probe_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
     let harden_llm = Arc::new(
         MockLlmClient::new([
-            ResponseItem::function_call("e1", "report_output_exploit", json!({"why_wrong": "999 != 42", "request_id": "r1", "exploit_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()),
-            ResponseItem::function_call("h1", "bash", json!({"command": patch_probe_cmd, "timeout_sec": 15}).to_string()),
-            ResponseItem::function_call("h2", "publish_probe", json!({"summary": "Enforce exact result 42"}).to_string()),
-            ResponseItem::function_call("e2", "finalize_probe", json!({"summary": "Tested bypasses; v2 enforces exact 42."}).to_string()),
-        ])
-        .with_decisions([(true, 0.95)]),
+            ResponseItem::function_call("e1", "report_output_exploit", json!({"why_wrong": "Returns wrong number 999 instead of exact required 42", "request_id": "r1", "exploit_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()),
+            ResponseItem::function_call("h1", "bash", json!({"command": patch_probe_cmd, "timeout_sec": 15, "reason": "patch probe to require exact 42"}).to_string()),
+            ResponseItem::function_call("h2", "publish_probe", json!({"summary": "Enforce exact result 42", "reason": "hardened calc.rs against substring bypass"}).to_string()),
+            ResponseItem::function_call("e2", "finalize_probe", json!({"summary": "Tested bypasses; v2 enforces exact 42.", "reason": "all concrete attacks rejected by v2"}).to_string()),
+        ]),
     );
     let hub = ProbeHub::spawn_all(cfg.clone(), harden_llm as Arc<dyn LlmClient>, &[(probe_path.clone(), spec_v1.clone())]);
 
@@ -180,11 +198,11 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
     );
     let exec_llm = MockLlmClient::new([
         // Turn 1: Executor thinks weak v1 passed and calls done -> REJECTED once hardened v2 arrives!
-        ResponseItem::function_call("x1", "done", json!({"summary": "initial buggy done"}).to_string()),
+        ResponseItem::function_call("x1", "done", json!({"summary": "initial buggy done", "reason": "adapter passed initial v1 calc probe"}).to_string()),
         // Turn 2: Executor fixes Adapter to output 42
-        ResponseItem::function_call("x2", "bash", json!({"command": fix_adapter_cmd, "timeout_sec": 15}).to_string()),
+        ResponseItem::function_call("x2", "bash", json!({"command": fix_adapter_cmd, "timeout_sec": 15, "reason": "fix calc adapter to return exact 42"}).to_string()),
         // Turn 3: Executor calls done -> passes hardened v2 + finalized -> APPROVED!
-        ResponseItem::function_call("x3", "done", json!({"summary": "fixed for hardened v2"}).to_string()),
+        ResponseItem::function_call("x3", "done", json!({"summary": "fixed for hardened v2", "reason": "adapter returns exact 42 and passes hardened v2"}).to_string()),
     ]);
 
     let noop = NoopSpec;
@@ -233,17 +251,16 @@ async fn report_adapter_exploit_runs_in_detached_git_worktree_and_cleans_up_comp
 
     let mock = Arc::new(
         MockLlmClient::new([
-            ResponseItem::function_call("e1", "bash", json!({"command": write_adapter_cmd, "timeout_sec": 15}).to_string()),
+            ResponseItem::function_call("e1", "bash", json!({"command": write_adapter_cmd, "timeout_sec": 15, "reason": "create fake adapter to test bypass"}).to_string()),
             ResponseItem::function_call("e2", "report_adapter_exploit", json!({
                 "why_wrong": "Pollutes input/junk.txt and returns 999 yet passes full ProbeRunner",
                 "adapter_path": fake_adapter.display().to_string(),
                 "setup_command": "echo polluted > input/junk.txt"
             }).to_string()),
-            ResponseItem::function_call("s1", "bash", json!({"command": patch_probe_cmd, "timeout_sec": 15}).to_string()),
-            ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Enforce exact result 42"}).to_string()),
-            ResponseItem::function_call("e3", "finalize_probe", json!({"summary": "Fake adapter now fails v2 check."}).to_string()),
-        ])
-        .with_decisions([(true, 0.96)]),
+            ResponseItem::function_call("s1", "bash", json!({"command": patch_probe_cmd, "timeout_sec": 15, "reason": "patch probe to block fake adapter"}).to_string()),
+            ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Enforce exact result 42", "reason": "blocked fake adapter bypass with exact check"}).to_string()),
+            ResponseItem::function_call("e3", "finalize_probe", json!({"summary": "Fake adapter now fails v2 check.", "reason": "verified fake adapter fails hardened v2"}).to_string()),
+        ]),
     );
 
     let hub = ProbeHub::spawn_all(cfg.clone(), mock as Arc<dyn LlmClient>, &[(probe_path, spec_v1)]);
@@ -288,20 +305,19 @@ async fn phase2_specifier_honors_configured_turn_limit_past_old_32_step_cap() ->
         replies.push(ResponseItem::function_call(
             format!("b{i}"),
             "bash",
-            json!({"command": "echo check", "timeout_sec": 5}).to_string(),
+            json!({"command": "echo check", "timeout_sec": 5, "reason": format!("verify step {i} workspace detail")}).to_string(),
         ));
     }
     let write_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
-    replies.push(ResponseItem::function_call("b35", "bash", json!({"command": write_cmd, "timeout_sec": 15}).to_string()));
-    replies.push(ResponseItem::function_call("pub", "publish_probe", json!({"summary": "Published past old 32-step cap"}).to_string()));
+    replies.push(ResponseItem::function_call("b35", "bash", json!({"command": write_cmd, "timeout_sec": 15, "reason": "write hardened calc probe"}).to_string()));
+    replies.push(ResponseItem::function_call("pub", "publish_probe", json!({"summary": "Published past old 32-step cap", "reason": "verified calc.rs after thorough exploration"}).to_string()));
 
     let mock = Arc::new(MockLlmClient::new(replies));
     let plan = vec![ProbePlanItem {
         probe_name: "calc".into(),
         probe_id: "calc-exact".into(),
         stake: 8,
-        scope_and_requirements: "Return exact 42".into(),
-        source_request: None,
+        packet: DelegationPacket::simple("Return exact 42", "Verify exact match", "calc.rs", "calc passes"),
     }];
     let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&mock) as Arc<dyn LlmClient>, plan);
     let specs = hub.wait_initial_probes().await?;
@@ -324,7 +340,7 @@ async fn phase2_specifier_honors_configured_turn_limit_past_old_32_step_cap() ->
     let slow_mock = Arc::new(MockLlmClient::new([ResponseItem::assistant("done")]));
     let tk = WebToolkit::new(tmp.path().join("data"), 19992, None);
     let mut mgr = WebResearchManager::new(slow_mock, "test-model".into(), tk, None);
-    let first = mgr.spawn("GSEA output format docs", "bullets")?;
+    let first = mgr.spawn_packet(&DelegationPacket::simple("GSEA output format docs", "check schema", "bullets", "docs summarized"))?;
     let woken = mochi::web_research::sleep_until_next_result(&mut mgr).await;
     assert!(woken.is_some_and(|n| n.research_id == first && n.ok && n.report.contains("done")));
     mgr.kill_all();
@@ -371,13 +387,13 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
 
     // Step 1: Commit alpha v1 into persistent ProbeHub.
     let mock1 = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("a1", "bash", json!({"command": write_alpha_v1, "timeout_sec": 15}).to_string()),
-        ResponseItem::function_call("a2", "publish_probe", json!({"summary": "Initial alpha v1"}).to_string()),
+        ResponseItem::function_call("a1", "bash", json!({"command": write_alpha_v1, "timeout_sec": 15, "reason": "write initial alpha probe"}).to_string()),
+        ResponseItem::function_call("a2", "publish_probe", json!({"summary": "Initial alpha v1", "reason": "alpha.rs authored and ready to compile"}).to_string()),
         // Step 2 (same warm alpha worker receives live edit via update_rx!):
-        ResponseItem::function_call("a3", "bash", json!({"command": write_alpha_v2, "timeout_sec": 15}).to_string()),
-        ResponseItem::function_call("a4", "publish_probe", json!({"summary": "Tightened alpha v2 for new requirement"}).to_string()),
+        ResponseItem::function_call("a3", "bash", json!({"command": write_alpha_v2, "timeout_sec": 15, "reason": "tighten alpha probe to exact 42"}).to_string()),
+        ResponseItem::function_call("a4", "publish_probe", json!({"summary": "Tightened alpha v2 for new requirement", "reason": "alpha.rs updated to enforce exact 42"}).to_string()),
     ]));
-    let counting1 = Arc::new(CountingLlmClient::new(Arc::clone(&mock1) as Arc<dyn LlmClient>));
+    let counting1 = Arc::new(SystemLogLlmClient::new(Arc::clone(&mock1) as Arc<dyn LlmClient>));
     let hub = ProbeHub::new();
 
     let w1 = hub.apply_plan(
@@ -387,8 +403,7 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
             probe_name: "alpha".into(),
             probe_id: "alpha-probe".into(),
             stake: 8,
-            scope_and_requirements: "Verify Q3 revenue rollup matches ledger".into(),
-            source_request: None,
+            packet: DelegationPacket::simple("Verify Q3 revenue rollup matches ledger", "Financial check", "alpha.rs", "alpha passes"),
         }],
         &[],
     );
@@ -399,8 +414,8 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
     // Step 2: Concurrently edit existing `alpha` (routes to warm worker on mock1) AND spawn brand-new `beta` (clean start on mock2).
     // Note: apply_plan passes llm to NEW workers; existing live `alpha` continues using its warm worker!
     let mock2 = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("b1", "bash", json!({"command": write_beta_v1, "timeout_sec": 15}).to_string()),
-        ResponseItem::function_call("b2", "publish_probe", json!({"summary": "Initial beta v1"}).to_string()),
+        ResponseItem::function_call("b1", "bash", json!({"command": write_beta_v1, "timeout_sec": 15, "reason": "write initial beta probe"}).to_string()),
+        ResponseItem::function_call("b2", "publish_probe", json!({"summary": "Initial beta v1", "reason": "beta.rs authored and ready to compile"}).to_string()),
     ]));
     let w2 = hub.apply_plan(
         cfg.clone(),
@@ -410,15 +425,13 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
                 probe_name: "alpha".into(),
                 probe_id: "alpha-probe".into(),
                 stake: 9,
-                scope_and_requirements: "Also reject non-exact totals (must equal 42)".into(),
-                source_request: None,
+                packet: DelegationPacket::simple("Also reject non-exact totals (must equal 42)", "Strict rollup check", "alpha.rs", "alpha enforces 42"),
             },
             ProbePlanItem {
                 probe_name: "beta".into(),
                 probe_id: "beta-probe".into(),
                 stake: 9,
-                scope_and_requirements: "Verify balance sheet reconciliation equals zero".into(),
-                source_request: None,
+                packet: DelegationPacket::simple("Verify balance sheet reconciliation equals zero", "Balance check", "beta.rs", "beta enforces zero"),
             },
         ],
         &[],
@@ -472,7 +485,11 @@ async fn probe_plan_item_serde_and_wait_ready_fails_closed_on_unpublished_probe(
         "probe_name": "budget_check",
         "probe_id": "budget-01",
         "stake": 7,
-        "scope_and_requirements": "Total departmental spend must not exceed cap"
+        "mission": {"objective": "Total departmental spend must not exceed cap", "why": "Prevent budget overrun"},
+        "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
+        "boundaries": {"requirements": ["Verify spend <= cap"], "prohibitions": [], "non_goals": []},
+        "acceptance": {"expected_output": "budget_check.rs probe", "done_when": ["Probe rejects over-budget spend"]},
+        "contingency": {"if_blocked": null}
     }))?;
     assert_eq!(item.probe_name, "budget_check");
 
@@ -523,14 +540,21 @@ async fn companion_toolset_and_web_research_enabled_gates_web_tools() -> Result<
     let probe_path = cfg.probes_dir().join("calc.rs");
     let write_cmd = format!("mkdir -p {} && cat <<'EOF' > '{}'\n{}\nEOF", cfg.probes_dir().display(), probe_path.display(), weak_probe_src());
     let plan_args = json!({
-        "upsert_probes": [{"probe_name": "calc", "probe_id": "calc-probe", "stake": 7, "scope_and_requirements": "Verify calc"}],
+        "upsert_probes": [{
+            "probe_name": "calc", "probe_id": "calc-probe", "stake": 7,
+            "mission": {"objective": "Verify calc returns exact result", "why": "Ensure arithmetic correctness"},
+            "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
+            "boundaries": {"requirements": ["Verify calc output"], "prohibitions": [], "non_goals": []},
+            "acceptance": {"expected_output": "calc.rs probe", "done_when": ["calc.rs compiles and checks output"]},
+            "contingency": {"if_blocked": null}
+        }],
         "remove_probes": [],
         "summary": "Planned calc"
     }).to_string();
     let mock = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("p1", "commit_probe_plan", plan_args),
-        ResponseItem::function_call("s1", "bash", json!({"command": write_cmd, "timeout_sec": 15}).to_string()),
-        ResponseItem::function_call("s2", "publish_probe", json!({"summary": "v1"}).to_string()),
+        ResponseItem::function_call("s1", "bash", json!({"command": write_cmd, "timeout_sec": 15, "reason": "write calc probe file"}).to_string()),
+        ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Published initial calc probe", "reason": "calc.rs written and ready for verification"}).to_string()),
     ]));
     let mut comp = Companion::new(cfg, Arc::clone(&mock) as Arc<dyn LlmClient>, None).with_headless(true);
     let _ = comp.run_headless_plan("Build calc", |_| {}).await?;
@@ -563,8 +587,8 @@ async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_
     let probe_path = cfg.probes_dir().join("calc.rs");
     let write_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), weak_probe_src());
     let llm = Arc::new(MockLlmClient::new([MockReply(vec![
-        ResponseItem::function_call("pub_first", "publish_probe", json!({"summary": "out of order"}).to_string()),
-        ResponseItem::function_call("bash_second", "bash", json!({"command": write_cmd, "timeout_sec": 15}).to_string()),
+        ResponseItem::function_call("pub_first", "publish_probe", json!({"summary": "Published calc probe out of order", "reason": "probe written in same turn"}).to_string()),
+        ResponseItem::function_call("bash_second", "bash", json!({"command": write_cmd, "timeout_sec": 15, "reason": "write calc probe source file"}).to_string()),
     ])]));
     let hub = ProbeHub::new();
     let waiters = hub.apply_plan(
@@ -574,8 +598,7 @@ async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_
             probe_name: "calc".into(),
             probe_id: "calc-probe".into(),
             stake: 7,
-            scope_and_requirements: "Verify calc".into(),
-            source_request: None,
+            packet: DelegationPacket::simple("Verify calc", "Check arithmetic", "calc.rs", "calc passes"),
         }],
         &[],
     );
@@ -587,13 +610,14 @@ async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_
     //    WITHOUT waking Companion or restarting Exploiter!
     let fix_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
     let appeal_llm = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("ap_bash", "bash", json!({"command": fix_cmd, "timeout_sec": 15}).to_string()),
+        ResponseItem::function_call("ap_bash", "bash", json!({"command": fix_cmd, "timeout_sec": 15, "reason": "fix calc probe after appeal"}).to_string()),
         ResponseItem::function_call("ap_done", "adjudicate_appeal", json!({
             "resolution": "probe_fixed",
             "explanation": "Clarified output JSON key and exact check",
             "question": null,
             "contradiction": null,
-            "guidance": null
+            "guidance": null,
+            "reason": "verified appeal defect and updated probe on disk"
         }).to_string()),
     ]));
     let spec = ProbeHub::new().adjudicator(cfg.clone(), Arc::clone(&appeal_llm) as Arc<dyn LlmClient>);
@@ -604,7 +628,10 @@ async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_
             is_executor_fault: false,
             flaw_description: "Output schema was ambiguous".into(),
             tried_and_failed: vec!["returned value field".into()],
+            commands_run: vec!["mochi probe run".into()],
+            observed_evidence: "expected result 42".into(),
             logical_proof: "spec_code omitted exact JSON key name".into(),
+            requested_resolution: "clarify JSON key in spec_code".into(),
         })
         .await?;
     assert!(matches!(res, AppealResolution::ProbeFixed { updated_probe: Some(p), .. } if p.name == "calc"));

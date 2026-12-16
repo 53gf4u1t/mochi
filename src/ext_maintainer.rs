@@ -4,7 +4,7 @@ use crate::{
     ext_router::AgentRole,
     ext_runtime::AgentExtensions,
     ext_store::{ensure_extensions_repo, git_commit_if_dirty, git_history},
-    freehand::{FreehandDriver, normalize_tool_calls},
+    freehand::{FreehandDriver, apply_guarded_mark_prunable, normalize_tool_calls},
     llm::{LlmClient, MessageRole, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice, TranscriptRecord},
     prompts::{
         agent_isolation_rule, executor_decision_protocol, extensions_workspace_rule,
@@ -13,10 +13,12 @@ use crate::{
     },
     sandbox::SandboxPolicy,
     shell::default_cmd_timeout,
+    system_log::{self, SystemEventKind},
+    tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_done},
     tools::system_enhancer_tools,
     transcript::Transcript,
     web_research::{
-        WebResearchManager, WebToolkit, handle_web_research_call, is_web_research_tool,
+        WebResearchManager, WebToolkit, handle_web_research_call_guarded, is_web_research_tool,
         sleep_until_next_result,
     },
 };
@@ -456,6 +458,7 @@ async fn run_enhancer_loop(
                 tk,
                 Some(cfg.research_dir()),
             )
+            .with_config(cfg.clone())
             .with_session_prefix(cfg.project_session_id("web_research", "system_enhancer"))
             .with_max_steps(cfg.max_specifier_turns),
         )
@@ -469,6 +472,8 @@ async fn run_enhancer_loop(
     transcript.push_user_stamped(&kickoff, from, crate::llm::now_unix_ms())?;
 
     let mut final_summary = String::new();
+    let mut receipt = AgentReceipt::default();
+    let full_tx_str = transcript.full_log_path().map(|p| p.display().to_string()).unwrap_or_default();
     for step in 1..=max_steps {
         if let Some(w) = &mut web {
             for n in w.drain_completed() {
@@ -535,9 +540,15 @@ async fn run_enhancer_loop(
         let mut done_hit = false;
         let mut idx = 0usize;
         while idx < calls.len() {
+            let gctx = GuardContext {
+                agent: GuardAgent::SystemEnhancer.as_str().into(),
+                contract_toml: prompt.to_string(),
+                full_transcript_path: full_tx_str.clone(),
+                receipt: Some(receipt.clone()),
+                ..Default::default()
+            };
             if calls[idx].1 == "bash" {
-                let mut ids = Vec::new();
-                let mut cmds = Vec::new();
+                let mut batch = Vec::new();
                 while idx < calls.len() && calls[idx].1 == "bash" {
                     let v = extract_json_value(&calls[idx].2).unwrap_or_else(|_| json!({}));
                     let cmd = v.get("command").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -545,12 +556,14 @@ async fn run_enhancer_loop(
                         .get("timeout_sec")
                         .and_then(|x| x.as_u64())
                         .unwrap_or_else(default_cmd_timeout);
-                    ids.push(calls[idx].0.clone());
-                    cmds.push((cmd, tsec));
+                    let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    batch.push((calls[idx].0.clone(), cmd, tsec, reason));
                     idx += 1;
                 }
-                let outs = drv.exec_bash_parallel(&cmds).await?;
-                for (cid, (_, out)) in ids.into_iter().zip(outs) {
+                let outs = drv
+                    .exec_guarded_bash_batch(GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, &mut receipt, &batch)
+                    .await?;
+                for ((cid, ..), (_, out)) in batch.into_iter().zip(outs) {
                     meter.context_tokens = transcript.estimated_tokens();
                     transcript.push_tagged_tool_output(&cid, &out, Some(&meter))?;
                 }
@@ -561,24 +574,42 @@ async fn run_enhancer_loop(
             idx += 1;
             let v = extract_json_value(raw_args).unwrap_or_else(|_| json!({}));
             if name == "mark_prunable" {
-                let msg = transcript.apply_mark_prunable_json(cid, raw_args);
+                let msg = apply_guarded_mark_prunable(GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, &mut transcript, cid, raw_args).await;
                 transcript.push(ResponseItem::function_call_output(cid.clone(), format!("{msg}\n{}", meter.format())))?;
             } else if is_web_research_tool(name) {
                 let (dispatched, out) = match &mut web {
-                    Some(w) => handle_web_research_call(w, name, raw_args)
+                    Some(w) => handle_web_research_call_guarded(GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, w, name, raw_args)
+                        .await
                         .unwrap_or_else(|| (false, format!("Web research tool `{name}` failed."))),
                     None => (false, "Web research is disabled (`--no-web` or offline evolution pass).".into()),
                 };
+                if dispatched { receipt.web_spawns += 1; }
                 async_dispatched |= dispatched;
                 meter.context_tokens = transcript.estimated_tokens();
                 transcript.push_tagged_tool_output(cid, &out, Some(&meter))?;
             } else if name == "done" {
-                final_summary = v
-                    .get("summary")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("Completed.")
-                    .trim()
-                    .to_string();
+                let summary = v.get("summary").and_then(|s| s.as_str()).unwrap_or("").trim();
+                let reason = v.get("reason").and_then(|s| s.as_str()).unwrap_or("").trim();
+                let git_st = Command::new("git")
+                    .arg("-C")
+                    .arg(&ext_dir)
+                    .args(["status", "--short"])
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                    .unwrap_or_default();
+                let gv = guard_done(GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, summary, reason, &git_st).await;
+                if !gv.passed {
+                    transcript.push(ResponseItem::function_call_output(cid.clone(), format!("{}\n{}", gv.feedback, meter.format())))?;
+                    continue;
+                }
+                final_summary = summary.to_string();
+                system_log::emit(cfg.project_id.as_deref(), cfg.conversation_id.as_deref(), SystemEventKind::ExtensionEvent {
+                    action: "enhancer_done".into(),
+                    kind: "extensions".into(),
+                    name: ext_dir.display().to_string(),
+                    ok: true,
+                    detail: final_summary.chars().take(180).collect(),
+                });
                 transcript.push(ResponseItem::function_call_output(cid.clone(), "ok"))?;
                 done_hit = true;
             } else {

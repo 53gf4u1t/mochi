@@ -176,7 +176,7 @@ def fetch_paid_pricing(models: set[str]) -> dict[str, dict[str, float]]:
 
 
 def summarize_job(bench: str, dataset: str, job_dir: Path, code_hash: str) -> dict[str, Any]:
-    """Aggregate Harbor trial `result.json` + `agent/mochi_metrics.json` into summary JSON/MD."""
+    """Aggregate Harbor trial `result.json` + `agent/system.jsonl` into summary JSON/MD."""
     trials: list[dict[str, Any]] = []
     models_seen: set[str] = set()
     by_role: dict[str, dict[str, Any]] = {}
@@ -193,14 +193,29 @@ def summarize_job(bench: str, dataset: str, job_dir: Path, code_hash: str) -> di
         reward = float(rewards.get("reward", 0.0)) if isinstance(rewards, dict) and "reward" in rewards else (
             float(next(iter(rewards.values()), 0.0)) if isinstance(rewards, dict) and rewards else 0.0
         )
-        mpath = res_file.parent / "agent" / "mochi_metrics.json"
+        log_path = res_file.parent / "agent" / "system.jsonl"
         m: dict[str, Any] = {}
-        if mpath.is_file():
+        calls: list[dict[str, Any]] = []
+        if log_path.is_file():
             try:
-                m = json.loads(mpath.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+                with log_path.open("r", encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        kind = ev.get("event")
+                        if kind == "run_summary":
+                            m = ev
+                        elif kind == "llm_call":
+                            calls.append(ev)
+            except OSError:
                 pass
-        calls = m.get("calls") or m.get("traces") or []
         timings = m.get("timings") or {}
         if m.get("model"):
             models_seen.add(str(m["model"]))

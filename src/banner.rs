@@ -1,4 +1,4 @@
-use crate::bench_metrics::TokenUsageTotals;
+use crate::system_log::TokenUsageTotals;
 use clap::builder::styling::{RgbColor, Style, Styles};
 use std::io::IsTerminal;
 use std::time::Duration;
