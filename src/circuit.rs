@@ -27,7 +27,7 @@ impl Appeal {
 #[serde(tag = "resolution", rename_all = "snake_case")]
 pub enum AppealResolution {
     RejectedExecutorFault { reason: String }, ProbeFixed { explanation: String, #[serde(default)] updated_probe: Option<ProbeSpec> },
-    EscalateToUser { question: String, contradiction: String }, DemandElaboration { guidance: String },
+    EscalateToUser { question: String, contradiction: String }, RejectAppeal { guidance: String },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CircuitState { Closed { streak: usize }, Tripped { streak: usize, history: Vec<String> } }

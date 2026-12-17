@@ -67,6 +67,7 @@ pub mod system_log;
 pub mod theme;
 pub mod tinyfish;
 pub mod tool_guard;
+pub mod tool_output;
 pub mod tools;
 pub mod transcript;
 pub mod tui;

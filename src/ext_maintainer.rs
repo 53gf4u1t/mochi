@@ -5,7 +5,7 @@ use crate::{
         drain_web_notifications, flush_breaker_redirect, push_web_notification,
         record_bash_batch_results, run_llm_turn,
     },
-    config::{MochiConfig, UserSettings, load_persona},
+    config::{MochiConfig, load_persona},
     ext_router::AgentRole,
     ext_runtime::AgentExtensions,
     ext_store::{ensure_extensions_repo, git_commit_if_dirty, git_history},
@@ -209,7 +209,7 @@ fn system_enhancer_prompt(persona: &str, workspace_dir: &str, ext_dir: &str, eph
 
 async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &str, from: &str, allow_web_and_net: bool, mut extra_ro_paths: Vec<PathBuf>) -> Result<String> {
     let data_dir = cfg.resolved_data_dir();
-    let ext_dir = ensure_extensions_repo(&data_dir, Some(&UserSettings::config_dir())).context("initialize Mochi extensions git repo")?;
+    let ext_dir = ensure_extensions_repo(&data_dir).context("initialize Mochi extensions git repo")?;
     let eph_dir = cfg.ephemeral_extensions_dir();
     let _ = fs::create_dir_all(&eph_dir);
     let web_enabled = allow_web_and_net && cfg.web_research_enabled;
@@ -259,14 +259,15 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
     let mut breaker = RejectedCallBreaker::default();
     let full_tx_str = transcript.full_log_path().map(|p| p.display().to_string()).unwrap_or_default();
 
+    let spill_dir = cfg.tool_outputs_dir();
     for step in 1..=max_steps {
-        if let Some(w) = &mut web { drain_web_notifications(w, &mut transcript)?; }
+        if let Some(w) = &mut web { drain_web_notifications(w, &mut transcript, Some(&spill_dir))?; }
         let turn = run_llm_turn(&drv, &mut transcript, &mut meter, llm.as_ref(), &model, &sys, &tools, &sid, "system_enhancer", "enhancer", step, None).await?;
         let (resp, mut calls) = (turn.resp, turn.calls);
         calls.sort_by_key(|(_, n, _)| match n.as_str() { "plan" => 0u8, "done" => 2u8, _ => 1u8 });
         if calls.is_empty() {
             if let Some(w) = &mut web && w.active_count() > 0 && let Some(n) = sleep_until_next_result(w).await {
-                push_web_notification(&mut transcript, &n, "")?;
+                push_web_notification(&mut transcript, &n, "", Some(&spill_dir))?;
                 continue;
             }
             let txt = resp.output_text().trim().to_string();
@@ -331,7 +332,7 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
         if done_hit { break; }
         flush_breaker_redirect(pending_redirect, &mut transcript, &mut meter)?;
         if only_async && async_dispatched && let Some(w) = &mut web && w.active_count() > 0 && let Some(n) = sleep_until_next_result(w).await {
-            push_web_notification(&mut transcript, &n, "")?;
+            push_web_notification(&mut transcript, &n, "", Some(&spill_dir))?;
         }
     }
     if let Some(w) = &mut web { w.kill_all(); }
@@ -345,7 +346,7 @@ fn format_recent_git(data_dir: &Path, limit: usize) -> String {
 
 pub async fn run_extension_request(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, request: &str) -> Result<String> {
     let data_dir = cfg.resolved_data_dir();
-    let ext_dir = ensure_extensions_repo(&data_dir, Some(&UserSettings::config_dir()))?;
+    let ext_dir = ensure_extensions_repo(&data_dir)?;
     let prompt = format!("User extension request:\n{request}\n\nMochi extensions repo: `{}`\nRecent git history:\n{}", ext_dir.display(), format_recent_git(&data_dir, 6));
     let summary = run_enhancer_loop(cfg, llm, &prompt, "companion", true, Vec::new()).await?;
     let _ = git_commit_if_dirty(&ext_dir, "adapt(extensions): apply requested extension update");
@@ -355,7 +356,7 @@ pub async fn run_extension_request(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, r
 pub async fn run_post_task_evolution(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, trigger: PostTaskEvolutionTrigger) -> Result<Option<String>> {
     if !should_run_post_task_evolution(cfg, &trigger) { return Ok(None); }
     let data_dir = cfg.resolved_data_dir();
-    let ext_dir = ensure_extensions_repo(&data_dir, Some(&UserSettings::config_dir()))?;
+    let ext_dir = ensure_extensions_repo(&data_dir)?;
     let head_before = git_stdout(&ext_dir, &["rev-parse", "--short", "HEAD"]);
     let (subconvs, probes_dir, companion_log) = (trigger.conversation_dir.join("subconversations"), trigger.conversation_dir.join("probes"), trigger.conversation_dir.join("companion.jsonl"));
     let companion_full = Transcript::full_log_path_for(&companion_log);

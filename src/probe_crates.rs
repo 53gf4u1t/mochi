@@ -80,9 +80,12 @@ fn validate_dep_value(name: &str, val: &toml::Value) -> Result<String> {
 }
 
 pub fn compile_probe_with_deps(rs_path: &Path, cache_bin_dir: &Path, deps: &[(String, String)]) -> Result<(PathBuf, String)> {
-    compile_probe_with_deps_in(rs_path, cache_bin_dir, &probe_crates_dir(&UserSettings::data_dir()), deps)
+    compile_probe_with_deps_spill(rs_path, cache_bin_dir, &probe_crates_dir(&UserSettings::data_dir()), deps, None)
 }
 pub fn compile_probe_with_deps_in(rs_path: &Path, cache_bin_dir: &Path, pool_dir: &Path, deps: &[(String, String)]) -> Result<(PathBuf, String)> {
+    compile_probe_with_deps_spill(rs_path, cache_bin_dir, pool_dir, deps, None)
+}
+pub fn compile_probe_with_deps_spill(rs_path: &Path, cache_bin_dir: &Path, pool_dir: &Path, deps: &[(String, String)], spill_dir: Option<&Path>) -> Result<(PathBuf, String)> {
     let bytes = fs::read(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
     let source_hash = blake3::hash(&bytes).to_hex().to_string();
     let stem = rs_path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
@@ -113,8 +116,13 @@ pub fn compile_probe_with_deps_in(rs_path: &Path, cache_bin_dir: &Path, pool_dir
     cmd.args(["build", "--quiet", "--manifest-path"]).arg(work_dir.join("Cargo.toml")).arg("--target-dir").arg(&target_dir);
     if validated.is_empty() { cmd.arg("--offline"); }
     if let Some(linker) = crate::rust_probe::fallback_c_linker() { cmd.env("CC", linker).env("RUSTFLAGS", format!("-C debuginfo=0 -C linker={linker}")); } else { cmd.env("RUSTFLAGS", "-C debuginfo=0"); }
-    let out = cmd.output().with_context(|| format!("spawn cargo for probe {}", rs_path.display()))?;
-    if !out.status.success() { return Err(anyhow!("cargo build failed on {}:\n{}", rs_path.display(), String::from_utf8_lossy(&out.stderr))); }
+    let out = crate::tool_output::run_cmd_capped(&mut cmd, crate::tool_output::MAX_SUBPROCESS_CAPTURE_BYTES)
+        .with_context(|| format!("spawn cargo for {}", rs_path.display()))?;
+    if !out.status.success() {
+        let raw = String::from_utf8_lossy(&out.stderr);
+        let body = crate::tool_output::format_bounded_output(&raw, crate::tool_output::PROBE_INLINE_ERR_BYTES, 600, 600, spill_dir, "probe_build", out.stderr_dropped);
+        return Err(anyhow!("{}: {body}", rs_path.display()));
+    }
     let built = target_dir.join("debug").join(if cfg!(windows) { "mochi_probe_bin.exe" } else { "mochi_probe_bin" });
     let tmp = NamedTempFile::new_in(cache_bin_dir).with_context(|| format!("create temp in {}", cache_bin_dir.display()))?;
     fs::copy(&built, tmp.path()).with_context(|| format!("copy built probe {}", built.display()))?;

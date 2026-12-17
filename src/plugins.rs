@@ -54,7 +54,7 @@ pub async fn install_plugin(source_or_slug: &str, workspace: &Path, config_dir: 
     let (manifest, _) = find_json_manifest::<PluginManifest>(&src_dir, &[".mochi-plugin/plugin.json", ".claude-plugin/plugin.json", "plugin.json"])?
         .ok_or_else(|| anyhow::anyhow!("no .mochi-plugin/plugin.json or .claude-plugin/plugin.json found in {}", src_dir.display()))?;
     validate_plugin_name(&manifest.name)?;
-    let ext_dir = crate::ext_store::ensure_extensions_repo(data_dir, Some(config_dir))?;
+    let ext_dir = crate::ext_store::ensure_extensions_repo(data_dir)?;
     let plugins_root = ext_dir.join("plugins"); fs::create_dir_all(&plugins_root)?;
     let dest = fs::canonicalize(&plugins_root)?.join(&manifest.name);
     if dest.exists() { fs::remove_dir_all(&dest)?; }
@@ -132,10 +132,9 @@ pub fn remove_plugin(name: &str, config_dir: &Path, data_dir: &Path) -> Result<b
         let (removed, tag) = (s.plugins.remove(name).is_some(), format!("plugin:{name}"));
         s.skills.retain(|_, r| r.source != tag); s.mcps.retain(|_, r| r.source != tag);
         let ext_dir = crate::ext_store::extensions_root(data_dir);
-        for plugins_root in [ext_dir.join("plugins"), data_dir.join("plugins")] {
-            let dir = plugins_root.join(name);
-            if dir.exists() && let Ok(cr) = fs::canonicalize(&plugins_root) && let Ok(cd) = fs::canonicalize(&dir) && cd.starts_with(&cr) { fs::remove_dir_all(&cd)?; }
-        }
+        let plugins_root = ext_dir.join("plugins");
+        let dir = plugins_root.join(name);
+        if dir.exists() && let Ok(cr) = fs::canonicalize(&plugins_root) && let Ok(cd) = fs::canonicalize(&dir) && cd.starts_with(&cr) { fs::remove_dir_all(&cd)?; }
         let _ = crate::ext_store::git_commit_if_dirty(&ext_dir, &format!("chore(plugin/{name}): remove plugin"));
         Ok(removed)
     })

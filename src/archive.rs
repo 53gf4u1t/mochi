@@ -28,6 +28,7 @@ pub fn is_conversation_archived(store: &SessionStore, pid: &str, cid: &str) -> b
 pub fn archive_conversation_dir(conv_dir: &Path, archive_path: &Path, level: i32) -> Result<ArchiveStats> {
     let (t0, _lock) = (std::time::Instant::now(), lock_conversation(conv_dir)?);
     if !conv_dir.is_dir() { anyhow::bail!("conversation directory does not exist: {}", conv_dir.display()); }
+    let _ = fs::remove_dir_all(crate::tool_output::tool_outputs_dir(conv_dir));
     let bytes_before = dir_size_bytes(conv_dir);
     if let Some(parent) = archive_path.parent() { fs::create_dir_all(parent)?; }
     let tmp = archive_path.with_extension(format!("zst.tmp.{}", std::process::id()));

@@ -88,7 +88,7 @@ pub struct ProbeHub {
     workers: Mutex<HashMap<String, ProbeWorkerEntry>>,
     notify: Arc<Notify>,
     sem: Arc<Semaphore>,
-    v1_waiters: Mutex<Vec<ProbeReadyWaiter>>,
+    initial_waiters: Mutex<Vec<ProbeReadyWaiter>>,
     write_guard: Arc<ProbeWriteGuard>,
 }
 
@@ -97,7 +97,7 @@ impl ProbeHub {
         Arc::new(Self {
             workers: Mutex::new(HashMap::new()), notify: Arc::new(Notify::new()),
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBE_AUTHORS)),
-            v1_waiters: Mutex::new(Vec::new()), write_guard: Arc::new(ProbeWriteGuard::default()),
+            initial_waiters: Mutex::new(Vec::new()), write_guard: Arc::new(ProbeWriteGuard::default()),
         })
     }
 
@@ -107,7 +107,7 @@ impl ProbeHub {
     pub fn spawn_from_plan(config: MochiConfig, llm: Arc<dyn LlmClient>, plan: Vec<ProbePlanItem>) -> Arc<Self> {
         let hub = Self::new();
         let waiters = hub.apply_plan(config, llm, plan, &[]);
-        hub.v1_waiters.lock().extend(waiters);
+        hub.initial_waiters.lock().extend(waiters);
         hub
     }
 
@@ -147,18 +147,19 @@ impl ProbeHub {
             let prev_version = workers.get(&slug).map(|e| e.rx.borrow().version).unwrap_or(0);
             if let Some(old) = workers.remove(&slug) { old.handle.abort(); }
             let placeholder = ProbeSpec {
-                name: slug.clone(), adapter_cmd: vec![], resource_version: format!("v{prev_version}"),
-                summary: None, context: None, constraints: vec![], probe_binary: None, probe_source_hash: None, requests: vec![],
+                name: slug.clone(), resource_version: format!("v{prev_version}"),
+                summary: None, context: None, constraints: vec![], probe_source_path: Some(probe_path.clone()),
+                probe_binary: None, probe_source_hash: None, requests: vec![],
             };
             let (tx, rx) = watch::channel(ProbeVersion { version: prev_version, spec: placeholder, changelog: "authoring".into(), finalized: false });
-            let (v1_tx, v1_rx) = oneshot::channel();
+            let (ready_tx, ready_rx) = oneshot::channel();
             let ((update_tx, update_rx), (appeal_tx, appeal_rx)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
             let (cfg_c, llm_c, sem_c, notify_c, tx_c, wg_c) = (config.clone(), Arc::clone(&llm), Arc::clone(&self.sem), Arc::clone(&self.notify), tx.clone(), Arc::clone(&self.write_guard));
             let handle = tokio::spawn(async move {
-                run_planned_probe_lifecycle(cfg_c, llm_c, item, probe_path, prev_version, sem_c, v1_tx, tx_c, update_rx, appeal_rx, notify_c, wg_c).await;
+                run_planned_probe_lifecycle(cfg_c, llm_c, item, probe_path, prev_version, sem_c, ready_tx, tx_c, update_rx, appeal_rx, notify_c, wg_c).await;
             });
             workers.insert(slug, ProbeWorkerEntry { rx, tx, update_tx, appeal_tx, handle });
-            waiters.push(v1_rx);
+            waiters.push(ready_rx);
         }
         waiters
     }
@@ -196,7 +197,7 @@ impl ProbeHub {
     }
 
     pub async fn wait_initial_probes(&self) -> Result<LoadedProbes> {
-        let waiters: Vec<_> = self.v1_waiters.lock().drain(..).collect();
+        let waiters: Vec<_> = self.initial_waiters.lock().drain(..).collect();
         Self::wait_ready(waiters).await
     }
 

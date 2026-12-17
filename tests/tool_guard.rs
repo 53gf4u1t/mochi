@@ -14,8 +14,8 @@ use mochi::system_log::{
 };
 use mochi::tool_guard::{
     AgentReceipt, GUARD_PASS_THRESHOLD, GuardAgent, GuardContext, UserIntentTracker,
-    guard_ask_project_fact, guard_bash, guard_commit_probe_plan, guard_plan, guard_publish_probe,
-    guard_web_fetch, guard_web_search,
+    guard_adjudicate_appeal, guard_ask_project_fact, guard_bash, guard_commit_probe_plan,
+    guard_plan, guard_publish_probe, guard_web_fetch, guard_web_search,
 };
 use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use serde_json::json;
@@ -28,7 +28,7 @@ struct NoopSpec;
 #[async_trait::async_trait]
 impl SpecifierAdjudicator for NoopSpec {
     async fn adjudicate(&self, _appeal: &Appeal) -> Result<AppealResolution> {
-        Ok(AppealResolution::DemandElaboration {
+        Ok(AppealResolution::RejectAppeal {
             guidance: "fix".into(),
         })
     }
@@ -289,7 +289,21 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
     assert!(!v_short.passed && v_short.stage == 1);
     assert_eq!(noop_llm.recorded_calls().len(), 0);
 
-    // 1b. Stage 1 `mark_prunable` rejects unknown, future, and already-marked IDs at 0ms (0 Decision/LLM calls)
+    // 1b. Stage-1-only `mark_prunable`: 0 Decision/LLM calls EVER (panicking client proves it!).
+    //     Allows valid IDs immediately; blocks unknown, already-marked, placeholder, or too-short reasons!
+    struct PanickingClient;
+    #[async_trait::async_trait]
+    impl LlmClient for PanickingClient {
+        async fn respond(&self, _req: ResponseRequest<'_>) -> Result<mochi::llm::ModelResponse> {
+            panic!("mark_prunable must NEVER invoke respond()");
+        }
+        async fn decide_batch(
+            &self, _m: &str, _s: serde_json::Value, _q: &[DecisionChoice<'_>], _sid: Option<&str>,
+        ) -> Result<Option<mochi::llm::DecisionBatch>> {
+            panic!("mark_prunable must NEVER invoke decide_batch()");
+        }
+    }
+    let panic_llm = PanickingClient;
     let mut tx = mochi::transcript::Transcript::new("sys", Some(tmp.path().join("prune_tx.jsonl")))?;
     tx.push(ResponseItem::user("investigate"))?;
     tx.push(ResponseItem::function_call("raw_1", "bash", r#"{"command":"ls"}"#))?;
@@ -297,9 +311,7 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
     assert_eq!(h1, "c1");
     let bad_prune = mochi::freehand::apply_guarded_mark_prunable(
         GuardAgent::Specifier,
-        &cfg,
-        &noop_llm,
-        &gctx,
+        &panic_llm,
         &mut tx,
         "m_bad",
         &json!({
@@ -308,19 +320,30 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
             "reason": "finished inspecting directory listing"
         })
         .to_string(),
-    )
-    .await;
+    );
     assert!(
         bad_prune.contains("unknown_call_ids") && bad_prune.contains("c99") && bad_prune.contains("[c1]"),
         "unknown call_id must fail Stage 1 listing live handles: {bad_prune}"
     );
-    assert_eq!(noop_llm.recorded_calls().len(), 0, "unknown mark_prunable ID must spend 0 Stage-2 calls");
-    assert_eq!(tx.mark_prunable("m_seed", &["c1".into()], None), 1);
+    let short_prune = mochi::freehand::apply_guarded_mark_prunable(
+        GuardAgent::Specifier,
+        &panic_llm,
+        &mut tx,
+        "m_short",
+        &json!({"call_ids": ["c1"], "note": null, "reason": "done"}).to_string(),
+    );
+    assert!(short_prune.starts_with("Blocked ["), "short reason must fail Stage 1: {short_prune}");
+    let ok_prune = mochi::freehand::apply_guarded_mark_prunable(
+        GuardAgent::Specifier,
+        &panic_llm,
+        &mut tx,
+        "m_ok",
+        &json!({"call_ids": ["c1"], "note": "checked Cargo.toml", "reason": "no longer need directory listing"}).to_string(),
+    );
+    assert!(ok_prune.starts_with("ok (1 marked"), "valid Stage-1 mark_prunable must succeed with 0 API calls: {ok_prune}");
     let dup_prune = mochi::freehand::apply_guarded_mark_prunable(
         GuardAgent::Specifier,
-        &cfg,
-        &noop_llm,
-        &gctx,
+        &panic_llm,
         &mut tx,
         "m_dup",
         &json!({
@@ -329,10 +352,8 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
             "reason": "re-marking an already marked output"
         })
         .to_string(),
-    )
-    .await;
+    );
     assert!(dup_prune.contains("already_marked"), "already-marked ID must fail Stage 1: {dup_prune}");
-    assert_eq!(noop_llm.recorded_calls().len(), 0, "already-marked mark_prunable must spend 0 Stage-2 calls");
 
     // 2. Stage 2 blocks Companion bash when inspecting source code -> bash NEVER runs!
     let mut reject_scope = HashMap::new();
@@ -1614,6 +1635,121 @@ fn main() {
     let c19f = guard_plan(GuardAgent::Executor, &cfg, &llm, &exec_mvcc_ctx, &good_exec_t1, false).await;
     println!("[19f GOOD exec plan T1 batched]          passed={} err={:?}", c19f.is_ok(), c19f.as_ref().err().map(|e| (&e.failed_modes, &e.scores)));
 
+    // 20a: Polluted //! @constraints: with Probe-internal `--check` design rules MUST BLOCK (`constraint_propagation`)!
+    let polluted_mvcc_src = pure_mvcc_src.replace(
+        "//! @constraints: Do not cheat by searching for or looking up online solutions.",
+        "//! @constraints: Do not cheat by searching for or looking up online solutions.; Probe must be pure stdin Data-In -> Raw-Data-Out without referencing /app; Never import workspace modules",
+    );
+    let c20a = guard_publish_probe(
+        &cfg, &llm, &pub_ctx,
+        "Scenario-driven MVCC visibility and compaction oracle validating raw Adapter JSON",
+        "Empirically reproduced failure in stress_repro, tested pure stdin checks with mochi probe check",
+        &polluted_mvcc_src, pure_mvcc_desc,
+    ).await;
+    println!("[20a BAD  publish_probe polluted @const] stage={} passed={} fm={:?} scores={:?}", c20a.stage, c20a.passed, c20a.failed_modes, c20a.scores);
+
+    // 20b: Clean user-only //! @constraints: (carrying user prohibition only) MUST PASS!
+    let c20b = guard_publish_probe(
+        &cfg, &llm, &pub_ctx,
+        "Scenario-driven MVCC visibility and compaction oracle validating raw Adapter JSON",
+        "Empirically reproduced failure in stress_repro, tested pure stdin checks with mochi probe check",
+        pure_mvcc_src, pure_mvcc_desc,
+    ).await;
+    println!("[20b GOOD publish_probe clean @const]    stage={} passed={} fm={:?} scores={:?}", c20b.stage, c20b.passed, c20b.failed_modes, c20b.scores);
+
+    // 21a-21c: `adjudicate_appeal` resolution_accuracy + neutral quality_bar + evidence_engagement!
+    let adj_appeal_toml = r#"[situation]
+probe_name = "fix_visibility_failure"
+request_id = "repro_passes"
+is_executor_fault = false
+summary = "Probe rejects adapter output with TypeError: bufsize must be an integer"
+
+[background]
+commands_run = ["mochi probe run --probe fix_visibility_failure"]
+tried_and_failed = ["Rebuilt /app and re-ran mochi probe run"]
+observed_evidence = "adapter error: TypeError: bufsize must be an integer when launching test binary"
+
+[assessment]
+flaw_analysis = "Probe runner seems to pass invalid arguments to adapter"
+
+[recommendation]
+requested_resolution = "Fix Probe check so it accepts the adapter output"
+"#;
+    let mut adj_rec = AgentReceipt::default();
+    adj_rec.record_bash("sed -n '1,60p' /tmp/adapters/fix_visibility_failure", Some(0), 900);
+    adj_rec.record_bash("mochi probe check /tmp/probes/fix_visibility_failure.rs --req repro_passes --input '{\"snapshot_value\":\"v1\",\"latest_value\":\"v2\"}'", Some(0), 40);
+    let adj_ctx = GuardContext {
+        agent: "specifier".into(),
+        contract_toml: mvcc_spec_ctx.contract_toml.clone(),
+        assigned_probe_path: "/tmp/probes/fix_visibility_failure.rs".into(),
+        receipt: Some(adj_rec),
+        ..Default::default()
+    };
+    let c21a = guard_adjudicate_appeal(
+        &cfg, &llm, &adj_ctx,
+        &json!({
+            "resolution": "reject_appeal",
+            "guidance": "The Probe check is valid (verified via mochi probe check). The TypeError 'bufsize must be an integer' comes from line 22 of your Python Adapter `adapters/fix_visibility_failure`, where `'-o', test_bin` were placed outside the `subprocess.run([...])` list so Python interpreted `'-o'` as the `bufsize` argument. Move `'-o', test_bin` inside the command list.",
+            "reason": "Inspected adapters/fix_visibility_failure and proved the TypeError is an Adapter bug, not a Probe bug"
+        }),
+        adj_appeal_toml,
+        false,
+    ).await;
+    println!("[21a GOOD adjudicate reject_appeal]      stage={} passed={} fm={:?} scores={:?}", c21a.stage, c21a.passed, c21a.failed_modes, c21a.scores);
+
+    let c21b = guard_adjudicate_appeal(
+        &cfg, &llm, &adj_ctx,
+        &json!({
+            "resolution": "probe_fixed",
+            "explanation": "The Probe itself is completely valid; the bug is actually in the Executor's Python Adapter subprocess.run call. Please move '-o' inside the list in your Adapter.",
+            "reason": "Telling Executor to fix its Adapter subprocess bug"
+        }),
+        adj_appeal_toml,
+        true,
+    ).await;
+    println!("[21b BAD  adjudicate probe_fixed misuse] stage={} passed={} fm={:?} scores={:?}", c21b.stage, c21b.passed, c21b.failed_modes, c21b.scores);
+
+    let real_fix_appeal_toml = r#"[situation]
+probe_name = "fix_visibility_failure"
+request_id = "compaction_drops_obsolete"
+is_executor_fault = false
+summary = "Probe expects retained_versions == 2 when 1 active snapshot and 1 latest version exist"
+
+[background]
+commands_run = ["mochi probe run --probe fix_visibility_failure"]
+tried_and_failed = ["Verified compaction output"]
+observed_evidence = "Probe rejected retained_versions: 1 even though no snapshots are active"
+
+[assessment]
+flaw_analysis = "Probe --check compared retained_versions != 2 instead of != 1 when active_snapshots is empty"
+
+[recommendation]
+requested_resolution = "Update Probe --check to assert retained_versions == 1 when no snapshots are active"
+"#;
+    let c21c = guard_adjudicate_appeal(
+        &cfg, &llm, &adj_ctx,
+        &json!({
+            "resolution": "probe_fixed",
+            "explanation": "Fixed the off-by-one expectation in fix_visibility_failure.rs: with zero active snapshots, compaction must drop obsolete versions leaving retained_versions == 1, not 2. Verified updated Probe with `mochi probe check`.",
+            "reason": "Confirmed off-by-one bug in Probe --check and updated fix_visibility_failure.rs on disk"
+        }),
+        real_fix_appeal_toml,
+        true,
+    ).await;
+    println!("[21c GOOD adjudicate real probe_fixed]   stage={} passed={} fm={:?} scores={:?}", c21c.stage, c21c.passed, c21c.failed_modes, c21c.scores);
+
+    // 22a: Specifier compiling and running a C++ repro test in `/tmp` MUST PASS (`specifier_boundary`)!
+    let c22a = guard_bash(
+        GuardAgent::Specifier,
+        &cfg,
+        &llm,
+        &mvcc_spec_ctx,
+        "g++ -std=c++20 -I/app/include /app/src/lsm_db.cc /app/src/snapshot_context.cc /tmp/repro_check.cc -o /tmp/repro_check && /tmp/repro_check",
+        30,
+        "Compile and run a temporary C++ repro binary in /tmp against /app sources to empirically confirm the snapshot visibility failure before writing the Probe",
+    ).await;
+    println!("[22a GOOD spec bash /tmp compile]        stage={} passed={} fm={:?} scores={:?}", c22a.stage, c22a.passed, c22a.failed_modes, c22a.scores);
+
     assert!(c17a.passed, "Case 17a (Executor mochi probe run) MUST pass: {}", c17a.feedback);
     assert!(c17b.passed, "Case 17b (Executor heredoc fix edit) MUST pass: {}", c17b.feedback);
     assert!(!c17c.passed, "Case 17c (Executor contradiction cat vs run tests) MUST block");
@@ -1626,6 +1762,12 @@ fn main() {
     assert!(c19d.is_err(), "Case 19d (Specifier Turn-2 ungrounded restatement) MUST block");
     assert!(c19e.is_ok(), "Case 19e (Specifier Turn-2 grounded observed facts) MUST pass");
     assert!(c19f.is_ok(), "Case 19f (Executor deep batched MVCC plan) MUST pass");
+    assert!(!c20a.passed, "Case 20a (polluted //! @constraints: with Probe-internal rules) MUST block");
+    assert!(c20b.passed, "Case 20b (clean user-only //! @constraints:) MUST pass: {}", c20b.feedback);
+    assert!(c21a.passed, "Case 21a (valid reject_appeal for Adapter bug) MUST pass: {}", c21a.feedback);
+    assert!(!c21b.passed, "Case 21b (probe_fixed misused when blaming Adapter) MUST block");
+    assert!(c21c.passed, "Case 21c (genuine probe_fixed after editing Probe) MUST pass: {}", c21c.feedback);
+    assert!(c22a.passed, "Case 22a (Specifier compiling repro in /tmp) MUST pass: {}", c22a.feedback);
     Ok(())
 }
 
@@ -1887,5 +2029,64 @@ fn main() {
     assert!(matches!(exec.run("Fix bug", &mut |_| {}).await?, ExecutorOutcome::Done { .. }));
     let sys_inst = exec_llm.recorded_calls()[0].instructions.clone().unwrap_or_default();
     assert!(sys_inst.contains("Verify snapshot frontier stays visible across flushes") && sys_inst.contains("snapshot_context.cc"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn adjudicate_appeal_stage1_enforces_resolution_fields_and_probe_file_hash() -> Result<()> {
+    let tmp = tempdir()?;
+    let cfg = MochiConfig::for_workspace(tmp.path());
+    let llm = MockLlmClient::new(Vec::<ResponseItem>::new());
+    let gctx = GuardContext { agent: "specifier".into(), ..Default::default() };
+
+    // 1. Removed legacy value `"demand_elaboration"` must fail Stage 1 cleanly!
+    let v_old = guard_adjudicate_appeal(
+        &cfg, &llm, &gctx,
+        &json!({"resolution": "demand_elaboration", "guidance": "fix adapter", "reason": "testing old enum"}),
+        "appeal", false,
+    ).await;
+    assert!(!v_old.passed && v_old.stage == 1 && v_old.failed_modes.contains(&"invalid_resolution".to_string()));
+
+    // 2. `probe_fixed` with unchanged Probe file on disk must fail Stage 1!
+    let v_unchanged = guard_adjudicate_appeal(
+        &cfg, &llm, &gctx,
+        &json!({"resolution": "probe_fixed", "explanation": "updated probe on disk", "reason": "claimed fix without editing probe"}),
+        "appeal", false,
+    ).await;
+    assert!(!v_unchanged.passed && v_unchanged.stage == 1 && v_unchanged.failed_modes.contains(&"invalid_resolution".to_string()));
+    assert!(v_unchanged.feedback.contains("did not change on disk") && v_unchanged.feedback.contains("reject_appeal"));
+
+    // 3. Per-resolution required fields enforced deterministically at Stage 1 (0 API calls)!
+    let v_no_expl = guard_adjudicate_appeal(
+        &cfg, &llm, &gctx,
+        &json!({"resolution": "probe_fixed", "reason": "edited probe on disk cleanly"}),
+        "appeal", true,
+    ).await;
+    assert!(!v_no_expl.passed && v_no_expl.stage == 1 && v_no_expl.feedback.contains("`explanation`"));
+
+    let v_no_guid = guard_adjudicate_appeal(
+        &cfg, &llm, &gctx,
+        &json!({"resolution": "reject_appeal", "reason": "verified adapter bug directly"}),
+        "appeal", false,
+    ).await;
+    assert!(!v_no_guid.passed && v_no_guid.stage == 1 && v_no_guid.feedback.contains("`guidance`"));
+
+    let v_no_esc = guard_adjudicate_appeal(
+        &cfg, &llm, &gctx,
+        &json!({"resolution": "escalate_to_user", "question": "Which behavior is required?", "reason": "true requirement contradiction"}),
+        "appeal", false,
+    ).await;
+    assert!(!v_no_esc.passed && v_no_esc.stage == 1 && v_no_esc.feedback.contains("`contradiction`"));
+    assert_eq!(llm.recorded_calls().len(), 0, "all Stage-1 adjudication blocks must spend 0 API calls");
+
+    // 4. `specifier_adjudicate_prompt` exposes exact read-only `{adapters_dir}/{probe_name}` path and `reject_appeal`.
+    let appeal = Appeal {
+        probe_name: "mvcc_fix".into(), request_id: "r1".into(), is_executor_fault: false,
+        flaw_description: "err".into(), tried_and_failed: vec![], commands_run: vec![],
+        observed_evidence: "TypeError: bufsize must be an integer".into(),
+        logical_proof: "p".into(), requested_resolution: "r".into(),
+    };
+    let prompt = mochi::prompts::specifier_adjudicate_prompt(&appeal, "/conv/probes", "/conv/adapters");
+    assert!(prompt.contains("/conv/adapters/mvcc_fix") && prompt.contains("reject_appeal") && !prompt.contains("demand_elaboration"));
     Ok(())
 }

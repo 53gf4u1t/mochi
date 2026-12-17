@@ -8,14 +8,14 @@ pub const DECIDER_ROUTE_THRESHOLD: f32 = 0.55;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AgentRole { #[serde(alias = "orchestrator")] Companion, Specifier, Exploiter, Executor, FactAgent }
+pub enum AgentRole { Companion, Specifier, Exploiter, Executor, FactAgent }
 impl AgentRole {
     pub const ALL: [AgentRole; 5] = [Self::Companion, Self::Specifier, Self::Exploiter, Self::Executor, Self::FactAgent];
     pub fn key(self) -> &'static str { match self { Self::Companion => "companion", Self::Specifier => "specifier", Self::Exploiter => "exploiter", Self::Executor => "executor", Self::FactAgent => "fact_agent" } }
     pub fn badge(self) -> &'static str { match self { Self::Companion => "Comp", Self::Specifier => "Spec", Self::Exploiter => "Expl", Self::Executor => "Exec", Self::FactAgent => "Fact" } }
     pub fn parse_one(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "companion" | "comp" | "orchestrator" | "orch" => Some(Self::Companion), "specifier" | "spec" => Some(Self::Specifier),
+            "companion" | "comp" => Some(Self::Companion), "specifier" | "spec" => Some(Self::Specifier),
             "exploiter" | "expl" => Some(Self::Exploiter), "executor" | "exec" => Some(Self::Executor), "fact_agent" | "fact" | "project_fact" | "qa" => Some(Self::FactAgent), _ => None,
         }
     }

@@ -144,7 +144,7 @@ async fn rmcp_stdio_client_annotations_resources_trust_and_fact_readonly_guard()
         agents: vec![AgentRole::FactAgent, AgentRole::Specifier, AgentRole::Executor],
         rationale: "test".into(), locked: false, source: "project".into(),
     });
-    let untrusted = discover_mcp_servers(&ws, &cfg_dir, &data_dir, &store, &[]);
+    let untrusted = discover_mcp_servers(&ws, &data_dir, &store, &[]);
     assert_eq!(untrusted.len(), 1);
     assert!(!untrusted[0].trusted);
     let mgr_untrusted = McpManager::new(ws.clone(), cfg_dir.clone(), data_dir.clone(), store.clone(), &[]);
@@ -219,11 +219,8 @@ async fn three_tier_multi_agent_router_safety_and_mock_decider() -> Result<()> {
 
     let ux_dir = write_skill(tmp.path(), "product-clarity", "", "Clarify user taste and acceptance criteria.")?;
     let ux_subj = parse_skill_md(&ux_dir, "user")?.to_route_subject();
-    let settings = UserSettings {
-        openrouter_api_key: Some("sk-or-v1-mock".into()),
-        decider_kind: DeciderKind::Decision,
-        ..Default::default()
-    };
+    let mut settings = UserSettings { decider_kind: DeciderKind::Decision, ..Default::default() };
+    settings.set_api_key_for("openrouter", "sk-or-v1-mock".into());
     let route = auto_route(&ux_subj, None, "user", &settings, Some(&format!("http://{addr}/decisions"))).await;
     assert_eq!(route.agents, vec![AgentRole::Companion, AgentRole::Specifier]);
     assert!(route.rationale.contains("decider("));

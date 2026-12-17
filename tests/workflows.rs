@@ -57,7 +57,7 @@ use std::io::{self, Read};
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.get(1).map(String::as_str) == Some("--describe") {
-        println!("{}", r#"{"name":"habit_buggy_probe","adapter_cmd":[],"resource_version":"v__N__","requests":[{"id":"check_after_add","spec_code":"assert count == __N__","action":"add","payload":{"name":"hydrate"},"timeout_sec":5,"stake":5,"check":{"kind":"rust_check"}}]}"#);
+        println!("{}", r#"{"name":"habit_buggy_probe","resource_version":"v__N__","requests":[{"id":"check_after_add","spec_code":"assert count == __N__","action":"add","payload":{"name":"hydrate"},"timeout_sec":5,"stake":5,"check":{"kind":"rust_check"}}]}"#);
     } else if a.get(1).map(String::as_str) == Some("--check") {
         let mut s = String::new(); io::stdin().read_to_string(&mut s).unwrap();
         if !s.contains(r#""count":__N__"#) { eprintln!("expected count=__N__, got {s}"); std::process::exit(1); }
@@ -91,7 +91,7 @@ use std::io::{self, Read};
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.get(1).map(String::as_str) == Some("--describe") {
-        println!("{}", r#"{"name":"habit_e2e","adapter_cmd":[],"resource_version":"v1","requests":[
+        println!("{}", r#"{"name":"habit_e2e","resource_version":"v1","requests":[
             {"id":"s1","spec_code":"add hydrate","action":"add","payload":{"name":"hydrate"},"timeout_sec":5,"stake":4,"check":{"kind":"rust_check"}},
             {"id":"s2","spec_code":"stateful read + cleanup","action":"add","payload":{"name":"read"},"intermediate_cleanup":{"action":"reset","payload":null},"timeout_sec":5,"stake":4,"check":{"kind":"rust_check"}},
             {"id":"s3_judge","spec_code":"post cleanup minimal layout","action":"add","payload":{"name":"walk"},"timeout_sec":5,"stake":9,"check":{"kind":"subjective","rubric":"Minimal linear habit layout","context":"only walk exists"}}
@@ -223,8 +223,8 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
     let store = RagStore::open(cfg.rag_db_path(), emb.dim())?;
     let judge: Arc<dyn mochi::probe::SubjectiveEvaluator> = Arc::new(CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Minimal", 0.75));
     let probe = ProbeSpec {
-        name: "taste_probe".into(), adapter_cmd: vec![], resource_version: "v1".into(),
-        summary: None, context: None, probe_binary: None, probe_source_hash: None, constraints: vec![],
+        name: "taste_probe".into(), resource_version: "v1".into(),
+        summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![],
         requests: vec![ProbeRequest {
             id: "hero_vibe".into(), spec_code: "judge hero vibe".into(), action: "add".into(),
             payload: serde_json::json!({"name": "hero"}), intermediate_cleanup: None,
@@ -287,7 +287,7 @@ async fn workflow_freehand_specifier_creates_rust_probe_and_self_prunes() -> Res
 //! @stake: 99
 fn main() {
   if std::env::args().nth(1).as_deref() == Some("--describe") {
-    println!("{}", r#"{"name":"smoke_rs_probe","adapter_cmd":["echo"],"resource_version":"v1","requests":[]}"#);
+    println!("{}", r#"{"name":"smoke_rs_probe","resource_version":"v1","requests":[]}"#);
   }
 }
 "####;
@@ -300,7 +300,7 @@ use std::io::Read;
 fn main() {
   let args: Vec<String> = std::env::args().collect();
   if args.get(1).map(String::as_str) == Some("--describe") {
-    println!("{}", r#"{"name":"smoke_rs_probe","adapter_cmd":["echo"],"resource_version":"v1","requests":[{"id":"r1","spec_code":"output contains ok","action":"run","payload":{},"stake":9,"check":{"kind":"rust_check"}}]}"#);
+    println!("{}", r#"{"name":"smoke_rs_probe","resource_version":"v1","requests":[{"id":"r1","spec_code":"output contains ok","action":"run","payload":{},"stake":9,"check":{"kind":"rust_check"}}]}"#);
   } else if args.get(1).map(String::as_str) == Some("--check") {
     let mut s = String::new();
     let _ = std::io::stdin().read_to_string(&mut s);
@@ -390,8 +390,8 @@ async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<
 
     let cfg = MochiConfig::for_workspace(ws);
     let probes = vec![
-        (None, ProbeSpec { name: "probe_alpha".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), summary: None, context: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-        (None, ProbeSpec { name: "probe_beta".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), summary: None, context: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_alpha".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_beta".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
 
     // Queue 2 turns each for 2 concurrent ExecutorLoops running in isolated worktrees
@@ -435,8 +435,8 @@ async fn workflow_parallel_worktree_conflict_resolved_by_merger_executor() -> Re
 
     let cfg = MochiConfig::for_workspace(ws);
     let probes = vec![
-        (None, ProbeSpec { name: "probe_one".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), summary: None, context: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-        (None, ProbeSpec { name: "probe_two".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), summary: None, context: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_one".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_two".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
 
     // 2 sequential worktrees (max_parallel=1 so mock turn order is deterministic) both edit shared.txt -> merge conflict

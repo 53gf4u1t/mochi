@@ -58,7 +58,8 @@ fn config_global_user_store_and_workspace_isolation() -> Result<()> {
 
     let cfg_path = ws.path().join("cfg.json");
     let persona_path = ws.path().join("PERSONA.md");
-    let s = UserSettings { openrouter_api_key: Some("sk-or-v1-secretkey9876".into()), ..UserSettings::default() };
+    let mut s = UserSettings::default();
+    s.set_api_key_for("openrouter", "sk-or-v1-secretkey9876".into());
     s.save_to(&cfg_path)?;
     let loaded = UserSettings::load_from(&cfg_path)?;
     assert_eq!(loaded.api_key_for("openrouter").as_deref(), Some("sk-or-v1-secretkey9876"));
@@ -557,7 +558,7 @@ use std::io::Read;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--describe") {
-        println!("{}", r#"{"name":"p","adapter_cmd":[],"resource_version":"v2","requests":[{"id":"r1","spec_code":"output contains ok","action":"run","payload":{},"stake":6,"check":{"kind":"rust_check"}}]}"#);
+        println!("{}", r#"{"name":"p","resource_version":"v2","requests":[{"id":"r1","spec_code":"output contains ok","action":"run","payload":{},"stake":6,"check":{"kind":"rust_check"}}]}"#);
     } else if args.get(1).map(String::as_str) == Some("--check") {
         let mut s = String::new();
         let _ = std::io::stdin().read_to_string(&mut s);
@@ -569,7 +570,7 @@ fn main() {
     let llm = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("sp_1", "bash", serde_json::json!({"command": edit_cmd, "timeout_sec": 10, "reason": "update probe on disk after valid appeal"}).to_string()),
         ResponseItem::function_call("sp_2", "adjudicate_appeal", r#"{"resolution":"probe_fixed","explanation":"fixed on disk","question":null,"contradiction":null,"guidance":null,"reason":"probe check verified and updated on disk"}"#),
-        ResponseItem::function_call("sp_3", "adjudicate_appeal", r#"{"resolution":"demand_elaboration","explanation":null,"question":null,"contradiction":null,"guidance":"Prove why count cannot be 1","reason":"appeal lacked logical proof of contradiction"}"#),
+        ResponseItem::function_call("sp_3", "adjudicate_appeal", r#"{"resolution":"reject_appeal","explanation":null,"question":null,"contradiction":null,"guidance":"Prove why count cannot be 1","reason":"appeal lacked logical proof of contradiction"}"#),
     ]));
     let spec = ProbeHub::new().adjudicator(cfg, llm);
     let appeal = Appeal {
@@ -586,7 +587,7 @@ fn main() {
         }
         other => panic!("expected ProbeFixed, got {other:?}"),
     }
-    assert!(matches!(spec.adjudicate(&appeal).await?, AppealResolution::DemandElaboration { guidance } if guidance.contains("Prove")));
+    assert!(matches!(spec.adjudicate(&appeal).await?, AppealResolution::RejectAppeal { guidance } if guidance.contains("Prove")));
     Ok(())
 }
 
@@ -806,7 +807,7 @@ fn continuous_clone_trainer_presets_ema_smoothing_and_tui_modal() -> Result<()> 
 }
 
 #[tokio::test]
-async fn bash_preserves_normal_outputs_verbatim_and_spills_oversized_losslessly() -> Result<()> {
+async fn bash_preserves_normal_outputs_verbatim_and_keeps_oversized_strictly_inline() -> Result<()> {
     let dir = tempdir()?;
     let scratch = dir.path().join("conv_scratch");
     fs::create_dir_all(&scratch)?;
@@ -826,7 +827,7 @@ async fn bash_preserves_normal_outputs_verbatim_and_spills_oversized_losslessly(
     assert!(res.stdout.contains("line-0200: payload-alpha-beta"), "middle lines must never be truncated for normal outputs");
     assert!(!res.stdout.contains("omitted") && !res.stdout.contains("truncated"));
 
-    // 2) Fast oversized ~90 KiB output (<=2s & >32 KiB) triggers Fast-Output Budget Guard and spills 100% losslessly!
+    // 2) Fast oversized ~90 KiB output (<=2s & >32 KiB) triggers Fast-Output Budget Guard strictly inline (zero spill files)!
     let big_file = dir.path().join("huge.txt");
     let mut big_body = String::new();
     for i in 0..1600 {
@@ -842,21 +843,17 @@ async fn bash_preserves_normal_outputs_verbatim_and_spills_oversized_losslessly(
     assert_eq!(big_res.exit_code, Some(0));
     assert!(big_res.withheld_budget, "fast >32 KiB output must engage Fast-Output Budget Guard");
     assert!(big_res.stdout.is_empty(), "withheld fast dump must not flood stdout");
-    assert!(big_res.stderr.contains("full output saved to `"), "must report exact spill file path: {}", big_res.stderr);
-    let spill_start = big_res.stderr.find("saved to `").unwrap() + "saved to `".len();
-    let spill_end = spill_start + big_res.stderr[spill_start..].find('`').unwrap();
-    let spill_path = &big_res.stderr[spill_start..spill_end];
-    let saved = fs::read_to_string(spill_path)?;
-    assert_eq!(saved.len(), big_body.len(), "spilled file must preserve 100% of captured bytes");
-    assert!(saved.contains("SENTINEL_MIDDLE_UTF8_日本語_🎯_LINE_0800"), "middle UTF-8 bytes recovered intact");
+    assert!(big_res.stderr.contains("Output withheld:") && big_res.stderr.contains("targeted filtering"), "must return inline filter nudge: {}", big_res.stderr);
+    assert!(!scratch.join("cmd_outputs").exists(), "bash must NEVER create cmd_outputs spill files");
 
-    // 3) Slow oversized ~90 KiB output (>2s) bypasses Fast-Output Budget Guard and returns head+tail + lossless spill!
+    // 3) Slow oversized ~90 KiB output (>2s) bypasses Fast-Output Budget Guard and returns inline head+tail safely across UTF-8!
     let slow_res = run_bash_sandboxed(dir.path(), "sleep 2.1 && cat huge.txt", 10, 15, &pol, None).await?;
     assert_eq!(slow_res.exit_code, Some(0));
     assert!(!slow_res.withheld_budget, "slow >2s command must NOT be withheld");
     assert!(slow_res.stdout.contains("row-0000:"), "head preserved");
     assert!(slow_res.stdout.contains("row-1599:"), "tail preserved");
-    assert!(slow_res.stdout.contains("full captured output saved to `"), "must report spill path");
+    assert!(slow_res.stdout.contains("omitted ") && slow_res.stdout.contains("targeted filtering"), "must truncate strictly inline: {}", slow_res.stdout);
+    assert!(!scratch.join("cmd_outputs").exists(), "slow bash must NEVER create cmd_outputs spill files");
     Ok(())
 }
 

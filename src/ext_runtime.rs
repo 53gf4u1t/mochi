@@ -19,10 +19,10 @@ impl AgentExtensions {
         let (config_dir, data_dir, es) = (UserSettings::config_dir(), cfg.resolved_data_dir(), &cfg.extensions_settings);
         let has_sync = es.sync_user_agents_skills || es.sync_project_shared_skills || es.sync_project_mcp || es.sync_external_plugins
             || !es.custom_discovery_dirs.is_empty() || crate::ext_store::extensions_root(&data_dir).join(".sync_manifest.json").is_file();
-        if has_sync { let _ = crate::ext_store::sync_shared_extensions(&cfg.workspace_dir, &data_dir, Some(&config_dir), es); }
+        if has_sync { let _ = crate::ext_store::sync_shared_extensions(&cfg.workspace_dir, &data_dir, es); }
         let trusted = SessionStore::from_project_data_dir(&cfg.project_data_dir)
             .and_then(|s| cfg.project_id.as_deref().and_then(|pid| s.load_project(pid).ok())).map(|p| p.trusted_mcp_servers).unwrap_or_default();
-        Self::load_with_options(&cfg.workspace_dir, &config_dir, &data_dir, Some(&cfg.ephemeral_extensions_dir()), &trusted, role, es.confirm_new_mcps, approver)
+        Self::load_inner(&cfg.workspace_dir, &config_dir, &data_dir, Some(&cfg.ephemeral_extensions_dir()), &trusted, role, es.confirm_new_mcps, approver, Some(&cfg.tool_outputs_dir()))
     }
     pub fn load(workspace: &Path, config_dir: &Path, data_dir: &Path, trusted: &[String], role: AgentRole) -> Self {
         Self::load_with_options(workspace, config_dir, data_dir, None, trusted, role, false, None)
@@ -32,10 +32,19 @@ impl AgentExtensions {
         workspace: &Path, config_dir: &Path, data_dir: &Path, conv_ephemeral: Option<&Path>,
         trusted: &[String], role: AgentRole, confirm_new_mcps: bool, approver: Option<Arc<dyn PermissionApprover>>,
     ) -> Self {
+        Self::load_inner(workspace, config_dir, data_dir, conv_ephemeral, trusted, role, confirm_new_mcps, approver, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn load_inner(
+        workspace: &Path, config_dir: &Path, data_dir: &Path, conv_ephemeral: Option<&Path>,
+        trusted: &[String], role: AgentRole, confirm_new_mcps: bool, approver: Option<Arc<dyn PermissionApprover>>,
+        spill_dir: Option<&Path>,
+    ) -> Self {
         let store = ExtensionsStore::load_from(&ExtensionsStore::path_in(config_dir));
         let skills = discover_skills_in(workspace, data_dir, conv_ephemeral, &store);
-        let mcp = Arc::new(McpManager::new(workspace.to_path_buf(), config_dir.to_path_buf(), data_dir.to_path_buf(), store.clone(), trusted).with_confirm_new_mcps(confirm_new_mcps, approver));
-        Self { role, workspace: workspace.to_path_buf(), data_dir: data_dir.to_path_buf(), conv_ephemeral: conv_ephemeral.map(Path::to_path_buf), skills, store, mcp }
+        let mut mgr = McpManager::new(workspace.to_path_buf(), config_dir.to_path_buf(), data_dir.to_path_buf(), store.clone(), trusted).with_confirm_new_mcps(confirm_new_mcps, approver);
+        if let Some(sd) = spill_dir { mgr = mgr.with_tool_outputs_dir(sd); }
+        Self { role, workspace: workspace.to_path_buf(), data_dir: data_dir.to_path_buf(), conv_ephemeral: conv_ephemeral.map(Path::to_path_buf), skills, store, mcp: Arc::new(mgr) }
     }
     pub fn has_skills(&self) -> bool { self.skills.iter().any(|s| self.store.is_enabled_for(ExtensionKind::Skill, &s.name, self.role)) }
     pub fn task_hints(&self, task_text: &str) -> String { format_task_extension_hints(&self.workspace, &self.data_dir, self.conv_ephemeral.as_deref(), &self.store, self.role, task_text, 5) }

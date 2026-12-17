@@ -145,12 +145,12 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
         bash_tool(),
         mark_prunable_tool(),
         td("adjudicate_appeal", "Submit final adjudication for an Executor SBAR Appeal (verify any Probe edit via `mochi probe check` first).", json!({
-            "resolution": {"type": "string", "enum": ["probe_fixed", "escalate_to_user", "demand_elaboration"], "description": "Adjudication outcome."},
-            "explanation": s_opt("Optional — what was fixed when resolution=probe_fixed. Omit or pass JSON null otherwise."),
-            "question": s_opt("Optional — user question when resolution=escalate_to_user. Omit or pass JSON null otherwise."),
-            "contradiction": s_opt("Optional — contradiction statement when resolution=escalate_to_user. Omit or pass JSON null otherwise."),
-            "guidance": s_opt("Optional — concrete technical guidance when resolution=demand_elaboration. Omit or pass JSON null otherwise."),
-            "reason": s("Why this resolution addresses Executor's evidence without weakening the Probe bar.")
+            "resolution": {"type": "string", "enum": ["probe_fixed", "reject_appeal", "escalate_to_user"], "description": "`probe_fixed`: ONLY after fixing a verified defect in the Probe `.rs` file; `reject_appeal`: Probe is valid and fault is in Executor's code, Adapter, or proof; `escalate_to_user`: irreconcilable user-requirement contradiction."},
+            "explanation": s_opt("Required when resolution=probe_fixed — exact defect fixed in the Probe `.rs` file. Omit or pass JSON null otherwise."),
+            "question": s_opt("Required when resolution=escalate_to_user — plain-language user question. Omit or pass JSON null otherwise."),
+            "contradiction": s_opt("Required when resolution=escalate_to_user — exact requirement contradiction. Omit or pass JSON null otherwise."),
+            "guidance": s_opt("Required when resolution=reject_appeal — concrete diagnosis of why the Probe is valid and what Executor must fix in its code or Adapter. Omit or pass JSON null otherwise."),
+            "reason": s("Why this resolution matches the observed Probe and Adapter evidence without weakening the Probe bar.")
         }), &["resolution", "reason"]),
     ]).clone()
 }

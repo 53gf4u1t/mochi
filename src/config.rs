@@ -129,14 +129,13 @@ impl ModelProfile {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct UserSettings {
     #[serde(default = "d_prov")] pub provider: String,
-    #[serde(default)] pub openrouter_api_key: Option<String>, #[serde(default)] pub opencode_api_key: Option<String>,
     #[serde(default)] pub exa_api_key: Option<String>, #[serde(default = "d_true")] pub exa_enabled: bool,
     #[serde(default)] pub tinyfish_api_key: Option<String>, #[serde(default = "d_true")] pub tinyfish_enabled: bool,
     #[serde(default)] pub firecrawl_api_key: Option<String>, #[serde(default)] pub firecrawl_enabled: Option<bool>,
     #[serde(default)] pub freellmapi_url: Option<String>, #[serde(default = "d_true")] pub freellmapi_search_enabled: bool,
     #[serde(default)] pub rustxng_enabled: bool,
     #[serde(skip)] pub auth: AuthStore, #[serde(skip)] pub auth_path: Option<PathBuf>,
-    #[serde(default = "d_orch", alias = "orchestrator_model")] pub companion_model: String,
+    #[serde(default = "d_companion")] pub companion_model: String,
     #[serde(default = "d_spec")] pub specifier_model: String, #[serde(default = "d_exec")] pub executor_model: String,
     #[serde(default = "d_decider")] pub decider_model: String, #[serde(default)] pub decider_kind: DeciderKind,
     #[serde(default = "d_research")] pub research_model: String, #[serde(default)] pub enhancer_model: String,
@@ -161,7 +160,7 @@ impl fmt::Debug for UserSettings {
     }
 }
 fn d_true() -> bool { true } fn d_prov() -> String { "openrouter".into() } fn d_ws_port() -> u16 { DEFAULT_WEB_SEARCH_PORT }
-fn d_orch() -> String { DEFAULT_COMPANION_MODEL.into() } fn d_spec() -> String { DEFAULT_SPECIFIER_MODEL.into() } fn d_exec() -> String { DEFAULT_EXECUTOR_MODEL.into() }
+fn d_companion() -> String { DEFAULT_COMPANION_MODEL.into() } fn d_spec() -> String { DEFAULT_SPECIFIER_MODEL.into() } fn d_exec() -> String { DEFAULT_EXECUTOR_MODEL.into() }
 fn d_decider() -> String { DEFAULT_DECIDER_MODEL.into() } fn d_research() -> String { DEFAULT_RESEARCH_MODEL.into() }
 fn d_clone_model() -> String { DEFAULT_CLONE_MODEL.into() } fn d_clone_url() -> String { DEFAULT_CLONE_URL.into() }
 fn d_dim() -> usize { 256 } fn d_conf() -> f32 { DEFAULT_CONFIDENCE_THRESHOLD } fn d_cb() -> usize { 5 }
@@ -169,10 +168,10 @@ fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize { 512 } fn d_harden() -> 
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
-            provider: d_prov(), openrouter_api_key: None, opencode_api_key: None, exa_api_key: None, exa_enabled: true,
+            provider: d_prov(), exa_api_key: None, exa_enabled: true,
             tinyfish_api_key: None, tinyfish_enabled: true, firecrawl_api_key: None, firecrawl_enabled: None,
             freellmapi_url: None, freellmapi_search_enabled: true, rustxng_enabled: false,
-            auth: AuthStore::default(), auth_path: None, companion_model: d_orch(), specifier_model: d_spec(),
+            auth: AuthStore::default(), auth_path: None, companion_model: d_companion(), specifier_model: d_spec(),
             executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision,
             research_model: d_research(), enhancer_model: d_spec(), active_profile: None, profiles: BTreeMap::new(),
             extensions: ExtensionsSettings::default(), web_search_port: d_ws_port(), web_search_url: None,
@@ -323,15 +322,12 @@ impl UserSettings {
     }
     pub fn api_key_for(&self, provider: &str) -> Option<String> {
         let prov = normalize_provider(provider);
-        if let Some(k) = self.auth.api_key(prov) { return Some(k); }
-        let legacy = match prov { "opencode" => self.opencode_api_key.as_deref(), "openrouter" => self.openrouter_api_key.as_deref(), _ => None };
-        trimmed_or_env(legacy, Self::provider_env_var(prov))
+        self.auth.api_key(prov).or_else(|| trimmed_or_env(None, Self::provider_env_var(prov)))
     }
     pub fn has_credential_for(&self, provider: &str) -> bool { self.credential_for(provider).is_some() } pub fn has_any_credential(&self) -> bool { Self::ALL_PROVIDERS.iter().any(|p| self.has_credential_for(p)) }
-    pub fn set_api_key_for(&mut self, provider: &str, key: String) { self.clear_inline_api_key(provider); self.auth.set_api_key(provider, key); }
-    pub fn set_oauth_for(&mut self, provider: &str, tokens: &OauthTokens) { self.clear_inline_api_key(provider); self.auth.set_oauth(provider, tokens); }
-    pub fn set_api_key(&mut self, key: String) { let p = self.provider.clone(); self.set_api_key_for(&p, key); } pub fn clear_credential_for(&mut self, provider: &str) { self.auth.remove(provider); self.clear_inline_api_key(provider); }
-    pub fn clear_inline_api_key(&mut self, provider: &str) { match normalize_provider(provider) { "opencode" => self.opencode_api_key = None, "openrouter" => self.openrouter_api_key = None, _ => {} } }
+    pub fn set_api_key_for(&mut self, provider: &str, key: String) { self.auth.set_api_key(provider, key); }
+    pub fn set_oauth_for(&mut self, provider: &str, tokens: &OauthTokens) { self.auth.set_oauth(provider, tokens); }
+    pub fn set_api_key(&mut self, key: String) { let p = self.provider.clone(); self.set_api_key_for(&p, key); } pub fn clear_credential_for(&mut self, provider: &str) { self.auth.remove(provider); }
     pub fn resolve_exa_api_key(&self) -> Option<String> { trimmed_or_env(self.exa_api_key.as_deref(), "EXA_API_KEY") } pub fn resolve_tinyfish_api_key(&self) -> Option<String> { trimmed_or_env(self.tinyfish_api_key.as_deref(), "TINYFISH_API_KEY") }
     pub fn resolve_firecrawl_api_key(&self) -> Option<String> { trimmed_or_env(self.firecrawl_api_key.as_deref(), "FIRECRAWL_API_KEY") } pub fn is_freellmapi_search_active(&self) -> bool { self.freellmapi_search_enabled && self.api_key_for("freellmapi").is_some() }
     pub fn is_tinyfish_active(&self) -> bool { self.tinyfish_enabled && self.resolve_tinyfish_api_key().is_some() } pub fn is_firecrawl_active(&self) -> bool { self.firecrawl_enabled.unwrap_or_else(|| self.resolve_firecrawl_api_key().is_some()) }
@@ -369,7 +365,7 @@ impl MochiConfig {
             executor_transcript_override: None, extra_allowed_paths: Vec::new(), sandbox_enabled: true,
             rag_db_path: state_dir.join("rag.db"), rag_index_path: state_dir.join("rag.usearch"),
             training_jsonl_path: state_dir.join("clone_training.jsonl"), state_dir, persona_path: UserSettings::persona_file_path(), workspace_dir: root,
-            companion_model: d_orch(), specifier_model: d_spec(), executor_model: d_exec(), decider_model: d_decider(),
+            companion_model: d_companion(), specifier_model: d_spec(), executor_model: d_exec(), decider_model: d_decider(),
             decider_kind: DeciderKind::Decision, research_model: d_research(), enhancer_model: d_spec(),
             web_search_port: d_ws_port(), web_search_url: None,
             web_research_enabled: !matches!(std::env::var("MOCHI_NO_WEB").as_deref(), Ok("1" | "true" | "TRUE" | "yes")),
@@ -415,7 +411,7 @@ impl MochiConfig {
     pub fn fact_agent_transcript_path(&self) -> PathBuf { if self.project_id.is_some() { self.project_data_dir.join("project_fact.jsonl") } else { self.state_dir.join("project_fact.jsonl") } }
     pub fn project_session_id(&self, role: &str, instance: &str) -> String { format!("mochi:{}:project:{role}:{instance}", self.project_id.as_deref().unwrap_or(&self.project_name)) }
     pub fn project_scratchpad_dir(&self) -> PathBuf { self.project_data_dir.join("scratchpad") } pub fn conv_scratchpad_dir(&self) -> PathBuf { self.conversation_dir.join("scratchpad") }
-    pub fn conv_assets_dir(&self) -> PathBuf { self.conversation_dir.join("assets") } pub fn ephemeral_extensions_dir(&self) -> PathBuf { self.conv_scratchpad_dir().join("extensions") }
+    pub fn conv_assets_dir(&self) -> PathBuf { self.conversation_dir.join("assets") } pub fn tool_outputs_dir(&self) -> PathBuf { crate::tool_output::tool_outputs_dir(&self.conversation_dir) } pub fn ephemeral_extensions_dir(&self) -> PathBuf { self.conv_scratchpad_dir().join("extensions") }
     pub fn resolved_data_dir(&self) -> PathBuf { SessionStore::from_project_data_dir(&self.project_data_dir).map(|s| s.data_dir).unwrap_or_else(UserSettings::data_dir) }
     pub fn extensions_dir(&self) -> PathBuf { self.resolved_data_dir().join("extensions") }
     pub fn probes_dir(&self) -> PathBuf { self.state_dir.join("probes") } pub fn adapters_dir(&self) -> PathBuf { self.state_dir.join("adapters") } pub fn worktrees_dir(&self) -> PathBuf { self.state_dir.join("worktrees") }

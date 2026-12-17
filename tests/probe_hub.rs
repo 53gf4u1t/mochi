@@ -17,7 +17,7 @@ struct NoopSpec;
 #[async_trait::async_trait]
 impl SpecifierAdjudicator for NoopSpec {
     async fn adjudicate(&self, _appeal: &Appeal) -> Result<AppealResolution> {
-        Ok(AppealResolution::DemandElaboration { guidance: "fix it".into() })
+        Ok(AppealResolution::RejectAppeal { guidance: "fix it".into() })
     }
 }
 

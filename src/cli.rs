@@ -40,7 +40,7 @@ pub enum ConfigCommands {
     Show, Path, Reset,
     Set {
         #[arg(long)] profile: Option<String>, #[arg(long)] provider: Option<String>, #[arg(long)] api_key: Option<String>,
-        #[arg(long, alias = "orchestrator-model")] companion_model: Option<String>,
+        #[arg(long)] companion_model: Option<String>,
         #[arg(long)] specifier_model: Option<String>, #[arg(long)] executor_model: Option<String>,
         #[arg(long)] decider_model: Option<String>, #[arg(long)] decider_kind: Option<String>,
         #[arg(long)] research_model: Option<String>,
@@ -114,8 +114,6 @@ fn credential_description(settings: &UserSettings, provider: &str) -> String {
     if provider == "opencode" && crate::auth::opencode_oauth_enabled() && let Some(t) = settings.auth.oauth_tokens(provider) {
         return format!("OAuth ({})", t.email.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "account".into()));
     }
-    let legacy = match provider { "opencode" => settings.opencode_api_key.as_deref(), "openrouter" => settings.openrouter_api_key.as_deref(), _ => None };
-    if let Some(k) = legacy.filter(|s| !s.trim().is_empty()) { return format!("API key {} (config.json)", mask_api_key(k)); }
     let env = UserSettings::provider_env_var(provider);
     match std::env::var(env) { Ok(v) if !v.trim().is_empty() => format!("API key via env {env}"), _ => "unset".into() }
 }
@@ -395,13 +393,13 @@ pub async fn run_probe_check_cmd(cfg: &MochiConfig, probe_path: &Path, req: Opti
         let mut s = String::new(); let _ = io::stdin().take(256 * 1024).read_to_string(&mut s);
         let t = s.trim().to_string(); (!t.is_empty()).then_some(t)
     } else { None };
-    println!("{}", crate::agent_bridge::check_probe_locally(probe_path, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"), req, input.or(owned_stdin.as_deref())).await?);
+    println!("{}", crate::agent_bridge::check_probe_locally_with_spill(probe_path, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"), req, input.or(owned_stdin.as_deref()), Some(&cfg.tool_outputs_dir())).await?);
     Ok(())
 }
 
 pub async fn run_probe_cmd(cfg: &MochiConfig, settings: &UserSettings, spec_path: &Path) -> Result<()> {
-    let spec = load_rust_probe(spec_path, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?;
-    let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &cfg.workspace_dir).with_adapters_dir(cfg.adapters_dir());
+    let spec = crate::rust_probe::load_rust_probe_with_spill(spec_path, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"), Some(&cfg.tool_outputs_dir()))?;
+    let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &cfg.workspace_dir).with_adapters_dir(cfg.adapters_dir()).with_tool_outputs_dir(cfg.tool_outputs_dir());
     let report = if spec.requests.iter().any(|r| matches!(r.check, CheckKind::Subjective { .. })) {
         let decider = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)).map(|c| Arc::new(c) as Arc<dyn LlmClient>);
         let judge = build_clone_judge(cfg, settings, decider, "probe_cli")?;

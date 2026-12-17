@@ -37,7 +37,7 @@ use std::io::Read;
 fn main() {{
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--describe") {{
-        println!("{{}}", r#"{{"name":"calc","adapter_cmd":[],"resource_version":"v1","requests":[{{"id":"r1","action":"read","payload":{{}},"spec_code":"val=={expected}","check":{{"kind":"rust_check"}}}}]}}"#);
+        println!("{{}}", r#"{{"name":"calc","resource_version":"v1","requests":[{{"id":"r1","action":"read","payload":{{}},"spec_code":"val=={expected}","check":{{"kind":"rust_check"}}}}]}}"#);
     }} else if args.iter().any(|a| a == "--check") {{
         let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap();
         if s.contains(r#""val":"{expected}""#) {{ println!("ok"); }} else {{ eprintln!("expected {expected}, got {{s}}"); std::process::exit(1); }}

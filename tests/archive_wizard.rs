@@ -257,7 +257,6 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     // Verify everything persisted cleanly to config.json!
     let saved = UserSettings::load_from(&cfg_path)?;
     assert_eq!(saved.auth.api_key("openrouter").as_deref(), Some("sk-or-v1-testkey123456"));
-    assert_eq!(saved.openrouter_api_key, None);
     assert_eq!(saved.tinyfish_api_key.as_deref(), Some("tf_test_key_987654"));
     assert!(saved.tinyfish_enabled && saved.is_firecrawl_active() && !saved.rustxng_enabled);
     assert_eq!(saved.companion_model, "openrouter:anthropic/claude-sonnet-4");

@@ -132,11 +132,9 @@ pub fn discover_skills_in(workspace: &Path, data_dir: &Path, conv_ephemeral: Opt
     dirs.push((workspace.join(".mochi/skills"), "project".into()));
     let sync_manifest = crate::ext_store::load_sync_manifest(data_dir);
     dirs.push((crate::ext_store::extensions_skills_dir(data_dir), "mochi".into()));
-    dirs.push((data_dir.join("skills"), "mochi".into()));
     for p in store.plugins.values().filter(|p| p.enabled && validate_skill_name(&p.name).is_ok()) {
         let tag = format!("plugin:{}", p.name);
-        dirs.push((crate::ext_store::extensions_plugins_dir(data_dir).join(&p.name).join("skills"), tag.clone()));
-        dirs.push((data_dir.join("plugins").join(&p.name).join("skills"), tag));
+        dirs.push((crate::ext_store::extensions_plugins_dir(data_dir).join(&p.name).join("skills"), tag));
     }
     let (mut seen, mut out) = (HashSet::new(), Vec::new());
     for (root, base_source) in dirs {
@@ -170,7 +168,7 @@ pub fn install_skill(source: &str, data_dir: &Path) -> Result<Vec<SkillEntry>> {
         .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.')).flatten()
         .filter(|e| e.file_type().is_dir() && e.path().join("SKILL.md").is_file()).map(|e| e.into_path()).collect();
     if found.is_empty() { bail!("no valid SKILL.md found in {source}"); }
-    let ext_dir = crate::ext_store::ensure_extensions_repo(data_dir, None)?;
+    let ext_dir = crate::ext_store::ensure_extensions_repo(data_dir)?;
     let dest_root = ext_dir.join("skills");
     fs::create_dir_all(&dest_root)?;
     let mut installed = Vec::new();
@@ -213,8 +211,6 @@ pub fn remove_skill(name: &str, data_dir: &Path) -> Result<bool> {
         let _ = crate::ext_store::git_commit_if_dirty(&ext_dir, &format!("chore(skill/{name}): remove skill"));
         removed = true;
     }
-    let legacy = data_dir.join("skills").join(name);
-    if legacy.exists() { fs::remove_dir_all(&legacy)?; removed = true; }
     Ok(removed)
 }
 

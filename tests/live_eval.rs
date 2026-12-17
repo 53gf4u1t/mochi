@@ -52,7 +52,7 @@ use std::io::{self, Read};
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.get(1).map(String::as_str) == Some("--describe") {
-        println!("{}", r#"{"name":"habit_sqlite_probe","adapter_cmd":[],"resource_version":"v1","requests":[{"id":"add_hydrate","spec_code":"add hydrate","action":"add_habit","payload":{"name":"hydrate"},"intermediate_cleanup":{"action":"reset","payload":null},"timeout_sec":5,"stake":5,"check":{"kind":"rust_check"}}]}"#);
+        println!("{}", r#"{"name":"habit_sqlite_probe","resource_version":"v1","requests":[{"id":"add_hydrate","spec_code":"add hydrate","action":"add_habit","payload":{"name":"hydrate"},"intermediate_cleanup":{"action":"reset","payload":null},"timeout_sec":5,"stake":5,"check":{"kind":"rust_check"}}]}"#);
     } else if a.get(1).map(String::as_str) == Some("--check") {
         let mut s = String::new(); io::stdin().read_to_string(&mut s).unwrap();
         if !s.contains("hydrate") { std::process::exit(1); }

@@ -10,7 +10,6 @@ use serde_json::{Map, Value};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
-const MAX_MCP_OUT_CHARS: usize = 12_000;
 const MCP_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
@@ -31,17 +30,18 @@ impl ClientHandler for MochiMcpHandler {
 pub struct McpManager {
     workspace: PathBuf, config_dir: PathBuf, data_dir: PathBuf, servers: BTreeMap<String, DiscoveredMcp>,
     store: ExtensionsStore, confirm_new_mcps: bool, approver: Option<Arc<dyn PermissionApprover>>,
-    approved_hashes: Mutex<BTreeMap<String, String>>, cache: Mutex<McpSchemaCache>,
+    spill_dir: Option<PathBuf>, approved_hashes: Mutex<BTreeMap<String, String>>, cache: Mutex<McpSchemaCache>,
     sessions: Mutex<BTreeMap<String, RunningService<RoleClient, MochiMcpHandler>>>,
 }
 
 impl McpManager {
     pub fn new(workspace: PathBuf, config_dir: PathBuf, data_dir: PathBuf, store: ExtensionsStore, trusted: &[String]) -> Self {
-        let servers = discover_mcp_servers(&workspace, &config_dir, &data_dir, &store, trusted).into_iter().map(|s| (s.name.clone(), s)).collect();
+        let servers = discover_mcp_servers(&workspace, &data_dir, &store, trusted).into_iter().map(|s| (s.name.clone(), s)).collect();
         let (cache, approved_hashes) = (McpSchemaCache::load(&data_dir), store.approved_mcp_hashes.clone());
-        Self { workspace, config_dir, data_dir, servers, store, confirm_new_mcps: false, approver: None, approved_hashes: Mutex::new(approved_hashes), cache: Mutex::new(cache), sessions: Mutex::new(BTreeMap::new()) }
+        Self { workspace, config_dir, data_dir, servers, store, confirm_new_mcps: false, approver: None, spill_dir: None, approved_hashes: Mutex::new(approved_hashes), cache: Mutex::new(cache), sessions: Mutex::new(BTreeMap::new()) }
     }
     pub fn with_confirm_new_mcps(mut self, confirm_new_mcps: bool, approver: Option<Arc<dyn PermissionApprover>>) -> Self { self.confirm_new_mcps = confirm_new_mcps; self.approver = approver; self }
+    pub fn with_tool_outputs_dir(mut self, dir: impl Into<PathBuf>) -> Self { self.spill_dir = Some(dir.into()); self }
     async fn check_host_mcp_approval(&self, name: &str, srv: &DiscoveredMcp) -> Result<()> {
         if !self.confirm_new_mcps { return Ok(()); }
         let fp = srv.spec.fingerprint();
@@ -99,7 +99,7 @@ impl McpManager {
     }
     async fn finish_rpc<T, E: std::fmt::Display>(&self, server: &str, label: &str, res: std::result::Result<std::result::Result<T, E>, tokio::time::error::Elapsed>, fmt: impl FnOnce(T) -> String) -> String {
         match res {
-            Ok(Ok(v)) => clip_out(fmt(v)),
+            Ok(Ok(v)) => crate::tool_output::format_bounded_output(&fmt(v), crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, self.spill_dir.as_deref(), "mcp", 0),
             Ok(Err(e)) => { self.sessions.lock().await.remove(server); format!("Error {label}: {e}") }
             Err(_) => { self.sessions.lock().await.remove(server); format!("Error {label}: timed out after {}s", MCP_RPC_TIMEOUT.as_secs()) }
         }
@@ -149,4 +149,3 @@ fn format_tool_result(res: rmcp::model::CallToolResult) -> String {
     let joined = parts.join("\n");
     if res.is_error == Some(true) { format!("MCP Tool Error: {joined}") } else { joined }
 }
-fn clip_out(s: String) -> String { match s.char_indices().nth(MAX_MCP_OUT_CHARS) { Some((idx, _)) => format!("{}\n...[truncated at {MAX_MCP_OUT_CHARS} chars]", &s[..idx]), None => s } }

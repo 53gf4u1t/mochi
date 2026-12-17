@@ -1,30 +1,9 @@
-use crate::config::{
-    DEFAULT_COMPANION_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_OPENCODE_URL,
-    DEFAULT_OPENROUTER_URL, DEFAULT_RESEARCH_MODEL, OPENCODE_COMPANION_MODEL,
-    OPENCODE_DECIDER_MODEL, OPENCODE_EXECUTOR_MODEL, OPENCODE_RESEARCH_MODEL, UserSettings, parse_model_ref,
-};
+use crate::config::{DEFAULT_OPENCODE_URL, DEFAULT_OPENROUTER_URL, UserSettings, parse_model_ref};
 use crate::llm::{DecisionBatch, DecisionChoice, LlmClient, ModelCaps, ModelResponse, ProviderClient, ResponseRequest};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
-
-/// Maps legacy unqualified default model IDs across providers when constructing presets;
-/// explicit `provider:model` refs pass through directly to their target provider.
-pub fn map_model_for_provider(model: &str, provider: &str) -> String {
-    let bare = crate::config::bare_model_id(model);
-    match (provider, bare) {
-        ("opencode", DEFAULT_COMPANION_MODEL | "nvidia/nemotron-3.5-super-vl:free") => OPENCODE_COMPANION_MODEL,
-        ("opencode", DEFAULT_EXECUTOR_MODEL) => OPENCODE_EXECUTOR_MODEL,
-        ("opencode", DEFAULT_RESEARCH_MODEL) => OPENCODE_RESEARCH_MODEL,
-        ("opencode", DEFAULT_DECIDER_MODEL) => OPENCODE_DECIDER_MODEL,
-        ("openrouter", OPENCODE_COMPANION_MODEL) => "nvidia/nemotron-3.5-super-vl:free",
-        ("openrouter", OPENCODE_EXECUTOR_MODEL) => DEFAULT_EXECUTOR_MODEL,
-        ("openrouter", OPENCODE_RESEARCH_MODEL) => DEFAULT_RESEARCH_MODEL,
-        ("openrouter", OPENCODE_DECIDER_MODEL) => DEFAULT_DECIDER_MODEL,
-        _ => bare,
-    }.to_string()
-}
 
 /// Multi-provider direct `LlmClient` router — zero priority, zero auto-fallback.
 /// Each request targets the exact `(provider, model)` declared on that role and returns verbatim errors.
@@ -69,8 +48,7 @@ impl ProviderChainClient {
 
     fn resolve_target<'a>(&'a self, model: &'a str) -> Result<(&'a str, String, &'a Arc<dyn LlmClient>)> {
         let (prov, bare) = parse_model_ref(model, &self.default_provider);
-        let explicit = ["opencode:", "openrouter:", "freellmapi:"].iter().any(|p| model.starts_with(p));
-        let wire_model = if explicit || prov == "freellmapi" { bare.to_string() } else { map_model_for_provider(bare, prov) };
+        let wire_model = bare.to_string();
         let label = UserSettings::provider_label_for(prov);
         let client = self.clients.get(prov).ok_or_else(|| anyhow!(
             "{label} is not signed in (required by model `{wire_model}`). Sign in to {label} or pick a model from a signed-in provider."

@@ -18,7 +18,6 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--describe") {
         println!("{}", r##"{
             "name": "math_probe",
-            "adapter_cmd": [],
             "resource_version": "v1",
             "requests": [
                 {"id":"add_one","spec_code":"sum == __SUM__","action":"add","payload":{"x":2},"intermediate_cleanup":null,"timeout_sec":5,"check":{"kind":"rust_check"}},
@@ -77,7 +76,9 @@ async fn rust_probe_compiles_discovers_adapter_at_runtime_inherits_stake_and_cac
     assert_eq!(discovered.len(), 1);
     let spec = &discovered[0].1;
     assert_eq!(spec.name, "math_probe");
-    assert!(spec.adapter_cmd.is_empty(), "adapter_cmd must stay dynamic until runtime");
+    assert_eq!(spec.probe_source_path.as_deref(), Some(probe_rs.as_path()));
+    let spec_json = serde_json::to_string(spec)?;
+    assert!(!spec_json.contains("adapter_cmd") && !spec_json.contains("probe_binary") && !spec_json.contains("probe_source_path"), "internal fields must never leak into serialized ProbeSpec: {spec_json}");
     // Unified stake: request 0 inherited @stake=8, request 1 overrode to 3, request 2 set 9.
     assert_eq!(spec.requests[0].stake, 8);
     assert!(spec.requests[0].is_high_stake());
@@ -278,7 +279,7 @@ use std::io::{{self, Read}};
 fn main() {{
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--describe") {{
-        println!("{{}}", r##"{{"name":"disk_probe","adapter_cmd":[],"resource_version":"v1","requests":[{{"id":"chk","spec_code":"deliverable.txt == READY","action":"run","payload":{{}},"intermediate_cleanup":null,"timeout_sec":5,"check":{{"kind":"rust_check"}}}}]}}"##);
+        println!("{{}}", r##"{{"name":"disk_probe","resource_version":"v1","requests":[{{"id":"chk","spec_code":"deliverable.txt == READY","action":"run","payload":{{}},"intermediate_cleanup":null,"timeout_sec":5,"check":{{"kind":"rust_check"}}}}]}}"##);
         return;
     }}
     if args.get(1).map(String::as_str) == Some("--check") {{
@@ -713,7 +714,6 @@ async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() ->
 
     let probe = ProbeSpec {
         name: "mvcc-lsm-visibility-fix".into(),
-        adapter_cmd: vec![],
         resource_version: "v1".into(),
         requests: vec![ProbeRequest {
             id: "repro_passes".into(),
@@ -729,6 +729,7 @@ async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() ->
         summary: None,
         context: None,
         constraints: vec![],
+        probe_source_path: None,
         probe_binary: None,
         probe_source_hash: None,
     };
@@ -803,5 +804,162 @@ async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() ->
         !line_after.contains("Live outputs:"),
         "meter must drop prune cue immediately after marking outputs prunable: {line_after}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn universal_tool_output_spillover_expiry_4layer_attribution_and_inline_bash() -> Result<()> {
+    use mochi::archive::{ZSTD_ARCHIVE_LEVEL, archive_conversation_dir, unpack_conversation_archive};
+    use mochi::config::MochiConfig;
+    use mochi::rust_probe::compile_rust_probe_with_spill;
+    use mochi::sandbox::SandboxPolicy;
+    use mochi::shell::run_bash_sandboxed;
+    use mochi::tool_output::{
+        EXTERNAL_INLINE_LIMIT_BYTES, PROBE_INLINE_ERR_BYTES, TOOL_OUTPUT_MAX_FILES,
+        TOOL_OUTPUT_TTL_SECS, format_bounded_output, spill_text, sweep_tool_outputs,
+        tool_outputs_dir,
+    };
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.sandbox_enabled = false;
+    let spill_dir = cfg.tool_outputs_dir();
+
+    // 1. Small output stays verbatim inline (0 spill files); large UTF-8 output spills with expiry notice!
+    let small = format_bounded_output("short ok", 100, 32, 32, Some(&spill_dir), "mcp_docs", 0);
+    assert_eq!(small, "short ok");
+    assert!(!spill_dir.exists(), "small outputs must not create spill files");
+
+    let big_utf8 = format!("HEADER_é🚀\n{}\nFOOTER_中文", "xé".repeat(12_000));
+    let bounded = format_bounded_output(
+        &big_utf8, EXTERNAL_INLINE_LIMIT_BYTES, 1024, 1024, Some(&spill_dir), "mcp_docs", 0,
+    );
+    assert!(bounded.len() < 4_096, "spilled summary must stay compact, got {} bytes", bounded.len());
+    assert!(bounded.contains("HEADER_é🚀") && bounded.contains("FOOTER_中文"));
+    assert!(bounded.contains("expires in 30m") && bounded.contains("bash") && bounded.contains("scratchpad"));
+    let logs: Vec<_> = fs::read_dir(&spill_dir)?.flatten().map(|e| e.path()).collect();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(fs::read_to_string(&logs[0])?, big_utf8);
+
+    // 2. Sweep evicts >30m TTL files and enforces <=64 file cap!
+    for i in 0..(TOOL_OUTPUT_MAX_FILES + 10) {
+        let p = spill_text(&spill_dir, "cap_test", format!("payload-{i}").as_bytes()).unwrap();
+        assert!(p.is_file());
+    }
+    let remaining_after_cap = fs::read_dir(&spill_dir)?.flatten().count();
+    assert!(remaining_after_cap <= TOOL_OUTPUT_MAX_FILES, "must enforce <=64 file cap, got {remaining_after_cap}");
+    let far_future = mochi::fs_util::now_unix_secs() + TOOL_OUTPUT_TTL_SECS + 60;
+    let evicted = sweep_tool_outputs(&spill_dir, far_future);
+    assert_eq!(evicted, remaining_after_cap, "TTL sweep must evict all expired logs");
+    assert_eq!(fs::read_dir(&spill_dir)?.flatten().count(), 0);
+
+    // 3. Cold conversation archiving strips `tool_outputs/` completely!
+    let arch_conv = tmp.path().join("conv_arch");
+    fs::create_dir_all(&arch_conv)?;
+    fs::write(arch_conv.join("conversation.json"), r#"{"id":"c1"}"#)?;
+    let arch_spill = tool_outputs_dir(&arch_conv);
+    spill_text(&arch_spill, "ephemeral", b"huge temp output").unwrap();
+    assert!(arch_spill.is_dir());
+    let zst_path = tmp.path().join("c1.tar.zst");
+    archive_conversation_dir(&arch_conv, &zst_path, ZSTD_ARCHIVE_LEVEL)?;
+    let restored = tmp.path().join("conv_restored");
+    unpack_conversation_archive(&zst_path, &restored)?;
+    assert!(restored.join("conversation.json").is_file());
+    assert!(!tool_outputs_dir(&restored).exists(), "archive must strip tool_outputs/");
+
+    // 4. `bash` stays STRICTLY inline (never writes spill files under `tool_outputs/` or `cmd_outputs/`)!
+    let pol = SandboxPolicy::from_config(&cfg);
+    let fast_big = run_bash_sandboxed(
+        &ws, "python3 -c \"print('A' * 50000)\"", 10, 30, &pol, None,
+    ).await?;
+    let fast_txt = fast_big.format_compact();
+    assert!(fast_txt.contains("Output withheld:") && fast_txt.contains("targeted filtering"), "got: {fast_txt}");
+    assert!(
+        !cfg.conv_scratchpad_dir().join("cmd_outputs").exists(),
+        "legacy cmd_outputs/ must never be created"
+    );
+    assert_eq!(
+        fs::read_dir(&spill_dir).map(|rd| rd.count()).unwrap_or(0), 0,
+        "bash must stay strictly inline and never write into tool_outputs/"
+    );
+
+    // 5. 4-layer Probe/Adapter file+error attribution + spillover:
+    //    (a) Probe compile error attributes exact `<probe_rs_path>:`!
+    let bad_rs = cfg.probes_dir().join("broken_compile.rs");
+    fs::create_dir_all(cfg.probes_dir())?;
+    fs::write(&bad_rs, "fn main() { let x: i32 = \"not_an_int\"; }\n")?;
+    let compile_err = compile_rust_probe_with_spill(
+        &bad_rs, &cfg.cache_dir.join("probe_bins"), Some(&spill_dir),
+    ).unwrap_err().to_string();
+    assert!(
+        compile_err.contains(&bad_rs.display().to_string()),
+        "compile error must cite exact probe .rs path: {compile_err}"
+    );
+
+    //    (b) Adapter bug (`bufsize must be an integer`) & 50 KiB Adapter error cite exact `<adapter_path>:` and spill!
+    let verbose_probe_rs = cfg.probes_dir().join("attr_probe.rs");
+    fs::write(&verbose_probe_rs, r####"//! @id: attr-probe
+//! @summary: Verify 4-layer file attribution and spillover
+//! @rationale: Tests adapter errors and huge --check stderr
+//! @context: Attribution test
+//! @stake: 8
+use std::io::Read;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"attr_probe","resource_version":"v1","requests":[{"id":"r1","spec_code":"check","action":"run","payload":{},"timeout_sec":5,"stake":8,"check":{"kind":"rust_check"}}]}"#);
+    } else if args.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new(); let _ = std::io::stdin().read_to_string(&mut s);
+        if s.contains("trigger_huge_check_err") {
+            eprintln!("PROBE_CHECK_START\n{}\nPROBE_CHECK_END", "Z".repeat(50_000));
+            std::process::exit(1);
+        }
+        if s.contains("\"ok\":true") { println!("ok"); } else { eprintln!("expected ok:true"); std::process::exit(1); }
+    }
+}
+"####)?;
+    let spec = load_rust_probe(&verbose_probe_rs, &ws, &cfg.cache_dir.join("probe_bins"))?;
+    let adapters_dir = cfg.adapters_dir();
+    fs::create_dir_all(&adapters_dir)?;
+    let adapter_path = adapters_dir.join("attr_probe");
+
+    // Case 5b-1: Python adapter crashes with TypeError: bufsize must be an integer!
+    fs::write(&adapter_path, "#!/usr/bin/env python3\nimport subprocess, sys\nsubprocess.run(['echo'], '-o')\n")?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o755))?; }
+    let runner = ProbeRunner::new(SpecCache::open(cfg.cache_dir.clone())?, &ws)
+        .with_adapters_dir(&adapters_dir)
+        .with_tool_outputs_dir(&spill_dir);
+    let rep_bug = runner.run(&spec, None).await?;
+    assert!(!rep_bug.all_passed());
+    let detail_bug = &rep_bug.outcomes[0].summary;
+    assert!(
+        detail_bug.contains(&adapter_path.display().to_string()) && detail_bug.contains("bufsize must be an integer"),
+        "Adapter crash must attribute exact adapter path + concise TypeError: {detail_bug}"
+    );
+
+    // Case 5b-2: Adapter returns 50 KiB error string -> spilled to tool_outputs/, inline stays <=2.5 KiB with adapter path!
+    fs::write(
+        &adapter_path,
+        "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n r=json.loads(line)\n print(json.dumps({'id':r['id'],'ok':False,'error':'ADAPTER_ERR_HEAD\\n' + ('E'*50000) + '\\nADAPTER_ERR_TAIL'}), flush=True)\n",
+    )?;
+    let rep_ad_big = runner.run(&spec, None).await?;
+    let detail_ad_big = &rep_ad_big.outcomes[0].summary;
+    assert!(detail_ad_big.starts_with(&format!("{}: ", adapter_path.display())), "got: {detail_ad_big}");
+    assert!(detail_ad_big.len() < PROBE_INLINE_ERR_BYTES + 800, "inline adapter error too large: {} bytes", detail_ad_big.len());
+    assert!(detail_ad_big.contains("ADAPTER_ERR_HEAD") && detail_ad_big.contains("ADAPTER_ERR_TAIL") && detail_ad_big.contains("expires in 30m"));
+
+    // Case 5b-3: Probe --check prints 50 KiB stderr -> spilled to tool_outputs/, inline cites exact `<probe_rs_path>:`!
+    fs::write(
+        &adapter_path,
+        "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n r=json.loads(line)\n if r.get('op')=='finalize': print(json.dumps({'id':r['id'],'ok':True,'output':{}}), flush=True); break\n print(json.dumps({'id':r['id'],'ok':True,'output':{'msg':'trigger_huge_check_err'}}), flush=True)\n",
+    )?;
+    let rep_chk_big = runner.run(&spec, None).await?;
+    let detail_chk_big = &rep_chk_big.outcomes[0].summary;
+    assert!(detail_chk_big.starts_with(&format!("{}: ", verbose_probe_rs.display())), "expected probe .rs path attribution, got: {detail_chk_big}");
+    assert!(detail_chk_big.len() < PROBE_INLINE_ERR_BYTES + 800, "inline probe_check error too large: {} bytes", detail_chk_big.len());
+    assert!(detail_chk_big.contains("PROBE_CHECK_START") && detail_chk_big.contains("PROBE_CHECK_END") && detail_chk_big.contains("expires in 30m"));
     Ok(())
 }

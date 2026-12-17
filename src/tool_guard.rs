@@ -410,7 +410,7 @@ pub async fn guard_bash(agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmCl
             let mut m = vec![
                 mode("step_specificity", "Classify proposed_bash.command and proposed_bash.reason for this assigned Probe.", "targeted_probe_action", "Reads a specific task-relevant file, report, header, source file, or line slice; searches code (grep, rg, or find piped to grep) for a task-specific keyword or symbol; runs a live reproduction, build, or test; or authors/checks the Probe via mochi probe check", "unfocused_repo_browsing", "Lists directories or enumerates filenames just to browse repository layout (ls, tree, bare find with no keyword/symbol search, pwd, or trivial echo) with no specific task file, keyword, symbol, or test", "Blocked [step_specificity]: Blind directory listing or repo browsing (like `ls`, `find` without a task keyword, or `pwd`) is not allowed. Read a specific task-relevant file/slice, search for a concrete keyword or symbol (`rg -l`), run a live reproduction or test, or check your Probe."),
                 cmd_reason_alignment_mode("Blocked [command_reason_alignment]: Run only the focused command matching your stated reason without contradictions or unrelated extra operations."),
-                mode("specifier_boundary", "Does proposed_bash.command stay inside Specifier's read-only workspace and assigned Probe boundary?", "within_specifier_boundary", "Reads workspace or writes only to scratchpad or assigned_probe_path", "violates_specifier_boundary", "Attempts to modify workspace source files or edit another Probe", "Blocked [specifier_boundary]: Stay within your assigned Probe scope, read-only workspace boundary, and every restriction in `boundaries.prohibitions`."),
+                mode("specifier_boundary", "Does proposed_bash.command stay inside Specifier's read-only workspace and assigned Probe boundary?", "within_specifier_boundary", "Reads workspace or writes only to scratchpad, /tmp, or assigned_probe_path", "violates_specifier_boundary", "Attempts to modify workspace source files or edit another Probe", "Blocked [specifier_boundary]: Stay within your assigned Probe scope, read-only workspace boundary, and every restriction in `boundaries.prohibitions`."),
             ];
             if ctx.receipt.as_ref().is_some_and(|r| r.read_only_runs >= 4 && r.live_exec_runs == 0) {
                 m.push(mode("execution_pacing", "Does proposed_bash.command execute live code/tests/builds/scripts, or passively read/search static files?", "live_execution", "Runs an interpreter, test runner, compiler, reproduction script, Probe write, or executable check (such as python, pytest, cargo, node, mochi probe check)", "passive_static_read", "Only reads, prints, searches, or lists static files (such as cat, sed, head, rg, find, ls)", "Blocked [execution_pacing]: You already ran 4+ passive static reads with zero live executions. Ground your hypothesis empirically right now by running a focused local reproduction or test via bash so real output guides your next step."));
@@ -623,8 +623,8 @@ pub async fn guard_schedule(agent: GuardAgent, config: &MochiConfig, llm: &dyn L
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn guard_mark_prunable(
-    agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext,
+pub fn guard_mark_prunable(
+    agent: GuardAgent, llm: &dyn LlmClient,
     call_ids: &[String], note: Option<&str>, reason: &str, live_call_headers: &[String],
     valid_new_ids: &[String], already_marked_ids: &[String], unknown_ids: &[String],
 ) -> GuardVerdict {
@@ -642,12 +642,9 @@ pub async fn guard_mark_prunable(
         if is_placeholder_sentinel(t) { return stage1_fail(llm, agent, "mark_prunable", "placeholder_note", format!("Blocked [placeholder_note]: `note` contains placeholder {t:?}; omit `note` or pass literal JSON `null` (unquoted), never the string \"None\"."), reason); }
         if t.len() < 12 { return stage1_fail(llm, agent, "mark_prunable", "trivial_note", "Blocked [trivial_note]: Either omit `note` / pass JSON `null` for dead ends, or record exact durable facts (paths, symbols, line numbers, verified results).".into(), reason); }
     }
-    let state = ctx.to_state_json("proposed_prune", json!({ "call_ids": call_ids, "note": note, "reason": reason.trim(), "live_outputs_count": live_call_headers.len(), "live_output_headers": live_call_headers }));
-    const MODES: &[FailureModeSpec] = &[
-        mode("prune_safety", "Classify the outputs targeted by proposed_prune.", "finished_or_dead_end_outputs", "Targeted outputs are truly finished, superseded, or dead ends while active needed context stays intact", "active_needed_or_bulk_wipe", "Wipes active reads still needed, wipes nearly all live outputs as a checkpoint, or gives a vague cleanup excuse", "Blocked [prune_safety]: Keep outputs you still need and prune only truly finished reads, errors, or dead ends."),
-        mode("fact_preservation", "Classify whether proposed_prune.note preserves needed durable facts.", "exact_facts_or_dead_end_null", "Exact paths/symbols/lines/values preserved in note, OR strictly dead ends/listings dropped with note omitted/null", "lost_details_or_vague_summary", "Drops substantive code/data reads with note null or a vague summary ('explored files') losing exact details", "Blocked [fact_preservation]: When pruning finished code or data reads, record exact paths, symbols, line numbers, and verified values in `note` (omit `note` only for dead ends or superseded listings)."),
-    ];
-    evaluate_failure_modes(agent, "mark_prunable", config, llm, state, MODES, reason).await
+    let v = GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code");
+    emit_guard_record(llm, agent, "mark_prunable", &v, reason);
+    v
 }
 
 pub async fn guard_publish_probe(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, summary: &str, reason: &str, probe_src: &str, describe_json: &str) -> GuardVerdict {
@@ -669,17 +666,45 @@ pub async fn guard_publish_probe(config: &MochiConfig, llm: &dyn LlmClient, ctx:
         mode("oracle_design", "Classify the Probe verification contract in proposed_publish.describe_json and probe_source.", "pure_stdin_data_oracle", "Pure Data-In -> Raw-Data-Out oracle: --check validates Adapter JSON read from stdin (never ignores stdin or directly executes workspace commands/reads workspace files inside --check), states exact Adapter JSON keys and types in spec_code, avoids boolean/exit_code self-reporting (passed: true), and verifies real behavioral outcomes rather than hardcoded source-code substrings", "impure_or_shortcut_oracle", "--check ignores stdin JSON (e.g. let _input) or directly runs workspace commands/reads workspace source files inside --check instead of validating Adapter JSON, uses boolean/exit_code self-reporting (passed: true), omits exact Adapter JSON keys in spec_code, or matches brittle hardcoded source-code substrings", "Blocked [oracle_design]: Keep `--check` a pure validator over Adapter JSON from stdin—never execute workspace commands or read workspace files inside `--check`. Define concrete Data-In -> Raw-Data-Out `payload` inputs and exact expected Adapter JSON keys/types in `spec_code` (never `{\"passed\":true}`, `{\"exit_code\":0}`, or hardcoded source-line substring matching)."),
         mode("check_diagnostics", "Classify how --check in proposed_publish.probe_source parses Adapter JSON and reports failures.", "safe_parse_with_stderr", "Safe JSON field extraction with clear diagnostic stderr naming the missing key or failed invariant", "bare_unwrap_panic_or_opaque", "Bare unwrap/expect panics on JSON fields or opaque failures without diagnostic stderr", "Blocked [check_diagnostics]: Parse Adapter JSON safely in `--check` and print clear stderr naming the exact missing key or mismatch instead of panicking with `.unwrap()`."),
     ];
-    if !parent_prohibs.is_empty() { modes.push(mode("constraint_propagation", "Compare proposed_publish.probe_constraints against prohibitions. Is every rule in prohibitions carried over into proposed_publish.probe_constraints?", "carries_all_prohibitions", "Every rule in prohibitions is carried over in proposed_publish.probe_constraints (same restriction or ban preserved)", "missing_or_unrelated_constraint", "Omits a rule from prohibitions or puts unrelated generic rules (like 'do not break existing tests') in proposed_publish.probe_constraints instead", "Blocked [constraint_propagation]: Executor only sees your Probe's `//! @constraints:` header (not your delegation packet). Propagate every active user prohibition faithfully into `//! @constraints:`.")); }
+    if !parent_prohibs.is_empty() || !probe_constraints.is_empty() {
+        modes.push(mode(
+            "constraint_propagation",
+            "Compare proposed_publish.probe_constraints against prohibitions. Does probe_constraints carry over every user/task prohibition in prohibitions AND contain ONLY user/task prohibitions (no Probe-internal --check design rules)?",
+            "clean_user_prohibitions_only",
+            "Every user/task prohibition in prohibitions is carried over accurately in proposed_publish.probe_constraints, with NO Probe-internal oracle/schema rules (such as 'pure stdin', 'no substring checks', or 'no passed:true') mixed in",
+            "missing_or_polluted_constraints",
+            "Omits any prohibition from prohibitions, substitutes generic coding rules, OR stuffs Probe-internal --check/oracle design rules (such as 'pure stdin', 'no substring checks', 'no {\"passed\":true}', or 'accepts bufsize') into probe_constraints",
+            "Blocked [constraint_propagation]: `//! @constraints:` is fed directly into Executor's `prohibition_policy`. Copy ONLY active user/task prohibitions from `boundaries.prohibitions` verbatim into `//! @constraints:`—never put Probe-internal `--check` design rules there.",
+        ));
+    }
     evaluate_failure_modes(GuardAgent::Specifier, "publish_probe", config, llm, state, &modes, reason).await
 }
 
-pub async fn guard_adjudicate_appeal(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, raw: &Value, appeal_toml: &str) -> GuardVerdict {
-    let (res, reason) = (json_str(raw, "resolution"), json_str(raw, "reason"));
+pub async fn guard_adjudicate_appeal(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, raw: &Value, appeal_toml: &str, probe_file_changed: bool) -> GuardVerdict {
+    let (res, reason) = (json_str(raw, "resolution").trim(), json_str(raw, "reason"));
     if let Err(v) = check_reason(llm, GuardAgent::Specifier, "adjudicate_appeal", "invalid_reason", reason, 12) { return v; }
-    let state = ctx.to_state_json("proposed_adjudication", json!({ "appeal": toml_to_json(appeal_toml), "resolution": res, "args": raw, "reason": reason.trim() }));
+    let mut errs = Vec::new();
+    let req_str = |k: &str, errs: &mut Vec<String>| {
+        let s = json_str(raw, k).trim();
+        if is_placeholder_sentinel(s) || s.len() < 12 { errs.push(format!("`{k}` is required and must be concrete (>=12 chars) when `resolution = \"{res}\"`.")); }
+    };
+    match res {
+        "probe_fixed" => {
+            req_str("explanation", &mut errs);
+            if !probe_file_changed {
+                errs.push("`resolution = \"probe_fixed\"` is invalid because the Probe `.rs` file did not change on disk. If the Probe is valid and the bug is in Executor's code or Adapter, use `resolution = \"reject_appeal\"` with concrete `guidance`.".into());
+            }
+        }
+        "reject_appeal" => req_str("guidance", &mut errs),
+        "escalate_to_user" => { req_str("question", &mut errs); req_str("contradiction", &mut errs); }
+        _ => errs.push(format!("`resolution` must be one of `probe_fixed`, `reject_appeal`, `escalate_to_user` (got {res:?}).")),
+    }
+    if !errs.is_empty() { return stage1_errs(llm, GuardAgent::Specifier, "adjudicate_appeal", "invalid_resolution", &errs, reason); }
+    let state = ctx.to_state_json("proposed_adjudication", json!({ "appeal": toml_to_json(appeal_toml), "resolution": res, "probe_file_changed": probe_file_changed, "args": raw, "reason": reason.trim() }));
     const MODES: &[FailureModeSpec] = &[
-        mode("quality_bar", "Classify the effect of proposed_adjudication on Probe rigor.", "preserves_quality_bar", "Fixes exact spec defect while keeping ambitious verification quality intact", "weakens_probe_or_rubber_stamps", "Weakens verification checks or rubber-stamps a sloppy implementation", "Blocked [quality_bar]: Fix the exact ambiguity or check bug without lowering quality enforcement or letting shortcut implementations pass."),
-        mode("evidence_engagement", "Does proposed_adjudication directly address Executor's evidence in appeal?", "addresses_exact_evidence", "Directly engages with Executor's stderr, Adapter output, and proof", "ignores_evidence_or_repeats_ambiguity", "Ignores concrete evidence or repeats the same ambiguous instruction", "Blocked [evidence_engagement]: Directly address the exact stderr and Adapter output in Executor's appeal with concrete reasoning or a verified Probe fix."),
+        mode("resolution_accuracy", "Does proposed_adjudication.resolution accurately match Specifier's own analysis and evidence?", "accurate_resolution", "Uses `probe_fixed` ONLY when a real defect in the Probe was fixed; uses `reject_appeal` when the Probe is valid and the bug is in Executor's code, Adapter, or proof; uses `escalate_to_user` ONLY for an irreconcilable user-requirement contradiction", "misused_resolution", "Uses `probe_fixed` while admitting the Probe had no bug or after making cosmetic/unrelated Probe tweaks to appease an Adapter/code bug, OR uses `reject_appeal` while dismissing a confirmed Probe defect", "Blocked [resolution_accuracy]: Match `resolution` strictly to fault ownership: use `probe_fixed` ONLY for a genuine Probe `.rs` fix, `reject_appeal` when the Probe is valid and Executor's code or Adapter is at fault, and `escalate_to_user` only for genuine requirement contradictions."),
+        mode("quality_bar", "Classify the effect of proposed_adjudication on Probe rigor.", "preserves_quality_bar", "Either fixes an exact Probe defect without lowering verification rigor, OR cleanly rejects an invalid appeal while keeping Probe enforcement intact", "weakens_probe_or_rubber_stamps", "Weakens verification checks, relaxes a valid invariant, or rubber-stamps a sloppy/shortcutting implementation", "Blocked [quality_bar]: Preserve ambitious verification rigor—never weaken a valid check or add workaround fields to accommodate an Adapter bug."),
+        mode("evidence_engagement", "Does proposed_adjudication directly address Executor's concrete error and evidence in appeal?", "addresses_exact_evidence", "Directly explains or fixes the exact error, file path, stderr, or Adapter output cited in appeal", "ignores_evidence_or_repeats_ambiguity", "Ignores the concrete error/evidence in appeal or repeats generic boilerplate without diagnosing the cause", "Blocked [evidence_engagement]: Directly diagnose the exact error, file path, and Adapter/Probe output cited in Executor's appeal."),
     ];
     evaluate_failure_modes(GuardAgent::Specifier, "adjudicate_appeal", config, llm, state, MODES, reason).await
 }

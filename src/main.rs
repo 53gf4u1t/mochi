@@ -150,8 +150,8 @@ async fn run_probe_action(c: &MochiConfig, settings: &UserSettings, action: Opti
             let (mut failed, mut reports) = (false, Vec::new());
             for (path, _) in &filtered {
                 if json {
-                    let sp = mochi::rust_probe::load_rust_probe(path, &c.workspace_dir, &c.cache_dir.join("probe_bins"))?;
-                    let rep = mochi::probe_runner::ProbeRunner::new(mochi::cache::SpecCache::open(&c.cache_dir)?, &c.workspace_dir).with_adapters_dir(c.adapters_dir()).run(&sp, None).await?;
+                    let sp = mochi::rust_probe::load_rust_probe_with_spill(path, &c.workspace_dir, &c.cache_dir.join("probe_bins"), Some(&c.tool_outputs_dir()))?;
+                    let rep = mochi::probe_runner::ProbeRunner::new(mochi::cache::SpecCache::open(&c.cache_dir)?, &c.workspace_dir).with_adapters_dir(c.adapters_dir()).with_tool_outputs_dir(c.tool_outputs_dir()).run(&sp, None).await?;
                     if !rep.all_passed() { failed = true; }
                     reports.push(rep);
                 } else if run_probe_cmd(c, settings, path).await.is_err() { failed = true; }

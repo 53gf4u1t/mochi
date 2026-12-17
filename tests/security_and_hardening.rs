@@ -135,7 +135,7 @@ fn plugins_skills_and_mcp_fail_closed_on_traversal_symlinks_and_missing_annotati
     {
         let outside = dir.path().join("outside_secret.txt");
         fs::write(&outside, "SECRET_DATA")?;
-        let skill_dir = data_dir.join("skills").join("demo-skill");
+        let skill_dir = data_dir.join("extensions").join("skills").join("demo-skill");
         fs::create_dir_all(&skill_dir)?;
         std::os::unix::fs::symlink(&outside, skill_dir.join("leak.md"))?;
         let skills = vec![SkillEntry {

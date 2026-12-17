@@ -15,7 +15,7 @@ use crate::openai_types::ToolDefinition;
 use crate::probe::ProbeSpec;
 use crate::prompts::extract_json_value;
 use crate::protocol::AgentPlan;
-use crate::rust_probe::{load_rust_probe_async, validate_rust_probe_purity};
+use crate::rust_probe::{load_rust_probe_async_with_spill, validate_rust_probe_purity};
 use crate::scheduler::{ScheduleManager, ScheduleNotification, is_schedule_tool};
 use crate::session::sanitize_slug;
 use crate::shell::{BashToolResult, default_cmd_timeout};
@@ -320,7 +320,7 @@ pub async fn dispatch_common_tool(
         return Ok(aborted.map_or(CommonToolOutcome::Handled { async_dispatched: false }, CommonToolOutcome::Aborted));
     }
     if name == "mark_prunable" {
-        let ack = apply_guarded_mark_prunable(agent, config, llm, gctx, transcript, cid, args).await;
+        let ack = apply_guarded_mark_prunable(agent, llm, transcript, cid, args);
         let aborted = if ack.starts_with("Blocked [") {
             breaker.track_rejection(name, args, pending_redirect)
         } else {
@@ -373,18 +373,21 @@ pub async fn dispatch_common_tool(
     Ok(CommonToolOutcome::NotHandled)
 }
 
-pub fn push_web_notification(transcript: &mut Transcript, n: &ResearchNotification, suffix: &str) -> Result<()> {
+pub fn push_web_notification(transcript: &mut Transcript, n: &ResearchNotification, suffix: &str, spill_dir: Option<&Path>) -> Result<()> {
     let status = if n.ok { "done" } else { "error" };
+    let report = crate::tool_output::format_bounded_output(
+        &n.report, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, spill_dir, "web_research", 0,
+    );
     let body = if suffix.is_empty() {
-        format!("[WebResearch {} {status}]:\n{}", n.research_id, n.report)
+        format!("[WebResearch {} {status}]:\n{report}", n.research_id)
     } else {
-        format!("[WebResearch {} {status}]:\n{}\n{suffix}", n.research_id, n.report)
+        format!("[WebResearch {} {status}]:\n{report}\n{suffix}", n.research_id)
     };
     transcript.push_user_stamped(&body, "web_research", now_unix_ms())
 }
 
-pub fn drain_web_notifications(web: &mut WebResearchManager, transcript: &mut Transcript) -> Result<()> {
-    for n in web.drain_completed() { push_web_notification(transcript, &n, "")?; }
+pub fn drain_web_notifications(web: &mut WebResearchManager, transcript: &mut Transcript, spill_dir: Option<&Path>) -> Result<()> {
+    for n in web.drain_completed() { push_web_notification(transcript, &n, "", spill_dir)?; }
     Ok(())
 }
 
@@ -414,11 +417,12 @@ pub fn push_async_wake_event(
     ev: AsyncWakeEvent,
     sched: &mut ScheduleManager,
     transcript: &mut Transcript,
+    spill_dir: Option<&Path>,
 ) -> Result<()> {
     match ev {
         AsyncWakeEvent::Web(n) => {
             let _ = sched.notify_event("web_research");
-            push_web_notification(transcript, &n, "")
+            push_web_notification(transcript, &n, "", spill_dir)
         }
         AsyncWakeEvent::Sched(s) => transcript.push_user_stamped(&s.format_message(), "schedule", now_unix_ms()),
     }
@@ -446,7 +450,7 @@ pub async fn compile_and_validate_probe(
         Ok(src) => parse_probe_metadata_comments(src, stem).1,
         Err(e) => vec![format!("probe file '{}' not readable: {e}", probe_path.display())],
     };
-    match load_rust_probe_async(probe_path.to_path_buf(), config.workspace_dir.clone(), config.cache_dir.join("probe_bins")).await {
+    match load_rust_probe_async_with_spill(probe_path.to_path_buf(), config.workspace_dir.clone(), config.cache_dir.join("probe_bins"), Some(config.tool_outputs_dir())).await {
         Ok(new_spec) if errs.is_empty() => {
             if let Some(bin) = new_spec.probe_binary.as_deref() {
                 let purity_errs = validate_rust_probe_purity(bin, &new_spec)

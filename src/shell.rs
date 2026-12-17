@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -15,7 +15,6 @@ pub const FAST_OUTPUT_CHAR_BUDGET: usize = 32 * 1024;
 const SPILL_HEAD_BYTES: usize = 12 * 1024;
 const SPILL_TAIL_BYTES: usize = 12 * 1024;
 pub(crate) const MAX_BATCH_CONCURRENCY: usize = 12;
-static SPILL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BashToolResult {
@@ -41,7 +40,7 @@ pub fn truncate_head_tail(input: &str, head_bytes: usize, tail_bytes: usize) -> 
     truncate_head_tail_with_note(input, head_bytes, tail_bytes, None)
 }
 
-fn truncate_head_tail_with_note(input: &str, head_bytes: usize, tail_bytes: usize, extra_note: Option<&str>) -> String {
+pub(crate) fn truncate_head_tail_with_note(input: &str, head_bytes: usize, tail_bytes: usize, extra_note: Option<&str>) -> String {
     let with_note = |s: &str| extra_note.map_or_else(|| s.to_string(), |n| format!("{s}\n{n}"));
     if input.len() <= head_bytes + tail_bytes { return with_note(input); }
     let mut head_end = head_bytes.min(input.len());
@@ -54,22 +53,11 @@ fn truncate_head_tail_with_note(input: &str, head_bytes: usize, tail_bytes: usiz
     format!("{}{marker}{}", &input[..head_end], &input[tail_start..])
 }
 
-fn write_spill_file(policy: &SandboxPolicy, tag: &str, data: &[u8]) -> Option<PathBuf> {
-    let root = if !policy.conv_scratchpad.as_os_str().is_empty() { policy.conv_scratchpad.join("cmd_outputs") }
-        else if !policy.project_scratchpad.as_os_str().is_empty() { policy.project_scratchpad.join("cmd_outputs") }
-        else { std::env::temp_dir().join("mochi_cmd_outputs") };
-    let path = root.join(format!("{}-{}-{tag}.txt", std::process::id(), SPILL_SEQ.fetch_add(1, Ordering::Relaxed)));
-    fs::create_dir_all(&root).and_then(|_| fs::write(&path, data)).ok().map(|_| path)
-}
-
-pub(crate) fn format_or_spill_stream(raw: &str, dropped_pipe_bytes: usize, stream_name: &str, policy: &SandboxPolicy) -> String {
+pub(crate) fn format_inline_stream(raw: &str, dropped_pipe_bytes: usize) -> String {
     if raw.len() <= INLINE_OUTPUT_LIMIT_BYTES && dropped_pipe_bytes == 0 { return raw.to_string(); }
     let total_lines = raw.lines().count();
     let pipe_note = if dropped_pipe_bytes > 0 { format!("; pipe cap dropped {dropped_pipe_bytes} additional bytes past 4 MiB") } else { String::new() };
-    let note = match write_spill_file(policy, stream_name, raw.as_bytes()) {
-        Some(p) => format!("output was {} bytes ({total_lines} lines){pipe_note}; full captured output saved to `{}` — inspect with `rg`/`sed`/`python3` or tighten your command", raw.len(), p.display()),
-        None => format!("output was {} bytes ({total_lines} lines){pipe_note} — tighten your command to filter stdout", raw.len()),
-    };
+    let note = format!("output was {} bytes ({total_lines} lines){pipe_note} — re-run with targeted filtering (`rg`/`sed`/`tail`) or redirect to scratchpad if you need a full log", raw.len());
     truncate_head_tail_with_note(raw, SPILL_HEAD_BYTES, SPILL_TAIL_BYTES, Some(&note))
 }
 
@@ -130,20 +118,17 @@ pub async fn run_bash_sandboxed_ms(
     let (stdout_raw, stderr_raw) = (String::from_utf8_lossy(&out.stdout_bytes), String::from_utf8_lossy(&out.stderr_bytes));
     let combined_chars = stdout_raw.chars().count().saturating_add(stderr_raw.chars().count());
     if !out.timed_out && elapsed_ms <= FAST_OUTPUT_WINDOW_MS && (combined_chars > FAST_OUTPUT_CHAR_BUDGET || out.stdout_dropped > 0 || out.stderr_dropped > 0) {
-        let mut combined = String::with_capacity(stdout_raw.len() + stderr_raw.len() + 32);
-        combined.push_str(&stdout_raw);
-        if !stderr_raw.is_empty() { if !combined.is_empty() { combined.push_str("\n--- STDERR ---\n"); } combined.push_str(&stderr_raw); }
-        let saved_note = write_spill_file(policy, "withheld", combined.as_bytes()).map(|p| format!("; full output saved to `{}`", p.display())).unwrap_or_default();
-        let mut notice = format!("[Output withheld: {combined_chars} chars ({} lines) returned in {elapsed_ms}ms > {FAST_OUTPUT_CHAR_BUDGET} char fast-command budget{saved_note}. Return only needed lines, slices, or derived facts to keep context token-efficient.]", combined.lines().count());
+        let total_lines = stdout_raw.lines().count() + stderr_raw.lines().count();
+        let mut notice = format!("[Output withheld: {combined_chars} chars ({total_lines} lines) returned in {elapsed_ms}ms > {FAST_OUTPUT_CHAR_BUDGET} char fast-command budget. Re-run with targeted filtering (`rg`, `sed -n`, `head`/`tail`, or a short `python3` slice) to print only needed lines or derived facts.]");
         if let Some(msg) = denied_banner { notice.push('\n'); notice.push_str(&msg); }
         return Ok(BashToolResult { command: command.into(), timeout_ms: clamped_ms, exit_code: out.exit_code, timed_out: out.timed_out, stdout: String::new(), stderr: notice, elapsed_ms, withheld_budget: true });
     }
-    let mut stderr = format_or_spill_stream(&stderr_raw, out.stderr_dropped, "stderr", policy);
+    let mut stderr = format_inline_stream(&stderr_raw, out.stderr_dropped);
     if let Some(msg) = denied_banner { if !stderr.is_empty() { stderr.push('\n'); } stderr.push_str(&msg); }
     if !out.timed_out && out.exit_code != Some(0) && !out.violation_notes.is_empty() {
         stderr.push_str(&format!("\n[procage sandbox denials: {}]", out.violation_notes.join("; ")));
     }
-    let stdout = format_or_spill_stream(&stdout_raw, out.stdout_dropped, "stdout", policy);
+    let stdout = format_inline_stream(&stdout_raw, out.stdout_dropped);
     Ok(BashToolResult { command: command.into(), timeout_ms: clamped_ms, exit_code: out.exit_code, timed_out: out.timed_out, stdout, stderr, elapsed_ms, withheld_budget: false })
 }
 

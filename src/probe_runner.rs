@@ -1,21 +1,35 @@
-use crate::{cache::{CacheEntry, CacheKeyInput, SpecCache, canonicalize_json, compute_hash, normalize_spec_code, now_unix_secs}, probe::{AdapterRequest, CheckKind, CleanupCommand, ProbeReport, ProbeRequest, ProbeSpec, RequestOutcome, SubjectiveEvaluator, send_and_recv}, rust_probe::{discover_adapter_in, run_rust_check}};
+use crate::{
+    cache::{CacheEntry, CacheKeyInput, SpecCache, canonicalize_json, compute_hash, normalize_spec_code, now_unix_secs},
+    probe::{AdapterRequest, CheckKind, CleanupCommand, ProbeReport, ProbeRequest, ProbeSpec, RequestOutcome, SubjectiveEvaluator, send_and_recv},
+    rust_probe::{adapter_launch_cmd, discover_adapter_in, run_rust_check},
+    tool_output::format_file_error,
+};
 use anyhow::{Context, Result, anyhow};
 use parking_lot::Mutex;
 #[cfg(unix)]
 use process_wrap::tokio::ProcessGroup;
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use serde_json::Value;
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{path::{Path, PathBuf}, process::Stdio, sync::Arc, time::Duration};
 use tokio::{io::{AsyncReadExt, BufReader}, process::{ChildStdin, ChildStdout}, sync::Semaphore, task::JoinSet};
 
-const STDERR_CAP_BYTES: usize = 8 * 1024;
+const STDERR_CAP_BYTES: usize = 16 * 1024;
 
 #[derive(Clone)]
-pub struct ProbeRunner { cache: SpecCache, workspace: PathBuf, adapters_dir: Option<PathBuf> }
+pub struct ProbeRunner {
+    cache: SpecCache, workspace: PathBuf, adapters_dir: Option<PathBuf>,
+    tool_outputs_dir: Option<PathBuf>, adapter_override: Option<Vec<String>>,
+}
 
 impl ProbeRunner {
-    pub fn new(cache: SpecCache, workspace: impl Into<PathBuf>) -> Self { Self { cache, workspace: workspace.into(), adapters_dir: None } }
+    pub fn new(cache: SpecCache, workspace: impl Into<PathBuf>) -> Self {
+        Self { cache, workspace: workspace.into(), adapters_dir: None, tool_outputs_dir: None, adapter_override: None }
+    }
     pub fn with_adapters_dir(mut self, dir: impl Into<PathBuf>) -> Self { self.adapters_dir = Some(dir.into()); self }
+    pub fn with_tool_outputs_dir(mut self, dir: impl Into<PathBuf>) -> Self { self.tool_outputs_dir = Some(dir.into()); self }
+    pub fn with_adapter_override_path(mut self, path: &Path) -> Result<Self> { self.adapter_override = Some(adapter_launch_cmd(path)?); Ok(self) }
+    pub fn with_adapter_override_cmd(mut self, cmd: Vec<String>) -> Self { self.adapter_override = Some(cmd); self }
+
     pub async fn run_many(&self, specs: &[ProbeSpec], evaluator: Option<Arc<dyn SubjectiveEvaluator>>, max_concurrency: usize) -> Result<Vec<ProbeReport>> {
         if specs.len() <= 1 {
             let mut out = Vec::with_capacity(specs.len());
@@ -31,14 +45,19 @@ impl ProbeRunner {
         while let Some(joined) = set.join_next().await { let (idx, res) = joined.context("probe task panicked")?; ordered[idx] = Some(res?); }
         Ok(ordered.into_iter().flatten().collect())
     }
+
     pub async fn run(&self, spec: &ProbeSpec, evaluator: Option<&dyn SubjectiveEvaluator>) -> Result<ProbeReport> {
-        let adapter_cmd = if spec.adapter_cmd.is_empty() { discover_adapter_in(self.adapters_dir.as_deref(), &self.workspace, &spec.name)? } else { spec.adapter_cmd.clone() };
-        let (program, args) = adapter_cmd.split_first().ok_or_else(|| anyhow!("Probe '{}' has empty adapter_cmd (expected executable at {}/{})", spec.name, self.adapters_dir.as_deref().unwrap_or(&self.workspace).display(), spec.name))?;
+        let adapter_cmd = match &self.adapter_override {
+            Some(cmd) if !cmd.is_empty() => cmd.clone(),
+            _ => discover_adapter_in(self.adapters_dir.as_deref(), &self.workspace, &spec.name)?,
+        };
+        let (program, args) = adapter_cmd.split_first().ok_or_else(|| anyhow!("Probe '{}' has no Adapter command", spec.name))?;
+        let adapter_file = PathBuf::from(adapter_cmd.last().map(String::as_str).unwrap_or(program.as_str()));
         let mut wrap = CommandWrap::with_new(program, |cmd| { cmd.args(args).current_dir(&self.workspace).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()); });
         #[cfg(unix)]
         wrap.wrap(ProcessGroup::leader());
         wrap.wrap(KillOnDrop);
-        let mut child = wrap.spawn().with_context(|| format!("spawn adapter '{program}' for probe '{}'", spec.name))?;
+        let mut child = wrap.spawn().with_context(|| format!("spawn adapter '{}' for probe '{}'", adapter_file.display(), spec.name))?;
         let mut stdin = child.stdin().take().ok_or_else(|| anyhow!("adapter stdin unavailable"))?;
         let stdout = child.stdout().take().ok_or_else(|| anyhow!("adapter stdout unavailable"))?;
         let stderr_buf = Arc::new(Mutex::new(String::new()));
@@ -54,24 +73,34 @@ impl ProbeRunner {
             })
         });
         let (mut reader, mut outcomes, mut cache_hits, mut alive) = (BufReader::new(stdout), Vec::with_capacity(spec.requests.len()), 0usize, true);
+        let spill = self.tool_outputs_dir.as_deref();
         for req in &spec.requests {
             let timeout_ms = req.effective_timeout_ms();
-            match self.execute_request(spec, req, timeout_ms, &mut stdin, &mut reader, evaluator).await {
+            match self.execute_request(spec, req, &adapter_file, timeout_ms, &mut stdin, &mut reader, evaluator).await {
                 Ok(o) => { if o.from_cache { cache_hits += 1; } outcomes.push(o); }
-                Err(err) => { alive = false; outcomes.push(failed_outcome(&req.id, with_stderr("adapter transport/timeout failure", err, &stderr_buf))); break; }
+                Err(err) => {
+                    alive = false;
+                    let raw = with_stderr("adapter transport/timeout failure", err, &stderr_buf);
+                    outcomes.push(failed_outcome(&req.id, format_file_error(&adapter_file, &raw, spill, "adapter_err")));
+                    break;
+                }
             }
             if let Some(cleanup) = &req.intermediate_cleanup && let Err(msg) = run_cleanup(&mut stdin, &mut reader, &req.id, cleanup, timeout_ms).await {
-                alive = false; outcomes.push(failed_outcome(format!("{}__cleanup", req.id), msg)); break;
+                alive = false;
+                outcomes.push(failed_outcome(format!("{}__cleanup", req.id), format_file_error(&adapter_file, &msg, spill, "adapter_cleanup")));
+                break;
             }
         }
-        let (cleanup_ok, cleanup_error) = run_finalize(alive, &mut stdin, &mut reader, &stderr_buf).await;
+        let (cleanup_ok, cleanup_error) = run_finalize(alive, &adapter_file, &mut stdin, &mut reader, &stderr_buf, spill).await;
         drop(stdin);
         if alive { let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await; }
         let _ = Box::into_pin(child.kill()).await;
         if let Some(t) = stderr_task { let _ = tokio::time::timeout(Duration::from_millis(100), t).await; }
         Ok(ProbeReport { probe_name: spec.name.clone(), outcomes, cleanup_ok, cleanup_error, cache_hits })
     }
-    async fn execute_request(&self, spec: &ProbeSpec, req: &ProbeRequest, timeout_ms: u64, stdin: &mut ChildStdin, reader: &mut BufReader<ChildStdout>, evaluator: Option<&dyn SubjectiveEvaluator>) -> Result<RequestOutcome> {
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_request(&self, spec: &ProbeSpec, req: &ProbeRequest, adapter_file: &Path, timeout_ms: u64, stdin: &mut ChildStdin, reader: &mut BufReader<ChildStdout>, evaluator: Option<&dyn SubjectiveEvaluator>) -> Result<RequestOutcome> {
         let (resp, raw_stdout) = send_and_recv(stdin, reader, &AdapterRequest { op: "request", id: &req.id, action: &req.action, scope: "request", payload: &req.payload }, timeout_ms).await?;
         let (norm_code, canon_stdin) = (normalize_spec_code(&req.spec_code), format!("{}|{}", req.action, canonicalize_json(&req.payload)));
         let canon_stdout = format!("ok={}|out={}|err={}", resp.ok, canonicalize_json(&resp.output), resp.error.as_deref().unwrap_or(""));
@@ -81,8 +110,10 @@ impl ProbeRunner {
         if let Some(hit) = self.cache.get(&key_hash)? && (!is_rust || hit.passed) {
             return Ok(RequestOutcome { request_id: req.id.clone(), passed: hit.passed, from_cache: true, escalated: false, confidence: hit.judge_confidence, summary: hit.summary, raw_stdout, cache_key: Some(key_hash), media_paths: vec![] });
         }
+        let spill = self.tool_outputs_dir.as_deref();
         let (passed, escalated, confidence, summary, media_paths) = if !resp.ok {
-            (false, false, None, resp.error.clone().unwrap_or_else(|| "adapter returned ok=false".into()), vec![])
+            let err_txt = resp.error.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("adapter returned ok=false");
+            (false, false, None, format_file_error(adapter_file, err_txt, spill, "adapter_err"), vec![])
         } else {
             match &req.check {
                 CheckKind::Subjective { rubric, context } => {
@@ -91,8 +122,10 @@ impl ProbeRunner {
                 }
                 CheckKind::RustCheck => {
                     let bin = spec.probe_binary.as_deref().ok_or_else(|| anyhow!("RustCheck on '{}' requires a compiled probe_binary", req.id))?;
+                    let probe_file = spec.probe_source_path.as_deref().unwrap_or(bin);
                     let (ok, msg) = run_rust_check(bin, &req.id, &resp.output, timeout_ms).await?;
-                    (ok, false, None, msg, vec![])
+                    let summary = if ok { msg } else { format_file_error(probe_file, &msg, spill, "probe_check") };
+                    (ok, false, None, summary, vec![])
                 }
             }
         };
@@ -114,10 +147,11 @@ async fn run_cleanup(stdin: &mut ChildStdin, reader: &mut BufReader<ChildStdout>
         Ok((r, _)) if r.ok => Ok(()), Ok((r, _)) => Err(format!("intermediate cleanup failed: {}", r.error.unwrap_or_default())), Err(e) => Err(e.to_string()),
     }
 }
-async fn run_finalize(alive: bool, stdin: &mut ChildStdin, reader: &mut BufReader<ChildStdout>, stderr_buf: &Mutex<String>) -> (bool, Option<String>) {
-    if !alive { return (false, Some("adapter exited or timed out before finalize".into())); }
+async fn run_finalize(alive: bool, adapter_file: &Path, stdin: &mut ChildStdin, reader: &mut BufReader<ChildStdout>, stderr_buf: &Mutex<String>, spill: Option<&Path>) -> (bool, Option<String>) {
+    if !alive { return (false, Some(format_file_error(adapter_file, "adapter exited or timed out before finalize", spill, "adapter_cleanup"))); }
     match send_and_recv(stdin, reader, &AdapterRequest { op: "finalize", id: "__final_cleanup__", action: "finalize", scope: "final", payload: &Value::Null }, 5_000).await {
-        Ok((r, _)) if r.ok => (true, None), Ok((r, _)) => (false, Some(r.error.unwrap_or_else(|| "adapter finalize returned ok=false".into()))),
-        Err(err) => (false, Some(with_stderr("finalize failed", err, stderr_buf))),
+        Ok((r, _)) if r.ok => (true, None),
+        Ok((r, _)) => (false, Some(format_file_error(adapter_file, r.error.as_deref().unwrap_or("adapter finalize returned ok=false"), spill, "adapter_cleanup"))),
+        Err(err) => (false, Some(format_file_error(adapter_file, &with_stderr("finalize failed", err, stderr_buf), spill, "adapter_cleanup"))),
     }
 }

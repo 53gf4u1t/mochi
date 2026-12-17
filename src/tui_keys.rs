@@ -530,7 +530,7 @@ impl AppState {
         let path = ExtensionsStore::path_in(cfg_dir);
         let mut store = ExtensionsStore::load_from(&path);
         let trusted = crate::session::SessionStore::new(self.data_dir.clone()).ensure_project(&self.workspace_dir).map(|p| p.trusted_mcp_servers).unwrap_or_default();
-        let (skills, mcps) = (crate::skills::discover_skills(&self.workspace_dir, &self.data_dir, &store), crate::mcp_config::discover_mcp_servers(&self.workspace_dir, cfg_dir, &self.data_dir, &store, &trusted));
+        let (skills, mcps) = (crate::skills::discover_skills(&self.workspace_dir, &self.data_dir, &store), crate::mcp_config::discover_mcp_servers(&self.workspace_dir, &self.data_dir, &store, &trusted));
         let plugins: Vec<String> = store.plugins.keys().cloned().collect();
         let total = plugins.len() + skills.len() + mcps.len();
         if total == 0 { return; }

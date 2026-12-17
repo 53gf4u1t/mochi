@@ -75,8 +75,8 @@ async fn resolve_route(agents: &str, existing: Option<&ExtensionRoute>, source: 
     if agents == "auto" { Ok(auto_route(subj, None, source, settings, None).await) }
     else { Ok(ExtensionRoute { enabled: existing.map(|p| p.enabled).unwrap_or(true), agents: AgentRole::parse_csv(agents)?, rationale: "user override".into(), locked: true, source: source.into() }) }
 }
-fn edit_ext_mcp(data_dir: &Path, cfg_dir: &Path, commit_msg: &str, edit: impl FnOnce(&mut BTreeMap<String, McpServerSpec>)) -> Result<()> {
-    let (ext_dir, mcp_path) = (ensure_extensions_repo(data_dir, Some(cfg_dir))?, extensions_mcp_path(data_dir));
+fn edit_ext_mcp(data_dir: &Path, commit_msg: &str, edit: impl FnOnce(&mut BTreeMap<String, McpServerSpec>)) -> Result<()> {
+    let (ext_dir, mcp_path) = (ensure_extensions_repo(data_dir)?, extensions_mcp_path(data_dir));
     let mut cfg = load_mcp_file(&mcp_path); edit(&mut cfg.mcp_servers); save_mcp_file(&mcp_path, &cfg)?;
     let _ = git_commit_if_dirty(&ext_dir, commit_msg); Ok(())
 }
@@ -144,7 +144,7 @@ pub async fn run_mcp_cli(action: Option<McpCommands>, ws: &Path, cfg_dir: &Path,
     };
     match action.unwrap_or(McpCommands::List) {
         McpCommands::List => {
-            let list = discover_mcp_servers(ws, cfg_dir, data_dir, &store, &proj.trusted_mcp_servers);
+            let list = discover_mcp_servers(ws, data_dir, &store, &proj.trusted_mcp_servers);
             if list.is_empty() { f.info("No MCP servers configured. Use `mochi mcp add <name> --cmd <bin> | --url <url>`."); return Ok(()); }
             f.heading("MCP Servers");
             for m in list {
@@ -158,7 +158,7 @@ pub async fn run_mcp_cli(action: Option<McpCommands>, ws: &Path, cfg_dir: &Path,
             if cmd.is_none() && url.is_none() { bail!("provide --cmd <bin> or --url <url>"); }
             let spec = McpServerSpec { command: cmd, args, env: envs.into_iter().filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect(), url, headers: headers.into_iter().filter_map(|kv| kv.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect() };
             let fp = spec.fingerprint();
-            edit_ext_mcp(data_dir, cfg_dir, &format!("feat(mcp/{name}): add MCP server"), |m| { m.insert(name.clone(), spec); })?;
+            edit_ext_mcp(data_dir, &format!("feat(mcp/{name}): add MCP server"), |m| { m.insert(name.clone(), spec); })?;
             store.approve_mcp_hash(&name, fp);
             let cached = make_mgr(&store).probe_server(&name).await.ok();
             let route = auto_route(&mcp_route_subject(&name, cached.as_ref()), store.mcps.get(&name), "user", &settings, None).await;
@@ -166,16 +166,14 @@ pub async fn run_mcp_cli(action: Option<McpCommands>, ws: &Path, cfg_dir: &Path,
             store.mcps.insert(name, route); store.save_to(&store_path)?;
         }
         McpCommands::Remove { name } => {
-            let lp = cfg_dir.join("mcp.json");
-            if lp.is_file() { let mut lc = load_mcp_file(&lp); if lc.mcp_servers.remove(&name).is_some() { let _ = save_mcp_file(&lp, &lc); } }
-            edit_ext_mcp(data_dir, cfg_dir, &format!("chore(mcp/{name}): remove MCP server"), |m| { m.remove(&name); })?;
+            edit_ext_mcp(data_dir, &format!("chore(mcp/{name}): remove MCP server"), |m| { m.remove(&name); })?;
             store.mcps.remove(&name); store.approved_mcp_hashes.remove(&name); store.save_to(&store_path)?;
             f.ok(format!("Removed MCP server '{name}'."));
         }
         McpCommands::Enable { name } => set_en(&mut store, &name, true)?,
         McpCommands::Disable { name } => set_en(&mut store, &name, false)?,
         McpCommands::Trust { name: Some(target) } => {
-            let all = discover_mcp_servers(ws, cfg_dir, data_dir, &store, &proj.trusted_mcp_servers);
+            let all = discover_mcp_servers(ws, data_dir, &store, &proj.trusted_mcp_servers);
             let srv = all.iter().find(|s| s.name == target).ok_or_else(|| anyhow::anyhow!("MCP server '{target}' not found"))?;
             if !srv.trusted { sess.trust_project_mcp(&proj.id, std::slice::from_ref(&target))?; }
             store.approve_mcp_hash(&target, srv.spec.fingerprint()); store.save_to(&store_path)?;
@@ -261,7 +259,7 @@ pub async fn run_ext_cli(action: Option<ExtCommands>, ws: &Path, cfg_dir: &Path,
     let trusted: Vec<String> = SessionStore::new(data_dir.to_path_buf()).ensure_project(ws).ok().map(|p| p.trusted_mcp_servers).unwrap_or_default();
     match action.unwrap_or(ExtCommands::Status) {
         ExtCommands::Status => {
-            let (ext_dir, skills, mcps, ext) = (ensure_extensions_repo(data_dir, Some(cfg_dir))?, discover_skills(ws, data_dir, &store), discover_mcp_servers(ws, cfg_dir, data_dir, &store, &trusted), &settings.extensions);
+            let (ext_dir, skills, mcps, ext) = (ensure_extensions_repo(data_dir)?, discover_skills(ws, data_dir, &store), discover_mcp_servers(ws, data_dir, &store, &trusted), &settings.extensions);
             f.heading("Mochi Extensions"); f.kv("Repo", ext_dir.display().to_string()); f.kv("Git commits", git_commit_count(data_dir).to_string());
             f.kv("Installed", format!("{} skill(s) · {} MCP(s) · {} plugin(s)", skills.len(), mcps.len(), store.plugins.len())); f.kv("Shared sources", ext.enabled_sources_summary());
             f.kv("Self-evolve", if ext.auto_evolve { "Auto (after verified runs)" } else { "Manual" });
@@ -282,10 +280,10 @@ pub async fn run_ext_cli(action: Option<ExtCommands>, ws: &Path, cfg_dir: &Path,
                     ExtSourceCommands::RmDir { path } => { settings.extensions.custom_discovery_dirs.retain(|p| p != &path); format!("Removed custom discovery dir '{path}'") }
                     ExtSourceCommands::List => unreachable!(),
                 };
-                settings.save_to(&cfg_path)?; f.ok(format!("{verb} ({}).", sync_from_settings(ws, data_dir, cfg_dir, &settings)?.summary()));
+                settings.save_to(&cfg_path)?; f.ok(format!("{verb} ({}).", sync_from_settings(ws, data_dir, &settings)?.summary()));
             }
         },
-        ExtCommands::Sync => f.ok(format!("Sync complete: {}", sync_from_settings(ws, data_dir, cfg_dir, &settings)?.summary())),
+        ExtCommands::Sync => f.ok(format!("Sync complete: {}", sync_from_settings(ws, data_dir, &settings)?.summary())),
         ExtCommands::History { limit } => {
             let commits = git_history(data_dir, limit);
             if commits.is_empty() { f.info("No extension commits yet."); return Ok(()); }

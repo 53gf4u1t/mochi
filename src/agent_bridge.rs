@@ -1,8 +1,9 @@
 use crate::config::MochiConfig;
 use crate::ext_runtime::AgentExtensions;
 use crate::ledger::parse_probe_metadata_comments;
-use crate::rust_probe::{compile_rust_probe, load_rust_probe, run_rust_check, validate_rust_probe_purity};
+use crate::rust_probe::{compile_rust_probe_with_spill, load_rust_probe_with_spill, run_rust_check, validate_rust_probe_purity};
 use crate::sandbox::canonicalize_best_effort;
+use crate::tool_output::format_file_error;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -50,6 +51,7 @@ struct BridgeState {
     token: String,
     workspace_dir: PathBuf,
     cache_bin_dir: PathBuf,
+    tool_outputs_dir: PathBuf,
     allowed_probe_roots: Vec<PathBuf>,
     allowed_build_write_roots: Vec<PathBuf>,
     ext: Option<AgentExtensions>,
@@ -74,7 +76,7 @@ impl AgentBridge {
         }
         let state = Arc::new(BridgeState {
             token: token.clone(), workspace_dir: config.workspace_dir.clone(), cache_bin_dir: config.cache_dir.join("probe_bins"),
-            allowed_probe_roots, allowed_build_write_roots, ext, probe_run_handler,
+            tool_outputs_dir: config.tool_outputs_dir(), allowed_probe_roots, allowed_build_write_roots, ext, probe_run_handler,
         });
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -143,7 +145,7 @@ async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
             if !state.allowed_probe_roots.iter().any(|r| canon.starts_with(r)) {
                 return BridgeResponse::err(format!("probe path {} is outside allowed workspace/probes/scratchpad roots", canon.display()));
             }
-            BridgeResponse::from_res(check_probe_locally(&canon, &state.workspace_dir, &state.cache_bin_dir, req_id.as_deref(), check_input_json.as_deref()).await)
+            BridgeResponse::from_res(check_probe_locally_with_spill(&canon, &state.workspace_dir, &state.cache_bin_dir, req_id.as_deref(), check_input_json.as_deref(), Some(&state.tool_outputs_dir)).await)
         }
         BridgeOp::ProbeRun { probe_filter, json } => match &state.probe_run_handler {
             Some(handler) => BridgeResponse::from_res(handler(probe_filter, json).await),
@@ -176,7 +178,7 @@ async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
                 return BridgeResponse::err(format!("output parent {} escapes allowed writable roots", out_parent.display()));
             }
             let Some(file_name) = res_out.file_name() else { return BridgeResponse::err("output path must include a filename"); };
-            BridgeResponse::from_res(build_rust_binary_locally(&canon_src, &out_parent.join(file_name), &state.cache_bin_dir).await)
+            BridgeResponse::from_res(build_rust_binary_locally_with_spill(&canon_src, &out_parent.join(file_name), &state.cache_bin_dir, Some(&state.tool_outputs_dir)).await)
         }
         BridgeOp::SkillRead { name, file } => call_ext(state, "Skills", "read_skill", json!({ "name": name, "file": file.unwrap_or_default() }), true).await,
         BridgeOp::ExtSearch { queries } => call_ext(state, "Extensions", "search_extensions", json!({ "queries": queries }), false).await,
@@ -186,11 +188,15 @@ async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
 }
 
 pub async fn build_rust_binary_locally(src_path: &Path, out_path: &Path, cache_bin_dir: &Path) -> Result<String> {
+    build_rust_binary_locally_with_spill(src_path, out_path, cache_bin_dir, None).await
+}
+
+pub async fn build_rust_binary_locally_with_spill(src_path: &Path, out_path: &Path, cache_bin_dir: &Path, spill_dir: Option<&Path>) -> Result<String> {
     if out_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
         bail!("refusing to overwrite symlink at {}", out_path.display());
     }
-    let (src_c, cache_c) = (src_path.to_path_buf(), cache_bin_dir.to_path_buf());
-    let (bin_path, hash) = tokio::task::spawn_blocking(move || compile_rust_probe(&src_c, &cache_c)).await.context("rust build task panicked")??;
+    let (src_c, cache_c, spill_c) = (src_path.to_path_buf(), cache_bin_dir.to_path_buf(), spill_dir.map(Path::to_path_buf));
+    let (bin_path, hash) = tokio::task::spawn_blocking(move || compile_rust_probe_with_spill(&src_c, &cache_c, spill_c.as_deref())).await.context("rust build task panicked")??;
     let parent = out_path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).with_context(|| format!("create parent dir for {}", out_path.display()))?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent).with_context(|| format!("create temp binary in {}", parent.display()))?;
@@ -206,29 +212,33 @@ pub async fn build_rust_binary_locally(src_path: &Path, out_path: &Path, cache_b
 }
 
 pub async fn check_probe_locally(probe_path: &Path, workspace_dir: &Path, cache_bin_dir: &Path, req_id: Option<&str>, check_input_json: Option<&str>) -> Result<String> {
+    check_probe_locally_with_spill(probe_path, workspace_dir, cache_bin_dir, req_id, check_input_json, None).await
+}
+
+pub async fn check_probe_locally_with_spill(probe_path: &Path, workspace_dir: &Path, cache_bin_dir: &Path, req_id: Option<&str>, check_input_json: Option<&str>, spill_dir: Option<&Path>) -> Result<String> {
     let src = std::fs::read_to_string(probe_path).with_context(|| format!("read {}", probe_path.display()))?;
     let stem = probe_path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
     let (reqs, meta_errs) = parse_probe_metadata_comments(&src, stem);
-    if !meta_errs.is_empty() { bail!("Metadata header errors:\n- {}", meta_errs.join("\n- ")); }
-    let (p_c, ws_c, cache_c) = (probe_path.to_path_buf(), workspace_dir.to_path_buf(), cache_bin_dir.to_path_buf());
-    let (bin_path, hash, spec) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let (bin, hash) = compile_rust_probe(&p_c, &cache_c)?;
-        Ok((bin, hash, load_rust_probe(&p_c, &ws_c, &cache_c)?))
-    }).await.context("probe check panicked")??;
+    if !meta_errs.is_empty() { bail!("Metadata header errors in {}:\n- {}", probe_path.display(), meta_errs.join("\n- ")); }
+    let (p_c, ws_c, cache_c, spill_c) = (probe_path.to_path_buf(), workspace_dir.to_path_buf(), cache_bin_dir.to_path_buf(), spill_dir.map(Path::to_path_buf));
+    let spec = tokio::task::spawn_blocking(move || load_rust_probe_with_spill(&p_c, &ws_c, &cache_c, spill_c.as_deref())).await.context("probe check panicked")??;
+    let bin_path = spec.probe_binary.clone().ok_or_else(|| anyhow!("missing compiled binary for {}", probe_path.display()))?;
+    let hash = spec.probe_source_hash.clone().unwrap_or_default();
+    let short_hash = &hash[..hash.len().min(12)];
 
     let req_ids: Vec<&str> = spec.requests.iter().map(|r| r.id.as_str()).collect();
     if let Some(rid) = req_id {
         if !req_ids.contains(&rid) { bail!("request id `{rid}` not found in `--describe` (available: [{}])", req_ids.join(", ")); }
         let parsed: Value = serde_json::from_str(check_input_json.unwrap_or("{}")).with_context(|| format!("invalid JSON for `--check {rid}` input"))?;
         let (passed, detail) = run_rust_check(&bin_path, rid, &parsed, 30_000).await?;
-        let mut msg = format!("check {rid}: {} (hash {})", if passed { "PASS" } else { "FAIL" }, &hash[..12]);
-        if !detail.trim().is_empty() { msg.push_str(&format!("\n{}", detail.trim())); }
-        if !passed { bail!("{msg}"); }
+        if !passed { bail!("{}", format_file_error(probe_path, &format!("check {rid} FAIL (hash {short_hash}): {}", detail.trim()), spill_dir, "probe_check")); }
+        let mut msg = format!("check {rid}: PASS (hash {short_hash})");
+        if !detail.trim().is_empty() { msg.push_str(&format!("\n{}", crate::tool_output::format_bounded_output(&detail, crate::tool_output::PROBE_INLINE_ERR_BYTES, 600, 600, spill_dir, "probe_check", 0))); }
         return Ok(msg);
     }
     let purity_errs = validate_rust_probe_purity(&bin_path, &spec).await?;
     if !purity_errs.is_empty() { bail!("Probe purity/safety check failed for {}:\n- {}", probe_path.display(), purity_errs.join("\n- ")); }
-    Ok(format!("ok: compiled {} (hash {}, {} metadata req(s), {} describe request(s): [{}])", probe_path.display(), &hash[..12], reqs.len(), req_ids.len(), req_ids.join(", ")))
+    Ok(format!("ok: compiled {} (hash {short_hash}, {} metadata req(s), {} describe request(s): [{}])", probe_path.display(), reqs.len(), req_ids.len(), req_ids.join(", ")))
 }
 
 pub fn bridge_env() -> Option<(String, String)> {

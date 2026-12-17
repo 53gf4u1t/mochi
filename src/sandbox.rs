@@ -81,7 +81,7 @@ impl SandboxPolicy {
         self.extensions_dir = Some(canonicalize_best_effort(&ext_dir)); self.ephemeral_extensions_dir = Some(canonicalize_best_effort(&eph_dir)); self.extensions_writable = true; self
     }
     pub fn with_extensions_from_config(mut self, cfg: &MochiConfig, writable: bool) -> Self {
-        let ext_dir = crate::ext_store::ensure_extensions_repo(&cfg.resolved_data_dir(), Some(&crate::config::UserSettings::config_dir())).unwrap_or_else(|_| cfg.extensions_dir());
+        let ext_dir = crate::ext_store::ensure_extensions_repo(&cfg.resolved_data_dir()).unwrap_or_else(|_| cfg.extensions_dir());
         let eph_dir = cfg.ephemeral_extensions_dir(); let _ = fs::create_dir_all(&eph_dir);
         self.extensions_dir = Some(canonicalize_best_effort(&ext_dir)); self.ephemeral_extensions_dir = Some(canonicalize_best_effort(&eph_dir)); self.extensions_writable = writable;
         self = self.with_extra_readonly_paths(crate::ext_store::enabled_shared_readonly_paths(&cfg.workspace_dir, &cfg.extensions_settings));

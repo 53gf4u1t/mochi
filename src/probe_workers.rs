@@ -78,7 +78,9 @@ impl SpecifierWorker {
             .with_scratchpad_only_writes(true)
             .with_writable_files(vec![probe_path.clone()])
             .with_extensions_from_config(config, true);
-        if let Some(ro) = tx.full_log_path() { policy = policy.with_extra_readonly_paths([ro.to_path_buf()]); }
+        let mut ro_paths = vec![config.adapters_dir()];
+        if let Some(ro) = tx.full_log_path() { ro_paths.push(ro.to_path_buf()); }
+        policy = policy.with_extra_readonly_paths(ro_paths);
         if let Some(b) = &bridge { policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
         Ok(Self {
             _bridge: bridge, ext, sys, sid: config.session_id("specifier", probe_name),
@@ -121,15 +123,16 @@ impl SpecifierWorker {
         self.tx.sync_meter(&mut meter);
         self.tx.push_user_stamped(&format!("{prompt}\n{}", meter.format()), from, now_unix_ms())?;
 
+        let spill_dir = config.tool_outputs_dir();
         for step in 1..=max_steps {
-            drain_web_notifications(web, &mut self.tx)?;
+            drain_web_notifications(web, &mut self.tx, Some(&spill_dir))?;
             let turn = run_llm_turn(&drv, &mut self.tx, &mut meter, llm, &config.specifier_model, &self.sys, &tools, &self.sid, "specifier", "pspec", step, None).await?;
             let mut calls = turn.calls;
             calls.sort_by_key(|(_, n, _)| match n.as_str() { "plan" => 0u8, "publish_probe" => 2u8, _ => 1u8 });
             let budget = meter.format();
             if calls.is_empty() {
                 if web.active_count() > 0 && let Some(n) = sleep_until_next_result(web).await {
-                    push_web_notification(&mut self.tx, &n, &budget)?;
+                    push_web_notification(&mut self.tx, &n, &budget, Some(&spill_dir))?;
                 } else {
                     let hint = if self.plan_gate.version() == 0 {
                         "Call `plan` first with your investigation and oracle strategy before running commands."
@@ -216,11 +219,11 @@ impl SpecifierWorker {
             }
             flush_breaker_redirect(pending_redirect, &mut self.tx, &mut meter)?;
             if only_async && async_dispatched && web.active_count() > 0 && let Some(n) = sleep_until_next_result(web).await {
-                push_web_notification(&mut self.tx, &n, "")?;
+                push_web_notification(&mut self.tx, &n, "", Some(&spill_dir))?;
             }
         }
         let stem = self.probe_path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
-        Err(anyhow!("Specifier for '{stem}' exhausted {max_steps} turns without publishing v1 (last error: {})", last_error.unwrap_or_else(|| "never called publish_probe".into())))
+        Err(anyhow!("Specifier for '{stem}' exhausted {max_steps} turns without publishing initial Probe (last error: {})", last_error.unwrap_or_else(|| "never called publish_probe".into())))
     }
 
     async fn run_appeal(&mut self, config: &MochiConfig, llm: &dyn LlmClient, appeal: &Appeal, write_guard: &ProbeWriteGuard) -> Result<AppealResolution> {
@@ -233,10 +236,15 @@ impl SpecifierWorker {
         drv.resolve_dynamic_context(config, llm, &config.specifier_model, false, &mut meter).await;
         self.tx.sync_meter(&mut meter);
         self.tx.push_user_stamped(
-            &format!("{}\n{}", specifier_adjudicate_prompt(appeal, &config.probes_dir().display().to_string()), meter.format()),
+            &format!(
+                "{}\n{}",
+                specifier_adjudicate_prompt(appeal, &config.probes_dir().display().to_string(), &config.adapters_dir().display().to_string()),
+                meter.format()
+            ),
             "executor", now_unix_ms(),
         )?;
         let appeal_toml = appeal.to_toml_string();
+        let pre_probe_bytes = fs::read(&self.probe_path).ok();
 
         for step in 1..=max_steps {
             let turn = run_llm_turn(&drv, &mut self.tx, &mut meter, llm, &config.specifier_model, &self.sys, &tools, &self.sid, "specifier", "appeal", step, None).await?;
@@ -271,7 +279,8 @@ impl SpecifierWorker {
                     continue;
                 };
                 if name == "adjudicate_appeal" {
-                    let gv = guard_adjudicate_appeal(config, llm, &gctx, &v, &appeal_toml).await;
+                    let probe_changed = fs::read(&self.probe_path).ok() != pre_probe_bytes;
+                    let gv = guard_adjudicate_appeal(config, llm, &gctx, &v, &appeal_toml, probe_changed).await;
                     if !gv.passed {
                         self.tx.push(ResponseItem::function_call_output(cid, format!("{}\n{budget}", gv.feedback)))?;
                         continue;
@@ -298,9 +307,9 @@ impl SpecifierWorker {
                             return Ok(AppealResolution::EscalateToUser { question, contradiction });
                         }
                         _ => {
-                            let guidance = non_empty("guidance").unwrap_or_else(|| "Probe is valid; fix implementation or provide stronger logical proof.".into());
-                            self.tx.push(ResponseItem::function_call_output(cid, "Guidance sent to Executor."))?;
-                            return Ok(AppealResolution::DemandElaboration { guidance });
+                            let guidance = non_empty("guidance").unwrap_or_else(|| "Probe is valid; fix implementation or Adapter.".into());
+                            self.tx.push(ResponseItem::function_call_output(cid, "Appeal rejected; guidance sent to Executor."))?;
+                            return Ok(AppealResolution::RejectAppeal { guidance });
                         }
                     }
                 } else {
@@ -374,7 +383,7 @@ pub fn format_probe_assignment(item: &ProbePlanItem, probe_path: &Path, workspac
     let (head, verb) = if is_update {
         (format!("[REQUIREMENT UPDATE FROM COMPANION] Update Probe `{}` at `{}` (keep `@id: {}`, default `@stake: {}`).", item.probe_name, probe_path.display(), item.probe_id, item.stake), "update")
     } else {
-        (format!("Author v1 of Probe `{}` at `{}` (`@id: {}`, default `@stake: {}`).", item.probe_name, probe_path.display(), item.probe_id, item.stake), "write")
+        (format!("Author initial Probe `{}` at `{}` (`@id: {}`, default `@stake: {}`).", item.probe_name, probe_path.display(), item.probe_id, item.stake), "write")
     };
     format!(
         "{head}\nWorkspace (read-only, cwd): {}\nDELEGATION PACKET (TOML):\n```toml\n{packet_toml}```{existing}\n\
@@ -391,7 +400,7 @@ pub async fn run_planned_probe_lifecycle(
     probe_path: PathBuf,
     prev_version: u64,
     author_sem: Arc<Semaphore>,
-    v1_tx: oneshot::Sender<Result<(PathBuf, ProbeSpec)>>,
+    ready_tx: oneshot::Sender<Result<(PathBuf, ProbeSpec)>>,
     tx: watch::Sender<ProbeVersion>,
     mut update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
     mut appeal_rx: mpsc::UnboundedReceiver<ProbeAppealRequest>,
@@ -400,27 +409,27 @@ pub async fn run_planned_probe_lifecycle(
 ) {
     let contract_toml = item.packet.to_toml_string().unwrap_or_default();
     let Ok(mut spec_w) = SpecifierWorker::prepare(&config, &item.probe_name, probe_path.clone(), contract_toml).await else {
-        let _ = v1_tx.send(Err(anyhow!("failed to open specifier transcript")));
+        let _ = ready_tx.send(Err(anyhow!("failed to open specifier transcript")));
         mark_finalized(&tx, &notify);
         return;
     };
     let mut web = new_web_mgr(&config, &llm, &item.probe_name);
-    let mut v1_prompt = format_probe_assignment(&item, &probe_path, &config.workspace_dir, spec_w.existed_before && prev_version > 0);
+    let mut initial_prompt = format_probe_assignment(&item, &probe_path, &config.workspace_dir, spec_w.existed_before && prev_version > 0);
     let hints = spec_w.ext.task_hints(&item.packet.mission.objective);
-    if !hints.is_empty() { v1_prompt.push_str(&hints); }
-    let v1_res = {
+    if !hints.is_empty() { initial_prompt.push_str(&hints); }
+    let initial_res = {
         let _permit = author_sem.acquire().await;
-        spec_w.run_turn(&config, llm.as_ref(), &mut web, &v1_prompt, "companion", &write_guard).await
+        spec_w.run_turn(&config, llm.as_ref(), &mut web, &initial_prompt, "companion", &write_guard).await
     };
-    let (mut cur_spec, changelog) = match v1_res {
+    let (mut cur_spec, changelog) = match initial_res {
         Ok(pair) => pair,
-        Err(e) => { let _ = v1_tx.send(Err(e)); mark_finalized(&tx, &notify); web.kill_all(); return; }
+        Err(e) => { let _ = ready_tx.send(Err(e)); mark_finalized(&tx, &notify); web.kill_all(); return; }
     };
     let mut version = prev_version + 1;
     let mut needs_hardening = config.max_hardening_rounds > 0;
     let _ = tx.send(ProbeVersion { version, spec: cur_spec.clone(), changelog, finalized: !needs_hardening });
     notify.notify_waiters();
-    let _ = v1_tx.send(Ok((probe_path.clone(), cur_spec.clone())));
+    let _ = ready_tx.send(Ok((probe_path.clone(), cur_spec.clone())));
 
     let mut pending_update: Option<ProbeUpdateRequest> = None;
     loop {
@@ -723,11 +732,16 @@ async fn run_exploiter_round(
                             let req_spec = spec.requests.iter().find(|r| r.id == rid).map(|r| r.spec_code.as_str()).unwrap_or(&probe_desc_json);
                             let gv = guard_report_exploit(config, llm, &gctx, "report_output_exploit", why, raw_json, req_spec).await;
                             if !gv.passed { transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{budget}", gv.feedback)))?; continue; }
+                            let bounded = crate::tool_output::format_bounded_output(&msg, crate::tool_output::PROBE_INLINE_ERR_BYTES, 600, 600, Some(&config.tool_outputs_dir()), "probe_check", 0);
                             emit_probe_event(config, &spec.name, "output_exploit_verified", Some(false), Some(version), 0, why);
-                            transcript.push(ResponseItem::function_call_output(cid, format!("OUTPUT EXPLOIT VERIFIED: Probe accepted wrong output ({msg}). Forwarding to Specifier.")))?;
+                            transcript.push(ResponseItem::function_call_output(cid, format!("OUTPUT EXPLOIT VERIFIED: Probe accepted wrong output ({bounded}). Forwarding to Specifier.")))?;
                             return Ok(ExploiterTurnResult::VerifiedExploit(format!("VERIFIED OUTPUT EXPLOIT on `{}` request `{rid}` (Probe exited 0 on this WRONG output!):\nWhy wrong: {why}\nWrong Adapter JSON: {raw_json}", spec.name)));
                         }
-                        Ok((false, msg)) => { audit.blocked_bypasses += 1; transcript.push(ResponseItem::function_call_output(cid, format!("BLOCKED — Probe caught that output ({msg}). Try another exploit or call `finalize_probe`.\n{budget}")))?; }
+                        Ok((false, msg)) => {
+                            audit.blocked_bypasses += 1;
+                            let bounded = crate::tool_output::format_file_error(probe_path, &msg, Some(&config.tool_outputs_dir()), "probe_check");
+                            transcript.push(ResponseItem::function_call_output(cid, format!("BLOCKED — Probe caught that output ({bounded}). Try another exploit or call `finalize_probe`.\n{budget}")))?;
+                        }
                         Err(e) => transcript.push(ResponseItem::function_call_output(cid, format!("Probe check error: {e}\n{budget}")))?,
                     }
                 }
@@ -735,15 +749,20 @@ async fn run_exploiter_round(
                     let (why, ad_path, setup) = (v.get("why_wrong").and_then(Value::as_str).unwrap_or(""), v.get("adapter_path").and_then(Value::as_str).unwrap_or(""), v.get("setup_command").and_then(Value::as_str).unwrap_or(""));
                     match verify_adapter_exploit(config, spec, exp_scratch, ad_path, setup, baseline_rev).await {
                         Ok((true, summary)) => {
+                            let bounded = crate::tool_output::format_bounded_output(&summary, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, Some(&config.tool_outputs_dir()), "adapter_exploit", 0);
                             let code: String = fs::read_to_string(ad_path).unwrap_or_default().chars().take(1500).collect();
-                            let detail = format!("setup_command={setup}\nadapter_code:\n{code}\nprobe_summary:\n{summary}");
+                            let detail = format!("setup_command={setup}\nadapter_code:\n{code}\nprobe_summary:\n{bounded}");
                             let gv = guard_report_exploit(config, llm, &gctx, "report_adapter_exploit", why, &detail, &probe_desc_json).await;
                             if !gv.passed { transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{budget}", gv.feedback)))?; continue; }
                             emit_probe_event(config, &spec.name, "adapter_exploit_verified", Some(false), Some(version), 0, why);
-                            transcript.push(ResponseItem::function_call_output(cid, format!("ADAPTER EXPLOIT VERIFIED: Probe checks passed 100% on wrong implementation!\n{summary}\nForwarding to Specifier.")))?;
-                            return Ok(ExploiterTurnResult::VerifiedExploit(format!("VERIFIED ADAPTER EXPLOIT on `{}` (all Probe checks passed on WRONG implementation!):\nWhy wrong: {why}\nSetup command: {setup}\nFake Adapter (`{ad_path}`):\n```\n{code}\n```\nProbe output:\n{summary}", spec.name)));
+                            transcript.push(ResponseItem::function_call_output(cid, format!("ADAPTER EXPLOIT VERIFIED: Probe checks passed 100% on wrong implementation!\n{bounded}\nForwarding to Specifier.")))?;
+                            return Ok(ExploiterTurnResult::VerifiedExploit(format!("VERIFIED ADAPTER EXPLOIT on `{}` (all Probe checks passed on WRONG implementation!):\nWhy wrong: {why}\nSetup command: {setup}\nFake Adapter (`{ad_path}`):\n```\n{code}\n```\nProbe output:\n{bounded}", spec.name)));
                         }
-                        Ok((false, summary)) => { audit.blocked_bypasses += 1; transcript.push(ResponseItem::function_call_output(cid, format!("BLOCKED — Probe rejected your fake Adapter:\n{summary}\nTry another bypass or call `finalize_probe`.\n{budget}")))?; }
+                        Ok((false, summary)) => {
+                            audit.blocked_bypasses += 1;
+                            let bounded = crate::tool_output::format_bounded_output(&summary, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, Some(&config.tool_outputs_dir()), "adapter_exploit", 0);
+                            transcript.push(ResponseItem::function_call_output(cid, format!("BLOCKED — Probe rejected your fake Adapter:\n{bounded}\nTry another bypass or call `finalize_probe`.\n{budget}")))?;
+                        }
                         Err(e) => transcript.push(ResponseItem::function_call_output(cid, format!("Adapter exploit error: {e}\n{budget}")))?,
                     }
                 }

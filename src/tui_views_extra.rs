@@ -162,7 +162,7 @@ fn load_ext_rows(s: &AppState) -> Vec<ExtRowData> {
     let store = ExtensionsStore::load_from(&ExtensionsStore::path_in(&cfg_dir));
     let trusted = SessionStore::new(s.data_dir.clone()).ensure_project(&s.workspace_dir).map(|p| p.trusted_mcp_servers).unwrap_or_default();
     let skills = discover_skills(&s.workspace_dir, &s.data_dir, &store);
-    let mcps = discover_mcp_servers(&s.workspace_dir, &cfg_dir, &s.data_dir, &store, &trusted);
+    let mcps = discover_mcp_servers(&s.workspace_dir, &s.data_dir, &store, &trusted);
     let def_agents = || vec![AgentRole::Specifier, AgentRole::Executor];
     let mut rows: Vec<ExtRowData> = store.plugins.values().map(|p| ExtRowData {
         kind: "PLUGIN", enabled: p.enabled, untrusted: false, name: p.name.clone(), agents: Vec::new(),

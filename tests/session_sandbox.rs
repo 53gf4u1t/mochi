@@ -108,8 +108,8 @@ async fn parallel_worktree_executors_persist_subconversations_inside_parent() ->
     let conv = store.create_conversation(&proj.id, Some("Parallel Probes"))?;
     let cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
     let probes = vec![
-        (None, ProbeSpec { name: "probe_alpha".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), summary: None, context: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-        (None, ProbeSpec { name: "probe_beta".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), summary: None, context: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_alpha".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_beta".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
     let p1 = mochi::llm::ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
     let p2 = mochi::llm::ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
@@ -237,10 +237,8 @@ fn setup_readiness_embedded_clone_and_tui_wizard_auto_open() -> Result<()> {
     let cfg = MochiConfig::for_workspace(dir.path());
 
     // 1. Key set in memory but config.json, model, and Clone .venv missing -> wizard MUST auto-open
-    let settings = UserSettings {
-        openrouter_api_key: Some("sk-or-v1-test1234567890".into()),
-        ..UserSettings::default()
-    };
+    let mut settings = UserSettings::default();
+    settings.set_api_key_for("openrouter", "sk-or-v1-test1234567890".into());
     let r0 = check_readiness(&cfg_path, &data_dir, &settings);
     assert!(!r0.is_complete());
     assert!(!r0.config_exists && !r0.embedding_model_installed && !r0.clone_runtime_synced);

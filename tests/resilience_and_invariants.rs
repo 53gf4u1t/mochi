@@ -31,7 +31,7 @@ struct NoopSpec;
 #[async_trait]
 impl SpecifierAdjudicator for NoopSpec {
     async fn adjudicate(&self, _appeal: &Appeal) -> Result<AppealResolution> {
-        Ok(AppealResolution::DemandElaboration { guidance: "fix".into() })
+        Ok(AppealResolution::RejectAppeal { guidance: "fix".into() })
     }
 }
 
@@ -216,7 +216,7 @@ async fn openrouter_parses_incomplete_max_output_tokens_and_executor_recovers_cl
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let llm = IncompleteOnceLlm { n: AtomicUsize::new(0), seen: std::sync::Mutex::new(vec![]) };
-    let spec = ProbeSpec { name: "p".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), summary: None, context: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] };
+    let spec = ProbeSpec { name: "p".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] };
     let mut exec = ExecutorLoop::new(&cfg, &llm, vec![spec], None, &NoopSpec);
     let out = exec.run("task", &mut |_| {}).await?;
     assert!(matches!(out, ExecutorOutcome::Done { .. }));
@@ -453,7 +453,7 @@ async fn worktree_monorepo_subdir_isolation_and_post_merge_regression_check() ->
 
     let cfg = MochiConfig::for_workspace(&sub);
     let probes = vec![
-        (None, ProbeSpec { name: "sub_p".into(), adapter_cmd: vec!["true".into()], resource_version: "v1".into(), summary: None, context: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "sub_p".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
     let llm = Arc::new(MockLlmClient::new([
         vec![

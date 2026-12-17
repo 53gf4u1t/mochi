@@ -138,7 +138,7 @@ pub const PENDING_WIRE_NOTE: &str = "[pending]";
 
 #[derive(Debug, Deserialize)]
 struct CommitProbePlanArgs {
-    #[serde(alias = "probes")] upsert_probes: Vec<ProbePlanItem>,
+    upsert_probes: Vec<ProbePlanItem>,
     #[serde(default)] remove_probes: Vec<String>,
     summary: String,
 }
@@ -399,7 +399,10 @@ impl Companion {
         let Ok(pkt) = DelegationPacket::parse_and_validate_stage1(&v) else { return (false, "Invalid DelegationPacket for ask_project_fact.".into()); };
         let agent = self.fact_agent.get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
         let ans = Box::pin(agent.ask_packet(&pkt, "companion", now_unix_ms())).await.unwrap_or_else(|e| format!("Fact check unavailable: {e}"));
-        (true, format!("{FACT_TOOL_PREFIX}{ans}"))
+        let bounded = crate::tool_output::format_bounded_output(
+            &ans, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, Some(&self.config.tool_outputs_dir()), "project_fact", 0,
+        );
+        (true, format!("{FACT_TOOL_PREFIX}{bounded}"))
     }
 
     async fn run_manage_extension(&mut self, gctx: &GuardContext, raw_args: &str, fallback_msg: &str) -> (bool, String) {
@@ -410,7 +413,10 @@ impl Companion {
         let req_toml = pkt.to_toml_string().unwrap_or_else(|_| fallback_msg.trim().to_string());
         let out = Box::pin(crate::ext_maintainer::run_extension_request(&self.config, Arc::clone(&self.llm), &req_toml))
             .await.unwrap_or_else(|e| format!("Extension update failed: {e}"));
-        (true, format!("{}{out}", crate::ext_maintainer::EXT_TOOL_PREFIX))
+        let bounded = crate::tool_output::format_bounded_output(
+            &out, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, Some(&self.config.tool_outputs_dir()), "manage_extension", 0,
+        );
+        (true, format!("{}{bounded}", crate::ext_maintainer::EXT_TOOL_PREFIX))
     }
 
     pub async fn run_headless_plan<F>(&mut self, task: &str, mut on_event: F) -> Result<(String, LoadedProbes)>
@@ -473,10 +479,11 @@ impl Companion {
         let (mut fast_sess, mut author_failures, mut outcome, mut breaker) = (None::<FastPathSession>, 0usize, CompanionTurnOutcome::default(), RejectedCallBreaker::default());
         let prewarm_intent = self.headless || user_message.trim().len() >= 48 || !attachments_snap.is_empty();
 
+        let spill_dir = self.config.tool_outputs_dir();
         for step in 1..=max_steps {
             for n in self.web.drain_completed() {
                 let _ = self.sched.notify_event("web_research");
-                push_web_notification(&mut self.transcript, &n, "")?;
+                push_web_notification(&mut self.transcript, &n, "", Some(&spill_dir))?;
             }
             for fired in self.sched.drain_fired() { self.transcript.push_user_stamped(&fired.format_message(), "schedule", now_unix_ms())?; }
 
@@ -505,7 +512,7 @@ impl Companion {
             if calls.is_empty() {
                 if self.web.active_count() > 0 && let Some(n) = sleep_until_next_result(&mut self.web).await {
                     let _ = self.sched.notify_event("web_research");
-                    push_web_notification(&mut self.transcript, &n, "")?;
+                    push_web_notification(&mut self.transcript, &n, "", Some(&spill_dir))?;
                     continue;
                 }
                 if self.headless {
@@ -702,7 +709,7 @@ impl Companion {
             }
             if only_async && async_dispatched && self.web.active_count() > 0 && let Some(n) = sleep_until_next_result(&mut self.web).await {
                 let _ = self.sched.notify_event("web_research");
-                push_web_notification(&mut self.transcript, &n, "")?;
+                push_web_notification(&mut self.transcript, &n, "", Some(&spill_dir))?;
             }
         }
 

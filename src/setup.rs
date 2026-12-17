@@ -165,14 +165,14 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
     println!(); Ok(false)
 }
 
-pub fn uninstall_dirs(cfg_dir: &Path, data_dir: &Path, include_legacy: bool, delete_models: bool, delete_data: bool) -> Result<Vec<PathBuf>> {
+pub fn uninstall_dirs(cfg_dir: &Path, data_dir: &Path, include_os_cache_dirs: bool, delete_models: bool, delete_data: bool) -> Result<Vec<PathBuf>> {
     let mut removed = Vec::new();
     let rm = |p: &Path, out: &mut Vec<PathBuf>| -> Result<()> { if p.exists() { if p.is_dir() { fs::remove_dir_all(p)?; } else { fs::remove_file(p)?; } out.push(p.to_path_buf()); } Ok(()) };
     let rm_empty = |d: &Path, out: &mut Vec<PathBuf>| -> Result<()> { if d.is_dir() && fs::read_dir(d)?.next().is_none() { rm(d, out)?; } Ok(()) };
-    if include_legacy {
-        let mut legacy: Vec<_> = directories::ProjectDirs::from("", "", "mochi").map(|pd| pd.cache_dir().to_path_buf()).into_iter().collect();
-        if let Some(bd) = directories::BaseDirs::new() { let h = bd.home_dir(); legacy.push(h.join(".cache/mochi")); if delete_data { legacy.extend([h.join(".config/mochi"), h.join(".local/share/mochi")].into_iter().filter(|p| p != cfg_dir && p != data_dir)); } }
-        legacy.sort(); legacy.dedup(); for p in legacy { rm(&p, &mut removed)?; }
+    if include_os_cache_dirs {
+        let mut os_dirs: Vec<_> = directories::ProjectDirs::from("", "", "mochi").map(|pd| pd.cache_dir().to_path_buf()).into_iter().collect();
+        if let Some(bd) = directories::BaseDirs::new() { let h = bd.home_dir(); os_dirs.push(h.join(".cache/mochi")); if delete_data { os_dirs.extend([h.join(".config/mochi"), h.join(".local/share/mochi")].into_iter().filter(|p| p != cfg_dir && p != data_dir)); } }
+        os_dirs.sort(); os_dirs.dedup(); for p in os_dirs { rm(&p, &mut removed)?; }
     }
     if delete_models && delete_data { rm(data_dir, &mut removed)?; if cfg_dir != data_dir { rm(cfg_dir, &mut removed)?; } return Ok(removed); }
     if delete_models { for p in [models_dir(data_dir), resources_dir(data_dir).join("llama"), resources_dir(data_dir).join("ort")] { rm(&p, &mut removed)?; } rm_empty(&resources_dir(data_dir), &mut removed)?; }

@@ -158,7 +158,7 @@ impl<'a> ExecutorLoop<'a> {
         );
         let mut transcript = Transcript::load_or_new(sys, Some(exec_tpath.clone()))?;
         let spec_cache = SpecCache::open(&self.config.cache_dir)?;
-        let runner = ProbeRunner::new(spec_cache.clone(), &self.config.workspace_dir).with_adapters_dir(&adapters_dir);
+        let runner = ProbeRunner::new(spec_cache.clone(), &self.config.workspace_dir).with_adapters_dir(&adapters_dir).with_tool_outputs_dir(self.config.tool_outputs_dir());
         let probe_names: Vec<String> = self.probes.iter().map(|p| p.name.clone()).collect();
         let state = Arc::new(AsyncMutex::new(ExecutorProbeState {
             probes: self.probes.clone(),
@@ -187,7 +187,7 @@ impl<'a> ExecutorLoop<'a> {
 
         let ext = AgentExtensions::load_for_config_with_approver(self.config, AgentRole::Executor, self.approver.clone());
         let bridge_handler = make_probe_run_handler(
-            Arc::clone(&state), spec_cache, self.config.workspace_dir.clone(), adapters_dir.clone(),
+            Arc::clone(&state), spec_cache, self.config.workspace_dir.clone(), adapters_dir.clone(), self.config.tool_outputs_dir(),
             self.evaluator.clone(), self.probe_hub.clone(), probe_names.clone(), self.config.ledger_path(), self.config.probes_dir(),
         );
         let _bridge = AgentBridge::start(self.config, Some(ext.clone()), Some(bridge_handler)).await.ok();
@@ -230,9 +230,10 @@ impl<'a> ExecutorLoop<'a> {
 
         for turn in 1..=max_turns {
             if let Some(w) = &mut self.web {
+                let spill = self.config.tool_outputs_dir();
                 for n in w.drain_completed() {
                     let _ = sched.notify_event("web_research");
-                    push_web_notification(&mut transcript, &n, "")?;
+                    push_web_notification(&mut transcript, &n, "", Some(&spill))?;
                 }
             }
             for s in sched.drain_fired() { transcript.push_user_stamped(&s.format_message(), "schedule", now_unix_ms())?; }
@@ -261,7 +262,7 @@ impl<'a> ExecutorLoop<'a> {
             let (reply, mut calls) = (turn_res.resp, turn_res.calls);
             if calls.is_empty() {
                 if has_pending_async && let Some(ev) = sleep_until_async_event(self.web.as_mut(), &mut sched).await {
-                    push_async_wake_event(ev, &mut sched, &mut transcript)?;
+                    push_async_wake_event(ev, &mut sched, &mut transcript, Some(&self.config.tool_outputs_dir()))?;
                     continue;
                 }
                 parse_errs += 1;
@@ -429,7 +430,7 @@ impl<'a> ExecutorLoop<'a> {
             if only_async && async_dispatched && (self.web.as_ref().is_some_and(|w| w.active_count() > 0) || sched.active_count() > 0)
                 && let Some(ev) = sleep_until_async_event(self.web.as_mut(), &mut sched).await
             {
-                push_async_wake_event(ev, &mut sched, &mut transcript)?;
+                push_async_wake_event(ev, &mut sched, &mut transcript, Some(&self.config.tool_outputs_dir()))?;
             }
         }
         Ok(ExecutorOutcome::MaxTurnsReached { turns: self.config.max_executor_turns })
@@ -438,7 +439,7 @@ impl<'a> ExecutorLoop<'a> {
     fn missing_adapters(&self, probes: &[ProbeSpec]) -> Vec<(String, PathBuf, Vec<String>)> {
         let ad = self.config.adapters_dir();
         probes.iter()
-            .filter(|p| !p.requests.is_empty() && p.adapter_cmd.is_empty() && discover_adapter_in(Some(&ad), &self.config.workspace_dir, &p.name).is_err())
+            .filter(|p| !p.requests.is_empty() && discover_adapter_in(Some(&ad), &self.config.workspace_dir, &p.name).is_err())
             .map(|p| (p.name.clone(), ad.join(&p.name), p.requests.iter().map(|r| r.id.clone()).collect()))
             .collect()
     }
@@ -537,6 +538,7 @@ fn make_probe_run_handler(
     cache: SpecCache,
     workspace_dir: PathBuf,
     adapters_dir: PathBuf,
+    tool_outputs_dir: PathBuf,
     evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
     probe_hub: Option<Arc<ProbeHub>>,
     probe_names: Vec<String>,
@@ -544,12 +546,12 @@ fn make_probe_run_handler(
     probes_dir: PathBuf,
 ) -> ProbeRunHandler {
     Arc::new(move |probe_filter: Option<String>, json: bool| {
-        let (state, cache, ws, ad, eval, hub, pnames, lpath, pdir) = (
-            Arc::clone(&state), cache.clone(), workspace_dir.clone(), adapters_dir.clone(),
+        let (state, cache, ws, ad, tod, eval, hub, pnames, lpath, pdir) = (
+            Arc::clone(&state), cache.clone(), workspace_dir.clone(), adapters_dir.clone(), tool_outputs_dir.clone(),
             evaluator.clone(), probe_hub.clone(), probe_names.clone(), ledger_path.clone(), probes_dir.clone(),
         );
         Box::pin(async move {
-            let runner = ProbeRunner::new(cache, &ws).with_adapters_dir(&ad);
+            let runner = ProbeRunner::new(cache, &ws).with_adapters_dir(&ad).with_tool_outputs_dir(&tod);
             let (summary, all_ok, esc) = run_probes_into_state(&state, &runner, eval, hub.as_ref(), &pnames, &lpath, &pdir, probe_filter.as_deref(), json).await?;
             if let Some(e) = esc {
                 state.lock().await.pending_escalation = Some(e);
@@ -657,9 +659,9 @@ fn format_appeal_feedback(probes: &mut [ProbeSpec], appeal: &Appeal, res: &Appea
             on_event(ExecutorEvent::AppealResolved { summary: format!("ProbeFixed: {explanation}") });
             format!("Appeal ACCEPTED (ProbeFixed): {explanation}. Re-run `mochi probe run` in `bash`.")
         }
-        AppealResolution::DemandElaboration { guidance } => {
-            on_event(ExecutorEvent::AppealResolved { summary: format!("Demand Elaboration: {guidance}") });
-            format!("Specifier Demand Elaboration: {guidance}")
+        AppealResolution::RejectAppeal { guidance } => {
+            on_event(ExecutorEvent::AppealResolved { summary: format!("Appeal Rejected: {guidance}") });
+            format!("Appeal REJECTED — Probe is valid. Fix your implementation or Adapter:\n{guidance}")
         }
         AppealResolution::EscalateToUser { .. } => unreachable!(),
     }

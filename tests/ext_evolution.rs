@@ -72,7 +72,7 @@ fn default_isolation_opt_in_sync_copy_on_edit_and_git_history() -> Result<()> {
     // 2. Opt-in `sync_project_shared_skills`: syncs both into `<data_dir>/extensions/` with git commit; shared dirs untouched!
     let mut settings = default_settings.clone();
     settings.extensions.sync_project_shared_skills = true;
-    let rep1 = sync_from_settings(&ws, &data_dir, &cfg_dir, &settings)?;
+    let rep1 = sync_from_settings(&ws, &data_dir, &settings)?;
     assert_eq!(rep1.imported.len(), 2, "expected 2 imported skills, got {rep1:?}");
     let synced = discover_skills(&ws, &data_dir, &store);
     assert_eq!(synced.len(), 2);
@@ -91,7 +91,7 @@ fn default_isolation_opt_in_sync_copy_on_edit_and_git_history() -> Result<()> {
     write_skill(&ws.join(".agents/skills"), "shared-alpha", "Alpha upstream v2", "Upstream overwrite attempt")?;
     fs::remove_dir_all(ws.join(".claude/skills/shared-beta"))?;
 
-    let rep2 = sync_from_settings(&ws, &data_dir, &cfg_dir, &settings)?;
+    let rep2 = sync_from_settings(&ws, &data_dir, &settings)?;
     assert_eq!(rep2.removed.len(), 1, "unmodified upstream-deleted shared-beta must be removed: {rep2:?}");
     let after_upstream = discover_skills(&ws, &data_dir, &store);
     assert_eq!(after_upstream.len(), 1);
@@ -109,7 +109,7 @@ fn default_isolation_opt_in_sync_copy_on_edit_and_git_history() -> Result<()> {
 
     // 5. Upstream deletes `shared-alpha` too -> Mochi detaches & preserves its customized version!
     fs::remove_dir_all(ws.join(".agents/skills/shared-alpha"))?;
-    let rep3 = sync_from_settings(&ws, &data_dir, &cfg_dir, &settings)?;
+    let rep3 = sync_from_settings(&ws, &data_dir, &settings)?;
     assert_eq!(rep3.detached.len(), 1, "customized skill must detach on upstream deletion: {rep3:?}");
     assert!(alpha_mochi.exists(), "customized skill must survive upstream deletion");
 
@@ -128,7 +128,7 @@ fn role_sliced_skills_and_single_universal_fts5_scale_and_concurrency() -> Resul
     let data_dir = tmp.path().join("data");
     let eph_dir = tmp.path().join("eph");
     fs::create_dir_all(&ws)?;
-    let _ = ensure_extensions_repo(&data_dir, None)?;
+    let _ = ensure_extensions_repo(&data_dir)?;
     let skills_root = extensions_skills_dir(&data_dir);
 
     // Role-sliced Mochi-native skill
@@ -279,7 +279,7 @@ async fn host_mcp_approval_gate_fails_closed_and_invalidates_on_mutation() -> Re
     let data_dir = tmp.path().join("data");
     fs::create_dir_all(&ws)?;
     fs::create_dir_all(&cfg_dir)?;
-    let _ = ensure_extensions_repo(&data_dir, Some(&cfg_dir))?;
+    let _ = ensure_extensions_repo(&data_dir)?;
 
     let mut mcp_cfg = McpConfigFile::default();
     let spec_v1 = McpServerSpec {
@@ -345,7 +345,7 @@ async fn system_enhancer_promotes_verified_skill_skips_unverified_and_reverts_re
     let conv = store.create_conversation(&proj.id, Some("Evolution Test"))?;
     let mut cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
     cfg.sandbox_enabled = detect_sandbox_backend() == SandboxBackend::Procage;
-    let ext_dir = ensure_extensions_repo(&data_dir, None)?;
+    let ext_dir = ensure_extensions_repo(&data_dir)?;
     let eph_dir = cfg.ephemeral_extensions_dir();
     write_skill(&eph_dir.join("skills"), "csv-reconcile", "Reconcile financial CSVs", "Verified pattern")?;
 
@@ -494,7 +494,7 @@ fn concurrent_extensions_repo_init_never_hits_git_index_lock_race() -> Result<()
     let handles: Vec<_> = (0..8)
         .map(|_| {
             let dd = data_dir.clone();
-            std::thread::spawn(move || ensure_extensions_repo(&dd, None))
+            std::thread::spawn(move || ensure_extensions_repo(&dd))
         })
         .collect();
     for h in handles {
@@ -557,7 +557,7 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     let proj = store.ensure_project(&ws)?;
     let conv = store.create_conversation(&proj.id, Some("Signals"))?;
     let cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
-    let ext_dir = ensure_extensions_repo(&data_dir, None)?;
+    let ext_dir = ensure_extensions_repo(&data_dir)?;
     write_skill(&ext_dir.join("skills"), "shader", "Short prefix skill", "Prefix only")?;
     write_skill(&ext_dir.join("skills"), "shader-craft", "Shader craft", "Real tools")?;
     write_skill(&ext_dir.join("skills"), "pdf-audit", "PDF audit", "Real tools")?;
@@ -684,7 +684,7 @@ fn model_intent_copy_on_edit_and_intentional_deletion_not_resurrected() -> Resul
     settings.extensions.custom_discovery_dirs = vec![shared_dir.display().to_string()];
 
     // 1. Initial sync mirrors both shared skills into Mochi's git repo.
-    let rep1 = sync_from_settings(&ws, &data_dir, &cfg_dir, &settings)?;
+    let rep1 = sync_from_settings(&ws, &data_dir, &settings)?;
     assert_eq!(rep1.imported.len(), 2);
     let ext_skills = data_dir.join("extensions/skills");
     assert!(ext_skills.join("keep-and-edit/SKILL.md").is_file());
@@ -702,7 +702,7 @@ fn model_intent_copy_on_edit_and_intentional_deletion_not_resurrected() -> Resul
     //    - NEVER resurrect `bad-skill`!
     write_skill(&shared_dir, "keep-and-edit", "Shared skill A", "Upstream v2 overwrite attempt")?;
     write_skill(&shared_dir, "bad-skill", "Shared skill B", "Bad upstream advice v2")?;
-    let _rep2 = sync_from_settings(&ws, &data_dir, &cfg_dir, &settings)?;
+    let _rep2 = sync_from_settings(&ws, &data_dir, &settings)?;
     assert_eq!(
         fs::read_to_string(ext_skills.join("keep-and-edit/roles/executor.md"))?,
         "Mochi-adapted executor guidance",

@@ -91,7 +91,7 @@ impl FastPathSession {
         let (mut ledger, _) = LivingLedger::reconcile_from_probes_dir(&base_config.probes_dir(), &prev_ledger).unwrap_or((prev_ledger, Vec::new()));
         let missing: Vec<ProbeSpec> = existing.iter().map(|(_, s)| s.clone()).filter(|s| !ledger.probe_results.contains_key(&s.name)).collect();
         if !missing.is_empty() {
-            let runner = ProbeRunner::new(SpecCache::open(&base_config.cache_dir)?, &base_config.workspace_dir).with_adapters_dir(base_config.adapters_dir());
+            let runner = ProbeRunner::new(SpecCache::open(&base_config.cache_dir)?, &base_config.workspace_dir).with_adapters_dir(base_config.adapters_dir()).with_tool_outputs_dir(base_config.tool_outputs_dir());
             let base_reports = runner.run_many(&missing, evaluator.clone(), MAX_BATCH_CONCURRENCY).await?;
             for r in &base_reports { ledger.record_probe_report(r); }
             let _ = LivingLedger::record_reports_to_file(&base_config.ledger_path(), &base_config.probes_dir(), &base_reports);
@@ -274,7 +274,7 @@ impl FastPathSession {
         let (pdir, wdir, cdir) = (self.base_config.probes_dir(), self.work_dir.clone(), self.base_config.cache_dir.join("probe_bins"));
         let loaded = tokio::task::spawn_blocking(move || discover_probes_in_dir(&pdir, &wdir, &cdir)).await.context("discover probes panicked")??;
         let specs: Vec<ProbeSpec> = loaded.iter().map(|(_, s)| s.clone()).collect();
-        let runner = ProbeRunner::new(SpecCache::open(&self.base_config.cache_dir)?, &self.work_dir).with_adapters_dir(self.base_config.adapters_dir());
+        let runner = ProbeRunner::new(SpecCache::open(&self.base_config.cache_dir)?, &self.work_dir).with_adapters_dir(self.base_config.adapters_dir()).with_tool_outputs_dir(self.base_config.tool_outputs_dir());
         let after_reports = runner.run_many(&specs, self.evaluator.clone(), MAX_BATCH_CONCURRENCY).await?;
         let ledger = LivingLedger::load(self.base_config.ledger_path()).unwrap_or_default();
         let (failing_probes, blackbox_report) = diff_regressions(&self.before, &self.updated_probes, &after_reports, &ledger);

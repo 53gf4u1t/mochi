@@ -21,7 +21,8 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     let ws = dir.path().join("demo_app");
     fs::create_dir_all(&ws)?;
     let cfg = MochiConfig::for_workspace(&ws);
-    let settings = UserSettings { openrouter_api_key: Some("sk-or-v1-test1234567890".into()), ..Default::default() };
+    let mut settings = UserSettings::default();
+    settings.set_api_key_for("openrouter", "sk-or-v1-test1234567890".into());
     let cfg_path = dir.path().join("config.json");
     settings.save_to(&cfg_path)?;
 
@@ -217,7 +218,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     state.handle_key(KeyCode::Char(' '), Modifiers::NONE);
     assert_eq!(state.settings.clone_tune.preset, before_preset, "Space must NOT duplicate Enter on Clone tier");
 
-    let sk_dir = dir.path().join("data/skills/00-ux-review");
+    let sk_dir = dir.path().join("data/extensions/skills/00-ux-review");
     fs::create_dir_all(&sk_dir)?;
     fs::write(sk_dir.join("SKILL.md"), "---\nname: 00-ux-review\ndescription: Clean UX interview checklist\n---\n# UX\n")?;
     let mut ext_store = mochi::ext_router::ExtensionsStore::default();
@@ -781,7 +782,7 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
         ("test-driven-development", "Write failing tests first, then implement minimal code to pass."),
         ("worktrees", "Parallel git worktree workflows for isolated multi-branch development."),
     ] {
-        let sk_dir = live.data_dir.join("skills").join(name);
+        let sk_dir = live.data_dir.join("extensions").join("skills").join(name);
         let _ = std::fs::create_dir_all(&sk_dir);
         let _ = std::fs::write(
             sk_dir.join("SKILL.md"),
@@ -1061,7 +1062,8 @@ fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_
 
     let tmp = tempdir()?;
     let cfg = MochiConfig::for_workspace(tmp.path());
-    let settings = UserSettings { openrouter_api_key: Some("sk-or-test".into()), ..Default::default() };
+    let mut settings = UserSettings::default();
+    settings.set_api_key_for("openrouter", "sk-or-test".into());
     std::fs::create_dir_all(&cfg.conversation_dir)?;
 
     // Write a realistic transcript with:
@@ -1126,7 +1128,7 @@ fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_
     assert_eq!(st.view, ActiveView::Chat);
 
     // Verify Extensions view renders with real skills without panic and shows colorful pills
-    let skills_dir = tmp.path().join("data/skills/00-demo-skill");
+    let skills_dir = tmp.path().join("data/extensions/skills/00-demo-skill");
     std::fs::create_dir_all(&skills_dir)?;
     std::fs::write(
         skills_dir.join("SKILL.md"),
@@ -1178,7 +1180,8 @@ fn chat_workspace_3pane_tree_zoom_direct_steer_and_responsive_rails() -> Result<
     cfg.conversation_id = Some(c1.id.clone());
     cfg.conversation_title = c1.title.clone();
     cfg.conversation_dir = store.conversation_dir(&p1.id, &c1.id);
-    let settings = UserSettings { openrouter_api_key: Some("sk-or-test".into()), ..Default::default() };
+    let mut settings = UserSettings::default();
+    settings.set_api_key_for("openrouter", "sk-or-test".into());
     let cfg_path = tmp.path().join("config.json");
     settings.save_to(&cfg_path)?;
 

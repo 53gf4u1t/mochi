@@ -1,6 +1,8 @@
 use crate::ledger::{probe_header_constraints, probe_header_stake, probe_header_summary_and_context};
 use crate::probe::{CheckKind, DEFAULT_STAKE, ProbeSpec};
-use crate::probe_crates::{compile_probe_with_deps, parse_probe_deps};
+use crate::probe_crates::{compile_probe_with_deps_spill, parse_probe_deps, probe_crates_dir};
+use crate::config::UserSettings;
+use crate::tool_output::format_file_error;
 use anyhow::{Context, Result, anyhow};
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
 #[cfg(unix)]
@@ -27,9 +29,12 @@ pub(crate) fn fallback_c_linker() -> Option<&'static str> {
 }
 
 pub fn compile_rust_probe(rs_path: &Path, cache_bin_dir: &Path) -> Result<(PathBuf, String)> {
+    compile_rust_probe_with_spill(rs_path, cache_bin_dir, None)
+}
+pub fn compile_rust_probe_with_spill(rs_path: &Path, cache_bin_dir: &Path, spill_dir: Option<&Path>) -> Result<(PathBuf, String)> {
     let bytes = fs::read(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
     let deps = parse_probe_deps(&String::from_utf8_lossy(&bytes))?;
-    compile_probe_with_deps(rs_path, cache_bin_dir, &deps)
+    compile_probe_with_deps_spill(rs_path, cache_bin_dir, &probe_crates_dir(&UserSettings::data_dir()), &deps, spill_dir)
 }
 
 fn run_describe_bounded(bin_path: &Path, workspace: &Path) -> Result<(bool, Vec<u8>, Vec<u8>)> {
@@ -57,6 +62,9 @@ fn run_describe_bounded(bin_path: &Path, workspace: &Path) -> Result<(bool, Vec<
 }
 
 pub fn load_rust_probe(rs_path: &Path, workspace: &Path, cache_bin_dir: &Path) -> Result<ProbeSpec> {
+    load_rust_probe_with_spill(rs_path, workspace, cache_bin_dir, None)
+}
+pub fn load_rust_probe_with_spill(rs_path: &Path, workspace: &Path, cache_bin_dir: &Path, spill_dir: Option<&Path>) -> Result<ProbeSpec> {
     if rs_path.extension().and_then(|e| e.to_str()) != Some("rs") {
         return Err(anyhow!("Probes must be Rust (.rs) modules, got {}", rs_path.display()));
     }
@@ -64,9 +72,9 @@ pub fn load_rust_probe(rs_path: &Path, workspace: &Path, cache_bin_dir: &Path) -
     let default_stake = probe_header_stake(&src).unwrap_or(DEFAULT_STAKE);
     let (header_summary, header_context) = probe_header_summary_and_context(&src);
     let header_constraints = probe_header_constraints(&src);
-    let (bin_path, source_hash) = compile_rust_probe(rs_path, cache_bin_dir)?;
+    let (bin_path, source_hash) = compile_rust_probe_with_spill(rs_path, cache_bin_dir, spill_dir)?;
     let (ok, stdout, stderr) = run_describe_bounded(&bin_path, workspace)?;
-    if !ok { return Err(anyhow!("probe `--describe` failed for {}: {}", rs_path.display(), String::from_utf8_lossy(&stderr))); }
+    if !ok { return Err(anyhow!("{}", format_file_error(rs_path, &format!("--describe failed: {}", String::from_utf8_lossy(&stderr).trim()), spill_dir, "probe_describe"))); }
     let mut spec: ProbeSpec = serde_json::from_slice(&stdout).with_context(|| format!("parse `--describe` JSON from {}", rs_path.display()))?;
     if spec.summary.is_none() { spec.summary = header_summary; }
     if spec.context.is_none() { spec.context = header_context; }
@@ -77,13 +85,17 @@ pub fn load_rust_probe(rs_path: &Path, workspace: &Path, cache_bin_dir: &Path) -
         if req.stake == 0 { req.stake = default_stake; }
         else if req.stake > 10 { return Err(anyhow!("probe '{}' request '{}' has invalid stake {} (expected 1..=10)", spec.name, req.id, req.stake)); }
     }
+    spec.probe_source_path = Some(rs_path.to_path_buf());
     spec.probe_binary = Some(bin_path);
     spec.probe_source_hash = Some(source_hash);
     Ok(spec)
 }
 
 pub async fn load_rust_probe_async(rs_path: PathBuf, workspace: PathBuf, cache_bin_dir: PathBuf) -> Result<ProbeSpec> {
-    tokio::task::spawn_blocking(move || load_rust_probe(&rs_path, &workspace, &cache_bin_dir)).await.context("probe compile task panicked")?
+    load_rust_probe_async_with_spill(rs_path, workspace, cache_bin_dir, None).await
+}
+pub async fn load_rust_probe_async_with_spill(rs_path: PathBuf, workspace: PathBuf, cache_bin_dir: PathBuf, spill_dir: Option<PathBuf>) -> Result<ProbeSpec> {
+    tokio::task::spawn_blocking(move || load_rust_probe_with_spill(&rs_path, &workspace, &cache_bin_dir, spill_dir.as_deref())).await.context("probe compile task panicked")?
 }
 
 pub fn discover_probes_in_dir(probes_dir: &Path, workspace: &Path, cache_bin_dir: &Path) -> Result<Vec<(PathBuf, ProbeSpec)>> {

@@ -39,16 +39,14 @@ impl McpSchemaCache {
 pub fn load_mcp_file(path: &Path) -> McpConfigFile { load_json_or_default(path) }
 pub fn save_mcp_file(path: &Path, cfg: &McpConfigFile) -> Result<()> { save_json_atomic(path, cfg) }
 
-pub fn discover_mcp_servers(workspace: &Path, config_dir: &Path, data_dir: &Path, store: &ExtensionsStore, trusted_project: &[String]) -> Vec<DiscoveredMcp> {
+pub fn discover_mcp_servers(workspace: &Path, data_dir: &Path, store: &ExtensionsStore, trusted_project: &[String]) -> Vec<DiscoveredMcp> {
     let (mut map, sync_manifest) = (BTreeMap::new(), crate::ext_store::load_sync_manifest(data_dir));
     for p in store.plugins.values().filter(|p| p.enabled) {
-        for base in [crate::ext_store::extensions_plugins_dir(data_dir).join(&p.name), data_dir.join("plugins").join(&p.name)] {
-            for (k, spec) in load_mcp_file(&base.join(".mcp.json")).mcp_servers {
-                map.entry(k.clone()).or_insert(DiscoveredMcp { name: k, spec, source: format!("plugin:{}", p.name), trusted: true });
-            }
+        let base = crate::ext_store::extensions_plugins_dir(data_dir).join(&p.name);
+        for (k, spec) in load_mcp_file(&base.join(".mcp.json")).mcp_servers {
+            map.entry(k.clone()).or_insert(DiscoveredMcp { name: k, spec, source: format!("plugin:{}", p.name), trusted: true });
         }
     }
-    for (k, spec) in load_mcp_file(&config_dir.join("mcp.json")).mcp_servers { map.insert(k.clone(), DiscoveredMcp { name: k, spec, source: "user".into(), trusted: true }); }
     for (k, spec) in load_mcp_file(&crate::ext_store::extensions_mcp_path(data_dir)).mcp_servers {
         let src = match sync_manifest.entries.get(&format!("mcp:{k}")) { Some(r) if r.customized => "adapted", Some(_) => "synced", None => "mochi" };
         map.insert(k.clone(), DiscoveredMcp { name: k, spec, source: src.into(), trusted: true });

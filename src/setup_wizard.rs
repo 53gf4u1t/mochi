@@ -223,9 +223,8 @@ fn persist_toast(w: &mut SetupWizardState, ok_msg: &str) {
     match w.persist_settings() { Ok(_) => w.push_toast(ToastItem::success(ok_msg)), Err(e) => w.push_toast(ToastItem::error("Failed to save settings", e.to_string())) }
 }
 fn sync_ext_store(w: &mut SetupWizardState, ok_prefix: Option<&str>) {
-    let cfg_dir = w.config_path.parent().map(Path::to_path_buf).unwrap_or_else(UserSettings::config_dir);
     let saved = match w.persist_settings() { Ok(s) => s, Err(e) => { w.push_toast(ToastItem::error("Failed to save settings", e.to_string())); return; } };
-    match crate::ext_store::sync_from_settings(&w.workspace_dir, &w.data_dir, &cfg_dir, &saved) {
+    match crate::ext_store::sync_from_settings(&w.workspace_dir, &w.data_dir, &saved) {
         Ok(rep) => w.push_toast(match ok_prefix { Some(m) => ToastItem::success(format!("{m} · {}", rep.summary())), None => ToastItem::info(format!("Extensions sync: {}", rep.summary())) }),
         Err(e) => w.push_toast(ToastItem::error("Sync failed", e.to_string())),
     }

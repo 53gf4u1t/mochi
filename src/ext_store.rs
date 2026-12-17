@@ -86,51 +86,29 @@ fn lock_extensions_repo(data_dir: &Path) -> Result<fs::File> {
     Ok(f)
 }
 
-pub fn ensure_extensions_repo(data_dir: &Path, config_dir: Option<&Path>) -> Result<PathBuf> {
+pub fn ensure_extensions_repo(data_dir: &Path) -> Result<PathBuf> {
     let _guard = lock_extensions_repo(data_dir)?;
-    ensure_extensions_repo_unlocked(data_dir, config_dir)
+    ensure_extensions_repo_unlocked(data_dir)
 }
 
-fn ensure_extensions_repo_unlocked(data_dir: &Path, config_dir: Option<&Path>) -> Result<PathBuf> {
+fn ensure_extensions_repo_unlocked(data_dir: &Path) -> Result<PathBuf> {
     let ext_dir = extensions_root(data_dir);
-    let (skills_dir, plugins_dir) = (ext_dir.join("skills"), ext_dir.join("plugins"));
-    fs::create_dir_all(&skills_dir)?;
-    fs::create_dir_all(&plugins_dir)?;
-
-    let mut migrated = false;
-    for (legacy, dst) in [(data_dir.join("skills"), &skills_dir), (data_dir.join("plugins"), &plugins_dir)] {
-        if legacy.is_dir() && dir_is_empty(dst) && !dir_is_empty(&legacy) {
-            let _ = copy_dir_all(&legacy, dst);
-            migrated = true;
-        }
-    }
+    fs::create_dir_all(ext_dir.join("skills"))?;
+    fs::create_dir_all(ext_dir.join("plugins"))?;
     let mcp_path = ext_dir.join("mcp.json");
-    if !mcp_path.exists() {
-        let seeded = config_dir.map(|c| c.join("mcp.json")).filter(|p| p.is_file()).is_some_and(|p| {
-            let _ = fs::copy(&p, &mcp_path);
-            migrated = true;
-            true
-        });
-        if !seeded { let _ = atomic_write(&mcp_path, "{\n  \"mcpServers\": {}\n}\n"); }
-    }
+    if !mcp_path.exists() { let _ = atomic_write(&mcp_path, "{\n  \"mcpServers\": {}\n}\n"); }
     let gi = ext_dir.join(".gitignore");
     if !gi.exists() { let _ = atomic_write(&gi, "*.tmp\n.DS_Store\n"); }
-
     if !ext_dir.join(".git").exists() {
         let _ = Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&ext_dir).status()
             .or_else(|_| Command::new("git").args(["init", "-q"]).current_dir(&ext_dir).status());
         for args in [["config", "user.name", "Mochi"], ["config", "user.email", "mochi@local"]] {
             let _ = Command::new("git").args(args).current_dir(&ext_dir).status();
         }
-        let msg = if migrated { "chore(ext): initialize Mochi extensions repo with migrated entries" } else { "chore(ext): initialize Mochi extensions repository" };
-        let _ = git_commit_if_dirty_unlocked(&ext_dir, msg);
-    } else if migrated {
-        let _ = git_commit_if_dirty_unlocked(&ext_dir, "chore(ext): migrate legacy Mochi extensions");
+        let _ = git_commit_if_dirty_unlocked(&ext_dir, "chore(ext): initialize Mochi extensions repository");
     }
     Ok(ext_dir)
 }
-
-fn dir_is_empty(p: &Path) -> bool { fs::read_dir(p).ok().is_none_or(|mut rd| rd.next().is_none()) }
 
 pub fn git_commit_if_dirty(ext_dir: &Path, message: &str) -> Result<bool> {
     let _guard = lock_extensions_repo(ext_dir.parent().unwrap_or(ext_dir))?;
@@ -242,9 +220,9 @@ fn sync_dir_entry(
     Ok(())
 }
 
-pub fn sync_shared_extensions(workspace: &Path, data_dir: &Path, config_dir: Option<&Path>, settings: &ExtensionsSettings) -> Result<SyncReport> {
+pub fn sync_shared_extensions(workspace: &Path, data_dir: &Path, settings: &ExtensionsSettings) -> Result<SyncReport> {
     let _guard = lock_extensions_repo(data_dir)?;
-    let ext_dir = ensure_extensions_repo_unlocked(data_dir, config_dir)?;
+    let ext_dir = ensure_extensions_repo_unlocked(data_dir)?;
     let mut manifest = load_sync_manifest(data_dir);
     let mut report = SyncReport::default();
 
@@ -532,6 +510,6 @@ fn build_safe_query(raw: &str, min_chars: usize, max_terms: usize, ascii_prefix:
     terms.join(" OR ")
 }
 
-pub fn sync_from_settings(workspace: &Path, data_dir: &Path, config_dir: &Path, settings: &UserSettings) -> Result<SyncReport> {
-    sync_shared_extensions(workspace, data_dir, Some(config_dir), &settings.extensions)
+pub fn sync_from_settings(workspace: &Path, data_dir: &Path, settings: &UserSettings) -> Result<SyncReport> {
+    sync_shared_extensions(workspace, data_dir, &settings.extensions)
 }

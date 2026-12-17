@@ -30,10 +30,12 @@ fn default_resource_version() -> String { "v1".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeSpec {
-    pub name: String, #[serde(default)] pub adapter_cmd: Vec<String>, #[serde(default = "default_resource_version")] pub resource_version: String, pub requests: Vec<ProbeRequest>,
+    pub name: String, #[serde(default = "default_resource_version")] pub resource_version: String, pub requests: Vec<ProbeRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub summary: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub context: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub constraints: Vec<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub probe_binary: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub probe_source_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub constraints: Vec<String>,
+    #[serde(default, skip_serializing)] pub probe_source_path: Option<PathBuf>,
+    #[serde(default, skip_serializing)] pub probe_binary: Option<PathBuf>,
+    #[serde(default, skip_serializing)] pub probe_source_hash: Option<String>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct AdapterRequest<'a> { pub op: &'a str, pub id: &'a str, pub action: &'a str, pub scope: &'a str, pub payload: &'a Value }

@@ -159,10 +159,11 @@ impl ProjectFactAgent {
         let mut breaker = RejectedCallBreaker::default();
         let full_tx_str = self.transcript.full_log_path().map(|p| p.display().to_string()).unwrap_or_default();
 
+        let spill_dir = self.config.tool_outputs_dir();
         for step in 1..=max_steps {
             for n in self.web.drain_completed() {
                 let _ = self.sched.notify_event("web_research");
-                push_web_notification(&mut self.transcript, &n, "")?;
+                push_web_notification(&mut self.transcript, &n, "", Some(&spill_dir))?;
             }
             for s in self.sched.drain_fired() { self.transcript.push_user_stamped(&s.format_message(), "schedule", now_unix_ms())?; }
             let turn = run_llm_turn(&drv, &mut self.transcript, &mut self.meter, self.llm.as_ref(), &self.model, &instructions, &tools, &self.session_id, "project_fact", "fact", step, None).await?;
@@ -175,7 +176,7 @@ impl ProjectFactAgent {
                 if (self.web.active_count() > 0 || self.sched.active_count() > 0)
                     && let Some(ev) = sleep_until_async_event(Some(&mut self.web), &mut self.sched).await
                 {
-                    push_async_wake_event(ev, &mut self.sched, &mut self.transcript)?;
+                    push_async_wake_event(ev, &mut self.sched, &mut self.transcript, Some(&spill_dir))?;
                     continue;
                 }
                 let ans = resp.output_text().trim().to_string();
@@ -224,7 +225,7 @@ impl ProjectFactAgent {
             }
             flush_breaker_redirect(pending_redirect, &mut self.transcript, &mut self.meter)?;
             if only_async && async_dispatched && let Some(ev) = sleep_until_async_event(Some(&mut self.web), &mut self.sched).await {
-                push_async_wake_event(ev, &mut self.sched, &mut self.transcript)?;
+                push_async_wake_event(ev, &mut self.sched, &mut self.transcript, Some(&spill_dir))?;
             }
         }
         Ok("Reached inspection step limit; summarize what is known so far.".into())

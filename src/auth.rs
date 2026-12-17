@@ -45,7 +45,7 @@ impl fmt::Debug for OauthTokens {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StoredCredential {
     ApiKey { key: String },
-    #[serde(alias = "oauth")]
+    #[serde(rename = "oauth")]
     OAuth(OauthTokens),
 }
 impl fmt::Debug for StoredCredential {
@@ -325,12 +325,12 @@ mod tests {
     }
 
     #[test]
-    fn oauth_store_round_trip_and_ignores_legacy_org_fields() -> Result<()> {
+    fn oauth_store_round_trip_and_ignores_unknown_fields() -> Result<()> {
         let dir = tempdir()?;
         let path = dir.path().join("auth.json");
         std::fs::write(
             &path,
-            r#"{"version":1,"providers":{"opencode":{"type":"oauth","access":"tok-1","refresh":"ref-1","expires_at":9999999999999,"email":"dev@example.com","org_id":"legacy-org","org_name":"Legacy Lab"}}}"#,
+            r#"{"version":1,"providers":{"opencode":{"type":"oauth","access":"tok-1","refresh":"ref-1","expires_at":9999999999999,"email":"dev@example.com","extra_field":"ignored"}}}"#,
         )?;
         let loaded = AuthStore::load(&path)?;
         let tokens = loaded.oauth_tokens("opencode").unwrap();

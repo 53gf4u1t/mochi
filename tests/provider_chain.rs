@@ -8,7 +8,7 @@ use mochi::config::{
 };
 use mochi::llm::{DecisionChoice, LlmClient, MockLlmClient, ModelResponse, ProviderClient, ResponseItem, ResponseRequest};
 use mochi::models_cache::load_or_fetch_catalog;
-use mochi::provider_chain::{ProviderChainClient, format_provider_chain, map_model_for_provider};
+use mochi::provider_chain::{ProviderChainClient, format_provider_chain};
 use mochi::setup_wizard::{SetupWizardState, handle_wizard_key};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -41,12 +41,9 @@ impl LlmClient for FailingClient {
 #[test]
 fn multi_auth_providers_and_profiles_switch_cleanly_without_auto_fallback() {
     use mochi::config::{ModelRole, format_model_ref, parse_model_ref};
-    let mut s = UserSettings {
-        provider: "opencode".into(),
-        opencode_api_key: Some("oc-key-1234567890".into()),
-        openrouter_api_key: Some("sk-or-v1-1234567890".into()),
-        ..UserSettings::default()
-    };
+    let mut s = UserSettings { provider: "opencode".into(), ..UserSettings::default() };
+    s.set_api_key_for("opencode", "oc-key-1234567890".into());
+    s.set_api_key_for("openrouter", "sk-or-v1-1234567890".into());
     // Both providers are authenticated simultaneously!
     assert_eq!(s.authenticated_providers(), vec!["opencode", "openrouter"]);
     assert!(format_provider_chain(&s).contains("OpenCode"));
@@ -78,10 +75,9 @@ fn multi_auth_providers_and_profiles_switch_cleanly_without_auto_fallback() {
     // Deleting the last remaining profile fails closed cleanly!
     assert!(s.delete_profile("default").is_err());
 
-    // Setting OpenCode API key clears any legacy inline key in config.json.
+    // Updating OpenCode API key stores exclusively in AuthStore.
     s.set_api_key_for("opencode", "oc-exclusive-key".into());
     assert_eq!(s.auth.api_key("opencode").as_deref(), Some("oc-exclusive-key"));
-    assert!(s.opencode_api_key.is_none());
 
     // Clearing all credentials yields None (never fabricates a client!)
     s.clear_credential_for("openrouter");
@@ -90,17 +86,11 @@ fn multi_auth_providers_and_profiles_switch_cleanly_without_auto_fallback() {
 }
 
 #[test]
-fn opencode_client_endpoints_and_model_mapping() {
+fn opencode_client_endpoints() {
     let oc = ProviderClient::with_endpoint("oc-test", DEFAULT_OPENCODE_URL);
     assert_eq!(oc.models_endpoint(), DEFAULT_OPENCODE_MODELS_URL);
     assert_eq!(oc.decisions_endpoint(), DEFAULT_OPENCODE_DECISIONS_URL);
     assert!(!oc.should_send_cache_control(OPENCODE_EXECUTOR_MODEL, None));
-
-    assert_eq!(map_model_for_provider(OPENCODE_EXECUTOR_MODEL, "openrouter"), DEFAULT_EXECUTOR_MODEL);
-    assert_eq!(map_model_for_provider(OPENCODE_DECIDER_MODEL, "openrouter"), DEFAULT_DECIDER_MODEL);
-    assert_eq!(map_model_for_provider(DEFAULT_EXECUTOR_MODEL, "opencode"), OPENCODE_EXECUTOR_MODEL);
-    assert_eq!(map_model_for_provider(DEFAULT_DECIDER_MODEL, "opencode"), OPENCODE_DECIDER_MODEL);
-    assert_eq!(map_model_for_provider("custom/my-model", "openrouter"), "custom/my-model");
 }
 
 #[tokio::test]
@@ -196,7 +186,6 @@ fn setup_wizard_supports_opencode_and_openrouter_simultaneous_keys_and_signout()
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     let saved = UserSettings::load_from(&cfg_path)?;
     assert_eq!(saved.auth.api_key("opencode").as_deref(), Some("oc-live-key-987654321"));
-    assert_eq!(saved.opencode_api_key, None);
     assert_eq!(saved.companion_model, format!("opencode:{OPENCODE_COMPANION_MODEL}"));
     assert_eq!(saved.executor_model, format!("opencode:{OPENCODE_EXECUTOR_MODEL}"));
     assert_eq!(saved.decider_model, format!("opencode:{OPENCODE_DECIDER_MODEL}"));

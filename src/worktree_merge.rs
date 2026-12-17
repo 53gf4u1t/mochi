@@ -19,7 +19,7 @@ pub async fn reconcile_merged_worktrees(
     if conflicted.is_empty() {
         if results.iter().filter(|r| r.merged).count() <= 1 || all_specs.len() <= 1 || all_specs.iter().all(|s| s.requests.is_empty()) { return Ok(()); }
         if let Ok(cache) = SpecCache::open(&base_config.cache_dir) {
-            match ProbeRunner::new(cache, &base_config.workspace_dir).with_adapters_dir(base_config.adapters_dir()).run_many(&all_specs, evaluator.clone(), 4).await {
+            match ProbeRunner::new(cache, &base_config.workspace_dir).with_adapters_dir(base_config.adapters_dir()).with_tool_outputs_dir(base_config.tool_outputs_dir()).run_many(&all_specs, evaluator.clone(), 4).await {
                 Ok(reps) => post_merge_failures.extend(reps.into_iter().filter(|r| !r.all_passed()).map(|r| r.format_summary())),
                 Err(e) => post_merge_failures.push(format!("post-merge probe check error: {e:#}")),
             }

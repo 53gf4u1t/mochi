@@ -68,7 +68,7 @@ pub fn dataset_breakdown(jsonl_path: &Path) -> Result<DatasetBreakdown> {
         let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue; };
         bd.total += 1;
         match v.get("source").and_then(|s| s.as_str()).unwrap_or("") {
-            "companion_qa" | "orchestrator_qa" => bd.companion_qa += 1,
+            "companion_qa" => bd.companion_qa += 1,
             "escalation_verdict" => bd.escalation_verdict += 1,
             "contradiction_resolution" => bd.contradiction_resolution += 1, _ => {}
         }

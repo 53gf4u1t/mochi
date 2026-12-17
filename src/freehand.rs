@@ -85,12 +85,12 @@ fn hash_probe_file(path: &Path) -> Result<String> {
     Ok(blake3::hash(&fs::read(path).with_context(|| format!("read-only probe missing after command: {}", path.display()))?).to_hex().to_string())
 }
 
-pub async fn apply_guarded_mark_prunable(agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmClient, gctx: &GuardContext, transcript: &mut Transcript, call_id: &str, args_json: &str) -> String {
+pub fn apply_guarded_mark_prunable(agent: GuardAgent, llm: &dyn LlmClient, transcript: &mut Transcript, call_id: &str, args_json: &str) -> String {
     let Ok(v) = extract_json_value(args_json) else { return "rejected: invalid JSON args for mark_prunable".into(); };
     let call_ids: Vec<String> = v.get("call_ids").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let (note, reason, live) = (v.get("note").and_then(Value::as_str), v.get("reason").and_then(Value::as_str).unwrap_or(""), transcript.live_call_headers());
     let (valid_new, already_marked, unknown_ids) = transcript.preview_mark_prunable(call_id, &call_ids);
-    let verdict = guard_mark_prunable(agent, config, llm, gctx, &call_ids, note, reason, &live, &valid_new, &already_marked, &unknown_ids).await;
+    let verdict = guard_mark_prunable(agent, llm, &call_ids, note, reason, &live, &valid_new, &already_marked, &unknown_ids);
     if !verdict.passed { return verdict.feedback; }
     transcript.apply_mark_prunable_json(call_id, args_json)
 }

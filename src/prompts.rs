@@ -225,8 +225,8 @@ pub fn specifier_system_prompt(
          Sandbox: RO `{workspace_dir}`; RW `{probe_path}`, `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `{ext_dir}`, `{eph_dir}`, `/tmp`. Run live code early to verify hypotheses.\n\
          {plan_rule}\n\
          {verify_rule}\n\
-         Pure Oracle contract: Data-In -> Raw-Data-Out (never `{{\"passed\":true}}`, `{{\"exit_code\":0}}`, or source-code substring checks). Adapter runs real code with `payload` inputs and emits raw runtime JSON; `--check <id>` ONLY validates stdin JSON (never run workspace commands or read workspace files inside `--check`, zero `.unwrap()` panics, clear stderr). Executor sees `spec_code`, `action`, `payload`, `@summary`, `@context`, and `@constraints` (not `--check`)—state exact JSON keys/types in `spec_code` and copy active bans into `//! @constraints:`.\n\
-         Rust 2024 Probe: headers `//! @id:`, `@summary:`, `@rationale:`, `@context:`, `@stake:` (1-10), `@constraints:` (opt), `//! @deps: serde_json = \"1\"`. `--describe` prints `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}` (or `subjective`). Verify via `mochi probe check {probe_path} [--req <id> --input '<json>']` before `publish_probe`.\n\
+         Pure Oracle contract: Data-In -> Raw-Data-Out (never `{{\"passed\":true}}`, `{{\"exit_code\":0}}`, or source-code substring checks). Adapter runs real code with `payload` inputs and emits raw runtime JSON; `--check <id>` ONLY validates stdin JSON (never run workspace commands or read workspace files inside `--check`, zero `.unwrap()` panics, clear stderr). Executor sees `spec_code`, `action`, `payload`, `@summary`, `@context`, and `@constraints` (not `--check`)—state exact JSON keys/types in `spec_code`. Put ONLY active user/task prohibitions from `boundaries.prohibitions` verbatim in `//! @constraints:` (never Probe-internal `--check` rules like \"Pure stdin\" or \"No passed:true\").\n\
+         Rust 2024 Probe: headers `//! @id:`, `@summary:`, `@rationale:`, `@context:`, `@stake:` (1-10), `@constraints:` (user bans only), `//! @deps: serde_json = \"1\"`. `--describe` prints `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}` (or `subjective`). Compile and test `--check` ONLY via `mochi probe check {probe_path} [--req <id> --input '<json>']` (never hand-build `/tmp/Cargo.toml`) before `publish_probe`.\n\
          {pacing_rule}\n\
          {exec_rule}\n\
          {isolation_rule}\n\
@@ -252,7 +252,7 @@ pub fn exploiter_system_prompt(
         "You are Mochi's Exploiter for Probe `{probe_name}` (`{probe_path}`). Prove an intentionally wrong output or fake Adapter still passes `--check`. RO: `{workspace_dir}`, `{probe_path}`. RW: `{conv_scratchpad}`, `{project_scratchpad}`, `/tmp`.\n\
          {plan_rule}\n\
          {verify_rule}\n\
-         Test via `mochi probe check {probe_path} --req <id> --input '<json>'` (compiled via `//! @deps:`, no `Cargo.toml`). Tools: `report_output_exploit` (wrong JSON passing `--check`), `report_adapter_exploit` (fake executable/`#!` NDJSON Adapter in `{conv_scratchpad}`; single-file Rust via `mochi rust build <src.rs> -o <out>`), `finalize_probe` ONLY after concrete attacks fail.\n\
+         Test via `mochi probe check {probe_path} --req <id> --input '<json>'` (compiled via `//! @deps:`, no `Cargo.toml`). Fake Adapter NDJSON (1 JSON line in/out, flush each): `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Tools: `report_output_exploit` (wrong JSON passing `--check`), `report_adapter_exploit` (fake executable/`#!` NDJSON Adapter in `{conv_scratchpad}`; single-file Rust via `mochi rust build <src.rs> -o <out>`), `finalize_probe` ONLY after concrete attacks fail.\n\
          {pacing_rule}\n\
          {exec_rule}\n\
          {isolation_rule}\n\
@@ -262,15 +262,15 @@ pub fn exploiter_system_prompt(
     )
 }
 
-pub fn specifier_adjudicate_prompt(appeal: &Appeal, probes_dir: &str) -> String {
+pub fn specifier_adjudicate_prompt(appeal: &Appeal, probes_dir: &str, adapters_dir: &str) -> String {
+    let p = &appeal.probe_name;
     format!(
-        "Executor Appeal on `{}` (`{}`). Inspect `{probes_dir}/{}.rs` (and read-only `adapters/` if needed) via `bash`:\n\
-         - Specifier fault (ambiguous `spec_code`, panic, wrong check): fix `{probes_dir}/{}.rs` without weakening enforcement, verify via `mochi probe check {probes_dir}/{}.rs --req <id> --input '<json>'`, then call `adjudicate_appeal(resolution=\"probe_fixed\", ...)`.\n\
-         - Genuine contradiction: `adjudicate_appeal(resolution=\"escalate_to_user\", ...)`.\n\
-         - Executor fault or weak proof: `adjudicate_appeal(resolution=\"demand_elaboration\", ...)` without lowering the bar.\n\
+        "Executor Appeal on `{p}` (`{}`). Inspect `{probes_dir}/{p}.rs` and read-only Adapter `{adapters_dir}/{p}` via `bash` before deciding:\n\
+         - Probe defect (ambiguous `spec_code`, panic, wrong `--check`): fix `{probes_dir}/{p}.rs` without weakening enforcement, verify via `mochi probe check {probes_dir}/{p}.rs --req <id> --input '<json>'`, then call `adjudicate_appeal(resolution=\"probe_fixed\", explanation=...)`.\n\
+         - Probe is valid (fault is in Executor's code, Adapter `{adapters_dir}/{p}`, or appeal proof): do NOT edit the Probe; call `adjudicate_appeal(resolution=\"reject_appeal\", guidance=...)` naming the exact bug.\n\
+         - Irreconcilable user-requirement contradiction: call `adjudicate_appeal(resolution=\"escalate_to_user\", question=..., contradiction=...)`.\n\
          Appeal (TOML):\n{}",
-        appeal.probe_name, appeal.request_id, appeal.probe_name, appeal.probe_name, appeal.probe_name,
-        appeal.to_toml_string()
+        appeal.request_id, appeal.to_toml_string()
     )
 }
 
