@@ -551,7 +551,7 @@ impl ProviderClient {
         }
         if self.is_opencode() { return DEFAULT_OPENCODE_DECISIONS_URL.into(); }
         self.endpoint.strip_suffix("/v1/responses")
-            .map_or_else(|| DEFAULT_OPENROUTER_DECISIONS_URL.into(), |p| format!("{p}/alpha/decisions"))
+            .map_or_else(|| DEFAULT_OPENROUTER_DECISIONS_URL.into(), |p| format!("{p}/v1/decisions"))
     }
     fn post_req(&self, url: &str, session_id: Option<&str>, bearer: &str) -> reqwest::RequestBuilder {
         let ck = session_id.map(compact_cache_key);

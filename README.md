@@ -59,7 +59,15 @@ mochi
 mochi --new
 ```
 
-> **Model guidance:** Mochi's Companion, Specifier, and Executor roles are designed for frontier reasoning models (e.g., Claude Sonnet/Opus, GPT-5, Gemini Pro, GLM-5.1). The local 2B model is used exclusively as your fine-tuned 1st-person **User Clone**.
+> [!TIP]
+> **Choosing models per role** (`mochi config set` / named Profiles):
+> - **Companion:** Sharp, crisp, analytical, low-hallucination (multimodal if you attach screenshots/mockups).
+> - **Specifier (+ Exploiter):** Your **smartest** model — defining *"done"* and designing airtight Probes to enforce it is the hardest part (think CEO / technical PM).
+> - **Executor:** Can be smaller and faster once Probes lock down acceptance, but strong instruction-following and a large context window are critical.
+> - **Decider (`ToolGuard`):** Any solid System One Decision model (e.g., `perplexity/pplx-decider-v1.3:free`, `clef`, `nimble`, or `jev-1.13`).
+> - **Enhancer:** Medium-strong model for adapting skills, MCP servers, and plugins cleanly.
+> - **Research:** Dirt-cheap, long-context, low-hallucination — it only searches and synthesizes web pages.
+> - **User Clone:** The local 2B model (`Qwen3.5-2B`) is used exclusively as your fine-tuned 1st-person preference predictor.
 
 ---
 

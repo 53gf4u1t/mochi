@@ -72,6 +72,21 @@ def _load_mochi_config_keys() -> dict[str, str]:
     return out
 
 
+def _load_active_profile_config() -> dict[str, Any]:
+    """Load non-secret role/profile model selections from the host's active `config.json`."""
+    keep = ("provider", "active_profile", "companion_model", "specifier_model", "executor_model", "decider_model", "decider_kind", "research_model", "enhancer_model", "profiles")
+    for cfg_dir in _candidate_config_dirs():
+        cfg_path = cfg_dir / "config.json"
+        if cfg_path.is_file():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return {k: data[k] for k in keep if k in data}
+            except (OSError, json.JSONDecodeError):
+                pass
+    return {}
+
+
 class MochiHarborAdapter(BaseInstalledAgent):
     """Harbor 0.28+ `BaseInstalledAgent` wrapper around the compiled `mochi` binary."""
 
@@ -189,14 +204,26 @@ class MochiHarborAdapter(BaseInstalledAgent):
             else ""
         )
 
+        # When `--model <provider>:profile` is requested, seed non-secret role models from the host's
+        # active profile into `/var/lib/mochi-bench/cfg/config.json` instead of clobbering all roles.
+        use_profile = clean_model.endswith(":profile") or clean_model == "profile"
+        profile_setup = ""
+        if use_profile:
+            prof_cfg = _load_active_profile_config()
+            if prof_cfg:
+                prof_json = json.dumps(prof_cfg)
+                profile_setup = f"printf '%s' {shlex.quote(prof_json)} > /var/lib/mochi-bench/cfg/config.json; "
+        model_flag = "" if use_profile else f"--model {shlex.quote(clean_model)} "
+
         cmd = (
             "set -euo pipefail; "
             "export PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\"; "
             "rm -rf /var/lib/mochi-bench /tmp/mochi-bench-tmp; "
             "mkdir -p /logs/agent /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /tmp/mochi-bench-tmp; "
+            f"{profile_setup}"
             f"{skills_setup}"
             f"mochi --workspace . --new run --auto-spec --no-sandbox {no_web_flag}"
-            f"--model {shlex.quote(clean_model)} "
+            f"{model_flag}"
             f"--max-turns {shlex.quote(max_turns)} "
             f"--log-out {shlex.quote(log_remote)} "
             f"--task {shlex.quote(instruction)} "

@@ -223,7 +223,7 @@ fn run_main() -> Result<()> {
         Commands::Run { task, spec, parallel, auto_spec, max_turns, model, no_sandbox, no_web, log_out } => block_on_lean(async {
             let mut c = attach(cfg)?;
             if let Some(t) = max_turns { c.max_executor_turns = t; c.max_specifier_turns = t; }
-            if let Some(m) = model { for dst in [&mut c.companion_model, &mut c.specifier_model, &mut c.executor_model, &mut c.decider_model, &mut c.research_model, &mut c.enhancer_model] { *dst = m.clone(); } }
+            if let Some(m) = model { c.apply_run_model_override(&m, settings.active_provider()); }
             if no_sandbox { c.sandbox_enabled = false; }
             if no_web { c.web_research_enabled = false; }
             run_headless_cmd(&c, &settings, &task, &spec, parallel, auto_spec, log_out.as_deref()).await

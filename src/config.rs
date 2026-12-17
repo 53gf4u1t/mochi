@@ -14,7 +14,7 @@ pub const OPENCODE_RESEARCH_MODEL: &str = "nemotron-3.5-lightning-free"; pub con
 pub const DEFAULT_CLONE_MODEL: &str = "mlx-community/Qwen3.5-2B-OptiQ-4bit"; pub const DEFAULT_WEB_SEARCH_PORT: u16 = 18991;
 pub const DEFAULT_CLONE_URL: &str = "http://127.0.0.1:8000/v1/chat/completions"; pub const DEFAULT_CONFIDENCE_THRESHOLD: f32 = 0.65;
 pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/responses"; pub const DEFAULT_OPENCODE_URL: &str = "https://opencode.ai/inference/openai/v1/responses";
-pub const DEFAULT_OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/decisions"; pub const DEFAULT_OPENCODE_DECISIONS_URL: &str = "https://opencode.ai/inference/systemone/v1/systemone";
+pub const DEFAULT_OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/v1/decisions"; pub const DEFAULT_OPENCODE_DECISIONS_URL: &str = "https://opencode.ai/inference/systemone/v1/systemone";
 pub const DEFAULT_OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models"; pub const DEFAULT_OPENCODE_MODELS_URL: &str = "https://opencode.ai/inference/v1/models";
 pub const PERSONA_WRITING_GUIDE: &str = "Standing preferences applied to every conversation. Example:\n• Tone: concise and direct — lead with trade-offs before writing code\n• Engineering: prefer standard libraries, explicit errors, and small modular files\n• UI & workflow: generous spacing, clear hierarchy, keyboard + mouse friendly";
 
@@ -383,6 +383,19 @@ impl MochiConfig {
         self.clone_url = s.clone_url.clone(); self.confidence_threshold = s.confidence_threshold; self.circuit_breaker_threshold = s.circuit_breaker_threshold;
         self.context_budget_ratio = s.context_budget_ratio; self.context_limit_override = s.context_limit_override; self.max_specifier_turns = s.max_specifier_turns;
         self.max_executor_turns = s.max_executor_turns; self.max_hardening_rounds = s.max_hardening_rounds; self.extensions_settings = s.extensions.clone(); self
+    }
+    pub fn apply_run_model_override(&mut self, model: &str, fallback_provider: &str) {
+        let (prov, bare) = parse_model_ref(model, fallback_provider);
+        let spec = provider_spec(prov);
+        if bare.eq_ignore_ascii_case("profile") { return; }
+        if bare.eq_ignore_ascii_case("default") {
+            let [c, s, e, d, r] = spec.models;
+            (self.companion_model, self.specifier_model, self.executor_model, self.decider_model, self.research_model, self.enhancer_model) =
+                (format_model_ref(prov, c), format_model_ref(prov, s), format_model_ref(prov, e), format_model_ref(prov, d), format_model_ref(prov, r), format_model_ref(prov, s));
+            return;
+        }
+        for dst in [&mut self.companion_model, &mut self.specifier_model, &mut self.executor_model, &mut self.research_model, &mut self.enhancer_model] { *dst = model.to_string(); }
+        self.decider_model = if prov == "freellmapi" || self.decider_kind == DeciderKind::Llm { model.to_string() } else { format_model_ref(prov, spec.models[3]) };
     }
     pub fn effective_context_budget(&self, model_context_len: Option<usize>) -> usize {
         if let Some(ov) = self.context_limit_override { return ov.max(1024); }

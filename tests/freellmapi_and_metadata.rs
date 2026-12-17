@@ -953,3 +953,33 @@ async fn chat_completions_preserves_reasoning_roundtrip_and_freehand_keeps_reaso
     p413_srv.abort();
     Ok(())
 }
+
+#[test]
+fn apply_run_model_override_preserves_decision_models_and_profiles() {
+    let mut cfg = MochiConfig::for_workspace("/tmp");
+    cfg.companion_model = "openrouter:nvidia/nemotron-3-ultra-550b-a55b:free".into();
+    cfg.specifier_model = "openrouter:z-ai/glm-5.3:free".into();
+    cfg.executor_model = "openrouter:z-ai/glm-5.3:free".into();
+    cfg.decider_model = "openrouter:perplexity/pplx-decider-v1.3:free".into();
+    cfg.decider_kind = mochi::config::DeciderKind::Decision;
+
+    // `profile` keeps active multi-role profile untouched.
+    cfg.apply_run_model_override("openrouter:profile", "openrouter");
+    assert_eq!(cfg.specifier_model, "openrouter:z-ai/glm-5.3:free");
+    assert_eq!(cfg.decider_model, "openrouter:perplexity/pplx-decider-v1.3:free");
+
+    // Explicit OpenRouter LLM sets LLM roles while preserving OpenRouter's Decision model.
+    cfg.apply_run_model_override("openrouter:z-ai/glm-5.3:free", "openrouter");
+    assert_eq!(cfg.companion_model, "openrouter:z-ai/glm-5.3:free");
+    assert_eq!(cfg.executor_model, "openrouter:z-ai/glm-5.3:free");
+    assert_eq!(cfg.decider_model, "openrouter:perplexity/pplx-decider-v1.3:free");
+
+    // `freellmapi:auto` routes both LLM and Decision calls through `freellmapi:auto`.
+    cfg.apply_run_model_override("freellmapi:auto", "openrouter");
+    assert_eq!(cfg.executor_model, "freellmapi:auto");
+    assert_eq!(cfg.decider_model, "freellmapi:auto");
+
+    // OpenRouter Decisions endpoint uses GA `/api/v1/decisions`.
+    let oc = ProviderClient::new("test-key");
+    assert_eq!(oc.decisions_endpoint(), "https://openrouter.ai/api/v1/decisions");
+}
