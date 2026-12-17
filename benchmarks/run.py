@@ -129,6 +129,32 @@ def ensure_linux_binary(code_hash: str, target_arch: str = "amd64") -> Path:
     return cached
 
 
+def ensure_linux_rust_bundle(target_arch: str = "amd64") -> Path:
+    """Package & cache ONE minimal glibc-2.17 `rustc`+`cargo` tarball from `rust:1-slim-bookworm`."""
+    arch = target_arch.lower()
+    BIN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached = BIN_CACHE_DIR / f"rust-minimal-linux-{arch}.tar.gz"
+    if cached.is_file():
+        return cached
+    print(f"Caching minimal Linux/{arch} Rust toolchain `{cached.name}` from rust:1-slim-bookworm...", flush=True)
+    res = subprocess.run(
+        [
+            "docker", "run", "--rm", "--platform", f"linux/{arch}",
+            "-v", f"{BIN_CACHE_DIR}:/out", "rust:1-slim-bookworm", "bash", "-c",
+            (
+                "set -euo pipefail; "
+                "TC=$(echo /usr/local/rustup/toolchains/* | awk '{print $1}'); "
+                f"tar -C \"$TC\" -czf /out/{cached.name}.tmp bin/rustc bin/cargo lib libexec; "
+                f"mv /out/{cached.name}.tmp /out/{cached.name}"
+            ),
+        ],
+        cwd=str(ROOT),
+    )
+    if res.returncode != 0 or not cached.is_file():
+        raise RuntimeError("Failed to package cached Linux Rust toolchain bundle via Docker.")
+    return cached
+
+
 def _slug(text: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", text).strip("-")[:48] or "run"
 
@@ -464,6 +490,8 @@ def main() -> int:
     if not args.no_prebuilt and args.sandbox == "docker":
         if not env.get("MOCHI_BIN_PATH"):
             env["MOCHI_BIN_PATH"] = str(ensure_linux_binary(compute_binary_hash()))
+        if not env.get("MOCHI_RUST_BUNDLE_PATH"):
+            env["MOCHI_RUST_BUNDLE_PATH"] = str(ensure_linux_rust_bundle())
 
     print(f"+ {' '.join(cmd)}", flush=True)
     res = subprocess.run(cmd, cwd=str(ROOT), env=env)

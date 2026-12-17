@@ -114,6 +114,18 @@ class TestBenchmarkRunner(unittest.TestCase):
         self.assertNotEqual(real.returncode, 0)
         self.assertIn("Local benchmark dataset not found", real.stderr)
 
+    def test_ensure_linux_rust_bundle_reuses_cached_tarball(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            expected = cache_dir / "rust-minimal-linux-amd64.tar.gz"
+            expected.write_bytes(b"fake-tarball")
+            with mock.patch.object(bench_run, "BIN_CACHE_DIR", cache_dir), mock.patch.object(
+                bench_run.subprocess, "run"
+            ) as run_mock:
+                got = bench_run.ensure_linux_rust_bundle("amd64")
+                self.assertEqual(got, expected)
+                run_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

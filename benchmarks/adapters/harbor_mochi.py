@@ -100,9 +100,11 @@ class MochiHarborAdapter(BaseInstalledAgent):
     async def install(self, environment: BaseEnvironment) -> None:
         local_bin = os.environ.get("MOCHI_BIN_PATH")
         if local_bin and Path(local_bin).is_file():
-            # Fast path (<0.3s): upload cached Linux release binary + ensure minimal rustc + C linker for Probes.
-            await self.ensure_system_dependencies(environment, ("curl", "git"))
+            # Fast path: upload cached Linux binary + optional cached Rust bundle; single minimal OS package pass.
+            rust_bundle = os.environ.get("MOCHI_RUST_BUNDLE_PATH")
+            has_bundle = bool(rust_bundle and Path(rust_bundle).is_file())
             await environment.upload_file(Path(local_bin), "/usr/local/bin/mochi")
+            need_curl = "0" if has_bundle else "1"
             await self.exec_as_root(
                 environment,
                 command=(
@@ -110,25 +112,54 @@ class MochiHarborAdapter(BaseInstalledAgent):
                     "chmod +x /usr/local/bin/mochi; "
                     "if ! command -v cc >/dev/null 2>&1; then "
                     "  if command -v gcc >/dev/null 2>&1; then ln -sf \"$(command -v gcc)\" /usr/local/bin/cc; "
-                    "  elif command -v clang >/dev/null 2>&1; then ln -sf \"$(command -v clang)\" /usr/local/bin/cc; "
-                    "  elif command -v apt-get >/dev/null 2>&1; then "
+                    "  elif command -v clang >/dev/null 2>&1; then ln -sf \"$(command -v clang)\" /usr/local/bin/cc; fi; "
+                    "fi; "
+                    "MISSING=\"\"; "
+                    "command -v git >/dev/null 2>&1 || MISSING=\"$MISSING git\"; "
+                    "command -v cc >/dev/null 2>&1 || MISSING=\"$MISSING gcc libc6-dev\"; "
+                    f"[ \"{need_curl}\" = \"1\" ] && ! command -v curl >/dev/null 2>&1 && MISSING=\"$MISSING curl\" || true; "
+                    "if [ -n \"$MISSING\" ]; then "
+                    "  if command -v apt-get >/dev/null 2>&1; then "
                     "    DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
-                    "    apt-get install -y -qq --no-install-recommends gcc libc6-dev; "
+                    "    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $MISSING; "
+                    "  elif command -v dnf >/dev/null 2>&1; then "
+                    "    dnf install -y -q $MISSING; "
+                    "  elif command -v apk >/dev/null 2>&1; then "
+                    "    apk add --no-cache git gcc musl-dev curl; "
+                    "  fi; "
+                    "  if ! command -v cc >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1; then "
+                    "    ln -sf \"$(command -v gcc)\" /usr/local/bin/cc; "
                     "  fi; "
                     "fi"
                 ),
             )
-            await self.exec_as_agent(
-                environment,
-                command=(
-                    "set -euo pipefail; "
-                    "export PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\"; "
-                    "if ! command -v rustc >/dev/null 2>&1; then "
-                    "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; "
-                    "fi; "
-                    "mochi --version && rustc --version && cc --version"
-                ),
-            )
+            if has_bundle:
+                assert rust_bundle is not None
+                await environment.upload_file(Path(rust_bundle), "/tmp/mochi-rust-bundle.tar.gz")
+                await self.exec_as_root(
+                    environment,
+                    command=(
+                        "set -euo pipefail; "
+                        "export PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\"; "
+                        "if ! command -v rustc >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then "
+                        "  tar -xzf /tmp/mochi-rust-bundle.tar.gz -C /usr/local; "
+                        "fi; "
+                        "rm -f /tmp/mochi-rust-bundle.tar.gz; "
+                        "mochi --version && rustc --version && cargo --version && cc --version && git --version"
+                    ),
+                )
+            else:
+                await self.exec_as_agent(
+                    environment,
+                    command=(
+                        "set -euo pipefail; "
+                        "export PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\"; "
+                        "if ! command -v rustc >/dev/null 2>&1; then "
+                        "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; "
+                        "fi; "
+                        "mochi --version && rustc --version && cc --version && git --version"
+                    ),
+                )
             return
 
         # Cloud/standalone fallback: build from git inside the sandbox.

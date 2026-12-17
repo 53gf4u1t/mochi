@@ -117,7 +117,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fail-closed SSRF guard blocking loopback, private ranges, IPv6-mapped addresses, and redirect hops on `web_fetch`; fail-closed read-only MCP tool filtering requiring explicit `readOnlyHint: true`.
 
 ### Performance
-- **Parallel Batching & Latency Improvements (`src/llm.rs`, `src/companion.rs`):** Enabled explicit `parallel_tool_calls: true` when tools are attached and omitted hardcoded `temperature: 0.2` on both Responses API and Chat Completions wire payloads; routed Companion's `UserIntentTracker` to `config.research_model` and ran it concurrently with Companion's Turn-1 LLM call via `tokio::join!`; and scaled `decide_batch` Decision API concurrency by provider (`4` on FreeLLMApi, `8` on paid providers).
+- **Single-pass Harbor setup & cached minimal Linux Rust toolchain bundle (`benchmarks/run.py`, `benchmarks/adapters/harbor_mochi.py`):** Collapsed duplicate `apt-get` runs into one minimal `--no-install-recommends` install pass and cached a portable glibc-2.17 `rustc`+`cargo` bundle from `rust:1-slim-bookworm` (`MOCHI_RUST_BUNDLE_PATH`), eliminating per-trial 600 MB `rustup` downloads and cutting non-Rust benchmark container setup from `>360s` (`AgentSetupTimeoutError`) to ~95s.
+- **Parallel Batching & Latency Improvements (`src/llm.rs`, `src/tool_guard.rs`):** Enabled explicit `parallel_tool_calls: true` when tools are attached and omitted hardcoded `temperature: 0.2` on both Responses API and Chat Completions wire payloads, and scaled `decide_batch` Decision API concurrency by provider (`4` on FreeLLMApi, `8` on paid providers).
 - Unified TLS on `rustls`, lazy dynamic ONNX Runtime loading, sync CLI fast path (~11–12 ms startup, ~8–9 MB RSS), ~12 MB stripped LTO release binary, and O(1) append-only transcript persistence.
 
 [Unreleased]: https://github.com/53gf4u1t/mochi/commits/main
