@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import platform
+import re
 import resource
 import shutil
 import signal
@@ -222,11 +225,53 @@ def has_vision_records(records: list[dict]) -> bool:
 
 
 def find_existing_mlx_adapter(output_dir: Path) -> Path | None:
-    for name in ("adapters.safetensors", "adapter_model.safetensors"):
-        cand = output_dir / name
-        if cand.is_file() and cand.stat().st_size > 0:
-            return cand
+    for base in (output_dir, output_dir / "adapters"):
+        for name in ("adapters.safetensors", "adapter_model.safetensors"):
+            cand = base / name
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
     return None
+
+
+def resolve_local_model_path(model_id: str, allow_patterns: list[str] | None = None) -> str:
+    """Resolve an already-cached local HF snapshot first so micro-cycles stay 100% offline once downloaded."""
+    if Path(model_id).exists():
+        return model_id
+    try:
+        from huggingface_hub import snapshot_download  # type: ignore[import-not-found]
+        return str(snapshot_download(model_id, allow_patterns=allow_patterns, local_files_only=True))
+    except Exception:
+        return model_id
+
+
+def format_trainer_error(exc: Exception, model_id: str, retry_sec: float | None = None) -> str:
+    raw = str(exc)
+    low = raw.lower()
+    if "connection refused" in low or "connecterror" in low or "localentrynotfounderror" in low or "cannot find the appropriate snapshot" in low:
+        proxies = [f"{k}={os.environ[k]}" for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy", "HF_ENDPOINT") if os.environ.get(k)]
+        proxy_hint = f" (active env: {', '.join(proxies)})" if proxies else " (check internet or local proxy settings)"
+        retry = f"; retrying in {int(retry_sec)}s" if retry_sec else ""
+        return f"Offline/network error loading '{model_id}': connection refused{proxy_hint}{retry}"
+    first = raw.splitlines()[0].strip() if raw.strip() else exc.__class__.__name__
+    return f"Trainer error: {first}"
+
+
+def extract_mlx_loss(res: object, captured_out: str) -> float | None:
+    for attr in ("training_loss", "loss"):
+        v = getattr(res, attr, None)
+        if isinstance(v, (int, float)):
+            return float(v)
+    if isinstance(res, dict):
+        for k in ("training_loss", "train_loss", "loss"):
+            if isinstance(res.get(k), (int, float)):
+                return float(res[k])
+    last: float | None = None
+    for line in captured_out.splitlines():
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", line)
+        m = re.match(r"^\s*\d+\s+(\d+(?:\.\d+)?)\b", clean)
+        if m:
+            last = float(m.group(1))
+    return last
 
 
 def sleep_interruptible(seconds: float, should_stop) -> None:
@@ -245,7 +290,7 @@ def train_cycle_mlx(
 ) -> tuple[int, float | None]:
     import gc
     import mlx.core as mx  # type: ignore[import-not-found]
-    from datasets import Dataset  # type: ignore[import-not-found]
+    import mlx_lm.utils as mlx_lm_utils  # type: ignore[import-not-found]
     import mlx_tune  # type: ignore[import-not-found]
     from mlx_tune import FastLanguageModel, SFTConfig, SFTTrainer  # type: ignore[import-not-found]
 
@@ -255,22 +300,25 @@ def train_cycle_mlx(
     if hasattr(mx, "clear_cache"):
         mx.clear_cache()
 
+    allow_pats = getattr(mlx_lm_utils, "DEFAULT_ALLOW_PATTERNS", None)
+    model_source = resolve_local_model_path(args.model, allow_patterns=allow_pats)
     model_cls = getattr(mlx_tune, "FastVisionModel", FastLanguageModel) if has_vision_records(records) else FastLanguageModel
-    model, tokenizer = model_cls.from_pretrained(
-        model_name=args.model,
-        max_seq_length=int(cfg["max_seq_length"]),
-        load_in_4bit=True,
-    )
-    model = model_cls.get_peft_model(
-        model,
-        r=int(cfg["rank"]),
-        target_modules=list(cfg["target_modules"]),
-        lora_alpha=int(cfg["rank"]) * 2,
-        lora_dropout=0,
-        bias="none",
-        use_gradient_checkpointing="unsloth" if cfg.get("grad_checkpoint", True) else False,
-        random_state=42,
-    )
+    with contextlib.redirect_stdout(sys.stderr):
+        model, tokenizer = model_cls.from_pretrained(
+            model_name=model_source,
+            max_seq_length=int(cfg["max_seq_length"]),
+            load_in_4bit=True,
+        )
+        model = model_cls.get_peft_model(
+            model,
+            r=int(cfg["rank"]),
+            target_modules=list(cfg["target_modules"]),
+            lora_alpha=int(cfg["rank"]) * 2,
+            lora_dropout=0,
+            bias="none",
+            use_gradient_checkpointing="unsloth" if cfg.get("grad_checkpoint", True) else False,
+            random_state=42,
+        )
 
     # CRITICAL: Resume previously learned LoRA weights across cycles instead of wiping learned weights!
     existing_adapter = find_existing_mlx_adapter(args.output_dir)
@@ -284,7 +332,8 @@ def train_cycle_mlx(
             print(f"[mochi-clone] warning: could not resume adapter {existing_adapter}: {exc}", file=sys.stderr, flush=True)
 
     texts = [tokenizer.apply_chat_template(rec["messages"], tokenize=False, add_generation_prompt=False) for rec in records]
-    dataset = Dataset.from_dict({"text": texts})
+    # Pass plain list[dict] directly to avoid `datasets`/`dill` Pickler crashes on Python 3.14+.
+    dataset = [{"text": t} for t in texts]
     steps = max(1, int(cfg["steps_per_cycle"]))
     cooldown_s = max(0.0, float(cfg["step_cooldown_ms"]) / 1000.0)
     t_start = time.monotonic()
@@ -310,26 +359,31 @@ def train_cycle_mlx(
     try:
         while done_in_cycle < steps and not should_stop():
             chunk_steps = min(sub_chunk, steps - done_in_cycle)
-            trainer = SFTTrainer(
-                model=model,
-                tokenizer=tokenizer,
-                train_dataset=dataset,
-                dataset_text_field="text",
-                max_seq_length=int(cfg["max_seq_length"]),
-                args=SFTConfig(
-                    per_device_train_batch_size=int(cfg["batch_size"]),
-                    gradient_accumulation_steps=int(cfg["grad_accum"]),
-                    gradient_checkpointing=bool(cfg.get("grad_checkpoint", True)),
-                    warmup_steps=1 if (total_steps_done == 0 and done_in_cycle == 0) else 0,
-                    max_steps=chunk_steps,
-                    learning_rate=1e-4,
-                    bf16=True,
-                    logging_steps=1,
-                    output_dir=str(args.output_dir),
-                ),
-            )
-            res = trainer.train()
-            step_loss = getattr(res, "training_loss", None)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                trainer = SFTTrainer(
+                    model=model,
+                    tokenizer=tokenizer,
+                    train_dataset=dataset,
+                    dataset_text_field="text",
+                    max_seq_length=int(cfg["max_seq_length"]),
+                    args=SFTConfig(
+                        per_device_train_batch_size=int(cfg["batch_size"]),
+                        gradient_accumulation_steps=int(cfg["grad_accum"]),
+                        gradient_checkpointing=bool(cfg.get("grad_checkpoint", True)),
+                        warmup_steps=1 if (total_steps_done == 0 and done_in_cycle == 0) else 0,
+                        max_steps=chunk_steps,
+                        learning_rate=1e-4,
+                        bf16=True,
+                        logging_steps=1,
+                        output_dir=str(args.output_dir),
+                    ),
+                )
+                res = trainer.train()
+            captured = buf.getvalue()
+            if captured:
+                print(captured, file=sys.stderr, end="", flush=True)
+            step_loss = extract_mlx_loss(res, captured)
             if isinstance(step_loss, (int, float)):
                 raw_loss = float(step_loss)
                 ema_loss = raw_loss if ema_loss is None else (0.25 * raw_loss + 0.75 * ema_loss)
@@ -353,7 +407,8 @@ def train_cycle_mlx(
                 sleep_interruptible(cooldown_s, should_stop)
 
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        model.save_pretrained(str(args.output_dir))
+        with contextlib.redirect_stdout(sys.stderr):
+            model.save_pretrained(str(args.output_dir))
     finally:
         del model, tokenizer
         gc.collect()
@@ -394,6 +449,7 @@ def train_cycle_cuda(
     if not torch.cuda.is_available():
         raise RuntimeError("NVIDIA CUDA GPU not available; local QLoRA training requires Apple Silicon (MLX) or CUDA.")
     model_id = "Qwen/Qwen3.5-2B" if args.model.startswith("mlx-community/") else args.model
+    model_source = resolve_local_model_path(model_id)
     is_vision = has_vision_records(records)
     steps = max(1, int(cfg["steps_per_cycle"]))
     cooldown_s = max(0.0, int(cfg["step_cooldown_ms"]) / 1000.0)
@@ -404,15 +460,15 @@ def train_cycle_cuda(
     opt = None
     try:
         qcfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
-        processor = AutoProcessor.from_pretrained(model_id) if is_vision else None
-        tok = processor.tokenizer if (processor is not None and hasattr(processor, "tokenizer")) else AutoTokenizer.from_pretrained(model_id)
+        processor = AutoProcessor.from_pretrained(model_source) if is_vision else None
+        tok = processor.tokenizer if (processor is not None and hasattr(processor, "tokenizer")) else AutoTokenizer.from_pretrained(model_source)
         if tok.pad_token is None:
             tok.pad_token = tok.eos_token
         if is_vision:
             from transformers import AutoModelForImageTextToText  # type: ignore[import-not-found]
-            base = AutoModelForImageTextToText.from_pretrained(model_id, quantization_config=qcfg, device_map="auto")
+            base = AutoModelForImageTextToText.from_pretrained(model_source, quantization_config=qcfg, device_map="auto")
         else:
-            base = AutoModelForCausalLM.from_pretrained(model_id, quantization_config=qcfg, device_map="auto")
+            base = AutoModelForCausalLM.from_pretrained(model_source, quantization_config=qcfg, device_map="auto")
         args.output_dir.mkdir(parents=True, exist_ok=True)
         if (args.output_dir / "adapter_config.json").exists():
             model = PeftModel.from_pretrained(base, str(args.output_dir), is_trainable=True)
@@ -562,6 +618,7 @@ def main() -> None:
     total_steps_done = 0
     ema_loss: float | None = None
     last_trained_count = 0
+    consecutive_errors = 0
 
     while not stop_flag:
         cfg = resolve_tune_cfg(args)
@@ -612,11 +669,13 @@ def main() -> None:
 
         # Run a micro-cycle when new examples arrive OR gently refine while below 3x dataset steps
         target_floor = len(records) * 3
+        sleep_sec = max(2.0, float(cfg["poll_sec"]))
         if len(records) > last_trained_count or total_steps_done < target_floor:
             try:
                 total_steps_done, ema_loss = train_cycle(args, cfg, records, backend, total_steps_done, ema_loss, should_stop=lambda: stop_flag)
                 last_trained_count = len(records)
                 cycles += 1
+                consecutive_errors = 0
             except ImportError as exc:
                 emit({
                     "state": "unavailable",
@@ -630,6 +689,8 @@ def main() -> None:
                 })
                 return
             except Exception as exc:
+                consecutive_errors += 1
+                sleep_sec = min(300.0, max(sleep_sec, 15.0 * (2 ** min(consecutive_errors - 1, 5))))
                 emit({
                     "state": "error",
                     "preset": cfg["preset"],
@@ -638,7 +699,7 @@ def main() -> None:
                     "total_trained_steps": total_steps_done,
                     "mem_mb": current_mem_mb(),
                     "examples": len(records),
-                    "message": f"Trainer error: {exc}",
+                    "message": format_trainer_error(exc, args.model, retry_sec=sleep_sec),
                 })
         else:
             emit({
@@ -655,7 +716,7 @@ def main() -> None:
 
         if args.max_cycles > 0 and cycles >= args.max_cycles:
             break
-        time.sleep(max(2.0, float(cfg["poll_sec"])))
+        sleep_interruptible(sleep_sec, lambda: stop_flag)
 
 
 if __name__ == "__main__":

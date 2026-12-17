@@ -98,6 +98,7 @@ pub fn spawn_continuous_clone_trainer(data_dir: PathBuf, dataset_path: PathBuf, 
             loop { tokio::select! { _ = &mut stop_rx => break, _ = iv.tick() => if let Ok(raw) = fs::read_to_string(&telem_path) && let Ok(ev) = serde_json::from_str::<TrainerTelemetry>(&raw) { let _ = tx.send(ev); } } }
             return;
         };
+        let _ = crate::setup::ensure_clone_runtime_dir(&data_dir);
         let (clone_dir, out_dir) = (clone_runtime_dir(&data_dir), CloneTuneConfig::adapter_output_dir(&data_dir));
         let script = clone_dir.join("train_clone.py");
         if !script.exists() { let _ = tx.send(status_telem("unavailable", preset_s, "Clone runtime not synced; run setup")); return; }

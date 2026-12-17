@@ -518,6 +518,15 @@ fn causal_chain_clone_data_covers_all_three_sources_and_passes_train_dry_run() -
     let dry_json = String::from_utf8_lossy(&out.stdout);
     assert!(dry_json.contains("mlx-community/Qwen3.5-2B-OptiQ-4bit"));
     assert!(dry_json.contains("\"with_causal_think\": 3"));
+    let helper_check = std::process::Command::new("python3")
+        .env("HTTPS_PROXY", "http://127.0.0.1:8080")
+        .args(["-c", "import sys; sys.path.insert(0, 'clone'); import train_clone as tc; \
+            ansi = '  \\x1b[38;5;244m   1\\x1b[0m    \\x1b[1;32m3.581 ▼\\x1b[0m\\n'; \
+            assert tc.extract_mlx_loss({'status': 'success'}, ansi) == 3.581; \
+            msg = tc.format_trainer_error(RuntimeError('ConnectError: [Errno 61] Connection refused'), 'm', 30); \
+            assert 'HTTPS_PROXY=http://127.0.0.1:8080' in msg and 'retrying in 30s' in msg, msg"])
+        .output()?;
+    assert!(helper_check.status.success(), "train_clone helper check failed: {}", String::from_utf8_lossy(&helper_check.stderr));
     let _ = ClarifyingQuestion { question: "q".into(), options: vec![], multi_select: false, note_prompt: "".into(), clone_prediction: None };
     Ok(())
 }
