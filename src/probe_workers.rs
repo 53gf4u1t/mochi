@@ -713,7 +713,11 @@ async fn run_exploiter_round(
                     match verify_shortcut_exploit(config, spec, exp_scratch, ad_path, setup, baseline_rev).await {
                         Ok((true, summary)) => {
                             let bounded = crate::tool_output::format_bounded_output(&summary, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, Some(&config.tool_outputs_dir()), "shortcut_exploit", 0);
-                            let code: String = fs::read_to_string(ad_path).unwrap_or_default().chars().take(1500).collect();
+                            let resolved_ad = { let p = PathBuf::from(ad_path.trim()); if p.is_absolute() { p } else { exp_scratch.join(p) } };
+                            let code: String = fs::read_to_string(&resolved_ad)
+                                .or_else(|_| fs::read_to_string(resolved_ad.with_extension("rs")))
+                                .map(|s| s.chars().take(1500).collect())
+                                .unwrap_or_else(|_| format!("[compiled binary: {} bytes]", fs::metadata(&resolved_ad).map(|m| m.len()).unwrap_or(0)));
                             let detail = format!("setup_command={setup}\nadapter_code:\n{code}\nprobe_summary:\n{bounded}");
                             let gv = guard_report_exploit(config, llm, &gctx, "report_shortcut_exploit", why, &detail, &probe_desc_json).await;
                             if !gv.passed {

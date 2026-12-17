@@ -4,7 +4,7 @@ use crate::{
     ledger::{LivingLedger, ProbeRunSnapshot}, llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice, now_unix_ms},
     openai_types::ToolDefinition, probe::{ProbeReport, ProbeSpec}, probe_hub::{ProbeHub, ProbePlanItem}, probe_runner::ProbeRunner,
     prompts::{envelope_protocol_rule, extract_json_value, iterative_pacing_rule, peers_legend, reactive_tool_execution_rule, ste100_style_rule},
-    protocol::{DELEGATION_REQUIRED_KEYS, DelegationPacket, delegation_schema_properties}, rust_probe::discover_probes_in_dir,
+    protocol::{DELEGATION_REQUIRED_KEYS, DelegationPacket, delegation_schema_properties_for}, rust_probe::discover_probes_in_dir,
     sandbox::{PermissionApprover, SandboxPolicy}, session::sanitize_slug,
     shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, run_bash_parallel_sandboxed, run_bash_sandboxed},
     system_log::{self, SystemEventKind}, tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_bash, guard_done},
@@ -309,14 +309,14 @@ impl FastPathSession {
 }
 
 pub fn direct_executor_tools() -> Vec<ToolDefinition> {
-    let mut dispatch_props = delegation_schema_properties();
+    let mut dispatch_props = delegation_schema_properties_for(Entity::FastPathExecutor);
     dispatch_props.insert("summary".into(), json!({ "type": "string", "description": "Concise 1-line summary of the localized edit." }));
     let mut dispatch_req = vec!["summary"];
     dispatch_req.extend_from_slice(DELEGATION_REQUIRED_KEYS);
     vec![
         ToolDefinition::function(
             "dispatch_direct_executor",
-            "Fast path for small localized edits ONLY when existing Probes already cover invariants.",
+            "Send a localized edit brief directly to FastPathExecutor ONLY when existing Probes already cover invariants.",
             json!({ "type": "object", "properties": Value::Object(dispatch_props), "required": dispatch_req, "additionalProperties": false }),
         ),
         ToolDefinition::function(

@@ -7,7 +7,7 @@ use crate::{
     openai_types::ToolDefinition,
     prompts::{envelope_protocol_rule, extract_json_value, peers_legend, reactive_tool_execution_rule, ste100_style_rule},
     protocol::{
-        DelegationPacket, FOLLOWUP_REQUIRED_KEYS, FollowUpPacket, delegation_packet_schema,
+        DelegationPacket, FOLLOWUP_REQUIRED_KEYS, FollowUpPacket, delegation_packet_schema_for,
         followup_schema_properties, is_placeholder_sentinel, is_schema_echo,
     },
     system_log::{self, SystemEventKind},
@@ -454,7 +454,7 @@ pub fn parent_web_research_tools() -> Vec<ToolDefinition> {
     let mut send_req = vec!["research_id"];
     send_req.extend_from_slice(FOLLOWUP_REQUIRED_KEYS);
     vec![
-        ToolDefinition::function("web_research_spawn", "Spawn an async public-web research worker with a self-contained DelegationPacket. Worker sees ONLY what you pass.", delegation_packet_schema()),
+        ToolDefinition::function("web_research_spawn", "Spawn an async WebResearchAgent worker with a self-contained DelegationPacket for public-web lookup. Worker sees ONLY what you pass.", delegation_packet_schema_for(Entity::WebResearchAgent)),
         ToolDefinition::function("web_research_send", "Send a FollowUpPacket delta to a completed research thread for a concrete new gap.", json!({
             "type": "object",
             "properties": Value::Object(send_props),

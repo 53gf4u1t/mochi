@@ -2,6 +2,7 @@
 //! Wire tool arguments arrive as flat OpenAI `strict: true` JSON objects and render to canonical
 //! sectioned TOML (`[mission]`, `[situation]`, `[boundaries]`, `[acceptance]`, `[delta]`, SBAR).
 
+use crate::envelope::Entity;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -14,15 +15,17 @@ const PLACEHOLDER_SENTINELS: &[&str] = &[
 ];
 const SCHEMA_ECHO_MARKERS: &[&str] = &[
     "self-contained search/fetch plan", "exact facts needed and desired report format",
-    "concrete end-state or question (what, not how)", "higher-level purpose guiding judgment on surprises",
-    "verified facts or symptoms already confirmed", "unverified candidate leads to test",
-    "exact file, attachment, or url references", "mandatory requirements, invariants, or facts needed",
-    "exact user-stated bans, process rules, or hard limits", "additional user-stated bans or source restrictions",
-    "concrete out-of-scope exclusions", "exact artifact, structure, or report format expected",
-    "observable completion criteria", "non-obvious fallback if blocked or assumption fails",
-    "specific new question or unanswered gap", "why the prior report did not resolve this gap",
-    "falsifiable hypothesis to test empirically", "exact command or check that proves or falsifies this claim",
-    "specific failure vector, shortcut, or edge case that could break this plan",
+    "finished, working deliverable or fixed system end-state for specifier",
+    "working artifact, fixed runtime behavior, or verified deliverable state executor must produce",
+    "exact localized behavior change for fastpathexecutor", "self-contained read-only factual question for projectfactagent",
+    "self-contained public-web research question for webresearchagent",
+    "higher-level purpose guiding judgment on surprises", "verified facts or symptoms already confirmed",
+    "unverified candidate leads to test", "exact file, attachment, or url references",
+    "mandatory requirements, invariants, or facts needed", "exact user-stated bans, process rules, or hard limits",
+    "additional user-stated bans or source restrictions", "concrete out-of-scope exclusions",
+    "non-obvious fallback if blocked or assumption fails", "specific new question or unanswered gap",
+    "why the prior report did not resolve this gap", "falsifiable hypothesis to test empirically",
+    "exact command or check that proves or falsifies this claim", "specific failure vector, shortcut, or edge case",
     "concrete step or check preventing that failure", "observable check proving the entire objective is complete",
 ];
 fn default_plan_version() -> u32 { 1 }
@@ -305,7 +308,7 @@ pub fn agent_plan_schema() -> Value {
     obj_schema(None, [
         ("objective", str_prop("Concrete goal and verified end-state for this session.")),
         ("known_facts", str_arr_prop(None, "Directly observed facts (paths, symbols, runtime results). Pass [] on Turn 1 before recon; MUST be populated on Turn-2 revision before editing or publishing.")),
-        ("hypotheses", arr_prop(obj_schema(None, [("claim", str_prop("Falsifiable hypothesis to test empirically.")), ("test", str_prop("Exact command or check that proves or falsifies this claim."))], &["claim", "test"]), None, "Falsifiable leads to test empirically ([] if all facts are already confirmed).")),
+        ("hypotheses", arr_prop(obj_schema(None, [("claim", str_prop("Falsifiable hypothesis to test empirically.")), ("test", str_prop("Exact command or check that proves or falsifies this claim."))], &["claim", "test"]), None, "Array of {claim, test} objects (NOT plain strings) for falsifiable leads to test empirically ([] if all facts are already confirmed).")),
         ("rejected_hypotheses", str_arr_prop(None, "Disproved leads from earlier batches so you never retry dead ends ([] on Turn 1).")),
         ("steps", arr_prop(obj_schema(None, [
             ("id", str_prop("Short unique step ID (e.g. s1, s2).")), ("batch", int_prop(1, "Parallel execution wave (1 = first batch of parallel tool calls, 2 = next wave, ...).")),
@@ -313,8 +316,8 @@ pub fn agent_plan_schema() -> Value {
             ("action", str_prop("Specific command, inspection, edit, attack, or check to perform.")),
             ("targets", str_arr_prop(Some(1), "Exact files, symbols, commands, or URLs this step touches.")),
             ("verify_by", str_prop("Observable output or exit condition proving this step succeeded.")),
-        ], &["id", "batch", "depends_on", "action", "targets", "verify_by"]), Some(2), "DAG of concrete execution steps. Assign the same `batch` number (1, 2, ...) to independent steps you will execute in parallel in one turn.")),
-        ("pre_mortem", arr_prop(obj_schema(None, [("failure_mode", str_prop("Specific failure vector, shortcut, or edge case that could break this plan.")), ("mitigation", str_prop("Concrete step or check preventing that failure."))], &["failure_mode", "mitigation"]), Some(1), "Gary Klein pre-mortem: assume your first attempt fails or gets bypassed—name concrete failure modes and mitigations upfront.")),
+        ], &["id", "batch", "depends_on", "action", "targets", "verify_by"]), Some(2), "Array of {id, batch, depends_on, action, targets, verify_by} DAG step objects (min 2). Share one `batch` integer across independent parallel calls.")),
+        ("pre_mortem", arr_prop(obj_schema(None, [("failure_mode", str_prop("Specific failure vector, shortcut, or edge case that could break this plan.")), ("mitigation", str_prop("Concrete step or check preventing that failure."))], &["failure_mode", "mitigation"]), Some(1), "Array of {failure_mode, mitigation} objects (min 1): concrete ways your first attempt could fail or get bypassed and how you prevent each.")),
         ("verification_gate", str_arr_prop(Some(1), "Observable checks proving the entire objective is complete.")),
         ("prohibitions", str_arr_prop(None, "Active user bans/constraints from your contract ([] if none; never invent generic cautions).")),
     ], &["objective", "known_facts", "hypotheses", "rejected_hypotheses", "steps", "pre_mortem", "verification_gate", "prohibitions"])
@@ -335,26 +338,28 @@ pub fn sample_plan_json(with_facts: bool, prohibs: &[&str]) -> String {
     }).to_string()
 }
 
-pub const DELEGATION_REQUIRED_KEYS: &[&str] = &[
-    "objective", "why", "known_facts", "hypotheses", "artifacts",
-    "requirements", "prohibitions", "non_goals", "expected_output", "done_when", "contingency",
-];
-pub fn delegation_schema_properties() -> Map<String, Value> {
+pub const DELEGATION_REQUIRED_KEYS: &[&str] = &["objective", "why", "known_facts", "hypotheses", "artifacts", "requirements", "prohibitions", "non_goals", "expected_output", "done_when", "contingency"];
+pub fn delegation_schema_properties_for(recipient: Entity) -> Map<String, Value> {
+    let (obj_d, out_d, done_d) = match recipient {
+        Entity::Specifier => ("Finished, working deliverable or fixed system end-state for Specifier to verify via a Probe (WHAT works when done, NOT diagnosis or HOW).", "Working artifact, fixed runtime behavior, or verified deliverable state Executor must produce to pass this Probe.", "Observable pass criteria satisfied ONLY after Executor fixes the bug or builds the working deliverable."),
+        Entity::FastPathExecutor => ("Exact localized behavior change for FastPathExecutor to implement in the workspace.", "Updated workspace files and observable behavior expected after the localized edit.", "Observable checks proving the localized edit works without regressing existing Probes."),
+        Entity::ProjectFactAgent => ("Self-contained read-only factual question for ProjectFactAgent to answer from the codebase or workspace.", "Exact facts, symbols, file citations, or concise report structure to return to Companion.", "Evidence-backed answers resolving every part of the factual question."),
+        Entity::SystemEnhancer => ("Exact Mochi skill, MCP server, or plugin installation, adaptation, or fix for SystemEnhancer.", "Installed/updated extension files, verification result, and git commit summary.", "Observable checks confirming the extension is valid, audited, tested, and committed."),
+        _ => ("Self-contained public-web research question for WebResearchAgent (never local source files).", "Exact external facts, docs, citations, or report structure to return to the caller.", "Source-cited facts answering every part of the research question."),
+    };
     [
-        ("objective", str_prop("Concrete end-state or question (WHAT, not HOW).")),
-        ("why", str_prop("Higher-level purpose guiding judgment on surprises.")),
+        ("objective", str_prop(obj_d)), ("why", str_prop("Higher-level purpose guiding judgment on surprises.")),
         ("known_facts", str_arr_prop(None, "Verified facts or symptoms already confirmed (pass [] if none).")),
         ("hypotheses", str_arr_prop(None, "Unverified candidate leads to test (pass [] if none; never invent).")),
         ("artifacts", str_arr_prop(None, "Exact file, attachment, or URL references (pass [] if none).")),
         ("requirements", str_arr_prop(Some(1), "Mandatory requirements, invariants, or facts needed.")),
         ("prohibitions", str_arr_prop(None, "Exact user-stated bans, process rules, or hard limits (for example offline-only, no online solutions, forbidden sources). Downstream agents do not see chat history, so copy every user ban verbatim. Pass [] if the user stated none; never invent generic coding cautions.")),
         ("non_goals", str_arr_prop(None, "Concrete out-of-scope exclusions (pass [] if none).")),
-        ("expected_output", str_prop("Exact artifact, structure, or report format expected.")),
-        ("done_when", str_arr_prop(Some(1), "Observable completion criteria.")),
+        ("expected_output", str_prop(out_d)), ("done_when", str_arr_prop(Some(1), done_d)),
         ("contingency", json!({ "type": ["string", "null"], "description": "Non-obvious fallback if blocked or assumption fails; pass literal JSON null when unused (never \"None\")." })),
     ].into_iter().map(|(k, v)| (k.into(), v)).collect()
 }
-pub fn delegation_packet_schema() -> Value { json!({ "type": "object", "properties": Value::Object(delegation_schema_properties()), "required": DELEGATION_REQUIRED_KEYS, "additionalProperties": false }) }
+pub fn delegation_packet_schema_for(recipient: Entity) -> Value { json!({ "type": "object", "properties": Value::Object(delegation_schema_properties_for(recipient)), "required": DELEGATION_REQUIRED_KEYS, "additionalProperties": false }) }
 
 pub const FOLLOWUP_REQUIRED_KEYS: &[&str] = &["objective", "rationale", "new_facts", "requirements", "prohibitions"];
 pub fn followup_schema_properties() -> Map<String, Value> {
@@ -367,10 +372,7 @@ pub fn followup_schema_properties() -> Map<String, Value> {
     ].into_iter().map(|(k, v)| (k.into(), v)).collect()
 }
 
-pub const ESCALATION_REQUIRED_KEYS: &[&str] = &[
-    "probe_name", "request_id", "is_executor_fault", "summary",
-    "commands_run", "tried_and_failed", "observed_evidence", "flaw_analysis", "requested_resolution",
-];
+pub const ESCALATION_REQUIRED_KEYS: &[&str] = &["probe_name", "request_id", "is_executor_fault", "summary", "commands_run", "tried_and_failed", "observed_evidence", "flaw_analysis", "requested_resolution"];
 pub fn escalation_packet_schema() -> Value {
     obj_schema(None, [
         ("probe_name", str_prop("Stem of the Probe with the defect.")),

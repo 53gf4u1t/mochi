@@ -43,7 +43,8 @@ fn utc_datetime_and_mochi_envelope_roundtrip_and_delimiter_injection_resistance(
         deliv_ms,
     );
     assert!(rendered.starts_with("[Message from: User | sent 2026-12-14 13:20:05Z -> delivered 2026-12-14 13:20:42Z]\n"));
-    assert!(rendered.contains("Forwarded by Mochi Runtime."));
+    assert!(rendered.contains("Forwarded by Mochi Runtime to Companion."));
+    assert!(rendered.contains("NOT by User"));
     assert!(rendered.contains("<message>\nHello world\n</message>"));
     assert!(!rendered.contains("meter:"), "envelope must never print 'meter:' prefix");
     // Idempotent: wrapping an already-enveloped message returns it unchanged.

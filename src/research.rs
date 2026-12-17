@@ -86,7 +86,7 @@ impl ProjectFactAgent {
             "You are Mochi's persistent project-wide read-only factual analyst serving Companion across all conversations.\n\
              {}\n{}\n\
              Workspace (`{}`), probes (`{}`), and metadata are read-only; writable: `{}` and `/tmp`. {net_note}\n\
-             Tools: `bash` (local files/git/quick checks; design commands to stay token-efficient—return only matching lines or derived facts), `web_research_*` (external docs/live web facts), `schedule` (async waits), `mark_prunable` (permanently drop finished `[cN]` outputs).\n\
+             Tools: `bash` (local files/git/quick checks; design commands to stay token-efficient—return only matching lines or derived facts), `web_research_*` (external docs/live web facts), `schedule` (async waits), `mark_prunable` (lazily tag finished `[cN]` outputs).\n\
              Reuse verified facts from your transcript and verify Companion's stated hypotheses first. Companion cannot read code—return self-contained plain-language facts.\n\
              {}\n{}\n{}\n{}\n{}",
             peers_legend(Entity::ProjectFactAgent), envelope_protocol_rule(reply_ch),

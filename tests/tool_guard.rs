@@ -89,11 +89,11 @@ fn toml_protocol_roundtrip_core_vs_conditional_and_sentinel_rejection() -> Resul
 
     // 3. Schema-echo boilerplate MUST be rejected, and multi-field schema echo collapses into ONE crisp directive!
     let mut echo_pkt = clean_json.clone();
-    echo_pkt["objective"] = json!("Concrete end-state or question (WHAT, not HOW).");
+    echo_pkt["objective"] = json!("Finished, working deliverable or fixed system end-state for Specifier to verify via a Probe (WHAT works when done, NOT diagnosis or HOW).");
     let errs_echo = DelegationPacket::parse_and_validate_stage1(&echo_pkt).unwrap_err();
     assert!(!errs_echo.is_empty(), "schema-echo objective must be rejected");
     let full_echo = json!({
-        "objective": "Concrete end-state or question (WHAT, not HOW).",
+        "objective": "Finished, working deliverable or fixed system end-state for Specifier to verify via a Probe (WHAT works when done, NOT diagnosis or HOW).",
         "why": "Higher-level purpose guiding judgment on surprises.",
         "known_facts": ["Verified facts or symptoms already confirmed ([] if none)."],
         "hypotheses": ["Unverified candidate leads to test ([] if none; never invent)."],
@@ -297,20 +297,20 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
         bad_prune.contains("unknown_call_ids") && bad_prune.contains("c99") && bad_prune.contains("[c1]"),
         "unknown call_id must fail Stage 1 listing live handles: {bad_prune}"
     );
-    let short_prune = mochi::freehand::apply_guarded_mark_prunable(
+    let bad_note = mochi::freehand::apply_guarded_mark_prunable(
         GuardAgent::Specifier,
         &panic_llm,
         &mut tx,
-        "m_short",
-        &json!({"call_ids": ["c1"], "note": null, "reason": "done"}).to_string(),
+        "m_bad_note",
+        &json!({"call_ids": ["c1"], "note": "None"}).to_string(),
     );
-    assert!(short_prune.starts_with("Blocked ["), "short reason must fail Stage 1: {short_prune}");
+    assert!(bad_note.contains("placeholder_note"), "placeholder note must fail Stage 1: {bad_note}");
     let ok_prune = mochi::freehand::apply_guarded_mark_prunable(
         GuardAgent::Specifier,
         &panic_llm,
         &mut tx,
         "m_ok",
-        &json!({"call_ids": ["c1"], "note": "checked Cargo.toml", "reason": "no longer need directory listing"}).to_string(),
+        &json!({"call_ids": ["c1"], "note": "checked Cargo.toml"}).to_string(),
     );
     assert!(ok_prune.starts_with("ok (1 marked"), "valid Stage-1 mark_prunable must succeed with 0 API calls: {ok_prune}");
     let dup_prune = mochi::freehand::apply_guarded_mark_prunable(
@@ -318,12 +318,7 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
         &panic_llm,
         &mut tx,
         "m_dup",
-        &json!({
-            "call_ids": ["c1"],
-            "note": null,
-            "reason": "re-marking an already marked output"
-        })
-        .to_string(),
+        &json!({"call_ids": ["c1"], "note": null}).to_string(),
     );
     assert!(dup_prune.contains("already_marked"), "already-marked ID must fail Stage 1: {dup_prune}");
 

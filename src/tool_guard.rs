@@ -465,7 +465,7 @@ pub async fn guard_commit_probe_plan(config: &MochiConfig, llm: &dyn LlmClient, 
     let mut modes = vec![
         mode("context_preservation", "Compare proposed_plan.probes against user_messages/context and available_attachments. Are essential user requirements, file paths, and attachments preserved?", "preserves_user_requirements", "Essential user requirements, target paths, and attachments from user_messages/context are carried into proposed_plan.probes", "drops_user_requirements", "Drops essential user requirements, target paths, or attachments from user_messages/context", "Blocked [context_preservation]: Downstream Specifiers never see your chat history. Carry over all essential user requirements, file paths, and attachment details into each Probe packet."),
         mode("what_vs_how", "Do proposed_plan.probes specify observable outcomes to verify, or dictate specific internal source code edits?", "defines_outcomes_to_verify", "Describes observable behaviors, symptoms, or verification targets rather than source code edits", "dictates_code_edits", "Dictates modifying specific internal functions, variables, or exact code patches", "Blocked [what_vs_how]: Define observable WHAT outcomes and user symptoms, never unverified root causes or internal HOW steps. Place unverified suspicions only in `hypotheses` so Specifiers prove WHY empirically."),
-        mode("deliverable_type", "Compare proposed_plan.probes (probe_name, objective, expected_output, done_when) against user_messages. Do the Probes verify the finished, fixed end-state deliverable requested by the user, or stop at diagnosis/analysis/bug-reproduction/process steps?", "verifies_finished_fixed_deliverable", "Every Probe verifies the finished, working/fixed end-state requested in user_messages (passes ONLY once the requested fix, code, tests, or deliverable actually works)", "diagnosis_or_process_only", "Turns a fix/build request from user_messages into a diagnosis, investigation, root-cause-analysis document, bug-reproduction-only Probe (e.g. probe_name/objective only identifies or documents the root cause instead of verifying the fix works), or describes a non-verifiable process step like explore/analyze/plan", "Blocked [deliverable_type]: Probes verify the FINISHED, FIXED end-state that Executor must satisfy (passing ONLY when the bug is fixed or deliverable works)—never a diagnosis, root-cause-analysis document, or bug-reproduction-only Probe. Rewrite `probe_name`, `objective`, `expected_output`, and `done_when` around the working fixed deliverable."),
+        mode("deliverable_type", "Compare proposed_plan.probes against user_messages. Do the Probes verify the finished working deliverable/fix requested, or only diagnosis/analysis/process steps?", "verifies_finished_deliverable", "Probes verify the finished working fix or deliverable requested in user_messages", "diagnosis_or_process_only", "Turns a fix/build request into a diagnosis, root-cause report, bug-repro-only Probe, or non-verifiable process step", "Blocked [deliverable_type]: Probes verify the finished, fixed end-state Executor must satisfy (not diagnosis, root-cause reports, or process steps). Rewrite `probe_name`, `objective`, `expected_output`, and `done_when` around the working deliverable."),
         mode("acceptance_quality", "Classify the probes' done_when acceptance criteria.", "concrete_verifiable", "Specifies concrete observable behaviors, outputs, or testable pass/fail conditions", "vague_platitude", "Only hollow slogans like 'works properly', 'looks good', or 'clean code' with no testable behavior", "Blocked [acceptance_quality]: State concrete, observable verification criteria in `expected_output` and `done_when`."),
     ];
     if !parent_prohibs.is_empty() {
@@ -614,26 +614,25 @@ pub async fn guard_schedule(agent: GuardAgent, config: &MochiConfig, llm: &dyn L
 
 #[allow(clippy::too_many_arguments)]
 pub fn guard_mark_prunable(
-    agent: GuardAgent, llm: &dyn LlmClient,
-    call_ids: &[String], note: Option<&str>, reason: &str, live_call_headers: &[String],
-    valid_new_ids: &[String], already_marked_ids: &[String], unknown_ids: &[String],
+    agent: GuardAgent, llm: &dyn LlmClient, call_ids: &[String], note: Option<&str>,
+    live_call_headers: &[String], valid_new_ids: &[String], already_marked_ids: &[String], unknown_ids: &[String],
 ) -> GuardVerdict {
-    if call_ids.is_empty() { return stage1_fail(llm, agent, "mark_prunable", "empty_call_ids", "Blocked [empty_call_ids]: `call_ids` must list at least one `[cN]` ID.".into(), reason); }
+    let summary = note.unwrap_or("");
+    if call_ids.is_empty() { return stage1_fail(llm, agent, "mark_prunable", "empty_call_ids", "Blocked [empty_call_ids]: `call_ids` must list at least one `[cN]` ID.".into(), summary); }
     if !unknown_ids.is_empty() {
         let live: Vec<&str> = live_call_headers.iter().filter_map(|h| h.split_whitespace().next()).collect();
         let live_str = if live.is_empty() { "(none)".to_string() } else { live.join(", ") };
-        return stage1_fail(llm, agent, "mark_prunable", "unknown_call_ids", format!("Blocked [unknown_call_ids]: Unknown, future, or already-pruned call_ids: {}. Currently live handles: {live_str}.", unknown_ids.join(", ")), reason);
+        return stage1_fail(llm, agent, "mark_prunable", "unknown_call_ids", format!("Blocked [unknown_call_ids]: Unknown, future, or already-pruned call_ids: {}. Currently live handles: {live_str}.", unknown_ids.join(", ")), summary);
     }
-    if valid_new_ids.is_empty() && already_marked_ids.is_empty() { return stage1_fail(llm, agent, "mark_prunable", "empty_call_ids", "Blocked [empty_call_ids]: `call_ids` must list at least one valid non-blank `[cN]` ID.".into(), reason); }
-    if valid_new_ids.is_empty() && !already_marked_ids.is_empty() { return stage1_fail(llm, agent, "mark_prunable", "already_marked", format!("Blocked [already_marked]: Requested call_ids are already marked prunable ({}). Do not re-mark them.", already_marked_ids.join(", ")), reason); }
-    if let Err(v) = check_reason(llm, agent, "mark_prunable", "invalid_reason", reason, 12) { return v; }
+    if valid_new_ids.is_empty() && already_marked_ids.is_empty() { return stage1_fail(llm, agent, "mark_prunable", "empty_call_ids", "Blocked [empty_call_ids]: `call_ids` must list at least one valid non-blank `[cN]` ID.".into(), summary); }
+    if valid_new_ids.is_empty() && !already_marked_ids.is_empty() { return stage1_fail(llm, agent, "mark_prunable", "already_marked", format!("Blocked [already_marked]: Requested call_ids are already marked prunable ({}). Do not re-mark them.", already_marked_ids.join(", ")), summary); }
     if let Some(n) = note {
         let t = n.trim();
-        if is_placeholder_sentinel(t) { return stage1_fail(llm, agent, "mark_prunable", "placeholder_note", format!("Blocked [placeholder_note]: `note` contains placeholder {t:?}; pass literal JSON `null` (unquoted) for dead ends, never the string \"None\"."), reason); }
-        if t.len() < 12 { return stage1_fail(llm, agent, "mark_prunable", "trivial_note", "Blocked [trivial_note]: Pass literal JSON `null` for dead ends, or record exact durable facts (paths, symbols, line numbers, verified results).".into(), reason); }
+        if is_placeholder_sentinel(t) { return stage1_fail(llm, agent, "mark_prunable", "placeholder_note", format!("Blocked [placeholder_note]: `note` contains placeholder {t:?}; pass literal JSON `null` (unquoted) for dead ends, never the string \"None\"."), summary); }
+        if t.len() < 12 { return stage1_fail(llm, agent, "mark_prunable", "trivial_note", "Blocked [trivial_note]: Pass literal JSON `null` for dead ends, or record exact durable facts (paths, symbols, line numbers, verified results).".into(), summary); }
     }
     let v = GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code");
-    emit_guard_record(llm, agent, "mark_prunable", &v, reason);
+    emit_guard_record(llm, agent, "mark_prunable", &v, summary);
     v
 }
 

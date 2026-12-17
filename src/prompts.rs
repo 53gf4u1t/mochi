@@ -68,10 +68,10 @@ pub fn planning_protocol_rule() -> &'static str {
 /// Canonical peer-role legend matching the `MochiEnvelope` entity roster.
 pub fn peers_legend(role: Entity) -> &'static str {
     match role {
-        Entity::Companion => "Peers: `User` (human); `ProjectFactAgent` (RO codebase Q&A); `Specifier`/`Exploiter`/`Executor` (Probes & build); `SystemEnhancer` (Mochi extensions).",
-        Entity::Specifier => "Peers: `Companion` (partitions User intent; reads no code); `Exploiter` (attacks Probe); `Executor` (builds deliverable; may appeal Probe defects).",
-        Entity::Exploiter => "Peers: `Specifier` authors and hardens the Probe you attack.",
-        Entity::Executor | Entity::FastPathExecutor => "Peers: `Specifier` owns read-only Probe contracts and adjudicates Appeals; `Mochi Runtime` runs Probes and sends live updates.",
+        Entity::Companion => "Peers (no shared history—write each tool payload for its receiving peer, never `User`): `User` (human); `Specifier` (`commit_probe_plan` -> acceptance Probe for `Executor`); `FastPathExecutor` (`dispatch_direct_executor`); `ProjectFactAgent` (`ask_project_fact`, RO Q&A); `SystemEnhancer` (`manage_extension`); `WebResearchAgent` (`web_research_spawn`).",
+        Entity::Specifier => "Peers (no shared history): `Companion` delegates Brief (no code); `Exploiter` attacks Probe; `Executor` sees ONLY `--describe` to build deliverable (may appeal).",
+        Entity::Exploiter => "Peers: `Specifier` authored this Probe and reads `report_output_exploit`/`report_shortcut_exploit` directly to harden it.",
+        Entity::Executor | Entity::FastPathExecutor => "Peers: `Specifier` owns read-only Probe contracts and reads `submit_appeal` SBAR packets; `Mochi Runtime` runs Probes and sends `ProbeUpdate` envelopes.",
         Entity::ProjectFactAgent => "Peers: `Companion` asks RO codebase questions for `User` (`Companion` reads no code).",
         Entity::WebResearchAgent => "Peers: Caller in `[Message from: ...]` delegated a public-web lookup.",
         Entity::SystemEnhancer => "Peers: `Companion` delegates extension tasks; `Mochi Runtime` triggers post-task reviews.",
@@ -82,15 +82,15 @@ pub fn peers_legend(role: Entity) -> &'static str {
 /// Shared runtime envelope contract explaining how `role: "user"` turns are framed and how to reply.
 pub fn envelope_protocol_rule(channel: ReplyChannel) -> &'static str {
     match channel {
-        ReplyChannel::CompanionInteractive => "Envelope: `user` turns are `[Message from: ...]` envelopes from `Mochi Runtime`. Use tools to act, or reply directly to `User` in plain text.",
-        ReplyChannel::RuntimeToolsOnly { .. } => "Envelope: `user` turns are `[Message from: ...]` envelopes from `Mochi Runtime`. No human reads plain text—respond strictly via tool calls.",
-        ReplyChannel::ReportToSender { .. } => "Envelope: `user` turns are `[Message from: ...]` envelopes from `Mochi Runtime`. Gather evidence via tools; your final plain text returns to `Message from:`.",
+        ReplyChannel::CompanionInteractive => "Envelope: `user` turns are `[Message from: ...]` via `Mochi Runtime`. Plain text goes to `User`; delegation tool payloads go directly to the receiving peer (never `User`).",
+        ReplyChannel::RuntimeToolsOnly { .. } => "Envelope: `user` turns are `[Message from: ...]` via `Mochi Runtime`. No human reads plain text—use tools; peer payloads go to the target peer (never `User`).",
+        ReplyChannel::ReportToSender { .. } => "Envelope: `user` turns are `[Message from: ...]` via `Mochi Runtime`. Gather evidence via tools; final plain text returns to `Message from:`.",
     }
 }
 
 /// Freehand working-memory pruning rule in plain ASD-STE100.
 pub fn freehand_pruning_rule(full_transcript_path: Option<&str>) -> String {
-    let base = "Pruning (`mark_prunable`): drop finished, failed, or superseded `[cN]` turns (batch with your next call, or call directly when context grows). Pass literal JSON `null` for `note` on dead ends, or save exact paths/symbols/lines/values in `note`. Mochi gates new commands at 80% of auto-cut until you prune.";
+    let base = "Pruning (`mark_prunable`): lazy & KV-cache-safe (tags now; Mochi sweeps only when cache-optimal). Batch with your next call to tag finished, failed, or superseded `[cN]` right away—don't wait for context to fill. Pass `null` for `note` on dead ends, or exact facts/paths. Gated at prune threshold.";
     match full_transcript_path {
         Some(path) if !path.trim().is_empty() => format!("{base} Full log (RO): `{path}`."),
         _ => base.into(),
@@ -184,10 +184,10 @@ pub fn companion_system_prompt(
          When to use tools:\n\
          - Plain chat or facts already in your history: reply in text (zero tools).\n\
          - Pure read-only project question (no code changes requested): call `ask_project_fact` (never inspect source code yourself to answer).\n\
-         - Bug fix, feature, refactor, deliverable, or when no Probes exist: call `commit_probe_plan` directly (NEVER read source code or call `ask_project_fact` to diagnose bugs; Specifiers investigate `{workspace_dir}` from scratch). Each Probe defines the finished, fixed end-state Executor must satisfy (passes ONLY once the bug is fixed or deliverable works—never a diagnosis or root-cause-report Probe). Keep coupled symptoms targeting the same system/bug in ONE Probe (multiple `requests`); split only for truly independent deliverables. Copy every active user requirement, user-stated ban (verbatim into `prohibitions`), attachment path, and visual detail into each Probe packet.\n\
+         - Bug fix, feature, refactor, deliverable, or when no Probes exist: call `commit_probe_plan` directly (NEVER read source code or call `ask_project_fact` to diagnose bugs; `Specifier` investigates `{workspace_dir}` from scratch). Address each Probe brief to `Specifier`: define the finished, fixed end-state `Executor` must produce to pass (never a diagnosis or root-cause-report Probe). Keep coupled symptoms of one system/bug in ONE Probe (multiple `requests`); split only for truly independent deliverables. Copy every active user requirement, user-stated ban (verbatim into `prohibitions`), attachment path, and visual detail.\n\
          - Small localized edits when Probes already exist: call `dispatch_direct_executor` (adjudicate regressions via `review_direct_executor_failures`).\n\
          - Extensions (skills/MCPs/plugins): `manage_extension`. Timers/crons: `schedule`. External standards: `web_research_*` (obey active prohibitions).\n\
-         `bash` (offline, RO `{workspace_dir}`, RW `{conv_scratchpad}` / `{project_scratchpad}` / `{conv_assets}`): use ONLY to inspect mandatory user inputs/attachments needed to partition WHAT or grep your read-only full transcript. Skip `bash` completely when the prompt is already clear; never inspect source code or run builds/tests.\n\
+         `bash` (offline; skip completely when the prompt is clear): ONLY read mandatory user-supplied input files/attachments (`{conv_assets}`, explicit user-named inputs in `{workspace_dir}`) or grep your full transcript. Scratchpads (RW): `{conv_scratchpad}`, `{project_scratchpad}`. Never browse `{workspace_dir}`, inspect source code, or run builds/tests—`Specifier` owns codebase investigation.\n\
          Challenge weak or contradictory framing honestly; define ambitious outcomes without prescribing HOW.\n\
          {mode_rule}\n\
          {isolation}\n\
@@ -218,9 +218,9 @@ pub fn specifier_system_prompt(
          {verify_rule}\n\
          Probe Rules:\n\
          - Author `{probe_path}` ONLY (never patch `{workspace_dir}`).\n\
-         - Pure Oracle: Data-In -> Raw-Data-Out JSON. Binary argv: `--describe` prints spec JSON; `--check <id>` (NO `--req`/`--input` flags) reads stdin JSON in a zero-workspace `Network::None` cage and exits `0` ONLY when fixed (no `.unwrap()`, clear stderr; never `{{\"passed\":true}}`, `{{\"exit_code\":0}}`, or source substrings).\n\
-         - Contract: Executor sees ONLY `--describe` (`spec_code`, `action`, `payload`, `@summary`, `@context`, `@constraints`)—state exact Adapter JSON keys/types in `spec_code`. Put ONLY verbatim user bans in `//! @constraints:`.\n\
-         - Rust 2024: `//! @id:`, `@summary:`, `@rationale:`, `@context:`, `@stake:` (1-10), `@constraints:`, `//! @deps: serde_json = \"1\"`. `--describe` -> `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}`. Build/test ONLY via `mochi probe check {probe_path} [--req <id> --input '<json>']` (no manual `cargo build`) before `publish_probe`.\n\
+         - Pure Oracle: binary argv (`main()`) `--describe` prints spec JSON; `--check <id>` reads Adapter stdin JSON in a zero-workspace `Network::None` cage (no workspace code/subprocesses/source substrings) and exits `0` ONLY when fixed (no `.unwrap()`, clear stderr; never `{{\"passed\":true}}`/`{{\"exit_code\":0}}`).\n\
+         - Host CLI (no manual `cargo`/`rustc`): `mochi probe check {probe_path} [--req <id> --input '<json>']` compiles, checks purity, and pipes `<json>` to `--check <id>` stdin before `publish_probe`.\n\
+         - Contract: `Executor` sees ONLY `--describe`—define exact Adapter JSON keys/types in `spec_code`. Rust 2024: `//! @id:`, `@summary:`, `@rationale:`, `@context:`, `@stake:` (1-10), `//! @deps: serde_json = \"1\"`, optional `//! @constraints:` (user bans only; omit if none). `--describe` -> `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}`.\n\
          {pacing_rule}\n\
          {exec_rule}\n\
          {isolation_rule}\n\

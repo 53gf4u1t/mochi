@@ -340,7 +340,6 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
         "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, Some("/tmp/spec_orders_full.jsonl"),
     );
     assert!(probe_prompt.contains("Pure Oracle:"));
-    assert!(probe_prompt.contains("Data-In (`payload`) -> Raw-Data-Out"));
     assert!(probe_prompt.contains("//! @deps:"));
     assert!(probe_prompt.contains("/tmp/spec_orders_full.jsonl"));
     assert!(probe_prompt.contains("Verification protocol:"));

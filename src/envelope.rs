@@ -113,13 +113,13 @@ fn escape_close_tag(raw: &str) -> String {
 fn routing_line(from: Entity, channel: ReplyChannel) -> String {
     match channel {
         ReplyChannel::CompanionInteractive if from == Entity::MochiRuntime =>
-            "(Use tool calls to act; write a direct plain-text reply only when answering User without tools.)".into(),
+            "(To Companion. Plain-text replies go to User; delegation tool payloads are read directly by the target peer agent, NOT by User.)".into(),
         ReplyChannel::CompanionInteractive =>
-            "(Forwarded by Mochi Runtime. Use tool calls to act; write a direct plain-text reply only when answering User without tools.)".into(),
-        ReplyChannel::RuntimeToolsOnly { .. } if from == Entity::MochiRuntime =>
-            "(Respond only via tool calls; no human reads plain text.)".into(),
+            "(Forwarded by Mochi Runtime to Companion. Plain-text replies go to User; delegation tool payloads are read directly by the target peer agent, NOT by User.)".into(),
+        ReplyChannel::RuntimeToolsOnly { recipient } if from == Entity::MochiRuntime =>
+            format!("(To {}. Respond only via tool calls; no human reads plain text. Peer-facing tool payloads are read directly by the target peer, NOT by User.)", recipient.as_str()),
         ReplyChannel::RuntimeToolsOnly { recipient } =>
-            format!("(Forwarded by Mochi Runtime to {}. Respond only via tool calls; no human reads plain text.)", recipient.as_str()),
+            format!("(Forwarded by Mochi Runtime to {}. Respond only via tool calls; no human reads plain text. Peer-facing tool payloads are read directly by the target peer, NOT by User.)", recipient.as_str()),
         ReplyChannel::ReportToSender { recipient } if from == Entity::MochiRuntime =>
             format!("(Mochi Runtime notice to {}. Use tool calls to gather evidence; your final plain-text response is returned to the caller.)", recipient.as_str()),
         ReplyChannel::ReportToSender { recipient } =>

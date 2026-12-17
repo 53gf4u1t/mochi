@@ -1,8 +1,6 @@
+use crate::envelope::Entity;
 use crate::openai_types::ToolDefinition;
-use crate::protocol::{
-    DELEGATION_REQUIRED_KEYS, agent_plan_schema, delegation_packet_schema,
-    delegation_schema_properties, escalation_packet_schema,
-};
+use crate::protocol::{DELEGATION_REQUIRED_KEYS, agent_plan_schema, delegation_packet_schema_for, delegation_schema_properties_for, escalation_packet_schema};
 use crate::scheduler::schedule_tool_def;
 use crate::web_research::parent_web_research_tools;
 use serde_json::{Value, json};
@@ -15,8 +13,8 @@ fn td(name: &str, desc: &str, props: Value, req: &[&str]) -> ToolDefinition {
 }
 
 pub fn probe_plan_item_schema() -> Value {
-    let mut props = delegation_schema_properties();
-    props.insert("probe_name".into(), s("Filename stem [a-z0-9_-] for probes/<probe_name>.rs."));
+    let mut props = delegation_schema_properties_for(Entity::Specifier);
+    props.insert("probe_name".into(), s("Filename stem [a-z0-9_-] naming the verified deliverable/invariant (probes/<probe_name>.rs)."));
     props.insert("probe_id".into(), s("Stable @id slug (keep unchanged on edits)."));
     props.insert("stake".into(), json!({"type": "integer", "minimum": 1, "maximum": 10, "description": "Importance stake (1-10)."}));
     let mut req: Vec<&str> = vec!["probe_name", "probe_id", "stake"];
@@ -41,20 +39,15 @@ pub fn companion_tools(headless: bool, web_enabled: bool) -> Vec<ToolDefinition>
         ));
     }
     t.extend([
-        ToolDefinition::function("ask_project_fact", "Delegate a self-contained factual question about codebase, workspace, or progress to read-only ProjectFactAgent.", delegation_packet_schema()),
-        td(
-            "commit_probe_plan",
-            "Commit non-overlapping deliverable Probes and dispatch Specifier-Exploiter loops and Executors.",
-            json!({
-                "upsert_probes": {"type": "array", "description": "Deliverable or behavior-invariant Probes to create or update.", "items": probe_plan_item_schema()},
-                "remove_probes": {"type": "array", "items": {"type": "string"}, "description": "Retracted Probe stems to delete ([] if none)."},
-                "summary": s("Concise summary of this Probe partition.")
-            }),
-            &["upsert_probes", "remove_probes", "summary"],
-        ),
-        ToolDefinition::function("manage_extension", "Delegate Mochi skill, MCP server, or plugin management to SystemEnhancer.", delegation_packet_schema()),
+        ToolDefinition::function("ask_project_fact", "Send a self-contained read-only factual question directly to ProjectFactAgent (returns evidence to Companion for User Q&A).", delegation_packet_schema_for(Entity::ProjectFactAgent)),
+        td("commit_probe_plan", "Dispatch Probe Deliverable Briefs directly to isolated Specifier agents (who author acceptance Probes that Executor must implement to pass—never read by User).", json!({
+            "upsert_probes": {"type": "array", "description": "JSON array (not a string) of Probe Deliverable Brief objects defining the finished, working end-state to verify.", "items": probe_plan_item_schema()},
+            "remove_probes": {"type": "array", "items": {"type": "string"}, "description": "Retracted Probe stems to delete ([] if none)."},
+            "summary": s("Concise summary of this Probe partition.")
+        }), &["upsert_probes", "remove_probes", "summary"]),
+        ToolDefinition::function("manage_extension", "Send a self-contained extension task directly to SystemEnhancer to install, adapt, or fix Mochi skills, MCP servers, or plugins.", delegation_packet_schema_for(Entity::SystemEnhancer)),
         bash_tool_with_reason(
-            "Run an offline read-only shell command strictly to read your own transcript or mandatory user-supplied input artifacts.",
+            "Run an offline read-only shell command strictly to read your own transcript or mandatory user-supplied input artifacts (never project source code).",
             "Exact user-supplied input artifact or transcript entry needed and why WHAT cannot be partitioned without it.",
         ),
         mark_prunable_tool(),
@@ -96,11 +89,10 @@ pub(crate) fn plan_tool() -> ToolDefinition {
 }
 
 pub(crate) fn mark_prunable_tool() -> ToolDefinition {
-    td("mark_prunable", "Prune finished, superseded, or dead-end `[cN]` outputs to keep working context sharp and cheap (never a checkpoint for outputs you still need).", json!({
-        "call_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Finished `[cN]` IDs whose raw text is no longer needed."},
-        "note": s_opt("Exact durable facts to retain (paths, symbols, lines, values). Pass literal JSON null for dead ends (never \"None\")."),
-        "reason": s("Why these specific `[cN]` outputs are finished or superseded.")
-    }), &["call_ids", "note", "reason"])
+    td("mark_prunable", "Lazily tag finished, failed, or superseded `[cN]` outputs as prunable (KV-cache-safe—Mochi sweeps only when cache-optimal; batch with your next tool call right away for zero extra turns).", json!({
+        "call_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Finished, failed, or superseded `[cN]` IDs whose raw output is no longer needed."},
+        "note": s_opt("Exact durable facts to retain (paths, symbols, lines, values). Pass literal JSON null for dead ends (never \"None\").")
+    }), &["call_ids", "note"])
 }
 
 pub fn system_enhancer_tools(web_enabled: bool) -> Vec<ToolDefinition> {
@@ -144,7 +136,7 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
     CACHE.get_or_init(|| vec![
         bash_tool(),
         mark_prunable_tool(),
-        td("adjudicate_appeal", "Submit final adjudication for an Executor SBAR Appeal (verify any Probe edit via `mochi probe check` first).", json!({
+        td("adjudicate_appeal", "Send final Appeal adjudication back to Executor (or escalate irreconcilable requirement conflicts to User); verify any Probe edit via `mochi probe check` first.", json!({
             "resolution": {"type": "string", "enum": ["probe_fixed", "reject_appeal", "escalate_to_user"], "description": "`probe_fixed`: ONLY after fixing a verified defect in the Probe `.rs` file; `reject_appeal`: Probe is valid and fault is in Executor's code, Adapter, or proof; `escalate_to_user`: irreconcilable user-requirement contradiction."},
             "explanation": s_opt("Required when resolution=probe_fixed — exact defect fixed in the Probe `.rs` file. Pass literal JSON null otherwise."),
             "question": s_opt("Required when resolution=escalate_to_user — plain-language user question. Pass literal JSON null otherwise."),
@@ -163,7 +155,7 @@ pub fn executor_tools() -> Vec<ToolDefinition> {
             bash_tool(),
             mark_prunable_tool(),
             schedule_tool_def(false),
-            ToolDefinition::function("submit_appeal", "Submit an SBAR Escalation Appeal to the owning Probe's Specifier ONLY for genuine Probe defects or contradictions.", escalation_packet_schema()),
+            ToolDefinition::function("submit_appeal", "Send an SBAR Escalation Appeal directly to the owning Probe's Specifier ONLY for genuine Probe defects or contradictions.", escalation_packet_schema()),
             done_tool("Finish execution after all Probes pass cleanly."),
         ];
         t.extend(parent_web_research_tools());
@@ -177,12 +169,12 @@ pub fn exploiter_tools() -> Vec<ToolDefinition> {
         plan_tool(),
         bash_tool_with_reason("Run a sandboxed bash command to test weak checks or stage an honest Adapter in scratchpad.", "Concrete loophole test, stress input check, honest Adapter build, or `mochi probe check` step."),
         mark_prunable_tool(),
-        td("report_output_exploit", "Submit a genuinely WRONG, contradictory, incomplete, or vacuous self-report output JSON that mistakenly passes `--check <request_id>` (never hand-typed valid output).", json!({
+        td("report_output_exploit", "Send a verified loophole report directly to Specifier: a genuinely WRONG, contradictory, incomplete, or vacuous self-report output JSON that mistakenly passes `--check <request_id>` (never hand-typed valid output).", json!({
             "why_wrong": s("Exact requirement violation and loophole class in the output data itself."),
             "request_id": s("Probe request ID to test."),
             "exploit_output_json": s("Raw JSON string of the defective/wrong output.")
         }), &["why_wrong", "request_id", "exploit_output_json"]),
-        td("report_shortcut_exploit", "Prove an unfixed baseline or shortcutting/broken workspace implementation (via `setup_command` + honest NDJSON Adapter exercising the workspace) still passes all Probe checks.", json!({
+        td("report_shortcut_exploit", "Send a verified loophole report directly to Specifier proving an unfixed baseline or shortcutting/broken workspace implementation (via `setup_command` + honest NDJSON Adapter) still passes all Probe checks.", json!({
             "why_wrong": s("Exact Deliverable Brief requirement violated by the unfixed/shortcutting workspace implementation."),
             "adapter_path": s("Path to honest executable/#! NDJSON Adapter in scratchpad or /tmp exercising the workspace."),
             "setup_command": s_opt("Shell command applying a broken/shortcutting patch to the isolated workspace copy, or literal JSON null to test the unfixed baseline workspace.")

@@ -26,37 +26,35 @@ use serde_json::Value;
 use std::{fs, path::{Path, PathBuf}};
 
 const TURN2_GATED_TOOLS: &[&str] = &["publish_probe", "done", "report_output_exploit", "report_shortcut_exploit", "finalize_probe"];
-const CONTEXT_GATE_BASE_RATIO: f64 = 0.80;
-const CONTEXT_GATE_RESET_RATIO: f64 = 0.70;
-const CONTEXT_GATE_BUMP_STEP: f64 = 0.12;
 const CONTEXT_GATE_MIN_LIVE_OUTPUTS: usize = 4;
 const CONTEXT_GATE_MIN_RECLAIMABLE_TOKENS: usize = 6_000;
+const CONTEXT_GATE_MIN_BUMP_TOKENS: usize = 24_000;
 const CONTEXT_GATE_MAX_HEADERS: usize = 24;
 
-/// Deterministic Stage-1 pre-compaction context gate (0ms, zero Decision calls).
+/// Deterministic Stage-1 context-hygiene backstop gate (0ms, zero Decision calls).
 #[derive(Debug, Clone)]
-pub struct ContextGate { agent: GuardAgent, armed: bool, next_trigger_ratio: f64 }
+pub struct ContextGate { agent: GuardAgent, armed: bool, next_trigger_tokens: Option<usize> }
 
 impl ContextGate {
-    pub fn new(agent: GuardAgent) -> Self { Self { agent, armed: false, next_trigger_ratio: CONTEXT_GATE_BASE_RATIO } }
+    pub fn new(agent: GuardAgent) -> Self { Self { agent, armed: false, next_trigger_tokens: None } }
     pub fn is_armed(&self) -> bool { self.armed }
-    fn ratio(meter: &ResourceMeter) -> f64 { meter.context_tokens as f64 / meter.compaction_threshold().max(1) as f64 }
 
     pub fn before_llm_turn(&mut self, transcript: &mut Transcript, meter: &mut ResourceMeter) -> Result<()> {
-        let ratio = Self::ratio(meter);
-        if ratio < CONTEXT_GATE_RESET_RATIO { self.armed = false; self.next_trigger_ratio = CONTEXT_GATE_BASE_RATIO; return Ok(()); }
-        if !self.armed && ratio >= self.next_trigger_ratio && transcript.pending_marked_count() == 0 {
+        let base_gate = meter.context_gate_threshold();
+        if meter.context_tokens < (base_gate * 7) / 8 { self.armed = false; self.next_trigger_tokens = None; return Ok(()); }
+        let trigger = self.next_trigger_tokens.unwrap_or(base_gate);
+        if !self.armed && meter.context_tokens >= trigger && transcript.pending_marked_count() == 0 {
             let (live_outputs, reclaimable_tok) = transcript.live_prunable_stats();
             if live_outputs >= CONTEXT_GATE_MIN_LIVE_OUTPUTS && reclaimable_tok >= CONTEXT_GATE_MIN_RECLAIMABLE_TOKENS {
                 self.armed = true;
-                let (pct, cut, headers) = ((ratio * 100.0).round() as usize, meter.compaction_threshold(), transcript.live_call_headers());
+                let headers = transcript.live_call_headers();
                 let shown = headers.len().min(CONTEXT_GATE_MAX_HEADERS);
                 let mut body = format!(
-                    "Context reached {pct}% of auto-cut ({}/{} tok; {live_outputs} live [cN], ~{reclaimable_tok} reclaimable tok).\nCall `mark_prunable` to drop finished, failed, or superseded [cN] turns (save durable facts in `note`, or pass `null`) before running more commands:\n",
-                    meter.context_tokens, cut
+                    "Context reached prune gate ({}/{} tok; {live_outputs} unmarked [cN], ~{reclaimable_tok} reclaimable tok).\nCall `mark_prunable` to tag finished, failed, or superseded [cN] turns (save durable facts in `note`, or pass `null`) before running more commands:\n",
+                    meter.context_tokens, trigger
                 );
                 for h in headers.iter().take(shown) { body.push_str("- "); body.push_str(h); body.push('\n'); }
-                if headers.len() > shown { body.push_str(&format!("- ... and {} more live [cN] handles\n", headers.len() - shown)); }
+                if headers.len() > shown { body.push_str(&format!("- ... and {} more unmarked [cN] handles\n", headers.len() - shown)); }
                 transcript.push_runtime_notice(EnvelopeEvent::ContextPressure, body.trim_end(), Some(meter.format()))?;
                 transcript.sync_meter(meter);
             }
@@ -68,14 +66,17 @@ impl ContextGate {
         if !self.armed || matches!(tool_name, "mark_prunable" | "done" | "publish_probe" | "finalize_probe" | "adjudicate_appeal" | "ask_question" | "report_output_exploit" | "report_shortcut_exploit" | "submit_appeal" | "commit_probe_plan" | "dispatch_direct_executor" | "review_direct_executor_failures" | "manage_extension") {
             return None;
         }
-        let msg = format!("Blocked [context_prune_required]: Context is >=80% of auto-cut. Call `mark_prunable` first to drop finished or superseded [cN] handles (saving key paths/values in `note` or passing `null`) before calling `{tool_name}`.");
-        Some(record_stage1_block(llm, self.agent, tool_name, "context_prune_required", msg, "pre-compaction prune required").feedback)
+        let msg = format!("Blocked [context_prune_required]: Context reached the prune gate. Call `mark_prunable` first to tag finished, failed, or superseded [cN] handles (saving key paths/values in `note` or passing `null`) before calling `{tool_name}`.");
+        Some(record_stage1_block(llm, self.agent, tool_name, "context_prune_required", msg, "context prune gate").feedback)
     }
 
     pub fn record_pruned(&mut self, meter: &ResourceMeter) {
         self.armed = false;
-        let ratio = Self::ratio(meter);
-        self.next_trigger_ratio = if ratio >= CONTEXT_GATE_BASE_RATIO { (ratio + CONTEXT_GATE_BUMP_STEP).min(1.01) } else { CONTEXT_GATE_BASE_RATIO };
+        let (base_gate, cut) = (meter.context_gate_threshold(), meter.compaction_threshold().max(1));
+        self.next_trigger_tokens = (meter.context_tokens >= base_gate).then(|| {
+            let step = (((cut as f64) * 0.12) as usize).max(CONTEXT_GATE_MIN_BUMP_TOKENS).min(cut);
+            meter.context_tokens.saturating_add(step).min(cut.saturating_add(1))
+        });
     }
 }
 

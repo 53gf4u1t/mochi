@@ -839,7 +839,7 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
     // 6. Universal isolation, 80% pre-compaction pruning gate, token-efficiency reasoning (NO `cat` command bans!), and zero Phase 1/2 leftovers.
     for p in [&comp_p, &spec_p, &exp_p, &exec_p] {
         assert!(p.contains("Isolation: downstream agents do not see your chat history"), "every agent prompt must teach isolation");
-        assert!(p.contains("mark_prunable") && p.contains("80% of auto-cut") && p.contains("null"));
+        assert!(p.contains("mark_prunable") && p.contains("KV-cache-safe") && p.contains("null"));
         assert!(p.contains("Save tokens on every tool call"), "must reason about token efficiency");
         assert!(!p.contains("Never `cat`"), "must not hardcode cat command bans");
         assert!(!p.contains("Phase 1") && !p.contains("Phase 2") && !p.contains("Phase 3"), "Phase 1/2/3 must be eradicated");
