@@ -312,7 +312,7 @@ pub fn agent_plan_schema() -> Value {
         ("rejected_hypotheses", str_arr_prop(None, "Disproved leads from earlier batches so you never retry dead ends ([] on Turn 1).")),
         ("steps", arr_prop(obj_schema(None, [
             ("id", str_prop("Short unique step ID (e.g. s1, s2).")), ("batch", int_prop(1, "Parallel execution wave (1 = first batch of parallel tool calls, 2 = next wave, ...).")),
-            ("depends_on", str_arr_prop(None, "Step IDs from earlier batches that must finish first ([] for batch 1).")),
+            ("depends_on", str_arr_prop(None, "Step IDs from THIS plan's steps array with a strictly smaller batch number ([] for batch 1 or already-completed steps).")),
             ("action", str_prop("Specific command, inspection, edit, attack, or check to perform.")),
             ("targets", str_arr_prop(Some(1), "Exact files, symbols, commands, or URLs this step touches.")),
             ("verify_by", str_prop("Observable output or exit condition proving this step succeeded.")),

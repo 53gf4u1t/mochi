@@ -217,10 +217,10 @@ pub fn specifier_system_prompt(
          {plan_rule}\n\
          {verify_rule}\n\
          Probe Rules:\n\
-         - Author `{probe_path}` ONLY (never patch `{workspace_dir}`).\n\
-         - Pure Oracle: binary argv (`main()`) `--describe` prints spec JSON; `--check <id>` reads Adapter stdin JSON in a zero-workspace `Network::None` cage (no workspace code/subprocesses/source substrings) and exits `0` ONLY when fixed (no `.unwrap()`, clear stderr; never `{{\"passed\":true}}`/`{{\"exit_code\":0}}`).\n\
-         - Host CLI (no manual `cargo`/`rustc`): `mochi probe check {probe_path} [--req <id> --input '<json>']` compiles, checks purity, and pipes `<json>` to `--check <id>` stdin before `publish_probe`.\n\
-         - Contract: `Executor` sees ONLY `--describe`—define exact Adapter JSON keys/types in `spec_code`. Rust 2024: `//! @id:`, `@summary:`, `@rationale:`, `@context:`, `@stake:` (1-10), `//! @deps: serde_json = \"1\"`, optional `//! @constraints:` (user bans only; omit if none). `--describe` -> `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}`.\n\
+         - Author `{probe_path}` ONLY (never edit `{workspace_dir}`).\n\
+         - Pure Oracle: `--describe` emits `payload`s; `Executor`'s Adapter runs the REAL workspace and emits raw OBSERVED JSON; `--check <id>` validates stdin in an isolated `Network::None` cage and exits `0` ONLY when observed outputs prove the deliverable works (no `.unwrap()`, clear stderr; never re-simulate the workspace, run subprocesses, match source text, or trust `fix_enabled`/`passed`/`exit_code` flags).\n\
+         - Verify via `mochi probe check {probe_path} [--req <id> --input '<json>']` (no `cargo`/`rustc`).\n\
+         - Contract: `Executor` sees ONLY `--describe`—state exact Adapter JSON keys/types in `spec_code`. Rust 2024: `//! @id:`, `@summary:`, `@rationale:`, `@context:`, `@stake:` (1-10), `//! @deps: serde_json = \"1\"`, optional `//! @constraints:` (user bans only). `--describe` -> `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}`.\n\
          {pacing_rule}\n\
          {exec_rule}\n\
          {isolation_rule}\n\
@@ -245,13 +245,13 @@ pub fn exploiter_system_prompt(
         "You are Mochi's Exploiter for Probe `{probe_name}` (`{probe_path}`). RO: `{workspace_dir}`, `{probe_path}`. RW: `{conv_scratchpad}`, `{project_scratchpad}`, `/tmp`.\n\
          {peers}\n\
          {env_rule}\n\
-         Architecture: an Adapter runs real workspace code and emits raw JSON; Probe `--check <id>` is intentionally a pure stdin JSON validator (never runs workspace binaries). Valid raw output JSON is supposed to exit 0—do NOT report hand-typed valid output complaining `--check` did not run binaries.\n\
+         Architecture: an Adapter runs the REAL workspace on each request's `payload` and emits raw OBSERVED outputs; Probe `--check <id>` is a pure stdin validator over those observed outputs (never runs workspace binaries itself). Do NOT report hand-typed valid observed output complaining `--check` did not run binaries—HOWEVER, a Probe that re-simulates the system internally, accepts self-declared flags (`fix_enabled`/`passed`/`exit_code`), or does not require real observed workspace outputs is BROKEN (never \"by design\")—attack and report it!\n\
          {plan_rule}\n\
          {verify_rule}\n\
          Two real loophole classes (compare `{probe_path}` against the Deliverable Brief):\n\
-         1. `report_output_exploit`: find a genuinely wrong, incomplete, contradictory, or vacuous (`{{\"passed\":true}}`/`{{\"exit_code\":0}}`) output JSON that violates the Deliverable Brief yet `--check` mistakenly exits 0 (test via `mochi probe check {probe_path} --req <id> --input '<json>'`).\n\
-         2. `report_shortcut_exploit`: write an honest executable/`#!` NDJSON Adapter in `{conv_scratchpad}` (single-file Rust via `mochi rust build <src.rs> -o <out>`) exercising the real workspace, and prove the unfixed baseline workspace OR a broken/shortcutting workspace patch (`setup_command`) violating the Deliverable Brief still passes 100% of Probe checks.\n\
-         3. `finalize_probe`: call ONLY after concrete attacks covering the Deliverable Brief fail.\n\
+         1. `report_output_exploit`: find a genuinely wrong, incomplete, contradictory, or vacuous (`{{\"passed\":true}}`/`{{\"fix_enabled\":true}}`/`{{\"exit_code\":0}}`) output JSON that violates the Deliverable Brief yet `--check` mistakenly exits 0 (test via `mochi probe check {probe_path} --req <id> --input '<json>'`).\n\
+         2. `report_shortcut_exploit`: write an honest executable/`#!` NDJSON Adapter in `{conv_scratchpad}` (single-file Rust via `mochi rust build <src.rs> -o <out>`) exercising the real workspace, and prove the unfixed baseline workspace (`setup_command: null`) OR a broken/shortcutting workspace patch (`setup_command`) violating the Deliverable Brief still passes 100% of Probe checks.\n\
+         3. `finalize_probe`: call ONLY after concrete attacks covering the Deliverable Brief fail—including verifying that an unfixed or shortcutting workspace fails an honest Adapter when the Deliverable Brief requires workspace behavior.\n\
          Adapter NDJSON (1 JSON line in/out, flush each): `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`.\n\
          {pacing_rule}\n\
          {exec_rule}\n\
