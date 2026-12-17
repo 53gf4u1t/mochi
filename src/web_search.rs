@@ -184,12 +184,14 @@ impl RustXngClient {
         let q = query.trim();
         if q.is_empty() { return Err(anyhow!("search query cannot be empty")); }
         let (limit, fresh) = (if opts.limit == 0 { 8 } else { opts.limit }.clamp(1, 10), opts.fresh);
-        let exa_cat = normalize_exa_category(opts.category);
+        fn clean(s: Option<&str>) -> Option<&str> { s.map(str::trim).filter(|v| !crate::protocol::is_placeholder_sentinel(v)) }
+        let (category, location, language) = (clean(opts.category), clean(opts.location), clean(opts.language));
+        let exa_cat = normalize_exa_category(category);
         let is_exa_only = exa_cat.is_some_and(|c| EXA_EXCLUSIVE_CATEGORIES.contains(&c));
-        let rustxng_cat = if is_exa_only { if exa_cat == Some("research paper") { "science" } else { "general" } } else { normalize_category(opts.category)? };
+        let rustxng_cat = if is_exa_only { if exa_cat == Some("research paper") { "science" } else { "general" } } else { normalize_category(category)? };
         let label = exa_cat.filter(|_| is_exa_only || fresh).unwrap_or(rustxng_cat);
         self.total_queries.fetch_add(1, Ordering::Relaxed);
-        let key = (q.to_ascii_lowercase(), format!("{label}:{fresh}:{}:{}:{}", opts.location.unwrap_or(""), opts.language.unwrap_or(""), opts.page.unwrap_or(0)));
+        let key = (q.to_ascii_lowercase(), format!("{label}:{fresh}:{}:{}:{}", location.unwrap_or(""), language.unwrap_or(""), opts.page.unwrap_or(0)));
         if !fresh && let Some((hits, kg)) = self.cache.lock().unwrap().get(&key) {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(SearchResponse { query: q.into(), category: label.into(), hits: hits.into_iter().take(limit).collect(), knowledge_graph: kg, cached: true });
@@ -205,7 +207,7 @@ impl RustXngClient {
             let _p = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;
             self.acquire_rate_slot().await;
             let domain_type = match label { "news" => Some("news"), "research paper" | "science" => Some("research_paper"), _ => Some("web") };
-            let tf_opts = TinySearchOptions { domain_type, location: opts.location, language: opts.language, page: opts.page, limit };
+            let tf_opts = TinySearchOptions { domain_type, location, language, page: opts.page, limit };
             match search_tinyfish(&self.http, &self.tinyfish_url, tf_key, q, &tf_opts).await {
                 Ok(res) => return Ok(self.finish_search(fresh, key, q, label, res.hits, res.knowledge_graph)),
                 Err(e) => last_err = Some(e),
@@ -215,7 +217,7 @@ impl RustXngClient {
             let _p = self.inflight.acquire().await.map_err(|_| anyhow!("limiter closed"))?;
             self.acquire_rate_slot().await;
             let srcs: &[&str] = if label == "news" { &["news"] } else { &["web"] };
-            let fc_opts = FirecrawlSearchOptions { sources: Some(srcs), tbs: fresh.then_some("qdr:w"), location: opts.location, country: None, limit };
+            let fc_opts = FirecrawlSearchOptions { sources: Some(srcs), tbs: fresh.then_some("qdr:w"), location, country: None, limit };
             match search_firecrawl(&self.http, &self.firecrawl_url, self.firecrawl_api_key.as_deref(), q, &fc_opts).await {
                 Ok(hits) => return Ok(self.finish_search(fresh, key, q, label, hits, None)),
                 Err(e) => last_err = Some(e),

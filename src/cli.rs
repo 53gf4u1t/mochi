@@ -27,9 +27,9 @@ use std::{fs, io::{self, IsTerminal, Read, Write}, path::{Path, PathBuf}, proces
 #[derive(Subcommand)]
 pub enum ProfileCommands {
     #[command(about = "List all saved Model Profiles")] List,
-    #[command(about = "Switch all 5 role models at once to a Profile")] Use { name: String },
+    #[command(about = "Switch all 6 role models at once to a Profile")] Use { name: String },
     #[command(about = "Create a new named Profile seeded from the current role models")] Create { name: String },
-    #[command(about = "Save (create or update) the current 5 role models + decider kind as a named Profile")] Save { name: String },
+    #[command(about = "Save (create or update) the current 6 role models + decider kind as a named Profile")] Save { name: String },
     #[command(about = "Rename an existing Profile")] Rename { old: String, new: String },
     #[command(about = "Delete a saved Profile (cannot delete the last remaining profile)")] Delete { name: String },
 }
@@ -137,16 +137,15 @@ pub fn run_profile_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<
                 let dot = if active.eq_ignore_ascii_case(&name) { f.pill("Active", (166, 227, 161)) } else { f.badge("Saved") };
                 let provs = prof.providers_used(fb).into_iter().map(UserSettings::provider_label_for).collect::<Vec<_>>().join(" + ");
                 println!("  {}{name:<18}{} {dot}  {}({provs}){}", f.bold, f.reset, f.dim, f.reset);
-                println!("    {}Companion{}  {}", f.dim, f.reset, format_role_model_badge(&prof.companion_model, fb));
-                println!("    {}Specifier{}  {}", f.dim, f.reset, format_role_model_badge(&prof.specifier_model, fb));
-                println!("    {}Executor {}  {}\n", f.dim, f.reset, format_role_model_badge(&prof.executor_model, fb));
+                for (lbl, m) in [("Companion", &prof.companion_model), ("Specifier", &prof.specifier_model), ("Executor ", &prof.executor_model), ("Decider  ", &prof.decider_model), ("Research ", &prof.research_model), ("Enhancer ", &prof.enhancer_model)] { println!("    {}{lbl}{}  {}", f.dim, f.reset, format_role_model_badge(m, fb)); }
+                println!();
             }
         }
         ProfileCommands::Use { name } => {
             let applied = next.apply_profile(&name).map_err(|e| anyhow::anyhow!("{e}. Run `mochi profile list` to inspect available profiles."))?;
             next.save_to(cfg_path)?; f.ok(format!("Switched to profile '{applied}'"));
             let fb = next.active_provider();
-            for (lbl, m) in [("Companion", &next.companion_model), ("Specifier", &next.specifier_model), ("Executor", &next.executor_model)] { f.kv(lbl, format_role_model_badge(m, fb)); }
+            for (lbl, m) in [("Companion", &next.companion_model), ("Specifier", &next.specifier_model), ("Executor", &next.executor_model), ("Decider", &next.decider_model), ("Research", &next.research_model), ("Enhancer", &next.enhancer_model)] { f.kv(lbl, format_role_model_badge(m, fb)); }
         }
         ProfileCommands::Create { name } => { let c = next.create_profile(&name, None)?; next.save_to(cfg_path)?; f.ok(format!("Created profile '{c}'")); }
         ProfileCommands::Save { name } => { let s = next.save_current_as_profile(&name)?; next.save_to(cfg_path)?; f.ok(format!("Saved current role models as profile '{s}'")); }

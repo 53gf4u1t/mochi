@@ -471,6 +471,15 @@ async fn tinyfish_search_full_features_batch_fetch_escalation_and_optin_rustxng(
     assert_eq!(r.hits[1].url, "https://docs.tinyfish.ai/fetch");
     let logged = seen_queries.lock().await;
     assert!(logged[0].contains("domain_type=news") && logged[0].contains("location=US") && logged[0].contains("language=en") && logged[0].contains("page=2"));
+    drop(logged);
+
+    // Placeholder sentinels ("None", "null", "N/A") in optional search options normalize cleanly to None (never forwarded verbatim).
+    let r_sent = client.search_full("tinyfish sentinel", SearchOptions {
+        category: Some("None"), limit: 5, fresh: false, location: Some("None"), language: Some("null"), page: None,
+    }).await?;
+    assert_eq!(r_sent.category, "general");
+    let logged = seen_queries.lock().await;
+    assert!(logged[1].contains("domain_type=web") && !logged[1].contains("location=") && !logged[1].contains("language="), "sentinels must be stripped: {}", logged[1]);
 
     // 2. Mock Origin + Mock TinyFish Fetch server: static stays local (0 TinyFish calls); 403 & SPA escalate; batch & json work directly
     let origin = TcpListener::bind("127.0.0.1:0").await?;
