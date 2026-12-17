@@ -171,8 +171,8 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
         r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 3"}"#.into(),
         r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 4"}"#.into(),
         r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 5"}"#.into(),
-        r#"{"action":"submit_appeal","situation":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":true,"summary":"my bug in adapter"},"background":{"tried_and_failed":["retry adapter run"],"commands_run":["mochi probe run"],"observed_evidence":"my code failed with wrong count"},"assessment":{"flaw_analysis":"my code failed to increment properly"},"recommendation":{"requested_resolution":"fix my code directly"}}"#.into(),
-        r#"{"action":"submit_appeal","situation":{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":false,"summary":"Probe expects count==0 after 1 add"},"background":{"tried_and_failed":["Verified add increments count to 1"],"commands_run":["mochi probe run"],"observed_evidence":"expected count=0, got {\"count\":1}"},"assessment":{"flaw_analysis":"Adding 1 item implies count==1, contradicting probe expectation count==0"},"recommendation":{"requested_resolution":"Update probe check to expect count==1"}}"#.into(),
+        r#"{"action":"submit_appeal","probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":true,"summary":"my bug in adapter","tried_and_failed":["retry adapter run"],"commands_run":["mochi probe run"],"observed_evidence":"my code failed with wrong count","flaw_analysis":"my code failed to increment properly","requested_resolution":"fix my code directly"}"#.into(),
+        r#"{"action":"submit_appeal","probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":false,"summary":"Probe expects count==0 after 1 add","tried_and_failed":["Verified add increments count to 1"],"commands_run":["mochi probe run"],"observed_evidence":"expected count=0, got {\"count\":1}","flaw_analysis":"Adding 1 item implies count==1, contradicting probe expectation count==0","requested_resolution":"Update probe check to expect count==1"}"#.into(),
         r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"verify fixed probe passes"}"#.into(),
         r#"{"action":"bash","command":"python3 -c \"print('x'*4000)\"","timeout_sec":5,"reason":"generate large output for prune test"}"#.into(),
         r#"{"action":"mark_prunable","call_ids":["exec_10"],"note":"discarded verbose output","reason":"drop noisy python output no longer needed"}"#.into(),
@@ -194,7 +194,7 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
     for call in llm.recorded_calls().iter().skip(1) {
         let last_item = call.input.last().unwrap();
         let is_tool_meter = last_item.is_function_call_output() && last_item.text().contains("[Turn ") && last_item.text().contains("Cost $0.0000");
-        let is_pruned_note = last_item.text().starts_with("[Pruned ");
+        let is_pruned_note = last_item.text().contains("Event: Prune Summary");
         assert!(is_tool_meter || is_pruned_note, "unexpected trailing item: {last_item:?}");
     }
     Ok(())
@@ -313,20 +313,18 @@ fn main() {
     let plan_args = serde_json::json!({
         "upsert_probes": [{
             "probe_name": "smoke_rs_probe", "probe_id": "smoke-rust-probe", "stake": 9,
-            "mission": {"objective": "Verify zero-dependency Rust probe check", "why": "Fast compile and deterministic check"},
-            "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
-            "boundaries": {"requirements": ["Compile zero-dependency Rust probe"], "prohibitions": [], "non_goals": []},
-            "acceptance": {"expected_output": "Compiled probe binary", "done_when": ["smoke_rs_probe.rs compiles and passes --describe"]},
+            "objective": "Verify zero-dependency Rust probe check", "why": "Fast compile and deterministic check",
+            "known_facts": [], "hypotheses": [], "artifacts": [],
+            "requirements": ["Compile zero-dependency Rust probe"], "prohibitions": [], "non_goals": [],
+            "expected_output": "Compiled probe binary", "done_when": ["smoke_rs_probe.rs compiles and passes --describe"],
             "contingency": null
         }],
         "remove_probes": [],
         "summary": "Planned smoke_rs_probe covering all requirements"
     }).to_string();
-    let fold_t1 = mochi::llm::ResponseItem::function_call("uf_t1", "update_intent_state", r#"{"goals":["Build zero-dependency Rust probe checks"],"requirements":["Fast compile"],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#);
     let mock = Arc::new(MockLlmClient::new([
         // Companion commits probe plan directly
         mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_plan", "commit_probe_plan", plan_args)),
-        mochi::llm::MockReply::from(fold_t1),
         // Per-Probe Specifier runs Turn-1 plan + 2 parallel bash calls, marks noisy output prunable, writes bad metadata -> Turn-2 plan + rejected -> fixes -> publishes valid v1:
         mochi::llm::MockReply(vec![
             mochi::llm::ResponseItem::function_call("sp1", "plan", mochi::protocol::sample_plan_json(false, &[])),
@@ -360,7 +358,8 @@ fn main() {
     assert!(events.iter().any(|e| matches!(e, PlanEvent::Finished { probes_found: 1, .. })));
     let calls: Vec<_> = mock.recorded_calls().into_iter().filter(|c| !c.session_id.as_deref().unwrap_or("").contains("intent_tracker")).collect();
     assert!(calls[0].tools.iter().any(|t| t.name == "bash"), "Unified Companion has offline read-only bash");
-    assert!(calls[0].input[0].text().contains("[Existing Probes: none]"));
+    assert!(calls[0].input[0].text().contains("[Message from: User |"));
+    assert!(!calls[0].input[0].text().contains("[Existing Probes: none]"));
     let p2_turn2_in = &calls[2].input;
     assert!(p2_turn2_in.iter().any(|it| matches!(it, mochi::llm::ResponseItem::FunctionCallOutput { call_id, .. } if call_id == "s_ls1")));
     assert!(p2_turn2_in.iter().any(|it| matches!(it, mochi::llm::ResponseItem::FunctionCallOutput { call_id, output } if call_id == "s_ls2" && output.contains("parallel_ok"))));

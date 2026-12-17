@@ -19,24 +19,12 @@ async fn stateful_cli_ask_answer_and_judge_resolve_roundtrip() -> Result<()> {
         "record_guard_verdict",
         r#"{"question_leverage":true,"question_clarity":true,"note_prompt_quality":true,"note":"clean high-leverage user question"}"#,
     );
-    let fold_q1 = ResponseItem::function_call(
-        "uf_q1",
-        "update_intent_state",
-        r#"{"goals":["Build a minimal habit tracker"],"requirements":[],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#,
-    );
-    let fold_q2 = ResponseItem::function_call(
-        "uf_q2",
-        "update_intent_state",
-        r#"{"goals":["Build a minimal habit tracker"],"requirements":["Single-screen grid layout"],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#,
-    );
     let llm = Arc::new(MockLlmClient::new([
-        // 1. stateful_ask -> Companion asks clarifying Q1 directly (folds Turn 1 + DeciderKind::Llm invokes record_guard_verdict)
+        // 1. stateful_ask -> Companion asks clarifying Q1 directly (DeciderKind::Llm invokes record_guard_verdict)
         ResponseItem::function_call("q1", "ask_question", r#"{"question":"Which layout feels cleanest?","options":["Single-screen grid","Split dashboard"],"multi_select":false,"note_prompt":"Why does that layout feel right?","reason":"clarify primary screen layout preference before planning"}"#),
-        fold_q1,
         guard_q_ok.clone(),
-        // 2. stateful_answer (Form 1) -> Companion ingests Q1+A1+<think>, folds intent state, and drafts Q2
+        // 2. stateful_answer (Form 1) -> Companion ingests Q1+A1+<think> and drafts Q2
         ResponseItem::function_call("q2", "ask_question", r#"{"question":"How should streaks appear?","options":["Inline 7-day dots","Hidden toggle"],"multi_select":false,"note_prompt":"Why does that streak display fit your routine?","reason":"clarify streak visibility preference for tracker UI"}"#),
-        fold_q2,
         guard_q_ok,
         // 3. stateful_resolve -> LLM decider parses user verdict -> PASS
         ResponseItem::function_call("dv1", "decide_verdict", r#"{"passed":true,"reasoning":"User approved clean vertical rhythm"}"#),

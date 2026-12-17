@@ -1,32 +1,16 @@
 use crate::{
     agent_bridge::{AgentBridge, ProbeRunHandler},
-    agent_runtime::{
-        CommonToolOutcome, PlanGate, RejectedCallBreaker, collect_bash_batch, dispatch_common_tool,
-        flush_breaker_redirect, push_async_wake_event, push_web_notification,
-        record_bash_batch_results, run_llm_turn, sleep_until_async_event,
-    },
-    cache::SpecCache,
-    circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator},
-    config::{MochiConfig, UserSettings, load_persona},
-    ext_router::AgentRole,
-    ext_runtime::AgentExtensions,
-    freehand::FreehandDriver,
+    agent_runtime::{CommonToolOutcome, ContextGate, PlanGate, RejectedCallBreaker, close_skipped_calls, collect_bash_batch, dispatch_common_tool, flush_breaker_redirect, push_async_wake_event, push_web_notification, record_bash_batch_results, run_llm_turn, sleep_until_async_event},
+    cache::SpecCache, circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator},
+    config::{MochiConfig, UserSettings, load_persona}, envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel},
+    ext_router::AgentRole, ext_runtime::AgentExtensions, freehand::FreehandDriver,
     llm::{LlmClient, ResourceMeter, ResponseItem, now_unix_ms},
-    probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator},
-    probe_hub::ProbeHub,
-    probe_runner::ProbeRunner,
-    prompts::{executor_system_prompt, extract_json_value},
-    protocol::EscalationPacket,
-    rust_probe::discover_adapter_in,
-    sandbox::{PermissionApprover, SandboxPolicy},
-    scheduler::{ScheduleManager, is_schedule_tool},
-    session::SessionStore,
-    shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes},
-    system_log::{self, SystemEventKind},
-    tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_done, guard_submit_appeal},
-    tools::executor_tools,
-    transcript::Transcript,
-    web_research::{WebResearchManager, WebToolkit, is_web_research_tool},
+    probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator}, probe_hub::ProbeHub, probe_runner::ProbeRunner,
+    prompts::{executor_system_prompt, extract_json_value}, protocol::EscalationPacket, rust_probe::discover_adapter_in,
+    sandbox::{PermissionApprover, SandboxPolicy}, scheduler::{ScheduleManager, is_schedule_tool}, session::SessionStore,
+    shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes}, system_log::{self, SystemEventKind},
+    tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_done, guard_submit_appeal}, tools::executor_tools,
+    transcript::Transcript, web_research::{WebResearchManager, WebToolkit, is_web_research_tool},
 };
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
@@ -61,74 +45,35 @@ pub enum ExecutorOutcome {
     MaxTurnsReached { turns: usize },
 }
 
-struct JudgeEscalation {
-    probe_name: String,
-    request_id: String,
-    question: String,
-    detail: String,
-    cache_key: Option<String>,
-    media_paths: Vec<String>,
-}
-
+struct JudgeEscalation { probe_name: String, request_id: String, question: String, detail: String, cache_key: Option<String>, media_paths: Vec<String> }
 enum DoneGate { Approved, Rejected(String), Escalated(JudgeEscalation, String) }
 
 struct ExecutorProbeState {
-    probes: Vec<ProbeSpec>,
-    cb: CircuitBreaker,
-    seen_vers: HashMap<String, u64>,
-    last_probes_passed: bool,
-    baseline_dirty: bool,
-    pending_events: Vec<ExecutorEvent>,
-    pending_escalation: Option<JudgeEscalation>,
+    probes: Vec<ProbeSpec>, cb: CircuitBreaker, seen_vers: HashMap<String, u64>,
+    last_probes_passed: bool, baseline_dirty: bool, pending_events: Vec<ExecutorEvent>, pending_escalation: Option<JudgeEscalation>,
 }
 
 pub struct ExecutorLoop<'a> {
-    config: &'a MochiConfig,
-    llm: &'a dyn LlmClient,
-    probes: Vec<ProbeSpec>,
-    readonly_probe_paths: Vec<PathBuf>,
-    evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
-    specifier: &'a dyn SpecifierAdjudicator,
-    approver: Option<Arc<dyn PermissionApprover>>,
-    web: Option<WebResearchManager>,
-    probe_hub: Option<Arc<ProbeHub>>,
-    context_limit: usize,
-    compaction_ratio: f32,
-    custom_compaction: bool,
+    config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>, readonly_probe_paths: Vec<PathBuf>,
+    evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: &'a dyn SpecifierAdjudicator, approver: Option<Arc<dyn PermissionApprover>>,
+    web: Option<WebResearchManager>, probe_hub: Option<Arc<ProbeHub>>, context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
 }
 
 impl<'a> ExecutorLoop<'a> {
-    pub fn new(
-        config: &'a MochiConfig,
-        llm: &'a dyn LlmClient,
-        probes: Vec<ProbeSpec>,
-        evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
-        specifier: &'a dyn SpecifierAdjudicator,
-    ) -> Self {
-        Self {
-            config, llm, probes, readonly_probe_paths: Vec::new(), evaluator, specifier,
-            approver: None, web: None, probe_hub: None,
-            context_limit: config.effective_context_budget(None), compaction_ratio: 0.75, custom_compaction: false,
-        }
+    pub fn new(config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>, evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: &'a dyn SpecifierAdjudicator) -> Self {
+        Self { config, llm, probes, readonly_probe_paths: Vec::new(), evaluator, specifier, approver: None, web: None, probe_hub: None, context_limit: config.effective_context_budget(None), compaction_ratio: 0.75, custom_compaction: false }
     }
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
     pub fn with_probe_hub(mut self, hub: Arc<ProbeHub>) -> Self { self.probe_hub = Some(hub); self }
     pub fn with_readonly_probe_paths(mut self, paths: Vec<PathBuf>) -> Self { self.readonly_probe_paths = paths; self }
     pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self {
-        self.context_limit = context_limit.max(64);
-        self.compaction_ratio = compaction_ratio;
-        self.custom_compaction = true;
-        self
+        self.context_limit = context_limit.max(64); self.compaction_ratio = compaction_ratio; self.custom_compaction = true; self
     }
     pub fn with_web_research(mut self, llm: Arc<dyn LlmClient>) -> Self {
         let tk = WebToolkit::new(UserSettings::data_dir(), self.config.web_search_port, self.config.web_search_url.clone());
         let stem = self.config.transcript_path().file_stem().and_then(|s| s.to_str()).unwrap_or("default").to_string();
-        self.web = Some(
-            WebResearchManager::new(llm, self.config.research_model.clone(), tk, Some(self.config.research_dir()))
-                .with_config(self.config.clone())
-                .with_session_prefix(self.config.session_id("web_research", &format!("exec-{stem}")))
-                .with_max_steps(self.config.max_specifier_turns),
-        );
+        self.web = Some(WebResearchManager::new(llm, self.config.research_model.clone(), tk, Some(self.config.research_dir()))
+            .with_config(self.config.clone()).with_session_prefix(self.config.session_id("web_research", &format!("exec-{stem}"))).with_max_steps(self.config.max_specifier_turns));
         self
     }
 
@@ -156,9 +101,14 @@ impl<'a> ExecutorLoop<'a> {
             &self.config.ephemeral_extensions_dir().display().to_string(), self.config.web_research_enabled,
             self.config.circuit_breaker_threshold, Some(&full_log_str),
         );
-        let mut transcript = Transcript::load_or_new(sys, Some(exec_tpath.clone()))?;
+        let mut transcript = Transcript::load_or_new(sys, Some(exec_tpath.clone()))?
+            .with_reply_channel(ReplyChannel::RuntimeToolsOnly { recipient: Entity::Executor });
         let spec_cache = SpecCache::open(&self.config.cache_dir)?;
-        let runner = ProbeRunner::new(spec_cache.clone(), &self.config.workspace_dir).with_adapters_dir(&adapters_dir).with_tool_outputs_dir(self.config.tool_outputs_dir());
+        let runner = ProbeRunner::new(spec_cache.clone(), &self.config.workspace_dir)
+            .with_adapters_dir(&adapters_dir)
+            .with_tool_outputs_dir(self.config.tool_outputs_dir())
+            .with_sandbox_enabled(self.config.sandbox_enabled)
+            .with_reveal_probe_paths(false);
         let probe_names: Vec<String> = self.probes.iter().map(|p| p.name.clone()).collect();
         let state = Arc::new(AsyncMutex::new(ExecutorProbeState {
             probes: self.probes.clone(),
@@ -188,12 +138,14 @@ impl<'a> ExecutorLoop<'a> {
         let ext = AgentExtensions::load_for_config_with_approver(self.config, AgentRole::Executor, self.approver.clone());
         let bridge_handler = make_probe_run_handler(
             Arc::clone(&state), spec_cache, self.config.workspace_dir.clone(), adapters_dir.clone(), self.config.tool_outputs_dir(),
-            self.evaluator.clone(), self.probe_hub.clone(), probe_names.clone(), self.config.ledger_path(), self.config.probes_dir(),
+            self.config.sandbox_enabled, self.evaluator.clone(), self.probe_hub.clone(), probe_names.clone(), self.config.ledger_path(), self.config.probes_dir(),
         );
         let _bridge = AgentBridge::start(self.config, Some(ext.clone()), Some(bridge_handler)).await.ok();
-        let mut ro_paths = self.readonly_probe_paths.clone();
-        if let Some(ro) = transcript.full_log_path() { ro_paths.push(ro.to_path_buf()); }
-        let mut policy = SandboxPolicy::from_config(self.config).with_extensions_from_config(self.config, true).with_extra_readonly_paths(ro_paths);
+        let ro_paths: Vec<PathBuf> = transcript.full_log_path().into_iter().map(Path::to_path_buf).collect();
+        let mut policy = SandboxPolicy::from_config(self.config)
+            .with_extensions_from_config(self.config, true)
+            .with_extra_readonly_paths(ro_paths)
+            .with_hidden_paths([self.config.probes_dir()]);
         if let Some(b) = &_bridge { policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
         let mut meter = ResourceMeter::new(self.config.max_executor_turns, self.context_limit).with_compaction_ratio(self.compaction_ratio);
         let mut drv = FreehandDriver::new(
@@ -215,16 +167,21 @@ impl<'a> ExecutorLoop<'a> {
         } else {
             format!("{initial_prompt}\nWorkspace: {}", self.config.workspace_dir.display())
         };
-        let mut kickoff = format!("{prefix}\n{pre_exec_cue}{precheck_note}\n{}", meter.format());
+        let kickoff = format!("{prefix}\n{pre_exec_cue}{precheck_note}");
         let ext_hints = ext.task_hints(&format!("{initial_prompt} {contracts}"));
-        if !ext_hints.is_empty() { kickoff.push_str(&ext_hints); }
-        transcript.push_user_stamped(&kickoff, "specifier", now_unix_ms())?;
+        let kickoff_meta = EnvelopeMeta {
+            delta_note: (!ext_hints.trim().is_empty()).then_some(ext_hints),
+            meter: Some(meter.format()),
+            ..Default::default()
+        };
+        transcript.push_envelope(Entity::Specifier, EnvelopeEvent::ExecutorKickoff, &kickoff, kickoff_meta, now_unix_ms())?;
 
         let mut sched = ScheduleManager::new(self.config.resolved_data_dir(), "executor", self.config.conversation_id.clone(), Some(self.config.workspace_dir.display().to_string()), false);
         let max_turns = if self.config.max_executor_turns == 0 { usize::MAX } else { self.config.max_executor_turns };
         let (mut parse_errs, mut consecutive_rejected_done) = (0usize, 0usize);
         let mut receipt = AgentReceipt::default();
         let mut plan_gate = PlanGate::new(GuardAgent::Executor, &self.config.conv_scratchpad_dir(), exec_stem);
+        let mut context_gate = ContextGate::new(GuardAgent::Executor);
         let mut breaker = RejectedCallBreaker::default();
         let exec_full_tx = transcript.full_log_path().map(|p| p.display().to_string()).unwrap_or_default();
 
@@ -236,7 +193,9 @@ impl<'a> ExecutorLoop<'a> {
                     push_web_notification(&mut transcript, &n, "", Some(&spill))?;
                 }
             }
-            for s in sched.drain_fired() { transcript.push_user_stamped(&s.format_message(), "schedule", now_unix_ms())?; }
+            for s in sched.drain_fired() {
+                transcript.push_runtime_notice(EnvelopeEvent::ScheduleFired, &s.format_message(), None)?;
+            }
             if let Some(hub) = &self.probe_hub {
                 let mut st = state.lock().await;
                 let ups = hub.poll_updates(&probe_names, &mut st.seen_vers);
@@ -246,11 +205,11 @@ impl<'a> ExecutorLoop<'a> {
                     drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?);
                     let note = ProbeHub::apply_updates(&mut st.probes, &ups);
                     drop(st);
-                    transcript.push_user_stamped(&note, "probe_hub", now_unix_ms())?;
+                    transcript.push_envelope(Entity::Specifier, EnvelopeEvent::ProbeUpdate, &note, EnvelopeMeta::default(), now_unix_ms())?;
                 }
             }
             let has_pending_async = self.web.as_ref().is_some_and(|w| w.active_count() > 0) || sched.active_count() > 0;
-            let turn_res = run_llm_turn(&drv, &mut transcript, &mut meter, self.llm, &self.config.executor_model, &instructions, &tools, &sid, "executor", "exec", turn, None).await?;
+            let turn_res = run_llm_turn(&drv, &mut transcript, &mut meter, Some(&mut context_gate), self.llm, &self.config.executor_model, &instructions, &tools, &sid, "executor", "exec", turn, None).await?;
             if let Some(st) = turn_res.pruned {
                 on_event(ExecutorEvent::SelfPruned { turn, before_tokens: st.before_tokens, after_tokens: st.after_tokens, edit_number: st.edit_number });
             }
@@ -279,11 +238,11 @@ impl<'a> ExecutorLoop<'a> {
                 } else {
                     "Respond with a tool call (`plan`, `bash`, `mark_prunable`, `submit_appeal`, or `done`) — do not emit plain text without a tool call."
                 };
-                transcript.push(ResponseItem::user(format!("{hint}\n{}", meter.format())))?;
+                transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, hint, Some(meter.format()))?;
                 continue;
             }
             parse_errs = 0;
-            calls.sort_by_key(|(_, n, _)| match n.as_str() { "plan" => 0u8, "submit_appeal" => 2u8, "done" => 3u8, _ => 1u8 });
+            calls.sort_by_key(|(_, n, _)| match n.as_str() { "mark_prunable" => 0u8, "plan" => 1u8, "submit_appeal" => 3u8, "done" => 4u8, _ => 2u8 });
 
             let only_async = calls.iter().all(|(_, n, _)| is_web_research_tool(n) || is_schedule_tool(n));
             let mut async_dispatched = false;
@@ -293,8 +252,8 @@ impl<'a> ExecutorLoop<'a> {
             while idx < calls.len() {
                 let gctx = build_exec_guard_ctx(&state, &contracts, &exec_full_tx, &receipt, plan_gate.needs_turn2_revision()).await;
                 if calls[idx].1 == "bash" {
-                    let col = collect_bash_batch(&calls, &mut idx, self.llm, Some(&plan_gate), &mut breaker, &mut pending_redirect, &mut transcript, &mut meter, &budget)?;
-                    if let Some(msg) = col.aborted { return Err(anyhow!("Executor {msg}")); }
+                    let col = collect_bash_batch(&calls, &mut idx, self.llm, Some(&plan_gate), Some(&context_gate), &mut breaker, &mut pending_redirect, &mut transcript, &mut meter, &budget)?;
+                    if let Some(msg) = col.aborted { close_skipped_calls(&calls[idx..], &msg, &mut transcript)?; return Err(anyhow!("Executor {msg}")); }
                     if !col.batch.is_empty() {
                         let single_cmd = col.batch.len() == 1;
                         state.lock().await.last_probes_passed = false;
@@ -310,7 +269,7 @@ impl<'a> ExecutorLoop<'a> {
                                 out
                             },
                         )?;
-                        if let Some(msg) = ab { return Err(anyhow!("Executor {msg}")); }
+                        if let Some(msg) = ab { close_skipped_calls(&calls[idx..], &msg, &mut transcript)?; return Err(anyhow!("Executor {msg}")); }
                         drain_state_events(&state, on_event).await;
                         let esc = {
                             let mut st = state.lock().await;
@@ -323,6 +282,7 @@ impl<'a> ExecutorLoop<'a> {
                         };
                         if let Some(e) = esc {
                             on_event(ExecutorEvent::AppealResolved { summary: format!("Judge escalated '{}/{}' to user", e.probe_name, e.request_id) });
+                            close_skipped_calls(&calls[idx..], "escalated to user for Judge verdict", &mut transcript)?;
                             return Ok(escalated_outcome(e, turn));
                         }
                     }
@@ -332,10 +292,10 @@ impl<'a> ExecutorLoop<'a> {
                 idx += 1;
                 match dispatch_common_tool(
                     GuardAgent::Executor, self.config, self.llm, &gctx, call_id, name, args,
-                    Some(&mut plan_gate), &mut breaker, &mut pending_redirect, Some(&mut receipt),
+                    Some(&mut plan_gate), Some(&mut context_gate), &mut breaker, &mut pending_redirect, Some(&mut receipt),
                     self.web.as_mut(), Some(&mut sched), &mut transcript, &mut meter,
                 ).await? {
-                    CommonToolOutcome::Aborted(msg) => return Err(anyhow!("Executor {msg}")),
+                    CommonToolOutcome::Aborted(msg) => { close_skipped_calls(&calls[idx..], &msg, &mut transcript)?; return Err(anyhow!("Executor {msg}")); }
                     CommonToolOutcome::Handled { async_dispatched: d } => { async_dispatched |= d; continue; }
                     CommonToolOutcome::NotHandled => {}
                 }
@@ -343,7 +303,12 @@ impl<'a> ExecutorLoop<'a> {
                     let v = extract_json_value(args).unwrap_or_else(|_| serde_json::json!({}));
                     let gv = guard_submit_appeal(self.config, self.llm, &gctx, &v).await;
                     if !gv.passed {
-                        if let Some(msg) = breaker.track_rejection(name, args, &mut pending_redirect) { return Err(anyhow!("Executor {msg}")); }
+                        if let Some(msg) = breaker.track_rejection(name, args, &mut pending_redirect) {
+                            transcript.sync_meter(&mut meter);
+                            transcript.push(ResponseItem::function_call_output(call_id, format!("{}\n{}", gv.feedback, meter.format())))?;
+                            close_skipped_calls(&calls[idx..], &msg, &mut transcript)?;
+                            return Err(anyhow!("Executor {msg}"));
+                        }
                         transcript.sync_meter(&mut meter);
                         transcript.push(ResponseItem::function_call_output(call_id, format!("{}\n{}", gv.feedback, meter.format())))?;
                         continue;
@@ -361,6 +326,7 @@ impl<'a> ExecutorLoop<'a> {
                     if let AppealResolution::EscalateToUser { question, contradiction } = &res {
                         on_event(ExecutorEvent::AppealResolved { summary: format!("Escalated to user: {question}") });
                         transcript.push(ResponseItem::function_call_output(call_id, format!("Escalated to user: {question}")))?;
+                        close_skipped_calls(&calls[idx..], "appeal escalated to user", &mut transcript)?;
                         return Ok(ExecutorOutcome::EscalatedToUser {
                             kind: "contradiction".into(), probe_name: appeal.probe_name, request_id: appeal.request_id,
                             question: question.clone(), contradiction: contradiction.clone(), cache_key: None, media_paths: vec![], turns: turn,
@@ -393,11 +359,13 @@ impl<'a> ExecutorLoop<'a> {
                             let gv = guard_done(GuardAgent::Executor, self.config, self.llm, &gctx, &summary, &reason, &git_st).await;
                             if !gv.passed { (gv.feedback, true) } else {
                                 transcript.push(ResponseItem::function_call_output(call_id, "ok"))?;
+                                close_skipped_calls(&calls[idx..], "task completed via done", &mut transcript)?;
                                 return Ok(done_outcome(summary, turn, &transcript));
                             }
                         }
                         Ok(DoneGate::Escalated(e, msg)) => {
                             transcript.push(ResponseItem::function_call_output(call_id, format!("{msg}\nPaused for user Judge verdict.")))?;
+                            close_skipped_calls(&calls[idx..], "escalated to user for Judge verdict", &mut transcript)?;
                             return Ok(escalated_outcome(e, turn));
                         }
                         Ok(DoneGate::Rejected(msg)) => (msg, true),
@@ -413,13 +381,14 @@ impl<'a> ExecutorLoop<'a> {
                     transcript.sync_meter(&mut meter);
                     transcript.push(ResponseItem::function_call_output(call_id, format!("{final_fb}\n{}", meter.format())))?;
                     if consecutive_rejected_done >= 6 {
+                        close_skipped_calls(&calls[idx..], "aborted after repeated rejected done calls", &mut transcript)?;
                         return Err(anyhow!("Executor repeated rejected `done` {consecutive_rejected_done} consecutive times without taking corrective action (last rejection: {feedback})"));
                     }
                     if consecutive_rejected_done >= 2 {
-                        transcript.push(ResponseItem::user(format!(
-                            "STOP calling `done`. Your last {consecutive_rejected_done} `done` calls were rejected with zero `bash` actions in between. Read the rejection above and run `bash` NOW to fix the exact missing Adapter or failing check before calling `done` again.\n{}",
-                            meter.format()
-                        )))?;
+                        let stop_msg = format!(
+                            "STOP calling `done`. Your last {consecutive_rejected_done} `done` calls were rejected with zero `bash` actions in between. Read the rejection above and run `bash` NOW to fix the exact missing Adapter or failing check before calling `done` again."
+                        );
+                        transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, &stop_msg, Some(meter.format()))?;
                     }
                 } else {
                     transcript.sync_meter(&mut meter);
@@ -510,17 +479,18 @@ async fn build_exec_guard_ctx(
     receipt: &AgentReceipt,
     plan_needs_revision: bool,
 ) -> GuardContext {
-    let (probe_names, constraints) = {
+    let (probe_names, constraints, live_contracts) = {
         let st = state.lock().await;
         (
             st.probes.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
             st.probes.iter().flat_map(|p| p.constraints.iter().cloned()).collect::<Vec<_>>(),
+            serde_json::to_string(&st.probes).unwrap_or_else(|_| contracts.to_string()),
         )
     };
     let mut tbl = toml::Table::new();
     tbl.insert("active_probes".into(), toml::Value::Array(probe_names.iter().cloned().map(toml::Value::String).collect()));
     tbl.insert("prohibitions".into(), toml::Value::Array(constraints.into_iter().map(toml::Value::String).collect()));
-    tbl.insert("probe_contracts_excerpt".into(), toml::Value::String(contracts.chars().take(2_500).collect()));
+    tbl.insert("probe_contracts_excerpt".into(), toml::Value::String(live_contracts.chars().take(2_500).collect()));
     GuardContext {
         agent: GuardAgent::Executor.as_str().into(),
         contract_toml: toml::to_string(&tbl).unwrap_or_default(),
@@ -539,6 +509,7 @@ fn make_probe_run_handler(
     workspace_dir: PathBuf,
     adapters_dir: PathBuf,
     tool_outputs_dir: PathBuf,
+    sandbox_enabled: bool,
     evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
     probe_hub: Option<Arc<ProbeHub>>,
     probe_names: Vec<String>,
@@ -551,7 +522,11 @@ fn make_probe_run_handler(
             evaluator.clone(), probe_hub.clone(), probe_names.clone(), ledger_path.clone(), probes_dir.clone(),
         );
         Box::pin(async move {
-            let runner = ProbeRunner::new(cache, &ws).with_adapters_dir(&ad).with_tool_outputs_dir(&tod);
+            let runner = ProbeRunner::new(cache, &ws)
+                .with_adapters_dir(&ad)
+                .with_tool_outputs_dir(&tod)
+                .with_sandbox_enabled(sandbox_enabled)
+                .with_reveal_probe_paths(false);
             let (summary, all_ok, esc) = run_probes_into_state(&state, &runner, eval, hub.as_ref(), &pnames, &lpath, &pdir, probe_filter.as_deref(), json).await?;
             if let Some(e) = esc {
                 state.lock().await.pending_escalation = Some(e);

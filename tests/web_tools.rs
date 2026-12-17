@@ -170,7 +170,7 @@ async fn web_research_manager_spawn_push_delivery_send_and_kill() -> Result<()> 
         "Bullet list with URLs",
         "Key highlights verified with official URLs",
     );
-    let rid = mgr.spawn_packet(&pkt)?;
+    let rid = mgr.spawn_packet(&pkt, mochi::envelope::Entity::Companion)?;
     let note = mgr.wait_for_next().await.expect("completion pushed automatically");
     assert_eq!(note.research_id, rid);
     assert!(note.ok);
@@ -187,7 +187,7 @@ async fn web_research_manager_spawn_push_delivery_send_and_kill() -> Result<()> 
             prohibitions: vec![],
         },
     };
-    let ack = mgr.send_packet(&rid, &fup)?;
+    let ack = mgr.send_packet(&rid, &fup, mochi::envelope::Entity::Companion)?;
     assert!(ack.contains(&rid), "unexpected ack: {ack}");
     let note2 = mgr.wait_for_next().await.expect("follow-up completion pushed");
     assert!(note2.report.contains("2024"));
@@ -365,11 +365,11 @@ async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_sta
     .with_session_prefix(cfg.session_id("web_research", "specifier"))
     .with_max_steps(6);
 
-    let id1 = mgr.spawn_packet(&DelegationPacket::simple("step-budget plan", "test step budget", "bullets", "report ready"))?;
+    let id1 = mgr.spawn_packet(&DelegationPacket::simple("step-budget plan", "test step budget", "bullets", "report ready"), mochi::envelope::Entity::Specifier)?;
     let n1 = mgr.wait_for_next().await.expect("wr-1 notif");
     assert!(n1.ok && n1.research_id == id1 && n1.report.contains("wr-1"));
 
-    let id2 = mgr.spawn_packet(&DelegationPacket::simple("quick plan", "test quick synthesis", "bullets", "report ready"))?;
+    let id2 = mgr.spawn_packet(&DelegationPacket::simple("quick plan", "test quick synthesis", "bullets", "report ready"), mochi::envelope::Entity::Specifier)?;
     let n2 = mgr.wait_for_next().await.expect("wr-2 notif");
     assert!(n2.ok && n2.research_id == id2 && n2.report.contains("wr-2"));
 

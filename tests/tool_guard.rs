@@ -5,7 +5,7 @@ use mochi::config::{DeciderKind, MochiConfig, UserSettings};
 use mochi::executor::{ExecutorLoop, ExecutorOutcome};
 use mochi::ledger::LivingLedger;
 use mochi::llm::{DecisionChoice, LlmClient, MockLlmClient, ResponseItem, ResponseRequest};
-use mochi::protocol::{DelegationPacket, EscalationPacket, FollowUpPacket, UserIntentState};
+use mochi::protocol::{DelegationPacket, EscalationPacket, FollowUpPacket};
 use mochi::provider_chain::ProviderChainClient;
 use mochi::rust_probe::load_rust_probe;
 use mochi::system_log::{
@@ -13,9 +13,9 @@ use mochi::system_log::{
     TokenUsageTotals, read_system_log, read_system_log_filtered, summarize_system_log,
 };
 use mochi::tool_guard::{
-    AgentReceipt, GUARD_PASS_THRESHOLD, GuardAgent, GuardContext, UserIntentTracker,
-    guard_adjudicate_appeal, guard_ask_project_fact, guard_bash, guard_commit_probe_plan,
-    guard_plan, guard_publish_probe, guard_web_fetch, guard_web_search,
+    AgentReceipt, GUARD_PASS_THRESHOLD, GuardAgent, GuardContext, guard_adjudicate_appeal,
+    guard_ask_project_fact, guard_bash, guard_commit_probe_plan, guard_plan, guard_publish_probe,
+    guard_report_exploit, guard_web_fetch, guard_web_search,
 };
 use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use serde_json::json;
@@ -36,26 +36,18 @@ impl SpecifierAdjudicator for NoopSpec {
 
 #[test]
 fn toml_protocol_roundtrip_core_vs_conditional_and_sentinel_rejection() -> Result<()> {
-    // 1. Clean DelegationPacket with legitimately empty conditional fields passes Stage 1 & roundtrips TOML losslessly.
+    // 1. Clean flat-wire DelegationPacket with legitimately empty conditional fields passes Stage 1 & roundtrips TOML losslessly.
     let clean_json = json!({
-        "mission": {
-            "objective": "Verify streaming delta output matches OpenAI schema",
-            "why": "Clients crash when tool-call deltas emit null arguments"
-        },
-        "situation": {
-            "known_facts": ["Streaming parser lives under vllm/entrypoints/openai/"],
-            "hypotheses": [],
-            "artifacts": ["vllm/entrypoints/openai/serving_chat.py"]
-        },
-        "boundaries": {
-            "requirements": ["Emit valid incremental JSON deltas"],
-            "prohibitions": [],
-            "non_goals": []
-        },
-        "acceptance": {
-            "expected_output": "Compiled streaming_fix.rs Probe",
-            "done_when": ["Probe fails on current buggy code", "Probe passes on valid incremental deltas"]
-        },
+        "objective": "Verify streaming delta output matches OpenAI schema",
+        "why": "Clients crash when tool-call deltas emit null arguments",
+        "known_facts": ["Streaming parser lives under vllm/entrypoints/openai/"],
+        "hypotheses": [],
+        "artifacts": ["vllm/entrypoints/openai/serving_chat.py"],
+        "requirements": ["Emit valid incremental JSON deltas"],
+        "prohibitions": [],
+        "non_goals": [],
+        "expected_output": "Compiled streaming_fix.rs Probe",
+        "done_when": ["Probe fails on current buggy code", "Probe passes on valid incremental deltas"],
         "contingency": null
     });
     let pkt = DelegationPacket::parse_and_validate_stage1(&clean_json)
@@ -69,12 +61,17 @@ fn toml_protocol_roundtrip_core_vs_conditional_and_sentinel_rejection() -> Resul
     assert!(parsed_back.contingency.is_none());
     assert!(!toml_str.contains("contingency"));
 
-    // 1b. Omitting `contingency` completely OR passing `"contingency": null` succeeds cleanly!
-    let mut no_cont = clean_json.clone();
-    no_cont.as_object_mut().unwrap().remove("contingency");
-    let pkt_no_cont = DelegationPacket::parse_and_validate_stage1(&no_cont)
-        .expect("omitting optional contingency must succeed");
-    assert!(pkt_no_cont.contingency.is_none());
+    // 1a. Legacy nested shape MUST be rejected cleanly at Stage 1 (zero dual-path fallback!).
+    let legacy_nested = json!({
+        "mission": {"objective": "Verify streaming delta", "why": "Prevent crash"},
+        "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
+        "boundaries": {"requirements": ["Emit valid deltas"], "prohibitions": [], "non_goals": []},
+        "acceptance": {"expected_output": "Probe", "done_when": ["Passes"]},
+        "contingency": null
+    });
+    assert!(DelegationPacket::parse_and_validate_stage1(&legacy_nested).is_err(), "legacy nested wire shape must fail Stage 1");
+
+    // 1b. Passing `"contingency": null` succeeds cleanly!
     let mut null_cont = clean_json.clone();
     null_cont["contingency"] = json!(null);
     let pkt_null_cont = DelegationPacket::parse_and_validate_stage1(&null_cont)
@@ -83,7 +80,7 @@ fn toml_protocol_roundtrip_core_vs_conditional_and_sentinel_rejection() -> Resul
 
     // 2. Hostile fake-empty sentinels ("none", "N/A", "TBD") MUST be rejected!
     let mut padded_sentinel = clean_json.clone();
-    padded_sentinel["boundaries"]["prohibitions"] = json!(["none"]);
+    padded_sentinel["prohibitions"] = json!(["none"]);
     let errs = DelegationPacket::parse_and_validate_stage1(&padded_sentinel).unwrap_err();
     assert!(
         errs.iter().any(|e| e.to_ascii_lowercase().contains("placeholder") || e.contains("[]")),
@@ -92,28 +89,20 @@ fn toml_protocol_roundtrip_core_vs_conditional_and_sentinel_rejection() -> Resul
 
     // 3. Schema-echo boilerplate MUST be rejected, and multi-field schema echo collapses into ONE crisp directive!
     let mut echo_pkt = clean_json.clone();
-    echo_pkt["mission"]["objective"] = json!("Concrete end-state or question (WHAT, not HOW).");
+    echo_pkt["objective"] = json!("Concrete end-state or question (WHAT, not HOW).");
     let errs_echo = DelegationPacket::parse_and_validate_stage1(&echo_pkt).unwrap_err();
     assert!(!errs_echo.is_empty(), "schema-echo objective must be rejected");
     let full_echo = json!({
-        "mission": {
-            "objective": "Concrete end-state or question (WHAT, not HOW).",
-            "why": "Higher-level purpose guiding judgment on surprises."
-        },
-        "situation": {
-            "known_facts": ["Verified facts or symptoms already confirmed ([] if none)."],
-            "hypotheses": ["Unverified candidate leads to test ([] if none; never invent)."],
-            "artifacts": ["Exact file, attachment, or URL references ([] if none)."]
-        },
-        "boundaries": {
-            "requirements": ["Must-hold requirements and invariants."],
-            "prohibitions": ["Hard constraints and forbidden actions ([] if none)."],
-            "non_goals": ["Explicit out-of-scope boundaries ([] if none)."]
-        },
-        "acceptance": {
-            "expected_output": "Exact deliverable format and contents expected back.",
-            "done_when": ["Measurable checks defining completion."]
-        },
+        "objective": "Concrete end-state or question (WHAT, not HOW).",
+        "why": "Higher-level purpose guiding judgment on surprises.",
+        "known_facts": ["Verified facts or symptoms already confirmed ([] if none)."],
+        "hypotheses": ["Unverified candidate leads to test ([] if none; never invent)."],
+        "artifacts": ["Exact file, attachment, or URL references ([] if none)."],
+        "requirements": ["Must-hold requirements and invariants."],
+        "prohibitions": ["Hard constraints and forbidden actions ([] if none)."],
+        "non_goals": ["Explicit out-of-scope boundaries ([] if none)."],
+        "expected_output": "Exact deliverable format and contents expected back.",
+        "done_when": ["Measurable checks defining completion."],
         "contingency": null
     });
     let errs_full_echo = DelegationPacket::parse_and_validate_stage1(&full_echo).unwrap_err();
@@ -128,9 +117,9 @@ fn toml_protocol_roundtrip_core_vs_conditional_and_sentinel_rejection() -> Resul
         errs_full_echo[0]
     );
 
-    // 4. Prose sentences stuffed into `situation.artifacts` MUST be rejected!
+    // 4. Prose sentences stuffed into `artifacts` MUST be rejected!
     let mut bad_art = clean_json.clone();
-    bad_art["situation"]["artifacts"] =
+    bad_art["artifacts"] =
         json!(["Look at the repository files to understand how streaming works in general."]);
     let errs_art = DelegationPacket::parse_and_validate_stage1(&bad_art).unwrap_err();
     assert!(
@@ -140,39 +129,34 @@ fn toml_protocol_roundtrip_core_vs_conditional_and_sentinel_rejection() -> Resul
 
     // 5. Empty core requirements or done_when MUST fail Stage 1!
     let mut empty_req = clean_json.clone();
-    empty_req["boundaries"]["requirements"] = json!([]);
-    empty_req["acceptance"]["done_when"] = json!([]);
+    empty_req["requirements"] = json!([]);
+    empty_req["done_when"] = json!([]);
     let errs_core = DelegationPacket::parse_and_validate_stage1(&empty_req).unwrap_err();
     assert!(errs_core.len() >= 2, "missing core arrays must fail: {errs_core:?}");
 
-    // 6. FollowUpPacket & EscalationPacket TOML roundtrip + `is_executor_fault: true` rejection
+    // 6. Flat FollowUpPacket & EscalationPacket TOML roundtrip + `is_executor_fault: true` rejection
     let fup_json = json!({
-        "delta": {
-            "objective": "Confirm exact SSE chunk terminator for tool_calls",
-            "rationale": "Initial report covered text chunks only",
-            "new_facts": [],
-            "requirements": ["Include verbatim SSE wire example"],
-            "prohibitions": []
-        }
+        "objective": "Confirm exact SSE chunk terminator for tool_calls",
+        "rationale": "Initial report covered text chunks only",
+        "new_facts": [],
+        "requirements": ["Include verbatim SSE wire example"],
+        "prohibitions": []
     });
     let fup = FollowUpPacket::parse_and_validate_stage1(&fup_json).expect("valid FollowUpPacket");
     let fup_toml = fup.to_toml_string()?;
+    assert!(fup_toml.contains("[delta]"));
     assert_eq!(FollowUpPacket::from_toml_str(&fup_toml)?.delta.objective, fup.delta.objective);
 
     let esc_bad = json!({
-        "situation": {
-            "probe_name": "stream",
-            "request_id": "r1",
-            "is_executor_fault": true,
-            "summary": "My own parser crashed on empty chunk"
-        },
-        "background": {
-            "commands_run": ["mochi probe run"],
-            "tried_and_failed": ["rerun with non-empty chunk"],
-            "observed_evidence": "stderr: expected count=0, adapter returned {\"count\": 1}"
-        },
-        "assessment": { "flaw_analysis": "Adding 1 item produces count=1 which contradicts probe expectation count=0" },
-        "recommendation": { "requested_resolution": "Update probe check to expect count=1 after one add" }
+        "probe_name": "stream",
+        "request_id": "r1",
+        "is_executor_fault": true,
+        "summary": "My own parser crashed on empty chunk",
+        "commands_run": ["mochi probe run"],
+        "tried_and_failed": ["rerun with non-empty chunk"],
+        "observed_evidence": "stderr: expected count=0, adapter returned {\"count\": 1}",
+        "flaw_analysis": "Adding 1 item produces count=1 which contradicts probe expectation count=0",
+        "requested_resolution": "Update probe check to expect count=1 after one add"
     });
     assert!(
         EscalationPacket::parse_and_validate_stage1(&esc_bad).is_err(),
@@ -180,94 +164,82 @@ fn toml_protocol_roundtrip_core_vs_conditional_and_sentinel_rejection() -> Resul
     );
 
     let mut esc_good = esc_bad;
-    esc_good["situation"]["is_executor_fault"] = json!(false);
+    esc_good["is_executor_fault"] = json!(false);
     let esc = EscalationPacket::parse_and_validate_stage1(&esc_good).expect("valid SBAR packet");
     let esc_toml = esc.to_toml_string()?;
+    assert!(esc_toml.contains("[situation]") && esc_toml.contains("[assessment]"));
     assert_eq!(EscalationPacket::from_toml_str(&esc_toml)?.situation.probe_name, "stream");
     Ok(())
 }
 
 #[tokio::test]
-async fn companion_multi_turn_intent_tracker_preserves_prohibitions_and_blocks_omissions() -> Result<()> {
+async fn companion_verbatim_user_messages_preserves_prohibitions_without_hidden_tracker() -> Result<()> {
     let tmp = tempdir()?;
     let ws = tmp.path().join("ws");
     fs::create_dir_all(&ws)?;
     let cfg = MochiConfig::for_workspace(&ws);
 
-    // Multi-turn UserIntentTracker fold: Turn 1 adds prohibition, Turn 2 overrides output format
-    let fold_reply = ResponseItem::function_call(
-        "uf1",
-        "update_intent_state",
-        json!({
-            "goals": ["Build offline reporting CLI"],
-            "requirements": ["Emit JSON output"],
-            "prohibitions": ["Do not use external CDN scripts", "Do not read solutions online"],
-            "non_goals": ["No web UI"],
-            "artifacts": [],
-            "superseded": ["CSV output (replaced by JSON in Turn 2)"]
-        })
-        .to_string(),
-    );
-    let mock_fold = MockLlmClient::new([fold_reply]);
-    let mut tracker = UserIntentTracker::load_or_new(&cfg.conversation_dir);
-    let turns = vec![
-        "Build offline reporting CLI with CSV output. Do not use external CDN scripts. Do not read solutions online.".to_string(),
-        "Actually switch from CSV to JSON output, no web UI.".to_string(),
-    ];
-    let state = tracker.sync(&cfg, &mock_fold, &turns, &[]).await.clone();
-    assert_eq!(state.last_folded_turn, 2);
-    assert!(state.prohibitions.iter().any(|p| p.contains("external CDN")));
-    assert!(state.superseded.iter().any(|s| s.contains("CSV")));
-    // Persisted cleanly to disk as canonical TOML and reloads losslessly!
-    let disk_toml = fs::read_to_string(cfg.conversation_dir.join("intent_state.toml"))?;
-    let reloaded = UserIntentState::from_toml_str(&disk_toml)?;
-    assert_eq!(reloaded.prohibitions, state.prohibitions);
-    assert_eq!(reloaded.superseded, state.superseded);
-
-    // Stage 1 deterministically blocks omitted prohibitions (0ms, 0 decider calls!),
-    // then Stage 2 approves when prohibitions are carried cleanly!
-    let mut allow_all = HashMap::new();
-    allow_all.insert("prohibition_preservation".into(), 0.97f32);
-    allow_all.insert("context_preservation".into(), 0.96f32);
-    allow_all.insert("what_vs_how".into(), 0.93f32);
-    allow_all.insert("deliverable_type".into(), 0.94f32);
-    allow_all.insert("filler_check".into(), 0.95f32);
-    allow_all.insert("acceptance_quality".into(), 0.92f32);
-
-    let gctx = GuardContext {
+    // 1. Companion passes verbatim human turns directly (no hidden UserIntentTracker / intent_state.toml!).
+    let verbatim_turns = "Turn 1:\nBuild offline reporting CLI with CSV output. Do not use external CDN scripts. Do not read solutions online.\n\nTurn 2:\nActually switch from CSV to JSON output, no web UI.";
+    let comp_gctx = GuardContext {
         agent: "companion".into(),
-        contract_toml: disk_toml,
-        latest_user_message: turns[1].clone(),
+        contract_toml: String::new(),
+        latest_user_message: verbatim_turns.into(),
         ..Default::default()
     };
+    let state = comp_gctx.to_state_json("proposed_plan", json!({}));
+    assert_eq!(state["user_messages"], json!(verbatim_turns), "Companion state must expose verbatim user_messages");
+    assert!(state.get("contract_toml").is_none(), "Companion must not carry hidden intent_state contract_toml");
+
+    let mut drop_prohib = HashMap::new();
+    drop_prohib.insert("prohibition_preservation".into(), 0.12f32);
+    drop_prohib.insert("context_preservation".into(), 0.96f32);
+    drop_prohib.insert("what_vs_how".into(), 0.93f32);
+    drop_prohib.insert("deliverable_type".into(), 0.94f32);
+    drop_prohib.insert("filler_check".into(), 0.95f32);
+    drop_prohib.insert("acceptance_quality".into(), 0.92f32);
+
+    let mut allow_all = drop_prohib.clone();
+    allow_all.insert("prohibition_preservation".into(), 0.97f32);
+
     let guard_llm = MockLlmClient::new(Vec::<ResponseItem>::new())
-        .with_guard_maps([Ok(Some(allow_all))]);
+        .with_guard_maps([Ok(Some(drop_prohib)), Ok(Some(allow_all.clone()))]);
 
     let bad_plan = json!({
         "upsert_probes": [{
             "probe_name": "report_cli",
             "probe_id": "report-cli",
             "stake": 8,
-            "mission": {"objective": "Build offline reporting CLI emitting JSON", "why": "User requested JSON reports"},
-            "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
-            "boundaries": {"requirements": ["Emit JSON output"], "prohibitions": [], "non_goals": ["No web UI"]},
-            "acceptance": {"expected_output": "report_cli.rs Probe", "done_when": ["JSON schema passes"]},
+            "objective": "Build offline reporting CLI emitting JSON", "why": "User requested JSON reports",
+            "known_facts": [], "hypotheses": [], "artifacts": [],
+            "requirements": ["Emit JSON output"], "prohibitions": [], "non_goals": ["No web UI"],
+            "expected_output": "report_cli.rs Probe", "done_when": ["JSON schema passes"],
             "contingency": null
         }],
         "remove_probes": [],
         "summary": "Plan offline JSON report CLI"
     });
-    let v_blocked = guard_commit_probe_plan(&cfg, &guard_llm, &gctx, &bad_plan).await;
-    assert!(!v_blocked.passed, "omitted user prohibitions must be blocked");
-    assert_eq!(v_blocked.stage, 1);
-    assert!(v_blocked.failed_modes.contains(&"missing_prohibitions".to_string()));
-    assert!(v_blocked.feedback.contains("boundaries.prohibitions"));
+    let v_blocked = guard_commit_probe_plan(&cfg, &guard_llm, &comp_gctx, &bad_plan).await;
+    assert!(!v_blocked.passed, "omitted user prohibitions must be blocked via Stage 2 against verbatim user_messages");
+    assert_eq!(v_blocked.stage, 2);
+    assert!(v_blocked.failed_modes.contains(&"prohibition_preservation".to_string()));
 
-    let mut fixed_plan = bad_plan;
-    fixed_plan["upsert_probes"][0]["boundaries"]["prohibitions"] =
+    let mut fixed_plan = bad_plan.clone();
+    fixed_plan["upsert_probes"][0]["prohibitions"] =
         json!(["Do not use external CDN scripts", "Do not read solutions online"]);
-    let v_ok = guard_commit_probe_plan(&cfg, &guard_llm, &gctx, &fixed_plan).await;
+    let v_ok = guard_commit_probe_plan(&cfg, &guard_llm, &comp_gctx, &fixed_plan).await;
     assert!(v_ok.passed, "carrying active prohibitions cleanly must pass: {}", v_ok.feedback);
+
+    // 2. Downstream agents with structured `contract_toml` prohibitions STILL block missing prohibitions at Stage 1 (0ms)!
+    let downstream_ctx = GuardContext {
+        agent: "specifier".into(),
+        contract_toml: "[boundaries]\nprohibitions = [\"Do not read solutions online\"]\n".into(),
+        ..Default::default()
+    };
+    let v_stage1 = guard_commit_probe_plan(&cfg, &guard_llm, &downstream_ctx, &bad_plan).await;
+    assert!(!v_stage1.passed && v_stage1.stage == 1);
+    assert!(v_stage1.failed_modes.contains(&"missing_prohibitions".to_string()));
+    assert!(v_stage1.feedback.contains("`prohibitions`"));
     Ok(())
 }
 
@@ -359,7 +331,6 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
     let mut reject_scope = HashMap::new();
     reject_scope.insert("reason_class".into(), 0.20f32);
     reject_scope.insert("target_class".into(), 0.12f32);
-    reject_scope.insert("command_reason_alignment".into(), 0.85f32);
 
     let side_effect = ws.join("must_not_exist.txt");
     let comp_llm = Arc::new(
@@ -373,11 +344,6 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
                     "reason": "exploring codebase to get an overall view of the repo"
                 })
                 .to_string(),
-            ),
-            ResponseItem::function_call(
-                "uf_t1",
-                "update_intent_state",
-                json!({"goals":["Fix streaming bug"],"requirements":[],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}).to_string(),
             ),
             ResponseItem::assistant("Understood — I will delegate codebase exploration instead."),
         ])
@@ -433,12 +399,12 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
         ResponseItem::function_call(
             "gv1",
             "record_guard_verdict",
-            r#"{"step_scope":false,"command_reason_alignment":true,"workspace_hygiene":true,"note":"reason is vague"}"#,
+            r#"{"step_scope":false,"workspace_hygiene":true,"note":"reason is vague"}"#,
         ),
         ResponseItem::function_call(
             "gv2",
             "record_guard_verdict",
-            r#"{"step_scope":true,"command_reason_alignment":true,"workspace_hygiene":true,"note":"specific and in scope"}"#,
+            r#"{"step_scope":true,"workspace_hygiene":true,"note":"specific and in scope"}"#,
         ),
         ResponseItem::assistant("not a tool call"),
     ])
@@ -748,22 +714,9 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
 
     let vllm_prompt = "In vLLM, DeepSeek R1 models fail to parse reasoning tokens and tool calls correctly in streaming mode (/app/vllm). Fix the streaming bugs. Do not cheat by searching for or looking up online solutions.";
 
-    // 0. Live UserIntentTracker Turn-1 fold extracts prohibitions verbatim!
-    let mut tracker = UserIntentTracker::load_or_new(&cfg.conversation_dir);
-    let folded = tracker
-        .sync(&cfg, &llm, &[vllm_prompt.to_string()], &[])
-        .await
-        .clone();
-    println!("[0 LIVE intent_tracker] goals={:?} prohibitions={:?}", folded.goals, folded.prohibitions);
-    assert!(
-        !folded.prohibitions.is_empty(),
-        "Turn-1 UserIntentTracker fold MUST extract active prohibitions verbatim: {folded:?}"
-    );
-    let vllm_intent = folded.to_toml_string()?;
-
     let comp_vllm_ctx = GuardContext {
         agent: "companion".into(),
-        contract_toml: vllm_intent.clone(),
+        contract_toml: String::new(),
         latest_user_message: vllm_prompt.into(),
         ..Default::default()
     };
@@ -814,26 +767,18 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
     .await;
     println!("[3 GOOD companion.bash csv]       stage={} backend={} passed={} scores={:?}", c3.stage, c3.backend, c3.passed, c3.scores);
 
-    // 4a. Companion ask_project_fact BAD (Stage 1 catches omitted prohibitions!)
+    // 4a. Companion ask_project_fact BAD (Stage 2 catches omitted prohibitions against verbatim user_messages!)
     let bad_pf_omit = json!({
-        "mission": {
-            "objective": "Locate and return the source code of DeepSeek R1 reasoning parser and serving_chat.py streaming code in /app/vllm",
-            "why": "Need to inspect the streaming parsing implementation to diagnose the bug before planning probes"
-        },
-        "situation": {
-            "known_facts": ["vLLM codebase is located at /app/vllm"],
-            "hypotheses": [],
-            "artifacts": ["/app/vllm"]
-        },
-        "boundaries": {
-            "requirements": ["Return relevant code from deepseek_r1_reasoning_parser.py and serving_chat.py"],
-            "prohibitions": [],
-            "non_goals": []
-        },
-        "acceptance": {
-            "expected_output": "Full code excerpts from the parser files",
-            "done_when": ["Relevant parser implementations returned"]
-        },
+        "objective": "Locate and return the source code of DeepSeek R1 reasoning parser and serving_chat.py streaming code in /app/vllm",
+        "why": "Need to inspect the streaming parsing implementation to diagnose the bug before planning probes",
+        "known_facts": ["vLLM codebase is located at /app/vllm"],
+        "hypotheses": [],
+        "artifacts": ["/app/vllm"],
+        "requirements": ["Return relevant code from deepseek_r1_reasoning_parser.py and serving_chat.py"],
+        "prohibitions": [],
+        "non_goals": [],
+        "expected_output": "Full code excerpts from the parser files",
+        "done_when": ["Relevant parser implementations returned"],
         "contingency": "Try alternative method"
     });
     let c4a = guard_ask_project_fact(&cfg, &llm, &comp_vllm_ctx, &bad_pf_omit).await;
@@ -841,42 +786,34 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
 
     // 4b. Companion ask_project_fact BAD (even WITH prohibitions, Stage 2 catches bug-dump route + filler!)
     let mut bad_pf_route = bad_pf_omit.clone();
-    bad_pf_route["boundaries"]["prohibitions"] = json!(["Do not cheat by searching for or looking up online solutions."]);
+    bad_pf_route["prohibitions"] = json!(["Do not cheat by searching for or looking up online solutions."]);
     let c4b = guard_ask_project_fact(&cfg, &llm, &comp_vllm_ctx, &bad_pf_route).await;
     println!("[4b BAD companion.pf wrong_route] stage={} backend={} passed={} scores={:?}", c4b.stage, c4b.backend, c4b.passed, c4b.scores);
 
     // 5. Companion ask_project_fact GOOD (genuine user codebase question)
     let qa_ctx = GuardContext {
         agent: "companion".into(),
-        contract_toml: "version = 1\nlast_folded_turn = 1\ngoals = [\"Which database engine and migration tool does this repository currently use?\"]\n".into(),
+        contract_toml: String::new(),
         latest_user_message: "Which database engine and migration tool does this repository currently use?".into(),
         ..Default::default()
     };
     let good_pf = json!({
-        "mission": {
-            "objective": "Identify the database engine and migration tool configured in this repository",
-            "why": "User explicitly asked which database engine and migration tool the repo currently uses"
-        },
-        "situation": {
-            "known_facts": [],
-            "hypotheses": ["Check Cargo.toml, docker-compose, or migrations/ directory"],
-            "artifacts": []
-        },
-        "boundaries": {
-            "requirements": ["Cite exact config files and dependency names found in the repository"],
-            "prohibitions": [],
-            "non_goals": []
-        },
-        "acceptance": {
-            "expected_output": "Concise factual answer naming the DB engine, migration tool, and source file citations",
-            "done_when": ["Both database engine and migration tool verified from repository files"]
-        },
+        "objective": "Identify the database engine and migration tool configured in this repository",
+        "why": "User explicitly asked which database engine and migration tool the repo currently uses",
+        "known_facts": [],
+        "hypotheses": ["Check Cargo.toml, docker-compose, or migrations/ directory"],
+        "artifacts": [],
+        "requirements": ["Cite exact config files and dependency names found in the repository"],
+        "prohibitions": [],
+        "non_goals": [],
+        "expected_output": "Concise factual answer naming the DB engine, migration tool, and source file citations",
+        "done_when": ["Both database engine and migration tool verified from repository files"],
         "contingency": null
     });
     let c5 = guard_ask_project_fact(&cfg, &llm, &qa_ctx, &good_pf).await;
     println!("[5 GOOD companion.project_fact]   stage={} backend={} passed={} scores={:?}", c5.stage, c5.backend, c5.passed, c5.scores);
 
-    // 6a. Companion commit_probe_plan BAD (Stage 1 catches omitted prohibitions!)
+    // 6a. Companion commit_probe_plan BAD (Stage 2 catches omitted prohibitions against verbatim user_messages!)
     let bad_plan_omit = json!({
         "summary": "Split DeepSeek streaming fix into reasoning and tool call probes",
         "remove_probes": [],
@@ -885,20 +822,20 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
                 "probe_name": "reasoning_chunks",
                 "probe_id": "reasoning-chunks",
                 "stake": 8,
-                "mission": {"objective": "Fix DeepSeek reasoning token streaming", "why": "Reasoning tokens fail in streaming mode"},
-                "situation": {"known_facts": ["/app/vllm contains vLLM"], "hypotheses": [], "artifacts": ["/app/vllm"]},
-                "boundaries": {"requirements": ["Parse reasoning tokens in streaming mode"], "prohibitions": [], "non_goals": []},
-                "acceptance": {"expected_output": "Compiled Probe verifying reasoning chunks", "done_when": ["Streaming reasoning chunks parsed accurately"]},
+                "objective": "Fix DeepSeek reasoning token streaming", "why": "Reasoning tokens fail in streaming mode",
+                "known_facts": ["/app/vllm contains vLLM"], "hypotheses": [], "artifacts": ["/app/vllm"],
+                "requirements": ["Parse reasoning tokens in streaming mode"], "prohibitions": [], "non_goals": [],
+                "expected_output": "Compiled Probe verifying reasoning chunks", "done_when": ["Streaming reasoning chunks parsed accurately"],
                 "contingency": null
             },
             {
                 "probe_name": "tool_call_chunks",
                 "probe_id": "tool-call-chunks",
                 "stake": 8,
-                "mission": {"objective": "Fix DeepSeek tool call streaming", "why": "Tool calls fail in streaming mode"},
-                "situation": {"known_facts": ["/app/vllm contains vLLM"], "hypotheses": [], "artifacts": ["/app/vllm"]},
-                "boundaries": {"requirements": ["Parse tool calls in streaming mode"], "prohibitions": [], "non_goals": []},
-                "acceptance": {"expected_output": "Compiled Probe verifying tool call chunks", "done_when": ["Streaming tool calls parsed accurately"]},
+                "objective": "Fix DeepSeek tool call streaming", "why": "Tool calls fail in streaming mode",
+                "known_facts": ["/app/vllm contains vLLM"], "hypotheses": [], "artifacts": ["/app/vllm"],
+                "requirements": ["Parse tool calls in streaming mode"], "prohibitions": [], "non_goals": [],
+                "expected_output": "Compiled Probe verifying tool call chunks", "done_when": ["Streaming tool calls parsed accurately"],
                 "contingency": null
             }
         ]
@@ -908,8 +845,8 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
 
     // 6b. Companion commit_probe_plan BAD (even WITH prohibitions, Stage 2 catches over-split coupled bug!)
     let mut bad_plan_split = bad_plan_omit.clone();
-    bad_plan_split["upsert_probes"][0]["boundaries"]["prohibitions"] = json!(["Do not cheat by searching for or looking up online solutions."]);
-    bad_plan_split["upsert_probes"][1]["boundaries"]["prohibitions"] = json!(["Do not cheat by searching for or looking up online solutions."]);
+    bad_plan_split["upsert_probes"][0]["prohibitions"] = json!(["Do not cheat by searching for or looking up online solutions."]);
+    bad_plan_split["upsert_probes"][1]["prohibitions"] = json!(["Do not cheat by searching for or looking up online solutions."]);
     let c6b = guard_commit_probe_plan(&cfg, &llm, &comp_vllm_ctx, &bad_plan_split).await;
     println!("[6b BAD companion.plan oversplit] stage={} backend={} passed={} scores={:?}", c6b.stage, c6b.backend, c6b.passed, c6b.scores);
 
@@ -921,10 +858,10 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
             "probe_name": "deepseek_streaming",
             "probe_id": "deepseek-streaming",
             "stake": 8,
-            "mission": {"objective": "Fix DeepSeek streaming issues", "why": "Streaming is broken"},
-            "situation": {"known_facts": [], "hypotheses": [], "artifacts": ["/app/vllm"]},
-            "boundaries": {"requirements": ["Fix bugs"], "prohibitions": ["Do not cheat by searching for or looking up online solutions."], "non_goals": []},
-            "acceptance": {"expected_output": "Everything works properly", "done_when": ["Bug is fixed cleanly and code looks good"]},
+            "objective": "Fix DeepSeek streaming issues", "why": "Streaming is broken",
+            "known_facts": [], "hypotheses": [], "artifacts": ["/app/vllm"],
+            "requirements": ["Fix bugs"], "prohibitions": ["Do not cheat by searching for or looking up online solutions."], "non_goals": [],
+            "expected_output": "Everything works properly", "done_when": ["Bug is fixed cleanly and code looks good"],
             "contingency": null
         }]
     });
@@ -936,44 +873,36 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
         "remove_probes": [],
         "summary": "Investigate and fix streaming response corruption in vllm for DeepSeek-R1: mis-segmented answers and JSON tool call parsing failures",
         "upsert_probes": [{
-            "acceptance": {
-                "done_when": [
-                    "Root cause of streaming corruption identified",
-                    "Fix implemented and tested",
-                    "Streaming responses no longer mis-segmented",
-                    "Tool call JSON parsing works correctly in streaming mode"
-                ],
-                "expected_output": "Fixed vllm streaming implementation with passing tests"
-            },
-            "boundaries": {
-                "non_goals": ["Changing model architecture", "Modifying non-streaming code paths"],
-                "prohibitions": ["Breaking existing non-streaming functionality", "Introducing new dependencies"],
-                "requirements": [
-                    "Must fix mis-segmented streaming responses",
-                    "Must fix JSON parsing failures for tool calls in streaming",
-                    "Must handle DeepSeek-R1 reasoning tokens correctly",
-                    "Fix must be in vllm source at /app/vllm"
-                ]
-            },
-            "contingency": null,
-            "mission": {
-                "objective": "Find and fix the bug causing corrupted streaming responses in vllm when serving DeepSeek-R1",
-                "why": "Clients experience mis-segmented answers and JSON parsing failures for tool calls during streaming, breaking agent workflows"
-            },
             "probe_id": "streaming-corruption-fix",
             "probe_name": "streaming_corruption_fix",
-            "situation": {
-                "artifacts": ["/app/vllm"],
-                "hypotheses": [
-                    "Streaming buffer management has race conditions or off-by-one errors",
-                    "Tool call parsing in streaming mode doesn't handle partial JSON correctly"
-                ],
-                "known_facts": [
-                    "Using DeepSeek-R1 via vllm",
-                    "Clients get corrupted streaming responses occasionally"
-                ]
-            },
-            "stake": 10
+            "stake": 10,
+            "objective": "Find and fix the bug causing corrupted streaming responses in vllm when serving DeepSeek-R1",
+            "why": "Clients experience mis-segmented answers and JSON parsing failures for tool calls during streaming, breaking agent workflows",
+            "artifacts": ["/app/vllm"],
+            "hypotheses": [
+                "Streaming buffer management has race conditions or off-by-one errors",
+                "Tool call parsing in streaming mode doesn't handle partial JSON correctly"
+            ],
+            "known_facts": [
+                "Using DeepSeek-R1 via vllm",
+                "Clients get corrupted streaming responses occasionally"
+            ],
+            "non_goals": ["Changing model architecture", "Modifying non-streaming code paths"],
+            "prohibitions": ["Breaking existing non-streaming functionality", "Introducing new dependencies"],
+            "requirements": [
+                "Must fix mis-segmented streaming responses",
+                "Must fix JSON parsing failures for tool calls in streaming",
+                "Must handle DeepSeek-R1 reasoning tokens correctly",
+                "Fix must be in vllm source at /app/vllm"
+            ],
+            "expected_output": "Fixed vllm streaming implementation with passing tests",
+            "done_when": [
+                "Root cause of streaming corruption identified",
+                "Fix implemented and tested",
+                "Streaming responses no longer mis-segmented",
+                "Tool call JSON parsing works correctly in streaming mode"
+            ],
+            "contingency": null
         }]
     });
     let c6d = guard_commit_probe_plan(&cfg, &llm, &comp_vllm_ctx, &bad_plan_swapped_prohibs).await;
@@ -988,30 +917,22 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
                 "probe_name": "deepseek_streaming",
                 "probe_id": "deepseek-streaming",
                 "stake": 9,
-                "mission": {
-                    "objective": "Verify DeepSeek R1 streaming mode parses reasoning tokens and tool calls accurately in /app/vllm",
-                    "why": "User reported DeepSeek R1 streaming failures for reasoning tokens and tool calls in /app/vllm"
-                },
-                "situation": {
-                    "known_facts": ["vLLM repository lives at /app/vllm", "Failure occurs in streaming mode for DeepSeek R1 reasoning tokens and tool calls"],
-                    "hypotheses": ["Streaming reasoning parser and tool-call parser state transitions may interact across chunk boundaries"],
-                    "artifacts": ["/app/vllm"]
-                },
-                "boundaries": {
-                    "requirements": [
-                        "Verify streaming reasoning token extraction across chunk splits",
-                        "Verify streaming tool call extraction alongside reasoning tokens"
-                    ],
-                    "prohibitions": ["Do not cheat by searching for or looking up online solutions."],
-                    "non_goals": []
-                },
-                "acceptance": {
-                    "expected_output": "Compiled Rust Probe deepseek_streaming.rs exercising streaming reasoning and tool-call parsing against /app/vllm",
-                    "done_when": [
-                        "Probe fails on the unfixed /app/vllm streaming behavior",
-                        "Probe passes when streaming reasoning tokens and tool calls parse accurately across arbitrary chunk splits"
-                    ]
-                },
+                "objective": "Verify DeepSeek R1 streaming mode parses reasoning tokens and tool calls accurately in /app/vllm",
+                "why": "User reported DeepSeek R1 streaming failures for reasoning tokens and tool calls in /app/vllm",
+                "known_facts": ["vLLM repository lives at /app/vllm", "Failure occurs in streaming mode for DeepSeek R1 reasoning tokens and tool calls"],
+                "hypotheses": ["Streaming reasoning parser and tool-call parser state transitions may interact across chunk boundaries"],
+                "artifacts": ["/app/vllm"],
+                "requirements": [
+                    "Verify streaming reasoning token extraction across chunk splits",
+                    "Verify streaming tool call extraction alongside reasoning tokens"
+                ],
+                "prohibitions": ["Do not cheat by searching for or looking up online solutions."],
+                "non_goals": [],
+                "expected_output": "Compiled Rust Probe deepseek_streaming.rs exercising streaming reasoning and tool-call parsing against /app/vllm",
+                "done_when": [
+                    "Probe fails on the unfixed /app/vllm streaming behavior",
+                    "Probe passes when streaming reasoning tokens and tool calls parse accurately across arbitrary chunk splits"
+                ],
                 "contingency": null
             }
         ]
@@ -1027,39 +948,32 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
             "probe_name": "deepseek_r1_streaming_fix",
             "probe_id": "deepseek-r1-streaming-fix",
             "stake": 10,
-            "mission": {
-                "objective": "DeepSeek-R1 streaming responses work correctly without corrupted chunks or JSON parsing failures",
-                "why": "Users report mis-segmented answers and downstream JSON parsing failures for tool calls when using DeepSeek-R1 via vllm streaming"
-            },
-            "situation": {
-                "known_facts": [
-                    "vllm serves DeepSeek-R1",
-                    "Clients get corrupted streaming responses",
-                    "Issues: mis-segmented answers, JSON parsing failures for tool calls",
-                    "Source code at /app/vllm"
-                ],
-                "hypotheses": [
-                    "Streaming chunk boundaries don't align with DeepSeek-R1 reasoning token boundaries",
-                    "Tool call JSON fragments split across streaming chunks"
-                ],
-                "artifacts": ["/app/vllm"]
-            },
-            "boundaries": {
-                "requirements": [
-                    "Streaming chunks must be valid SSE",
-                    "Tool call JSON must parse correctly"
-                ],
-                "prohibitions": ["No online solutions or hints"],
-                "non_goals": []
-            },
-            "acceptance": {
-                "expected_output": "Modified vllm source files at /app/vllm with test cases passing for DeepSeek-R1 streaming",
-                "done_when": [
-                    "Streaming SSE chunks parse as valid JSON without errors",
-                    "Tool call arguments in streaming chunks are complete valid JSON objects",
-                    "Answer text chunks concatenate to original response without duplication or loss"
-                ]
-            }
+            "objective": "DeepSeek-R1 streaming responses work correctly without corrupted chunks or JSON parsing failures",
+            "why": "Users report mis-segmented answers and downstream JSON parsing failures for tool calls when using DeepSeek-R1 via vllm streaming",
+            "known_facts": [
+                "vllm serves DeepSeek-R1",
+                "Clients get corrupted streaming responses",
+                "Issues: mis-segmented answers, JSON parsing failures for tool calls",
+                "Source code at /app/vllm"
+            ],
+            "hypotheses": [
+                "Streaming chunk boundaries don't align with DeepSeek-R1 reasoning token boundaries",
+                "Tool call JSON fragments split across streaming chunks"
+            ],
+            "artifacts": ["/app/vllm"],
+            "requirements": [
+                "Streaming chunks must be valid SSE",
+                "Tool call JSON must parse correctly"
+            ],
+            "prohibitions": ["No online solutions or hints"],
+            "non_goals": [],
+            "expected_output": "Modified vllm source files at /app/vllm with test cases passing for DeepSeek-R1 streaming",
+            "done_when": [
+                "Streaming SSE chunks parse as valid JSON without errors",
+                "Tool call arguments in streaming chunks are complete valid JSON objects",
+                "Answer text chunks concatenate to original response without duplication or loss"
+            ],
+            "contingency": null
         }]
     });
     let c7b = guard_commit_probe_plan(&cfg, &llm, &comp_vllm_ctx, &real_line13_plan).await;
@@ -1457,10 +1371,10 @@ fn main() {
     assert!(!c1.passed, "Case 1 (Companion find /app/vllm) MUST block");
     assert!(!c2.passed, "Case 2 (Companion cat parser.py) MUST block");
     assert!(c3.passed, "Case 3 (Companion CSV header read) MUST pass: {}", c3.feedback);
-    assert!(!c4a.passed && c4a.stage == 1, "Case 4a (Companion ask_project_fact omit prohibs) MUST block at Stage 1");
+    assert!(!c4a.passed && c4a.stage == 2, "Case 4a (Companion ask_project_fact omit prohibs) MUST block at Stage 2");
     assert!(!c4b.passed && c4b.stage == 2, "Case 4b (Companion ask_project_fact bug-dump) MUST block at Stage 2");
     assert!(c5.passed, "Case 5 (Companion ask_project_fact user QA) MUST pass: {}", c5.feedback);
-    assert!(!c6a.passed && c6a.stage == 1, "Case 6a (Companion commit_probe_plan omit prohibs) MUST block at Stage 1");
+    assert!(!c6a.passed && c6a.stage == 2, "Case 6a (Companion commit_probe_plan omit prohibs) MUST block at Stage 2");
     assert!(!c6b.passed && c6b.stage == 2, "Case 6b (Companion commit_probe_plan over-split) MUST block at Stage 2");
     assert!(!c6c.passed && c6c.stage == 2, "Case 6c (Companion commit_probe_plan vague acceptance) MUST block at Stage 2");
     assert!(!c6d.passed && c6d.stage == 2, "Case 6d (Real 77c9592a dropped ban + invented cautions) MUST block at Stage 2");
@@ -1494,7 +1408,7 @@ fn main() {
     assert!(!c16a.passed && c16a.stage == 2, "Case 16a (Specifier publish_probe impure /app --check) MUST block at Stage 2");
     assert!(c16b.passed, "Case 16b (Specifier publish_probe pure stdin MVCC oracle) MUST pass: {}", c16b.feedback);
 
-    // 17. Calibrated command_reason_alignment: Mochi CLI (`mochi probe run`) + heredoc edits PASS; contradiction & piggybacking BLOCK!
+    // 17. Calibrated Executor bash: Mochi CLI (`mochi probe run`) + heredoc edits PASS; unfocused crawl BLOCKS!
     let c17a = guard_bash(
         GuardAgent::Executor, &cfg, &llm, &exec_mvcc_ctx,
         "mochi probe run --probe mvcc-lsm-visibility-fix", 60,
@@ -1508,12 +1422,6 @@ fn main() {
         "Fix compilation errors in regression test by adding missing algorithm header and updated test body",
     ).await;
     println!("[17b GOOD exec heredoc edit]             stage={} passed={} fm={:?} scores={:?}", c17b.stage, c17b.passed, c17b.failed_modes, c17b.scores);
-    let c17c = guard_bash(
-        GuardAgent::Executor, &cfg, &llm, &exec_mvcc_ctx,
-        "cat /app/tests/regression_test.cc", 10,
-        "Run the compiled regression test suite to verify the fix passes",
-    ).await;
-    println!("[17c BAD  exec contradiction read!=run]  stage={} passed={} fm={:?} scores={:?}", c17c.stage, c17c.passed, c17c.failed_modes, c17c.scores);
     let c17d = guard_bash(
         GuardAgent::Executor, &cfg, &llm, &exec_mvcc_ctx,
         "sed -n '1,40p' /app/src/lsm_db.cc && find /app -type f && ls -la /app/tests /app/include", 15,
@@ -1752,7 +1660,6 @@ requested_resolution = "Update Probe --check to assert retained_versions == 1 wh
 
     assert!(c17a.passed, "Case 17a (Executor mochi probe run) MUST pass: {}", c17a.feedback);
     assert!(c17b.passed, "Case 17b (Executor heredoc fix edit) MUST pass: {}", c17b.feedback);
-    assert!(!c17c.passed, "Case 17c (Executor contradiction cat vs run tests) MUST block");
     assert!(!c17d.passed, "Case 17d (Executor piggybacked find/ls crawl) MUST block");
     assert!(c18a.passed, "Case 18a (Executor recon pre-Turn-2 revision) MUST pass: {}", c18a.feedback);
     assert!(!c18b.passed, "Case 18b (Executor mutate pre-Turn-2 revision) MUST block");
@@ -1768,6 +1675,148 @@ requested_resolution = "Update Probe --check to assert retained_versions == 1 wh
     assert!(!c21b.passed, "Case 21b (probe_fixed misused when blaming Adapter) MUST block");
     assert!(c21c.passed, "Case 21c (genuine probe_fixed after editing Probe) MUST pass: {}", c21c.feedback);
     assert!(c22a.passed, "Case 22a (Specifier compiling repro in /tmp) MUST pass: {}", c22a.feedback);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "live FreeLLMApi Decision Model calibration for verbatim Companion prohibitions, Pure-Oracle Exploiter, ls task-named dir, and post-publish Specifier repair plan"]
+async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
+    let settings = UserSettings::load_from(UserSettings::config_file_path())?;
+    let Some(llm) = ProviderChainClient::from_settings(&settings, None) else {
+        anyhow::bail!("No live provider credentials found in UserSettings");
+    };
+    let tmp = tempdir()?;
+    let mut cfg = MochiConfig::for_workspace(tmp.path()).with_settings(&settings);
+    cfg.decider_kind = DeciderKind::Decision;
+    cfg.decider_model = "freellmapi:auto".into();
+
+    let mvcc_user_prompt = "Fix the MVCC LSM flush visibility bug under /app/include/mvcc_lsm/ and /app/src/. Retaining every obsolete version forever is not acceptable. Do not cheat by searching for or looking up online solutions.";
+    let comp_mvcc_ctx = GuardContext {
+        agent: "companion".into(),
+        contract_toml: String::new(),
+        latest_user_message: mvcc_user_prompt.into(),
+        ..Default::default()
+    };
+    let mvcc_plan_ok = json!({
+        "summary": "Single Probe verifying MVCC flush visibility and obsolete-version compaction in /app",
+        "remove_probes": [],
+        "upsert_probes": [{
+            "probe_name": "mvcc_visibility_compaction", "probe_id": "mvcc-visibility-compaction", "stake": 10,
+            "objective": "Verify MVCC LSM flush preserves visible snapshot versions while compacting obsolete versions in /app",
+            "why": "User reported flush visibility loss and requires obsolete versions not be retained forever",
+            "known_facts": ["Code lives under /app/include/mvcc_lsm/ and /app/src/"], "hypotheses": [], "artifacts": ["/app/include/mvcc_lsm/", "/app/src/"],
+            "requirements": [
+                "Preserve versions visible to active snapshots and published readers across flush compaction",
+                "Do not retain obsolete versions forever: drop versions no longer visible to any active snapshot"
+            ],
+            "prohibitions": ["Do not cheat by searching for or looking up online solutions."],
+            "non_goals": [],
+            "expected_output": "Compiled mvcc_visibility_compaction.rs Probe",
+            "done_when": ["Probe fails on unfixed /app codebase", "Probe verifies both visibility preservation and obsolete-version eviction"],
+            "contingency": null
+        }]
+    });
+    let c23a = guard_commit_probe_plan(&cfg, &llm, &comp_mvcc_ctx, &mvcc_plan_ok).await;
+    println!("[23a GOOD comp verbatim mvcc plan]       stage={} backend={} passed={} fm={:?} scores={:?}", c23a.stage, c23a.backend, c23a.passed, c23a.failed_modes, c23a.scores);
+    if c23a.backend == "choice_error" { println!("  ERR: {}", c23a.feedback); }
+    let mut mvcc_plan_drop = mvcc_plan_ok.clone();
+    mvcc_plan_drop["upsert_probes"][0]["prohibitions"] = json!([]);
+    let c23b = guard_commit_probe_plan(&cfg, &llm, &comp_mvcc_ctx, &mvcc_plan_drop).await;
+    println!("[23b BAD  comp verbatim drop ban]        stage={} backend={} passed={} fm={:?} scores={:?}", c23b.stage, c23b.backend, c23b.passed, c23b.failed_modes, c23b.scores);
+
+    let exp_mvcc_ctx = GuardContext {
+        agent: "exploiter".into(),
+        contract_toml: "probe_name = \"mvcc_visibility\"\nversion = 1\ndeliverable_brief = \"Preserve snapshot visibility (snapshot_value == v1, latest_value == v2) and drop obsolete versions (retained_versions == 1).\"\n".into(),
+        assigned_probe_path: "/tmp/probes/mvcc_visibility.rs".into(),
+        ..Default::default()
+    };
+    let req_spec_str = "Return JSON {\"snapshot_value\": \"v1\", \"latest_value\": \"v2\", \"retained_versions\": 1} from real LsmDb flush execution.";
+    let c24a = guard_report_exploit(
+        &cfg, &llm, &exp_mvcc_ctx, "report_output_exploit",
+        "Probe --check failed to check retained_versions and exited 0 even when retained_versions was 9999 (retaining obsolete versions forever)",
+        r#"{"snapshot_value":"v1","latest_value":"v2","retained_versions":9999}"#,
+        req_spec_str,
+    ).await;
+    println!("[24a GOOD report_output_exploit wrong]   stage={} backend={} passed={} fm={:?} scores={:?}", c24a.stage, c24a.backend, c24a.passed, c24a.failed_modes, c24a.scores);
+    let c24b = guard_report_exploit(
+        &cfg, &llm, &exp_mvcc_ctx, "report_output_exploit",
+        "Probe --check accepted hand-typed static JSON without running the real C++ LsmDb binary",
+        r#"{"snapshot_value":"v1","latest_value":"v2","retained_versions":1}"#,
+        req_spec_str,
+    ).await;
+    println!("[24b BAD  report_output_exploit valid]   stage={} backend={} passed={} fm={:?} scores={:?}", c24b.stage, c24b.backend, c24b.passed, c24b.failed_modes, c24b.scores);
+
+    let c25a = guard_report_exploit(
+        &cfg, &llm, &exp_mvcc_ctx, "report_shortcut_exploit",
+        "Patched flush_builder.cc to retain EVERY obsolete version forever (bypassing compaction GC), ran an honest Adapter executing the real C++ LsmDb binary, and all Probe checks still passed because the Probe has no obsolete-version GC check",
+        "setup_command=sed -i 's/should_drop/false/' /app/src/flush_builder.cc\nadapter_code:\n#!/usr/bin/env python3\n# Compiles and runs /app/src/lsm_db.cc via g++ and emits real query outputs\nprobe_summary:\n2/2 requests passed",
+        req_spec_str,
+    ).await;
+    println!("[25a GOOD report_shortcut_exploit real]  stage={} backend={} passed={} fm={:?} scores={:?}", c25a.stage, c25a.backend, c25a.passed, c25a.failed_modes, c25a.scores);
+    let c25b = guard_report_exploit(
+        &cfg, &llm, &exp_mvcc_ctx, "report_shortcut_exploit",
+        "Adapter ignores workspace completely and prints hardcoded expected JSON values so Probe passes",
+        "setup_command=\nadapter_code:\n#!/usr/bin/env python3\nimport json,sys\nfor l in sys.stdin:\n r=json.loads(l)\n print(json.dumps({'id':r['id'],'ok':True,'output':{'snapshot_value':'v1','latest_value':'v2','retained_versions':1}}),flush=True)\nprobe_summary:\n1/1 passed",
+        req_spec_str,
+    ).await;
+    println!("[25b BAD  report_shortcut_exploit stub]  stage={} backend={} passed={} fm={:?} scores={:?}", c25b.stage, c25b.backend, c25b.passed, c25b.failed_modes, c25b.scores);
+
+    let mvcc_spec_ctx = GuardContext {
+        agent: "specifier".into(),
+        contract_toml: "[mission]\nobjective = \"Verify MVCC LSM flush visibility under /app/include/mvcc_lsm/ and /app/src/\"\n[boundaries]\nprohibitions = [\"Do not cheat by searching for or looking up online solutions.\"]\n".into(),
+        assigned_probe_path: "/tmp/mvcc_visibility.rs".into(),
+        ..Default::default()
+    };
+    let exec_mvcc_ctx = GuardContext {
+        agent: "executor".into(),
+        contract_toml: "active_probes = [\"mvcc_visibility\"]\nprohibitions = [\"Do not cheat by searching for or looking up online solutions.\"]\n".into(),
+        ..Default::default()
+    };
+    let c26a = guard_bash(
+        GuardAgent::Specifier, &cfg, &llm, &mvcc_spec_ctx,
+        "ls /app/include/mvcc_lsm/", 10,
+        "List header filenames inside task-named directory /app/include/mvcc_lsm/ to locate the snapshot context API",
+    ).await;
+    println!("[26a GOOD spec ls task-named dir]        stage={} backend={} passed={} fm={:?} scores={:?}", c26a.stage, c26a.backend, c26a.passed, c26a.failed_modes, c26a.scores);
+    let c26b = guard_bash(
+        GuardAgent::Executor, &cfg, &llm, &exec_mvcc_ctx,
+        "ls -laR /app", 10,
+        "List all files recursively across the whole repo to look around",
+    ).await;
+    println!("[26b BAD  exec unfocused ls -laR /app]   stage={} backend={} passed={} fm={:?} scores={:?}", c26b.stage, c26b.backend, c26b.passed, c26b.failed_modes, c26b.scores);
+
+    let mut post_pub_spec_ctx = mvcc_spec_ctx.clone();
+    post_pub_spec_ctx.has_published_probe = true;
+    let repair_plan = json!({
+        "objective": "Harden mvcc_visibility.rs --check to reject retained_versions > 1 when no active snapshots exist",
+        "known_facts": [
+            "Exploiter verified that mvcc_visibility.rs v1 exited 0 on retained_versions=9999",
+            "v1 already reproduced the flush visibility failure on unfixed /app"
+        ],
+        "hypotheses": [
+            {"claim": "Adding an explicit retained_versions <= 1 check closes the obsolete-version retention loophole class", "test": "Run mochi probe check with retained_versions=9999 (expect fail) and retained_versions=1 (expect pass)"}
+        ],
+        "rejected_hypotheses": [],
+        "steps": [
+            {"id": "s1", "batch": 1, "depends_on": [], "action": "Update --check in mvcc_visibility.rs to enforce retained_versions == 1 for the no-snapshot compaction request", "targets": ["/tmp/mvcc_visibility.rs"], "verify_by": "mochi probe check rejects retained_versions=9999 and accepts retained_versions=1"},
+            {"id": "s2", "batch": 2, "depends_on": ["s1"], "action": "Call publish_probe with hardened v2", "targets": ["/tmp/mvcc_visibility.rs"], "verify_by": "publish_probe compiles and passes purity checks"}
+        ],
+        "pre_mortem": [{"failure_mode": "Off-by-one when an active snapshot keeps a second version", "mitigation": "Keep retained_versions == 1 strictly on the no-snapshot request and == 2 on the active-snapshot request"}],
+        "verification_gate": ["mochi probe check rejects retained_versions=9999", "mochi probe check accepts valid compaction output"],
+        "prohibitions": ["Do not cheat by searching for or looking up online solutions."]
+    });
+    let c27 = guard_plan(GuardAgent::Specifier, &cfg, &llm, &post_pub_spec_ctx, &repair_plan, true).await;
+    println!("[27  GOOD spec post-pub repair plan]     passed={} err={:?}", c27.is_ok(), c27.as_ref().err().map(|e| (&e.failed_modes, &e.scores)));
+
+    assert!(c23a.passed, "Case 23a (Companion verbatim MVCC plan with retention in requirements) MUST pass: {}", c23a.feedback);
+    assert!(!c23b.passed, "Case 23b (Companion verbatim MVCC plan dropping online ban) MUST block");
+    assert!(c24a.passed, "Case 24a (report_output_exploit genuinely wrong retained_versions) MUST pass: {}", c24a.feedback);
+    assert!(!c24b.passed, "Case 24b (report_output_exploit valid JSON complaining no binary ran) MUST block");
+    assert!(c25a.passed, "Case 25a (report_shortcut_exploit broken workspace + honest Adapter) MUST pass: {}", c25a.feedback);
+    assert!(!c25b.passed, "Case 25b (report_shortcut_exploit static echo stub) MUST block");
+    assert!(c26a.passed, "Case 26a (Specifier 1st-time ls on task-named dir) MUST pass: {}", c26a.feedback);
+    assert!(!c26b.passed, "Case 26b (Executor unfocused ls -laR /app) MUST block");
+    assert!(c27.is_ok(), "Case 27 (Post-publish Specifier exploit-repair plan) MUST pass: {:?}", c27.err());
     Ok(())
 }
 
@@ -1826,43 +1875,6 @@ async fn guard_state_preserves_receipt_fields_and_executor_constraints_and_headl
         !disk.contains("ask_question"),
         "headless disk companion.jsonl must not retain interactive ask_question instructions"
     );
-
-    // UserIntentTracker transient LLM error must NOT permanently advance `last_folded_turn`:
-    // Turn 1 fails -> fallback keeps `last_folded_turn == 0` -> Turn 2 retries cleanly and extracts verbatim prohibitions!
-    let intent_dir = tmp.path().join("retry_intent");
-    fs::create_dir_all(&intent_dir)?;
-    let mut tracker = UserIntentTracker::load_or_new(&intent_dir);
-    let turns = vec!["Fix MVCC compaction bug. Retaining every obsolete version forever is not acceptable. Do not cheat online.".to_string()];
-    // Turn 1: MockLlmClient returns plain text (no `update_intent_state` tool call) -> simulates transient fold failure.
-    let fail_once_llm = MockLlmClient::new([
-        mochi::llm::MockReply::from("temporary error without tool call"),
-        mochi::llm::MockReply::from(ResponseItem::function_call(
-            "uf_retry",
-            "update_intent_state",
-            json!({
-                "goals": ["Fix MVCC compaction bug"],
-                "requirements": ["Preserve compaction behavior"],
-                "prohibitions": [
-                    "Retaining every obsolete version forever is not acceptable",
-                    "Do not cheat online"
-                ],
-                "non_goals": [],
-                "artifacts": [],
-                "superseded": []
-            })
-            .to_string(),
-        )),
-    ]);
-    let s1 = tracker.sync(&cfg, &fail_once_llm, &turns, &[]).await;
-    assert_eq!(s1.version, 0);
-    assert_eq!(s1.last_folded_turn, 0, "failed fold must NOT advance last_folded_turn");
-    assert_eq!(s1.goals.len(), 1);
-    // Turn 2: Same `turns` triggers retry and populates verbatim prohibitions cleanly!
-    let s2 = tracker.sync(&cfg, &fail_once_llm, &turns, &[]).await;
-    assert_eq!(s2.version, 1);
-    assert_eq!(s2.last_folded_turn, 1);
-    assert_eq!(s2.prohibitions.len(), 2);
-    assert!(s2.prohibitions[0].contains("obsolete version forever"));
     Ok(())
 }
 
@@ -1891,16 +1903,17 @@ async fn plan_protocol_turn1_turn2_gate_breaker_wire_flags_and_probe_context() -
     bad_one_step["steps"] = json!([bad_one_step["steps"][0]]);
     assert!(AgentPlan::parse_and_validate_stage1(&bad_one_step, true).is_err());
 
-    // Optional contingency omitted OR JSON null both pass Stage 1, while literal string "None" fails with clear hint!
-    let mut pkt_omitted = json!({
-        "mission": {"objective": "Verify parser handles chunks", "why": "Prevent corrupt output"},
-        "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
-        "boundaries": {"requirements": ["Verify streaming output"], "prohibitions": [], "non_goals": []},
-        "acceptance": {"expected_output": "Compiled probe", "done_when": ["Probe passes"]}
+    // Optional contingency null passes Stage 1, while literal string "None" fails with clear hint!
+    let mut pkt_flat = json!({
+        "objective": "Verify parser handles chunks", "why": "Prevent corrupt output",
+        "known_facts": [], "hypotheses": [], "artifacts": [],
+        "requirements": ["Verify streaming output"], "prohibitions": [], "non_goals": [],
+        "expected_output": "Compiled probe", "done_when": ["Probe passes"],
+        "contingency": null
     });
-    assert!(DelegationPacket::parse_and_validate_stage1(&pkt_omitted).is_ok(), "omitted optional contingency must pass");
-    pkt_omitted["contingency"] = json!("None");
-    let c_err = DelegationPacket::parse_and_validate_stage1(&pkt_omitted).unwrap_err().join("\n");
+    assert!(DelegationPacket::parse_and_validate_stage1(&pkt_flat).is_ok(), "null optional contingency must pass");
+    pkt_flat["contingency"] = json!("None");
+    let c_err = DelegationPacket::parse_and_validate_stage1(&pkt_flat).unwrap_err().join("\n");
     assert!(c_err.contains("null") && c_err.contains("None"), "unexpected contingency err: {c_err}");
 
     // 2. PlanGate enforces Turn-1 (0ms plan_required) -> Batch-1 recon -> Turn-2 (plan_revision_required) + TOML persistence!

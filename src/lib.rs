@@ -15,6 +15,7 @@ pub mod config;
 pub mod config_panes;
 pub mod embedder;
 pub mod embedder_policy;
+pub mod envelope;
 pub mod exa;
 pub mod executor;
 pub mod exploit_sandbox;

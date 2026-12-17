@@ -29,7 +29,9 @@ impl<'a> FreehandDriver<'a> {
         }
     }
     pub fn maybe_gc_or_compact(&self, transcript: &mut Transcript, meter: &ResourceMeter, llm: &dyn LlmClient) -> Result<(Option<SelfPruneStats>, Option<usize>)> {
-        let force = transcript.should_compact(self.context_limit, self.compaction_ratio);
+        let cut = meter.compaction_threshold().max(1);
+        let pressure_force = transcript.pending_marked_count() > 0 && transcript.estimated_tokens() >= ((cut as f32) * 0.80) as usize;
+        let force = transcript.should_compact(self.context_limit, self.compaction_ratio) || pressure_force;
         let pruned = transcript.collect_marked_if_optimal(self.cache_read_ratio, meter.remaining_turns(), force)?;
         if pruned.is_some() { llm.record_self_prune(); }
         let compacted = (transcript.should_compact(self.context_limit, self.compaction_ratio) && transcript.emergency_compact(self.context_limit, self.compaction_ratio)?).then_some(transcript.compactions);

@@ -531,7 +531,7 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
 
     let expl_v = verification_tooling_protocol(false, true);
     assert!(expl_v.contains("Breaking protocol:"));
-    assert!(expl_v.contains("fake Adapters"));
+    assert!(expl_v.contains("honest Adapters") && !expl_v.contains("fake Adapter"));
 
     let comp = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/e", "/ep", true, false, Some("/full.jsonl"));
     assert!(comp.contains("Challenge weak or contradictory framing"));
@@ -564,11 +564,11 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
 
     // Trivial single-turn pass with exploiter system prompt mentioning tool names (0 actual calls) -> skipped.
     let mut comp_t = Transcript::new("sys", Some(cfg.companion_transcript_path()))?;
-    comp_t.push_user_stamped("build it", "user", 1)?;
+    comp_t.push_envelope(mochi::envelope::Entity::User, mochi::envelope::EnvelopeEvent::UserMessage, "build it", mochi::envelope::EnvelopeMeta::default(), 1)?;
     let subconvs = cfg.conversation_dir.join("subconversations");
     fs::create_dir_all(&subconvs)?;
     let mut expl_t = Transcript::new(
-        "System mentions \"report_output_exploit\" and \"report_adapter_exploit\" in instructions.",
+        "System mentions \"report_output_exploit\" and \"report_shortcut_exploit\" in instructions.",
         Some(subconvs.join("exploiter_api.jsonl")),
     )?;
     let trivial = PostTaskEvolutionTrigger::from_conversation(&cfg, true, "ok".into(), 0);
@@ -588,7 +588,7 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     // Real structured Transcript calls: user feedback + exploiter FunctionCall + bash/read_skill refs.
     // Must detect `shader-craft` and `pdf-audit` WITHOUT false-positiving on prefix skill `shader`!
     fs::remove_dir_all(cfg.research_dir())?;
-    comp_t.push_user_stamped("too plain, iterate visually", "user", 2)?;
+    comp_t.push_envelope(mochi::envelope::Entity::User, mochi::envelope::EnvelopeEvent::UserMessage, "too plain, iterate visually", mochi::envelope::EnvelopeMeta::default(), 2)?;
     expl_t.push(ResponseItem::FunctionCall {
         call_id: "e1".into(),
         name: "report_output_exploit".into(),
@@ -834,12 +834,12 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
     assert!(exec_p.contains("High-bar ownership") && exec_p.contains("bold gains"));
     assert!(comp_p.contains("Challenge weak or contradictory framing") && comp_p.contains("ONE Probe"));
     assert!(spec_p.contains("Enforce ambitious outcomes") && spec_p.contains("live code early"));
-    assert!(exp_p.contains("sloppy or shortcutting"));
+    assert!(exp_p.contains("broken/shortcutting") && !exp_p.contains("fake Adapter") && !exp_p.contains("spoofed"));
 
-    // 6. Universal isolation, calm zero-extra-turn pruning framing, token-efficiency reasoning (NO `cat` command bans!), and zero Phase 1/2 leftovers.
+    // 6. Universal isolation, 80% pre-compaction pruning gate, token-efficiency reasoning (NO `cat` command bans!), and zero Phase 1/2 leftovers.
     for p in [&comp_p, &spec_p, &exp_p, &exec_p] {
         assert!(p.contains("Isolation: downstream agents do not see your chat history"), "every agent prompt must teach isolation");
-        assert!(p.contains("mark_prunable") && p.contains("not a checkpoint") && p.contains("null"));
+        assert!(p.contains("mark_prunable") && p.contains("80% of auto-cut") && p.contains("null"));
         assert!(p.contains("Save tokens on every tool call"), "must reason about token efficiency");
         assert!(!p.contains("Never `cat`"), "must not hardcode cat command bans");
         assert!(!p.contains("Phase 1") && !p.contains("Phase 2") && !p.contains("Phase 3"), "Phase 1/2/3 must be eradicated");

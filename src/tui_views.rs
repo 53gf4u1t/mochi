@@ -356,8 +356,9 @@ impl MochiUi {
         if let Some(rest) = line.strip_prefix("Milestone: ") {
             self.chat_scroll.add(&Text::new(&self.app, format!("  ── {rest}")).fg(t.overlay1).wrap(WrapMode::Word));
         } else if let Some(rest) = line.strip_prefix("User: ") {
-            let (clean_rest, footer) = crate::llm::split_message_meta_footer(rest);
-            let ts_label = ts.map(str::to_string).or_else(|| crate::llm::format_bubble_timestamp(None, footer.as_ref()));
+            let env = crate::envelope::parse_envelope(rest);
+            let clean_rest = env.as_ref().map(|e| e.body.as_str()).unwrap_or(rest);
+            let ts_label = ts.map(str::to_string).or_else(|| crate::llm::format_bubble_timestamp(None, env.as_ref()));
             let body = if let Some((ans, note)) = clean_rest.split_once(" [Note: ") {
                 vec![ans.to_string().fg(t.text), format!("\nNote: {}", note.trim_end_matches(']')).fg(t.overlay1)]
             } else { vec![clean_rest.to_string().fg(t.text)] };

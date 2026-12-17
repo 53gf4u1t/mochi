@@ -1,4 +1,5 @@
-use crate::llm::{ItemMeta, MessageRole, ResponseItem, TranscriptRecord, now_unix_ms, stamp_message_with_meta};
+use crate::envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel, render_envelope};
+use crate::llm::{ItemMeta, MessageRole, ResponseItem, TranscriptRecord, now_unix_ms};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -11,11 +12,13 @@ pub struct SelfPruneStats { pub before_tokens: usize, pub after_tokens: usize, p
 struct RecordRef<'a> { #[serde(flatten)] item: &'a ResponseItem, #[serde(skip_serializing_if = "Option::is_none")] meta: Option<&'a ItemMeta> }
 
 /// OpenAI Responses API JSONL transcript (`TranscriptRecord` per line; line 1 = protected developer instructions).
-/// Supports model-driven `mark_prunable` with suffix-optimal KV-cache GC and an immutable `<stem>_full.jsonl` archive.
+/// Supports model-driven `mark_prunable` with reasoning-paired suffix-optimal KV-cache GC and an
+/// immutable `<stem>_full.jsonl` archive.
 #[derive(Debug, Clone)]
 pub struct Transcript {
     pub items: Vec<ResponseItem>, pub metas: Vec<Option<ItemMeta>>, original_developer: ResponseItem,
     path: Option<PathBuf>, full_log_path: Option<PathBuf>,
+    reply_channel: ReplyChannel,
     marked_prunable: HashMap<String, Option<String>>, mark_housekeeping: HashMap<String, Vec<String>>,
     call_handles: HashMap<String, String>, next_handle: usize,
     pub compactions: usize, pub self_prune_count: usize, pub tokens_self_pruned: usize,
@@ -26,10 +29,14 @@ impl Transcript {
         let full_log_path = path.as_deref().map(Self::full_log_path_for);
         Self {
             items, metas, original_developer, path, full_log_path,
+            reply_channel: ReplyChannel::RuntimeToolsOnly { recipient: Entity::MochiRuntime },
             marked_prunable: HashMap::new(), mark_housekeeping: HashMap::new(), call_handles: HashMap::new(),
             next_handle: 1, compactions: 0, self_prune_count: 0, tokens_self_pruned: 0,
         }
     }
+    pub fn with_reply_channel(mut self, channel: ReplyChannel) -> Self { self.reply_channel = channel; self }
+    pub fn set_reply_channel(&mut self, channel: ReplyChannel) { self.reply_channel = channel; }
+    pub fn reply_channel(&self) -> ReplyChannel { self.reply_channel }
     pub fn full_log_path_for(path: &Path) -> PathBuf {
         let stem = path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("transcript");
         let ext = path.extension().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("jsonl");
@@ -91,12 +98,15 @@ impl Transcript {
         if let Err(e) = self.append_range(self.items.len() - 1) { self.items.pop(); self.metas.pop(); return Err(e); }
         Ok(())
     }
-    pub fn push_user_stamped(&mut self, content: &str, from: &str, sent_ms: u64) -> Result<()> {
+    pub fn push_envelope(&mut self, from: Entity, event: EnvelopeEvent, body: &str, meta: EnvelopeMeta, sent_ms: u64) -> Result<()> {
         let delivered_ms = now_unix_ms();
         let eff_sent = if sent_ms == 0 { delivered_ms } else { sent_ms };
         let eff_deliv = delivered_ms.max(eff_sent);
-        let stamped = stamp_message_with_meta(content, from, eff_sent, eff_deliv);
-        self.push_with_meta(ResponseItem::user(stamped), Some(ItemMeta::message(from, eff_sent, eff_deliv)))
+        let rendered = render_envelope(from, event, self.reply_channel, body, &meta, eff_sent, eff_deliv);
+        self.push_with_meta(ResponseItem::user(rendered), Some(ItemMeta::message(from.meta_key(), eff_sent, eff_deliv)))
+    }
+    pub fn push_runtime_notice(&mut self, event: EnvelopeEvent, body: &str, meter: Option<String>) -> Result<()> {
+        self.push_envelope(Entity::MochiRuntime, event, body, EnvelopeMeta { meter, ..Default::default() }, now_unix_ms())
     }
     pub fn extend(&mut self, items: impl IntoIterator<Item = ResponseItem>) -> Result<()> {
         let now = ItemMeta::now();
@@ -151,16 +161,33 @@ impl Transcript {
         }
         self.next_handle = max_n + 1;
     }
+    /// Computes true reclaimable `(live_handle_count, total_reclaimable_tokens)` including
+    /// `FunctionCallOutput`, paired `FunctionCall` arguments, and paired `Reasoning` turns.
     pub fn live_prunable_stats(&self) -> (usize, usize) {
-        let (mut count, mut tokens) = (0usize, 0usize);
+        let mut live_ids: HashSet<&str> = HashSet::new();
+        let mut out_tok = 0usize;
         for item in &self.items {
             if let ResponseItem::FunctionCallOutput { call_id, output } = item
                 && !self.marked_prunable.contains_key(call_id.as_str()) && parse_leading_handle(output).is_some()
             {
-                count += 1; tokens += item.estimated_tokens();
+                live_ids.insert(call_id.as_str());
+                out_tok += item.estimated_tokens();
             }
         }
-        (count, tokens)
+        if live_ids.is_empty() { return (0, 0); }
+        let mut call_tok = 0usize;
+        for item in &self.items {
+            if let ResponseItem::FunctionCall { call_id, .. } = item && live_ids.contains(call_id.as_str()) {
+                call_tok += item.estimated_tokens();
+            }
+        }
+        let mut reasoning_tok = 0usize;
+        for (r_idx, cids) in reasoning_call_groups(&self.items) {
+            if !cids.is_empty() && cids.iter().all(|c| live_ids.contains(c)) {
+                reasoning_tok += self.items[r_idx].estimated_tokens();
+            }
+        }
+        (live_ids.len(), out_tok + call_tok + reasoning_tok)
     }
     pub fn sync_meter(&self, meter: &mut crate::openai_types::ResourceMeter) {
         meter.context_tokens = self.estimated_tokens();
@@ -184,16 +211,25 @@ impl Transcript {
         Ok(handle)
     }
     pub fn live_call_headers(&self) -> Vec<String> {
-        let call_names: HashMap<&str, (&str, &str)> = self.items.iter().filter_map(|item| match item {
-            ResponseItem::FunctionCall { call_id, name, arguments } => Some((call_id.as_str(), (name.as_str(), arguments.as_str()))),
+        let call_info: HashMap<&str, (&str, &str, usize)> = self.items.iter().filter_map(|item| match item {
+            ResponseItem::FunctionCall { call_id, name, arguments } => Some((call_id.as_str(), (name.as_str(), arguments.as_str(), item.estimated_tokens()))),
             _ => None,
         }).collect();
+        let mut reasoning_share: HashMap<&str, usize> = HashMap::new();
+        for (r_idx, cids) in reasoning_call_groups(&self.items) {
+            if !cids.is_empty() {
+                let per = self.items[r_idx].estimated_tokens() / cids.len();
+                for cid in cids { *reasoning_share.entry(cid).or_insert(0) += per; }
+            }
+        }
         self.items.iter().filter_map(|item| {
             let ResponseItem::FunctionCallOutput { call_id, output } = item else { return None; };
             if self.marked_prunable.contains_key(call_id.as_str()) { return None; }
             let (handle, _) = parse_leading_handle(output)?;
-            let (name, args) = call_names.get(call_id.as_str()).copied().unwrap_or(("tool", ""));
-            Some(format!("[{handle}] {name}({}) -> {} chars", args.chars().take(72).collect::<String>(), output.len()))
+            let (name, args, call_tok) = call_info.get(call_id.as_str()).copied().unwrap_or(("tool", "", 0));
+            let r_tok = reasoning_share.get(call_id.as_str()).copied().unwrap_or(0);
+            let total_tok = item.estimated_tokens() + call_tok + r_tok;
+            Some(format!("[{handle}] {name}({}) -> ~{total_tok} tok", args.chars().take(68).collect::<String>()))
         }).collect()
     }
     pub fn preview_mark_prunable(&self, mark_call_id: &str, call_ids: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
@@ -238,10 +274,15 @@ impl Transcript {
         let note = val.get("note").and_then(serde_json::Value::as_str).map(str::to_string);
         self.apply_mark_prunable(mark_call_id, &call_ids, note)
     }
-    /// Suffix-optimal KV-cache garbage collector accounting for net waste, deleted housekeeping, and cache block cost.
+    /// Suffix-optimal KV-cache garbage collector accounting for net waste, paired `Reasoning`
+    /// blocks, deleted housekeeping, and cache block re-materialization cost.
     pub fn collect_marked_if_optimal(&mut self, cache_read_ratio: f32, remaining_turns: usize, force: bool) -> Result<Option<SelfPruneStats>> {
         const CACHE_BLOCK_TOKENS: usize = 2048;
         if self.marked_prunable.is_empty() { return Ok(None); }
+        let r_groups = reasoning_call_groups(&self.items);
+        let prunable_reasoning: HashSet<usize> = r_groups.iter()
+            .filter(|(_, cids)| !cids.is_empty() && cids.iter().all(|c| self.marked_prunable.contains_key(*c) || self.mark_housekeeping.contains_key(*c)))
+            .map(|(&idx, _)| idx).collect();
         let (alpha, horizon) = (cache_read_ratio.clamp(0.05, 0.95), remaining_turns.clamp(1, 12) as f32);
         let (mut best, mut waste, mut kept_suffix, mut note_tokens) = (None::<(usize, f32)>, 0usize, 0usize, 0usize);
         let mut seen_notes: HashSet<&str> = HashSet::new();
@@ -251,8 +292,14 @@ impl Transcript {
             if let Some(id) = cid && let Some(maybe_note) = self.marked_prunable.get(id) {
                 waste += tok;
                 if let Some(n) = maybe_note.as_deref() && seen_notes.insert(n) { note_tokens += (n.len() / 4).max(1) + 4; }
-            } else if cid.is_some_and(|id| self.mark_housekeeping.contains_key(id)) { continue; }
-            else { kept_suffix += tok; continue; }
+            } else if prunable_reasoning.contains(&k) {
+                waste += tok;
+            } else if cid.is_some_and(|id| self.mark_housekeeping.contains_key(id)) {
+                continue;
+            } else {
+                kept_suffix += tok;
+                continue;
+            }
             if force { best = Some((k, 0.0)); continue; }
             let overhead = if seen_notes.is_empty() { 0 } else { note_tokens + 12 };
             let net_waste = waste.saturating_sub(overhead);
@@ -268,6 +315,9 @@ impl Transcript {
         let remaining_ids: HashSet<&str> = self.items.iter().filter_map(item_call_id).filter(|id| !pruned_ids.contains(*id)).collect();
         let hk_ids: HashSet<String> = self.mark_housekeeping.iter()
             .filter(|(_, targets)| targets.iter().all(|t| !remaining_ids.contains(t.as_str()))).map(|(hk, _)| hk.clone()).collect();
+        let drop_reasoning: HashSet<usize> = r_groups.iter()
+            .filter(|(idx, cids)| **idx >= cut_k && !cids.is_empty() && cids.iter().all(|c| pruned_ids.contains(*c) || hk_ids.contains(*c)))
+            .map(|(idx, _)| *idx).collect();
         let tail_was_hk = self.items.last().and_then(item_call_id).is_some_and(|id| hk_ids.contains(id));
 
         let before_tokens = self.estimated_tokens();
@@ -277,18 +327,20 @@ impl Transcript {
 
         let (mut next, mut next_metas) = (Vec::with_capacity(self.items.len()), Vec::with_capacity(self.metas.len()));
         next.extend(self.items[..cut_k].iter().cloned()); next_metas.extend(self.metas[..cut_k].iter().cloned());
+        let now = now_unix_ms();
         if !notes.is_empty() {
-            next.push(ResponseItem::user(format!("[Pruned {} marked outputs: {}]", pruned_ids.len(), notes.join("; "))));
-            next_metas.push(Some(ItemMeta::now()));
+            let env = render_envelope(Entity::MochiRuntime, EnvelopeEvent::PruneSummary, self.reply_channel, &format!("Pruned {} marked outputs: {}", pruned_ids.len(), notes.join("; ")), &EnvelopeMeta::default(), now, now);
+            next.push(ResponseItem::user(env)); next_metas.push(Some(ItemMeta::message(Entity::MochiRuntime.meta_key(), now, now)));
         }
         let mut kept_after_cut = 0usize;
-        for (item, meta) in self.items[cut_k..].iter().zip(self.metas[cut_k..].iter()) {
+        for (rel_i, (item, meta)) in self.items[cut_k..].iter().zip(self.metas[cut_k..].iter()).enumerate() {
+            if drop_reasoning.contains(&(cut_k + rel_i)) { continue; }
             if let Some(id) = item_call_id(item) && (pruned_ids.contains(id) || hk_ids.contains(id)) { continue; }
             kept_after_cut += 1; next.push(item.clone()); next_metas.push(meta.clone());
         }
         if tail_was_hk && (kept_after_cut > 0 || notes.is_empty()) {
-            next.push(ResponseItem::user(format!("[Pruned {} marked outputs; continue with next step.]", pruned_ids.len())));
-            next_metas.push(Some(ItemMeta::now()));
+            let env = render_envelope(Entity::MochiRuntime, EnvelopeEvent::PruneSummary, self.reply_channel, &format!("Pruned {} marked outputs; continue with next step.", pruned_ids.len()), &EnvelopeMeta::default(), now, now);
+            next.push(ResponseItem::user(env)); next_metas.push(Some(ItemMeta::message(Entity::MochiRuntime.meta_key(), now, now)));
         }
         (self.items, self.metas) = (next, next_metas);
         let after_tokens = self.estimated_tokens();
@@ -311,7 +363,7 @@ impl Transcript {
         let (mut kept, mut kept_metas) = (Vec::with_capacity(self.items.len()), Vec::with_capacity(self.metas.len()));
         kept.push(self.original_developer.clone()); kept_metas.push(self.metas.first().cloned().flatten());
         if self.items.len() > 1 { kept.push(self.items[1].clone()); kept_metas.push(self.metas.get(1).cloned().flatten()); }
-        let mut digest = String::from("[AUTO-CUT HISTORY — earlier turns trimmed; full un-trimmed log remains readable on disk]\n");
+        let mut digest = String::from("Earlier turns trimmed by emergency auto-cut; full un-trimmed log remains readable on disk.\n");
         let mut omitted = 0usize;
         for item in self.items.iter().take(tail_start).skip(2) {
             if digest.len() >= max_digest_chars { omitted += 1; continue; }
@@ -326,7 +378,9 @@ impl Transcript {
             let _ = writeln!(digest, "- {tag}: {body}");
         }
         if omitted > 0 { let _ = writeln!(digest, "... ({omitted} earlier items omitted)"); }
-        kept.push(ResponseItem::user(digest)); kept_metas.push(Some(ItemMeta::now()));
+        let now = now_unix_ms();
+        let env = render_envelope(Entity::MochiRuntime, EnvelopeEvent::CompactionDigest, self.reply_channel, &digest, &EnvelopeMeta::default(), now, now);
+        kept.push(ResponseItem::user(env)); kept_metas.push(Some(ItemMeta::message(Entity::MochiRuntime.meta_key(), now, now)));
         kept.extend(self.items[tail_start..].iter().cloned()); kept_metas.extend(self.metas[tail_start..].iter().cloned());
         while kept.len() > 5 && kept.iter().map(ResponseItem::estimated_tokens).sum::<usize>() > target_tokens {
             kept.remove(3); kept_metas.remove(3);
@@ -336,6 +390,30 @@ impl Transcript {
         self.marked_prunable.clear(); self.mark_housekeeping.clear(); self.rebuild_call_handles();
         self.compactions += 1; self.flush_to_disk()?; Ok(true)
     }
+}
+
+/// Maps each `ResponseItem::Reasoning` index to the immediately following contiguous run of
+/// `ResponseItem::FunctionCall` `call_id`s from that same assistant turn.
+fn reasoning_call_groups(items: &[ResponseItem]) -> HashMap<usize, Vec<&str>> {
+    let mut map = HashMap::new();
+    let mut i = 1usize;
+    while i < items.len() {
+        if matches!(items[i], ResponseItem::Reasoning { .. }) {
+            let mut cids = Vec::new();
+            let mut j = i + 1;
+            while j < items.len() {
+                match &items[j] {
+                    ResponseItem::FunctionCall { call_id, .. } => cids.push(call_id.as_str()),
+                    ResponseItem::Reasoning { .. } => {}
+                    _ => break,
+                }
+                j += 1;
+            }
+            if !cids.is_empty() { map.insert(i, cids); }
+        }
+        i += 1;
+    }
+    map
 }
 
 fn parse_leading_handle(output: &str) -> Option<(String, usize)> {

@@ -1,4 +1,4 @@
-use crate::{config::UserSettings, fs_util::{atomic_write, dir_size_bytes, load_json_or_default, lock_file, now_unix_secs, save_json_atomic}, ledger::doc_header_lines};
+use crate::{fs_util::{atomic_write, dir_size_bytes, load_json_or_default, lock_file, now_unix_secs, save_json_atomic}, ledger::doc_header_lines};
 use anyhow::{Context, Result, anyhow, bail};
 use semver::VersionReq;
 use serde::{Deserialize, Serialize};
@@ -79,9 +79,6 @@ fn validate_dep_value(name: &str, val: &toml::Value) -> Result<String> {
     }
 }
 
-pub fn compile_probe_with_deps(rs_path: &Path, cache_bin_dir: &Path, deps: &[(String, String)]) -> Result<(PathBuf, String)> {
-    compile_probe_with_deps_spill(rs_path, cache_bin_dir, &probe_crates_dir(&UserSettings::data_dir()), deps, None)
-}
 pub fn compile_probe_with_deps_in(rs_path: &Path, cache_bin_dir: &Path, pool_dir: &Path, deps: &[(String, String)]) -> Result<(PathBuf, String)> {
     compile_probe_with_deps_spill(rs_path, cache_bin_dir, pool_dir, deps, None)
 }

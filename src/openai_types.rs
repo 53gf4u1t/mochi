@@ -177,9 +177,6 @@ pub struct TranscriptRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub meta: Option<ItemMeta>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedMessageFooter { pub from: String, pub sent_utc: String, pub delivered_utc: String }
-
 pub fn now_unix_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
 fn hms(epoch_ms: u64) -> (i64, i64, i64) {
     let s = ((epoch_ms / 1000) as i64).rem_euclid(86_400);
@@ -205,44 +202,16 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     ((yoe as i64) + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// Appends the single universal UTC metadata footer ONCE at delivery time (immutable for KV-cache stability).
-pub fn stamp_message_with_meta(content: &str, from: &str, sent_ms: u64, delivered_ms: u64) -> String {
-    if split_message_meta_footer(content).1.is_some() { return content.to_string(); }
-    let eff_delivered = if delivered_ms == 0 { now_unix_ms() } else { delivered_ms };
-    let eff_sent = if sent_ms == 0 { eff_delivered } else { sent_ms };
-    let footer = format!(
-        "[from:{from} | sent:{} | delivered:{}]",
-        format_utc_datetime(eff_sent), format_utc_datetime(eff_delivered.max(eff_sent))
-    );
-    let body = content.trim_end_matches('\n');
-    if body.is_empty() { footer } else { format!("{body}\n{footer}") }
-}
-
-/// Splits a trailing `[from:... | sent:... | delivered:...]` footer from message text for clean UI display.
-pub fn split_message_meta_footer(content: &str) -> (&str, Option<ParsedMessageFooter>) {
-    let trimmed = content.trim_end_matches(['\r', '\n']);
-    let (body, last) = trimmed.rsplit_once('\n').unwrap_or(("", trimmed));
-    let Some(inner) = last.strip_prefix("[from:").and_then(|s| s.strip_suffix(']')) else { return (content, None); };
-    let mut parts = inner.split(" | ");
-    let (Some(from), Some(sent), Some(deliv), None) = (
-        parts.next().map(str::trim).filter(|s| !s.is_empty()),
-        parts.next().and_then(|s| s.strip_prefix("sent:")).map(str::trim).filter(|s| s.ends_with('Z')),
-        parts.next().and_then(|s| s.strip_prefix("delivered:")).map(str::trim).filter(|s| s.ends_with('Z')),
-        parts.next(),
-    ) else { return (content, None); };
-    (body, Some(ParsedMessageFooter { from: from.into(), sent_utc: sent.into(), delivered_utc: deliv.into() }))
-}
-
 /// Formats a compact WhatsApp-style UTC timestamp label (`HH:MMZ` or `HH:MM:SSZ → HH:MM:SSZ` when delayed >= 2s).
-pub fn format_bubble_timestamp(meta: Option<&ItemMeta>, footer: Option<&ParsedMessageFooter>) -> Option<String> {
+pub fn format_bubble_timestamp(meta: Option<&ItemMeta>, env: Option<&crate::envelope::ParsedEnvelope>) -> Option<String> {
     if let Some(m) = meta && m.sent_ms > 0 {
         return Some(if let Some(d) = m.delivered_ms && d.saturating_sub(m.sent_ms) >= 2_000 {
             format!("{} → {}", format_utc_hms(m.sent_ms), format_utc_hms(d))
         } else { format_utc_hm(m.sent_ms) });
     }
-    let f = footer?;
-    let sent = f.sent_utc.split_once(' ').map(|(_, t)| t).unwrap_or(&f.sent_utc);
-    let deliv = f.delivered_utc.split_once(' ').map(|(_, t)| t).unwrap_or(&f.delivered_utc);
+    let e = env?;
+    let sent = e.sent_utc.split_once(' ').map(|(_, t)| t).unwrap_or(&e.sent_utc);
+    let deliv = e.delivered_utc.split_once(' ').map(|(_, t)| t).unwrap_or(&e.delivered_utc);
     Some(if sent != deliv { format!("{sent} → {deliv}") } else if sent.len() >= 5 { format!("{}Z", &sent[..5]) } else { sent.into() })
 }
 
@@ -279,12 +248,21 @@ impl ResourceMeter {
         let el = self.started_at.elapsed().as_secs();
         let time_str = if el >= 60 { format!("{}m {:02}s", el / 60, el % 60) } else { format!("{el}s") };
         let turn_str = if self.max_turns == 0 { format!("Turn {}", self.turn) } else { format!("Turn {}/{}", self.turn, self.max_turns) };
-        let prune = if self.live_outputs >= 6 || self.live_output_tokens >= 4_000 {
-            format!(" | Live outputs: {} (~{} tok) — batch mark_prunable with your next call to drop finished [cN]",
+        let cut = self.compaction_threshold().max(1);
+        let pct = self.context_tokens.saturating_mul(100) / cut;
+        let prune = if self.live_outputs == 0 {
+            String::new()
+        } else if pct >= 80 && self.live_output_tokens >= 6_000 {
+            format!(" | WARN: {pct}% to auto-cut ({} live [cN], ~{} tok) — call mark_prunable NOW",
                 self.live_outputs, fmt_commas(self.live_output_tokens))
-        } else { String::new() };
+        } else if pct >= 50 && self.live_output_tokens >= 6_000 {
+            format!(" | Live [cN]: {} (~{} tok) — prune finished [cN] via mark_prunable",
+                self.live_outputs, fmt_commas(self.live_output_tokens))
+        } else {
+            format!(" | Live [cN]: {} (~{} tok)", self.live_outputs, fmt_commas(self.live_output_tokens))
+        };
         format!("[{turn_str} | Context {}/{} (auto-cut @ {}){prune} | Cost ${:.4} | Time {time_str}]",
-            fmt_commas(self.context_tokens), fmt_commas(self.context_limit), fmt_commas(self.compaction_threshold()), self.cost_usd)
+            fmt_commas(self.context_tokens), fmt_commas(self.context_limit), fmt_commas(cut), self.cost_usd)
     }
 }
 

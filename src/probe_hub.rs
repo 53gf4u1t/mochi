@@ -24,7 +24,21 @@ pub struct ProbePlanItem {
     pub probe_name: String,
     pub probe_id: String,
     pub stake: u8,
-    #[serde(flatten)] pub packet: DelegationPacket,
+    pub packet: DelegationPacket,
+}
+
+impl ProbePlanItem {
+    /// Parses a flat wire JSON item (`probe_name`, `probe_id`, `stake`, plus 11 flat delegation fields).
+    pub fn from_wire_value(v: &serde_json::Value) -> std::result::Result<Self, Vec<String>> {
+        let packet = DelegationPacket::parse_and_validate_stage1(v)?;
+        let probe_name = v.get("probe_name").and_then(serde_json::Value::as_str).unwrap_or("").trim().to_string();
+        let probe_id = v.get("probe_id").and_then(serde_json::Value::as_str).unwrap_or("").trim().to_string();
+        let stake = v.get("stake").and_then(serde_json::Value::as_u64).unwrap_or(0) as u8;
+        if probe_name.is_empty() || probe_id.is_empty() || !(1..=10).contains(&stake) {
+            return Err(vec!["Invalid `probe_name`, `probe_id`, or `stake` (1..=10).".into()]);
+        }
+        Ok(Self { probe_name, probe_id, stake, packet })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -223,12 +237,16 @@ impl ProbeHub {
     pub fn latest_spec(&self, name: &str) -> Option<ProbeSpec> { self.workers.lock().get(name).map(|e| e.rx.borrow().spec.clone()) }
 
     pub fn apply_updates(probes: &mut [ProbeSpec], updates: &[ProbeVersion]) -> String {
-        let mut lines = Vec::new();
+        let mut sections = Vec::with_capacity(updates.len());
         for u in updates {
             if let Some(slot) = probes.iter_mut().find(|p| p.name == u.spec.name) { *slot = u.spec.clone(); }
-            lines.push(format!("- Probe `{}` hardened/updated to v{}: {} ({} checks)", u.spec.name, u.version, u.changelog, u.spec.requests.len()));
+            let public_json = serde_json::to_string(&u.spec).unwrap_or_default();
+            sections.push(format!(
+                "- Probe `{}` updated to v{}: {} ({} checks)\nUpdated public Probe contract JSON (update your Adapter to match any changed `spec_code`/`payload` keys):\n```json\n{public_json}\n```",
+                u.spec.name, u.version, u.changelog, u.spec.requests.len()
+            ));
         }
-        format!("[LIVE PROBE UPDATE from Specifier]:\n{}\nRe-run `mochi probe run` in `bash` to verify your deliverable against the updated Probe(s).", lines.join("\n"))
+        format!("{}\nRe-run `mochi probe run` in `bash` to verify your deliverable against the updated Probe(s).", sections.join("\n\n"))
     }
 
     pub async fn wait_for_update_or_finalized(&self, probe_names: &[String], seen_versions: &mut HashMap<String, u64>) -> Vec<ProbeVersion> {

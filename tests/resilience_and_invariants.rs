@@ -332,12 +332,11 @@ fn freehand_sanitizes_truncated_tool_json_and_all_tool_schemas_are_openai_strict
             for r in &req {
                 assert!(props.contains_key(*r), "{suite_name}.{}: required key '{r}' missing from properties", t.name);
             }
-            for (k, v) in props {
-                let is_nullable = v.get("type").and_then(Value::as_array)
-                    .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("null")));
+            assert!(t.strict, "{suite_name}.{}: all Mochi tools must satisfy OpenAI strict mode", t.name);
+            for k in props.keys() {
                 assert!(
-                    !(is_nullable && req.contains(k.as_str())),
-                    "{suite_name}.{}: optional nullable property '{k}' must NOT be in `required` (prevents open-weights parsers emitting literal \"None\")",
+                    req.contains(k.as_str()),
+                    "{suite_name}.{}: strict schema must list every property '{k}' in `required` (use nullable [\"T\",\"null\"] or [] for optional values)",
                     t.name
                 );
             }

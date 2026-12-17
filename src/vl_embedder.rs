@@ -24,7 +24,6 @@ impl Qwen3VlEmbedder {
         if let Some(p) = ["/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server"].into_iter().map(PathBuf::from).find(|p| p.is_file()) { return Some(p); }
         None
     }
-    pub fn find_binary() -> Option<PathBuf> { Self::find_binary_in(None) }
     pub fn ensure_llama_server(models_dir: &Path) -> Result<PathBuf> {
         if let Some(existing) = Self::find_binary_in(Some(models_dir)) { return Ok(existing); }
         let suffix = match (std::env::consts::OS, std::env::consts::ARCH) {

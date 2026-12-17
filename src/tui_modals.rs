@@ -101,10 +101,15 @@ pub fn hydrate_companion_session_with_meta(
             ResponseItem::FunctionCall { .. }
                 if items.get(i + 1).is_some_and(|n| matches!(n, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX))) => continue,
             ResponseItem::Message { role: MessageRole::User, content } => {
-                let (stripped, footer) = crate::llm::split_message_meta_footer(content);
-                let cleaned = stripped.trim();
+                let (cleaned, env) = match crate::envelope::parse_envelope(content) {
+                    Some(e) => {
+                        if crate::envelope::Entity::parse_label(&e.from) != Some(crate::envelope::Entity::User) { continue; }
+                        (e.body.trim().to_string(), Some(e))
+                    }
+                    None => (content.trim().to_string(), None),
+                };
                 if !cleaned.is_empty() {
-                    push_user_line(&mut lines, &mut timestamps, cleaned, crate::llm::format_bubble_timestamp(rec.meta.as_ref(), footer.as_ref()));
+                    push_user_line(&mut lines, &mut timestamps, &cleaned, crate::llm::format_bubble_timestamp(rec.meta.as_ref(), env.as_ref()));
                 }
             }
             ResponseItem::Message { role: MessageRole::Assistant, content } => {
@@ -113,8 +118,9 @@ pub fn hydrate_companion_session_with_meta(
             }
             ResponseItem::FunctionCallOutput { output, .. } => {
                 last_clone_pred = None;
-                let (stripped, footer) = crate::llm::split_message_meta_footer(output);
-                push_user_line(&mut lines, &mut timestamps, stripped, crate::llm::format_bubble_timestamp(rec.meta.as_ref(), footer.as_ref()));
+                let env = crate::envelope::parse_envelope(output);
+                let body = env.as_ref().map(|e| e.body.as_str()).unwrap_or(output.as_str());
+                push_user_line(&mut lines, &mut timestamps, body, crate::llm::format_bubble_timestamp(rec.meta.as_ref(), env.as_ref()));
             }
             ResponseItem::FunctionCall { call_id, name, arguments }
                 if name == "ask_question" && pending_call_id.as_deref() == Some(call_id.as_str()) =>

@@ -1,22 +1,16 @@
+use crate::config::UserSettings;
 use crate::ledger::{probe_header_constraints, probe_header_stake, probe_header_summary_and_context};
 use crate::probe::{CheckKind, DEFAULT_STAKE, ProbeSpec};
 use crate::probe_crates::{compile_probe_with_deps_spill, parse_probe_deps, probe_crates_dir};
-use crate::config::UserSettings;
+use crate::sandbox::{CagedRunOutput, run_pure_probe_binary, run_pure_probe_binary_sync};
 use crate::tool_output::format_file_error;
 use anyhow::{Context, Result, anyhow};
-use process_wrap::tokio::{CommandWrap, KillOnDrop};
-#[cfg(unix)]
-use process_wrap::tokio::ProcessGroup;
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-const MAX_PROBE_IO_BYTES: usize = 256 * 1024;
-const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
+const DESCRIBE_TIMEOUT_MS: u64 = 10_000;
 
 pub(crate) fn fallback_c_linker() -> Option<&'static str> {
     #[cfg(unix)]
@@ -37,34 +31,30 @@ pub fn compile_rust_probe_with_spill(rs_path: &Path, cache_bin_dir: &Path, spill
     compile_probe_with_deps_spill(rs_path, cache_bin_dir, &probe_crates_dir(&UserSettings::data_dir()), &deps, spill_dir)
 }
 
-fn run_describe_bounded(bin_path: &Path, workspace: &Path) -> Result<(bool, Vec<u8>, Vec<u8>)> {
-    let mut child = StdCommand::new(bin_path).arg("--describe").current_dir(workspace)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().with_context(|| format!("spawn `{} --describe`", bin_path.display()))?;
-    let spawn_reader = |mut p: Box<dyn Read + Send>| std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut p).take(MAX_PROBE_IO_BYTES as u64).read_to_end(&mut buf);
-        buf
-    });
-    let out_h = spawn_reader(Box::new(child.stdout.take().expect("piped stdout")));
-    let err_h = spawn_reader(Box::new(child.stderr.take().expect("piped stderr")));
-    let deadline = Instant::now() + DESCRIBE_TIMEOUT;
-    let status = loop {
-        if let Some(st) = child.try_wait()? { break st; }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(anyhow!("probe `--describe` timed out after {}s for {}", DESCRIBE_TIMEOUT.as_secs(), bin_path.display()));
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    };
-    Ok((status.success(), out_h.join().unwrap_or_default(), err_h.join().unwrap_or_default()))
+fn pure_violation_message(out: &CagedRunOutput) -> Option<String> {
+    if out.denied_paths.is_empty() && !out.denied_network { return None; }
+    let mut parts = Vec::new();
+    if !out.denied_paths.is_empty() {
+        let ps: Vec<String> = out.denied_paths.iter().take(4).map(|p| p.display().to_string()).collect();
+        parts.push(format!("paths: {}", ps.join(", ")));
+    }
+    if out.denied_network {
+        let detail = if out.violation_notes.is_empty() { String::new() } else { format!(" [{}]", out.violation_notes.join(", ")) };
+        parts.push(format!("network access{detail}"));
+    }
+    Some(format!(
+        "PURE ORACLE VIOLATION: Probe attempted forbidden OS access ({}). Probes run in a zero-workspace, zero-network sandbox and must validate stdin JSON only (never read workspace files, spawn workspace commands, or access network).",
+        parts.join("; ")
+    ))
 }
 
-pub fn load_rust_probe(rs_path: &Path, workspace: &Path, cache_bin_dir: &Path) -> Result<ProbeSpec> {
-    load_rust_probe_with_spill(rs_path, workspace, cache_bin_dir, None)
+pub fn load_rust_probe(rs_path: &Path, _workspace: &Path, cache_bin_dir: &Path) -> Result<ProbeSpec> {
+    load_rust_probe_caged(rs_path, cache_bin_dir, None, true)
 }
-pub fn load_rust_probe_with_spill(rs_path: &Path, workspace: &Path, cache_bin_dir: &Path, spill_dir: Option<&Path>) -> Result<ProbeSpec> {
+pub fn load_rust_probe_with_spill(rs_path: &Path, _workspace: &Path, cache_bin_dir: &Path, spill_dir: Option<&Path>) -> Result<ProbeSpec> {
+    load_rust_probe_caged(rs_path, cache_bin_dir, spill_dir, true)
+}
+pub fn load_rust_probe_caged(rs_path: &Path, cache_bin_dir: &Path, spill_dir: Option<&Path>, sandbox_enabled: bool) -> Result<ProbeSpec> {
     if rs_path.extension().and_then(|e| e.to_str()) != Some("rs") {
         return Err(anyhow!("Probes must be Rust (.rs) modules, got {}", rs_path.display()));
     }
@@ -73,9 +63,16 @@ pub fn load_rust_probe_with_spill(rs_path: &Path, workspace: &Path, cache_bin_di
     let (header_summary, header_context) = probe_header_summary_and_context(&src);
     let header_constraints = probe_header_constraints(&src);
     let (bin_path, source_hash) = compile_rust_probe_with_spill(rs_path, cache_bin_dir, spill_dir)?;
-    let (ok, stdout, stderr) = run_describe_bounded(&bin_path, workspace)?;
-    if !ok { return Err(anyhow!("{}", format_file_error(rs_path, &format!("--describe failed: {}", String::from_utf8_lossy(&stderr).trim()), spill_dir, "probe_describe"))); }
-    let mut spec: ProbeSpec = serde_json::from_slice(&stdout).with_context(|| format!("parse `--describe` JSON from {}", rs_path.display()))?;
+    let out = run_pure_probe_binary_sync(&bin_path, &["--describe"], None, DESCRIBE_TIMEOUT_MS, sandbox_enabled)?;
+    if out.timed_out { return Err(anyhow!("probe `--describe` timed out after {}s for {}", DESCRIBE_TIMEOUT_MS / 1000, bin_path.display())); }
+    if let Some(viol) = pure_violation_message(&out) {
+        return Err(anyhow!("{}", format_file_error(rs_path, &format!("--describe {viol}"), spill_dir, "probe_describe")));
+    }
+    if out.exit_code != Some(0) {
+        let err_s = String::from_utf8_lossy(&out.stderr_bytes);
+        return Err(anyhow!("{}", format_file_error(rs_path, &format!("--describe failed: {}", err_s.trim()), spill_dir, "probe_describe")));
+    }
+    let mut spec: ProbeSpec = serde_json::from_slice(&out.stdout_bytes).with_context(|| format!("parse `--describe` JSON from {}", rs_path.display()))?;
     if spec.summary.is_none() { spec.summary = header_summary; }
     if spec.context.is_none() { spec.context = header_context; }
     for c in header_constraints {
@@ -91,11 +88,8 @@ pub fn load_rust_probe_with_spill(rs_path: &Path, workspace: &Path, cache_bin_di
     Ok(spec)
 }
 
-pub async fn load_rust_probe_async(rs_path: PathBuf, workspace: PathBuf, cache_bin_dir: PathBuf) -> Result<ProbeSpec> {
-    load_rust_probe_async_with_spill(rs_path, workspace, cache_bin_dir, None).await
-}
-pub async fn load_rust_probe_async_with_spill(rs_path: PathBuf, workspace: PathBuf, cache_bin_dir: PathBuf, spill_dir: Option<PathBuf>) -> Result<ProbeSpec> {
-    tokio::task::spawn_blocking(move || load_rust_probe_with_spill(&rs_path, &workspace, &cache_bin_dir, spill_dir.as_deref())).await.context("probe compile task panicked")?
+pub async fn load_rust_probe_async_caged(rs_path: PathBuf, cache_bin_dir: PathBuf, spill_dir: Option<PathBuf>, sandbox_enabled: bool) -> Result<ProbeSpec> {
+    tokio::task::spawn_blocking(move || load_rust_probe_caged(&rs_path, &cache_bin_dir, spill_dir.as_deref(), sandbox_enabled)).await.context("probe compile task panicked")?
 }
 
 pub fn discover_probes_in_dir(probes_dir: &Path, workspace: &Path, cache_bin_dir: &Path) -> Result<Vec<(PathBuf, ProbeSpec)>> {
@@ -155,51 +149,40 @@ pub fn readonly_adapter_paths_in(adapters_dir: Option<&Path>, workspace: &Path) 
     vec![adapters_dir.map(Path::to_path_buf).unwrap_or_else(|| workspace.join("adapters"))]
 }
 
-async fn read_capped_async<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
-    let (mut out, mut chunk) = (Vec::new(), [0u8; 4096]);
-    while let Ok(n) = reader.read(&mut chunk).await {
-        if n == 0 { break; }
-        if out.len() < cap { out.extend_from_slice(&chunk[..(cap - out.len()).min(n)]); }
-    }
-    out
+pub async fn run_rust_check(binary: &Path, request_id: &str, adapter_output: &Value, timeout_ms: u64) -> Result<(bool, String)> {
+    run_rust_check_caged(binary, request_id, adapter_output, timeout_ms, true).await
 }
 
-pub async fn run_rust_check(binary: &Path, request_id: &str, adapter_output: &Value, timeout_ms: u64) -> Result<(bool, String)> {
-    let isolated_cwd = tempfile::tempdir().context("create isolated temp dir for rust check")?;
-    let mut wrap = CommandWrap::with_new(binary, |cmd| {
-        cmd.args(["--check", request_id]).current_dir(isolated_cwd.path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        for (k, _) in std::env::vars_os() { if k.to_string_lossy().starts_with("MOCHI_") { cmd.env_remove(k); } }
-    });
-    #[cfg(unix)]
-    wrap.wrap(ProcessGroup::leader());
-    wrap.wrap(KillOnDrop);
-    let mut child = wrap.spawn().with_context(|| format!("spawn probe check `{}`", binary.display()))?;
-    if let Some(mut stdin) = child.stdin().take() { let _ = stdin.write_all(&serde_json::to_vec(adapter_output)?).await; }
-    let (out_rx, err_rx) = (child.stdout().take().expect("piped stdout"), child.stderr().take().expect("piped stderr"));
-    let run_fut = async {
-        let (stdout, stderr, status) = tokio::join!(read_capped_async(out_rx, MAX_PROBE_IO_BYTES), read_capped_async(err_rx, MAX_PROBE_IO_BYTES), child.wait());
-        Ok::<_, anyhow::Error>((status?, stdout, stderr))
-    };
-    let (status, stdout, stderr) = match tokio::time::timeout(Duration::from_millis(timeout_ms.max(50)), run_fut).await {
-        Ok(res) => res?,
-        Err(_) => { let _ = Box::into_pin(child.kill()).await; return Err(anyhow!("rust probe check `{request_id}` timed out after {timeout_ms}ms")); }
-    };
-    let (out_s, err_s) = (String::from_utf8_lossy(&stdout).trim().to_string(), String::from_utf8_lossy(&stderr).trim().to_string());
-    let msg = if status.success() { if out_s.is_empty() { err_s } else { out_s } }
+pub async fn run_rust_check_caged(binary: &Path, request_id: &str, adapter_output: &Value, timeout_ms: u64, sandbox_enabled: bool) -> Result<(bool, String)> {
+    let stdin_bytes = serde_json::to_vec(adapter_output)?;
+    let out = run_pure_probe_binary(binary, &["--check", request_id], Some(&stdin_bytes), timeout_ms, sandbox_enabled).await?;
+    if out.timed_out { return Err(anyhow!("rust probe check `{request_id}` timed out after {timeout_ms}ms")); }
+    let (out_s, err_s) = (String::from_utf8_lossy(&out.stdout_bytes).trim().to_string(), String::from_utf8_lossy(&out.stderr_bytes).trim().to_string());
+    if let Some(viol) = pure_violation_message(&out) {
+        let extra = if err_s.is_empty() { String::new() } else { format!("\n{err_s}") };
+        return Ok((false, format!("{viol}{extra}")));
+    }
+    let ok = out.exit_code == Some(0);
+    let msg = if ok { if out_s.is_empty() { err_s } else { out_s } }
         else if err_s.is_empty() { out_s } else if out_s.is_empty() { err_s } else { format!("{err_s}\n{out_s}") };
-    let summary = if msg.is_empty() { format!("rust check `{request_id}` exited {}", status.code().unwrap_or(-1)) } else { msg };
-    Ok((status.success(), summary))
+    let summary = if msg.is_empty() { format!("rust check `{request_id}` exited {}", out.exit_code.unwrap_or(-1)) } else { msg };
+    Ok((ok, summary))
 }
 
 pub async fn validate_rust_probe_purity(binary: &Path, spec: &ProbeSpec) -> Result<Vec<String>> {
+    validate_rust_probe_purity_caged(binary, spec, true).await
+}
+
+pub async fn validate_rust_probe_purity_caged(binary: &Path, spec: &ProbeSpec, sandbox_enabled: bool) -> Result<Vec<String>> {
     let mut errs = Vec::new();
     if spec.name.trim().is_empty() { errs.push("`--describe` returned an empty `name`.".into()); }
     if spec.requests.is_empty() { errs.push("`--describe` returned zero `requests`.".into()); return Ok(errs); }
     let sentinels = [("empty `{}`", serde_json::json!({})), ("bogus `{\"__mochi_invalid_probe_input__\":true}`", serde_json::json!({"__mochi_invalid_probe_input__": true}))];
     for req in spec.requests.iter().filter(|r| matches!(r.check, CheckKind::RustCheck)) {
         for (label, input) in &sentinels {
-            match run_rust_check(binary, &req.id, input, 5_000).await {
+            match run_rust_check_caged(binary, &req.id, input, 5_000, sandbox_enabled).await {
                 Ok((true, _)) => { errs.push(format!("RustCheck `{}` exited 0 on {label} — `--check` must validate real Adapter JSON fields from stdin rather than ignoring stdin or passing vacuously.", req.id)); break; }
+                Ok((false, msg)) if msg.contains("PURE ORACLE VIOLATION") => { errs.push(format!("RustCheck `{}` violated pure-oracle isolation on {label}: {msg}", req.id)); break; }
                 Ok((false, msg)) if msg.contains("panicked at") => { errs.push(format!("RustCheck `{}` panicked on {label} ({}). Parse missing/malformed Adapter JSON safely without `.unwrap()` and exit 1 with a clear stderr message.", req.id, msg.chars().take(180).collect::<String>())); break; }
                 Ok((false, _)) => {}
                 Err(e) => { errs.push(format!("RustCheck `{}` failed to run on {label}: {e:#}", req.id)); break; }

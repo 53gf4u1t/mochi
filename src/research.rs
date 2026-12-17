@@ -1,9 +1,10 @@
 use crate::agent_runtime::{
-    CommonToolOutcome, RejectedCallBreaker, collect_bash_batch, dispatch_common_tool,
-    flush_breaker_redirect, push_async_wake_event, push_web_notification,
+    CommonToolOutcome, ContextGate, RejectedCallBreaker, close_skipped_calls, collect_bash_batch,
+    dispatch_common_tool, flush_breaker_redirect, push_async_wake_event, push_web_notification,
     record_bash_batch_results, run_llm_turn, sleep_until_async_event,
 };
 use crate::config::{MochiConfig, UserSettings};
+use crate::envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel};
 use crate::ext_router::AgentRole;
 use crate::ext_runtime::AgentExtensions;
 use crate::freehand::FreehandDriver;
@@ -11,8 +12,8 @@ use crate::ledger::LivingLedger;
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, now_unix_ms};
 use crate::openai_types::ToolDefinition;
 use crate::prompts::{
-    agent_isolation_rule, freehand_pruning_rule, iterative_pacing_rule,
-    reactive_tool_execution_rule, ste100_style_rule,
+    agent_isolation_rule, envelope_protocol_rule, freehand_pruning_rule, iterative_pacing_rule,
+    peers_legend, reactive_tool_execution_rule, ste100_style_rule,
 };
 use crate::protocol::DelegationPacket;
 use crate::sandbox::{PermissionApprover, SandboxPolicy};
@@ -56,6 +57,7 @@ pub struct ProjectFactAgent {
     llm: Arc<dyn LlmClient>,
     transcript: Transcript,
     meter: ResourceMeter,
+    context_gate: ContextGate,
     web: WebResearchManager,
     sched: ScheduleManager,
     ext: AgentExtensions,
@@ -79,25 +81,31 @@ impl ProjectFactAgent {
         } else {
             "Offline mode: stay local to workspace files and installed tools."
         };
+        let reply_ch = ReplyChannel::ReportToSender { recipient: Entity::ProjectFactAgent };
         let static_instructions = format!(
             "You are Mochi's persistent project-wide read-only factual analyst serving Companion across all conversations.\n\
+             {}\n{}\n\
              Workspace (`{}`), probes (`{}`), and metadata are read-only; writable: `{}` and `/tmp`. {net_note}\n\
              Tools: `bash` (local files/git/quick checks; design commands to stay token-efficient—return only matching lines or derived facts), `web_research_*` (external docs/live web facts), `schedule` (async waits), `mark_prunable` (permanently drop finished `[cN]` outputs).\n\
              Reuse verified facts from your transcript and verify Companion's stated hypotheses first. Companion cannot read code—return self-contained plain-language facts.\n\
              {}\n{}\n{}\n{}\n{}",
+            peers_legend(Entity::ProjectFactAgent), envelope_protocol_rule(reply_ch),
             config.workspace_dir.display(), config.probes_dir().display(), config.project_scratchpad_dir().display(),
             freehand_pruning_rule(Some(&full_log_str)),
             reactive_tool_execution_rule(true, config.web_research_enabled),
             agent_isolation_rule(), iterative_pacing_rule(), ste100_style_rule(80, None),
         );
         let transcript = Transcript::load_or_new(static_instructions.clone(), Some(transcript_path))
-            .unwrap_or_else(|_| Transcript::new(static_instructions, None).expect("in-memory transcript"));
+            .unwrap_or_else(|_| Transcript::new(static_instructions, None).expect("in-memory transcript"))
+            .with_reply_channel(reply_ch);
         let mut policy = SandboxPolicy::from_config(config)
             .with_workspace_readonly(true)
             .with_scratchpad_only_writes(true)
             .with_extensions_from_config(config, false);
         policy.set_allow_network(config.web_research_enabled);
-        if let Some(ro) = transcript.full_log_path() { policy = policy.with_extra_readonly_paths([ro.to_path_buf()]); }
+        let mut ro_paths = vec![config.probes_dir(), config.ledger_path()];
+        if let Some(ro) = transcript.full_log_path() { ro_paths.push(ro.to_path_buf()); }
+        policy = policy.with_extra_readonly_paths(ro_paths);
         let _ = fs::create_dir_all(&policy.project_scratchpad);
         let context_limit = config.effective_context_budget(None);
         let mut meter = ResourceMeter::new(config.max_specifier_turns, context_limit).with_compaction_ratio(0.75);
@@ -106,7 +114,8 @@ impl ProjectFactAgent {
             workspace: config.workspace_dir.clone(), ledger_path: config.ledger_path(),
             model: config.companion_model.clone(), session_id: config.project_session_id("project_fact", "main"),
             max_timeout_sec: config.max_timeout_sec.min(120), context_limit, compaction_ratio: 0.75,
-            custom_compaction: false, policy, approver: None, llm, transcript, meter, web,
+            custom_compaction: false, policy, approver: None, llm, transcript, meter,
+            context_gate: ContextGate::new(GuardAgent::ProjectFactAgent), web,
             sched: ScheduleManager::new(config.resolved_data_dir(), "project_fact", config.conversation_id.clone(), Some(config.workspace_dir.display().to_string()), false),
             ext, config: config.clone(), last_ledger_digest: None,
         }
@@ -123,12 +132,12 @@ impl ProjectFactAgent {
     }
     pub fn self_prune_count(&self) -> usize { self.transcript.self_prune_count }
     pub fn transcript_len(&self) -> usize { self.transcript.input_items().len() }
-    pub async fn ask(&mut self, question: &str) -> Result<String> { self.ask_at(question, "companion", now_unix_ms()).await }
-    pub async fn ask_packet(&mut self, packet: &DelegationPacket, from: &str, sent_ms: u64) -> Result<String> {
+    pub async fn ask(&mut self, question: &str) -> Result<String> { self.ask_at(question, Entity::Companion, now_unix_ms()).await }
+    pub async fn ask_packet(&mut self, packet: &DelegationPacket, from: Entity, sent_ms: u64) -> Result<String> {
         self.ask_at(&format!("DELEGATION PACKET (TOML):\n```toml\n{}```", packet.to_toml_string()?), from, sent_ms).await
     }
 
-    pub async fn ask_at(&mut self, question: &str, from: &str, sent_ms: u64) -> Result<String> {
+    pub async fn ask_at(&mut self, question: &str, from: Entity, sent_ms: u64) -> Result<String> {
         let bridge = crate::agent_bridge::AgentBridge::start(&self.config, Some(self.ext.clone()), None).await.ok();
         let mut policy = self.policy.clone();
         if let Some(b) = &bridge { policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
@@ -151,8 +160,14 @@ impl ProjectFactAgent {
         }).unwrap_or_default();
 
         self.transcript.sync_meter(&mut self.meter);
-        let ask_body = format!("{ledger_prefix}Question: {question}{}\n{}", self.ext.task_hints(question), self.meter.format());
-        self.transcript.push_user_stamped(&ask_body, from, sent_ms)?;
+        let hints = self.ext.task_hints(question);
+        let ask_body = format!("{ledger_prefix}{question}");
+        let env_meta = EnvelopeMeta {
+            delta_note: (!hints.trim().is_empty()).then_some(hints),
+            meter: Some(self.meter.format()),
+            ..Default::default()
+        };
+        self.transcript.push_envelope(from, EnvelopeEvent::Delegation, &ask_body, env_meta, sent_ms)?;
 
         let max_steps = if self.config.max_specifier_turns == 0 { usize::MAX } else { self.config.max_specifier_turns };
         let mut receipt = AgentReceipt::default();
@@ -165,13 +180,15 @@ impl ProjectFactAgent {
                 let _ = self.sched.notify_event("web_research");
                 push_web_notification(&mut self.transcript, &n, "", Some(&spill_dir))?;
             }
-            for s in self.sched.drain_fired() { self.transcript.push_user_stamped(&s.format_message(), "schedule", now_unix_ms())?; }
-            let turn = run_llm_turn(&drv, &mut self.transcript, &mut self.meter, self.llm.as_ref(), &self.model, &instructions, &tools, &self.session_id, "project_fact", "fact", step, None).await?;
+            for s in self.sched.drain_fired() {
+                self.transcript.push_runtime_notice(EnvelopeEvent::ScheduleFired, &s.format_message(), None)?;
+            }
+            let turn = run_llm_turn(&drv, &mut self.transcript, &mut self.meter, Some(&mut self.context_gate), self.llm.as_ref(), &self.model, &instructions, &tools, &self.session_id, "project_fact", "fact", step, None).await?;
             system_log::emit(self.config.project_id.as_deref(), self.config.conversation_id.as_deref(), SystemEventKind::AgentTurn {
                 agent: GuardAgent::ProjectFactAgent.as_str().into(), session_id: self.session_id.clone(), turn: step,
                 context_tokens: self.meter.context_tokens, context_limit: self.meter.context_limit,
             });
-            let (resp, calls) = (turn.resp, turn.calls);
+            let (resp, mut calls) = (turn.resp, turn.calls);
             if calls.is_empty() {
                 if (self.web.active_count() > 0 || self.sched.active_count() > 0)
                     && let Some(ev) = sleep_until_async_event(Some(&mut self.web), &mut self.sched).await
@@ -182,6 +199,7 @@ impl ProjectFactAgent {
                 let ans = resp.output_text().trim().to_string();
                 return Ok(if ans.is_empty() { "No matching facts found in the project yet.".into() } else { ans });
             }
+            calls.sort_by_key(|(_, n, _)| if n == "mark_prunable" { 0u8 } else { 1u8 });
 
             let only_async = calls.iter().all(|(_, n, _)| is_web_research_tool(n) || is_schedule_tool(n));
             let mut async_dispatched = false;
@@ -197,10 +215,12 @@ impl ProjectFactAgent {
                     ..Default::default()
                 };
                 if calls[idx].1 == "bash" {
-                    let col = collect_bash_batch(&calls, &mut idx, self.llm.as_ref(), None, &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget)?;
+                    let col = collect_bash_batch(&calls, &mut idx, self.llm.as_ref(), None, Some(&self.context_gate), &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget)?;
+                    if let Some(msg) = col.aborted { close_skipped_calls(&calls[idx..], &msg, &mut self.transcript)?; return Ok(format!("ProjectFactAgent {msg}")); }
                     if !col.batch.is_empty() {
                         let res = drv.exec_guarded_bash_batch(GuardAgent::ProjectFactAgent, &self.config, self.llm.as_ref(), &gctx, &mut receipt, &col.batch).await;
                         if let Some(msg) = record_bash_batch_results(col.batch, col.raw_args, res, None, &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget, |_, _, o| o)? {
+                            close_skipped_calls(&calls[idx..], &msg, &mut self.transcript)?;
                             return Ok(format!("ProjectFactAgent {msg}"));
                         }
                     }
@@ -210,10 +230,10 @@ impl ProjectFactAgent {
                 idx += 1;
                 match dispatch_common_tool(
                     GuardAgent::ProjectFactAgent, &self.config, self.llm.as_ref(), &gctx, cid, name, args,
-                    None, &mut breaker, &mut pending_redirect, Some(&mut receipt),
+                    None, Some(&mut self.context_gate), &mut breaker, &mut pending_redirect, Some(&mut receipt),
                     Some(&mut self.web), Some(&mut self.sched), &mut self.transcript, &mut self.meter,
                 ).await? {
-                    CommonToolOutcome::Aborted(msg) => return Ok(format!("ProjectFactAgent {msg}")),
+                    CommonToolOutcome::Aborted(msg) => { close_skipped_calls(&calls[idx..], &msg, &mut self.transcript)?; return Ok(format!("ProjectFactAgent {msg}")); }
                     CommonToolOutcome::Handled { async_dispatched: d } => { async_dispatched |= d; continue; }
                     CommonToolOutcome::NotHandled => {
                         self.transcript.sync_meter(&mut self.meter);

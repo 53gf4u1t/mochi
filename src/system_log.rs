@@ -191,7 +191,6 @@ pub enum SystemEventKind {
     ToolExec { agent: String, tool: String, call_id: String, ok: bool, duration_ms: u64, out_chars: usize, withheld_budget: bool },
     SelfPrune { agent: String, session_id: String, dropped_count: usize, tokens_saved: usize },
     ProbeEvent { probe_name: String, phase: String, passed: Option<bool>, version: Option<u64>, duration_ms: u64, detail: String },
-    IntentStateUpdated { user_turns_folded: usize, goals: usize, requirements: usize, prohibitions: usize, non_goals: usize, artifacts: usize },
     RunSummary(RunSummary),
 }
 
@@ -218,7 +217,6 @@ impl SystemEventKind {
             Self::ToolExec { .. } => "tool_exec",
             Self::SelfPrune { .. } => "self_prune",
             Self::ProbeEvent { .. } => "probe_event",
-            Self::IntentStateUpdated { .. } => "intent_state_updated",
             Self::RunSummary(_) => "run_summary",
         }
     }
@@ -274,7 +272,6 @@ impl SystemLog {
     pub fn in_memory() -> Self {
         Self { seq: AtomicU64::new(1), paths: Mutex::new(Vec::new()), in_memory: Mutex::new(Vec::new()), retain_memory: true }
     }
-    pub fn with_memory_retention(mut self) -> Self { self.retain_memory = true; self }
     pub fn events(&self) -> Vec<SystemEvent> { self.in_memory.lock().clone() }
 
     pub fn add_mirror(&self, path: PathBuf) -> Result<()> {

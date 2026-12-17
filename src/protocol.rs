@@ -1,5 +1,6 @@
 //! Mochi Delegation Protocol (MDP): structured, code-parsable inter-agent communication packets.
-//! Tool arguments arrive as JSON Schema objects and render to canonical round-trip TOML.
+//! Wire tool arguments arrive as flat OpenAI `strict: true` JSON objects and render to canonical
+//! sectioned TOML (`[mission]`, `[situation]`, `[boundaries]`, `[acceptance]`, `[delta]`, SBAR).
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,7 @@ const SCHEMA_ECHO_MARKERS: &[&str] = &[
     "specific failure vector, shortcut, or edge case that could break this plan",
     "concrete step or check preventing that failure", "observable check proving the entire objective is complete",
 ];
-fn default_intent_version() -> u32 { 1 }
+fn default_plan_version() -> u32 { 1 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DelegationPacket { pub mission: MissionSection, pub situation: SituationSection, pub boundaries: BoundariesSection, pub acceptance: AcceptanceSection, #[serde(default, skip_serializing_if = "Option::is_none")] pub contingency: Option<String> }
@@ -53,18 +54,10 @@ pub struct EscalationAssessment { pub flaw_analysis: String }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EscalationRecommendation { pub requested_resolution: String }
 
-/// Bounded, incrementally-folded user intent state persisted as `<conv_dir>/intent_state.toml`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct UserIntentState {
-    #[serde(default = "default_intent_version")] pub version: u32, #[serde(default)] pub last_folded_turn: usize,
-    #[serde(default)] pub goals: Vec<String>, #[serde(default)] pub requirements: Vec<String>,
-    #[serde(default)] pub prohibitions: Vec<String>, #[serde(default)] pub non_goals: Vec<String>,
-    #[serde(default)] pub artifacts: Vec<String>, #[serde(default)] pub superseded: Vec<String>,
-}
 /// Structured internal cognition plan (`plan` tool), persisted as TOML in `<conv>/scratchpad/plans/`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentPlan {
-    #[serde(default = "default_intent_version")] pub version: u32, pub objective: String,
+    #[serde(default = "default_plan_version")] pub version: u32, pub objective: String,
     #[serde(default)] pub known_facts: Vec<String>, #[serde(default)] pub hypotheses: Vec<PlanHypothesis>,
     #[serde(default)] pub rejected_hypotheses: Vec<String>, pub steps: Vec<PlanStep>,
     pub pre_mortem: Vec<PreMortemItem>, pub verification_gate: Vec<String>, #[serde(default)] pub prohibitions: Vec<String>,
@@ -76,6 +69,19 @@ pub struct PlanStep { pub id: String, pub batch: u32, #[serde(default)] pub depe
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PreMortemItem { pub failure_mode: String, pub mitigation: String }
 
+#[derive(Deserialize)]
+struct FlatDelegationWire {
+    objective: String, why: String, known_facts: Vec<String>, hypotheses: Vec<String>, artifacts: Vec<String>,
+    requirements: Vec<String>, prohibitions: Vec<String>, non_goals: Vec<String>,
+    expected_output: String, done_when: Vec<String>, contingency: Option<String>,
+}
+#[derive(Deserialize)]
+struct FlatEscalationWire {
+    probe_name: String, request_id: String, is_executor_fault: bool, summary: String,
+    commands_run: Vec<String>, tried_and_failed: Vec<String>, observed_evidence: String,
+    flaw_analysis: String, requested_resolution: String,
+}
+
 macro_rules! impl_toml_io {
     ($($ty:ty => $name:literal),* $(,)?) => {$(
         impl $ty {
@@ -84,7 +90,7 @@ macro_rules! impl_toml_io {
         }
     )*};
 }
-impl_toml_io!(AgentPlan => "AgentPlan", UserIntentState => "UserIntentState", DelegationPacket => "DelegationPacket", FollowUpPacket => "FollowUpPacket", EscalationPacket => "EscalationPacket");
+impl_toml_io!(AgentPlan => "AgentPlan", DelegationPacket => "DelegationPacket", FollowUpPacket => "FollowUpPacket", EscalationPacket => "EscalationPacket");
 
 pub fn is_placeholder_sentinel(s: &str) -> bool { let t = s.trim().to_ascii_lowercase(); t.is_empty() || PLACEHOLDER_SENTINELS.contains(&t.as_str()) }
 pub fn is_schema_echo(s: &str) -> bool { let lo = s.trim().to_ascii_lowercase(); SCHEMA_ECHO_MARKERS.iter().any(|m| lo.contains(m)) }
@@ -116,35 +122,31 @@ fn validate_string_list(field: &str, items: &[String], require_non_empty: bool, 
     for (idx, raw) in items.iter().enumerate() {
         let t = raw.trim();
         if is_placeholder_sentinel(t) {
-            errs.push(if require_non_empty { format!("`{field}[{idx}]` cannot be empty or a placeholder.") } else { format!("`{field}[{idx}]` uses a placeholder ({t:?}); omit filler and pass `[]` when empty.") });
+            errs.push(if require_non_empty { format!("`{field}[{idx}]` cannot be empty or a placeholder.") } else { format!("`{field}[{idx}]` uses a placeholder ({t:?}); pass `[]` when empty.") });
         } else if is_schema_echo(t) { errs.push_echo(format!("{field}[{idx}]")); }
         else if !seen.insert(t.to_ascii_lowercase()) { errs.push(format!("`{field}[{idx}]` duplicates an earlier entry.")); }
     }
 }
 fn validate_artifact_entries(items: &[String], errs: &mut Stage1Errors) {
-    validate_string_list("situation.artifacts", items, false, errs);
+    validate_string_list("artifacts", items, false, errs);
     for (idx, raw) in items.iter().enumerate() {
         let t = raw.trim();
         if is_placeholder_sentinel(t) || is_schema_echo(t) { continue; }
         let spaces = t.chars().filter(|c| c.is_whitespace()).count();
         let has_path = t.contains('/') || t.contains('\\') || t.contains("://");
         let has_ext = t.split_whitespace().any(|w| w.trim_end_matches(['.', ',', ';', ')']).rsplit_once('.').is_some_and(|(s, e)| !s.is_empty() && !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric())));
-        if (spaces > 4 && !has_path) || (spaces > 2 && !has_path && !has_ext) { errs.push(format!("`situation.artifacts[{idx}]` looks like prose rather than an exact file path, attachment, or URL.")); }
+        if (spaces > 4 && !has_path) || (spaces > 2 && !has_path && !has_ext) { errs.push(format!("`artifacts[{idx}]` looks like prose rather than an exact file path, attachment, or URL.")); }
     }
 }
-fn require_object_keys(obj: &Map<String, Value>, prefix: &str, keys: &[&str], errs: &mut Vec<String>) {
-    for &k in keys { if !obj.contains_key(k) { errs.push(format!("Missing required key `{prefix}{k}`.")); } }
-}
-fn require_section(obj: &Map<String, Value>, sec: &str, keys: &[&str], warn_non_obj: bool, errs: &mut Vec<String>) {
-    if let Some(sub) = obj.get(sec).and_then(Value::as_object) { require_object_keys(sub, &format!("{sec}."), keys, errs); }
-    else if warn_non_obj { errs.push(format!("`{sec}` must be an object.")); }
+fn require_object_keys(obj: &Map<String, Value>, keys: &[&str], errs: &mut Vec<String>) {
+    for &k in keys { if !obj.contains_key(k) { errs.push(format!("Missing required key `{k}`.")); } }
 }
 
 impl AgentPlan {
     pub fn parse_and_validate_stage1(v: &Value, require_known_facts: bool) -> std::result::Result<Self, Vec<String>> {
         let mut errs = Vec::new();
         let Some(obj) = v.as_object() else { return Err(vec!["Plan must be a JSON object.".into()]); };
-        require_object_keys(obj, "", &["objective", "steps", "pre_mortem", "verification_gate"], &mut errs);
+        require_object_keys(obj, &["objective", "known_facts", "hypotheses", "rejected_hypotheses", "steps", "pre_mortem", "verification_gate", "prohibitions"], &mut errs);
         if !errs.is_empty() { return Err(errs); }
         let plan: Self = serde_json::from_value(v.clone()).map_err(|e| vec![format!("Invalid AgentPlan field types: {e}")])?;
         let mut s1 = Stage1Errors::default();
@@ -191,55 +193,66 @@ impl DelegationPacket {
         let obj = objective.into();
         Self { mission: MissionSection { objective: obj.clone(), why: why.into() }, situation: SituationSection::default(), boundaries: BoundariesSection { requirements: vec![obj], prohibitions: vec![], non_goals: vec![] }, acceptance: AcceptanceSection { expected_output: expected_output.into(), done_when: vec![done_when.into()] }, contingency: None }
     }
+    /// Parses a flat wire JSON object into a canonical sectioned `DelegationPacket`.
     pub fn parse_and_validate_stage1(v: &Value) -> std::result::Result<Self, Vec<String>> {
         let mut errs = Vec::new();
         let Some(obj) = v.as_object() else { return Err(vec!["Delegation packet must be a JSON object.".into()]); };
-        require_object_keys(obj, "", DELEGATION_REQUIRED_KEYS, &mut errs);
-        require_section(obj, "mission", &["objective", "why"], true, &mut errs);
-        require_section(obj, "situation", &["known_facts", "hypotheses", "artifacts"], true, &mut errs);
-        require_section(obj, "boundaries", &["requirements", "prohibitions", "non_goals"], true, &mut errs);
-        require_section(obj, "acceptance", &["expected_output", "done_when"], true, &mut errs);
-        if let Some(c) = obj.get("contingency") && !c.is_null() && !c.is_string() { errs.push("`contingency` must be a string or null.".into()); }
+        require_object_keys(obj, DELEGATION_REQUIRED_KEYS, &mut errs);
+        if let Some(c) = obj.get("contingency") && !c.is_null() && !c.is_string() { errs.push("`contingency` must be a string or literal JSON null.".into()); }
         if !errs.is_empty() { return Err(errs); }
-        let packet: Self = serde_json::from_value(v.clone()).map_err(|e| vec![format!("Invalid DelegationPacket field types: {e}")])?;
+        let w: FlatDelegationWire = serde_json::from_value(v.clone()).map_err(|e| vec![format!("Invalid DelegationPacket field types: {e}")])?;
+        let packet = Self {
+            mission: MissionSection { objective: w.objective, why: w.why },
+            situation: SituationSection { known_facts: w.known_facts, hypotheses: w.hypotheses, artifacts: w.artifacts },
+            boundaries: BoundariesSection { requirements: w.requirements, prohibitions: w.prohibitions, non_goals: w.non_goals },
+            acceptance: AcceptanceSection { expected_output: w.expected_output, done_when: w.done_when },
+            contingency: w.contingency,
+        };
         let mut s1 = Stage1Errors::default(); packet.validate_stage1_struct(&mut s1); s1.finish(packet)
     }
     pub fn validate_stage1(&self) -> std::result::Result<(), Vec<String>> { let mut s1 = Stage1Errors::default(); self.validate_stage1_struct(&mut s1); s1.finish(()) }
     fn validate_stage1_struct(&self, errs: &mut Stage1Errors) {
-        validate_core_text("mission.objective", &self.mission.objective, 8, errs);
-        validate_core_text("mission.why", &self.mission.why, 8, errs);
-        validate_string_list("situation.known_facts", &self.situation.known_facts, false, errs);
-        validate_string_list("situation.hypotheses", &self.situation.hypotheses, false, errs);
+        validate_core_text("objective", &self.mission.objective, 8, errs);
+        validate_core_text("why", &self.mission.why, 8, errs);
+        validate_string_list("known_facts", &self.situation.known_facts, false, errs);
+        validate_string_list("hypotheses", &self.situation.hypotheses, false, errs);
         validate_artifact_entries(&self.situation.artifacts, errs);
-        validate_string_list("boundaries.requirements", &self.boundaries.requirements, true, errs);
-        validate_string_list("boundaries.prohibitions", &self.boundaries.prohibitions, false, errs);
-        validate_string_list("boundaries.non_goals", &self.boundaries.non_goals, false, errs);
-        validate_core_text("acceptance.expected_output", &self.acceptance.expected_output, 8, errs);
-        validate_string_list("acceptance.done_when", &self.acceptance.done_when, true, errs);
+        validate_string_list("requirements", &self.boundaries.requirements, true, errs);
+        validate_string_list("prohibitions", &self.boundaries.prohibitions, false, errs);
+        validate_string_list("non_goals", &self.boundaries.non_goals, false, errs);
+        validate_core_text("expected_output", &self.acceptance.expected_output, 8, errs);
+        validate_string_list("done_when", &self.acceptance.done_when, true, errs);
         if let Some(fb) = &self.contingency {
             let t = fb.trim();
-            if is_placeholder_sentinel(t) { errs.push(format!("`contingency` contains placeholder {t:?}; omit `contingency` or pass literal JSON `null` (unquoted), never the string \"None\".")); }
+            if is_placeholder_sentinel(t) { errs.push(format!("`contingency` contains placeholder {t:?}; pass literal JSON `null` (unquoted) when unused, never the string \"None\".")); }
             else if is_schema_echo(t) { errs.push_echo("contingency".into()); }
-            else if t.len() < 8 { errs.push("`contingency` is too brief; omit it, pass JSON `null`, or state a concrete fallback.".into()); }
+            else if t.len() < 8 { errs.push("`contingency` is too brief; pass JSON `null` or state a concrete fallback.".into()); }
         }
     }
-    pub fn one_line_summary(&self) -> String { self.mission.objective.lines().next().unwrap_or("").trim().chars().take(160).collect() }
+    pub fn to_wire_json(&self) -> Value {
+        json!({
+            "objective": self.mission.objective, "why": self.mission.why,
+            "known_facts": self.situation.known_facts, "hypotheses": self.situation.hypotheses, "artifacts": self.situation.artifacts,
+            "requirements": self.boundaries.requirements, "prohibitions": self.boundaries.prohibitions, "non_goals": self.boundaries.non_goals,
+            "expected_output": self.acceptance.expected_output, "done_when": self.acceptance.done_when,
+            "contingency": self.contingency,
+        })
+    }
 }
 
 impl FollowUpPacket {
     pub fn parse_and_validate_stage1(v: &Value) -> std::result::Result<Self, Vec<String>> {
         let mut errs = Vec::new();
         let Some(obj) = v.as_object() else { return Err(vec!["FollowUpPacket must be a JSON object.".into()]); };
-        let Some(d) = obj.get("delta").unwrap_or(v).as_object() else { return Err(vec!["`delta` must be an object.".into()]); };
-        require_object_keys(d, "delta.", &["objective", "rationale", "new_facts", "requirements", "prohibitions"], &mut errs);
+        require_object_keys(obj, FOLLOWUP_REQUIRED_KEYS, &mut errs);
         if !errs.is_empty() { return Err(errs); }
-        let delta: FollowUpDelta = serde_json::from_value(Value::Object(d.clone())).map_err(|e| vec![format!("Invalid FollowUpPacket field types: {e}")])?;
+        let delta: FollowUpDelta = serde_json::from_value(v.clone()).map_err(|e| vec![format!("Invalid FollowUpPacket field types: {e}")])?;
         let mut s1 = Stage1Errors::default();
-        validate_core_text("delta.objective", &delta.objective, 8, &mut s1);
-        validate_core_text("delta.rationale", &delta.rationale, 8, &mut s1);
-        validate_string_list("delta.new_facts", &delta.new_facts, false, &mut s1);
-        validate_string_list("delta.requirements", &delta.requirements, true, &mut s1);
-        validate_string_list("delta.prohibitions", &delta.prohibitions, false, &mut s1);
+        validate_core_text("objective", &delta.objective, 8, &mut s1);
+        validate_core_text("rationale", &delta.rationale, 8, &mut s1);
+        validate_string_list("new_facts", &delta.new_facts, false, &mut s1);
+        validate_string_list("requirements", &delta.requirements, true, &mut s1);
+        validate_string_list("prohibitions", &delta.prohibitions, false, &mut s1);
         s1.finish(Self { delta })
     }
 }
@@ -248,23 +261,25 @@ impl EscalationPacket {
     pub fn parse_and_validate_stage1(v: &Value) -> std::result::Result<Self, Vec<String>> {
         let mut errs = Vec::new();
         let Some(obj) = v.as_object() else { return Err(vec!["EscalationPacket must be a JSON object.".into()]); };
-        require_object_keys(obj, "", &["situation", "background", "assessment", "recommendation"], &mut errs);
-        require_section(obj, "situation", &["probe_name", "request_id", "is_executor_fault", "summary"], false, &mut errs);
-        require_section(obj, "background", &["commands_run", "tried_and_failed", "observed_evidence"], false, &mut errs);
-        require_section(obj, "assessment", &["flaw_analysis"], false, &mut errs);
-        require_section(obj, "recommendation", &["requested_resolution"], false, &mut errs);
+        require_object_keys(obj, ESCALATION_REQUIRED_KEYS, &mut errs);
         if !errs.is_empty() { return Err(errs); }
-        let packet: Self = serde_json::from_value(v.clone()).map_err(|e| vec![format!("Invalid EscalationPacket field types: {e}")])?;
+        let w: FlatEscalationWire = serde_json::from_value(v.clone()).map_err(|e| vec![format!("Invalid EscalationPacket field types: {e}")])?;
+        let packet = Self {
+            situation: EscalationSituation { probe_name: w.probe_name, request_id: w.request_id, is_executor_fault: w.is_executor_fault, summary: w.summary },
+            background: EscalationBackground { commands_run: w.commands_run, tried_and_failed: w.tried_and_failed, observed_evidence: w.observed_evidence },
+            assessment: EscalationAssessment { flaw_analysis: w.flaw_analysis },
+            recommendation: EscalationRecommendation { requested_resolution: w.requested_resolution },
+        };
         let mut s1 = Stage1Errors::default();
-        if packet.situation.is_executor_fault { s1.push("`situation.is_executor_fault` must be false; fix implementation bugs instead of appealing.".into()); }
-        validate_core_text("situation.probe_name", &packet.situation.probe_name, 1, &mut s1);
-        validate_core_text("situation.request_id", &packet.situation.request_id, 1, &mut s1);
-        validate_core_text("situation.summary", &packet.situation.summary, 10, &mut s1);
-        validate_string_list("background.commands_run", &packet.background.commands_run, true, &mut s1);
-        validate_string_list("background.tried_and_failed", &packet.background.tried_and_failed, true, &mut s1);
-        validate_core_text("background.observed_evidence", &packet.background.observed_evidence, 20, &mut s1);
-        validate_core_text("assessment.flaw_analysis", &packet.assessment.flaw_analysis, 20, &mut s1);
-        validate_core_text("recommendation.requested_resolution", &packet.recommendation.requested_resolution, 10, &mut s1);
+        if packet.situation.is_executor_fault { s1.push("`is_executor_fault` must be false; fix implementation bugs instead of appealing.".into()); }
+        validate_core_text("probe_name", &packet.situation.probe_name, 1, &mut s1);
+        validate_core_text("request_id", &packet.situation.request_id, 1, &mut s1);
+        validate_core_text("summary", &packet.situation.summary, 10, &mut s1);
+        validate_string_list("commands_run", &packet.background.commands_run, true, &mut s1);
+        validate_string_list("tried_and_failed", &packet.background.tried_and_failed, true, &mut s1);
+        validate_core_text("observed_evidence", &packet.background.observed_evidence, 20, &mut s1);
+        validate_core_text("flaw_analysis", &packet.assessment.flaw_analysis, 20, &mut s1);
+        validate_core_text("requested_resolution", &packet.recommendation.requested_resolution, 10, &mut s1);
         s1.finish(packet)
     }
 }
@@ -289,7 +304,7 @@ fn obj_schema<const N: usize>(desc: Option<&str>, props: [(&str, Value); N], req
 pub fn agent_plan_schema() -> Value {
     obj_schema(None, [
         ("objective", str_prop("Concrete goal and verified end-state for this session.")),
-        ("known_facts", str_arr_prop(None, "Directly observed facts (paths, symbols, runtime results). May be [] on Turn 1 before recon; MUST be populated on Turn-2 revision before editing or publishing.")),
+        ("known_facts", str_arr_prop(None, "Directly observed facts (paths, symbols, runtime results). Pass [] on Turn 1 before recon; MUST be populated on Turn-2 revision before editing or publishing.")),
         ("hypotheses", arr_prop(obj_schema(None, [("claim", str_prop("Falsifiable hypothesis to test empirically.")), ("test", str_prop("Exact command or check that proves or falsifies this claim."))], &["claim", "test"]), None, "Falsifiable leads to test empirically ([] if all facts are already confirmed).")),
         ("rejected_hypotheses", str_arr_prop(None, "Disproved leads from earlier batches so you never retry dead ends ([] on Turn 1).")),
         ("steps", arr_prop(obj_schema(None, [
@@ -298,11 +313,11 @@ pub fn agent_plan_schema() -> Value {
             ("action", str_prop("Specific command, inspection, edit, attack, or check to perform.")),
             ("targets", str_arr_prop(Some(1), "Exact files, symbols, commands, or URLs this step touches.")),
             ("verify_by", str_prop("Observable output or exit condition proving this step succeeded.")),
-        ], &["id", "batch", "action", "targets", "verify_by"]), Some(2), "DAG of concrete execution steps. Assign the same `batch` number (1, 2, ...) to independent steps you will execute in parallel in one turn.")),
+        ], &["id", "batch", "depends_on", "action", "targets", "verify_by"]), Some(2), "DAG of concrete execution steps. Assign the same `batch` number (1, 2, ...) to independent steps you will execute in parallel in one turn.")),
         ("pre_mortem", arr_prop(obj_schema(None, [("failure_mode", str_prop("Specific failure vector, shortcut, or edge case that could break this plan.")), ("mitigation", str_prop("Concrete step or check preventing that failure."))], &["failure_mode", "mitigation"]), Some(1), "Gary Klein pre-mortem: assume your first attempt fails or gets bypassed—name concrete failure modes and mitigations upfront.")),
         ("verification_gate", str_arr_prop(Some(1), "Observable checks proving the entire objective is complete.")),
         ("prohibitions", str_arr_prop(None, "Active user bans/constraints from your contract ([] if none; never invent generic cautions).")),
-    ], &["objective", "steps", "pre_mortem", "verification_gate"])
+    ], &["objective", "known_facts", "hypotheses", "rejected_hypotheses", "steps", "pre_mortem", "verification_gate", "prohibitions"])
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -320,31 +335,52 @@ pub fn sample_plan_json(with_facts: bool, prohibs: &[&str]) -> String {
     }).to_string()
 }
 
+pub const DELEGATION_REQUIRED_KEYS: &[&str] = &[
+    "objective", "why", "known_facts", "hypotheses", "artifacts",
+    "requirements", "prohibitions", "non_goals", "expected_output", "done_when", "contingency",
+];
 pub fn delegation_schema_properties() -> Map<String, Value> {
     [
-        ("mission", obj_schema(Some("Concrete objective and higher-level purpose (WHAT and WHY, not HOW)."), [("objective", str_prop("Concrete end-state or question (WHAT, not HOW).")), ("why", str_prop("Higher-level purpose guiding judgment on surprises."))], &["objective", "why"])),
-        ("situation", obj_schema(Some("Verified facts, optional candidate hypotheses, and exact artifact paths or URLs."), [("known_facts", str_arr_prop(None, "Verified facts or symptoms already confirmed ([] if none).")), ("hypotheses", str_arr_prop(None, "Unverified candidate leads to test ([] if none; never invent).")), ("artifacts", str_arr_prop(None, "Exact file, attachment, or URL references ([] if none)."))], &["known_facts", "hypotheses", "artifacts"])),
-        ("boundaries", obj_schema(Some("Mandatory requirements, active prohibitions/bans, and explicit non-goals."), [("requirements", str_arr_prop(Some(1), "Mandatory requirements, invariants, or facts needed.")), ("prohibitions", str_arr_prop(None, "Exact user-stated bans, process rules, or hard limits (for example offline-only, no online solutions, forbidden sources). Downstream agents do not see chat history, so copy every user ban verbatim. Pass [] if the user stated none; never invent generic coding cautions.")), ("non_goals", str_arr_prop(None, "Concrete out-of-scope exclusions ([] if none)."))], &["requirements", "prohibitions", "non_goals"])),
-        ("acceptance", obj_schema(Some("Expected output artifact/format and observable completion criteria."), [("expected_output", str_prop("Exact artifact, structure, or report format expected.")), ("done_when", str_arr_prop(Some(1), "Observable completion criteria."))], &["expected_output", "done_when"])),
-        ("contingency", json!({ "type": ["string", "null"], "description": "Optional — omit this field or pass literal JSON null when unused (never pass the string \"None\")." })),
+        ("objective", str_prop("Concrete end-state or question (WHAT, not HOW).")),
+        ("why", str_prop("Higher-level purpose guiding judgment on surprises.")),
+        ("known_facts", str_arr_prop(None, "Verified facts or symptoms already confirmed (pass [] if none).")),
+        ("hypotheses", str_arr_prop(None, "Unverified candidate leads to test (pass [] if none; never invent).")),
+        ("artifacts", str_arr_prop(None, "Exact file, attachment, or URL references (pass [] if none).")),
+        ("requirements", str_arr_prop(Some(1), "Mandatory requirements, invariants, or facts needed.")),
+        ("prohibitions", str_arr_prop(None, "Exact user-stated bans, process rules, or hard limits (for example offline-only, no online solutions, forbidden sources). Downstream agents do not see chat history, so copy every user ban verbatim. Pass [] if the user stated none; never invent generic coding cautions.")),
+        ("non_goals", str_arr_prop(None, "Concrete out-of-scope exclusions (pass [] if none).")),
+        ("expected_output", str_prop("Exact artifact, structure, or report format expected.")),
+        ("done_when", str_arr_prop(Some(1), "Observable completion criteria.")),
+        ("contingency", json!({ "type": ["string", "null"], "description": "Non-obvious fallback if blocked or assumption fails; pass literal JSON null when unused (never \"None\")." })),
+    ].into_iter().map(|(k, v)| (k.into(), v)).collect()
+}
+pub fn delegation_packet_schema() -> Value { json!({ "type": "object", "properties": Value::Object(delegation_schema_properties()), "required": DELEGATION_REQUIRED_KEYS, "additionalProperties": false }) }
+
+pub const FOLLOWUP_REQUIRED_KEYS: &[&str] = &["objective", "rationale", "new_facts", "requirements", "prohibitions"];
+pub fn followup_schema_properties() -> Map<String, Value> {
+    [
+        ("objective", str_prop("Specific new question or unanswered gap.")),
+        ("rationale", str_prop("Why the prior report did not resolve this gap.")),
+        ("new_facts", str_arr_prop(None, "New verified facts learned since the prior exchange (pass [] if none).")),
+        ("requirements", str_arr_prop(Some(1), "Exact additional facts or format needed.")),
+        ("prohibitions", str_arr_prop(None, "Additional user-stated bans or source restrictions (pass [] if none; never invent generic cautions).")),
     ].into_iter().map(|(k, v)| (k.into(), v)).collect()
 }
 
-pub const DELEGATION_REQUIRED_KEYS: &[&str] = &["mission", "situation", "boundaries", "acceptance"];
-pub fn delegation_packet_schema() -> Value { json!({ "type": "object", "properties": Value::Object(delegation_schema_properties()), "required": DELEGATION_REQUIRED_KEYS, "additionalProperties": false }) }
-pub fn followup_delta_schema() -> Value {
-    obj_schema(Some("Incremental follow-up gap, rationale, new facts, requirements, and prohibitions."), [
-        ("objective", str_prop("Specific new question or unanswered gap.")), ("rationale", str_prop("Why the prior report did not resolve this gap.")),
-        ("new_facts", str_arr_prop(None, "New verified facts learned since the prior exchange ([] if none).")),
-        ("requirements", str_arr_prop(Some(1), "Exact additional facts or format needed.")),
-        ("prohibitions", str_arr_prop(None, "Additional user-stated bans or source restrictions ([] if none; never invent generic cautions).")),
-    ], &["objective", "rationale", "new_facts", "requirements", "prohibitions"])
-}
+pub const ESCALATION_REQUIRED_KEYS: &[&str] = &[
+    "probe_name", "request_id", "is_executor_fault", "summary",
+    "commands_run", "tried_and_failed", "observed_evidence", "flaw_analysis", "requested_resolution",
+];
 pub fn escalation_packet_schema() -> Value {
     obj_schema(None, [
-        ("situation", obj_schema(Some("Failing Probe, request ID, fault assertion, and one-line defect statement."), [("probe_name", str_prop("Stem of the Probe with the defect.")), ("request_id", str_prop("Failing request ID inside that Probe.")), ("is_executor_fault", bool_prop("Must be false; fix own implementation bugs directly.")), ("summary", str_prop("One-line statement of the Probe defect or contradiction."))], &["probe_name", "request_id", "is_executor_fault", "summary"])),
-        ("background", obj_schema(Some("Commands run, attempted fixes, and verbatim Probe stderr / Adapter output."), [("commands_run", str_arr_prop(Some(1), "Exact verification commands executed.")), ("tried_and_failed", str_arr_prop(Some(1), "Concrete fixes attempted before appealing.")), ("observed_evidence", str_prop("Verbatim Probe stderr and Adapter output JSON."))], &["commands_run", "tried_and_failed", "observed_evidence"])),
-        ("assessment", obj_schema(Some("Logical contradiction proof showing why valid behavior fails."), [("flaw_analysis", str_prop("Logical proof showing why valid behavior fails or requirements conflict."))], &["flaw_analysis"])),
-        ("recommendation", obj_schema(Some("Exact requested Probe fix, spec clarification, or user escalation."), [("requested_resolution", str_prop("Exact spec clarification, check fix, or user escalation needed."))], &["requested_resolution"])),
-    ], &["situation", "background", "assessment", "recommendation"])
+        ("probe_name", str_prop("Stem of the Probe with the defect.")),
+        ("request_id", str_prop("Failing request ID inside that Probe.")),
+        ("is_executor_fault", bool_prop("Must be false; fix own implementation bugs directly.")),
+        ("summary", str_prop("One-line statement of the Probe defect or contradiction.")),
+        ("commands_run", str_arr_prop(Some(1), "Exact verification commands executed.")),
+        ("tried_and_failed", str_arr_prop(Some(1), "Concrete fixes attempted before appealing.")),
+        ("observed_evidence", str_prop("Verbatim Probe stderr and Adapter output JSON.")),
+        ("flaw_analysis", str_prop("Logical proof showing why valid behavior fails or requirements conflict.")),
+        ("requested_resolution", str_prop("Exact spec clarification, check fix, or user escalation needed.")),
+    ], ESCALATION_REQUIRED_KEYS)
 }

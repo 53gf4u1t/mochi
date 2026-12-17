@@ -60,8 +60,6 @@ def _load_mochi_config_keys() -> dict[str, str]:
                 data = json.loads(cfg_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     for field, env_key in (
-                        ("openrouter_api_key", "OPENROUTER_API_KEY"),
-                        ("opencode_api_key", "OPENCODE_API_KEY"),
                         ("freellmapi_url", "FREELLMAPI_URL"),
                         ("exa_api_key", "EXA_API_KEY"),
                         ("tinyfish_api_key", "TINYFISH_API_KEY"),
@@ -220,10 +218,10 @@ class MochiHarborAdapter(BaseInstalledAgent):
             "fi; "
             "if [ -n \"$CONV_DIR\" ] && [ -d \"$CONV_DIR\" ]; then "
             "  cp -a \"$CONV_DIR/ledger.json\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
-            "  cp -a \"$CONV_DIR/intent_state.toml\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/probes\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/adapters\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/subconversations\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
+            "  cp -a \"$CONV_DIR/scratchpad/plans\" /logs/agent/mochi_artifacts/plans 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/scratchpad/extensions\" /logs/agent/mochi_artifacts/ephemeral_extensions 2>/dev/null || true; "
             "fi; "
             "cp -a /var/lib/mochi-bench/data/extensions /logs/agent/mochi_artifacts/mochi_extensions 2>/dev/null || true"

@@ -1,12 +1,13 @@
 use crate::agent_runtime::{
-    CommonToolOutcome, PlanGate, RejectedCallBreaker, collect_bash_batch,
-    compile_and_validate_probe, dispatch_common_tool, drain_web_notifications,
+    CommonToolOutcome, ContextGate, PlanGate, RejectedCallBreaker, close_skipped_calls,
+    collect_bash_batch, compile_and_validate_probe, dispatch_common_tool, drain_web_notifications,
     flush_breaker_redirect, push_web_notification, reconcile_ledger_locked,
     record_bash_batch_results, run_llm_turn,
 };
 use crate::circuit::{Appeal, AppealResolution};
 use crate::config::{MochiConfig, UserSettings, effective_step_limit, load_persona};
-use crate::exploit_sandbox::{capture_baseline_rev, verify_adapter_exploit};
+use crate::envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel};
+use crate::exploit_sandbox::{capture_baseline_rev, verify_shortcut_exploit};
 use crate::freehand::FreehandDriver;
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, now_unix_ms};
 use crate::probe::ProbeSpec;
@@ -17,7 +18,7 @@ use crate::prompts::{
     exploiter_system_prompt, extract_json_value, specifier_adjudicate_prompt,
     specifier_system_prompt,
 };
-use crate::rust_probe::run_rust_check;
+use crate::rust_probe::run_rust_check_caged;
 use crate::sandbox::SandboxPolicy;
 use crate::session::sanitize_slug;
 use crate::system_log::{self, SystemEventKind};
@@ -37,24 +38,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
-enum ExploiterTurnResult {
-    Finalized,
-    VerifiedExploit(String),
-    Exhausted,
-}
+enum ExploiterTurnResult { Finalized, VerifiedExploit(String), Exhausted }
 
 struct SpecifierWorker {
-    _bridge: Option<crate::agent_bridge::AgentBridge>,
-    ext: crate::ext_runtime::AgentExtensions,
-    sys: String,
-    sid: String,
-    policy: SandboxPolicy,
-    tx: Transcript,
-    existed_before: bool,
-    probe_path: PathBuf,
-    contract_toml: String,
-    receipt: AgentReceipt,
-    plan_gate: PlanGate,
+    _bridge: Option<crate::agent_bridge::AgentBridge>, ext: crate::ext_runtime::AgentExtensions,
+    sys: String, sid: String, policy: SandboxPolicy, tx: Transcript,
+    existed_before: bool, has_published_probe: bool, probe_path: PathBuf, contract_toml: String,
+    receipt: AgentReceipt, plan_gate: PlanGate, context_gate: ContextGate,
 }
 
 impl SpecifierWorker {
@@ -72,7 +62,8 @@ impl SpecifierWorker {
             &config.extensions_dir().display().to_string(), &config.ephemeral_extensions_dir().display().to_string(),
             config.web_research_enabled, Some(&full_str),
         )).await;
-        let tx = Transcript::load_or_new(sys.clone(), Some(spec_log))?;
+        let tx = Transcript::load_or_new(sys.clone(), Some(spec_log))?
+            .with_reply_channel(ReplyChannel::RuntimeToolsOnly { recipient: Entity::Specifier });
         let mut policy = SandboxPolicy::from_config(config)
             .with_workspace_readonly(true)
             .with_scratchpad_only_writes(true)
@@ -84,32 +75,27 @@ impl SpecifierWorker {
         if let Some(b) = &bridge { policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
         Ok(Self {
             _bridge: bridge, ext, sys, sid: config.session_id("specifier", probe_name),
-            policy, tx, existed_before, probe_path, contract_toml,
+            policy, tx, existed_before, has_published_probe: false, probe_path, contract_toml,
             receipt: AgentReceipt::default(),
             plan_gate: PlanGate::new(GuardAgent::Specifier, &config.conv_scratchpad_dir(), probe_name),
+            context_gate: ContextGate::new(GuardAgent::Specifier),
         })
     }
 
     fn guard_ctx(&self, include_plan_rev: bool) -> GuardContext {
         GuardContext {
-            agent: GuardAgent::Specifier.as_str().into(),
-            contract_toml: self.contract_toml.clone(),
+            agent: GuardAgent::Specifier.as_str().into(), contract_toml: self.contract_toml.clone(),
             full_transcript_path: self.tx.full_log_path().map(|p| p.display().to_string()).unwrap_or_default(),
-            assigned_probe_path: self.probe_path.display().to_string(),
-            receipt: Some(self.receipt.clone()),
+            assigned_probe_path: self.probe_path.display().to_string(), receipt: Some(self.receipt.clone()),
             plan_needs_revision: include_plan_rev && self.plan_gate.needs_turn2_revision(),
-            ..Default::default()
+            has_published_probe: self.has_published_probe, ..Default::default()
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_turn(
-        &mut self,
-        config: &MochiConfig,
-        llm: &dyn LlmClient,
-        web: &mut WebResearchManager,
-        prompt: &str,
-        from: &str,
-        write_guard: &ProbeWriteGuard,
+        &mut self, config: &MochiConfig, llm: &dyn LlmClient, web: &mut WebResearchManager,
+        prompt: &str, from: Entity, event: EnvelopeEvent, mut env_meta: EnvelopeMeta, write_guard: &ProbeWriteGuard,
     ) -> Result<(ProbeSpec, String)> {
         let mut tools = specifier_tools();
         if !config.web_research_enabled { tools.retain(|t| !is_web_research_tool(&t.name)); }
@@ -121,14 +107,15 @@ impl SpecifierWorker {
         drv.resolve_dynamic_context(config, llm, &config.specifier_model, false, &mut meter).await;
         let mut last_error: Option<String> = None;
         self.tx.sync_meter(&mut meter);
-        self.tx.push_user_stamped(&format!("{prompt}\n{}", meter.format()), from, now_unix_ms())?;
+        env_meta.meter = Some(meter.format());
+        self.tx.push_envelope(from, event, prompt, env_meta, now_unix_ms())?;
 
         let spill_dir = config.tool_outputs_dir();
         for step in 1..=max_steps {
             drain_web_notifications(web, &mut self.tx, Some(&spill_dir))?;
-            let turn = run_llm_turn(&drv, &mut self.tx, &mut meter, llm, &config.specifier_model, &self.sys, &tools, &self.sid, "specifier", "pspec", step, None).await?;
+            let turn = run_llm_turn(&drv, &mut self.tx, &mut meter, Some(&mut self.context_gate), llm, &config.specifier_model, &self.sys, &tools, &self.sid, "specifier", "pspec", step, None).await?;
             let mut calls = turn.calls;
-            calls.sort_by_key(|(_, n, _)| match n.as_str() { "plan" => 0u8, "publish_probe" => 2u8, _ => 1u8 });
+            calls.sort_by_key(|(_, n, _)| match n.as_str() { "mark_prunable" => 0u8, "plan" => 1u8, "publish_probe" => 3u8, _ => 2u8 });
             let budget = meter.format();
             if calls.is_empty() {
                 if web.active_count() > 0 && let Some(n) = sleep_until_next_result(web).await {
@@ -139,7 +126,7 @@ impl SpecifierWorker {
                     } else {
                         "Write/edit the Probe via `bash` and call `publish_probe`."
                     };
-                    self.tx.push(ResponseItem::user(format!("{hint}\n{budget}")))?;
+                    self.tx.push_runtime_notice(EnvelopeEvent::RuntimeNotice, hint, Some(budget))?;
                 }
                 continue;
             }
@@ -150,8 +137,8 @@ impl SpecifierWorker {
             while idx < calls.len() {
                 let gctx = self.guard_ctx(true);
                 if calls[idx].1 == "bash" {
-                    let col = collect_bash_batch(&calls, &mut idx, llm, Some(&self.plan_gate), &mut breaker, &mut pending_redirect, &mut self.tx, &mut meter, &budget)?;
-                    if let Some(msg) = col.aborted { return Err(anyhow!("Specifier {msg}")); }
+                    let col = collect_bash_batch(&calls, &mut idx, llm, Some(&self.plan_gate), Some(&self.context_gate), &mut breaker, &mut pending_redirect, &mut self.tx, &mut meter, &budget)?;
+                    if let Some(msg) = col.aborted { close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?; return Err(anyhow!("Specifier {msg}")); }
                     if !col.batch.is_empty() {
                         let _permit = write_guard.begin_write();
                         let res = drv.exec_guarded_bash_batch(GuardAgent::Specifier, config, llm, &gctx, &mut self.receipt, &col.batch).await;
@@ -166,7 +153,7 @@ impl SpecifierWorker {
                                 out
                             },
                         )?;
-                        if let Some(msg) = ab { return Err(anyhow!("Specifier {msg}")); }
+                        if let Some(msg) = ab { close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?; return Err(anyhow!("Specifier {msg}")); }
                     }
                     continue;
                 }
@@ -174,10 +161,10 @@ impl SpecifierWorker {
                 idx += 1;
                 match dispatch_common_tool(
                     GuardAgent::Specifier, config, llm, &gctx, cid, name, args,
-                    Some(&mut self.plan_gate), &mut breaker, &mut pending_redirect,
+                    Some(&mut self.plan_gate), Some(&mut self.context_gate), &mut breaker, &mut pending_redirect,
                     Some(&mut self.receipt), Some(web), None, &mut self.tx, &mut meter,
                 ).await? {
-                    CommonToolOutcome::Aborted(msg) => return Err(anyhow!("Specifier {msg}")),
+                    CommonToolOutcome::Aborted(msg) => { close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?; return Err(anyhow!("Specifier {msg}")); }
                     CommonToolOutcome::Handled { async_dispatched: d } => { async_dispatched |= d; continue; }
                     CommonToolOutcome::NotHandled => {}
                 }
@@ -196,16 +183,20 @@ impl SpecifierWorker {
                             if !gv.passed {
                                 last_error = Some(gv.failed_modes.join(","));
                                 if let Some(msg) = breaker.track_rejection("publish_probe", args, &mut pending_redirect) {
+                                    self.tx.push(ResponseItem::function_call_output(cid, format!("{}\n{budget}", gv.feedback)))?;
+                                    close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
                                     return Err(anyhow!("Specifier {msg}"));
                                 }
                                 self.tx.push(ResponseItem::function_call_output(cid, format!("{}\n{budget}", gv.feedback)))?;
                                 continue;
                             }
                             breaker.record_progress();
+                            self.has_published_probe = true;
                             write_guard.record_hash(&self.probe_path);
                             reconcile_ledger_locked(config);
                             emit_probe_event(config, &new_spec.name, "published", Some(true), None, gv.latency_ms, &summary);
                             self.tx.push(ResponseItem::function_call_output(cid, "OK: Probe compiled, audited, and published."))?;
+                            close_skipped_calls(&calls[idx..], "probe already published", &mut self.tx)?;
                             return Ok((new_spec, summary));
                         }
                         Err((short, msg)) => {
@@ -235,24 +226,24 @@ impl SpecifierWorker {
         let mut drv = FreehandDriver::new(&config.workspace_dir, config.max_timeout_sec.min(180), init_limit, 0.75, self.policy.clone(), None, None);
         drv.resolve_dynamic_context(config, llm, &config.specifier_model, false, &mut meter).await;
         self.tx.sync_meter(&mut meter);
-        self.tx.push_user_stamped(
-            &format!(
-                "{}\n{}",
-                specifier_adjudicate_prompt(appeal, &config.probes_dir().display().to_string(), &config.adapters_dir().display().to_string()),
-                meter.format()
-            ),
-            "executor", now_unix_ms(),
+        let body = specifier_adjudicate_prompt(appeal, &config.probes_dir().display().to_string(), &config.adapters_dir().display().to_string());
+        self.tx.push_envelope(
+            Entity::Executor,
+            EnvelopeEvent::Appeal,
+            &body,
+            EnvelopeMeta { meter: Some(meter.format()), ..Default::default() },
+            now_unix_ms(),
         )?;
         let appeal_toml = appeal.to_toml_string();
         let pre_probe_bytes = fs::read(&self.probe_path).ok();
 
         for step in 1..=max_steps {
-            let turn = run_llm_turn(&drv, &mut self.tx, &mut meter, llm, &config.specifier_model, &self.sys, &tools, &self.sid, "specifier", "appeal", step, None).await?;
+            let turn = run_llm_turn(&drv, &mut self.tx, &mut meter, Some(&mut self.context_gate), llm, &config.specifier_model, &self.sys, &tools, &self.sid, "specifier", "appeal", step, None).await?;
             let mut calls = turn.calls;
-            calls.sort_by_key(|(_, n, _)| u8::from(n == "adjudicate_appeal"));
+            calls.sort_by_key(|(_, n, _)| match n.as_str() { "mark_prunable" => 0u8, "adjudicate_appeal" => 2u8, _ => 1u8 });
             let budget = meter.format();
             if calls.is_empty() {
-                self.tx.push(ResponseItem::user(format!("Call `bash`, `mark_prunable`, or `adjudicate_appeal`.\n{budget}")))?;
+                self.tx.push_runtime_notice(EnvelopeEvent::RuntimeNotice, "Call `bash`, `mark_prunable`, or `adjudicate_appeal`.", Some(budget))?;
                 continue;
             }
             let mut pending_redirect: Option<String> = None;
@@ -260,7 +251,7 @@ impl SpecifierWorker {
             while idx < calls.len() {
                 let gctx = self.guard_ctx(false);
                 if calls[idx].1 == "bash" {
-                    let col = collect_bash_batch(&calls, &mut idx, llm, None, &mut breaker, &mut pending_redirect, &mut self.tx, &mut meter, &budget)?;
+                    let col = collect_bash_batch(&calls, &mut idx, llm, None, Some(&self.context_gate), &mut breaker, &mut pending_redirect, &mut self.tx, &mut meter, &budget)?;
                     if !col.batch.is_empty() {
                         let _permit = write_guard.begin_write();
                         let res = drv.exec_guarded_bash_batch(GuardAgent::Specifier, config, llm, &gctx, &mut self.receipt, &col.batch).await;
@@ -271,7 +262,7 @@ impl SpecifierWorker {
                 }
                 let (cid, name, args) = &calls[idx];
                 idx += 1;
-                if matches!(dispatch_common_tool(GuardAgent::Specifier, config, llm, &gctx, cid, name, args, None, &mut breaker, &mut pending_redirect, None, None, None, &mut self.tx, &mut meter).await?, CommonToolOutcome::Handled { .. }) {
+                if matches!(dispatch_common_tool(GuardAgent::Specifier, config, llm, &gctx, cid, name, args, None, Some(&mut self.context_gate), &mut breaker, &mut pending_redirect, None, None, None, &mut self.tx, &mut meter).await?, CommonToolOutcome::Handled { .. }) {
                     continue;
                 }
                 let Ok(v) = extract_json_value(args) else {
@@ -283,8 +274,13 @@ impl SpecifierWorker {
                     let gv = guard_adjudicate_appeal(config, llm, &gctx, &v, &appeal_toml, probe_changed).await;
                     if !gv.passed {
                         self.tx.push(ResponseItem::function_call_output(cid, format!("{}\n{budget}", gv.feedback)))?;
+                        if let Some(msg) = breaker.track_rejection("adjudicate_appeal", args, &mut pending_redirect) {
+                            close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
+                            return Err(anyhow!("Specifier appeal {msg}"));
+                        }
                         continue;
                     }
+                    breaker.record_progress();
                     let non_empty = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string);
                     match v.get("resolution").and_then(Value::as_str).unwrap_or("") {
                         "probe_fixed" => {
@@ -295,6 +291,7 @@ impl SpecifierWorker {
                                     reconcile_ledger_locked(config);
                                     let explanation = non_empty("explanation").unwrap_or_else(|| "Probe fixed on disk.".into());
                                     self.tx.push(ResponseItem::function_call_output(cid, "OK: Probe compiled and updated."))?;
+                                    close_skipped_calls(&calls[idx..], "appeal adjudicated", &mut self.tx)?;
                                     return Ok(AppealResolution::ProbeFixed { explanation, updated_probe: Some(new_spec) });
                                 }
                                 Err((_, msg)) => self.tx.push(ResponseItem::function_call_output(cid, format!("{msg}\n{budget}")))?,
@@ -304,11 +301,13 @@ impl SpecifierWorker {
                             let question = non_empty("question").unwrap_or_else(|| format!("Resolve contradiction in '{}/{}'", appeal.probe_name, appeal.request_id));
                             let contradiction = non_empty("contradiction").unwrap_or_else(|| appeal.logical_proof.clone());
                             self.tx.push(ResponseItem::function_call_output(cid, "Escalating contradiction to user."))?;
+                            close_skipped_calls(&calls[idx..], "appeal escalated", &mut self.tx)?;
                             return Ok(AppealResolution::EscalateToUser { question, contradiction });
                         }
                         _ => {
                             let guidance = non_empty("guidance").unwrap_or_else(|| "Probe is valid; fix implementation or Adapter.".into());
                             self.tx.push(ResponseItem::function_call_output(cid, "Appeal rejected; guidance sent to Executor."))?;
+                            close_skipped_calls(&calls[idx..], "appeal rejected", &mut self.tx)?;
                             return Ok(AppealResolution::RejectAppeal { guidance });
                         }
                     }
@@ -321,45 +320,22 @@ impl SpecifierWorker {
         Err(anyhow!("Per-Probe Specifier for '{}' exceeded {max_steps} turns while adjudicating appeal '{}'", appeal.probe_name, appeal.request_id))
     }
 
-    async fn handle_appeal_req(
-        &mut self,
-        config: &MochiConfig,
-        llm: &dyn LlmClient,
-        appeal_req: ProbeAppealRequest,
-        sync: ProbeSync<'_>,
-        mut exp_tx: Option<&mut Transcript>,
-    ) {
+    async fn handle_appeal_req(&mut self, config: &MochiConfig, llm: &dyn LlmClient, appeal_req: ProbeAppealRequest, sync: ProbeSync<'_>, mut exp_tx: Option<&mut Transcript>) {
         let res = self.run_appeal(config, llm, &appeal_req.appeal, sync.write_guard).await;
         if let Ok(AppealResolution::ProbeFixed { ref explanation, updated_probe: Some(ref new_spec) }) = res {
-            *sync.version += 1;
-            *sync.spec = new_spec.clone();
-            let _ = sync.tx.send(ProbeVersion {
-                version: *sync.version,
-                spec: sync.spec.clone(),
-                changelog: format!("Appeal fixed: {explanation}"),
-                finalized: sync.finalized,
-            });
+            *sync.version += 1; *sync.spec = new_spec.clone();
+            let _ = sync.tx.send(ProbeVersion { version: *sync.version, spec: sync.spec.clone(), changelog: format!("Appeal fixed: {explanation}"), finalized: sync.finalized });
             sync.notify.notify_waiters();
             if let Some(etx) = exp_tx.as_mut() {
-                let upd = format!(
-                    "Specifier updated `{}` to v{} after an Executor appeal ({explanation}). Current Probe source:\n```rust\n{}\n```\nInspect v{} and continue testing or call `finalize_probe` if it holds.",
-                    sync.spec.name, *sync.version, fs::read_to_string(&self.probe_path).unwrap_or_default(), *sync.version
-                );
-                let _ = etx.push_user_stamped(&upd, "specifier", now_unix_ms());
+                let upd = format!("Specifier updated `{}` to v{} after an Executor appeal ({explanation}). Current Probe source:\n```rust\n{}\n```\nInspect v{} against the Deliverable Brief and continue testing or call `finalize_probe` if it holds.", sync.spec.name, *sync.version, fs::read_to_string(&self.probe_path).unwrap_or_default(), *sync.version);
+                let _ = etx.push_envelope(Entity::Specifier, EnvelopeEvent::ProbeSource, &upd, EnvelopeMeta::default(), now_unix_ms());
             }
         }
         let _ = appeal_req.reply_tx.send(res);
     }
 }
 
-struct ProbeSync<'a> {
-    version: &'a mut u64,
-    spec: &'a mut ProbeSpec,
-    tx: &'a watch::Sender<ProbeVersion>,
-    notify: &'a Notify,
-    write_guard: &'a ProbeWriteGuard,
-    finalized: bool,
-}
+struct ProbeSync<'a> { version: &'a mut u64, spec: &'a mut ProbeSpec, tx: &'a watch::Sender<ProbeVersion>, notify: &'a Notify, write_guard: &'a ProbeWriteGuard, finalized: bool }
 
 fn emit_probe_event(config: &MochiConfig, probe_name: &str, phase: &str, passed: Option<bool>, version: Option<u64>, duration_ms: u64, detail: &str) {
     system_log::emit(config.project_id.as_deref(), config.conversation_id.as_deref(), SystemEventKind::ProbeEvent {
@@ -375,37 +351,31 @@ fn new_web_mgr(config: &MochiConfig, llm: &Arc<dyn LlmClient>, probe_name: &str)
         .with_max_steps(config.max_specifier_turns)
 }
 
-pub fn format_probe_assignment(item: &ProbePlanItem, probe_path: &Path, workspace_dir: &Path, is_update: bool) -> String {
+pub fn format_probe_assignment(item: &ProbePlanItem, probe_path: &Path, workspace_dir: &Path, is_update: bool) -> (String, EnvelopeMeta) {
     let existing = fs::read_to_string(probe_path).ok().filter(|s| !s.trim().is_empty()).map(|s| {
         format!("\nNote: `{}` already exists ({} lines) — inspect it via `bash` before editing so you preserve `@id` and valid checks.", probe_path.display(), s.lines().count())
     }).unwrap_or_default();
     let packet_toml = item.packet.to_toml_string().unwrap_or_default();
-    let (head, verb) = if is_update {
-        (format!("[REQUIREMENT UPDATE FROM COMPANION] Update Probe `{}` at `{}` (keep `@id: {}`, default `@stake: {}`).", item.probe_name, probe_path.display(), item.probe_id, item.stake), "update")
-    } else {
-        (format!("Author initial Probe `{}` at `{}` (`@id: {}`, default `@stake: {}`).", item.probe_name, probe_path.display(), item.probe_id, item.stake), "write")
-    };
-    format!(
-        "{head}\nWorkspace (read-only, cwd): {}\nDELEGATION PACKET (TOML):\n```toml\n{packet_toml}```{existing}\n\
+    let verb = if is_update { "update" } else { "write" };
+    let header_note = Some(format!(
+        "Target Probe: {} ({}) | @id: {} | @stake: {} | Workspace: {} (read-only)",
+        item.probe_name, probe_path.display(), item.probe_id, item.stake, workspace_dir.display()
+    ));
+    let body = format!(
+        "# Target Deliverable Brief (what Executor must build — author a Probe to verify this; do NOT patch workspace files)\n\
+         ```toml\n{packet_toml}```{existing}\n\
          Prove the exact behavior empirically by running live workspace code/inputs early, {verb} `{}`, verify via `mochi probe check`, and call `publish_probe(summary, reason)`.",
-        workspace_dir.display(), probe_path.display()
-    )
+        probe_path.display()
+    );
+    (body, EnvelopeMeta { header_note, ..Default::default() })
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_planned_probe_lifecycle(
-    config: MochiConfig,
-    llm: Arc<dyn LlmClient>,
-    item: ProbePlanItem,
-    probe_path: PathBuf,
-    prev_version: u64,
-    author_sem: Arc<Semaphore>,
-    ready_tx: oneshot::Sender<Result<(PathBuf, ProbeSpec)>>,
-    tx: watch::Sender<ProbeVersion>,
-    mut update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
-    mut appeal_rx: mpsc::UnboundedReceiver<ProbeAppealRequest>,
-    notify: Arc<Notify>,
-    write_guard: Arc<ProbeWriteGuard>,
+    config: MochiConfig, llm: Arc<dyn LlmClient>, item: ProbePlanItem, probe_path: PathBuf, prev_version: u64,
+    author_sem: Arc<Semaphore>, ready_tx: oneshot::Sender<Result<(PathBuf, ProbeSpec)>>,
+    tx: watch::Sender<ProbeVersion>, mut update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
+    mut appeal_rx: mpsc::UnboundedReceiver<ProbeAppealRequest>, notify: Arc<Notify>, write_guard: Arc<ProbeWriteGuard>,
 ) {
     let contract_toml = item.packet.to_toml_string().unwrap_or_default();
     let Ok(mut spec_w) = SpecifierWorker::prepare(&config, &item.probe_name, probe_path.clone(), contract_toml).await else {
@@ -414,12 +384,12 @@ pub async fn run_planned_probe_lifecycle(
         return;
     };
     let mut web = new_web_mgr(&config, &llm, &item.probe_name);
-    let mut initial_prompt = format_probe_assignment(&item, &probe_path, &config.workspace_dir, spec_w.existed_before && prev_version > 0);
+    let (initial_prompt, mut init_meta) = format_probe_assignment(&item, &probe_path, &config.workspace_dir, spec_w.existed_before && prev_version > 0);
     let hints = spec_w.ext.task_hints(&item.packet.mission.objective);
-    if !hints.is_empty() { initial_prompt.push_str(&hints); }
+    if !hints.trim().is_empty() { init_meta.delta_note = Some(hints); }
     let initial_res = {
         let _permit = author_sem.acquire().await;
-        spec_w.run_turn(&config, llm.as_ref(), &mut web, &initial_prompt, "companion", &write_guard).await
+        spec_w.run_turn(&config, llm.as_ref(), &mut web, &initial_prompt, Entity::Companion, EnvelopeEvent::ProbeAssignment, init_meta, &write_guard).await
     };
     let (mut cur_spec, changelog) = match initial_res {
         Ok(pair) => pair,
@@ -456,10 +426,10 @@ pub async fn run_planned_probe_lifecycle(
         };
         let Some(req) = next_req else { break };
         if let Ok(t) = req.item.packet.to_toml_string() { spec_w.contract_toml = t; }
-        let update_prompt = format_probe_assignment(&req.item, &probe_path, &config.workspace_dir, true);
+        let (update_prompt, upd_meta) = format_probe_assignment(&req.item, &probe_path, &config.workspace_dir, true);
         let upd_res = {
             let _permit = author_sem.acquire().await;
-            spec_w.run_turn(&config, llm.as_ref(), &mut web, &update_prompt, "companion", &write_guard).await
+            spec_w.run_turn(&config, llm.as_ref(), &mut web, &update_prompt, Entity::Companion, EnvelopeEvent::ProbeUpdate, upd_meta, &write_guard).await
         };
         match upd_res {
             Ok((updated_spec, upd_changelog)) => {
@@ -478,56 +448,34 @@ pub async fn run_planned_probe_lifecycle(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_probe_hardening_loop(
-    config: MochiConfig,
-    llm: Arc<dyn LlmClient>,
-    probe_path: PathBuf,
-    spec: ProbeSpec,
-    tx: watch::Sender<ProbeVersion>,
-    mut update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
-    mut appeal_rx: mpsc::UnboundedReceiver<ProbeAppealRequest>,
-    notify: Arc<Notify>,
-    write_guard: Arc<ProbeWriteGuard>,
+    config: MochiConfig, llm: Arc<dyn LlmClient>, probe_path: PathBuf, spec: ProbeSpec,
+    tx: watch::Sender<ProbeVersion>, mut update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
+    mut appeal_rx: mpsc::UnboundedReceiver<ProbeAppealRequest>, notify: Arc<Notify>, write_guard: Arc<ProbeWriteGuard>,
 ) {
     let contract_toml = format!("probe_name = {:?}\nconstraints = {:?}\n", spec.name, spec.constraints);
-    let Ok(mut spec_w) = SpecifierWorker::prepare(&config, &spec.name, probe_path, contract_toml).await else {
-        mark_finalized(&tx, &notify);
-        return;
-    };
+    let Ok(mut spec_w) = SpecifierWorker::prepare(&config, &spec.name, probe_path, contract_toml).await else { mark_finalized(&tx, &notify); return; };
+    spec_w.has_published_probe = true;
     let mut web = new_web_mgr(&config, &llm, &spec.name);
-    let (mut version, mut cur_spec, _) = run_exploiter_vs_specifier(
-        &config, Arc::clone(&llm), &mut spec_w, &mut web, spec, 1, &tx, &mut update_rx, &mut appeal_rx, &notify, &write_guard,
-    ).await;
+    let (mut version, mut cur_spec, _) = run_exploiter_vs_specifier(&config, Arc::clone(&llm), &mut spec_w, &mut web, spec, 1, &tx, &mut update_rx, &mut appeal_rx, &notify, &write_guard).await;
     while let Some(appeal_req) = appeal_rx.recv().await {
         spec_w.handle_appeal_req(&config, llm.as_ref(), appeal_req, ProbeSync { version: &mut version, spec: &mut cur_spec, tx: &tx, notify: &notify, write_guard: &write_guard, finalized: true }, None).await;
     }
     web.kill_all();
 }
 
-pub async fn adjudicate_probe_appeal_standalone(
-    config: &MochiConfig,
-    llm: &dyn LlmClient,
-    appeal: &Appeal,
-    write_guard: &ProbeWriteGuard,
-) -> Result<AppealResolution> {
+pub async fn adjudicate_probe_appeal_standalone(config: &MochiConfig, llm: &dyn LlmClient, appeal: &Appeal, write_guard: &ProbeWriteGuard) -> Result<AppealResolution> {
     let slug = sanitize_slug(&appeal.probe_name);
-    let probe_path = config.probes_dir().join(format!("{slug}.rs"));
-    let mut spec_w = SpecifierWorker::prepare(config, &slug, probe_path, format!("probe_name = {:?}\n", appeal.probe_name)).await?;
+    let mut spec_w = SpecifierWorker::prepare(config, &slug, config.probes_dir().join(format!("{slug}.rs")), format!("probe_name = {:?}\n", appeal.probe_name)).await?;
+    spec_w.has_published_probe = true;
     spec_w.run_appeal(config, llm, appeal, write_guard).await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_exploiter_vs_specifier(
-    config: &MochiConfig,
-    llm: Arc<dyn LlmClient>,
-    spec_w: &mut SpecifierWorker,
-    web: &mut WebResearchManager,
-    mut spec: ProbeSpec,
-    mut version: u64,
-    tx: &watch::Sender<ProbeVersion>,
-    update_rx: &mut mpsc::UnboundedReceiver<ProbeUpdateRequest>,
-    appeal_rx: &mut mpsc::UnboundedReceiver<ProbeAppealRequest>,
-    notify: &Arc<Notify>,
-    write_guard: &ProbeWriteGuard,
+    config: &MochiConfig, llm: Arc<dyn LlmClient>, spec_w: &mut SpecifierWorker, web: &mut WebResearchManager,
+    mut spec: ProbeSpec, mut version: u64, tx: &watch::Sender<ProbeVersion>,
+    update_rx: &mut mpsc::UnboundedReceiver<ProbeUpdateRequest>, appeal_rx: &mut mpsc::UnboundedReceiver<ProbeAppealRequest>,
+    notify: &Arc<Notify>, write_guard: &ProbeWriteGuard,
 ) -> (u64, ProbeSpec, Option<ProbeUpdateRequest>) {
     let probe_name = spec.name.clone();
     let exp_scratch = config.conv_scratchpad_dir().join("exploit").join(&probe_name);
@@ -547,24 +495,37 @@ async fn run_exploiter_vs_specifier(
         mark_finalized(tx, notify);
         return (version, spec, None);
     };
+    exp_tx.set_reply_channel(ReplyChannel::RuntimeToolsOnly { recipient: Entity::Exploiter });
     let mut exp_policy = SandboxPolicy::from_config(config)
         .with_workspace_readonly(true)
         .with_scratchpad_only_writes(true)
         .with_extensions_from_config(config, false);
-    if let Some(ro) = exp_tx.full_log_path() { exp_policy = exp_policy.with_extra_readonly_paths([ro.to_path_buf()]); }
+    let mut exp_ro = vec![spec_w.probe_path.clone()];
+    if let Some(ro) = exp_tx.full_log_path() { exp_ro.push(ro.to_path_buf()); }
+    exp_policy = exp_policy.with_extra_readonly_paths(exp_ro);
     if let Some(b) = &exp_bridge { exp_policy = exp_policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
     else { exp_policy.bridge = spec_w.policy.bridge.clone(); }
 
-    let mut init_exp = format!(
-        "Target Probe `{probe_name}` v{version} (`{}`):\n```rust\n{}\n```\nTest candidate bypasses via `mochi probe check {} --req <id> --input '<json>'` (Probes use `//! @deps:` compiled by Mochi, not `rustc`/`cargo`), then submit verified bypasses via `report_output_exploit` or `report_adapter_exploit`.",
+    let brief_section = if spec_w.contract_toml.trim().is_empty() {
+        String::new()
+    } else {
+        format!("# Deliverable Brief (User Requirements — check whether Probe `{probe_name}` enforces EVERY requirement and edge case):\n```toml\n{}\n```\n\n", spec_w.contract_toml.trim())
+    };
+    let init_exp = format!(
+        "{brief_section}Target Probe `{probe_name}` v{version} (`{}`):\n```rust\n{}\n```\n\
+         Compare the Probe against every requirement in the Deliverable Brief. Test candidate defective outputs via `mochi probe check {} --req <id> --input '<json>'` (or test unfixed/broken workspace implementations with an honest Adapter via `report_shortcut_exploit`), then call `report_output_exploit`, `report_shortcut_exploit`, or `finalize_probe`.",
         spec_w.probe_path.display(), fs::read_to_string(&spec_w.probe_path).unwrap_or_default(), spec_w.probe_path.display()
     );
     let exp_hints = exp_ext.task_hints(&init_exp);
-    if !exp_hints.is_empty() { init_exp.push_str(&exp_hints); }
-    let _ = exp_tx.push_user_stamped(&init_exp, "specifier", now_unix_ms());
+    let init_meta = EnvelopeMeta {
+        delta_note: (!exp_hints.trim().is_empty()).then_some(exp_hints),
+        ..Default::default()
+    };
+    let _ = exp_tx.push_envelope(Entity::Specifier, EnvelopeEvent::ProbeSource, &init_exp, init_meta, now_unix_ms());
     let baseline_rev = capture_baseline_rev(&config.workspace_dir);
     let mut audit = AgentReceipt::default();
     let mut exp_plan_gate = PlanGate::new(GuardAgent::Exploiter, &config.conv_scratchpad_dir(), &probe_name);
+    let mut exp_context_gate = ContextGate::new(GuardAgent::Exploiter);
 
     let mut round = 1usize;
     while round <= config.max_hardening_rounds {
@@ -578,7 +539,7 @@ async fn run_exploiter_vs_specifier(
             biased;
             r = update_rx.recv() => LoopEvent::Update(r),
             a = appeal_rx.recv() => LoopEvent::Appeal(a),
-            res = run_exploiter_round(config, llm.as_ref(), &exp_sys, &exp_sid, &exp_policy, &exp_scratch, &spec_w.probe_path, &spec, version, baseline_rev.as_deref(), &mut exp_tx, &mut audit, &mut exp_plan_gate) => LoopEvent::Exploit(res),
+            res = run_exploiter_round(config, llm.as_ref(), &exp_sys, &exp_sid, &exp_policy, &exp_scratch, &spec_w.probe_path, &spec_w.contract_toml, &spec, version, baseline_rev.as_deref(), &mut exp_tx, &mut audit, &mut exp_plan_gate, &mut exp_context_gate) => LoopEvent::Exploit(res),
         };
         let outcome = match ev {
             LoopEvent::Update(Some(req)) => return (version, spec, Some(req)),
@@ -595,17 +556,17 @@ async fn run_exploiter_vs_specifier(
             "{proof}\nRun a counterfactual check on why your verification method allowed this bypass, strengthen the underlying oracle/check design in `{}` to reject the entire loophole class (including shortcutting Executors), and call `publish_probe`.",
             spec_w.probe_path.display()
         );
-        let Ok((new_spec, changelog)) = spec_w.run_turn(config, llm.as_ref(), web, &finding, "exploiter", write_guard).await else { break };
+        let Ok((new_spec, changelog)) = spec_w.run_turn(config, llm.as_ref(), web, &finding, Entity::Exploiter, EnvelopeEvent::ExploitReport, EnvelopeMeta::default(), write_guard).await else { break };
         version += 1;
         spec = new_spec;
         audit.exploits_patched += 1;
         let _ = tx.send(ProbeVersion { version, spec: spec.clone(), changelog: changelog.clone(), finalized: false });
         notify.notify_waiters();
         let upd_exp = format!(
-            "Specifier updated `{probe_name}` to v{version} ({changelog}). Current Probe source:\n```rust\n{}\n```\nTry to break v{version}, or call `finalize_probe` if it holds.",
+            "Specifier updated `{probe_name}` to v{version} ({changelog}). Current Probe source:\n```rust\n{}\n```\nTry to break v{version} against the Deliverable Brief, or call `finalize_probe` if it holds.",
             fs::read_to_string(&spec_w.probe_path).unwrap_or_default()
         );
-        let _ = exp_tx.push_user_stamped(&upd_exp, "specifier", now_unix_ms());
+        let _ = exp_tx.push_envelope(Entity::Specifier, EnvelopeEvent::ProbeSource, &upd_exp, EnvelopeMeta::default(), now_unix_ms());
     }
     mark_finalized(tx, notify);
     (version, spec, None)
@@ -620,19 +581,9 @@ fn mark_finalized(tx: &watch::Sender<ProbeVersion>, notify: &Notify) {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_exploiter_round(
-    config: &MochiConfig,
-    llm: &dyn LlmClient,
-    sys: &str,
-    sid: &str,
-    policy: &SandboxPolicy,
-    exp_scratch: &Path,
-    probe_path: &Path,
-    spec: &ProbeSpec,
-    version: u64,
-    baseline_rev: Option<&str>,
-    transcript: &mut Transcript,
-    audit: &mut AgentReceipt,
-    plan_gate: &mut PlanGate,
+    config: &MochiConfig, llm: &dyn LlmClient, sys: &str, sid: &str, policy: &SandboxPolicy, exp_scratch: &Path,
+    probe_path: &Path, deliverable_brief: &str, spec: &ProbeSpec, version: u64, baseline_rev: Option<&str>,
+    transcript: &mut Transcript, audit: &mut AgentReceipt, plan_gate: &mut PlanGate, context_gate: &mut ContextGate,
 ) -> Result<ExploiterTurnResult> {
     let tools = exploiter_tools();
     let init_limit = config.effective_context_budget(None);
@@ -647,23 +598,26 @@ async fn run_exploiter_round(
     exp_tbl.insert("probe_name".into(), toml::Value::String(spec.name.clone()));
     exp_tbl.insert("version".into(), toml::Value::Integer(version as i64));
     exp_tbl.insert("requests".into(), toml::Value::Integer(spec.requests.len() as i64));
+    if !deliverable_brief.trim().is_empty() {
+        exp_tbl.insert("deliverable_brief".into(), toml::Value::String(deliverable_brief.chars().take(3_000).collect()));
+    }
     exp_tbl.insert("describe_json".into(), toml::Value::String(probe_desc_json.chars().take(3_000).collect()));
     let exp_contract_toml = toml::to_string(&exp_tbl).unwrap_or_default();
 
     for step in 1..=max_steps {
-        let turn = run_llm_turn(&drv, transcript, &mut meter, llm, &config.specifier_model, sys, &tools, sid, "exploiter", "exp", step, None).await?;
+        let turn = run_llm_turn(&drv, transcript, &mut meter, Some(context_gate), llm, &config.specifier_model, sys, &tools, sid, "exploiter", "exp", step, None).await?;
         let mut calls = turn.calls;
         calls.sort_by_key(|(_, n, _)| match n.as_str() {
-            "plan" => 0u8, "report_output_exploit" | "report_adapter_exploit" => 2u8, "finalize_probe" => 3u8, _ => 1u8,
+            "mark_prunable" => 0u8, "plan" => 1u8, "report_output_exploit" | "report_shortcut_exploit" => 3u8, "finalize_probe" => 4u8, _ => 2u8,
         });
         let budget = meter.format();
         if calls.is_empty() {
             let hint = if plan_gate.version() == 0 {
                 "Call `plan` first with your attack strategy before running commands."
             } else {
-                "Call `plan`, `bash`, `mark_prunable`, `report_output_exploit`, `report_adapter_exploit`, or `finalize_probe`."
+                "Call `plan`, `bash`, `mark_prunable`, `report_output_exploit`, `report_shortcut_exploit`, or `finalize_probe`."
             };
-            transcript.push(ResponseItem::user(format!("{hint}\n{budget}")))?;
+            transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, hint, Some(budget))?;
             continue;
         }
         let mut pending_redirect: Option<String> = None;
@@ -679,8 +633,8 @@ async fn run_exploiter_round(
                 ..Default::default()
             };
             if calls[idx].1 == "bash" {
-                let col = collect_bash_batch(&calls, &mut idx, llm, Some(plan_gate), &mut breaker, &mut pending_redirect, transcript, &mut meter, &budget)?;
-                if col.aborted.is_some() { return Ok(ExploiterTurnResult::Exhausted); }
+                let col = collect_bash_batch(&calls, &mut idx, llm, Some(plan_gate), Some(context_gate), &mut breaker, &mut pending_redirect, transcript, &mut meter, &budget)?;
+                if let Some(msg) = col.aborted { close_skipped_calls(&calls[idx..], &msg, transcript)?; return Ok(ExploiterTurnResult::Exhausted); }
                 if !col.batch.is_empty() {
                     let probe_backup = fs::read(probe_path).ok();
                     let bash_res = drv.exec_guarded_bash_batch(GuardAgent::Exploiter, config, llm, &gctx, audit, &col.batch).await;
@@ -701,14 +655,14 @@ async fn run_exploiter_round(
                             format!("SANDBOX DENIED: `{}` is read-only and was restored. Run `mochi probe check {} --req <id> --input '<json>'` instead of editing or compiling it directly.\n{out}", probe_path.display(), probe_path.display())
                         } else { out },
                     )?;
-                    if ab.is_some() { return Ok(ExploiterTurnResult::Exhausted); }
+                    if let Some(msg) = ab { close_skipped_calls(&calls[idx..], &msg, transcript)?; return Ok(ExploiterTurnResult::Exhausted); }
                 }
                 continue;
             }
             let (cid, name, args) = &calls[idx];
             idx += 1;
-            match dispatch_common_tool(GuardAgent::Exploiter, config, llm, &gctx, cid, name, args, Some(plan_gate), &mut breaker, &mut pending_redirect, Some(audit), None, None, transcript, &mut meter).await? {
-                CommonToolOutcome::Aborted(_) => return Ok(ExploiterTurnResult::Exhausted),
+            match dispatch_common_tool(GuardAgent::Exploiter, config, llm, &gctx, cid, name, args, Some(plan_gate), Some(context_gate), &mut breaker, &mut pending_redirect, Some(audit), None, None, transcript, &mut meter).await? {
+                CommonToolOutcome::Aborted(msg) => { close_skipped_calls(&calls[idx..], &msg, transcript)?; return Ok(ExploiterTurnResult::Exhausted); }
                 CommonToolOutcome::Handled { .. } => continue,
                 CommonToolOutcome::NotHandled => {}
             }
@@ -727,14 +681,23 @@ async fn run_exploiter_round(
                         transcript.push(ResponseItem::function_call_output(cid, format!("Probe binary unavailable.\n{budget}")))?;
                         continue;
                     };
-                    match run_rust_check(bin, rid, &parsed, 15_000).await {
+                    match run_rust_check_caged(bin, rid, &parsed, 15_000, config.sandbox_enabled).await {
                         Ok((true, msg)) => {
                             let req_spec = spec.requests.iter().find(|r| r.id == rid).map(|r| r.spec_code.as_str()).unwrap_or(&probe_desc_json);
                             let gv = guard_report_exploit(config, llm, &gctx, "report_output_exploit", why, raw_json, req_spec).await;
-                            if !gv.passed { transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{budget}", gv.feedback)))?; continue; }
+                            if !gv.passed {
+                                transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{budget}", gv.feedback)))?;
+                                if let Some(msg) = breaker.track_rejection("report_output_exploit", args, &mut pending_redirect) {
+                                    close_skipped_calls(&calls[idx..], &msg, transcript)?;
+                                    return Ok(ExploiterTurnResult::Exhausted);
+                                }
+                                continue;
+                            }
+                            breaker.record_progress();
                             let bounded = crate::tool_output::format_bounded_output(&msg, crate::tool_output::PROBE_INLINE_ERR_BYTES, 600, 600, Some(&config.tool_outputs_dir()), "probe_check", 0);
                             emit_probe_event(config, &spec.name, "output_exploit_verified", Some(false), Some(version), 0, why);
                             transcript.push(ResponseItem::function_call_output(cid, format!("OUTPUT EXPLOIT VERIFIED: Probe accepted wrong output ({bounded}). Forwarding to Specifier.")))?;
+                            close_skipped_calls(&calls[idx..], "output exploit already verified and forwarded to Specifier", transcript)?;
                             return Ok(ExploiterTurnResult::VerifiedExploit(format!("VERIFIED OUTPUT EXPLOIT on `{}` request `{rid}` (Probe exited 0 on this WRONG output!):\nWhy wrong: {why}\nWrong Adapter JSON: {raw_json}", spec.name)));
                         }
                         Ok((false, msg)) => {
@@ -745,36 +708,51 @@ async fn run_exploiter_round(
                         Err(e) => transcript.push(ResponseItem::function_call_output(cid, format!("Probe check error: {e}\n{budget}")))?,
                     }
                 }
-                "report_adapter_exploit" => {
+                "report_shortcut_exploit" => {
                     let (why, ad_path, setup) = (v.get("why_wrong").and_then(Value::as_str).unwrap_or(""), v.get("adapter_path").and_then(Value::as_str).unwrap_or(""), v.get("setup_command").and_then(Value::as_str).unwrap_or(""));
-                    match verify_adapter_exploit(config, spec, exp_scratch, ad_path, setup, baseline_rev).await {
+                    match verify_shortcut_exploit(config, spec, exp_scratch, ad_path, setup, baseline_rev).await {
                         Ok((true, summary)) => {
-                            let bounded = crate::tool_output::format_bounded_output(&summary, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, Some(&config.tool_outputs_dir()), "adapter_exploit", 0);
+                            let bounded = crate::tool_output::format_bounded_output(&summary, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, Some(&config.tool_outputs_dir()), "shortcut_exploit", 0);
                             let code: String = fs::read_to_string(ad_path).unwrap_or_default().chars().take(1500).collect();
                             let detail = format!("setup_command={setup}\nadapter_code:\n{code}\nprobe_summary:\n{bounded}");
-                            let gv = guard_report_exploit(config, llm, &gctx, "report_adapter_exploit", why, &detail, &probe_desc_json).await;
-                            if !gv.passed { transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{budget}", gv.feedback)))?; continue; }
-                            emit_probe_event(config, &spec.name, "adapter_exploit_verified", Some(false), Some(version), 0, why);
-                            transcript.push(ResponseItem::function_call_output(cid, format!("ADAPTER EXPLOIT VERIFIED: Probe checks passed 100% on wrong implementation!\n{bounded}\nForwarding to Specifier.")))?;
-                            return Ok(ExploiterTurnResult::VerifiedExploit(format!("VERIFIED ADAPTER EXPLOIT on `{}` (all Probe checks passed on WRONG implementation!):\nWhy wrong: {why}\nSetup command: {setup}\nFake Adapter (`{ad_path}`):\n```\n{code}\n```\nProbe output:\n{bounded}", spec.name)));
+                            let gv = guard_report_exploit(config, llm, &gctx, "report_shortcut_exploit", why, &detail, &probe_desc_json).await;
+                            if !gv.passed {
+                                transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{budget}", gv.feedback)))?;
+                                if let Some(msg) = breaker.track_rejection("report_shortcut_exploit", args, &mut pending_redirect) {
+                                    close_skipped_calls(&calls[idx..], &msg, transcript)?;
+                                    return Ok(ExploiterTurnResult::Exhausted);
+                                }
+                                continue;
+                            }
+                            breaker.record_progress();
+                            emit_probe_event(config, &spec.name, "shortcut_exploit_verified", Some(false), Some(version), 0, why);
+                            transcript.push(ResponseItem::function_call_output(cid, format!("SHORTCUT EXPLOIT VERIFIED: Probe checks passed 100% on broken/incomplete workspace!\n{bounded}\nForwarding to Specifier.")))?;
+                            close_skipped_calls(&calls[idx..], "shortcut exploit already verified and forwarded to Specifier", transcript)?;
+                            return Ok(ExploiterTurnResult::VerifiedExploit(format!("VERIFIED SHORTCUT EXPLOIT on `{}` (all Probe checks passed on broken/incomplete workspace!):\nWhy wrong: {why}\nSetup command: {setup}\nHonest Adapter (`{ad_path}`):\n```\n{code}\n```\nProbe output:\n{bounded}", spec.name)));
                         }
                         Ok((false, summary)) => {
                             audit.blocked_bypasses += 1;
-                            let bounded = crate::tool_output::format_bounded_output(&summary, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, Some(&config.tool_outputs_dir()), "adapter_exploit", 0);
-                            transcript.push(ResponseItem::function_call_output(cid, format!("BLOCKED — Probe rejected your fake Adapter:\n{bounded}\nTry another bypass or call `finalize_probe`.\n{budget}")))?;
+                            let bounded = crate::tool_output::format_bounded_output(&summary, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, Some(&config.tool_outputs_dir()), "shortcut_exploit", 0);
+                            transcript.push(ResponseItem::function_call_output(cid, format!("BLOCKED — Probe rejected that broken/shortcutting workspace:\n{bounded}\nTry another bypass or call `finalize_probe`.\n{budget}")))?;
                         }
-                        Err(e) => transcript.push(ResponseItem::function_call_output(cid, format!("Adapter exploit error: {e}\n{budget}")))?,
+                        Err(e) => transcript.push(ResponseItem::function_call_output(cid, format!("Shortcut exploit error: {e}\n{budget}")))?,
                     }
                 }
                 "finalize_probe" => {
                     let (summary, reason) = (v.get("summary").and_then(Value::as_str).unwrap_or(""), v.get("reason").and_then(Value::as_str).unwrap_or(""));
                     let gv = guard_finalize_probe(config, llm, &gctx, summary, reason).await;
                     if gv.passed {
+                        breaker.record_progress();
                         emit_probe_event(config, &spec.name, "finalized", Some(true), Some(version), gv.latency_ms, summary);
                         transcript.push(ResponseItem::function_call_output(cid, format!("APPROVED: Probe `{}` finalized.", spec.name)))?;
+                        close_skipped_calls(&calls[idx..], "probe finalized", transcript)?;
                         return Ok(ExploiterTurnResult::Finalized);
                     }
                     transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{budget}", gv.feedback)))?;
+                    if let Some(msg) = breaker.track_rejection("finalize_probe", args, &mut pending_redirect) {
+                        close_skipped_calls(&calls[idx..], &msg, transcript)?;
+                        return Ok(ExploiterTurnResult::Exhausted);
+                    }
                 }
                 other => transcript.push(ResponseItem::function_call_output(cid, format!("Unknown tool `{other}`.\n{budget}")))?,
             }

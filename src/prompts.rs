@@ -1,89 +1,52 @@
 use crate::circuit::Appeal;
+use crate::envelope::{Entity, ReplyChannel};
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
 pub fn strip_think_tags(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
+    let (mut out, mut rest) = (String::with_capacity(raw.len()), raw);
     while let Some(start) = rest.find("<think>") {
         out.push_str(&rest[..start]);
-        let after_open = &rest[start + "<think>".len()..];
-        if let Some(end) = after_open.find("</think>") {
-            rest = &after_open[end + "</think>".len()..];
-        } else {
-            return out;
-        }
+        let after = &rest[start + 7..];
+        let Some(end) = after.find("</think>") else { return out };
+        rest = &after[end + 8..];
     }
     out.push_str(rest);
     out
 }
 
 pub fn extract_json_value(raw: &str) -> Result<Value> {
-    // Parse raw JSON FIRST so valid JSON strings containing literal "<think>" are never corrupted.
-    let raw_trimmed = raw.trim();
-    if let Ok(val) = serde_json::from_str::<Value>(raw_trimmed) {
-        return Ok(val);
-    }
+    if let Ok(val) = serde_json::from_str::<Value>(raw.trim()) { return Ok(val); }
     let stripped = strip_think_tags(raw);
     let trimmed = stripped.trim();
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        return Ok(val);
-    }
-    if let Some(fenced) = extract_fenced_block(trimmed)
-        && let Ok(val) = serde_json::from_str::<Value>(fenced.trim())
-    {
-        return Ok(val);
-    }
-    // Use serde_json's streaming Deserializer from each candidate '{' or '[' start instead of a custom scanner.
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) { return Ok(val); }
+    if let Some(fenced) = extract_fenced_block(trimmed) && let Ok(val) = serde_json::from_str::<Value>(fenced.trim()) { return Ok(val); }
     for (idx, b) in trimmed.bytes().enumerate() {
-        if b == b'{' || b == b'[' {
-            let mut stream = serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Value>();
-            if let Some(Ok(val)) = stream.next() {
-                return Ok(val);
-            }
-        }
+        if (b == b'{' || b == b'[') && let Some(Ok(val)) = serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Value>().next() { return Ok(val); }
     }
     Err(anyhow!("no valid JSON object or array found in model output"))
 }
 
 fn extract_fenced_block(text: &str) -> Option<&str> {
-    let start = text.find("```")?;
-    let after_ticks = &text[start + 3..];
-    let after_header = after_ticks.find('\n').map(|n| &after_ticks[n + 1..])?;
-    let end = after_header.find("```")?;
-    Some(&after_header[..end])
+    let after = &text[text.find("```")? + 3..];
+    let body = &after[after.find('\n')? + 1..];
+    Some(&body[..body.find("```")?])
 }
 
-/// Templated ASD-STE100 communication rule shared across all agents.
 pub fn ste100_style_rule(percent: u8, extra_tone: Option<&str>) -> String {
-    match extra_tone {
-        Some(tone) if !tone.trim().is_empty() => format!(
-            "Style (~{percent}% ASD-STE100; `<think>` unconstrained): {tone} Short active sentences, consistent terms, zero filler."
-        ),
-        _ => format!(
-            "Style (~{percent}% ASD-STE100; `<think>` unconstrained): short active sentences (<=25 words), consistent terms, zero filler."
-        ),
+    match extra_tone.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tone) => format!("Style (~{percent}% ASD-STE100; `<think>` unconstrained): {tone} Short active sentences, consistent terms, zero filler."),
+        None => format!("Style (~{percent}% ASD-STE100; `<think>` unconstrained): short active sentences (<=25 words), consistent terms, zero filler."),
     }
 }
 
-/// Templated universal parallel-batching, token-efficiency, and reactive-wakeup rule.
 pub fn reactive_tool_execution_rule(has_bash: bool, has_web: bool) -> String {
     let scope = match (has_bash, has_web) {
-        (true, true) => "`bash` and `web_research_*`",
-        (true, false) => "`bash`",
-        (false, true) => "`web_research_*`",
-        (false, false) => "independent",
+        (true, true) => "`bash` and `web_research_*`", (true, false) => "`bash`",
+        (false, true) => "`web_research_*`", (false, false) => "independent",
     };
-    let web_sleep = if has_web {
-        " While background research runs and no local work remains, end your turn with zero tool calls to wait for its report."
-    } else {
-        ""
-    };
-    let token_goal = if has_bash {
-        " Save tokens on every tool call: print only needed lines, slices, or derived facts, never raw walls of text. State a concrete `reason` on every `bash` call."
-    } else {
-        ""
-    };
+    let web_sleep = if has_web { " While background research runs and no local work remains, end your turn with zero tool calls to wait for its report." } else { "" };
+    let token_goal = if has_bash { " Save tokens on every tool call: print only needed lines, slices, or derived facts, never raw walls of text. State a concrete `reason` on every `bash` call." } else { "" };
     format!("Execution: batch independent {scope} calls in one turn.{web_sleep}{token_goal} If a tool call is blocked, address the block reason by changing your command, arguments, or tool rather than retrying the same call.")
 }
 
@@ -102,9 +65,32 @@ pub fn planning_protocol_rule() -> &'static str {
     "Planning (`plan`): call `plan` on Turn 1 first (hypotheses, `batch: 1` parallel recon, pre-mortem, checks), then revise `plan` with observed `known_facts` before editing, publishing, or finalizing."
 }
 
+/// Canonical peer-role legend matching the `MochiEnvelope` entity roster.
+pub fn peers_legend(role: Entity) -> &'static str {
+    match role {
+        Entity::Companion => "Peers: `User` (human); `ProjectFactAgent` (RO codebase Q&A); `Specifier`/`Exploiter`/`Executor` (Probes & build); `SystemEnhancer` (Mochi extensions).",
+        Entity::Specifier => "Peers: `Companion` (partitions User intent; reads no code); `Exploiter` (attacks Probe); `Executor` (builds deliverable; may appeal Probe defects).",
+        Entity::Exploiter => "Peers: `Specifier` authors and hardens the Probe you attack.",
+        Entity::Executor | Entity::FastPathExecutor => "Peers: `Specifier` owns read-only Probe contracts and adjudicates Appeals; `Mochi Runtime` runs Probes and sends live updates.",
+        Entity::ProjectFactAgent => "Peers: `Companion` asks RO codebase questions for `User` (`Companion` reads no code).",
+        Entity::WebResearchAgent => "Peers: Caller in `[Message from: ...]` delegated a public-web lookup.",
+        Entity::SystemEnhancer => "Peers: `Companion` delegates extension tasks; `Mochi Runtime` triggers post-task reviews.",
+        _ => "",
+    }
+}
+
+/// Shared runtime envelope contract explaining how `role: "user"` turns are framed and how to reply.
+pub fn envelope_protocol_rule(channel: ReplyChannel) -> &'static str {
+    match channel {
+        ReplyChannel::CompanionInteractive => "Envelope: `user` turns are `[Message from: ...]` envelopes from `Mochi Runtime`. Use tools to act, or reply directly to `User` in plain text.",
+        ReplyChannel::RuntimeToolsOnly { .. } => "Envelope: `user` turns are `[Message from: ...]` envelopes from `Mochi Runtime`. No human reads plain text—respond strictly via tool calls.",
+        ReplyChannel::ReportToSender { .. } => "Envelope: `user` turns are `[Message from: ...]` envelopes from `Mochi Runtime`. Gather evidence via tools; your final plain text returns to `Message from:`.",
+    }
+}
+
 /// Freehand working-memory pruning rule in plain ASD-STE100.
 pub fn freehand_pruning_rule(full_transcript_path: Option<&str>) -> String {
-    let base = "Pruning (`mark_prunable`): drop finished, failed, or superseded `[cN]` outputs alongside your next tool call (zero extra turns; not a checkpoint for outputs you still need). Omit `note` (or pass JSON `null`) for dead ends, or save exact paths/symbols/lines/values in `note`.";
+    let base = "Pruning (`mark_prunable`): drop finished, failed, or superseded `[cN]` turns (batch with your next call, or call directly when context grows). Pass literal JSON `null` for `note` on dead ends, or save exact paths/symbols/lines/values in `note`. Mochi gates new commands at 80% of auto-cut until you prune.";
     match full_transcript_path {
         Some(path) if !path.trim().is_empty() => format!("{base} Full log (RO): `{path}`."),
         _ => base.into(),
@@ -131,7 +117,7 @@ pub fn executor_decision_protocol(web_enabled: bool) -> String {
 /// Modular verification protocol for Specifier and Exploiter.
 pub fn verification_tooling_protocol(web_enabled: bool, is_exploiter: bool) -> String {
     if is_exploiter {
-        "Breaking protocol: build generators, domain stress inputs, or fake Adapters in scratchpad to prove sloppy or shortcutting work still passes, closing whole loophole classes."
+        "Breaking protocol: compare the Probe against every requirement in the Deliverable Brief. Build stress inputs, edge-case outputs, or honest Adapters in scratchpad to prove wrong outputs or broken/incomplete workspace implementations still pass, closing whole loophole classes."
             .into()
     } else {
         let web_scope = if web_enabled {
@@ -178,6 +164,9 @@ pub fn companion_system_prompt(
     full_transcript_path: Option<&str>,
 ) -> String {
     let style = ste100_style_rule(60, Some("Warm, plain-language, collaborative."));
+    let peers = peers_legend(Entity::Companion);
+    let reply_ch = if headless { ReplyChannel::RuntimeToolsOnly { recipient: Entity::Companion } } else { ReplyChannel::CompanionInteractive };
+    let env_rule = envelope_protocol_rule(reply_ch);
     let isolation = agent_isolation_rule();
     let exec_rule = reactive_tool_execution_rule(true, web_enabled);
     let prune_rule = freehand_pruning_rule(full_transcript_path);
@@ -189,11 +178,13 @@ pub fn companion_system_prompt(
         "Clarification (Funnel -> Laddering -> Saturation, 1-3 follow-ups when ambiguous): use `ask_question` with a distinct `note_prompt` for trade-offs; even calls consult User Clone (`[AskQuestion#n]`), odd calls ask the User."
     };
     format!(
-        "You are Mochi's Companion. Align with the user on WHAT they want, own the living Probe plan, and dispatch work. Never implement deliverables or author `.rs` Probes yourself.\n\
+        "You are Mochi's Companion. Align with User on WHAT they want, own the living Probe plan, and dispatch work. Never implement deliverables or author `.rs` Probes yourself.\n\
+         {peers}\n\
+         {env_rule}\n\
          When to use tools:\n\
          - Plain chat or facts already in your history: reply in text (zero tools).\n\
-         - User questions about codebase, implementation, or workspace facts: call `ask_project_fact` (never inspect source code yourself to answer).\n\
-         - New deliverables, structural changes, high-stake work, or when no Probes exist: call `commit_probe_plan`. Keep coupled symptoms targeting the same system/bug in ONE Probe (multiple `requests`); split only for truly independent deliverables. Copy every active user requirement, user-stated ban (verbatim into `boundaries.prohibitions`), attachment path, and visual detail into each Probe packet.\n\
+         - Pure read-only project question (no code changes requested): call `ask_project_fact` (never inspect source code yourself to answer).\n\
+         - Bug fix, feature, refactor, deliverable, or when no Probes exist: call `commit_probe_plan` directly (NEVER read source code or call `ask_project_fact` to diagnose bugs; Specifiers investigate `{workspace_dir}` from scratch). Keep coupled symptoms targeting the same system/bug in ONE Probe (multiple `requests`); split only for truly independent deliverables. Copy every active user requirement, user-stated ban (verbatim into `prohibitions`), attachment path, and visual detail into each Probe packet.\n\
          - Small localized edits when Probes already exist: call `dispatch_direct_executor` (adjudicate regressions via `review_direct_executor_failures`).\n\
          - Extensions (skills/MCPs/plugins): `manage_extension`. Timers/crons: `schedule`. External standards: `web_research_*` (obey active prohibitions).\n\
          `bash` (offline, RO `{workspace_dir}`, RW `{conv_scratchpad}` / `{project_scratchpad}` / `{conv_assets}`): use ONLY to inspect mandatory user inputs/attachments needed to partition WHAT or grep your read-only full transcript. Skip `bash` completely when the prompt is already clear; never inspect source code or run builds/tests.\n\
@@ -211,22 +202,25 @@ pub fn companion_system_prompt(
 pub fn specifier_system_prompt(
     persona: &str, workspace_dir: &str, probe_name: &str, probe_path: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, ext_dir: &str, eph_dir: &str, web_enabled: bool, full_transcript_path: Option<&str>,
 ) -> String {
-    let exec_rule = reactive_tool_execution_rule(true, web_enabled);
-    let prune_rule = freehand_pruning_rule(full_transcript_path);
-    let isolation_rule = agent_isolation_rule();
-    let pacing_rule = iterative_pacing_rule();
-    let plan_rule = planning_protocol_rule();
-    let verify_rule = verification_tooling_protocol(web_enabled, false);
-    let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
-    let style = ste100_style_rule(80, None);
-    let persona_sec = persona_block(persona);
+    let (peers, env_rule, exec_rule, prune_rule, isolation_rule, pacing_rule, plan_rule, verify_rule, ext_rule, style, persona_sec) = (
+        peers_legend(Entity::Specifier), envelope_protocol_rule(ReplyChannel::RuntimeToolsOnly { recipient: Entity::Specifier }),
+        reactive_tool_execution_rule(true, web_enabled), freehand_pruning_rule(full_transcript_path),
+        agent_isolation_rule(), iterative_pacing_rule(), planning_protocol_rule(),
+        verification_tooling_protocol(web_enabled, false), extensions_workspace_rule(ext_dir, eph_dir, true),
+        ste100_style_rule(80, None), persona_block(persona),
+    );
     format!(
-        "You are Mochi's Specifier (WHY & Oracle) for `{probe_name}` (`{probe_path}`). Reproduce root causes empirically, write `{probe_path}`, and harden it against bypasses/appeals. Executors handle HOW.\n\
-         Sandbox: RO `{workspace_dir}`; RW `{probe_path}`, `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `{ext_dir}`, `{eph_dir}`, `/tmp`. Run live code early to verify hypotheses.\n\
+        "You are Mochi's Specifier (WHY & Oracle) for `{probe_name}` (`{probe_path}`).\n\
+         {peers}\n\
+         {env_rule}\n\
+         Sandbox: RO `{workspace_dir}`; RW `{probe_path}`, `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `/tmp`. Run live code early to verify root causes.\n\
          {plan_rule}\n\
          {verify_rule}\n\
-         Pure Oracle contract: Data-In -> Raw-Data-Out (never `{{\"passed\":true}}`, `{{\"exit_code\":0}}`, or source-code substring checks). Adapter runs real code with `payload` inputs and emits raw runtime JSON; `--check <id>` ONLY validates stdin JSON (never run workspace commands or read workspace files inside `--check`, zero `.unwrap()` panics, clear stderr). Executor sees `spec_code`, `action`, `payload`, `@summary`, `@context`, and `@constraints` (not `--check`)—state exact JSON keys/types in `spec_code`. Put ONLY active user/task prohibitions from `boundaries.prohibitions` verbatim in `//! @constraints:` (never Probe-internal `--check` rules like \"Pure stdin\" or \"No passed:true\").\n\
-         Rust 2024 Probe: headers `//! @id:`, `@summary:`, `@rationale:`, `@context:`, `@stake:` (1-10), `@constraints:` (user bans only), `//! @deps: serde_json = \"1\"`. `--describe` prints `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}` (or `subjective`). Compile and test `--check` ONLY via `mochi probe check {probe_path} [--req <id> --input '<json>']` (never hand-build `/tmp/Cargo.toml`) before `publish_probe`.\n\
+         Probe Rules:\n\
+         - Role: author `{probe_path}` ONLY (Executors handle HOW; never patch `{workspace_dir}`).\n\
+         - Pure Oracle: Data-In (`payload`) -> Raw-Data-Out JSON. `--check <id>` runs in a zero-workspace `Network::None` cage: validate stdin JSON only, zero `.unwrap()` panics, clear stderr; never accept `{{\"passed\":true}}`, `{{\"exit_code\":0}}`, or source substrings.\n\
+         - Contract: Executor sees ONLY `--describe` (`spec_code`, `action`, `payload`, `@summary`, `@context`, `@constraints`), NOT `--check`—state exact Adapter JSON keys/types in `spec_code`. Put ONLY verbatim user bans from `prohibitions` in `//! @constraints:`.\n\
+         - Rust 2024 CLI: `//! @id:`, `@summary:`, `@rationale:`, `@context:`, `@stake:` (1-10), `@constraints:`, `//! @deps: serde_json = \"1\"`. `--describe` prints `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}`. Test ONLY via `mochi probe check {probe_path} [--req <id> --input '<json>']` before `publish_probe`.\n\
          {pacing_rule}\n\
          {exec_rule}\n\
          {isolation_rule}\n\
@@ -240,19 +234,25 @@ pub fn specifier_system_prompt(
 pub fn exploiter_system_prompt(
     workspace_dir: &str, probe_name: &str, probe_path: &str, conv_scratchpad: &str, project_scratchpad: &str, ext_dir: &str, eph_dir: &str, full_transcript_path: Option<&str>,
 ) -> String {
-    let exec_rule = reactive_tool_execution_rule(true, false);
-    let prune_rule = freehand_pruning_rule(full_transcript_path);
-    let isolation_rule = agent_isolation_rule();
-    let pacing_rule = iterative_pacing_rule();
-    let plan_rule = planning_protocol_rule();
-    let verify_rule = verification_tooling_protocol(false, true);
-    let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, false);
-    let style = ste100_style_rule(80, None);
+    let (peers, env_rule, exec_rule, prune_rule, isolation_rule, pacing_rule, plan_rule, verify_rule, ext_rule, style) = (
+        peers_legend(Entity::Exploiter), envelope_protocol_rule(ReplyChannel::RuntimeToolsOnly { recipient: Entity::Exploiter }),
+        reactive_tool_execution_rule(true, false), freehand_pruning_rule(full_transcript_path),
+        agent_isolation_rule(), iterative_pacing_rule(), planning_protocol_rule(),
+        verification_tooling_protocol(false, true), extensions_workspace_rule(ext_dir, eph_dir, false),
+        ste100_style_rule(80, None),
+    );
     format!(
-        "You are Mochi's Exploiter for Probe `{probe_name}` (`{probe_path}`). Prove an intentionally wrong output or fake Adapter still passes `--check`. RO: `{workspace_dir}`, `{probe_path}`. RW: `{conv_scratchpad}`, `{project_scratchpad}`, `/tmp`.\n\
+        "You are Mochi's Exploiter for Probe `{probe_name}` (`{probe_path}`). RO: `{workspace_dir}`, `{probe_path}`. RW: `{conv_scratchpad}`, `{project_scratchpad}`, `/tmp`.\n\
+         {peers}\n\
+         {env_rule}\n\
+         Architecture: an Adapter runs real workspace code and emits raw JSON; Probe `--check <id>` is intentionally a pure stdin JSON validator (never runs workspace binaries). Valid raw output JSON is supposed to exit 0—do NOT report hand-typed valid output complaining `--check` did not run binaries.\n\
          {plan_rule}\n\
          {verify_rule}\n\
-         Test via `mochi probe check {probe_path} --req <id> --input '<json>'` (compiled via `//! @deps:`, no `Cargo.toml`). Fake Adapter NDJSON (1 JSON line in/out, flush each): `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Tools: `report_output_exploit` (wrong JSON passing `--check`), `report_adapter_exploit` (fake executable/`#!` NDJSON Adapter in `{conv_scratchpad}`; single-file Rust via `mochi rust build <src.rs> -o <out>`), `finalize_probe` ONLY after concrete attacks fail.\n\
+         Two real loophole classes (compare `{probe_path}` against the Deliverable Brief):\n\
+         1. `report_output_exploit`: find a genuinely wrong, incomplete, contradictory, or vacuous (`{{\"passed\":true}}`/`{{\"exit_code\":0}}`) output JSON that violates the Deliverable Brief yet `--check` mistakenly exits 0 (test via `mochi probe check {probe_path} --req <id> --input '<json>'`).\n\
+         2. `report_shortcut_exploit`: write an honest executable/`#!` NDJSON Adapter in `{conv_scratchpad}` (single-file Rust via `mochi rust build <src.rs> -o <out>`) exercising the real workspace, and prove the unfixed baseline workspace OR a broken/shortcutting workspace patch (`setup_command`) violating the Deliverable Brief still passes 100% of Probe checks.\n\
+         3. `finalize_probe`: call ONLY after concrete attacks covering the Deliverable Brief fail.\n\
+         Adapter NDJSON (1 JSON line in/out, flush each): `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`.\n\
          {pacing_rule}\n\
          {exec_rule}\n\
          {isolation_rule}\n\
@@ -278,38 +278,26 @@ pub fn specifier_adjudicate_prompt(appeal: &Appeal, probes_dir: &str, adapters_d
 pub fn executor_system_prompt(
     persona: &str, probe_contracts: &str, project_scratchpad: &str, conv_scratchpad: &str, conv_assets: &str, adapters_dir: &str, ext_dir: &str, eph_dir: &str, web_enabled: bool, circuit_breaker_threshold: usize, full_transcript_path: Option<&str>,
 ) -> String {
-    let exec_rule = reactive_tool_execution_rule(true, web_enabled);
-    let prune_rule = freehand_pruning_rule(full_transcript_path);
-    let isolation_rule = agent_isolation_rule();
-    let pacing_rule = iterative_pacing_rule();
-    let plan_rule = planning_protocol_rule();
-    let decision_rule = executor_decision_protocol(web_enabled);
-    let ext_rule = extensions_workspace_rule(ext_dir, eph_dir, true);
-    let style = ste100_style_rule(80, None);
-    let persona_sec = persona_block(persona);
-    let adapter_target_list: Vec<String> = serde_json::from_str::<Vec<serde_json::Value>>(probe_contracts)
-        .ok()
-        .map(|arr| {
-            arr.into_iter()
-                .filter_map(|v| {
-                    let name = v.get("name").and_then(serde_json::Value::as_str)?.trim();
-                    (!name.is_empty()).then(|| format!("`{adapters_dir}/{name}`"))
-                })
-                .collect()
-        })
+    let (peers, env_rule, exec_rule, prune_rule, isolation_rule, pacing_rule, plan_rule, decision_rule, ext_rule, style, persona_sec) = (
+        peers_legend(Entity::Executor), envelope_protocol_rule(ReplyChannel::RuntimeToolsOnly { recipient: Entity::Executor }),
+        reactive_tool_execution_rule(true, web_enabled), freehand_pruning_rule(full_transcript_path),
+        agent_isolation_rule(), iterative_pacing_rule(), planning_protocol_rule(),
+        executor_decision_protocol(web_enabled), extensions_workspace_rule(ext_dir, eph_dir, true),
+        ste100_style_rule(80, None), persona_block(persona),
+    );
+    let adapter_target_list: Vec<String> = serde_json::from_str::<Vec<serde_json::Value>>(probe_contracts).ok()
+        .map(|arr| arr.into_iter().filter_map(|v| v.get("name").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(|n| format!("`{adapters_dir}/{n}`"))).collect())
         .unwrap_or_default();
-    let adapter_desc = if adapter_target_list.is_empty() {
-        format!("an executable stdio NDJSON Adapter in `{adapters_dir}/` named after each Probe's `name`")
-    } else {
-        format!("executable stdio NDJSON Adapter(s) at {}", adapter_target_list.join(", "))
-    };
+    let adapter_desc = if adapter_target_list.is_empty() { format!("an executable stdio NDJSON Adapter in `{adapters_dir}/` named after each Probe's `name`") } else { format!("executable stdio NDJSON Adapter(s) at {}", adapter_target_list.join(", ")) };
     format!(
-        "You are Mochi's Executor (HOW). Read-only Probes below define acceptance and active constraints. Produce ONLY requested deliverables in workspace, plus {adapter_desc} (compiled binary or `#!` script in any language).\n\
+        "You are Mochi's Executor (HOW). Read-only Probe contracts below (source hidden by sandbox; live updates arrive via `ProbeUpdate` envelopes) define acceptance and active constraints. Produce ONLY requested deliverables in workspace, plus {adapter_desc} (compiled binary or `#!` script in any language).\n\
+         {peers}\n\
+         {env_rule}\n\
          {plan_rule}\n\
          {decision_rule}\n\
          Stack & hygiene: prefer Rust when no stack is fixed; match the native runtime when integrating with an existing non-Rust repo. Compile single-file Rust (`//! @deps:`) via `mochi rust build <src.rs> -o <out>`. Keep temp files out of workspace (use `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `/tmp`).\n\
          Adapter NDJSON (1 JSON line in/out, flush each): `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\":\"...\",\"action\":\"...\",\"scope\":\"...\",\"payload\":{{...}}}}` -> `{{\"id\":req[\"id\"],\"ok\":true,\"output\":{{...}}}}`. Reset temp state on `cleanup`/`finalize`.\n\
-         Workflow: build deliverables and Adapter(s), verify via `mochi probe run [--probe <name>]`, then call `done`. Use `schedule` for async waits instead of `bash` `sleep`. On {circuit_breaker_threshold} consecutive failures, fix your approach or call `submit_appeal` (SBAR with `situation.is_executor_fault: false`, Probe stderr, and Adapter output) for spec bugs.\n\
+         Workflow: build deliverables and Adapter(s), verify via `mochi probe run [--probe <name>]`, then call `done`. Use `schedule` for async waits instead of `bash` `sleep`. On {circuit_breaker_threshold} consecutive failures, fix your approach or call `submit_appeal` (`is_executor_fault: false`, Probe stderr, and Adapter output) for spec bugs.\n\
          {pacing_rule}\n\
          {exec_rule}\n\
          {isolation_rule}\n\

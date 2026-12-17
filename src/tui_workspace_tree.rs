@@ -248,10 +248,10 @@ pub fn load_thread_preview(path: &Path, role_label: &str) -> Vec<ThreadDisplayEn
         let Ok(rec) = serde_json::from_str::<crate::llm::TranscriptRecord>(trimmed) else { continue; };
         match rec.item {
             ResponseItem::Message { role, content } => {
-                let (stripped, footer) = crate::llm::split_message_meta_footer(&content);
-                let body = stripped.trim().to_string();
+                let env = crate::envelope::parse_envelope(&content);
+                let body = env.as_ref().map(|e| e.body.as_str()).unwrap_or(content.as_str()).trim().to_string();
                 if body.is_empty() { continue; }
-                let ts = crate::llm::format_bubble_timestamp(rec.meta.as_ref(), footer.as_ref());
+                let ts = crate::llm::format_bubble_timestamp(rec.meta.as_ref(), env.as_ref());
                 match role {
                     crate::llm::MessageRole::User => entries.push(ThreadDisplayEntry::User { text: body, timestamp: ts }),
                     crate::llm::MessageRole::Assistant => entries.push(ThreadDisplayEntry::Assistant { role_label: role_label.to_string(), text: body, timestamp: ts }),

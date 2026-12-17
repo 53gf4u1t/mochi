@@ -216,7 +216,7 @@ fn transcript_short_handles_reload_and_lossless_fallback_compaction() -> Result<
         )?;
     }
     assert!(fallback.emergency_compact(512, 0.5)?);
-    let digest = fallback.input_items().iter().find(|it| it.text().contains("AUTO-CUT HISTORY")).expect("auto-cut digest present").text();
+    let digest = fallback.input_items().iter().find(|it| it.text().contains("Event: Compaction Digest")).expect("auto-cut digest present").text();
     assert!(digest.contains("cat /app/vllm/file_0.py"), "fallback digest must preserve bash command arguments: {digest}");
     assert!(digest.contains("class Parser0"), "fallback digest must skip SPDX noise and keep meaningful output: {digest}");
     assert!(!digest.contains("SPDX-License-Identifier"), "fallback digest should skip SPDX boilerplate: {digest}");
@@ -324,7 +324,7 @@ fn prompts_strip_think_and_format_contracts() -> Result<()> {
     let orch_p = companion_system_prompt("Linear", ".", ".mochi/cs", ".mochi/ps", ".mochi/ca", ".mochi/ext", ".mochi/eph", true, false, Some(".mochi/comp_full.jsonl"));
     assert!(orch_p.contains("trade-offs") && orch_p.contains("Funnel") && orch_p.contains("Laddering") && orch_p.contains("Saturation"));
     let exec_p = executor_system_prompt("Linear", "[]", ".mochi/sp", ".mochi/csp", ".mochi/a", ".mochi/adapters", ".mochi/ext", ".mochi/eph", true, 5, Some(".mochi/exec_full.jsonl"));
-    assert!(exec_p.contains(".mochi/exec_full.jsonl") && exec_p.contains("Read-only Probes") && exec_p.contains("mochi probe run") && exec_p.contains("5 consecutive failures"));
+    assert!(exec_p.contains(".mochi/exec_full.jsonl") && exec_p.contains("Read-only Probe contracts") && exec_p.contains("mochi probe run") && exec_p.contains("5 consecutive failures"));
     Ok(())
 }
 
@@ -341,10 +341,8 @@ impl CloneBackend for RecordingClone {
 async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Result<()> {
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
-    let fold_t1 = ResponseItem::function_call("uf_t1", "update_intent_state", r#"{"goals":["Clean and minimal, not like Notion"],"requirements":[],"prohibitions":[],"non_goals":["Not like Notion"],"artifacts":[],"superseded":[]}"#);
     let llm = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("call_0", "ask_question", r#"{"question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"note_prompt":"Why does Notion slow you down?","reason":"clarify specific clutter pain points before planning"}"#),
-        fold_t1,
         ResponseItem::function_call("call_1", "ask_question", r#"{"question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"note_prompt":"Why does this layout feel better to you?","reason":"confirm layout structure preference with user"}"#),
         ResponseItem::function_call("call_2", "ask_question", r#"{"question":"How should missed days feel visually?","options":["Subtle gray dot","Rolling consistency %"],"multi_select":false,"note_prompt":"Why does that feel better to you?","reason":"clarify missed-day visual treatment"}"#),
     ]));
@@ -942,10 +940,10 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
 
     // 1. First spawn succeeds and signals dispatched_ok == true.
     let spawn1 = serde_json::json!({
-        "mission": {"objective": "Check DeepSeek R1 streaming spec", "why": "Need exact tool-call streaming format"},
-        "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
-        "boundaries": {"requirements": ["Cite official docs"], "prohibitions": [], "non_goals": []},
-        "acceptance": {"expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"]},
+        "objective": "Check DeepSeek R1 streaming spec", "why": "Need exact tool-call streaming format",
+        "known_facts": [], "hypotheses": [], "artifacts": [],
+        "requirements": ["Cite official docs"], "prohibitions": [], "non_goals": [],
+        "expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"],
         "contingency": null
     }).to_string();
     let (ok1, out1) = handle_web_research_call_guarded(
@@ -967,10 +965,10 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
     assert!(done_notif.ok);
 
     let spawn_dup = serde_json::json!({
-        "mission": {"objective": "  check  deepseek r1   streaming spec ", "why": "Same query repeated"},
-        "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
-        "boundaries": {"requirements": ["Cite official docs"], "prohibitions": [], "non_goals": []},
-        "acceptance": {"expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"]},
+        "objective": "  check  deepseek r1   streaming spec ", "why": "Same query repeated",
+        "known_facts": [], "hypotheses": [], "artifacts": [],
+        "requirements": ["Cite official docs"], "prohibitions": [], "non_goals": [],
+        "expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"],
         "contingency": null
     }).to_string();
     let calls_before_dup = mock_llm.recorded_calls().len();
@@ -996,7 +994,8 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
     // 3. Unknown research_id on send and kill rejects at Stage 1 (0ms) with dispatched_ok == false.
     let send_bad = serde_json::json!({
         "research_id": "wr-99",
-        "delta": {"objective": "Check additional schema fields", "rationale": "Need missing field details", "new_facts": [], "requirements": ["Return missing field details"], "prohibitions": []}
+        "objective": "Check additional schema fields", "rationale": "Need missing field details",
+        "new_facts": [], "requirements": ["Return missing field details"], "prohibitions": []
     }).to_string();
     let (ok_bad, out_bad) = handle_web_research_call_guarded(
         GuardAgent::Specifier,
@@ -1033,5 +1032,163 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
     .expect("handled");
     assert!(!ok_kill && out_kill.contains("wr-99"));
     assert_eq!(mock_llm.recorded_calls().len(), calls_before_dup);
+    Ok(())
+}
+
+#[test]
+fn all_agent_tools_satisfy_openai_strict_schema_invariant() {
+    use mochi::fast_path::direct_executor_tools;
+    use mochi::openai_types::schema_is_openai_strict;
+    use mochi::research::research_tools;
+    use mochi::scheduler::schedule_tool_def;
+    use mochi::tools::{
+        companion_tools, executor_tools, exploiter_tools, specifier_adjudicate_tools,
+        specifier_tools, system_enhancer_tools,
+    };
+    use mochi::web_research::{parent_web_research_tools, worker_web_tools};
+
+    let suites: Vec<(&str, Vec<mochi::openai_types::ToolDefinition>)> = vec![
+        ("companion_interactive", companion_tools(false, true)),
+        ("companion_headless", companion_tools(true, true)),
+        ("specifier", specifier_tools()),
+        ("specifier_adjudicate", specifier_adjudicate_tools()),
+        ("exploiter", exploiter_tools()),
+        ("executor", executor_tools()),
+        ("system_enhancer", system_enhancer_tools(true)),
+        ("project_fact", research_tools()),
+        ("web_research_parent", parent_web_research_tools()),
+        ("web_research_worker", worker_web_tools()),
+        ("direct_executor", direct_executor_tools()),
+        ("schedule_parent", vec![schedule_tool_def(true)]),
+        ("schedule_worker", vec![schedule_tool_def(false)]),
+    ];
+    let mut total = 0usize;
+    for (suite, tools) in suites {
+        for t in tools {
+            total += 1;
+            assert!(
+                t.strict && schema_is_openai_strict(&t.parameters),
+                "tool `{suite}.{}` MUST satisfy OpenAI strict schema invariant (strict={}, params={})",
+                t.name,
+                t.strict,
+                t.parameters
+            );
+        }
+    }
+    assert!(total >= 30, "expected >=30 tool definitions across all 8 agents, got {total}");
+}
+
+#[test]
+fn context_gate_reasoning_paired_gc_and_three_tier_resource_meter() -> Result<()> {
+    use mochi::agent_runtime::ContextGate;
+    use mochi::freehand::FreehandDriver;
+    use mochi::llm::ResourceMeter;
+    use mochi::sandbox::SandboxPolicy;
+    use mochi::tool_guard::GuardAgent;
+    use mochi::transcript::Transcript;
+
+    // 1. ResourceMeter 3-tier escalating format: <50% quiet stat, 50..80% advisory, >=80% urgent WARN.
+    let mut meter = ResourceMeter::new(64, 100_000).with_compaction_ratio(0.75); // cut = 75,000
+    meter.turn = 6;
+    meter.live_outputs = 6;
+    meter.live_output_tokens = 8_000;
+    meter.context_tokens = 20_000; // 26% of cut
+    let m_low = meter.format();
+    assert!(m_low.contains("Live [cN]: 6 (~8,000 tok)") && !m_low.contains("mark_prunable") && !m_low.contains("WARN"), "got: {m_low}");
+
+    meter.context_tokens = 45_000; // 60% of cut
+    let m_mid = meter.format();
+    assert!(m_mid.contains("prune finished [cN] via mark_prunable") && !m_mid.contains("WARN"), "got: {m_mid}");
+
+    meter.context_tokens = 62_000; // 82% of cut
+    let m_high = meter.format();
+    assert!(m_high.contains("WARN: 82% to auto-cut") && m_high.contains("call mark_prunable NOW"), "got: {m_high}");
+
+    // 2. True 3-part live_prunable_stats() + reasoning-paired GC + ContextGate enforcement.
+    let dir = tempdir()?;
+    let cfg = MochiConfig::for_workspace(dir.path());
+    let mut tx = Transcript::new("system prompt", None)?;
+    // Turn A (2 calls: call_a1 + call_a2 paired with 1 Reasoning block) -> prune only call_a1 first: Reasoning MUST stay!
+    tx.push(ResponseItem::Reasoning {
+        id: Some("rs_a".into()),
+        summary: vec![serde_json::json!("R".repeat(4_000))],
+        content: None,
+        encrypted_content: None,
+    })?;
+    tx.push(ResponseItem::function_call("call_a1", "bash", serde_json::json!({"command": "a".repeat(2_000), "reason": "step a1"}).to_string()))?;
+    tx.push(ResponseItem::function_call("call_a2", "bash", serde_json::json!({"command": "b".repeat(2_000), "reason": "step a2"}).to_string()))?;
+    tx.push_tagged_tool_output("call_a1", &"X".repeat(8_000), None)?;
+    tx.push_tagged_tool_output("call_a2", &"Y".repeat(8_000), None)?;
+    // Turn B..D (3 single-call turns each with paired Reasoning + large bash/output)
+    for i in 1..=3 {
+        let cid = format!("call_b{i}");
+        tx.push(ResponseItem::Reasoning {
+            id: Some(format!("rs_b{i}")),
+            summary: vec![serde_json::json!("T".repeat(4_000))],
+            content: None,
+            encrypted_content: None,
+        })?;
+        tx.push(ResponseItem::function_call(&cid, "bash", serde_json::json!({"command": "c".repeat(2_000), "reason": "step b"}).to_string()))?;
+        tx.push_tagged_tool_output(&cid, &"Z".repeat(8_000), None)?;
+    }
+
+    let (live_n, live_tok) = tx.live_prunable_stats();
+    assert_eq!(live_n, 5);
+    let outputs_only_tok: usize = tx.items.iter().filter(|it| it.is_function_call_output()).map(ResponseItem::estimated_tokens).sum();
+    assert!(
+        live_tok > outputs_only_tok + 4_000,
+        "live_prunable_stats MUST include FunctionCall + paired Reasoning tokens (got {live_tok} vs outputs-only {outputs_only_tok})"
+    );
+
+    // Partial prune of Turn A (only c1 marked, c2 stays live): rs_a MUST be preserved!
+    tx.push(ResponseItem::function_call("mk1", "mark_prunable", r#"{"call_ids":["c1"],"note":null,"reason":"drop c1"}"#))?;
+    let ack1 = tx.apply_mark_prunable_json("mk1", r#"{"call_ids":["c1"],"note":null,"reason":"drop c1"}"#);
+    tx.push(ResponseItem::function_call_output("mk1", ack1))?;
+    let _ = tx.collect_marked_if_optimal(0.15, 8, true)?;
+    assert!(
+        tx.items.iter().any(|it| matches!(it, ResponseItem::Reasoning { id: Some(id), .. } if id == "rs_a")),
+        "Reasoning block MUST be kept while sibling call_a2 is still live"
+    );
+
+    // ContextGate arms at >=80% of compaction_threshold (set tight threshold so current ~14k tok is ~86%).
+    let mut gate_meter = ResourceMeter::new(64, 22_000).with_compaction_ratio(0.75); // cut = 16,500; 80% = 13,200
+    tx.sync_meter(&mut gate_meter);
+    assert!(gate_meter.context_tokens >= 13_200, "test setup needs >=80% context, got {}", gate_meter.context_tokens);
+    let mut cg = ContextGate::new(GuardAgent::Executor);
+    cg.before_llm_turn(&mut tx, &mut gate_meter)?;
+    assert!(cg.is_armed(), "ContextGate must arm at >=80% with >=4 live outputs and >=6k reclaimable tok");
+    assert!(
+        tx.items.last().unwrap().text().contains("Event: Context Pressure"),
+        "ContextGate must emit one Context Pressure envelope listing live [cN] handles"
+    );
+
+    let llm = MockLlmClient::new(Vec::<&str>::new());
+    // Exploratory/mutating tools are blocked at Stage 1 (0ms, 0 LLM calls); terminal & prune tools stay allowed!
+    let blk = cg.check_tool_allowed(&llm, "bash").expect("bash must be blocked when ContextGate is armed");
+    assert!(blk.contains("Blocked [context_prune_required]"), "got: {blk}");
+    assert!(cg.check_tool_allowed(&llm, "plan").is_some());
+    assert!(cg.check_tool_allowed(&llm, "mark_prunable").is_none());
+    assert!(cg.check_tool_allowed(&llm, "done").is_none());
+    assert!(cg.check_tool_allowed(&llm, "publish_probe").is_none());
+    assert_eq!(llm.recorded_calls().len(), 0, "ContextGate must use 0 LLM/Decision calls");
+
+    // Now mark c2..c5 prunable -> record_pruned disarms gate -> maybe_gc_or_compact sweeps IMMEDIATELY (force=true)
+    // and drops ALL paired Reasoning blocks (rs_a, rs_b1..b3) without hitting emergency_compact!
+    tx.push(ResponseItem::function_call("mk2", "mark_prunable", r#"{"call_ids":["c2","c3","c4","c5"],"note":"kept summary","reason":"finished"}"#))?;
+    let ack2 = tx.apply_mark_prunable_json("mk2", r#"{"call_ids":["c2","c3","c4","c5"],"note":"kept summary","reason":"finished"}"#);
+    tx.push(ResponseItem::function_call_output("mk2", ack2))?;
+    cg.record_pruned(&gate_meter);
+    assert!(!cg.is_armed(), "ContextGate must disarm after mark_prunable");
+
+    let drv = FreehandDriver::new(dir.path(), 10, 22_000, 0.75, SandboxPolicy::from_config(&cfg), None, None);
+    let (pruned, compacted) = drv.maybe_gc_or_compact(&mut tx, &gate_meter, &llm)?;
+    assert!(pruned.is_some(), "maybe_gc_or_compact MUST sweep immediately at >=80% threshold");
+    assert!(compacted.is_none(), "immediate sweep must prevent lossy emergency_compact");
+    assert!(
+        !tx.items.iter().any(|it| matches!(it, ResponseItem::Reasoning { .. })),
+        "ALL paired Reasoning blocks whose calls were pruned MUST be reclaimed"
+    );
+    tx.sync_meter(&mut gate_meter);
+    assert!(gate_meter.context_tokens < 4_000, "context must drop sharply after reasoning-paired GC, got {}", gate_meter.context_tokens);
     Ok(())
 }

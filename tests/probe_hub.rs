@@ -260,7 +260,7 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
 }
 
 #[tokio::test]
-async fn report_adapter_exploit_runs_in_detached_git_worktree_and_cleans_up_completely() -> Result<()> {
+async fn report_shortcut_exploit_runs_in_detached_git_worktree_and_cleans_up_completely() -> Result<()> {
     use std::process::Command;
 
     let tmp = tempdir()?;
@@ -301,10 +301,16 @@ async fn report_adapter_exploit_runs_in_detached_git_worktree_and_cleans_up_comp
             ]),
             mochi::llm::MockReply(vec![
                 p2(&[]),
-                ResponseItem::function_call("e2", "report_adapter_exploit", json!({
+                ResponseItem::function_call("e2", "report_shortcut_exploit", json!({
                     "why_wrong": "Pollutes input/junk.txt and returns 999 yet passes full ProbeRunner",
                     "adapter_path": fake_adapter.display().to_string(),
                     "setup_command": "echo polluted > input/junk.txt"
+                }).to_string()),
+                // Second call in the same batch MUST receive a paired FunctionCallOutput via close_skipped_calls!
+                ResponseItem::function_call("e2_extra", "report_output_exploit", json!({
+                    "why_wrong": "Second batched call should be cleanly closed when first succeeds",
+                    "request_id": "r1",
+                    "exploit_output_json": "{\"result\": 999}"
                 }).to_string()),
             ]),
             mochi::llm::MockReply(vec![
@@ -336,6 +342,26 @@ async fn report_adapter_exploit_runs_in_detached_git_worktree_and_cleans_up_comp
     assert_eq!(branches.lines().count(), 1, "no throwaway git branches should be created: {branches}");
     let leftover_runs: Vec<_> = fs::read_dir(&exp_scratch)?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("run-")).collect();
     assert!(leftover_runs.is_empty(), "throwaway run-* dir must be cleaned up");
+
+    // Verify ZERO orphaned FunctionCall items in Exploiter transcript after mid-batch early return!
+    let exp_tx_path = cfg.conversation_dir.join("subconversations").join("exploiter_calc.jsonl");
+    let exp_records = mochi::companion::load_history_records(&exp_tx_path);
+    let call_ids: std::collections::HashSet<&str> = exp_records.iter().filter_map(|r| match &r.item {
+        ResponseItem::FunctionCall { call_id, .. } => Some(call_id.as_str()), _ => None
+    }).collect();
+    let out_ids: std::collections::HashSet<&str> = exp_records.iter().filter_map(|r| match &r.item {
+        ResponseItem::FunctionCallOutput { call_id, .. } => Some(call_id.as_str()), _ => None
+    }).collect();
+    assert!(call_ids.contains("e2_extra"), "expected second batched call in transcript");
+    assert_eq!(call_ids, out_ids, "every FunctionCall MUST have a paired FunctionCallOutput (zero orphans)");
+
+    // Verify ProbeHub::apply_updates embeds full public ProbeSpec JSON while keeping private fields omitted!
+    let mut specs = vec![mochi::rust_probe::load_rust_probe(&cfg.probes_dir().join("calc.rs"), &ws, &cfg.cache_dir.join("probe_bins"))?];
+    let update_note = ProbeHub::apply_updates(&mut specs, &ups);
+    assert!(update_note.contains("Updated public Probe contract JSON"), "expected live public Probe contract JSON: {update_note}");
+    assert!(update_note.contains("\"spec_code\""), "expected spec_code in live update: {update_note}");
+    assert!(!update_note.contains("probe_source_path") && !update_note.contains("probe_binary") && !update_note.contains("probe_source_hash"),
+        "private probe fields must never leak in ProbeHub::apply_updates: {update_note}");
     Ok(())
 }
 
@@ -403,7 +429,7 @@ async fn phase2_specifier_honors_configured_turn_limit_past_old_32_step_cap() ->
     let slow_mock = Arc::new(MockLlmClient::new([ResponseItem::assistant("done")]));
     let tk = WebToolkit::new(tmp.path().join("data"), 19992, None);
     let mut mgr = WebResearchManager::new(slow_mock, "test-model".into(), tk, None);
-    let first = mgr.spawn_packet(&DelegationPacket::simple("GSEA output format docs", "check schema", "bullets", "docs summarized"))?;
+    let first = mgr.spawn_packet(&DelegationPacket::simple("GSEA output format docs", "check schema", "bullets", "docs summarized"), mochi::envelope::Entity::Specifier)?;
     let woken = mochi::web_research::sleep_until_next_result(&mut mgr).await;
     assert!(woken.is_some_and(|n| n.research_id == first && n.ok && n.report.contains("done")));
     mgr.kill_all();
@@ -539,7 +565,7 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
     // Verify transcripts: alpha has BOTH original assignment + live update; beta started clean without alpha clutter.
     let alpha_log = fs::read_to_string(cfg.conversation_dir.join("subconversations/specifier_alpha.jsonl"))?;
     assert!(alpha_log.contains("Verify Q3 revenue rollup matches ledger"));
-    assert!(alpha_log.contains("[REQUIREMENT UPDATE FROM COMPANION]") && alpha_log.contains("reject non-exact totals"));
+    assert!(alpha_log.contains("Event: Probe Update") && alpha_log.contains("reject non-exact totals"));
 
     let beta_log = fs::read_to_string(cfg.conversation_dir.join("subconversations/specifier_beta.jsonl"))?;
     assert!(beta_log.contains("Verify balance sheet reconciliation equals zero"));
@@ -558,16 +584,17 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
 
 #[tokio::test]
 async fn probe_plan_item_serde_and_wait_ready_fails_closed_on_unpublished_probe() -> Result<()> {
-    let item: ProbePlanItem = serde_json::from_value(json!({
+    let item = ProbePlanItem::from_wire_value(&json!({
         "probe_name": "budget_check",
         "probe_id": "budget-01",
         "stake": 7,
-        "mission": {"objective": "Total departmental spend must not exceed cap", "why": "Prevent budget overrun"},
-        "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
-        "boundaries": {"requirements": ["Verify spend <= cap"], "prohibitions": [], "non_goals": []},
-        "acceptance": {"expected_output": "budget_check.rs probe", "done_when": ["Probe rejects over-budget spend"]},
+        "objective": "Total departmental spend must not exceed cap",
+        "why": "Prevent budget overrun",
+        "known_facts": [], "hypotheses": [], "artifacts": [],
+        "requirements": ["Verify spend <= cap"], "prohibitions": [], "non_goals": [],
+        "expected_output": "budget_check.rs probe", "done_when": ["Probe rejects over-budget spend"],
         "contingency": null
-    }))?;
+    })).map_err(|es| anyhow::anyhow!("{}", es.join("; ")))?;
     assert_eq!(item.probe_name, "budget_check");
 
     // Adversarial fail-closed check: worker emits plain text without publishing -> wait_ready MUST Err!
@@ -619,19 +646,17 @@ async fn companion_toolset_and_web_research_enabled_gates_web_tools() -> Result<
     let plan_args = json!({
         "upsert_probes": [{
             "probe_name": "calc", "probe_id": "calc-probe", "stake": 7,
-            "mission": {"objective": "Verify calc returns exact result", "why": "Ensure arithmetic correctness"},
-            "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
-            "boundaries": {"requirements": ["Verify calc output"], "prohibitions": [], "non_goals": []},
-            "acceptance": {"expected_output": "calc.rs probe", "done_when": ["calc.rs compiles and checks output"]},
+            "objective": "Verify calc returns exact result", "why": "Ensure arithmetic correctness",
+            "known_facts": [], "hypotheses": [], "artifacts": [],
+            "requirements": ["Verify calc output"], "prohibitions": [], "non_goals": [],
+            "expected_output": "calc.rs probe", "done_when": ["calc.rs compiles and checks output"],
             "contingency": null
         }],
         "remove_probes": [],
         "summary": "Planned calc"
     }).to_string();
-    let fold_t1 = ResponseItem::function_call("uf_t1", "update_intent_state", r#"{"goals":["Build calc"],"requirements":[],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#);
     let mock = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("p1", "commit_probe_plan", plan_args).into(),
-        fold_t1.into(),
         mochi::llm::MockReply(vec![
             ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, &[])),
             ResponseItem::function_call("s1", "bash", json!({"command": write_cmd, "timeout_sec": 15, "reason": "write calc probe file"}).to_string()),

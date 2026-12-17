@@ -89,10 +89,16 @@ fn living_ledger_records_probe_reports_and_preserves_across_reconcile() -> Resul
 
 fn mdp_json(objective: &str, why: &str, expected: &str, done_when: &str) -> serde_json::Value {
     json!({
-        "mission": {"objective": objective, "why": why},
-        "situation": {"known_facts": [], "hypotheses": [], "artifacts": []},
-        "boundaries": {"requirements": [objective], "prohibitions": [], "non_goals": []},
-        "acceptance": {"expected_output": expected, "done_when": [done_when]},
+        "objective": objective,
+        "why": why,
+        "known_facts": [],
+        "hypotheses": [],
+        "artifacts": [],
+        "requirements": [objective],
+        "prohibitions": [],
+        "non_goals": [],
+        "expected_output": expected,
+        "done_when": [done_when],
         "contingency": null
     })
 }
@@ -120,11 +126,9 @@ async fn fast_path_is_forbidden_when_no_probes_exist_yet() -> Result<()> {
     let write_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), val_probe_src("42"));
     let mut fp_bad = mdp_json("edit value.txt", "quick tweak", "updated value.txt", "value.txt updated");
     fp_bad.as_object_mut().unwrap().insert("summary".into(), json!("quick tweak"));
-    let fold_t1 = ResponseItem::function_call("uf0", "update_intent_state", r#"{"goals":["Check value.txt is 42"],"requirements":[],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#);
     let mock = Arc::new(MockLlmClient::new([
         // Companion attempts fast path with 0 Probes -> MUST be rejected!
         mochi::llm::MockReply::from(ResponseItem::function_call("fp0", "dispatch_direct_executor", fp_bad.to_string())),
-        mochi::llm::MockReply::from(fold_t1),
         // Falls back cleanly to commit_probe_plan
         mochi::llm::MockReply::from(ResponseItem::function_call("cp1", "commit_probe_plan", json!({"upsert_probes": [probe_item_json("calc", "calc-val", 8, "Verify value.txt == 42")], "remove_probes": [], "summary": "plan calc"}).to_string())),
         // Specifier authors calc.rs
@@ -157,11 +161,9 @@ async fn fast_path_clean_pass_merges_isolated_branch_and_skips_specifier() -> Re
 
     let mut fp_ok = mdp_json("Create note.txt with hello", "Add note without breaking calc", "note.txt", "note.txt contains hello and calc passes");
     fp_ok.as_object_mut().unwrap().insert("summary".into(), json!("Add note.txt"));
-    let fold_t1 = ResponseItem::function_call("uf1", "update_intent_state", r#"{"goals":["Add note.txt with hello"],"requirements":[],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#);
     let mock = Arc::new(MockLlmClient::new([
         // Companion chooses fast path
         ResponseItem::function_call("fp1", "dispatch_direct_executor", fp_ok.to_string()),
-        fold_t1,
         // Fast-Path Executor runs in isolated git branch
         ResponseItem::function_call("fe1", "bash", json!({"command": "echo hello > note.txt", "timeout_sec": 10, "reason": "create note.txt deliverable"}).to_string()),
         ResponseItem::function_call("fe2", "done", json!({"summary": "Created note.txt with hello", "reason": "deliverable written and ready for probe verification"}).to_string()),
@@ -199,11 +201,9 @@ async fn fast_path_reject_resumes_warm_executor_and_accept_launches_pure_specifi
     let update_probe_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), val_probe_src("100"));
     let mut fp_req = mdp_json("Update value.txt from 42 to 100", "User requested new value 100", "value.txt == 100", "value.txt contains 100");
     fp_req.as_object_mut().unwrap().insert("summary".into(), json!("Set value=100"));
-    let fold_t1 = ResponseItem::function_call("uf2", "update_intent_state", r#"{"goals":["Change value.txt from 42 to 100"],"requirements":[],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#);
     let mock = Arc::new(MockLlmClient::new([
         // 1. Companion dispatches fast path to change value from 42 -> 100
         mochi::llm::MockReply::from(ResponseItem::function_call("fp1", "dispatch_direct_executor", fp_req.to_string())),
-        mochi::llm::MockReply::from(fold_t1),
         // 2. Fast-Path Executor mistakenly sets 99 first -> Probe `calc` fails (42 -> FAIL)
         mochi::llm::MockReply::from(ResponseItem::function_call("fe1", "bash", json!({"command": "printf '99' > value.txt", "timeout_sec": 10, "reason": "update value.txt to requested value"}).to_string())),
         mochi::llm::MockReply::from(ResponseItem::function_call("fe2", "done", json!({"summary": "Updated value.txt in fast path", "reason": "value.txt written and ready for probe run"}).to_string())),
@@ -254,29 +254,11 @@ async fn companion_plan_dispatch_and_qa_pair_keep_clean_history() -> Result<()> 
     let cfg = MochiConfig::for_workspace(tmp.path());
     let plan1 = json!({"upsert_probes": [probe_item_json("dash", "dash", 7, "Build a minimal dashboard")], "remove_probes": [], "summary": "Dashboard"}).to_string();
     let plan2 = json!({"upsert_probes": [probe_item_json("dash", "dash", 7, "Build a minimal dashboard with CSV export")], "remove_probes": [], "summary": "CSV export"}).to_string();
-    let fold_turn1 = ResponseItem::function_call("uf0", "update_intent_state", json!({
-        "goals": ["Build a minimal dashboard"],
-        "requirements": ["Minimal dashboard"],
-        "prohibitions": [],
-        "non_goals": [],
-        "artifacts": [],
-        "superseded": []
-    }).to_string());
-    let fold_turn2 = ResponseItem::function_call("uf1", "update_intent_state", json!({
-        "goals": ["Build a minimal dashboard with CSV export"],
-        "requirements": ["Minimal dashboard", "CSV export"],
-        "prohibitions": [],
-        "non_goals": [],
-        "artifacts": [],
-        "superseded": []
-    }).to_string());
     let mock = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("p1", "commit_probe_plan", plan1),
-        fold_turn1,
         ResponseItem::assistant("Got it — builders are on it."),
         ResponseItem::function_call("q1", "ask_question", r#"{"question":"Dark or light theme?","options":["Dark","Light"],"multi_select":false,"note_prompt":"Why does this theme feel easier on your eyes?","reason":"clarify visual theme preference for dashboard"}"#),
         ResponseItem::function_call("p2", "commit_probe_plan", plan2),
-        fold_turn2,
         ResponseItem::assistant("Added CSV export to the build."),
     ]));
     let dispatched = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -350,17 +332,8 @@ async fn companion_routes_simple_chat_questions_and_requirements_with_project_pe
     assert!(dispatched.lock().unwrap().is_empty(), "greeting must NOT dispatch Probes");
 
     // 2. Codebase question -> routes to persistent ProjectFactAgent (NOT Companion bash or Specifier)
-    let fold_q = ResponseItem::function_call("uf_q", "update_intent_state", json!({
-        "goals": ["Answer user question about database"],
-        "requirements": ["Identify database used"],
-        "prohibitions": [],
-        "non_goals": [],
-        "artifacts": [],
-        "superseded": []
-    }).to_string());
     let mock2 = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("cf1", "ask_project_fact", mdp_json("What database are we using?", "Answer user question about DB", "DB name and crate", "DB confirmed from Cargo.toml").to_string()),
-        fold_q,
         ResponseItem::function_call("pf1", "bash", r#"{"command":"head -n 10 Cargo.toml","timeout_sec":10,"reason":"inspect database dependency in Cargo.toml"}"#),
         ResponseItem::function_call("pf_prune", "mark_prunable", r#"{"call_ids":["pf1"],"note":"Cargo.toml uses rusqlite","reason":"raw manifest slice already distilled"}"#),
         ResponseItem::assistant("The project uses a local SQLite database via rusqlite."),
@@ -396,17 +369,8 @@ async fn companion_routes_simple_chat_questions_and_requirements_with_project_pe
         "remove_probes": [],
         "summary": "Habit tracker UI"
     }).to_string();
-    let fold_req = ResponseItem::function_call("uf_req", "update_intent_state", json!({
-        "goals": ["Build a clean habit tracker matching style_ref.png"],
-        "requirements": ["Match attached style image"],
-        "prohibitions": [],
-        "non_goals": [],
-        "artifacts": ["style_ref.png"],
-        "superseded": []
-    }).to_string());
     let mock3 = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("plan1", "commit_probe_plan", plan_args),
-        fold_req,
         ResponseItem::assistant("Got it — builders are starting on your habit tracker now."),
     ]));
     let mut comp3 = Companion::new(cfg1.clone(), Arc::clone(&mock3) as Arc<dyn LlmClient>, None);
@@ -421,17 +385,8 @@ async fn companion_routes_simple_chat_questions_and_requirements_with_project_pe
     );
 
     // 5. Companion's offline bash reads mandatory user inputs in workspace/assets and CANNOT mutate workspace files!
-    let fold_bash = ResponseItem::function_call("uf_b", "update_intent_state", json!({
-        "goals": ["Check input headers"],
-        "requirements": [],
-        "prohibitions": [],
-        "non_goals": [],
-        "artifacts": [],
-        "superseded": []
-    }).to_string());
     let mock4 = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("b1", "bash", r#"{"command":"head -n 2 Cargo.toml","timeout_sec":10,"reason":"inspect mandatory input file header requested by user"}"#),
-        fold_bash,
         ResponseItem::function_call("b2", "bash", r#"{"command":"touch forbidden.txt","timeout_sec":10,"reason":"test read-only sandbox boundary"}"#),
         ResponseItem::assistant("Checked input safely."),
     ]));
@@ -535,10 +490,8 @@ async fn companion_keeps_pending_question_alive_when_user_chats_and_fact_agent_i
     // 2. Pending question stays open if user sends another message, and can be answered later cleanly!
     let tmp = tempdir()?;
     let cfg = MochiConfig::for_workspace(tmp.path());
-    let fold_t1 = ResponseItem::function_call("uf_t1", "update_intent_state", r#"{"goals":["Build me a dashboard"],"requirements":[],"prohibitions":[],"non_goals":[],"artifacts":[],"superseded":[]}"#);
     let llm = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("q1", "ask_question", r#"{"question":"Pick a theme?","options":["Light","Dark"],"multi_select":false,"note_prompt":"What feels easiest on your eyes?","reason":"clarify dashboard theme preference before building"}"#),
-        fold_t1,
         ResponseItem::assistant("Sure, no rush — happy to chat whenever."),
     ]));
     let mut comp = Companion::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, None);

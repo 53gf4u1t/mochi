@@ -2,7 +2,10 @@ use crate::{config::MochiConfig, session::SessionStore};
 use async_trait::async_trait;
 use std::{fs, io::{self, BufRead, Write}, path::{Component, Path, PathBuf}, sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}}};
 
-pub use crate::sandbox_procage::{CagedRunOutput, detect_sandbox_backend, run_caged_command, run_caged_command_with_net};
+pub use crate::sandbox_procage::{
+    CagedRunOutput, detect_sandbox_backend, run_caged_command, run_caged_command_with_net,
+    run_pure_probe_binary, run_pure_probe_binary_sync,
+};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use crate::sandbox_procage::{build_procage_policy, build_procage_policy_with_net};
 
@@ -50,8 +53,9 @@ impl PermissionApprover for TerminalApprover {
 #[derive(Debug, Clone)]
 pub struct SandboxPolicy {
     pub enabled: bool, pub project_root: PathBuf, pub project_data_dir: PathBuf, pub conv_dir: PathBuf,
+    pub adapters_dir: PathBuf, pub tool_outputs_dir: PathBuf, pub attachments_dir: PathBuf,
     pub project_scratchpad: PathBuf, pub conv_scratchpad: PathBuf, pub conv_assets: PathBuf,
-    pub readonly_paths: Vec<PathBuf>, pub writable_files: Vec<PathBuf>,
+    pub readonly_paths: Vec<PathBuf>, pub writable_files: Vec<PathBuf>, pub hidden_paths: Vec<PathBuf>,
     pub extensions_dir: Option<PathBuf>, pub ephemeral_extensions_dir: Option<PathBuf>,
     pub extensions_writable: bool, pub workspace_readonly: bool, pub scratchpad_only_writes: bool,
     pub bridge: Option<(String, u16, String)>,
@@ -63,9 +67,11 @@ impl SandboxPolicy {
         Self {
             enabled: cfg.sandbox_enabled,
             project_root: canonicalize_best_effort(&cfg.workspace_dir), project_data_dir: canonicalize_best_effort(&cfg.project_data_dir),
-            conv_dir: canonicalize_best_effort(&cfg.conversation_dir), project_scratchpad: canonicalize_best_effort(&cfg.project_scratchpad_dir()),
+            conv_dir: canonicalize_best_effort(&cfg.conversation_dir), adapters_dir: canonicalize_best_effort(&cfg.adapters_dir()),
+            tool_outputs_dir: canonicalize_best_effort(&cfg.tool_outputs_dir()), attachments_dir: canonicalize_best_effort(&cfg.conversation_dir.join("attachments")),
+            project_scratchpad: canonicalize_best_effort(&cfg.project_scratchpad_dir()),
             conv_scratchpad: canonicalize_best_effort(&cfg.conv_scratchpad_dir()), conv_assets: canonicalize_best_effort(&cfg.conv_assets_dir()),
-            readonly_paths: Vec::new(), writable_files: Vec::new(), extensions_dir: None, ephemeral_extensions_dir: None,
+            readonly_paths: Vec::new(), writable_files: Vec::new(), hidden_paths: Vec::new(), extensions_dir: None, ephemeral_extensions_dir: None,
             extensions_writable: false, workspace_readonly: false, scratchpad_only_writes: false, bridge: None,
             extra_allowed: Arc::new(RwLock::new(cfg.extra_allowed_paths.iter().map(|p| canonicalize_best_effort(p)).collect())),
             allow_network: Arc::new(AtomicBool::new(false)),
@@ -77,8 +83,9 @@ impl SandboxPolicy {
         for p in paths { let c = canonicalize_best_effort(&p); if !self.readonly_paths.contains(&c) { self.readonly_paths.push(c); } }
         self
     }
-    pub fn with_extensions_rw(mut self, ext_dir: PathBuf, eph_dir: PathBuf) -> Self {
-        self.extensions_dir = Some(canonicalize_best_effort(&ext_dir)); self.ephemeral_extensions_dir = Some(canonicalize_best_effort(&eph_dir)); self.extensions_writable = true; self
+    pub fn with_hidden_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        for p in paths { let c = canonicalize_best_effort(&p); if !self.hidden_paths.contains(&c) { self.hidden_paths.push(c); } }
+        self
     }
     pub fn with_extensions_from_config(mut self, cfg: &MochiConfig, writable: bool) -> Self {
         let ext_dir = crate::ext_store::ensure_extensions_repo(&cfg.resolved_data_dir()).unwrap_or_else(|_| cfg.extensions_dir());
@@ -96,7 +103,11 @@ impl SandboxPolicy {
     pub fn set_allow_network(&self, allowed: bool) { self.allow_network.store(allowed, Ordering::Release); }
     pub fn is_network_allowed(&self) -> bool { self.allow_network.load(Ordering::Acquire) }
     pub fn allowed_roots(&self, extra_once: &[PathBuf]) -> Vec<PathBuf> {
-        let mut roots = vec![self.project_root.clone(), self.project_data_dir.clone(), self.conv_dir.clone(), canonicalize_best_effort(Path::new("/tmp")), PathBuf::from("/tmp")];
+        let mut roots = vec![
+            self.project_root.clone(), self.project_scratchpad.clone(), self.conv_scratchpad.clone(),
+            self.conv_assets.clone(), canonicalize_best_effort(Path::new("/tmp")), PathBuf::from("/tmp"),
+        ];
+        if !self.scratchpad_only_writes { roots.push(self.adapters_dir.clone()); }
         if self.extensions_writable { roots.extend([&self.extensions_dir, &self.ephemeral_extensions_dir].into_iter().flatten().cloned()); }
         if let Ok(g) = self.extra_allowed.read() { roots.extend(g.iter().cloned()); }
         roots.extend(extra_once.iter().map(|p| canonicalize_best_effort(p)));

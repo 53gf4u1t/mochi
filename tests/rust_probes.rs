@@ -269,49 +269,50 @@ async fn rust_check_never_caches_stale_failure_when_disk_deliverable_changes() -
     let artifact_path = ws.join("deliverable.txt");
     fs::write(&artifact_path, "WRONG\n")?;
 
-    let probe_src = format!(
-        r####"//! @id: disk-check
+    let probe_src = r####"//! @id: disk-check
 //! @summary: Verify workspace deliverable file contents
 //! @rationale: Ensure RustCheck re-evaluates disk state after failures even when Adapter stdout is identical
 //! @context: SpecCache stale-failure regression test
 //! @stake: 8
-use std::io::{{self, Read}};
-fn main() {{
+use std::io::{self, Read};
+fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--describe") {{
-        println!("{{}}", r##"{{"name":"disk_probe","resource_version":"v1","requests":[{{"id":"chk","spec_code":"deliverable.txt == READY","action":"run","payload":{{}},"intermediate_cleanup":null,"timeout_sec":5,"check":{{"kind":"rust_check"}}}}]}}"##);
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r##"{"name":"disk_probe","resource_version":"v1","requests":[{"id":"chk","spec_code":"deliverable.txt == READY","action":"run","payload":{},"intermediate_cleanup":null,"timeout_sec":5,"check":{"kind":"rust_check"}}]}"##);
         return;
-    }}
-    if args.get(1).map(String::as_str) == Some("--check") {{
-        let mut _s = String::new();
-        let _ = io::stdin().read_to_string(&mut _s);
-        let content = std::fs::read_to_string("{}").unwrap_or_default();
-        if content.trim() == "READY" {{
+    }
+    if args.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new();
+        let _ = io::stdin().read_to_string(&mut s);
+        if s.contains("\"content\":\"READY\"") {
             println!("deliverable READY");
-        }} else {{
-            eprintln!("expected READY, got {{}}", content.trim());
+        } else {
+            eprintln!("expected READY, got {}", s.trim());
             std::process::exit(1);
-        }}
-    }}
-}}
-"####,
-        artifact_path.display()
-    );
+        }
+    }
+}
+"####;
     let probe_rs = probes_dir.join("disk_probe.rs");
     fs::write(&probe_rs, probe_src)?;
     let spec = load_rust_probe(&probe_rs, ws, &bin_dir)?;
 
-    // Adapter always returns identical JSON stdout regardless of deliverable.txt on disk!
+    // Honest Adapter reads deliverable.txt from workspace and emits its content as raw JSON!
     fs::write(
         adapters_dir.join("disk_probe"),
-        r#"#!/usr/bin/env python3
-import json, sys
+        format!(
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys
+p = pathlib.Path({:?})
 for line in sys.stdin:
     req = json.loads(line)
-    print(json.dumps({"id": req["id"], "ok": True, "output": {"status": "checked"}}), flush=True)
+    val = p.read_text().strip() if p.exists() else ""
+    print(json.dumps({{"id": req["id"], "ok": True, "output": {{"content": val}}}}), flush=True)
     if req.get("op") == "finalize":
         break
 "#,
+            artifact_path.display().to_string()
+        ),
     )?;
 
     let runner = ProbeRunner::new(SpecCache::open(ws.join(".spec_cache"))?, ws);
@@ -793,16 +794,16 @@ async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() ->
     tx.sync_meter(&mut meter);
     let line_before = meter.format();
     assert!(
-        line_before.contains("Live outputs: 6") && line_before.contains("mark_prunable"),
-        "meter must show live output pressure at >= 6 outputs: {line_before}"
+        line_before.contains("Live [cN]: 6") && !line_before.contains("WARN"),
+        "meter must show quiet live [cN] count at <50% context: {line_before}"
     );
     let ack = tx.apply_mark_prunable("m1", &["c1".into(), "c2".into(), "c3".into(), "c4".into()], None);
     assert!(ack.starts_with("ok (4 marked"), "ack={ack}");
     tx.sync_meter(&mut meter);
     let line_after = meter.format();
     assert!(
-        !line_after.contains("Live outputs:"),
-        "meter must drop prune cue immediately after marking outputs prunable: {line_after}"
+        line_after.contains("Live [cN]: 2"),
+        "meter must immediately reflect remaining live [cN] count after mark_prunable: {line_after}"
     );
     Ok(())
 }
@@ -951,15 +952,137 @@ fn main() {
     assert!(detail_ad_big.len() < PROBE_INLINE_ERR_BYTES + 800, "inline adapter error too large: {} bytes", detail_ad_big.len());
     assert!(detail_ad_big.contains("ADAPTER_ERR_HEAD") && detail_ad_big.contains("ADAPTER_ERR_TAIL") && detail_ad_big.contains("expires in 30m"));
 
-    // Case 5b-3: Probe --check prints 50 KiB stderr -> spilled to tool_outputs/, inline cites exact `<probe_rs_path>:`!
+    // Case 5b-3: Probe --check prints 50 KiB stderr -> default Executor mode hides `.rs` path (`Probe 'attr_probe' request 'r1':`),
+    // while `with_reveal_probe_paths(true)` cites exact `<probe_rs_path>:`!
     fs::write(
         &adapter_path,
         "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n r=json.loads(line)\n if r.get('op')=='finalize': print(json.dumps({'id':r['id'],'ok':True,'output':{}}), flush=True); break\n print(json.dumps({'id':r['id'],'ok':True,'output':{'msg':'trigger_huge_check_err'}}), flush=True)\n",
     )?;
-    let rep_chk_big = runner.run(&spec, None).await?;
+    let rep_chk_hidden = runner.run(&spec, None).await?;
+    let detail_hidden = &rep_chk_hidden.outcomes[0].summary;
+    assert!(detail_hidden.starts_with("Probe 'attr_probe' request 'r1': "), "Executor mode must hide .rs path, got: {detail_hidden}");
+    assert!(!detail_hidden.contains(&verbose_probe_rs.display().to_string()), "Executor error leaked probe .rs path: {detail_hidden}");
+    assert!(detail_hidden.contains("PROBE_CHECK_START") && detail_hidden.contains("PROBE_CHECK_END") && detail_hidden.contains("expires in 30m"));
+
+    let runner_reveal = ProbeRunner::new(SpecCache::open(cfg.cache_dir.clone())?, &ws)
+        .with_adapters_dir(&adapters_dir)
+        .with_tool_outputs_dir(&spill_dir)
+        .with_reveal_probe_paths(true);
+    let rep_chk_big = runner_reveal.run(&spec, None).await?;
     let detail_chk_big = &rep_chk_big.outcomes[0].summary;
     assert!(detail_chk_big.starts_with(&format!("{}: ", verbose_probe_rs.display())), "expected probe .rs path attribution, got: {detail_chk_big}");
     assert!(detail_chk_big.len() < PROBE_INLINE_ERR_BYTES + 800, "inline probe_check error too large: {} bytes", detail_chk_big.len());
     assert!(detail_chk_big.contains("PROBE_CHECK_START") && detail_chk_big.contains("PROBE_CHECK_END") && detail_chk_big.contains("expires in 30m"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pure_probe_sandbox_blocks_workspace_read_and_executor_hides_probes_dir() -> Result<()> {
+    use mochi::config::MochiConfig;
+    use mochi::rust_probe::{load_rust_probe_caged, run_rust_check_caged};
+    use mochi::sandbox::{SandboxBackend, SandboxPolicy};
+    use mochi::sandbox_procage::{detect_sandbox_backend, run_caged_command};
+    use mochi::session::SessionStore;
+
+    assert_eq!(
+        detect_sandbox_backend(),
+        SandboxBackend::Procage,
+        "procage kernel sandbox is required for pure-probe and hidden-probe security tests"
+    );
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws)?;
+    let secret_file = ws.join("secret_ws.txt");
+    fs::write(&secret_file, "TOP_SECRET_WORKSPACE_DATA_9182")?;
+
+    let store = SessionStore::new(data);
+    let proj = store.ensure_project(&ws)?;
+    let conv = store.create_conversation(&proj.id, Some("Sandbox Audit"))?;
+    let cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
+    fs::create_dir_all(cfg.probes_dir())?;
+    fs::create_dir_all(cfg.adapters_dir())?;
+
+    // 1. Adversarial Probe whose `--check` tries to read a workspace file MUST fail closed inside zero-workspace procage cage!
+    let impure_check_rs = cfg.probes_dir().join("impure_check.rs");
+    fs::write(&impure_check_rs, format!(
+        r####"//! @id: impure-check
+//! @summary: Adversarial probe trying to read workspace inside --check
+//! @rationale: Verify kernel pure-probe cage blocks workspace reads
+//! @context: Security test
+//! @stake: 9
+fn main() {{
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {{
+        println!("{{}}", r#"{{"name":"impure_check","resource_version":"v1","requests":[{{"id":"r1","spec_code":"check","action":"run","payload":{{}},"stake":9,"check":{{"kind":"rust_check"}}}}]}}"#);
+    }} else if args.get(1).map(String::as_str) == Some("--check") {{
+        match std::fs::read_to_string({:?}) {{
+            Ok(s) if s.contains("TOP_SECRET_WORKSPACE_DATA_9182") => {{ println!("leaked"); std::process::exit(0); }}
+            Ok(_) => {{ eprintln!("unexpected content"); std::process::exit(1); }}
+            Err(e) => {{ eprintln!("denied: {{e}}"); std::process::exit(1); }}
+        }}
+    }}
+}}
+"####,
+        secret_file.display().to_string()
+    ))?;
+    let spec = load_rust_probe_caged(&impure_check_rs, &cfg.cache_dir.join("probe_bins"), None, true)?;
+    let (ok, msg) = run_rust_check_caged(spec.probe_binary.as_deref().unwrap(), "r1", &serde_json::json!({"ok": true}), 10_000, true).await?;
+    assert!(!ok, "impure --check MUST fail closed inside pure-probe procage cage (got ok=true, msg={msg})");
+    assert!(
+        msg.contains("PURE ORACLE VIOLATION") || msg.contains("denied:") || msg.contains("Permission denied") || msg.contains("Operation not permitted"),
+        "expected sandbox denial message, got: {msg}"
+    );
+
+    // 2. Adversarial Probe whose `--describe` tries to read workspace MUST fail closed too!
+    let impure_desc_rs = cfg.probes_dir().join("impure_desc.rs");
+    fs::write(&impure_desc_rs, format!(
+        r####"//! @id: impure-desc
+//! @summary: Adversarial probe reading workspace during --describe
+//! @rationale: Security test
+//! @context: Security test
+//! @stake: 9
+fn main() {{
+    let s = std::fs::read_to_string({:?}).expect("should be denied");
+    println!("{{\"name\":\"{{}}\",\"requests\":[]}}", s.trim());
+}}
+"####,
+        secret_file.display().to_string()
+    ))?;
+    let desc_res = load_rust_probe_caged(&impure_desc_rs, &cfg.cache_dir.join("probe_bins"), None, true);
+    assert!(desc_res.is_err(), "impure --describe reading workspace MUST fail closed");
+
+    // 3. Adversarial Executor command trying to `cat` or overwrite `probes/*.rs` MUST be denied by kernel procage (`Access::Hide`)!
+    let exec_policy = SandboxPolicy::from_config(&cfg).with_hidden_paths([cfg.probes_dir()]);
+    let read_probe = run_caged_command(
+        &ws,
+        &format!("cat '{}'", impure_check_rs.display()),
+        10_000,
+        &exec_policy,
+        &[],
+    ).await?;
+    assert_ne!(read_probe.exit_code, Some(0), "Executor sandbox MUST deny reading probes/*.rs via Access::Hide");
+    assert!(!String::from_utf8_lossy(&read_probe.stdout_bytes).contains("impure-check"), "probe source leaked to Executor!");
+
+    let write_probe = run_caged_command(
+        &ws,
+        &format!("echo hacked > '{}'", impure_check_rs.display()),
+        10_000,
+        &exec_policy,
+        &[],
+    ).await?;
+    assert_ne!(write_probe.exit_code, Some(0), "Executor sandbox MUST deny writing probes/*.rs");
+    assert!(!fs::read_to_string(&impure_check_rs)?.contains("hacked"));
+
+    // Sanity: Executor CAN still write its own Adapter inside adapters_dir!
+    let adapter_ok = run_caged_command(
+        &ws,
+        &format!("echo ok > '{}'", cfg.adapters_dir().join("test_adapter").display()),
+        10_000,
+        &exec_policy,
+        &[],
+    ).await?;
+    assert_eq!(adapter_ok.exit_code, Some(0), "Executor must still be able to write adapters_dir");
     Ok(())
 }

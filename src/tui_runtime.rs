@@ -129,7 +129,7 @@ pub(crate) fn spawn_ui_command(
                         crate::system_log::emit(run_cfg.project_id.as_deref(), run_cfg.conversation_id.as_deref(),
                             SystemEventKind::UserMessage { channel: "tui_project_fact".into(), chars: text.len(), attachments: 0 });
                         let mut agent = crate::research::ProjectFactAgent::new(&run_cfg, counting);
-                        let upd = match agent.ask_at(&text, "user", sent_ms).await {
+                        let upd = match agent.ask_at(&text, crate::envelope::Entity::User, sent_ms).await {
                             Ok(reply) => UiUpdate::ThreadMessageDone { target, reply },
                             Err(e) => UiUpdate::WorkerError(format!("Project Fact Agent error: {e:#}")),
                         };

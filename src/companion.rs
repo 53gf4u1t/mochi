@@ -1,74 +1,33 @@
 use crate::{
-    agent_runtime::{
-        CommonToolOutcome, RejectedCallBreaker, collect_bash_batch, dispatch_common_tool,
-        flush_breaker_redirect, push_web_notification, reconcile_ledger_locked,
-        record_bash_batch_results,
-    },
-    clone::CloneBackend,
-    clone_data::{format_question_with_options, record_qa_turn_with_media},
-    config::{MochiConfig, UserSettings, effective_step_limit, load_persona, validate_model_id},
-    embedder::Embedder,
-    ext_router::AgentRole,
-    ext_runtime::AgentExtensions,
-    fast_path::{FastPathOutcome, FastPathSession},
-    freehand::{FreehandDriver, normalize_tool_calls},
-    ledger::LivingLedger,
-    llm::{
-        ItemMeta, LlmClient, MessageRole, ModelResponse, ResourceMeter, ResponseItem,
-        ResponseRequest, TextDeltaCallback, ToolChoice, TranscriptRecord, now_unix_ms,
-        stamp_message_with_meta,
-    },
-    media::{ingest_image_ref, resolve_media_to_base64},
-    openai_types::ToolDefinition,
-    probe::SubjectiveEvaluator,
-    probe_hub::{
-        LoadedProbes, PlanEvent, ProbeHub, ProbePlanItem, ProbeReadyWaiter,
-        snapshot_probes_compact, validate_probes_dir,
-    },
-    prompts::{companion_system_prompt, extract_json_value, strip_think_tags},
-    protocol::DelegationPacket,
-    rag::RagStore,
-    research::{FACT_TOOL_PREFIX, ProjectFactAgent},
-    rust_probe::{discover_probes_in_dir, readonly_adapter_paths_in},
-    sandbox::{PermissionApprover, SandboxPolicy},
-    scheduler::{ScheduleManager, ScheduleNotification, is_schedule_tool},
+    agent_runtime::{CommonToolOutcome, ContextGate, RejectedCallBreaker, close_skipped_calls, collect_bash_batch, dispatch_common_tool, flush_breaker_redirect, push_web_notification, reconcile_ledger_locked, record_bash_batch_results},
+    clone::CloneBackend, clone_data::{format_question_with_options, record_qa_turn_with_media},
+    config::{MochiConfig, UserSettings, effective_step_limit, load_persona, validate_model_id}, embedder::Embedder,
+    envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel, parse_envelope, render_envelope},
+    ext_router::AgentRole, ext_runtime::AgentExtensions, fast_path::{FastPathOutcome, FastPathSession},
+    freehand::{FreehandDriver, normalize_tool_calls}, ledger::LivingLedger,
+    llm::{ItemMeta, LlmClient, MessageRole, ModelResponse, ResourceMeter, ResponseItem, ResponseRequest, TextDeltaCallback, ToolChoice, TranscriptRecord, compact_middle_str, now_unix_ms},
+    media::{ingest_image_ref, resolve_media_to_base64}, openai_types::ToolDefinition,
+    probe_hub::{LoadedProbes, PlanEvent, ProbeHub, ProbePlanItem, ProbeReadyWaiter, snapshot_probes_compact, validate_probes_dir},
+    prompts::{companion_system_prompt, extract_json_value, strip_think_tags}, protocol::DelegationPacket, rag::RagStore,
+    research::{FACT_TOOL_PREFIX, ProjectFactAgent}, rust_probe::{discover_probes_in_dir, readonly_adapter_paths_in},
+    sandbox::{PermissionApprover, SandboxPolicy}, scheduler::{ScheduleManager, is_schedule_tool},
     system_log::{self, SystemEventKind},
-    tool_guard::{
-        AgentReceipt, GuardAgent, GuardContext, UserIntentTracker, guard_ask_project_fact,
-        guard_ask_question, guard_commit_probe_plan, guard_dispatch_direct_executor,
-        guard_manage_extension, guard_review_direct_failures, guard_schedule,
-    },
-    tools::companion_tools,
-    transcript::Transcript,
+    tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_ask_project_fact, guard_ask_question, guard_commit_probe_plan, guard_dispatch_direct_executor, guard_manage_extension, guard_review_direct_failures, guard_schedule},
+    tools::companion_tools, transcript::Transcript,
     web_research::{WebResearchManager, WebToolkit, is_web_research_tool, sleep_until_next_result},
 };
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{
-    collections::{BTreeMap, HashSet},
-    fs,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::{BTreeMap, HashSet}, fs, path::{Path, PathBuf}, sync::Arc};
 
 const MAX_PROBE_AUTHOR_RETRIES: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClarifyingQuestion {
-    pub question: String,
-    pub options: Vec<String>,
-    pub multi_select: bool,
-    pub note_prompt: String,
-    pub clone_prediction: Option<String>,
-}
+pub struct ClarifyingQuestion { pub question: String, pub options: Vec<String>, pub multi_select: bool, pub note_prompt: String, pub clone_prediction: Option<String> }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct UserAnswer {
-    pub selected: Vec<String>,
-    pub custom: Option<String>,
-    pub note: Option<String>,
-}
+pub struct UserAnswer { pub selected: Vec<String>, pub custom: Option<String>, pub note: Option<String> }
 
 impl UserAnswer {
     pub fn from_choice(choice: impl Into<String>, note: Option<String>) -> Self {
@@ -85,49 +44,22 @@ impl UserAnswer {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TurnSummary {
-    pub turn_no: usize,
-    pub question: String,
-    pub response: String,
-    pub note: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub media_paths: Vec<String>,
-}
+pub struct TurnSummary { pub turn_no: usize, pub question: String, pub response: String, pub note: Option<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub media_paths: Vec<String> }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct AskQuestionArgs {
-    question: String,
-    #[serde(default)] options: Vec<String>,
-    #[serde(default)] multi_select: bool,
-    #[serde(default = "default_note_prompt")] note_prompt: String,
-}
+struct AskQuestionArgs { question: String, #[serde(default)] options: Vec<String>, #[serde(default)] multi_select: bool, #[serde(default = "default_note_prompt")] note_prompt: String }
 
-fn default_note_prompt() -> String {
-    "Why does that feel better to you? (optional reasoning for <think>)".into()
-}
+fn default_note_prompt() -> String { "Why does that feel better to you? (optional reasoning for <think>)".into() }
 
 #[derive(Debug, Clone)]
-pub struct PlanCommitOutcome {
-    pub summary: String,
-    pub probes: LoadedProbes,
-}
-
-pub struct DispatchedPlan {
-    pub summary: String,
-    pub probe_names: Vec<String>,
-    pub waiters: Vec<ProbeReadyWaiter>,
-    pub hub: Arc<ProbeHub>,
-}
-
+pub struct PlanCommitOutcome { pub summary: String, pub probes: LoadedProbes }
+pub struct DispatchedPlan { pub summary: String, pub probe_names: Vec<String>, pub waiters: Vec<ProbeReadyWaiter>, pub hub: Arc<ProbeHub> }
 pub type PlanDispatchCallback = Arc<dyn Fn(DispatchedPlan) + Send + Sync>;
 
 #[derive(Debug, Clone, Default)]
 pub struct CompanionTurnOutcome {
-    pub reply: Option<String>,
-    pub question: Option<ClarifyingQuestion>,
-    pub plan_committed: Option<PlanCommitOutcome>,
-    pub fast_path_summary: Option<String>,
-    pub dispatched_plan_summary: Option<String>,
+    pub reply: Option<String>, pub question: Option<ClarifyingQuestion>, pub plan_committed: Option<PlanCommitOutcome>,
+    pub fast_path_summary: Option<String>, pub dispatched_plan_summary: Option<String>,
 }
 
 pub const CLONE_TOOL_PREFIX: &str = "[AskQuestion#";
@@ -136,25 +68,41 @@ pub const PLAN_TOOL_PREFIX: &str = "[ProbePlan]";
 pub const SKIPPED_QUESTION_PREFIX: &str = "[User sent a new ";
 pub const PENDING_WIRE_NOTE: &str = "[pending]";
 
-#[derive(Debug, Deserialize)]
-struct CommitProbePlanArgs {
-    upsert_probes: Vec<ProbePlanItem>,
-    #[serde(default)] remove_probes: Vec<String>,
-    summary: String,
+struct CommitProbePlanArgs { upsert_probes: Vec<ProbePlanItem>, remove_probes: Vec<String>, summary: String }
+impl CommitProbePlanArgs {
+    fn from_wire_value(v: &serde_json::Value) -> Result<Self> {
+        let obj = v.as_object().ok_or_else(|| anyhow!("commit_probe_plan args must be an object"))?;
+        let summary = obj.get("summary").and_then(|x| x.as_str()).ok_or_else(|| anyhow!("missing summary"))?.to_string();
+        let raw_upserts = obj.get("upsert_probes").and_then(|x| x.as_array()).ok_or_else(|| anyhow!("missing upsert_probes"))?;
+        let upsert_probes = raw_upserts.iter().map(|it| ProbePlanItem::from_wire_value(it).map_err(|es| anyhow!("{}", es.join("; ")))).collect::<Result<Vec<_>>>()?;
+        let remove_probes = obj.get("remove_probes").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        Ok(Self { upsert_probes, remove_probes, summary })
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct DispatchDirectArgs {
-    summary: String,
-    #[serde(flatten)] packet: DelegationPacket,
+struct DispatchDirectArgs { summary: String, packet: DelegationPacket }
+impl DispatchDirectArgs {
+    fn from_wire_value(v: &serde_json::Value) -> Result<Self> {
+        let summary = v.get("summary").and_then(|x| x.as_str()).ok_or_else(|| anyhow!("missing summary"))?.to_string();
+        let packet = DelegationPacket::parse_and_validate_stage1(v).map_err(|es| anyhow!("{}", es.join("; ")))?;
+        Ok(Self { summary, packet })
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct ReviewDirectArgs {
-    #[serde(default)] accept_update_probes: Vec<ProbePlanItem>,
-    #[serde(default)] reject_feedback: String,
-    #[serde(default)] abort_to_full_spec: bool,
+struct ReviewDirectArgs { accept_update_probes: Vec<ProbePlanItem>, reject_feedback: Option<String>, abort_to_full_spec: bool }
+impl ReviewDirectArgs {
+    fn from_wire_value(v: &serde_json::Value) -> Result<Self> {
+        let obj = v.as_object().ok_or_else(|| anyhow!("review_direct_executor_failures args must be an object"))?;
+        let accept_update_probes = obj.get("accept_update_probes").and_then(|x| x.as_array())
+            .map(|a| a.iter().map(|it| ProbePlanItem::from_wire_value(it).map_err(|es| anyhow!("{}", es.join("; ")))).collect::<Result<Vec<_>>>()).transpose()?.unwrap_or_default();
+        let reject_feedback = obj.get("reject_feedback").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let abort_to_full_spec = obj.get("abort_to_full_spec").and_then(|x| x.as_bool()).unwrap_or(false);
+        Ok(Self { accept_update_probes, reject_feedback, abort_to_full_spec })
+    }
 }
+
+fn unwrap_answer_body(raw: &str) -> String { parse_envelope(raw).map(|e| e.body).unwrap_or_else(|| raw.to_string()) }
+fn is_user_answer_text(raw: &str) -> bool { unwrap_answer_body(raw).starts_with(USER_ANSWER_PREFIX) }
 
 pub(crate) fn find_pending_ask_call_id(history: &[ResponseItem]) -> Option<String> {
     let mut pending: Option<String> = None;
@@ -165,8 +113,8 @@ pub(crate) fn find_pending_ask_call_id(history: &[ResponseItem]) -> Option<Strin
                 if !is_clone { pending = Some(call_id.clone()); }
             }
             ResponseItem::FunctionCallOutput { call_id, output }
-                if output.starts_with(USER_ANSWER_PREFIX) && pending.as_deref() == Some(call_id.as_str()) => pending = None,
-            ResponseItem::Message { role: MessageRole::User, content } if content.starts_with(USER_ANSWER_PREFIX) => pending = None,
+                if is_user_answer_text(output) && pending.as_deref() == Some(call_id.as_str()) => pending = None,
+            ResponseItem::Message { role: MessageRole::User, content } if is_user_answer_text(content) => pending = None,
             _ => {}
         }
     }
@@ -210,33 +158,13 @@ fn wrap_think_stripping_delta(cb: TextDeltaCallback) -> TextDeltaCallback {
 /// persistent `ProjectFactAgent`, owns the living Probe plan, and runs strictly offline `bash`
 /// solely for reading its full transcript and inspecting mandatory user inputs.
 pub struct Companion {
-    config: MochiConfig,
-    llm: Arc<dyn LlmClient>,
-    clone: Option<Arc<dyn CloneBackend>>,
-    persona: String,
-    transcript: Transcript,
-    meter: ResourceMeter,
-    context_limit: usize,
-    compaction_ratio: f32,
-    custom_compaction: bool,
-    policy: SandboxPolicy,
-    approver: Option<Arc<dyn PermissionApprover>>,
-    evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
-    turns_summarized: usize,
-    ask_call_index: usize,
-    pending_call_id: Option<String>,
-    fact_agent: Option<ProjectFactAgent>,
-    web: WebResearchManager,
-    sched: ScheduleManager,
-    ext: AgentExtensions,
-    active_hub: Arc<ProbeHub>,
-    fast_path_done: Option<String>,
-    last_probe_snapshot: Option<BTreeMap<String, String>>,
-    ingested_attachments: HashSet<PathBuf>,
-    intent_tracker: UserIntentTracker,
-    human_turns: Vec<String>,
-    receipt: AgentReceipt,
-    headless: bool,
+    config: MochiConfig, llm: Arc<dyn LlmClient>, clone: Option<Arc<dyn CloneBackend>>, persona: String,
+    transcript: Transcript, meter: ResourceMeter, context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
+    policy: SandboxPolicy, approver: Option<Arc<dyn PermissionApprover>>, turns_summarized: usize, ask_call_index: usize,
+    pending_call_id: Option<String>, fact_agent: Option<ProjectFactAgent>, web: WebResearchManager, sched: ScheduleManager,
+    ext: AgentExtensions, active_hub: Arc<ProbeHub>, fast_path_done: Option<String>, last_probe_snapshot: Option<BTreeMap<String, String>>,
+    ingested_attachments: HashSet<PathBuf>, surfaced_attachments: HashSet<PathBuf>, context_gate: ContextGate,
+    human_turns: Vec<String>, receipt: AgentReceipt, headless: bool,
 }
 
 impl Companion {
@@ -250,7 +178,8 @@ impl Companion {
         let full_log_str = Transcript::full_log_path_for(&tpath).to_string_lossy().into_owned();
         let sys = build_companion_sys(&config, &persona, false, Some(&full_log_str));
         let transcript = Transcript::load_or_new(sys.clone(), Some(tpath))
-            .unwrap_or_else(|_| Transcript::new(sys, None).expect("in-memory transcript"));
+            .unwrap_or_else(|_| Transcript::new(sys, None).expect("in-memory transcript"))
+            .with_reply_channel(ReplyChannel::CompanionInteractive);
         let init_limit = config.effective_context_budget(None);
         let mut meter = ResourceMeter::new(config.max_specifier_turns, init_limit);
         transcript.sync_meter(&mut meter);
@@ -265,35 +194,50 @@ impl Companion {
             .with_session_prefix(config.session_id("web_research", "companion"))
             .with_max_steps(config.max_specifier_turns);
         let ext = AgentExtensions::load_for_config(&config, AgentRole::Companion);
-        let intent_tracker = UserIntentTracker::load_or_new(&config.conversation_dir);
+        let mut surfaced_attachments = HashSet::new();
         let human_turns: Vec<String> = transcript.items.iter().filter_map(|it| match it {
-            ResponseItem::Message { role: MessageRole::User, content }
-                if !content.starts_with("[WebResearch ") && !content.starts_with("[Schedule ") => Some(content.clone()),
-            ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(USER_ANSWER_PREFIX) => Some(output.clone()),
+            ResponseItem::Message { role: MessageRole::User, content } => {
+                parse_envelope(content)
+                    .filter(|env| Entity::parse_label(&env.from) == Some(Entity::User))
+                    .map(|env| env.body)
+            }
+            ResponseItem::FunctionCallOutput { output, .. } => {
+                let body = unwrap_answer_body(output);
+                body.starts_with(USER_ANSWER_PREFIX).then_some(body)
+            }
             _ => None,
         }).collect();
-        let turns_summarized = transcript.items.iter().filter(|m| matches!(m, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(USER_ANSWER_PREFIX))).count();
+        for entry in fs::read_dir(config.conversation_dir.join("attachments")).into_iter().flatten().flatten() {
+            let p = entry.path();
+            let p_str = p.display().to_string();
+            if p.is_file() && human_turns.iter().any(|t| t.contains(&p_str)) {
+                surfaced_attachments.insert(p);
+            }
+        }
+        let turns_summarized = transcript.items.iter().filter(|m| matches!(m, ResponseItem::FunctionCallOutput { output, .. } if is_user_answer_text(output))).count();
         let mut ask_call_index = transcript.items.iter().filter(|m| matches!(m, ResponseItem::FunctionCall { name, .. } if name == "ask_question")).count();
         if !ask_call_index.is_multiple_of(2) { ask_call_index += 1; }
         let pending_call_id = find_pending_ask_call_id(&transcript.items);
 
         Self {
             config, llm, clone, persona, transcript, meter, context_limit: init_limit, compaction_ratio: 0.75,
-            custom_compaction: false, policy, approver: None, evaluator: None, turns_summarized, ask_call_index,
+            custom_compaction: false, policy, approver: None, turns_summarized, ask_call_index,
             pending_call_id, fact_agent: None, web, sched, ext, active_hub: ProbeHub::new(), fast_path_done: None,
-            last_probe_snapshot: None, ingested_attachments: HashSet::new(), intent_tracker, human_turns,
+            last_probe_snapshot: None, ingested_attachments: HashSet::new(), surfaced_attachments,
+            context_gate: ContextGate::new(GuardAgent::Companion), human_turns,
             receipt: AgentReceipt::default(), headless: false,
         }
     }
 
     fn refresh_system_prompt(&mut self) {
+        let ch = if self.headless { ReplyChannel::RuntimeToolsOnly { recipient: Entity::Companion } } else { ReplyChannel::CompanionInteractive };
+        self.transcript.set_reply_channel(ch);
         let full_str = self.transcript.full_log_path().map(|p| p.to_string_lossy().into_owned());
         let _ = self.transcript.set_instructions(build_companion_sys(&self.config, &self.persona, self.headless, full_str.as_deref()));
     }
 
     pub fn with_headless(mut self, headless: bool) -> Self { self.headless = headless; self.refresh_system_prompt(); self }
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
-    pub fn with_evaluator(mut self, evaluator: Arc<dyn SubjectiveEvaluator>) -> Self { self.evaluator = Some(evaluator); self }
     pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self {
         self.context_limit = context_limit.max(64);
         self.compaction_ratio = compaction_ratio;
@@ -303,7 +247,6 @@ impl Companion {
         self
     }
 
-    pub fn take_fired_schedules(&mut self) -> Vec<ScheduleNotification> { self.sched.drain_fired() }
     pub fn history(&self) -> &[ResponseItem] {
         if self.transcript.items.first().is_some_and(ResponseItem::is_developer) { &self.transcript.items[1..] } else { &self.transcript.items }
     }
@@ -319,7 +262,6 @@ impl Companion {
         self.transcript.items.iter().any(|it| matches!(it, ResponseItem::FunctionCall { name, .. } if matches!(name.as_str(), "commit_probe_plan" | "dispatch_direct_executor")))
             || LivingLedger::load(self.config.ledger_path()).is_ok_and(|l| !l.requirements.is_empty())
     }
-    pub fn save_history(&mut self) -> Result<()> { self.transcript.flush_to_disk() }
     fn session_id(&self) -> String { self.config.session_id("companion", "main") }
     fn active_model(&self) -> &str { if self.headless { &self.config.specifier_model } else { &self.config.companion_model } }
 
@@ -328,7 +270,7 @@ impl Companion {
         match &self.last_probe_snapshot {
             None => {
                 self.last_probe_snapshot = Some(current.clone());
-                if current.is_empty() { "[Existing Probes: none]".into() }
+                if current.is_empty() { String::new() }
                 else { format!("[Existing Probes ({}):\n{}]", current.len(), current.iter().map(|(k, v)| format!("- {k}.rs: {v}")).collect::<Vec<_>>().join("\n")) }
             }
             Some(prev) => {
@@ -361,24 +303,25 @@ impl Companion {
         attached
     }
 
-    fn format_attachments_note(&self) -> String {
-        let attached = self.list_attachment_paths();
-        if attached.is_empty() { String::new() } else { format!("\n[Attached files on disk: {}]", attached.join(", ")) }
+    fn take_new_attachment_paths(&mut self) -> Vec<String> {
+        let mut paths: Vec<PathBuf> = fs::read_dir(self.config.conversation_dir.join("attachments"))
+            .into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        paths.sort();
+        paths.into_iter().filter(|p| self.surfaced_attachments.insert(p.clone())).map(|p| p.display().to_string()).collect()
     }
 
-    async fn build_guard_ctx(&mut self, latest_user_msg: &str) -> GuardContext {
-        let attachments = self.list_attachment_paths();
-        let intent_toml = self.intent_tracker.sync(&self.config, self.llm.as_ref(), &self.human_turns, &attachments).await.to_toml_string().unwrap_or_default();
+    fn format_verbatim_human_turns(&self) -> String {
+        let joined = if self.human_turns.len() <= 1 { self.human_turns.first().cloned().unwrap_or_default() }
+            else { self.human_turns.iter().enumerate().map(|(i, t)| format!("Turn {}:\n{t}", i + 1)).collect::<Vec<_>>().join("\n\n") };
+        if joined.chars().count() <= 3_000 { joined } else { compact_middle_str(&joined, 3_000) }
+    }
+    fn build_guard_ctx(&self) -> GuardContext {
         let probes = snapshot_probes_compact(&self.config.probes_dir(), &self.config.ledger_path()).into_iter().map(|(k, v)| format!("{k}: {v}")).collect();
         GuardContext {
-            agent: GuardAgent::Companion.as_str().into(),
-            contract_toml: intent_toml,
-            latest_user_message: latest_user_msg.trim().to_string(),
-            active_probes: probes,
-            available_attachments: attachments,
+            agent: GuardAgent::Companion.as_str().into(), latest_user_message: self.format_verbatim_human_turns(),
+            active_probes: probes, available_attachments: self.list_attachment_paths(),
             full_transcript_path: self.transcript.full_log_path().map(|p| p.display().to_string()).unwrap_or_default(),
-            receipt: Some(self.receipt.clone()),
-            ..Default::default()
+            receipt: Some(self.receipt.clone()), ..Default::default()
         }
     }
 
@@ -398,7 +341,7 @@ impl Companion {
         if !gv.passed { return (false, gv.feedback); }
         let Ok(pkt) = DelegationPacket::parse_and_validate_stage1(&v) else { return (false, "Invalid DelegationPacket for ask_project_fact.".into()); };
         let agent = self.fact_agent.get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
-        let ans = Box::pin(agent.ask_packet(&pkt, "companion", now_unix_ms())).await.unwrap_or_else(|e| format!("Fact check unavailable: {e}"));
+        let ans = Box::pin(agent.ask_packet(&pkt, Entity::Companion, now_unix_ms())).await.unwrap_or_else(|e| format!("Fact check unavailable: {e}"));
         let bounded = crate::tool_output::format_bounded_output(
             &ans, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, Some(&self.config.tool_outputs_dir()), "project_fact", 0,
         );
@@ -443,41 +386,33 @@ impl Companion {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn drive_turn(
-        &mut self,
-        user_message: &str,
-        sent_ms: u64,
-        on_delta: Option<TextDeltaCallback>,
-        on_plan: Option<PlanDispatchCallback>,
-        on_event: &mut (dyn FnMut(PlanEvent) + Send),
-    ) -> Result<CompanionTurnOutcome> {
+    async fn drive_turn(&mut self, user_message: &str, sent_ms: u64, on_delta: Option<TextDeltaCallback>, on_plan: Option<PlanDispatchCallback>, on_event: &mut (dyn FnMut(PlanEvent) + Send)) -> Result<CompanionTurnOutcome> {
         let model = self.active_model().to_string();
         validate_model_id(&model)?;
         self.persist_pending_note_if_unclosed();
         let _ = self.sched.notify_event("user");
-        for fired in self.sched.drain_fired() { self.transcript.push_user_stamped(&fired.format_message(), "schedule", now_unix_ms())?; }
+        for fired in self.sched.drain_fired() { self.transcript.push_runtime_notice(EnvelopeEvent::ScheduleFired, &fired.format_message(), None)?; }
 
         let probe_delta = self.format_probe_inventory_delta();
-        let ext_hints = if self.transcript.items.len() <= 2 {
-            let h = self.ext.task_hints(user_message);
-            if h.is_empty() { String::new() } else { format!("\n{h}") }
-        } else { String::new() };
-        let attach_note = self.format_attachments_note();
-        let delta_block = if probe_delta.is_empty() { String::new() } else { format!("\n{probe_delta}") };
+        let ext_hints = if self.transcript.items.len() <= 2 { self.ext.task_hints(user_message) } else { String::new() };
+        let new_attachments = self.take_new_attachment_paths();
+        let mut msg_body = user_message.to_string();
+        if !new_attachments.is_empty() { msg_body.push_str(&format!("\n[Attached with this message: {}]", new_attachments.join(", "))); }
+        let delta_parts: Vec<&str> = [probe_delta.as_str(), ext_hints.as_str()].into_iter().filter(|s| !s.trim().is_empty()).collect();
+        let delta_note = (!delta_parts.is_empty()).then(|| delta_parts.join("\n"));
         if !user_message.trim().is_empty() { self.human_turns.push(user_message.trim().to_string()); }
         let attachments_snap = self.list_attachment_paths();
         system_log::emit(self.config.project_id.as_deref(), self.config.conversation_id.as_deref(), SystemEventKind::UserMessage {
             channel: if self.headless { "headless" } else { "chat" }.into(), chars: user_message.len(), attachments: attachments_snap.len(),
         });
         self.transcript.sync_meter(&mut self.meter);
-        self.transcript.push_user_stamped(&format!("{user_message}{attach_note}{delta_block}{ext_hints}\n{}", self.meter.format()), "user", sent_ms)?;
+        self.transcript.push_envelope(Entity::User, EnvelopeEvent::UserMessage, &msg_body, EnvelopeMeta { delta_note, meter: Some(self.meter.format()), ..Default::default() }, sent_ms)?;
 
         let sid = self.session_id();
         let ws_dir = self.config.workspace_dir.clone();
         let (instructions, tools, drv) = self.prepare_runtime(&ws_dir).await;
         let max_steps = effective_step_limit(self.config.max_specifier_turns);
         let (mut fast_sess, mut author_failures, mut outcome, mut breaker) = (None::<FastPathSession>, 0usize, CompanionTurnOutcome::default(), RejectedCallBreaker::default());
-        let prewarm_intent = self.headless || user_message.trim().len() >= 48 || !attachments_snap.is_empty();
 
         let spill_dir = self.config.tool_outputs_dir();
         for step in 1..=max_steps {
@@ -485,25 +420,22 @@ impl Companion {
                 let _ = self.sched.notify_event("web_research");
                 push_web_notification(&mut self.transcript, &n, "", Some(&spill_dir))?;
             }
-            for fired in self.sched.drain_fired() { self.transcript.push_user_stamped(&fired.format_message(), "schedule", now_unix_ms())?; }
+            for fired in self.sched.drain_fired() {
+                self.transcript.push_runtime_notice(EnvelopeEvent::ScheduleFired, &fired.format_message(), None)?;
+            }
 
             self.meter.turn = step;
             let (pruned, compacted) = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter, self.llm.as_ref())?;
             if let Some(p) = pruned { on_event(PlanEvent::SelfPruned { turn: step, before_tokens: p.before_tokens, after_tokens: p.after_tokens }); }
             if let Some(c) = compacted { on_event(PlanEvent::Compacted { count: c }); }
             self.transcript.sync_meter(&mut self.meter);
+            self.context_gate.before_llm_turn(&mut self.transcript, &mut self.meter)?;
             on_event(PlanEvent::TurnStarted { turn: step, meter: self.meter.format() });
 
             let input = self.build_input_window(&instructions, self.context_limit);
             let mut req = ResponseRequest::new(&model, &input).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto).with_session_id(&sid);
             if let Some(cb) = &on_delta { req = req.with_on_text_delta(wrap_think_stripping_delta(Arc::clone(cb))); }
-            let resp = if step == 1 && prewarm_intent {
-                let (llm_ref, cfg_ref, turns_ref) = (self.llm.as_ref(), &self.config, &self.human_turns);
-                let (resp_res, _) = tokio::join!(llm_ref.respond(req), self.intent_tracker.sync(cfg_ref, llm_ref, turns_ref, &attachments_snap));
-                resp_res?
-            } else {
-                self.llm.respond(req).await?
-            };
+            let resp = self.llm.respond(req).await?;
             self.meter.add_cost(resp.cost_usd);
             self.meter.add_cached_tokens(resp.cached_tokens);
             let eff_model = resp.effective_model(&model);
@@ -519,7 +451,7 @@ impl Companion {
                     if !out_items.is_empty() && resp.incomplete_reason.as_deref() != Some("max_output_tokens") {
                         self.transcript.extend_assistant_output(out_items, "companion", &eff_model)?;
                     }
-                    self.transcript.push(ResponseItem::user(format!("Call `commit_probe_plan` (or `dispatch_direct_executor`).\n{}", self.meter.format())))?;
+                    self.transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, "Call `commit_probe_plan` (or `dispatch_direct_executor`).", Some(self.meter.format()))?;
                     continue;
                 }
                 let cleaned = strip_think_tags(&resp.output_text()).trim().to_string();
@@ -535,7 +467,7 @@ impl Companion {
             let non_ask: Vec<(String, String, String)> = calls.into_iter().filter(|(_, n, _)| n != "ask_question").collect();
 
             if non_ask.is_empty() && let Some((ask_cid, _, ask_raw)) = &ask_call {
-                let gctx = self.build_guard_ctx(user_message).await;
+                let gctx = self.build_guard_ctx();
                 let gv = guard_ask_question(&self.config, self.llm.as_ref(), &gctx, &extract_json_value(ask_raw).unwrap_or_else(|_| json!({}))).await;
                 if !gv.passed {
                     self.transcript.extend_assistant_output(out_items, "companion", &eff_model)?;
@@ -554,15 +486,16 @@ impl Companion {
             let (mut async_dispatched, mut idx, mut pending_redirect) = (false, 0usize, None::<String>);
             let budget = self.meter.format();
             while idx < non_ask.len() {
-                let gctx = self.build_guard_ctx(user_message).await;
+                let gctx = self.build_guard_ctx();
                 if non_ask[idx].1 == "bash" {
-                    let col = collect_bash_batch(&non_ask, &mut idx, self.llm.as_ref(), None, &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget)?;
+                    let col = collect_bash_batch(&non_ask, &mut idx, self.llm.as_ref(), None, Some(&self.context_gate), &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget)?;
+                    if let Some(msg) = col.aborted { close_skipped_calls(&non_ask[idx..], &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
                     if !col.batch.is_empty() {
                         let res = drv.exec_guarded_bash_batch(GuardAgent::Companion, &self.config, self.llm.as_ref(), &gctx, &mut self.receipt, &col.batch).await;
                         if let Some(msg) = record_bash_batch_results(col.batch, col.raw_args, res, None, &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget, |_, r, o| {
                             if let Some(rr) = r { on_event(PlanEvent::BashExecuted { command: rr.command.clone(), exit_code: rr.exit_code, timed_out: rr.timed_out }); }
                             o
-                        })? { return Err(anyhow!("Companion {msg}")); }
+                        })? { close_skipped_calls(&non_ask[idx..], &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
                     }
                     continue;
                 }
@@ -570,10 +503,10 @@ impl Companion {
                 idx += 1;
                 match dispatch_common_tool(
                     GuardAgent::Companion, &self.config, self.llm.as_ref(), &gctx, cid, name, raw_args,
-                    None, &mut breaker, &mut pending_redirect, Some(&mut self.receipt),
+                    None, Some(&mut self.context_gate), &mut breaker, &mut pending_redirect, Some(&mut self.receipt),
                     Some(&mut self.web), Some(&mut self.sched), &mut self.transcript, &mut self.meter,
                 ).await? {
-                    CommonToolOutcome::Aborted(msg) => return Err(anyhow!("Companion {msg}")),
+                    CommonToolOutcome::Aborted(msg) => { close_skipped_calls(&non_ask[idx..], &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
                     CommonToolOutcome::Handled { async_dispatched: d } => { async_dispatched |= d; continue; }
                     CommonToolOutcome::NotHandled => {}
                 }
@@ -593,15 +526,18 @@ impl Companion {
                         let existing_n = snapshot_probes_compact(&self.config.probes_dir(), &self.config.ledger_path()).len();
                         let gv = guard_dispatch_direct_executor(&self.config, self.llm.as_ref(), &gctx, existing_n, &v).await;
                         if !gv.passed { self.transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{}", gv.feedback, self.meter.format())))?; continue; }
-                        let Ok(args) = serde_json::from_value::<DispatchDirectArgs>(v) else {
+                        let Ok(args) = DispatchDirectArgs::from_wire_value(&v) else {
                             self.transcript.push(ResponseItem::function_call_output(cid, format!("Invalid tool args for dispatch_direct_executor.\n{}", self.meter.format())))?;
                             continue;
                         };
                         on_event(PlanEvent::FastPathStarted { summary: args.summary.clone() });
-                        match FastPathSession::start_with_evaluator(self.config.clone(), Arc::clone(&self.llm), self.evaluator.clone(), self.approver.clone(), &args.packet).await {
+                        match FastPathSession::start(self.config.clone(), Arc::clone(&self.llm), self.approver.clone(), &args.packet).await {
                             Ok((_s, FastPathOutcome::CleanPass { summary: es, probes })) => {
                                 let msg = format!("FAST PATH COMPLETE (0 regressions): {} ({es})", args.summary);
-                                if self.record_fast_path_pass(cid, msg, probes, &mut outcome, on_event)? { return Ok(outcome); }
+                                if self.record_fast_path_pass(cid, msg, probes, &mut outcome, on_event)? {
+                                    close_skipped_calls(&non_ask[idx..], "fast-path completed", &mut self.transcript)?;
+                                    return Ok(outcome);
+                                }
                             }
                             Ok((s, FastPathOutcome::Regressions { blackbox_report, failing_probes })) => {
                                 on_event(PlanEvent::FastPathReviewing { failing_count: failing_probes.len().max(1) });
@@ -615,7 +551,7 @@ impl Companion {
                         let v = extract_json_value(raw_args).unwrap_or_else(|_| json!({}));
                         let gv = guard_review_direct_failures(&self.config, self.llm.as_ref(), &gctx, &v).await;
                         if !gv.passed { self.transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{}", gv.feedback, self.meter.format())))?; continue; }
-                        let Ok(args) = serde_json::from_value::<ReviewDirectArgs>(v) else {
+                        let Ok(args) = ReviewDirectArgs::from_wire_value(&v) else {
                             self.transcript.push(ResponseItem::function_call_output(cid, format!("Invalid tool args for review_direct_executor_failures.\n{}", self.meter.format())))?;
                             continue;
                         };
@@ -628,10 +564,11 @@ impl Companion {
                             self.transcript.push(ResponseItem::function_call_output(cid, format!("No active fast-path session; call `dispatch_direct_executor` or `commit_probe_plan`.\n{}", self.meter.format())))?;
                             continue;
                         };
-                        match fs_sess.apply_review(args.accept_update_probes, Some(args.reject_feedback.as_str())).await {
+                        match fs_sess.apply_review(args.accept_update_probes, args.reject_feedback.as_deref()).await {
                             Ok(FastPathOutcome::CleanPass { summary: es, probes }) => {
                                 drop(fast_sess.take());
                                 if self.record_fast_path_pass(cid, format!("FAST PATH COMPLETE after review (0 regressions): {es}"), probes, &mut outcome, on_event)? {
+                                    close_skipped_calls(&non_ask[idx..], "fast-path review completed", &mut self.transcript)?;
                                     return Ok(outcome);
                                 }
                             }
@@ -646,7 +583,7 @@ impl Companion {
                         let v = extract_json_value(raw_args).unwrap_or_else(|_| json!({}));
                         let gv = guard_commit_probe_plan(&self.config, self.llm.as_ref(), &gctx, &v).await;
                         if !gv.passed { self.transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{}", gv.feedback, self.meter.format())))?; continue; }
-                        let Ok(args) = serde_json::from_value::<CommitProbePlanArgs>(v) else {
+                        let Ok(args) = CommitProbePlanArgs::from_wire_value(&v) else {
                             self.transcript.push(ResponseItem::function_call_output(cid, format!("Invalid tool args for commit_probe_plan.\n{}", self.meter.format())))?;
                             continue;
                         };
@@ -659,7 +596,11 @@ impl Companion {
                                 let probes = existing.unwrap_or_default();
                                 let count = probes.len();
                                 outcome.plan_committed = Some(PlanCommitOutcome { summary: args.summary.clone(), probes });
-                                if self.headless { on_event(PlanEvent::Finished { summary: args.summary, probes_found: count }); return Ok(outcome); }
+                                if self.headless {
+                                    on_event(PlanEvent::Finished { summary: args.summary, probes_found: count });
+                                    close_skipped_calls(&non_ask[idx..], "probe plan committed", &mut self.transcript)?;
+                                    return Ok(outcome);
+                                }
                             }
                             continue;
                         }
@@ -682,7 +623,11 @@ impl Companion {
                                 let count = all.len();
                                 self.transcript.push(ResponseItem::function_call_output(cid, format!("{PLAN_TOOL_PREFIX} ok ({count} Probe(s) compiled; Specifier-Exploiter loop active)\n{}", self.meter.format())))?;
                                 outcome.plan_committed = Some(PlanCommitOutcome { summary: args.summary.clone(), probes: all });
-                                if self.headless { on_event(PlanEvent::Finished { summary: args.summary, probes_found: count }); return Ok(outcome); }
+                                if self.headless {
+                                    on_event(PlanEvent::Finished { summary: args.summary, probes_found: count });
+                                    close_skipped_calls(&non_ask[idx..], "probe plan committed", &mut self.transcript)?;
+                                    return Ok(outcome);
+                                }
                             }
                             Err(e) => {
                                 author_failures += 1;
@@ -803,7 +748,7 @@ impl Companion {
                 let out_items: Vec<ResponseItem> = resp.output.iter().filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })).cloned().collect();
                 self.transcript.extend_assistant_output(out_items, "companion", &eff)?;
                 for (cid, name, raw_args) in side_calls {
-                    let gctx = self.build_guard_ctx("").await;
+                    let gctx = self.build_guard_ctx();
                     let out = if is_schedule_tool(&name) {
                         let v = extract_json_value(&raw_args).unwrap_or_else(|_| json!({}));
                         let gv = guard_schedule(GuardAgent::Companion, &self.config, self.llm.as_ref(), &gctx, &v).await;
@@ -819,7 +764,7 @@ impl Companion {
             }
             if let Some((qcid, _, qargs)) = resp.function_calls().into_iter().find(|(_, n, _)| *n == "ask_question") {
                 let (qcid, qargs) = (qcid.to_string(), qargs.to_string());
-                let gctx = self.build_guard_ctx("").await;
+                let gctx = self.build_guard_ctx();
                 let gv = guard_ask_question(&self.config, self.llm.as_ref(), &gctx, &extract_json_value(&qargs).unwrap_or_else(|_| json!({}))).await;
                 if !gv.passed && round + 1 < max_rounds {
                     let eff = resp.effective_model(&self.config.companion_model);
@@ -857,13 +802,13 @@ impl Companion {
         let ans_now = now_unix_ms();
         if let Some(call_id) = self.pending_call_id.take() {
             if matches!(self.transcript.items.last(), Some(ResponseItem::FunctionCall { call_id: l, .. }) if l == &call_id) {
-                let stamped = stamp_message_with_meta(&user_turn_msg, "user", ans_now, ans_now);
-                self.transcript.push_with_meta(ResponseItem::function_call_output(call_id, stamped), Some(ItemMeta::message("user", ans_now, ans_now)))?;
+                let env_str = render_envelope(Entity::User, EnvelopeEvent::UserAnswer, self.transcript.reply_channel(), &user_turn_msg, &EnvelopeMeta::default(), ans_now, ans_now);
+                self.transcript.push_with_meta(ResponseItem::function_call_output(call_id, env_str), Some(ItemMeta::message(Entity::User.meta_key(), ans_now, ans_now)))?;
             } else {
-                self.transcript.push_user_stamped(&format!("{USER_ANSWER_PREFIX}[On \"{}\"]: {response}{think_part}", question.question), "user", ans_now)?;
+                self.transcript.push_envelope(Entity::User, EnvelopeEvent::UserAnswer, &format!("{USER_ANSWER_PREFIX}[On \"{}\"]: {response}{think_part}", question.question), EnvelopeMeta::default(), ans_now)?;
             }
         } else {
-            self.transcript.push_user_stamped(&user_turn_msg, "user", ans_now)?;
+            self.transcript.push_envelope(Entity::User, EnvelopeEvent::UserAnswer, &user_turn_msg, EnvelopeMeta::default(), ans_now)?;
         }
 
         let mut media_paths = Vec::new();
@@ -921,10 +866,6 @@ pub fn load_history_records(path: &Path) -> Vec<TranscriptRecord> {
     fs::read_to_string(path).map(|raw| raw.lines().filter_map(|l| serde_json::from_str::<TranscriptRecord>(l.trim()).ok()).collect()).unwrap_or_default()
 }
 
-pub fn load_history_file(path: &Path) -> Vec<ResponseItem> {
-    load_history_records(path).into_iter().map(|r| r.item).collect()
-}
-
 pub fn compact_companion_items(history: &[ResponseItem], budget: usize) -> Vec<ResponseItem> {
     let total_tokens = |xs: &[ResponseItem]| -> usize { xs.iter().map(ResponseItem::estimated_tokens).sum() };
     if total_tokens(history) <= budget { return history.to_vec(); }
@@ -940,7 +881,7 @@ pub fn compact_companion_items(history: &[ResponseItem], budget: usize) -> Vec<R
     let mut slice: &[ResponseItem] = &stripped;
     while total_tokens(slice) > budget {
         let answered_ids: HashSet<&str> = slice.iter().filter_map(|it| match it {
-            ResponseItem::FunctionCallOutput { call_id, output } if output.starts_with(USER_ANSWER_PREFIX) || output == PENDING_WIRE_NOTE => Some(call_id.as_str()),
+            ResponseItem::FunctionCallOutput { call_id, output } if is_user_answer_text(output) || output == PENDING_WIRE_NOTE => Some(call_id.as_str()),
             _ => None,
         }).collect();
         let qa_starts: Vec<usize> = slice.iter().enumerate().filter_map(|(idx, it)| {

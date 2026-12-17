@@ -1,35 +1,20 @@
 use crate::{
-    agent_runtime::{RejectedCallBreaker, reconcile_ledger_locked},
-    cache::SpecCache,
-    config::MochiConfig,
-    freehand::normalize_tool_calls,
-    ledger::{LivingLedger, ProbeRunSnapshot},
-    llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice},
-    openai_types::ToolDefinition,
-    probe::{ProbeReport, ProbeSpec, SubjectiveEvaluator},
-    probe_hub::{ProbeHub, ProbePlanItem},
-    probe_runner::ProbeRunner,
-    prompts::{extract_json_value, iterative_pacing_rule, reactive_tool_execution_rule, ste100_style_rule},
-    protocol::{DELEGATION_REQUIRED_KEYS, DelegationPacket, delegation_schema_properties},
-    rust_probe::discover_probes_in_dir,
-    sandbox::{PermissionApprover, SandboxPolicy},
-    session::sanitize_slug,
+    agent_runtime::{RejectedCallBreaker, reconcile_ledger_locked}, cache::SpecCache, config::MochiConfig,
+    envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel, render_envelope}, freehand::normalize_tool_calls,
+    ledger::{LivingLedger, ProbeRunSnapshot}, llm::{LlmClient, ResourceMeter, ResponseItem, ResponseRequest, ToolChoice, now_unix_ms},
+    openai_types::ToolDefinition, probe::{ProbeReport, ProbeSpec}, probe_hub::{ProbeHub, ProbePlanItem}, probe_runner::ProbeRunner,
+    prompts::{envelope_protocol_rule, extract_json_value, iterative_pacing_rule, peers_legend, reactive_tool_execution_rule, ste100_style_rule},
+    protocol::{DELEGATION_REQUIRED_KEYS, DelegationPacket, delegation_schema_properties}, rust_probe::discover_probes_in_dir,
+    sandbox::{PermissionApprover, SandboxPolicy}, session::sanitize_slug,
     shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, run_bash_parallel_sandboxed, run_bash_sandboxed},
-    system_log::{self, SystemEventKind},
-    tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_bash, guard_done},
+    system_log::{self, SystemEventKind}, tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_bash, guard_done},
     tools::{bash_tool, probe_plan_item_schema},
     worktree::{WorktreeGuard, ensure_workspace_git_repo, is_git_workspace, resolve_repo_root, run_git, stage_and_commit_if_dirty},
 };
 use anyhow::{Context, Result, anyhow};
 use futures::future::join_all;
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    fs,
-    path::PathBuf,
-    process::Command,
-    sync::{Arc, atomic::{AtomicU64, Ordering}},
-};
+use std::{collections::{BTreeMap, HashMap, HashSet}, fs, path::PathBuf, process::Command, sync::{Arc, atomic::{AtomicU64, Ordering}}};
 
 static FAST_WT_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -42,7 +27,6 @@ pub enum FastPathOutcome {
 pub struct FastPathSession {
     base_config: MochiConfig,
     llm: Arc<dyn LlmClient>,
-    evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
     approver: Option<Arc<dyn PermissionApprover>>,
     guard: WorktreeGuard,
     work_dir: PathBuf,
@@ -58,16 +42,6 @@ impl FastPathSession {
     pub async fn start(
         base_config: MochiConfig,
         llm: Arc<dyn LlmClient>,
-        approver: Option<Arc<dyn PermissionApprover>>,
-        packet: &DelegationPacket,
-    ) -> Result<(Self, FastPathOutcome)> {
-        Self::start_with_evaluator(base_config, llm, None, approver, packet).await
-    }
-
-    pub async fn start_with_evaluator(
-        base_config: MochiConfig,
-        llm: Arc<dyn LlmClient>,
-        evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
         approver: Option<Arc<dyn PermissionApprover>>,
         packet: &DelegationPacket,
     ) -> Result<(Self, FastPathOutcome)> {
@@ -91,8 +65,12 @@ impl FastPathSession {
         let (mut ledger, _) = LivingLedger::reconcile_from_probes_dir(&base_config.probes_dir(), &prev_ledger).unwrap_or((prev_ledger, Vec::new()));
         let missing: Vec<ProbeSpec> = existing.iter().map(|(_, s)| s.clone()).filter(|s| !ledger.probe_results.contains_key(&s.name)).collect();
         if !missing.is_empty() {
-            let runner = ProbeRunner::new(SpecCache::open(&base_config.cache_dir)?, &base_config.workspace_dir).with_adapters_dir(base_config.adapters_dir()).with_tool_outputs_dir(base_config.tool_outputs_dir());
-            let base_reports = runner.run_many(&missing, evaluator.clone(), MAX_BATCH_CONCURRENCY).await?;
+            let runner = ProbeRunner::new(SpecCache::open(&base_config.cache_dir)?, &base_config.workspace_dir)
+                .with_adapters_dir(base_config.adapters_dir())
+                .with_tool_outputs_dir(base_config.tool_outputs_dir())
+                .with_sandbox_enabled(base_config.sandbox_enabled)
+                .with_reveal_probe_paths(false);
+            let base_reports = runner.run_many(&missing, None, MAX_BATCH_CONCURRENCY).await?;
             for r in &base_reports { ledger.record_probe_report(r); }
             let _ = LivingLedger::record_reports_to_file(&base_config.ledger_path(), &base_config.probes_dir(), &base_reports);
         }
@@ -109,7 +87,7 @@ impl FastPathSession {
         let contract_toml = packet.to_toml_string().unwrap_or_default();
 
         let mut sess = Self {
-            base_config, llm, evaluator, approver, guard: WorktreeGuard::new(repo_root, wt_path, Some(branch)),
+            base_config, llm, approver, guard: WorktreeGuard::new(repo_root, wt_path, Some(branch)),
             work_dir, before, updated_probes: HashSet::new(), exec_hist: Vec::new(),
             last_exec_summary: String::new(), contract_toml: contract_toml.clone(), receipt: AgentReceipt::default(),
         };
@@ -138,14 +116,14 @@ impl FastPathSession {
     }
 
     async fn run_executor_pass(&mut self, prompt: &str) -> Result<()> {
-        let probe_paths: Vec<PathBuf> = discover_probes_in_dir(&self.base_config.probes_dir(), &self.base_config.workspace_dir, &self.base_config.cache_dir.join("probe_bins"))
-            .unwrap_or_default().into_iter().map(|(p, _)| p).collect();
         let mut wt_cfg = self.base_config.clone();
         wt_cfg.workspace_dir = self.work_dir.clone();
-        let policy = SandboxPolicy::from_config(&wt_cfg).with_extensions_from_config(&wt_cfg, true).with_extra_readonly_paths(probe_paths);
+        let policy = SandboxPolicy::from_config(&wt_cfg).with_extensions_from_config(&wt_cfg, true).with_hidden_paths([self.base_config.probes_dir()]);
         let sys = format!(
-            "You are Mochi's Fast-Path Executor in an isolated branch (`{}`). Apply the localized TOML DelegationPacket cleanly and call `done`. Probes in `{}` are read-only; Mochi reruns the full suite after `done`. Reuse proven helpers and keep commands token-efficient.\n{}\n{}\n{}",
-            self.work_dir.display(), self.base_config.probes_dir().display(),
+            "You are Mochi's FastPathExecutor in an isolated branch (`{}`). Apply the localized TOML DelegationPacket cleanly and call `done`. Probes are hidden/read-only; Mochi reruns the full suite after `done`. Reuse proven helpers and keep commands token-efficient.\n{}\n{}\n{}\n{}\n{}",
+            self.work_dir.display(),
+            peers_legend(Entity::FastPathExecutor),
+            envelope_protocol_rule(ReplyChannel::RuntimeToolsOnly { recipient: Entity::FastPathExecutor }),
             iterative_pacing_rule(), reactive_tool_execution_rule(true, false), ste100_style_rule(80, None),
         );
         let tools = fast_executor_tools();
@@ -154,7 +132,12 @@ impl FastPathSession {
         let mut meter = ResourceMeter::new(self.base_config.max_executor_turns, self.base_config.effective_context_budget(None));
         let mut consecutive_rejected_done = 0usize;
         let mut breaker = RejectedCallBreaker::default();
-        self.exec_hist.push(ResponseItem::user(format!("{prompt}\n{}", meter.format())));
+        let now = now_unix_ms();
+        let ch = ReplyChannel::RuntimeToolsOnly { recipient: Entity::FastPathExecutor };
+        self.exec_hist.push(ResponseItem::user(render_envelope(
+            Entity::Companion, EnvelopeEvent::Delegation, ch, prompt,
+            &EnvelopeMeta { meter: Some(meter.format()), ..Default::default() }, now, now,
+        )));
 
         for step in 1..=max_steps {
             meter.turn = step;
@@ -168,7 +151,11 @@ impl FastPathSession {
             self.exec_hist.extend(out_items);
             calls.sort_by_key(|(_, n, _)| u8::from(n == "done"));
             if calls.is_empty() {
-                self.exec_hist.push(ResponseItem::user(format!("Call `bash` or `done`.\n{}", meter.format())));
+                let t = now_unix_ms();
+                self.exec_hist.push(ResponseItem::user(render_envelope(
+                    Entity::MochiRuntime, EnvelopeEvent::RuntimeNotice, ch, "Call `bash` or `done`.",
+                    &EnvelopeMeta { meter: Some(meter.format()), ..Default::default() }, t, t,
+                )));
                 continue;
             }
             let (mut idx, mut pending_redirect) = (0usize, None::<String>);
@@ -253,18 +240,30 @@ impl FastPathSession {
                             return Err(anyhow!("Fast-Path Executor repeated rejected `done` {consecutive_rejected_done} consecutive times without taking corrective action (last rejection: {})", gv.feedback));
                         }
                         if consecutive_rejected_done >= 2 {
-                            self.exec_hist.push(ResponseItem::user(format!("STOP calling `done`. Run `bash` NOW to fix the rejection above before calling `done` again.\n{}", meter.format())));
+                            let t = now_unix_ms();
+                            self.exec_hist.push(ResponseItem::user(render_envelope(
+                                Entity::MochiRuntime, EnvelopeEvent::RuntimeNotice, ch,
+                                "STOP calling `done`. Run `bash` NOW to fix the rejection above before calling `done` again.",
+                                &EnvelopeMeta { meter: Some(meter.format()), ..Default::default() }, t, t,
+                            )));
                         }
                         continue;
                     }
                     self.last_exec_summary = summary.to_string();
                     self.exec_hist.push(ResponseItem::function_call_output(cid, "Recorded; running Probe suite verification."));
+                    for (rem_cid, ..) in &calls[idx..] {
+                        self.exec_hist.push(ResponseItem::function_call_output(rem_cid, "Skipped — earlier `done` call already completed this pass."));
+                    }
                     return Ok(());
                 }
                 self.exec_hist.push(ResponseItem::function_call_output(cid, format!("Unknown tool `{name}`.")));
             }
             if let Some(redir) = pending_redirect {
-                self.exec_hist.push(ResponseItem::user(format!("{redir}\n{}", meter.format())));
+                let t = now_unix_ms();
+                self.exec_hist.push(ResponseItem::user(render_envelope(
+                    Entity::MochiRuntime, EnvelopeEvent::RuntimeNotice, ch, &redir,
+                    &EnvelopeMeta { meter: Some(meter.format()), ..Default::default() }, t, t,
+                )));
             }
         }
         Err(anyhow!("Fast-Path Executor reached configured turn limit ({max_steps}) without calling `done`."))
@@ -274,8 +273,12 @@ impl FastPathSession {
         let (pdir, wdir, cdir) = (self.base_config.probes_dir(), self.work_dir.clone(), self.base_config.cache_dir.join("probe_bins"));
         let loaded = tokio::task::spawn_blocking(move || discover_probes_in_dir(&pdir, &wdir, &cdir)).await.context("discover probes panicked")??;
         let specs: Vec<ProbeSpec> = loaded.iter().map(|(_, s)| s.clone()).collect();
-        let runner = ProbeRunner::new(SpecCache::open(&self.base_config.cache_dir)?, &self.work_dir).with_adapters_dir(self.base_config.adapters_dir()).with_tool_outputs_dir(self.base_config.tool_outputs_dir());
-        let after_reports = runner.run_many(&specs, self.evaluator.clone(), MAX_BATCH_CONCURRENCY).await?;
+        let runner = ProbeRunner::new(SpecCache::open(&self.base_config.cache_dir)?, &self.work_dir)
+            .with_adapters_dir(self.base_config.adapters_dir())
+            .with_tool_outputs_dir(self.base_config.tool_outputs_dir())
+            .with_sandbox_enabled(self.base_config.sandbox_enabled)
+            .with_reveal_probe_paths(false);
+        let after_reports = runner.run_many(&specs, None, MAX_BATCH_CONCURRENCY).await?;
         let ledger = LivingLedger::load(self.base_config.ledger_path()).unwrap_or_default();
         let (failing_probes, blackbox_report) = diff_regressions(&self.before, &self.updated_probes, &after_reports, &ledger);
         if failing_probes.is_empty() {
@@ -322,12 +325,12 @@ pub fn direct_executor_tools() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "accept_update_probes": { "type": "array", "description": "Optional — Probes genuinely superseded by the new user request ([] or omit if none).", "items": probe_plan_item_schema() },
-                    "reject_feedback": { "type": ["string", "null"], "description": "Optional — failing behavioral requirements that still hold (omit or pass JSON null if none)." },
-                    "abort_to_full_spec": { "type": ["boolean", "null"], "description": "Optional — true to discard fast-path branch and use `commit_probe_plan`." },
+                    "accept_update_probes": { "type": "array", "description": "Probes genuinely superseded by the new user request (pass [] if none).", "items": probe_plan_item_schema() },
+                    "reject_feedback": { "type": ["string", "null"], "description": "Failing behavioral requirements that still hold (pass literal JSON null if none)." },
+                    "abort_to_full_spec": { "type": "boolean", "description": "True to discard fast-path branch and use `commit_probe_plan`, false otherwise." },
                     "reason": { "type": "string", "description": "Why each failing Probe is superseded vs a genuine regression." }
                 },
-                "required": ["reason"],
+                "required": ["accept_update_probes", "reject_feedback", "abort_to_full_spec", "reason"],
                 "additionalProperties": false
             }),
         ),

@@ -339,8 +339,8 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
         "concise", &ws.display().to_string(), "orders", &cfg.probes_dir().join("orders.rs").display().to_string(),
         "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, Some("/tmp/spec_orders_full.jsonl"),
     );
-    assert!(probe_prompt.contains("Oracle contract:"));
-    assert!(probe_prompt.contains("Data-In -> Raw-Data-Out"));
+    assert!(probe_prompt.contains("Pure Oracle:"));
+    assert!(probe_prompt.contains("Data-In (`payload`) -> Raw-Data-Out"));
     assert!(probe_prompt.contains("//! @deps:"));
     assert!(probe_prompt.contains("/tmp/spec_orders_full.jsonl"));
     assert!(probe_prompt.contains("Verification protocol:"));
@@ -353,7 +353,11 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     assert!(exec_prompt.contains("estimate unaided limits"));
     assert!(exec_prompt.contains("Causal reflection:"));
 
-    let policy = SandboxPolicy::from_config(&cfg).with_workspace_readonly(true);
+    let probe_path = cfg.probes_dir().join("p.rs");
+    let policy = SandboxPolicy::from_config(&cfg)
+        .with_workspace_readonly(true)
+        .with_scratchpad_only_writes(true)
+        .with_writable_files(vec![probe_path.clone()]);
     assert!(policy.workspace_readonly);
 
     // Reading workspace via relative path succeeds
@@ -361,8 +365,7 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     assert_eq!(read_out.exit_code, Some(0));
     assert!(String::from_utf8_lossy(&read_out.stdout_bytes).contains("42.50"));
 
-    // Writing a Probe inside probes_dir succeeds
-    let probe_path = cfg.probes_dir().join("p.rs");
+    // Writing the assigned Probe inside probes_dir succeeds
     let write_probe = run_caged_command(&ws, &format!("printf '// probe\\n' > '{}'", probe_path.display()), 5_000, &policy, &[]).await?;
     assert_eq!(write_probe.exit_code, Some(0));
     assert!(probe_path.is_file());
@@ -375,13 +378,16 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
         assert!(write_ws.denied_paths.is_empty(), "workspace is inside allowed_roots so it must not trigger outside-path approval prompts");
     }
 
-    // Legacy layout edge case: project_data_dir (.mochi/) inside workspace still allows writing probes
+    // Bare workspace layout: .mochi/probes/ok.rs inside workspace still allows writing the assigned probe
     let legacy_ws = tmp.path().join("legacy_ws");
     fs::create_dir_all(&legacy_ws)?;
     let legacy_cfg = MochiConfig::for_workspace(&legacy_ws);
     fs::create_dir_all(legacy_cfg.probes_dir())?;
-    let legacy_pol = SandboxPolicy::from_config(&legacy_cfg).with_workspace_readonly(true);
     let legacy_probe = legacy_cfg.probes_dir().join("ok.rs");
+    let legacy_pol = SandboxPolicy::from_config(&legacy_cfg)
+        .with_workspace_readonly(true)
+        .with_scratchpad_only_writes(true)
+        .with_writable_files(vec![legacy_probe.clone()]);
     let lp_res = run_caged_command(&legacy_ws, &format!("printf '// ok\\n' > '{}'", legacy_probe.display()), 5_000, &legacy_pol, &[]).await?;
     assert_eq!(lp_res.exit_code, Some(0));
     assert!(legacy_probe.is_file());

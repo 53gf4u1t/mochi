@@ -4,11 +4,14 @@ use crate::config::{
     DEFAULT_OPENROUTER_MODELS_URL, DEFAULT_OPENROUTER_URL, UserSettings, is_opencode_url, validate_model_id,
 };
 use crate::http_retry::{RETRY_BACKOFFS_SECS, send_with_retries};
+pub use crate::envelope::{
+    Entity, EnvelopeEvent, EnvelopeMeta, ParsedEnvelope, ReplyChannel, parse_envelope,
+    render_envelope,
+};
 pub use crate::openai_types::{
-    ItemMeta, MessageRole, ModelCaps, ModelResponse, ParsedMessageFooter, ResourceMeter,
-    ResponseItem, ResponseRequest, TextDeltaCallback, ToolChoice, ToolDefinition, TranscriptRecord,
-    format_bubble_timestamp, format_utc_datetime, now_unix_ms, split_message_meta_footer,
-    stamp_message_with_meta,
+    ItemMeta, MessageRole, ModelCaps, ModelResponse, ResourceMeter, ResponseItem, ResponseRequest,
+    TextDeltaCallback, ToolChoice, ToolDefinition, TranscriptRecord, format_bubble_timestamp,
+    format_utc_datetime, now_unix_ms,
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;

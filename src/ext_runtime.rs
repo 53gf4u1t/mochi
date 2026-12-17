@@ -2,7 +2,7 @@ use crate::{
     config::{MochiConfig, UserSettings}, ext_router::{AgentRole, ExtensionKind, ExtensionsStore},
     ext_store::{format_task_extension_hints, search_extensions_fts_batch}, mcp_client::McpManager,
     sandbox::PermissionApprover, session::SessionStore,
-    skills::{SkillEntry, discover_skills_in, exec_read_skill_for_role, format_skills_index_cli},
+    skills::{discover_skills_in, exec_read_skill_for_role, format_skills_index_cli},
 };
 use serde_json::Value;
 use std::{path::{Path, PathBuf}, sync::Arc};
@@ -10,7 +10,7 @@ use std::{path::{Path, PathBuf}, sync::Arc};
 #[derive(Clone)]
 pub struct AgentExtensions {
     pub role: AgentRole, workspace: PathBuf, data_dir: PathBuf, conv_ephemeral: Option<PathBuf>,
-    skills: Vec<SkillEntry>, store: ExtensionsStore, mcp: Arc<McpManager>,
+    store: ExtensionsStore, mcp: Arc<McpManager>,
 }
 
 impl AgentExtensions {
@@ -41,12 +41,10 @@ impl AgentExtensions {
         spill_dir: Option<&Path>,
     ) -> Self {
         let store = ExtensionsStore::load_from(&ExtensionsStore::path_in(config_dir));
-        let skills = discover_skills_in(workspace, data_dir, conv_ephemeral, &store);
         let mut mgr = McpManager::new(workspace.to_path_buf(), config_dir.to_path_buf(), data_dir.to_path_buf(), store.clone(), trusted).with_confirm_new_mcps(confirm_new_mcps, approver);
         if let Some(sd) = spill_dir { mgr = mgr.with_tool_outputs_dir(sd); }
-        Self { role, workspace: workspace.to_path_buf(), data_dir: data_dir.to_path_buf(), conv_ephemeral: conv_ephemeral.map(Path::to_path_buf), skills, store, mcp: Arc::new(mgr) }
+        Self { role, workspace: workspace.to_path_buf(), data_dir: data_dir.to_path_buf(), conv_ephemeral: conv_ephemeral.map(Path::to_path_buf), store, mcp: Arc::new(mgr) }
     }
-    pub fn has_skills(&self) -> bool { self.skills.iter().any(|s| self.store.is_enabled_for(ExtensionKind::Skill, &s.name, self.role)) }
     pub fn task_hints(&self, task_text: &str) -> String { format_task_extension_hints(&self.workspace, &self.data_dir, self.conv_ephemeral.as_deref(), &self.store, self.role, task_text, 5) }
     pub async fn augment_for_bash(&self, mut instructions: String) -> String {
         if !instructions.contains("mochi ext search") { instructions.push_str(format_skills_index_cli()); }

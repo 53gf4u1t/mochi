@@ -1,7 +1,7 @@
 use crate::sandbox::{SandboxBackend, SandboxPolicy, canonicalize_best_effort};
 use anyhow::{Result, anyhow};
 use std::{path::{Path, PathBuf}, process::Stdio, sync::OnceLock, time::Duration};
-use tokio::{io::{AsyncRead, AsyncReadExt}, process::Command};
+use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, process::Command};
 
 const MAX_PIPE_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 type PipeBuf = (Vec<u8>, usize);
@@ -64,17 +64,17 @@ pub fn build_procage_policy_with_net(policy: &SandboxPolicy, extra_once: &[PathB
     use procage::policy::{Access, EnvPolicy, FsRule, FsTarget, Network, Port, Ports, presets};
     use std::{collections::BTreeSet, fs};
     fn push_fs(rules: &mut Vec<FsRule>, tgt: FsTarget, accs: impl IntoIterator<Item = Access>) { for acc in accs { rules.push(FsRule::new(acc, tgt.clone())); } }
-    for d in [&policy.project_root, &policy.project_data_dir, &policy.project_scratchpad, &policy.conv_scratchpad, &policy.conv_assets] { let _ = fs::create_dir_all(d); }
+    for d in [&policy.project_root, &policy.project_scratchpad, &policy.conv_scratchpad, &policy.conv_assets] { let _ = fs::create_dir_all(d); }
+    if !policy.scratchpad_only_writes { let _ = fs::create_dir_all(&policy.adapters_dir); }
     let root_ap = abs_path(&policy.project_root)?;
     let mut p = if policy.workspace_readonly { presets::agent_readonly::v3(&root_ap) } else { presets::build::v3(&root_ap) };
     if policy.is_network_allowed() || allow_network_once { p.net = Network::Ip; }
     else if let Some((_, port, _)) = &policy.bridge && let Ok(bp) = Port::new(*port) { p.net = Network::Loopback(Ports::List(BTreeSet::from([bp]))); }
-    let mut rw_roots = if policy.scratchpad_only_writes { vec![policy.project_scratchpad.clone(), policy.conv_scratchpad.clone(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp")] }
-    else { vec![policy.project_data_dir.clone(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp")] };
+    let mut rw_roots = vec![policy.project_scratchpad.clone(), policy.conv_scratchpad.clone(), policy.conv_assets.clone(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp")];
+    if !policy.scratchpad_only_writes { rw_roots.push(policy.adapters_dir.clone()); }
     if policy.extensions_writable { for d in [&policy.extensions_dir, &policy.ephemeral_extensions_dir].into_iter().flatten() { let _ = fs::create_dir_all(d); rw_roots.push(d.clone()); } }
     if let Ok(g) = policy.extra_allowed.read() { rw_roots.extend(g.iter().cloned()); }
     rw_roots.extend(extra_once.iter().cloned());
-    if policy.scratchpad_only_writes && let Ok(ap) = abs_path(&canonicalize_best_effort(&policy.project_data_dir)) { p.fs.push(FsRule::new(Access::Read, FsTarget::Subpath(ap))); }
     for wf in &policy.writable_files {
         if let Some(par) = wf.parent() { let _ = fs::create_dir_all(par); }
         if !wf.exists() { let _ = fs::OpenOptions::new().create(true).write(true).truncate(false).open(wf); }
@@ -89,7 +89,15 @@ pub fn build_procage_policy_with_net(policy: &SandboxPolicy, extra_once: &[PathB
     if let Ok(home) = std::env::var("HOME") { ro_dirs.extend([".rustup", ".cargo", ".local/bin", ".pyenv", ".nvm", ".volta", ".asdf", ".bun", ".deno", ".uv"].map(|s| Path::new(&home).join(s))); }
     if let Some(dir) = mochi_bin_dir() { ro_dirs.push(dir); }
     for d in ro_dirs.into_iter().filter(|d| d.exists()) { if let Ok(ap) = abs_path(&canonicalize_best_effort(&d)) { push_fs(&mut p.fs, FsTarget::Subpath(ap), [Access::Read, Access::Exec]); } }
+    for ro in [&policy.tool_outputs_dir, &policy.attachments_dir] {
+        if ro.exists() && let Ok(ap) = abs_path(&canonicalize_best_effort(ro)) { p.fs.push(FsRule::new(Access::Read, FsTarget::Subpath(ap))); }
+    }
     for ro in &policy.readonly_paths { if ro.exists() && let Ok(ap) = abs_path(&canonicalize_best_effort(ro)) { push_fs(&mut p.fs, if ro.is_file() { FsTarget::Literal(ap) } else { FsTarget::Subpath(ap) }, [Access::Read, Access::Protect]); } }
+    for hidden in &policy.hidden_paths {
+        if hidden.exists() && let Ok(ap) = abs_path(&canonicalize_best_effort(hidden)) {
+            p.fs.push(FsRule::new(Access::Hide, if hidden.is_file() { FsTarget::Literal(ap) } else { FsTarget::Subpath(ap) }));
+        }
+    }
     if let EnvPolicy::Allowlist(vars) = &mut p.env {
         for k in ["HOME", "RUSTUP_HOME", "CARGO_HOME", "DEVELOPER_DIR", "SDKROOT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "MOCHI_PROJECT_DIR", "MOCHI_PROJECT_SCRATCHPAD", "MOCHI_CONV_DIR", "MOCHI_CONV_SCRATCHPAD", "MOCHI_CONV_ASSETS", "MOCHI_EXTENSIONS_DIR", "MOCHI_EPHEMERAL_EXTENSIONS_DIR", crate::agent_bridge::BRIDGE_ADDR_ENV, crate::agent_bridge::BRIDGE_TOKEN_ENV] { if !vars.iter().any(|v| v == k) { vars.push(k.into()); } }
     }
@@ -111,12 +119,59 @@ fn configure_bash_cmd(cmd: &mut Command, workspace: &Path, command: &str, policy
     if let Some((addr, _, token)) = &policy.bridge { cmd.env(crate::agent_bridge::BRIDGE_ADDR_ENV, addr).env(crate::agent_bridge::BRIDGE_TOKEN_ENV, token); }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn collect_violations<'a>(
+    violations: impl IntoIterator<Item = &'a procage::Violation>,
+    is_path_ok: impl Fn(&Path) -> bool,
+    note_fn: impl Fn(&procage::Violation) -> Option<String>,
+) -> (Vec<PathBuf>, bool, Vec<String>) {
+    let (mut denied_paths, mut denied_net, mut notes) = (Vec::new(), false, Vec::new());
+    for v in violations {
+        let (op, tgt) = (v.operation.to_ascii_lowercase(), v.target.as_deref().unwrap_or(""));
+        if op.contains("network") || op.contains("connect") {
+            if !is_benign_os_metadata(tgt) { denied_net = true; }
+        } else if let Some(t) = &v.target && !is_benign_os_metadata(t) {
+            let tp = canonicalize_best_effort(Path::new(t));
+            if !is_path_ok(&tp) && !denied_paths.contains(&tp) { denied_paths.push(tp); }
+        }
+        if let Some(n) = note_fn(v) { notes.push(n); }
+    }
+    (denied_paths, denied_net, notes)
+}
+
+async fn spawn_uncaged(
+    prog: impl AsRef<std::ffi::OsStr>,
+    configure: impl FnOnce(&mut Command),
+    stdin_bytes: Option<&[u8]>,
+    timeout_ms: u64,
+    label: &str,
+) -> Result<CagedRunOutput> {
+    use process_wrap::tokio::{CommandWrap, KillOnDrop};
+    #[cfg(unix)]
+    use process_wrap::tokio::ProcessGroup;
+    let mut wrap = CommandWrap::with_new(prog, configure);
+    #[cfg(unix)]
+    wrap.wrap(ProcessGroup::leader());
+    wrap.wrap(KillOnDrop);
+    let mut child = wrap.spawn().map_err(|e| anyhow!("spawn {label}: {e}"))?;
+    if let Some(bytes) = stdin_bytes && let Some(mut si) = child.stdin().take() { let _ = si.write_all(bytes).await; }
+    let (out_rx, err_rx) = (child.stdout().take().expect("piped"), child.stderr().take().expect("piped"));
+    let Some(res) = await_pipes(out_rx, err_rx, child.wait(), timeout_ms).await else {
+        let _ = Box::into_pin(child.kill()).await;
+        return Ok(timeout_output(timeout_ms));
+    };
+    let (out, err, st) = res?;
+    Ok(make_output(st.code(), false, out, err, (Vec::new(), false, Vec::new())))
+}
+
 pub async fn run_caged_command(workspace: &Path, command: &str, timeout_ms: u64, policy: &SandboxPolicy, extra_once: &[PathBuf]) -> Result<CagedRunOutput> {
     run_caged_command_with_net(workspace, command, timeout_ms, policy, extra_once, false).await
 }
 
 pub async fn run_caged_command_with_net(workspace: &Path, command: &str, timeout_ms: u64, policy: &SandboxPolicy, extra_once: &[PathBuf], allow_network_once: bool) -> Result<CagedRunOutput> {
-    if !policy.enabled { return run_uncaged(workspace, command, timeout_ms, policy).await; }
+    if !policy.enabled {
+        return spawn_uncaged("bash", |cmd| configure_bash_cmd(cmd, workspace, command, policy), None, timeout_ms, "bash").await;
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         if detect_sandbox_backend() != SandboxBackend::Procage { return Err(anyhow!("OS kernel sandbox (procage) is unavailable in this environment (already sandboxed or unsupported). Pass `--no-sandbox` explicitly if you want to run commands uncaged.")); }
@@ -124,26 +179,20 @@ pub async fn run_caged_command_with_net(workspace: &Path, command: &str, timeout
         let mut cmd = Command::new("bash"); configure_bash_cmd(&mut cmd, workspace, command, policy);
         let procage_pol = build_procage_policy_with_net(policy, extra_once, allow_network_once)?;
         let mut opts = CageOptions::default(); opts.violations = true; opts.lower = opts.lower.accept_spawn_snapshot();
-        // Fail closed on Protect whenever explicit readonly_paths are requested.
-        let relax = Relax::new().leave_out_hide().signals_same_user();
+        let has_existing_hidden = policy.hidden_paths.iter().any(|h| h.exists());
+        let linux_nested_hidden = cfg!(target_os = "linux") && !policy.workspace_readonly
+            && policy.hidden_paths.iter().any(|h| h.exists() && canonicalize_best_effort(h).starts_with(&policy.project_root));
+        let relax = Relax::new().signals_same_user();
+        let relax = if !has_existing_hidden || linux_nested_hidden { relax.leave_out_hide() } else { relax };
         let relax = if policy.readonly_paths.is_empty() { relax.leave_out_protect() } else { relax };
         let (cage, _) = Cage::fit(&procage_pol, &opts, &relax).map_err(|e| anyhow!("OS kernel sandbox refused to initialize ({e}). Pass `--no-sandbox` explicitly to run uncaged."))?;
         let mut child = cage.spawn_async(&mut cmd, &Grants::new()).map_err(|e| anyhow!("OS kernel sandbox failed to spawn command ({e}). Pass `--no-sandbox` explicitly to run uncaged."))?;
         let (out_rx, err_rx) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
         let Some(res) = await_pipes(out_rx, err_rx, child.wait(), timeout_ms).await else { let _ = child.kill_all().await; return Ok(timeout_output(timeout_ms)); };
         let (out, err, status) = res?;
-        let (mut denied_paths, mut denied_net, mut notes) = (Vec::new(), false, Vec::new());
-        for v in child.violations().iter() {
-            let op = v.operation.to_ascii_lowercase();
-            if op.contains("network") || op.contains("connect") { denied_net = true; }
-            else if let Some(t) = &v.target {
-                let tp = canonicalize_best_effort(Path::new(t));
-                if !policy.is_path_allowed(&tp, extra_once) && !is_benign_os_metadata(t) && !denied_paths.contains(&tp) { denied_paths.push(tp); }
-            }
-            if let Some(sug) = procage::suggest(&procage_pol, v) { notes.push(format!("{}: {sug}", v.operation)); }
-        }
+        let viols = collect_violations(child.violations().iter(), |tp| policy.is_path_allowed(tp, extra_once), |v| procage::suggest(&procage_pol, v).map(|s| format!("{}: {s}", v.operation)));
         let _ = child.kill_all().await;
-        Ok(make_output(status.code(), false, out, err, (denied_paths, denied_net, notes)))
+        Ok(make_output(status.code(), false, out, err, viols))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     { Err(anyhow!("OS kernel sandboxing is not supported on this platform; pass `--no-sandbox` explicitly to run uncaged.")) }
@@ -153,18 +202,57 @@ pub async fn run_caged_command_with_net(workspace: &Path, command: &str, timeout
 fn is_benign_os_metadata(raw: &str) -> bool {
     raw.starts_with("/dev") || raw.starts_with("/Library/Preferences") || raw.ends_with("vfs.disk-space")
         || raw.contains("/Library/Preferences/.GlobalPreferences") || raw.contains("/Library/Preferences/ByHost/.GlobalPreferences")
+        || raw == "/private/var/run/syslog" || raw == "/var/run/syslog"
 }
 
-async fn run_uncaged(workspace: &Path, command: &str, timeout_ms: u64, policy: &SandboxPolicy) -> Result<CagedRunOutput> {
-    use process_wrap::tokio::{CommandWrap, KillOnDrop};
-    #[cfg(unix)]
-    use process_wrap::tokio::ProcessGroup;
-    let mut wrap = CommandWrap::with_new("bash", |cmd| configure_bash_cmd(cmd, workspace, command, policy));
-    #[cfg(unix)]
-    wrap.wrap(ProcessGroup::leader());
-    wrap.wrap(KillOnDrop);
-    let mut child = wrap.spawn()?;
-    let (out_rx, err_rx) = (child.stdout().take().expect("piped"), child.stderr().take().expect("piped"));
-    let Some(res) = await_pipes(out_rx, err_rx, child.wait(), timeout_ms).await else { let _ = Box::into_pin(child.kill()).await; return Ok(timeout_output(timeout_ms)); };
-    let (out, err, st) = res?; Ok(make_output(st.code(), false, out, err, (Vec::new(), false, Vec::new())))
+/// Runs a compiled Rust Probe binary (`--describe` or `--check`) inside a zero-workspace,
+/// zero-network `procage` cage (`presets::minimal::v3()`), failing closed when sandboxing is on.
+pub async fn run_pure_probe_binary(binary: &Path, args: &[&str], stdin_bytes: Option<&[u8]>, timeout_ms: u64, sandbox_enabled: bool) -> Result<CagedRunOutput> {
+    let isolated_cwd = tempfile::tempdir().map_err(|e| anyhow!("create isolated temp dir for pure probe: {e}"))?;
+    let eff_timeout = timeout_ms.max(50);
+    if !sandbox_enabled {
+        let label = format!("pure probe `{}`", binary.display());
+        return spawn_uncaged(binary, |cmd| {
+            cmd.args(args).current_dir(isolated_cwd.path()).stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+            for (k, _) in std::env::vars_os() { if k.to_string_lossy().starts_with("MOCHI_") { cmd.env_remove(k); } }
+        }, stdin_bytes, eff_timeout, &label).await;
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        if detect_sandbox_backend() != SandboxBackend::Procage {
+            return Err(anyhow!("OS kernel sandbox (procage) is unavailable for pure probe execution. Pass `--no-sandbox` explicitly to run uncaged."));
+        }
+        use procage::{native::{Cage, CageOptions, Grants}, policy::{Access, EnvPolicy, FsRule, FsTarget, Network, Relax, presets}};
+        let (canon_bin, canon_cwd) = (canonicalize_best_effort(binary), canonicalize_best_effort(isolated_cwd.path()));
+        let (bin_ap, cwd_ap) = (abs_path(&canon_bin)?, abs_path(&canon_cwd)?);
+        let mut p = presets::minimal::v3();
+        p.net = Network::None;
+        p.fs.extend([
+            FsRule::new(Access::Read, FsTarget::Literal(bin_ap.clone())), FsRule::new(Access::Exec, FsTarget::Literal(bin_ap)),
+            FsRule::new(Access::Read, FsTarget::Subpath(cwd_ap.clone())), FsRule::new(Access::Write, FsTarget::Subpath(cwd_ap)),
+        ]);
+        p.env = EnvPolicy::Allowlist(vec!["LANG".into(), "LC_ALL".into()]);
+        let mut cmd = Command::new(&canon_bin);
+        cmd.args(args).current_dir(&canon_cwd).stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut opts = CageOptions::default(); opts.violations = true; opts.lower = opts.lower.accept_spawn_snapshot();
+        let (cage, _) = Cage::fit(&p, &opts, &Relax::new().signals_same_user()).map_err(|e| anyhow!("pure probe sandbox refused to initialize ({e})"))?;
+        let mut child = cage.spawn_async(&mut cmd, &Grants::new()).map_err(|e| anyhow!("pure probe sandbox failed to spawn `{}` ({e})", binary.display()))?;
+        if let Some(bytes) = stdin_bytes && let Some(mut si) = child.stdin.take() { let _ = si.write_all(bytes).await; }
+        let (out_rx, err_rx) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
+        let Some(res) = await_pipes(out_rx, err_rx, child.wait(), eff_timeout).await else { let _ = child.kill_all().await; return Ok(timeout_output(eff_timeout)); };
+        let (out, err, status) = res?;
+        let viols = collect_violations(child.violations().iter(), |tp| tp.starts_with(&canon_cwd) || tp == canon_bin, |v| Some(format!("{} {}", v.operation, v.target.as_deref().unwrap_or(""))));
+        let _ = child.kill_all().await;
+        Ok(make_output(status.code(), false, out, err, viols))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    { Err(anyhow!("OS kernel sandboxing is not supported on this platform; pass `--no-sandbox` explicitly to run uncaged.")) }
+}
+
+/// Blocking wrapper over `run_pure_probe_binary` for sync Probe loading (`--describe`).
+pub fn run_pure_probe_binary_sync(binary: &Path, args: &[&str], stdin_bytes: Option<&[u8]>, timeout_ms: u64, sandbox_enabled: bool) -> Result<CagedRunOutput> {
+    let run_once = || tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(run_pure_probe_binary(binary, args, stdin_bytes, timeout_ms, sandbox_enabled));
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| s.spawn(run_once).join().map_err(|_| anyhow!("pure probe sync runner thread panicked"))?)
+    } else { run_once() }
 }

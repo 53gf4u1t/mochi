@@ -96,11 +96,11 @@ pub(crate) fn plan_tool() -> ToolDefinition {
 }
 
 pub(crate) fn mark_prunable_tool() -> ToolDefinition {
-    td("mark_prunable", "Prune finished, superseded, or dead-end `[cN]` outputs to keep working context sharp and cheap (batch alongside your next tool call; never a checkpoint for outputs you still need).", json!({
+    td("mark_prunable", "Prune finished, superseded, or dead-end `[cN]` outputs to keep working context sharp and cheap (never a checkpoint for outputs you still need).", json!({
         "call_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Finished `[cN]` IDs whose raw text is no longer needed."},
-        "note": s_opt("Optional — exact durable facts to retain (paths, symbols, lines, values). Omit or pass literal JSON null for dead ends (never \"None\")."),
+        "note": s_opt("Exact durable facts to retain (paths, symbols, lines, values). Pass literal JSON null for dead ends (never \"None\")."),
         "reason": s("Why these specific `[cN]` outputs are finished or superseded.")
-    }), &["call_ids", "reason"])
+    }), &["call_ids", "note", "reason"])
 }
 
 pub fn system_enhancer_tools(web_enabled: bool) -> Vec<ToolDefinition> {
@@ -146,12 +146,12 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
         mark_prunable_tool(),
         td("adjudicate_appeal", "Submit final adjudication for an Executor SBAR Appeal (verify any Probe edit via `mochi probe check` first).", json!({
             "resolution": {"type": "string", "enum": ["probe_fixed", "reject_appeal", "escalate_to_user"], "description": "`probe_fixed`: ONLY after fixing a verified defect in the Probe `.rs` file; `reject_appeal`: Probe is valid and fault is in Executor's code, Adapter, or proof; `escalate_to_user`: irreconcilable user-requirement contradiction."},
-            "explanation": s_opt("Required when resolution=probe_fixed — exact defect fixed in the Probe `.rs` file. Omit or pass JSON null otherwise."),
-            "question": s_opt("Required when resolution=escalate_to_user — plain-language user question. Omit or pass JSON null otherwise."),
-            "contradiction": s_opt("Required when resolution=escalate_to_user — exact requirement contradiction. Omit or pass JSON null otherwise."),
-            "guidance": s_opt("Required when resolution=reject_appeal — concrete diagnosis of why the Probe is valid and what Executor must fix in its code or Adapter. Omit or pass JSON null otherwise."),
+            "explanation": s_opt("Required when resolution=probe_fixed — exact defect fixed in the Probe `.rs` file. Pass literal JSON null otherwise."),
+            "question": s_opt("Required when resolution=escalate_to_user — plain-language user question. Pass literal JSON null otherwise."),
+            "contradiction": s_opt("Required when resolution=escalate_to_user — exact requirement contradiction. Pass literal JSON null otherwise."),
+            "guidance": s_opt("Required when resolution=reject_appeal — concrete diagnosis of why the Probe is valid and what Executor must fix in its code or Adapter. Pass literal JSON null otherwise."),
             "reason": s("Why this resolution matches the observed Probe and Adapter evidence without weakening the Probe bar.")
-        }), &["resolution", "reason"]),
+        }), &["resolution", "explanation", "question", "contradiction", "guidance", "reason"]),
     ]).clone()
 }
 
@@ -175,18 +175,18 @@ pub fn exploiter_tools() -> Vec<ToolDefinition> {
     static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
     CACHE.get_or_init(|| vec![
         plan_tool(),
-        bash_tool_with_reason("Run a sandboxed bash command to build, stage, or execute concrete bypass attacks in scratchpad.", "Concrete adversarial attack, generator, fake Adapter, or `mochi probe check` step."),
+        bash_tool_with_reason("Run a sandboxed bash command to test weak checks or stage an honest Adapter in scratchpad.", "Concrete loophole test, stress input check, honest Adapter build, or `mochi probe check` step."),
         mark_prunable_tool(),
-        td("report_output_exploit", "Submit an intentionally wrong Adapter output JSON that wrongly passes `--check <request_id>`.", json!({
-            "why_wrong": s("Exact requirement violation and loophole class."),
+        td("report_output_exploit", "Submit a genuinely WRONG, contradictory, incomplete, or vacuous self-report output JSON that mistakenly passes `--check <request_id>` (never hand-typed valid output).", json!({
+            "why_wrong": s("Exact requirement violation and loophole class in the output data itself."),
             "request_id": s("Probe request ID to test."),
-            "exploit_output_json": s("Raw JSON string of the wrong Adapter output.")
+            "exploit_output_json": s("Raw JSON string of the defective/wrong output.")
         }), &["why_wrong", "request_id", "exploit_output_json"]),
-        td("report_adapter_exploit", "Submit a fake/wrong executable NDJSON Adapter in scratchpad that wrongly passes all Probe requests.", json!({
-            "why_wrong": s("Exact requirement violation and loophole class."),
-            "adapter_path": s("Path to fake NDJSON Adapter inside scratchpad or /tmp."),
-            "setup_command": s_opt("Optional — throwaway workspace setup command. Omit or pass JSON null if none.")
-        }), &["why_wrong", "adapter_path"]),
+        td("report_shortcut_exploit", "Prove an unfixed baseline or shortcutting/broken workspace implementation (via `setup_command` + honest NDJSON Adapter exercising the workspace) still passes all Probe checks.", json!({
+            "why_wrong": s("Exact Deliverable Brief requirement violated by the unfixed/shortcutting workspace implementation."),
+            "adapter_path": s("Path to honest executable/#! NDJSON Adapter in scratchpad or /tmp exercising the workspace."),
+            "setup_command": s_opt("Shell command applying a broken/shortcutting patch to the isolated workspace copy, or literal JSON null to test the unfixed baseline workspace.")
+        }), &["why_wrong", "adapter_path", "setup_command"]),
         td("finalize_probe", "Request to lock this Probe ONLY after concrete adversarial attacks fail to break it.", json!({
             "summary": s("Concrete attacks tried, why each failed, and loophole classes covered (<=2000 chars)."),
             "reason": s("Why no untested realistic shortcut or boundary loophole remains.")
