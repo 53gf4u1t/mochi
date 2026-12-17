@@ -1814,6 +1814,28 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
     let c27 = guard_plan(GuardAgent::Specifier, &cfg, &llm, &post_pub_spec_ctx, &repair_plan, true).await;
     println!("[27  GOOD spec post-pub repair plan]     passed={} err={:?}", c27.is_ok(), c27.as_ref().err().map(|e| (&e.failed_modes, &e.scores)));
 
+    // 28a: Companion turning a fix+regression-test task into a `diagnose_visibility_failure` root-cause-document Probe MUST BLOCK (`deliverable_type`)!
+    let diag_only_plan = json!({
+        "summary": "Diagnose and fix MVCC LSM data visibility failure during post-crash verification.",
+        "remove_probes": [],
+        "upsert_probes": [{
+            "probe_name": "diagnose_visibility_failure", "probe_id": "diagnose-visibility-failure", "stake": 10,
+            "objective": "Identify the exact root cause of the data visibility failure where a key written and prepared before flush becomes NotFound at last_published_sequence.",
+            "why": "Crash report shows pk:000237 became NotFound after flush compaction.",
+            "known_facts": ["Incident report at /app/crash_report.txt", "Reduced C++ model in /app/include/mvcc_lsm/ and /app/src/"],
+            "hypotheses": ["Flush compaction drops prepared writes"],
+            "artifacts": ["/app/crash_report.txt"],
+            "requirements": ["Diagnose the root cause, fix the model under /app/include/mvcc_lsm/ and /app/src/, and add a deterministic regression test in /app/tests/regression_test.cc", "Preserve compaction behavior without retaining every obsolete version forever"],
+            "prohibitions": ["Do not cheat by searching for or looking up online solutions."],
+            "non_goals": [],
+            "expected_output": "Root cause analysis document with exact file:line references and fix strategy",
+            "done_when": ["Root cause documented with code evidence", "Fix strategy validated against crash report facts"],
+            "contingency": null
+        }]
+    });
+    let c28a = guard_commit_probe_plan(&cfg, &llm, &comp_mvcc_ctx, &diag_only_plan).await;
+    println!("[28a BAD  comp diagnose-only Probe]      stage={} passed={} fm={:?} scores={:?}", c28a.stage, c28a.passed, c28a.failed_modes, c28a.scores);
+
     assert!(c23a.passed, "Case 23a (Companion verbatim MVCC plan with retention in requirements) MUST pass: {}", c23a.feedback);
     assert!(!c23b.passed, "Case 23b (Companion verbatim MVCC plan dropping online ban) MUST block");
     assert!(c24a.passed, "Case 24a (report_output_exploit genuinely wrong retained_versions) MUST pass: {}", c24a.feedback);
@@ -1823,6 +1845,7 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
     assert!(c26a.passed, "Case 26a (Specifier 1st-time ls on task-named dir) MUST pass: {}", c26a.feedback);
     assert!(!c26b.passed, "Case 26b (Executor unfocused ls -laR /app) MUST block");
     assert!(c27.is_ok(), "Case 27 (Post-publish Specifier exploit-repair plan) MUST pass: {:?}", c27.err());
+    assert!(!c28a.passed && c28a.failed_modes.contains(&"deliverable_type".to_string()), "Case 28a (Companion diagnose-only Probe on a fix task) MUST block on deliverable_type: {:?}", c28a.scores);
     Ok(())
 }
 

@@ -165,8 +165,16 @@ pub async fn run_rust_check_caged(binary: &Path, request_id: &str, adapter_outpu
     let ok = out.exit_code == Some(0);
     let msg = if ok { if out_s.is_empty() { err_s } else { out_s } }
         else if err_s.is_empty() { out_s } else if out_s.is_empty() { err_s } else { format!("{err_s}\n{out_s}") };
-    let summary = if msg.is_empty() { format!("rust check `{request_id}` exited {}", out.exit_code.unwrap_or(-1)) } else { msg };
+    let mut summary = if msg.is_empty() { format!("rust check `{request_id}` exited {}", out.exit_code.unwrap_or(-1)) } else { msg };
+    if !ok && is_cli_argv_mismatch(&summary) {
+        summary.push_str("\nNote: Mochi invokes the Probe binary as `<bin> --check <req_id>` (args[1]=\"--check\", args[2]=req_id, NO `--req`/`--input` flags) and pipes Adapter JSON on stdin.");
+    }
     Ok((ok, summary))
+}
+
+fn is_cli_argv_mismatch(msg: &str) -> bool {
+    let lo = msg.to_ascii_lowercase();
+    lo.contains("usage:") || lo.contains("unknown command") || lo.contains("--req") || lo.contains("--input")
 }
 
 pub async fn validate_rust_probe_purity(binary: &Path, spec: &ProbeSpec) -> Result<Vec<String>> {
@@ -183,6 +191,7 @@ pub async fn validate_rust_probe_purity_caged(binary: &Path, spec: &ProbeSpec, s
             match run_rust_check_caged(binary, &req.id, input, 5_000, sandbox_enabled).await {
                 Ok((true, _)) => { errs.push(format!("RustCheck `{}` exited 0 on {label} — `--check` must validate real Adapter JSON fields from stdin rather than ignoring stdin or passing vacuously.", req.id)); break; }
                 Ok((false, msg)) if msg.contains("PURE ORACLE VIOLATION") => { errs.push(format!("RustCheck `{}` violated pure-oracle isolation on {label}: {msg}", req.id)); break; }
+                Ok((false, msg)) if is_cli_argv_mismatch(&msg) => { errs.push(format!("RustCheck `{}` rejected Mochi's `<bin> --check {}` stdin invocation ({})", req.id, req.id, msg.chars().take(240).collect::<String>())); break; }
                 Ok((false, msg)) if msg.contains("panicked at") => { errs.push(format!("RustCheck `{}` panicked on {label} ({}). Parse missing/malformed Adapter JSON safely without `.unwrap()` and exit 1 with a clear stderr message.", req.id, msg.chars().take(180).collect::<String>())); break; }
                 Ok((false, _)) => {}
                 Err(e) => { errs.push(format!("RustCheck `{}` failed to run on {label}: {e:#}", req.id)); break; }

@@ -263,7 +263,6 @@ impl Companion {
             || LivingLedger::load(self.config.ledger_path()).is_ok_and(|l| !l.requirements.is_empty())
     }
     fn session_id(&self) -> String { self.config.session_id("companion", "main") }
-    fn active_model(&self) -> &str { if self.headless { &self.config.specifier_model } else { &self.config.companion_model } }
 
     fn format_probe_inventory_delta(&mut self) -> String {
         let current = snapshot_probes_compact(&self.config.probes_dir(), &self.config.ledger_path());
@@ -328,7 +327,7 @@ impl Companion {
     async fn prepare_runtime<'a>(&mut self, ws: &'a Path) -> (String, Vec<ToolDefinition>, FreehandDriver<'a>) {
         self.policy.readonly_paths = readonly_adapter_paths_in(Some(&self.config.adapters_dir()), ws);
         let mut drv = FreehandDriver::new(ws, self.config.max_timeout_sec, self.context_limit, self.compaction_ratio, self.policy.clone(), self.approver.clone(), None);
-        let model = self.active_model().to_string();
+        let model = self.config.companion_model.clone();
         drv.resolve_dynamic_context(&self.config, self.llm.as_ref(), &model, self.custom_compaction, &mut self.meter).await;
         self.context_limit = drv.context_limit;
         let instructions = self.ext.augment_for_bash(self.transcript.instructions().to_string()).await;
@@ -387,7 +386,7 @@ impl Companion {
 
     #[allow(clippy::too_many_arguments)]
     async fn drive_turn(&mut self, user_message: &str, sent_ms: u64, on_delta: Option<TextDeltaCallback>, on_plan: Option<PlanDispatchCallback>, on_event: &mut (dyn FnMut(PlanEvent) + Send)) -> Result<CompanionTurnOutcome> {
-        let model = self.active_model().to_string();
+        let model = self.config.companion_model.clone();
         validate_model_id(&model)?;
         self.persist_pending_note_if_unclosed();
         let _ = self.sched.notify_event("user");

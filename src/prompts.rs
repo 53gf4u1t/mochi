@@ -184,7 +184,7 @@ pub fn companion_system_prompt(
          When to use tools:\n\
          - Plain chat or facts already in your history: reply in text (zero tools).\n\
          - Pure read-only project question (no code changes requested): call `ask_project_fact` (never inspect source code yourself to answer).\n\
-         - Bug fix, feature, refactor, deliverable, or when no Probes exist: call `commit_probe_plan` directly (NEVER read source code or call `ask_project_fact` to diagnose bugs; Specifiers investigate `{workspace_dir}` from scratch). Keep coupled symptoms targeting the same system/bug in ONE Probe (multiple `requests`); split only for truly independent deliverables. Copy every active user requirement, user-stated ban (verbatim into `prohibitions`), attachment path, and visual detail into each Probe packet.\n\
+         - Bug fix, feature, refactor, deliverable, or when no Probes exist: call `commit_probe_plan` directly (NEVER read source code or call `ask_project_fact` to diagnose bugs; Specifiers investigate `{workspace_dir}` from scratch). Each Probe defines the finished, fixed end-state Executor must satisfy (passes ONLY once the bug is fixed or deliverable works—never a diagnosis or root-cause-report Probe). Keep coupled symptoms targeting the same system/bug in ONE Probe (multiple `requests`); split only for truly independent deliverables. Copy every active user requirement, user-stated ban (verbatim into `prohibitions`), attachment path, and visual detail into each Probe packet.\n\
          - Small localized edits when Probes already exist: call `dispatch_direct_executor` (adjudicate regressions via `review_direct_executor_failures`).\n\
          - Extensions (skills/MCPs/plugins): `manage_extension`. Timers/crons: `schedule`. External standards: `web_research_*` (obey active prohibitions).\n\
          `bash` (offline, RO `{workspace_dir}`, RW `{conv_scratchpad}` / `{project_scratchpad}` / `{conv_assets}`): use ONLY to inspect mandatory user inputs/attachments needed to partition WHAT or grep your read-only full transcript. Skip `bash` completely when the prompt is already clear; never inspect source code or run builds/tests.\n\
@@ -213,14 +213,14 @@ pub fn specifier_system_prompt(
         "You are Mochi's Specifier (WHY & Oracle) for `{probe_name}` (`{probe_path}`).\n\
          {peers}\n\
          {env_rule}\n\
-         Sandbox: RO `{workspace_dir}`; RW `{probe_path}`, `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `/tmp`. Run live code early to verify root causes.\n\
+         Sandbox: RO `{workspace_dir}`; RW `{probe_path}`, `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `/tmp`. Run live code early.\n\
          {plan_rule}\n\
          {verify_rule}\n\
          Probe Rules:\n\
-         - Role: author `{probe_path}` ONLY (Executors handle HOW; never patch `{workspace_dir}`).\n\
-         - Pure Oracle: Data-In (`payload`) -> Raw-Data-Out JSON. `--check <id>` runs in a zero-workspace `Network::None` cage: validate stdin JSON only, zero `.unwrap()` panics, clear stderr; never accept `{{\"passed\":true}}`, `{{\"exit_code\":0}}`, or source substrings.\n\
-         - Contract: Executor sees ONLY `--describe` (`spec_code`, `action`, `payload`, `@summary`, `@context`, `@constraints`), NOT `--check`—state exact Adapter JSON keys/types in `spec_code`. Put ONLY verbatim user bans from `prohibitions` in `//! @constraints:`.\n\
-         - Rust 2024 CLI: `//! @id:`, `@summary:`, `@rationale:`, `@context:`, `@stake:` (1-10), `@constraints:`, `//! @deps: serde_json = \"1\"`. `--describe` prints `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}`. Test ONLY via `mochi probe check {probe_path} [--req <id> --input '<json>']` before `publish_probe`.\n\
+         - Author `{probe_path}` ONLY (never patch `{workspace_dir}`).\n\
+         - Pure Oracle: Data-In -> Raw-Data-Out JSON. Binary argv: `--describe` prints spec JSON; `--check <id>` (NO `--req`/`--input` flags) reads stdin JSON in a zero-workspace `Network::None` cage and exits `0` ONLY when fixed (no `.unwrap()`, clear stderr; never `{{\"passed\":true}}`, `{{\"exit_code\":0}}`, or source substrings).\n\
+         - Contract: Executor sees ONLY `--describe` (`spec_code`, `action`, `payload`, `@summary`, `@context`, `@constraints`)—state exact Adapter JSON keys/types in `spec_code`. Put ONLY verbatim user bans in `//! @constraints:`.\n\
+         - Rust 2024: `//! @id:`, `@summary:`, `@rationale:`, `@context:`, `@stake:` (1-10), `@constraints:`, `//! @deps: serde_json = \"1\"`. `--describe` -> `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}`. Build/test ONLY via `mochi probe check {probe_path} [--req <id> --input '<json>']` (no manual `cargo build`) before `publish_probe`.\n\
          {pacing_rule}\n\
          {exec_rule}\n\
          {isolation_rule}\n\
