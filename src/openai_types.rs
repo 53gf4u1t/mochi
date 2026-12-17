@@ -230,12 +230,12 @@ impl Default for ModelCaps {
 pub struct ResourceMeter {
     pub turn: usize, pub max_turns: usize, pub context_tokens: usize, pub context_limit: usize,
     pub compaction_ratio: f32, pub live_outputs: usize, pub live_output_tokens: usize,
-    pub live_handles: Vec<String>, pub cost_usd: f64, pub cached_tokens: u64, started_at: Instant,
+    pub cost_usd: f64, pub cached_tokens: u64, started_at: Instant,
 }
 impl ResourceMeter {
     pub const CONTEXT_ROT_GATE_TOKENS: usize = 64_000;
     pub fn new(max_turns: usize, context_limit: usize) -> Self {
-        Self { turn: 0, max_turns, context_tokens: 0, context_limit, compaction_ratio: 0.75, live_outputs: 0, live_output_tokens: 0, live_handles: Vec::new(), cost_usd: 0.0, cached_tokens: 0, started_at: Instant::now() }
+        Self { turn: 0, max_turns, context_tokens: 0, context_limit, compaction_ratio: 0.75, live_outputs: 0, live_output_tokens: 0, cost_usd: 0.0, cached_tokens: 0, started_at: Instant::now() }
     }
     pub fn with_compaction_ratio(mut self, ratio: f32) -> Self { self.compaction_ratio = ratio.clamp(0.1, 0.99); self }
     pub fn compaction_threshold(&self) -> usize { ((self.context_limit as f32) * self.compaction_ratio).max(1.0) as usize }
@@ -248,13 +248,9 @@ impl ResourceMeter {
         let time_str = if el >= 60 { format!("{}m {:02}s", el / 60, el % 60) } else { format!("{el}s") };
         let turn_str = if self.max_turns == 0 { format!("Turn {}", self.turn) } else { format!("Turn {}/{}", self.turn, self.max_turns) };
         let (cut, gate) = (self.compaction_threshold().max(1), self.context_gate_threshold());
-        let handles = if self.live_handles.is_empty() { format!("{} live", self.live_outputs) }
-            else if self.live_handles.len() <= 6 { self.live_handles.join(",") }
-            else { format!("{},+{} more", self.live_handles[..6].join(","), self.live_handles.len() - 6) };
         let prune = if self.live_outputs == 0 { String::new() }
-            else if self.context_tokens >= gate && self.live_output_tokens >= 6_000 { format!(" | WARN: prune gate ({}/{} tok; unmarked [{handles}], ~{} tok) — call mark_prunable NOW", fmt_commas(self.context_tokens), fmt_commas(gate), fmt_commas(self.live_output_tokens)) }
-            else if self.live_outputs >= 2 { format!(" | Unmarked [{handles}] (~{} tok) — tag finished via mark_prunable", fmt_commas(self.live_output_tokens)) }
-            else { format!(" | Unmarked [{handles}] (~{} tok)", fmt_commas(self.live_output_tokens)) };
+            else if self.context_tokens >= gate && self.live_output_tokens >= 6_000 { format!(" | WARN: prune gate ({}/{} tok; {} unmarked, ~{} tok) — call mark_prunable NOW", fmt_commas(self.context_tokens), fmt_commas(gate), self.live_outputs, fmt_commas(self.live_output_tokens)) }
+            else { format!(" | {} unmarked (~{} tok)", self.live_outputs, fmt_commas(self.live_output_tokens)) };
         format!("[{turn_str} | Context {}/{} (auto-cut @ {}){prune} | Cost ${:.4} | Time {time_str}]", fmt_commas(self.context_tokens), fmt_commas(self.context_limit), fmt_commas(cut), self.cost_usd)
     }
 }

@@ -794,16 +794,16 @@ async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() ->
     tx.sync_meter(&mut meter);
     let line_before = meter.format();
     assert!(
-        line_before.contains("Unmarked [c1,c2,c3,c4,c5,c6]") && line_before.contains("tag finished via mark_prunable") && !line_before.contains("WARN"),
-        "meter must surface live unmarked handles continuously: {line_before}"
+        line_before.contains("6 unmarked") && !line_before.contains("c1,c2") && !line_before.contains("WARN"),
+        "meter must show compact count-only unmarked stats: {line_before}"
     );
-    let ack = tx.apply_mark_prunable("m1", &["c1".into(), "c2".into(), "c3".into(), "c4".into()], None);
+    let ack = tx.apply_mark_prunable("m1", &["1-4".into()], None);
     assert!(ack.starts_with("ok (4 marked"), "ack={ack}");
     tx.sync_meter(&mut meter);
     let line_after = meter.format();
     assert!(
-        line_after.contains("Unmarked [c5,c6]"),
-        "meter must immediately drop tagged handles after mark_prunable: {line_after}"
+        line_after.contains("2 unmarked"),
+        "meter must immediately reflect remaining unmarked count after range mark_prunable: {line_after}"
     );
     Ok(())
 }

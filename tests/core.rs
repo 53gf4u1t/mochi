@@ -1096,22 +1096,21 @@ fn context_gate_reasoning_paired_gc_and_three_tier_resource_meter() -> Result<()
     use mochi::tool_guard::GuardAgent;
     use mochi::transcript::Transcript;
 
-    // 1. ResourceMeter surfaces live unmarked handles continuously and caps the prune gate at 64k on large windows.
+    // 1. ResourceMeter shows compact count-only unmarked stats and caps the prune gate at 64k on large windows.
     let mut meter = ResourceMeter::new(64, 100_000).with_compaction_ratio(0.75); // cut = 75,000, gate = 60,000
     assert_eq!(meter.context_gate_threshold(), 60_000);
     let big_meter = ResourceMeter::new(64, 800_000).with_compaction_ratio(0.75); // cut = 600,000, gate capped at 64,000
     assert_eq!(big_meter.context_gate_threshold(), 64_000);
     meter.turn = 6;
     meter.live_outputs = 7;
-    meter.live_handles = (1..=7).map(|i| format!("c{i}")).collect();
     meter.live_output_tokens = 8_000;
     meter.context_tokens = 20_000;
     let m_low = meter.format();
-    assert!(m_low.contains("Unmarked [c1,c2,c3,c4,c5,c6,+1 more]") && m_low.contains("tag finished via mark_prunable") && !m_low.contains("WARN"), "got: {m_low}");
+    assert!(m_low.contains("7 unmarked (~8,000 tok)") && !m_low.contains("c1,c2") && !m_low.contains("WARN"), "got: {m_low}");
 
     meter.context_tokens = 62_000; // >= 60,000 gate
     let m_high = meter.format();
-    assert!(m_high.contains("WARN: prune gate (62,000/60,000 tok;") && m_high.contains("call mark_prunable NOW"), "got: {m_high}");
+    assert!(m_high.contains("WARN: prune gate (62,000/60,000 tok; 7 unmarked, ~8,000 tok)") && m_high.contains("call mark_prunable NOW"), "got: {m_high}");
 
     // 2. True 3-part live_prunable_stats() + reasoning-paired GC + ContextGate enforcement.
     let dir = tempdir()?;
@@ -1181,10 +1180,14 @@ fn context_gate_reasoning_paired_gc_and_three_tier_resource_meter() -> Result<()
     assert!(cg.check_tool_allowed(&llm, "publish_probe").is_none());
     assert_eq!(llm.recorded_calls().len(), 0, "ContextGate must use 0 LLM/Decision calls");
 
-    // Now mark c2..c5 prunable -> record_pruned disarms gate -> maybe_gc_or_compact sweeps IMMEDIATELY (force=true)
+    // Now mark c2-c5 via inclusive range syntax (also verify reversed/hostile ranges reject cleanly!) ->
+    // record_pruned disarms gate -> maybe_gc_or_compact sweeps IMMEDIATELY (force=true)
     // and drops ALL paired Reasoning blocks (rs_a, rs_b1..b3) without hitting emergency_compact!
-    tx.push(ResponseItem::function_call("mk2", "mark_prunable", r#"{"call_ids":["c2","c3","c4","c5"],"note":"kept summary"}"#))?;
-    let ack2 = tx.apply_mark_prunable_json("mk2", r#"{"call_ids":["c2","c3","c4","c5"],"note":"kept summary"}"#);
+    assert!(tx.apply_mark_prunable("mk_rev", &["c5-c2".into()], None).starts_with("rejected:"));
+    assert!(tx.apply_mark_prunable("mk_huge", &["c1-c9999999".into()], None).starts_with("rejected:"));
+    tx.push(ResponseItem::function_call("mk2", "mark_prunable", r#"{"call_ids":["c1-c5"],"note":"kept summary"}"#))?;
+    let ack2 = tx.apply_mark_prunable_json("mk2", r#"{"call_ids":["c1-c5"],"note":"kept summary"}"#);
+    assert!(ack2.starts_with("ok (4 marked"), "range overlapping already-GC'd c1 must mark remaining c2..c5 cleanly: {ack2}");
     tx.push(ResponseItem::function_call_output("mk2", ack2))?;
     cg.record_pruned(&gate_meter);
     assert!(!cg.is_armed(), "ContextGate must disarm after mark_prunable");

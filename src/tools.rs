@@ -90,7 +90,7 @@ pub(crate) fn plan_tool() -> ToolDefinition {
 
 pub(crate) fn mark_prunable_tool() -> ToolDefinition {
     td("mark_prunable", "Lazily tag finished, failed, or superseded `[cN]` outputs as prunable (KV-cache-safe—Mochi sweeps only when cache-optimal; batch with your next tool call right away for zero extra turns).", json!({
-        "call_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Finished, failed, or superseded `[cN]` IDs whose raw output is no longer needed."},
+        "call_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Finished, failed, or superseded `[cN]` IDs or inclusive ranges (e.g. `[\"c1-c10\", \"c14\"]`)."},
         "note": s_opt("Exact durable facts to retain (paths, symbols, lines, values). Pass literal JSON null for dead ends (never \"None\").")
     }), &["call_ids", "note"])
 }

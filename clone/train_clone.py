@@ -302,6 +302,19 @@ def train_cycle_mlx(
 
     allow_pats = getattr(mlx_lm_utils, "DEFAULT_ALLOW_PATTERNS", None)
     model_source = resolve_local_model_path(args.model, allow_patterns=allow_pats)
+    is_cached = Path(model_source).exists()
+    emit({
+        "state": "loading",
+        "preset": cfg["preset"],
+        "step": 0,
+        "total_steps": max(1, int(cfg["steps_per_cycle"])),
+        "total_trained_steps": total_steps_done,
+        "loss": ema_loss,
+        "ema_loss": ema_loss,
+        "mem_mb": current_mem_mb(),
+        "examples": len(records),
+        "message": f"Loading cached {args.model}" if is_cached else f"Downloading {args.model} from HuggingFace Hub...",
+    })
     model_cls = getattr(mlx_tune, "FastVisionModel", FastLanguageModel) if has_vision_records(records) else FastLanguageModel
     with contextlib.redirect_stdout(sys.stderr):
         model, tokenizer = model_cls.from_pretrained(

@@ -1,24 +1,18 @@
-use crate::envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel, render_envelope};
-use crate::llm::{ItemMeta, MessageRole, ResponseItem, TranscriptRecord, now_unix_ms};
+use crate::{envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel, render_envelope}, llm::{ItemMeta, MessageRole, ResponseItem, TranscriptRecord, now_unix_ms}};
 use anyhow::Result;
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfPruneStats { pub before_tokens: usize, pub after_tokens: usize, pub tokens_saved: usize, pub edit_number: usize }
-
 #[derive(serde::Serialize)]
 struct RecordRef<'a> { #[serde(flatten)] item: &'a ResponseItem, #[serde(skip_serializing_if = "Option::is_none")] meta: Option<&'a ItemMeta> }
 
-/// OpenAI Responses API JSONL transcript (`TranscriptRecord` per line; line 1 = protected developer instructions).
-/// Supports model-driven `mark_prunable` with reasoning-paired suffix-optimal KV-cache GC and an
-/// immutable `<stem>_full.jsonl` archive.
+/// OpenAI Responses API JSONL transcript (`TranscriptRecord` per line; line 1 = protected developer instructions)
+/// with model-driven `mark_prunable`, reasoning-paired suffix-optimal KV-cache GC, and `<stem>_full.jsonl`.
 #[derive(Debug, Clone)]
 pub struct Transcript {
     pub items: Vec<ResponseItem>, pub metas: Vec<Option<ItemMeta>>, original_developer: ResponseItem,
-    path: Option<PathBuf>, full_log_path: Option<PathBuf>,
-    reply_channel: ReplyChannel,
+    path: Option<PathBuf>, full_log_path: Option<PathBuf>, reply_channel: ReplyChannel,
     marked_prunable: HashMap<String, Option<String>>, mark_housekeeping: HashMap<String, Vec<String>>,
     call_handles: HashMap<String, String>, next_handle: usize,
     pub compactions: usize, pub self_prune_count: usize, pub tokens_self_pruned: usize,
@@ -27,12 +21,7 @@ pub struct Transcript {
 impl Transcript {
     fn from_parts(items: Vec<ResponseItem>, metas: Vec<Option<ItemMeta>>, original_developer: ResponseItem, path: Option<PathBuf>) -> Self {
         let full_log_path = path.as_deref().map(Self::full_log_path_for);
-        Self {
-            items, metas, original_developer, path, full_log_path,
-            reply_channel: ReplyChannel::RuntimeToolsOnly { recipient: Entity::MochiRuntime },
-            marked_prunable: HashMap::new(), mark_housekeeping: HashMap::new(), call_handles: HashMap::new(),
-            next_handle: 1, compactions: 0, self_prune_count: 0, tokens_self_pruned: 0,
-        }
+        Self { items, metas, original_developer, path, full_log_path, reply_channel: ReplyChannel::RuntimeToolsOnly { recipient: Entity::MochiRuntime }, marked_prunable: HashMap::new(), mark_housekeeping: HashMap::new(), call_handles: HashMap::new(), next_handle: 1, compactions: 0, self_prune_count: 0, tokens_self_pruned: 0 }
     }
     pub fn with_reply_channel(mut self, channel: ReplyChannel) -> Self { self.reply_channel = channel; self }
     pub fn set_reply_channel(&mut self, channel: ReplyChannel) { self.reply_channel = channel; }
@@ -189,16 +178,9 @@ impl Transcript {
         }
         (live_ids.len(), out_tok + call_tok + reasoning_tok)
     }
-    pub fn live_unmarked_handles(&self) -> Vec<String> {
-        self.items.iter().filter_map(|item| match item {
-            ResponseItem::FunctionCallOutput { call_id, output } if !self.marked_prunable.contains_key(call_id.as_str()) => parse_leading_handle(output).map(|(h, _)| h),
-            _ => None,
-        }).collect()
-    }
     pub fn sync_meter(&self, meter: &mut crate::openai_types::ResourceMeter) {
         meter.context_tokens = self.estimated_tokens();
         (meter.live_outputs, meter.live_output_tokens) = self.live_prunable_stats();
-        meter.live_handles = self.live_unmarked_handles();
     }
     pub fn push_tagged_tool_output(&mut self, call_id: &str, body: &str, meter: Option<&crate::openai_types::ResourceMeter>) -> Result<String> {
         let handle = format!("c{}", self.next_handle);
@@ -209,7 +191,6 @@ impl Transcript {
                 let body_tok = body.len().div_ceil(4);
                 m_now.context_tokens = m_now.context_tokens.saturating_add(body_tok);
                 m_now.live_outputs += 1; m_now.live_output_tokens = m_now.live_output_tokens.saturating_add(body_tok);
-                m_now.live_handles.push(handle.clone());
                 format!("[{handle}] {body}\n{}", m_now.format())
             }
             None => format!("[{handle}] {body}"),
@@ -243,15 +224,24 @@ impl Transcript {
     pub fn preview_mark_prunable(&self, mark_call_id: &str, call_ids: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
         let existing: HashSet<&str> = self.items.iter().skip(1).filter_map(item_call_id).collect();
         let (mut valid_new, mut seen_new, mut already, mut rejected) = (Vec::new(), HashSet::new(), Vec::new(), Vec::new());
-        for raw_id in call_ids {
-            let trimmed = raw_id.trim().trim_start_matches('[').trim_end_matches(']').trim();
-            if trimmed.is_empty() { continue; }
-            let norm = trimmed.strip_prefix('#').unwrap_or(trimmed).to_ascii_lowercase();
-            let resolved = self.call_handles.get(&norm).map(String::as_str).unwrap_or(trimmed);
-            if existing.contains(resolved) && resolved != mark_call_id {
-                if self.marked_prunable.contains_key(resolved) || !seen_new.insert(resolved) { already.push(trimmed.to_string()); }
-                else { valid_new.push(resolved.to_string()); }
-            } else { rejected.push(trimmed.to_string()); }
+        let mut record = |label: String, resolved: &str| {
+            if self.marked_prunable.contains_key(resolved) || !seen_new.insert(resolved.to_string()) { already.push(label); }
+            else { valid_new.push(resolved.to_string()); }
+        };
+        for raw_id in call_ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if let Some((lo, hi)) = parse_handle_range(raw_id) {
+                if lo == 0 || lo > hi || hi >= self.next_handle || hi - lo > 512 { rejected.push(raw_id.to_string()); continue; }
+                let mut matched = false;
+                for n in lo..=hi {
+                    if let Some(res) = self.call_handles.get(&format!("c{n}")).map(String::as_str) && existing.contains(res) && res != mark_call_id { matched = true; record(format!("c{n}"), res); }
+                }
+                if !matched { rejected.push(raw_id.to_string()); }
+                continue;
+            }
+            let clean = raw_id.trim_start_matches('[').trim_end_matches(']').trim();
+            let norm = clean.strip_prefix('#').unwrap_or(clean).to_ascii_lowercase();
+            let res = self.call_handles.get(&norm).map(String::as_str).unwrap_or(clean);
+            if existing.contains(res) && res != mark_call_id { record(clean.to_string(), res); } else { rejected.push(clean.to_string()); }
         }
         (valid_new, already, rejected)
     }
@@ -424,6 +414,15 @@ fn reasoning_call_groups(items: &[ResponseItem]) -> HashMap<usize, Vec<&str>> {
     map
 }
 
+fn parse_handle_num(tok: &str) -> Option<usize> {
+    let s = tok.trim().trim_start_matches('[').trim_end_matches(']').trim();
+    let d = s.strip_prefix('#').unwrap_or(s).trim_start_matches(['c', 'C']);
+    (!d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())).then(|| d.parse().ok()).flatten()
+}
+fn parse_handle_range(raw: &str) -> Option<(usize, usize)> {
+    let (a, b) = raw.split_once("..=").or_else(|| raw.split_once("..")).or_else(|| raw.split_once('-'))?;
+    Some((parse_handle_num(a)?, parse_handle_num(b)?))
+}
 fn parse_leading_handle(output: &str) -> Option<(String, usize)> {
     let rest = output.strip_prefix("[c")?;
     let digits = &rest[..rest.find(']')?];
