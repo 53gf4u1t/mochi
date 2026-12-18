@@ -100,12 +100,17 @@ fn try_run_via_bridge(cmd: &Commands) -> Option<Result<()>> {
     let (addr, token) = bridge_env()?;
     let op = match cmd {
         Commands::Probe { action: Some(ProbeCommands::Check { path, case_id, input }), .. } => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let abs_path = if path.is_absolute() { path.clone() } else { cwd.join(path) };
             let owned_stdin = if case_id.is_some() && input.is_none() && !io::stdin().is_terminal() {
                 mochi::fs_util::read_bounded_stdin(256 * 1024)
             } else { None };
-            BridgeOp::ProbeCheck { probe_path: path.clone(), case_id: case_id.clone(), check_input_json: input.clone().or(owned_stdin) }
+            BridgeOp::ProbeCheck { probe_path: abs_path, case_id: case_id.clone(), check_input_json: input.clone().or(owned_stdin) }
         }
-        Commands::Probe { action: Some(ProbeCommands::Run { probe, json, .. }), .. } => BridgeOp::ProbeRun { probe_filter: probe.clone(), json: *json },
+        Commands::Probe { action: Some(ProbeCommands::Run { target, probe, spec, json }), .. } => {
+            let filter = mochi::cli::probe_filter_from_run_args(target.as_deref(), probe.as_deref(), spec.as_deref());
+            BridgeOp::ProbeRun { probe_filter: filter, json: *json }
+        }
         Commands::Rust { action: RustCommands::Build { src, out } } => {
             let cwd = std::env::current_dir().unwrap_or_default();
             let abs = |p: &PathBuf| if p.is_absolute() { p.clone() } else { cwd.join(p) };
@@ -144,12 +149,34 @@ fn cmd_mode_label(cmd: &Commands) -> &'static str {
 async fn run_probe_action(c: &MochiConfig, settings: &UserSettings, action: Option<ProbeCommands>, spec: Option<PathBuf>) -> Result<()> {
     match (action, spec) {
         (Some(ProbeCommands::Check { path, case_id, input }), _) => run_probe_check_cmd(c, &path, case_id.as_deref(), input.as_deref()).await,
-        (Some(ProbeCommands::Run { spec: Some(sp), .. }), _) | (None, Some(sp)) => run_probe_cmd(c, settings, &sp).await,
-        (Some(ProbeCommands::Run { probe, spec: None, json }), _) => {
+        (Some(ProbeCommands::Run { spec: Some(sp), json, .. }), _) => {
+            if json {
+                let rep = mochi::cli::run_probe_report(c, settings, &sp).await?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                if !rep.all_passed() { anyhow::bail!("One or more probes failed"); }
+                Ok(())
+            } else {
+                run_probe_cmd(c, settings, &sp).await
+            }
+        }
+        (None, Some(sp)) => run_probe_cmd(c, settings, &sp).await,
+        (Some(ProbeCommands::Run { target, probe, spec: None, json }), _) => {
+            if probe.is_none() && let Some(ref t) = target && std::path::Path::new(t).exists() {
+                let sp = PathBuf::from(t);
+                return if json {
+                    let rep = mochi::cli::run_probe_report(c, settings, &sp).await?;
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                    if !rep.all_passed() { anyhow::bail!("One or more probes failed"); }
+                    Ok(())
+                } else {
+                    run_probe_cmd(c, settings, &sp).await
+                };
+            }
+            let filter = probe.or(target);
             let (pdir, cdir, sandbox) = (c.probes_dir(), c.cache_dir.join("probe_bins"), c.sandbox_enabled);
             let specs = tokio::task::spawn_blocking(move || mochi::rust_probe::discover_probes_in_dir_caged(&pdir, &cdir, sandbox))
                 .await.map_err(|e| anyhow::anyhow!("discover probes panicked: {e}"))??;
-            let filtered: Vec<_> = specs.into_iter().filter(|(_, p)| probe.as_deref().is_none_or(|f| p.name == f)).collect();
+            let filtered: Vec<_> = specs.into_iter().filter(|(_, p)| filter.as_deref().is_none_or(|f| p.name == f)).collect();
             if filtered.is_empty() { anyhow::bail!("no matching probes found in {}", c.probes_dir().display()); }
             let (mut failed, mut reports) = (false, Vec::new());
             for (path, _) in &filtered {
@@ -163,7 +190,7 @@ async fn run_probe_action(c: &MochiConfig, settings: &UserSettings, action: Opti
             if failed { anyhow::bail!("One or more probes failed"); }
             Ok(())
         }
-        (None, None) => anyhow::bail!("use `mochi probe check <path>`, `mochi probe run`, or `mochi probe --spec <path>`"),
+        (None, None) => anyhow::bail!("use `mochi probe check [path]` or `mochi probe run [probe|path]`"),
     }
 }
 

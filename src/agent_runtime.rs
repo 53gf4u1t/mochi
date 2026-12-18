@@ -413,8 +413,12 @@ pub async fn compile_and_validate_probe(config: &MochiConfig, probe_path: &Path,
         Ok(src) => parse_probe_metadata_comments(src, stem).1,
         Err(e) => vec![format!("probe source '{}' not readable: {e}", rs_path.display())],
     };
-    match load_rust_probe_async_caged(probe_dir, config.cache_dir.join("probe_bins"), Some(config.tool_outputs_dir()), config.sandbox_enabled).await {
+    match load_rust_probe_async_caged(probe_dir.clone(), config.cache_dir.join("probe_bins"), Some(config.tool_outputs_dir()), config.sandbox_enabled).await {
         Ok(new_spec) if errs.is_empty() => {
+            if let Err(e) = crate::rust_probe::validate_probe_private_coverage(&new_spec, &probe_dir) {
+                let msg = format!("{e:#}");
+                return Err((msg.chars().take(240).collect(), format!("MISSING PRIVATE COVERAGE:\n- {msg}")));
+            }
             if let Some(bin) = new_spec.probe_binary.as_deref() {
                 let purity_errs = validate_rust_probe_purity_caged(bin, &new_spec, config.sandbox_enabled).await.unwrap_or_else(|e| vec![format!("purity check error: {e:#}")]);
                 if !purity_errs.is_empty() {
@@ -424,6 +428,10 @@ pub async fn compile_and_validate_probe(config: &MochiConfig, probe_path: &Path,
             if let Err(e) = crate::rust_probe::resolve_probe_adapter_cmd(&new_spec) {
                 let msg = format!("{e:#}");
                 return Err((msg.chars().take(240).collect(), format!("MISSING OR INVALID ADAPTER:\n- {msg}\nVerify your Adapter + Probe end-to-end via `mochi probe run` before publishing.")));
+            }
+            if let Err(e) = crate::rust_probe::validate_adapter_portability(&probe_dir, &config.workspace_dir) {
+                let msg = format!("{e:#}");
+                return Err((msg.chars().take(240).collect(), format!("NON-PORTABLE ADAPTER:\n- {msg}")));
             }
             Ok((new_spec, src_read.unwrap_or_default()))
         }

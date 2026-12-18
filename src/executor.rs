@@ -45,17 +45,19 @@ struct ExecutorProbeState {
 
 pub struct ExecutorLoop<'a> {
     config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>, readonly_probe_paths: Vec<PathBuf>,
+    hidden_repo_root: Option<PathBuf>,
     evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: &'a dyn SpecifierAdjudicator, approver: Option<Arc<dyn PermissionApprover>>,
     web: Option<WebResearchManager>, probe_hub: Option<Arc<ProbeHub>>, context_limit: usize, compaction_ratio: f32, custom_compaction: bool,
 }
 
 impl<'a> ExecutorLoop<'a> {
     pub fn new(config: &'a MochiConfig, llm: &'a dyn LlmClient, probes: Vec<ProbeSpec>, evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: &'a dyn SpecifierAdjudicator) -> Self {
-        Self { config, llm, probes, readonly_probe_paths: Vec::new(), evaluator, specifier, approver: None, web: None, probe_hub: None, context_limit: config.effective_context_budget(None), compaction_ratio: 0.75, custom_compaction: false }
+        Self { config, llm, probes, readonly_probe_paths: Vec::new(), hidden_repo_root: None, evaluator, specifier, approver: None, web: None, probe_hub: None, context_limit: config.effective_context_budget(None), compaction_ratio: 0.75, custom_compaction: false }
     }
     pub fn with_approver(mut self, approver: Arc<dyn PermissionApprover>) -> Self { self.approver = Some(approver); self }
     pub fn with_probe_hub(mut self, hub: Arc<ProbeHub>) -> Self { self.probe_hub = Some(hub); self }
     pub fn with_readonly_probe_paths(mut self, paths: Vec<PathBuf>) -> Self { self.readonly_probe_paths = paths; self }
+    pub fn with_hidden_repo_root(mut self, root: PathBuf) -> Self { self.hidden_repo_root = Some(root); self }
     pub fn with_compaction(mut self, context_limit: usize, compaction_ratio: f32) -> Self {
         self.context_limit = context_limit.max(64); self.compaction_ratio = compaction_ratio; self.custom_compaction = true; self
     }
@@ -92,10 +94,11 @@ impl<'a> ExecutorLoop<'a> {
         let mut transcript = Transcript::load_or_new(sys, Some(exec_tpath.clone()))?
             .with_reply_channel(ReplyChannel::RuntimeToolsOnly { recipient: Entity::Executor });
         let spec_cache = SpecCache::open(&self.config.cache_dir)?;
-        let runner = ProbeRunner::new(spec_cache.clone(), &self.config.workspace_dir)
+        let mut runner = ProbeRunner::new(spec_cache.clone(), &self.config.workspace_dir)
             .with_probes_dir(self.config.probes_dir())
             .with_tool_outputs_dir(self.config.tool_outputs_dir())
             .with_sandbox_enabled(self.config.sandbox_enabled);
+        if let Some(ref root) = self.hidden_repo_root { runner = runner.with_hidden_repo_root(root); }
         let probe_names: Vec<String> = self.probes.iter().map(|p| p.name.clone()).collect();
         let state = Arc::new(AsyncMutex::new(ExecutorProbeState {
             probes: self.probes.clone(),
@@ -125,7 +128,7 @@ impl<'a> ExecutorLoop<'a> {
         let ext = AgentExtensions::load_for_config_with_approver(self.config, AgentRole::Executor, self.approver.clone());
         let bridge_handler = make_probe_run_handler(
             Arc::clone(&state), spec_cache, self.config.workspace_dir.clone(), self.config.tool_outputs_dir(),
-            self.config.sandbox_enabled, self.evaluator.clone(), self.probe_hub.clone(), probe_names.clone(), self.config.ledger_path(), self.config.probes_dir(),
+            self.hidden_repo_root.clone(), self.config.sandbox_enabled, self.evaluator.clone(), self.probe_hub.clone(), probe_names.clone(), self.config.ledger_path(), self.config.probes_dir(),
         );
         let _bridge = AgentBridge::start(self.config, BridgeRole::Executor, Some(ext.clone()), Some(bridge_handler)).await.ok();
         let ro_paths: Vec<PathBuf> = transcript.full_log_path().into_iter().map(Path::to_path_buf).collect();
@@ -468,6 +471,7 @@ fn make_probe_run_handler(
     cache: SpecCache,
     workspace_dir: PathBuf,
     tool_outputs_dir: PathBuf,
+    hidden_repo_root: Option<PathBuf>,
     sandbox_enabled: bool,
     evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
     probe_hub: Option<Arc<ProbeHub>>,
@@ -476,15 +480,16 @@ fn make_probe_run_handler(
     probes_dir: PathBuf,
 ) -> ProbeRunHandler {
     Arc::new(move |probe_filter: Option<String>, json: bool| {
-        let (state, cache, ws, tod, eval, hub, pnames, lpath, pdir) = (
-            Arc::clone(&state), cache.clone(), workspace_dir.clone(), tool_outputs_dir.clone(),
+        let (state, cache, ws, tod, hrr, eval, hub, pnames, lpath, pdir) = (
+            Arc::clone(&state), cache.clone(), workspace_dir.clone(), tool_outputs_dir.clone(), hidden_repo_root.clone(),
             evaluator.clone(), probe_hub.clone(), probe_names.clone(), ledger_path.clone(), probes_dir.clone(),
         );
         Box::pin(async move {
-            let runner = ProbeRunner::new(cache, &ws)
+            let mut runner = ProbeRunner::new(cache, &ws)
                 .with_probes_dir(&pdir)
                 .with_tool_outputs_dir(&tod)
                 .with_sandbox_enabled(sandbox_enabled);
+            if let Some(ref root) = hrr { runner = runner.with_hidden_repo_root(root); }
             let (summary, all_ok, esc) = run_probes_into_state(&state, &runner, eval, hub.as_ref(), &pnames, &lpath, &pdir, probe_filter.as_deref(), json).await?;
             if let Some(e) = esc {
                 state.lock().await.pending_escalation = Some(e);

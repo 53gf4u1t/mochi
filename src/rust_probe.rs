@@ -157,7 +157,14 @@ fn load_cases_from_subdir(
         }
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let raw = fs::read_to_string(&path).with_context(|| format!("read case file {}", path.display()))?;
-        let cf: CaseFileJson = serde_json::from_str(&raw).with_context(|| format!("parse case JSON {}", path.display()))?;
+        let cf: CaseFileJson = serde_json::from_str(&raw).map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("CheckKind") {
+                anyhow!("parse case JSON {}: {msg} (omit `check` for normal Rust `--check` cases; only set `\"check\":{{\"kind\":\"subjective\",\"rubric\":\"...\"}}` for subjective checks)", path.display())
+            } else {
+                anyhow!("parse case JSON {}: {msg}", path.display())
+            }
+        })?;
         let id = cf.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(stem).to_string();
         if !is_valid_case_id(&id) {
             return Err(anyhow!("invalid case id `{id}` in {} (use 1..=64 ASCII [a-zA-Z0-9_-])", path.display()));
@@ -201,6 +208,69 @@ pub fn load_probe_cases(probe_dir: &Path, probe_spec_code: &str, default_stake: 
     let mut all = public_cases;
     all.extend(private_cases);
     Ok(all)
+}
+
+/// Rejects deterministic Probes with 2+ cases and 0 `private/` cases so Executor cannot hardcode to `public/`.
+pub fn validate_probe_private_coverage(spec: &ProbeSpec, probe_dir: &Path) -> Result<()> {
+    let det_total = spec.requests.iter().filter(|r| matches!(r.check, CheckKind::RustCheck)).count();
+    let priv_total = spec.requests.iter().filter(|r| r.is_private()).count();
+    if det_total >= 2 && priv_total == 0 {
+        return Err(anyhow!(
+            "Probe folder `{}` has {det_total} deterministic cases in `public/` and 0 in `private/`. Move or add at least one distinct held-out edge case under `private/` so Executor cannot hardcode to `public/`.",
+            probe_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn contains_path_literal(line: &str, needle: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = line[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let prev_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+        };
+        let next_ok = end == bytes.len() || {
+            let b = bytes[end];
+            b == b'/' || !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        };
+        if prev_ok && next_ok { return true; }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Rejects Adapters that hardcode the absolute `workspace_dir` path (e.g. `sys.path.insert(0, '/app')`),
+/// which silently tests the unmodified original repo instead of throwaway copies or git worktrees.
+pub fn validate_adapter_portability(probe_dir: &Path, workspace_dir: &Path) -> Result<()> {
+    let mut candidates: Vec<String> = Vec::new();
+    for p in [workspace_dir.to_path_buf(), crate::sandbox::canonicalize_best_effort(workspace_dir)] {
+        let s = p.to_string_lossy().trim_end_matches('/').to_string();
+        if s.len() >= 2 && s.starts_with('/') && !candidates.contains(&s) {
+            candidates.push(s);
+        }
+    }
+    if candidates.is_empty() { return Ok(()); }
+    for fname in ["adapter", "adapter.rs"] {
+        let path = probe_dir.join(fname);
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') || trimmed.starts_with("//") { continue; }
+            for ws in &candidates {
+                if contains_path_literal(line, ws) {
+                    return Err(anyhow!(
+                        "Adapter `{}` hardcodes workspace path `{ws}` on line {}. Mochi runs `adapter` inside throwaway copies and git worktrees with `cwd` and `MOCHI_WORKSPACE` set to that copy—load repo files relative to `cwd` or `MOCHI_WORKSPACE` instead.",
+                        path.display(), idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn load_rust_probe_caged(path: &Path, cache_bin_dir: &Path, spill_dir: Option<&Path>, sandbox_enabled: bool) -> Result<ProbeSpec> {

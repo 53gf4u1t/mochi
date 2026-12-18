@@ -5,10 +5,11 @@ use std::time::Duration;
 
 /// 5 spaced retries for transient 5xx / network failures (1+2+4+8+16 = 31s total).
 pub const RETRY_BACKOFFS_SECS: [u64; 5] = [1, 2, 4, 8, 16];
-/// 6 spaced retries specifically for HTTP 429 rate-limit windows (2+5+10+15+20+20 = 72s > 60s RPM window).
-pub const RATE_LIMIT_BACKOFFS_SECS: [u64; 6] = [2, 5, 10, 15, 20, 20];
+/// 8 spaced retries specifically for HTTP 429 rate-limit windows (covers >60s RPM cooldowns + boundary ticks).
+pub const RATE_LIMIT_BACKOFFS_SECS: [u64; 8] = [2, 5, 10, 15, 20, 25, 30, 35];
 pub const MAX_API_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RETRY_AFTER_SECS: u64 = 65;
+const MAX_RATE_LIMIT_WAIT_MS: u64 = 150_000;
 
 pub fn is_retryable_status(code: u16) -> bool { matches!(code, 408 | 429 | 500 | 502 | 503 | 504 | 520..=529) }
 fn jittered(d: Duration) -> Duration {
@@ -16,6 +17,15 @@ fn jittered(d: Duration) -> Duration {
     if ms <= 100 { return d; }
     let spread = (ms / 5).max(1);
     Duration::from_millis(ms.saturating_sub(spread).saturating_add(fastrand::u64(0..=spread * 2)))
+}
+/// Computes the actual sleep duration. Explicit `Retry-After` headers are a server-enforced minimum floor:
+/// never subtract jitter (which causes early wakeups that burn retries before unlock); add a small positive stagger instead.
+pub fn compute_retry_sleep(delay: Duration, is_explicit_retry_after: bool) -> Duration {
+    if is_explicit_retry_after {
+        delay.saturating_add(Duration::from_millis(500 + fastrand::u64(0..=2000)))
+    } else {
+        jittered(delay)
+    }
 }
 pub(crate) async fn read_bounded_error_text(mut resp: Response) -> String {
     let mut raw = Vec::with_capacity(2048);
@@ -47,9 +57,11 @@ pub fn parse_retry_after_secs(raw: &str) -> Option<u64> {
     let delta = dt.timestamp().as_second().saturating_sub(jiff::Timestamp::now().as_second());
     Some((delta.max(1) as u64).clamp(1, MAX_RETRY_AFTER_SECS))
 }
-fn retry_delay(resp: &Response, fallback_secs: u64) -> Duration {
-    resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(parse_retry_after_secs)
-        .map_or(Duration::from_secs(fallback_secs), Duration::from_secs)
+fn retry_delay(resp: &Response, fallback_secs: u64) -> (Duration, bool) {
+    match resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(parse_retry_after_secs) {
+        Some(secs) => (Duration::from_secs(secs), true),
+        None => (Duration::from_secs(fallback_secs), false),
+    }
 }
 /// Detects structured JSON payload-too-large errors wrapped inside a proxy 502/500 body (never bare substring checks).
 pub fn is_json_payload_too_large(snippet: &str) -> bool {
@@ -73,41 +85,56 @@ pub fn is_json_payload_too_large(snippet: &str) -> bool {
     false
 }
 
-/// Sends an HTTP request with spaced retries on transport errors, 429 (60s RPM budget), 408, and 5xx; non-retryable 4xx returns immediately.
+/// Sends an HTTP request with spaced retries on transport errors, 429 (dedicated budget + additive `Retry-After` stagger), 408, and 5xx; non-retryable 4xx returns immediately.
 pub async fn send_with_retries<F: FnMut() -> RequestBuilder>(mut make_req: F, label: &str, backoffs: &[u64]) -> Result<Response> {
     let use_default_rl = backoffs == RETRY_BACKOFFS_SECS;
-    let mut attempt = 0usize;
-    let mut active_backoffs = backoffs;
+    let (mut total_attempts, mut other_retries, mut rl_retries, mut rl_waited_ms) = (0usize, 0usize, 0usize, 0u64);
     loop {
-        let max_attempts = active_backoffs.len() + 1;
-        let (status_opt, delay, last_err, fatal) = match make_req().send().await {
+        total_attempts += 1;
+        let (status_opt, delay, is_explicit_ra, last_err, fatal) = match make_req().send().await {
             Ok(resp) if !is_retryable_status(resp.status().as_u16()) => return Ok(resp),
             Ok(resp) => {
                 let code = resp.status().as_u16();
-                if code == 429 && use_default_rl { active_backoffs = &RATE_LIMIT_BACKOFFS_SECS; }
-                let fallback = active_backoffs.get(attempt).copied().unwrap_or(1);
-                let delay = retry_delay(&resp, fallback);
+                let fallback = if code == 429 && use_default_rl {
+                    RATE_LIMIT_BACKOFFS_SECS.get(rl_retries).copied().unwrap_or(20)
+                } else {
+                    backoffs.get(other_retries).copied().unwrap_or(1)
+                };
+                let (delay, is_explicit_ra) = retry_delay(&resp, fallback);
                 let snippet = read_bounded_error_text(resp).await;
                 let msg = format!("HTTP {code}: {}", extract_provider_message(&snippet));
                 let fatal = is_json_payload_too_large(&snippet).then(|| anyhow!("{label} failed ({msg})"));
-                (Some(code), delay, msg, fatal)
+                (Some(code), delay, is_explicit_ra, msg, fatal)
             }
             Err(e) => {
                 let kind = if e.is_timeout() { "timed out" } else if e.is_connect() { "connection failed" } else { "network error" };
                 let msg = format!("{kind}: {e}");
-                let err = (attempt >= active_backoffs.len()).then(|| anyhow!("{label} {kind} after {max_attempts} attempts: {e}"));
-                (None, Duration::from_secs(active_backoffs.get(attempt).copied().unwrap_or(1)), msg, err)
+                let fallback = backoffs.get(other_retries).copied().unwrap_or(1);
+                let err = (other_retries >= backoffs.len()).then(|| anyhow!("{label} {kind} after {total_attempts} attempts: {e}"));
+                (None, Duration::from_secs(fallback), false, msg, err)
             }
         };
         if let Some(err) = fatal { return Err(err); }
-        if attempt >= active_backoffs.len() { return Err(anyhow!("{label} failed after {} attempts ({last_err})", active_backoffs.len() + 1)); }
-        let sleep_dur = jittered(delay);
+        let sleep_dur = compute_retry_sleep(delay, is_explicit_ra);
+        let is_rl = status_opt == Some(429) && use_default_rl;
+        if is_rl {
+            let next_wait = rl_waited_ms.saturating_add(sleep_dur.as_millis() as u64);
+            if rl_retries >= RATE_LIMIT_BACKOFFS_SECS.len() || next_wait > MAX_RATE_LIMIT_WAIT_MS {
+                return Err(anyhow!("{label} failed after {total_attempts} attempts ({last_err})"));
+            }
+            rl_retries += 1;
+            rl_waited_ms = next_wait;
+        } else {
+            if other_retries >= backoffs.len() {
+                return Err(anyhow!("{label} failed after {total_attempts} attempts ({last_err})"));
+            }
+            other_retries += 1;
+        }
         crate::system_log::emit(None, None, crate::system_log::SystemEventKind::HttpRetry {
-            label: label.into(), attempt: attempt + 1, status: status_opt,
+            label: label.into(), attempt: total_attempts, status: status_opt,
             delay_ms: sleep_dur.as_millis() as u64, detail: last_err.chars().take(160).collect(),
         });
         tokio::time::sleep(sleep_dur).await;
-        attempt += 1;
     }
 }
 

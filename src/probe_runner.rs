@@ -16,16 +16,17 @@ const STDERR_CAP_BYTES: usize = 16 * 1024;
 #[derive(Clone)]
 pub struct ProbeRunner {
     cache: SpecCache, workspace: PathBuf, probes_dir: Option<PathBuf>,
-    tool_outputs_dir: Option<PathBuf>,
+    tool_outputs_dir: Option<PathBuf>, hidden_repo_root: Option<PathBuf>,
     sandbox_enabled: bool, redact_private: bool, skip_subjective: bool,
 }
 
 impl ProbeRunner {
     pub fn new(cache: SpecCache, workspace: impl Into<PathBuf>) -> Self {
-        Self { cache, workspace: workspace.into(), probes_dir: None, tool_outputs_dir: None, sandbox_enabled: true, redact_private: true, skip_subjective: false }
+        Self { cache, workspace: workspace.into(), probes_dir: None, tool_outputs_dir: None, hidden_repo_root: None, sandbox_enabled: true, redact_private: true, skip_subjective: false }
     }
     pub fn with_probes_dir(mut self, dir: impl Into<PathBuf>) -> Self { self.probes_dir = Some(dir.into()); self }
     pub fn with_tool_outputs_dir(mut self, dir: impl Into<PathBuf>) -> Self { self.tool_outputs_dir = Some(dir.into()); self }
+    pub fn with_hidden_repo_root(mut self, root: impl Into<PathBuf>) -> Self { self.hidden_repo_root = Some(root.into()); self }
     pub fn with_sandbox_enabled(mut self, enabled: bool) -> Self { self.sandbox_enabled = enabled; self }
     pub fn with_redact_private(mut self, redact: bool) -> Self { self.redact_private = redact; self }
     pub fn with_skip_subjective(mut self, skip: bool) -> Self { self.skip_subjective = skip; self }
@@ -51,7 +52,7 @@ impl ProbeRunner {
         let (program, args) = adapter_cmd.split_first().ok_or_else(|| anyhow!("Probe '{}' has no Adapter command", spec.name))?;
         let probe_dir = spec.probe_dir.as_deref().or_else(|| adapter_file.parent()).unwrap_or_else(|| Path::new("."));
         let probes_dir = self.probes_dir.as_deref().or_else(|| probe_dir.parent());
-        let mut child = spawn_adapter_process(program, args, &self.workspace, probe_dir, probes_dir, self.sandbox_enabled)
+        let mut child = spawn_adapter_process(program, args, &self.workspace, probe_dir, probes_dir, self.hidden_repo_root.as_deref(), self.sandbox_enabled)
             .await.with_context(|| format!("spawn adapter '{}' for probe '{}'", adapter_file.display(), spec.name))?;
         let mut stdin = child.take_stdin().ok_or_else(|| anyhow!("adapter stdin unavailable"))?;
         let stdout = child.take_stdout().ok_or_else(|| anyhow!("adapter stdout unavailable"))?;

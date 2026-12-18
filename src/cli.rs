@@ -93,16 +93,36 @@ pub enum CloneCommands {
 pub enum ProbeCommands {
     #[command(about = "Compile a Rust Probe folder (`probes/<slug>/`), validate `meta.json`/`//!` metadata + `--describe` + `public/`/`private/` cases, and optionally run `--check <case>`")]
     Check {
-        #[arg(help = "Path to the Probe folder (`probes/<slug>`) or `probe.rs`")] path: PathBuf,
+        #[arg(default_value = ".", help = "Path to the Probe folder (`probes/<slug>`) or `probe.rs` (defaults to `.`)")] path: PathBuf,
         #[arg(long = "case", help = "Optional case ID from `public/` or `private/` to test via `--check <case>`")] case_id: Option<String>,
         #[arg(long, help = "Optional observed JSON string for `--check <case>` (defaults to reading stdin if piped, else `{}`)")] input: Option<String>,
     },
     #[command(about = "Execute Probe(s) against their stdio Adapter(s) and report pass/fail diagnostics")]
     Run {
+        #[arg(help = "Optional Probe name or path to a Probe folder (`probes/<slug>`)")] target: Option<String>,
         #[arg(long, help = "Optional Probe name stem to run only one Probe")] probe: Option<String>,
         #[arg(long, help = "Optional explicit path to a Probe folder (`probes/<slug>`) or `probe.rs`")] spec: Option<PathBuf>,
         #[arg(long, help = "Output machine-readable JSON")] json: bool,
     },
+}
+
+fn probe_slug_from_path(path: &Path) -> Option<String> {
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
+    let dir = if abs.file_name().and_then(|n| n.to_str()) == Some("probe.rs") { abs.parent()? } else { abs.as_path() };
+    let stem = dir.file_name().and_then(|n| n.to_str())?.trim();
+    (!stem.is_empty()).then(|| stem.to_string())
+}
+
+/// Resolves `--probe`, `--spec`, or positional `[target]` into a Probe slug filter for agent-bridge runs.
+pub fn probe_filter_from_run_args(target: Option<&str>, probe: Option<&str>, spec: Option<&Path>) -> Option<String> {
+    if let Some(p) = probe.map(str::trim).filter(|s| !s.is_empty()) { return Some(p.to_string()); }
+    if let Some(sp) = spec { return probe_slug_from_path(sp); }
+    let t = target.map(str::trim).filter(|s| !s.is_empty())?;
+    if t == "." || t.contains('/') || t.ends_with(".rs") {
+        probe_slug_from_path(Path::new(t))
+    } else {
+        Some(t.to_string())
+    }
 }
 
 fn block_on<F: std::future::Future>(fut: F) -> F::Output {
@@ -413,7 +433,7 @@ pub async fn run_probe_check_cmd(cfg: &MochiConfig, probe_path: &Path, case_id: 
     let owned_stdin = if case_id.is_some() && input.is_none() && !io::stdin().is_terminal() {
         tokio::task::spawn_blocking(|| crate::fs_util::read_bounded_stdin(256 * 1024)).await.context("read stdin panicked")?
     } else { None };
-    println!("{}", crate::agent_bridge::check_probe_locally_caged(probe_path, &cfg.cache_dir.join("probe_bins"), case_id, input.or(owned_stdin.as_deref()), Some(&cfg.tool_outputs_dir()), cfg.sandbox_enabled).await?);
+    println!("{}", crate::agent_bridge::check_probe_locally_caged(probe_path, &cfg.cache_dir.join("probe_bins"), case_id, input.or(owned_stdin.as_deref()), Some(&cfg.tool_outputs_dir()), Some(&cfg.workspace_dir), cfg.sandbox_enabled).await?);
     Ok(())
 }
 

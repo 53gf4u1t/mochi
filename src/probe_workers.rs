@@ -510,7 +510,7 @@ pub fn format_probe_assignment(item: &ProbePlanItem, user_request: &str, probe_d
     let body = format!(
         "{user_section}# Companion Deliverable Brief (your Probe scope partition, earlier-turn context, discovered facts, and notes)\n\
          ```toml\n{packet_toml}```{existing}\n\
-         Inspect `{}` read-only and run live checks early. Then {verb} ONLY `{}/probe.rs` + `{}/adapter` (executable `#!` script or compiled from optional `adapter.rs` via `mochi rust build`) + `public/*.json` (+ `private/*.json` for deterministic checks). Verify via `mochi probe check {}` and `mochi probe run` (baseline must run cleanly and fail on unmodified workspace), then call `publish_probe(summary, baseline_already_passing)`.",
+         Inspect `{}` read-only and run live checks early. Then {verb} ONLY `{}/probe.rs` + `{}/adapter` (cwd/`MOCHI_WORKSPACE`-relative `#!` script or compiled `adapter.rs`) + multiple `public/*.json` and held-out `private/*.json` edge cases (for deterministic checks). Verify via `mochi probe check {}` and `mochi probe run` (baseline must run cleanly and fail on unmodified workspace), then call `publish_probe(summary, baseline_already_passing)`.",
         workspace_dir.display(), probe_dir.display(), probe_dir.display(), probe_dir.display()
     );
     (body, EnvelopeMeta { header_note, ..Default::default() })

@@ -253,6 +253,7 @@ impl FastPathSession {
         let runner = ProbeRunner::new(SpecCache::open(&self.base_config.cache_dir)?, &self.work_dir)
             .with_probes_dir(self.base_config.probes_dir())
             .with_tool_outputs_dir(self.base_config.tool_outputs_dir())
+            .with_hidden_repo_root(&self.base_config.workspace_dir)
             .with_sandbox_enabled(self.base_config.sandbox_enabled);
         let after_reports = runner.run_many(&specs, None, MAX_BATCH_CONCURRENCY).await?;
         let ledger = LivingLedger::load(self.base_config.ledger_path()).unwrap_or_default();

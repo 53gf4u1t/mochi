@@ -891,6 +891,33 @@ async fn pillar1_http_retry_sse_truncation_and_upstream_400_invariants() -> Resu
         .with_decisions_endpoint(format!("{base_dec}/v1/decisions"));
     let q = [mochi::llm::DecisionChoice { id: "q1", instructions: "ok?", pass_label: "pass", pass_criteria: "yes", fail_label: "fail", fail_criteria: "no" }];
     assert!(dec_client.decide_batch("auto", json!({"x": 1}), &q, None).await.is_err(), "HTTP 401 must NEVER downgrade to Ok(None)");
+
+    // 5) Explicit Retry-After header must NEVER subtract jitter (additive floor only), and prior 502s must NOT steal 429 retry budget.
+    for secs in [1u64, 10, 60] {
+        let floor = std::time::Duration::from_secs(secs);
+        for _ in 0..50 {
+            let s = mochi::http_retry::compute_retry_sleep(floor, true);
+            assert!(s >= floor + std::time::Duration::from_millis(500), "Retry-After sleep {s:?} fell below floor {floor:?}+500ms");
+            assert!(s <= floor + std::time::Duration::from_millis(2500), "Retry-After sleep {s:?} exceeded floor {floor:?}+2500ms");
+        }
+    }
+    let (base_rl, _, hits_rl) = spawn_scripted_http(vec![
+        ("502 Bad Gateway", "", r#"{"error":{"message":"transient 502 #1"}}"#.into()),
+        ("502 Bad Gateway", "", r#"{"error":{"message":"transient 502 #2"}}"#.into()),
+        ("429 Too Many Requests", "Retry-After: 1\r\n", r#"{"error":{"message":"paused 1s"}}"#.into()),
+        ("200 OK", "", r#"{"ok":true}"#.into()),
+    ]).await;
+    let http = reqwest::Client::new();
+    let t0 = std::time::Instant::now();
+    let resp = mochi::http_retry::send_with_retries(
+        || http.get(format!("{base_rl}/rl")),
+        "rl-test",
+        &mochi::http_retry::RETRY_BACKOFFS_SECS,
+    ).await?;
+    let elapsed = t0.elapsed();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(hits_rl.load(Ordering::SeqCst), 4);
+    assert!(elapsed >= std::time::Duration::from_millis(1500), "502+429(Retry-After:1) slept too briefly: {elapsed:?}");
     Ok(())
 }
 

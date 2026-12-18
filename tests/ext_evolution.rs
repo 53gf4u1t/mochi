@@ -836,7 +836,7 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
     let comp_p = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/full.jsonl"));
     assert!(exec_p.contains("High-bar ownership") && exec_p.contains("bold gains"));
     assert!(comp_p.contains("Challenge weak or contradictory framing") && comp_p.contains("ONE Probe"));
-    assert!(spec_p.contains("Probe pass == Task pass") && spec_p.contains("live code early"));
+    assert!(spec_p.contains("Probe pass == Task pass") && spec_p.contains("live execution early"));
     assert!(exp_p.contains("mochi probe check") && !exp_p.contains("fake Adapter") && !exp_p.contains("spoofed"));
 
     // 6. Universal pruning pointer, token-efficiency reasoning (NO `cat` command bans!), and zero Phase 1/2 leftovers.
@@ -847,7 +847,7 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
         assert!(!p.contains("Never `cat`"), "must not hardcode cat command bans");
         assert!(!p.contains("Phase 1") && !p.contains("Phase 2") && !p.contains("Phase 3"), "Phase 1/2/3 must be eradicated");
     }
-    assert!(spec_p.contains("`meta.json` and prohibitions are auto-managed"));
+    assert!(spec_p.contains("`meta.json`") && spec_p.contains("auto-managed") && spec_p.contains("MOCHI_WORKSPACE"));
     assert!(spec_p.contains("end your turn with zero tool calls to wait"));
     assert_eq!(spec_p.matches("mochi ext search").count(), 1);
     let aug_spec = mochi::ext_runtime::AgentExtensions::load_for_config(

@@ -90,11 +90,13 @@ pub async fn run_parallel_worktrees(
         if let Some(pid) = &base_config.project_id && let Some(cid) = &base_config.conversation_id && let Some(store) = SessionStore::from_project_data_dir(&base_config.project_data_dir) {
             let _ = store.register_subconversation(pid, cid, &format!("executor:{}", probe.name), "executor", &format!("subconversations/executors/{slug}.jsonl"));
         }
-        let (llm_c, eval_c, spec_c, app_c, goal_c, perm_sem, hub_c) = (Arc::clone(&llm), evaluator.clone(), Arc::clone(&specifier), approver.clone(), goal.to_string(), Arc::clone(&sem), probe_hub.clone());
+        let (llm_c, eval_c, spec_c, app_c, goal_c, perm_sem, hub_c, orig_ws) = (Arc::clone(&llm), evaluator.clone(), Arc::clone(&specifier), approver.clone(), goal.to_string(), Arc::clone(&sem), probe_hub.clone(), base_config.workspace_dir.clone());
         set.spawn(async move {
             let _permit = perm_sem.acquire_owned().await.expect("semaphore open");
             let res = async {
-                let mut exec = ExecutorLoop::new(&wt_cfg, llm_c.as_ref(), vec![probe.clone()], eval_c, spec_c.as_ref()).with_web_research(Arc::clone(&llm_c));
+                let mut exec = ExecutorLoop::new(&wt_cfg, llm_c.as_ref(), vec![probe.clone()], eval_c, spec_c.as_ref())
+                    .with_hidden_repo_root(orig_ws)
+                    .with_web_research(Arc::clone(&llm_c));
                 if let Some(app) = app_c { exec = exec.with_approver(app); }
                 if let Some(p) = ro_path { exec = exec.with_readonly_probe_paths(vec![p]); }
                 if let Some(h) = hub_c { exec = exec.with_probe_hub(h); }

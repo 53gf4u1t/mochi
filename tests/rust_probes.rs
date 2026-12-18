@@ -638,7 +638,7 @@ fn main() {
     let vac_spec = load_rust_probe_caged(&vacuous_dir, &bin_dir, None, true)?;
     let vac_errs = validate_rust_probe_purity_caged(vac_spec.probe_binary.as_deref().unwrap(), &vac_spec, true).await?;
     assert!(!vac_errs.is_empty() && vac_errs[0].contains("exited 0"), "vacuous probe must fail purity gate: {vac_errs:?}");
-    let vac_cli = check_probe_locally_caged(&vacuous_dir, &bin_dir, None, None, None, true).await;
+    let vac_cli = check_probe_locally_caged(&vacuous_dir, &bin_dir, None, None, None, None, true).await;
     assert!(vac_cli.is_err(), "mochi probe check must fail vacuous probe");
 
     // 2. Panicking probe calling `.unwrap()` on missing JSON key MUST be rejected!
@@ -721,7 +721,7 @@ fn main() {
     assert!(pure_errs.is_empty(), "pure stdin probe must pass purity gate: {pure_errs:?}");
     let (ok, _) = run_rust_check_caged(pure_bin, &pure_spec.requests[0], &serde_json::json!({"answer": 42}), 5_000, true).await?;
     assert!(ok, "pure probe must accept valid stdin JSON");
-    let ok_cli = check_probe_locally_caged(&pure_dir, &bin_dir, None, None, None, true).await?;
+    let ok_cli = check_probe_locally_caged(&pure_dir, &bin_dir, None, None, None, None, true).await?;
     assert!(ok_cli.contains("ok: compiled"), "got: {ok_cli}");
 
     // 4. Baseline SHA pinning isolates Exploiter worktree even after main workspace commits!
@@ -1372,15 +1372,15 @@ fn main() {
     assert_eq!(meta_spec.summary.as_deref(), Some("Runtime-managed metadata test"));
     assert_eq!(meta_spec.constraints, vec!["No online solutions".to_string()]);
     assert_eq!(meta_spec.requests[0].effective_stake(), 9);
-    let check_ok = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, None, None, None, true).await?;
+    let check_ok = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, None, None, None, None, true).await?;
     assert!(check_ok.contains("ok: compiled"), "mochi probe check must accept meta.json without //! @id: {check_ok}");
 
     //    (h) Double-wrapped stdin envelope passed to `--input` MUST be rejected at Stage 1 cleanly!
     let wrapped = r#"{"case_id":"c1","payload":{},"expected":{"ok":true},"observed":{"ok":true}}"#;
-    let wrapped_err = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, Some("c1"), Some(wrapped), None, true)
+    let wrapped_err = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, Some("c1"), Some(wrapped), None, None, true)
         .await.unwrap_err().to_string();
     assert!(wrapped_err.contains("raw Adapter output JSON") && wrapped_err.contains("do NOT wrap"), "expected wrapped envelope error, got: {wrapped_err}");
-    let raw_ok = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, Some("c1"), Some(r#"{"ok":true}"#), None, true).await?;
+    let raw_ok = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, Some("c1"), Some(r#"{"ok":true}"#), None, None, true).await?;
     assert!(raw_ok.contains("check c1: PASS"), "raw observed JSON must pass: {raw_ok}");
     Ok(())
 }
@@ -1510,5 +1510,136 @@ print(json.dumps(res))
     }
     fs::write(&adapter_path, format!("{}\n# edited\n", fs::read_to_string(&adapter_path)?))?;
     assert_ne!(h_exec, hash_probe_tree(&probe_dir)?, "editing adapter must change hash_probe_tree");
+    Ok(())
+}
+
+#[tokio::test]
+async fn adapter_portability_private_coverage_repo_hiding_and_bridge_cli_guards() -> Result<()> {
+    use mochi::agent_bridge::{AgentBridge, BridgeOp, BridgeRole, call_bridge, check_probe_locally_caged};
+    use mochi::agent_runtime::compile_and_validate_probe;
+    use mochi::cli::probe_filter_from_run_args;
+    use mochi::config::MochiConfig;
+    use mochi::exploit_sandbox::ExploitWorkspaceGuard;
+    use mochi::rust_probe::{load_rust_probe_caged, validate_adapter_portability, validate_probe_private_coverage};
+    use mochi::sandbox::SandboxBackend;
+    use mochi::sandbox_procage::detect_sandbox_backend;
+    use mochi::worktree::ensure_workspace_git_repo;
+    use std::path::Path;
+
+    assert_eq!(
+        detect_sandbox_backend(),
+        SandboxBackend::Procage,
+        "procage kernel sandbox is required for isolated repo-hiding security assertions"
+    );
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("repo");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("orig_only.txt"), "ORIGINAL_REPO_SECRET\n")?;
+    ensure_workspace_git_repo(&ws)?;
+    let cfg = MochiConfig::for_workspace(&ws);
+    let pdir = cfg.probes_dir().join("portable-check");
+    fs::create_dir_all(pdir.join("public"))?;
+    fs::create_dir_all(pdir.join("private"))?;
+    let bin_dir = cfg.cache_dir.join("probe_bins");
+
+    // 1. validate_adapter_portability: catches literal workspace_dir (e.g. '/app' or canonical tmp path) without false positives.
+    let fake_app = Path::new("/app");
+    fs::write(pdir.join("adapter"), "#!/usr/bin/env python3\nimport sys\nsys.path.insert(0, '/app')\n")?;
+    let err_app = validate_adapter_portability(&pdir, fake_app).unwrap_err().to_string();
+    assert!(err_app.contains("hardcodes workspace path `/app`") && err_app.contains("MOCHI_WORKSPACE"), "got: {err_app}");
+
+    fs::write(pdir.join("adapter"), "#!/usr/bin/env python3\n# comment mentioning /app is fine\nimport os, sys\nsys.path.insert(0, os.environ.get('MOCHI_WORKSPACE', os.getcwd()))\nfrom app.types import Clock\nx = '/apple/pie'\ny = '/tmp/app/sub'\n")?;
+    validate_adapter_portability(&pdir, fake_app)?;
+
+    // Also checks adapter.rs against real canonical workspace_dir.
+    fs::write(pdir.join("adapter.rs"), format!("fn main() {{ let _ = \"{}\"; }}\n", ws.display()))?;
+    assert!(validate_adapter_portability(&pdir, &ws).is_err(), "adapter.rs hardcoding workspace_dir must fail");
+    fs::remove_file(pdir.join("adapter.rs"))?;
+
+    // 2. Case JSON invalid `check` enum gives actionable hint.
+    fs::write(
+        pdir.join("probe.rs"),
+        r##"//! @id: portable-check
+//! @summary: Verify adapter portability and private coverage
+//! @rationale: Tests mechanical guards
+//! @stake: 5
+//! @deps: serde_json = "1"
+use std::io::Read;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"portable-check","spec_code":"checks cwd and repo isolation"}"#);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new();
+        let _ = std::io::stdin().read_to_string(&mut s);
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else { std::process::exit(1); };
+        let obs = &v["observed"];
+        let exp = &v["expected"];
+        if obs.get("ws_matches") == Some(&serde_json::Value::Bool(true))
+            && obs.get("git_ok") == Some(&serde_json::Value::Bool(true))
+            && obs.get("orig_hidden") == Some(&serde_json::Value::Bool(true))
+            && obs.get("tag") == exp.get("tag")
+        { println!("ok"); } else { eprintln!("bad obs={obs}"); std::process::exit(1); }
+    }
+}
+"##,
+    )?;
+    fs::write(pdir.join("public/bad.json"), r#"{"action":"run","payload":{},"expected":{},"check":"verify_invariants"}"#)?;
+    let bad_err = load_rust_probe_caged(&pdir, &bin_dir, None, true).unwrap_err().to_string();
+    assert!(bad_err.contains("omit `check`") && bad_err.contains("subjective"), "expected CheckKind hint, got: {bad_err}");
+    fs::remove_file(pdir.join("public/bad.json"))?;
+
+    // 3. Private coverage gate: 1 public + 0 private allowed; 2 public + 0 private REJECTED by compile_and_validate_probe!
+    let canon_ws = mochi::sandbox::canonicalize_best_effort(&ws);
+    let portable_adapter = "#!/usr/bin/env python3\nimport json, os, subprocess, sys\nfor line in sys.stdin:\n    r = json.loads(line)\n    if r.get('op') == 'finalize':\n        print(json.dumps({'id': r['id'], 'ok': True, 'output': {}}), flush=True)\n        break\n    cwd = os.path.realpath(os.getcwd())\n    env_ws = os.path.realpath(os.environ.get('MOCHI_WORKSPACE', ''))\n    gp = subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True)\n    git_ok = gp.returncode == 0\n    probe_target = r.get('payload', {}).get('check_hidden_path', '')\n    orig_hidden = (not os.path.exists(probe_target)) if probe_target else True\n    print(json.dumps({'id': r['id'], 'ok': True, 'output': {'ws_matches': cwd == env_ws, 'git_ok': git_ok, 'git_err': gp.stderr.strip()[:200], 'orig_hidden': orig_hidden, 'tag': r.get('payload', {}).get('tag')}}), flush=True)\n";
+    let adapter_path = pdir.join("adapter");
+    fs::write(&adapter_path, portable_adapter)?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o755))?; }
+
+    // 1 public, 0 private -> allowed
+    fs::write(pdir.join("public/c1.json"), format!(r#"{{"action":"run","payload":{{"tag":"a","check_hidden_path":{:?}}},"expected":{{"tag":"a"}}}}"#, canon_ws.join("orig_only.txt").display().to_string()))?;
+    let spec1 = load_rust_probe_caged(&pdir, &bin_dir, None, true)?;
+    validate_probe_private_coverage(&spec1, &pdir)?;
+    assert!(compile_and_validate_probe(&cfg, &pdir, "portable-check", "fix").await.is_ok());
+
+    // 2 public, 0 private -> compile_and_validate_probe REJECTS, check_probe_locally_caged prints Note
+    fs::write(pdir.join("public/c2.json"), r#"{"action":"run","payload":{"tag":"b"},"expected":{"tag":"b"}}"#)?;
+    let (_, priv_fb) = compile_and_validate_probe(&cfg, &pdir, "portable-check", "fix").await.unwrap_err();
+    assert!(priv_fb.contains("MISSING PRIVATE COVERAGE"), "2+ deterministic cases with 0 private must fail publish: {priv_fb}");
+    let check_msg = check_probe_locally_caged(&pdir, &bin_dir, None, None, None, Some(&ws), true).await?;
+    assert!(check_msg.contains("Note:") && check_msg.contains("0 in `private/`"), "mochi probe check must warn on missing private/: {check_msg}");
+
+    // Move c2 into private/ -> passes!
+    fs::rename(pdir.join("public/c2.json"), pdir.join("private/c2.json"))?;
+    let (spec2, _) = compile_and_validate_probe(&cfg, &pdir, "portable-check", "fix").await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+
+    // 4. Real procage isolation: in a detached worktree, MOCHI_WORKSPACE == cwd, `git rev-parse HEAD` succeeds, AND original repo's `orig_only.txt` is kernel-hidden!
+    let guard = ExploitWorkspaceGuard::create_at_rev(&ws, &tmp.path().join("wt_scratch"), None)?;
+    let runner = ProbeRunner::new(SpecCache::open(guard.cache_dir())?, guard.workspace_dir())
+        .with_probes_dir(cfg.probes_dir())
+        .with_hidden_repo_root(&ws)
+        .with_sandbox_enabled(true)
+        .with_redact_private(false);
+    let rep = runner.run(&spec2, None).await?;
+    assert!(rep.all_passed(), "worktree adapter must see MOCHI_WORKSPACE==cwd, working git, and kernel-hidden original repo files: {}", rep.format_summary());
+
+    // 5. CLI probe_filter_from_run_args + AgentBridge RustBuild guard rejecting `-o <probe_dir>/probe`.
+    assert_eq!(probe_filter_from_run_args(None, Some("alpha"), None).as_deref(), Some("alpha"));
+    assert_eq!(probe_filter_from_run_args(None, None, Some(Path::new("/x/probes/beta"))).as_deref(), Some("beta"));
+    assert_eq!(probe_filter_from_run_args(None, None, Some(Path::new("/x/probes/beta/probe.rs"))).as_deref(), Some("beta"));
+    assert_eq!(probe_filter_from_run_args(Some("gamma"), None, None).as_deref(), Some("gamma"));
+    assert_eq!(probe_filter_from_run_args(Some("/x/probes/delta"), None, None).as_deref(), Some("delta"));
+
+    let bridge = AgentBridge::start(&cfg, BridgeRole::Specifier { probe_dir: pdir.clone() }, None, None).await?;
+    let bad_build = call_bridge(
+        &bridge.addr_string(), bridge.token(),
+        BridgeOp::RustBuild { src_path: pdir.join("probe.rs"), out_path: pdir.join("probe") },
+    ).await?;
+    assert!(!bad_build.ok && bad_build.output.contains("Do not build into"), "Specifier must be blocked from building probe.rs into probe_dir/probe: {:?}", bad_build);
+    assert!(!pdir.join("probe").exists(), "rejected build must not create probe binary inside probe_dir");
     Ok(())
 }

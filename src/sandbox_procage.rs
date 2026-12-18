@@ -355,16 +355,18 @@ impl AdapterChild {
     }
 }
 
-/// Spawns a Specifier-owned `probes/<slug>/adapter` process. When `sandbox_enabled` is true, cages the
-/// Adapter (and any untrusted Executor workspace code it invokes) under `procage` with `workspace` RW+Exec,
-/// `Network::Ip`, `probe_dir` RO+Exec+Protect, **`probes/*/private/` kernel-hidden (`Access::Hide`)**, and
-/// API secrets + bridge tokens stripped from env.
+/// Spawns a Specifier-owned `probes/<slug>/adapter` process. Always sets `cwd` and `MOCHI_WORKSPACE` to
+/// `workspace`. When `sandbox_enabled` is true, cages the Adapter (and any untrusted Executor workspace code
+/// it invokes) under `procage` with `workspace` RW+Exec, `Network::Ip`, `probe_dir` RO+Exec+Protect,
+/// **`probes/*/private/` kernel-hidden (`Access::Hide`)**, original repo source entries hidden whenever
+/// running in an isolated worktree/copy (`hidden_repo_root`), and API secrets + bridge tokens stripped from env.
 pub async fn spawn_adapter_process(
     program: &str,
     args: &[String],
     workspace: &Path,
     probe_dir: &Path,
     probes_dir: Option<&Path>,
+    hidden_repo_root: Option<&Path>,
     sandbox_enabled: bool,
 ) -> Result<AdapterChild> {
     let strip_secrets = |cmd: &mut Command| {
@@ -372,12 +374,13 @@ pub async fn spawn_adapter_process(
             if let Some(s) = k.to_str() && is_secret_or_bridge_env(s) { cmd.env_remove(k); }
         }
     };
+    let canon_ws = canonicalize_best_effort(workspace);
     if !sandbox_enabled {
         use process_wrap::tokio::{CommandWrap, KillOnDrop};
         #[cfg(unix)]
         use process_wrap::tokio::ProcessGroup;
         let mut wrap = CommandWrap::with_new(program, |cmd| {
-            cmd.args(args).current_dir(workspace).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            cmd.args(args).current_dir(&canon_ws).env("MOCHI_WORKSPACE", &canon_ws).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             strip_secrets(cmd);
         });
         #[cfg(unix)]
@@ -393,7 +396,6 @@ pub async fn spawn_adapter_process(
         }
         use procage::{native::{Cage, CageOptions, Grants}, policy::{Access, EnvPolicy, FsRule, FsTarget, Network, Relax, presets}};
         use std::fs;
-        let canon_ws = canonicalize_best_effort(workspace);
         let canon_probe_dir = canonicalize_best_effort(probe_dir);
         let root_ap = abs_path(&canon_ws)?;
         let mut p = presets::build::v3(&root_ap);
@@ -417,10 +419,10 @@ pub async fn spawn_adapter_process(
                 p.fs.push(FsRule::new(acc, FsTarget::Subpath(ap.clone())));
             }
         }
-        let mut hidden_dirs: Vec<PathBuf> = Vec::new();
+        let mut hidden_paths: Vec<PathBuf> = Vec::new();
         let own_priv = canon_probe_dir.join("private");
         let _ = fs::create_dir_all(&own_priv);
-        if own_priv.is_dir() { hidden_dirs.push(canonicalize_best_effort(&own_priv)); }
+        if own_priv.is_dir() { hidden_paths.push(canonicalize_best_effort(&own_priv)); }
         if let Some(pdir) = probes_dir && pdir.is_dir() && let Ok(rd) = fs::read_dir(pdir) {
             for ent in rd.flatten() {
                 let sub = ent.path();
@@ -428,29 +430,53 @@ pub async fn spawn_adapter_process(
                 let priv_d = sub.join("private");
                 if priv_d.is_dir() {
                     let c = canonicalize_best_effort(&priv_d);
-                    if !hidden_dirs.contains(&c) { hidden_dirs.push(c); }
+                    if !hidden_paths.contains(&c) { hidden_paths.push(c); }
                 }
             }
         }
-        for hd in &hidden_dirs {
+        if let Some(repo) = hidden_repo_root {
+            let canon_repo = canonicalize_best_effort(repo);
+            if canon_repo != canon_ws && canon_repo.is_dir() {
+                let git_dir = canon_repo.join(".git");
+                if git_dir.is_dir() && let Ok(ap) = abs_path(&canonicalize_best_effort(&git_dir)) {
+                    p.fs.push(FsRule::new(Access::Read, FsTarget::Subpath(ap)));
+                }
+                if let Ok(rd) = fs::read_dir(&canon_repo) {
+                    for ent in rd.flatten() {
+                        let name = ent.file_name();
+                        if matches!(name.to_str(), Some(".git" | ".mochi")) { continue; }
+                        let c = canonicalize_best_effort(&ent.path());
+                        if canon_ws == c || canon_ws.starts_with(&c) || canon_probe_dir.starts_with(&c) { continue; }
+                        if !hidden_paths.contains(&c) { hidden_paths.push(c); }
+                    }
+                }
+            }
+        }
+        for hd in &hidden_paths {
             let ap = abs_path(hd)?;
-            p.fs.push(FsRule::new(Access::Hide, FsTarget::Subpath(ap)));
+            p.fs.push(FsRule::new(Access::Hide, if hd.is_file() { FsTarget::Literal(ap) } else { FsTarget::Subpath(ap) }));
         }
         let mut allow_env: Vec<String> = std::env::vars()
             .map(|(k, _)| k)
             .filter(|k| !is_secret_or_bridge_env(k))
             .collect();
+        allow_env.extend(["MOCHI_WORKSPACE", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"].into_iter().map(String::from));
         allow_env.sort();
         allow_env.dedup();
         p.env = EnvPolicy::Allowlist(allow_env);
 
         let mut cmd = Command::new(program);
-        cmd.args(args).current_dir(&canon_ws).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(args)
+            .current_dir(&canon_ws)
+            .env("MOCHI_WORKSPACE", &canon_ws)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         strip_secrets(&mut cmd);
         let mut opts = CageOptions::default();
         opts.lower = opts.lower.accept_spawn_snapshot();
         let mut relax = Relax::new().signals_same_user();
-        if hidden_dirs.is_empty() { relax = relax.leave_out_hide(); }
+        if hidden_paths.is_empty() { relax = relax.leave_out_hide(); }
         let (cage, _) = Cage::fit(&p, &opts, &relax).map_err(|e| anyhow!("adapter sandbox refused to initialize ({e})"))?;
         let child = cage.spawn_async(&mut cmd, &Grants::new()).map_err(|e| anyhow!("adapter sandbox failed to spawn `{program}` ({e})"))?;
         Ok(AdapterChild::Caged(Box::new(child)))
