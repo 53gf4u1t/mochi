@@ -2,7 +2,6 @@ use crate::sandbox::{PermissionApprover, PermissionDecision, PermissionRequest, 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -159,7 +158,7 @@ pub async fn run_bash_parallel_sandboxed(workspace: &Path, commands: &[(String, 
 
 pub fn snapshot_probe_hashes(paths: &[PathBuf]) -> Result<HashMap<PathBuf, String>> {
     paths.iter().map(|p| {
-        let bytes = fs::read(p).with_context(|| format!("read probe file {} for integrity check", p.display()))?;
-        Ok((p.clone(), blake3::hash(&bytes).to_hex().to_string()))
+        let hash = crate::rust_probe::hash_probe_tree(p).with_context(|| format!("hash probe {} for integrity check", p.display()))?;
+        Ok((p.clone(), hash))
     }).collect()
 }

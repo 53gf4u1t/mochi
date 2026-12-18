@@ -81,11 +81,6 @@ pub fn build_procage_policy_with_net(policy: &SandboxPolicy, extra_once: &[PathB
     if policy.extensions_writable { for d in [&policy.extensions_dir, &policy.ephemeral_extensions_dir].into_iter().flatten() { let _ = fs::create_dir_all(d); rw_roots.push(d.clone()); } }
     if let Ok(g) = policy.extra_allowed.read() { rw_roots.extend(g.iter().cloned()); }
     rw_roots.extend(extra_once.iter().cloned());
-    for wf in &policy.writable_files {
-        if let Some(par) = wf.parent() { let _ = fs::create_dir_all(par); }
-        if !wf.exists() { let _ = fs::OpenOptions::new().create(true).write(true).truncate(false).open(wf); }
-        if let Ok(ap) = abs_path(&canonicalize_best_effort(wf)) { p.fs.push(FsRule::new(Access::Write, FsTarget::Literal(ap))); }
-    }
     // Security invariant: NEVER widen a nonexistent path to its parent directory.
     for root in rw_roots {
         let c = canonicalize_best_effort(&root);
@@ -105,7 +100,21 @@ pub fn build_procage_policy_with_net(policy: &SandboxPolicy, extra_once: &[PathB
             push_fs(&mut p.fs, if ro.is_file() { FsTarget::Literal(ap) } else { FsTarget::Subpath(ap) }, [Access::Read, Access::Protect]);
         }
     }
-    for hidden in &policy.hidden_paths {
+    let mut effective_hidden = policy.hidden_paths.clone();
+    if let Some(pdir) = &policy.probes_public_only_dir {
+        fs::create_dir_all(pdir)?;
+        let ap = abs_path(&canonicalize_best_effort(pdir))?;
+        push_fs(&mut p.fs, FsTarget::Subpath(ap), [Access::Read, Access::Protect]);
+        for ent in fs::read_dir(pdir)?.flatten() {
+            let sub = ent.path();
+            if !sub.is_dir() { continue; }
+            let priv_dir = sub.join("private");
+            fs::create_dir_all(&priv_dir)?;
+            let c = canonicalize_best_effort(&priv_dir);
+            if !effective_hidden.contains(&c) { effective_hidden.push(c); }
+        }
+    }
+    for hidden in &effective_hidden {
         if !hidden.exists() && hidden.extension().is_none() { fs::create_dir_all(hidden)?; }
         if !hidden.exists() {
             return Err(anyhow!("hidden sandbox path does not exist and cannot be protected: {}", hidden.display()));
@@ -195,9 +204,11 @@ pub async fn run_caged_command_with_net(workspace: &Path, command: &str, timeout
         let mut cmd = Command::new("bash"); configure_bash_cmd(&mut cmd, workspace, command, policy);
         let procage_pol = build_procage_policy_with_net(policy, extra_once, allow_network_once)?;
         let mut opts = CageOptions::default(); opts.violations = true; opts.lower = opts.lower.accept_spawn_snapshot();
+        let has_hidden = !policy.hidden_paths.is_empty() || procage_pol.fs.iter().any(|r| r.access == procage::policy::Access::Hide);
+        let has_protect = !policy.readonly_paths.is_empty() || policy.probes_public_only_dir.is_some();
         let relax = Relax::new().signals_same_user();
-        let relax = if policy.hidden_paths.is_empty() { relax.leave_out_hide() } else { relax };
-        let relax = if policy.readonly_paths.is_empty() { relax.leave_out_protect() } else { relax };
+        let relax = if !has_hidden { relax.leave_out_hide() } else { relax };
+        let relax = if !has_protect { relax.leave_out_protect() } else { relax };
         let (cage, _) = Cage::fit(&procage_pol, &opts, &relax).map_err(|e| anyhow!("OS kernel sandbox refused to initialize ({e}). Pass `--no-sandbox` explicitly to run uncaged."))?;
         let mut child = cage.spawn_async(&mut cmd, &Grants::new()).map_err(|e| anyhow!("OS kernel sandbox failed to spawn command ({e}). Pass `--no-sandbox` explicitly to run uncaged."))?;
         let (out_rx, err_rx) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));

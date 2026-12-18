@@ -69,7 +69,7 @@ impl<'a> ExecutorLoop<'a> {
 
     pub async fn run(&mut self, initial_prompt: &str, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> Result<ExecutorOutcome> {
         self.config.validate()?;
-        let (persona, contracts, exec_tpath) = (load_persona(&self.config.persona_path), serde_json::to_string(&self.probes)?, self.config.transcript_path());
+        let (persona, contracts, exec_tpath) = (load_persona(&self.config.persona_path), ProbeSpec::public_contracts_json(&self.probes)?, self.config.transcript_path());
         if self.config.conversation_id.is_some() {
             for d in [self.config.project_scratchpad_dir(), self.config.conv_scratchpad_dir(), self.config.conv_assets_dir()] {
                 let _ = std::fs::create_dir_all(d);
@@ -97,8 +97,7 @@ impl<'a> ExecutorLoop<'a> {
         let runner = ProbeRunner::new(spec_cache.clone(), &self.config.workspace_dir)
             .with_adapters_dir(&adapters_dir)
             .with_tool_outputs_dir(self.config.tool_outputs_dir())
-            .with_sandbox_enabled(self.config.sandbox_enabled)
-            .with_reveal_probe_paths(false);
+            .with_sandbox_enabled(self.config.sandbox_enabled);
         let probe_names: Vec<String> = self.probes.iter().map(|p| p.name.clone()).collect();
         let state = Arc::new(AsyncMutex::new(ExecutorProbeState {
             probes: self.probes.clone(),
@@ -135,7 +134,7 @@ impl<'a> ExecutorLoop<'a> {
         let mut policy = SandboxPolicy::from_config(self.config)
             .with_extensions_from_config(self.config, true)
             .with_extra_readonly_paths(ro_paths)
-            .with_hidden_paths([self.config.probes_dir()]);
+            .with_probes_public_only(self.config.probes_dir());
         if let Some(b) = &_bridge { policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
         let mut meter = ResourceMeter::new(self.config.max_executor_turns, self.context_limit).with_compaction_ratio(self.compaction_ratio);
         let mut drv = FreehandDriver::new(
@@ -505,8 +504,7 @@ fn make_probe_run_handler(
             let runner = ProbeRunner::new(cache, &ws)
                 .with_adapters_dir(&ad)
                 .with_tool_outputs_dir(&tod)
-                .with_sandbox_enabled(sandbox_enabled)
-                .with_reveal_probe_paths(false);
+                .with_sandbox_enabled(sandbox_enabled);
             let (summary, all_ok, esc) = run_probes_into_state(&state, &runner, eval, hub.as_ref(), &pnames, &lpath, &pdir, probe_filter.as_deref(), json).await?;
             if let Some(e) = esc {
                 state.lock().await.pending_escalation = Some(e);
@@ -601,7 +599,7 @@ fn format_appeal_feedback(probes: &mut [ProbeSpec], appeal: &Appeal, res: &Appea
             format!("Appeal REJECTED (executor fault): {reason}")
         }
         AppealResolution::ProbeFixed { explanation, updated_probe } => {
-            if let Some(ns) = updated_probe { for s in probes.iter_mut().filter(|p| p.name == appeal.probe_name) { *s = ns.clone(); } }
+            if let Some(ns) = updated_probe { for s in probes.iter_mut().filter(|p| p.name == appeal.probe_name) { *s = (**ns).clone(); } }
             on_event(ExecutorEvent::AppealResolved { summary: format!("ProbeFixed: {explanation}") });
             format!("Appeal ACCEPTED (ProbeFixed): {explanation}. Re-run `mochi probe run` in `bash`.")
         }

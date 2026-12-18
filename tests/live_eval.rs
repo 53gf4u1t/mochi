@@ -41,9 +41,9 @@ async fn live_full_system_eval() -> Result<()> {
     cfg_b.persona_path = cfg_a.persona_path.clone();
     cfg_b.max_executor_turns = 8;
     let specifier = ProbeHub::new().adjudicator(cfg_b.clone(), Arc::clone(&llm));
-    let pf = cfg_b.probes_dir().join("habit_sqlite_probe.rs");
-    fs::create_dir_all(cfg_b.probes_dir())?;
-    fs::write(&pf, r####"//! @id: habit-sqlite
+    let pdir = cfg_b.probes_dir().join("habit_sqlite_probe");
+    fs::create_dir_all(pdir.join("public"))?;
+    fs::write(pdir.join("probe.rs"), r####"//! @id: habit-sqlite
 //! @summary: Adding hydrate returns hydrate in habits list
 //! @rationale: Core habit creation check
 //! @context: Live smoke probe
@@ -52,14 +52,18 @@ use std::io::{self, Read};
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.get(1).map(String::as_str) == Some("--describe") {
-        println!("{}", r#"{"name":"habit_sqlite_probe","resource_version":"v1","requests":[{"id":"add_hydrate","spec_code":"add hydrate","action":"add_habit","payload":{"name":"hydrate"},"intermediate_cleanup":{"action":"reset","payload":null},"timeout_sec":5,"stake":5,"check":{"kind":"rust_check"}}]}"#);
+        println!("{}", r#"{"name":"habit_sqlite_probe","spec_code":"observed contains expected habit name"}"#);
     } else if a.get(1).map(String::as_str) == Some("--check") {
         let mut s = String::new(); io::stdin().read_to_string(&mut s).unwrap();
         if !s.contains("hydrate") { std::process::exit(1); }
     }
 }"####)?;
-    let probe_b = load_rust_probe_caged(&pf, &cfg_b.cache_dir.join("probe_bins"), None, true)?;
-    let mut exec = ExecutorLoop::new(&cfg_b, llm.as_ref(), vec![probe_b], None, &specifier).with_readonly_probe_paths(vec![pf]);
+    fs::write(
+        pdir.join("public/add_hydrate.json"),
+        r#"{"action":"add_habit","payload":{"name":"hydrate"},"expected":{"name":"hydrate"},"intermediate_cleanup":{"action":"reset","payload":null},"timeout_sec":5,"stake":5}"#,
+    )?;
+    let probe_b = load_rust_probe_caged(&pdir, &cfg_b.cache_dir.join("probe_bins"), None, true)?;
+    let mut exec = ExecutorLoop::new(&cfg_b, llm.as_ref(), vec![probe_b], None, &specifier);
     let out = exec.run("Build executable Adapter at adapters/habit_sqlite_probe handling add_habit, cleanup reset, finalize.", &mut |ev| {
         if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }
     }).await?;

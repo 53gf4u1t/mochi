@@ -311,6 +311,33 @@ struct LiveSummaryAcc {
     warm_cached: usize,
     prefix_breaks: usize,
     guard_summary: GuardSummary,
+    active_api_calls: usize,
+    active_api_since: Option<Instant>,
+    api_busy_wall_ms: u64,
+}
+impl LiveSummaryAcc {
+    fn current_api_busy_wall_ms(&self) -> u64 {
+        let open = self.active_api_since.map_or(0, |t| t.elapsed().as_millis() as u64);
+        self.api_busy_wall_ms.saturating_add(open)
+    }
+}
+struct ApiWaitGuard<'a>(&'a Mutex<LiveSummaryAcc>);
+impl<'a> ApiWaitGuard<'a> {
+    fn enter(acc: &'a Mutex<LiveSummaryAcc>) -> Self {
+        let mut g = acc.lock();
+        if g.active_api_calls == 0 { g.active_api_since = Some(Instant::now()); }
+        g.active_api_calls += 1;
+        Self(acc)
+    }
+}
+impl Drop for ApiWaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.lock();
+        g.active_api_calls = g.active_api_calls.saturating_sub(1);
+        if g.active_api_calls == 0 && let Some(since) = g.active_api_since.take() {
+            g.api_busy_wall_ms = g.api_busy_wall_ms.saturating_add(since.elapsed().as_millis() as u64);
+        }
+    }
 }
 #[derive(Default)]
 struct PrefixSnapshot { inst_hash: [u8; 32], tools_hash: [u8; 32], item_hashes: Vec<[u8; 32]> }
@@ -371,7 +398,7 @@ impl SystemLogLlmClient {
     pub fn build_summary(&self, outcome: String, model: String, turns: usize, self_prunes: usize, probes_total: usize, probes_passed: usize, started: Instant, specifier_ms: u64, executor_ms: u64, transcript_dir: &Path) -> RunSummary {
         let usage = self.snapshot();
         let acc = self.acc.lock();
-        build_run_summary_from_acc(outcome, model, turns, self_prunes, probes_total, probes_passed, &usage, acc.warm_in, acc.warm_cached, acc.prefix_breaks, acc.guard_summary.clone(), started, specifier_ms, executor_ms, transcript_dir)
+        build_run_summary_from_acc(outcome, model, turns, self_prunes, probes_total, probes_passed, &usage, acc.warm_in, acc.warm_cached, acc.prefix_breaks, acc.guard_summary.clone(), acc.current_api_busy_wall_ms(), started, specifier_ms, executor_ms, transcript_dir)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -386,7 +413,7 @@ impl SystemLogLlmClient {
         let Some(ctx) = &self.run_ctx else { return };
         let usage = self.snapshot();
         let acc = self.acc.lock();
-        let summary = build_run_summary_from_acc("in_progress".into(), ctx.model.clone(), acc.trace_count, usage.self_prunes, 0, 0, &usage, acc.warm_in, acc.warm_cached, acc.prefix_breaks, acc.guard_summary.clone(), ctx.started, 0, 0, &ctx.transcript_dir);
+        let summary = build_run_summary_from_acc("in_progress".into(), ctx.model.clone(), acc.trace_count, usage.self_prunes, 0, 0, &usage, acc.warm_in, acc.warm_cached, acc.prefix_breaks, acc.guard_summary.clone(), acc.current_api_busy_wall_ms(), ctx.started, 0, 0, &ctx.transcript_dir);
         drop(acc);
         self.log.record(ctx.project_id.as_deref(), ctx.conversation_id.as_deref(), SystemEventKind::RunSummary(summary));
     }
@@ -420,7 +447,7 @@ pub fn parse_session_role(sid: &str) -> &str {
 fn build_run_summary_from_acc(
     outcome: String, model: String, turns: usize, self_prunes: usize, probes_total: usize, probes_passed: usize,
     usage: &TokenUsageTotals, warm_in: usize, warm_cached: usize, prefix_breaks: usize, guard_summary: GuardSummary,
-    started: Instant, specifier_ms: u64, executor_ms: u64, transcript_dir: &Path,
+    api_busy_wall_ms: u64, started: Instant, specifier_ms: u64, executor_ms: u64, transcript_dir: &Path,
 ) -> RunSummary {
     let wall_ms = started.elapsed().as_millis() as u64;
     let warm_pct = if warm_in == 0 { 0.0 } else { ((warm_cached as f64 / warm_in as f64) * 1000.0).round() / 10.0 };
@@ -431,7 +458,7 @@ fn build_run_summary_from_acc(
         cache_hit_pct: (usage.cache_hit_pct() * 100.0).round() / 100.0, warm_cache_hit_pct: warm_pct,
         prefix_breaks, output_tokens: usage.output_tokens, reasoning_tokens: usage.reasoning_tokens,
         cost_usd: usage.cost_usd, wall_sec: (wall_ms as f64 / 10.0).round() / 100.0,
-        timings: PhaseTimings { wall_ms, specifier_ms, executor_ms, llm_wait_ms: usage.llm_wait_ms, local_overhead_ms: wall_ms.saturating_sub(usage.llm_wait_ms) },
+        timings: PhaseTimings { wall_ms, specifier_ms, executor_ms, llm_wait_ms: usage.llm_wait_ms, local_overhead_ms: wall_ms.saturating_sub(api_busy_wall_ms) },
         resources: capture_resource_profile(), guard_summary, transcript_dir: transcript_dir.display().to_string(),
     }
 }
@@ -442,7 +469,7 @@ impl LlmClient for SystemLogLlmClient {
         let sid = req.session_id.unwrap_or("anon");
         let (role_tag, req_model, prefix_stable, input_items) = (parse_session_role(sid).to_string(), req.model.to_string(), self.check_and_record_prefix(sid, &req), req.input.len());
         let t0 = Instant::now();
-        let res = self.inner.respond(req).await;
+        let res = { let _busy = ApiWaitGuard::enter(&self.acc); self.inner.respond(req).await };
         let latency_ms = t0.elapsed().as_millis() as u64;
         let (pid, cid) = self.ids();
         let resp = match res {
@@ -509,7 +536,7 @@ impl LlmClient for SystemLogLlmClient {
     async fn decide_batch(&self, model: &str, state: Value, questions: &[DecisionChoice<'_>], session_id: Option<&str>) -> Result<Option<DecisionBatch>> {
         let sid = session_id.unwrap_or("anon");
         let t0 = Instant::now();
-        let out = self.inner.decide_batch(model, state, questions, session_id).await;
+        let out = { let _busy = ApiWaitGuard::enter(&self.acc); self.inner.decide_batch(model, state, questions, session_id).await };
         if matches!(out, Ok(None)) { return Ok(None); }
         let latency_ms = t0.elapsed().as_millis() as u64;
         let call_seq = {

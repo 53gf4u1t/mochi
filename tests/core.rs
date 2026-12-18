@@ -234,8 +234,8 @@ fn prompts_and_tool_schemas_are_jargon_free_and_complete() {
     let prompts = vec![
         companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/full.jsonl")),
         companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, true, Some("/full.jsonl")),
-        specifier_system_prompt("", "/ws", "p", "/probes/p.rs", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/full.jsonl")),
-        exploiter_system_prompt("/ws", "p", "/probes/p.rs", "/cs", "/ps", "/ext", "/eph", Some("/full.jsonl")),
+        specifier_system_prompt("", "/ws", "p", "/probes/p", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/full.jsonl")),
+        exploiter_system_prompt("/ws", "p", "/probes/p", "/cs", "/ps", "/ext", "/eph", Some("/full.jsonl")),
         executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/ad", "/ext", "/eph", true, 5, Some("/full.jsonl")),
         format_skills_index_cli().to_string(),
     ];
@@ -428,7 +428,8 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
     // Programmatic LivingLedger reconciliation + strict metadata validation
     let probes_dir = cfg.probes_dir();
     fs::create_dir_all(&probes_dir)?;
-    fs::write(probes_dir.join("ui_clean.rs"), concat!(
+    fs::create_dir_all(probes_dir.join("ui_clean/public"))?;
+    fs::write(probes_dir.join("ui_clean/probe.rs"), concat!(
         "//! @id: ux-clean\n",
         "//! @summary: Single-screen Linear minimalism\n",
         "//! @rationale: Avoids Notion sidebar clutter\n",
@@ -436,6 +437,7 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
         "//! @stake: 9\n",
         "fn main() {}\n"
     ))?;
+    fs::write(probes_dir.join("ui_clean/public/c1.json"), r#"{"action":"run","payload":{},"expected":{"ok":true}}"#)?;
     let (mut ledger, errs) = mochi::ledger::LivingLedger::reconcile_from_probes_dir(&probes_dir, &mochi::ledger::LivingLedger::new())?;
     assert!(errs.is_empty(), "unexpected validation errors: {errs:?}");
     assert_eq!(ledger.requirements.len(), 1);
@@ -449,7 +451,8 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
     assert_eq!(ledger2.requirements[0].status, mochi::ledger::RequirementStatus::Pass);
 
     // Malformed metadata (unknown key + out-of-range stake + missing rationale) produces strict errors
-    fs::write(probes_dir.join("bad_probe.rs"), concat!(
+    fs::create_dir_all(probes_dir.join("bad_probe/public"))?;
+    fs::write(probes_dir.join("bad_probe/probe.rs"), concat!(
         "//! @id: bad-1\n",
         "//! @sumary: typo key\n",
         "//! @context: test context\n",
@@ -551,7 +554,7 @@ async fn specifier_adjudicates_and_circuit_breaker_trips() -> Result<()> {
     }, &NoopAdj).await?;
     assert!(matches!(rejected, AppealResolution::RejectedExecutorFault { .. }));
 
-    // Stateful SpecifierSession actually edits probes/p.rs on disk via bash, compiles & validates it!
+    // Stateful SpecifierSession actually edits probes/p/{probe.rs,public/r1.json} on disk via bash, compiles & validates it!
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let probes_dir = cfg.probes_dir();
@@ -565,15 +568,20 @@ use std::io::Read;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--describe") {
-        println!("{}", r#"{"name":"p","requests":[{"id":"r1","spec_code":"output contains ok","action":"run","payload":{},"stake":6,"check":{"kind":"rust_check"}}]}"#);
+        println!("{}", r#"{"name":"p","spec_code":"observed contains ok:true"}"#);
     } else if args.get(1).map(String::as_str) == Some("--check") {
         let mut s = String::new();
         let _ = std::io::stdin().read_to_string(&mut s);
-        if s.contains("\"ok\":true") { println!("ok"); } else { eprintln!("missing ok:true"); std::process::exit(1); }
+        let obs = s.split("\"observed\":").nth(1).unwrap_or("");
+        if obs.contains("\"ok\":true") { println!("ok"); } else { eprintln!("missing ok:true"); std::process::exit(1); }
     }
 }
 "####;
-    let edit_cmd = format!("cat <<'EOF' > {}\n{fixed_src}EOF", probes_dir.join("p.rs").display());
+    let p_dir = probes_dir.join("p");
+    let edit_cmd = format!(
+        "mkdir -p {}/public && cat <<'EOF' > {}/probe.rs\n{fixed_src}EOF\nprintf '%s' '{{\"action\":\"run\",\"payload\":{{}},\"expected\":{{\"ok\":true}}}}' > {}/public/r1.json",
+        p_dir.display(), p_dir.display(), p_dir.display()
+    );
     let llm = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("sp_1", "bash", serde_json::json!({"command": edit_cmd, "timeout_sec": 10, "reason": "update probe on disk after valid appeal"}).to_string()),
         ResponseItem::function_call("sp_2", "adjudicate_appeal", r#"{"resolution":"probe_fixed","explanation":"fixed on disk","question":null,"contradiction":null,"guidance":null,"reason":"probe check verified and updated on disk"}"#),

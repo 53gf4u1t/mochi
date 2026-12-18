@@ -328,6 +328,15 @@ impl Companion {
         paths.into_iter().filter(|p| self.surfaced_attachments.insert(p.clone())).map(|p| p.display().to_string()).collect()
     }
 
+    fn is_clarifying_answer(entry: &str) -> bool {
+        entry.starts_with("Q: ") || entry.starts_with(USER_ANSWER_PREFIX)
+    }
+    /// Returns the latest verbatim user request together with any follow-up clarifying Q&A from that turn.
+    pub fn latest_user_request_block(&self) -> String {
+        if self.human_turns.is_empty() { return String::new(); }
+        let start = self.human_turns.iter().rposition(|t| !Self::is_clarifying_answer(t)).unwrap_or(0);
+        self.human_turns[start..].join("\n\n")
+    }
     fn format_verbatim_human_turns(&self) -> String {
         let joined = if self.human_turns.len() <= 1 { self.human_turns.first().cloned().unwrap_or_default() }
             else { self.human_turns.iter().enumerate().map(|(i, t)| format!("Turn {}:\n{t}", i + 1)).collect::<Vec<_>>().join("\n\n") };
@@ -450,12 +459,14 @@ impl Companion {
             self.context_gate.before_llm_turn(&mut self.transcript, &mut self.meter)?;
             on_event(PlanEvent::TurnStarted { turn: step, meter: self.meter.format() });
 
+            let pre_raw_est = self.transcript.estimated_tokens();
             let input = self.build_input_window(&instructions, self.context_limit);
             let mut req = ResponseRequest::new(&model, &input).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto).with_session_id(&sid);
             let stripper = on_delta.as_ref().map(|cb| ThinkStripper::new(Arc::clone(cb)));
             if let Some(s) = &stripper { req = req.with_on_text_delta(s.callback()); }
             let resp = self.llm.respond(req).await?;
             if let Some(s) = &stripper { s.flush(); }
+            self.meter.record_api_usage(pre_raw_est, resp.input_tokens);
             self.meter.add_cost(resp.cost_usd);
             self.meter.add_cached_tokens(resp.cached_tokens);
             let eff_model = resp.effective_model(&model);
@@ -562,7 +573,8 @@ impl Companion {
                             continue;
                         };
                         on_event(PlanEvent::FastPathStarted { summary: args.summary.clone() });
-                        match FastPathSession::start(self.config.clone(), Arc::clone(&self.llm), self.approver.clone(), &args.packet).await {
+                        let user_req = self.latest_user_request_block();
+                        match FastPathSession::start(self.config.clone(), Arc::clone(&self.llm), self.approver.clone(), &args.packet, user_req).await {
                             Ok((_s, FastPathOutcome::CleanPass { summary: es, probes })) => {
                                 let msg = format!("FAST PATH COMPLETE (0 regressions): {} ({es})", args.summary);
                                 if self.record_fast_path_pass(cid, msg, probes, &mut outcome, on_event)? {
@@ -619,8 +631,9 @@ impl Companion {
                             continue;
                         };
                         fast_sess = None;
+                        let user_req = self.latest_user_request_block();
                         if args.upsert_probes.is_empty() {
-                            let _ = self.active_hub.apply_plan(self.config.clone(), Arc::clone(&self.llm), Vec::new(), &args.remove_probes);
+                            let _ = self.active_hub.apply_plan(self.config.clone(), Arc::clone(&self.llm), Vec::new(), &args.remove_probes, user_req);
                             let (fb, ok, existing) = validate_probes_dir(&self.config, step == max_steps, on_event).await?;
                             self.transcript.push(ResponseItem::function_call_output(cid, format!("{PLAN_TOOL_PREFIX} {fb}\n{}", self.meter.format())))?;
                             if ok {
@@ -637,7 +650,7 @@ impl Companion {
                         }
                         let planned_names: Vec<String> = args.upsert_probes.iter().map(|p| p.probe_name.clone()).collect();
                         on_event(PlanEvent::HardeningStarted { probes: planned_names.clone() });
-                        let waiters = self.active_hub.apply_plan(self.config.clone(), Arc::clone(&self.llm), args.upsert_probes, &args.remove_probes);
+                        let waiters = self.active_hub.apply_plan(self.config.clone(), Arc::clone(&self.llm), args.upsert_probes, &args.remove_probes, user_req);
                         if let Some(cb) = &on_plan {
                             let n = planned_names.len();
                             cb(DispatchedPlan { summary: args.summary.clone(), probe_names: planned_names, waiters, hub: Arc::clone(&self.active_hub) });

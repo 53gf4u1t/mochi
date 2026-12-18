@@ -29,7 +29,7 @@ pub struct BridgeEnvelope { pub token: String, pub op: BridgeOp }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum BridgeOp {
-    ProbeCheck { probe_path: PathBuf, req_id: Option<String>, check_input_json: Option<String> },
+    ProbeCheck { probe_path: PathBuf, case_id: Option<String>, check_input_json: Option<String> },
     ProbeRun { probe_filter: Option<String>, json: bool },
     RustBuild { src_path: PathBuf, out_path: PathBuf },
     SkillRead { name: String, file: Option<String> },
@@ -151,19 +151,19 @@ fn resolve_abs(ws: &Path, p: PathBuf) -> PathBuf { if p.is_absolute() { p } else
 
 async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
     match op {
-        BridgeOp::ProbeCheck { probe_path, req_id, check_input_json } => {
+        BridgeOp::ProbeCheck { probe_path, case_id, check_input_json } => {
             if state.probe_run_handler.is_some() {
                 return BridgeResponse::err("`mochi probe check` is only available to Specifier/Exploiter; use `mochi probe run` to verify your Adapter.");
             }
             let resolved = resolve_abs(&state.workspace_dir, probe_path);
             let canon = match std::fs::canonicalize(&resolved) {
                 Ok(p) => p,
-                Err(e) => return BridgeResponse::err(format!("probe file not found ({}): {e}", resolved.display())),
+                Err(e) => return BridgeResponse::err(format!("probe path not found ({}): {e}", resolved.display())),
             };
             if !state.allowed_probe_roots.iter().any(|r| canon.starts_with(r)) {
                 return BridgeResponse::err(format!("probe path {} is outside allowed workspace/probes/scratchpad roots", canon.display()));
             }
-            BridgeResponse::from_res(check_probe_locally_caged(&canon, &state.cache_bin_dir, req_id.as_deref(), check_input_json.as_deref(), Some(&state.tool_outputs_dir), state.sandbox_enabled).await)
+            BridgeResponse::from_res(check_probe_locally_caged(&canon, &state.cache_bin_dir, case_id.as_deref(), check_input_json.as_deref(), Some(&state.tool_outputs_dir), state.sandbox_enabled).await)
         }
         BridgeOp::ProbeRun { probe_filter, json } => match &state.probe_run_handler {
             Some(handler) => BridgeResponse::from_res(handler(probe_filter, json).await),
@@ -228,32 +228,39 @@ pub async fn build_rust_binary_locally_with_spill(src_path: &Path, out_path: &Pa
     Ok(format!("ok: compiled {} (hash {})", out_path.display(), &hash[..hash.len().min(12)]))
 }
 
-pub async fn check_probe_locally_caged(probe_path: &Path, cache_bin_dir: &Path, req_id: Option<&str>, check_input_json: Option<&str>, spill_dir: Option<&Path>, sandbox_enabled: bool) -> Result<String> {
-    let src = std::fs::read_to_string(probe_path).with_context(|| format!("read {}", probe_path.display()))?;
-    let stem = probe_path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
+pub async fn check_probe_locally_caged(probe_path: &Path, cache_bin_dir: &Path, case_id: Option<&str>, check_input_json: Option<&str>, spill_dir: Option<&Path>, sandbox_enabled: bool) -> Result<String> {
+    let (probe_dir, rs_path) = crate::rust_probe::resolve_probe_dir_and_rs(probe_path)?;
+    let src = std::fs::read_to_string(&rs_path).with_context(|| format!("read {}", rs_path.display()))?;
+    let stem = probe_dir.file_name().and_then(|s| s.to_str()).unwrap_or("probe");
     let (reqs, meta_errs) = parse_probe_metadata_comments(&src, stem);
-    if !meta_errs.is_empty() { bail!("Metadata header errors in {}:\n- {}", probe_path.display(), meta_errs.join("\n- ")); }
-    let (p_c, src_c, cache_c, spill_c) = (probe_path.to_path_buf(), src.clone(), cache_bin_dir.to_path_buf(), spill_dir.map(Path::to_path_buf));
+    if !meta_errs.is_empty() { bail!("Metadata header errors in {}:\n- {}", rs_path.display(), meta_errs.join("\n- ")); }
+    let (p_c, src_c, cache_c, spill_c) = (probe_dir.clone(), src.clone(), cache_bin_dir.to_path_buf(), spill_dir.map(Path::to_path_buf));
     let spec = tokio::task::spawn_blocking(move || load_rust_probe_from_src(&p_c, &src_c, &cache_c, spill_c.as_deref(), sandbox_enabled)).await.context("probe check panicked")??;
-    let bin_path = spec.probe_binary.clone().ok_or_else(|| anyhow!("missing compiled binary for {}", probe_path.display()))?;
+    let bin_path = spec.probe_binary.clone().ok_or_else(|| anyhow!("missing compiled binary for {}", rs_path.display()))?;
     let hash = spec.probe_source_hash.clone().unwrap_or_default();
     let short_hash = &hash[..hash.len().min(12)];
 
-    let req_ids: Vec<&str> = spec.requests.iter().map(|r| r.id.as_str()).collect();
-    if let Some(rid) = req_id {
-        if !req_ids.contains(&rid) { bail!("request id `{rid}` not found in `--describe` (available: [{}])", req_ids.join(", ")); }
-        let parsed: Value = serde_json::from_str(check_input_json.unwrap_or("{}")).with_context(|| format!("invalid JSON for `--check {rid}` input"))?;
-        let (passed, detail) = run_rust_check_caged(&bin_path, rid, &parsed, 30_000, sandbox_enabled).await?;
-        if !passed { bail!("{}", format_file_error(probe_path, &format!("check {rid} FAIL (hash {short_hash}): {}", detail.trim()), spill_dir, "probe_check")); }
-        let mut msg = format!("check {rid}: PASS (hash {short_hash})");
+    let pub_ids: Vec<&str> = spec.requests.iter().filter(|r| !r.is_private()).map(|r| r.id.as_str()).collect();
+    let priv_ids: Vec<&str> = spec.requests.iter().filter(|r| r.is_private()).map(|r| r.id.as_str()).collect();
+    if let Some(cid) = case_id {
+        let Some(case_req) = spec.requests.iter().find(|r| r.id == cid) else {
+            bail!("case id `{cid}` not found (public: [{}], private: [{}])", pub_ids.join(", "), priv_ids.join(", "));
+        };
+        let parsed: Value = serde_json::from_str(check_input_json.unwrap_or("{}")).with_context(|| format!("invalid JSON for `--check {cid}` observed input"))?;
+        let (passed, detail) = run_rust_check_caged(&bin_path, case_req, &parsed, 30_000, sandbox_enabled).await?;
+        if !passed { bail!("{}", format_file_error(&rs_path, &format!("check {cid} FAIL (hash {short_hash}): {}", detail.trim()), spill_dir, "probe_check")); }
+        let mut msg = format!("check {cid}: PASS (hash {short_hash})");
         if !detail.trim().is_empty() { msg.push_str(&format!("\n{}", crate::tool_output::format_bounded_output(&detail, crate::tool_output::PROBE_INLINE_ERR_BYTES, 600, 600, spill_dir, "probe_check", 0))); }
         return Ok(msg);
     }
     let purity_errs = validate_rust_probe_purity_with_src(&bin_path, &spec, Some(&src), sandbox_enabled).await?;
-    if !purity_errs.is_empty() { bail!("Probe purity/safety check failed for {}:\n- {}", probe_path.display(), purity_errs.join("\n- ")); }
-    let desc_json = serde_json::to_string(&spec).unwrap_or_default();
+    if !purity_errs.is_empty() { bail!("Probe purity/safety check failed for {}:\n- {}", rs_path.display(), purity_errs.join("\n- ")); }
+    let desc_json = serde_json::to_string(&spec.public_contract_value()).unwrap_or_default();
     let bounded_desc = crate::tool_output::format_bounded_output(&desc_json, crate::tool_output::PROBE_INLINE_ERR_BYTES, 1200, 600, spill_dir, "probe_describe", 0);
-    Ok(format!("ok: compiled {} (hash {short_hash}, {} metadata req(s), {} describe request(s): [{}])\n{bounded_desc}", probe_path.display(), reqs.len(), req_ids.len(), req_ids.join(", ")))
+    Ok(format!(
+        "ok: compiled {} (hash {short_hash}, {} metadata req(s), {} public: [{}], {} private: [{}])\n{bounded_desc}",
+        probe_dir.display(), reqs.len(), pub_ids.len(), pub_ids.join(", "), priv_ids.len(), priv_ids.join(", ")
+    ))
 }
 
 pub fn bridge_env() -> Option<(String, String)> {

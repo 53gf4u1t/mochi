@@ -91,16 +91,16 @@ pub enum CloneCommands {
 
 #[derive(Subcommand)]
 pub enum ProbeCommands {
-    #[command(about = "Compile a Rust Probe via unified cargo, validate `//!` metadata + `--describe`, and optionally run `--check <req>`")]
+    #[command(about = "Compile a Rust Probe folder (`probes/<slug>/`), validate `//!` metadata + `--describe` + `public/`/`private/` cases, and optionally run `--check <case>`")]
     Check {
-        #[arg(help = "Path to the `.rs` Probe file")] path: PathBuf,
-        #[arg(long, help = "Optional request ID to test via `<probe_bin> --check <req>`")] req: Option<String>,
-        #[arg(long, help = "Optional JSON string for `--check <req>` stdin (defaults to reading stdin if piped, else `{}`)")] input: Option<String>,
+        #[arg(help = "Path to the Probe folder (`probes/<slug>`) or `probe.rs`")] path: PathBuf,
+        #[arg(long = "case", help = "Optional case ID from `public/` or `private/` to test via `--check <case>`")] case_id: Option<String>,
+        #[arg(long, help = "Optional observed JSON string for `--check <case>` (defaults to reading stdin if piped, else `{}`)")] input: Option<String>,
     },
     #[command(about = "Execute Probe(s) against their stdio Adapter(s) and report pass/fail diagnostics")]
     Run {
         #[arg(long, help = "Optional Probe name stem to run only one Probe")] probe: Option<String>,
-        #[arg(long, help = "Optional explicit path to a `.rs` Probe file")] spec: Option<PathBuf>,
+        #[arg(long, help = "Optional explicit path to a Probe folder (`probes/<slug>`) or `probe.rs`")] spec: Option<PathBuf>,
         #[arg(long, help = "Output machine-readable JSON")] json: bool,
     },
 }
@@ -409,11 +409,11 @@ pub async fn run_rust_build_cmd(cfg: &MochiConfig, src_path: &Path, out_path: &P
     Ok(())
 }
 
-pub async fn run_probe_check_cmd(cfg: &MochiConfig, probe_path: &Path, req: Option<&str>, input: Option<&str>) -> Result<()> {
-    let owned_stdin = if req.is_some() && input.is_none() && !io::stdin().is_terminal() {
+pub async fn run_probe_check_cmd(cfg: &MochiConfig, probe_path: &Path, case_id: Option<&str>, input: Option<&str>) -> Result<()> {
+    let owned_stdin = if case_id.is_some() && input.is_none() && !io::stdin().is_terminal() {
         tokio::task::spawn_blocking(|| crate::fs_util::read_bounded_stdin(256 * 1024)).await.context("read stdin panicked")?
     } else { None };
-    println!("{}", crate::agent_bridge::check_probe_locally_caged(probe_path, &cfg.cache_dir.join("probe_bins"), req, input.or(owned_stdin.as_deref()), Some(&cfg.tool_outputs_dir()), cfg.sandbox_enabled).await?);
+    println!("{}", crate::agent_bridge::check_probe_locally_caged(probe_path, &cfg.cache_dir.join("probe_bins"), case_id, input.or(owned_stdin.as_deref()), Some(&cfg.tool_outputs_dir()), cfg.sandbox_enabled).await?);
     Ok(())
 }
 
@@ -422,7 +422,8 @@ pub async fn run_probe_report(cfg: &MochiConfig, settings: &UserSettings, spec_p
     let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &cfg.workspace_dir)
         .with_adapters_dir(cfg.adapters_dir())
         .with_tool_outputs_dir(cfg.tool_outputs_dir())
-        .with_sandbox_enabled(cfg.sandbox_enabled);
+        .with_sandbox_enabled(cfg.sandbox_enabled)
+        .with_redact_private(false);
     if spec.requests.iter().any(|r| matches!(r.check, CheckKind::Subjective { .. })) {
         let decider = ProviderChainClient::from_settings(settings, Some(&cfg.responses_url)).map(|c| Arc::new(c) as Arc<dyn LlmClient>);
         let judge = build_clone_judge(cfg, settings, decider, "probe_cli")?;

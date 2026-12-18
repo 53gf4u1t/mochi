@@ -59,24 +59,25 @@ for line in sys.stdin:
     Ok(())
 }
 
-struct BugFixingSpecifier { appeals_seen: AtomicUsize, fixed_probe_path: PathBuf, bin_dir: PathBuf }
+struct BugFixingSpecifier { appeals_seen: AtomicUsize, fixed_probe_dir: PathBuf, bin_dir: PathBuf }
 #[async_trait]
 impl SpecifierAdjudicator for BugFixingSpecifier {
     async fn adjudicate(&self, appeal: &Appeal) -> Result<AppealResolution> {
         self.appeals_seen.fetch_add(1, Ordering::SeqCst);
         assert_eq!(appeal.request_id, "check_after_add");
-        fs::write(&self.fixed_probe_path, count_probe_rs(1))?;
-        let fixed = load_rust_probe_caged(&self.fixed_probe_path, &self.bin_dir, None, true)?;
+        write_count_probe_folder(&self.fixed_probe_dir, 1)?;
+        let fixed = load_rust_probe_caged(&self.fixed_probe_dir, &self.bin_dir, None, true)?;
         Ok(AppealResolution::ProbeFixed {
             explanation: "Adding 1 habit makes count == 1, not 0".into(),
-            updated_probe: Some(fixed),
+            updated_probe: Some(Box::new(fixed)),
         })
     }
 }
 
-fn count_probe_rs(expected: usize) -> String {
-    let tpl = r####"//! @id: habit-count
-//! @summary: Adding one habit sets count to __N__
+fn write_count_probe_folder(probe_dir: &Path, expected: usize) -> Result<()> {
+    fs::create_dir_all(probe_dir.join("public"))?;
+    let rs = r####"//! @id: habit-count
+//! @summary: Adding one habit sets count to expected
 //! @rationale: Verify stateful habit counter
 //! @context: Circuit breaker appeal test
 //! @stake: 5
@@ -84,13 +85,23 @@ use std::io::{self, Read};
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.get(1).map(String::as_str) == Some("--describe") {
-        println!("{}", r#"{"name":"habit_buggy_probe","resource_version":"v__N__","requests":[{"id":"check_after_add","spec_code":"assert count == __N__","action":"add","payload":{"name":"hydrate"},"timeout_sec":5,"stake":5,"check":{"kind":"rust_check"}}]}"#);
+        println!("{}", r#"{"name":"habit_buggy_probe","spec_code":"observed.count == expected.count"}"#);
     } else if a.get(1).map(String::as_str) == Some("--check") {
         let mut s = String::new(); io::stdin().read_to_string(&mut s).unwrap();
-        if !s.contains(r#""count":__N__"#) { eprintln!("expected count=__N__, got {s}"); std::process::exit(1); }
+        let exp = s.split("\"expected\":{\"count\":").nth(1).and_then(|t| t.split('}').next()).unwrap_or("");
+        let obs = s.split("\"observed\":").nth(1).unwrap_or("");
+        if exp.is_empty() || !obs.contains(&format!("\"count\":{exp}")) {
+            eprintln!("expected count={exp}, got {s}");
+            std::process::exit(1);
+        }
     }
 }"####;
-    tpl.replace("__N__", &expected.to_string())
+    fs::write(probe_dir.join("probe.rs"), rs)?;
+    fs::write(
+        probe_dir.join("public/check_after_add.json"),
+        format!(r#"{{"action":"add","payload":{{"name":"hydrate"}},"expected":{{"count":{expected}}},"timeout_sec":5,"stake":5}}"#),
+    )?;
+    Ok(())
 }
 
 struct NoopSpec;
@@ -107,9 +118,9 @@ async fn workflow_probe_state_cleanup_blake3_cache_and_rag_judge() -> Result<()>
     fs::create_dir_all(&adapters_dir)?;
     write_habit_adapter(&adapters_dir.join("habit_e2e"))?;
 
-    let probe_rs = cfg.probes_dir().join("habit_e2e.rs");
-    fs::create_dir_all(cfg.probes_dir())?;
-    fs::write(&probe_rs, r####"//! @id: habit-e2e
+    let probe_dir = cfg.probes_dir().join("habit_e2e");
+    fs::create_dir_all(probe_dir.join("public"))?;
+    fs::write(probe_dir.join("probe.rs"), r####"//! @id: habit-e2e
 //! @summary: Stateful habit add, intermediate reset, and high-stake subjective layout judge
 //! @rationale: Verify full Rust probe + Adapter + blake3 cache + RAG judge pipeline
 //! @context: Workflow test
@@ -118,11 +129,7 @@ use std::io::{self, Read};
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.get(1).map(String::as_str) == Some("--describe") {
-        println!("{}", r#"{"name":"habit_e2e","resource_version":"v1","requests":[
-            {"id":"s1","spec_code":"add hydrate","action":"add","payload":{"name":"hydrate"},"timeout_sec":5,"stake":4,"check":{"kind":"rust_check"}},
-            {"id":"s2","spec_code":"stateful read + cleanup","action":"add","payload":{"name":"read"},"intermediate_cleanup":{"action":"reset","payload":null},"timeout_sec":5,"stake":4,"check":{"kind":"rust_check"}},
-            {"id":"s3_judge","spec_code":"post cleanup minimal layout","action":"add","payload":{"name":"walk"},"timeout_sec":5,"stake":9,"check":{"kind":"subjective","rubric":"Minimal linear habit layout","context":"only walk exists"}}
-        ]}"#);
+        println!("{}", r#"{"name":"habit_e2e","spec_code":"observed.items matches expected.items"}"#);
     } else if a.get(1).map(String::as_str) == Some("--check") {
         let mut s = String::new(); io::stdin().read_to_string(&mut s).unwrap();
         let ok = match a.get(2).map(String::as_str) {
@@ -133,13 +140,16 @@ fn main() {
         if !ok { eprintln!("mismatch: {s}"); std::process::exit(1); }
     }
 }"####)?;
+    fs::write(probe_dir.join("public/s1.json"), r#"{"action":"add","payload":{"name":"hydrate"},"expected":{"items":["hydrate"]},"timeout_sec":5,"stake":4}"#)?;
+    fs::write(probe_dir.join("public/s2.json"), r#"{"action":"add","payload":{"name":"read"},"expected":{"items":["hydrate","read"]},"intermediate_cleanup":{"action":"reset","payload":null},"timeout_sec":5,"stake":4}"#)?;
+    fs::write(probe_dir.join("public/s3_judge.json"), r#"{"action":"add","payload":{"name":"walk"},"expected":{"items":["walk"]},"timeout_sec":5,"stake":9,"check":{"kind":"subjective","rubric":"Minimal linear habit layout","context":"only walk exists"}}"#)?;
 
     let emb = BasisEmbedder;
     let mut store = RagStore::open(cfg.rag_db_path(), emb.dim())?;
     store.add_message(&emb, "global", "default", "Minimal linear habit layout", "PASS", "Crisp single-column layout", "seed")?;
     let judge = CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Likes minimalism", 0.75);
     let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, dir.path());
-    let mut spec = load_rust_probe_caged(&probe_rs, &cfg.cache_dir.join("probe_bins"), None, true)?;
+    let mut spec = load_rust_probe_caged(&probe_dir, &cfg.cache_dir.join("probe_bins"), None, true)?;
 
     let r1 = runner.run(&spec, Some(&judge)).await?;
     assert!(r1.all_passed() && r1.cache_hits == 0, "{}", r1.format_summary());
@@ -177,10 +187,10 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     fs::create_dir_all(cfg.probes_dir())?;
-    let probe_file = cfg.probes_dir().join("habit_buggy_probe.rs");
+    let probe_dir = cfg.probes_dir().join("habit_buggy_probe");
     let bin_dir = cfg.cache_dir.join("probe_bins");
-    fs::write(&probe_file, count_probe_rs(0))?;
-    let probe = load_rust_probe_caged(&probe_file, &bin_dir, None, true)?;
+    write_count_probe_folder(&probe_dir, 0)?;
+    let probe = load_rust_probe_caged(&probe_dir, &bin_dir, None, true)?;
 
     let write_adapter = format!(
         "mkdir -p '{}' && cat <<'EOF' > '{}/habit_buggy_probe'\n#!/usr/bin/env python3\nimport json, sys\ncount = 0\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get('op') == 'finalize':\n        print(json.dumps({{'id': req['id'], 'ok': True, 'output': {{'reset': True}}, 'metadata': {{}}}}), flush=True)\n        break\n    if req.get('action') == 'add': count += 1\n    print(json.dumps({{'id': req['id'], 'ok': True, 'output': {{'count': count}}, 'metadata': {{}}}}), flush=True)\nEOF\nchmod +x '{}/habit_buggy_probe'",
@@ -209,9 +219,9 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
         ]),
     ]);
 
-    let specifier = BugFixingSpecifier { appeals_seen: AtomicUsize::new(0), fixed_probe_path: probe_file.clone(), bin_dir };
+    let specifier = BugFixingSpecifier { appeals_seen: AtomicUsize::new(0), fixed_probe_dir: probe_dir.clone(), bin_dir };
     let mut events = Vec::new();
-    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe], None, &specifier).with_readonly_probe_paths(vec![probe_file]);
+    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe], None, &specifier).with_readonly_probe_paths(vec![probe_dir]);
     let outcome = exec.run("Build habit adapter", &mut |ev| events.push(ev)).await?;
 
     assert!(matches!(outcome, ExecutorOutcome::Done { turns: 12, self_prunes: 1, .. }));
@@ -251,10 +261,10 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
     let judge: Arc<dyn mochi::probe::SubjectiveEvaluator> = Arc::new(CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Minimal", 0.75));
     let probe = ProbeSpec {
         name: "taste_probe".into(),
-        summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![],
+        summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![],
         requests: vec![ProbeRequest {
             id: "hero_vibe".into(), spec_code: "judge hero vibe".into(), action: "add".into(),
-            payload: serde_json::json!({"name": "hero"}), intermediate_cleanup: None,
+            payload: serde_json::json!({"name": "hero"}), expected: Value::Null, visibility: mochi::probe::CaseVisibility::Public, intermediate_cleanup: None,
             timeout_sec: 5, timeout_ms: None, stake: 9,
             check: CheckKind::Subjective { rubric: "Unseen futuristic neon theme".into(), context: "hero".into() },
         }],
@@ -307,14 +317,15 @@ async fn workflow_freehand_specifier_creates_rust_probe_and_self_prunes() -> Res
     let dir = tempdir()?;
     let mut cfg = MochiConfig::for_workspace(dir.path());
     cfg.max_hardening_rounds = 0; // focus this test on Companion -> Specifier v1 authoring & self-pruning
-    let probe_src = dir.path().join(".mochi/probes/smoke_rs_probe.rs");
+    let probe_dir = dir.path().join(".mochi/probes/smoke_rs_probe");
+    let probe_src = probe_dir.join("probe.rs");
     let bad_rust_src = r####"//! @id: smoke-rust-probe
 //! @sumary: typo key
 //! @context: Core harness verification
 //! @stake: 99
 fn main() {
   if std::env::args().nth(1).as_deref() == Some("--describe") {
-    println!("{}", r#"{"name":"smoke_rs_probe","resource_version":"v1","requests":[]}"#);
+    println!("{}", r#"{"name":"smoke_rs_probe","spec_code":"check ok"}"#);
   }
 }
 "####;
@@ -327,15 +338,19 @@ use std::io::Read;
 fn main() {
   let args: Vec<String> = std::env::args().collect();
   if args.get(1).map(String::as_str) == Some("--describe") {
-    println!("{}", r#"{"name":"smoke_rs_probe","resource_version":"v1","requests":[{"id":"r1","spec_code":"output contains ok","action":"run","payload":{},"stake":9,"check":{"kind":"rust_check"}}]}"#);
+    println!("{}", r#"{"name":"smoke_rs_probe","spec_code":"observed contains ok:true"}"#);
   } else if args.get(1).map(String::as_str) == Some("--check") {
     let mut s = String::new();
     let _ = std::io::stdin().read_to_string(&mut s);
-    if s.contains("\"ok\":true") { println!("ok"); } else { eprintln!("missing ok:true"); std::process::exit(1); }
+    let obs = s.split("\"observed\":").nth(1).unwrap_or("");
+    if obs.contains("\"ok\":true") { println!("ok"); } else { eprintln!("missing ok:true"); std::process::exit(1); }
   }
 }
 "####;
-    let bad_cmd = format!("mkdir -p {} && cat <<'EOF' > {}\n{bad_rust_src}EOF", probe_src.parent().unwrap().display(), probe_src.display());
+    let bad_cmd = format!(
+        "mkdir -p {}/public && cat <<'EOF' > {}\n{bad_rust_src}EOF\nprintf '%s' '{{\"action\":\"run\",\"payload\":{{}},\"expected\":{{\"ok\":true}},\"stake\":9}}' > {}/public/r1.json",
+        probe_dir.display(), probe_src.display(), probe_dir.display()
+    );
     let fix_cmd = format!("cat <<'EOF' > {}\n{good_rust_src}EOF", probe_src.display());
     let plan_args = serde_json::json!({
         "upsert_probes": [{
@@ -416,8 +431,8 @@ async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<
 
     let cfg = MochiConfig::for_workspace(ws);
     let probes = vec![
-        (None, ProbeSpec { name: "probe_alpha".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-        (None, ProbeSpec { name: "probe_beta".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_alpha".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_beta".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
 
     // Queue 2 turns each for 2 concurrent ExecutorLoops running in isolated worktrees
@@ -461,8 +476,8 @@ async fn workflow_parallel_worktree_conflict_resolved_by_merger_executor() -> Re
 
     let cfg = MochiConfig::for_workspace(ws);
     let probes = vec![
-        (None, ProbeSpec { name: "probe_one".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-        (None, ProbeSpec { name: "probe_two".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_one".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_two".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
 
     // 2 sequential worktrees (max_parallel=1 so mock turn order is deterministic) both edit shared.txt -> merge conflict

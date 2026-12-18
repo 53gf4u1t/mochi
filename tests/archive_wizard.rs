@@ -29,11 +29,14 @@ fn cold_conversations_archive_to_tar_zst_and_transparently_unpack_on_demand() ->
     // Populate nested transcripts, probes, and ledger in cold conversation (repetitive JSONL compresses strongly).
     let orch_path = store.companion_transcript_path(&proj.id, &cold.id);
     let spec_path = store.conversation_dir(&proj.id, &cold.id).join("subconversations/specifier_layout.jsonl");
-    let probe_path = store.conv_probes_dir(&proj.id, &cold.id).join("layout.rs");
+    let probe_dir = store.conv_probes_dir(&proj.id, &cold.id).join("layout");
+    fs::create_dir_all(probe_dir.join("public"))?;
+    let probe_path = probe_dir.join("probe.rs");
     let big_jsonl = "{\"type\":\"message\",\"role\":\"user\",\"content\":\"Linear minimalist habit tracker with crisp clicks\"}\n".repeat(120);
     fs::write(&orch_path, &big_jsonl)?;
     fs::write(&spec_path, &big_jsonl)?;
     fs::write(&probe_path, "//! @id: layout\nfn main() {}\n")?;
+    fs::write(probe_dir.join("public/c1.json"), r#"{"action":"run","payload":{},"expected":{"ok":true}}"#)?;
 
     // Simulate 10 days later (cold is untouched for > 7 days; active is currently open and skipped).
     let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();

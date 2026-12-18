@@ -1,11 +1,14 @@
+use crate::cache::canonicalize_json;
 use crate::config::UserSettings;
 use crate::ledger::{probe_header_constraints, probe_header_stake, probe_header_summary_and_context};
-use crate::probe::{CheckKind, DEFAULT_STAKE, ProbeSpec};
+use crate::probe::{CaseVisibility, CheckKind, CleanupCommand, DEFAULT_STAKE, ProbeRequest, ProbeSpec};
 use crate::probe_crates::{compile_probe_with_deps_from_src, parse_probe_deps, probe_crates_dir};
 use crate::sandbox::{CagedRunOutput, run_pure_probe_binary, run_pure_probe_binary_sync};
 use crate::tool_output::format_file_error;
 use anyhow::{Context, Result, anyhow};
+use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -47,55 +50,183 @@ fn pure_violation_message(out: &CagedRunOutput) -> Option<String> {
     ))
 }
 
-pub fn load_rust_probe_caged(rs_path: &Path, cache_bin_dir: &Path, spill_dir: Option<&Path>, sandbox_enabled: bool) -> Result<ProbeSpec> {
-    if rs_path.extension().and_then(|e| e.to_str()) != Some("rs") {
-        return Err(anyhow!("Probes must be Rust (.rs) modules, got {}", rs_path.display()));
+pub fn probe_dir_for(probes_dir: &Path, slug: &str) -> PathBuf { probes_dir.join(slug) }
+pub fn probe_source_path_in(probe_dir: &Path) -> PathBuf { probe_dir.join("probe.rs") }
+
+/// Resolves either `probes/<slug>` or `probes/<slug>/probe.rs` to `(probe_dir, probe_rs_path)`.
+pub fn resolve_probe_dir_and_rs(path: &Path) -> Result<(PathBuf, PathBuf)> {
+    if path.is_dir() {
+        return Ok((path.to_path_buf(), path.join("probe.rs")));
     }
-    let src = fs::read_to_string(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
-    load_rust_probe_from_src(rs_path, &src, cache_bin_dir, spill_dir, sandbox_enabled)
+    if path.file_name().and_then(|n| n.to_str()) == Some("probe.rs") {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| anyhow!("probe.rs has no parent probe folder: {}", path.display()))?;
+        return Ok((dir.to_path_buf(), path.to_path_buf()));
+    }
+    Err(anyhow!("Probes must be folder-based (`probes/<slug>/probe.rs` with `public/` and `private/` case JSONs), got {}", path.display()))
 }
-pub fn load_rust_probe_from_src(rs_path: &Path, src: &str, cache_bin_dir: &Path, spill_dir: Option<&Path>, sandbox_enabled: bool) -> Result<ProbeSpec> {
-    if rs_path.extension().and_then(|e| e.to_str()) != Some("rs") {
-        return Err(anyhow!("Probes must be Rust (.rs) modules, got {}", rs_path.display()));
+
+/// Deterministically hashes a Probe folder (`probe.rs` + sorted `public/*.json` + sorted `private/*.json`)
+/// or a single file if `path` is a regular file.
+pub fn hash_probe_tree(path: &Path) -> Result<String> {
+    if path.is_file() {
+        let bytes = fs::read(path).with_context(|| format!("read probe file {}", path.display()))?;
+        return Ok(blake3::hash(&bytes).to_hex().to_string());
     }
+    let (probe_dir, rs_path) = resolve_probe_dir_and_rs(path)?;
+    let mut h = blake3::Hasher::new();
+    let rs_bytes = fs::read(&rs_path).with_context(|| format!("read probe source {}", rs_path.display()))?;
+    h.update(b"probe.rs\0");
+    h.update(&(rs_bytes.len() as u64).to_le_bytes());
+    h.update(&rs_bytes);
+    for sub in ["public", "private"] {
+        let dir = probe_dir.join(sub);
+        if !dir.is_dir() { continue; }
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir)?.flatten().map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json")).collect();
+        files.sort();
+        for f in files {
+            let fname = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let bytes = fs::read(&f).with_context(|| format!("read case file {}", f.display()))?;
+            h.update(sub.as_bytes()); h.update(b"/"); h.update(fname.as_bytes()); h.update(b"\0");
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+        }
+    }
+    Ok(h.finalize().to_hex().to_string())
+}
+
+fn default_case_action() -> String { "run".into() }
+fn default_case_timeout() -> u64 { 15 }
+
+#[derive(Deserialize)]
+struct CaseFileJson {
+    #[serde(default)] id: Option<String>,
+    #[serde(default)] spec_code: Option<String>,
+    #[serde(default = "default_case_action")] action: String,
+    #[serde(default)] payload: Value,
+    #[serde(default)] expected: Value,
+    #[serde(default)] intermediate_cleanup: Option<CleanupCommand>,
+    #[serde(default = "default_case_timeout")] timeout_sec: u64,
+    #[serde(default)] timeout_ms: Option<u64>,
+    #[serde(default)] stake: u8,
+    #[serde(default)] check: CheckKind,
+}
+
+fn is_valid_case_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn load_cases_from_subdir(
+    probe_dir: &Path, sub: &str, visibility: CaseVisibility, probe_spec_code: &str, default_stake: u8,
+) -> Result<Vec<ProbeRequest>> {
+    let dir = probe_dir.join(sub);
+    if !dir.is_dir() { return Ok(Vec::new()); }
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)?.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    files.sort();
+    let mut out = Vec::new();
+    for path in files {
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if fname.starts_with('.') { continue; }
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            return Err(anyhow!("non-JSON file '{}' inside `{}/{sub}/` (only `<case_id>.json` files belong here)", path.display(), probe_dir.display()));
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let raw = fs::read_to_string(&path).with_context(|| format!("read case file {}", path.display()))?;
+        let cf: CaseFileJson = serde_json::from_str(&raw).with_context(|| format!("parse case JSON {}", path.display()))?;
+        let id = cf.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(stem).to_string();
+        if !is_valid_case_id(&id) {
+            return Err(anyhow!("invalid case id `{id}` in {} (use 1..=64 ASCII [a-zA-Z0-9_-])", path.display()));
+        }
+        let action = cf.action.trim();
+        if action.is_empty() { return Err(anyhow!("case `{id}` in {} has empty `action`", path.display())); }
+        let stake = if cf.stake == 0 { default_stake } else if cf.stake <= 10 { cf.stake } else {
+            return Err(anyhow!("case `{id}` in {} has invalid stake {} (expected 1..=10)", path.display(), cf.stake));
+        };
+        let spec_code = cf.spec_code.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| probe_spec_code.to_string());
+        out.push(ProbeRequest {
+            id, spec_code, action: action.to_string(), payload: cf.payload, expected: cf.expected, visibility,
+            intermediate_cleanup: cf.intermediate_cleanup, timeout_sec: cf.timeout_sec, timeout_ms: cf.timeout_ms, stake, check: cf.check,
+        });
+    }
+    Ok(out)
+}
+
+pub fn load_probe_cases(probe_dir: &Path, probe_spec_code: &str, default_stake: u8) -> Result<Vec<ProbeRequest>> {
+    let public_cases = load_cases_from_subdir(probe_dir, "public", CaseVisibility::Public, probe_spec_code, default_stake)?;
+    let private_cases = load_cases_from_subdir(probe_dir, "private", CaseVisibility::Private, probe_spec_code, default_stake)?;
+    if public_cases.is_empty() && private_cases.is_empty() {
+        return Err(anyhow!(
+            "Probe folder `{}` has zero case files. Add at least one `<case_id>.json` file under `public/` (and distinct held-out edge cases under `private/` for deterministic checks).",
+            probe_dir.display()
+        ));
+    }
+    let mut seen_ids = HashSet::new();
+    let mut pub_sigs = HashSet::new();
+    for r in &public_cases {
+        if !seen_ids.insert(r.id.clone()) { return Err(anyhow!("duplicate case id `{}` in `{}/public/`", r.id, probe_dir.display())); }
+        pub_sigs.insert((r.action.clone(), canonicalize_json(&r.payload), canonicalize_json(&r.expected)));
+    }
+    for r in &private_cases {
+        if !seen_ids.insert(r.id.clone()) { return Err(anyhow!("duplicate case id `{}` across `public/` and `private/` in `{}`", r.id, probe_dir.display())); }
+        let sig = (r.action.clone(), canonicalize_json(&r.payload), canonicalize_json(&r.expected));
+        if pub_sigs.contains(&sig) {
+            return Err(anyhow!("private case `{}` in `{}/private/` is identical to a `public/` case — private cases must test distinct inputs or held-out edge cases.", r.id, probe_dir.display()));
+        }
+    }
+    let mut all = public_cases;
+    all.extend(private_cases);
+    Ok(all)
+}
+
+pub fn load_rust_probe_caged(path: &Path, cache_bin_dir: &Path, spill_dir: Option<&Path>, sandbox_enabled: bool) -> Result<ProbeSpec> {
+    let (probe_dir, rs_path) = resolve_probe_dir_and_rs(path)?;
+    let src = fs::read_to_string(&rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
+    load_rust_probe_from_src(&probe_dir, &src, cache_bin_dir, spill_dir, sandbox_enabled)
+}
+pub fn load_rust_probe_from_src(path: &Path, src: &str, cache_bin_dir: &Path, spill_dir: Option<&Path>, sandbox_enabled: bool) -> Result<ProbeSpec> {
+    let (probe_dir, rs_path) = resolve_probe_dir_and_rs(path)?;
     let default_stake = probe_header_stake(src).unwrap_or(DEFAULT_STAKE);
     let (header_summary, header_context) = probe_header_summary_and_context(src);
     let header_constraints = probe_header_constraints(src);
-    let (bin_path, source_hash) = compile_rust_probe_from_src(rs_path, src, cache_bin_dir, spill_dir)?;
+    let (bin_path, _) = compile_rust_probe_from_src(&rs_path, src, cache_bin_dir, spill_dir)?;
     let out = run_pure_probe_binary_sync(&bin_path, &["--describe"], None, DESCRIBE_TIMEOUT_MS, sandbox_enabled)?;
     if out.timed_out { return Err(anyhow!("probe `--describe` timed out after {}s for {}", DESCRIBE_TIMEOUT_MS / 1000, bin_path.display())); }
     if let Some(viol) = pure_violation_message(&out) {
-        return Err(anyhow!("{}", format_file_error(rs_path, &format!("--describe {viol}"), spill_dir, "probe_describe")));
+        return Err(anyhow!("{}", format_file_error(&rs_path, &format!("--describe {viol}"), spill_dir, "probe_describe")));
     }
     if out.exit_code != Some(0) {
         let err_s = String::from_utf8_lossy(&out.stderr_bytes);
-        return Err(anyhow!("{}", format_file_error(rs_path, &format!("--describe failed: {}", err_s.trim()), spill_dir, "probe_describe")));
+        return Err(anyhow!("{}", format_file_error(&rs_path, &format!("--describe failed: {}", err_s.trim()), spill_dir, "probe_describe")));
     }
     let mut spec: ProbeSpec = serde_json::from_slice(&out.stdout_bytes).with_context(|| format!("parse `--describe` JSON from {}", rs_path.display()))?;
+    if !spec.requests.is_empty() {
+        return Err(anyhow!("`--describe` in {} must not embed inline `requests`; place test cases as JSON files in `public/` and `private/` inside `{}`.", rs_path.display(), probe_dir.display()));
+    }
     if spec.summary.is_none() { spec.summary = header_summary; }
     if spec.context.is_none() { spec.context = header_context; }
     for c in header_constraints {
         if !spec.constraints.iter().any(|x| x.eq_ignore_ascii_case(&c)) { spec.constraints.push(c); }
     }
-    for req in &mut spec.requests {
-        if req.stake == 0 { req.stake = default_stake; }
-        else if req.stake > 10 { return Err(anyhow!("probe '{}' request '{}' has invalid stake {} (expected 1..=10)", spec.name, req.id, req.stake)); }
-    }
-    spec.probe_source_path = Some(rs_path.to_path_buf());
+    spec.requests = load_probe_cases(&probe_dir, &spec.spec_code, default_stake)?;
+    let tree_hash = hash_probe_tree(&probe_dir)?;
+    spec.probe_dir = Some(probe_dir);
+    spec.probe_source_path = Some(rs_path);
     spec.probe_binary = Some(bin_path);
-    spec.probe_source_hash = Some(source_hash);
+    spec.probe_source_hash = Some(tree_hash);
     Ok(spec)
 }
 
-pub async fn load_rust_probe_async_caged(rs_path: PathBuf, cache_bin_dir: PathBuf, spill_dir: Option<PathBuf>, sandbox_enabled: bool) -> Result<ProbeSpec> {
-    tokio::task::spawn_blocking(move || load_rust_probe_caged(&rs_path, &cache_bin_dir, spill_dir.as_deref(), sandbox_enabled)).await.context("probe compile task panicked")?
+pub async fn load_rust_probe_async_caged(probe_path: PathBuf, cache_bin_dir: PathBuf, spill_dir: Option<PathBuf>, sandbox_enabled: bool) -> Result<ProbeSpec> {
+    tokio::task::spawn_blocking(move || load_rust_probe_caged(&probe_path, &cache_bin_dir, spill_dir.as_deref(), sandbox_enabled)).await.context("probe compile task panicked")?
 }
 
 pub fn discover_probes_in_dir_caged(probes_dir: &Path, cache_bin_dir: &Path, sandbox_enabled: bool) -> Result<Vec<(PathBuf, ProbeSpec)>> {
     if !probes_dir.exists() { return Ok(Vec::new()); }
-    let mut files: Vec<PathBuf> = fs::read_dir(probes_dir)?.filter_map(|e| e.ok().map(|x| x.path())).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs")).collect();
-    files.sort();
-    files.into_iter().map(|p| Ok((p.clone(), load_rust_probe_caged(&p, cache_bin_dir, None, sandbox_enabled)?))).collect()
+    let mut dirs: Vec<PathBuf> = fs::read_dir(probes_dir)?.filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.is_dir() && p.join("probe.rs").is_file()).collect();
+    dirs.sort();
+    dirs.into_iter().map(|d| Ok((d.clone(), load_rust_probe_caged(&d, cache_bin_dir, None, sandbox_enabled)?))).collect()
 }
 
 pub fn discover_adapter_path(adapters_dir: Option<&Path>, workspace: &Path, probe_name: &str) -> Option<PathBuf> {
@@ -154,10 +285,11 @@ pub enum RustCheckOutcome {
     PureViolation(String),
 }
 
-pub async fn run_rust_check_typed(binary: &Path, request_id: &str, adapter_output: &Value, timeout_ms: u64, sandbox_enabled: bool) -> Result<RustCheckOutcome> {
-    let stdin_bytes = serde_json::to_vec(adapter_output)?;
-    let out = run_pure_probe_binary(binary, &["--check", request_id], Some(&stdin_bytes), timeout_ms, sandbox_enabled).await?;
-    if out.timed_out { return Err(anyhow!("rust probe check `{request_id}` timed out after {timeout_ms}ms")); }
+pub async fn run_rust_check_typed(binary: &Path, req: &ProbeRequest, observed: &Value, timeout_ms: u64, sandbox_enabled: bool) -> Result<RustCheckOutcome> {
+    let envelope = ProbeSpec::check_stdin_envelope(req, observed);
+    let stdin_bytes = serde_json::to_vec(&envelope)?;
+    let out = run_pure_probe_binary(binary, &["--check", &req.id], Some(&stdin_bytes), timeout_ms, sandbox_enabled).await?;
+    if out.timed_out { return Err(anyhow!("rust probe check `{}` timed out after {timeout_ms}ms", req.id)); }
     let (out_s, err_s) = (String::from_utf8_lossy(&out.stdout_bytes).trim().to_string(), String::from_utf8_lossy(&out.stderr_bytes).trim().to_string());
     if let Some(viol) = pure_violation_message(&out) {
         let extra = if err_s.is_empty() { String::new() } else { format!("\n{err_s}") };
@@ -166,15 +298,15 @@ pub async fn run_rust_check_typed(binary: &Path, request_id: &str, adapter_outpu
     let ok = out.exit_code == Some(0);
     let msg = if ok { if out_s.is_empty() { err_s } else { out_s } }
         else if err_s.is_empty() { out_s } else if out_s.is_empty() { err_s } else { format!("{err_s}\n{out_s}") };
-    let mut summary = if msg.is_empty() { format!("rust check `{request_id}` exited {}", out.exit_code.unwrap_or(-1)) } else { msg };
+    let mut summary = if msg.is_empty() { format!("rust check `{}` exited {}", req.id, out.exit_code.unwrap_or(-1)) } else { msg };
     if !ok && is_cli_argv_mismatch(&summary) {
-        summary.push_str("\nNote: Mochi invokes the Probe binary as `<bin> --check <req_id>` (args[1]=\"--check\", args[2]=req_id, NO `--req`/`--input` flags) and pipes Adapter JSON on stdin.");
+        summary.push_str("\nNote: Mochi invokes the Probe binary as `<bin> --check <case_id>` and pipes `{\"case_id\", \"payload\", \"expected\", \"observed\"}` JSON on stdin.");
     }
     Ok(if ok { RustCheckOutcome::Pass(summary) } else { RustCheckOutcome::Fail(summary) })
 }
 
-pub async fn run_rust_check_caged(binary: &Path, request_id: &str, adapter_output: &Value, timeout_ms: u64, sandbox_enabled: bool) -> Result<(bool, String)> {
-    match run_rust_check_typed(binary, request_id, adapter_output, timeout_ms, sandbox_enabled).await? {
+pub async fn run_rust_check_caged(binary: &Path, req: &ProbeRequest, observed: &Value, timeout_ms: u64, sandbox_enabled: bool) -> Result<(bool, String)> {
+    match run_rust_check_typed(binary, req, observed, timeout_ms, sandbox_enabled).await? {
         RustCheckOutcome::Pass(s) => Ok((true, s)),
         RustCheckOutcome::Fail(s) | RustCheckOutcome::PureViolation(s) => Ok((false, s)),
     }
@@ -292,15 +424,15 @@ pub async fn validate_rust_probe_purity_with_src(binary: &Path, spec: &ProbeSpec
         errs.extend(audit_probe_source_purity(&src));
     }
     if spec.name.trim().is_empty() { errs.push("`--describe` returned an empty `name`.".into()); }
-    if spec.requests.is_empty() { errs.push("`--describe` returned zero `requests`.".into()); return Ok(errs); }
+    if spec.requests.is_empty() { errs.push("Probe folder has zero case JSON files under `public/` or `private/`.".into()); return Ok(errs); }
     let sentinels = [("empty `{}`", serde_json::json!({})), ("bogus `{\"__mochi_invalid_probe_input__\":true}`", serde_json::json!({"__mochi_invalid_probe_input__": true}))];
     for req in spec.requests.iter().filter(|r| matches!(r.check, CheckKind::RustCheck)) {
         for (label, input) in &sentinels {
-            match run_rust_check_typed(binary, &req.id, input, 5_000, sandbox_enabled).await {
-                Ok(RustCheckOutcome::Pass(_)) => { errs.push(format!("RustCheck `{}` exited 0 on {label} — `--check` must validate real Adapter JSON fields from stdin rather than ignoring stdin or passing vacuously.", req.id)); break; }
+            match run_rust_check_typed(binary, req, input, 5_000, sandbox_enabled).await {
+                Ok(RustCheckOutcome::Pass(_)) => { errs.push(format!("RustCheck `{}` exited 0 on {label} — `--check` must validate `observed` against `payload`/`expected` rather than ignoring stdin or passing vacuously.", req.id)); break; }
                 Ok(RustCheckOutcome::PureViolation(msg)) => { errs.push(format!("RustCheck `{}` violated pure-oracle isolation on {label}: {msg}", req.id)); break; }
                 Ok(RustCheckOutcome::Fail(msg)) if is_cli_argv_mismatch(&msg) => { errs.push(format!("RustCheck `{}` rejected Mochi's `<bin> --check {}` stdin invocation ({})", req.id, req.id, msg.chars().take(240).collect::<String>())); break; }
-                Ok(RustCheckOutcome::Fail(msg)) if msg.contains("panicked at") => { errs.push(format!("RustCheck `{}` panicked on {label} ({}). Parse missing/malformed Adapter JSON safely without `.unwrap()` and exit 1 with a clear stderr message.", req.id, msg.chars().take(180).collect::<String>())); break; }
+                Ok(RustCheckOutcome::Fail(msg)) if msg.contains("panicked at") => { errs.push(format!("RustCheck `{}` panicked on {label} ({}). Parse missing/malformed `observed` JSON safely without `.unwrap()` and exit 1 with a clear stderr message.", req.id, msg.chars().take(180).collect::<String>())); break; }
                 Ok(RustCheckOutcome::Fail(_)) => {}
                 Err(e) => { errs.push(format!("RustCheck `{}` failed to run on {label}: {e:#}", req.id)); break; }
             }

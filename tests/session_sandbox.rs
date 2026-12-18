@@ -109,8 +109,8 @@ async fn parallel_worktree_executors_persist_subconversations_inside_parent() ->
     let conv = store.create_conversation(&proj.id, Some("Parallel Probes"))?;
     let cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
     let probes = vec![
-        (None, ProbeSpec { name: "probe_alpha".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-        (None, ProbeSpec { name: "probe_beta".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_alpha".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_beta".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
     let p1 = mochi::llm::ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
     let p2 = mochi::llm::ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
@@ -339,14 +339,14 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     assert!(comp_prompt.contains("/tmp/comp_full.jsonl"));
 
     let probe_prompt = specifier_system_prompt(
-        "concise", &ws.display().to_string(), "orders", &cfg.probes_dir().join("orders.rs").display().to_string(),
+        "concise", &ws.display().to_string(), "orders", &cfg.probes_dir().join("orders").display().to_string(),
         "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, Some("/tmp/spec_orders_full.jsonl"),
     );
-    assert!(probe_prompt.contains("Pure Oracle:"));
+    assert!(probe_prompt.contains("Probe Folder Layout"));
     assert!(probe_prompt.contains("//! @deps:"));
     assert!(probe_prompt.contains("/tmp/spec_orders_full.jsonl"));
-    assert!(probe_prompt.contains("Verification protocol:"));
-    assert!(probe_prompt.contains("fails deterministically"));
+    assert!(probe_prompt.contains("Equivalence goal (`Probe pass == Task pass`)"));
+    assert!(probe_prompt.contains("public/<case_id>.json"));
 
     let exec_prompt = executor_system_prompt("concise", "[]", "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ad", "/tmp/ext", "/tmp/eph", true, 3, Some("/tmp/exec_full.jsonl"));
     assert!(exec_prompt.contains("/tmp/cs") && exec_prompt.contains("/tmp/ps") && exec_prompt.contains("Keep temp files out of workspace"));
@@ -355,11 +355,13 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     assert!(exec_prompt.contains("estimate unaided limits"));
     assert!(exec_prompt.contains("Causal reflection:"));
 
-    let probe_path = cfg.probes_dir().join("p.rs");
+    let probe_dir = cfg.probes_dir().join("p");
+    fs::create_dir_all(&probe_dir)?;
+    let probe_path = probe_dir.join("probe.rs");
     let policy = SandboxPolicy::from_config(&cfg)
         .with_workspace_readonly(true)
-        .with_scratchpad_only_writes(true)
-        .with_writable_files(vec![probe_path.clone()]);
+        .with_scratchpad_only_writes(true);
+    policy.add_allowed_path(probe_dir.clone());
     assert!(policy.workspace_readonly);
 
     // Reading workspace via relative path succeeds
@@ -367,10 +369,16 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     assert_eq!(read_out.exit_code, Some(0));
     assert!(String::from_utf8_lossy(&read_out.stdout_bytes).contains("42.50"));
 
-    // Writing the assigned Probe inside probes_dir succeeds
-    let write_probe = run_caged_command(&ws, &format!("printf '// probe\\n' > '{}'", probe_path.display()), 5_000, &policy, &[]).await?;
+    // Writing the assigned Probe folder (probe.rs + public/ + private/) inside probes_dir succeeds
+    let write_probe = run_caged_command(
+        &ws,
+        &format!("mkdir -p '{d}/public' '{d}/private' && printf '// probe\\n' > '{p}' && printf '{{}}' > '{d}/public/c1.json' && printf '{{}}' > '{d}/private/p1.json'", d = probe_dir.display(), p = probe_path.display()),
+        5_000,
+        &policy,
+        &[],
+    ).await?;
     assert_eq!(write_probe.exit_code, Some(0));
-    assert!(probe_path.is_file());
+    assert!(probe_path.is_file() && probe_dir.join("public/c1.json").is_file() && probe_dir.join("private/p1.json").is_file());
 
     // Writing a deliverable into workspace MUST be kernel-denied on macOS/Linux (never silently skip)
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -382,19 +390,20 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
         assert!(write_ws.denied_paths.is_empty(), "workspace is inside allowed_roots so it must not trigger outside-path approval prompts");
     }
 
-    // Bare workspace layout: .mochi/probes/ok.rs inside workspace still allows writing the assigned probe
-    let legacy_ws = tmp.path().join("legacy_ws");
-    fs::create_dir_all(&legacy_ws)?;
-    let legacy_cfg = MochiConfig::for_workspace(&legacy_ws);
-    fs::create_dir_all(legacy_cfg.probes_dir())?;
-    let legacy_probe = legacy_cfg.probes_dir().join("ok.rs");
-    let legacy_pol = SandboxPolicy::from_config(&legacy_cfg)
+    // Bare workspace layout: .mochi/probes/ok/ inside workspace still allows writing the assigned probe folder
+    let bare_ws = tmp.path().join("bare_ws");
+    fs::create_dir_all(&bare_ws)?;
+    let bare_cfg = MochiConfig::for_workspace(&bare_ws);
+    let bare_probe_dir = bare_cfg.probes_dir().join("ok");
+    fs::create_dir_all(&bare_probe_dir)?;
+    let bare_probe = bare_probe_dir.join("probe.rs");
+    let bare_pol = SandboxPolicy::from_config(&bare_cfg)
         .with_workspace_readonly(true)
-        .with_scratchpad_only_writes(true)
-        .with_writable_files(vec![legacy_probe.clone()]);
-    let lp_res = run_caged_command(&legacy_ws, &format!("printf '// ok\\n' > '{}'", legacy_probe.display()), 5_000, &legacy_pol, &[]).await?;
+        .with_scratchpad_only_writes(true);
+    bare_pol.add_allowed_path(bare_probe_dir.clone());
+    let lp_res = run_caged_command(&bare_ws, &format!("printf '// ok\\n' > '{}'", bare_probe.display()), 5_000, &bare_pol, &[]).await?;
     assert_eq!(lp_res.exit_code, Some(0));
-    assert!(legacy_probe.is_file());
+    assert!(bare_probe.is_file());
     Ok(())
 }
 
@@ -417,13 +426,13 @@ async fn fact_agent_bash_reads_workspace_writes_only_scratchpads_blocks_workspac
     cfg.project_data_dir = data.join("proj");
     cfg.conversation_dir = data.join("proj/conversations/c_fact");
     cfg.state_dir = cfg.conversation_dir.clone();
-    fs::create_dir_all(cfg.probes_dir())?;
-    fs::write(cfg.probes_dir().join("sample.rs"), "// existing probe\n")?;
+    fs::create_dir_all(cfg.probes_dir().join("sample/public"))?;
+    fs::write(cfg.probes_dir().join("sample/probe.rs"), "// existing probe\n")?;
 
     let conv_scratch = cfg.conv_scratchpad_dir();
     let proj_scratch = cfg.project_scratchpad_dir();
     let bad_ws_file = ws.join("polluted.txt");
-    let bad_probe_file = cfg.probes_dir().join("tampered.rs");
+    let bad_probe_file = cfg.probes_dir().join("sample/tampered.rs");
 
     let cmd_ok = format!(
         "total=$(awk '{{s+=$1}} END {{print s}}' numbers.txt); \
@@ -431,7 +440,7 @@ async fn fact_agent_bash_reads_workspace_writes_only_scratchpads_blocks_workspac
          printf '%s' \"$total\" > '{}/calc.txt'; \
          printf 'reusable' > '{}/proj_note.txt'; \
          echo TOTAL=$total",
-        cfg.probes_dir().join("sample.rs").display(),
+        cfg.probes_dir().join("sample/probe.rs").display(),
         conv_scratch.display(),
         proj_scratch.display(),
     );
@@ -477,19 +486,23 @@ async fn per_probe_specifier_sandbox_locks_writes_to_single_assigned_probe_and_s
     cfg.conversation_dir = data.join("proj/conversations/c1");
     cfg.state_dir = cfg.conversation_dir.clone();
     fs::create_dir_all(cfg.probes_dir())?;
-    let probe_a = cfg.probes_dir().join("a.rs");
-    let probe_b = cfg.probes_dir().join("b.rs");
+    let probe_a_dir = cfg.probes_dir().join("a");
+    let probe_b_dir = cfg.probes_dir().join("b");
+    fs::create_dir_all(&probe_a_dir)?;
+    fs::create_dir_all(&probe_b_dir)?;
+    let probe_a = probe_a_dir.join("probe.rs");
+    let probe_b = probe_b_dir.join("probe.rs");
     fs::write(&probe_b, "// sibling probe b\n")?;
     let ledger = cfg.ledger_path();
     fs::write(&ledger, "{}")?;
 
     let policy = SandboxPolicy::from_config(&cfg)
         .with_workspace_readonly(true)
-        .with_scratchpad_only_writes(true)
-        .with_writable_files(vec![probe_a.clone()]);
+        .with_scratchpad_only_writes(true);
+    policy.add_allowed_path(probe_a_dir.clone());
 
-    // Writing to assigned probe_a.rs and conv_scratchpad succeeds
-    let ok_a = run_caged_command(&ws, &format!("printf '// updated a\\n' > '{}'", probe_a.display()), 5_000, &policy, &[]).await?;
+    // Writing to assigned probe_a folder (probe.rs + public/) and conv_scratchpad succeeds
+    let ok_a = run_caged_command(&ws, &format!("mkdir -p '{}/public' && printf '// updated a\\n' > '{}'", probe_a_dir.display(), probe_a.display()), 5_000, &policy, &[]).await?;
     assert_eq!(ok_a.exit_code, Some(0));
     assert_eq!(fs::read_to_string(&probe_a)?, "// updated a\n");
 

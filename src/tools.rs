@@ -14,7 +14,7 @@ fn td(name: &str, desc: &str, props: Value, req: &[&str]) -> ToolDefinition {
 
 pub fn probe_plan_item_schema() -> Value {
     let mut props = delegation_schema_properties_for(Entity::Specifier);
-    props.insert("probe_name".into(), s("Filename stem [a-z0-9_-] naming the verified deliverable/invariant (probes/<probe_name>.rs)."));
+    props.insert("probe_name".into(), s("Folder slug [a-z0-9_-] naming the verified deliverable/invariant (`probes/<probe_name>/`)."));
     props.insert("probe_id".into(), s("Stable @id slug (keep unchanged on edits)."));
     props.insert("stake".into(), json!({"type": "integer", "minimum": 1, "maximum": 10, "description": "Importance stake (1-10)."}));
     let mut req: Vec<&str> = vec!["probe_name", "probe_id", "stake"];
@@ -40,7 +40,7 @@ pub fn companion_tools(headless: bool, web_enabled: bool) -> Vec<ToolDefinition>
     }
     t.extend([
         ToolDefinition::function("ask_project_fact", "Send a self-contained read-only factual question directly to ProjectFactAgent (returns evidence to Companion for User Q&A).", delegation_packet_schema_for(Entity::ProjectFactAgent)),
-        td("commit_probe_plan", "Dispatch Probe Deliverable Briefs directly to isolated Specifier agents (who author acceptance Probes that Executor must implement to pass—never read by User).", json!({
+        td("commit_probe_plan", "Dispatch Probe Deliverable Briefs directly to isolated Specifier agents (who also receive the latest verbatim user request automatically—never read by User). Use the brief to contribute earlier-turn decisions, scope partition, workspace facts, interpretation notes, and prohibitions.", json!({
             "upsert_probes": {"type": "array", "description": "JSON array (not a string) of Probe Deliverable Brief objects defining the finished, working end-state to verify.", "items": probe_plan_item_schema()},
             "remove_probes": {"type": "array", "items": {"type": "string"}, "description": "Retracted Probe stems to delete ([] if none)."},
             "summary": s("Concise summary of this Probe partition.")
@@ -111,9 +111,9 @@ pub fn specifier_tools() -> Vec<ToolDefinition> {
     CACHE.get_or_init(|| {
         let mut t = vec![
             plan_tool(),
-            bash_tool_with_reason("Run a sandboxed bash command (workspace read-only; assigned Probe & scratchpads writable).", "Specific empirical repro, targeted lookup, Probe write, or `mochi probe check` step."),
+            bash_tool_with_reason("Run a sandboxed bash command (workspace read-only; assigned Probe folder & scratchpads writable).", "Specific empirical repro, targeted lookup, Probe/case write, or `mochi probe check` step."),
             mark_prunable_tool(),
-            td("publish_probe", "Compile, validate metadata and constraints, and publish this Probe `.rs` revision.", json!({
+            td("publish_probe", "Compile, validate metadata, `public/`/`private/` cases, and constraints, then publish this Probe folder revision.", json!({
                 "summary": s("Concise 1-line summary of this Probe revision."),
                 "reason": s("Empirical proof and `mochi probe check` evidence showing this Probe is ready.")
             }), &["summary", "reason"]),
@@ -169,19 +169,24 @@ pub fn exploiter_tools() -> Vec<ToolDefinition> {
         plan_tool(),
         bash_tool_with_reason("Run a sandboxed bash command to test weak checks or stage an honest Adapter in scratchpad.", "Concrete loophole test, stress input check, honest Adapter build, or `mochi probe check` step."),
         mark_prunable_tool(),
-        td("report_output_exploit", "Send a verified loophole report directly to Specifier: a genuinely WRONG, contradictory, incomplete, or vacuous self-report output JSON that mistakenly passes `--check <request_id>` (never hand-typed valid output).", json!({
-            "why_wrong": s("Exact requirement violation and loophole class in the output data itself."),
-            "request_id": s("Probe request ID to test."),
-            "exploit_output_json": s("Raw JSON string of the defective/wrong output.")
-        }), &["why_wrong", "request_id", "exploit_output_json"]),
-        td("report_shortcut_exploit", "Send a verified loophole report directly to Specifier proving an unfixed baseline or shortcutting/broken workspace implementation (via `setup_command` + honest NDJSON Adapter) still passes all Probe checks.", json!({
-            "why_wrong": s("Exact Deliverable Brief requirement violated by the unfixed/shortcutting workspace implementation."),
-            "adapter_path": s("Path to honest executable/#! NDJSON Adapter in scratchpad or /tmp exercising the workspace."),
+        td("report_false_output_accepted", "Report a detrimental loophole where Probe `--check <case_id>` mistakenly exits 0 on genuinely wrong, incomplete, contradictory, or vacuous observed output JSON (`Probe pass` while `Task fails`). Never submit valid output.", json!({
+            "why_wrong": s("Exact Authoritative User Request or Deliverable Brief violation and loophole class in the false output."),
+            "case_id": s("Case ID from `public/` or `private/` to test."),
+            "false_output_json": s("Raw JSON string of the genuinely wrong, incomplete, or vacuous observed output that mistakenly passes `--check`.")
+        }), &["why_wrong", "case_id", "false_output_json"]),
+        td("report_broken_impl_accepted", "Report a detrimental loophole proving an unfixed baseline or broken/shortcutting workspace implementation (tested through an honest NDJSON Adapter) still passes all Probe checks (`Probe pass` while `Task fails`).", json!({
+            "why_wrong": s("Exact requirement violated by the unfixed or shortcutting workspace implementation."),
+            "adapter_path": s("Path to an honest executable/#! NDJSON Adapter in scratchpad or /tmp exercising the real workspace."),
             "setup_command": s_opt("Shell command applying a broken/shortcutting patch to the isolated workspace copy, or literal JSON null to test the unfixed baseline workspace.")
         }), &["why_wrong", "adapter_path", "setup_command"]),
-        td("finalize_probe", "Request to lock this Probe ONLY after concrete adversarial attacks fail to break it.", json!({
-            "summary": s("Concrete attacks tried, why each failed, and loophole classes covered (<=2000 chars)."),
-            "reason": s("Why no untested realistic shortcut or boundary loophole remains.")
+        td("report_valid_output_rejected", "Report an over-constraint defect where Probe `--check <case_id>` wrongly rejects a genuinely valid observed output JSON that satisfies the Authoritative User Request (`Task passes` while `Probe fails`).", json!({
+            "why_valid": s("Why this observed output satisfies the Authoritative User Request and why the Probe's rejection is an invented or contradictory constraint."),
+            "case_id": s("Case ID from `public/` or `private/` that wrongly rejects this valid output."),
+            "valid_output_json": s("Raw JSON string of a genuinely valid observed output satisfying the Authoritative User Request that `--check` wrongly rejects.")
+        }), &["why_valid", "case_id", "valid_output_json"]),
+        td("finalize_probe", "Lock this Probe ONLY after concrete checks confirm `Probe pass == Task pass` with no detrimental loopholes or false rejections remaining.", json!({
+            "summary": s("Concrete attacks and valid-output checks tried, why each behaved correctly, and requirement classes covered (<=2000 chars)."),
+            "reason": s("Why no untested detrimental loophole or over-constraint remains.")
         }), &["summary", "reason"]),
     ]).clone()
 }

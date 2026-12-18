@@ -24,6 +24,7 @@ use std::{collections::{HashMap, HashSet}, sync::OnceLock, time::Duration};
 use tokio::sync::OnceCell;
 
 const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
+const STREAM_IDLE_DATA_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_DECISION_QUESTIONS_PER_REQ: usize = 4;
 const MAX_FREELLMAPI_DECISION_BYTES: usize = 6_800;
 
@@ -295,7 +296,9 @@ fn parse_sse_data_line<'a>(raw_line: &'a str, saw_sse_data: &mut bool) -> SseLin
 
 trait SseAccumulator: Default {
     type Output: serde::de::DeserializeOwned;
-    fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>);
+    /// Returns `true` only when the line carried meaningful response payload progress (not comments or empty keep-alives).
+    fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>) -> bool;
+    fn emitted_deltas(&self) -> bool;
     fn finish(self, raw_fallback: &str) -> std::result::Result<(Self::Output, bool), (String, bool, bool)>;
     fn to_response(parsed: Self::Output, req_model: &str) -> ModelOutcome;
 }
@@ -315,29 +318,35 @@ struct SseResponsesState {
 }
 impl SseAccumulator for SseResponsesState {
     type Output = ResponsesApiResp;
-    fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>) {
+    fn emitted_deltas(&self) -> bool { self.emitted_delta }
+    fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>) -> bool {
         let data = match parse_sse_data_line(raw_line, &mut self.saw_sse_data) {
-            SseLine::Ignore => return,
-            SseLine::Done => { self.saw_done = true; return; }
+            SseLine::Ignore => return false,
+            SseLine::Done => { self.saw_done = true; return true; }
             SseLine::Data(d) => d,
         };
-        let Ok(v) = serde_json::from_str::<Value>(data) else { return; };
+        let Ok(v) = serde_json::from_str::<Value>(data) else { return false; };
         match v.get("type").and_then(Value::as_str).unwrap_or("") {
             "response.completed" | "response.incomplete" | "response.failed" => {
-                if let Some(rv) = v.get("response") && let Ok(p) = serde_json::from_value(rv.clone()) { self.final_resp = Some(p); }
+                if let Some(rv) = v.get("response") && let Ok(p) = serde_json::from_value(rv.clone()) { self.final_resp = Some(p); return true; }
+                false
             }
-            "response.output_item.done" => if let Some(item) = v.get("item") { self.done_items.push(item.clone()); },
+            "response.output_item.done" => if let Some(item) = v.get("item") { self.done_items.push(item.clone()); true } else { false },
             "response.output_text.delta" => if let Some(d) = v.get("delta").and_then(Value::as_str) && !d.is_empty() {
                 self.text_deltas.push_str(d);
                 self.emitted_delta = true;
                 if let Some(cb) = on_delta { cb(d); }
-            },
-            "error" => self.sse_error = Some(v.get("error").cloned().unwrap_or(v)),
+                true
+            } else { false },
+            "response.function_call_arguments.delta" | "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
+                v.get("delta").and_then(Value::as_str).is_some_and(|d| !d.is_empty())
+            }
+            "error" => { self.sse_error = Some(v.get("error").cloned().unwrap_or(v)); true }
             _ => if v.get("output").is_some() && let Ok(p) = serde_json::from_value(v.clone()) {
-                self.final_resp = Some(p);
+                self.final_resp = Some(p); true
             } else if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-                self.sse_error = Some(err.clone());
-            },
+                self.sse_error = Some(err.clone()); true
+            } else { false },
         }
     }
     fn finish(self, raw_fallback: &str) -> std::result::Result<(ResponsesApiResp, bool), (String, bool, bool)> {
@@ -373,41 +382,46 @@ struct SseChatState {
 }
 impl SseAccumulator for SseChatState {
     type Output = ChatCompletionsResp;
-    fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>) {
+    fn emitted_deltas(&self) -> bool { self.emitted_delta }
+    fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>) -> bool {
         let data = match parse_sse_data_line(raw_line, &mut self.saw_sse_data) {
-            SseLine::Ignore => return,
-            SseLine::Done => { self.saw_done = true; return; }
+            SseLine::Ignore => return false,
+            SseLine::Done => { self.saw_done = true; return true; }
             SseLine::Data(d) => d,
         };
-        let Ok(v) = serde_json::from_str::<Value>(data) else { return; };
-        if let Some(err) = v.get("error").filter(|e| !e.is_null()) { self.sse_error = Some(err.clone()); return; }
+        let Ok(v) = serde_json::from_str::<Value>(data) else { return false; };
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) { self.sse_error = Some(err.clone()); return true; }
+        let mut progress = false;
         if let Some(m) = v.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) { self.model = Some(m.into()); }
-        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) && let Ok(u) = serde_json::from_value(u.clone()) { self.usage = Some(u); }
-        let Some(choices) = v.get("choices").and_then(Value::as_array) else { return; };
+        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) && let Ok(u) = serde_json::from_value(u.clone()) { self.usage = Some(u); progress = true; }
+        let Some(choices) = v.get("choices").and_then(Value::as_array) else { return progress; };
         for choice in choices {
-            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) { self.finish_reason = Some(fr.into()); }
+            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) { self.finish_reason = Some(fr.into()); progress = true; }
             let Some(delta) = choice.get("delta") else { continue; };
             if let Some(rc) = delta.get("reasoning_content").or_else(|| delta.get("reasoning")).and_then(Value::as_str) && !rc.is_empty() {
                 self.reasoning_deltas.push_str(rc);
+                progress = true;
             }
             if let Some(c) = delta.get("content").and_then(Value::as_str) && !c.is_empty() {
                 self.text_deltas.push_str(c);
                 self.emitted_delta = true;
                 if let Some(cb) = on_delta { cb(c); }
+                progress = true;
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tc in tcs {
                     let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                     if self.tool_calls.len() <= idx { self.tool_calls.resize_with(idx + 1, ChatRespToolCall::default); }
                     let slot = &mut self.tool_calls[idx];
-                    if let Some(id) = tc.get("id").and_then(Value::as_str) && !id.is_empty() { slot.id = id.into(); }
+                    if let Some(id) = tc.get("id").and_then(Value::as_str) && !id.is_empty() { slot.id = id.into(); progress = true; }
                     if let Some(f) = tc.get("function") {
-                        if let Some(n) = f.get("name").and_then(Value::as_str) { slot.function.name.push_str(n); }
-                        if let Some(a) = f.get("arguments").and_then(Value::as_str) { slot.function.arguments.push_str(a); }
+                        if let Some(n) = f.get("name").and_then(Value::as_str) && !n.is_empty() { slot.function.name.push_str(n); progress = true; }
+                        if let Some(a) = f.get("arguments").and_then(Value::as_str) && !a.is_empty() { slot.function.arguments.push_str(a); progress = true; }
                     }
                 }
             }
         }
+        progress
     }
     fn finish(self, raw_fallback: &str) -> std::result::Result<(ChatCompletionsResp, bool), (String, bool, bool)> {
         let em = self.emitted_delta;
@@ -457,17 +471,40 @@ impl SseAccumulator for SseChatState {
 }
 
 async fn read_streaming_payload<S: SseAccumulator>(
-    mut resp: reqwest::Response, req_model: &str, on_delta: Option<&TextDeltaCallback>,
+    resp: reqwest::Response, req_model: &str, on_delta: Option<&TextDeltaCallback>,
+) -> Result<StreamParse> {
+    read_streaming_payload_with_timeout::<S>(resp, req_model, on_delta, STREAM_IDLE_DATA_TIMEOUT).await
+}
+
+async fn read_streaming_payload_with_timeout<S: SseAccumulator>(
+    mut resp: reqwest::Response, req_model: &str, on_delta: Option<&TextDeltaCallback>, idle_timeout: Duration,
 ) -> Result<StreamParse> {
     let is_sse = resp.headers().get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok()).is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
     let mut total_bytes = 0usize;
+    let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
     let parsed = if !is_sse {
         let mut buf = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            total_bytes = total_bytes.saturating_add(chunk.len());
-            if total_bytes > MAX_RESPONSE_BODY_BYTES { return Err(anyhow!("response body exceeded {} MiB limit", MAX_RESPONSE_BODY_BYTES / (1024 * 1024))); }
-            buf.extend_from_slice(&chunk);
+        loop {
+            match tokio::time::timeout_at(idle_deadline, resp.chunk()).await {
+                Err(_) => return Ok(StreamParse::Err {
+                    msg: format!("response body idle for {}s", idle_timeout.as_secs()),
+                    preview: String::from_utf8_lossy(&buf[..buf.len().min(240)]).into_owned(),
+                    retryable: true, emitted_deltas: false,
+                }),
+                Ok(Err(e)) => return Ok(StreamParse::Err {
+                    msg: format!("response body read error: {e}"),
+                    preview: String::from_utf8_lossy(&buf[..buf.len().min(240)]).into_owned(),
+                    retryable: true, emitted_deltas: false,
+                }),
+                Ok(Ok(None)) => break,
+                Ok(Ok(Some(chunk))) => {
+                    if !chunk.is_empty() { idle_deadline = tokio::time::Instant::now() + idle_timeout; }
+                    total_bytes = total_bytes.saturating_add(chunk.len());
+                    if total_bytes > MAX_RESPONSE_BODY_BYTES { return Err(anyhow!("response body exceeded {} MiB limit", MAX_RESPONSE_BODY_BYTES / (1024 * 1024))); }
+                    buf.extend_from_slice(&chunk);
+                }
+            }
         }
         let raw = String::from_utf8_lossy(&buf).into_owned();
         if raw.trim().starts_with('{') {
@@ -479,7 +516,25 @@ async fn read_streaming_payload<S: SseAccumulator>(
         }
     } else {
         let (mut acc, mut line_buf, mut preview) = (S::default(), Vec::with_capacity(4096), String::new());
-        while let Some(chunk) = resp.chunk().await? {
+        loop {
+            let chunk = match tokio::time::timeout_at(idle_deadline, resp.chunk()).await {
+                Err(_) => {
+                    let em = acc.emitted_deltas();
+                    return Ok(StreamParse::Err {
+                        msg: format!("SSE stream produced no data events for {}s", idle_timeout.as_secs()),
+                        preview, retryable: !em, emitted_deltas: em,
+                    });
+                }
+                Ok(Err(e)) => {
+                    let em = acc.emitted_deltas();
+                    return Ok(StreamParse::Err {
+                        msg: format!("SSE stream read error: {e}"),
+                        preview, retryable: !em, emitted_deltas: em,
+                    });
+                }
+                Ok(Ok(None)) => break,
+                Ok(Ok(Some(c))) => c,
+            };
             total_bytes = total_bytes.saturating_add(chunk.len());
             if total_bytes > MAX_RESPONSE_BODY_BYTES { return Err(anyhow!("SSE stream exceeded {} MiB limit", MAX_RESPONSE_BODY_BYTES / (1024 * 1024))); }
             if preview.len() < 240 {
@@ -487,8 +542,14 @@ async fn read_streaming_payload<S: SseAccumulator>(
                 preview.push_str(&String::from_utf8_lossy(&chunk[..take]));
             }
             for &b in &chunk {
-                if b == b'\n' { acc.ingest_line(&String::from_utf8_lossy(&line_buf), on_delta); line_buf.clear(); }
-                else { line_buf.push(b); }
+                if b == b'\n' {
+                    if acc.ingest_line(&String::from_utf8_lossy(&line_buf), on_delta) {
+                        idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                    }
+                    line_buf.clear();
+                } else {
+                    line_buf.push(b);
+                }
             }
         }
         if !line_buf.is_empty() { acc.ingest_line(&String::from_utf8_lossy(&line_buf), on_delta); }
@@ -917,6 +978,11 @@ impl LlmClient for ProviderClient {
                         const BODY_BACKOFFS: [u64; 5] = [2, 4, 8, 12, 16];
                         let delay = BODY_BACKOFFS[body_retries.min(BODY_BACKOFFS.len() - 1)];
                         body_retries += 1;
+                        crate::system_log::emit(None, None, crate::system_log::SystemEventKind::HttpRetry {
+                            label: format!("{} {kind} stream ({})", self.provider_name(), req.model),
+                            attempt: body_retries, status: None, delay_ms: delay * 1000,
+                            detail: msg.chars().take(160).collect(),
+                        });
                         last_err = Some(err);
                         tokio::time::sleep(Duration::from_secs(delay)).await;
                         continue;
@@ -1082,4 +1148,93 @@ pub use mock::{MockLlmClient, MockReply, RecordedCall};
 pub fn compact_cache_key(session_id: &str) -> String {
     if session_id.len() <= 64 { session_id.to_string() }
     else { format!("mochi-{}", &blake3::hash(session_id.as_bytes()).to_hex()[..32]) }
+}
+
+#[cfg(test)]
+mod sse_idle_timeout_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_sse_server(chunks: Vec<(u64, &'static str)>, repeat_last: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if sock.write_all(hdr.as_bytes()).await.is_err() { return; }
+            for (delay_ms, body) in &chunks {
+                if *delay_ms > 0 { tokio::time::sleep(Duration::from_millis(*delay_ms)).await; }
+                let frame = format!("{:x}\r\n{body}\r\n", body.len());
+                if sock.write_all(frame.as_bytes()).await.is_err() { return; }
+            }
+            if repeat_last && let Some((delay_ms, body)) = chunks.last() {
+                for _ in 0..80 {
+                    tokio::time::sleep(Duration::from_millis((*delay_ms).max(15))).await;
+                    let frame = format!("{:x}\r\n{body}\r\n", body.len());
+                    if sock.write_all(frame.as_bytes()).await.is_err() { return; }
+                }
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+        format!("http://{addr}/stream")
+    }
+
+    #[tokio::test]
+    async fn sse_keepalive_comments_and_empty_deltas_trip_idle_data_timeout() {
+        let url = spawn_sse_server(
+            vec![
+                (15, ": OPENROUTER PROCESSING\n\n"),
+                (15, "data: {\"choices\":[{\"delta\":{}}]}\n\n"),
+            ],
+            true,
+        ).await;
+        let resp = Client::new().get(&url).send().await.expect("send");
+        let t0 = std::time::Instant::now();
+        let parsed = read_streaming_payload_with_timeout::<SseChatState>(
+            resp, "test/model", None, Duration::from_millis(140),
+        ).await.expect("parse result");
+        let elapsed = t0.elapsed();
+        assert!(elapsed < Duration::from_millis(900), "idle timeout must abort keepalive hang quickly, took {elapsed:?}");
+        match parsed {
+            StreamParse::Err { msg, retryable, emitted_deltas, .. } => {
+                assert!(msg.contains("no data events"), "unexpected msg: {msg}");
+                assert!(retryable, "idle keepalive hang before text deltas must be retryable");
+                assert!(!emitted_deltas);
+            }
+            StreamParse::Ok(..) => panic!("keepalive-only stream must not succeed"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_real_reasoning_and_content_deltas_reset_idle_deadline_and_complete() {
+        let url = spawn_sse_server(
+            vec![
+                (45, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step1 \"}}]}\n\n"),
+                (45, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step2\"}}]}\n\n"),
+                (45, "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\n"),
+                (45, "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n"),
+                (10, "data: [DONE]\n\n"),
+            ],
+            false,
+        ).await;
+        let resp = Client::new().get(&url).send().await.expect("send");
+        let parsed = read_streaming_payload_with_timeout::<SseChatState>(
+            resp, "test/model", None, Duration::from_millis(130),
+        ).await.expect("parse result");
+        match parsed {
+            StreamParse::Ok(Ok(model_resp), emitted) => {
+                assert!(emitted);
+                assert_eq!(model_resp.output_text(), "hello");
+                assert!(model_resp.output.iter().any(|i| matches!(i, ResponseItem::Reasoning { content: Some(c), .. } if {
+                    let s = serde_json::to_string(c).unwrap_or_default();
+                    s.contains("step1") && s.contains("step2")
+                })));
+            }
+            StreamParse::Ok(Err(e), _) => panic!("unexpected embedded error: {e}"),
+            StreamParse::Err { msg, .. } => panic!("active SSE deltas must reset idle timeout and succeed, got: {msg}"),
+        }
+    }
 }

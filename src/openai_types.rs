@@ -230,18 +230,49 @@ impl Default for ModelCaps {
 pub struct ResourceMeter {
     pub turn: usize, pub max_turns: usize, pub context_tokens: usize, pub context_limit: usize,
     pub compaction_ratio: f32, pub live_outputs: usize, pub live_output_tokens: usize,
-    pub cost_usd: f64, pub cached_tokens: u64, started_at: Instant,
+    pub cost_usd: f64, pub cached_tokens: u64,
+    token_scale: f64, api_anchor: Option<(usize, usize)>, has_scale_sample: bool,
+    started_at: Instant,
 }
 impl ResourceMeter {
     pub const CONTEXT_ROT_GATE_TOKENS: usize = 64_000;
     pub fn new(max_turns: usize, context_limit: usize) -> Self {
-        Self { turn: 0, max_turns, context_tokens: 0, context_limit, compaction_ratio: 0.75, live_outputs: 0, live_output_tokens: 0, cost_usd: 0.0, cached_tokens: 0, started_at: Instant::now() }
+        Self {
+            turn: 0, max_turns, context_tokens: 0, context_limit, compaction_ratio: 0.75,
+            live_outputs: 0, live_output_tokens: 0, cost_usd: 0.0, cached_tokens: 0,
+            token_scale: 1.0, api_anchor: None, has_scale_sample: false, started_at: Instant::now(),
+        }
     }
     pub fn with_compaction_ratio(mut self, ratio: f32) -> Self { self.compaction_ratio = ratio.clamp(0.1, 0.99); self }
     pub fn compaction_threshold(&self) -> usize { ((self.context_limit as f32) * self.compaction_ratio).max(1.0) as usize }
     pub fn context_gate_threshold(&self) -> usize { (((self.compaction_threshold().max(1) as f64) * 0.80).round() as usize).clamp(1, Self::CONTEXT_ROT_GATE_TOKENS) }
     pub fn add_cost(&mut self, delta: f64) { self.cost_usd += delta; }
     pub fn add_cached_tokens(&mut self, delta: u32) { self.cached_tokens += u64::from(delta); }
+    pub fn scale_tokens(&self, raw_est: usize) -> usize { ((raw_est as f64) * self.token_scale).round() as usize }
+    /// Anchors local `chars/4` estimates to observed provider `input_tokens` so numeric/JSON outputs stay calibrated.
+    pub fn record_api_usage(&mut self, pre_call_raw_est: usize, actual_input_tokens: u32) {
+        let actual = actual_input_tokens as usize;
+        if actual == 0 { return; }
+        self.api_anchor = Some((pre_call_raw_est, actual));
+        if pre_call_raw_est >= 4_000 {
+            let ratio = (actual as f64 / pre_call_raw_est as f64).clamp(0.6, 2.2);
+            self.token_scale = if self.has_scale_sample { (0.7 * self.token_scale + 0.3 * ratio).clamp(0.6, 2.2) } else { ratio };
+            self.has_scale_sample = true;
+        }
+    }
+    pub fn apply_transcript_estimate(&mut self, raw_total: usize, live_outputs: usize, raw_live_tokens: usize) {
+        self.context_tokens = match self.api_anchor {
+            Some((anchor_raw, anchor_api)) if raw_total >= anchor_raw => {
+                anchor_api.saturating_add(self.scale_tokens(raw_total - anchor_raw))
+            }
+            _ => {
+                self.api_anchor = None;
+                self.scale_tokens(raw_total)
+            }
+        };
+        self.live_outputs = live_outputs;
+        self.live_output_tokens = self.scale_tokens(raw_live_tokens);
+    }
     pub fn remaining_turns(&self) -> usize { if self.max_turns == 0 { 64 } else { self.max_turns.saturating_sub(self.turn) } }
     pub fn format(&self) -> String {
         let el = self.started_at.elapsed().as_secs();

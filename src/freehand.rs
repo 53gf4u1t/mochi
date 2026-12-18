@@ -33,7 +33,7 @@ impl<'a> FreehandDriver<'a> {
         self.maybe_gc_or_compact_for(transcript, meter, llm, "freehand", "")
     }
     pub fn maybe_gc_or_compact_for(&self, transcript: &mut Transcript, meter: &ResourceMeter, llm: &dyn LlmClient, agent: &str, session_id: &str) -> Result<(Option<SelfPruneStats>, Option<usize>)> {
-        let pressure_force = transcript.pending_marked_count() > 0 && transcript.estimated_tokens() >= meter.context_gate_threshold();
+        let pressure_force = transcript.pending_marked_count() > 0 && meter.scale_tokens(transcript.estimated_tokens()) >= meter.context_gate_threshold();
         let force = transcript.should_compact(self.context_limit, self.compaction_ratio) || pressure_force;
         let pruned = transcript.collect_marked_if_optimal(self.cache_read_ratio, meter.remaining_turns(), force)?;
         if let Some(st) = &pruned { llm.record_self_prune(agent, session_id, st.dropped_count, st.tokens_saved); }
@@ -86,8 +86,10 @@ impl<'a> FreehandDriver<'a> {
 }
 
 async fn hash_probe_file_async(path: &Path) -> Result<String> {
-    let bytes = tokio::fs::read(path).await.with_context(|| format!("read-only probe missing after command: {}", path.display()))?;
-    Ok(blake3::hash(&bytes).to_hex().to_string())
+    let p = path.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::rust_probe::hash_probe_tree(&p))
+        .await.context("hash probe tree panicked")?
+        .with_context(|| format!("read-only probe missing after command: {}", path.display()))
 }
 
 pub struct MarkPrunableOutcome { pub accepted: bool, pub message: String }

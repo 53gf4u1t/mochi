@@ -9,6 +9,10 @@ const MAX_ADAPTER_LINE_BYTES: usize = 1024 * 1024;
 pub const HIGH_STAKE_THRESHOLD: u8 = 7;
 pub const DEFAULT_STAKE: u8 = 5;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseVisibility { #[default] Public, Private }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CleanupCommand { pub action: String, #[serde(default)] pub payload: Value }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -17,24 +21,77 @@ pub enum CheckKind { #[default] RustCheck, Subjective { rubric: String, #[serde(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeRequest {
     pub id: String, #[serde(default)] pub spec_code: String, pub action: String, #[serde(default)] pub payload: Value,
+    #[serde(default, skip_serializing)] pub expected: Value,
+    #[serde(default, skip_serializing)] pub visibility: CaseVisibility,
     #[serde(default)] pub intermediate_cleanup: Option<CleanupCommand>, #[serde(default = "default_probe_timeout")] pub timeout_sec: u64,
     #[serde(default)] pub timeout_ms: Option<u64>, #[serde(default)] pub stake: u8, #[serde(default)] pub check: CheckKind,
 }
 impl ProbeRequest {
     pub fn effective_stake(&self) -> u8 { if self.stake == 0 { DEFAULT_STAKE } else { self.stake.min(10) } }
     pub fn is_high_stake(&self) -> bool { self.effective_stake() >= HIGH_STAKE_THRESHOLD }
+    pub fn is_private(&self) -> bool { self.visibility == CaseVisibility::Private }
     pub(crate) fn effective_timeout_ms(&self) -> u64 { self.timeout_ms.unwrap_or_else(|| self.timeout_sec.saturating_mul(1000)).max(50) }
 }
 fn default_probe_timeout() -> u64 { 15 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeSpec {
-    pub name: String, pub requests: Vec<ProbeRequest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub summary: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub context: Option<String>,
+    pub name: String,
+    #[serde(default)] pub requests: Vec<ProbeRequest>,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub spec_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub context: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub constraints: Vec<String>,
+    #[serde(default, skip_serializing)] pub probe_dir: Option<PathBuf>,
     #[serde(default, skip_serializing)] pub probe_source_path: Option<PathBuf>,
     #[serde(default, skip_serializing)] pub probe_binary: Option<PathBuf>,
     #[serde(default, skip_serializing)] pub probe_source_hash: Option<String>,
+}
+impl ProbeSpec {
+    /// Builds the canonical stdin envelope passed to `probe.rs --check <case_id>`.
+    pub fn check_stdin_envelope(req: &ProbeRequest, observed: &Value) -> Value {
+        serde_json::json!({
+            "case_id": req.id,
+            "payload": req.payload,
+            "expected": req.expected,
+            "observed": observed,
+        })
+    }
+    /// Public-safe contract view sent to Executor: includes read-only `probe.rs` + `public/` cases only,
+    /// exposing only the count of held-out `private/` cases (never private IDs, payloads, or expectations).
+    pub fn public_contract_value(&self) -> Value {
+        let public_cases: Vec<Value> = self.requests.iter().filter(|r| !r.is_private()).map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "action": r.action,
+                "payload": r.payload,
+                "expected": r.expected,
+                "stake": r.effective_stake(),
+                "check": r.check,
+            })
+        }).collect();
+        let private_count = self.requests.iter().filter(|r| r.is_private()).count();
+        let mut obj = serde_json::Map::new();
+        obj.insert("name".into(), serde_json::json!(self.name));
+        if let Some(s) = &self.summary { obj.insert("summary".into(), serde_json::json!(s)); }
+        if let Some(c) = &self.context { obj.insert("context".into(), serde_json::json!(c)); }
+        if !self.constraints.is_empty() { obj.insert("constraints".into(), serde_json::json!(self.constraints)); }
+        if !self.spec_code.is_empty() { obj.insert("spec_code".into(), serde_json::json!(self.spec_code)); }
+        if let Some(dir) = &self.probe_dir {
+            obj.insert("probe_dir".into(), serde_json::json!(dir.display().to_string()));
+            obj.insert("probe_source".into(), serde_json::json!(dir.join("probe.rs").display().to_string()));
+            obj.insert("public_cases_dir".into(), serde_json::json!(dir.join("public").display().to_string()));
+        } else if let Some(src) = &self.probe_source_path {
+            obj.insert("probe_source".into(), serde_json::json!(src.display().to_string()));
+        }
+        obj.insert("public_cases".into(), Value::Array(public_cases));
+        obj.insert("private_case_count".into(), serde_json::json!(private_count));
+        Value::Object(obj)
+    }
+    pub fn public_contracts_json(probes: &[ProbeSpec]) -> Result<String> {
+        let arr: Vec<Value> = probes.iter().map(Self::public_contract_value).collect();
+        Ok(serde_json::to_string(&arr)?)
+    }
 }
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct AdapterRequest<'a> { pub op: &'a str, pub id: &'a str, pub action: &'a str, pub scope: &'a str, pub payload: &'a Value }
@@ -47,6 +104,7 @@ pub trait SubjectiveEvaluator: Send + Sync { async fn evaluate(&self, rubric: &s
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestOutcome {
     pub request_id: String, pub passed: bool, pub from_cache: bool, pub escalated: bool, pub confidence: Option<f32>, pub summary: String, pub raw_stdout: String,
+    #[serde(default)] pub is_private: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub cache_key: Option<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub media_paths: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

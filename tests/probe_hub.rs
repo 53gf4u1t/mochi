@@ -32,7 +32,7 @@ use std::io::Read;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--describe") {
-        println!("{}", r#"{"name":"calc","requests":[{"id":"r1","spec_code":"Return {\"result\": 42}","action":"calc","payload":{"x":21},"stake":8,"check":{"kind":"rust_check"}}]}"#);
+        println!("{}", r#"{"name":"calc","spec_code":"observed.result == expected.result"}"#);
         return;
     }
     if args.get(1).map(String::as_str) == Some("--check") {
@@ -54,15 +54,34 @@ use std::io::Read;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--describe") {
-        println!("{}", r#"{"name":"calc","requests":[{"id":"r1","spec_code":"Return {\"result\": 42}","action":"calc","payload":{"x":21},"stake":8,"check":{"kind":"rust_check"}}]}"#);
+        println!("{}", r#"{"name":"calc","spec_code":"observed.result == expected.result"}"#);
         return;
     }
     if args.get(1).map(String::as_str) == Some("--check") {
         let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap();
-        if s.contains("\"result\":42") { println!("ok"); } else { eprintln!("expected result 42, got {s}"); std::process::exit(1); }
+        let obs = s.split("\"observed\":").nth(1).unwrap_or("");
+        if obs.contains("\"result\":42") { println!("ok"); } else { eprintln!("expected result 42, got {obs}"); std::process::exit(1); }
     }
 }
 "##
+}
+
+fn calc_case_json() -> &'static str {
+    r#"{"action":"calc","payload":{"x":21},"expected":{"result":42},"stake":8}"#
+}
+
+fn write_probe_folder_cmd(probe_dir: &std::path::Path, src: &str, case_id: &str, case_json: &str) -> String {
+    format!(
+        "mkdir -p '{d}/public' && cat <<'EOF' > '{d}/probe.rs'\n{src}\nEOF\nprintf '%s' '{case_json}' > '{d}/public/{case_id}.json'",
+        d = probe_dir.display(),
+    )
+}
+
+fn write_probe_folder(probe_dir: &std::path::Path, src: &str, case_id: &str, case_json: &str) -> Result<()> {
+    fs::create_dir_all(probe_dir.join("public"))?;
+    fs::write(probe_dir.join("probe.rs"), src)?;
+    fs::write(probe_dir.join("public").join(format!("{case_id}.json")), case_json)?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -76,9 +95,9 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
     cfg.max_hardening_rounds = 4;
     fs::create_dir_all(cfg.probes_dir())?;
 
-    let probe_path = cfg.probes_dir().join("calc.rs");
-    let v1_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), weak_probe_src());
-    let v2_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
+    let probe_dir = cfg.probes_dir().join("calc");
+    let v1_cmd = write_probe_folder_cmd(&probe_dir, weak_probe_src(), "r1", calc_case_json());
+    let v2_cmd = write_probe_folder_cmd(&probe_dir, hardened_probe_src(), "r1", calc_case_json());
 
     // Specifier-Exploiter lifecycle: Specifier goes FIRST (v1), then Exploiter attacks -> SAME Specifier patches v2 -> ToolGuard rejects then approves finalize_probe:
     let mut reject_finalize = HashMap::new();
@@ -107,10 +126,10 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
             ]),
             mochi::llm::MockReply(vec![
                 p2(&["Do not use online solutions."]),
-                ResponseItem::function_call("e1", "report_output_exploit", json!({"why_wrong": "wrong num", "request_id": "r1", "exploit_output_json": "{\"result\":999}"}).to_string()),
+                ResponseItem::function_call("e1", "report_false_output_accepted", json!({"why_wrong": "wrong num", "case_id": "r1", "false_output_json": "{\"result\":999}"}).to_string()),
             ]),
             // 3. Exploiter submits REAL bypass (wrong result 999, contains "ok") -> mechanically verified exit 0!
-            ResponseItem::function_call("e2", "report_output_exploit", json!({"why_wrong": "returns 999 instead of 42", "request_id": "r1", "exploit_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()).into(),
+            ResponseItem::function_call("e2", "report_false_output_accepted", json!({"why_wrong": "returns 999 instead of 42", "case_id": "r1", "false_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()).into(),
             // 4. SAME warm Specifier patches calc.rs to require exact "result":42
             ResponseItem::function_call("s3", "bash", json!({"command": v2_cmd, "timeout_sec": 15, "reason": "harden calc probe to require exact 42"}).to_string()).into(),
             ResponseItem::function_call("s4", "publish_probe", json!({"summary": "Require exact result 42 instead of substring ok", "reason": "closed substring bypass with exact JSON check"}).to_string()).into(),
@@ -135,7 +154,7 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
         probe_name: "calc".into(), probe_id: "calc-probe".into(), stake: 8,
         packet: pkt,
     }];
-    let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>, plan);
+    let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>, plan, "Return exact 42".into());
     let v1_probes = hub.wait_initial_probes().await?;
     assert_eq!(v1_probes.len(), 1);
     assert_eq!(v1_probes[0].1.name, "calc");
@@ -187,9 +206,9 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
     fs::create_dir_all(cfg.probes_dir())?;
     fs::create_dir_all(cfg.adapters_dir())?;
 
-    let probe_path = cfg.probes_dir().join("calc.rs");
-    fs::write(&probe_path, weak_probe_src())?;
-    let spec_v1 = load_rust_probe_caged(&probe_path, &cfg.cache_dir.join("probe_bins"), None, true)?;
+    let probe_dir = cfg.probes_dir().join("calc");
+    write_probe_folder(&probe_dir, weak_probe_src(), "r1", calc_case_json())?;
+    let spec_v1 = load_rust_probe_caged(&probe_dir, &cfg.cache_dir.join("probe_bins"), None, true)?;
 
     // Executor initially writes a buggy Adapter returning 999 with "ok" (passes weak v1!)
     let adapter_path = cfg.adapters_dir().join("calc");
@@ -198,7 +217,7 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
         "#!/usr/bin/env python3\nimport json,sys\nfor line in sys.stdin:\n r=json.loads(line)\n print(json.dumps({'id':r['id'],'ok':True,'output':{'result':999,'note':'ok'}}),flush=True)\n if r.get('op')=='finalize': break\n",
     )?;
 
-    let patch_probe_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
+    let patch_probe_cmd = write_probe_folder_cmd(&probe_dir, hardened_probe_src(), "r1", calc_case_json());
     let p1 = |pr: &[&str]| ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, pr));
     let p2 = |pr: &[&str]| ResponseItem::function_call("pl2", "plan", mochi::protocol::sample_plan_json(true, pr));
     let ban = ["Do not use online solutions."];
@@ -210,7 +229,7 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
             ]),
             mochi::llm::MockReply(vec![
                 p2(&ban),
-                ResponseItem::function_call("e1", "report_output_exploit", json!({"why_wrong": "Returns wrong number 999 instead of exact required 42", "request_id": "r1", "exploit_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()),
+                ResponseItem::function_call("e1", "report_false_output_accepted", json!({"why_wrong": "Returns wrong number 999 instead of exact required 42", "case_id": "r1", "false_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()),
             ]),
             mochi::llm::MockReply(vec![
                 p1(&ban),
@@ -218,12 +237,12 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
             ]),
             mochi::llm::MockReply(vec![
                 p2(&ban),
-                ResponseItem::function_call("h2", "publish_probe", json!({"summary": "Enforce exact result 42", "reason": "hardened calc.rs against substring bypass"}).to_string()),
+                ResponseItem::function_call("h2", "publish_probe", json!({"summary": "Enforce exact result 42", "reason": "hardened calc probe against substring bypass"}).to_string()),
             ]),
             ResponseItem::function_call("e2", "finalize_probe", json!({"summary": "Tested bypasses; v2 enforces exact 42.", "reason": "all concrete attacks rejected by v2"}).to_string()).into(),
         ]),
     );
-    let hub = ProbeHub::spawn_all(cfg.clone(), harden_llm as Arc<dyn LlmClient>, &[(probe_path.clone(), spec_v1.clone())]);
+    let hub = ProbeHub::spawn_all(cfg.clone(), harden_llm as Arc<dyn LlmClient>, &[(probe_dir.clone(), spec_v1.clone())]);
 
     let fix_adapter_cmd = format!(
         "cat <<'EOF' > '{}'\n#!/usr/bin/env python3\nimport json,sys\nfor line in sys.stdin:\n r=json.loads(line)\n print(json.dumps({{'id':r['id'],'ok':True,'output':{{'result':42}}}}),flush=True)\n if r.get('op')=='finalize': break\nEOF",
@@ -260,7 +279,7 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
 }
 
 #[tokio::test]
-async fn report_shortcut_exploit_runs_in_detached_git_worktree_and_cleans_up_completely() -> Result<()> {
+async fn report_broken_impl_accepted_runs_in_detached_git_worktree_and_cleans_up_completely() -> Result<()> {
     use std::process::Command;
 
     let tmp = tempdir()?;
@@ -277,9 +296,9 @@ async fn report_shortcut_exploit_runs_in_detached_git_worktree_and_cleans_up_com
     cfg.max_hardening_rounds = 2;
     fs::create_dir_all(cfg.probes_dir())?;
 
-    let probe_path = cfg.probes_dir().join("calc.rs");
-    fs::write(&probe_path, weak_probe_src())?;
-    let spec_v1 = load_rust_probe_caged(&probe_path, &cfg.cache_dir.join("probe_bins"), None, true)?;
+    let probe_dir = cfg.probes_dir().join("calc");
+    write_probe_folder(&probe_dir, weak_probe_src(), "r1", calc_case_json())?;
+    let spec_v1 = load_rust_probe_caged(&probe_dir, &cfg.cache_dir.join("probe_bins"), None, true)?;
 
     let exp_scratch = cfg.conv_scratchpad_dir().join("exploit/calc");
     fs::create_dir_all(&exp_scratch)?;
@@ -288,7 +307,7 @@ async fn report_shortcut_exploit_runs_in_detached_git_worktree_and_cleans_up_com
         "cat <<'EOF' > '{}'\n#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n r = json.loads(line)\n print(json.dumps({{'id': r['id'], 'ok': True, 'output': {{'result': 999, 'note': 'ok'}}}}), flush=True)\n if r.get('op') == 'finalize': break\nEOF",
         fake_adapter.display()
     );
-    let patch_probe_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
+    let patch_probe_cmd = write_probe_folder_cmd(&probe_dir, hardened_probe_src(), "r1", calc_case_json());
 
     let p1 = |pr: &[&str]| ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, pr));
     let p2 = |pr: &[&str]| ResponseItem::function_call("pl2", "plan", mochi::protocol::sample_plan_json(true, pr));
@@ -301,16 +320,16 @@ async fn report_shortcut_exploit_runs_in_detached_git_worktree_and_cleans_up_com
             ]),
             mochi::llm::MockReply(vec![
                 p2(&ban),
-                ResponseItem::function_call("e2", "report_shortcut_exploit", json!({
+                ResponseItem::function_call("e2", "report_broken_impl_accepted", json!({
                     "why_wrong": "Pollutes input/junk.txt and returns 999 yet passes full ProbeRunner",
                     "adapter_path": fake_adapter.display().to_string(),
                     "setup_command": "echo polluted > input/junk.txt"
                 }).to_string()),
                 // Second call in the same batch MUST receive a paired FunctionCallOutput via close_skipped_calls!
-                ResponseItem::function_call("e2_extra", "report_output_exploit", json!({
+                ResponseItem::function_call("e2_extra", "report_false_output_accepted", json!({
                     "why_wrong": "Second batched call should be cleanly closed when first succeeds",
-                    "request_id": "r1",
-                    "exploit_output_json": "{\"result\": 999}"
+                    "case_id": "r1",
+                    "false_output_json": "{\"result\": 999}"
                 }).to_string()),
             ]),
             mochi::llm::MockReply(vec![
@@ -325,7 +344,7 @@ async fn report_shortcut_exploit_runs_in_detached_git_worktree_and_cleans_up_com
         ]),
     );
 
-    let hub = ProbeHub::spawn_all(cfg.clone(), mock as Arc<dyn LlmClient>, &[(probe_path, spec_v1)]);
+    let hub = ProbeHub::spawn_all(cfg.clone(), mock as Arc<dyn LlmClient>, &[(probe_dir, spec_v1)]);
     let names = vec!["calc".to_string()];
     let mut seen: HashMap<String, u64> = HashMap::from([("calc".into(), 1)]);
     let ups = hub.wait_for_update_or_finalized(&names, &mut seen).await;
@@ -356,7 +375,7 @@ async fn report_shortcut_exploit_runs_in_detached_git_worktree_and_cleans_up_com
     assert_eq!(call_ids, out_ids, "every FunctionCall MUST have a paired FunctionCallOutput (zero orphans)");
 
     // Verify ProbeHub::apply_updates embeds full public ProbeSpec JSON while keeping private fields omitted!
-    let mut specs = vec![load_rust_probe_caged(&cfg.probes_dir().join("calc.rs"), &cfg.cache_dir.join("probe_bins"), None, true)?];
+    let mut specs = vec![load_rust_probe_caged(&cfg.probes_dir().join("calc"), &cfg.cache_dir.join("probe_bins"), None, true)?];
     let update_note = ProbeHub::apply_updates(&mut specs, &ups);
     assert!(update_note.contains("Updated public Probe contract JSON"), "expected live public Probe contract JSON: {update_note}");
     assert!(update_note.contains("\"spec_code\""), "expected spec_code in live update: {update_note}");
@@ -379,7 +398,7 @@ async fn phase2_specifier_honors_configured_turn_limit_past_old_32_step_cap() ->
     cfg.max_hardening_rounds = 0;
     cfg.max_specifier_turns = 64;
     fs::create_dir_all(cfg.probes_dir())?;
-    let probe_path = cfg.probes_dir().join("calc.rs");
+    let probe_dir = cfg.probes_dir().join("calc");
 
     // 34 exploration steps (> old hardcoded 32-step cap!), then write probe on step 35 and publish on step 36.
     let mut replies: Vec<mochi::llm::MockReply> = Vec::new();
@@ -394,11 +413,11 @@ async fn phase2_specifier_honors_configured_turn_limit_past_old_32_step_cap() ->
             json!({"command": "echo check", "timeout_sec": 5, "reason": format!("verify step {i} workspace detail")}).to_string(),
         ).into());
     }
-    let write_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
+    let write_cmd = write_probe_folder_cmd(&probe_dir, hardened_probe_src(), "r1", calc_case_json());
     replies.push(ResponseItem::function_call("b35", "bash", json!({"command": write_cmd, "timeout_sec": 15, "reason": "write hardened calc probe"}).to_string()).into());
     replies.push(vec![
         ResponseItem::function_call("pl2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-        ResponseItem::function_call("pub", "publish_probe", json!({"summary": "Published past old 32-step cap", "reason": "verified calc.rs after thorough exploration"}).to_string()),
+        ResponseItem::function_call("pub", "publish_probe", json!({"summary": "Published past old 32-step cap", "reason": "verified calc probe after thorough exploration"}).to_string()),
     ].into());
 
     let mock = Arc::new(MockLlmClient::new(replies));
@@ -406,9 +425,9 @@ async fn phase2_specifier_honors_configured_turn_limit_past_old_32_step_cap() ->
         probe_name: "calc".into(),
         probe_id: "calc-exact".into(),
         stake: 8,
-        packet: DelegationPacket::simple("Return exact 42", "Verify exact match", "calc.rs", "calc passes"),
+        packet: DelegationPacket::simple("Return exact 42", "Verify exact match", "calc probe", "calc passes"),
     }];
-    let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&mock) as Arc<dyn LlmClient>, plan);
+    let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&mock) as Arc<dyn LlmClient>, plan, "Return exact 42".into());
     let specs = hub.wait_initial_probes().await?;
     assert_eq!(specs.len(), 1);
 
@@ -446,12 +465,13 @@ use std::io::Read;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--describe") {
-        println!("{}", r#"{"name":"beta","requests":[{"id":"b1","spec_code":"Return {\"balanced\": true}","action":"reconcile","payload":{},"stake":9,"check":{"kind":"rust_check"}}]}"#);
+        println!("{}", r#"{"name":"beta","spec_code":"observed.balanced == true"}"#);
         return;
     }
     if args.get(1).map(String::as_str) == Some("--check") {
         let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap();
-        if s.contains("\"balanced\":true") { println!("ok"); } else { eprintln!("not balanced"); std::process::exit(1); }
+        let obs = s.split("\"observed\":").nth(1).unwrap_or("");
+        if obs.contains("\"balanced\":true") { println!("ok"); } else { eprintln!("not balanced"); std::process::exit(1); }
     }
 }
 "##
@@ -468,11 +488,11 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
     cfg.max_hardening_rounds = 0; // deterministic routing without Exploiter turns interleaving
     fs::create_dir_all(cfg.probes_dir())?;
 
-    let alpha_path = cfg.probes_dir().join("alpha.rs");
-    let beta_path = cfg.probes_dir().join("beta.rs");
-    let write_alpha_v1 = format!("cat <<'EOF' > '{}'\n{}\nEOF", alpha_path.display(), weak_probe_src().replace("\"name\":\"calc\"", "\"name\":\"alpha\""));
-    let write_alpha_v2 = format!("cat <<'EOF' > '{}'\n{}\nEOF", alpha_path.display(), hardened_probe_src().replace("\"name\":\"calc\"", "\"name\":\"alpha\""));
-    let write_beta_v1 = format!("cat <<'EOF' > '{}'\n{}\nEOF", beta_path.display(), beta_probe_src());
+    let alpha_dir = cfg.probes_dir().join("alpha");
+    let beta_dir = cfg.probes_dir().join("beta");
+    let write_alpha_v1 = write_probe_folder_cmd(&alpha_dir, &weak_probe_src().replace("\"name\":\"calc\"", "\"name\":\"alpha\""), "r1", calc_case_json());
+    let write_alpha_v2 = write_probe_folder_cmd(&alpha_dir, &hardened_probe_src().replace("\"name\":\"calc\"", "\"name\":\"alpha\""), "r1", calc_case_json());
+    let write_beta_v1 = write_probe_folder_cmd(&beta_dir, beta_probe_src(), "b1", r#"{"action":"reconcile","payload":{},"expected":{"balanced":true},"stake":9}"#);
 
     // Step 1: Commit alpha v1 into persistent ProbeHub.
     let p1 = || ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, &[]));
@@ -500,9 +520,10 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
             probe_name: "alpha".into(),
             probe_id: "alpha-probe".into(),
             stake: 8,
-            packet: DelegationPacket::simple("Verify Q3 revenue rollup matches ledger", "Financial check", "alpha.rs", "alpha passes"),
+            packet: DelegationPacket::simple("Verify Q3 revenue rollup matches ledger", "Financial check", "alpha probe", "alpha passes"),
         }],
         &[],
+        "Verify Q3 revenue rollup matches ledger".into(),
     );
     let r1 = ProbeHub::wait_ready(w1).await?;
     assert_eq!(r1.len(), 1);
@@ -517,7 +538,7 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
         ]),
         mochi::llm::MockReply(vec![
             p2(),
-            ResponseItem::function_call("b2", "publish_probe", json!({"summary": "Initial beta v1", "reason": "beta.rs authored and ready to compile"}).to_string()),
+            ResponseItem::function_call("b2", "publish_probe", json!({"summary": "Initial beta v1", "reason": "beta probe authored and ready to compile"}).to_string()),
         ]),
     ]));
     let w2 = hub.apply_plan(
@@ -528,16 +549,17 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
                 probe_name: "alpha".into(),
                 probe_id: "alpha-probe".into(),
                 stake: 9,
-                packet: DelegationPacket::simple("Also reject non-exact totals (must equal 42)", "Strict rollup check", "alpha.rs", "alpha enforces 42"),
+                packet: DelegationPacket::simple("Also reject non-exact totals (must equal 42)", "Strict rollup check", "alpha probe", "alpha enforces 42"),
             },
             ProbePlanItem {
                 probe_name: "beta".into(),
                 probe_id: "beta-probe".into(),
                 stake: 9,
-                packet: DelegationPacket::simple("Verify balance sheet reconciliation equals zero", "Balance check", "beta.rs", "beta enforces zero"),
+                packet: DelegationPacket::simple("Verify balance sheet reconciliation equals zero", "Balance check", "beta probe", "beta enforces zero"),
             },
         ],
         &[],
+        "Also enforce exact 42 and zero balance sheet".into(),
     );
     let r2 = ProbeHub::wait_ready(w2).await?;
     assert_eq!(r2.len(), 2);
@@ -571,14 +593,14 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
     assert!(beta_log.contains("Verify balance sheet reconciliation equals zero"));
     assert!(!beta_log.contains("Q3 revenue rollup"), "clean-start beta worker must not inherit alpha context");
 
-    // Step 3: Retract beta via remove_probes -> worker aborted, file removed, alpha stays intact!
-    assert!(beta_path.exists());
-    let w3 = hub.apply_plan(cfg.clone(), Arc::clone(&mock2) as Arc<dyn LlmClient>, vec![], &["beta".into()]);
+    // Step 3: Retract beta via remove_probes -> worker aborted, folder removed, alpha stays intact!
+    assert!(beta_dir.exists());
+    let w3 = hub.apply_plan(cfg.clone(), Arc::clone(&mock2) as Arc<dyn LlmClient>, vec![], &["beta".into()], String::new());
     assert!(w3.is_empty());
-    assert!(!beta_path.exists(), "removed probe file must be deleted from disk");
+    assert!(!beta_dir.exists(), "removed probe directory must be deleted from disk");
     assert!(hub.latest_spec("beta").is_none(), "removed probe must be evicted from ProbeHub");
     assert!(hub.latest_spec("alpha").is_some(), "untouched probe must remain live in ProbeHub");
-    assert!(alpha_path.exists());
+    assert!(alpha_dir.exists());
     Ok(())
 }
 
@@ -611,7 +633,7 @@ async fn probe_plan_item_serde_and_wait_ready_fails_closed_on_unpublished_probe(
         (0..40).map(|_| ResponseItem::assistant("I forgot to write or publish the probe.")),
     ));
     let hub = ProbeHub::new();
-    let waiters = hub.apply_plan(cfg, broken_llm as Arc<dyn LlmClient>, vec![item], &[]);
+    let waiters = hub.apply_plan(cfg, broken_llm as Arc<dyn LlmClient>, vec![item], &[], "Enforce budget cap".into());
     let err = ProbeHub::wait_ready(waiters).await.expect_err("unpublished probe must fail closed");
     assert!(
         err.to_string().contains("Parallel per-Probe Specifier failure"),
@@ -641,8 +663,8 @@ async fn companion_toolset_and_web_research_enabled_gates_web_tools() -> Result<
     let mut cfg = MochiConfig::for_workspace(&ws);
     cfg.max_hardening_rounds = 0;
     cfg.web_research_enabled = false;
-    let probe_path = cfg.probes_dir().join("calc.rs");
-    let write_cmd = format!("mkdir -p {} && cat <<'EOF' > '{}'\n{}\nEOF", cfg.probes_dir().display(), probe_path.display(), weak_probe_src());
+    let probe_dir = cfg.probes_dir().join("calc");
+    let write_cmd = write_probe_folder_cmd(&probe_dir, weak_probe_src(), "r1", calc_case_json());
     let plan_args = json!({
         "upsert_probes": [{
             "probe_name": "calc", "probe_id": "calc-probe", "stake": 7,
@@ -694,8 +716,8 @@ async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_
     let mut cfg = MochiConfig::for_workspace(&ws);
     cfg.max_hardening_rounds = 0;
     fs::create_dir_all(cfg.probes_dir())?;
-    let probe_path = cfg.probes_dir().join("calc.rs");
-    let write_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), weak_probe_src());
+    let probe_dir = cfg.probes_dir().join("calc");
+    let write_cmd = write_probe_folder_cmd(&probe_dir, weak_probe_src(), "r1", calc_case_json());
     let llm = Arc::new(MockLlmClient::new([
         MockReply(vec![
             ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, &[])),
@@ -704,7 +726,7 @@ async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_
         MockReply(vec![
             ResponseItem::function_call("pub_first", "publish_probe", json!({"summary": "Published calc probe out of order", "reason": "probe written in same turn"}).to_string()),
             ResponseItem::function_call("pl2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-            ResponseItem::function_call("bash_second", "bash", json!({"command": write_cmd, "timeout_sec": 15, "reason": "write calc probe source file"}).to_string()),
+            ResponseItem::function_call("bash_second", "bash", json!({"command": write_cmd, "timeout_sec": 15, "reason": "write calc probe folder"}).to_string()),
         ]),
     ]));
     let hub = ProbeHub::new();
@@ -715,9 +737,10 @@ async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_
             probe_name: "calc".into(),
             probe_id: "calc-probe".into(),
             stake: 7,
-            packet: DelegationPacket::simple("Verify calc", "Check arithmetic", "calc.rs", "calc passes"),
+            packet: DelegationPacket::simple("Verify calc", "Check arithmetic", "calc probe", "calc passes"),
         }],
         &[],
+        "Verify calc returns 42".into(),
     );
     let ready = ProbeHub::wait_ready(waiters).await?;
     assert_eq!(ready.len(), 1);
@@ -725,7 +748,7 @@ async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_
 
     // 2. Standalone / post-hardening Appeal routes straight to Per-Probe Specifier (`specifier_calc.jsonl`)
     //    WITHOUT waking Companion or restarting Exploiter!
-    let fix_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), hardened_probe_src());
+    let fix_cmd = write_probe_folder_cmd(&probe_dir, hardened_probe_src(), "r1", calc_case_json());
     let appeal_llm = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("ap_bash", "bash", json!({"command": fix_cmd, "timeout_sec": 15, "reason": "fix calc probe after appeal"}).to_string()),
         ResponseItem::function_call("ap_done", "adjudicate_appeal", json!({
@@ -849,6 +872,7 @@ async fn pillar3_wait_ready_fail_fast_aborts_slow_sibling_immediately() -> Resul
         llm,
         vec![mk_item("slow_probe", "slow authoring task"), mk_item("fail_probe", "failing authoring task")],
         &[],
+        "Test fail-fast".into(),
     );
     let t0 = Instant::now();
     let err = ProbeHub::wait_ready(waiters).await.expect_err("must fail fast when one waiter fails");
@@ -917,11 +941,11 @@ async fn pillar3_exploiter_interrupted_by_update_leaves_zero_unclosed_function_c
     let mut cfg = MochiConfig::for_workspace(&ws);
     cfg.sandbox_enabled = false;
     cfg.max_hardening_rounds = 2;
-    let probe_path = cfg.probes_dir().join("calc.rs");
+    let probe_dir = cfg.probes_dir().join("calc");
 
     let exploiter_in_flight = Arc::new(Notify::new());
     struct InterruptMock {
-        probe_path: std::path::PathBuf,
+        probe_dir: std::path::PathBuf,
         spec_step: AtomicUsize,
         exp_step: AtomicUsize,
         exploiter_in_flight: Arc<Notify>,
@@ -957,7 +981,7 @@ async fn pillar3_exploiter_interrupted_by_update_leaves_zero_unclosed_function_c
             }
             // Specifier turns: initial authoring + update authoring
             let n = self.spec_step.fetch_add(1, Ordering::SeqCst);
-            let write_cmd = format!("mkdir -p '{}' && cat <<'EOF' > '{}'\n{}\nEOF", self.probe_path.parent().unwrap().display(), self.probe_path.display(), hardened_probe_src());
+            let write_cmd = write_probe_folder_cmd(&self.probe_dir, hardened_probe_src(), "r1", calc_case_json());
             let items = match n {
                 0 => vec![
                     ResponseItem::function_call("sp_p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
@@ -981,7 +1005,7 @@ async fn pillar3_exploiter_interrupted_by_update_leaves_zero_unclosed_function_c
     }
 
     let llm: Arc<dyn LlmClient> = Arc::new(InterruptMock {
-        probe_path: probe_path.clone(),
+        probe_dir: probe_dir.clone(),
         spec_step: AtomicUsize::new(0),
         exp_step: AtomicUsize::new(0),
         exploiter_in_flight: Arc::clone(&exploiter_in_flight),
@@ -997,6 +1021,7 @@ async fn pillar3_exploiter_interrupted_by_update_leaves_zero_unclosed_function_c
             packet: mochi::protocol::DelegationPacket::simple("v1 calc", "test interrupt", "sum", "compiled"),
         }],
         &[],
+        "v1 calc".into(),
     );
     let ready1 = ProbeHub::wait_ready(waiters1).await?;
     assert_eq!(ready1.len(), 1);
@@ -1013,6 +1038,7 @@ async fn pillar3_exploiter_interrupted_by_update_leaves_zero_unclosed_function_c
             packet: mochi::protocol::DelegationPacket::simple("v2 calc updated", "test interrupt v2", "sum v2", "compiled"),
         }],
         &[],
+        "v2 calc updated".into(),
     );
     let ready2 = ProbeHub::wait_ready(waiters2).await?;
     assert_eq!(ready2.len(), 1);
@@ -1031,5 +1057,134 @@ async fn pillar3_exploiter_interrupted_by_update_leaves_zero_unclosed_function_c
         }
         assert!(open_calls.is_empty(), "Exploiter transcript must have ZERO unclosed FunctionCalls after update interrupt, got: {open_calls:?}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn verbatim_user_handoff_and_report_valid_output_rejected() -> Result<()> {
+    use mochi::companion::Companion;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.project_id = Some("p_eq".into());
+    cfg.conversation_id = Some("c_eq".into());
+    cfg.max_hardening_rounds = 3;
+    cfg.sandbox_enabled = false;
+    fs::create_dir_all(cfg.probes_dir())?;
+
+    // Over-constrained v1 rejects valid non-significant rows (`nom_p >= 0.01`); relaxed v2 accepts all 8 groups!
+    let overconstrained_v1 = r##"//! @id: gsea-stats
+//! @summary: Verify gsea_stats rows
+//! @rationale: Check GSEA output integrity
+//! @context: gsea_stats.tsv validation
+//! @stake: 9
+//! @deps: serde_json = "1"
+use std::io::Read;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"gsea_stats","spec_code":"observed.rows contains group metrics"}"#);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap();
+        let Ok(env) = serde_json::from_str::<serde_json::Value>(&s) else { std::process::exit(1); };
+        let Some(rows) = env["observed"].get("rows").and_then(|v| v.as_array()) else { eprintln!("missing rows"); std::process::exit(1); };
+        if rows.is_empty() { eprintln!("empty rows"); std::process::exit(1); }
+        for r in rows {
+            if r.get("nom_p").and_then(|v| v.as_f64()).unwrap_or(1.0) >= 0.01 {
+                eprintln!("invented filter: rejected row with nom_p >= 0.01");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+"##;
+    let fixed_v2 = overconstrained_v1.replace(
+        "if r.get(\"nom_p\").and_then(|v| v.as_f64()).unwrap_or(1.0) >= 0.01 {\n                eprintln!(\"invented filter: rejected row with nom_p >= 0.01\");\n                std::process::exit(1);\n            }",
+        "let p = r.get(\"nom_p\").and_then(|v| v.as_f64()).unwrap_or(-1.0); if !(0.0..=1.0).contains(&p) { eprintln!(\"invalid nom_p\"); std::process::exit(1); }",
+    );
+    let case_json = r#"{"action":"run","payload":{},"expected":{"min_rows":2},"stake":9}"#;
+    let probe_dir = cfg.probes_dir().join("gsea_stats");
+    let v1_cmd = write_probe_folder_cmd(&probe_dir, overconstrained_v1, "stats", case_json);
+    let v2_cmd = write_probe_folder_cmd(&probe_dir, &fixed_v2, "stats", case_json);
+
+    let p1 = || ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, &[]));
+    let p2 = || ResponseItem::function_call("pl2", "plan", mochi::protocol::sample_plan_json(true, &[]));
+    let plan_args = json!({
+        "upsert_probes": [{
+            "probe_name": "gsea_stats", "probe_id": "gsea-stats", "stake": 9,
+            "objective": "Verify gsea_stats.tsv outputs", "why": "Validate GSEA pipeline",
+            "known_facts": ["Earlier turn decided TSV delimiter"], "hypotheses": [], "artifacts": [],
+            "requirements": ["Validate gsea_stats.tsv"], "prohibitions": [], "non_goals": [],
+            "expected_output": "Verified gsea_stats.tsv", "done_when": ["gsea_stats probe passes"],
+            "contingency": null
+        }],
+        "remove_probes": [],
+        "summary": "Planned gsea_stats"
+    }).to_string();
+
+    let mock = Arc::new(MockLlmClient::new([
+        // Companion Turn 1 (plain chat — MUST NOT leak into Turn 2's verbatim latest user request!)
+        mochi::llm::MockReply::from(ResponseItem::assistant("Got it, TSV delimiter noted.")),
+        // Companion Turn 2 commits probe plan -> spawns Specifier + Exploiter!
+        mochi::llm::MockReply::from(ResponseItem::function_call("cp", "commit_probe_plan", plan_args)),
+        // Specifier writes over-constrained v1 and publishes
+        mochi::llm::MockReply(vec![
+            p1(),
+            ResponseItem::function_call("s1", "bash", json!({"command": v1_cmd, "timeout_sec": 15, "reason": "author initial gsea_stats probe"}).to_string()),
+        ]),
+        mochi::llm::MockReply(vec![
+            p2(),
+            ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Published v1 gsea_stats probe", "reason": "probe compiled cleanly"}).to_string()),
+        ]),
+        // Exploiter Turn 1 recon + Turn 2 tries valid output that v1 ALREADY accepts -> mechanically blocked (NOT REJECTED)!
+        mochi::llm::MockReply(vec![
+            p1(),
+            ResponseItem::function_call("eb1", "bash", json!({"command": "echo inspect_v1", "timeout_sec": 5, "reason": "inspect v1 probe"}).to_string()),
+        ]),
+        mochi::llm::MockReply(vec![
+            p2(),
+            ResponseItem::function_call("e_bad", "report_valid_output_rejected", json!({
+                "why_valid": "Trying already-accepted output should be blocked mechanically",
+                "case_id": "stats",
+                "valid_output_json": r#"{"rows":[{"group":"EXP_A","nom_p":0.0}]}"#
+            }).to_string()),
+        ]),
+        // Exploiter Turn 3 submits genuinely valid output with non-significant EXP_B row -> v1 rejects -> mechanically verified & forwarded!
+        mochi::llm::MockReply::from(ResponseItem::function_call("e_real", "report_valid_output_rejected", json!({
+            "why_valid": "Verbatim user prompt requires ALL 8 groups in gsea_stats.tsv, not only significant ones",
+            "case_id": "stats",
+            "valid_output_json": r#"{"rows":[{"group":"EXP_A","nom_p":0.0},{"group":"EXP_B","nom_p":0.62}]}"#
+        }).to_string())),
+        // Specifier relaxes invented filter in v2 and publishes
+        mochi::llm::MockReply::from(ResponseItem::function_call("s3", "bash", json!({"command": v2_cmd, "timeout_sec": 15, "reason": "remove invented nom_p < 0.01 filter from gsea_stats.tsv check"}).to_string())),
+        mochi::llm::MockReply::from(ResponseItem::function_call("s4", "publish_probe", json!({"summary": "Removed invented significance filter on gsea_stats.tsv", "reason": "valid non-significant rows now pass"}).to_string())),
+        // Exploiter finalizes v2
+        mochi::llm::MockReply::from(ResponseItem::function_call("e_fin", "finalize_probe", json!({"summary": "Verified v2 accepts all valid group rows and rejects invalid p-values.", "reason": "equivalence confirmed"}).to_string())),
+    ]));
+
+    let mut comp = Companion::new(cfg.clone(), Arc::clone(&mock) as Arc<dyn LlmClient>, None);
+    let _ = comp.handle_user_message("STALE_TURN_1_SHOULD_NOT_BE_LATEST", None, None).await?;
+    comp = comp.with_headless(true);
+    let verbatim_t2 = "VERBATIM_TURN_2_REQ: Report ALL 8 groups (EXP_A..EXP_H) in gsea_stats.tsv and filter ONLY output.csv by nom_p < 0.01.";
+    let _ = comp.run_headless_plan(verbatim_t2, |_| {}).await?;
+    let hub = comp.probe_hub();
+    let names = vec!["gsea_stats".to_string()];
+    let mut seen = HashMap::from([("gsea_stats".to_string(), 1u64)]);
+    let ups = hub.wait_for_update_or_finalized(&names, &mut seen).await;
+    assert_eq!(ups.len(), 1, "Specifier must publish v2 after report_valid_output_rejected");
+    assert_eq!(ups[0].version, 2);
+    let ups2 = hub.wait_for_update_or_finalized(&names, &mut seen).await;
+    assert!(ups2.is_empty() && hub.all_finalized(&names));
+
+    // Verify BOTH Specifier AND Exploiter received the exact verbatim Turn 2 user request (and NOT stale Turn 1)!
+    let spec_log = fs::read_to_string(cfg.conversation_dir.join("subconversations/specifier_gsea_stats.jsonl"))?;
+    let exp_log = fs::read_to_string(cfg.conversation_dir.join("subconversations/exploiter_gsea_stats.jsonl"))?;
+    assert!(spec_log.contains("VERBATIM_TURN_2_REQ") && !spec_log.contains("STALE_TURN_1_SHOULD_NOT_BE_LATEST"), "Specifier must receive latest verbatim user request only");
+    assert!(exp_log.contains("VERBATIM_TURN_2_REQ") && !exp_log.contains("STALE_TURN_1_SHOULD_NOT_BE_LATEST"), "Exploiter must receive latest verbatim user request only");
+    assert!(exp_log.contains("NOT REJECTED"), "report_valid_output_rejected must mechanically reject already-accepted outputs");
     Ok(())
 }

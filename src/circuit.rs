@@ -26,7 +26,7 @@ impl Appeal {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "resolution", rename_all = "snake_case")]
 pub enum AppealResolution {
-    RejectedExecutorFault { reason: String }, ProbeFixed { explanation: String, #[serde(default)] updated_probe: Option<ProbeSpec> },
+    RejectedExecutorFault { reason: String }, ProbeFixed { explanation: String, #[serde(default)] updated_probe: Option<Box<ProbeSpec>> },
     EscalateToUser { question: String, contradiction: String }, RejectAppeal { guidance: String },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]

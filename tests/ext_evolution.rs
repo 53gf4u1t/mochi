@@ -529,12 +529,12 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     );
 
     let spec_v = verification_tooling_protocol(true, false);
-    assert!(spec_v.contains("fails deterministically"));
-    assert!(spec_v.contains("brittle hardcoded checks"));
+    assert!(spec_v.contains("Probe pass == Task pass"));
+    assert!(spec_v.contains("Replicate shared/sensitive targets locally"));
 
     let expl_v = verification_tooling_protocol(false, true);
-    assert!(expl_v.contains("Breaking protocol:"));
-    assert!(expl_v.contains("honest Adapters") && !expl_v.contains("fake Adapter"));
+    assert!(expl_v.contains("Probe pass == Task pass"));
+    assert!(expl_v.contains("DETRIMENTAL mismatches"));
 
     let comp = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/e", "/ep", true, false, Some("/full.jsonl"));
     assert!(comp.contains("Challenge weak or contradictory framing"));
@@ -542,13 +542,13 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     assert!(comp.contains("offline"));
     assert!(comp.contains("ask_project_fact"));
 
-    let spec = specifier_system_prompt("", "/ws", "api", "/p/api.rs", "/ps", "/cs", "/ca", "/e", "/ep", true, None);
-    assert!(spec.contains("Verification protocol:"));
+    let spec = specifier_system_prompt("", "/ws", "api", "/p/api", "/ps", "/cs", "/ca", "/e", "/ep", true, None);
+    assert!(spec.contains("Probe Folder Layout") && spec.contains("public/<case_id>.json") && spec.contains("private/<case_id>.json"));
     assert!(spec.contains("Replicate shared/sensitive targets locally"));
     assert!(spec.len() < 3_800, "Specifier system prompt must stay ultra-lean (<3.8 KB), got {} bytes", spec.len());
 
-    let expl = exploiter_system_prompt("/ws", "api", "/p/api.rs", "/cs", "/ps", "/e", "/ep", None);
-    assert!(expl.contains("Breaking protocol:"));
+    let expl = exploiter_system_prompt("/ws", "api", "/p/api", "/cs", "/ps", "/e", "/ep", None);
+    assert!(expl.contains("report_false_output_accepted") && expl.contains("report_broken_impl_accepted") && expl.contains("report_valid_output_rejected"));
 
     // 2. PostTaskEvolutionTrigger::from_conversation parses real TranscriptRecord logs accurately
     //    (no false positives from system prompts or prefix-matching skill names).
@@ -571,7 +571,7 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     let subconvs = cfg.conversation_dir.join("subconversations");
     fs::create_dir_all(&subconvs)?;
     let mut expl_t = Transcript::new(
-        "System mentions \"report_output_exploit\" and \"report_shortcut_exploit\" in instructions.",
+        "System mentions \"report_false_output_accepted\" and \"report_broken_impl_accepted\" in instructions.",
         Some(subconvs.join("exploiter_api.jsonl")),
     )?;
     let trivial = PostTaskEvolutionTrigger::from_conversation(&cfg, true, "ok".into(), 0);
@@ -594,8 +594,8 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     comp_t.push_envelope(mochi::envelope::Entity::User, mochi::envelope::EnvelopeEvent::UserMessage, "too plain, iterate visually", mochi::envelope::EnvelopeMeta::default(), 2)?;
     expl_t.push(ResponseItem::FunctionCall {
         call_id: "e1".into(),
-        name: "report_output_exploit".into(),
-        arguments: json!({"request_id": "r1", "exploit_output_json": "{}"}).to_string(),
+        name: "report_false_output_accepted".into(),
+        arguments: json!({"why_wrong": "empty output", "case_id": "r1", "false_output_json": "{}"}).to_string(),
     })?;
     let mut exec_t = Transcript::new("sys", Some(subconvs.join("exec_api.jsonl")))?;
     exec_t.push(ResponseItem::FunctionCall {
@@ -831,13 +831,13 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
 
     // 5. High-bar ownership, merged Companion boundaries, and ultra-lean progressive-disclosure prompts across all roles.
     let exec_p = executor_system_prompt("", "", "/ps", "/cs", "/ca", "/ad", "/ext", "/eph", true, 5, None);
-    let spec_p = specifier_system_prompt("", "/ws", "p", "/pr/p.rs", "/ps", "/cs", "/ca", "/ext", "/eph", true, None);
-    let exp_p = exploiter_system_prompt("/ws", "p", "/pr/p.rs", "/cs", "/ps", "/ext", "/eph", None);
+    let spec_p = specifier_system_prompt("", "/ws", "p", "/pr/p", "/ps", "/cs", "/ca", "/ext", "/eph", true, None);
+    let exp_p = exploiter_system_prompt("/ws", "p", "/pr/p", "/cs", "/ps", "/ext", "/eph", None);
     let comp_p = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/full.jsonl"));
     assert!(exec_p.contains("High-bar ownership") && exec_p.contains("bold gains"));
     assert!(comp_p.contains("Challenge weak or contradictory framing") && comp_p.contains("ONE Probe"));
-    assert!(spec_p.contains("Enforce ambitious outcomes") && spec_p.contains("live code early"));
-    assert!(exp_p.contains("broken/shortcutting") && !exp_p.contains("fake Adapter") && !exp_p.contains("spoofed"));
+    assert!(spec_p.contains("Probe pass == Task pass") && spec_p.contains("live code early"));
+    assert!(exp_p.contains("report_valid_output_rejected") && !exp_p.contains("fake Adapter") && !exp_p.contains("spoofed"));
 
     // 6. Universal isolation, 80% pre-compaction pruning gate, token-efficiency reasoning (NO `cat` command bans!), and zero Phase 1/2 leftovers.
     for p in [&comp_p, &spec_p, &exp_p, &exec_p] {

@@ -55,14 +55,16 @@ impl LivingLedger {
         let mut entries: Vec<_> = fs::read_dir(probes_dir)?.flatten().map(|e| e.path()).collect();
         entries.sort();
         for path in entries {
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") { continue; }
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
+            if !path.is_dir() { continue; }
+            let rs_path = path.join("probe.rs");
+            if !rs_path.is_file() { continue; }
+            let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("probe");
             active_probes.insert(stem.to_string());
-            let file_label = path.file_name().and_then(|s| s.to_str()).unwrap_or(stem);
-            let (parsed, file_errs) = parse_probe_metadata_comments(&fs::read_to_string(&path).with_context(|| format!("read probe {}", path.display()))?, stem);
+            let file_label = format!("{stem}/probe.rs");
+            let (parsed, file_errs) = parse_probe_metadata_comments(&fs::read_to_string(&rs_path).with_context(|| format!("read probe {}", rs_path.display()))?, stem);
             errors.extend(file_errs);
             for mut req in parsed {
-                if let Some(prev_file) = seen_ids.insert(req.id.clone(), file_label.to_string()) { errors.push(format!("probe '{file_label}': duplicate @id '{}' (already defined in '{prev_file}')", req.id)); continue; }
+                if let Some(prev_file) = seen_ids.insert(req.id.clone(), file_label.clone()) { errors.push(format!("probe '{file_label}': duplicate @id '{}' (already defined in '{prev_file}')", req.id)); continue; }
                 if let Some(&st) = prev_status.get(req.id.as_str()) { req.status = st; }
                 next.upsert(req);
             }

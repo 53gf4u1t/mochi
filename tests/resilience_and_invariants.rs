@@ -216,7 +216,7 @@ async fn openrouter_parses_incomplete_max_output_tokens_and_executor_recovers_cl
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let llm = IncompleteOnceLlm { n: AtomicUsize::new(0), seen: std::sync::Mutex::new(vec![]) };
-    let spec = ProbeSpec { name: "p".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] };
+    let spec = ProbeSpec { name: "p".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] };
     let mut exec = ExecutorLoop::new(&cfg, &llm, vec![spec], None, &NoopSpec);
     let out = exec.run("task", &mut |_| {}).await?;
     assert!(matches!(out, ExecutorOutcome::Done { .. }));
@@ -452,7 +452,7 @@ async fn worktree_monorepo_subdir_isolation_and_post_merge_regression_check() ->
 
     let cfg = MochiConfig::for_workspace(&sub);
     let probes = vec![
-        (None, ProbeSpec { name: "sub_p".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "sub_p".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
     let llm = Arc::new(MockLlmClient::new([
         vec![
@@ -480,7 +480,7 @@ async fn probe_defaults_banner_receipt_relative_age_and_ext_cli_contracts() -> R
     assert!(matches!(spec.requests[0].check, CheckKind::RustCheck));
     assert_eq!(spec.requests[0].spec_code, "");
     assert!(spec.requests[0].is_high_stake());
-    let low = ProbeRequest { id: "r2".into(), spec_code: "".into(), action: "a".into(), payload: Value::Null, intermediate_cleanup: None, timeout_sec: 15, timeout_ms: None, stake: 6, check: CheckKind::RustCheck };
+    let low = ProbeRequest { id: "r2".into(), spec_code: "".into(), action: "a".into(), payload: Value::Null, expected: Value::Null, visibility: mochi::probe::CaseVisibility::Public, intermediate_cleanup: None, timeout_sec: 15, timeout_ms: None, stake: 6, check: CheckKind::RustCheck };
     assert!(!low.is_high_stake());
 
     // 2) ExitReceipt MUST include resume command + tokens/cache, and NEVER show "Probes "
@@ -890,5 +890,77 @@ async fn pillar1_http_retry_sse_truncation_and_upstream_400_invariants() -> Resu
         .with_decisions_endpoint(format!("{base_dec}/v1/decisions"));
     let q = [mochi::llm::DecisionChoice { id: "q1", instructions: "ok?", pass_label: "pass", pass_criteria: "yes", fail_label: "fail", fail_criteria: "no" }];
     assert!(dec_client.decide_batch("auto", json!({"x": 1}), &q, None).await.is_err(), "HTTP 401 must NEVER downgrade to Ok(None)");
+    Ok(())
+}
+
+#[tokio::test]
+async fn resource_meter_self_calibrates_and_merged_interval_local_overhead_accounts_parallel_calls() -> Result<()> {
+    use mochi::llm::ResourceMeter;
+    use mochi::system_log::SystemLogLlmClient;
+    use std::time::Duration;
+
+    // 1. Self-calibrating ResourceMeter:
+    //    (a) Turn-1 small raw prompt (<4k) must NOT wildly skew token_scale due to tool-schema overhead.
+    let mut meter = ResourceMeter::new(20, 100_000);
+    meter.record_api_usage(1_000, 3_500);
+    assert_eq!(meter.scale_tokens(10_000), 10_000, "small Turn-1 prompt must not distort token_scale");
+    meter.apply_transcript_estimate(1_200, 1, 200);
+    assert_eq!(meter.context_tokens, 3_700, "anchor must track actual provider tokens + scaled delta");
+
+    //    (b) Dense numeric/JSON transcript (~35% chars/4 underestimate: raw=20k, actual=31k -> scale=1.55)
+    meter.record_api_usage(20_000, 31_000);
+    assert!((meter.scale_tokens(10_000) as isize - 15_500).abs() <= 50, "expected ~1.55x calibration");
+    meter.apply_transcript_estimate(24_000, 2, 4_000);
+    assert!((meter.context_tokens as isize - 37_200).abs() <= 100, "anchor + calibrated delta: got {}", meter.context_tokens);
+    assert!((meter.live_output_tokens as isize - 6_200).abs() <= 50, "live outputs scaled too: got {}", meter.live_output_tokens);
+
+    //    (c) After self_prune shrinks raw_total below anchor_raw, meter drops anchor cleanly and uses calibrated scale!
+    meter.apply_transcript_estimate(10_000, 1, 1_000);
+    assert!((meter.context_tokens as isize - 15_500).abs() <= 50, "post-prune context must drop cleanly to calibrated raw: {}", meter.context_tokens);
+
+    // 2. Merged-interval `local_overhead_ms` on concurrent parallel LLM calls:
+    //    2 overlapping 110ms calls staggered by 30ms (~140ms merged API union) + 90ms local work (~230ms total wall)
+    //    => sum(llm_wait_ms) >= 200ms, yet `local_overhead_ms` MUST be > 30ms (never clamped to 0 by raw sum subtraction!).
+    struct SlowLlm;
+    #[async_trait]
+    impl LlmClient for SlowLlm {
+        async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
+            tokio::time::sleep(Duration::from_millis(110)).await;
+            Ok(ModelResponse {
+                model: req.model.into(),
+                output: vec![ResponseItem::assistant("ok")],
+                input_tokens: 100,
+                output_tokens: 10,
+                ..Default::default()
+            })
+        }
+    }
+    let started = std::time::Instant::now();
+    let logged = Arc::new(SystemLogLlmClient::new(Arc::new(SlowLlm)));
+    let input = vec![ResponseItem::user("hi")];
+    let c1 = Arc::clone(&logged);
+    let i1 = input.clone();
+    let t1 = tokio::spawn(async move { c1.respond(ResponseRequest::new("m", &i1)).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let c2 = Arc::clone(&logged);
+    let i2 = input.clone();
+    let t2 = tokio::spawn(async move { c2.respond(ResponseRequest::new("m", &i2)).await });
+    t1.await??;
+    t2.await??;
+    // Simulate 90ms of purely local work with 0 active API calls.
+    tokio::time::sleep(Duration::from_millis(90)).await;
+
+    let summary = logged.build_summary("done".into(), "m".into(), 1, 0, 0, 0, started, 0, 0, std::path::Path::new("/tmp/tx"));
+    assert!(summary.timings.llm_wait_ms >= 200, "cumulative llm_wait_ms should sum both calls: {:?}", summary.timings);
+    assert!(
+        summary.timings.local_overhead_ms >= 30,
+        "merged-interval local_overhead_ms must NOT clamp to 0 under parallel LLM calls: {:?}",
+        summary.timings
+    );
+    assert!(
+        summary.timings.local_overhead_ms < summary.timings.wall_ms,
+        "local_overhead_ms must stay strictly below wall_ms: {:?}",
+        summary.timings
+    );
     Ok(())
 }

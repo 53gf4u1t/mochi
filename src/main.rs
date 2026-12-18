@@ -98,11 +98,11 @@ fn main() {
 fn try_run_via_bridge(cmd: &Commands) -> Option<Result<()>> {
     let (addr, token) = bridge_env()?;
     let op = match cmd {
-        Commands::Probe { action: Some(ProbeCommands::Check { path, req, input }), .. } => {
-            let owned_stdin = if req.is_some() && input.is_none() && !io::stdin().is_terminal() {
+        Commands::Probe { action: Some(ProbeCommands::Check { path, case_id, input }), .. } => {
+            let owned_stdin = if case_id.is_some() && input.is_none() && !io::stdin().is_terminal() {
                 mochi::fs_util::read_bounded_stdin(256 * 1024)
             } else { None };
-            BridgeOp::ProbeCheck { probe_path: path.clone(), req_id: req.clone(), check_input_json: input.clone().or(owned_stdin) }
+            BridgeOp::ProbeCheck { probe_path: path.clone(), case_id: case_id.clone(), check_input_json: input.clone().or(owned_stdin) }
         }
         Commands::Probe { action: Some(ProbeCommands::Run { probe, json, .. }), .. } => BridgeOp::ProbeRun { probe_filter: probe.clone(), json: *json },
         Commands::Rust { action: RustCommands::Build { src, out } } => {
@@ -142,7 +142,7 @@ fn cmd_mode_label(cmd: &Commands) -> &'static str {
 
 async fn run_probe_action(c: &MochiConfig, settings: &UserSettings, action: Option<ProbeCommands>, spec: Option<PathBuf>) -> Result<()> {
     match (action, spec) {
-        (Some(ProbeCommands::Check { path, req, input }), _) => run_probe_check_cmd(c, &path, req.as_deref(), input.as_deref()).await,
+        (Some(ProbeCommands::Check { path, case_id, input }), _) => run_probe_check_cmd(c, &path, case_id.as_deref(), input.as_deref()).await,
         (Some(ProbeCommands::Run { spec: Some(sp), .. }), _) | (None, Some(sp)) => run_probe_cmd(c, settings, &sp).await,
         (Some(ProbeCommands::Run { probe, spec: None, json }), _) => {
             let (pdir, cdir, sandbox) = (c.probes_dir(), c.cache_dir.join("probe_bins"), c.sandbox_enabled);

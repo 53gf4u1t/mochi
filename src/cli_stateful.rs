@@ -145,8 +145,8 @@ pub async fn stateful_resolve(cfg: &MochiConfig, settings: &UserSettings, llm: A
     let mut out = resolve_user_escalation(cfg, settings, llm.as_ref(), &Arc::new(Mutex::new(None)), &conv_id, &esc.to_pending(), resolution, &why, None).await;
     if wait {
         let (sum, next_esc) = if esc.kind == "judge" {
-            let ppath = cfg.probes_dir().join(format!("{}.rs", esc.probe_name));
-            if ppath.exists() {
+            let ppath = cfg.probes_dir().join(&esc.probe_name);
+            if ppath.join("probe.rs").is_file() {
                 let loaded = load_rust_probe_async_caged(ppath.clone(), cfg.cache_dir.join("probe_bins"), Some(cfg.tool_outputs_dir()), cfg.sandbox_enabled).await?;
                 let msg = format!("User Judge reply: {resolution} ({why}). The verdict is already cached — run `mochi probe run` in `bash` first before editing files; if all probes pass, call `done` immediately.");
                 run_loaded_probes(cfg, settings, llm, vec![(ppath, loaded)], &msg, None).await?
@@ -198,7 +198,7 @@ pub fn run_status_cmd(cfg: &MochiConfig, json_out: bool) -> Result<()> {
 pub fn run_probes_cmd(cfg: &MochiConfig, json_out: bool) -> Result<()> {
     let ledger = LivingLedger::load(cfg.ledger_path()).unwrap_or_default();
     let mut files: Vec<String> = fs::read_dir(cfg.probes_dir()).ok().into_iter().flatten().flatten()
-        .map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        .map(|e| e.path()).filter(|p| p.is_dir() && p.join("probe.rs").is_file())
         .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).collect();
     files.sort();
     if json_out { println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "probes_dir": cfg.probes_dir(), "files": files, "requirements": ledger.requirements }))?); return Ok(()); }

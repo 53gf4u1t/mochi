@@ -84,8 +84,7 @@ impl ProbeWriteGuard {
     }
 
     pub fn record_hash(&self, path: &Path) {
-        let Ok(bytes) = std::fs::read(path) else { return };
-        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let Ok(hash) = crate::rust_probe::hash_probe_tree(path) else { return };
         let mut map = self.permitted_hashes.lock();
         map.entry(path.to_path_buf()).or_default().insert(hash.clone());
         if let Ok(canon) = std::fs::canonicalize(path) { map.entry(canon).or_default().insert(hash); }
@@ -101,7 +100,7 @@ impl ProbeWriteGuard {
 #[derive(Debug, Clone)]
 pub struct ProbeVersion { pub version: u64, pub spec: ProbeSpec, pub changelog: String, pub finalized: bool }
 
-pub struct ProbeUpdateRequest { pub item: ProbePlanItem, pub ready_tx: oneshot::Sender<Result<(PathBuf, ProbeSpec)>> }
+pub struct ProbeUpdateRequest { pub item: ProbePlanItem, pub user_request: String, pub ready_tx: oneshot::Sender<Result<(PathBuf, ProbeSpec)>> }
 pub struct ProbeAppealRequest { pub appeal: Appeal, pub reply_tx: oneshot::Sender<Result<AppealResolution>> }
 pub struct ProbeReadyWaiter {
     rx: oneshot::Receiver<Result<(PathBuf, ProbeSpec)>>,
@@ -140,9 +139,9 @@ impl ProbeHub {
     pub fn write_guard(&self) -> Arc<ProbeWriteGuard> { Arc::clone(&self.write_guard) }
     pub fn has_workers(&self) -> bool { !self.workers.lock().is_empty() }
 
-    pub fn spawn_from_plan(config: MochiConfig, llm: Arc<dyn LlmClient>, plan: Vec<ProbePlanItem>) -> Arc<Self> {
+    pub fn spawn_from_plan(config: MochiConfig, llm: Arc<dyn LlmClient>, plan: Vec<ProbePlanItem>, user_request: String) -> Arc<Self> {
         let hub = Self::new();
-        let waiters = hub.apply_plan(config, llm, plan, &[]);
+        let waiters = hub.apply_plan(config, llm, plan, &[], user_request);
         hub.initial_waiters.lock().extend(waiters);
         hub
     }
@@ -151,7 +150,7 @@ impl ProbeHub {
         HubAdjudicator { config, llm, hub: Arc::clone(self) }
     }
 
-    pub fn apply_plan(&self, config: MochiConfig, llm: Arc<dyn LlmClient>, upsert_probes: Vec<ProbePlanItem>, remove_probes: &[String]) -> Vec<ProbeReadyWaiter> {
+    pub fn apply_plan(&self, config: MochiConfig, llm: Arc<dyn LlmClient>, upsert_probes: Vec<ProbePlanItem>, remove_probes: &[String], user_request: String) -> Vec<ProbeReadyWaiter> {
         let mut paths_to_delete = Vec::with_capacity(remove_probes.len());
         let waiters = {
             let mut workers = self.workers.lock();
@@ -162,7 +161,7 @@ impl ProbeHub {
                     if let Some(h) = entry.handle { h.abort(); }
                     removed_any = true;
                 }
-                paths_to_delete.push(config.probes_dir().join(format!("{slug}.rs")));
+                paths_to_delete.push(config.probes_dir().join(&slug));
             }
             if removed_any { self.notify.notify_waiters(); }
 
@@ -179,25 +178,26 @@ impl ProbeHub {
                     cur.finalized = false;
                     let _ = entry.tx.send(cur);
                     self.notify.notify_waiters();
-                    if entry.update_tx.send(ProbeUpdateRequest { item: item.clone(), ready_tx }).is_ok() {
+                    if entry.update_tx.send(ProbeUpdateRequest { item: item.clone(), user_request: user_request.clone(), ready_tx }).is_ok() {
                         waiters.push(ProbeReadyWaiter::new(ready_rx, None));
                         continue;
                     }
                 }
-                let probe_path = config.probes_dir().join(format!("{slug}.rs"));
+                let probe_dir = config.probes_dir().join(&slug);
+                let probe_rs = probe_dir.join("probe.rs");
                 let prev_version = workers.get(&slug).map(|e| e.rx.borrow().version).unwrap_or(0);
                 if let Some(old) = workers.remove(&slug) && let Some(h) = old.handle { h.abort(); }
                 let placeholder = ProbeSpec {
-                    name: slug.clone(),
-                    summary: None, context: None, constraints: vec![], probe_source_path: Some(probe_path.clone()),
-                    probe_binary: None, probe_source_hash: None, requests: vec![],
+                    name: slug.clone(), spec_code: String::new(),
+                    summary: None, context: None, constraints: vec![], probe_dir: Some(probe_dir.clone()),
+                    probe_source_path: Some(probe_rs), probe_binary: None, probe_source_hash: None, requests: vec![],
                 };
                 let (tx, rx) = watch::channel(ProbeVersion { version: prev_version, spec: placeholder, changelog: "authoring".into(), finalized: false });
                 let (ready_tx, ready_rx) = oneshot::channel();
                 let ((update_tx, update_rx), (appeal_tx, appeal_rx)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
-                let (cfg_c, llm_c, sem_c, notify_c, tx_c, wg_c) = (config.clone(), Arc::clone(&llm), Arc::clone(&self.sem), Arc::clone(&self.notify), tx.clone(), Arc::clone(&self.write_guard));
+                let (cfg_c, llm_c, sem_c, notify_c, tx_c, wg_c, ureq_c) = (config.clone(), Arc::clone(&llm), Arc::clone(&self.sem), Arc::clone(&self.notify), tx.clone(), Arc::clone(&self.write_guard), user_request.clone());
                 let handle = tokio::spawn(async move {
-                    run_planned_probe_lifecycle(cfg_c, llm_c, item, probe_path, prev_version, sem_c, ready_tx, tx_c, update_rx, appeal_rx, notify_c, wg_c).await;
+                    run_planned_probe_lifecycle(cfg_c, llm_c, item, ureq_c, probe_dir, prev_version, sem_c, ready_tx, tx_c, update_rx, appeal_rx, notify_c, wg_c).await;
                 });
                 let abort = handle.abort_handle();
                 workers.insert(slug, ProbeWorkerEntry { rx, tx, update_tx, appeal_tx, handle: Some(handle) });
@@ -205,7 +205,7 @@ impl ProbeHub {
             }
             waiters
         };
-        for p in paths_to_delete { let _ = std::fs::remove_file(p); }
+        for p in paths_to_delete { let _ = std::fs::remove_dir_all(p); }
         waiters
     }
 
@@ -285,10 +285,12 @@ impl ProbeHub {
         let mut sections = Vec::with_capacity(updates.len());
         for u in updates {
             if let Some(slot) = probes.iter_mut().find(|p| p.name == u.spec.name) { *slot = u.spec.clone(); }
-            let public_json = serde_json::to_string(&u.spec).unwrap_or_default();
+            let public_json = serde_json::to_string(&u.spec.public_contract_value()).unwrap_or_default();
+            let pub_n = u.spec.requests.iter().filter(|r| !r.is_private()).count();
+            let priv_n = u.spec.requests.iter().filter(|r| r.is_private()).count();
             sections.push(format!(
-                "- Probe `{}` updated to v{}: {} ({} checks)\nUpdated public Probe contract JSON (update your Adapter to match any changed `spec_code`/`payload` keys):\n```json\n{public_json}\n```",
-                u.spec.name, u.version, u.changelog, u.spec.requests.len()
+                "- Probe `{}` updated to v{}: {} ({pub_n} public + {priv_n} private cases)\nUpdated public Probe contract JSON (read-only `probe.rs` & `public/` updated; update your Adapter if `spec_code`/`payload` changed):\n```json\n{public_json}\n```",
+                u.spec.name, u.version, u.changelog
             ));
         }
         format!("{}\nRe-run `mochi probe run` in `bash` to verify your deliverable against the updated Probe(s).", sections.join("\n\n"))
@@ -336,8 +338,8 @@ pub fn snapshot_probes_compact(probes_dir: &Path, ledger_path: &Path) -> BTreeMa
     let Ok(rd) = std::fs::read_dir(probes_dir) else { return out };
     for ent in rd.flatten() {
         let p = ent.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("rs") { continue; }
-        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+        if !p.is_dir() || !p.join("probe.rs").is_file() { continue; }
+        let Some(stem) = p.file_name().and_then(|s| s.to_str()) else { continue };
         let meta = ledger.requirements.iter().find(|r| r.probe_name.as_deref() == Some(stem))
             .map(|r| format!("@id={} | stake={} | [{}] {}", r.id, r.stake, r.status.badge(), r.summary.chars().take(120).collect::<String>()))
             .unwrap_or_else(|| "unreconciled".into());
@@ -351,7 +353,7 @@ pub async fn validate_probes_dir(config: &MochiConfig, force: bool, on_event: &m
     let (pdir, cdir, sandbox) = (config.probes_dir(), config.cache_dir.join("probe_bins"), config.sandbox_enabled);
     let discovered = match tokio::task::spawn_blocking(move || discover_probes_in_dir_caged(&pdir, &cdir, sandbox)).await.context("discover probes panicked")? {
         Ok(p) => {
-            if p.is_empty() { errs.push(format!("no .rs Probes found in {} — plan non-empty Probes via `commit_probe_plan`", config.probes_dir().display())); }
+            if p.is_empty() { errs.push(format!("no Probe folders (`<slug>/probe.rs`) found in {} — plan non-empty Probes via `commit_probe_plan`", config.probes_dir().display())); }
             Some(p)
         }
         Err(e) => { errs.push(format!("probe compile/describe error: {e:#}")); None }

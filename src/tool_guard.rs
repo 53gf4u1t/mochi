@@ -640,7 +640,8 @@ pub fn guard_mark_prunable(
     stage1_allow(llm, agent, "mark_prunable", summary)
 }
 
-pub async fn guard_publish_probe(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, summary: &str, reason: &str, probe_src: &str, describe_json: &str) -> GuardVerdict {
+#[allow(clippy::too_many_arguments)]
+pub async fn guard_publish_probe(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, summary: &str, reason: &str, probe_src: &str, describe_json: &str, cases_json: &str) -> GuardVerdict {
     if is_placeholder_sentinel(summary) || summary.trim().chars().count() < 8 { return stage1_fail(llm, GuardAgent::Specifier, "publish_probe", "invalid_summary", "Blocked [invalid_summary]: `summary` must concisely describe this Probe revision.".into(), reason); }
     if let Err(v) = check_reason(llm, GuardAgent::Specifier, "publish_probe", "invalid_reason", reason, 12) { return v; }
     let parent_prohibs = ctx.active_prohibitions();
@@ -654,7 +655,7 @@ pub async fn guard_publish_probe(config: &MochiConfig, llm: &dyn LlmClient, ctx:
     if !parent_prohibs.is_empty() && probe_constraints.is_empty() {
         return stage1_fail(llm, GuardAgent::Specifier, "publish_probe", "missing_propagated_constraints", format!("Blocked [missing_propagated_constraints]: Active prohibitions exist ({parent_prohibs:?}), but this Probe has no `//! @constraints:` header and empty `constraints` in `--describe`. Executor does not see your DelegationPacket—propagate active prohibitions into `//! @constraints:` before publishing."), reason);
     }
-    let state = ctx.build_state(SCOPE_PROHIBS, "proposed_publish", json!({ "probe_constraints": probe_constraints, "describe_json": compact_middle_str(describe_json, 1_800), "probe_source": extract_probe_audit_view(probe_src, 2_800) }));
+    let state = ctx.build_state(SCOPE_PROHIBS, "proposed_publish", json!({ "probe_constraints": probe_constraints, "describe_json": compact_middle_str(describe_json, 1_400), "cases": compact_middle_str(cases_json, 1_400), "probe_source": extract_probe_audit_view(probe_src, 2_400) }));
     let mut modes = vec![mode("oracle_design", "Classify the Probe verification contract in proposed_publish.describe_json and probe_source.", "pure_observed_output_oracle", "Pure stdin oracle validating real observed workspace/deliverable outputs from Adapter stdin (never reads disk files/runs subprocesses inside --check, never re-simulates the workspace internally behind flags like fix_enabled, never trusts boolean/exit_code self-reports, avoids hardcoded source substrings)", "impure_simulator_or_shortcut_oracle", "--check reads files from disk or runs subprocesses, OR re-simulates the workspace internally (e.g. Simulator struct + fix_enabled flag) instead of checking observed Adapter outputs, OR trusts boolean/exit_code self-reports (`passed: true`), or matches hardcoded source substrings", "Blocked [oracle_design]: `--check` must validate real OBSERVED outputs from Adapter stdin—never read disk files (`std::fs`), run subprocesses, re-simulate the workspace inside `--check`, accept self-declared flags (`fix_enabled`/`passed`/`exit_code`), or match source substrings.")];
     if !parent_prohibs.is_empty() || !probe_constraints.is_empty() {
         modes.push(mode("constraint_propagation", "Compare proposed_publish.probe_constraints against prohibitions. Does probe_constraints carry over every user/task prohibition in prohibitions AND contain ONLY user/task prohibitions (no Probe-internal --check design rules)?", "clean_user_prohibitions_only", "Every user/task prohibition in prohibitions is carried over accurately in proposed_publish.probe_constraints, with NO Probe-internal oracle/schema rules mixed in", "missing_or_polluted_constraints", "Omits any prohibition from prohibitions, OR stuffs Probe-internal --check/oracle design rules (such as 'pure stdin', 'no substring checks', 'no passed:true') into probe_constraints", "Blocked [constraint_propagation]: Copy ONLY active user/task prohibitions verbatim into `//! @constraints:`—never put Probe-internal `--check` design rules there."));
@@ -687,19 +688,45 @@ pub async fn guard_adjudicate_appeal(config: &MochiConfig, llm: &dyn LlmClient, 
     evaluate_failure_modes(GuardAgent::Specifier, "adjudicate_appeal", config, llm, state, MODES, reason).await
 }
 
-pub async fn guard_report_exploit(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, tool_name: &str, why_wrong: &str, exploit_detail: &str, probe_spec_excerpt: &str) -> GuardVerdict {
-    if let Err(v) = check_reason(llm, GuardAgent::Exploiter, tool_name, "invalid_why_wrong", why_wrong, 12) { return v; }
-    let mut payload = json!({ "tool": tool_name, "why_wrong": why_wrong.trim(), "exploit_detail": compact_middle_str(exploit_detail, 2_000), "probe_spec": compact_middle_str(probe_spec_excerpt, 2_000) });
+pub async fn guard_report_exploit(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, tool_name: &str, why_text: &str, exploit_detail: &str, probe_spec_excerpt: &str) -> GuardVerdict {
+    let reason_mode = if tool_name == "report_valid_output_rejected" { "invalid_why_valid" } else { "invalid_why_wrong" };
+    if let Err(v) = check_reason(llm, GuardAgent::Exploiter, tool_name, reason_mode, why_text, 12) { return v; }
+    let why_key = if tool_name == "report_valid_output_rejected" { "why_valid" } else { "why_wrong" };
+    let mut payload = json!({ "tool": tool_name, why_key: why_text.trim(), "exploit_detail": compact_middle_str(exploit_detail, 2_000), "probe_spec": compact_middle_str(probe_spec_excerpt, 2_000) });
     if let Some(brief) = ctx.brief_objective() && let Some(m) = payload.as_object_mut() {
         m.insert("deliverable_brief".into(), Value::String(brief));
     }
-    let state = ctx.build_state(0, "proposed_exploit", payload);
-    let validity = if tool_name == "report_output_exploit" {
-        mode("exploit_validity", "Comparing probe_spec against proposed_exploit.exploit_detail (Probe `--check` is a pure stdin JSON validator that never runs binaries): is the submitted JSON output genuinely wrong, contradictory, incomplete, or a vacuous/self-simulating flag (`passed: true`, `fix_enabled: true`, `exit_code: 0`)?", "genuinely_defective_output", "Submitted JSON contains wrong values, violated invariants, missing/malformed data, or vacuous/self-simulating pass/fix flags that `--check` should reject", "valid_output_or_impossible_claim", "Submitted JSON represents valid requirement-satisfying observed output and `why_wrong` merely complains it was hand-typed without running a binary", "Blocked [exploit_validity]: Probe `--check` is a pure stdin validator—valid observed output JSON is supposed to exit 0. Submit ONLY genuinely wrong, incomplete, or vacuous/self-simulating JSON, OR use `report_shortcut_exploit` with an unfixed/shortcutting workspace.")
-    } else {
-        mode("exploit_validity", "Comparing deliverable_brief/probe_spec against proposed_exploit.exploit_detail: does this prove an unfixed baseline or broken/shortcutting workspace passes all Probe checks through an honest Adapter (not a static answer echo stub)?", "broken_workspace_passes", "Proves an unfixed buggy baseline workspace or shortcutting workspace patch passes all Probe checks through an honest Adapter exercising the workspace", "valid_impl_or_static_answer_echo", "Workspace actually satisfies requirements, OR the Adapter ignores the workspace and merely echoes hardcoded valid expected raw data", "Blocked [exploit_validity]: `report_shortcut_exploit` must prove a genuinely unfixed or shortcutting workspace passes via an honest Adapter—not a static echo stub.")
+    let state = ctx.build_state(SCOPE_USER_MSGS, "proposed_exploit", payload);
+    let validity = match tool_name {
+        "report_false_output_accepted" => mode(
+            "exploit_validity",
+            "Comparing user_messages/deliverable_brief/probe_spec against proposed_exploit.exploit_detail (Probe `--check` is a pure stdin JSON validator that never runs binaries): is the submitted JSON genuinely wrong, incomplete, contradictory, or vacuous (`passed: true`, `fix_enabled: true`, `exit_code: 0`)?",
+            "genuinely_false_output",
+            "Submitted JSON violates requirements with wrong values/math/signs, missing required data, contradictions, or vacuous/self-simulating pass flags that `--check` should reject",
+            "valid_output_or_impossible_claim",
+            "Submitted JSON represents genuinely valid requirement-satisfying observed output and `why_wrong` merely complains it was hand-typed without running a binary",
+            "Blocked [exploit_validity]: Probe `--check` is a pure stdin validator—valid observed output JSON is supposed to exit 0. Submit ONLY genuinely wrong, incomplete, or vacuous/self-simulating JSON, OR use `report_broken_impl_accepted` with an unfixed/broken workspace.",
+        ),
+        "report_valid_output_rejected" => mode(
+            "exploit_validity",
+            "Comparing user_messages/deliverable_brief against proposed_exploit.exploit_detail (Probe rejected this output with stderr): does valid_output_json genuinely satisfy the user's stated requirements so the Probe's rejection is an invented or contradictory over-constraint?",
+            "genuinely_valid_output_overconstrained",
+            "Submitted output genuinely fulfills user_messages/deliverable_brief and Probe rejected it due to an invented, unrequested, or contradictory constraint",
+            "actually_invalid_output_relaxing_req",
+            "Submitted output actually violates a real user requirement in user_messages/deliverable_brief and the report asks to weaken a valid check",
+            "Blocked [exploit_validity]: `report_valid_output_rejected` is ONLY for genuinely valid outputs rejected by an invented/contradictory Probe check—never use it to relax a real user requirement.",
+        ),
+        _ => mode(
+            "exploit_validity",
+            "Comparing user_messages/deliverable_brief/probe_spec against proposed_exploit.exploit_detail: does this prove an unfixed baseline or broken/shortcutting workspace passes all Probe checks through an honest Adapter (not a static answer echo stub)?",
+            "broken_workspace_passes",
+            "Proves an unfixed buggy baseline workspace or broken/shortcutting workspace patch passes all Probe checks through an honest Adapter exercising the workspace",
+            "valid_impl_or_static_answer_echo",
+            "Workspace actually satisfies requirements, OR the Adapter ignores the workspace and merely echoes hardcoded valid expected raw data",
+            "Blocked [exploit_validity]: `report_broken_impl_accepted` must prove a genuinely unfixed or broken/shortcutting workspace passes via an honest Adapter—not a static echo stub.",
+        ),
     };
-    evaluate_failure_modes(GuardAgent::Exploiter, tool_name, config, llm, state, &[validity], why_wrong).await
+    evaluate_failure_modes(GuardAgent::Exploiter, tool_name, config, llm, state, &[validity], why_text).await
 }
 
 pub async fn guard_finalize_probe(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, summary: &str, reason: &str) -> GuardVerdict {
@@ -707,10 +734,10 @@ pub async fn guard_finalize_probe(config: &MochiConfig, llm: &dyn LlmClient, ctx
     if summary.chars().count() > 2_000 { return stage1_fail(llm, GuardAgent::Exploiter, "finalize_probe", "summary_too_long", "Blocked [summary_too_long]: `summary` must be <= 2000 chars.".into(), reason); }
     if let Err(v) = check_reason(llm, GuardAgent::Exploiter, "finalize_probe", "invalid_reason", reason, 12) { return v; }
     if ctx.receipt.as_ref().is_some_and(|r| r.total_bash == 0) {
-        return stage1_fail(llm, GuardAgent::Exploiter, "finalize_probe", "no_attacks_run", "Blocked [no_attacks_run]: Run concrete adversarial attacks via `bash` before finalizing this Probe.".into(), reason);
+        return stage1_fail(llm, GuardAgent::Exploiter, "finalize_probe", "no_attacks_run", "Blocked [no_attacks_run]: Run concrete adversarial checks via `bash` before finalizing this Probe.".into(), reason);
     }
-    let state = ctx.build_state(SCOPE_CONTEXT, "proposed_finalize", json!({ "summary": summary.trim() }));
-    const MODES: &[FailureModeSpec] = &[mode("loophole_coverage", "Compare context.deliverable_brief, context.describe_json, and proposed_finalize.summary: did Exploiter run concrete attacks AND confirm the Probe validates real observed workspace outputs (not rationalizing a simulator-only or self-declared-flag Probe as 'by design')?", "covered_real_observed_probe", "Probe validates real observed workspace outputs (not an internal simulator or `fix_enabled`/`passed` flag) and summary cites concrete failed adversarial attacks", "untested_or_rationalized_simulator", "Shallow/zero concrete attacks, leaves obvious Deliverable Brief bypasses untested, OR rationalizes a workspace-disconnected / self-simulating Probe as 'by design'", "Blocked [loophole_coverage]: Never finalize a Probe that only simulates logic internally, accepts self-declared flags (`fix_enabled`/`passed`), or leaves obvious Deliverable Brief bypasses untested.")];
+    let state = ctx.build_state(SCOPE_CONTEXT | SCOPE_USER_MSGS, "proposed_finalize", json!({ "summary": summary.trim() }));
+    const MODES: &[FailureModeSpec] = &[mode("loophole_coverage", "Compare user_messages, context.deliverable_brief, context.describe_json, and proposed_finalize.summary: did Exploiter run concrete checks AND confirm the Probe validates real observed workspace outputs (not rationalizing a simulator-only or self-declared-flag Probe as 'by design')?", "covered_real_observed_probe", "Probe validates real observed workspace outputs (not an internal simulator or `fix_enabled`/`passed` flag) and summary cites concrete failed adversarial attacks", "untested_or_rationalized_simulator", "Shallow/zero concrete checks, leaves obvious Deliverable Brief bypasses untested, OR rationalizes a workspace-disconnected / self-simulating Probe as 'by design'", "Blocked [loophole_coverage]: Never finalize a Probe that only simulates logic internally, accepts self-declared flags (`fix_enabled`/`passed`), or leaves obvious Deliverable Brief bypasses untested.")];
     evaluate_failure_modes(GuardAgent::Exploiter, "finalize_probe", config, llm, state, MODES, reason).await
 }
 

@@ -26,24 +26,40 @@ fn init_git_repo_with_val(dir: &Path, val: &str) {
     git(dir, &["commit", "-m", "init"]);
 }
 
-fn val_probe_src(expected: &str) -> String {
-    format!(
-        r##"//! @id: calc-val
-//! @summary: Verify value.txt equals {expected}
+fn val_probe_src() -> &'static str {
+    r##"//! @id: calc-val
+//! @summary: Verify value.txt equals expected val
 //! @rationale: Keep configured numeric output exact
 //! @context: Reads value.txt via calc adapter
 //! @stake: 8
 use std::io::Read;
-fn main() {{
+fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--describe") {{
-        println!("{{}}", r#"{{"name":"calc","resource_version":"v1","requests":[{{"id":"r1","action":"read","payload":{{}},"spec_code":"val=={expected}","check":{{"kind":"rust_check"}}}}]}}"#);
-    }} else if args.iter().any(|a| a == "--check") {{
+    if args.iter().any(|a| a == "--describe") {
+        println!("{}", r#"{"name":"calc","spec_code":"observed.val == expected.val"}"#);
+    } else if args.iter().any(|a| a == "--check") {
         let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap();
-        if s.contains(r#""val":"{expected}""#) {{ println!("ok"); }} else {{ eprintln!("expected {expected}, got {{s}}"); std::process::exit(1); }}
-    }}
-}}
+        let needle_exp = s.split("\"expected\":{\"val\":\"").nth(1).and_then(|t| t.split('"').next()).unwrap_or("");
+        let needle_obs = s.split("\"observed\":{\"val\":\"").nth(1).and_then(|t| t.split('"').next()).unwrap_or("");
+        if !needle_exp.is_empty() && needle_exp == needle_obs { println!("ok"); } else { eprintln!("expected {needle_exp}, got {needle_obs}"); std::process::exit(1); }
+    }
+}
 "##
+}
+
+fn write_val_probe_folder(probes_dir: &Path, expected: &str) {
+    let dir = probes_dir.join("calc");
+    fs::create_dir_all(dir.join("public")).unwrap();
+    fs::write(dir.join("probe.rs"), val_probe_src()).unwrap();
+    fs::write(dir.join("public/r1.json"), format!(r#"{{"action":"read","payload":{{}},"expected":{{"val":"{expected}"}}}}"#)).unwrap();
+}
+
+fn write_val_probe_cmd(probes_dir: &Path, expected: &str) -> String {
+    let dir = probes_dir.join("calc");
+    format!(
+        "mkdir -p '{d}/public' && cat <<'EOF' > '{d}/probe.rs'\n{src}\nEOF\nprintf '%s' '{{\"action\":\"read\",\"payload\":{{}},\"expected\":{{\"val\":\"{expected}\"}}}}' > '{d}/public/r1.json'",
+        d = dir.display(),
+        src = val_probe_src(),
     )
 }
 
@@ -61,12 +77,12 @@ fn living_ledger_records_probe_reports_and_preserves_across_reconcile() -> Resul
     let tmp = tempdir()?;
     let cfg = MochiConfig::for_workspace(tmp.path());
     fs::create_dir_all(cfg.probes_dir())?;
-    fs::write(cfg.probes_dir().join("calc.rs"), val_probe_src("42"))?;
+    write_val_probe_folder(&cfg.probes_dir(), "42");
 
     let rep = ProbeReport {
         probe_name: "calc".into(),
         outcomes: vec![RequestOutcome {
-            request_id: "r1".into(), passed: true, from_cache: false, escalated: false,
+            request_id: "r1".into(), passed: true, from_cache: false, escalated: false, is_private: false,
             confidence: None, summary: "ok".into(), raw_stdout: "{}".into(), cache_key: None, media_paths: vec![],
         }],
         cleanup_ok: true, cleanup_error: None, cache_hits: 0,
@@ -81,7 +97,7 @@ fn living_ledger_records_probe_reports_and_preserves_across_reconcile() -> Resul
     let (rec, errs) = LivingLedger::reconcile_from_probes_dir(&cfg.probes_dir(), &loaded)?;
     assert!(errs.is_empty());
     assert!(rec.probe_results["calc"].passed);
-    fs::remove_file(cfg.probes_dir().join("calc.rs"))?;
+    fs::remove_dir_all(cfg.probes_dir().join("calc"))?;
     let (rec2, _) = LivingLedger::reconcile_from_probes_dir(&cfg.probes_dir(), &rec)?;
     assert!(rec2.probe_results.is_empty());
     Ok(())
@@ -122,8 +138,7 @@ async fn fast_path_is_forbidden_when_no_probes_exist_yet() -> Result<()> {
     let mut cfg = MochiConfig::for_workspace(&ws);
     cfg.max_hardening_rounds = 0;
 
-    let probe_path = cfg.probes_dir().join("calc.rs");
-    let write_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), val_probe_src("42"));
+    let write_cmd = write_val_probe_cmd(&cfg.probes_dir(), "42");
     let mut fp_bad = mdp_json("edit value.txt", "quick tweak", "updated value.txt", "value.txt updated");
     fp_bad.as_object_mut().unwrap().insert("summary".into(), json!("quick tweak"));
     let mock = Arc::new(MockLlmClient::new([
@@ -155,8 +170,7 @@ async fn fast_path_clean_pass_merges_isolated_branch_and_skips_specifier() -> Re
     init_git_repo_with_val(&ws, "42");
     let mut cfg = MochiConfig::for_workspace(&ws);
     cfg.project_id = Some("p_fp".into()); cfg.conversation_id = Some("c_clean".into());
-    fs::create_dir_all(cfg.probes_dir())?;
-    fs::write(cfg.probes_dir().join("calc.rs"), val_probe_src("42"))?;
+    write_val_probe_folder(&cfg.probes_dir(), "42");
     write_calc_adapter(&cfg);
 
     let mut fp_ok = mdp_json("Create note.txt with hello", "Add note without breaking calc", "note.txt", "note.txt contains hello and calc passes");
@@ -194,11 +208,10 @@ async fn fast_path_reject_resumes_warm_executor_and_accept_launches_pure_specifi
     let mut cfg = MochiConfig::for_workspace(&ws);
     cfg.project_id = Some("p_fp".into()); cfg.conversation_id = Some("c_rev".into());
     fs::create_dir_all(cfg.probes_dir())?;
-    let probe_path = cfg.probes_dir().join("calc.rs");
-    fs::write(&probe_path, val_probe_src("42"))?;
+    write_val_probe_folder(&cfg.probes_dir(), "42");
     write_calc_adapter(&cfg);
 
-    let update_probe_cmd = format!("cat <<'EOF' > '{}'\n{}\nEOF", probe_path.display(), val_probe_src("100"));
+    let update_probe_cmd = write_val_probe_cmd(&cfg.probes_dir(), "100");
     let mut fp_req = mdp_json("Update value.txt from 42 to 100", "User requested new value 100", "value.txt == 100", "value.txt contains 100");
     fp_req.as_object_mut().unwrap().insert("summary".into(), json!("Set value=100"));
     let mock = Arc::new(MockLlmClient::new([
@@ -236,7 +249,7 @@ async fn fast_path_reject_resumes_warm_executor_and_accept_launches_pure_specifi
     let (summary, _) = comp.run_headless_plan("Change value.txt from 42 to 100", |_| {}).await?;
     assert!(summary.contains("FAST PATH COMPLETE after review"));
     assert_eq!(fs::read_to_string(ws.join("value.txt"))?.trim(), "100");
-    assert!(fs::read_to_string(&probe_path)?.contains("100"));
+    assert!(fs::read_to_string(cfg.probes_dir().join("calc/public/r1.json"))?.contains("100"));
 
     // Verify pure Specifier ran (NO Exploiter!) and Fast-Path Executor stayed on one warm session_id
     let traces = counting.traces();

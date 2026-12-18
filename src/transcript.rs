@@ -184,8 +184,8 @@ impl Transcript {
         (live_ids.len(), out_tok + call_tok + reasoning_tok)
     }
     pub fn sync_meter(&self, meter: &mut crate::openai_types::ResourceMeter) {
-        meter.context_tokens = self.estimated_tokens();
-        (meter.live_outputs, meter.live_output_tokens) = self.live_prunable_stats();
+        let (live_outputs, raw_live_tokens) = self.live_prunable_stats();
+        meter.apply_transcript_estimate(self.estimated_tokens(), live_outputs, raw_live_tokens);
     }
     pub fn push_tagged_tool_output(&mut self, call_id: &str, body: &str, meter: Option<&crate::openai_types::ResourceMeter>) -> Result<String> {
         let handle = format!("c{}", self.next_handle);
@@ -193,7 +193,7 @@ impl Transcript {
         let text = match meter {
             Some(m) => {
                 let mut m_now = m.clone(); self.sync_meter(&mut m_now);
-                let body_tok = body.len().div_ceil(4);
+                let body_tok = m_now.scale_tokens(body.len().div_ceil(4));
                 m_now.context_tokens = m_now.context_tokens.saturating_add(body_tok);
                 m_now.live_outputs += 1; m_now.live_output_tokens = m_now.live_output_tokens.saturating_add(body_tok);
                 format!("[{handle}] {body}\n{}", m_now.format())

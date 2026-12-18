@@ -41,6 +41,7 @@ pub struct FastPathSession {
     meter: ResourceMeter,
     last_exec_summary: String,
     contract_toml: String,
+    user_request: String,
     prohibitions: Vec<String>,
     receipt: AgentReceipt,
 }
@@ -51,6 +52,7 @@ impl FastPathSession {
         llm: Arc<dyn LlmClient>,
         approver: Option<Arc<dyn PermissionApprover>>,
         packet: &DelegationPacket,
+        user_request: String,
     ) -> Result<(Self, FastPathOutcome)> {
         let (pdir, cdir, sandbox) = (base_config.probes_dir(), base_config.cache_dir.join("probe_bins"), base_config.sandbox_enabled);
         let existing = tokio::task::spawn_blocking(move || discover_probes_in_dir_caged(&pdir, &cdir, sandbox)).await.context("discover probes panicked")??;
@@ -75,8 +77,7 @@ impl FastPathSession {
             let runner = ProbeRunner::new(SpecCache::open(&base_config.cache_dir)?, &base_config.workspace_dir)
                 .with_adapters_dir(base_config.adapters_dir())
                 .with_tool_outputs_dir(base_config.tool_outputs_dir())
-                .with_sandbox_enabled(base_config.sandbox_enabled)
-                .with_reveal_probe_paths(false);
+                .with_sandbox_enabled(base_config.sandbox_enabled);
             let base_reports = runner.run_many(&missing, None, MAX_BATCH_CONCURRENCY).await?;
             for r in &base_reports { ledger.record_probe_report(r); }
             LivingLedger::record_reports_to_file(&base_config.ledger_path(), &base_config.probes_dir(), &base_reports)?;
@@ -93,7 +94,7 @@ impl FastPathSession {
         let work_dir = if rel_subdir.as_os_str().is_empty() { wt_path.clone() } else { wt_path.join(&rel_subdir) };
         let contract_toml = packet.to_toml_string().unwrap_or_default();
         let sys = format!(
-            "You are Mochi's FastPathExecutor in an isolated branch (`{}`). Apply the localized TOML DelegationPacket cleanly and call `done`. Probes are hidden/read-only; Mochi reruns the full suite after `done`. Reuse proven helpers and keep commands token-efficient.\n{}\n{}\n{}\n{}\n{}",
+            "You are Mochi's FastPathExecutor in an isolated branch (`{}`). Apply the localized TOML DelegationPacket cleanly and call `done`. Probes (`probe.rs` + `public/`) are read-only; `private/` cases are hidden and run automatically after `done`. Reuse proven helpers and keep commands token-efficient.\n{}\n{}\n{}\n{}\n{}",
             work_dir.display(),
             peers_legend(Entity::FastPathExecutor),
             envelope_protocol_rule(ReplyChannel::RuntimeToolsOnly { recipient: Entity::FastPathExecutor }),
@@ -107,7 +108,7 @@ impl FastPathSession {
             base_config, llm, approver, guard: WorktreeGuard::new(repo_root, wt_path, Some(branch)),
             work_dir, before, updated_probes: HashSet::new(), transcript,
             context_gate: ContextGate::new(GuardAgent::FastPathExecutor), meter,
-            last_exec_summary: String::new(), contract_toml: contract_toml.clone(),
+            last_exec_summary: String::new(), contract_toml: contract_toml.clone(), user_request,
             prohibitions: packet.boundaries.prohibitions.clone(), receipt: AgentReceipt::default(),
         };
         sess.run_executor_pass(&format!("Apply this localized change in `{}` and call `done(summary, reason)`:\n```toml\n{contract_toml}```", sess.work_dir.display())).await?;
@@ -120,7 +121,7 @@ impl FastPathSession {
             let mut pure_cfg = self.base_config.clone();
             pure_cfg.max_hardening_rounds = 0;
             for item in &accept_update_probes { self.updated_probes.insert(item.probe_name.clone()); }
-            let hub = ProbeHub::spawn_from_plan(pure_cfg, Arc::clone(&self.llm), accept_update_probes);
+            let hub = ProbeHub::spawn_from_plan(pure_cfg, Arc::clone(&self.llm), accept_update_probes, self.user_request.clone());
             hub.wait_initial_probes().await?;
             reconcile_ledger_locked(&self.base_config);
         }
@@ -144,7 +145,7 @@ impl FastPathSession {
         let bridge = AgentBridge::start(&wt_cfg, Some(ext.clone()), None).await.ok();
         let mut policy = SandboxPolicy::from_config(&wt_cfg)
             .with_extensions_from_config(&wt_cfg, true)
-            .with_hidden_paths([self.base_config.probes_dir()]);
+            .with_probes_public_only(self.base_config.probes_dir());
         if let Some(b) = &bridge { policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
         let instructions = ext.augment_for_bash(self.transcript.instructions().to_string()).await;
         let tools = fast_executor_tools();
@@ -245,8 +246,7 @@ impl FastPathSession {
         let runner = ProbeRunner::new(SpecCache::open(&self.base_config.cache_dir)?, &self.work_dir)
             .with_adapters_dir(self.base_config.adapters_dir())
             .with_tool_outputs_dir(self.base_config.tool_outputs_dir())
-            .with_sandbox_enabled(self.base_config.sandbox_enabled)
-            .with_reveal_probe_paths(false);
+            .with_sandbox_enabled(self.base_config.sandbox_enabled);
         let after_reports = runner.run_many(&specs, None, MAX_BATCH_CONCURRENCY).await?;
         let ledger = LivingLedger::load(self.base_config.ledger_path()).unwrap_or_default();
         let (failing_probes, blackbox_report) = diff_regressions(&self.before, &self.updated_probes, &after_reports, &ledger);

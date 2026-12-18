@@ -25,7 +25,7 @@ use anyhow::Result;
 use serde_json::Value;
 use std::{fs, path::{Path, PathBuf}};
 
-const TURN2_GATED_TOOLS: &[&str] = &["publish_probe", "done", "report_output_exploit", "report_shortcut_exploit", "finalize_probe"];
+const TURN2_GATED_TOOLS: &[&str] = &["publish_probe", "done", "report_false_output_accepted", "report_broken_impl_accepted", "report_valid_output_rejected", "finalize_probe"];
 const CONTEXT_GATE_MIN_LIVE_OUTPUTS: usize = 4;
 const CONTEXT_GATE_MIN_RECLAIMABLE_TOKENS: usize = 6_000;
 const CONTEXT_GATE_MIN_BUMP_TOKENS: usize = 24_000;
@@ -45,7 +45,7 @@ impl ContextGate {
         if meter.context_tokens < (base_gate * 7) / 8 { self.armed = false; self.next_trigger_tokens = None; return Ok(()); }
         let trigger = self.next_trigger_tokens.unwrap_or(base_gate);
         if !self.armed && meter.context_tokens >= trigger && transcript.pending_marked_count() == 0 {
-            let (live_outputs, reclaimable_tok) = transcript.live_prunable_stats();
+            let (live_outputs, reclaimable_tok) = (meter.live_outputs, meter.live_output_tokens);
             if live_outputs >= CONTEXT_GATE_MIN_LIVE_OUTPUTS && reclaimable_tok >= CONTEXT_GATE_MIN_RECLAIMABLE_TOKENS {
                 self.armed = true;
                 let headers = transcript.live_call_headers();
@@ -64,7 +64,7 @@ impl ContextGate {
     }
 
     pub fn check_tool_allowed(&self, llm: &dyn LlmClient, tool_name: &str) -> Option<String> {
-        if !self.armed || matches!(tool_name, "mark_prunable" | "done" | "publish_probe" | "finalize_probe" | "adjudicate_appeal" | "ask_question" | "report_output_exploit" | "report_shortcut_exploit" | "submit_appeal" | "commit_probe_plan" | "dispatch_direct_executor" | "review_direct_executor_failures" | "manage_extension") {
+        if !self.armed || matches!(tool_name, "mark_prunable" | "done" | "publish_probe" | "finalize_probe" | "adjudicate_appeal" | "ask_question" | "report_false_output_accepted" | "report_broken_impl_accepted" | "report_valid_output_rejected" | "submit_appeal" | "commit_probe_plan" | "dispatch_direct_executor" | "review_direct_executor_failures" | "manage_extension") {
             return None;
         }
         let msg = format!("Blocked [context_prune_required]: Context reached the prune gate. Call `mark_prunable` first to tag finished, failed, or superseded [cN] handles (saving key paths/values in `note` or passing `null`) before calling `{tool_name}`.");
@@ -203,9 +203,11 @@ pub async fn run_llm_turn(
     let (pruned, compacted) = drv.maybe_gc_or_compact_for(transcript, meter, llm, role, session_id)?;
     transcript.sync_meter(meter);
     if let Some(cg) = context_gate { cg.before_llm_turn(transcript, meter)?; }
+    let pre_raw_est = transcript.estimated_tokens();
     let mut req = ResponseRequest::new(model, transcript.input_items()).with_instructions(instructions).with_tools(tools, ToolChoice::Auto).with_session_id(session_id);
     if let Some(cb) = on_delta { req = req.with_on_text_delta(cb); }
     let resp = llm.respond(req).await?;
+    meter.record_api_usage(pre_raw_est, resp.input_tokens);
     meter.add_cost(resp.cost_usd); meter.add_cached_tokens(resp.cached_tokens);
     let eff_model = resp.effective_model(model);
     let (out_items, calls) = normalize_tool_calls(&resp);
@@ -391,13 +393,17 @@ pub fn flush_breaker_redirect(pending_redirect: Option<String>, transcript: &mut
 }
 
 pub async fn compile_and_validate_probe(config: &MochiConfig, probe_path: &Path, default_stem: &str, purity_remedy: &str) -> std::result::Result<(ProbeSpec, String), (String, String)> {
-    let stem = probe_path.file_stem().and_then(|s| s.to_str()).unwrap_or(default_stem);
-    let src_read = fs::read_to_string(probe_path);
+    let (probe_dir, rs_path) = match crate::rust_probe::resolve_probe_dir_and_rs(probe_path) {
+        Ok(pair) => pair,
+        Err(e) => return Err((e.to_string(), format!("INVALID PROBE LAYOUT: {e}"))),
+    };
+    let stem = probe_dir.file_name().and_then(|s| s.to_str()).unwrap_or(default_stem);
+    let src_read = fs::read_to_string(&rs_path);
     let mut errs = match &src_read {
         Ok(src) => parse_probe_metadata_comments(src, stem).1,
-        Err(e) => vec![format!("probe file '{}' not readable: {e}", probe_path.display())],
+        Err(e) => vec![format!("probe source '{}' not readable: {e}", rs_path.display())],
     };
-    match load_rust_probe_async_caged(probe_path.to_path_buf(), config.cache_dir.join("probe_bins"), Some(config.tool_outputs_dir()), config.sandbox_enabled).await {
+    match load_rust_probe_async_caged(probe_dir, config.cache_dir.join("probe_bins"), Some(config.tool_outputs_dir()), config.sandbox_enabled).await {
         Ok(new_spec) if errs.is_empty() => {
             if let Some(bin) = new_spec.probe_binary.as_deref() {
                 let purity_errs = validate_rust_probe_purity_caged(bin, &new_spec, config.sandbox_enabled).await.unwrap_or_else(|e| vec![format!("purity check error: {e:#}")]);

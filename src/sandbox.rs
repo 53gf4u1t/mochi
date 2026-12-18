@@ -61,7 +61,8 @@ pub struct SandboxPolicy {
     pub enabled: bool, pub project_root: PathBuf, pub project_data_dir: PathBuf, pub conv_dir: PathBuf,
     pub adapters_dir: PathBuf, pub tool_outputs_dir: PathBuf, pub attachments_dir: PathBuf,
     pub project_scratchpad: PathBuf, pub conv_scratchpad: PathBuf, pub conv_assets: PathBuf,
-    pub readonly_paths: Vec<PathBuf>, pub writable_files: Vec<PathBuf>, pub hidden_paths: Vec<PathBuf>,
+    pub readonly_paths: Vec<PathBuf>, pub hidden_paths: Vec<PathBuf>,
+    pub probes_public_only_dir: Option<PathBuf>,
     pub extensions_dir: Option<PathBuf>, pub ephemeral_extensions_dir: Option<PathBuf>,
     pub extensions_writable: bool, pub workspace_readonly: bool, pub scratchpad_only_writes: bool,
     pub bridge: Option<(String, u16, String)>,
@@ -77,7 +78,7 @@ impl SandboxPolicy {
             tool_outputs_dir: canonicalize_best_effort(&cfg.tool_outputs_dir()), attachments_dir: canonicalize_best_effort(&cfg.conversation_dir.join("attachments")),
             project_scratchpad: canonicalize_best_effort(&cfg.project_scratchpad_dir()),
             conv_scratchpad: canonicalize_best_effort(&cfg.conv_scratchpad_dir()), conv_assets: canonicalize_best_effort(&cfg.conv_assets_dir()),
-            readonly_paths: Vec::new(), writable_files: Vec::new(), hidden_paths: Vec::new(), extensions_dir: None, ephemeral_extensions_dir: None,
+            readonly_paths: Vec::new(), hidden_paths: Vec::new(), probes_public_only_dir: None, extensions_dir: None, ephemeral_extensions_dir: None,
             extensions_writable: false, workspace_readonly: false, scratchpad_only_writes: false, bridge: None,
             extra_allowed: Arc::new(RwLock::new(cfg.extra_allowed_paths.iter().map(|p| canonicalize_best_effort(p)).collect())),
             allow_network: Arc::new(AtomicBool::new(false)),
@@ -95,6 +96,11 @@ impl SandboxPolicy {
         for p in paths { let c = canonicalize_best_effort(&p); if !self.hidden_paths.contains(&c) { self.hidden_paths.push(c); } }
         self
     }
+    /// Grants read-only visibility on `probes/<slug>/probe.rs` + `public/` while hiding every `probes/<slug>/private/`.
+    pub fn with_probes_public_only(mut self, probes_dir: PathBuf) -> Self {
+        self.probes_public_only_dir = Some(canonicalize_best_effort(&probes_dir));
+        self
+    }
     pub fn with_extensions_from_config(mut self, cfg: &MochiConfig, writable: bool) -> Self {
         let ext_dir = crate::ext_store::ensure_extensions_repo(&cfg.resolved_data_dir()).unwrap_or_else(|_| cfg.extensions_dir());
         let eph_dir = cfg.ephemeral_extensions_dir(); let _ = fs::create_dir_all(&eph_dir);
@@ -105,7 +111,6 @@ impl SandboxPolicy {
     }
     pub fn with_workspace_readonly(mut self, ro: bool) -> Self { self.workspace_readonly = ro; self }
     pub fn with_scratchpad_only_writes(mut self, scratchpad_only: bool) -> Self { self.scratchpad_only_writes = scratchpad_only; self }
-    pub fn with_writable_files(mut self, files: Vec<PathBuf>) -> Self { self.writable_files = files.into_iter().map(|p| canonicalize_best_effort(&p)).collect(); self }
     pub fn with_bridge(mut self, addr: String, port: u16, token: String) -> Self { self.bridge = Some((addr, port, token)); self }
     pub fn add_allowed_path(&self, path: PathBuf) { let c = canonicalize_best_effort(&path); if let Ok(mut g) = self.extra_allowed.write() && !g.contains(&c) { g.push(c); } }
     pub fn set_allow_network(&self, allowed: bool) { self.allow_network.store(allowed, Ordering::Release); }

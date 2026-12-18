@@ -99,7 +99,7 @@ fn count_exploiter_bypass_rounds(subconvs_dir: &Path) -> usize {
         if !p.is_file() || !name.starts_with("exploiter_") || !name.ends_with(".jsonl") || name.ends_with("_full.jsonl") { continue; }
         for_each_transcript_record(&p, |rec| {
             if let ResponseItem::FunctionCall { name, .. } = rec.item
-                && matches!(name.as_str(), "report_output_exploit" | "report_shortcut_exploit")
+                && matches!(name.as_str(), "report_false_output_accepted" | "report_broken_impl_accepted" | "report_valid_output_rejected")
             {
                 rounds += 1;
             }
