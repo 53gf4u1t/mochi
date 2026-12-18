@@ -52,7 +52,12 @@ impl Qwen3VlEmbedder {
         let (model_path, mmproj_path) = ensure_vl_gguf_files(cache_dir.as_ref())?;
         let port = TcpListener::bind("127.0.0.1:0").context("pick free localhost port")?.local_addr()?.port();
         let mut cmd = Command::new(&bin);
-        cmd.args(Self::build_server_args(&model_path, &mmproj_path, port)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.args(Self::build_server_args(&model_path, &mmproj_path, port)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
         #[cfg(target_os = "linux")]
         if let Some(lib_dir) = bin.parent() {
             let cur = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
@@ -67,7 +72,12 @@ impl Qwen3VlEmbedder {
         let (deadline, url) = (Instant::now() + timeout, format!("http://{}/health", self.host_port));
         let health_http: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(2))).timeout_recv_body(Some(Duration::from_secs(3))).build().into();
         while Instant::now() < deadline {
-            if let Some(c) = self.child.lock().as_mut() && let Ok(Some(st)) = c.try_wait() { anyhow::bail!("llama-server exited early ({st})"); }
+            if let Some(c) = self.child.lock().as_mut() && let Ok(Some(st)) = c.try_wait() {
+                use std::io::Read as _;
+                let mut err_buf = Vec::new();
+                if let Some(err) = c.stderr.take() { let _ = err.take(4096).read_to_end(&mut err_buf); }
+                anyhow::bail!("llama-server exited early ({st}): {}", String::from_utf8_lossy(&err_buf).trim());
+            }
             if health_http.get(&url).call().is_ok_and(|r| r.status().as_u16() == 200) { return Ok(()); }
             std::thread::sleep(Duration::from_millis(120));
         }

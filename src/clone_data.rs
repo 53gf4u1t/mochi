@@ -20,7 +20,9 @@ pub fn format_question_with_options(question: &str, options: &[String]) -> Strin
 struct TurnData<'a> { source: &'a str, project: &'a str, chat_id: &'a str, sft_user: &'a str, sft_final: &'a str, thinking: &'a str, rag_prompt: &'a str, rag_verdict: &'a str, media_paths: &'a [String] }
 fn record_turn(rag: Option<(&mut RagStore, &dyn Embedder)>, jsonl_path: &Path, t: TurnData<'_>) -> Result<i64> {
     if let Some(parent) = jsonl_path.parent() { fs::create_dir_all(parent)?; }
-    let data_dir = (!t.media_paths.is_empty()).then(UserSettings::data_dir);
+    let data_dir = (!t.media_paths.is_empty()).then(|| {
+        jsonl_path.parent().filter(|p| p.join("media").is_dir()).map(Path::to_path_buf).unwrap_or_else(UserSettings::data_dir)
+    });
     let user_msg: Value = if let Some(dd) = &data_dir {
         let mut parts: Vec<Value> = t.media_paths.iter().map(|m| json!({"type": "image_url", "image_url": {"url": resolve_media_abs_path(dd, m).map_or_else(|| m.clone(), |p| p.display().to_string())}})).collect();
         parts.push(json!({"type": "text", "text": t.sft_user})); Value::Array(parts)
@@ -29,10 +31,10 @@ fn record_turn(rag: Option<(&mut RagStore, &dyn Embedder)>, jsonl_path: &Path, t
         "source": t.source, "project": t.project, "chat_id": t.chat_id, "media": t.media_paths,
         "messages": [{"role": "system", "content": SFT_SYSTEM_PROMPT}, {"role": "user", "content": user_msg}, {"role": "assistant", "content": format_causal_answer(t.thinking, t.sft_final)}]
     }))?;
-    let lock = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(jsonl_path.with_extension("lock"))?;
-    lock.lock()?;
-    let write_res = (|| -> Result<()> { let mut f = OpenOptions::new().create(true).append(true).open(jsonl_path)?; writeln!(f, "{line}")?; f.flush()?; Ok(()) })();
-    let _ = lock.unlock(); write_res?;
+    let _lock = crate::fs_util::lock_file(&jsonl_path.with_extension("lock"))?;
+    let mut f = OpenOptions::new().create(true).append(true).open(jsonl_path)?;
+    writeln!(f, "{line}")?;
+    f.flush()?;
     if let Some((store, embedder)) = rag {
         let b64s: Vec<String> = data_dir.as_ref().map_or_else(Vec::new, |dd| t.media_paths.iter().filter_map(|m| resolve_media_to_base64(dd, m)).collect());
         return store.add_message_multimodal(embedder, t.project, t.chat_id, t.rag_prompt, t.rag_verdict, t.thinking, t.source, t.media_paths, &b64s);

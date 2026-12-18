@@ -106,6 +106,8 @@ pub fn ensure_onnxruntime_dylib(models_cache_dir: &Path) -> Result<PathBuf> {
     let (ort_dir, lib_name) = (models_cache_dir.parent().unwrap_or(models_cache_dir).join("ort"), if cfg!(target_os = "macos") { "libonnxruntime.dylib" } else { "libonnxruntime.so" });
     if let Some(found) = find_ort_lib(&ort_dir, lib_name) { return Ok(found); }
     fs::create_dir_all(&ort_dir)?;
+    let _lock = crate::fs_util::lock_file(&ort_dir.join(".ort.lock"))?;
+    if let Some(found) = find_ort_lib(&ort_dir, lib_name) { return Ok(found); }
     let plat = match (std::env::consts::OS, std::env::consts::ARCH) { ("macos", "aarch64") => "osx-arm64", ("linux", "x86_64") => "linux-x64", ("linux", "aarch64") => "linux-aarch64", (os, arch) => anyhow::bail!("unsupported platform {os}/{arch} for automatic ONNX Runtime download; set ORT_DYLIB_PATH manually") };
     let tgz = ort_dir.join(format!("ort-{ORT_VERSION}.tgz"));
     crate::fs_util::download_to_file_sync(&format!("https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/onnxruntime-{plat}-{ORT_VERSION}.tgz"), &tgz, None, 256 * 1024 * 1024)?;

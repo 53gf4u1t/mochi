@@ -38,7 +38,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
-enum ExploiterTurnResult { Finalized, VerifiedExploit(String), Exhausted }
+enum ExploiterTurnResult {
+    Finalized,
+    VerifiedExploit(String),
+    Exhausted,
+    InterruptedByUpdate(ProbeUpdateRequest),
+    InterruptedByAppeal(ProbeAppealRequest),
+    ChannelClosed,
+}
 
 struct SpecifierWorker {
     _bridge: Option<crate::agent_bridge::AgentBridge>, ext: crate::ext_runtime::AgentExtensions,
@@ -145,9 +152,9 @@ impl SpecifierWorker {
                         let ab = record_bash_batch_results(
                             col.batch, col.raw_args, res, Some(&mut self.plan_gate), &mut breaker,
                             &mut pending_redirect, &mut self.tx, &mut meter, &budget,
-                            |_, _, out| {
-                                if out.contains("SANDBOX DENIED") && last_error.is_none() {
-                                    last_error = Some(out.lines().find(|l| l.contains("SANDBOX DENIED")).unwrap_or("SANDBOX DENIED").to_string());
+                            |_, bash_r, out| {
+                                if bash_r.is_some_and(|r| r.sandbox_denied) && last_error.is_none() {
+                                    last_error = Some(bash_r.and_then(|r| r.stderr.lines().find(|l| l.contains("SANDBOX DENIED"))).unwrap_or("SANDBOX DENIED").to_string());
                                 }
                                 out
                             },
@@ -169,6 +176,10 @@ impl SpecifierWorker {
                 }
                 let Ok(v) = extract_json_value(args) else {
                     self.tx.push(ResponseItem::function_call_output(cid, format!("Invalid JSON arguments.\n{budget}")))?;
+                    if let Some(msg) = breaker.track_rejection(name, args, &mut pending_redirect) {
+                        close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
+                        return Err(anyhow!("Specifier {msg}"));
+                    }
                     continue;
                 };
                 if name == "publish_probe" {
@@ -250,21 +261,29 @@ impl SpecifierWorker {
                 let gctx = self.guard_ctx();
                 if calls[idx].1 == "bash" {
                     let col = collect_bash_batch(&calls, &mut idx, llm, None, Some(&self.context_gate), &mut breaker, &mut pending_redirect, &mut self.tx, &mut meter, &budget)?;
+                    if let Some(msg) = col.aborted { close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?; return Err(anyhow!("Specifier appeal {msg}")); }
                     if !col.batch.is_empty() {
                         let _permit = write_guard.begin_write();
                         let res = drv.exec_guarded_bash_batch(GuardAgent::Specifier, config, llm, &gctx, &mut self.receipt, &col.batch).await;
                         write_guard.record_hash(&self.probe_path);
-                        let _ = record_bash_batch_results(col.batch, col.raw_args, res, None, &mut breaker, &mut pending_redirect, &mut self.tx, &mut meter, &budget, |_, _, o| o)?;
+                        let ab = record_bash_batch_results(col.batch, col.raw_args, res, None, &mut breaker, &mut pending_redirect, &mut self.tx, &mut meter, &budget, |_, _, o| o)?;
+                        if let Some(msg) = ab { close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?; return Err(anyhow!("Specifier appeal {msg}")); }
                     }
                     continue;
                 }
                 let (cid, name, args) = &calls[idx];
                 idx += 1;
-                if matches!(dispatch_common_tool(GuardAgent::Specifier, config, llm, &gctx, cid, name, args, None, Some(&mut self.context_gate), &mut breaker, &mut pending_redirect, None, None, &mut self.tx, &mut meter).await?, CommonToolOutcome::Handled { .. }) {
-                    continue;
+                match dispatch_common_tool(GuardAgent::Specifier, config, llm, &gctx, cid, name, args, None, Some(&mut self.context_gate), &mut breaker, &mut pending_redirect, None, None, &mut self.tx, &mut meter).await? {
+                    CommonToolOutcome::Aborted(msg) => { close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?; return Err(anyhow!("Specifier appeal {msg}")); }
+                    CommonToolOutcome::Handled { .. } => continue,
+                    CommonToolOutcome::NotHandled => {}
                 }
                 let Ok(v) = extract_json_value(args) else {
                     self.tx.push(ResponseItem::function_call_output(cid, format!("Invalid JSON arguments.\n{budget}")))?;
+                    if let Some(msg) = breaker.track_rejection(name, args, &mut pending_redirect) {
+                        close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
+                        return Err(anyhow!("Specifier appeal {msg}"));
+                    }
                     continue;
                 };
                 if name == "adjudicate_appeal" {
@@ -372,14 +391,18 @@ pub fn format_probe_assignment(item: &ProbePlanItem, probe_path: &Path, workspac
 pub async fn run_planned_probe_lifecycle(
     config: MochiConfig, llm: Arc<dyn LlmClient>, item: ProbePlanItem, probe_path: PathBuf, prev_version: u64,
     author_sem: Arc<Semaphore>, ready_tx: oneshot::Sender<Result<(PathBuf, ProbeSpec)>>,
-    tx: watch::Sender<ProbeVersion>, mut update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
-    mut appeal_rx: mpsc::UnboundedReceiver<ProbeAppealRequest>, notify: Arc<Notify>, write_guard: Arc<ProbeWriteGuard>,
+    tx: watch::Sender<ProbeVersion>, update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
+    appeal_rx: mpsc::UnboundedReceiver<ProbeAppealRequest>, notify: Arc<Notify>, write_guard: Arc<ProbeWriteGuard>,
 ) {
     let contract_toml = item.packet.to_toml_string().unwrap_or_default();
-    let Ok(mut spec_w) = SpecifierWorker::prepare(&config, &item.probe_name, probe_path.clone(), contract_toml, item.packet.boundaries.prohibitions.clone()).await else {
-        let _ = ready_tx.send(Err(anyhow!("failed to open specifier transcript")));
-        mark_finalized(&tx, &notify);
-        return;
+    let mut spec_w = match SpecifierWorker::prepare(&config, &item.probe_name, probe_path.clone(), contract_toml, item.packet.boundaries.prohibitions.clone()).await {
+        Ok(w) => w,
+        Err(e) => {
+            emit_probe_event(&config, &item.probe_name, "error", Some(false), None, 0, &format!("specifier prepare failed: {e:#}"));
+            let _ = ready_tx.send(Err(anyhow!("failed to prepare specifier worker: {e:#}")));
+            mark_finalized(&tx, &notify);
+            return;
+        }
     };
     let mut web = new_web_mgr(&config, &llm, &item.probe_name);
     let (initial_prompt, mut init_meta) = format_probe_assignment(&item, &probe_path, &config.workspace_dir, spec_w.existed_before && prev_version > 0);
@@ -389,16 +412,53 @@ pub async fn run_planned_probe_lifecycle(
         let _permit = author_sem.acquire().await;
         spec_w.run_turn(&config, llm.as_ref(), &mut web, &initial_prompt, Entity::Companion, EnvelopeEvent::ProbeAssignment, init_meta, &write_guard).await
     };
-    let (mut cur_spec, changelog) = match initial_res {
+    let (cur_spec, changelog) = match initial_res {
         Ok(pair) => pair,
-        Err(e) => { let _ = ready_tx.send(Err(e)); mark_finalized(&tx, &notify); web.kill_all(); return; }
+        Err(e) => {
+            emit_probe_event(&config, &item.probe_name, "error", Some(false), None, 0, &format!("initial probe authoring failed: {e:#}"));
+            let _ = ready_tx.send(Err(e));
+            mark_finalized(&tx, &notify);
+            web.kill_all();
+            return;
+        }
     };
-    let mut version = prev_version + 1;
-    let mut needs_hardening = config.max_hardening_rounds > 0;
+    let version = prev_version + 1;
+    let needs_hardening = config.max_hardening_rounds > 0;
     let _ = tx.send(ProbeVersion { version, spec: cur_spec.clone(), changelog, finalized: !needs_hardening });
     notify.notify_waiters();
     let _ = ready_tx.send(Ok((probe_path.clone(), cur_spec.clone())));
+    run_probe_post_ready_loop(config, llm, spec_w, web, probe_path, cur_spec, version, needs_hardening, author_sem, tx, update_rx, appeal_rx, notify, write_guard).await;
+}
 
+#[allow(clippy::too_many_arguments)]
+pub async fn run_probe_hardening_loop(
+    config: MochiConfig, llm: Arc<dyn LlmClient>, probe_path: PathBuf, spec: ProbeSpec, author_sem: Arc<Semaphore>,
+    tx: watch::Sender<ProbeVersion>, update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
+    appeal_rx: mpsc::UnboundedReceiver<ProbeAppealRequest>, notify: Arc<Notify>, write_guard: Arc<ProbeWriteGuard>,
+) {
+    let contract_toml = format!("probe_name = {:?}\nconstraints = {:?}\n", spec.name, spec.constraints);
+    let spec_w = match SpecifierWorker::prepare(&config, &spec.name, probe_path.clone(), contract_toml, spec.constraints.clone()).await {
+        Ok(w) => w,
+        Err(e) => {
+            emit_probe_event(&config, &spec.name, "error", Some(false), Some(1), 0, &format!("hardening specifier prepare failed: {e:#}"));
+            mark_finalized(&tx, &notify);
+            return;
+        }
+    };
+    let web = new_web_mgr(&config, &llm, &spec.name);
+    let needs_hardening = config.max_hardening_rounds > 0;
+    run_probe_post_ready_loop(config, llm, spec_w, web, probe_path, spec, 1, needs_hardening, author_sem, tx, update_rx, appeal_rx, notify, write_guard).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_probe_post_ready_loop(
+    config: MochiConfig, llm: Arc<dyn LlmClient>, mut spec_w: SpecifierWorker, mut web: WebResearchManager,
+    probe_path: PathBuf, mut cur_spec: ProbeSpec, mut version: u64, mut needs_hardening: bool,
+    author_sem: Arc<Semaphore>, tx: watch::Sender<ProbeVersion>,
+    mut update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
+    mut appeal_rx: mpsc::UnboundedReceiver<ProbeAppealRequest>,
+    notify: Arc<Notify>, write_guard: Arc<ProbeWriteGuard>,
+) {
     let mut pending_update: Option<ProbeUpdateRequest> = None;
     loop {
         if needs_hardening && pending_update.is_none() {
@@ -439,24 +499,13 @@ pub async fn run_planned_probe_lifecycle(
                 notify.notify_waiters();
                 let _ = req.ready_tx.send(Ok((probe_path.clone(), cur_spec.clone())));
             }
-            Err(e) => { needs_hardening = false; let _ = req.ready_tx.send(Err(e)); mark_finalized(&tx, &notify); }
+            Err(e) => {
+                emit_probe_event(&config, &cur_spec.name, "error", Some(false), Some(version), 0, &format!("probe update failed: {e:#}"));
+                needs_hardening = false;
+                let _ = req.ready_tx.send(Err(e));
+                mark_finalized(&tx, &notify);
+            }
         }
-    }
-    web.kill_all();
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn run_probe_hardening_loop(
-    config: MochiConfig, llm: Arc<dyn LlmClient>, probe_path: PathBuf, spec: ProbeSpec,
-    tx: watch::Sender<ProbeVersion>, mut update_rx: mpsc::UnboundedReceiver<ProbeUpdateRequest>,
-    mut appeal_rx: mpsc::UnboundedReceiver<ProbeAppealRequest>, notify: Arc<Notify>, write_guard: Arc<ProbeWriteGuard>,
-) {
-    let contract_toml = format!("probe_name = {:?}\nconstraints = {:?}\n", spec.name, spec.constraints);
-    let Ok(mut spec_w) = SpecifierWorker::prepare(&config, &spec.name, probe_path, contract_toml, spec.constraints.clone()).await else { mark_finalized(&tx, &notify); return; };
-    let mut web = new_web_mgr(&config, &llm, &spec.name);
-    let (mut version, mut cur_spec, _) = run_exploiter_vs_specifier(&config, Arc::clone(&llm), &mut spec_w, &mut web, spec, 1, &tx, &mut update_rx, &mut appeal_rx, &notify, &write_guard).await;
-    while let Some(appeal_req) = appeal_rx.recv().await {
-        spec_w.handle_appeal_req(&config, llm.as_ref(), appeal_req, ProbeSync { version: &mut version, spec: &mut cur_spec, tx: &tx, notify: &notify, write_guard: &write_guard, finalized: true }, None).await;
     }
     web.kill_all();
 }
@@ -488,9 +537,13 @@ async fn run_exploiter_vs_specifier(
         Some(&exp_full),
     )).await;
     let exp_sid = config.session_id("exploiter", &probe_name);
-    let Ok(mut exp_tx) = Transcript::load_or_new(exp_sys.clone(), Some(exp_log)) else {
-        mark_finalized(tx, notify);
-        return (version, spec, None);
+    let mut exp_tx = match Transcript::load_or_new(exp_sys.clone(), Some(exp_log)) {
+        Ok(t) => t,
+        Err(e) => {
+            emit_probe_event(config, &probe_name, "error", Some(false), Some(version), 0, &format!("exploiter transcript error: {e:#}"));
+            mark_finalized(tx, notify);
+            return (version, spec, None);
+        }
     };
     exp_tx.set_reply_channel(ReplyChannel::RuntimeToolsOnly { recipient: Entity::Exploiter });
     let mut exp_policy = SandboxPolicy::from_config(config)
@@ -531,39 +584,51 @@ async fn run_exploiter_vs_specifier(
             spec_w.handle_appeal_req(config, llm.as_ref(), appeal_req, ProbeSync { version: &mut version, spec: &mut spec, tx, notify, write_guard, finalized: false }, Some(&mut exp_tx)).await;
             continue;
         }
-        enum LoopEvent { Update(Option<ProbeUpdateRequest>), Appeal(Option<ProbeAppealRequest>), Exploit(Result<ExploiterTurnResult>) }
-        let ev = tokio::select! {
-            biased;
-            r = update_rx.recv() => LoopEvent::Update(r),
-            a = appeal_rx.recv() => LoopEvent::Appeal(a),
-            res = run_exploiter_round(config, llm.as_ref(), &exp_sys, &exp_sid, &exp_policy, &exp_scratch, &spec_w.probe_path, &spec_w.contract_toml, &spec_w.prohibitions, &spec, version, baseline_rev.as_deref(), &mut exp_tx, &mut audit, &mut exp_plan_gate, &mut exp_context_gate) => LoopEvent::Exploit(res),
-        };
-        let outcome = match ev {
-            LoopEvent::Update(Some(req)) => return (version, spec, Some(req)),
-            LoopEvent::Update(None) | LoopEvent::Appeal(None) => break,
-            LoopEvent::Appeal(Some(appeal_req)) => {
+        let outcome = run_exploiter_round(
+            config, llm.as_ref(), &exp_sys, &exp_sid, &exp_policy, &exp_scratch,
+            &spec_w.probe_path, &spec_w.contract_toml, &spec_w.prohibitions, &spec, version,
+            baseline_rev.as_deref(), &mut exp_tx, &mut audit, &mut exp_plan_gate, &mut exp_context_gate,
+            update_rx, appeal_rx,
+        ).await;
+        match outcome {
+            Ok(ExploiterTurnResult::InterruptedByUpdate(req)) => return (version, spec, Some(req)),
+            Ok(ExploiterTurnResult::ChannelClosed) | Ok(ExploiterTurnResult::Finalized) | Ok(ExploiterTurnResult::Exhausted) => break,
+            Ok(ExploiterTurnResult::InterruptedByAppeal(appeal_req)) => {
                 spec_w.handle_appeal_req(config, llm.as_ref(), appeal_req, ProbeSync { version: &mut version, spec: &mut spec, tx, notify, write_guard, finalized: false }, Some(&mut exp_tx)).await;
                 continue;
             }
-            LoopEvent::Exploit(res) => res,
-        };
-        round += 1;
-        let Ok(ExploiterTurnResult::VerifiedExploit(proof)) = outcome else { break };
-        let finding = format!(
-            "{proof}\nRun a counterfactual check on why your verification method allowed this bypass, strengthen the underlying oracle/check design in `{}` to reject the entire loophole class (including shortcutting Executors), and call `publish_probe`.",
-            spec_w.probe_path.display()
-        );
-        let Ok((new_spec, changelog)) = spec_w.run_turn(config, llm.as_ref(), web, &finding, Entity::Exploiter, EnvelopeEvent::ExploitReport, EnvelopeMeta::default(), write_guard).await else { break };
-        version += 1;
-        spec = new_spec;
-        audit.exploits_patched += 1;
-        let _ = tx.send(ProbeVersion { version, spec: spec.clone(), changelog: changelog.clone(), finalized: false });
-        notify.notify_waiters();
-        let upd_exp = format!(
-            "Specifier updated `{probe_name}` to v{version} ({changelog}). Current Probe source:\n```rust\n{}\n```\nTry to break v{version} against the Deliverable Brief, or call `finalize_probe` if it holds.",
-            fs::read_to_string(&spec_w.probe_path).unwrap_or_default()
-        );
-        let _ = exp_tx.push_envelope(Entity::Specifier, EnvelopeEvent::ProbeSource, &upd_exp, EnvelopeMeta::default(), now_unix_ms());
+            Err(e) => {
+                emit_probe_event(config, &probe_name, "error", Some(false), Some(version), 0, &format!("exploiter round error: {e:#}"));
+                break;
+            }
+            Ok(ExploiterTurnResult::VerifiedExploit(proof)) => {
+                round += 1;
+                let finding = format!(
+                    "{proof}\nRun a counterfactual check on why your verification method allowed this bypass, strengthen the underlying oracle/check design in `{}` to reject the entire loophole class (including shortcutting Executors), and call `publish_probe`.",
+                    spec_w.probe_path.display()
+                );
+                let (new_spec, changelog) = match spec_w.run_turn(config, llm.as_ref(), web, &finding, Entity::Exploiter, EnvelopeEvent::ExploitReport, EnvelopeMeta::default(), write_guard).await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        emit_probe_event(config, &probe_name, "error", Some(false), Some(version), 0, &format!("specifier exploit repair failed: {e:#}"));
+                        break;
+                    }
+                };
+                version += 1;
+                spec = new_spec;
+                audit.exploits_patched += 1;
+                let _ = tx.send(ProbeVersion { version, spec: spec.clone(), changelog: changelog.clone(), finalized: false });
+                notify.notify_waiters();
+                let upd_exp = format!(
+                    "Specifier updated `{probe_name}` to v{version} ({changelog}). Current Probe source:\n```rust\n{}\n```\nTry to break v{version} against the Deliverable Brief, or call `finalize_probe` if it holds.",
+                    fs::read_to_string(&spec_w.probe_path).unwrap_or_default()
+                );
+                if let Err(e) = exp_tx.push_envelope(Entity::Specifier, EnvelopeEvent::ProbeSource, &upd_exp, EnvelopeMeta::default(), now_unix_ms()) {
+                    emit_probe_event(config, &probe_name, "error", Some(false), Some(version), 0, &format!("exploiter transcript append failed: {e:#}"));
+                    break;
+                }
+            }
+        }
     }
     mark_finalized(tx, notify);
     (version, spec, None)
@@ -581,6 +646,7 @@ async fn run_exploiter_round(
     config: &MochiConfig, llm: &dyn LlmClient, sys: &str, sid: &str, policy: &SandboxPolicy, exp_scratch: &Path,
     probe_path: &Path, deliverable_brief: &str, parent_prohibitions: &[String], spec: &ProbeSpec, version: u64, baseline_rev: Option<&str>,
     transcript: &mut Transcript, audit: &mut AgentReceipt, plan_gate: &mut PlanGate, context_gate: &mut ContextGate,
+    update_rx: &mut mpsc::UnboundedReceiver<ProbeUpdateRequest>, appeal_rx: &mut mpsc::UnboundedReceiver<ProbeAppealRequest>,
 ) -> Result<ExploiterTurnResult> {
     let tools = exploiter_tools();
     let init_limit = config.effective_context_budget(None);
@@ -605,8 +671,26 @@ async fn run_exploiter_round(
     }
 
     for step in 1..=max_steps {
-        let turn = run_llm_turn(&drv, transcript, &mut meter, Some(context_gate), llm, &config.specifier_model, sys, &tools, sid, "exploiter", "exp", step, None).await?;
-        let mut calls = turn.calls;
+        if let Ok(req) = update_rx.try_recv() { return Ok(ExploiterTurnResult::InterruptedByUpdate(req)); }
+        if let Ok(appeal_req) = appeal_rx.try_recv() { return Ok(ExploiterTurnResult::InterruptedByAppeal(appeal_req)); }
+        meter.turn = step;
+        let _ = drv.maybe_gc_or_compact_for(transcript, &meter, llm, "exploiter", sid)?;
+        transcript.sync_meter(&mut meter);
+        context_gate.before_llm_turn(transcript, &mut meter)?;
+        let req = crate::llm::ResponseRequest::new(&config.specifier_model, transcript.input_items())
+            .with_instructions(sys).with_tools(&tools, crate::llm::ToolChoice::Auto).with_session_id(sid);
+        let resp = tokio::select! {
+            biased;
+            r = update_rx.recv() => return Ok(match r { Some(req) => ExploiterTurnResult::InterruptedByUpdate(req), None => ExploiterTurnResult::ChannelClosed }),
+            a = appeal_rx.recv() => return Ok(match a { Some(req) => ExploiterTurnResult::InterruptedByAppeal(req), None => ExploiterTurnResult::ChannelClosed }),
+            res = llm.respond(req) => res?,
+        };
+        meter.add_cost(resp.cost_usd); meter.add_cached_tokens(resp.cached_tokens);
+        let eff_model = resp.effective_model(&config.specifier_model);
+        let (out_items, mut calls) = crate::freehand::normalize_tool_calls(&resp, "exp", step);
+        if !calls.is_empty() || resp.incomplete_reason.as_deref() != Some("max_output_tokens") {
+            transcript.extend_assistant_output(out_items, "exploiter", &eff_model)?;
+        }
         calls.sort_by_key(|(_, n, _)| match n.as_str() {
             "mark_prunable" => 0u8, "plan" => 1u8, "report_output_exploit" | "report_shortcut_exploit" => 3u8, "finalize_probe" => 4u8, _ => 2u8,
         });
@@ -644,7 +728,10 @@ async fn run_exploiter_round(
                             let _ = fs::remove_file(p.join("Cargo.toml"));
                             let _ = fs::remove_dir_all(p.join("src"));
                         }
-                        let _ = crate::fs_util::atomic_write(probe_path, orig);
+                        if let Err(e) = crate::fs_util::atomic_write(probe_path, orig) {
+                            close_skipped_calls(&calls[idx..], "probe restore failed", transcript)?;
+                            return Err(anyhow!("Exploiter modified read-only probe `{}` and restore failed: {e}", probe_path.display()));
+                        }
                     }
                     let ab = record_bash_batch_results(
                         col.batch, col.raw_args, bash_res, Some(plan_gate), &mut breaker,
@@ -666,6 +753,10 @@ async fn run_exploiter_round(
             }
             let Ok(v) = extract_json_value(args) else {
                 transcript.push(ResponseItem::function_call_output(cid, format!("Invalid JSON arguments.\n{budget}")))?;
+                if let Some(msg) = breaker.track_rejection(name, args, &mut pending_redirect) {
+                    close_skipped_calls(&calls[idx..], &msg, transcript)?;
+                    return Ok(ExploiterTurnResult::Exhausted);
+                }
                 continue;
             };
             match name.as_str() {

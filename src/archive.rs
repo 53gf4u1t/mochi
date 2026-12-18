@@ -89,10 +89,13 @@ pub fn unpack_conversation_archive(archive_path: &Path, conv_dir: &Path) -> Resu
         return Err(e).with_context(|| format!("commit unpacked {}", conv_dir.display()));
     }
     if had_old { let _ = fs::remove_dir_all(&backup_dir); }
-    let _ = fs::remove_file(archive_path);
+    fs::remove_file(archive_path).with_context(|| format!("remove unpacked archive {}", archive_path.display()))?;
     let meta_path = conv_dir.join("conversation.json");
-    if meta_path.is_file() && let Ok(raw) = fs::read_to_string(&meta_path) && let Ok(mut meta) = serde_json::from_str::<ConversationMeta>(&raw) {
-        meta.updated_at = now_unix_ms(); let _ = write_json_atomic(&meta_path, &meta);
+    if meta_path.is_file() {
+        let raw = fs::read_to_string(&meta_path).with_context(|| format!("read {}", meta_path.display()))?;
+        let mut meta: ConversationMeta = serde_json::from_str(&raw).with_context(|| format!("parse {}", meta_path.display()))?;
+        meta.updated_at = now_unix_ms();
+        write_json_atomic(&meta_path, &meta)?;
     }
     Ok(())
 }

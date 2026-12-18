@@ -229,7 +229,7 @@ pub trait LlmClient: Send + Sync {
         &self, _model: &str, _state: Value, _questions: &[DecisionChoice<'_>], _session_id: Option<&str>,
     ) -> Result<Option<DecisionBatch>> { Ok(None) }
     /// Records a Freehand self-prune event for live/final metrics aggregation across subagents.
-    fn record_self_prune(&self) {}
+    fn record_self_prune(&self, _agent: &str, _session_id: &str, _dropped_count: usize, _tokens_saved: usize) {}
     /// Records a ToolGuard Stage-1 or Stage-2 verdict event into the unified system log.
     fn record_guard_event(&self, _ev: crate::system_log::GuardEventRecord) {}
     /// Single-question convenience wrapper over `decide_batch`.

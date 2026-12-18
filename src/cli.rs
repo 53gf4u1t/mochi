@@ -17,7 +17,7 @@ use crate::{
     ragd::SharedEmbedder,
     rust_probe::load_rust_probe,
     setup::{check_readiness, ensure_clone_runtime_dir},
-    system_log::{SystemEventKind, SystemLogLlmClient, TokenUsageTotals, default_log_path, global_log, read_system_log_filtered, summarize_system_log},
+    system_log::{SystemEventKind, SystemLogLlmClient, TokenUsageTotals, default_log_path, global_log, read_system_log_filtered, summarize_system_log_file},
     worktree::{is_git_workspace, run_parallel_worktrees},
 };
 use anyhow::{Context, Result};
@@ -616,9 +616,8 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
 
 pub fn run_log_cmd(tail: usize, kind: Option<&str>, agent: Option<&str>, summary: bool, json_out: bool, file: Option<&Path>) -> Result<()> {
     let path = file.map(PathBuf::from).unwrap_or_else(|| default_log_path(&UserSettings::data_dir()));
-    let events = read_system_log_filtered(&path, kind, agent, if summary || tail == 0 { None } else { Some(tail) })?;
     if summary {
-        let agg = summarize_system_log(&events);
+        let agg = summarize_system_log_file(&path, kind, agent)?;
         if json_out { println!("{}", serde_json::to_string_pretty(&agg)?); return Ok(()); }
         let (f, u64v, gs) = (CliFmt::auto(), |v: &serde_json::Value, k: &str| v[k].as_u64().unwrap_or(0), &agg["guard_summary"]);
         f.heading("Mochi System Log Summary"); f.kv("File", path.display()); f.kv("Events", u64v(&agg, "total_events"));
@@ -628,6 +627,7 @@ pub fn run_log_cmd(tail: usize, kind: Option<&str>, agent: Option<&str>, summary
         if let Some(modes) = gs["by_mode_failures"].as_object() && !modes.is_empty() { f.kv("Guard modes", modes.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")); }
         println!(); return Ok(());
     }
+    let events = read_system_log_filtered(&path, kind, agent, if tail == 0 { None } else { Some(tail) })?;
     if json_out { for ev in &events { println!("{}", serde_json::to_string(ev)?); } return Ok(()); }
     if events.is_empty() { CliFmt::auto().info(format!("No matching system log events in {}", path.display())); return Ok(()); }
     for ev in &events {

@@ -92,11 +92,15 @@ pub async fn load_rust_probe_async_caged(rs_path: PathBuf, cache_bin_dir: PathBu
     tokio::task::spawn_blocking(move || load_rust_probe_caged(&rs_path, &cache_bin_dir, spill_dir.as_deref(), sandbox_enabled)).await.context("probe compile task panicked")?
 }
 
-pub fn discover_probes_in_dir(probes_dir: &Path, workspace: &Path, cache_bin_dir: &Path) -> Result<Vec<(PathBuf, ProbeSpec)>> {
+pub fn discover_probes_in_dir(probes_dir: &Path, _workspace: &Path, cache_bin_dir: &Path) -> Result<Vec<(PathBuf, ProbeSpec)>> {
+    discover_probes_in_dir_caged(probes_dir, cache_bin_dir, true)
+}
+
+pub fn discover_probes_in_dir_caged(probes_dir: &Path, cache_bin_dir: &Path, sandbox_enabled: bool) -> Result<Vec<(PathBuf, ProbeSpec)>> {
     if !probes_dir.exists() { return Ok(Vec::new()); }
     let mut files: Vec<PathBuf> = fs::read_dir(probes_dir)?.filter_map(|e| e.ok().map(|x| x.path())).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs")).collect();
     files.sort();
-    files.into_iter().map(|p| Ok((p.clone(), load_rust_probe(&p, workspace, cache_bin_dir)?))).collect()
+    files.into_iter().map(|p| Ok((p.clone(), load_rust_probe_caged(&p, cache_bin_dir, None, sandbox_enabled)?))).collect()
 }
 
 pub fn discover_adapter_path(adapters_dir: Option<&Path>, workspace: &Path, probe_name: &str) -> Option<PathBuf> {
@@ -149,18 +153,24 @@ pub fn readonly_adapter_paths_in(adapters_dir: Option<&Path>, workspace: &Path) 
     vec![adapters_dir.map(Path::to_path_buf).unwrap_or_else(|| workspace.join("adapters"))]
 }
 
+pub enum RustCheckOutcome {
+    Pass(String),
+    Fail(String),
+    PureViolation(String),
+}
+
 pub async fn run_rust_check(binary: &Path, request_id: &str, adapter_output: &Value, timeout_ms: u64) -> Result<(bool, String)> {
     run_rust_check_caged(binary, request_id, adapter_output, timeout_ms, true).await
 }
 
-pub async fn run_rust_check_caged(binary: &Path, request_id: &str, adapter_output: &Value, timeout_ms: u64, sandbox_enabled: bool) -> Result<(bool, String)> {
+pub async fn run_rust_check_typed(binary: &Path, request_id: &str, adapter_output: &Value, timeout_ms: u64, sandbox_enabled: bool) -> Result<RustCheckOutcome> {
     let stdin_bytes = serde_json::to_vec(adapter_output)?;
     let out = run_pure_probe_binary(binary, &["--check", request_id], Some(&stdin_bytes), timeout_ms, sandbox_enabled).await?;
     if out.timed_out { return Err(anyhow!("rust probe check `{request_id}` timed out after {timeout_ms}ms")); }
     let (out_s, err_s) = (String::from_utf8_lossy(&out.stdout_bytes).trim().to_string(), String::from_utf8_lossy(&out.stderr_bytes).trim().to_string());
     if let Some(viol) = pure_violation_message(&out) {
         let extra = if err_s.is_empty() { String::new() } else { format!("\n{err_s}") };
-        return Ok((false, format!("{viol}{extra}")));
+        return Ok(RustCheckOutcome::PureViolation(format!("{viol}{extra}")));
     }
     let ok = out.exit_code == Some(0);
     let msg = if ok { if out_s.is_empty() { err_s } else { out_s } }
@@ -169,7 +179,14 @@ pub async fn run_rust_check_caged(binary: &Path, request_id: &str, adapter_outpu
     if !ok && is_cli_argv_mismatch(&summary) {
         summary.push_str("\nNote: Mochi invokes the Probe binary as `<bin> --check <req_id>` (args[1]=\"--check\", args[2]=req_id, NO `--req`/`--input` flags) and pipes Adapter JSON on stdin.");
     }
-    Ok((ok, summary))
+    Ok(if ok { RustCheckOutcome::Pass(summary) } else { RustCheckOutcome::Fail(summary) })
+}
+
+pub async fn run_rust_check_caged(binary: &Path, request_id: &str, adapter_output: &Value, timeout_ms: u64, sandbox_enabled: bool) -> Result<(bool, String)> {
+    match run_rust_check_typed(binary, request_id, adapter_output, timeout_ms, sandbox_enabled).await? {
+        RustCheckOutcome::Pass(s) => Ok((true, s)),
+        RustCheckOutcome::Fail(s) | RustCheckOutcome::PureViolation(s) => Ok((false, s)),
+    }
 }
 
 fn is_cli_argv_mismatch(msg: &str) -> bool {
@@ -287,12 +304,12 @@ pub async fn validate_rust_probe_purity_caged(binary: &Path, spec: &ProbeSpec, s
     let sentinels = [("empty `{}`", serde_json::json!({})), ("bogus `{\"__mochi_invalid_probe_input__\":true}`", serde_json::json!({"__mochi_invalid_probe_input__": true}))];
     for req in spec.requests.iter().filter(|r| matches!(r.check, CheckKind::RustCheck)) {
         for (label, input) in &sentinels {
-            match run_rust_check_caged(binary, &req.id, input, 5_000, sandbox_enabled).await {
-                Ok((true, _)) => { errs.push(format!("RustCheck `{}` exited 0 on {label} — `--check` must validate real Adapter JSON fields from stdin rather than ignoring stdin or passing vacuously.", req.id)); break; }
-                Ok((false, msg)) if msg.contains("PURE ORACLE VIOLATION") => { errs.push(format!("RustCheck `{}` violated pure-oracle isolation on {label}: {msg}", req.id)); break; }
-                Ok((false, msg)) if is_cli_argv_mismatch(&msg) => { errs.push(format!("RustCheck `{}` rejected Mochi's `<bin> --check {}` stdin invocation ({})", req.id, req.id, msg.chars().take(240).collect::<String>())); break; }
-                Ok((false, msg)) if msg.contains("panicked at") => { errs.push(format!("RustCheck `{}` panicked on {label} ({}). Parse missing/malformed Adapter JSON safely without `.unwrap()` and exit 1 with a clear stderr message.", req.id, msg.chars().take(180).collect::<String>())); break; }
-                Ok((false, _)) => {}
+            match run_rust_check_typed(binary, &req.id, input, 5_000, sandbox_enabled).await {
+                Ok(RustCheckOutcome::Pass(_)) => { errs.push(format!("RustCheck `{}` exited 0 on {label} — `--check` must validate real Adapter JSON fields from stdin rather than ignoring stdin or passing vacuously.", req.id)); break; }
+                Ok(RustCheckOutcome::PureViolation(msg)) => { errs.push(format!("RustCheck `{}` violated pure-oracle isolation on {label}: {msg}", req.id)); break; }
+                Ok(RustCheckOutcome::Fail(msg)) if is_cli_argv_mismatch(&msg) => { errs.push(format!("RustCheck `{}` rejected Mochi's `<bin> --check {}` stdin invocation ({})", req.id, req.id, msg.chars().take(240).collect::<String>())); break; }
+                Ok(RustCheckOutcome::Fail(msg)) if msg.contains("panicked at") => { errs.push(format!("RustCheck `{}` panicked on {label} ({}). Parse missing/malformed Adapter JSON safely without `.unwrap()` and exit 1 with a clear stderr message.", req.id, msg.chars().take(180).collect::<String>())); break; }
+                Ok(RustCheckOutcome::Fail(_)) => {}
                 Err(e) => { errs.push(format!("RustCheck `{}` failed to run on {label}: {e:#}", req.id)); break; }
             }
         }

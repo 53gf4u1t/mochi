@@ -64,7 +64,7 @@ pub struct AgentBridge { addr: SocketAddr, token: String, task: JoinHandle<()> }
 impl AgentBridge {
     pub async fn start(config: &MochiConfig, ext: Option<AgentExtensions>, probe_run_handler: Option<ProbeRunHandler>) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await.context("bind loopback agent bridge")?;
-        let (addr, token) = (listener.local_addr()?, generate_session_token());
+        let (addr, token) = (listener.local_addr()?, generate_session_token()?);
         // Executor bridges (`probe_run_handler.is_some()`) MUST NOT expose `probes_dir` via `mochi probe check` or `mochi rust build`.
         let mut allowed_probe_roots: Vec<PathBuf> = [
             config.adapters_dir(), config.workspace_dir.clone(),
@@ -100,14 +100,20 @@ impl AgentBridge {
 
 impl Drop for AgentBridge { fn drop(&mut self) { self.task.abort(); } }
 
-fn generate_session_token() -> String {
+fn generate_session_token() -> Result<String> {
     let mut seed = [0u8; 32];
     #[cfg(unix)]
-    let filled = { use std::io::Read; std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed)).is_ok() };
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut seed))
+            .context("read 32 bytes from /dev/urandom for session bridge token")?;
+        Ok(blake3::hash(&seed).to_hex().to_string())
+    }
     #[cfg(not(unix))]
-    let filled = false;
-    if !filled { for chunk in seed.as_chunks_mut::<8>().0 { *chunk = fastrand::u64(..).to_le_bytes(); } }
-    blake3::hash(&seed).to_hex().to_string()
+    {
+        bail!("OS CSPRNG unavailable for session bridge token on this platform")
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -133,10 +139,10 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<BridgeState>) -> Result<(
     Ok(())
 }
 
-async fn call_ext(state: &BridgeState, label: &str, tool: &str, args: Value, check_err_prefix: bool) -> BridgeResponse {
+async fn call_ext(state: &BridgeState, label: &str, tool: &str, args: Value) -> BridgeResponse {
     let Some(ext) = &state.ext else { return BridgeResponse::err(format!("{label} is not configured for this agent.")); };
-    match ext.try_handle_call(tool, &args.to_string()).await {
-        Some(out) => BridgeResponse { ok: !check_err_prefix || (!out.starts_with("Error:") && !out.starts_with("Error ")), output: out },
+    match ext.try_handle_call_typed(tool, &args.to_string()).await {
+        Some((ok, output)) => BridgeResponse { ok, output },
         None => BridgeResponse::err(format!("{tool} failed")),
     }
 }
@@ -176,26 +182,29 @@ async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
             if res_out.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
                 return BridgeResponse::err("output path must not contain `..` traversal components");
             }
-            let canon_out = canonicalize_best_effort(&res_out);
-            if !state.allowed_build_write_roots.iter().any(|r| canon_out.starts_with(r)) {
-                return BridgeResponse::err(format!("output path {} is outside allowed writable roots for this agent", canon_out.display()));
+            let Some(out_parent_raw) = res_out.parent() else {
+                return BridgeResponse::err(format!("invalid output parent directory for {}", res_out.display()));
+            };
+            let pre_parent = canonicalize_best_effort(out_parent_raw);
+            if !state.allowed_build_write_roots.iter().any(|r| pre_parent.starts_with(r)) {
+                return BridgeResponse::err(format!("output path {} is outside allowed writable roots ({})", res_out.display(), pre_parent.display()));
             }
-            if let Some(p) = res_out.parent() && !p.exists() && let Err(e) = std::fs::create_dir_all(p) {
-                return BridgeResponse::err(format!("create output parent dir {}: {e}", p.display()));
+            if !out_parent_raw.exists() && let Err(e) = std::fs::create_dir_all(out_parent_raw) {
+                return BridgeResponse::err(format!("create output parent dir {}: {e}", out_parent_raw.display()));
             }
-            let Some(out_parent) = res_out.parent().and_then(|p| std::fs::canonicalize(p).ok()) else {
+            let Some(out_parent) = std::fs::canonicalize(out_parent_raw).ok() else {
                 return BridgeResponse::err(format!("invalid output parent directory for {}", res_out.display()));
             };
             if !state.allowed_build_write_roots.iter().any(|r| out_parent.starts_with(r)) {
-                return BridgeResponse::err(format!("output parent {} escapes allowed writable roots", out_parent.display()));
+                return BridgeResponse::err(format!("output parent {} is outside allowed writable roots", out_parent.display()));
             }
             let Some(file_name) = res_out.file_name() else { return BridgeResponse::err("output path must include a filename"); };
             BridgeResponse::from_res(build_rust_binary_locally_with_spill(&canon_src, &out_parent.join(file_name), &state.cache_bin_dir, Some(&state.tool_outputs_dir)).await)
         }
-        BridgeOp::SkillRead { name, file } => call_ext(state, "Skills", "read_skill", json!({ "name": name, "file": file.unwrap_or_default() }), true).await,
-        BridgeOp::ExtSearch { queries } => call_ext(state, "Extensions", "search_extensions", json!({ "queries": queries }), false).await,
-        BridgeOp::McpCall { server, tool, arguments } => call_ext(state, "MCP", "mcp_call", json!({ "server": server, "tool": tool, "arguments_json": arguments.to_string() }), true).await,
-        BridgeOp::McpReadResource { server, uri } => call_ext(state, "MCP", "mcp_read_resource", json!({ "server": server, "uri": uri }), true).await,
+        BridgeOp::SkillRead { name, file } => call_ext(state, "Skills", "read_skill", json!({ "name": name, "file": file.unwrap_or_default() })).await,
+        BridgeOp::ExtSearch { queries } => call_ext(state, "Extensions", "search_extensions", json!({ "queries": queries })).await,
+        BridgeOp::McpCall { server, tool, arguments } => call_ext(state, "MCP", "mcp_call", json!({ "server": server, "tool": tool, "arguments_json": arguments.to_string() })).await,
+        BridgeOp::McpReadResource { server, uri } => call_ext(state, "MCP", "mcp_read_resource", json!({ "server": server, "uri": uri })).await,
     }
 }
 
@@ -254,7 +263,9 @@ pub async fn check_probe_locally_caged(probe_path: &Path, _workspace_dir: &Path,
     }
     let purity_errs = validate_rust_probe_purity_caged(&bin_path, &spec, sandbox_enabled).await?;
     if !purity_errs.is_empty() { bail!("Probe purity/safety check failed for {}:\n- {}", probe_path.display(), purity_errs.join("\n- ")); }
-    Ok(format!("ok: compiled {} (hash {short_hash}, {} metadata req(s), {} describe request(s): [{}])", probe_path.display(), reqs.len(), req_ids.len(), req_ids.join(", ")))
+    let desc_json = serde_json::to_string(&spec).unwrap_or_default();
+    let bounded_desc = crate::tool_output::format_bounded_output(&desc_json, crate::tool_output::PROBE_INLINE_ERR_BYTES, 1200, 600, spill_dir, "probe_describe", 0);
+    Ok(format!("ok: compiled {} (hash {short_hash}, {} metadata req(s), {} describe request(s): [{}])\n{bounded_desc}", probe_path.display(), reqs.len(), req_ids.len(), req_ids.join(", ")))
 }
 
 pub fn bridge_env() -> Option<(String, String)> {

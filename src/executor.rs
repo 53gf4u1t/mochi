@@ -8,23 +8,13 @@ use crate::{
     probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator}, probe_hub::ProbeHub, probe_runner::ProbeRunner,
     prompts::{executor_system_prompt, extract_json_value}, protocol::EscalationPacket, rust_probe::discover_adapter_in,
     sandbox::{PermissionApprover, SandboxPolicy}, scheduler::{ScheduleManager, is_schedule_tool}, session::SessionStore,
-    shell::{MAX_BATCH_CONCURRENCY, default_cmd_timeout, snapshot_probe_hashes}, system_log::{self, SystemEventKind},
+    shell::{MAX_BATCH_CONCURRENCY, snapshot_probe_hashes}, system_log::{self, SystemEventKind},
     tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_done, guard_submit_appeal}, tools::executor_tools,
     transcript::Transcript, web_research::{WebResearchManager, WebToolkit, is_web_research_tool},
 };
-use anyhow::{Context, Result, anyhow};
-use serde::Deserialize;
+use anyhow::{Result, anyhow};
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::Arc};
 use tokio::sync::Mutex as AsyncMutex;
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum ExecutorAction {
-    Bash { command: String, #[serde(default = "default_cmd_timeout")] timeout_sec: u64, #[serde(default)] reason: String },
-    MarkPrunable { call_ids: Vec<String>, #[serde(default)] note: Option<String>, #[serde(default)] reason: String },
-    SubmitAppeal { appeal: Appeal },
-    Done { summary: String, #[serde(default)] reason: String },
-}
 
 #[derive(Debug, Clone)]
 pub enum ExecutorEvent {
@@ -178,7 +168,7 @@ impl<'a> ExecutorLoop<'a> {
 
         let mut sched = ScheduleManager::new(self.config.resolved_data_dir(), "executor", self.config.conversation_id.clone(), Some(self.config.workspace_dir.display().to_string()), false);
         let max_turns = if self.config.max_executor_turns == 0 { usize::MAX } else { self.config.max_executor_turns };
-        let (mut parse_errs, mut consecutive_rejected_done) = (0usize, 0usize);
+        let mut parse_errs = 0usize;
         let mut receipt = AgentReceipt::default();
         let mut plan_gate = PlanGate::new(GuardAgent::Executor, &self.config.conv_scratchpad_dir(), exec_stem);
         let mut context_gate = ContextGate::new(GuardAgent::Executor);
@@ -232,7 +222,7 @@ impl<'a> ExecutorLoop<'a> {
                 let hint = if reply.incomplete_reason.as_deref() == Some("max_output_tokens") {
                     "Previous response hit max_output_tokens mid-reasoning; keep reasoning concise and emit a tool call now."
                 } else if passed_now {
-                    "All Probes already passed — call `done(summary)` now."
+                    "All Probes already passed — call `done(summary, reason)` now."
                 } else if plan_gate.version() == 0 {
                     "Submit your structured execution plan via `plan` first — do not emit plain text without a tool call."
                 } else {
@@ -263,7 +253,6 @@ impl<'a> ExecutorLoop<'a> {
                             &mut pending_redirect, &mut transcript, &mut meter, &budget,
                             |_, res_opt, out| {
                                 if let Some(res) = res_opt {
-                                    consecutive_rejected_done = 0;
                                     on_event(ExecutorEvent::BashExecuted { command: res.command.clone(), exit_code: res.exit_code, timed_out: res.timed_out });
                                 }
                                 out
@@ -319,7 +308,6 @@ impl<'a> ExecutorLoop<'a> {
                         continue;
                     };
                     let appeal = Appeal::from_escalation_packet(pkt);
-                    consecutive_rejected_done = 0;
                     breaker.record_progress();
                     let res = state.lock().await.cb.adjudicate_appeal(&appeal, self.specifier).await?;
                     if let AppealResolution::EscalateToUser { question, contradiction } = &res {
@@ -341,57 +329,54 @@ impl<'a> ExecutorLoop<'a> {
                     transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", meter.format())))?;
                     continue;
                 }
-                let action = match decode_executor_call(name, args) {
-                    Ok(a) => a,
+                if name != "done" {
+                    transcript.sync_meter(&mut meter);
+                    transcript.push(ResponseItem::function_call_output(call_id, format!("Unknown tool `{name}`.\n{}", meter.format())))?;
+                    if let Some(msg) = breaker.track_rejection(name, args, &mut pending_redirect) {
+                        close_skipped_calls(&calls[idx..], &msg, &mut transcript)?;
+                        return Err(anyhow!("Executor {msg}"));
+                    }
+                    continue;
+                }
+                let v = match extract_json_value(args) {
+                    Ok(v) => v,
                     Err(err) => {
                         on_event(ExecutorEvent::ParseError { turn, error: err.to_string() });
                         transcript.sync_meter(&mut meter);
                         transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid tool args ({err}).\n{}", meter.format())))?;
+                        if let Some(msg) = breaker.track_rejection("done", args, &mut pending_redirect) {
+                            close_skipped_calls(&calls[idx..], &msg, &mut transcript)?;
+                            return Err(anyhow!("Executor {msg}"));
+                        }
                         continue;
                     }
                 };
-                let (feedback, done_rejected) = match action {
-                    ExecutorAction::Done { summary, reason } => match self.try_finalize_done(&runner, &state, &probe_names, &mut drv, on_event).await {
-                        Ok(DoneGate::Approved) => {
-                            let git_st = std::process::Command::new("git").arg("-C").arg(&self.config.workspace_dir).args(["status", "--short"])
-                                .output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-                            let gv = guard_done(GuardAgent::Executor, self.config, self.llm, &gctx, &summary, &reason, &git_st).await;
-                            if !gv.passed { (gv.feedback, true) } else {
-                                transcript.push(ResponseItem::function_call_output(call_id, format!("ok{}", gv.advisory_suffix())))?;
-                                close_skipped_calls(&calls[idx..], "task completed via done", &mut transcript)?;
-                                return Ok(done_outcome(summary, turn, &transcript));
-                            }
+                let summary = v.get("summary").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+                let reason = v.get("reason").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+                let feedback = match self.try_finalize_done(&runner, &state, &probe_names, &mut drv, on_event).await {
+                    Ok(DoneGate::Approved) => {
+                        let git_st = tokio::process::Command::new("git").arg("-C").arg(&self.config.workspace_dir).args(["status", "--short"])
+                            .output().await.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+                        let gv = guard_done(GuardAgent::Executor, self.config, self.llm, &gctx, &summary, &reason, &git_st).await;
+                        if !gv.passed { gv.feedback } else {
+                            transcript.push(ResponseItem::function_call_output(call_id, format!("ok{}", gv.advisory_suffix())))?;
+                            close_skipped_calls(&calls[idx..], "task completed via done", &mut transcript)?;
+                            return Ok(done_outcome(summary, turn, &transcript));
                         }
-                        Ok(DoneGate::Escalated(e, msg)) => {
-                            transcript.push(ResponseItem::function_call_output(call_id, format!("{msg}\nPaused for user Judge verdict.")))?;
-                            close_skipped_calls(&calls[idx..], "escalated to user for Judge verdict", &mut transcript)?;
-                            return Ok(escalated_outcome(e, turn));
-                        }
-                        Ok(DoneGate::Rejected(msg)) => (msg, true),
-                        Err(e) => { state.lock().await.last_probes_passed = false; (format!("DONE REJECTED — probe error: {e}"), true) }
-                    },
-                    _ => unreachable!(),
+                    }
+                    Ok(DoneGate::Escalated(e, msg)) => {
+                        transcript.push(ResponseItem::function_call_output(call_id, format!("{msg}\nPaused for user Judge verdict.")))?;
+                        close_skipped_calls(&calls[idx..], "escalated to user for Judge verdict", &mut transcript)?;
+                        return Ok(escalated_outcome(e, turn));
+                    }
+                    Ok(DoneGate::Rejected(msg)) => msg,
+                    Err(e) => { state.lock().await.last_probes_passed = false; format!("DONE REJECTED — probe error: {e}") }
                 };
-                if done_rejected {
-                    consecutive_rejected_done += 1;
-                    let final_fb = if consecutive_rejected_done >= 2 {
-                        format!("REPEATED REJECTION #{consecutive_rejected_done}: You called `done` {consecutive_rejected_done} times in a row without running `bash` or `submit_appeal`.\n{feedback}")
-                    } else { feedback.clone() };
-                    transcript.sync_meter(&mut meter);
-                    transcript.push(ResponseItem::function_call_output(call_id, format!("{final_fb}\n{}", meter.format())))?;
-                    if consecutive_rejected_done >= 6 {
-                        close_skipped_calls(&calls[idx..], "aborted after repeated rejected done calls", &mut transcript)?;
-                        return Err(anyhow!("Executor repeated rejected `done` {consecutive_rejected_done} consecutive times without taking corrective action (last rejection: {feedback})"));
-                    }
-                    if consecutive_rejected_done >= 2 {
-                        let stop_msg = format!(
-                            "STOP calling `done`. Your last {consecutive_rejected_done} `done` calls were rejected with zero `bash` actions in between. Read the rejection above and run `bash` NOW to fix the exact missing Adapter or failing check before calling `done` again."
-                        );
-                        transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, &stop_msg, Some(meter.format()))?;
-                    }
-                } else {
-                    transcript.sync_meter(&mut meter);
-                    transcript.push(ResponseItem::function_call_output(call_id, format!("{feedback}\n{}", meter.format())))?;
+                transcript.sync_meter(&mut meter);
+                transcript.push(ResponseItem::function_call_output(call_id, format!("{feedback}\n{}", meter.format())))?;
+                if let Some(msg) = breaker.track_rejection("done", "", &mut pending_redirect) {
+                    close_skipped_calls(&calls[idx..], &msg, &mut transcript)?;
+                    return Err(anyhow!("Executor {msg} (last rejection: {feedback})"));
                 }
             }
             flush_breaker_redirect(pending_redirect, &mut transcript, &mut meter)?;
@@ -557,7 +542,7 @@ async fn run_probes_into_state(
         return Err(anyhow!("no matching probes found{}", probe_filter.map(|f| format!(" for `{f}`")).unwrap_or_default()));
     }
     let reports: Vec<ProbeReport> = runner.run_many(&selected, evaluator, MAX_BATCH_CONCURRENCY).await?;
-    let _ = crate::ledger::LivingLedger::record_reports_to_file(ledger_path, probes_dir, &reports);
+    crate::ledger::LivingLedger::record_reports_to_file(ledger_path, probes_dir, &reports)?;
     let mut st = state.lock().await;
     let (mut all_text, mut tripped, mut judge_esc, mut all_ok) = (pre_note, Vec::new(), None, !reports.is_empty());
     for report in &reports {
@@ -607,15 +592,6 @@ fn done_outcome(summary: String, turns: usize, tr: &Transcript) -> ExecutorOutco
 
 fn escalated_outcome(e: JudgeEscalation, turns: usize) -> ExecutorOutcome {
     ExecutorOutcome::EscalatedToUser { kind: "judge".into(), probe_name: e.probe_name, request_id: e.request_id, question: e.question, contradiction: e.detail, cache_key: e.cache_key, media_paths: e.media_paths, turns }
-}
-
-fn decode_executor_call(name: &str, args: &str) -> Result<ExecutorAction> {
-    let mut val = extract_json_value(args)?;
-    if name == "submit_appeal" && val.get("appeal").is_none() {
-        return Ok(ExecutorAction::SubmitAppeal { appeal: serde_json::from_value(val).context("decode submit_appeal args")? });
-    }
-    if let Some(obj) = val.as_object_mut() { obj.entry("action").or_insert_with(|| serde_json::Value::String(name.to_string())); }
-    serde_json::from_value(val).context("decode ExecutorAction tool args")
 }
 
 fn format_appeal_feedback(probes: &mut [ProbeSpec], appeal: &Appeal, res: &AppealResolution, on_event: &mut (dyn FnMut(ExecutorEvent) + Send)) -> String {

@@ -801,3 +801,235 @@ async fn probe_write_guard_allows_authorized_specifier_patch_and_blocks_tamper_o
     assert!(err_del.to_string().contains("missing"));
     Ok(())
 }
+
+#[tokio::test]
+async fn pillar3_wait_ready_fail_fast_aborts_slow_sibling_immediately() -> Result<()> {
+    use async_trait::async_trait;
+    use mochi::llm::{LlmClient, ModelResponse, ResponseRequest};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+    }
+
+    struct FailFastMock { slow_dropped: Arc<AtomicBool> }
+    #[async_trait]
+    impl LlmClient for FailFastMock {
+        async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
+            let sid = req.session_id.unwrap_or("");
+            if sid.contains("slow_probe") {
+                let _flag = DropFlag(Arc::clone(&self.slow_dropped));
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                anyhow::bail!("should have been aborted");
+            }
+            anyhow::bail!("immediate failure for fail_probe")
+        }
+    }
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.sandbox_enabled = false;
+    cfg.max_hardening_rounds = 0;
+
+    let slow_dropped = Arc::new(AtomicBool::new(false));
+    let llm: Arc<dyn LlmClient> = Arc::new(FailFastMock { slow_dropped: Arc::clone(&slow_dropped) });
+    let hub = ProbeHub::new();
+    let mk_item = |name: &str, obj: &str| ProbePlanItem {
+        probe_name: name.into(),
+        probe_id: format!("req_{name}"),
+        stake: 5,
+        packet: mochi::protocol::DelegationPacket::simple(obj, "test fail-fast", "probe", "compiled"),
+    };
+    let waiters = hub.apply_plan(
+        cfg,
+        llm,
+        vec![mk_item("slow_probe", "slow authoring task"), mk_item("fail_probe", "failing authoring task")],
+        &[],
+    );
+    let t0 = Instant::now();
+    let err = ProbeHub::wait_ready(waiters).await.expect_err("must fail fast when one waiter fails");
+    let elapsed = t0.elapsed();
+    assert!(err.to_string().contains("immediate failure"), "unexpected error: {err:#}");
+    assert!(elapsed < Duration::from_secs(3), "wait_ready must fail fast without waiting for slow sibling (took {elapsed:?})");
+    // Yield briefly so aborted task drops its future.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(slow_dropped.load(Ordering::SeqCst), "slow sibling task must be aborted and dropped on fail-fast");
+    Ok(())
+}
+
+#[tokio::test]
+async fn pillar3_probe_write_guard_evented_wait_handles_slow_specifier_compile() -> Result<()> {
+    use mochi::freehand::FreehandDriver;
+    use mochi::probe_hub::ProbeWriteGuard;
+    use mochi::sandbox::SandboxPolicy;
+    use mochi::shell::snapshot_probe_hashes;
+    use std::time::Duration;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    let probes = tmp.path().join("probes");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&probes)?;
+    let probe_file = probes.join("slow_patch.rs");
+    fs::write(&probe_file, "// v1\n")?;
+
+    let baseline = snapshot_probe_hashes(std::slice::from_ref(&probe_file))?;
+    let guard = Arc::new(ProbeWriteGuard::default());
+    let drv = FreehandDriver::new(&ws, 30, 4096, 0.75, SandboxPolicy::disabled(&ws), None, Some(baseline))
+        .with_probe_write_guard(Some(Arc::clone(&guard)));
+
+    // Specifier holds write permit for 450ms (> old 300ms poll timeout) while editing & compiling.
+    let acquired = Arc::new(tokio::sync::Notify::new());
+    let (g_bg, pf_bg, acq_bg) = (Arc::clone(&guard), probe_file.clone(), Arc::clone(&acquired));
+    let writer = tokio::spawn(async move {
+        let _p = g_bg.begin_write();
+        fs::write(&pf_bg, "// v2 in progress (hash not recorded yet)\n").unwrap();
+        acq_bg.notify_one();
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        fs::write(&pf_bg, "// v2 compiled\n").unwrap();
+        g_bg.record_hash(&pf_bg);
+    });
+    acquired.notified().await;
+
+    let out = drv.exec_bash_parallel(&[("echo ok".into(), 5)]).await?;
+    writer.await?;
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].0.exit_code, Some(0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pillar3_exploiter_interrupted_by_update_leaves_zero_unclosed_function_calls() -> Result<()> {
+    use async_trait::async_trait;
+    use mochi::llm::{LlmClient, ModelResponse, ResponseRequest};
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.sandbox_enabled = false;
+    cfg.max_hardening_rounds = 2;
+    let probe_path = cfg.probes_dir().join("calc.rs");
+
+    let exploiter_in_flight = Arc::new(Notify::new());
+    struct InterruptMock {
+        probe_path: std::path::PathBuf,
+        spec_step: AtomicUsize,
+        exp_step: AtomicUsize,
+        exploiter_in_flight: Arc<Notify>,
+    }
+    #[async_trait]
+    impl LlmClient for InterruptMock {
+        async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
+            let sid = req.session_id.unwrap_or("");
+            if sid.contains("exploiter") {
+                let n = self.exp_step.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Turn 1: emit valid plan so transcript has closed call + output.
+                    return Ok(ModelResponse {
+                        model: "mock".into(),
+                        output: vec![ResponseItem::function_call("exp_p1", "plan", mochi::protocol::sample_plan_json(false, &[]))],
+                        ..Default::default()
+                    });
+                }
+                if n == 1 {
+                    // Turn 2: wait in-flight until update interrupts `select!` around `llm.respond`!
+                    self.exploiter_in_flight.notify_one();
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                return Ok(ModelResponse {
+                    model: "mock".into(),
+                    output: vec![ResponseItem::function_call(
+                        format!("exp_fin_{n}"),
+                        "finalize_probe",
+                        json!({"summary": "Probe survived", "reason": "no bypass found"}).to_string(),
+                    )],
+                    ..Default::default()
+                });
+            }
+            // Specifier turns: initial authoring + update authoring
+            let n = self.spec_step.fetch_add(1, Ordering::SeqCst);
+            let write_cmd = format!("mkdir -p '{}' && cat <<'EOF' > '{}'\n{}\nEOF", self.probe_path.parent().unwrap().display(), self.probe_path.display(), hardened_probe_src());
+            let items = match n {
+                0 => vec![
+                    ResponseItem::function_call("sp_p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
+                    ResponseItem::function_call("sp_w1", "bash", json!({"command": write_cmd, "timeout_sec": 15, "reason": "author calc probe"}).to_string()),
+                ],
+                1 => vec![
+                    ResponseItem::function_call("sp_p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
+                    ResponseItem::function_call("sp_pub1", "publish_probe", json!({"summary": "Published calc probe v1 for verification", "reason": "probe compiled and verified"}).to_string()),
+                ],
+                _ => vec![
+                    ResponseItem::function_call(format!("sp_pub_{n}"), "publish_probe", json!({"summary": "Published calc probe v2 after update", "reason": "applied Companion update cleanly"}).to_string()),
+                ],
+            };
+            Ok(ModelResponse { model: "mock".into(), output: items, ..Default::default() })
+        }
+        async fn decide_batch(
+            &self, _model: &str, _state: serde_json::Value, questions: &[mochi::llm::DecisionChoice<'_>], _session_id: Option<&str>,
+        ) -> Result<Option<mochi::llm::DecisionBatch>> {
+            Ok(Some(mochi::llm::DecisionBatch::from_scores(questions.iter().map(|q| (q.id.to_string(), 0.95)).collect())))
+        }
+    }
+
+    let llm: Arc<dyn LlmClient> = Arc::new(InterruptMock {
+        probe_path: probe_path.clone(),
+        spec_step: AtomicUsize::new(0),
+        exp_step: AtomicUsize::new(0),
+        exploiter_in_flight: Arc::clone(&exploiter_in_flight),
+    });
+    let hub = ProbeHub::new();
+    let waiters1 = hub.apply_plan(
+        cfg.clone(),
+        Arc::clone(&llm),
+        vec![ProbePlanItem {
+            probe_name: "calc".into(),
+            probe_id: "req_calc".into(),
+            stake: 5,
+            packet: mochi::protocol::DelegationPacket::simple("v1 calc", "test interrupt", "sum", "compiled"),
+        }],
+        &[],
+    );
+    let ready1 = ProbeHub::wait_ready(waiters1).await?;
+    assert_eq!(ready1.len(), 1);
+
+    // Wait until Exploiter is mid-round (in-flight inside `llm.respond`), then interrupt with an update!
+    tokio::time::timeout(Duration::from_secs(5), exploiter_in_flight.notified()).await.expect("exploiter must enter round 1");
+    let waiters2 = hub.apply_plan(
+        cfg.clone(),
+        Arc::clone(&llm),
+        vec![ProbePlanItem {
+            probe_name: "calc".into(),
+            probe_id: "req_calc".into(),
+            stake: 5,
+            packet: mochi::protocol::DelegationPacket::simple("v2 calc updated", "test interrupt v2", "sum v2", "compiled"),
+        }],
+        &[],
+    );
+    let ready2 = ProbeHub::wait_ready(waiters2).await?;
+    assert_eq!(ready2.len(), 1);
+
+    // Verify Exploiter transcript JSONL has ZERO unclosed FunctionCall items!
+    let exp_log = cfg.conversation_dir.join("subconversations/exploiter_calc.jsonl");
+    if exp_log.is_file() {
+        let mut open_calls = HashSet::new();
+        for line in fs::read_to_string(&exp_log)?.lines().filter(|l| !l.trim().is_empty()) {
+            let rec: mochi::llm::TranscriptRecord = serde_json::from_str(line)?;
+            match rec.item {
+                ResponseItem::FunctionCall { call_id, .. } => { open_calls.insert(call_id); }
+                ResponseItem::FunctionCallOutput { call_id, .. } => { open_calls.remove(&call_id); }
+                _ => {}
+            }
+        }
+        assert!(open_calls.is_empty(), "Exploiter transcript must have ZERO unclosed FunctionCalls after update interrupt, got: {open_calls:?}");
+    }
+    Ok(())
+}

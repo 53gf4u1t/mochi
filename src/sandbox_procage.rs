@@ -33,11 +33,17 @@ async fn read_capped<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> R
     }
 }
 
-async fn await_pipes<O: AsyncRead + Unpin, E: AsyncRead + Unpin, S, WE: Into<anyhow::Error>>(
-    o: O, e: E, wait: impl std::future::Future<Output = std::result::Result<S, WE>>, timeout_ms: u64,
+async fn await_pipes<O: AsyncRead + Unpin, E: AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin, S, WE: Into<anyhow::Error>>(
+    stdin: Option<(W, &[u8])>, o: O, e: E, wait: impl std::future::Future<Output = std::result::Result<S, WE>>, timeout_ms: u64,
 ) -> Option<Result<(PipeBuf, PipeBuf, S)>> {
     tokio::time::timeout(Duration::from_millis(timeout_ms), async {
-        let (out, err, st) = tokio::join!(read_capped(o, MAX_PIPE_CAPTURE_BYTES), read_capped(e, MAX_PIPE_CAPTURE_BYTES), wait);
+        let write_fut = async {
+            if let Some((mut si, bytes)) = stdin {
+                let _ = si.write_all(bytes).await;
+                let _ = si.shutdown().await;
+            }
+        };
+        let (_, out, err, st) = tokio::join!(write_fut, read_capped(o, MAX_PIPE_CAPTURE_BYTES), read_capped(e, MAX_PIPE_CAPTURE_BYTES), wait);
         Ok((out?, err?, st.map_err(Into::into)?))
     }).await.ok()
 }
@@ -92,11 +98,20 @@ pub fn build_procage_policy_with_net(policy: &SandboxPolicy, extra_once: &[PathB
     for ro in [&policy.tool_outputs_dir, &policy.attachments_dir] {
         if ro.exists() && let Ok(ap) = abs_path(&canonicalize_best_effort(ro)) { p.fs.push(FsRule::new(Access::Read, FsTarget::Subpath(ap))); }
     }
-    for ro in &policy.readonly_paths { if ro.exists() && let Ok(ap) = abs_path(&canonicalize_best_effort(ro)) { push_fs(&mut p.fs, if ro.is_file() { FsTarget::Literal(ap) } else { FsTarget::Subpath(ap) }, [Access::Read, Access::Protect]); } }
-    for hidden in &policy.hidden_paths {
-        if hidden.exists() && let Ok(ap) = abs_path(&canonicalize_best_effort(hidden)) {
-            p.fs.push(FsRule::new(Access::Hide, if hidden.is_file() { FsTarget::Literal(ap) } else { FsTarget::Subpath(ap) }));
+    for ro in &policy.readonly_paths {
+        if !ro.exists() && ro.extension().is_none() { let _ = fs::create_dir_all(ro); }
+        if ro.exists() {
+            let ap = abs_path(&canonicalize_best_effort(ro))?;
+            push_fs(&mut p.fs, if ro.is_file() { FsTarget::Literal(ap) } else { FsTarget::Subpath(ap) }, [Access::Read, Access::Protect]);
         }
+    }
+    for hidden in &policy.hidden_paths {
+        if !hidden.exists() && hidden.extension().is_none() { fs::create_dir_all(hidden)?; }
+        if !hidden.exists() {
+            return Err(anyhow!("hidden sandbox path does not exist and cannot be protected: {}", hidden.display()));
+        }
+        let ap = abs_path(&canonicalize_best_effort(hidden))?;
+        p.fs.push(FsRule::new(Access::Hide, if hidden.is_file() { FsTarget::Literal(ap) } else { FsTarget::Subpath(ap) }));
     }
     if let EnvPolicy::Allowlist(vars) = &mut p.env {
         for k in ["HOME", "RUSTUP_HOME", "CARGO_HOME", "DEVELOPER_DIR", "SDKROOT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "MOCHI_PROJECT_DIR", "MOCHI_PROJECT_SCRATCHPAD", "MOCHI_CONV_DIR", "MOCHI_CONV_SCRATCHPAD", "MOCHI_CONV_ASSETS", "MOCHI_EXTENSIONS_DIR", "MOCHI_EPHEMERAL_EXTENSIONS_DIR", crate::agent_bridge::BRIDGE_ADDR_ENV, crate::agent_bridge::BRIDGE_TOKEN_ENV] { if !vars.iter().any(|v| v == k) { vars.push(k.into()); } }
@@ -154,9 +169,9 @@ async fn spawn_uncaged(
     wrap.wrap(ProcessGroup::leader());
     wrap.wrap(KillOnDrop);
     let mut child = wrap.spawn().map_err(|e| anyhow!("spawn {label}: {e}"))?;
-    if let Some(bytes) = stdin_bytes && let Some(mut si) = child.stdin().take() { let _ = si.write_all(bytes).await; }
+    let stdin_job = stdin_bytes.and_then(|b| child.stdin().take().map(|si| (si, b)));
     let (out_rx, err_rx) = (child.stdout().take().expect("piped"), child.stderr().take().expect("piped"));
-    let Some(res) = await_pipes(out_rx, err_rx, child.wait(), timeout_ms).await else {
+    let Some(res) = await_pipes(stdin_job, out_rx, err_rx, child.wait(), timeout_ms).await else {
         let _ = Box::into_pin(child.kill()).await;
         return Ok(timeout_output(timeout_ms));
     };
@@ -179,16 +194,13 @@ pub async fn run_caged_command_with_net(workspace: &Path, command: &str, timeout
         let mut cmd = Command::new("bash"); configure_bash_cmd(&mut cmd, workspace, command, policy);
         let procage_pol = build_procage_policy_with_net(policy, extra_once, allow_network_once)?;
         let mut opts = CageOptions::default(); opts.violations = true; opts.lower = opts.lower.accept_spawn_snapshot();
-        let has_existing_hidden = policy.hidden_paths.iter().any(|h| h.exists());
-        let linux_nested_hidden = cfg!(target_os = "linux") && !policy.workspace_readonly
-            && policy.hidden_paths.iter().any(|h| h.exists() && canonicalize_best_effort(h).starts_with(&policy.project_root));
         let relax = Relax::new().signals_same_user();
-        let relax = if !has_existing_hidden || linux_nested_hidden { relax.leave_out_hide() } else { relax };
+        let relax = if policy.hidden_paths.is_empty() { relax.leave_out_hide() } else { relax };
         let relax = if policy.readonly_paths.is_empty() { relax.leave_out_protect() } else { relax };
         let (cage, _) = Cage::fit(&procage_pol, &opts, &relax).map_err(|e| anyhow!("OS kernel sandbox refused to initialize ({e}). Pass `--no-sandbox` explicitly to run uncaged."))?;
         let mut child = cage.spawn_async(&mut cmd, &Grants::new()).map_err(|e| anyhow!("OS kernel sandbox failed to spawn command ({e}). Pass `--no-sandbox` explicitly to run uncaged."))?;
         let (out_rx, err_rx) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
-        let Some(res) = await_pipes(out_rx, err_rx, child.wait(), timeout_ms).await else { let _ = child.kill_all().await; return Ok(timeout_output(timeout_ms)); };
+        let Some(res) = await_pipes::<_, _, tokio::process::ChildStdin, _, _>(None, out_rx, err_rx, child.wait(), timeout_ms).await else { let _ = child.kill_all().await; return Ok(timeout_output(timeout_ms)); };
         let (out, err, status) = res?;
         let viols = collect_violations(child.violations().iter(), |tp| policy.is_path_allowed(tp, extra_once), |v| procage::suggest(&procage_pol, v).map(|s| format!("{}: {s}", v.operation)));
         let _ = child.kill_all().await;
@@ -237,9 +249,9 @@ pub async fn run_pure_probe_binary(binary: &Path, args: &[&str], stdin_bytes: Op
         let mut opts = CageOptions::default(); opts.violations = true; opts.lower = opts.lower.accept_spawn_snapshot();
         let (cage, _) = Cage::fit(&p, &opts, &Relax::new().signals_same_user()).map_err(|e| anyhow!("pure probe sandbox refused to initialize ({e})"))?;
         let mut child = cage.spawn_async(&mut cmd, &Grants::new()).map_err(|e| anyhow!("pure probe sandbox failed to spawn `{}` ({e})", binary.display()))?;
-        if let Some(bytes) = stdin_bytes && let Some(mut si) = child.stdin.take() { let _ = si.write_all(bytes).await; }
+        let stdin_job = stdin_bytes.and_then(|b| child.stdin.take().map(|si| (si, b)));
         let (out_rx, err_rx) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
-        let Some(res) = await_pipes(out_rx, err_rx, child.wait(), eff_timeout).await else { let _ = child.kill_all().await; return Ok(timeout_output(eff_timeout)); };
+        let Some(res) = await_pipes(stdin_job, out_rx, err_rx, child.wait(), eff_timeout).await else { let _ = child.kill_all().await; return Ok(timeout_output(eff_timeout)); };
         let (out, err, status) = res?;
         let viols = collect_violations(child.violations().iter(), |tp| tp.starts_with(&canon_cwd) || tp == canon_bin, |v| Some(format!("{} {}", v.operation, v.target.as_deref().unwrap_or(""))));
         let _ = child.kill_all().await;

@@ -59,7 +59,10 @@ impl ExtensionsStore {
     }
     pub fn path_in(config_dir: &Path) -> PathBuf { config_dir.join("extensions.json") }
     pub fn load_from(path: &Path) -> Self { load_json_or_default(path) }
-    pub fn save_to(&self, path: &Path) -> Result<()> { save_json_atomic(path, self) }
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        let _lock = crate::fs_util::lock_file(&path.with_extension("lock"))?;
+        save_json_atomic(path, self)
+    }
     pub fn is_enabled_for(&self, kind: ExtensionKind, name: &str, role: AgentRole) -> bool {
         let map = match kind { ExtensionKind::Skill => &self.skills, ExtensionKind::Mcp => &self.mcps };
         map.get(name).map_or(matches!(role, AgentRole::Specifier | AgentRole::Exploiter | AgentRole::Executor), |r| r.enabled && r.agents.contains(&role))

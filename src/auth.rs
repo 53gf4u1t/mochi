@@ -92,7 +92,11 @@ impl AuthStore {
         serde_json::from_str(&raw).context("parse auth store JSON")
     }
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        atomic_write_private(path.as_ref(), serde_json::to_string_pretty(self)?)
+        let _lock = crate::fs_util::lock_file(&path.as_ref().with_extension("lock"))?;
+        self.save_unlocked(path.as_ref())
+    }
+    fn save_unlocked(&self, path: &Path) -> Result<()> {
+        atomic_write_private(path, serde_json::to_string_pretty(self)?)
     }
     pub fn api_key(&self, provider: &str) -> Option<String> {
         self.providers.get(provider).and_then(StoredCredential::api_key).map(str::trim).filter(|k| !k.is_empty()).map(str::to_string)
@@ -180,20 +184,16 @@ impl OAuthSession {
         tokens.access = access;
         if let Some(refresh) = refreshed.refresh_token.filter(|s| !s.is_empty()) { tokens.refresh = refresh; }
         tokens.expires_at = expires_at_ms(refreshed.expires_in);
-        self.persist(tokens);
+        if let Err(err) = self.persist(tokens) {
+            emit_auth("opencode", "refresh_persist_error", false, &err.to_string());
+        }
         Ok(())
     }
-    fn persist(&self, tokens: &OauthTokens) {
-        let result = (|| -> Result<()> {
-            if let Some(parent) = self.store_path.parent() { std::fs::create_dir_all(parent)?; }
-            let lock = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false)
-                .open(self.store_path.with_extension("lock"))?;
-            lock.lock()?;
-            let res = AuthStore::load(&self.store_path).and_then(|mut s| { s.set_oauth("opencode", tokens); s.save(&self.store_path) });
-            let _ = lock.unlock();
-            res
-        })();
-        if let Err(err) = result { eprintln!("warning: could not persist refreshed OpenCode credentials: {err}"); }
+    fn persist(&self, tokens: &OauthTokens) -> Result<()> {
+        let _lock = crate::fs_util::lock_file(&self.store_path.with_extension("lock"))?;
+        let mut store = AuthStore::load(&self.store_path)?;
+        store.set_oauth("opencode", tokens);
+        store.save_unlocked(&self.store_path)
     }
 }
 

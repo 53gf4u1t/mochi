@@ -363,14 +363,17 @@ fn open_ext_index_db(data_dir: &Path) -> Result<Connection> {
 }
 
 fn read_skill_index_body(skill: &SkillEntry) -> String {
+    use std::io::Read as _;
     let mut out = String::new();
     for p in std::iter::once(skill.dir.join("SKILL.md")).chain(skill.role_files.values().cloned()) {
-        if out.len() >= MAX_INDEX_BODY_BYTES { break; }
-        if let Ok(raw) = fs::read_to_string(p) {
-            let mut end = raw.len().min(MAX_INDEX_BODY_BYTES.saturating_sub(out.len()));
-            while end > 0 && !raw.is_char_boundary(end) { end -= 1; }
-            out.push_str(&raw[..end]);
-            out.push('\n');
+        let rem = MAX_INDEX_BODY_BYTES.saturating_sub(out.len());
+        if rem == 0 { break; }
+        if let Ok(f) = fs::File::open(p) {
+            let mut buf = Vec::with_capacity(rem.min(4096));
+            if f.take(rem as u64).read_to_end(&mut buf).is_ok() {
+                out.push_str(&String::from_utf8_lossy(&buf));
+                out.push('\n');
+            }
         }
     }
     out
@@ -400,34 +403,38 @@ pub fn search_extensions_fts_batch(
     let fp = compute_ext_fingerprint(workspace, data_dir, conv_ephemeral, store);
     let prev_fp: Option<String> = conn.query_row("SELECT val FROM ext_meta WHERE key = 'fp'", [], |r| r.get(0)).ok();
     if prev_fp.as_deref() != Some(fp.as_str()) {
-        let skills = discover_skills_in(workspace, data_dir, conv_ephemeral, store);
-        let mcp_cfg = load_mcp_file(&extensions_mcp_path(data_dir));
-        let tx = conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM ext_fts", [])?;
-        tx.execute("DELETE FROM ext_trigram", [])?;
-        {
-            let mut ins = tx.prepare("INSERT INTO ext_fts (kind, name, scope, roles, description, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
-            let mut ins_tri = tx.prepare("INSERT INTO ext_trigram (kind, name, scope, roles, description, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
-            let mut add = |kind: &str, name: &str, scope: &str, roles: &str, desc: &str, body: &str| -> Result<()> {
-                ins.execute(params![kind, name, scope, roles, desc, body])?;
-                ins_tri.execute(params![kind, name, scope, roles, desc, body])?;
-                Ok(())
-            };
-            let roles_for = |kind: ExtensionKind, name: &str| {
-                AgentRole::ALL.iter().filter(|&&r| store.is_enabled_for(kind, name, r)).map(|r| r.key()).collect::<Vec<_>>().join(" ")
-            };
-            for sk in &skills { add("skill", &sk.name, &sk.source, &roles_for(ExtensionKind::Skill, &sk.name), &sk.description, &read_skill_index_body(sk))?; }
-            for (name, spec) in &mcp_cfg.mcp_servers {
-                let desc = spec.url.clone().or_else(|| spec.command.clone()).unwrap_or_else(|| "MCP server".into());
-                add("mcp", name, "mochi", &roles_for(ExtensionKind::Mcp, name), &desc, "")?;
+        let _lock = crate::fs_util::lock_file(&data_dir.join("cache").join(".ext_index.lock"))?;
+        let recheck: Option<String> = conn.query_row("SELECT val FROM ext_meta WHERE key = 'fp'", [], |r| r.get(0)).ok();
+        if recheck.as_deref() != Some(fp.as_str()) {
+            let skills = discover_skills_in(workspace, data_dir, conv_ephemeral, store);
+            let mcp_cfg = load_mcp_file(&extensions_mcp_path(data_dir));
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM ext_fts", [])?;
+            tx.execute("DELETE FROM ext_trigram", [])?;
+            {
+                let mut ins = tx.prepare("INSERT INTO ext_fts (kind, name, scope, roles, description, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+                let mut ins_tri = tx.prepare("INSERT INTO ext_trigram (kind, name, scope, roles, description, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+                let mut add = |kind: &str, name: &str, scope: &str, roles: &str, desc: &str, body: &str| -> Result<()> {
+                    ins.execute(params![kind, name, scope, roles, desc, body])?;
+                    ins_tri.execute(params![kind, name, scope, roles, desc, body])?;
+                    Ok(())
+                };
+                let roles_for = |kind: ExtensionKind, name: &str| {
+                    AgentRole::ALL.iter().filter(|&&r| store.is_enabled_for(kind, name, r)).map(|r| r.key()).collect::<Vec<_>>().join(" ")
+                };
+                for sk in &skills { add("skill", &sk.name, &sk.source, &roles_for(ExtensionKind::Skill, &sk.name), &sk.description, &read_skill_index_body(sk))?; }
+                for (name, spec) in &mcp_cfg.mcp_servers {
+                    let desc = spec.url.clone().or_else(|| spec.command.clone()).unwrap_or_else(|| "MCP server".into());
+                    add("mcp", name, "mochi", &roles_for(ExtensionKind::Mcp, name), &desc, "")?;
+                }
+                let all_roles = AgentRole::ALL.iter().map(|r| r.key()).collect::<Vec<_>>().join(" ");
+                for p in store.plugins.values().filter(|p| p.enabled) {
+                    add("plugin", &p.name, "plugin", &all_roles, &p.description, &format!("skills: {} mcps: {}", p.skills.join(" "), p.mcps.join(" ")))?;
+                }
             }
-            let all_roles = AgentRole::ALL.iter().map(|r| r.key()).collect::<Vec<_>>().join(" ");
-            for p in store.plugins.values().filter(|p| p.enabled) {
-                add("plugin", &p.name, "plugin", &all_roles, &p.description, &format!("skills: {} mcps: {}", p.skills.join(" "), p.mcps.join(" ")))?;
-            }
+            tx.execute("INSERT OR REPLACE INTO ext_meta (key, val) VALUES ('fp', ?1)", params![fp])?;
+            tx.commit()?;
         }
-        tx.execute("INSERT OR REPLACE INTO ext_meta (key, val) VALUES ('fp', ?1)", params![fp])?;
-        tx.commit()?;
     }
 
     let role_key = role_filter.map(|r| r.key());

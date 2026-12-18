@@ -36,12 +36,15 @@ pub fn run_ragd_server(_data_dir: &Path, _model_dir: &Path, _dim: usize, _idle_s
 
 #[cfg(unix)]
 pub fn serve_embedder_on_socket(sock_path: &Path, embedder: &dyn Embedder, idle_timeout: Duration) -> Result<()> {
-    if let Some(p) = sock_path.parent() { fs::create_dir_all(p)?; }
+    if let Some(p) = sock_path.parent() {
+        fs::create_dir_all(p)?;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o700))?;
+    }
     let _ = fs::remove_file(sock_path);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().context("build ragd runtime")?;
     let res = rt.block_on(async {
         let listener = tokio::net::UnixListener::bind(sock_path).with_context(|| format!("bind {}", sock_path.display()))?;
-        let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
         loop {
             match tokio::time::timeout(idle_timeout, listener.accept()).await {
                 Ok(Ok((stream, _))) => if handle_conn_async(stream, embedder).await { break Ok(()); },
@@ -91,13 +94,15 @@ impl SharedEmbedder {
         let Ok(exe) = std::env::current_exe() else { return false; };
         if !exe.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.starts_with("mochi")) { return false; }
         let idle = std::env::var("MOCHI_RAGD_IDLE_SECS").unwrap_or_else(|_| DEFAULT_RAGD_IDLE_SECS.to_string());
-        let Ok(mut child) = std::process::Command::new(exe).args(["ragd", "--dim", &self.dim.to_string(), "--idle-secs", &idle]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() else { return false; };
+        let Ok(mut child) = std::process::Command::new(exe).args(["ragd", "--dim", &self.dim.to_string(), "--idle-secs", &idle]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn() else { return false; };
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if self.rpc(&RagdReq::Ping).is_ok() { return true; }
             if child.try_wait().ok().flatten().is_some() { return self.rpc(&RagdReq::Ping).is_ok(); }
             std::thread::sleep(Duration::from_millis(80));
         }
+        let _ = child.kill();
+        let _ = child.wait();
         false
     }
     #[cfg(unix)]

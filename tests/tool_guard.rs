@@ -291,8 +291,8 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
         .to_string(),
     );
     assert!(
-        bad_prune.contains("unknown_call_ids") && bad_prune.contains("c99") && bad_prune.contains("[c1]"),
-        "unknown call_id must fail Stage 1 listing live handles: {bad_prune}"
+        !bad_prune.accepted && bad_prune.message.contains("unknown_call_ids") && bad_prune.message.contains("c99") && bad_prune.message.contains("[c1]"),
+        "unknown call_id must fail Stage 1 listing live handles: {}", bad_prune.message
     );
     let bad_note = mochi::freehand::apply_guarded_mark_prunable(
         GuardAgent::Specifier,
@@ -301,7 +301,7 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
         "m_bad_note",
         &json!({"call_ids": ["c1"], "note": "None"}).to_string(),
     );
-    assert!(bad_note.contains("placeholder_note"), "placeholder note must fail Stage 1: {bad_note}");
+    assert!(!bad_note.accepted && bad_note.message.contains("placeholder_note"), "placeholder note must fail Stage 1: {}", bad_note.message);
     let ok_prune = mochi::freehand::apply_guarded_mark_prunable(
         GuardAgent::Specifier,
         &panic_llm,
@@ -309,7 +309,7 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
         "m_ok",
         &json!({"call_ids": ["c1"], "note": "checked Cargo.toml"}).to_string(),
     );
-    assert!(ok_prune.starts_with("ok (1 marked"), "valid Stage-1 mark_prunable must succeed with 0 API calls: {ok_prune}");
+    assert!(ok_prune.accepted && ok_prune.message.starts_with("ok (1 marked"), "valid Stage-1 mark_prunable must succeed with 0 API calls: {}", ok_prune.message);
     let dup_prune = mochi::freehand::apply_guarded_mark_prunable(
         GuardAgent::Specifier,
         &panic_llm,
@@ -317,7 +317,7 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
         "m_dup",
         &json!({"call_ids": ["c1"], "note": null}).to_string(),
     );
-    assert!(dup_prune.contains("already_marked"), "already-marked ID must fail Stage 1: {dup_prune}");
+    assert!(!dup_prune.accepted && dup_prune.message.contains("already_marked"), "already-marked ID must fail Stage 1: {}", dup_prune.message);
 
     // 2. Stage 2 blocks Companion bash when inspecting source code -> bash NEVER runs!
     let mut reject_scope = HashMap::new();
@@ -2452,5 +2452,47 @@ async fn pillar2_closes_guard_bypasses_and_structured_prohibitions() -> Result<(
     let wr_states = wr_llm.recorded_decision_states();
     assert!(!wr_states.is_empty(), "web_search on 2nd follow-up must still invoke Stage-2 prohibition guard!");
     assert_eq!(wr_states[0].1["prohibitions"], json!(["Do not search for benchmark solutions", "Do not read third-party blog summaries"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pillar3_context_gate_invalid_json_mark_prunable_stays_armed_and_increments_breaker() -> Result<()> {
+    use mochi::agent_runtime::{CommonToolOutcome, ContextGate, RejectedCallBreaker, dispatch_common_tool};
+    use mochi::llm::ResourceMeter;
+    use mochi::transcript::Transcript;
+
+    let tmp = tempdir()?;
+    let cfg = MochiConfig::for_workspace(tmp.path());
+    let llm = MockLlmClient::new(Vec::<&str>::new());
+    let gctx = GuardContext::default();
+    let mut tx = Transcript::new("sys", None)?;
+    for i in 1..=5 {
+        let cid = format!("b{i}");
+        tx.push(ResponseItem::function_call(&cid, "bash", r#"{"command":"echo x","reason":"step"}"#))?;
+        tx.push_tagged_tool_output(&cid, &"X".repeat(12_000), None)?;
+    }
+    let mut meter = ResourceMeter::new(64, 22_000).with_compaction_ratio(0.75);
+    tx.sync_meter(&mut meter);
+    let mut cg = ContextGate::new(GuardAgent::Executor);
+    cg.before_llm_turn(&mut tx, &mut meter)?;
+    assert!(cg.is_armed(), "ContextGate must arm under high context");
+
+    let mut breaker = RejectedCallBreaker::default();
+    let mut pending_redirect = None;
+    for attempt in 1..=6 {
+        let out = dispatch_common_tool(
+            GuardAgent::Executor, &cfg, &llm, &gctx, &format!("mk_{attempt}"), "mark_prunable", "{broken_json",
+            None, Some(&mut cg), &mut breaker, &mut pending_redirect, None, None, &mut tx, &mut meter,
+        ).await?;
+        assert!(cg.is_armed(), "invalid JSON mark_prunable MUST keep ContextGate armed (attempt {attempt})");
+        if attempt == 2 {
+            assert!(pending_redirect.is_some(), "repeat #2 of invalid mark_prunable must trigger breaker redirect");
+        }
+        if attempt < 6 {
+            assert!(matches!(out, CommonToolOutcome::Handled { .. }));
+        } else {
+            assert!(matches!(out, CommonToolOutcome::Aborted(_)), "repeat #6 must abort via RejectedCallBreaker");
+        }
+    }
     Ok(())
 }

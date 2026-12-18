@@ -1,11 +1,11 @@
-use crate::{fs_util::atomic_write_private, openai_types::ToolDefinition, prompts::extract_json_value};
+use crate::{fs_util::{FileLock, atomic_write_private, lock_file}, openai_types::ToolDefinition, prompts::extract_json_value};
 use anyhow::{Context, Result, anyhow, bail};
 use jiff::{Timestamp, tz::Offset};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
-    fs::{self, OpenOptions},
+    fs,
     path::PathBuf,
     str::FromStr,
     sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}},
@@ -165,13 +165,7 @@ impl CronExpr {
     }
 }
 
-fn days_in_month(year: i16, month: u8) -> u8 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        2 => if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 },
-        _ => 30,
-    }
-}
+fn days_in_month(year: i16, month: u8) -> u8 { jiff::civil::date(year, month as i8, 1).days_in_month() as u8 }
 
 fn advance_day(year: &mut i16, month: &mut u8, day: &mut u8) {
     *day += 1;
@@ -239,26 +233,24 @@ impl ScheduleStore {
     pub fn new(data_dir: PathBuf) -> Self { Self { data_dir } }
     pub fn path(&self) -> PathBuf { self.data_dir.join("schedules.json") }
 
-    fn lock_file(&self) -> Result<fs::File> {
-        fs::create_dir_all(&self.data_dir)?;
-        let f = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(self.data_dir.join(".schedules.lock"))?;
-        f.lock().context("lock schedules store")?;
-        Ok(f)
-    }
+    fn lock_store(&self) -> Result<FileLock> { lock_file(&self.data_dir.join(".schedules.lock")) }
 
-    fn load_unlocked(&self) -> PersistedSchedules {
-        fs::read_to_string(self.path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    fn load_unlocked(&self) -> Result<PersistedSchedules> {
+        let p = self.path();
+        if !p.exists() { return Ok(PersistedSchedules::default()); }
+        let raw = fs::read_to_string(&p).with_context(|| format!("read schedules {}", p.display()))?;
+        serde_json::from_str(&raw).with_context(|| format!("parse corrupt schedules file {}", p.display()))
     }
 
     fn save_unlocked(&self, data: &PersistedSchedules) -> Result<()> {
         atomic_write_private(self.path(), &serde_json::to_vec_pretty(data)?)
     }
 
-    pub fn list_all(&self) -> Result<Vec<ScheduleEntry>> { let _l = self.lock_file()?; Ok(self.load_unlocked().entries) }
+    pub fn list_all(&self) -> Result<Vec<ScheduleEntry>> { let _l = self.lock_store()?; Ok(self.load_unlocked()?.entries) }
 
     pub fn upsert(&self, entry: ScheduleEntry) -> Result<()> {
-        let _l = self.lock_file()?;
-        let mut data = self.load_unlocked();
+        let _l = self.lock_store()?;
+        let mut data = self.load_unlocked()?;
         let (ev_id, ev_kind, ev_conv) = (entry.id.clone(), format!("{:?}", entry.trigger), entry.conversation_id.clone());
         data.entries.retain(|e| e.id != entry.id);
         data.entries.push(entry);
@@ -270,8 +262,8 @@ impl ScheduleStore {
     }
 
     pub fn remove(&self, id: &str) -> Result<bool> {
-        let _l = self.lock_file()?;
-        let mut data = self.load_unlocked();
+        let _l = self.lock_store()?;
+        let mut data = self.load_unlocked()?;
         let before = data.entries.len();
         data.entries.retain(|e| e.id != id);
         let removed = data.entries.len() < before;
@@ -285,8 +277,8 @@ impl ScheduleStore {
     }
 
     pub fn pop_due_daemons(&self, now_ms: i64) -> Result<Vec<ScheduleEntry>> {
-        let _l = self.lock_file()?;
-        let mut data = self.load_unlocked();
+        let _l = self.lock_store()?;
+        let mut data = self.load_unlocked()?;
         let (mut fired, mut kept) = (Vec::new(), Vec::with_capacity(data.entries.len()));
         let now_ts = Timestamp::from_millisecond(now_ms).unwrap_or_else(|_| Timestamp::now());
         for mut e in data.entries {
@@ -360,17 +352,22 @@ impl ScheduleManager {
         for (_, slot) in self.slots.drain() { slot.active.store(false, Ordering::Relaxed); slot.handle.abort(); }
     }
 
-    pub fn handle_tool_call(&mut self, raw_args: &str) -> String {
+    pub fn handle_tool_call(&mut self, raw_args: &str) -> String { self.handle_tool_call_typed(raw_args).1 }
+
+    pub fn handle_tool_call_typed(&mut self, raw_args: &str) -> (bool, String) {
         self.prune_inactive();
-        let Ok(v) = extract_json_value(raw_args) else { return "schedule error: invalid JSON arguments.".into(); };
+        let Ok(v) = extract_json_value(raw_args) else { return (false, "schedule error: invalid JSON arguments.".into()); };
         match v.get("action").and_then(Value::as_str).unwrap_or("") {
-            "list" => self.format_list(),
+            "list" => (false, self.format_list()),
             "cancel" => {
                 let id = v.get("schedule_id").and_then(Value::as_str).unwrap_or("").trim();
-                if id.is_empty() { "schedule error: `schedule_id` is required for action='cancel'.".into() } else { self.cancel_by_id(id) }
+                (false, if id.is_empty() { "schedule error: `schedule_id` is required for action='cancel'.".into() } else { self.cancel_by_id(id) })
             }
-            "set" => self.create_from_json(&v).unwrap_or_else(|e| format!("schedule error: {e}")),
-            other => format!("schedule error: unknown action '{other}' (expected 'set', 'list', or 'cancel')."),
+            "set" => match self.create_from_json(&v) {
+                Ok(msg) => (true, msg),
+                Err(e) => (false, format!("schedule error: {e}")),
+            },
+            other => (false, format!("schedule error: unknown action '{other}' (expected 'set', 'list', or 'cancel').")),
         }
     }
 

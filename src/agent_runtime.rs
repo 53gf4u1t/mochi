@@ -124,7 +124,9 @@ impl PlanGate {
                 self.version += 1; plan.version = self.version;
                 if is_revision && !plan.known_facts.is_empty() { self.verified_revision = true; }
                 let toml_text = plan.to_toml_string().unwrap_or_default();
-                let _ = atomic_write(&self.plan_path, &toml_text);
+                if let Err(e) = atomic_write(&self.plan_path, &toml_text) {
+                    return (false, format!("Blocked [plan_write_error]: failed to save plan to `{}`: {e}", self.plan_path.display()));
+                }
                 let note = if self.needs_turn2_revision() {
                     "Turn-1 plan approved. Execute Batch 1 recon/repro in parallel, then call `plan` again with observed `known_facts` before editing, publishing, or finalizing."
                 } else {
@@ -151,12 +153,17 @@ impl RejectedCallBreaker {
         let sig = (tool.to_string(), norm);
         if self.last_sig.as_ref() == Some(&sig) { self.consecutive_repeats += 1; } else { self.last_sig = Some(sig); self.consecutive_repeats = 1; }
         if self.consecutive_repeats >= 6 {
-            BreakerAction::Abort(format!("aborted after {} consecutive identical rejected `{tool}` calls", self.consecutive_repeats))
+            BreakerAction::Abort(format!("aborted after {} consecutive rejected `{tool}` calls without corrective action", self.consecutive_repeats))
         } else if self.consecutive_repeats >= 2 {
-            BreakerAction::InjectRedirect(format!(
-                "You repeated the exact same rejected `{tool}` call {} times verbatim with identical arguments. Stop replaying the same call—change your arguments, address the block message, or switch to a different approach/tool.",
-                self.consecutive_repeats
-            ))
+            let msg = if tool == "done" {
+                format!("STOP calling `done`. Your last {} `done` calls were rejected with zero corrective actions in between. Read the rejection above and run `bash` NOW to fix the exact missing Adapter or failing check before calling `done` again.", self.consecutive_repeats)
+            } else {
+                format!(
+                    "You repeated the exact same rejected `{tool}` call {} times verbatim with identical arguments. Stop replaying the same call—change your arguments, address the block message, or switch to a different approach/tool.",
+                    self.consecutive_repeats
+                )
+            };
+            BreakerAction::InjectRedirect(msg)
         } else { BreakerAction::None }
     }
     pub fn track_rejection(&mut self, tool: &str, raw_args: &str, pending_redirect: &mut Option<String>) -> Option<String> {
@@ -192,7 +199,7 @@ pub async fn run_llm_turn(
     on_delta: Option<TextDeltaCallback>,
 ) -> Result<LlmTurnResult> {
     meter.turn = step;
-    let (pruned, compacted) = drv.maybe_gc_or_compact(transcript, meter, llm)?;
+    let (pruned, compacted) = drv.maybe_gc_or_compact_for(transcript, meter, llm, role, session_id)?;
     transcript.sync_meter(meter);
     if let Some(cg) = context_gate { cg.before_llm_turn(transcript, meter)?; }
     let mut req = ResponseRequest::new(model, transcript.input_items()).with_instructions(instructions).with_tools(tools, ToolChoice::Auto).with_session_id(session_id);
@@ -235,7 +242,12 @@ pub fn collect_bash_batch(
                 ));
                 raw_args.push(args.clone());
             }
-            Err(_) => { transcript.push(ResponseItem::function_call_output(cid, format!("Invalid JSON arguments.\n{budget}")))?; }
+            Err(_) => {
+                let aborted = breaker.track_rejection("bash", args, pending_redirect);
+                transcript.sync_meter(meter);
+                transcript.push(ResponseItem::function_call_output(cid, format!("Invalid JSON arguments.\n{budget}")))?;
+                if aborted.is_some() { return Ok(CollectedBashBatch { batch, raw_args, aborted }); }
+            }
         }
     }
     Ok(CollectedBashBatch { batch, raw_args, aborted: None })
@@ -276,11 +288,16 @@ pub async fn dispatch_common_tool(
     transcript: &mut Transcript, meter: &mut ResourceMeter,
 ) -> Result<CommonToolOutcome> {
     if name == "mark_prunable" {
-        let ack = apply_guarded_mark_prunable(agent, llm, transcript, cid, args);
-        let aborted = if ack.starts_with("Blocked [") { breaker.track_rejection(name, args, pending_redirect) }
-            else { breaker.record_progress(); if let Some(cg) = context_gate { cg.record_pruned(meter); } None };
+        let outcome = apply_guarded_mark_prunable(agent, llm, transcript, cid, args);
         transcript.sync_meter(meter);
-        transcript.push(ResponseItem::function_call_output(cid, format!("{ack}\n{}", meter.format())))?;
+        let aborted = if !outcome.accepted {
+            breaker.track_rejection(name, args, pending_redirect)
+        } else {
+            breaker.record_progress();
+            if let Some(cg) = context_gate { cg.record_pruned(meter); }
+            None
+        };
+        transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{}", outcome.message, meter.format())))?;
         return Ok(aborted.map_or(CommonToolOutcome::Handled { async_dispatched: false }, CommonToolOutcome::Aborted));
     }
     if let Some(cg) = context_gate.as_deref() && let Some(msg) = cg.check_tool_allowed(llm, name) {
@@ -299,25 +316,29 @@ pub async fn dispatch_common_tool(
         return Ok(aborted.map_or(CommonToolOutcome::Handled { async_dispatched: false }, CommonToolOutcome::Aborted));
     }
     if crate::web_research::is_web_research_tool(name) {
-        let (dispatched, out) = if let Some(w) = web {
-            handle_web_research_call_guarded(agent, config, llm, gctx, w, name, args).await.unwrap_or_else(|| (false, format!("Web research tool `{name}` failed.")))
-        } else { (false, "Web research is disabled.".into()) };
-        let aborted = if dispatched {
+        let outcome = if let Some(w) = web {
+            handle_web_research_call_guarded(agent, config, llm, gctx, w, name, args).await.unwrap_or_else(|| crate::web_research::WebResearchCallOutcome {
+                dispatched: false, blocked: false, output: format!("Web research tool `{name}` failed."),
+            })
+        } else {
+            crate::web_research::WebResearchCallOutcome { dispatched: false, blocked: false, output: "Web research is disabled.".into() }
+        };
+        let aborted = if outcome.dispatched {
             if let Some(pg) = plan_gate { pg.record_recon_exec(); }
             breaker.record_progress(); None
-        } else if out.starts_with("Blocked [") { breaker.track_rejection(name, args, pending_redirect) } else { None };
+        } else if outcome.blocked { breaker.track_rejection(name, args, pending_redirect) } else { None };
         transcript.sync_meter(meter);
-        transcript.push_tagged_tool_output(cid, &out, Some(meter))?;
-        return Ok(aborted.map_or(CommonToolOutcome::Handled { async_dispatched: dispatched }, CommonToolOutcome::Aborted));
+        transcript.push_tagged_tool_output(cid, &outcome.output, Some(meter))?;
+        return Ok(aborted.map_or(CommonToolOutcome::Handled { async_dispatched: outcome.dispatched }, CommonToolOutcome::Aborted));
     }
     if is_schedule_tool(name) && let Some(sc) = sched {
         let (out, dispatched, aborted) = match extract_json_value(args) {
             Ok(v) => {
                 let gv = guard_schedule(agent, llm, &v);
-                if gv.passed { breaker.record_progress(); let o = sc.handle_tool_call(args); let d = o.starts_with("ok"); (o, d, None) }
+                if gv.passed { breaker.record_progress(); let (d, o) = sc.handle_tool_call_typed(args); (o, d, None) }
                 else { (gv.feedback, false, breaker.track_rejection(name, args, pending_redirect)) }
             }
-            Err(_) => ("Invalid JSON arguments.".into(), false, None),
+            Err(_) => ("Invalid JSON arguments.".into(), false, breaker.track_rejection(name, args, pending_redirect)),
         };
         transcript.sync_meter(meter);
         transcript.push_tagged_tool_output(cid, &out, Some(meter))?;
@@ -395,5 +416,9 @@ pub async fn compile_and_validate_probe(config: &MochiConfig, probe_path: &Path,
 
 pub fn reconcile_ledger_locked(config: &MochiConfig) {
     let probes_dir = config.probes_dir();
-    let _ = LivingLedger::update_locked(&config.ledger_path(), |prev| Ok(LivingLedger::reconcile_from_probes_dir(&probes_dir, &prev)?.0));
+    if let Err(e) = LivingLedger::update_locked(&config.ledger_path(), |prev| Ok(LivingLedger::reconcile_from_probes_dir(&probes_dir, &prev)?.0)) {
+        crate::system_log::emit(config.project_id.as_deref(), config.conversation_id.as_deref(), crate::system_log::SystemEventKind::ProbeEvent {
+            probe_name: "ledger".into(), phase: "reconcile_error".into(), passed: Some(false), version: None, duration_ms: 0, detail: e.to_string(),
+        });
+    }
 }

@@ -955,7 +955,7 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
         "expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"],
         "contingency": null
     }).to_string();
-    let (ok1, out1) = handle_web_research_call_guarded(
+    let res1 = handle_web_research_call_guarded(
         GuardAgent::Specifier,
         &cfg,
         mock_llm.as_ref(),
@@ -966,7 +966,7 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
     )
     .await
     .expect("handled");
-    assert!(ok1 && out1 == "ok (wr-1)", "unexpected: ({ok1}, {out1})");
+    assert!(res1.dispatched && !res1.blocked && res1.output == "ok (wr-1)", "unexpected: ({}, {})", res1.dispatched, res1.output);
 
     // 2. Duplicate spawn with equivalent whitespace/casing while running OR completed MUST reject with dispatched_ok == false!
     let done_notif = mgr.wait_for_next().await.expect("worker finishes");
@@ -981,7 +981,7 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
         "contingency": null
     }).to_string();
     let calls_before_dup = mock_llm.recorded_calls().len();
-    let (ok_dup, out_dup) = handle_web_research_call_guarded(
+    let res_dup = handle_web_research_call_guarded(
         GuardAgent::Specifier,
         &cfg,
         mock_llm.as_ref(),
@@ -992,8 +992,8 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
     )
     .await
     .expect("handled");
-    assert!(!ok_dup, "completed duplicate spawn must NOT report dispatched_ok=true");
-    assert!(out_dup.contains("duplicate") && out_dup.contains("wr-1"), "got: {out_dup}");
+    assert!(!res_dup.dispatched && res_dup.blocked, "completed duplicate spawn must NOT report dispatched=true");
+    assert!(res_dup.output.contains("duplicate") && res_dup.output.contains("wr-1"), "got: {}", res_dup.output);
     assert_eq!(
         mock_llm.recorded_calls().len(),
         calls_before_dup,
@@ -1006,7 +1006,7 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
         "objective": "Check additional schema fields", "rationale": "Need missing field details",
         "new_facts": [], "requirements": ["Return missing field details"], "prohibitions": []
     }).to_string();
-    let (ok_bad, out_bad) = handle_web_research_call_guarded(
+    let res_bad = handle_web_research_call_guarded(
         GuardAgent::Specifier,
         &cfg,
         mock_llm.as_ref(),
@@ -1017,7 +1017,7 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
     )
     .await
     .expect("handled");
-    assert!(!ok_bad && out_bad.contains("unknown research_id"));
+    assert!(!res_bad.dispatched && res_bad.blocked && res_bad.output.contains("unknown research_id"));
     assert_eq!(
         mock_llm.recorded_calls().len(),
         calls_before_dup,
@@ -1028,7 +1028,7 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
         "research_id": "wr-99",
         "reason": "no longer needed for verification"
     }).to_string();
-    let (ok_kill, out_kill) = handle_web_research_call_guarded(
+    let res_kill = handle_web_research_call_guarded(
         GuardAgent::Specifier,
         &cfg,
         mock_llm.as_ref(),
@@ -1039,7 +1039,7 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
     )
     .await
     .expect("handled");
-    assert!(!ok_kill && out_kill.contains("wr-99"));
+    assert!(!res_kill.dispatched && res_kill.blocked && res_kill.output.contains("wr-99"));
     assert_eq!(mock_llm.recorded_calls().len(), calls_before_dup);
     Ok(())
 }
@@ -1202,5 +1202,72 @@ fn context_gate_reasoning_paired_gc_and_three_tier_resource_meter() -> Result<()
     );
     tx.sync_meter(&mut gate_meter);
     assert!(gate_meter.context_tokens < 4_000, "context must drop sharply after reasoning-paired GC, got {}", gate_meter.context_tokens);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pillar3_web_research_failed_query_retryable_and_underscore_plugin_skills_discovered() -> Result<()> {
+    use mochi::ext_router::ExtensionsStore;
+    use mochi::protocol::DelegationPacket;
+    use mochi::skills::discover_skills;
+    use mochi::web_research::{WebResearchManager, WebToolkit};
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws)?;
+
+    // 1. Failed web_search query must NOT poison `queries_run` dedup so retries aren't falsely blocked!
+    let mock_llm = Arc::new(MockLlmClient::new([
+        ResponseItem::function_call("q1", "web_search", r#"{"query":"alpha retryable query","reason":"first attempt"}"#),
+        ResponseItem::function_call("q2", "web_search", r#"{"query":"alpha retryable query","reason":"retry after transient failure"}"#),
+        ResponseItem::assistant("Done after retry."),
+    ]));
+    // Disable all search backends (independent of host config.json) so web_search deterministically returns an error with zero network calls.
+    let mut tk = WebToolkit::new(data.clone(), 0, None);
+    tk.search = Arc::new(
+        mochi::web_search::RustXngClient::new(data.clone(), 0, None)
+            .with_exa(None, None)
+            .with_tinyfish(None, None)
+            .with_firecrawl(false, None, None)
+            .with_freellmapi(None, None)
+            .with_rustxng_enabled(false),
+    );
+    let mut mgr = WebResearchManager::new(
+        Arc::clone(&mock_llm) as Arc<dyn LlmClient>,
+        "mock-model".into(),
+        tk,
+        Some(tmp.path().join("research")),
+    );
+    let _rid = mgr.spawn_packet(&DelegationPacket::simple("retry test", "verify failed query not poisoned", "report", "done"), mochi::envelope::Entity::Specifier)?;
+    let notif = mgr.wait_for_next().await.expect("worker finishes");
+    assert!(notif.ok);
+    let calls = mock_llm.recorded_calls();
+    assert_eq!(calls.len(), 3);
+    let q2_out = calls[2].input.iter().find_map(|it| match it {
+        ResponseItem::FunctionCallOutput { call_id, output } if call_id == "q2" => Some(output.as_str()),
+        _ => None,
+    }).expect("q2 tool output recorded");
+    assert!(!q2_out.contains("duplicate"), "failed web_search must NOT be recorded in queries_run dedup: {q2_out}");
+    assert!(q2_out.contains("web_search error:"), "second attempt must actually execute web_search again: {q2_out}");
+
+    // 2. Plugin directory containing underscores (`my_plugin`) must NOT be skipped during skill discovery!
+    let skill_dir = data.join("extensions/plugins/my_plugin/skills/helper-skill");
+    fs::create_dir_all(&skill_dir)?;
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: helper-skill\ndescription: Helper inside underscore plugin\n---\nUse this helper.\n",
+    )?;
+    let mut store = ExtensionsStore::default();
+    store.plugins.insert("my_plugin".into(), mochi::ext_router::PluginRecord {
+        name: "my_plugin".into(), version: "1.0.0".into(), description: "test".into(),
+        enabled: true, source: "local".into(), skills: vec!["helper-skill".into()], mcps: vec![],
+    });
+    let discovered = discover_skills(&ws, &data, &store);
+    assert!(
+        discovered.iter().any(|s| s.name == "helper-skill"),
+        "skills inside underscore-named plugin `my_plugin` must be discovered, got: {:?}",
+        discovered.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
     Ok(())
 }

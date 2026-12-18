@@ -5,17 +5,18 @@ use crate::llm::LlmClient;
 use crate::probe::ProbeSpec;
 use crate::probe_workers::{adjudicate_probe_appeal_standalone, run_planned_probe_lifecycle, run_probe_hardening_loop};
 use crate::protocol::DelegationPacket;
-use crate::rust_probe::discover_probes_in_dir;
+use crate::rust_probe::discover_probes_in_dir_caged;
 use crate::session::sanitize_slug;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 const MAX_CONCURRENT_PROBE_AUTHORS: usize = 4;
 
@@ -57,15 +58,30 @@ pub enum PlanEvent {
 #[derive(Default)]
 pub struct ProbeWriteGuard {
     active: AtomicUsize,
+    notify: Notify,
     permitted_hashes: Mutex<HashMap<PathBuf, HashSet<String>>>,
 }
 
 pub struct ProbeWritePermit<'a> { guard: &'a ProbeWriteGuard }
-impl Drop for ProbeWritePermit<'_> { fn drop(&mut self) { self.guard.active.fetch_sub(1, Ordering::AcqRel); } }
+impl Drop for ProbeWritePermit<'_> {
+    fn drop(&mut self) {
+        if self.guard.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.guard.notify.notify_waiters();
+        }
+    }
+}
 
 impl ProbeWriteGuard {
     pub fn begin_write(&self) -> ProbeWritePermit<'_> { self.active.fetch_add(1, Ordering::AcqRel); ProbeWritePermit { guard: self } }
     pub fn active_writes(&self) -> usize { self.active.load(Ordering::Acquire) }
+
+    pub async fn wait_until_idle(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.active.load(Ordering::Acquire) == 0 { return; }
+            notified.await;
+        }
+    }
 
     pub fn record_hash(&self, path: &Path) {
         let Ok(bytes) = std::fs::read(path) else { return };
@@ -87,7 +103,13 @@ pub struct ProbeVersion { pub version: u64, pub spec: ProbeSpec, pub changelog: 
 
 pub struct ProbeUpdateRequest { pub item: ProbePlanItem, pub ready_tx: oneshot::Sender<Result<(PathBuf, ProbeSpec)>> }
 pub struct ProbeAppealRequest { pub appeal: Appeal, pub reply_tx: oneshot::Sender<Result<AppealResolution>> }
-pub type ProbeReadyWaiter = oneshot::Receiver<Result<(PathBuf, ProbeSpec)>>;
+pub struct ProbeReadyWaiter {
+    rx: oneshot::Receiver<Result<(PathBuf, ProbeSpec)>>,
+    abort: Option<AbortHandle>,
+}
+impl ProbeReadyWaiter {
+    fn new(rx: oneshot::Receiver<Result<(PathBuf, ProbeSpec)>>, abort: Option<AbortHandle>) -> Self { Self { rx, abort } }
+}
 pub type LoadedProbes = Vec<(PathBuf, ProbeSpec)>;
 
 struct ProbeWorkerEntry {
@@ -95,7 +117,7 @@ struct ProbeWorkerEntry {
     tx: watch::Sender<ProbeVersion>,
     update_tx: mpsc::UnboundedSender<ProbeUpdateRequest>,
     appeal_tx: mpsc::UnboundedSender<ProbeAppealRequest>,
-    handle: JoinHandle<()>,
+    handle: Option<JoinHandle<()>>,
 }
 
 pub struct ProbeHub {
@@ -130,51 +152,60 @@ impl ProbeHub {
     }
 
     pub fn apply_plan(&self, config: MochiConfig, llm: Arc<dyn LlmClient>, upsert_probes: Vec<ProbePlanItem>, remove_probes: &[String]) -> Vec<ProbeReadyWaiter> {
-        let mut workers = self.workers.lock();
-        let mut removed_any = false;
-        for rem in remove_probes {
-            let slug = sanitize_slug(rem);
-            if let Some(entry) = workers.remove(&slug) { entry.handle.abort(); removed_any = true; }
-            let _ = std::fs::remove_file(config.probes_dir().join(format!("{slug}.rs")));
-        }
-        if removed_any { self.notify.notify_waiters(); }
-
-        let (mut seen, mut waiters) = (HashSet::with_capacity(upsert_probes.len()), Vec::with_capacity(upsert_probes.len()));
-        for mut item in upsert_probes {
-            let base = sanitize_slug(&item.probe_name);
-            let (mut slug, mut suffix) = (base.clone(), 2usize);
-            while !seen.insert(slug.clone()) { slug = format!("{base}_{suffix}"); suffix += 1; }
-            item.probe_name = slug.clone();
-
-            if let Some(entry) = workers.get(&slug) && !entry.handle.is_finished() {
-                let (ready_tx, ready_rx) = oneshot::channel();
-                let mut cur = entry.rx.borrow().clone();
-                cur.finalized = false;
-                let _ = entry.tx.send(cur);
-                self.notify.notify_waiters();
-                if entry.update_tx.send(ProbeUpdateRequest { item: item.clone(), ready_tx }).is_ok() {
-                    waiters.push(ready_rx);
-                    continue;
+        let mut paths_to_delete = Vec::with_capacity(remove_probes.len());
+        let waiters = {
+            let mut workers = self.workers.lock();
+            let mut removed_any = false;
+            for rem in remove_probes {
+                let slug = sanitize_slug(rem);
+                if let Some(entry) = workers.remove(&slug) {
+                    if let Some(h) = entry.handle { h.abort(); }
+                    removed_any = true;
                 }
+                paths_to_delete.push(config.probes_dir().join(format!("{slug}.rs")));
             }
-            let probe_path = config.probes_dir().join(format!("{slug}.rs"));
-            let prev_version = workers.get(&slug).map(|e| e.rx.borrow().version).unwrap_or(0);
-            if let Some(old) = workers.remove(&slug) { old.handle.abort(); }
-            let placeholder = ProbeSpec {
-                name: slug.clone(), resource_version: format!("v{prev_version}"),
-                summary: None, context: None, constraints: vec![], probe_source_path: Some(probe_path.clone()),
-                probe_binary: None, probe_source_hash: None, requests: vec![],
-            };
-            let (tx, rx) = watch::channel(ProbeVersion { version: prev_version, spec: placeholder, changelog: "authoring".into(), finalized: false });
-            let (ready_tx, ready_rx) = oneshot::channel();
-            let ((update_tx, update_rx), (appeal_tx, appeal_rx)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
-            let (cfg_c, llm_c, sem_c, notify_c, tx_c, wg_c) = (config.clone(), Arc::clone(&llm), Arc::clone(&self.sem), Arc::clone(&self.notify), tx.clone(), Arc::clone(&self.write_guard));
-            let handle = tokio::spawn(async move {
-                run_planned_probe_lifecycle(cfg_c, llm_c, item, probe_path, prev_version, sem_c, ready_tx, tx_c, update_rx, appeal_rx, notify_c, wg_c).await;
-            });
-            workers.insert(slug, ProbeWorkerEntry { rx, tx, update_tx, appeal_tx, handle });
-            waiters.push(ready_rx);
-        }
+            if removed_any { self.notify.notify_waiters(); }
+
+            let (mut seen, mut waiters) = (HashSet::with_capacity(upsert_probes.len()), Vec::with_capacity(upsert_probes.len()));
+            for mut item in upsert_probes {
+                let base = sanitize_slug(&item.probe_name);
+                let (mut slug, mut suffix) = (base.clone(), 2usize);
+                while !seen.insert(slug.clone()) { slug = format!("{base}_{suffix}"); suffix += 1; }
+                item.probe_name = slug.clone();
+
+                if let Some(entry) = workers.get(&slug) && entry.handle.as_ref().is_some_and(|h| !h.is_finished()) {
+                    let (ready_tx, ready_rx) = oneshot::channel();
+                    let mut cur = entry.rx.borrow().clone();
+                    cur.finalized = false;
+                    let _ = entry.tx.send(cur);
+                    self.notify.notify_waiters();
+                    if entry.update_tx.send(ProbeUpdateRequest { item: item.clone(), ready_tx }).is_ok() {
+                        waiters.push(ProbeReadyWaiter::new(ready_rx, None));
+                        continue;
+                    }
+                }
+                let probe_path = config.probes_dir().join(format!("{slug}.rs"));
+                let prev_version = workers.get(&slug).map(|e| e.rx.borrow().version).unwrap_or(0);
+                if let Some(old) = workers.remove(&slug) && let Some(h) = old.handle { h.abort(); }
+                let placeholder = ProbeSpec {
+                    name: slug.clone(), resource_version: format!("v{prev_version}"),
+                    summary: None, context: None, constraints: vec![], probe_source_path: Some(probe_path.clone()),
+                    probe_binary: None, probe_source_hash: None, requests: vec![],
+                };
+                let (tx, rx) = watch::channel(ProbeVersion { version: prev_version, spec: placeholder, changelog: "authoring".into(), finalized: false });
+                let (ready_tx, ready_rx) = oneshot::channel();
+                let ((update_tx, update_rx), (appeal_tx, appeal_rx)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+                let (cfg_c, llm_c, sem_c, notify_c, tx_c, wg_c) = (config.clone(), Arc::clone(&llm), Arc::clone(&self.sem), Arc::clone(&self.notify), tx.clone(), Arc::clone(&self.write_guard));
+                let handle = tokio::spawn(async move {
+                    run_planned_probe_lifecycle(cfg_c, llm_c, item, probe_path, prev_version, sem_c, ready_tx, tx_c, update_rx, appeal_rx, notify_c, wg_c).await;
+                });
+                let abort = handle.abort_handle();
+                workers.insert(slug, ProbeWorkerEntry { rx, tx, update_tx, appeal_tx, handle: Some(handle) });
+                waiters.push(ProbeReadyWaiter::new(ready_rx, Some(abort)));
+            }
+            waiters
+        };
+        for p in paths_to_delete { let _ = std::fs::remove_file(p); }
         waiters
     }
 
@@ -185,10 +216,13 @@ impl ProbeHub {
         for (path, spec) in probes {
             let (tx, rx) = watch::channel(ProbeVersion { version: 1, spec: spec.clone(), changelog: "initial".into(), finalized: !enabled });
             let ((update_tx, update_rx), (appeal_tx, appeal_rx)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
-            let handle = if enabled {
-                let (cfg_c, llm_c, p_c, s_c, notify_c, tx_c, wg_c) = (config.clone(), Arc::clone(&llm), path.clone(), spec.clone(), Arc::clone(&hub.notify), tx.clone(), Arc::clone(&hub.write_guard));
-                tokio::spawn(async move { run_probe_hardening_loop(cfg_c, llm_c, p_c, s_c, tx_c, update_rx, appeal_rx, notify_c, wg_c).await; })
-            } else { tokio::spawn(async {}) };
+            let handle = enabled.then(|| {
+                let (cfg_c, llm_c, p_c, s_c, sem_c, notify_c, tx_c, wg_c) = (
+                    config.clone(), Arc::clone(&llm), path.clone(), spec.clone(),
+                    Arc::clone(&hub.sem), Arc::clone(&hub.notify), tx.clone(), Arc::clone(&hub.write_guard),
+                );
+                tokio::spawn(async move { run_probe_hardening_loop(cfg_c, llm_c, p_c, s_c, sem_c, tx_c, update_rx, appeal_rx, notify_c, wg_c).await; })
+            });
             workers.insert(spec.name.clone(), ProbeWorkerEntry { rx, tx, update_tx, appeal_tx, handle });
         }
         drop(workers);
@@ -196,18 +230,29 @@ impl ProbeHub {
     }
 
     pub async fn wait_ready(waiters: Vec<ProbeReadyWaiter>) -> Result<LoadedProbes> {
-        let (mut out, mut errs) = (Vec::with_capacity(waiters.len()), Vec::new());
-        for rx in waiters {
-            match rx.await {
-                Ok(Ok(pair)) => out.push(pair),
-                Ok(Err(e)) => errs.push(format!("{e:#}")),
-                Err(_) => errs.push("per-probe Specifier task terminated before publishing".into()),
+        let total = waiters.len();
+        let mut aborts: Vec<Option<AbortHandle>> = Vec::with_capacity(total);
+        let mut futs = FuturesUnordered::new();
+        for (idx, w) in waiters.into_iter().enumerate() {
+            aborts.push(w.abort);
+            futs.push(async move { (idx, w.rx.await) });
+        }
+        let mut out: Vec<(usize, (PathBuf, ProbeSpec))> = Vec::with_capacity(total);
+        while let Some((idx, res)) = futs.next().await {
+            match res {
+                Ok(Ok(pair)) => out.push((idx, pair)),
+                Ok(Err(e)) => {
+                    for h in aborts.into_iter().flatten() { h.abort(); }
+                    anyhow::bail!("Parallel per-Probe Specifier failure ({} succeeded before fail-fast abort):\n- {e:#}", out.len());
+                }
+                Err(_) => {
+                    for h in aborts.into_iter().flatten() { h.abort(); }
+                    anyhow::bail!("Parallel per-Probe Specifier failure ({} succeeded before fail-fast abort):\n- per-probe Specifier task terminated before publishing", out.len());
+                }
             }
         }
-        if !errs.is_empty() {
-            anyhow::bail!("Parallel per-Probe Specifier failure ({} failed, {} succeeded):\n- {}", errs.len(), out.len(), errs.join("\n- "));
-        }
-        Ok(out)
+        out.sort_by_key(|(idx, _)| *idx);
+        Ok(out.into_iter().map(|(_, p)| p).collect())
     }
 
     pub async fn wait_initial_probes(&self) -> Result<LoadedProbes> {
@@ -260,7 +305,7 @@ impl ProbeHub {
 
     pub async fn adjudicate_appeal(&self, config: &MochiConfig, llm: &Arc<dyn LlmClient>, appeal: &Appeal) -> Result<AppealResolution> {
         let slug = sanitize_slug(&appeal.probe_name);
-        let live_tx = self.workers.lock().get(&slug).filter(|e| !e.handle.is_finished()).map(|e| e.appeal_tx.clone());
+        let live_tx = self.workers.lock().get(&slug).filter(|e| e.handle.as_ref().is_some_and(|h| !h.is_finished())).map(|e| e.appeal_tx.clone());
         if let Some(appeal_tx) = live_tx {
             let (reply_tx, reply_rx) = oneshot::channel();
             if appeal_tx.send(ProbeAppealRequest { appeal: appeal.clone(), reply_tx }).is_ok() && let Ok(res) = reply_rx.await {
@@ -271,7 +316,7 @@ impl ProbeHub {
     }
 
     pub fn abort_all(&self) {
-        for (_, entry) in self.workers.lock().drain() { entry.handle.abort(); }
+        for (_, entry) in self.workers.lock().drain() { if let Some(h) = entry.handle { h.abort(); } }
         self.notify.notify_waiters();
     }
 }
@@ -303,8 +348,8 @@ pub fn snapshot_probes_compact(probes_dir: &Path, ledger_path: &Path) -> BTreeMa
 
 pub async fn validate_probes_dir(config: &MochiConfig, force: bool, on_event: &mut (dyn FnMut(PlanEvent) + Send)) -> Result<(String, bool, Option<LoadedProbes>)> {
     let (_, mut errs) = LivingLedger::reconcile_from_probes_dir(&config.probes_dir(), &LivingLedger::load(config.ledger_path()).unwrap_or_default())?;
-    let (pdir, wdir, cdir) = (config.probes_dir(), config.workspace_dir.clone(), config.cache_dir.join("probe_bins"));
-    let discovered = match tokio::task::spawn_blocking(move || discover_probes_in_dir(&pdir, &wdir, &cdir)).await.context("discover probes panicked")? {
+    let (pdir, cdir, sandbox) = (config.probes_dir(), config.cache_dir.join("probe_bins"), config.sandbox_enabled);
+    let discovered = match tokio::task::spawn_blocking(move || discover_probes_in_dir_caged(&pdir, &cdir, sandbox)).await.context("discover probes panicked")? {
         Ok(p) => {
             if p.is_empty() { errs.push(format!("no .rs Probes found in {} — plan non-empty Probes via `commit_probe_plan`", config.probes_dir().display())); }
             Some(p)

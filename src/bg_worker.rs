@@ -14,7 +14,7 @@ use crate::{
     provider_chain::ProviderChainClient,
     rag::RagStore,
     ragd::SharedEmbedder,
-    rust_probe::discover_probes_in_dir,
+    rust_probe::discover_probes_in_dir_caged,
     sandbox::{DenyAllApprover, PermissionApprover, TerminalApprover},
     session::SessionStore,
     system_log::{SystemEventKind, SystemLogLlmClient, TokenUsageTotals},
@@ -250,8 +250,8 @@ pub fn spawn_background_pipeline_worker(
                         Ok(authored) => {
                             let pdir = config.probes_dir();
                             let _ = LivingLedger::update_locked(&config.ledger_path(), |prev| Ok(LivingLedger::reconcile_from_probes_dir(&pdir, &prev)?.0));
-                            let (p2, w2, c2) = (config.probes_dir(), config.workspace_dir.clone(), config.cache_dir.join("probe_bins"));
-                            tokio::task::spawn_blocking(move || discover_probes_in_dir(&p2, &w2, &c2)).await.ok().and_then(Result::ok).unwrap_or(authored)
+                            let (p2, c2, sandbox) = (config.probes_dir(), config.cache_dir.join("probe_bins"), config.sandbox_enabled);
+                            tokio::task::spawn_blocking(move || discover_probes_in_dir_caged(&p2, &c2, sandbox)).await.ok().and_then(Result::ok).unwrap_or(authored)
                         }
                         Err(e) => { emit(UiUpdate::ProviderError(role_error(&settings, ModelRole::Specifier, format!("Specifier error: {e}"), None))); return; }
                     }
@@ -272,9 +272,11 @@ pub fn spawn_background_pipeline_worker(
                         Err(e) => { emit(UiUpdate::ProviderError(role_error(&settings, ModelRole::Specifier, format!("Contradiction update error: {e}"), None))); return; }
                     }
                 } else {
-                    let all = match discover_probes_in_dir(&config.probes_dir(), &config.workspace_dir, &config.cache_dir.join("probe_bins")) {
-                        Ok(p) => p,
-                        Err(e) => { emit(UiUpdate::WorkerError(format!("Reload probes: {e}"))); return; }
+                    let (p2, c2, sandbox) = (config.probes_dir(), config.cache_dir.join("probe_bins"), config.sandbox_enabled);
+                    let all = match tokio::task::spawn_blocking(move || discover_probes_in_dir_caged(&p2, &c2, sandbox)).await {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(e)) => { emit(UiUpdate::WorkerError(format!("Reload probes: {e}"))); return; }
+                        Err(e) => { emit(UiUpdate::WorkerError(format!("Reload probes panicked: {e}"))); return; }
                     };
                     match &resume_probe { Some(target) => all.into_iter().filter(|(_, s)| &s.name == target).collect(), None => all }
                 };

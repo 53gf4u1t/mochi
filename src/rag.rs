@@ -73,7 +73,8 @@ impl RagStore {
     pub fn search_multimodal(&self, embedder: &dyn Embedder, query: &str, image_b64s: &[String], top_k: usize) -> Result<Vec<SimilarExample>> { self.search_scoped_multimodal(embedder, query, image_b64s, top_k, None) }
     pub fn search_scoped(&self, embedder: &dyn Embedder, query: &str, top_k: usize, project: Option<&str>) -> Result<Vec<SimilarExample>> { self.search_scoped_multimodal(embedder, query, &[], top_k, project) }
     pub fn search_scoped_multimodal(&self, embedder: &dyn Embedder, query: &str, image_b64s: &[String], top_k: usize, project: Option<&str>) -> Result<Vec<SimilarExample>> {
-        if top_k == 0 || (self.base_index.as_ref().map_or(0, |i| i.size()) + self.delta_index.size()) == 0 || embedder.dim() != self.dim { return Ok(Vec::new()); }
+        self.check_dim(embedder)?;
+        if top_k == 0 || (self.base_index.as_ref().map_or(0, |i| i.size()) + self.delta_index.size()) == 0 { return Ok(Vec::new()); }
         let q_i8 = quantize_i8(&if image_b64s.is_empty() { embedder.embed_query(query)? } else { embedder.embed_multimodal_query(query, image_b64s)? });
         let allowed = project.map(|p| self.query_u64s("SELECT id FROM clone_examples WHERE project = ?1 ORDER BY id", params![p])).transpose()?;
         let fetch_k = (top_k * 3).max(16);
@@ -113,6 +114,7 @@ impl RagStore {
     pub fn compact_index(&mut self) -> Result<usize> { self.compact_index_inner(true) }
     fn compact_index_inner(&mut self, full_vacuum: bool) -> Result<usize> {
         let idx_path = self.index_path.clone().ok_or_else(|| anyhow!("cannot compact an in-memory RagStore"))?;
+        let _lock = crate::fs_util::lock_file(&idx_path.with_extension("lock"))?;
         let pending: usize = self.conn.query_row("SELECT COUNT(*) FROM clone_examples WHERE indexed = 0 AND vec_i8 IS NOT NULL", [], |r| r.get::<_, i64>(0).map(|n| n as usize))?;
         if pending == 0 && self.base_index.is_some() { return Ok(0); }
         let tmp = idx_path.with_extension(format!("usearch.tmp.{}", std::process::id()));

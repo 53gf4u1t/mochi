@@ -110,14 +110,15 @@ pub struct GuardSummary {
 }
 
 impl GuardSummary {
+    pub fn record(&mut self, ev: &GuardEventRecord) {
+        self.total_checks += 1;
+        if ev.passed { self.allowed += 1; } else if ev.stage == 1 { self.stage1_blocked += 1; } else { self.stage2_blocked += 1; }
+        *self.by_agent_tool.entry(format!("{}:{}", ev.agent, ev.tool)).or_insert(0) += 1;
+        for fm in &ev.failed_modes { *self.by_mode_failures.entry(fm.clone()).or_insert(0) += 1; }
+    }
     pub fn from_events(events: &[GuardEventRecord]) -> Self {
         let mut s = Self::default();
-        for ev in events {
-            s.total_checks += 1;
-            if ev.passed { s.allowed += 1; } else if ev.stage == 1 { s.stage1_blocked += 1; } else { s.stage2_blocked += 1; }
-            *s.by_agent_tool.entry(format!("{}:{}", ev.agent, ev.tool)).or_insert(0) += 1;
-            for fm in &ev.failed_modes { *s.by_mode_failures.entry(fm.clone()).or_insert(0) += 1; }
-        }
+        for ev in events { s.record(ev); }
         s
     }
 }
@@ -258,29 +259,35 @@ fn open_append_private(path: &Path) -> Result<File> {
     Ok(opts.open(path)?)
 }
 
+struct LogSink { path: PathBuf, file: Option<File> }
+
 pub struct SystemLog {
     seq: AtomicU64,
-    paths: Mutex<Vec<PathBuf>>,
+    sinks: Mutex<Vec<LogSink>>,
     in_memory: Mutex<Vec<SystemEvent>>,
     retain_memory: bool,
 }
 
 impl SystemLog {
     pub fn new(primary: Option<PathBuf>, mirror: Option<PathBuf>) -> Self {
-        let mut paths = Vec::new();
-        if let Some(p) = primary { paths.push(p); }
-        if let Some(m) = mirror && !paths.contains(&m) { paths.push(m); }
-        Self { seq: AtomicU64::new(1), paths: Mutex::new(paths), in_memory: Mutex::new(Vec::new()), retain_memory: false }
+        let mut sinks = Vec::new();
+        for p in [primary, mirror].into_iter().flatten() {
+            if !sinks.iter().any(|s: &LogSink| s.path == p) {
+                let file = open_append_private(&p).ok();
+                sinks.push(LogSink { path: p, file });
+            }
+        }
+        Self { seq: AtomicU64::new(1), sinks: Mutex::new(sinks), in_memory: Mutex::new(Vec::new()), retain_memory: false }
     }
     pub fn in_memory() -> Self {
-        Self { seq: AtomicU64::new(1), paths: Mutex::new(Vec::new()), in_memory: Mutex::new(Vec::new()), retain_memory: true }
+        Self { seq: AtomicU64::new(1), sinks: Mutex::new(Vec::new()), in_memory: Mutex::new(Vec::new()), retain_memory: true }
     }
     pub fn events(&self) -> Vec<SystemEvent> { self.in_memory.lock().clone() }
 
     pub fn add_mirror(&self, path: PathBuf) -> Result<()> {
-        let _ = open_append_private(&path)?;
-        let mut p = self.paths.lock();
-        if !p.contains(&path) { p.push(path); }
+        let file = open_append_private(&path)?;
+        let mut s = self.sinks.lock();
+        if !s.iter().any(|k| k.path == path) { s.push(LogSink { path, file: Some(file) }); }
         Ok(())
     }
 
@@ -291,13 +298,28 @@ impl SystemLog {
             project_id: project_id.map(str::to_string), conversation_id: conversation_id.map(str::to_string), kind,
         };
         if self.retain_memory { self.in_memory.lock().push(ev.clone()); }
-        let Ok(line) = serde_json::to_string(&ev) else { return };
-        for p in self.paths.lock().clone() {
-            if let Ok(mut f) = open_append_private(&p) { let _ = writeln!(f, "{line}"); }
+        let Ok(mut line) = serde_json::to_string(&ev) else { return };
+        line.push('\n');
+        let bytes = line.as_bytes();
+        let mut sinks = self.sinks.lock();
+        for sink in sinks.iter_mut() {
+            if sink.file.is_none() { sink.file = open_append_private(&sink.path).ok(); }
+            if let Some(f) = sink.file.as_mut() && f.write_all(bytes).is_err() {
+                sink.file = open_append_private(&sink.path).ok();
+                if let Some(f2) = sink.file.as_mut() { let _ = f2.write_all(bytes); }
+            }
         }
     }
 }
 
+#[derive(Default)]
+struct LiveSummaryAcc {
+    trace_count: usize,
+    warm_in: usize,
+    warm_cached: usize,
+    prefix_breaks: usize,
+    guard_summary: GuardSummary,
+}
 #[derive(Default)]
 struct PrefixSnapshot { inst_hash: [u8; 32], tools_hash: [u8; 32], item_hashes: Vec<[u8; 32]> }
 struct RunContext { started: Instant, model: String, transcript_dir: PathBuf, project_id: Option<String>, conversation_id: Option<String> }
@@ -308,6 +330,7 @@ pub struct SystemLogLlmClient {
     totals: Arc<StdMutex<TokenUsageTotals>>,
     traces: Mutex<Vec<LlmCallTrace>>,
     guard_events: Mutex<Vec<GuardEventRecord>>,
+    acc: Mutex<LiveSummaryAcc>,
     prefixes: Mutex<HashMap<String, PrefixSnapshot>>,
     run_ctx: Option<RunContext>,
 }
@@ -316,7 +339,7 @@ impl SystemLogLlmClient {
     pub fn new(inner: Arc<dyn LlmClient>) -> Self { Self::with_shared_and_log(inner, Arc::new(StdMutex::new(TokenUsageTotals::default())), global_log()) }
     pub fn with_shared(inner: Arc<dyn LlmClient>, totals: Arc<StdMutex<TokenUsageTotals>>) -> Self { Self::with_shared_and_log(inner, totals, global_log()) }
     pub fn with_shared_and_log(inner: Arc<dyn LlmClient>, totals: Arc<StdMutex<TokenUsageTotals>>, log: Arc<SystemLog>) -> Self {
-        Self { inner, log, totals, traces: Mutex::new(Vec::new()), guard_events: Mutex::new(Vec::new()), prefixes: Mutex::new(HashMap::new()), run_ctx: None }
+        Self { inner, log, totals, traces: Mutex::new(Vec::new()), guard_events: Mutex::new(Vec::new()), acc: Mutex::new(LiveSummaryAcc::default()), prefixes: Mutex::new(HashMap::new()), run_ctx: None }
     }
     pub fn with_run_context(mut self, started: Instant, model: String, transcript_dir: PathBuf, project_id: Option<String>, conversation_id: Option<String>) -> Self {
         self.run_ctx = Some(RunContext { started, model, transcript_dir, project_id, conversation_id });
@@ -329,10 +352,23 @@ impl SystemLogLlmClient {
     fn ids(&self) -> (Option<&str>, Option<&str>) {
         self.run_ctx.as_ref().map_or((None, None), |c| (c.project_id.as_deref(), c.conversation_id.as_deref()))
     }
+    fn record_trace_acc(&self, trace: &LlmCallTrace) {
+        let mut acc = self.acc.lock();
+        acc.trace_count += 1;
+        if trace.error.is_none() {
+            if trace.prefix_stable.is_some() {
+                acc.warm_in += trace.input_tokens;
+                acc.warm_cached += trace.cached_tokens;
+            }
+            if trace.prefix_stable == Some(false) { acc.prefix_breaks += 1; }
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub fn build_summary(&self, outcome: String, model: String, turns: usize, self_prunes: usize, probes_total: usize, probes_passed: usize, started: Instant, specifier_ms: u64, executor_ms: u64, transcript_dir: &Path) -> RunSummary {
-        build_run_summary(outcome, model, turns, self_prunes, probes_total, probes_passed, &self.snapshot(), &self.traces(), GuardSummary::from_events(&self.guard_events()), started, specifier_ms, executor_ms, transcript_dir)
+        let usage = self.snapshot();
+        let acc = self.acc.lock();
+        build_run_summary_from_acc(outcome, model, turns, self_prunes, probes_total, probes_passed, &usage, acc.warm_in, acc.warm_cached, acc.prefix_breaks, acc.guard_summary.clone(), started, specifier_ms, executor_ms, transcript_dir)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -345,8 +381,10 @@ impl SystemLogLlmClient {
 
     fn emit_live_summary(&self) {
         let Some(ctx) = &self.run_ctx else { return };
-        let (usage, calls) = (self.snapshot(), self.traces());
-        let summary = build_run_summary("in_progress".into(), ctx.model.clone(), calls.len(), usage.self_prunes, 0, 0, &usage, &calls, GuardSummary::from_events(&self.guard_events()), ctx.started, 0, 0, &ctx.transcript_dir);
+        let usage = self.snapshot();
+        let acc = self.acc.lock();
+        let summary = build_run_summary_from_acc("in_progress".into(), ctx.model.clone(), acc.trace_count, usage.self_prunes, 0, 0, &usage, acc.warm_in, acc.warm_cached, acc.prefix_breaks, acc.guard_summary.clone(), ctx.started, 0, 0, &ctx.transcript_dir);
+        drop(acc);
         self.log.record(ctx.project_id.as_deref(), ctx.conversation_id.as_deref(), SystemEventKind::RunSummary(summary));
     }
 
@@ -376,16 +414,13 @@ pub fn parse_session_role(sid: &str) -> &str {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_run_summary(
+fn build_run_summary_from_acc(
     outcome: String, model: String, turns: usize, self_prunes: usize, probes_total: usize, probes_passed: usize,
-    usage: &TokenUsageTotals, calls: &[LlmCallTrace], guard_summary: GuardSummary, started: Instant,
-    specifier_ms: u64, executor_ms: u64, transcript_dir: &Path,
+    usage: &TokenUsageTotals, warm_in: usize, warm_cached: usize, prefix_breaks: usize, guard_summary: GuardSummary,
+    started: Instant, specifier_ms: u64, executor_ms: u64, transcript_dir: &Path,
 ) -> RunSummary {
     let wall_ms = started.elapsed().as_millis() as u64;
-    let (warm_in, warm_cached) = calls.iter().filter(|c| c.error.is_none() && c.prefix_stable.is_some())
-        .fold((0usize, 0usize), |(i, c), t| (i + t.input_tokens, c + t.cached_tokens));
     let warm_pct = if warm_in == 0 { 0.0 } else { ((warm_cached as f64 / warm_in as f64) * 1000.0).round() / 10.0 };
-    let prefix_breaks = calls.iter().filter(|c| c.error.is_none() && c.prefix_stable == Some(false)).count();
     RunSummary {
         outcome, model, turns, self_prunes: self_prunes.max(usage.self_prunes), probes_total, probes_passed,
         llm_calls: usage.llm_calls, failed_calls: usage.failed_calls, decider_calls: usage.decider_calls,
@@ -396,6 +431,18 @@ pub fn build_run_summary(
         timings: PhaseTimings { wall_ms, specifier_ms, executor_ms, llm_wait_ms: usage.llm_wait_ms, local_overhead_ms: wall_ms.saturating_sub(usage.llm_wait_ms) },
         resources: capture_resource_profile(), guard_summary, transcript_dir: transcript_dir.display().to_string(),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_run_summary(
+    outcome: String, model: String, turns: usize, self_prunes: usize, probes_total: usize, probes_passed: usize,
+    usage: &TokenUsageTotals, calls: &[LlmCallTrace], guard_summary: GuardSummary, started: Instant,
+    specifier_ms: u64, executor_ms: u64, transcript_dir: &Path,
+) -> RunSummary {
+    let (warm_in, warm_cached) = calls.iter().filter(|c| c.error.is_none() && c.prefix_stable.is_some())
+        .fold((0usize, 0usize), |(i, c), t| (i + t.input_tokens, c + t.cached_tokens));
+    let prefix_breaks = calls.iter().filter(|c| c.error.is_none() && c.prefix_stable == Some(false)).count();
+    build_run_summary_from_acc(outcome, model, turns, self_prunes, probes_total, probes_passed, usage, warm_in, warm_cached, prefix_breaks, guard_summary, started, specifier_ms, executor_ms, transcript_dir)
 }
 
 #[async_trait::async_trait]
@@ -419,6 +466,7 @@ impl LlmClient for SystemLogLlmClient {
                     input_tokens: 0, cached_tokens: 0, cache_hit_pct: 0.0, output_tokens: 0, reasoning_tokens: 0,
                     cost_usd: 0.0, prefix_stable, error: Some(e.to_string()),
                 };
+                self.record_trace_acc(&trace);
                 self.traces.lock().push(trace.clone());
                 self.log.record(pid, cid, SystemEventKind::LlmCall(trace));
                 self.emit_live_summary();
@@ -437,6 +485,7 @@ impl LlmClient for SystemLogLlmClient {
             input_tokens: in_t, cached_tokens: cached_t, cache_hit_pct: (pct * 10.0).round() / 10.0,
             output_tokens: out_t, reasoning_tokens: reas_t, cost_usd: resp.cost_usd, prefix_stable, error: None,
         };
+        self.record_trace_acc(&trace);
         self.traces.lock().push(trace.clone());
         self.log.record(pid, cid, SystemEventKind::LlmCall(trace));
         self.emit_live_summary();
@@ -445,15 +494,18 @@ impl LlmClient for SystemLogLlmClient {
 
     async fn model_caps(&self, model: &str) -> Option<ModelCaps> { self.inner.model_caps(model).await }
 
-    fn record_self_prune(&self) {
+    fn record_self_prune(&self, agent: &str, session_id: &str, dropped_count: usize, tokens_saved: usize) {
         self.totals.lock().unwrap_or_else(|e| e.into_inner()).self_prunes += 1;
-        self.inner.record_self_prune();
+        self.inner.record_self_prune(agent, session_id, dropped_count, tokens_saved);
         let (pid, cid) = self.ids();
-        self.log.record(pid, cid, SystemEventKind::SelfPrune { agent: "freehand".into(), session_id: String::new(), dropped_count: 0, tokens_saved: 0 });
+        self.log.record(pid, cid, SystemEventKind::SelfPrune {
+            agent: agent.to_string(), session_id: session_id.to_string(), dropped_count, tokens_saved,
+        });
         self.emit_live_summary();
     }
 
     fn record_guard_event(&self, ev: GuardEventRecord) {
+        self.acc.lock().guard_summary.record(&ev);
         self.guard_events.lock().push(ev.clone());
         let (pid, cid) = self.ids();
         self.log.record(pid, cid, SystemEventKind::ToolGuard(ev.clone()));
@@ -468,18 +520,21 @@ impl LlmClient for SystemLogLlmClient {
         let latency_ms = t0.elapsed().as_millis() as u64;
         let call_seq = {
             let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
-            t.llm_calls += 1; t.decider_calls += 1; t.llm_wait_ms += latency_ms; t.llm_calls
+            if out.is_err() { t.failed_calls += 1; } else { t.llm_calls += 1; }
+            t.decider_calls += 1; t.llm_wait_ms += latency_ms; t.llm_calls + t.failed_calls
         };
         let ok_batch = out.as_ref().ok().and_then(Option::as_ref);
         let eff_model = ok_batch.map(|b| b.effective_model(model)).unwrap_or(model).to_string();
         let scores: BTreeMap<String, f32> = ok_batch.map(|b| b.scores.iter().map(|(k, &v)| (k.clone(), v)).collect()).unwrap_or_default();
         let err_str = out.as_ref().err().map(|e| e.to_string());
         let session = parse_session_role(sid).to_string();
-        self.traces.lock().push(LlmCallTrace {
+        let trace = LlmCallTrace {
             call_seq, session: session.clone(), session_id: sid.to_string(), model: eff_model.clone(), latency_ms,
             input_items: questions.len(), input_tokens: 0, cached_tokens: 0, cache_hit_pct: 0.0,
             output_tokens: 0, reasoning_tokens: 0, cost_usd: 0.0, prefix_stable: None, error: err_str.clone(),
-        });
+        };
+        self.record_trace_acc(&trace);
+        self.traces.lock().push(trace);
         let (pid, cid) = self.ids();
         self.log.record(pid, cid, SystemEventKind::DeciderCall {
             session, session_id: sid.to_string(), model: eff_model, mode_count: questions.len(),
@@ -510,29 +565,75 @@ pub fn read_system_log_filtered(path: &Path, kind_filter: Option<&str>, agent_fi
 
 pub fn read_system_log(path: &Path) -> Result<Vec<SystemEvent>> { read_system_log_filtered(path, None, None, None) }
 
-pub fn summarize_system_log(events: &[SystemEvent]) -> Value {
-    let (mut llm_calls, mut decider_calls, mut input_tokens, mut cached_tokens, mut output_tokens, mut reasoning_tokens) = (0usize, 0, 0, 0, 0, 0);
-    let (mut cost_usd, mut guards, mut latest_summary, mut startup_ms) = (0.0f64, Vec::new(), None, None);
-    for ev in events {
+#[derive(Default)]
+struct LogSummaryAcc {
+    total_events: usize,
+    llm_calls: usize,
+    decider_calls: usize,
+    input_tokens: usize,
+    cached_tokens: usize,
+    output_tokens: usize,
+    reasoning_tokens: usize,
+    cost_usd: f64,
+    guards: GuardSummary,
+    latest_summary: Option<RunSummary>,
+    startup_ms: Option<u64>,
+}
+impl LogSummaryAcc {
+    fn push(&mut self, ev: &SystemEvent) {
+        self.total_events += 1;
         match &ev.kind {
-            SystemEventKind::Startup { init_ms, .. } => startup_ms = Some(*init_ms),
+            SystemEventKind::Startup { init_ms, .. } => self.startup_ms = Some(*init_ms),
             SystemEventKind::LlmCall(c) => {
-                llm_calls += 1; input_tokens += c.input_tokens; cached_tokens += c.cached_tokens;
-                output_tokens += c.output_tokens; reasoning_tokens += c.reasoning_tokens; cost_usd += c.cost_usd;
+                self.llm_calls += 1; self.input_tokens += c.input_tokens; self.cached_tokens += c.cached_tokens;
+                self.output_tokens += c.output_tokens; self.reasoning_tokens += c.reasoning_tokens; self.cost_usd += c.cost_usd;
             }
-            SystemEventKind::DeciderCall { .. } => decider_calls += 1,
-            SystemEventKind::ToolGuard(g) => guards.push(g.clone()),
-            SystemEventKind::RunSummary(s) => latest_summary = Some(s.clone()),
+            SystemEventKind::DeciderCall { .. } => self.decider_calls += 1,
+            SystemEventKind::ToolGuard(g) => self.guards.record(g),
+            SystemEventKind::RunSummary(s) => self.latest_summary = Some(s.clone()),
             _ => {}
         }
     }
-    let cache_pct = if input_tokens == 0 { 0.0 } else { ((cached_tokens as f64 / input_tokens as f64) * 10000.0).round() / 100.0 };
-    serde_json::json!({
-        "total_events": events.len(), "startup_ms": startup_ms, "llm_calls": llm_calls, "decider_calls": decider_calls,
-        "input_tokens": input_tokens, "cached_tokens": cached_tokens, "cache_hit_pct": cache_pct,
-        "output_tokens": output_tokens, "reasoning_tokens": reasoning_tokens, "cost_usd": cost_usd,
-        "guard_summary": GuardSummary::from_events(&guards), "latest_run_summary": latest_summary,
-    })
+    fn into_json(self) -> Value {
+        let cache_pct = if self.input_tokens == 0 { 0.0 } else { ((self.cached_tokens as f64 / self.input_tokens as f64) * 10000.0).round() / 100.0 };
+        serde_json::json!({
+            "total_events": self.total_events, "startup_ms": self.startup_ms, "llm_calls": self.llm_calls, "decider_calls": self.decider_calls,
+            "input_tokens": self.input_tokens, "cached_tokens": self.cached_tokens, "cache_hit_pct": cache_pct,
+            "output_tokens": self.output_tokens, "reasoning_tokens": self.reasoning_tokens, "cost_usd": self.cost_usd,
+            "guard_summary": self.guards, "latest_run_summary": self.latest_summary,
+        })
+    }
+}
+
+pub fn summarize_system_log(events: &[SystemEvent]) -> Value {
+    let mut acc = LogSummaryAcc::default();
+    for ev in events { acc.push(ev); }
+    acc.into_json()
+}
+
+pub fn summarize_system_log_file(path: &Path, kind_filter: Option<&str>, agent_filter: Option<&str>) -> Result<Value> {
+    use std::io::Read as _;
+    let mut acc = LogSummaryAcc::default();
+    if !path.exists() { return Ok(acc.into_json()); }
+    let mut reader = BufReader::new(File::open(path)?);
+    let (mut buf, af_low) = (Vec::new(), agent_filter.map(str::to_ascii_lowercase));
+    const MAX_LOG_LINE: u64 = 2 * 1024 * 1024;
+    loop {
+        buf.clear();
+        let n = reader.by_ref().take(MAX_LOG_LINE).read_until(b'\n', &mut buf)?;
+        if n == 0 { break; }
+        if !buf.ends_with(b"\n") {
+            let mut discard = Vec::new();
+            let _ = reader.read_until(b'\n', &mut discard);
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else { continue };
+        let Ok(ev) = serde_json::from_str::<SystemEvent>(line.trim()) else { continue };
+        if kind_filter.is_some_and(|kf| !ev.kind.kind_name().eq_ignore_ascii_case(kf)) { continue; }
+        if let Some(af) = &af_low && !ev.kind.agent_name().is_some_and(|a| a.to_ascii_lowercase().contains(af)) { continue; }
+        acc.push(&ev);
+    }
+    Ok(acc.into_json())
 }
 
 #[cfg(unix)]

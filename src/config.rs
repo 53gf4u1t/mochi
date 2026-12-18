@@ -288,7 +288,6 @@ impl UserSettings {
         let (o, s, e, d, r) = Self::default_models_for(prov);
         self.companion_model = format_model_ref(prov, o); self.specifier_model = format_model_ref(prov, s);
         self.executor_model = format_model_ref(prov, e); self.decider_model = format_model_ref(prov, d);
-        if prov == "freellmapi" { self.decider_kind = DeciderKind::Llm; }
         self.research_model = format_model_ref(prov, r); self.enhancer_model = format_model_ref(prov, s); self.sync_active_profile_from_current();
     }
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -394,8 +393,9 @@ impl MochiConfig {
                 (format_model_ref(prov, c), format_model_ref(prov, s), format_model_ref(prov, e), format_model_ref(prov, d), format_model_ref(prov, r), format_model_ref(prov, s));
             return;
         }
-        for dst in [&mut self.companion_model, &mut self.specifier_model, &mut self.executor_model, &mut self.research_model, &mut self.enhancer_model] { *dst = model.to_string(); }
-        self.decider_model = if prov == "freellmapi" || self.decider_kind == DeciderKind::Llm { model.to_string() } else { format_model_ref(prov, spec.models[3]) };
+        let full = format_model_ref(prov, bare);
+        for dst in [&mut self.companion_model, &mut self.specifier_model, &mut self.executor_model, &mut self.research_model, &mut self.enhancer_model] { *dst = full.clone(); }
+        self.decider_model = if self.decider_kind == DeciderKind::Llm { full } else { format_model_ref(prov, spec.models[3]) };
     }
     pub fn effective_context_budget(&self, model_context_len: Option<usize>) -> usize {
         if let Some(ov) = self.context_limit_override { return ov.max(1024); }

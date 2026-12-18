@@ -5,7 +5,7 @@ use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fmt::Write as _, path::PathBuf, sync::{Arc, OnceLock}};
+use std::{fmt::Write as _, path::{Path, PathBuf}, sync::{Arc, OnceLock}};
 use tokio::sync::Mutex;
 
 #[async_trait]
@@ -64,7 +64,7 @@ impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
     async fn judge_with_media(&self, rubric: &str, context: &str, adapter_output: &Value, high_stake: bool, media_paths: &[String]) -> Result<ConfidenceDecision> {
         let image_b64s: Vec<String> = media_paths.iter().filter_map(|m| resolve_media_to_base64(&self.media_root, m)).collect();
         let mut images: Vec<String> = media_paths.iter().filter_map(|m| resolve_media_to_data_url(&self.media_root, m)).collect();
-        if images.is_empty() { images = extract_image_urls(adapter_output); }
+        if images.is_empty() { images = extract_image_urls_in(&self.media_root, adapter_output); }
         let user = format!("Rubric: {rubric}\nContext: {context}\nAdapter Output: {adapter_output}");
         let query = if context.is_empty() { rubric.to_string() } else { format!("{rubric}\nContext: {context}") };
         let (confidence, nearest) = { let inner = self.rag.lock().await; inner.store.confidence_score_multimodal(&inner.embedder, &query, &image_b64s, 3)? };
@@ -105,11 +105,12 @@ pub async fn decide_verdict(llm: &dyn LlmClient, model: &str, kind: DeciderKind,
     let (passed, detail) = crate::tool_guard::decide_binary(llm, model, kind, fallback_llm, format!("Rubric: {rubric}\nRespondent ({respondent}) reply:\n{response_text}"), "Does the respondent approve (PASS) the deliverable against the rubric?", "The respondent approves, passes, or accepts the deliverable", "The respondent rejects, fails, dislikes, or requests changes to the deliverable", session_id.unwrap_or("mochi:global:default:clone_verdict:default")).await?;
     Ok((passed, format!("{detail}: {}", response_text.trim().chars().take(180).collect::<String>())))
 }
-pub fn extract_image_urls(val: &Value) -> Vec<String> {
-    let (mut out, root) = (Vec::new(), UserSettings::data_dir());
+pub fn extract_image_urls(val: &Value) -> Vec<String> { extract_image_urls_in(&UserSettings::data_dir(), val) }
+pub fn extract_image_urls_in(root: &Path, val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
     walk_json_strings(val, &mut |t| {
         if t.starts_with("data:image/") { out.push(t.to_string()); }
-        else if let Some(u) = resolve_media_to_data_url(&root, t) && (u.starts_with("data:image/") || u.starts_with("http")) { out.push(u); }
+        else if let Some(u) = resolve_media_to_data_url(root, t) && (u.starts_with("data:image/") || u.starts_with("http")) { out.push(u); }
         else if let Some(u) = read_verified_local_image_data_url(t) { out.push(u); }
     });
     out

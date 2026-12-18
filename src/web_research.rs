@@ -244,7 +244,7 @@ async fn execute_worker_loop(ctx: &WorkerCtx) -> Result<String> {
         "You are Mochi's WebResearchAgent (public-web extraction worker). You have ONLY public `web_search` and `web_fetch` (zero local file access). Follow the TOML DelegationPacket strictly, obey every rule in `boundaries.prohibitions`, dig past marketing copy to primary sources/issues/benchmarks, and deliver a complete cited report matching `acceptance.expected_output` (caller cannot see your search history). Keep queries and fetches token-efficient.\n{}\n{}\n{}\n{}",
         peers_legend(Entity::WebResearchAgent),
         envelope_protocol_rule(ReplyChannel::ReportToSender { recipient: Entity::WebResearchAgent }),
-        reactive_tool_execution_rule(false, true), ste100_style_rule(80, None),
+        reactive_tool_execution_rule(false, false), ste100_style_rule(80, None),
     );
     let step_limit = if ctx.max_steps == 0 { usize::MAX } else { ctx.max_steps };
     let mut breaker = RejectedCallBreaker::default();
@@ -265,23 +265,22 @@ async fn execute_worker_loop(ctx: &WorkerCtx) -> Result<String> {
         let results = join_all(calls.into_iter().map(|(cid, name, args)| {
             let (tk_c, cfg_c, llm_c, ctx_c, aq, au) = (ctx.tk.clone(), ctx.config.clone(), Arc::clone(&ctx.llm), gctx.clone(), already_q.clone(), already_u.clone());
             async move {
-                let (out, ran_q, ran_urls) = run_worker_tool_guarded(&cfg_c, llm_c.as_ref(), &ctx_c, &tk_c, &cid, &name, &args, &aq, &au).await;
-                (cid, name, args, out, ran_q, ran_urls)
+                let res = run_worker_tool_guarded(&cfg_c, llm_c.as_ref(), &ctx_c, &tk_c, &cid, &name, &args, &aq, &au).await;
+                (cid, name, args, res)
             }
         })).await;
         let (mut h_guard, mut gs_guard, mut pending_redirect) = (ctx.history.lock().await, ctx.guard_state.lock().await, None::<String>);
-        for (cid, name, args, out, ran_q, ran_urls) in results {
-            let blocked = out.starts_with("Blocked [");
-            if let Some(q) = ran_q { gs_guard.queries_run.push(q); }
-            gs_guard.urls_fetched.extend(ran_urls);
-            if blocked {
+        for (cid, name, args, res) in results {
+            if let Some(q) = res.ran_query { gs_guard.queries_run.push(q); }
+            gs_guard.urls_fetched.extend(res.ran_urls);
+            if res.blocked {
                 if let Some(msg) = breaker.track_rejection(&name, &args, &mut pending_redirect) {
                     return Err(anyhow!("WebResearchAgent {msg}"));
                 }
             } else {
                 breaker.record_progress();
             }
-            h_guard.push(ResponseItem::function_call_output(cid, out));
+            h_guard.push(ResponseItem::function_call_output(cid, res.output));
         }
         if let Some(r) = pending_redirect {
             let now = now_unix_ms();
@@ -304,18 +303,22 @@ async fn execute_worker_loop(ctx: &WorkerCtx) -> Result<String> {
     Ok(final_resp.output_text().trim().to_string())
 }
 
+struct WorkerToolOutcome { output: String, blocked: bool, ran_query: Option<String>, ran_urls: Vec<String> }
+
 #[allow(clippy::too_many_arguments)]
 async fn run_worker_tool_guarded(
     config: &MochiConfig, llm: &dyn LlmClient, gctx: &GuardContext, tk: &WebToolkit,
     call_id: &str, name: &str, args: &str, already_q: &[String], already_u: &[String],
-) -> (String, Option<String>, Vec<String>) {
-    let Ok(v) = extract_json_value(args) else { return (format!("Invalid JSON args for {name}"), None, Vec::new()); };
+) -> WorkerToolOutcome {
+    let Ok(v) = extract_json_value(args) else {
+        return WorkerToolOutcome { output: format!("Invalid JSON args for {name}"), blocked: true, ran_query: None, ran_urls: Vec::new() };
+    };
     let t0 = Instant::now();
     match name {
         "web_search" => {
             let (q, reason) = (v.get("query").and_then(Value::as_str).unwrap_or(""), v.get("reason").and_then(Value::as_str).unwrap_or(""));
             let verdict = guard_web_search(config, llm, gctx, q, reason, already_q).await;
-            if !verdict.passed { return (verdict.feedback, None, Vec::new()); }
+            if !verdict.passed { return WorkerToolOutcome { output: verdict.feedback, blocked: true, ran_query: None, ran_urls: Vec::new() }; }
             let opts = SearchOptions {
                 category: v.get("category").and_then(Value::as_str),
                 limit: v.get("limit").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(8),
@@ -329,33 +332,36 @@ async fn run_worker_tool_guarded(
                 Err(e) => (false, format!("web_search error: {e}")),
             };
             emit_web_exec(config, "web_search", call_id, ok, t0.elapsed().as_millis() as u64, out.len());
-            (out, Some(q.trim().to_string()), Vec::new())
+            WorkerToolOutcome { output: out, blocked: false, ran_query: ok.then(|| q.trim().to_string()), ran_urls: Vec::new() }
         }
         "web_fetch" => {
             let reason = v.get("reason").and_then(Value::as_str).unwrap_or("");
             let urls: Vec<String> = v.get("urls").and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).take(10).collect()).unwrap_or_default();
             let verdict = guard_web_fetch(config, llm, gctx, &urls, reason, already_u).await;
-            if !verdict.passed { return (verdict.feedback, None, Vec::new()); }
+            if !verdict.passed { return WorkerToolOutcome { output: verdict.feedback, blocked: true, ran_query: None, ran_urls: Vec::new() }; }
             let opts = FetchOptions {
                 format: TinyFetchFormat::parse(v.get("format").and_then(Value::as_str)),
                 render: v.get("render").and_then(Value::as_bool).unwrap_or(false),
             };
-            let out = if urls.len() > 1 {
-                tk.fetch.fetch_batch(&urls, opts).await.into_iter().enumerate().map(|(i, r)| match r {
-                    Ok(p) => p.format_compact(),
+            let mut succeeded_urls = Vec::new();
+            let (ok, out) = if urls.len() > 1 {
+                let results = tk.fetch.fetch_batch(&urls, opts).await;
+                let parts: Vec<String> = results.into_iter().enumerate().map(|(i, r)| match r {
+                    Ok(p) => { if let Some(u) = urls.get(i) { succeeded_urls.push(u.clone()); } p.format_compact() }
                     Err(e) => format!("URL[{}] ({}) error: {e}", i + 1, urls.get(i).map(String::as_str).unwrap_or("")),
-                }).collect::<Vec<_>>().join("\n\n---\n\n")
+                }).collect();
+                (!succeeded_urls.is_empty(), parts.join("\n\n---\n\n"))
             } else {
                 match tk.fetch.fetch_with_options(&urls[0], opts).await {
-                    Ok(p) => p.format_compact(),
-                    Err(e) => format!("web_fetch error: {e}"),
+                    Ok(p) => { succeeded_urls.push(urls[0].clone()); (true, p.format_compact()) }
+                    Err(e) => (false, format!("web_fetch error: {e}")),
                 }
             };
-            emit_web_exec(config, "web_fetch", call_id, !out.starts_with("web_fetch error:"), t0.elapsed().as_millis() as u64, out.len());
-            (out, None, urls)
+            emit_web_exec(config, "web_fetch", call_id, ok, t0.elapsed().as_millis() as u64, out.len());
+            WorkerToolOutcome { output: out, blocked: false, ran_query: None, ran_urls: succeeded_urls }
         }
-        other => (format!("Unknown tool '{other}'"), None, Vec::new()),
+        other => WorkerToolOutcome { output: format!("Unknown tool '{other}'"), blocked: true, ran_query: None, ran_urls: Vec::new() },
     }
 }
 
@@ -413,12 +419,16 @@ pub fn worker_web_tools() -> Vec<ToolDefinition> {
     ]
 }
 
+pub struct WebResearchCallOutcome { pub dispatched: bool, pub blocked: bool, pub output: String }
+
 pub async fn handle_web_research_call_guarded(
     agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmClient, gctx: &GuardContext,
     mgr: &mut WebResearchManager, name: &str, args: &str,
-) -> Option<(bool, String)> {
+) -> Option<WebResearchCallOutcome> {
     if !is_web_research_tool(name) { return None; }
-    let Ok(v) = extract_json_value(args) else { return Some((false, format!("Invalid JSON args for {name}"))); };
+    let Ok(v) = extract_json_value(args) else {
+        return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: format!("Invalid JSON args for {name}") });
+    };
     let caller = agent.entity();
     Some(match name {
         "web_research_spawn" => {
@@ -427,32 +437,42 @@ pub async fn handle_web_research_call_guarded(
                 && let Some(dup) = mgr.check_duplicate_objective(obj)
             {
                 let why = v.get("why").and_then(Value::as_str).unwrap_or("");
-                return Some((false, record_stage1_block(llm, agent, "web_research_spawn", "duplicate_objective", format!("Blocked [duplicate_objective]: {dup}"), why).feedback));
+                return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: record_stage1_block(llm, agent, "web_research_spawn", "duplicate_objective", format!("Blocked [duplicate_objective]: {dup}"), why).feedback });
             }
             let verdict = guard_web_research_spawn(agent, config, llm, gctx, &v).await;
-            if !verdict.passed { return Some((false, verdict.feedback)); }
-            let Ok(pkt) = DelegationPacket::parse_and_validate_stage1(&v) else { return Some((false, "Invalid DelegationPacket".into())); };
-            match mgr.spawn_packet(&pkt, caller) { Ok(id) => (true, format!("ok ({id})")), Err(e) => (false, format!("web_research_spawn error: {e}")) }
+            if !verdict.passed { return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: verdict.feedback }); }
+            let Ok(pkt) = DelegationPacket::parse_and_validate_stage1(&v) else {
+                return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: "Invalid DelegationPacket".into() });
+            };
+            match mgr.spawn_packet(&pkt, caller) {
+                Ok(id) => WebResearchCallOutcome { dispatched: true, blocked: false, output: format!("ok ({id})") },
+                Err(e) => WebResearchCallOutcome { dispatched: false, blocked: false, output: format!("web_research_spawn error: {e}") },
+            }
         }
         "web_research_send" => {
             let rid = v.get("research_id").and_then(Value::as_str).unwrap_or("").trim();
             if !rid.is_empty() && let Err(e) = mgr.check_send_target(rid) {
                 let why = v.get("rationale").and_then(Value::as_str).unwrap_or("");
-                return Some((false, record_stage1_block(llm, agent, "web_research_send", "invalid_research_target", format!("Blocked [invalid_research_target]: {e}"), why).feedback));
+                return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: record_stage1_block(llm, agent, "web_research_send", "invalid_research_target", format!("Blocked [invalid_research_target]: {e}"), why).feedback });
             }
             let verdict = guard_web_research_send(agent, config, llm, gctx, &v).await;
-            if !verdict.passed { return Some((false, verdict.feedback)); }
-            let Ok(pkt) = FollowUpPacket::parse_and_validate_stage1(&v) else { return Some((false, "Invalid FollowUpPacket".into())); };
-            match mgr.send_packet(rid, &pkt, caller) { Ok(out) => (true, out), Err(e) => (false, format!("web_research_send error: {e}")) }
+            if !verdict.passed { return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: verdict.feedback }); }
+            let Ok(pkt) = FollowUpPacket::parse_and_validate_stage1(&v) else {
+                return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: "Invalid FollowUpPacket".into() });
+            };
+            match mgr.send_packet(rid, &pkt, caller) {
+                Ok(out) => WebResearchCallOutcome { dispatched: true, blocked: false, output: out },
+                Err(e) => WebResearchCallOutcome { dispatched: false, blocked: false, output: format!("web_research_send error: {e}") },
+            }
         }
         _ => {
             let (rid, reason) = (v.get("research_id").and_then(Value::as_str).unwrap_or("").trim(), v.get("reason").and_then(Value::as_str).unwrap_or(""));
             if !rid.is_empty() && !mgr.has_slot(rid) {
-                return Some((false, record_stage1_block(llm, agent, "web_research_kill", "unknown_research_id", format!("Blocked [unknown_research_id]: not found: {rid}"), reason).feedback));
+                return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: record_stage1_block(llm, agent, "web_research_kill", "unknown_research_id", format!("Blocked [unknown_research_id]: not found: {rid}"), reason).feedback });
             }
             let verdict = guard_web_research_kill(agent, llm, rid, reason);
-            if !verdict.passed { return Some((false, verdict.feedback)); }
-            (false, mgr.kill(rid))
+            if !verdict.passed { return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: verdict.feedback }); }
+            WebResearchCallOutcome { dispatched: false, blocked: false, output: mgr.kill(rid) }
         }
     })
 }

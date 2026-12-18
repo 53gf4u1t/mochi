@@ -23,7 +23,7 @@ use std::time::Instant;
 
 pub const GUARD_BLOCK_THRESHOLD: f32 = 0.45;
 pub const GUARD_ADVISORY_THRESHOLD: f32 = 0.65;
-const MOCHI_CLI_LEGEND: &str = "Mochi CLI commands: `mochi probe run` executes Probes and their workspace Adapters; `mochi probe check` compiles/tests a Probe oracle on stdin JSON; `mochi rust build` compiles a single-file Rust binary; `mochi ext`/`mochi skill` search|read|show inspects installed extensions/skills.";
+const MOCHI_CLI_LEGEND: &str = "Mochi CLI commands: `mochi probe run` executes Probes and their workspace Adapters; `mochi probe check` compiles/tests a Probe oracle on stdin JSON; `mochi rust build` compiles a single-file Rust binary; `mochi ext search` / `mochi skill read` inspects installed extensions/skills.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

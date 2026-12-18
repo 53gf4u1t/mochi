@@ -25,7 +25,7 @@ fn find_json_manifest<T: serde::de::DeserializeOwned>(root: &Path, rels: &[&str]
     for rel in rels { let p = root.join(rel); if p.is_file() { return Ok(Some((serde_json::from_str(&fs::read_to_string(&p)?).with_context(|| format!("parsing {}", p.display()))?, p))); } }
     Ok(None)
 }
-fn validate_plugin_name(name: &str) -> Result<()> {
+pub(crate) fn validate_plugin_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 64 || name.starts_with('-') || name.ends_with('-') || name.contains("..") || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         bail!("invalid plugin name '{name}' (must be 1..=64 ASCII [a-zA-Z0-9_-])");
     }

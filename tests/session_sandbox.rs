@@ -573,3 +573,38 @@ fn ensure_workspace_git_repo_initializes_fresh_dir_and_leaves_existing_repo_unto
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn pillar3_sandbox_procage_large_stdin_completes_without_deadlock() -> Result<()> {
+    use mochi::sandbox_procage::{run_pure_probe_binary, run_pure_probe_binary_sync};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    let wc_bin = if Path::new("/usr/bin/wc").is_file() { Path::new("/usr/bin/wc") } else { Path::new("/bin/cat") };
+    let args: &[&str] = if wc_bin.ends_with("wc") { &["-c"] } else { &[] };
+    // 192 KiB exceeds the 64 KiB OS pipe buffer on macOS and Linux — must write concurrently without deadlocking!
+    let big_stdin = vec![b'x'; 196_608];
+
+    // 1. Async path (`run_pure_probe_binary`)
+    let t0 = Instant::now();
+    let out = run_pure_probe_binary(wc_bin, args, Some(&big_stdin), 10_000, false).await?;
+    assert!(!out.timed_out, "async large stdin must not time out/deadlock (elapsed {:?})", t0.elapsed());
+    assert_eq!(out.exit_code, Some(0));
+    if wc_bin.ends_with("wc") {
+        let count: usize = String::from_utf8_lossy(&out.stdout_bytes).trim().parse()?;
+        assert_eq!(count, big_stdin.len());
+    }
+    assert!(t0.elapsed() < Duration::from_secs(5));
+
+    // 2. Sync path (`run_pure_probe_binary_sync`)
+    let t1 = Instant::now();
+    let out_sync = run_pure_probe_binary_sync(wc_bin, args, Some(&big_stdin), 10_000, false)?;
+    assert!(!out_sync.timed_out, "sync large stdin must not time out/deadlock (elapsed {:?})", t1.elapsed());
+    assert_eq!(out_sync.exit_code, Some(0));
+    if wc_bin.ends_with("wc") {
+        let count: usize = String::from_utf8_lossy(&out_sync.stdout_bytes).trim().parse()?;
+        assert_eq!(count, big_stdin.len());
+    }
+    assert!(t1.elapsed() < Duration::from_secs(5));
+    Ok(())
+}

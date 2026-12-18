@@ -9,7 +9,7 @@ use crate::{
     media::{ingest_image_ref, resolve_media_to_base64}, openai_types::ToolDefinition,
     probe_hub::{LoadedProbes, PlanEvent, ProbeHub, ProbePlanItem, ProbeReadyWaiter, snapshot_probes_compact, validate_probes_dir},
     prompts::{companion_system_prompt, extract_json_value, strip_think_tags}, protocol::DelegationPacket, rag::RagStore,
-    research::{FACT_TOOL_PREFIX, ProjectFactAgent}, rust_probe::{discover_probes_in_dir, readonly_adapter_paths_in},
+    research::{FACT_TOOL_PREFIX, ProjectFactAgent}, rust_probe::{discover_probes_in_dir_caged, readonly_adapter_paths_in},
     sandbox::{PermissionApprover, SandboxPolicy}, scheduler::{ScheduleManager, is_schedule_tool},
     system_log::{self, SystemEventKind},
     tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_ask_project_fact, guard_ask_question, guard_commit_probe_plan, guard_dispatch_direct_executor, guard_manage_extension, guard_review_direct_failures, guard_schedule},
@@ -121,37 +121,55 @@ pub(crate) fn find_pending_ask_call_id(history: &[ResponseItem]) -> Option<Strin
     pending
 }
 
-fn wrap_think_stripping_delta(cb: TextDeltaCallback) -> TextDeltaCallback {
-    let state = std::sync::Mutex::new((false, String::new()));
-    Arc::new(move |chunk: &str| {
-        let Ok(mut guard) = state.lock() else { return };
-        let (in_think, pending) = &mut *guard;
-        pending.push_str(chunk);
-        loop {
-            if *in_think {
-                if let Some(end) = pending.find("</think>") {
-                    pending.drain(..end + "</think>".len());
-                    *in_think = false;
+struct ThinkStripper {
+    state: Arc<parking_lot::Mutex<(bool, String)>>,
+    cb: TextDeltaCallback,
+}
+impl ThinkStripper {
+    fn new(cb: TextDeltaCallback) -> Self { Self { state: Arc::new(parking_lot::Mutex::new((false, String::new()))), cb } }
+    fn callback(&self) -> TextDeltaCallback {
+        let (state, cb) = (Arc::clone(&self.state), Arc::clone(&self.cb));
+        Arc::new(move |chunk: &str| {
+            let mut guard = state.lock();
+            let (in_think, pending) = &mut *guard;
+            pending.push_str(chunk);
+            loop {
+                if *in_think {
+                    if let Some(end) = pending.find("</think>") {
+                        pending.drain(..end + "</think>".len());
+                        *in_think = false;
+                    } else {
+                        let mut drain_to = pending.len().saturating_sub("</think>".len());
+                        while drain_to > 0 && !pending.is_char_boundary(drain_to) { drain_to -= 1; }
+                        if drain_to > 0 { pending.drain(..drain_to); }
+                        break;
+                    }
+                } else if let Some(start) = pending.find("<think>") {
+                    let visible: String = pending.drain(..start).collect();
+                    if !visible.is_empty() { cb(&visible); }
+                    pending.drain(..("<think>".len()));
+                    *in_think = true;
+                } else if pending.len() > "<think>".len() {
+                    let mut cut = pending.len() - "<think>".len();
+                    while cut > 0 && !pending.is_char_boundary(cut) { cut -= 1; }
+                    if cut > 0 { let vis: String = pending.drain(..cut).collect(); cb(&vis); }
+                    break;
                 } else {
-                    let drain_to = pending.len().saturating_sub("</think>".len());
-                    if drain_to > 0 && pending.is_char_boundary(drain_to) { pending.drain(..drain_to); }
                     break;
                 }
-            } else if let Some(start) = pending.find("<think>") {
-                let visible: String = pending.drain(..start).collect();
-                if !visible.is_empty() { cb(&visible); }
-                pending.drain(..("<think>".len()));
-                *in_think = true;
-            } else if pending.len() > "<think>".len() {
-                let mut cut = pending.len() - "<think>".len();
-                while cut > 0 && !pending.is_char_boundary(cut) { cut -= 1; }
-                if cut > 0 { let vis: String = pending.drain(..cut).collect(); cb(&vis); }
-                break;
-            } else {
-                break;
             }
+        })
+    }
+    fn flush(&self) {
+        let mut guard = self.state.lock();
+        let (in_think, pending) = &mut *guard;
+        if !*in_think && !pending.is_empty() {
+            let tail = std::mem::take(pending);
+            (self.cb)(&tail);
+        } else {
+            pending.clear();
         }
-    })
+    }
 }
 
 /// Unified Mochi Companion: aligns with the user + User Clone, answers codebase questions via
@@ -368,8 +386,8 @@ impl Companion {
         let outcome = self.drive_turn(task, now_unix_ms(), None, None, &mut on_event).await?;
         if let Some(plan) = outcome.plan_committed { return Ok((plan.summary, plan.probes)); }
         reconcile_ledger_locked(&self.config);
-        let (pdir2, wdir2, cdir2) = (self.config.probes_dir(), self.config.workspace_dir.clone(), self.config.cache_dir.join("probe_bins"));
-        let probes = tokio::task::spawn_blocking(move || discover_probes_in_dir(&pdir2, &wdir2, &cdir2)).await.context("discover probes panicked")??;
+        let (pdir2, cdir2, sandbox) = (self.config.probes_dir(), self.config.cache_dir.join("probe_bins"), self.config.sandbox_enabled);
+        let probes = tokio::task::spawn_blocking(move || discover_probes_in_dir_caged(&pdir2, &cdir2, sandbox)).await.context("discover probes panicked")??;
         let summary = outcome.fast_path_summary.or(outcome.reply).unwrap_or_else(|| "Probe plan complete.".into());
         on_event(PlanEvent::Finished { summary: summary.clone(), probes_found: probes.len() });
         Ok((summary, probes))
@@ -424,7 +442,7 @@ impl Companion {
             }
 
             self.meter.turn = step;
-            let (pruned, compacted) = drv.maybe_gc_or_compact(&mut self.transcript, &self.meter, self.llm.as_ref())?;
+            let (pruned, compacted) = drv.maybe_gc_or_compact_for(&mut self.transcript, &self.meter, self.llm.as_ref(), "companion", &sid)?;
             if let Some(p) = pruned { on_event(PlanEvent::SelfPruned { turn: step, before_tokens: p.before_tokens, after_tokens: p.after_tokens }); }
             if let Some(c) = compacted { on_event(PlanEvent::Compacted { count: c }); }
             self.transcript.sync_meter(&mut self.meter);
@@ -433,8 +451,10 @@ impl Companion {
 
             let input = self.build_input_window(&instructions, self.context_limit);
             let mut req = ResponseRequest::new(&model, &input).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto).with_session_id(&sid);
-            if let Some(cb) = &on_delta { req = req.with_on_text_delta(wrap_think_stripping_delta(Arc::clone(cb))); }
+            let stripper = on_delta.as_ref().map(|cb| ThinkStripper::new(Arc::clone(cb)));
+            if let Some(s) = &stripper { req = req.with_on_text_delta(s.callback()); }
             let resp = self.llm.respond(req).await?;
+            if let Some(s) = &stripper { s.flush(); }
             self.meter.add_cost(resp.cost_usd);
             self.meter.add_cached_tokens(resp.cached_tokens);
             let eff_model = resp.effective_model(&model);
@@ -462,10 +482,15 @@ impl Companion {
                 return Ok(outcome);
             }
 
-            let ask_call = (!self.headless).then(|| calls.iter().find(|(_, n, _)| n == "ask_question").cloned()).flatten();
-            let non_ask: Vec<(String, String, String)> = calls.into_iter().filter(|(_, n, _)| n != "ask_question").collect();
+            let (ask_calls, non_ask): (Vec<_>, Vec<_>) = if self.headless {
+                (Vec::new(), calls)
+            } else {
+                calls.into_iter().partition(|(_, n, _)| n == "ask_question")
+            };
+            let ask_call = ask_calls.first().cloned();
+            let extra_asks: Vec<(String, String, String)> = ask_calls.into_iter().skip(1).collect();
 
-            if non_ask.is_empty() && let Some((ask_cid, _, ask_raw)) = &ask_call {
+            if non_ask.is_empty() && extra_asks.is_empty() && let Some((ask_cid, _, ask_raw)) = &ask_call {
                 let gctx = self.build_guard_ctx();
                 let gv = guard_ask_question(&self.config, self.llm.as_ref(), &gctx, &extract_json_value(ask_raw).unwrap_or_else(|_| json!({}))).await;
                 if !gv.passed {
@@ -475,12 +500,18 @@ impl Companion {
                 }
                 if !self.ask_call_index.is_multiple_of(2) { self.ask_call_index += 1; }
                 let even_idx = self.ask_call_index;
-                let (call_id1, parsed_draft, out_items1) = decode_ask_response(&resp, even_idx);
-                outcome.question = Some(self.complete_ask_question_two_beat(call_id1, parsed_draft, out_items1, even_idx, &instructions, &tools, self.context_limit, &sid).await);
+                let (call_id1, parsed_draft, out_items1) = decode_ask_response(&resp).unwrap_or_else(|| (ask_cid.clone(), parse_ask_args(ask_raw), out_items));
+                outcome.question = Some(self.complete_ask_question_two_beat(call_id1, parsed_draft, out_items1, even_idx, &instructions, &tools, self.context_limit, &sid).await?);
                 return Ok(outcome);
             }
 
             self.transcript.extend_assistant_output(out_items, "companion", &eff_model)?;
+            close_skipped_calls(&extra_asks, "only one ask_question may be active at a time", &mut self.transcript)?;
+            let close_pending = |rem_non_ask: &[(String, String, String)], ask: Option<&(String, String, String)>, reason: &str, tx: &mut Transcript| -> Result<()> {
+                close_skipped_calls(rem_non_ask, reason, tx)?;
+                if let Some(a) = ask { close_skipped_calls(std::slice::from_ref(a), reason, tx)?; }
+                Ok(())
+            };
             let only_async = non_ask.iter().all(|(_, n, _)| is_web_research_tool(n) || is_schedule_tool(n));
             let (mut async_dispatched, mut idx, mut pending_redirect) = (false, 0usize, None::<String>);
             let budget = self.meter.format();
@@ -488,13 +519,13 @@ impl Companion {
                 let gctx = self.build_guard_ctx();
                 if non_ask[idx].1 == "bash" {
                     let col = collect_bash_batch(&non_ask, &mut idx, self.llm.as_ref(), None, Some(&self.context_gate), &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget)?;
-                    if let Some(msg) = col.aborted { close_skipped_calls(&non_ask[idx..], &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
+                    if let Some(msg) = col.aborted { close_pending(&non_ask[idx..], ask_call.as_ref(), &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
                     if !col.batch.is_empty() {
                         let res = drv.exec_guarded_bash_batch(GuardAgent::Companion, &self.config, self.llm.as_ref(), &gctx, &mut self.receipt, &col.batch).await;
                         if let Some(msg) = record_bash_batch_results(col.batch, col.raw_args, res, None, &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget, |_, r, o| {
                             if let Some(rr) = r { on_event(PlanEvent::BashExecuted { command: rr.command.clone(), exit_code: rr.exit_code, timed_out: rr.timed_out }); }
                             o
-                        })? { close_skipped_calls(&non_ask[idx..], &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
+                        })? { close_pending(&non_ask[idx..], ask_call.as_ref(), &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
                     }
                     continue;
                 }
@@ -505,7 +536,7 @@ impl Companion {
                     None, Some(&mut self.context_gate), &mut breaker, &mut pending_redirect,
                     Some(&mut self.web), Some(&mut self.sched), &mut self.transcript, &mut self.meter,
                 ).await? {
-                    CommonToolOutcome::Aborted(msg) => { close_skipped_calls(&non_ask[idx..], &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
+                    CommonToolOutcome::Aborted(msg) => { close_pending(&non_ask[idx..], ask_call.as_ref(), &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
                     CommonToolOutcome::Handled { async_dispatched: d } => { async_dispatched |= d; continue; }
                     CommonToolOutcome::NotHandled => {}
                 }
@@ -534,7 +565,7 @@ impl Companion {
                             Ok((_s, FastPathOutcome::CleanPass { summary: es, probes })) => {
                                 let msg = format!("FAST PATH COMPLETE (0 regressions): {} ({es})", args.summary);
                                 if self.record_fast_path_pass(cid, msg, probes, &mut outcome, on_event)? {
-                                    close_skipped_calls(&non_ask[idx..], "fast-path completed", &mut self.transcript)?;
+                                    close_pending(&non_ask[idx..], ask_call.as_ref(), "fast-path completed", &mut self.transcript)?;
                                     return Ok(outcome);
                                 }
                             }
@@ -567,7 +598,7 @@ impl Companion {
                             Ok(FastPathOutcome::CleanPass { summary: es, probes }) => {
                                 drop(fast_sess.take());
                                 if self.record_fast_path_pass(cid, format!("FAST PATH COMPLETE after review (0 regressions): {es}"), probes, &mut outcome, on_event)? {
-                                    close_skipped_calls(&non_ask[idx..], "fast-path review completed", &mut self.transcript)?;
+                                    close_pending(&non_ask[idx..], ask_call.as_ref(), "fast-path review completed", &mut self.transcript)?;
                                     return Ok(outcome);
                                 }
                             }
@@ -597,7 +628,7 @@ impl Companion {
                                 outcome.plan_committed = Some(PlanCommitOutcome { summary: args.summary.clone(), probes });
                                 if self.headless {
                                     on_event(PlanEvent::Finished { summary: args.summary, probes_found: count });
-                                    close_skipped_calls(&non_ask[idx..], "probe plan committed", &mut self.transcript)?;
+                                    close_pending(&non_ask[idx..], ask_call.as_ref(), "probe plan committed", &mut self.transcript)?;
                                     return Ok(outcome);
                                 }
                             }
@@ -616,15 +647,15 @@ impl Companion {
                         match ProbeHub::wait_ready(waiters).await {
                             Ok(authored) => {
                                 reconcile_ledger_locked(&self.config);
-                                let (p2, w2, c2) = (self.config.probes_dir(), self.config.workspace_dir.clone(), self.config.cache_dir.join("probe_bins"));
-                                let all = tokio::task::spawn_blocking(move || discover_probes_in_dir(&p2, &w2, &c2)).await.ok().and_then(Result::ok).unwrap_or(authored);
+                                let (p2, c2, sandbox) = (self.config.probes_dir(), self.config.cache_dir.join("probe_bins"), self.config.sandbox_enabled);
+                                let all = tokio::task::spawn_blocking(move || discover_probes_in_dir_caged(&p2, &c2, sandbox)).await.ok().and_then(Result::ok).unwrap_or(authored);
                                 self.last_probe_snapshot = Some(snapshot_probes_compact(&self.config.probes_dir(), &self.config.ledger_path()));
                                 let count = all.len();
                                 self.transcript.push(ResponseItem::function_call_output(cid, format!("{PLAN_TOOL_PREFIX} ok ({count} Probe(s) compiled; Specifier-Exploiter loop active)\n{}", self.meter.format())))?;
                                 outcome.plan_committed = Some(PlanCommitOutcome { summary: args.summary.clone(), probes: all });
                                 if self.headless {
                                     on_event(PlanEvent::Finished { summary: args.summary, probes_found: count });
-                                    close_skipped_calls(&non_ask[idx..], "probe plan committed", &mut self.transcript)?;
+                                    close_pending(&non_ask[idx..], ask_call.as_ref(), "probe plan committed", &mut self.transcript)?;
                                     return Ok(outcome);
                                 }
                             }
@@ -634,6 +665,7 @@ impl Companion {
                                 if author_failures >= MAX_PROBE_AUTHOR_RETRIES {
                                     let msg = format!("PROBE AUTHORING FAILED after {author_failures} attempts: {e}");
                                     self.transcript.push(ResponseItem::function_call_output(cid, format!("{msg}\n{}", self.meter.format())))?;
+                                    close_pending(&non_ask[idx..], ask_call.as_ref(), &msg, &mut self.transcript)?;
                                     return Err(anyhow!(msg));
                                 }
                                 self.transcript.push(ResponseItem::function_call_output(cid, format!("PROBE AUTHORING FAILED (attempt {author_failures}/{MAX_PROBE_AUTHOR_RETRIES}): {e}\nFix the plan and call `commit_probe_plan` again.\n{}", self.meter.format())))?;
@@ -655,7 +687,7 @@ impl Companion {
                 }
                 if !self.ask_call_index.is_multiple_of(2) { self.ask_call_index += 1; }
                 let even_idx = self.ask_call_index;
-                outcome.question = Some(self.complete_ask_question_two_beat(ask_cid, parse_ask_args(&ask_raw), Vec::new(), even_idx, &instructions, &tools, self.context_limit, &sid).await);
+                outcome.question = Some(self.complete_ask_question_two_beat(ask_cid, parse_ask_args(&ask_raw), Vec::new(), even_idx, &instructions, &tools, self.context_limit, &sid).await?);
                 return Ok(outcome);
             }
             if only_async && async_dispatched && self.web.active_count() > 0 && let Some(n) = sleep_until_next_result(&mut self.web).await {
@@ -693,15 +725,15 @@ impl Companion {
     async fn complete_ask_question_two_beat(
         &mut self, call_id1: String, parsed_draft: AskQuestionArgs, out_items1: Vec<ResponseItem>,
         even_idx: usize, instructions: &str, tools: &[ToolDefinition], budget: usize, sid: &str,
-    ) -> ClarifyingQuestion {
+    ) -> Result<ClarifyingQuestion> {
         let clone_prediction = if let Some(clone) = &self.clone {
             let sys = format!("Answer in 1st person as the user based on their standing preferences.{}", crate::prompts::persona_block(&self.persona));
             clone.predict(&sys, &format_question_with_options(&parsed_draft.question, &parsed_draft.options)).await.ok()
         } else { None };
         let comp_model = self.config.companion_model.clone();
         let final_reply = if let Some(pred) = &clone_prediction {
-            let _ = self.transcript.extend_assistant_output(out_items1, "companion", &comp_model);
-            let _ = self.transcript.push(ResponseItem::function_call_output(&call_id1, format!("{CLONE_TOOL_PREFIX}{even_idx}]: {pred}")));
+            self.transcript.extend_assistant_output(out_items1, "companion", &comp_model)?;
+            self.transcript.push(ResponseItem::function_call_output(&call_id1, format!("{CLONE_TOOL_PREFIX}{even_idx}]: {pred}")))?;
             self.ask_call_index += 1;
             let odd_idx = self.ask_call_index;
             let input2 = self.build_input_window(instructions, budget);
@@ -710,14 +742,20 @@ impl Companion {
             ).await {
                 Ok(r2) => {
                     let eff2 = r2.effective_model(&comp_model);
-                    let (cid2, args2, out2) = decode_ask_response(&r2, odd_idx);
-                    let _ = self.transcript.extend_assistant_output(out2, "companion", &eff2);
-                    self.pending_call_id = Some(cid2);
-                    args2
+                    if let Some((cid2, args2, out2)) = decode_ask_response(&r2) {
+                        self.transcript.extend_assistant_output(out2, "companion", &eff2)?;
+                        self.pending_call_id = Some(cid2);
+                        args2
+                    } else {
+                        let fid = format!("ask_{odd_idx}");
+                        self.transcript.extend_assistant_output(vec![ResponseItem::function_call(&fid, "ask_question", serde_json::to_string(&parsed_draft).unwrap_or_default())], "companion", &comp_model)?;
+                        self.pending_call_id = Some(fid);
+                        parsed_draft
+                    }
                 }
                 Err(_) => {
                     let fid = format!("ask_{odd_idx}");
-                    let _ = self.transcript.extend_assistant_output(vec![ResponseItem::function_call(&fid, "ask_question", serde_json::to_string(&parsed_draft).unwrap_or_default())], "companion", &comp_model);
+                    self.transcript.extend_assistant_output(vec![ResponseItem::function_call(&fid, "ask_question", serde_json::to_string(&parsed_draft).unwrap_or_default())], "companion", &comp_model)?;
                     self.pending_call_id = Some(fid);
                     parsed_draft
                 }
@@ -725,22 +763,22 @@ impl Companion {
             self.ask_call_index += 1;
             refined
         } else {
-            let _ = self.transcript.extend_assistant_output(out_items1, "companion", &comp_model);
+            self.transcript.extend_assistant_output(out_items1, "companion", &comp_model)?;
             self.pending_call_id = Some(call_id1);
             self.ask_call_index += 2;
             parsed_draft
         };
-        ClarifyingQuestion { question: final_reply.question, options: final_reply.options, multi_select: final_reply.multi_select, note_prompt: final_reply.note_prompt, clone_prediction }
+        Ok(ClarifyingQuestion { question: final_reply.question, options: final_reply.options, multi_select: final_reply.multi_select, note_prompt: final_reply.note_prompt, clone_prediction })
     }
 
     pub async fn draft_next_question(&mut self) -> Result<ClarifyingQuestion> {
         validate_model_id(&self.config.companion_model)?;
         let sid = self.session_id();
         let ws_dir = self.config.workspace_dir.clone();
-        let (instructions, tools, _drv) = self.prepare_runtime(&ws_dir).await;
+        let (instructions, mut tools, _drv) = self.prepare_runtime(&ws_dir).await;
+        tools.retain(|t| matches!(t.name.as_str(), "ask_question" | "ask_project_fact" | "manage_extension" | "schedule"));
         if !self.ask_call_index.is_multiple_of(2) { self.ask_call_index += 1; }
         let even_idx = self.ask_call_index;
-        let mut draft_resp = None;
         let max_rounds = effective_step_limit(self.config.max_specifier_turns);
         for round in 0..max_rounds {
             let input = self.build_input_window(&instructions, self.context_limit);
@@ -767,23 +805,23 @@ impl Companion {
                 }
                 continue;
             }
-            if let Some((qcid, _, qargs)) = resp.function_calls().into_iter().find(|(_, n, _)| *n == "ask_question") {
-                let (qcid, qargs) = (qcid.to_string(), qargs.to_string());
+            if let Some((qcid, parsed_draft, out_items1)) = decode_ask_response(&resp) {
+                let raw_q = resp.function_calls().into_iter().find(|(id, n, _)| *id == qcid && *n == "ask_question").map(|(_, _, a)| a).unwrap_or("{}");
                 let gctx = self.build_guard_ctx();
-                let gv = guard_ask_question(&self.config, self.llm.as_ref(), &gctx, &extract_json_value(&qargs).unwrap_or_else(|_| json!({}))).await;
+                let gv = guard_ask_question(&self.config, self.llm.as_ref(), &gctx, &extract_json_value(raw_q).unwrap_or_else(|_| json!({}))).await;
                 if !gv.passed && round + 1 < max_rounds {
                     let eff = resp.effective_model(&self.config.companion_model);
-                    let out_items: Vec<ResponseItem> = resp.output.iter().filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })).cloned().collect();
-                    self.transcript.extend_assistant_output(out_items, "companion", &eff)?;
+                    self.transcript.extend_assistant_output(out_items1, "companion", &eff)?;
                     self.transcript.push_tagged_tool_output(&qcid, &gv.feedback, Some(&self.meter))?;
                     continue;
                 }
+                return self.complete_ask_question_two_beat(qcid, parsed_draft, out_items1, even_idx, &instructions, &tools, self.context_limit, &sid).await;
             }
-            draft_resp = Some(resp);
-            break;
+            if round + 1 < max_rounds {
+                self.transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, "Call `ask_question` with a concrete question, options, note_prompt, and reason.", Some(self.meter.format()))?;
+            }
         }
-        let (call_id1, parsed_draft, out_items1) = decode_ask_response(&draft_resp.expect("companion loop yields draft"), even_idx);
-        Ok(self.complete_ask_question_two_beat(call_id1, parsed_draft, out_items1, even_idx, &instructions, &tools, self.context_limit, &sid).await)
+        Err(anyhow!("Companion did not emit an `ask_question` tool call within {max_rounds} rounds"))
     }
 
     pub fn build_input_window(&self, instructions: &str, budget: usize) -> Vec<ResponseItem> {
@@ -855,16 +893,10 @@ fn parse_ask_args(args_str: &str) -> AskQuestionArgs {
     })
 }
 
-fn decode_ask_response(resp: &ModelResponse, idx: usize) -> (String, AskQuestionArgs, Vec<ResponseItem>) {
-    if let Some((cid, _, args_str)) = resp.function_calls().first() {
-        let preserved = resp.output.iter().filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })).cloned().collect();
-        return ((*cid).to_string(), parse_ask_args(args_str), preserved);
-    }
-    let cleaned = strip_think_tags(&resp.output_text());
-    let args = parse_ask_args(&cleaned);
-    let id = format!("ask_{idx}");
-    let fc = ResponseItem::function_call(&id, "ask_question", serde_json::to_string(&args).unwrap_or_default());
-    (id, args, vec![fc])
+fn decode_ask_response(resp: &ModelResponse) -> Option<(String, AskQuestionArgs, Vec<ResponseItem>)> {
+    let (cid, _, args_str) = resp.function_calls().into_iter().find(|(_, n, _)| *n == "ask_question")?;
+    let preserved = resp.output.iter().filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })).cloned().collect();
+    Some((cid.to_string(), parse_ask_args(args_str), preserved))
 }
 
 pub fn load_history_records(path: &Path) -> Vec<TranscriptRecord> {

@@ -81,7 +81,7 @@ pub fn parse_skill_md(skill_dir: &Path, source: &str) -> Result<SkillEntry> {
     if let Some(folder) = skill_dir.file_name().and_then(|s| s.to_str()) && folder != name {
         bail!("skill name '{name}' must match folder '{folder}'");
     }
-    if description.is_empty() || description.len() > 1024 { bail!("skill '{name}' description must be 1..=1024 chars"); }
+    if description.is_empty() || description.chars().count() > 1024 { bail!("skill '{name}' description must be 1..=1024 chars"); }
     let allowed_tools = match parsed.allowed_tools {
         Some(AllowedToolsField::List(v)) => v.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
         Some(AllowedToolsField::Str(s)) => s.split(|c: char| c.is_whitespace() || c == ',')
@@ -132,7 +132,7 @@ pub fn discover_skills_in(workspace: &Path, data_dir: &Path, conv_ephemeral: Opt
     dirs.push((workspace.join(".mochi/skills"), "project".into()));
     let sync_manifest = crate::ext_store::load_sync_manifest(data_dir);
     dirs.push((crate::ext_store::extensions_skills_dir(data_dir), "mochi".into()));
-    for p in store.plugins.values().filter(|p| p.enabled && validate_skill_name(&p.name).is_ok()) {
+    for p in store.plugins.values().filter(|p| p.enabled && crate::plugins::validate_plugin_name(&p.name).is_ok()) {
         let tag = format!("plugin:{}", p.name);
         dirs.push((crate::ext_store::extensions_plugins_dir(data_dir).join(&p.name).join("skills"), tag));
     }
@@ -219,19 +219,23 @@ pub fn exec_read_skill(skills: &[SkillEntry], name: &str, file: Option<&str>) ->
 }
 
 pub fn exec_read_skill_for_role(skills: &[SkillEntry], role: Option<AgentRole>, name: &str, file: Option<&str>) -> String {
-    let Some(skill) = skills.iter().find(|s| s.name == name) else { return format!("Error: skill '{name}' is not available to this agent."); };
+    exec_read_skill_for_role_typed(skills, role, name, file).1
+}
+
+pub fn exec_read_skill_for_role_typed(skills: &[SkillEntry], role: Option<AgentRole>, name: &str, file: Option<&str>) -> (bool, String) {
+    let Some(skill) = skills.iter().find(|s| s.name == name) else { return (false, format!("Error: skill '{name}' is not available to this agent.")); };
     let explicit_file = file.map(str::trim).filter(|s| !s.is_empty());
     let rel = explicit_file.unwrap_or("SKILL.md");
     let rel_path = Path::new(rel);
     if rel_path.is_absolute() || rel_path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return "Error: path must stay inside the skill directory.".into();
+        return (false, "Error: path must stay inside the skill directory.".into());
     }
-    let Ok(canon_root) = fs::canonicalize(&skill.dir) else { return format!("Error: skill directory unavailable for '{name}'."); };
-    let Ok(canon_target) = fs::canonicalize(skill.dir.join(rel_path)) else { return format!("Error reading {rel} in skill '{name}': file not found"); };
-    if !canon_target.starts_with(&canon_root) { return "Error: path must stay inside the skill directory (symlink escape blocked).".into(); }
-    let Ok(f) = fs::File::open(&canon_target) else { return format!("Error reading {rel} in skill '{name}': failed to open file"); };
+    let Ok(canon_root) = fs::canonicalize(&skill.dir) else { return (false, format!("Error: skill directory unavailable for '{name}'.")); };
+    let Ok(canon_target) = fs::canonicalize(skill.dir.join(rel_path)) else { return (false, format!("Error reading {rel} in skill '{name}': file not found")); };
+    if !canon_target.starts_with(&canon_root) { return (false, "Error: path must stay inside the skill directory (symlink escape blocked).".into()); }
+    let Ok(f) = fs::File::open(&canon_target) else { return (false, format!("Error reading {rel} in skill '{name}': failed to open file")); };
     let mut buf = String::new();
-    if let Err(e) = f.take(MAX_READ_SKILL_BYTES).read_to_string(&mut buf) { return format!("Error reading {rel} in skill '{name}': {e}"); }
+    if let Err(e) = f.take(MAX_READ_SKILL_BYTES).read_to_string(&mut buf) { return (false, format!("Error reading {rel} in skill '{name}': {e}")); }
     if explicit_file.is_none() {
         if let Some(r) = role && let Some(rp) = skill.role_files.get(&r) && let Ok(cr) = fs::canonicalize(rp)
             && cr.starts_with(&canon_root) && let Ok(rf) = fs::File::open(&cr)
@@ -247,10 +251,11 @@ pub fn exec_read_skill_for_role(skills: &[SkillEntry], role: Option<AgentRole>, 
         }).collect();
         if !extras.is_empty() { extras.sort(); buf.push_str(&format!("\n\n[Bundled files: {}]", extras.join(", "))); }
     }
-    match buf.char_indices().nth(MAX_READ_SKILL_CHARS) {
+    let out = match buf.char_indices().nth(MAX_READ_SKILL_CHARS) {
         Some((idx, _)) => format!("{}\n...[truncated at {MAX_READ_SKILL_CHARS} chars]", &buf[..idx]),
         None => buf,
-    }
+    };
+    (true, out)
 }
 
 pub fn format_skills_index_cli() -> &'static str {

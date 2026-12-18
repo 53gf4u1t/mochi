@@ -5,25 +5,18 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use rmcp::{ClientHandler, ErrorData as McpError, RoleClient, ServiceExt, model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ReadResourceRequestParams, ResourceContents}, service::{RequestContext, RunningService}, transport::{StreamableHttpClientTransport, TokioChildProcess, streamable_http_client::StreamableHttpClientTransportConfig}};
+use rmcp::{ClientHandler, RoleClient, ServiceExt, model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ReadResourceRequestParams, ResourceContents}, service::RunningService, transport::{StreamableHttpClientTransport, TokioChildProcess, streamable_http_client::StreamableHttpClientTransportConfig}};
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
 const MCP_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
-struct MochiMcpHandler { workspace_dir: PathBuf }
-#[allow(deprecated)]
+struct MochiMcpHandler;
 impl ClientHandler for MochiMcpHandler {
     fn get_info(&self) -> ClientConfig {
-        let mut caps = ClientCapabilities::default(); caps.roots = Some(Default::default());
-        ClientConfig::new(caps, Implementation::new("mochi", env!("CARGO_PKG_VERSION")))
-    }
-    async fn list_roots(&self, _: RequestContext<RoleClient>) -> Result<rmcp::model::ListRootsResult, McpError> {
-        let uri = url::Url::from_file_path(&self.workspace_dir).map(|u| u.to_string()).unwrap_or_else(|_| format!("file://{}", self.workspace_dir.display()));
-        let mut root = rmcp::model::Root::new(uri); root.name = self.workspace_dir.file_name().and_then(|s| s.to_str()).map(String::from);
-        let mut res = rmcp::model::ListRootsResult::default(); res.roots = vec![root]; Ok(res)
+        ClientConfig::new(ClientCapabilities::default(), Implementation::new("mochi", env!("CARGO_PKG_VERSION")))
     }
 }
 
@@ -63,14 +56,34 @@ impl McpManager {
         let srv = self.servers.get(name).ok_or_else(|| anyhow::anyhow!("MCP server '{name}' not found"))?;
         if !srv.trusted { bail!("MCP server '{name}' from project .mcp.json is untrusted (run `mochi mcp trust`)"); }
         self.check_host_mcp_approval(name, srv).await?;
-        let handler = MochiMcpHandler { workspace_dir: self.workspace.clone() };
+        let handler = MochiMcpHandler;
         if let Some(cmd_bin) = &srv.spec.command {
             let mut cmd = tokio::process::Command::new(expand_env(cmd_bin));
             cmd.args(srv.spec.args.iter().map(|a| expand_env(a))).current_dir(&self.workspace);
             for (k, v) in &srv.spec.env { cmd.env(k, expand_env(v)); }
-            tokio::time::timeout(MCP_RPC_TIMEOUT, handler.serve(TokioChildProcess::new(cmd).with_context(|| format!("spawning MCP '{name}'"))?))
-                .await.map_err(|_| anyhow::anyhow!("MCP handshake timed out after {}s for '{name}'", MCP_RPC_TIMEOUT.as_secs()))?
-                .map_err(|e| anyhow::anyhow!("MCP handshake failed for '{name}': {e}"))
+            let (transport, stderr_pipe) = TokioChildProcess::builder(cmd).stderr(Stdio::piped()).spawn()
+                .with_context(|| format!("spawning MCP '{name}'"))?;
+            let stderr_buf = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+            if let Some(mut err_r) = stderr_pipe {
+                let buf = Arc::clone(&stderr_buf);
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt as _;
+                    let mut tmp = [0u8; 1024];
+                    while let Ok(n) = err_r.read(&mut tmp).await {
+                        if n == 0 { break; }
+                        let mut b = buf.lock();
+                        let rem = 4096usize.saturating_sub(b.len());
+                        if rem > 0 { b.extend_from_slice(&tmp[..n.min(rem)]); }
+                    }
+                });
+            }
+            let fmt_stderr = || {
+                let b = stderr_buf.lock();
+                if b.is_empty() { String::new() } else { format!(" (stderr: {})", String::from_utf8_lossy(&b).trim()) }
+            };
+            tokio::time::timeout(MCP_RPC_TIMEOUT, handler.serve(transport))
+                .await.map_err(|_| anyhow::anyhow!("MCP handshake timed out after {}s for '{name}'{}", MCP_RPC_TIMEOUT.as_secs(), fmt_stderr()))?
+                .map_err(|e| anyhow::anyhow!("MCP handshake failed for '{name}': {e}{}", fmt_stderr()))
         } else if let Some(url) = &srv.spec.url {
             let expanded = expand_env(url);
             crate::web_fetch::validate_safe_url(&expanded, false).await.with_context(|| format!("validate MCP HTTP URL for '{name}'"))?;
@@ -106,36 +119,46 @@ impl McpManager {
         let svc = self.connect(server).await.map_err(|e| format!("Error connecting to MCP '{server}': {e}"))?;
         let peer = svc.peer().clone(); self.sessions.lock().await.insert(server.into(), svc); Ok(peer)
     }
-    async fn finish_rpc<T, E: std::fmt::Display>(&self, server: &str, label: &str, res: std::result::Result<std::result::Result<T, E>, tokio::time::error::Elapsed>, fmt: impl FnOnce(T) -> String) -> String {
+    async fn finish_rpc<T, E: std::fmt::Display>(&self, server: &str, label: &str, res: std::result::Result<std::result::Result<T, E>, tokio::time::error::Elapsed>, fmt: impl FnOnce(T) -> (bool, String)) -> (bool, String) {
         match res {
-            Ok(Ok(v)) => crate::tool_output::format_bounded_output(&fmt(v), crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, self.spill_dir.as_deref(), "mcp", 0),
-            Ok(Err(e)) => { self.sessions.lock().await.remove(server); format!("Error {label}: {e}") }
-            Err(_) => { self.sessions.lock().await.remove(server); format!("Error {label}: timed out after {}s", MCP_RPC_TIMEOUT.as_secs()) }
+            Ok(Ok(v)) => {
+                let (ok, text) = fmt(v);
+                (ok, crate::tool_output::format_bounded_output(&text, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, self.spill_dir.as_deref(), "mcp", 0))
+            }
+            Ok(Err(e)) => { self.sessions.lock().await.remove(server); (false, format!("Error {label}: {e}")) }
+            Err(_) => { self.sessions.lock().await.remove(server); (false, format!("Error {label}: timed out after {}s", MCP_RPC_TIMEOUT.as_secs())) }
         }
     }
     pub async fn call_tool(&self, server: &str, tool: &str, args: Value, role: AgentRole) -> String {
-        if let Err(e) = self.check_enabled(server, role) { return e; }
+        self.call_tool_typed(server, tool, args, role).await.1
+    }
+    pub async fn call_tool_typed(&self, server: &str, tool: &str, args: Value, role: AgentRole) -> (bool, String) {
+        if let Err(e) = self.check_enabled(server, role) { return (false, e); }
         if role == AgentRole::FactAgent {
             let cached = self.cache.lock().await.servers.get(server).cloned();
             let entry = match cached { Some(c) => Some(c), None => self.probe_server(server).await.ok() };
-            if !entry.as_ref().and_then(|c| c.tools.iter().find(|t| t.name == tool)).is_some_and(is_tool_read_only) { return format!("Error: FactAgent is read-only and cannot invoke mutating MCP tool '{server}/{tool}'."); }
+            if !entry.as_ref().and_then(|c| c.tools.iter().find(|t| t.name == tool)).is_some_and(is_tool_read_only) { return (false, format!("Error: FactAgent is read-only and cannot invoke mutating MCP tool '{server}/{tool}'.")); }
         }
-        let peer = match self.get_or_connect_peer(server).await { Ok(p) => p, Err(e) => return e };
+        let peer = match self.get_or_connect_peer(server).await { Ok(p) => p, Err(e) => return (false, e) };
         let mut params = CallToolRequestParams::new(tool.to_string());
         if let Value::Object(map) = args { params.arguments = Some(map); } else if !args.is_null() { let mut m = Map::new(); m.insert("value".into(), args); params.arguments = Some(m); }
         let res = tokio::time::timeout(MCP_RPC_TIMEOUT, peer.call_tool(params)).await;
         self.finish_rpc(server, &format!("calling MCP tool '{server}/{tool}'"), res, format_tool_result).await
     }
     pub async fn read_resource(&self, server: &str, uri: &str, role: AgentRole) -> String {
-        if let Err(e) = self.check_enabled(server, role) { return e; }
-        let peer = match self.get_or_connect_peer(server).await { Ok(p) => p, Err(e) => return e };
+        self.read_resource_typed(server, uri, role).await.1
+    }
+    pub async fn read_resource_typed(&self, server: &str, uri: &str, role: AgentRole) -> (bool, String) {
+        if let Err(e) = self.check_enabled(server, role) { return (false, e); }
+        let peer = match self.get_or_connect_peer(server).await { Ok(p) => p, Err(e) => return (false, e) };
         let res = tokio::time::timeout(MCP_RPC_TIMEOUT, peer.read_resource(ReadResourceRequestParams::new(uri))).await;
         self.finish_rpc(server, &format!("reading MCP resource '{uri}' on '{server}'"), res, |r| {
-            r.contents.into_iter().map(|c| match c {
+            let body = r.contents.into_iter().map(|c| match c {
                 ResourceContents::TextResourceContents { text, .. } => text,
                 ResourceContents::BlobResourceContents { uri, mime_type, blob, .. } => format!("[binary resource {uri} ({}) {} bytes]", mime_type.unwrap_or_default(), blob.len()),
                 _ => String::new(),
-            }).collect::<Vec<_>>().join("\n")
+            }).collect::<Vec<_>>().join("\n");
+            (true, body)
         }).await
     }
     pub async fn has_servers_for(&self, role: AgentRole) -> bool { self.servers.values().any(|s| s.trusted && self.store.is_enabled_for(ExtensionKind::Mcp, &s.name, role)) }
@@ -152,9 +175,9 @@ impl McpManager {
     }
 }
 
-fn format_tool_result(res: rmcp::model::CallToolResult) -> String {
+fn format_tool_result(res: rmcp::model::CallToolResult) -> (bool, String) {
     let mut parts: Vec<String> = res.content.iter().map(|b| b.as_text().map(|t| t.text.clone()).unwrap_or_else(|| serde_json::to_string(b).unwrap_or_default())).collect();
     if let Some(s) = &res.structured_content { parts.push(s.to_string()); }
     let joined = parts.join("\n");
-    if res.is_error == Some(true) { format!("MCP Tool Error: {joined}") } else { joined }
+    if res.is_error == Some(true) { (false, format!("MCP Tool Error: {joined}")) } else { (true, joined) }
 }

@@ -347,7 +347,7 @@ async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_sta
     let mut replies: Vec<ResponseItem> = Vec::new();
     // Worker 1 exhausts all 6 steps (unknown tool -> fast local echo) + 1 final synthesis turn
     for i in 0..6 {
-        replies.push(ResponseItem::function_call(format!("c{i}"), "unknown_noop", "{}"));
+        replies.push(ResponseItem::function_call(format!("c{i}"), "unknown_noop", format!("{{\"step\":{i}}}")));
     }
     replies.push(ResponseItem::assistant("Final synthesized report from wr-1."));
     // Worker 2 finishes in 1 turn

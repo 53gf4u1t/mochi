@@ -71,7 +71,7 @@ impl reqwest::dns::Resolve for SafeDnsResolver {
                 return Err(Box::new(std::io::Error::new(std::io::ErrorKind::NotFound, format!("DNS resolution returned no addresses for '{host}'"))) as Box<dyn std::error::Error + Send + Sync>);
             }
             for addr in &addrs {
-                if !allow_loopback && is_private_ip(addr.ip()) {
+                if is_blocked_ip(addr.ip(), allow_loopback) {
                     return Err(Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("SSRF guard blocked private resolved IP '{}' for '{host}'", addr.ip()))) as Box<dyn std::error::Error + Send + Sync>);
                 }
             }
@@ -131,7 +131,7 @@ impl WebFetcher {
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(SafeDnsResolver { allow_loopback }))
             .user_agent("Mozilla/5.0 (compatible; MochiHarness/0.1; +https://github.com/53gf4u1t/mochi)")
-            .build().unwrap_or_default();
+            .build().expect("TLS HTTP client with SafeDnsResolver init");
         Self {
             http, cache: Mutex::new(BoundedLru::new(MAX_FETCH_CACHE, FETCH_CACHE_TTL)),
             host_slots: tokio::sync::Mutex::new(HashMap::new()), inflight: Arc::new(Semaphore::new(4)),
@@ -388,20 +388,24 @@ pub async fn validate_safe_url(raw: &str, allow_loopback: bool) -> Result<reqwes
     if !matches!(u.scheme(), "http" | "https") { return Err(anyhow!("blocked non-HTTP(S) URL scheme '{}'", u.scheme())); }
     let host = u.host_str().ok_or_else(|| anyhow!("URL missing host"))?;
     let hl = host.to_ascii_lowercase();
-    if !allow_loopback && (hl == "localhost" || hl.ends_with(".localhost") || hl.ends_with(".local") || hl.ends_with(".internal")) {
+    if hl.ends_with(".local") || hl.ends_with(".internal") || (!allow_loopback && (hl == "localhost" || hl.ends_with(".localhost"))) {
         return Err(anyhow!("SSRF guard blocked local host '{host}'"));
     }
     if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
-        if !allow_loopback && is_private_ip(ip) { return Err(anyhow!("SSRF guard blocked private IP '{ip}'")); }
+        if is_blocked_ip(ip, allow_loopback) { return Err(anyhow!("SSRF guard blocked private IP '{ip}'")); }
         return Ok(u);
     }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, u.port_or_known_default().unwrap_or(80))).await
         .with_context(|| format!("SSRF guard: DNS resolution failed for '{host}'"))?.collect();
     if addrs.is_empty() { return Err(anyhow!("SSRF guard: DNS returned no addresses for '{host}'")); }
     for addr in addrs {
-        if !allow_loopback && is_private_ip(addr.ip()) { return Err(anyhow!("SSRF guard blocked private resolved IP '{}' for '{host}'", addr.ip())); }
+        if is_blocked_ip(addr.ip(), allow_loopback) { return Err(anyhow!("SSRF guard blocked private resolved IP '{}' for '{host}'", addr.ip())); }
     }
     Ok(u)
+}
+
+fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    is_private_ip(ip) && !(allow_loopback && ip.is_loopback())
 }
 
 fn non_global_v4_nets() -> &'static [Ipv4Net] {

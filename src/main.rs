@@ -144,13 +144,13 @@ async fn run_probe_action(c: &MochiConfig, settings: &UserSettings, action: Opti
         (Some(ProbeCommands::Check { path, req, input }), _) => run_probe_check_cmd(c, &path, req.as_deref(), input.as_deref()).await,
         (Some(ProbeCommands::Run { spec: Some(sp), .. }), _) | (None, Some(sp)) => run_probe_cmd(c, settings, &sp).await,
         (Some(ProbeCommands::Run { probe, spec: None, json }), _) => {
-            let specs = mochi::rust_probe::discover_probes_in_dir(&c.probes_dir(), &c.workspace_dir, &c.cache_dir.join("probe_bins"))?;
+            let specs = mochi::rust_probe::discover_probes_in_dir_caged(&c.probes_dir(), &c.cache_dir.join("probe_bins"), c.sandbox_enabled)?;
             let filtered: Vec<_> = specs.into_iter().filter(|(_, p)| probe.as_deref().is_none_or(|f| p.name == f)).collect();
             if filtered.is_empty() { anyhow::bail!("no matching probes found in {}", c.probes_dir().display()); }
             let (mut failed, mut reports) = (false, Vec::new());
             for (path, _) in &filtered {
                 if json {
-                    let sp = mochi::rust_probe::load_rust_probe_with_spill(path, &c.workspace_dir, &c.cache_dir.join("probe_bins"), Some(&c.tool_outputs_dir()))?;
+                    let sp = mochi::rust_probe::load_rust_probe_caged(path, &c.cache_dir.join("probe_bins"), Some(&c.tool_outputs_dir()), c.sandbox_enabled)?;
                     let rep = mochi::probe_runner::ProbeRunner::new(mochi::cache::SpecCache::open(&c.cache_dir)?, &c.workspace_dir).with_adapters_dir(c.adapters_dir()).with_tool_outputs_dir(c.tool_outputs_dir()).run(&sp, None).await?;
                     if !rep.all_passed() { failed = true; }
                     reports.push(rep);

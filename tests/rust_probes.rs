@@ -773,7 +773,7 @@ async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() ->
     let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe], None, &NoopSpec);
     let err = exec.run("Fix the bug", &mut |_| {}).await.expect_err("must break 6x rejected done loop");
     let err_s = format!("{err:#}");
-    assert!(err_s.contains("6 consecutive times"), "unexpected error: {err_s}");
+    assert!(err_s.contains("6 consecutive rejected"), "unexpected error: {err_s}");
     assert!(err_s.contains("mvcc-lsm-visibility-fix"), "must name exact missing probe: {err_s}");
     assert!(!err_s.contains("<probe_name>"), "must never emit literal <probe_name>: {err_s}");
     assert_eq!(llm.recorded_calls().len(), 7, "must stop exactly on 6th consecutive rejected done (1 recon turn + 6 done turns)");
@@ -859,7 +859,10 @@ async fn universal_tool_output_spillover_expiry_4layer_attribution_and_inline_ba
     // 3. Cold conversation archiving strips `tool_outputs/` completely!
     let arch_conv = tmp.path().join("conv_arch");
     fs::create_dir_all(&arch_conv)?;
-    fs::write(arch_conv.join("conversation.json"), r#"{"id":"c1"}"#)?;
+    fs::write(
+        arch_conv.join("conversation.json"),
+        r#"{"id":"c1","project_id":"p1","title":"Archive Test","created_at":1,"updated_at":1}"#,
+    )?;
     let arch_spill = tool_outputs_dir(&arch_conv);
     spill_text(&arch_spill, "ephemeral", b"huge temp output").unwrap();
     assert!(arch_spill.is_dir());

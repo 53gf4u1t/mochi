@@ -36,7 +36,7 @@ impl Entity {
     pub fn parse_label(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "user" => Some(Self::User),
-            "mochi runtime" | "mochi_runtime" | "system" | "schedule" | "probe_hub" => Some(Self::MochiRuntime),
+            "mochi runtime" | "mochi_runtime" => Some(Self::MochiRuntime),
             "companion" => Some(Self::Companion),
             "specifier" => Some(Self::Specifier),
             "exploiter" => Some(Self::Exploiter),
@@ -127,12 +127,11 @@ fn routing_line(from: Entity, channel: ReplyChannel) -> String {
     }
 }
 
-/// Formats an immutable Mochi Runtime Message Envelope (idempotent if already enveloped).
+/// Formats an immutable Mochi Runtime Message Envelope (always escapes untrusted bodies).
 pub fn render_envelope(
     from: Entity, event: EnvelopeEvent, channel: ReplyChannel, body: &str, meta: &EnvelopeMeta,
     sent_ms: u64, delivered_ms: u64,
 ) -> String {
-    if parse_envelope(body).is_some() { return body.to_string(); }
     let eff_deliv = if delivered_ms == 0 { now_unix_ms() } else { delivered_ms };
     let eff_sent = if sent_ms == 0 { eff_deliv } else { sent_ms };
     let eff_deliv = eff_deliv.max(eff_sent);

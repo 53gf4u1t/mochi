@@ -3,7 +3,7 @@ use anyhow::Result;
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelfPruneStats { pub before_tokens: usize, pub after_tokens: usize, pub tokens_saved: usize, pub edit_number: usize }
+pub struct SelfPruneStats { pub before_tokens: usize, pub after_tokens: usize, pub tokens_saved: usize, pub dropped_count: usize, pub edit_number: usize }
 #[derive(serde::Serialize)]
 struct RecordRef<'a> { #[serde(flatten)] item: &'a ResponseItem, #[serde(skip_serializing_if = "Option::is_none")] meta: Option<&'a ItemMeta> }
 
@@ -35,11 +35,12 @@ impl Transcript {
     pub fn new(instructions: impl Into<String>, path: Option<PathBuf>) -> Result<Self> {
         let dev = ResponseItem::developer(instructions);
         let mut t = Self::from_parts(vec![dev.clone()], vec![Some(ItemMeta::now())], dev, path);
-        t.flush_to_disk()?; t.seed_full_log_if_needed(true)?; Ok(t)
+        t.flush_to_disk()?; t.seed_full_log_if_needed()?; Ok(t)
     }
     pub fn load_or_new(instructions: impl Into<String>, path: Option<PathBuf>) -> Result<Self> {
         let dev_str: String = instructions.into();
-        if let Some(p) = &path && p.exists() && let Ok(bytes) = fs::read(p) {
+        if let Some(p) = &path && p.exists() {
+            let bytes = fs::read(p).map_err(|e| anyhow::anyhow!("read transcript {}: {e}", p.display()))?;
             let text = String::from_utf8_lossy(&bytes);
             let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
             let (mut items, mut metas, mut repaired) = (Vec::with_capacity(lines.len()), Vec::with_capacity(lines.len()), false);
@@ -47,7 +48,11 @@ impl Transcript {
                 match serde_json::from_str::<TranscriptRecord>(line) {
                     Ok(rec) => { items.push(rec.item); metas.push(rec.meta); }
                     Err(_) if idx + 1 == lines.len() && !items.is_empty() => { repaired = true; break; }
-                    Err(_) => { items.clear(); metas.clear(); break; }
+                    Err(e) => {
+                        let backup = p.with_extension(format!("corrupt.{}.jsonl", now_unix_ms()));
+                        let _ = fs::rename(p, &backup);
+                        return Err(anyhow::anyhow!("corrupt transcript {} at line {} (quarantined to {}): {e}", p.display(), idx + 1, backup.display()));
+                    }
                 }
             }
             if !items.is_empty() {
@@ -61,7 +66,7 @@ impl Transcript {
                 let mut t = Self::from_parts(items, metas, dev, path);
                 t.rebuild_call_handles();
                 if adjusted { t.flush_to_disk()?; }
-                t.seed_full_log_if_needed(false)?;
+                t.seed_full_log_if_needed()?;
                 return Ok(t);
             }
         }
@@ -78,7 +83,7 @@ impl Transcript {
         if let Some(first) = self.items.first_mut() && first.is_developer() { *first = dev; }
         else { self.items.insert(0, dev); self.metas.insert(0, Some(ItemMeta::now())); }
         self.flush_to_disk()?;
-        if self.items.len() == 1 { self.seed_full_log_if_needed(true)?; }
+        if self.items.len() == 1 { self.seed_full_log_if_needed()?; }
         Ok(())
     }
     pub fn push(&mut self, item: ResponseItem) -> Result<()> { self.push_with_meta(item, Some(ItemMeta::now())) }
@@ -119,9 +124,9 @@ impl Transcript {
         }
         Ok(buf)
     }
-    fn seed_full_log_if_needed(&self, overwrite: bool) -> Result<()> {
+    fn seed_full_log_if_needed(&self) -> Result<()> {
         let Some(full_path) = &self.full_log_path else { return Ok(()); };
-        if !overwrite && full_path.exists() { return Ok(()); }
+        if full_path.exists() { return Ok(()); }
         crate::fs_util::atomic_write(full_path, Self::serialize_slice(&self.items, &self.metas)?)
     }
     fn write_or_append(&self, target: &Path, chunk: &str) -> Result<()> {
@@ -345,7 +350,7 @@ impl Transcript {
         let tokens_saved = before_tokens.saturating_sub(after_tokens);
         self.self_prune_count += 1; self.tokens_self_pruned += tokens_saved;
         self.flush_to_disk()?;
-        Ok(Some(SelfPruneStats { before_tokens, after_tokens, tokens_saved, edit_number: self.self_prune_count }))
+        Ok(Some(SelfPruneStats { before_tokens, after_tokens, tokens_saved, dropped_count: pruned_ids.len(), edit_number: self.self_prune_count }))
     }
     pub fn estimated_tokens(&self) -> usize { self.items.iter().map(ResponseItem::estimated_tokens).sum() }
     pub fn should_compact(&self, context_limit: usize, threshold_ratio: f32) -> bool {

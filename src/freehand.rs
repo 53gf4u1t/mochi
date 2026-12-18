@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use futures::future::join_all;
 use serde_json::Value;
-use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::Arc};
 
 pub struct FreehandDriver<'a> {
     pub workspace_dir: &'a Path, pub max_timeout_sec: u64, pub context_limit: usize, pub compaction_ratio: f32,
@@ -29,10 +29,13 @@ impl<'a> FreehandDriver<'a> {
         }
     }
     pub fn maybe_gc_or_compact(&self, transcript: &mut Transcript, meter: &ResourceMeter, llm: &dyn LlmClient) -> Result<(Option<SelfPruneStats>, Option<usize>)> {
+        self.maybe_gc_or_compact_for(transcript, meter, llm, "freehand", "")
+    }
+    pub fn maybe_gc_or_compact_for(&self, transcript: &mut Transcript, meter: &ResourceMeter, llm: &dyn LlmClient, agent: &str, session_id: &str) -> Result<(Option<SelfPruneStats>, Option<usize>)> {
         let pressure_force = transcript.pending_marked_count() > 0 && transcript.estimated_tokens() >= meter.context_gate_threshold();
         let force = transcript.should_compact(self.context_limit, self.compaction_ratio) || pressure_force;
         let pruned = transcript.collect_marked_if_optimal(self.cache_read_ratio, meter.remaining_turns(), force)?;
-        if pruned.is_some() { llm.record_self_prune(); }
+        if let Some(st) = &pruned { llm.record_self_prune(agent, session_id, st.dropped_count, st.tokens_saved); }
         let compacted = (transcript.should_compact(self.context_limit, self.compaction_ratio) && transcript.emergency_compact(self.context_limit, self.compaction_ratio)?).then_some(transcript.compactions);
         Ok((pruned, compacted))
     }
@@ -63,15 +66,14 @@ impl<'a> FreehandDriver<'a> {
     }
     async fn verify_hashes_with_guard(&self, expected: &HashMap<PathBuf, String>) -> Result<()> {
         for (path, orig_hash) in expected {
-            let mut actual = hash_probe_file(path)?;
+            let mut actual = hash_probe_file_async(path).await?;
             if actual == *orig_hash { continue; }
             if let Some(g) = &self.probe_write_guard {
                 let ok = |h: &str| h == orig_hash || g.is_permitted(path, h);
                 if ok(&actual) { continue; }
-                for _ in 0..15 {
-                    if g.active_writes() == 0 { break; }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    actual = hash_probe_file(path)?;
+                while g.active_writes() > 0 {
+                    g.wait_until_idle().await;
+                    actual = hash_probe_file_async(path).await?;
                     if ok(&actual) { break; }
                 }
                 if ok(&actual) { continue; }
@@ -82,18 +84,23 @@ impl<'a> FreehandDriver<'a> {
     }
 }
 
-fn hash_probe_file(path: &Path) -> Result<String> {
-    Ok(blake3::hash(&fs::read(path).with_context(|| format!("read-only probe missing after command: {}", path.display()))?).to_hex().to_string())
+async fn hash_probe_file_async(path: &Path) -> Result<String> {
+    let bytes = tokio::fs::read(path).await.with_context(|| format!("read-only probe missing after command: {}", path.display()))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
-pub fn apply_guarded_mark_prunable(agent: GuardAgent, llm: &dyn LlmClient, transcript: &mut Transcript, call_id: &str, args_json: &str) -> String {
-    let Ok(v) = extract_json_value(args_json) else { return "rejected: invalid JSON args for mark_prunable".into(); };
+pub struct MarkPrunableOutcome { pub accepted: bool, pub message: String }
+
+pub fn apply_guarded_mark_prunable(agent: GuardAgent, llm: &dyn LlmClient, transcript: &mut Transcript, call_id: &str, args_json: &str) -> MarkPrunableOutcome {
+    let Ok(v) = extract_json_value(args_json) else {
+        return MarkPrunableOutcome { accepted: false, message: "Blocked [invalid_json]: invalid JSON args for mark_prunable.".into() };
+    };
     let call_ids: Vec<String> = v.get("call_ids").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let (note, live) = (v.get("note").and_then(Value::as_str), transcript.live_call_headers());
     let (valid_new, already_marked, unknown_ids) = transcript.preview_mark_prunable(call_id, &call_ids);
     let verdict = guard_mark_prunable(agent, llm, &call_ids, note, &live, &valid_new, &already_marked, &unknown_ids);
-    if !verdict.passed { return verdict.feedback; }
-    transcript.apply_mark_prunable_json(call_id, args_json)
+    if !verdict.passed { return MarkPrunableOutcome { accepted: false, message: verdict.feedback }; }
+    MarkPrunableOutcome { accepted: true, message: transcript.apply_mark_prunable_json(call_id, args_json) }
 }
 
 fn sanitize_tool_args(raw: &str) -> String { if serde_json::from_str::<Value>(raw).is_ok_and(|v| v.is_object()) { raw.to_string() } else { r#"{"_truncated_invalid_json":true}"#.into() } }

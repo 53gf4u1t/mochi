@@ -63,9 +63,25 @@ impl SessionStore {
     }
     pub fn delete_conversation(&self, pid: &str, query: &str) -> Result<ConversationMeta> {
         let (mut proj, target) = (self.load_project(pid)?, self.resolve_conversation(pid, query)?);
+        if target.id.is_empty() || target.id.contains('/') || target.id.contains('\\') || target.id.contains("..") {
+            anyhow::bail!("refusing to delete invalid conversation id '{}'", target.id);
+        }
+        let convs_root = self.conversations_dir(pid);
         let (cdir, arc) = (self.conversation_dir(pid, &target.id), conversation_archive_path(self, pid, &target.id));
-        if cdir.exists() { fs::remove_dir_all(&cdir)?; }
-        if arc.is_file() { fs::remove_file(&arc)?; }
+        if cdir.exists() {
+            let (canon_root, canon_cdir) = (fs::canonicalize(&convs_root)?, fs::canonicalize(&cdir)?);
+            if !canon_cdir.starts_with(&canon_root) || canon_cdir == canon_root {
+                anyhow::bail!("refusing to delete conversation path outside store: {}", canon_cdir.display());
+            }
+            fs::remove_dir_all(&canon_cdir)?;
+        }
+        if arc.is_file() {
+            let (canon_root, canon_arc) = (fs::canonicalize(&convs_root)?, fs::canonicalize(&arc)?);
+            if !canon_arc.starts_with(&canon_root) {
+                anyhow::bail!("refusing to delete archive outside store: {}", canon_arc.display());
+            }
+            fs::remove_file(&canon_arc)?;
+        }
         let _ = Command::new("git").arg("-C").arg(&proj.root_path).args(["worktree", "prune"]).output();
         if proj.active_conversation_id.as_deref() == Some(&target.id) { proj.active_conversation_id = self.list_conversations(pid)?.into_iter().next().map(|c| c.id); }
         proj.updated_at = now_unix_ms(); write_json_atomic(&self.project_meta_path(pid), &proj)?; Ok(target)

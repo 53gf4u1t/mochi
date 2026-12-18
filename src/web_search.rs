@@ -150,13 +150,25 @@ impl RustXngClient {
         };
         let cfg_path = ensure_rustxng_config_with_exa(&self.data_dir, self.port, self.exa_api_key.is_some())?;
         let mut cmd = Command::new(&bin);
-        cmd.args(["--bind", "127.0.0.1", "--port", &self.port.to_string(), "--config"]).arg(&cfg_path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+        cmd.args(["--bind", "127.0.0.1", "--port", &self.port.to_string(), "--config"]).arg(&cfg_path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         if let Some(k) = &self.exa_api_key { cmd.env("EXA_API_KEY", k); }
-        *child_slot = Some(cmd.spawn().with_context(|| format!("spawn {}", bin.display()))?);
+        let mut child = cmd.spawn().with_context(|| format!("spawn {}", bin.display()))?;
         for _ in 0..30 {
-            if TcpStream::connect(&addr).await.is_ok() { return Ok(()); }
+            if TcpStream::connect(&addr).await.is_ok() { *child_slot = Some(child); return Ok(()); }
+            if let Ok(Some(st)) = child.try_wait() {
+                let mut err_buf = Vec::new();
+                if let Some(err) = child.stderr.take() {
+                    use tokio::io::AsyncReadExt as _;
+                    let _ = err.take(4096).read_to_end(&mut err_buf).await;
+                }
+                return Err(anyhow!("RustXNG exited early ({st}): {}", String::from_utf8_lossy(&err_buf).trim()));
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
         Err(anyhow!("RustXNG failed to bind {addr} within 3s"))
     }
 

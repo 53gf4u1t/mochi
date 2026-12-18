@@ -21,6 +21,7 @@ pub struct BashToolResult {
     pub command: String, pub timeout_ms: u64, pub exit_code: Option<i32>, pub timed_out: bool,
     pub stdout: String, pub stderr: String, pub elapsed_ms: u128,
     #[serde(default)] pub withheld_budget: bool,
+    #[serde(default)] pub sandbox_denied: bool,
 }
 
 impl BashToolResult {
@@ -120,16 +121,18 @@ pub async fn run_bash_sandboxed_ms(
     if !out.timed_out && elapsed_ms <= FAST_OUTPUT_WINDOW_MS && (combined_chars > FAST_OUTPUT_CHAR_BUDGET || out.stdout_dropped > 0 || out.stderr_dropped > 0) {
         let total_lines = stdout_raw.lines().count() + stderr_raw.lines().count();
         let mut notice = format!("[Output withheld: {combined_chars} chars ({total_lines} lines) returned in {elapsed_ms}ms > {FAST_OUTPUT_CHAR_BUDGET} char fast-command budget. Re-run with targeted filtering (`rg`, `sed -n`, `head`/`tail`, or a short `python3` slice) to print only needed lines or derived facts.]");
+        let sandbox_denied = denied_banner.is_some();
         if let Some(msg) = denied_banner { notice.push('\n'); notice.push_str(&msg); }
-        return Ok(BashToolResult { command: command.into(), timeout_ms: clamped_ms, exit_code: out.exit_code, timed_out: out.timed_out, stdout: String::new(), stderr: notice, elapsed_ms, withheld_budget: true });
+        return Ok(BashToolResult { command: command.into(), timeout_ms: clamped_ms, exit_code: out.exit_code, timed_out: out.timed_out, stdout: String::new(), stderr: notice, elapsed_ms, withheld_budget: true, sandbox_denied });
     }
     let mut stderr = format_inline_stream(&stderr_raw, out.stderr_dropped);
+    let sandbox_denied = denied_banner.is_some();
     if let Some(msg) = denied_banner { if !stderr.is_empty() { stderr.push('\n'); } stderr.push_str(&msg); }
     if !out.timed_out && out.exit_code != Some(0) && !out.violation_notes.is_empty() {
         stderr.push_str(&format!("\n[procage sandbox denials: {}]", out.violation_notes.join("; ")));
     }
     let stdout = format_inline_stream(&stdout_raw, out.stdout_dropped);
-    Ok(BashToolResult { command: command.into(), timeout_ms: clamped_ms, exit_code: out.exit_code, timed_out: out.timed_out, stdout, stderr, elapsed_ms, withheld_budget: false })
+    Ok(BashToolResult { command: command.into(), timeout_ms: clamped_ms, exit_code: out.exit_code, timed_out: out.timed_out, stdout, stderr, elapsed_ms, withheld_budget: false, sandbox_denied })
 }
 
 pub async fn run_bash_sandboxed(workspace: impl AsRef<Path>, command: &str, timeout_sec: u64, max_timeout_sec: u64, policy: &SandboxPolicy, approver: Option<&dyn PermissionApprover>) -> Result<BashToolResult> {

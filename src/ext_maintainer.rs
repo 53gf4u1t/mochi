@@ -142,8 +142,7 @@ fn detect_used_persistent_skills(data_dir: &Path, subconvs_dir: &Path) -> Vec<St
                 } else if tool == "bash" && let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
                     for sn in &skill_names {
                         if !found.contains(sn) && (has_token_boundary(cmd, &format!("skills/{sn}"))
-                            || has_token_boundary(cmd, &format!("mochi ext read {sn}"))
-                            || has_token_boundary(cmd, &format!("mochi ext show {sn}")))
+                            || has_token_boundary(cmd, &format!("mochi skill read {sn}")))
                         {
                             found.insert(sn.clone());
                         }
@@ -156,8 +155,7 @@ fn detect_used_persistent_skills(data_dir: &Path, subconvs_dir: &Path) -> Vec<St
 }
 
 fn dir_has_any_files(dir: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else { return false };
-    rd.flatten().any(|e| { let p = e.path(); p.is_file() || (p.is_dir() && dir_has_any_files(&p)) })
+    walkdir::WalkDir::new(dir).follow_links(false).into_iter().flatten().any(|e| e.file_type().is_file())
 }
 
 fn git_stdout(ext_dir: &Path, args: &[&str]) -> Option<String> {
@@ -205,7 +203,7 @@ fn system_enhancer_prompt(persona: &str, workspace_dir: &str, ext_dir: &str, eph
          - Strict curation & causal reflection: never write hollow willpower rules ('be more critical'). Promote only generalizable process root causes and methods.\n\
          - Check `git status`/`git diff`; commit with Conventional Commits (`adapt/feat/fix/revert(skill|mcp/<name>): ...`).\n\
          - Failed/unverified tasks: NEVER promote new skills; only `git revert --no-edit <sha>` if transcripts prove a regression.\n\
-         - Call `done(summary)` (or `done(\"no-op\")` if no change is warranted).\n\
+         - Call `done(summary, reason)` (or `done(\"no-op\", reason)` if no change is warranted).\n\
          {}\n{}\n{}{}",
         peers_legend(Entity::SystemEnhancer), envelope_protocol_rule(ch),
         planning_protocol_rule(), freehand_pruning_rule(full_tx), reactive_tool_execution_rule(true, web_enabled),
@@ -282,7 +280,12 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
             }
             let txt = resp.output_text().trim().to_string();
             if !txt.is_empty() { final_summary = txt; break; }
-            transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, "Use `bash`, `web_research_*`, or call `done(summary)`.", Some(meter.format()))?;
+            let notice = if web_enabled {
+                "Use `bash`, `web_research_*`, or call `done(summary, reason)`."
+            } else {
+                "Use `bash` or call `done(summary, reason)`."
+            };
+            transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, notice, Some(meter.format()))?;
             continue;
         }
         let only_async = calls.iter().all(|(_, n, _)| is_web_research_tool(n));

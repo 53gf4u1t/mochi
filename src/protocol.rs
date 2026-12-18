@@ -117,7 +117,7 @@ fn validate_core_text(field: &str, val: &str, min_len: usize, errs: &mut Stage1E
     let t = val.trim();
     if is_placeholder_sentinel(t) { errs.push(format!("`{field}` is required and cannot be empty or a placeholder.")); }
     else if is_schema_echo(t) { errs.push_echo(field.to_string()); }
-    else if t.len() < min_len { errs.push(format!("`{field}` is too brief ({} chars < {min_len}); state concrete detail.", t.len())); }
+    else if t.chars().count() < min_len { errs.push(format!("`{field}` is too brief ({} chars < {min_len}); state concrete detail.", t.chars().count())); }
 }
 fn validate_string_list(field: &str, items: &[String], require_non_empty: bool, errs: &mut Stage1Errors) {
     if require_non_empty && items.is_empty() { errs.push(format!("`{field}` requires at least one concrete entry.")); return; }

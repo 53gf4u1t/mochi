@@ -39,7 +39,7 @@ impl LivingLedger {
     }
     pub fn update_locked<F: FnOnce(Self) -> Result<Self>>(ledger_path: &Path, f: F) -> Result<Self> {
         let _lock = lock_file(&ledger_path.with_extension("lock"))?;
-        let ledger = f(Self::load(ledger_path).unwrap_or_default())?;
+        let ledger = f(Self::load(ledger_path)?)?;
         ledger.save(ledger_path)?; Ok(ledger)
     }
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> { save_json_atomic(path.as_ref(), self) }

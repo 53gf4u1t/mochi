@@ -50,7 +50,16 @@ pub fn store_image_bytes(data_dir: &Path, bytes: &[u8], ext_hint: Option<&str>) 
 pub fn ingest_image_ref(data_dir: &Path, raw: &str) -> Option<String> {
     let s = raw.trim(); if s.is_empty() { return None; }
     if is_http(s) || (is_valid_content_addressed_ref(s) && data_dir.join(s).is_file()) { return Some(s.to_string()); }
-    if let Some(rest) = s.strip_prefix("data:image/") { let (meta, b64) = rest.split_once(',')?; return store_image_bytes(data_dir, &decode_base64(b64.trim())?, meta.split(';').next()).ok(); }
+    if let Some(rest) = s.strip_prefix("data:image/") {
+        let (_meta, b64) = rest.split_once(',')?;
+        let trimmed = b64.trim();
+        let max_b64_bytes = ((MAX_IMAGE_BYTES as usize) / 3).saturating_mul(4).saturating_add(16);
+        if trimmed.len() > max_b64_bytes { return None; }
+        let bytes = decode_base64(trimmed)?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES { return None; }
+        let (ext, _) = detect_verified_image_ext(&bytes)?;
+        return store_image_bytes(data_dir, &bytes, Some(ext)).ok();
+    }
     let (bytes, ext, _) = read_verified_local_image(s)?;
     store_image_bytes(data_dir, &bytes, Some(ext)).ok()
 }

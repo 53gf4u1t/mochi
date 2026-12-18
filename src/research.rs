@@ -3,7 +3,7 @@ use crate::agent_runtime::{
     dispatch_common_tool, flush_breaker_redirect, push_async_wake_event, push_web_notification,
     record_bash_batch_results, run_llm_turn, sleep_until_async_event,
 };
-use crate::config::{MochiConfig, UserSettings};
+use crate::config::MochiConfig;
 use crate::envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel};
 use crate::ext_router::AgentRole;
 use crate::ext_runtime::AgentExtensions;
@@ -66,7 +66,7 @@ pub struct ProjectFactAgent {
 
 impl ProjectFactAgent {
     pub fn new(config: &MochiConfig, llm: Arc<dyn LlmClient>) -> Self {
-        let tk = WebToolkit::new(UserSettings::data_dir(), config.web_search_port, config.web_search_url.clone());
+        let tk = WebToolkit::new(config.resolved_data_dir(), config.web_search_port, config.web_search_url.clone());
         let project_research_dir = if config.project_id.is_some() { config.project_data_dir.join("research") } else { config.research_dir() };
         let web = WebResearchManager::new(Arc::clone(&llm), config.research_model.clone(), tk, Some(project_research_dir))
             .with_config(config.clone())
@@ -82,11 +82,16 @@ impl ProjectFactAgent {
             "Offline mode: stay local to workspace files and installed tools."
         };
         let reply_ch = ReplyChannel::ReportToSender { recipient: Entity::ProjectFactAgent };
+        let tools_line = if config.web_research_enabled {
+            "Tools: `bash` (local files/git/quick checks; design commands to stay token-efficient—return only matching lines or derived facts), `web_research_*` (external docs/live web facts), `schedule` (async waits), `mark_prunable` (lazily tag finished `[cN]` outputs)."
+        } else {
+            "Tools: `bash` (local files/git/quick checks; design commands to stay token-efficient—return only matching lines or derived facts), `schedule` (async waits), `mark_prunable` (lazily tag finished `[cN]` outputs)."
+        };
         let static_instructions = format!(
             "You are Mochi's persistent project-wide read-only factual analyst serving Companion across all conversations.\n\
              {}\n{}\n\
              Workspace (`{}`), probes (`{}`), and metadata are read-only; writable: `{}` and `/tmp`. {net_note}\n\
-             Tools: `bash` (local files/git/quick checks; design commands to stay token-efficient—return only matching lines or derived facts), `web_research_*` (external docs/live web facts), `schedule` (async waits), `mark_prunable` (lazily tag finished `[cN]` outputs).\n\
+             {tools_line}\n\
              Reuse verified facts from your transcript and verify Companion's stated hypotheses first. Companion cannot read code—return self-contained plain-language facts.\n\
              {}\n{}\n{}\n{}\n{}",
             peers_legend(Entity::ProjectFactAgent), envelope_protocol_rule(reply_ch),
@@ -236,9 +241,12 @@ impl ProjectFactAgent {
                     CommonToolOutcome::Handled { async_dispatched: d } => { async_dispatched |= d; continue; }
                     CommonToolOutcome::NotHandled => {
                         self.transcript.sync_meter(&mut self.meter);
-                        self.transcript.push(ResponseItem::function_call_output(
-                            cid, format!("Unknown tool '{name}'. Use `bash`, `mark_prunable`, `schedule`, or `web_research_*`.\n{}", self.meter.format()),
-                        ))?;
+                        let hint = if self.config.web_research_enabled {
+                            format!("Unknown tool '{name}'. Use `bash`, `mark_prunable`, `schedule`, or `web_research_*`.\n{}", self.meter.format())
+                        } else {
+                            format!("Unknown tool '{name}'. Use `bash`, `mark_prunable`, or `schedule`.\n{}", self.meter.format())
+                        };
+                        self.transcript.push(ResponseItem::function_call_output(cid, hint))?;
                     }
                 }
             }
