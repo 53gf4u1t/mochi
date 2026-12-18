@@ -1,13 +1,12 @@
-use crate::{llm::ResponseItem, session::SessionStore, theme::Theme, tui_sessions::{format_relative_age, shorten_home}};
+use crate::{fs_util::truncate_chars, llm::ResponseItem, session::SessionStore, theme::Theme, tui_components::SPINNER, tui_sessions::{format_relative_age, shorten_home}};
 use opentui::prelude::*;
 use std::{
     cell::RefCell, collections::{BTreeSet, HashMap}, fs::{self, File},
-    io::{Read, Seek, SeekFrom}, path::{Path, PathBuf}, rc::Rc, time::{SystemTime, UNIX_EPOCH},
+    io::{Read, Seek, SeekFrom}, path::{Path, PathBuf}, rc::Rc,
 };
 
 const MAX_THREAD_READ_BYTES: u64 = 256 * 1024;
 const MAX_THREAD_DISPLAY_ITEMS: usize = 160;
-const TREE_SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkerRole { Specifier, Exploiter }
@@ -294,8 +293,6 @@ fn summarize_tool_args(name: &str, args: &str) -> String {
     truncate_chars(name, 32)
 }
 
-pub use crate::fs_util::truncate_chars;
-
 struct TreeRowWidget { row: View, left: Text, right: Text }
 type TreeRowClickCb = Rc<RefCell<Option<Box<dyn Fn(usize)>>>>;
 type NewChatClickCb = Rc<RefCell<Option<Box<dyn Fn()>>>>;
@@ -351,9 +348,9 @@ impl WorkspaceTreeRail {
             }
         }
 
-        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let now_ms = crate::fs_util::now_unix_ms();
         let proj_palette = [t.blue, t.lavender, t.peach, t.teal, t.accent];
-        let (sel, spin) = (tree.cursor.min(visible.len().saturating_sub(1)), TREE_SPINNER[spinner_tick % TREE_SPINNER.len()]);
+        let (sel, spin) = (tree.cursor.min(visible.len().saturating_sub(1)), SPINNER[spinner_tick % SPINNER.len()]);
         for (idx, (w, item)) in pool.iter().zip(visible.iter()).enumerate() {
             let is_sel = focused && idx == sel;
             let row_bg = if is_sel { t.surface0 } else { t.mantle };

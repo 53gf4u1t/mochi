@@ -10,11 +10,10 @@ use crate::tui_modals::ModalsLayer;
 use crate::tui_progress_rail::ProgressRail;
 use crate::tui_state::{
     ActiveView, AppState, ChatFocus, CompanionPhase, PipelinePhase, SettingsFocus,
-    ThreadDisplayEntry, ThreadTarget,
 };
 use crate::tui_toast::{ToastHost, ToastItem};
 use crate::tui_views_extra::{CloneView, SettingsView};
-use crate::tui_workspace_tree::WorkspaceTreeRail;
+use crate::tui_workspace_tree::{ThreadDisplayEntry, ThreadTarget, WorkspaceTreeRail};
 use opentui::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -363,7 +362,7 @@ impl MochiUi {
                 vec![ans.to_string().fg(t.text), format!("\nNote: {}", note.trim_end_matches(']')).fg(t.overlay1)]
             } else { vec![clean_rest.to_string().fg(t.text)] };
             self.add_user_card(t, "You", ts_label.as_deref(), body);
-        } else if let Some(rest) = line.strip_prefix("Comp: ").or_else(|| line.strip_prefix("Companion: ")).or_else(|| line.strip_prefix("Orch: ")) {
+        } else if let Some(rest) = line.strip_prefix("Companion: ") {
             self.add_md_card(t, "Mochi", t.accent, ts, rest);
         } else {
             self.chat_scroll.add(&Text::new(&self.app, format!("  {line}")).fg(t.overlay1).wrap(WrapMode::Word));

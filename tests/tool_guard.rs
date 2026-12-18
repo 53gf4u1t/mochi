@@ -7,7 +7,7 @@ use mochi::ledger::LivingLedger;
 use mochi::llm::{DecisionChoice, LlmClient, MockLlmClient, ResponseItem, ResponseRequest};
 use mochi::protocol::{DelegationPacket, EscalationPacket, FollowUpPacket};
 use mochi::provider_chain::ProviderChainClient;
-use mochi::rust_probe::load_rust_probe;
+use mochi::rust_probe::load_rust_probe_caged;
 use mochi::system_log::{
     GuardEventRecord, ResourceProfile, SystemEventKind, SystemLog, SystemLogLlmClient,
     TokenUsageTotals, read_system_log, read_system_log_filtered, summarize_system_log,
@@ -494,7 +494,7 @@ fn main() {
     // 1. LivingLedger accepts `//! @constraints:` without error and load_rust_probe extracts it cleanly!
     let (_ledger, errs) = LivingLedger::reconcile_from_probes_dir(&cfg.probes_dir(), &LivingLedger::new())?;
     assert!(errs.is_empty(), "LivingLedger must accept //! @constraints:, got: {errs:?}");
-    let spec = load_rust_probe(&probe_path, &ws, &cfg.cache_dir.join("probe_bins"))?;
+    let spec = load_rust_probe_caged(&probe_path, &cfg.cache_dir.join("probe_bins"), None, true)?;
     assert_eq!(
         spec.constraints,
         vec![
@@ -1974,7 +1974,7 @@ async fn plan_protocol_turn1_turn2_gate_breaker_wire_flags_and_probe_context() -
     use mochi::executor::{ExecutorLoop, ExecutorOutcome};
     use mochi::llm::ProviderClient;
     use mochi::protocol::{AgentPlan, DelegationPacket};
-    use mochi::rust_probe::load_rust_probe;
+    use mochi::rust_probe::load_rust_probe_caged;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -2115,7 +2115,7 @@ fn main() {
     }
 }
 "##)?;
-    let spec = load_rust_probe(&pfile, tmp.path(), &cfg.cache_dir.join("probe_bins"))?;
+    let spec = load_rust_probe_caged(&pfile, &cfg.cache_dir.join("probe_bins"), None, true)?;
     assert_eq!(spec.summary.as_deref(), Some("Verify snapshot frontier stays visible across flushes"));
     assert!(spec.context.as_deref().unwrap_or("").contains("snapshot_context.cc"));
     let exec_llm = MockLlmClient::new([

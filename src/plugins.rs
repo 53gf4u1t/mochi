@@ -1,7 +1,7 @@
-use crate::{config::UserSettings, ext_router::{ExtensionsStore, MarketplaceEntry, PluginRecord, auto_route}, mcp_client::McpManager, mcp_config::{McpConfigFile, McpServerSpec, load_mcp_file, mcp_route_subject, save_mcp_file}, skills::{copy_dir_all, parse_skill_md}};
+use crate::{config::UserSettings, ext_router::{ExtensionsStore, MarketplaceEntry, PluginRecord, auto_route}, fs_util::{git_clone_temp, is_git_url}, mcp_client::McpManager, mcp_config::{McpConfigFile, McpServerSpec, load_mcp_file, mcp_route_subject, save_mcp_file}, skills::{copy_dir_all, parse_skill_md}};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::{Component, Path, PathBuf}, process::Command};
+use std::{collections::BTreeMap, fs, path::{Component, Path, PathBuf}};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PluginManifest { pub name: String, #[serde(default)] pub version: String, #[serde(default)] pub description: String, #[serde(default)] pub skills: Option<String>, #[serde(default, rename = "mcpServers")] pub mcp_servers: Option<BTreeMap<String, McpServerSpec>> }
@@ -10,16 +10,10 @@ pub struct MarketplaceManifest { pub name: String, #[serde(default)] pub plugins
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarketplacePlugin { pub name: String, pub source: String, #[serde(default)] pub description: String }
 
-fn is_git_url(s: &str) -> bool { s.starts_with("http://") || s.starts_with("https://") || s.starts_with("git@") }
 fn is_safe_rel_path(p: &Path) -> bool { !p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir)) }
 fn edit_store<T>(config_dir: &Path, f: impl FnOnce(&mut ExtensionsStore) -> Result<T>) -> Result<T> {
     let path = ExtensionsStore::path_in(config_dir); let mut store = ExtensionsStore::load_from(&path);
     let out = f(&mut store)?; store.save_to(&path)?; Ok(out)
-}
-fn git_clone_temp(src: &str, kind: &str) -> Result<(PathBuf, tempfile::TempDir)> {
-    let tmp = tempfile::tempdir().with_context(|| format!("create temp dir for {kind}"))?;
-    if !Command::new("git").args(["clone", "--depth", "1", src]).arg(tmp.path()).status()?.success() { bail!("git clone failed for {kind} {src}"); }
-    Ok((tmp.path().to_path_buf(), tmp))
 }
 fn find_json_manifest<T: serde::de::DeserializeOwned>(root: &Path, rels: &[&str]) -> Result<Option<(T, PathBuf)>> {
     for rel in rels { let p = root.join(rel); if p.is_file() { return Ok(Some((serde_json::from_str(&fs::read_to_string(&p)?).with_context(|| format!("parsing {}", p.display()))?, p))); } }

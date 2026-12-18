@@ -13,7 +13,7 @@ pub struct WizardPanel {
 }
 
 impl WizardPanel {
-    pub fn new(app: &App, t: &Theme, _standalone: bool) -> Self {
+    pub fn new(app: &App, t: &Theme) -> Self {
         let (logo, tagline) = (Text::new(app, ASCII_LINES.join("\n")).fg(t.accent).bold(), Text::new(app, "Done right, not just done.").fg(t.subtext0));
         let hero_full = View::new(app).align_items(Align::Center).gap(0).child(&logo).child(&tagline);
         let hero_compact = Text::new(app, vec!["MOCHI".fg(t.accent).bold(), "  Done right, not just done.".fg(t.subtext0)]).visible(false);

@@ -13,7 +13,7 @@ use mochi::{
     system_log::{self, SystemEventKind},
     tui::run_tui,
 };
-use std::{io::{self, IsTerminal, Read}, path::PathBuf, time::Instant};
+use std::{io::{self, IsTerminal}, path::PathBuf, time::Instant};
 
 #[derive(Parser)]
 #[command(name = "mochi", version, styles = mochi::banner::clap_styles(), before_help = mochi::banner::cli_help_banner(), after_help = mochi::banner::cli_after_help(), help_template = "\n{before-help}\n{usage-heading} {usage}\n\n{all-args}\n{after-help}\n")]
@@ -100,8 +100,7 @@ fn try_run_via_bridge(cmd: &Commands) -> Option<Result<()>> {
     let op = match cmd {
         Commands::Probe { action: Some(ProbeCommands::Check { path, req, input }), .. } => {
             let owned_stdin = if req.is_some() && input.is_none() && !io::stdin().is_terminal() {
-                let mut s = String::new(); let _ = io::stdin().take(256 * 1024).read_to_string(&mut s);
-                let t = s.trim().to_string(); (!t.is_empty()).then_some(t)
+                mochi::fs_util::read_bounded_stdin(256 * 1024)
             } else { None };
             BridgeOp::ProbeCheck { probe_path: path.clone(), req_id: req.clone(), check_input_json: input.clone().or(owned_stdin) }
         }

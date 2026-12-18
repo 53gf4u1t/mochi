@@ -90,7 +90,7 @@ pub fn builtin_model_catalog_for(provider: &str) -> Vec<ModelOption> {
             ("muse-ember-1.0", "Muse Ember 1.0", "1M", false), ("gpt-6.1-sol", "GPT-6.1 Sol", "1M", false),
         ]),
         _ => ("openrouter", &[
-            (DEFAULT_DECIDER_MODEL, "PPLX Decider v1.3", "S1", true), (DEFAULT_COMPANION_MODEL, "Nemotron 3.5 Super", "1M", true),
+            (DEFAULT_DECIDER_MODEL, "PPLX Decider v1.3", "S1", true), (DEFAULT_COMPANION_MODEL, "Nemotron 3 Ultra", "1M", true),
             (DEFAULT_EXECUTOR_MODEL, "Muse Ember 1.1", "1M", true), ("nvidia/nemotron-3.5-lightning:free", "Nemotron 3.5 Lightning", "1M", true),
             ("nvidia/nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL", "1M", true),
             ("anthropic/claude-sonnet-4", "Claude Sonnet 4", "200K", false), ("openai/gpt-4.1", "GPT-4.1", "1M", false),

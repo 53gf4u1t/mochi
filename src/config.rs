@@ -62,8 +62,14 @@ impl ExtensionsSettings {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum ConfigError { #[error("Invalid configuration value: {0}")] Invalid(String) }
+#[derive(Debug)]
+pub enum ConfigError { Invalid(String) }
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self { Self::Invalid(s) => write!(f, "Invalid configuration value: {s}") }
+    }
+}
+impl std::error::Error for ConfigError {}
 
 pub fn normalize_provider(provider: &str) -> &'static str { provider_spec(provider).id }
 pub fn format_model_ref(provider: &str, model_id: &str) -> String { format!("{}:{}", normalize_provider(provider), bare_model_id(model_id)) }
@@ -75,8 +81,11 @@ pub fn parse_model_ref<'a>(raw: &'a str, fallback_provider: &'a str) -> (&'a str
     (normalize_provider(fallback_provider), t)
 }
 pub fn normalize_profile_name(raw: &str) -> Result<String, ConfigError> {
-    let clean = sanitize_slug(raw.trim());
-    if clean.is_empty() { return Err(ConfigError::Invalid("profile name cannot be empty".into())); }
+    let trimmed = raw.trim();
+    if !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return Err(ConfigError::Invalid("profile name cannot be empty".into()));
+    }
+    let clean = sanitize_slug(trimmed);
     if clean.len() > 40 { return Err(ConfigError::Invalid("profile name must be 40 characters or fewer".into())); }
     Ok(clean)
 }
@@ -108,13 +117,17 @@ pub struct ModelProfile {
     pub research_model: String, #[serde(default)] pub enhancer_model: String,
 }
 impl ModelProfile {
+    #[cfg(any(test, feature = "test-support"))]
     fn for_provider(prov: &str) -> Self {
         let [c, s, e, d, r] = provider_spec(prov).models;
         let f = |m| format_model_ref(prov, m);
         let spec = f(s);
-        Self { companion_model: f(c), specifier_model: spec.clone(), executor_model: f(e), decider_model: f(d), research_model: f(r), enhancer_model: spec, decider_kind: if prov == "freellmapi" { DeciderKind::Llm } else { DeciderKind::Decision } }
+        Self { companion_model: f(c), specifier_model: spec.clone(), executor_model: f(e), decider_model: f(d), research_model: f(r), enhancer_model: spec, decider_kind: DeciderKind::Decision }
     }
-    pub fn openrouter_default() -> Self { Self::for_provider("openrouter") } pub fn opencode_default() -> Self { Self::for_provider("opencode") } pub fn freellmapi_default() -> Self { Self::for_provider("freellmapi") }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn openrouter_default() -> Self { Self::for_provider("openrouter") }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn freellmapi_default() -> Self { Self::for_provider("freellmapi") }
     pub fn effective_enhancer_model(&self) -> &str { let t = self.enhancer_model.trim(); if t.is_empty() { &self.specifier_model } else { t } }
     pub fn model_for(&self, role: ModelRole) -> &str {
         match role { ModelRole::Companion => &self.companion_model, ModelRole::Specifier => &self.specifier_model, ModelRole::Executor => &self.executor_model, ModelRole::Decider => &self.decider_model, ModelRole::Research => &self.research_model, ModelRole::SystemEnhancer => self.effective_enhancer_model() }
@@ -149,7 +162,6 @@ pub struct UserSettings {
     #[serde(default = "d_turns")] pub max_specifier_turns: usize, #[serde(default = "d_turns")] pub max_executor_turns: usize,
     #[serde(default = "d_harden")] pub max_hardening_rounds: usize,
     #[serde(default)] pub clone_tune: crate::clone_trainer::CloneTuneConfig,
-    #[serde(default = "d_true")] pub chat_left_rail: bool, #[serde(default = "d_true")] pub chat_right_rail: bool,
 }
 impl fmt::Debug for UserSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -178,7 +190,7 @@ impl Default for UserSettings {
             clone_model: d_clone_model(), clone_adapter: None, clone_url: d_clone_url(), embed_dim: d_dim(),
             confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(), context_budget_ratio: d_ctx_ratio(),
             context_limit_override: None, max_specifier_turns: d_turns(), max_executor_turns: d_turns(),
-            max_hardening_rounds: d_harden(), clone_tune: Default::default(), chat_left_rail: true, chat_right_rail: true,
+            max_hardening_rounds: d_harden(), clone_tune: Default::default(),
         }
     }
 }
@@ -348,7 +360,7 @@ pub struct MochiConfig {
     pub companion_model: String, pub specifier_model: String, pub executor_model: String, pub decider_model: String,
     pub decider_kind: DeciderKind, pub research_model: String, pub enhancer_model: String,
     pub web_search_port: u16, pub web_search_url: Option<String>, pub web_research_enabled: bool,
-    pub clone_model: String, pub clone_adapter: Option<String>, pub openrouter_url: String, pub clone_url: String,
+    pub clone_model: String, pub clone_adapter: Option<String>, pub responses_url: String, pub clone_url: String,
     pub confidence_threshold: f32, pub circuit_breaker_threshold: usize,
     pub context_budget_ratio: f32, pub context_limit_override: Option<usize>,
     pub max_timeout_sec: u64, pub max_specifier_turns: usize, pub max_executor_turns: usize,
@@ -368,14 +380,14 @@ impl MochiConfig {
             decider_kind: DeciderKind::Decision, research_model: d_research(), enhancer_model: d_spec(),
             web_search_port: d_ws_port(), web_search_url: None,
             web_research_enabled: !matches!(std::env::var("MOCHI_NO_WEB").as_deref(), Ok("1" | "true" | "TRUE" | "yes")),
-            clone_model: d_clone_model(), clone_adapter: None, openrouter_url: DEFAULT_OPENROUTER_URL.into(), clone_url: d_clone_url(),
+            clone_model: d_clone_model(), clone_adapter: None, responses_url: DEFAULT_OPENROUTER_URL.into(), clone_url: d_clone_url(),
             confidence_threshold: DEFAULT_CONFIDENCE_THRESHOLD, circuit_breaker_threshold: d_cb(), context_budget_ratio: d_ctx_ratio(),
             context_limit_override: None, max_timeout_sec: 300, max_specifier_turns: d_turns(), max_executor_turns: d_turns(),
             max_hardening_rounds: d_harden(), extensions_settings: ExtensionsSettings::default(),
         }
     }
     pub fn with_settings(mut self, s: &UserSettings) -> Self {
-        self.openrouter_url = s.responses_endpoint(); self.companion_model = s.companion_model.clone(); self.specifier_model = s.specifier_model.clone();
+        self.responses_url = s.responses_endpoint(); self.companion_model = s.companion_model.clone(); self.specifier_model = s.specifier_model.clone();
         self.executor_model = s.executor_model.clone(); self.decider_model = s.decider_model.clone(); self.decider_kind = s.decider_kind;
         self.research_model = s.research_model.clone(); self.enhancer_model = s.effective_enhancer_model().to_string(); self.web_search_port = s.web_search_port;
         self.web_search_url = s.web_search_url.clone(); self.clone_model = s.clone_model.clone(); self.clone_adapter = s.clone_adapter.clone();

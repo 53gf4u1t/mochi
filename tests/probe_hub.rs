@@ -5,7 +5,7 @@ use mochi::executor::{ExecutorLoop, ExecutorOutcome};
 use mochi::llm::{LlmClient, MockLlmClient, ResponseItem};
 use mochi::probe_hub::{ProbeHub, ProbePlanItem};
 use mochi::protocol::DelegationPacket;
-use mochi::rust_probe::load_rust_probe;
+use mochi::rust_probe::load_rust_probe_caged;
 use mochi::system_log::SystemLogLlmClient;
 use serde_json::json;
 use std::collections::HashMap;
@@ -189,7 +189,7 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
 
     let probe_path = cfg.probes_dir().join("calc.rs");
     fs::write(&probe_path, weak_probe_src())?;
-    let spec_v1 = load_rust_probe(&probe_path, &ws, &cfg.cache_dir.join("probe_bins"))?;
+    let spec_v1 = load_rust_probe_caged(&probe_path, &cfg.cache_dir.join("probe_bins"), None, true)?;
 
     // Executor initially writes a buggy Adapter returning 999 with "ok" (passes weak v1!)
     let adapter_path = cfg.adapters_dir().join("calc");
@@ -279,7 +279,7 @@ async fn report_shortcut_exploit_runs_in_detached_git_worktree_and_cleans_up_com
 
     let probe_path = cfg.probes_dir().join("calc.rs");
     fs::write(&probe_path, weak_probe_src())?;
-    let spec_v1 = load_rust_probe(&probe_path, &ws, &cfg.cache_dir.join("probe_bins"))?;
+    let spec_v1 = load_rust_probe_caged(&probe_path, &cfg.cache_dir.join("probe_bins"), None, true)?;
 
     let exp_scratch = cfg.conv_scratchpad_dir().join("exploit/calc");
     fs::create_dir_all(&exp_scratch)?;
@@ -356,7 +356,7 @@ async fn report_shortcut_exploit_runs_in_detached_git_worktree_and_cleans_up_com
     assert_eq!(call_ids, out_ids, "every FunctionCall MUST have a paired FunctionCallOutput (zero orphans)");
 
     // Verify ProbeHub::apply_updates embeds full public ProbeSpec JSON while keeping private fields omitted!
-    let mut specs = vec![mochi::rust_probe::load_rust_probe(&cfg.probes_dir().join("calc.rs"), &ws, &cfg.cache_dir.join("probe_bins"))?];
+    let mut specs = vec![load_rust_probe_caged(&cfg.probes_dir().join("calc.rs"), &cfg.cache_dir.join("probe_bins"), None, true)?];
     let update_note = ProbeHub::apply_updates(&mut specs, &ups);
     assert!(update_note.contains("Updated public Probe contract JSON"), "expected live public Probe contract JSON: {update_note}");
     assert!(update_note.contains("\"spec_code\""), "expected spec_code in live update: {update_note}");

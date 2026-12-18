@@ -136,6 +136,7 @@ impl ProjectFactAgent {
         self
     }
     pub fn self_prune_count(&self) -> usize { self.transcript.self_prune_count }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn transcript_len(&self) -> usize { self.transcript.input_items().len() }
     pub async fn ask(&mut self, question: &str) -> Result<String> { self.ask_at(question, Entity::Companion, now_unix_ms()).await }
     pub async fn ask_packet(&mut self, packet: &DelegationPacket, from: Entity, sent_ms: u64) -> Result<String> {
@@ -174,7 +175,7 @@ impl ProjectFactAgent {
         };
         self.transcript.push_envelope(from, EnvelopeEvent::Delegation, &ask_body, env_meta, sent_ms)?;
 
-        let max_steps = if self.config.max_specifier_turns == 0 { usize::MAX } else { self.config.max_specifier_turns };
+        let max_steps = crate::config::effective_step_limit(self.config.max_specifier_turns);
         let mut receipt = AgentReceipt::default();
         let mut breaker = RejectedCallBreaker::default();
         let full_tx_str = self.transcript.full_log_path().map(|p| p.display().to_string()).unwrap_or_default();
@@ -188,7 +189,7 @@ impl ProjectFactAgent {
             for s in self.sched.drain_fired() {
                 self.transcript.push_runtime_notice(EnvelopeEvent::ScheduleFired, &s.format_message(), None)?;
             }
-            let turn = run_llm_turn(&drv, &mut self.transcript, &mut self.meter, Some(&mut self.context_gate), self.llm.as_ref(), &self.model, &instructions, &tools, &self.session_id, "project_fact", "fact", step, None).await?;
+            let turn = run_llm_turn(&drv, &mut self.transcript, &mut self.meter, Some(&mut self.context_gate), self.llm.as_ref(), &self.model, &instructions, &tools, &self.session_id, "project_fact", step, None).await?;
             system_log::emit(self.config.project_id.as_deref(), self.config.conversation_id.as_deref(), SystemEventKind::AgentTurn {
                 agent: GuardAgent::ProjectFactAgent.as_str().into(), session_id: self.session_id.clone(), turn: step,
                 context_tokens: self.meter.context_tokens, context_limit: self.meter.context_limit,

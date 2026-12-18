@@ -79,12 +79,14 @@ fn validate_dep_value(name: &str, val: &toml::Value) -> Result<String> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn compile_probe_with_deps_in(rs_path: &Path, cache_bin_dir: &Path, pool_dir: &Path, deps: &[(String, String)]) -> Result<(PathBuf, String)> {
-    compile_probe_with_deps_spill(rs_path, cache_bin_dir, pool_dir, deps, None)
+    let src = fs::read_to_string(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
+    compile_probe_with_deps_from_src(rs_path, &src, cache_bin_dir, pool_dir, deps, None)
 }
-pub fn compile_probe_with_deps_spill(rs_path: &Path, cache_bin_dir: &Path, pool_dir: &Path, deps: &[(String, String)], spill_dir: Option<&Path>) -> Result<(PathBuf, String)> {
-    let bytes = fs::read(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
-    let source_hash = blake3::hash(&bytes).to_hex().to_string();
+pub fn compile_probe_with_deps_from_src(rs_path: &Path, src: &str, cache_bin_dir: &Path, pool_dir: &Path, deps: &[(String, String)], spill_dir: Option<&Path>) -> Result<(PathBuf, String)> {
+    let bytes = src.as_bytes();
+    let source_hash = blake3::hash(bytes).to_hex().to_string();
     let stem = rs_path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
     fs::create_dir_all(cache_bin_dir)?;
     let bin_path = cache_bin_dir.join(format!("{stem}-{}", &source_hash[..12]));
@@ -108,7 +110,7 @@ pub fn compile_probe_with_deps_spill(rs_path: &Path, cache_bin_dir: &Path, pool_
     let mut toml = String::from("[package]\nname = \"mochi_probe_bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.dev]\nopt-level = 0\ndebug = false\n\n[dependencies]\n");
     for (name, spec) in &validated { let _ = writeln!(toml, "{name} = {spec}"); }
     atomic_write(work_dir.join("Cargo.toml"), toml)?;
-    fs::write(work_dir.join("src/main.rs"), &bytes)?;
+    fs::write(work_dir.join("src/main.rs"), bytes)?;
     let mut cmd = StdCommand::new("cargo");
     cmd.args(["build", "--quiet", "--manifest-path"]).arg(work_dir.join("Cargo.toml")).arg("--target-dir").arg(&target_dir);
     if validated.is_empty() { cmd.arg("--offline"); }

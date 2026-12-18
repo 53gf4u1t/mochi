@@ -240,12 +240,12 @@ fn tui_queues_permissions_fifo_renders_over_200_feed_events_and_scopes_conversat
     let before = st.chat_history.len();
     st.apply_update(UiUpdate::Scoped {
         conv_id: "conv-old".into(),
-        inner: Box::new(UiUpdate::ChatLine("Comp: stale leak".into())),
+        inner: Box::new(UiUpdate::ChatLine("Companion: stale leak".into())),
     });
     assert_eq!(st.chat_history.len(), before);
     st.apply_update(UiUpdate::Scoped {
         conv_id: "conv-1".into(),
-        inner: Box::new(UiUpdate::ChatLine("Comp: fresh msg".into())),
+        inner: Box::new(UiUpdate::ChatLine("Companion: fresh msg".into())),
     });
     assert_eq!(st.chat_history.len(), before + 1);
 

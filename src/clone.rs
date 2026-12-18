@@ -53,6 +53,7 @@ struct DeciderCfg { llm: Arc<dyn LlmClient>, model: String, kind: DeciderKind, f
 pub struct CloneJudge<E: Embedder, B: CloneBackend> { rag: Mutex<RagInner<E>>, backend: B, persona: String, confidence_threshold: f32, decider: Option<DeciderCfg>, media_root: PathBuf }
 impl<E: Embedder, B: CloneBackend> CloneJudge<E, B> {
     pub fn new(store: RagStore, embedder: E, backend: B, persona: impl Into<String>, confidence_threshold: f32) -> Self { Self { rag: Mutex::new(RagInner { store, embedder }), backend, persona: persona.into(), confidence_threshold, decider: None, media_root: UserSettings::data_dir() } }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_media_root(mut self, root: impl Into<PathBuf>) -> Self { self.media_root = root.into(); self }
     pub fn with_decider(mut self, llm: Arc<dyn LlmClient>, model: impl Into<String>, kind: DeciderKind, fallback_llm: impl Into<String>) -> Self { self.decider = Some(DeciderCfg { llm, model: model.into(), kind, fallback_llm: fallback_llm.into(), session_id: "mochi:global:default:clone_verdict:judge".into() }); self }
     pub fn with_session_id(mut self, sid: impl Into<String>) -> Self { if let Some(d) = &mut self.decider { d.session_id = sid.into(); } self }
@@ -105,6 +106,7 @@ pub async fn decide_verdict(llm: &dyn LlmClient, model: &str, kind: DeciderKind,
     let (passed, detail) = crate::tool_guard::decide_binary(llm, model, kind, fallback_llm, format!("Rubric: {rubric}\nRespondent ({respondent}) reply:\n{response_text}"), "Does the respondent approve (PASS) the deliverable against the rubric?", "The respondent approves, passes, or accepts the deliverable", "The respondent rejects, fails, dislikes, or requests changes to the deliverable", session_id.unwrap_or("mochi:global:default:clone_verdict:default")).await?;
     Ok((passed, format!("{detail}: {}", response_text.trim().chars().take(180).collect::<String>())))
 }
+#[cfg(any(test, feature = "test-support"))]
 pub fn extract_image_urls(val: &Value) -> Vec<String> { extract_image_urls_in(&UserSettings::data_dir(), val) }
 pub fn extract_image_urls_in(root: &Path, val: &Value) -> Vec<String> {
     let mut out = Vec::new();

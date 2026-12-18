@@ -119,7 +119,7 @@ impl SpecifierWorker {
         let spill_dir = config.tool_outputs_dir();
         for step in 1..=max_steps {
             drain_web_notifications(web, &mut self.tx, Some(&spill_dir))?;
-            let turn = run_llm_turn(&drv, &mut self.tx, &mut meter, Some(&mut self.context_gate), llm, &config.specifier_model, &self.sys, &tools, &self.sid, "specifier", "pspec", step, None).await?;
+            let turn = run_llm_turn(&drv, &mut self.tx, &mut meter, Some(&mut self.context_gate), llm, &config.specifier_model, &self.sys, &tools, &self.sid, "specifier", step, None).await?;
             let mut calls = turn.calls;
             calls.sort_by_key(|(_, n, _)| match n.as_str() { "mark_prunable" => 0u8, "plan" => 1u8, "publish_probe" => 3u8, _ => 2u8 });
             let budget = meter.format();
@@ -247,7 +247,7 @@ impl SpecifierWorker {
         let pre_probe_bytes = fs::read(&self.probe_path).ok();
 
         for step in 1..=max_steps {
-            let turn = run_llm_turn(&drv, &mut self.tx, &mut meter, Some(&mut self.context_gate), llm, &config.specifier_model, &self.sys, &tools, &self.sid, "specifier", "appeal", step, None).await?;
+            let turn = run_llm_turn(&drv, &mut self.tx, &mut meter, Some(&mut self.context_gate), llm, &config.specifier_model, &self.sys, &tools, &self.sid, "specifier", step, None).await?;
             let mut calls = turn.calls;
             calls.sort_by_key(|(_, n, _)| match n.as_str() { "mark_prunable" => 0u8, "adjudicate_appeal" => 2u8, _ => 1u8 });
             let budget = meter.format();
@@ -687,7 +687,7 @@ async fn run_exploiter_round(
         };
         meter.add_cost(resp.cost_usd); meter.add_cached_tokens(resp.cached_tokens);
         let eff_model = resp.effective_model(&config.specifier_model);
-        let (out_items, mut calls) = crate::freehand::normalize_tool_calls(&resp, "exp", step);
+        let (out_items, mut calls) = crate::freehand::normalize_tool_calls(&resp);
         if !calls.is_empty() || resp.incomplete_reason.as_deref() != Some("max_output_tokens") {
             transcript.extend_assistant_output(out_items, "exploiter", &eff_model)?;
         }

@@ -430,10 +430,7 @@ impl SettingsView {
 }
 
 fn shorten_path_for_foot(p: &std::path::Path) -> String {
-    let s = p.display().to_string();
-    if let Some(base) = directories::BaseDirs::new() && let Some(rest) = s.strip_prefix(&base.home_dir().display().to_string()) {
-        return format!("~{rest}");
-    }
+    let s = crate::tui_sessions::shorten_home(p);
     if s.chars().count() > 56 && let Some(name) = p.file_name().and_then(|n| n.to_str()) { return format!("…/{name}"); }
     s
 }

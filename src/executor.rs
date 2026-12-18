@@ -167,7 +167,7 @@ impl<'a> ExecutorLoop<'a> {
         transcript.push_envelope(Entity::Specifier, EnvelopeEvent::ExecutorKickoff, &kickoff, kickoff_meta, now_unix_ms())?;
 
         let mut sched = ScheduleManager::new(self.config.resolved_data_dir(), "executor", self.config.conversation_id.clone(), Some(self.config.workspace_dir.display().to_string()), false);
-        let max_turns = if self.config.max_executor_turns == 0 { usize::MAX } else { self.config.max_executor_turns };
+        let max_turns = crate::config::effective_step_limit(self.config.max_executor_turns);
         let mut parse_errs = 0usize;
         let mut receipt = AgentReceipt::default();
         let mut plan_gate = PlanGate::new(GuardAgent::Executor, &self.config.conv_scratchpad_dir(), exec_stem);
@@ -199,7 +199,7 @@ impl<'a> ExecutorLoop<'a> {
                 }
             }
             let has_pending_async = self.web.as_ref().is_some_and(|w| w.active_count() > 0) || sched.active_count() > 0;
-            let turn_res = run_llm_turn(&drv, &mut transcript, &mut meter, Some(&mut context_gate), self.llm, &self.config.executor_model, &instructions, &tools, &sid, "executor", "exec", turn, None).await?;
+            let turn_res = run_llm_turn(&drv, &mut transcript, &mut meter, Some(&mut context_gate), self.llm, &self.config.executor_model, &instructions, &tools, &sid, "executor", turn, None).await?;
             if let Some(st) = turn_res.pruned {
                 on_event(ExecutorEvent::SelfPruned { turn, before_tokens: st.before_tokens, after_tokens: st.after_tokens, edit_number: st.edit_number });
             }

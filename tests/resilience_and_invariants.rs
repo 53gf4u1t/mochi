@@ -216,7 +216,7 @@ async fn openrouter_parses_incomplete_max_output_tokens_and_executor_recovers_cl
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let llm = IncompleteOnceLlm { n: AtomicUsize::new(0), seen: std::sync::Mutex::new(vec![]) };
-    let spec = ProbeSpec { name: "p".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] };
+    let spec = ProbeSpec { name: "p".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] };
     let mut exec = ExecutorLoop::new(&cfg, &llm, vec![spec], None, &NoopSpec);
     let out = exec.run("task", &mut |_| {}).await?;
     assert!(matches!(out, ExecutorOutcome::Done { .. }));
@@ -293,7 +293,7 @@ fn freehand_sanitizes_truncated_tool_json_and_all_tool_schemas_are_openai_strict
         output: vec![ResponseItem::function_call("c1", "bash", r#"{"command":"echo hi"#)],
         ..Default::default()
     };
-    let (items, calls) = normalize_tool_calls(&broken, "exec", 1);
+    let (items, calls) = normalize_tool_calls(&broken);
     assert_eq!(calls.len(), 1);
     assert!(serde_json::from_str::<Value>(&calls[0].2).is_ok(), "returned args must be valid JSON");
     if let ResponseItem::FunctionCall { arguments, .. } = &items[0] {
@@ -452,7 +452,7 @@ async fn worktree_monorepo_subdir_isolation_and_post_merge_regression_check() ->
 
     let cfg = MochiConfig::for_workspace(&sub);
     let probes = vec![
-        (None, ProbeSpec { name: "sub_p".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "sub_p".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
     let llm = Arc::new(MockLlmClient::new([
         vec![

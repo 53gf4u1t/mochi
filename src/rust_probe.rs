@@ -1,7 +1,7 @@
 use crate::config::UserSettings;
 use crate::ledger::{probe_header_constraints, probe_header_stake, probe_header_summary_and_context};
 use crate::probe::{CheckKind, DEFAULT_STAKE, ProbeSpec};
-use crate::probe_crates::{compile_probe_with_deps_spill, parse_probe_deps, probe_crates_dir};
+use crate::probe_crates::{compile_probe_with_deps_from_src, parse_probe_deps, probe_crates_dir};
 use crate::sandbox::{CagedRunOutput, run_pure_probe_binary, run_pure_probe_binary_sync};
 use crate::tool_output::format_file_error;
 use anyhow::{Context, Result, anyhow};
@@ -15,20 +15,19 @@ const DESCRIBE_TIMEOUT_MS: u64 = 10_000;
 pub(crate) fn fallback_c_linker() -> Option<&'static str> {
     #[cfg(unix)]
     {
-        let has = |bin: &str| std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()));
-        if has("cc") { None } else if has("gcc") { Some("gcc") } else if has("clang") { Some("clang") } else { None }
+        if which::which("cc").is_ok() { None } else if which::which("gcc").is_ok() { Some("gcc") } else if which::which("clang").is_ok() { Some("clang") } else { None }
     }
     #[cfg(not(unix))]
     { None }
 }
 
-pub fn compile_rust_probe(rs_path: &Path, cache_bin_dir: &Path) -> Result<(PathBuf, String)> {
-    compile_rust_probe_with_spill(rs_path, cache_bin_dir, None)
+pub fn compile_rust_probe_from_src(rs_path: &Path, src: &str, cache_bin_dir: &Path, spill_dir: Option<&Path>) -> Result<(PathBuf, String)> {
+    let deps = parse_probe_deps(src)?;
+    compile_probe_with_deps_from_src(rs_path, src, cache_bin_dir, &probe_crates_dir(&UserSettings::data_dir()), &deps, spill_dir)
 }
 pub fn compile_rust_probe_with_spill(rs_path: &Path, cache_bin_dir: &Path, spill_dir: Option<&Path>) -> Result<(PathBuf, String)> {
-    let bytes = fs::read(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
-    let deps = parse_probe_deps(&String::from_utf8_lossy(&bytes))?;
-    compile_probe_with_deps_spill(rs_path, cache_bin_dir, &probe_crates_dir(&UserSettings::data_dir()), &deps, spill_dir)
+    let src = fs::read_to_string(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
+    compile_rust_probe_from_src(rs_path, &src, cache_bin_dir, spill_dir)
 }
 
 fn pure_violation_message(out: &CagedRunOutput) -> Option<String> {
@@ -48,21 +47,21 @@ fn pure_violation_message(out: &CagedRunOutput) -> Option<String> {
     ))
 }
 
-pub fn load_rust_probe(rs_path: &Path, _workspace: &Path, cache_bin_dir: &Path) -> Result<ProbeSpec> {
-    load_rust_probe_caged(rs_path, cache_bin_dir, None, true)
-}
-pub fn load_rust_probe_with_spill(rs_path: &Path, _workspace: &Path, cache_bin_dir: &Path, spill_dir: Option<&Path>) -> Result<ProbeSpec> {
-    load_rust_probe_caged(rs_path, cache_bin_dir, spill_dir, true)
-}
 pub fn load_rust_probe_caged(rs_path: &Path, cache_bin_dir: &Path, spill_dir: Option<&Path>, sandbox_enabled: bool) -> Result<ProbeSpec> {
     if rs_path.extension().and_then(|e| e.to_str()) != Some("rs") {
         return Err(anyhow!("Probes must be Rust (.rs) modules, got {}", rs_path.display()));
     }
     let src = fs::read_to_string(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
-    let default_stake = probe_header_stake(&src).unwrap_or(DEFAULT_STAKE);
-    let (header_summary, header_context) = probe_header_summary_and_context(&src);
-    let header_constraints = probe_header_constraints(&src);
-    let (bin_path, source_hash) = compile_rust_probe_with_spill(rs_path, cache_bin_dir, spill_dir)?;
+    load_rust_probe_from_src(rs_path, &src, cache_bin_dir, spill_dir, sandbox_enabled)
+}
+pub fn load_rust_probe_from_src(rs_path: &Path, src: &str, cache_bin_dir: &Path, spill_dir: Option<&Path>, sandbox_enabled: bool) -> Result<ProbeSpec> {
+    if rs_path.extension().and_then(|e| e.to_str()) != Some("rs") {
+        return Err(anyhow!("Probes must be Rust (.rs) modules, got {}", rs_path.display()));
+    }
+    let default_stake = probe_header_stake(src).unwrap_or(DEFAULT_STAKE);
+    let (header_summary, header_context) = probe_header_summary_and_context(src);
+    let header_constraints = probe_header_constraints(src);
+    let (bin_path, source_hash) = compile_rust_probe_from_src(rs_path, src, cache_bin_dir, spill_dir)?;
     let out = run_pure_probe_binary_sync(&bin_path, &["--describe"], None, DESCRIBE_TIMEOUT_MS, sandbox_enabled)?;
     if out.timed_out { return Err(anyhow!("probe `--describe` timed out after {}s for {}", DESCRIBE_TIMEOUT_MS / 1000, bin_path.display())); }
     if let Some(viol) = pure_violation_message(&out) {
@@ -90,10 +89,6 @@ pub fn load_rust_probe_caged(rs_path: &Path, cache_bin_dir: &Path, spill_dir: Op
 
 pub async fn load_rust_probe_async_caged(rs_path: PathBuf, cache_bin_dir: PathBuf, spill_dir: Option<PathBuf>, sandbox_enabled: bool) -> Result<ProbeSpec> {
     tokio::task::spawn_blocking(move || load_rust_probe_caged(&rs_path, &cache_bin_dir, spill_dir.as_deref(), sandbox_enabled)).await.context("probe compile task panicked")?
-}
-
-pub fn discover_probes_in_dir(probes_dir: &Path, _workspace: &Path, cache_bin_dir: &Path) -> Result<Vec<(PathBuf, ProbeSpec)>> {
-    discover_probes_in_dir_caged(probes_dir, cache_bin_dir, true)
 }
 
 pub fn discover_probes_in_dir_caged(probes_dir: &Path, cache_bin_dir: &Path, sandbox_enabled: bool) -> Result<Vec<(PathBuf, ProbeSpec)>> {
@@ -157,10 +152,6 @@ pub enum RustCheckOutcome {
     Pass(String),
     Fail(String),
     PureViolation(String),
-}
-
-pub async fn run_rust_check(binary: &Path, request_id: &str, adapter_output: &Value, timeout_ms: u64) -> Result<(bool, String)> {
-    run_rust_check_caged(binary, request_id, adapter_output, timeout_ms, true).await
 }
 
 pub async fn run_rust_check_typed(binary: &Path, request_id: &str, adapter_output: &Value, timeout_ms: u64, sandbox_enabled: bool) -> Result<RustCheckOutcome> {
@@ -281,8 +272,7 @@ pub fn audit_probe_source_purity(src: &str) -> Vec<String> {
         ("std::net", "network (`std::net`)"), ("TcpStream", "network (`TcpStream`)"),
         ("TcpListener", "network (`TcpListener`)"), ("UdpSocket", "network (`UdpSocket`)"),
     ];
-    let mut hits: Vec<&str> = FORBIDDEN.iter().filter(|(tok, _)| contains_ident_token(&norm, tok)).map(|(_, lbl)| *lbl).collect();
-    hits.dedup();
+    let hits: Vec<&str> = FORBIDDEN.iter().filter(|(tok, _)| contains_ident_token(&norm, tok)).map(|(_, lbl)| *lbl).collect();
     if hits.is_empty() { return Vec::new(); }
     vec![format!(
         "PURE ORACLE VIOLATION: Probe source uses forbidden OS I/O ({}). Probes run in a zero-workspace, zero-network cage and must validate Adapter stdin JSON only—have the Adapter read produced files or run commands and emit observed contents/rows in JSON instead of passing file paths or calling OS APIs inside `--check`.",
@@ -290,13 +280,15 @@ pub fn audit_probe_source_purity(src: &str) -> Vec<String> {
     )]
 }
 
-pub async fn validate_rust_probe_purity(binary: &Path, spec: &ProbeSpec) -> Result<Vec<String>> {
-    validate_rust_probe_purity_caged(binary, spec, true).await
+pub async fn validate_rust_probe_purity_caged(binary: &Path, spec: &ProbeSpec, sandbox_enabled: bool) -> Result<Vec<String>> {
+    validate_rust_probe_purity_with_src(binary, spec, None, sandbox_enabled).await
 }
 
-pub async fn validate_rust_probe_purity_caged(binary: &Path, spec: &ProbeSpec, sandbox_enabled: bool) -> Result<Vec<String>> {
+pub async fn validate_rust_probe_purity_with_src(binary: &Path, spec: &ProbeSpec, preloaded_src: Option<&str>, sandbox_enabled: bool) -> Result<Vec<String>> {
     let mut errs = Vec::new();
-    if let Some(src_path) = &spec.probe_source_path && let Ok(src) = fs::read_to_string(src_path) {
+    if let Some(src) = preloaded_src {
+        errs.extend(audit_probe_source_purity(src));
+    } else if let Some(src_path) = &spec.probe_source_path && let Ok(src) = fs::read_to_string(src_path) {
         errs.extend(audit_probe_source_purity(&src));
     }
     if spec.name.trim().is_empty() { errs.push("`--describe` returned an empty `name`.".into()); }

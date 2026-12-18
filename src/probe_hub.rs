@@ -188,7 +188,7 @@ impl ProbeHub {
                 let prev_version = workers.get(&slug).map(|e| e.rx.borrow().version).unwrap_or(0);
                 if let Some(old) = workers.remove(&slug) && let Some(h) = old.handle { h.abort(); }
                 let placeholder = ProbeSpec {
-                    name: slug.clone(), resource_version: format!("v{prev_version}"),
+                    name: slug.clone(),
                     summary: None, context: None, constraints: vec![], probe_source_path: Some(probe_path.clone()),
                     probe_binary: None, probe_source_hash: None, requests: vec![],
                 };

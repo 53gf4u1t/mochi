@@ -1075,7 +1075,7 @@ fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_
     std::fs::create_dir_all(&cfg.conversation_dir)?;
 
     // Write a realistic transcript with:
-    // - an internal forward_to_specifier call + output (must stay hidden)
+    // - an internal commit_probe_plan call + output (must stay hidden)
     // - a Companion reply
     // - a two-beat ask_question where the final odd call is UNANSWERED (even with `[pending]` + intervening chat)
     let items = vec![

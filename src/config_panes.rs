@@ -6,11 +6,9 @@ use crate::config::{DeciderKind, ModelProfile, UserSettings};
 use crate::model_picker::ModelPickerWidget;
 use crate::setup_wizard::{MAX_WIZARD_CARDS, ProfileAction, ProfileSubView, ProviderAction, ProviderSubView, SetupWizardState};
 use crate::theme::Theme;
-use crate::tui_components::{OptionRow, RowBadge, cap_first, strip_preset_prefix};
+use crate::tui_components::{OptionRow, RowBadge, SPINNER, cap_first, strip_preset_prefix};
 use opentui::prelude::*;
 use opentui::widget::MacOsScroll;
-
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigPaneKind { Providers, Profiles, Search, Extensions, Clone, Runtime }

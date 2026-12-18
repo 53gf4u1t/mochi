@@ -26,11 +26,10 @@ impl ProbeRequest {
     pub(crate) fn effective_timeout_ms(&self) -> u64 { self.timeout_ms.unwrap_or_else(|| self.timeout_sec.saturating_mul(1000)).max(50) }
 }
 fn default_probe_timeout() -> u64 { 15 }
-fn default_resource_version() -> String { "v1".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeSpec {
-    pub name: String, #[serde(default = "default_resource_version")] pub resource_version: String, pub requests: Vec<ProbeRequest>,
+    pub name: String, pub requests: Vec<ProbeRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub summary: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub context: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub constraints: Vec<String>,
     #[serde(default, skip_serializing)] pub probe_source_path: Option<PathBuf>,

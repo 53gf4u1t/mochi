@@ -19,6 +19,7 @@ impl RagStore {
         for p in [db.parent(), idx_path.parent()].into_iter().flatten() { fs::create_dir_all(p)?; }
         Self::from_conn(Connection::open(&db).with_context(|| format!("open SQLite {}", db.display()))?, Some(db), Some(idx_path), dim)
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open_in_memory(dim: usize) -> Result<Self> { Self::from_conn(Connection::open_in_memory()?, None, None, dim) }
     fn from_conn(conn: Connection, db_path: Option<PathBuf>, index_path: Option<PathBuf>, dim: usize) -> Result<Self> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -27,11 +28,6 @@ impl RagStore {
              CREATE TABLE IF NOT EXISTS clone_examples (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL DEFAULT 'global', chat_id TEXT NOT NULL DEFAULT 'default', prompt TEXT NOT NULL, verdict TEXT NOT NULL, reasoning TEXT NOT NULL, source TEXT NOT NULL, created_at INTEGER NOT NULL, indexed INTEGER NOT NULL DEFAULT 0, vec_i8 BLOB, media_json TEXT NOT NULL DEFAULT '[]'); \
              CREATE INDEX IF NOT EXISTS idx_clone_examples_indexed ON clone_examples(indexed); CREATE INDEX IF NOT EXISTS idx_clone_examples_project ON clone_examples(project); {FTS_DDL}"
         ))?;
-        let fts_sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'clone_examples_fts'", [], |r| r.get(0)).ok();
-        if fts_sql.as_deref().is_some_and(|s| !s.contains("porter")) {
-            conn.execute_batch(&format!("DROP TRIGGER IF EXISTS clone_examples_ai; DROP TABLE IF EXISTS clone_examples_fts; {FTS_DDL} INSERT INTO clone_examples_fts(clone_examples_fts) VALUES('rebuild');"))?;
-        }
-        let _ = conn.execute("ALTER TABLE clone_examples ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]'", []);
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM clone_examples", [], |r| r.get(0))?;
         if total > 0 && conn.query_row("SELECT COUNT(*) FROM clone_examples_fts", [], |r| r.get::<_, i64>(0)).unwrap_or(0) == 0 { conn.execute("INSERT INTO clone_examples_fts(clone_examples_fts) VALUES('rebuild')", [])?; }
         let store = Self { base_index: open_mmap_base(index_path.as_deref(), dim)?, delta_index: new_index(dim, "usearch delta init")?, conn, db_path, index_path, dim };
@@ -62,6 +58,7 @@ impl RagStore {
         if self.index_path.is_some() && self.delta_index.size() >= AUTO_COMPACT_DELTA_THRESHOLD { self.compact_index_inner(false)?; }
         Ok(rowid)
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn insert_precomputed_batch(&mut self, project: &str, rows: &[(String, Vec<i8>)]) -> Result<Vec<i64>> {
         let tx = self.conn.transaction()?;
         let (mut items, mut ids) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
@@ -70,7 +67,9 @@ impl RagStore {
         tx.commit()?; parallel_add(&self.delta_index, &items)?; Ok(ids)
     }
     pub fn search(&self, embedder: &dyn Embedder, query: &str, top_k: usize) -> Result<Vec<SimilarExample>> { self.search_scoped_multimodal(embedder, query, &[], top_k, None) }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn search_multimodal(&self, embedder: &dyn Embedder, query: &str, image_b64s: &[String], top_k: usize) -> Result<Vec<SimilarExample>> { self.search_scoped_multimodal(embedder, query, image_b64s, top_k, None) }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn search_scoped(&self, embedder: &dyn Embedder, query: &str, top_k: usize, project: Option<&str>) -> Result<Vec<SimilarExample>> { self.search_scoped_multimodal(embedder, query, &[], top_k, project) }
     pub fn search_scoped_multimodal(&self, embedder: &dyn Embedder, query: &str, image_b64s: &[String], top_k: usize, project: Option<&str>) -> Result<Vec<SimilarExample>> {
         self.check_dim(embedder)?;
@@ -104,7 +103,9 @@ impl RagStore {
         })?.collect::<rusqlite::Result<_>>()?;
         Ok(ranked.into_iter().filter_map(|(k, dist, hyb, lex)| fetched.remove(&k).map(|example| SimilarExample { example, cosine_distance: dist, similarity: (1.0 - dist).clamp(0.0, 1.0), hybrid_score: hyb, lexical_match: lex })).collect())
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn search_raw_i8(&self, query_i8: &[i8], k: usize, allowed_sorted: Option<&[u64]>) -> Result<Vec<(u64, f32)>> { search_pair(self.base_index.as_ref(), &self.delta_index, query_i8, k, allowed_sorted) }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn confidence_score(&self, embedder: &dyn Embedder, query: &str, top_k: usize) -> Result<(f32, Vec<SimilarExample>)> { self.confidence_score_scoped_multimodal(embedder, query, &[], top_k, None) }
     pub fn confidence_score_multimodal(&self, embedder: &dyn Embedder, query: &str, image_b64s: &[String], top_k: usize) -> Result<(f32, Vec<SimilarExample>)> { self.confidence_score_scoped_multimodal(embedder, query, image_b64s, top_k, None) }
     pub fn confidence_score_scoped(&self, embedder: &dyn Embedder, query: &str, top_k: usize, project: Option<&str>) -> Result<(f32, Vec<SimilarExample>)> { self.confidence_score_scoped_multimodal(embedder, query, &[], top_k, project) }

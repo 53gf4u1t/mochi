@@ -13,6 +13,7 @@ pub struct ProviderChainClient {
 }
 
 impl ProviderChainClient {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_map(default_provider: impl Into<String>, clients: HashMap<String, Arc<dyn LlmClient>>) -> Self {
         Self { default_provider: default_provider.into(), clients }
     }

@@ -7,8 +7,9 @@ use mochi::archive::{
 };
 use mochi::clone_trainer::CloneTunePreset;
 use mochi::config::{DEFAULT_DECIDER_MODEL, DeciderKind, UserSettings};
+use mochi::models_cache::ModelOption;
 use mochi::session::SessionStore;
-use mochi::setup_wizard::{ModelOption, SetupWizardState, WizardAction, WizardStep, handle_wizard_key};
+use mochi::setup_wizard::{SetupWizardState, WizardAction, WizardStep, handle_wizard_key};
 use std::fs::{self, File};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::tempdir;

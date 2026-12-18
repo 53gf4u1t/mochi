@@ -8,9 +8,10 @@ use crate::llm::LlmClient;
 use crate::provider_chain::ProviderChainClient;
 use crate::sandbox::{PermissionApprover, PermissionDecision};
 use crate::session::SessionStore;
+use crate::models_cache::fetch_catalogs_for_providers;
 use crate::setup_wizard::{
-    ProfileSubView, ProviderSubView, SetupWizardState, WizardStep, fetch_catalogs_for_providers,
-    handle_inline_pane_key, handle_wizard_key_mod,
+    WizardStep, handle_inline_pane_key, handle_wizard_key,
+    set_pane_cursor, wizard_step_pane_kind,
 };
 use crate::system_log::{SystemEventKind, SystemLogLlmClient, TokenUsageTotals};
 use crate::tui_dock::{MAX_Q_OPTS, MAX_SLASH_ROWS};
@@ -49,31 +50,6 @@ fn emit_tui_event(pid: Option<&str>, cid: Option<&str>, action: &str, view: Acti
     crate::system_log::emit(pid, cid, SystemEventKind::TuiEvent {
         action: action.into(), tab: format!("{view:?}"), detail,
     });
-}
-
-fn set_pane_cursor(w: &mut SetupWizardState, kind: ConfigPaneKind, idx: usize) {
-    match kind {
-        ConfigPaneKind::Providers if w.provider_view == ProviderSubView::List => w.provider_cursor = idx,
-        ConfigPaneKind::Providers if w.provider_view == ProviderSubView::Configure => w.action_cursor = idx,
-        ConfigPaneKind::Profiles if w.profile_view == ProfileSubView::List => w.profile_cursor = w.profile_list_window() + idx,
-        ConfigPaneKind::Profiles if w.profile_view == ProfileSubView::Configure => w.profile_action_cursor = idx,
-        ConfigPaneKind::Search if w.search_view == ProviderSubView::List => w.search_cursor = idx,
-        ConfigPaneKind::Search if w.search_view == ProviderSubView::Configure => w.search_action_cursor = idx,
-        ConfigPaneKind::Extensions => w.ext_pane_cursor = idx,
-        ConfigPaneKind::Clone => w.clone_cursor = idx,
-        _ => {}
-    }
-}
-
-fn wizard_step_pane_kind(step: WizardStep) -> Option<ConfigPaneKind> {
-    match step {
-        WizardStep::ProviderKey => Some(ConfigPaneKind::Providers),
-        WizardStep::Profiles => Some(ConfigPaneKind::Profiles),
-        WizardStep::Search => Some(ConfigPaneKind::Search),
-        WizardStep::Extensions => Some(ConfigPaneKind::Extensions),
-        WizardStep::CloneTune => Some(ConfigPaneKind::Clone),
-        WizardStep::Install | WizardStep::Summary => None,
-    }
 }
 
 fn should_pass_native(s: &AppState, code: KeyCode, is_global: bool) -> bool {
@@ -304,7 +280,7 @@ pub fn mount_mochi_ui(
                 s.wizard.picker.cursor = idx;
                 if let Some(kind) = s.settings_inline_pane_kind() {
                     let mut hist = std::mem::take(&mut s.chat_history);
-                    let act = handle_inline_pane_key(&mut s.wizard, kind, &mut hist, KeyCode::Enter, false, kind == ConfigPaneKind::Clone);
+                    let act = handle_inline_pane_key(&mut s.wizard, kind, &mut hist, KeyCode::Enter, kind == ConfigPaneKind::Clone);
                     s.chat_history = hist;
                     s.finish_inline_pane_action(act)
                 } else { None }
@@ -318,7 +294,7 @@ pub fn mount_mochi_ui(
             if let Some(kind) = s.settings_inline_pane_kind() {
                 set_pane_cursor(&mut s.wizard, kind, idx);
                 let mut hist = std::mem::take(&mut s.chat_history);
-                let act = handle_inline_pane_key(&mut s.wizard, kind, &mut hist, KeyCode::Enter, kind == ConfigPaneKind::Profiles, kind == ConfigPaneKind::Clone);
+                let act = handle_inline_pane_key(&mut s.wizard, kind, &mut hist, KeyCode::Enter, kind == ConfigPaneKind::Clone);
                 s.chat_history = hist;
                 s.finish_inline_pane_action(act)
             } else { None }
@@ -435,7 +411,7 @@ pub fn mount_mochi_ui(
                 let mut s = st.borrow_mut();
                 s.wizard.picker.cursor = idx;
                 let mut hist = std::mem::take(&mut s.chat_history);
-                let act = handle_wizard_key_mod(&mut s.wizard, &mut hist, KeyCode::Enter, Modifiers::NONE);
+                let act = handle_wizard_key(&mut s.wizard, &mut hist, KeyCode::Enter);
                 s.chat_history = hist;
                 s.wizard_action_cmd(&act)
             };
@@ -446,7 +422,7 @@ pub fn mount_mochi_ui(
         on_click_cmd!(row, |s| {
             if let Some(kind) = wizard_step_pane_kind(s.wizard.step) { set_pane_cursor(&mut s.wizard, kind, idx); }
             let mut hist = std::mem::take(&mut s.chat_history);
-            let act = handle_wizard_key_mod(&mut s.wizard, &mut hist, KeyCode::Enter, Modifiers::NONE);
+            let act = handle_wizard_key(&mut s.wizard, &mut hist, KeyCode::Enter);
             s.chat_history = hist;
             s.wizard_action_cmd(&act)
         });

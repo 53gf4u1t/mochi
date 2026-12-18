@@ -8,7 +8,6 @@ use crate::llm::{MessageRole, ResponseItem};
 use crate::model_picker::ModelPickerWidget;
 use crate::prompts::extract_json_value;
 use crate::research::FACT_TOOL_PREFIX;
-pub use crate::setup_wizard::{SetupWizardState, WizardAction, handle_wizard_key, handle_wizard_key_mod};
 use crate::setup_wizard_ui::WizardPanel;
 use crate::theme::Theme;
 use crate::tui_components::{ClickRow, RowClickCb, card_input, ensure_click_rows, left_card, mac_scroll, pill_text};
@@ -50,12 +49,6 @@ pub fn palette_entries(query: &str) -> Vec<PaletteEntry> {
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     scored.into_iter().map(|(_, _, e)| e).collect()
 }
-
-pub fn hydrate_companion_session(config: &MochiConfig, settings: &UserSettings) -> (Vec<String>, Option<ClarifyingQuestion>) {
-    let (entries, pending) = hydrate_companion_session_with_meta(config, settings);
-    (entries.into_iter().map(|e| e.line).collect(), pending)
-}
-pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings) -> Vec<String> { hydrate_companion_session(config, settings).0 }
 
 const IGNORED_TOOLS: &[&str] = &[
     "ask_project_fact", "commit_probe_plan", "dispatch_direct_executor", "review_direct_executor_failures",
@@ -183,7 +176,7 @@ pub struct ModalsLayer {
 
 impl ModalsLayer {
     pub fn new(app: &App, t: &Theme) -> Self {
-        let wizard_panel = WizardPanel::new(app, t, false);
+        let wizard_panel = WizardPanel::new(app, t);
         let wizard_backdrop = overlay(app, t, 140, &wizard_panel.root);
         let sessions = SessionsModal::new(app, t);
 
@@ -192,7 +185,7 @@ impl ModalsLayer {
         let quick_picker_hint = Text::new(app, "").fg(t.overlay1).margin_edge(Edge::Top, 1);
         quick_picker_card.add(&quick_picker.root).add(&quick_picker_hint);
 
-        let (profile_backdrop, profile_card, profile_title, profile_sub) = modal_shell(app, t, 136, 88, "Profiles", t.accent, "Switch all 5 role models at once.");
+        let (profile_backdrop, profile_card, profile_title, profile_sub) = modal_shell(app, t, 136, 88, "Profiles", t.accent, "Switch all 6 role models at once.");
         let profile_list = Select::new(app).show_description(true).show_scroll_indicator(true).colors(t.subtext1, t.base).selected_colors(t.text, t.surface0).height(10);
         let profile_hint = modal_hint(app, t, &[("↑/↓", "move"), ("enter", "apply"), ("esc", "close")]);
         profile_card.add(&profile_list).add(&profile_hint);
@@ -259,7 +252,7 @@ impl ModalsLayer {
             self.profile_list.colors(t.subtext1, t.base).selected_colors(t.text, t.surface0);
             self.profile_hint.set_text(t.keycap_spans(&[("↑/↓", "move"), ("enter", "apply"), ("esc", "close")]));
             let (profiles, active_lbl, fb) = (s.settings.available_profiles(), s.settings.active_profile_name(), s.settings.active_provider());
-            self.profile_sub.set_text(format!("Active: {active_lbl}  ·  Pick a profile to switch all 5 role models at once.").fg(t.subtext0));
+            self.profile_sub.set_text(format!("Active: {active_lbl}  ·  Pick a profile to switch all 6 role models at once.").fg(t.subtext0));
             let opts: Vec<SelectOption> = profiles.iter().map(|(name, prof)| {
                 let dot = if active_lbl.eq_ignore_ascii_case(name) { "●" } else { "○" };
                 let provs = prof.providers_used(fb).into_iter().map(UserSettings::provider_label_for).collect::<Vec<_>>().join(" + ");
@@ -299,7 +292,7 @@ impl ModalsLayer {
                 w.row.bg(fill).border_color(if is_sel { t.accent } else { t.base });
                 let badge_col = match e.badge {
                     "MODEL" | "WEB" => t.blue, "PROFILE" | "EDIT" => t.teal, "SETUP" => t.peach, "CLONE" => t.green,
-                    "CHAT" | "HELP" => t.lavender, "EXT" => t.pink, "JUDGE" => t.yellow, "EXIT" => t.red, _ => t.accent,
+                    "CHAT" => t.lavender, "EXT" => t.pink, "JUDGE" => t.yellow, _ => t.accent,
                 };
                 let mut lsp = t.pill_spans(format!("{:^7}", e.badge), t.crust, badge_col, fill);
                 lsp.push("  ".into());

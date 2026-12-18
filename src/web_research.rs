@@ -246,7 +246,7 @@ async fn execute_worker_loop(ctx: &WorkerCtx) -> Result<String> {
         envelope_protocol_rule(ReplyChannel::ReportToSender { recipient: Entity::WebResearchAgent }),
         reactive_tool_execution_rule(false, false), ste100_style_rule(80, None),
     );
-    let step_limit = if ctx.max_steps == 0 { usize::MAX } else { ctx.max_steps };
+    let step_limit = crate::config::effective_step_limit(ctx.max_steps);
     let mut breaker = RejectedCallBreaker::default();
     for _ in 0..step_limit {
         let snap = ctx.history.lock().await.clone();

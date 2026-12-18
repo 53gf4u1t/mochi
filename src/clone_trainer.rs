@@ -44,7 +44,7 @@ impl CloneTuneConfig {
     pub fn apply_preset(&mut self, preset: CloneTunePreset) { let p = self.paused; if preset == CloneTunePreset::Custom { self.preset = preset; } else { *self = Self::for_preset(preset); self.paused = p; } }
     pub fn live_config_path(data_dir: &Path) -> PathBuf { data_dir.join("clone_tune.json") }
     pub fn adapter_output_dir(data_dir: &Path) -> PathBuf { clone_runtime_dir(data_dir).join("adapter") }
-    pub fn save_live_config(&self, path: &Path) -> Result<()> { crate::fs_util::atomic_write(path, serde_json::to_string_pretty(self)?) }
+    pub fn save_live_config(&self, path: &Path) -> Result<()> { crate::fs_util::save_json_atomic(path, self) }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

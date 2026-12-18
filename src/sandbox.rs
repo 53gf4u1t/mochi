@@ -3,11 +3,15 @@ use async_trait::async_trait;
 use std::{fs, io::{self, BufRead, Write}, path::{Component, Path, PathBuf}, sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}}};
 
 pub use crate::sandbox_procage::{
-    CagedRunOutput, detect_sandbox_backend, run_caged_command, run_caged_command_with_net,
+    CagedRunOutput, detect_sandbox_backend, run_caged_command_with_net,
     run_pure_probe_binary, run_pure_probe_binary_sync,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::sandbox_procage::run_caged_command;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use crate::sandbox_procage::{build_procage_policy, build_procage_policy_with_net};
+pub use crate::sandbox_procage::build_procage_policy_with_net;
+#[cfg(all(any(target_os = "macos", target_os = "linux"), any(test, feature = "test-support")))]
+pub use crate::sandbox_procage::build_procage_policy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxBackend { Procage, PolicyOnly }
@@ -21,7 +25,9 @@ pub trait PermissionApprover: Send + Sync { async fn approve(&self, req: &Permis
 pub struct DenyAllApprover;
 #[async_trait]
 impl PermissionApprover for DenyAllApprover { async fn approve(&self, _: &PermissionRequest) -> PermissionDecision { PermissionDecision::Deny } }
+#[cfg(any(test, feature = "test-support"))]
 pub struct AllowAllApprover;
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait]
 impl PermissionApprover for AllowAllApprover { async fn approve(&self, _: &PermissionRequest) -> PermissionDecision { PermissionDecision::AllowOnce } }
 pub struct TerminalApprover { pub store: Option<SessionStore>, pub project_id: Option<String>, pub conversation_id: Option<String> }
@@ -77,7 +83,9 @@ impl SandboxPolicy {
             allow_network: Arc::new(AtomicBool::new(false)),
         }
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn disabled(workspace: &Path) -> Self { let mut p = Self::from_config(&MochiConfig::for_workspace(workspace)); p.enabled = false; p }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_readonly_paths(mut self, paths: Vec<PathBuf>) -> Self { self.readonly_paths = paths.into_iter().map(|p| canonicalize_best_effort(&p)).collect(); self }
     pub fn with_extra_readonly_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
         for p in paths { let c = canonicalize_best_effort(&p); if !self.readonly_paths.contains(&c) { self.readonly_paths.push(c); } }

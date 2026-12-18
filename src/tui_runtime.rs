@@ -11,7 +11,8 @@ use crate::{
     setup::bootstrap_resources,
     system_log::{SystemEventKind, SystemLogLlmClient, TokenUsageTotals},
     tui_modals::PendingPermissionView,
-    tui_state::{CompanionPhase, PendingProviderError, RetryableAction, ThreadTarget, UiCommand, UiUpdate},
+    tui_state::{CompanionPhase, PendingProviderError, RetryableAction, UiCommand, UiUpdate},
+    tui_workspace_tree::ThreadTarget,
 };
 use async_trait::async_trait;
 use opentui::prelude::AppProxy;

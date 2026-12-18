@@ -54,8 +54,7 @@ pub fn sweep_tool_outputs(dir: &Path, now_secs: u64) -> usize {
 pub fn spill_text(dir: &Path, tool_tag: &str, data: &[u8]) -> Option<PathBuf> {
     if dir.as_os_str().is_empty() { return None; }
     fs::create_dir_all(dir).ok()?;
-    let slug = sanitize_slug(tool_tag);
-    let tag = if slug.is_empty() { "tool" } else { slug.as_str() };
+    let tag = if tool_tag.chars().any(|c| c.is_ascii_alphanumeric()) { sanitize_slug(tool_tag) } else { "tool".into() };
     let path = dir.join(format!("{tag}_{}_{:08}.log", now_unix_ms(), SPILL_SEQ.fetch_add(1, Ordering::Relaxed)));
     fs::write(&path, data).ok()?;
     sweep_tool_outputs(dir, now_unix_secs());

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -111,6 +111,7 @@ impl<'a> ResponseRequest<'a> {
     pub fn with_on_text_delta(mut self, cb: TextDeltaCallback) -> Self { self.on_text_delta = Some(cb); self }
     pub fn with_instructions(mut self, instructions: &'a str) -> Self { self.instructions = Some(instructions); self }
     pub fn with_tools(mut self, tools: &'a [ToolDefinition], choice: ToolChoice) -> Self { self.tools = tools; self.tool_choice = Some(choice); self }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_max_output_tokens(mut self, max: u32) -> Self { self.max_output_tokens = Some(max); self }
     pub fn with_session_id(mut self, session_id: &'a str) -> Self { self.session_id = Some(session_id); self }
 }
@@ -173,7 +174,7 @@ pub struct TranscriptRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub meta: Option<ItemMeta>,
 }
 
-pub fn now_unix_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
+pub fn now_unix_ms() -> u64 { crate::fs_util::now_unix_ms() }
 fn hms(epoch_ms: u64) -> (i64, i64, i64) {
     let s = ((epoch_ms / 1000) as i64).rem_euclid(86_400);
     (s / 3600, (s % 3600) / 60, s % 60)
@@ -208,7 +209,10 @@ pub fn format_bubble_timestamp(meta: Option<&ItemMeta>, env: Option<&crate::enve
     let e = env?;
     let sent = e.sent_utc.split_once(' ').map(|(_, t)| t).unwrap_or(&e.sent_utc);
     let deliv = e.delivered_utc.split_once(' ').map(|(_, t)| t).unwrap_or(&e.delivered_utc);
-    Some(if sent != deliv { format!("{sent} → {deliv}") } else if sent.len() >= 5 { format!("{}Z", &sent[..5]) } else { sent.into() })
+    Some(if sent != deliv { format!("{sent} → {deliv}") } else {
+        let hm: String = sent.chars().take(5).collect();
+        if hm.chars().count() == 5 { format!("{hm}Z") } else { sent.into() }
+    })
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

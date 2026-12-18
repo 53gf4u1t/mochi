@@ -1,8 +1,6 @@
-use crate::{ledger::{LivingLedger, RequirementStatus}, theme::Theme, tui_state::PipelinePhase, tui_workspace_tree::truncate_chars};
+use crate::{fs_util::truncate_chars, ledger::{LivingLedger, RequirementStatus}, theme::Theme, tui_components::SPINNER, tui_state::PipelinePhase};
 use opentui::prelude::*;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
-
-const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 
 struct TodoRowWidget { card: View, top_left: Text, top_right: Text, summary: Text }
 type ProbeJumpCb = Rc<RefCell<Option<Box<dyn Fn(usize)>>>>;

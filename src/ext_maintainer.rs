@@ -243,7 +243,7 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
 
     let model = enhancer_model(cfg).to_string();
     let ctx_limit = cfg.effective_context_budget(None);
-    let max_steps = if cfg.max_executor_turns == 0 { usize::MAX } else { cfg.max_executor_turns };
+    let max_steps = crate::config::effective_step_limit(cfg.max_executor_turns);
     let mut meter = ResourceMeter::new(cfg.max_executor_turns, ctx_limit).with_compaction_ratio(0.75);
     let mut drv = FreehandDriver::new(&run_cwd, cfg.max_timeout_sec.min(180), ctx_limit, 0.75, policy, None, None);
     drv.resolve_dynamic_context(cfg, llm.as_ref(), &model, false, &mut meter).await;
@@ -270,7 +270,7 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
     let spill_dir = cfg.tool_outputs_dir();
     for step in 1..=max_steps {
         if let Some(w) = &mut web { drain_web_notifications(w, &mut transcript, Some(&spill_dir))?; }
-        let turn = run_llm_turn(&drv, &mut transcript, &mut meter, Some(&mut context_gate), llm.as_ref(), &model, &sys, &tools, &sid, "system_enhancer", "enhancer", step, None).await?;
+        let turn = run_llm_turn(&drv, &mut transcript, &mut meter, Some(&mut context_gate), llm.as_ref(), &model, &sys, &tools, &sid, "system_enhancer", step, None).await?;
         let (resp, mut calls) = (turn.resp, turn.calls);
         calls.sort_by_key(|(_, n, _)| match n.as_str() { "mark_prunable" => 0u8, "plan" => 1u8, "done" => 3u8, _ => 2u8 });
         if calls.is_empty() {

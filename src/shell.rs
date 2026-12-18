@@ -37,6 +37,7 @@ impl BashToolResult {
 
 pub(crate) fn default_cmd_timeout() -> u64 { 30 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn truncate_head_tail(input: &str, head_bytes: usize, tail_bytes: usize) -> String {
     truncate_head_tail_with_note(input, head_bytes, tail_bytes, None)
 }

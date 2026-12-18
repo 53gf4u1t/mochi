@@ -203,10 +203,11 @@ fn role_sliced_skills_and_single_universal_fts5_scale_and_concurrency() -> Resul
 
 #[tokio::test]
 async fn procage_sandbox_allows_mochi_extensions_rw_and_blocks_shared_external_writes() -> Result<()> {
-    if detect_sandbox_backend() != SandboxBackend::Procage {
-        eprintln!("SKIP: procage backend unavailable in nested sandbox");
-        return Ok(());
-    }
+    assert_eq!(
+        detect_sandbox_backend(),
+        SandboxBackend::Procage,
+        "procage kernel sandbox is required on macOS/Linux for extension isolation tests"
+    );
     let tmp = tempdir()?;
     let ws = tmp.path().join("workspace");
     let data_dir = tmp.path().join("data");
@@ -344,7 +345,9 @@ async fn system_enhancer_promotes_verified_skill_skips_unverified_and_reverts_re
     let proj = store.ensure_project(&ws)?;
     let conv = store.create_conversation(&proj.id, Some("Evolution Test"))?;
     let mut cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
-    cfg.sandbox_enabled = detect_sandbox_backend() == SandboxBackend::Procage;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert_eq!(detect_sandbox_backend(), SandboxBackend::Procage, "procage kernel sandbox is required on macOS/Linux");
+    cfg.sandbox_enabled = cfg!(any(target_os = "macos", target_os = "linux"));
     let ext_dir = ensure_extensions_repo(&data_dir)?;
     let eph_dir = cfg.ephemeral_extensions_dir();
     write_skill(&eph_dir.join("skills"), "csv-reconcile", "Reconcile financial CSVs", "Verified pattern")?;

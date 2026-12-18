@@ -221,9 +221,6 @@ impl DecisionBatch {
 pub trait LlmClient: Send + Sync {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse>;
     async fn model_caps(&self, _model: &str) -> Option<ModelCaps> { None }
-    async fn model_context_window(&self, model: &str) -> Option<usize> {
-        self.model_caps(model).await.map(|c| c.context_length).filter(|&n| n > 0)
-    }
     /// Queries System-One / Decisions API with one or more `type: "choice"` questions in a single request.
     async fn decide_batch(
         &self, _model: &str, _state: Value, _questions: &[DecisionChoice<'_>], _session_id: Option<&str>,
@@ -555,7 +552,6 @@ impl ProviderClient {
             cache_ctrl_unsupported: Mutex::default(), stream_unsupported: Mutex::default(),
         }
     }
-    pub fn credential(&self) -> &ProviderCredential { &self.credential }
     pub fn with_provider_label(mut self, label: &'static str) -> Self { self.provider_label = Some(label); self }
     pub fn with_decisions_endpoint(mut self, url: impl Into<String>) -> Self { self.decisions_override = Some(url.into()); self }
     fn is_opencode(&self) -> bool { self.provider_label == Some("OpenCode") || is_opencode_url(&self.endpoint) }

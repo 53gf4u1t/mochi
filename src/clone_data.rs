@@ -48,6 +48,7 @@ pub fn record_qa_turn_with_media(rag: Option<(&mut RagStore, &dyn Embedder)>, js
     record_turn(rag, jsonl_path, TurnData { source: "companion_qa", project, chat_id, sft_user: &prompt, sft_final: response, thinking: note_or_rationale, rag_prompt: question, rag_verdict: response, media_paths })?;
     Ok(())
 }
+#[cfg(any(test, feature = "test-support"))]
 pub fn record_escalation_verdict(rag: Option<(&mut RagStore, &dyn Embedder)>, jsonl_path: &Path, project: &str, chat_id: &str, rubric_prompt: &str, passed: bool, reasoning: &str) -> Result<i64> {
     record_escalation_verdict_with_media(rag, jsonl_path, project, chat_id, rubric_prompt, passed, reasoning, &[])
 }

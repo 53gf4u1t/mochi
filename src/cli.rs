@@ -44,7 +44,7 @@ pub enum ConfigCommands {
         #[arg(long)] specifier_model: Option<String>, #[arg(long)] executor_model: Option<String>,
         #[arg(long)] decider_model: Option<String>, #[arg(long)] decider_kind: Option<String>,
         #[arg(long)] research_model: Option<String>,
-        #[arg(long, alias = "system-enhancer-model")] enhancer_model: Option<String>,
+        #[arg(long)] enhancer_model: Option<String>,
         #[arg(long)] web_search_url: Option<String>,
         #[arg(long)] tinyfish_api_key: Option<String>, #[arg(long)] enable_tinyfish: bool, #[arg(long)] disable_tinyfish: bool,
         #[arg(long)] firecrawl_api_key: Option<String>, #[arg(long)] enable_firecrawl: bool, #[arg(long)] disable_firecrawl: bool,
@@ -405,20 +405,15 @@ pub fn run_clone_cmd(cfg: &MochiConfig, action: CloneCommands) -> Result<()> {
 }
 
 pub async fn run_rust_build_cmd(cfg: &MochiConfig, src_path: &Path, out_path: &Path) -> Result<()> {
-    println!("{}", crate::agent_bridge::build_rust_binary_locally(src_path, out_path, &cfg.cache_dir.join("probe_bins")).await?);
+    println!("{}", crate::agent_bridge::build_rust_binary_locally_with_spill(src_path, out_path, &cfg.cache_dir.join("probe_bins"), Some(&cfg.tool_outputs_dir())).await?);
     Ok(())
 }
 
 pub async fn run_probe_check_cmd(cfg: &MochiConfig, probe_path: &Path, req: Option<&str>, input: Option<&str>) -> Result<()> {
     let owned_stdin = if req.is_some() && input.is_none() && !io::stdin().is_terminal() {
-        tokio::task::spawn_blocking(|| {
-            let mut s = String::new();
-            let _ = io::stdin().take(256 * 1024).read_to_string(&mut s);
-            let t = s.trim().to_string();
-            (!t.is_empty()).then_some(t)
-        }).await.context("read stdin panicked")?
+        tokio::task::spawn_blocking(|| crate::fs_util::read_bounded_stdin(256 * 1024)).await.context("read stdin panicked")?
     } else { None };
-    println!("{}", crate::agent_bridge::check_probe_locally_with_spill(probe_path, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"), req, input.or(owned_stdin.as_deref()), Some(&cfg.tool_outputs_dir())).await?);
+    println!("{}", crate::agent_bridge::check_probe_locally_caged(probe_path, &cfg.cache_dir.join("probe_bins"), req, input.or(owned_stdin.as_deref()), Some(&cfg.tool_outputs_dir()), cfg.sandbox_enabled).await?);
     Ok(())
 }
 
@@ -429,7 +424,7 @@ pub async fn run_probe_report(cfg: &MochiConfig, settings: &UserSettings, spec_p
         .with_tool_outputs_dir(cfg.tool_outputs_dir())
         .with_sandbox_enabled(cfg.sandbox_enabled);
     if spec.requests.iter().any(|r| matches!(r.check, CheckKind::Subjective { .. })) {
-        let decider = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)).map(|c| Arc::new(c) as Arc<dyn LlmClient>);
+        let decider = ProviderChainClient::from_settings(settings, Some(&cfg.responses_url)).map(|c| Arc::new(c) as Arc<dyn LlmClient>);
         let judge = build_clone_judge(cfg, settings, decider, "probe_cli")?;
         runner.run(&spec, Some(&judge as &dyn SubjectiveEvaluator)).await
     } else {
@@ -488,7 +483,7 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
     let (mut cur_settings, mut cur_cfg) = (settings.clone(), cfg.clone());
     loop {
         let started = Instant::now();
-        let chain = ProviderChainClient::from_settings(&cur_settings, Some(&cur_cfg.openrouter_url)).context("No provider credentials found. Run `mochi auth login` or `mochi setup`.")?;
+        let chain = ProviderChainClient::from_settings(&cur_settings, Some(&cur_cfg.responses_url)).context("No provider credentials found. Run `mochi auth login` or `mochi setup`.")?;
         let counter = Arc::new(
             SystemLogLlmClient::with_shared_and_log(Arc::new(chain), Arc::new(Mutex::new(TokenUsageTotals::default())), Arc::clone(&sys_log))
                 .with_run_context(started, cur_cfg.executor_model.clone(), cur_cfg.conversation_dir.clone(), cur_cfg.project_id.clone(), cur_cfg.conversation_id.clone()),
@@ -591,7 +586,7 @@ pub fn prompt_model_error_recovery(settings: &UserSettings, role: ModelRole, err
     let read_err = |prompt: &str| -> Option<String> { eprint!("{prompt}"); let _ = io::stderr().flush(); let mut s = String::new(); io::stdin().read_line(&mut s).ok().map(|_| s) };
     match read_err("  Choose [1/2/3/4]: ")?.trim().to_ascii_lowercase().as_str() {
         "1" | "m" | "model" => {
-            let m = read_err(&format!("  New {} model (<provider>:<model>, e.g. openrouter:z-ai/glm-5.1, opencode:muse-ember-1.1, or freellmapi:auto): ", role.label()))?;
+            let m = read_err(&format!("  New {} model (<provider>:<model>, e.g. openrouter:z-ai/glm-5.1, opencode:muse-ember-1.1-free, or freellmapi:auto): ", role.label()))?;
             let raw = m.trim();
             if raw.is_empty() { return None; }
             let normalized = if raw.contains(':') { raw.to_string() } else { format_model_ref(prov, raw) };
@@ -626,7 +621,7 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
     let (f, mut cur_settings) = (CliFmt::auto(), settings.clone());
     loop {
         let cur_cfg = cfg.clone().with_settings(&cur_settings);
-        let Some(raw_client) = ProviderChainClient::from_settings(&cur_settings, Some(&cur_cfg.openrouter_url)) else {
+        let Some(raw_client) = ProviderChainClient::from_settings(&cur_settings, Some(&cur_cfg.responses_url)) else {
             anyhow::bail!("No provider credentials configured. Run `mochi setup` or `mochi auth login`.");
         };
         let client = SystemLogLlmClient::new(Arc::new(raw_client));

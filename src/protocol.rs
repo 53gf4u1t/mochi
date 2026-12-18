@@ -14,7 +14,7 @@ const PLACEHOLDER_SENTINELS: &[&str] = &[
     "no non-goals", "no artifacts", "no hypotheses", "no known facts",
 ];
 const SCHEMA_ECHO_MARKERS: &[&str] = &[
-    "self-contained search/fetch plan", "exact facts needed and desired report format",
+    "exact facts needed and desired report format",
     "finished, working deliverable or fixed system end-state for specifier",
     "working artifact, fixed runtime behavior, or verified deliverable state executor must produce",
     "exact localized behavior change for fastpathexecutor", "self-contained read-only factual question for projectfactagent",
@@ -192,6 +192,7 @@ impl AgentPlan {
 }
 
 impl DelegationPacket {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn simple(objective: impl Into<String>, why: impl Into<String>, expected_output: impl Into<String>, done_when: impl Into<String>) -> Self {
         let obj = objective.into();
         Self { mission: MissionSection { objective: obj.clone(), why: why.into() }, situation: SituationSection::default(), boundaries: BoundariesSection { requirements: vec![obj], prohibitions: vec![], non_goals: vec![] }, acceptance: AcceptanceSection { expected_output: expected_output.into(), done_when: vec![done_when.into()] }, contingency: None }

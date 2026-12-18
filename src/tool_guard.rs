@@ -644,9 +644,8 @@ pub async fn guard_publish_probe(config: &MochiConfig, llm: &dyn LlmClient, ctx:
     if is_placeholder_sentinel(summary) || summary.trim().chars().count() < 8 { return stage1_fail(llm, GuardAgent::Specifier, "publish_probe", "invalid_summary", "Blocked [invalid_summary]: `summary` must concisely describe this Probe revision.".into(), reason); }
     if let Err(v) = check_reason(llm, GuardAgent::Specifier, "publish_probe", "invalid_reason", reason, 12) { return v; }
     let parent_prohibs = ctx.active_prohibitions();
-    let mut probe_constraints: Vec<String> = probe_src.lines().take_while(|l| l.trim_start().starts_with("//!") || l.trim().is_empty())
-        .filter_map(|l| l.trim().strip_prefix("//! @constraints:"))
-        .flat_map(|s| s.split(';')).map(str::trim).filter(|s| !s.is_empty() && !is_placeholder_sentinel(s)).map(str::to_string).collect();
+    let mut probe_constraints: Vec<String> = crate::ledger::probe_header_constraints(probe_src)
+        .into_iter().filter(|s| !is_placeholder_sentinel(s)).collect();
     if let Ok(v) = serde_json::from_str::<Value>(describe_json) && let Some(arr) = v.get("constraints").and_then(Value::as_array) {
         for s in arr.iter().filter_map(Value::as_str).map(str::trim) {
             if !s.is_empty() && !is_placeholder_sentinel(s) && !probe_constraints.iter().any(|x| x.eq_ignore_ascii_case(s)) { probe_constraints.push(s.to_string()); }

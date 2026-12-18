@@ -2,7 +2,7 @@ mod common;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use common::{BasisEmbedder, write_habit_adapter};
+use common::BasisEmbedder;
 use mochi::bg_worker::{BgMsg, SharedRag, resolve_user_escalation};
 use mochi::cache::SpecCache;
 use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
@@ -14,11 +14,11 @@ use mochi::llm::{MockLlmClient, ResponseItem};
 use mochi::probe::{CheckKind, ProbeRequest, ProbeSpec};
 use mochi::probe_runner::ProbeRunner;
 use mochi::rag::RagStore;
-use mochi::rust_probe::{load_rust_probe, readonly_adapter_paths_in};
+use mochi::rust_probe::{load_rust_probe_caged, readonly_adapter_paths_in};
 use mochi::tui_state::PendingEscalation;
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::tempdir;
@@ -32,14 +32,41 @@ impl CloneBackend for CountingCloneBackend {
     }
 }
 
-struct BugFixingSpecifier { appeals_seen: AtomicUsize, fixed_probe_path: PathBuf, workspace: PathBuf, bin_dir: PathBuf }
+fn write_habit_adapter(path: &Path) -> Result<()> {
+    fs::write(
+        path,
+        r#"#!/usr/bin/env python3
+import json, sys
+items = []
+for line in sys.stdin:
+    req = json.loads(line)
+    sys.stderr.write("STDERR_NOISE_" * 10 + "\n")
+    sys.stderr.flush()
+    op = req.get("op")
+    if op == "finalize":
+        items.clear()
+        print(json.dumps({"id": req["id"], "ok": True, "output": {"reset": True}, "metadata": {}}), flush=True)
+        break
+    if op == "cleanup":
+        items.clear()
+        print(json.dumps({"id": req["id"], "ok": True, "output": {"items": []}, "metadata": {}}), flush=True)
+        continue
+    if req.get("action") == "add":
+        items.append(req["payload"]["name"])
+    print(json.dumps({"id": req["id"], "ok": True, "output": {"items": list(items), "count": len(items)}, "metadata": {"rv": 1}}), flush=True)
+"#,
+    )?;
+    Ok(())
+}
+
+struct BugFixingSpecifier { appeals_seen: AtomicUsize, fixed_probe_path: PathBuf, bin_dir: PathBuf }
 #[async_trait]
 impl SpecifierAdjudicator for BugFixingSpecifier {
     async fn adjudicate(&self, appeal: &Appeal) -> Result<AppealResolution> {
         self.appeals_seen.fetch_add(1, Ordering::SeqCst);
         assert_eq!(appeal.request_id, "check_after_add");
         fs::write(&self.fixed_probe_path, count_probe_rs(1))?;
-        let fixed = load_rust_probe(&self.fixed_probe_path, &self.workspace, &self.bin_dir)?;
+        let fixed = load_rust_probe_caged(&self.fixed_probe_path, &self.bin_dir, None, true)?;
         Ok(AppealResolution::ProbeFixed {
             explanation: "Adding 1 habit makes count == 1, not 0".into(),
             updated_probe: Some(fixed),
@@ -112,13 +139,13 @@ fn main() {
     store.add_message(&emb, "global", "default", "Minimal linear habit layout", "PASS", "Crisp single-column layout", "seed")?;
     let judge = CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Likes minimalism", 0.75);
     let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, dir.path());
-    let mut spec = load_rust_probe(&probe_rs, dir.path(), &cfg.cache_dir.join("probe_bins"))?;
+    let mut spec = load_rust_probe_caged(&probe_rs, &cfg.cache_dir.join("probe_bins"), None, true)?;
 
     let r1 = runner.run(&spec, Some(&judge)).await?;
     assert!(r1.all_passed() && r1.cache_hits == 0, "{}", r1.format_summary());
     let r2 = runner.run(&spec, Some(&judge)).await?;
     assert!(r2.all_passed() && r2.cache_hits == 3);
-    spec.resource_version = "v2".into();
+    spec.probe_source_hash = Some("v2-source-hash".into());
     let r3 = runner.run(&spec, Some(&judge)).await?;
     assert!(r3.all_passed() && r3.cache_hits == 0);
     Ok(())
@@ -153,7 +180,7 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
     let probe_file = cfg.probes_dir().join("habit_buggy_probe.rs");
     let bin_dir = cfg.cache_dir.join("probe_bins");
     fs::write(&probe_file, count_probe_rs(0))?;
-    let probe = load_rust_probe(&probe_file, dir.path(), &bin_dir)?;
+    let probe = load_rust_probe_caged(&probe_file, &bin_dir, None, true)?;
 
     let write_adapter = format!(
         "mkdir -p '{}' && cat <<'EOF' > '{}/habit_buggy_probe'\n#!/usr/bin/env python3\nimport json, sys\ncount = 0\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get('op') == 'finalize':\n        print(json.dumps({{'id': req['id'], 'ok': True, 'output': {{'reset': True}}, 'metadata': {{}}}}), flush=True)\n        break\n    if req.get('action') == 'add': count += 1\n    print(json.dumps({{'id': req['id'], 'ok': True, 'output': {{'count': count}}, 'metadata': {{}}}}), flush=True)\nEOF\nchmod +x '{}/habit_buggy_probe'",
@@ -166,23 +193,23 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
             ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
             ResponseItem::function_call("b0", "bash", serde_json::json!({"command":write_adapter,"timeout_sec":10,"reason":"write habit adapter script"}).to_string()),
         ]),
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 1"}"#.into(),
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 2"}"#.into(),
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 3"}"#.into(),
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 4"}"#.into(),
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 5"}"#.into(),
-        r#"{"action":"submit_appeal","probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":true,"summary":"my bug in adapter","tried_and_failed":["retry adapter run"],"commands_run":["mochi probe run"],"observed_evidence":"my code failed with wrong count","flaw_analysis":"my code failed to increment properly","requested_resolution":"fix my code directly"}"#.into(),
-        r#"{"action":"submit_appeal","probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":false,"summary":"Probe expects count==0 after 1 add","tried_and_failed":["Verified add increments count to 1"],"commands_run":["mochi probe run"],"observed_evidence":"expected count=0, got {\"count\":1}","flaw_analysis":"Adding 1 item implies count==1, contradicting probe expectation count==0","requested_resolution":"Update probe check to expect count==1"}"#.into(),
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"verify fixed probe passes"}"#.into(),
-        r#"{"action":"bash","command":"python3 -c \"print('x'*4000)\"","timeout_sec":5,"reason":"generate large output for prune test"}"#.into(),
-        r#"{"action":"mark_prunable","call_ids":["exec_10"],"note":"discarded verbose output","reason":"drop noisy python output no longer needed"}"#.into(),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("b1", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 1"}"#)]),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("b2", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 2"}"#)]),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("b3", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 3"}"#)]),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("b4", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 4"}"#)]),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("b5", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 5"}"#)]),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("a1", "submit_appeal", r#"{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":true,"summary":"my bug in adapter","tried_and_failed":["retry adapter run"],"commands_run":["mochi probe run"],"observed_evidence":"my code failed with wrong count","flaw_analysis":"my code failed to increment properly","requested_resolution":"fix my code directly"}"#)]),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("a2", "submit_appeal", r#"{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":false,"summary":"Probe expects count==0 after 1 add","tried_and_failed":["Verified add increments count to 1"],"commands_run":["mochi probe run"],"observed_evidence":"expected count=0, got {\"count\":1}","flaw_analysis":"Adding 1 item implies count==1, contradicting probe expectation count==0","requested_resolution":"Update probe check to expect count==1"}"#)]),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("b6", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"verify fixed probe passes"}"#)]),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("b7", "bash", r#"{"command":"python3 -c \"print('x'*4000)\"","timeout_sec":5,"reason":"generate large output for prune test"}"#)]),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("mp1", "mark_prunable", r#"{"call_ids":["b7"],"note":"discarded verbose output"}"#)]),
         mochi::llm::MockReply(vec![
             ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
             ResponseItem::function_call("d1", "done", r#"{"summary":"Passed probes after appeal & automatic KV GC","reason":"all probe checks passed cleanly after probe fix"}"#),
         ]),
     ]);
 
-    let specifier = BugFixingSpecifier { appeals_seen: AtomicUsize::new(0), fixed_probe_path: probe_file.clone(), workspace: dir.path().to_path_buf(), bin_dir };
+    let specifier = BugFixingSpecifier { appeals_seen: AtomicUsize::new(0), fixed_probe_path: probe_file.clone(), bin_dir };
     let mut events = Vec::new();
     let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe], None, &specifier).with_readonly_probe_paths(vec![probe_file]);
     let outcome = exec.run("Build habit adapter", &mut |ev| events.push(ev)).await?;
@@ -223,7 +250,7 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
     let store = RagStore::open(cfg.rag_db_path(), emb.dim())?;
     let judge: Arc<dyn mochi::probe::SubjectiveEvaluator> = Arc::new(CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Minimal", 0.75));
     let probe = ProbeSpec {
-        name: "taste_probe".into(), resource_version: "v1".into(),
+        name: "taste_probe".into(),
         summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![],
         requests: vec![ProbeRequest {
             id: "hero_vibe".into(), spec_code: "judge hero vibe".into(), action: "add".into(),
@@ -239,7 +266,7 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
             ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
             ResponseItem::function_call("b1", "bash", r#"{"command":"echo wip_saved > partial_work.txt","timeout_sec":5,"reason":"write partial deliverable to worktree"}"#),
         ]),
-        r#"{"action":"bash","command":"mochi probe run","timeout_sec":30,"reason":"run probe to trigger subjective judge check"}"#.into(),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("b2", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe to trigger subjective judge check"}"#)]),
     ]));
     let r1 = run_parallel_worktrees(&cfg, llm1, vec![(None, probe.clone())], Some(Arc::clone(&judge)), Arc::new(NoopSpec), "Verify taste", 1, None, None).await?;
     let (esc_q, esc_c, esc_key) = match &r1[0].outcome {
@@ -389,8 +416,8 @@ async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<
 
     let cfg = MochiConfig::for_workspace(ws);
     let probes = vec![
-        (None, ProbeSpec { name: "probe_alpha".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-        (None, ProbeSpec { name: "probe_beta".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_alpha".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_beta".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
 
     // Queue 2 turns each for 2 concurrent ExecutorLoops running in isolated worktrees
@@ -434,8 +461,8 @@ async fn workflow_parallel_worktree_conflict_resolved_by_merger_executor() -> Re
 
     let cfg = MochiConfig::for_workspace(ws);
     let probes = vec![
-        (None, ProbeSpec { name: "probe_one".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-        (None, ProbeSpec { name: "probe_two".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_one".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_two".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
 
     // 2 sequential worktrees (max_parallel=1 so mock turn order is deterministic) both edit shared.txt -> merge conflict

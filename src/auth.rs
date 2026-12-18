@@ -20,7 +20,6 @@ pub fn opencode_oauth_enabled() -> bool {
 }
 
 fn default_server() -> String { DEFAULT_OPENCODE_AUTH_SERVER.into() }
-fn default_version() -> u32 { 1 }
 fn default_device_expires_in() -> u64 { 900 }
 fn default_device_interval() -> u64 { 5 }
 fn token_endpoint(server: &str) -> String { format!("{}/auth/device/token", server.trim_end_matches('/')) }
@@ -66,9 +65,8 @@ impl StoredCredential {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct AuthStore {
-    #[serde(default = "default_version")] pub version: u32,
     #[serde(default)] pub providers: BTreeMap<String, StoredCredential>,
 }
 impl fmt::Debug for AuthStore {
@@ -76,7 +74,6 @@ impl fmt::Debug for AuthStore {
         f.debug_struct("AuthStore").field("providers", &self.providers.keys().collect::<Vec<_>>()).finish()
     }
 }
-impl Default for AuthStore { fn default() -> Self { Self { version: 1, providers: BTreeMap::new() } } }
 
 fn emit_auth(provider: &str, action: &str, ok: bool, detail: &str) {
     crate::system_log::emit(None, None, crate::system_log::SystemEventKind::AuthEvent {
@@ -148,7 +145,6 @@ impl ProviderCredential {
     pub async fn bearer(&self) -> Result<String> {
         match self { Self::ApiKey(k) => Ok(k.clone()), Self::OAuth(s) => s.bearer(None).await }
     }
-    pub async fn force_refresh(&self) -> Result<String> { self.force_refresh_if_unchanged("").await }
     pub async fn force_refresh_if_unchanged(&self, stale_bearer: &str) -> Result<String> {
         match self { Self::ApiKey(k) => Ok(k.clone()), Self::OAuth(s) => s.bearer(Some(stale_bearer)).await }
     }

@@ -3,7 +3,7 @@ use crate::{
     config_panes::ConfigPaneKind, model_picker::{ModelPickerAction, ModelPickerState},
     setup::{SetupReadiness, bootstrap_resources, check_readiness}, setup_wizard_ui::WizardPanel, theme::Theme, tui_toast::{ToastHost, ToastItem},
 };
-pub use crate::models_cache::{ModelOption, builtin_model_catalog_for, builtin_model_catalog_for_providers, fetch_catalogs_for_providers, fetch_provider_catalog};
+use crate::models_cache::{ModelOption, fetch_catalogs_for_providers};
 use anyhow::Result;
 use opentui::prelude::*;
 use std::{cell::{Cell, RefCell}, path::{Path, PathBuf}, rc::Rc, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
@@ -17,7 +17,6 @@ impl WizardStep {
     pub const ALL: [WizardStep; 7] = [Self::ProviderKey, Self::Profiles, Self::Search, Self::Extensions, Self::CloneTune, Self::Install, Self::Summary];
     pub fn index(self) -> usize { self as usize }
     pub fn title(self) -> &'static str { match self { Self::ProviderKey => "Providers", Self::Profiles => "Profiles", Self::Search => "Search", Self::Extensions => "Extensions", Self::CloneTune => "Clone", Self::Install => "Runtime", Self::Summary => "Ready" } }
-    pub fn next(self) -> Self { Self::ALL[(self.index() + 1).min(Self::ALL.len() - 1)] }
     pub fn prev(self) -> Self { Self::ALL[self.index().saturating_sub(1)] }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ProviderSubView { List, Configure, EditKey }
@@ -25,7 +24,7 @@ impl WizardStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ProfileAction { SetActive, EditModels, Rename, Delete }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ProviderAction { OAuthLogin, EditKey, EditEndpoint, ToggleEnabled, SignOut }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WizardAction { None, StartBootstrap, Close, Launch, FetchCatalog, StartOAuthLogin, BackToSidebar, CycleTurnBudget, ToggleClonePause, ExtensionsSynced, SyncExtensions(Option<String>) }
+pub enum WizardAction { None, StartBootstrap, Close, Launch, FetchCatalog, StartOAuthLogin, BackToSidebar, ToggleClonePause, ExtensionsSynced, SyncExtensions(Option<String>) }
 
 #[derive(Clone)]
 pub struct SetupWizardState {
@@ -222,16 +221,29 @@ fn back_from_subview(w: &mut SetupWizardState) -> bool {
 fn persist_toast(w: &mut SetupWizardState, ok_msg: &str) {
     match w.persist_settings() { Ok(_) => w.push_toast(ToastItem::success(ok_msg)), Err(e) => w.push_toast(ToastItem::error("Failed to save settings", e.to_string())) }
 }
-fn sync_ext_store(w: &mut SetupWizardState, ok_prefix: Option<&str>) {
-    let saved = match w.persist_settings() { Ok(s) => s, Err(e) => { w.push_toast(ToastItem::error("Failed to save settings", e.to_string())); return; } };
-    match crate::ext_store::sync_from_settings(&w.workspace_dir, &w.data_dir, &saved) {
-        Ok(rep) => w.push_toast(match ok_prefix { Some(m) => ToastItem::success(format!("{m} · {}", rep.summary())), None => ToastItem::info(format!("Extensions sync: {}", rep.summary())) }),
-        Err(e) => w.push_toast(ToastItem::error("Sync failed", e.to_string())),
+pub fn wizard_step_pane_kind(step: WizardStep) -> Option<ConfigPaneKind> {
+    match step {
+        WizardStep::ProviderKey => Some(ConfigPaneKind::Providers), WizardStep::Profiles => Some(ConfigPaneKind::Profiles),
+        WizardStep::Search => Some(ConfigPaneKind::Search), WizardStep::Extensions => Some(ConfigPaneKind::Extensions),
+        WizardStep::CloneTune => Some(ConfigPaneKind::Clone), WizardStep::Install | WizardStep::Summary => None,
     }
 }
-pub fn run_ext_sync_with_toast(w: &mut SetupWizardState) { sync_ext_store(w, None); }
 
-fn handle_step_key(w: &mut SetupWizardState, chat_history: &mut Vec<crate::tui_state::ChatEntry>, code: KeyCode, standalone: bool, has_turn_budget: bool, has_clone_pause: bool) -> WizardAction {
+pub fn set_pane_cursor(w: &mut SetupWizardState, kind: ConfigPaneKind, idx: usize) {
+    match kind {
+        ConfigPaneKind::Providers if w.provider_view == ProviderSubView::List => w.provider_cursor = idx,
+        ConfigPaneKind::Providers if w.provider_view == ProviderSubView::Configure => w.action_cursor = idx,
+        ConfigPaneKind::Profiles if w.profile_view == ProfileSubView::List => w.profile_cursor = w.profile_list_window() + idx,
+        ConfigPaneKind::Profiles if w.profile_view == ProfileSubView::Configure => w.profile_action_cursor = idx,
+        ConfigPaneKind::Search if w.search_view == ProviderSubView::List => w.search_cursor = idx,
+        ConfigPaneKind::Search if w.search_view == ProviderSubView::Configure => w.search_action_cursor = idx,
+        ConfigPaneKind::Extensions => w.ext_pane_cursor = idx.min(5),
+        ConfigPaneKind::Clone => w.clone_cursor = idx,
+        _ => {}
+    }
+}
+
+fn handle_step_key(w: &mut SetupWizardState, chat_history: &mut Vec<crate::tui_state::ChatEntry>, code: KeyCode, standalone: bool, has_clone_pause: bool) -> WizardAction {
     if w.bootstrapping { return if code != KeyCode::Escape { WizardAction::None } else if standalone { w.active = false; WizardAction::Close } else { WizardAction::BackToSidebar }; }
     if w.oauth_in_progress { if code == KeyCode::Escape { w.cancel_oauth_login(); } return WizardAction::None; }
     if w.is_editing_key() { return handle_key_edit(w, chat_history, code); }
@@ -246,7 +258,7 @@ fn handle_step_key(w: &mut SetupWizardState, chat_history: &mut Vec<crate::tui_s
         return WizardAction::None;
     }
     if w.is_filtering_models() {
-        match w.picker.handle_key(code, false) {
+        match w.picker.handle_key(code) {
             ModelPickerAction::Assigned { role, label, .. } => persist_toast(w, &format!("{} → {label}", role.label())),
             ModelPickerAction::ToggledDecider(k) => persist_toast(w, &format!("Decider: {}", if k == DeciderKind::Decision { "Decision API" } else { "LLM" })),
             ModelPickerAction::Close => w.profile_view = ProfileSubView::Configure, _ => {}
@@ -263,7 +275,7 @@ fn handle_step_key(w: &mut SetupWizardState, chat_history: &mut Vec<crate::tui_s
     if code == KeyCode::Right && !standalone { return WizardAction::None; }
     match w.step {
         WizardStep::ProviderKey => handle_provider_step(w, code),
-        WizardStep::Profiles => handle_profiles_step(w, code, has_turn_budget),
+        WizardStep::Profiles => handle_profiles_step(w, code),
         WizardStep::Search => handle_search_step(w, code),
         WizardStep::Extensions => handle_extensions_step(w, code, standalone),
         WizardStep::CloneTune => {
@@ -285,15 +297,14 @@ fn handle_step_key(w: &mut SetupWizardState, chat_history: &mut Vec<crate::tui_s
     }
 }
 
-pub fn handle_inline_pane_key(w: &mut SetupWizardState, kind: ConfigPaneKind, chat_history: &mut Vec<crate::tui_state::ChatEntry>, code: KeyCode, has_turn_budget: bool, has_clone_pause: bool) -> WizardAction {
+pub fn handle_inline_pane_key(w: &mut SetupWizardState, kind: ConfigPaneKind, chat_history: &mut Vec<crate::tui_state::ChatEntry>, code: KeyCode, has_clone_pause: bool) -> WizardAction {
     w.step = match kind {
         ConfigPaneKind::Providers => WizardStep::ProviderKey, ConfigPaneKind::Profiles => WizardStep::Profiles, ConfigPaneKind::Search => WizardStep::Search,
         ConfigPaneKind::Extensions => WizardStep::Extensions, ConfigPaneKind::Clone => WizardStep::CloneTune, ConfigPaneKind::Runtime => WizardStep::Install,
     };
-    handle_step_key(w, chat_history, code, false, has_turn_budget, has_clone_pause)
+    handle_step_key(w, chat_history, code, false, has_clone_pause)
 }
-pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<crate::tui_state::ChatEntry>, code: KeyCode) -> WizardAction { handle_wizard_key_mod(w, chat_history, code, Modifiers::NONE) }
-pub fn handle_wizard_key_mod(w: &mut SetupWizardState, chat_history: &mut Vec<crate::tui_state::ChatEntry>, code: KeyCode, _mods: Modifiers) -> WizardAction { handle_step_key(w, chat_history, code, true, false, false) }
+pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<crate::tui_state::ChatEntry>, code: KeyCode) -> WizardAction { handle_step_key(w, chat_history, code, true, false) }
 
 fn persist_if_err_toast(w: &mut SetupWizardState) {
     if let Err(e) = w.persist_settings() { w.push_toast(ToastItem::error("Failed to save settings", e.to_string())); }
@@ -408,11 +419,10 @@ fn handle_key_edit(w: &mut SetupWizardState, chat_history: &mut Vec<crate::tui_s
     WizardAction::None
 }
 
-fn handle_profiles_step(w: &mut SetupWizardState, code: KeyCode, has_turn_budget: bool) -> WizardAction {
+fn handle_profiles_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
     match w.profile_view {
-        ProfileSubView::List if !step_cursor(code, w.profile_list_len() + usize::from(has_turn_budget), &mut w.profile_cursor) => match code {
+        ProfileSubView::List if !step_cursor(code, w.profile_list_len(), &mut w.profile_cursor) => match code {
             KeyCode::Right => { persist_if_err_toast(w); w.step = WizardStep::Search; w.search_view = ProviderSubView::List; WizardAction::None }
-            KeyCode::Enter if has_turn_budget && w.profile_cursor == w.profile_list_len() => WizardAction::CycleTurnBudget,
             KeyCode::Enter => { if let Some((n, _)) = w.picker.profiles.get(w.profile_cursor).cloned() { w.open_profile_config(&n); } else { w.profile_name_input.clear(); w.profile_view = ProfileSubView::Create; } WizardAction::None }
             _ => WizardAction::None,
         },
@@ -484,8 +494,8 @@ impl WizardCtx {
         }
         false
     }
-    fn press(&self, w: &mut SetupWizardState, code: KeyCode, mods: Modifiers, focus: bool) -> bool {
-        let act = handle_wizard_key_mod(w, &mut self.chat_log.borrow_mut(), code, mods);
+    fn press(&self, w: &mut SetupWizardState, code: KeyCode, focus: bool) -> bool {
+        let act = handle_wizard_key(w, &mut self.chat_log.borrow_mut(), code);
         if self.dispatch(act, w) { return true; }
         for item in w.drain_toasts() { self.toasts.show(item); }
         if !w.active { return true; }
@@ -498,7 +508,7 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
     let settings = if cfg_path.exists() { UserSettings::load_from(cfg_path)? } else { UserSettings::default() };
     let theme = Theme::load_global();
     let app = App::new(AppOptions::default().with_title("Mochi Setup").with_theme(theme.to_opentui_theme())).map_err(|e| anyhow::anyhow!("OpenTUI init failed: {e}"))?;
-    let (panel, toasts) = (Rc::new(WizardPanel::new(&app, &theme, true)), ToastHost::new(&app, &theme));
+    let (panel, toasts) = (Rc::new(WizardPanel::new(&app, &theme)), ToastHost::new(&app, &theme));
     app.root().bg(theme.crust).justify(Justify::Center).align_items(Align::Center).add(&panel.root).add(&toasts.container);
     let ctx = WizardCtx {
         state: Rc::new(RefCell::new(SetupWizardState::from_settings(&settings, cfg_path.to_path_buf(), data_dir.to_path_buf(), true))),
@@ -516,22 +526,13 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
             w.reset_picker_to_active_profile(); c.panel.sync(&w, &c.theme); c.panel.focus_active(&w);
         });
     }
-    ctx.panel.pane.picker.on_item_click({ let (c, a) = (ctx.clone(), app.clone()); move |idx| { let mut w = c.state.borrow_mut(); w.picker.cursor = idx; if c.press(&mut w, KeyCode::Enter, Modifiers::NONE, false) { a.quit(); } }});
+    ctx.panel.pane.picker.on_item_click({ let (c, a) = (ctx.clone(), app.clone()); move |idx| { let mut w = c.state.borrow_mut(); w.picker.cursor = idx; if c.press(&mut w, KeyCode::Enter, false) { a.quit(); } }});
     for (idx, row) in ctx.panel.option_row_views().into_iter().enumerate() {
         let c = ctx.clone();
         row.on_mouse(move |cx, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
             let mut w = c.state.borrow_mut();
-            match w.step {
-                WizardStep::ProviderKey if w.provider_view == ProviderSubView::List => w.provider_cursor = idx,
-                WizardStep::ProviderKey if w.provider_view == ProviderSubView::Configure => w.action_cursor = idx,
-                WizardStep::Profiles if w.profile_view == ProfileSubView::List => w.profile_cursor = w.profile_list_window() + idx,
-                WizardStep::Profiles if w.profile_view == ProfileSubView::Configure => w.profile_action_cursor = idx,
-                WizardStep::Search if w.search_view == ProviderSubView::List => w.search_cursor = idx,
-                WizardStep::Search if w.search_view == ProviderSubView::Configure => w.search_action_cursor = idx,
-                WizardStep::Extensions => w.ext_pane_cursor = idx.min(5),
-                WizardStep::CloneTune => w.clone_cursor = idx, _ => {}
-            }
-            if c.press(&mut w, KeyCode::Enter, Modifiers::NONE, true) { cx.quit(); }
+            if let Some(kind) = wizard_step_pane_kind(w.step) { set_pane_cursor(&mut w, kind, idx); }
+            if c.press(&mut w, KeyCode::Enter, true) { cx.quit(); }
         });
     }
     app.on_message({ let c = ctx.clone(); move |_, ev: &WizardEv| {
@@ -556,7 +557,7 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
         }
         let (in_text, in_models) = { let w = c.state.borrow(); (w.is_editing_text(), w.is_filtering_models()) };
         if (in_text && !matches!(key.code, KeyCode::Escape | KeyCode::Enter)) || (in_models && !matches!(key.code, KeyCode::Escape | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down)) { return; }
-        if c.press(&mut c.state.borrow_mut(), key.code, key.modifiers, true) { cx.quit(); return; }
+        if c.press(&mut c.state.borrow_mut(), key.code, true) { cx.quit(); return; }
         cx.stop_propagation();
     }});
     app.run().map_err(|e| anyhow::anyhow!("OpenTUI setup error: {e}"))?;

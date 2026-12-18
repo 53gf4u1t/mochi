@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -336,10 +337,10 @@ class MochiHarborAdapter(BaseInstalledAgent):
             "mochi_guard_checks": gs.get("total_checks"),
             "mochi_guard_stage1_blocked": gs.get("stage1_blocked"),
             "mochi_guard_stage2_blocked": gs.get("stage2_blocked"),
-            "mochi_wall_ms": timings.get("wall_ms", data.get("wall_ms")),
-            "mochi_specifier_ms": timings.get("specifier_ms", data.get("specifier_ms")),
-            "mochi_executor_ms": timings.get("executor_ms", data.get("executor_ms")),
-            "mochi_llm_wait_ms": timings.get("llm_wait_ms", data.get("llm_wait_ms")),
-            "mochi_local_overhead_ms": timings.get("local_overhead_ms", data.get("local_overhead_ms")),
+            "mochi_wall_ms": timings.get("wall_ms"),
+            "mochi_specifier_ms": timings.get("specifier_ms"),
+            "mochi_executor_ms": timings.get("executor_ms"),
+            "mochi_llm_wait_ms": timings.get("llm_wait_ms"),
+            "mochi_local_overhead_ms": timings.get("local_overhead_ms"),
             "mochi_peak_rss_mb": (data.get("resources") or {}).get("self_peak_rss_mb"),
         }

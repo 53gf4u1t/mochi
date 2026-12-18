@@ -21,7 +21,7 @@ pub struct EmbedderManifest { pub backend: EmbedderBackend, pub dim: usize }
 impl EmbedderManifest {
     pub fn path(mdir: &Path) -> PathBuf { mdir.join(EMBEDDER_MANIFEST_FILE) }
     pub fn load(mdir: &Path) -> Option<Self> { fs::read_to_string(Self::path(mdir)).ok().and_then(|s| serde_json::from_str(&s).ok()) }
-    pub fn save(&self, mdir: &Path) -> Result<()> { crate::fs_util::atomic_write(Self::path(mdir), serde_json::to_string_pretty(self)?) }
+    pub fn save(&self, mdir: &Path) -> Result<()> { crate::fs_util::save_json_atomic(&Self::path(mdir), self) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

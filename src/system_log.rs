@@ -1,6 +1,6 @@
 //! Unified System Log (`system.jsonl`): single append-only structured event log recording
 //! startup timings, user messages, LLM respond calls, Decision Model batch scores, ToolGuard
-//! verdicts, tool executions, self-prunes, Probe lifecycle events, intent folds, and run summaries.
+//! verdicts, tool executions, self-prunes, Probe lifecycle events, and run summaries.
 
 use crate::llm::{DecisionBatch, DecisionChoice, LlmClient, ModelCaps, ModelResponse, ResponseRequest};
 use anyhow::Result;
@@ -115,11 +115,6 @@ impl GuardSummary {
         if ev.passed { self.allowed += 1; } else if ev.stage == 1 { self.stage1_blocked += 1; } else { self.stage2_blocked += 1; }
         *self.by_agent_tool.entry(format!("{}:{}", ev.agent, ev.tool)).or_insert(0) += 1;
         for fm in &ev.failed_modes { *self.by_mode_failures.entry(fm.clone()).or_insert(0) += 1; }
-    }
-    pub fn from_events(events: &[GuardEventRecord]) -> Self {
-        let mut s = Self::default();
-        for ev in events { s.record(ev); }
-        s
     }
 }
 
@@ -264,8 +259,6 @@ struct LogSink { path: PathBuf, file: Option<File> }
 pub struct SystemLog {
     seq: AtomicU64,
     sinks: Mutex<Vec<LogSink>>,
-    in_memory: Mutex<Vec<SystemEvent>>,
-    retain_memory: bool,
 }
 
 impl SystemLog {
@@ -277,12 +270,11 @@ impl SystemLog {
                 sinks.push(LogSink { path: p, file });
             }
         }
-        Self { seq: AtomicU64::new(1), sinks: Mutex::new(sinks), in_memory: Mutex::new(Vec::new()), retain_memory: false }
+        Self { seq: AtomicU64::new(1), sinks: Mutex::new(sinks) }
     }
     pub fn in_memory() -> Self {
-        Self { seq: AtomicU64::new(1), sinks: Mutex::new(Vec::new()), in_memory: Mutex::new(Vec::new()), retain_memory: true }
+        Self { seq: AtomicU64::new(1), sinks: Mutex::new(Vec::new()) }
     }
-    pub fn events(&self) -> Vec<SystemEvent> { self.in_memory.lock().clone() }
 
     pub fn add_mirror(&self, path: PathBuf) -> Result<()> {
         let file = open_append_private(&path)?;
@@ -292,16 +284,16 @@ impl SystemLog {
     }
 
     pub fn record(&self, project_id: Option<&str>, conversation_id: Option<&str>, kind: SystemEventKind) {
+        let mut sinks = self.sinks.lock();
+        if sinks.is_empty() { return; }
         let (ts_ms, ts) = now_utc_ms_and_iso();
         let ev = SystemEvent {
             seq: self.seq.fetch_add(1, Ordering::Relaxed), ts_ms, ts, uptime_ms: process_uptime_ms(),
             project_id: project_id.map(str::to_string), conversation_id: conversation_id.map(str::to_string), kind,
         };
-        if self.retain_memory { self.in_memory.lock().push(ev.clone()); }
         let Ok(mut line) = serde_json::to_string(&ev) else { return };
         line.push('\n');
         let bytes = line.as_bytes();
-        let mut sinks = self.sinks.lock();
         for sink in sinks.iter_mut() {
             if sink.file.is_none() { sink.file = open_append_private(&sink.path).ok(); }
             if let Some(f) = sink.file.as_mut() && f.write_all(bytes).is_err() {
@@ -328,7 +320,9 @@ pub struct SystemLogLlmClient {
     inner: Arc<dyn LlmClient>,
     log: Arc<SystemLog>,
     totals: Arc<StdMutex<TokenUsageTotals>>,
+    #[cfg(any(test, feature = "test-support"))]
     traces: Mutex<Vec<LlmCallTrace>>,
+    #[cfg(any(test, feature = "test-support"))]
     guard_events: Mutex<Vec<GuardEventRecord>>,
     acc: Mutex<LiveSummaryAcc>,
     prefixes: Mutex<HashMap<String, PrefixSnapshot>>,
@@ -339,7 +333,14 @@ impl SystemLogLlmClient {
     pub fn new(inner: Arc<dyn LlmClient>) -> Self { Self::with_shared_and_log(inner, Arc::new(StdMutex::new(TokenUsageTotals::default())), global_log()) }
     pub fn with_shared(inner: Arc<dyn LlmClient>, totals: Arc<StdMutex<TokenUsageTotals>>) -> Self { Self::with_shared_and_log(inner, totals, global_log()) }
     pub fn with_shared_and_log(inner: Arc<dyn LlmClient>, totals: Arc<StdMutex<TokenUsageTotals>>, log: Arc<SystemLog>) -> Self {
-        Self { inner, log, totals, traces: Mutex::new(Vec::new()), guard_events: Mutex::new(Vec::new()), acc: Mutex::new(LiveSummaryAcc::default()), prefixes: Mutex::new(HashMap::new()), run_ctx: None }
+        Self {
+            inner, log, totals,
+            #[cfg(any(test, feature = "test-support"))]
+            traces: Mutex::new(Vec::new()),
+            #[cfg(any(test, feature = "test-support"))]
+            guard_events: Mutex::new(Vec::new()),
+            acc: Mutex::new(LiveSummaryAcc::default()), prefixes: Mutex::new(HashMap::new()), run_ctx: None,
+        }
     }
     pub fn with_run_context(mut self, started: Instant, model: String, transcript_dir: PathBuf, project_id: Option<String>, conversation_id: Option<String>) -> Self {
         self.run_ctx = Some(RunContext { started, model, transcript_dir, project_id, conversation_id });
@@ -347,7 +348,9 @@ impl SystemLogLlmClient {
     }
     pub fn log(&self) -> Arc<SystemLog> { Arc::clone(&self.log) }
     pub fn snapshot(&self) -> TokenUsageTotals { self.totals.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn traces(&self) -> Vec<LlmCallTrace> { self.traces.lock().clone() }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn guard_events(&self) -> Vec<GuardEventRecord> { self.guard_events.lock().clone() }
     fn ids(&self) -> (Option<&str>, Option<&str>) {
         self.run_ctx.as_ref().map_or((None, None), |c| (c.project_id.as_deref(), c.conversation_id.as_deref()))
@@ -433,18 +436,6 @@ fn build_run_summary_from_acc(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_run_summary(
-    outcome: String, model: String, turns: usize, self_prunes: usize, probes_total: usize, probes_passed: usize,
-    usage: &TokenUsageTotals, calls: &[LlmCallTrace], guard_summary: GuardSummary, started: Instant,
-    specifier_ms: u64, executor_ms: u64, transcript_dir: &Path,
-) -> RunSummary {
-    let (warm_in, warm_cached) = calls.iter().filter(|c| c.error.is_none() && c.prefix_stable.is_some())
-        .fold((0usize, 0usize), |(i, c), t| (i + t.input_tokens, c + t.cached_tokens));
-    let prefix_breaks = calls.iter().filter(|c| c.error.is_none() && c.prefix_stable == Some(false)).count();
-    build_run_summary_from_acc(outcome, model, turns, self_prunes, probes_total, probes_passed, usage, warm_in, warm_cached, prefix_breaks, guard_summary, started, specifier_ms, executor_ms, transcript_dir)
-}
-
 #[async_trait::async_trait]
 impl LlmClient for SystemLogLlmClient {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
@@ -467,6 +458,7 @@ impl LlmClient for SystemLogLlmClient {
                     cost_usd: 0.0, prefix_stable, error: Some(e.to_string()),
                 };
                 self.record_trace_acc(&trace);
+                #[cfg(any(test, feature = "test-support"))]
                 self.traces.lock().push(trace.clone());
                 self.log.record(pid, cid, SystemEventKind::LlmCall(trace));
                 self.emit_live_summary();
@@ -486,6 +478,7 @@ impl LlmClient for SystemLogLlmClient {
             output_tokens: out_t, reasoning_tokens: reas_t, cost_usd: resp.cost_usd, prefix_stable, error: None,
         };
         self.record_trace_acc(&trace);
+        #[cfg(any(test, feature = "test-support"))]
         self.traces.lock().push(trace.clone());
         self.log.record(pid, cid, SystemEventKind::LlmCall(trace));
         self.emit_live_summary();
@@ -506,6 +499,7 @@ impl LlmClient for SystemLogLlmClient {
 
     fn record_guard_event(&self, ev: GuardEventRecord) {
         self.acc.lock().guard_summary.record(&ev);
+        #[cfg(any(test, feature = "test-support"))]
         self.guard_events.lock().push(ev.clone());
         let (pid, cid) = self.ids();
         self.log.record(pid, cid, SystemEventKind::ToolGuard(ev.clone()));
@@ -534,6 +528,7 @@ impl LlmClient for SystemLogLlmClient {
             output_tokens: 0, reasoning_tokens: 0, cost_usd: 0.0, prefix_stable: None, error: err_str.clone(),
         };
         self.record_trace_acc(&trace);
+        #[cfg(any(test, feature = "test-support"))]
         self.traces.lock().push(trace);
         let (pid, cid) = self.ids();
         self.log.record(pid, cid, SystemEventKind::DeciderCall {
@@ -563,6 +558,7 @@ pub fn read_system_log_filtered(path: &Path, kind_filter: Option<&str>, agent_fi
     Ok(ring.into_iter().collect())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn read_system_log(path: &Path) -> Result<Vec<SystemEvent>> { read_system_log_filtered(path, None, None, None) }
 
 #[derive(Default)]
@@ -605,6 +601,7 @@ impl LogSummaryAcc {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn summarize_system_log(events: &[SystemEvent]) -> Value {
     let mut acc = LogSummaryAcc::default();
     for ev in events { acc.push(ev); }

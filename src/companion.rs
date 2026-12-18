@@ -30,6 +30,7 @@ pub struct ClarifyingQuestion { pub question: String, pub options: Vec<String>, 
 pub struct UserAnswer { pub selected: Vec<String>, pub custom: Option<String>, pub note: Option<String> }
 
 impl UserAnswer {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_choice(choice: impl Into<String>, note: Option<String>) -> Self {
         Self { selected: vec![choice.into()], custom: None, note: note.filter(|n| !n.trim().is_empty()) }
     }
@@ -458,7 +459,7 @@ impl Companion {
             self.meter.add_cost(resp.cost_usd);
             self.meter.add_cached_tokens(resp.cached_tokens);
             let eff_model = resp.effective_model(&model);
-            let (out_items, calls) = normalize_tool_calls(&resp, "comp", step);
+            let (out_items, calls) = normalize_tool_calls(&resp);
 
             if calls.is_empty() {
                 if self.web.active_count() > 0 && let Some(n) = sleep_until_next_result(&mut self.web).await {

@@ -149,7 +149,7 @@ impl FastPathSession {
         let instructions = ext.augment_for_bash(self.transcript.instructions().to_string()).await;
         let tools = fast_executor_tools();
         let sid = self.base_config.session_id("executor", "fast_path");
-        let max_steps = if self.base_config.max_executor_turns == 0 { usize::MAX } else { self.base_config.max_executor_turns };
+        let max_steps = crate::config::effective_step_limit(self.base_config.max_executor_turns);
         let mut drv = FreehandDriver::new(&self.work_dir, self.base_config.max_timeout_sec, self.meter.context_limit, 0.75, policy, self.approver.clone(), None);
         drv.resolve_dynamic_context(&self.base_config, self.llm.as_ref(), &self.base_config.executor_model, false, &mut self.meter).await;
         let mut breaker = RejectedCallBreaker::default();
@@ -160,7 +160,7 @@ impl FastPathSession {
         )?;
 
         for step in 1..=max_steps {
-            let turn = run_llm_turn(&drv, &mut self.transcript, &mut self.meter, Some(&mut self.context_gate), self.llm.as_ref(), &self.base_config.executor_model, &instructions, &tools, &sid, "fast_executor", "fast_exec", step, None).await?;
+            let turn = run_llm_turn(&drv, &mut self.transcript, &mut self.meter, Some(&mut self.context_gate), self.llm.as_ref(), &self.base_config.executor_model, &instructions, &tools, &sid, "fast_executor", step, None).await?;
             let (reply, mut calls) = (turn.resp, turn.calls);
             calls.sort_by_key(|(_, n, _)| match n.as_str() { "mark_prunable" => 0u8, "done" => 2u8, _ => 1u8 });
             if calls.is_empty() {

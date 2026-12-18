@@ -2,7 +2,7 @@ use crate::config::UserSettings;
 use anyhow::Result;
 use opentui::{style::{Color, Span, Stylize}, widget::MarkdownColors};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::{Path, PathBuf}};
+use std::path::{Path, PathBuf};
 
 fn d_surface2() -> String { "#585b70".into() }
 fn d_overlay1() -> String { "#7f849c".into() }
@@ -58,14 +58,8 @@ impl ThemePalette {
         ]
     }
     pub fn file_path() -> PathBuf { UserSettings::config_dir().join("theme.json") }
-    pub fn load_or_default(path: &Path) -> Self {
-        if !path.is_file() { return Self::catppuccin_mocha(); }
-        fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
-    }
-    pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
-        fs::write(path, serde_json::to_string_pretty(self)?)?; Ok(())
-    }
+    pub fn load_or_default(path: &Path) -> Self { crate::fs_util::load_json_or_default(path) }
+    pub fn save_to(&self, path: &Path) -> Result<()> { crate::fs_util::save_json_atomic(path, self) }
     pub fn to_theme(&self) -> Theme {
         let (fb, c) = (Self::catppuccin_mocha(), parse_hex);
         Theme {

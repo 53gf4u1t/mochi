@@ -115,3 +115,19 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     let head: String = chars.by_ref().take(max_chars.saturating_sub(1)).collect();
     if chars.next().is_some() { format!("{head}…") } else { s.to_string() }
 }
+pub fn read_bounded_stdin(max_bytes: u64) -> Option<String> {
+    let mut s = String::new();
+    let _ = std::io::stdin().take(max_bytes).read_to_string(&mut s);
+    let t = s.trim().to_string();
+    (!t.is_empty()).then_some(t)
+}
+pub(crate) fn is_git_url(src: &str) -> bool {
+    src.starts_with("http://") || src.starts_with("https://") || src.starts_with("git@")
+}
+pub(crate) fn git_clone_temp(src: &str, kind: &str) -> Result<(PathBuf, tempfile::TempDir)> {
+    let tmp = tempfile::tempdir().with_context(|| format!("create temp dir for {kind}"))?;
+    if !std::process::Command::new("git").args(["clone", "--depth", "1", src]).arg(tmp.path()).status().with_context(|| format!("git clone {kind}"))?.success() {
+        anyhow::bail!("git clone failed for {kind} {src}");
+    }
+    Ok((tmp.path().to_path_buf(), tmp))
+}

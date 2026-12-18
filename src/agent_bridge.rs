@@ -1,7 +1,7 @@
 use crate::config::MochiConfig;
 use crate::ext_runtime::AgentExtensions;
 use crate::ledger::parse_probe_metadata_comments;
-use crate::rust_probe::{compile_rust_probe_with_spill, load_rust_probe_caged, run_rust_check_caged, validate_rust_probe_purity_caged};
+use crate::rust_probe::{compile_rust_probe_with_spill, load_rust_probe_from_src, run_rust_check_caged, validate_rust_probe_purity_with_src};
 use crate::sandbox::canonicalize_best_effort;
 use crate::tool_output::format_file_error;
 use anyhow::{Context, Result, anyhow, bail};
@@ -163,7 +163,7 @@ async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
             if !state.allowed_probe_roots.iter().any(|r| canon.starts_with(r)) {
                 return BridgeResponse::err(format!("probe path {} is outside allowed workspace/probes/scratchpad roots", canon.display()));
             }
-            BridgeResponse::from_res(check_probe_locally_caged(&canon, &state.workspace_dir, &state.cache_bin_dir, req_id.as_deref(), check_input_json.as_deref(), Some(&state.tool_outputs_dir), state.sandbox_enabled).await)
+            BridgeResponse::from_res(check_probe_locally_caged(&canon, &state.cache_bin_dir, req_id.as_deref(), check_input_json.as_deref(), Some(&state.tool_outputs_dir), state.sandbox_enabled).await)
         }
         BridgeOp::ProbeRun { probe_filter, json } => match &state.probe_run_handler {
             Some(handler) => BridgeResponse::from_res(handler(probe_filter, json).await),
@@ -208,10 +208,6 @@ async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
     }
 }
 
-pub async fn build_rust_binary_locally(src_path: &Path, out_path: &Path, cache_bin_dir: &Path) -> Result<String> {
-    build_rust_binary_locally_with_spill(src_path, out_path, cache_bin_dir, None).await
-}
-
 pub async fn build_rust_binary_locally_with_spill(src_path: &Path, out_path: &Path, cache_bin_dir: &Path, spill_dir: Option<&Path>) -> Result<String> {
     if out_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
         bail!("refusing to overwrite symlink at {}", out_path.display());
@@ -232,21 +228,13 @@ pub async fn build_rust_binary_locally_with_spill(src_path: &Path, out_path: &Pa
     Ok(format!("ok: compiled {} (hash {})", out_path.display(), &hash[..hash.len().min(12)]))
 }
 
-pub async fn check_probe_locally(probe_path: &Path, workspace_dir: &Path, cache_bin_dir: &Path, req_id: Option<&str>, check_input_json: Option<&str>) -> Result<String> {
-    check_probe_locally_caged(probe_path, workspace_dir, cache_bin_dir, req_id, check_input_json, None, true).await
-}
-
-pub async fn check_probe_locally_with_spill(probe_path: &Path, workspace_dir: &Path, cache_bin_dir: &Path, req_id: Option<&str>, check_input_json: Option<&str>, spill_dir: Option<&Path>) -> Result<String> {
-    check_probe_locally_caged(probe_path, workspace_dir, cache_bin_dir, req_id, check_input_json, spill_dir, true).await
-}
-
-pub async fn check_probe_locally_caged(probe_path: &Path, _workspace_dir: &Path, cache_bin_dir: &Path, req_id: Option<&str>, check_input_json: Option<&str>, spill_dir: Option<&Path>, sandbox_enabled: bool) -> Result<String> {
+pub async fn check_probe_locally_caged(probe_path: &Path, cache_bin_dir: &Path, req_id: Option<&str>, check_input_json: Option<&str>, spill_dir: Option<&Path>, sandbox_enabled: bool) -> Result<String> {
     let src = std::fs::read_to_string(probe_path).with_context(|| format!("read {}", probe_path.display()))?;
     let stem = probe_path.file_stem().and_then(|s| s.to_str()).unwrap_or("probe");
     let (reqs, meta_errs) = parse_probe_metadata_comments(&src, stem);
     if !meta_errs.is_empty() { bail!("Metadata header errors in {}:\n- {}", probe_path.display(), meta_errs.join("\n- ")); }
-    let (p_c, cache_c, spill_c) = (probe_path.to_path_buf(), cache_bin_dir.to_path_buf(), spill_dir.map(Path::to_path_buf));
-    let spec = tokio::task::spawn_blocking(move || load_rust_probe_caged(&p_c, &cache_c, spill_c.as_deref(), sandbox_enabled)).await.context("probe check panicked")??;
+    let (p_c, src_c, cache_c, spill_c) = (probe_path.to_path_buf(), src.clone(), cache_bin_dir.to_path_buf(), spill_dir.map(Path::to_path_buf));
+    let spec = tokio::task::spawn_blocking(move || load_rust_probe_from_src(&p_c, &src_c, &cache_c, spill_c.as_deref(), sandbox_enabled)).await.context("probe check panicked")??;
     let bin_path = spec.probe_binary.clone().ok_or_else(|| anyhow!("missing compiled binary for {}", probe_path.display()))?;
     let hash = spec.probe_source_hash.clone().unwrap_or_default();
     let short_hash = &hash[..hash.len().min(12)];
@@ -261,7 +249,7 @@ pub async fn check_probe_locally_caged(probe_path: &Path, _workspace_dir: &Path,
         if !detail.trim().is_empty() { msg.push_str(&format!("\n{}", crate::tool_output::format_bounded_output(&detail, crate::tool_output::PROBE_INLINE_ERR_BYTES, 600, 600, spill_dir, "probe_check", 0))); }
         return Ok(msg);
     }
-    let purity_errs = validate_rust_probe_purity_caged(&bin_path, &spec, sandbox_enabled).await?;
+    let purity_errs = validate_rust_probe_purity_with_src(&bin_path, &spec, Some(&src), sandbox_enabled).await?;
     if !purity_errs.is_empty() { bail!("Probe purity/safety check failed for {}:\n- {}", probe_path.display(), purity_errs.join("\n- ")); }
     let desc_json = serde_json::to_string(&spec).unwrap_or_default();
     let bounded_desc = crate::tool_output::format_bounded_output(&desc_json, crate::tool_output::PROBE_INLINE_ERR_BYTES, 1200, 600, spill_dir, "probe_describe", 0);

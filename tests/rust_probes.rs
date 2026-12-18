@@ -2,7 +2,7 @@ use anyhow::Result;
 use mochi::cache::SpecCache;
 use mochi::probe::ProbeReport;
 use mochi::probe_runner::ProbeRunner;
-use mochi::rust_probe::{compile_rust_probe, discover_probes_in_dir, load_rust_probe};
+use mochi::rust_probe::{compile_rust_probe_with_spill, discover_probes_in_dir_caged, load_rust_probe_caged};
 use std::fs;
 use tempfile::tempdir;
 
@@ -58,21 +58,21 @@ async fn rust_probe_compiles_discovers_adapter_at_runtime_inherits_stake_and_cac
     let bin_dir = ws.join(".spec_cache/probe_bins");
     fs::create_dir_all(&probes_dir)?;
 
-    // Legacy .json probes are completely ignored and rejected by load_rust_probe.
+    // Legacy .json probes are completely ignored and rejected by load_rust_probe_caged.
     let legacy_json = probes_dir.join("legacy.json");
     fs::write(&legacy_json, r#"{"name":"legacy","requests":[]}"#)?;
-    assert!(load_rust_probe(&legacy_json, ws, &bin_dir).is_err());
+    assert!(load_rust_probe_caged(&legacy_json, &bin_dir, None, true).is_err());
 
     let probe_rs = probes_dir.join("math_probe.rs");
     fs::write(&probe_rs, fixture_rust_probe_src(2))?;
 
-    let (bin1, hash1) = compile_rust_probe(&probe_rs, &bin_dir)?;
-    let (bin2, hash2) = compile_rust_probe(&probe_rs, &bin_dir)?;
+    let (bin1, hash1) = compile_rust_probe_with_spill(&probe_rs, &bin_dir, None)?;
+    let (bin2, hash2) = compile_rust_probe_with_spill(&probe_rs, &bin_dir, None)?;
     assert_eq!(bin1, bin2);
     assert_eq!(hash1, hash2);
 
     // Load Probe BEFORE Executor has created any Adapter!
-    let discovered = discover_probes_in_dir(&probes_dir, ws, &bin_dir)?;
+    let discovered = discover_probes_in_dir_caged(&probes_dir, &bin_dir, true)?;
     assert_eq!(discovered.len(), 1);
     let spec = &discovered[0].1;
     assert_eq!(spec.name, "math_probe");
@@ -122,7 +122,7 @@ for line in sys.stdin:
     assert_eq!(r2.cache_hits, 3);
 
     fs::write(&probe_rs, fixture_rust_probe_src(999))?;
-    let spec_edited = load_rust_probe(&probe_rs, ws, &bin_dir)?;
+    let spec_edited = load_rust_probe_caged(&probe_rs, &bin_dir, None, true)?;
     assert_ne!(spec_edited.probe_source_hash, spec.probe_source_hash);
     let r3 = runner.run(&spec_edited, None).await?;
     assert!(!r3.all_passed());
@@ -201,7 +201,7 @@ fn main() {}
 #[tokio::test]
 async fn shared_probe_crate_pool_compiles_reuses_rlib_and_prunes_stale_crates() -> Result<()> {
     use mochi::probe_crates::{compile_probe_with_deps_in, parse_probe_deps, prune_unused_crates};
-    use mochi::rust_probe::run_rust_check;
+    use mochi::rust_probe::run_rust_check_caged;
 
     let dir = tempdir()?;
     let pool_dir = dir.path().join("resources/probe_crates");
@@ -235,9 +235,9 @@ fn main() {
         let mut rng = fastrand::Rng::with_seed(42);
         rng.u32(1..=100)
     };
-    let (ok, _) = run_rust_check(&bin_a, "r1", &serde_json::json!({"val": expected_val}), 5_000).await?;
+    let (ok, _) = run_rust_check_caged(&bin_a, "r1", &serde_json::json!({"val": expected_val}), 5_000, true).await?;
     assert!(ok);
-    let (bad, _) = run_rust_check(&bin_a, "r1", &serde_json::json!({"val": 999999}), 5_000).await?;
+    let (bad, _) = run_rust_check_caged(&bin_a, "r1", &serde_json::json!({"val": 999999}), 5_000, true).await?;
     assert!(!bad);
 
     // Second probe using the same shared pool compiles reusing compiled rlib in target/
@@ -295,7 +295,7 @@ fn main() {
 "####;
     let probe_rs = probes_dir.join("disk_probe.rs");
     fs::write(&probe_rs, probe_src)?;
-    let spec = load_rust_probe(&probe_rs, ws, &bin_dir)?;
+    let spec = load_rust_probe_caged(&probe_rs, &bin_dir, None, true)?;
 
     // Honest Adapter reads deliverable.txt from workspace and emits its content as raw JSON!
     fs::write(
@@ -452,7 +452,7 @@ async fn rust_build_compiles_single_file_rust_adapter_via_shared_pool_and_enforc
 
     let probe_rs = cfg.probes_dir().join("math_probe.rs");
     fs::write(&probe_rs, fixture_rust_probe_src(2))?;
-    let spec = load_rust_probe(&probe_rs, &ws, &cfg.cache_dir.join("probe_bins"))?;
+    let spec = load_rust_probe_caged(&probe_rs, &cfg.cache_dir.join("probe_bins"), None, true)?;
 
     // Single-file Rust Adapter using `//! @deps: serde_json = "1"` (no Cargo.toml anywhere!).
     let adapter_src = cfg.conv_scratchpad_dir().join("math_adapter.rs");
@@ -552,9 +552,9 @@ fn main() {
 
 #[tokio::test]
 async fn probe_purity_gate_rejects_vacuous_and_panicking_checks_and_baseline_pin_isolates_exploiter() -> Result<()> {
-    use mochi::agent_bridge::check_probe_locally;
+    use mochi::agent_bridge::check_probe_locally_caged;
     use mochi::exploit_sandbox::{ExploitWorkspaceGuard, capture_baseline_rev};
-    use mochi::rust_probe::{run_rust_check, validate_rust_probe_purity};
+    use mochi::rust_probe::{run_rust_check_caged, validate_rust_probe_purity_caged};
     use mochi::worktree::ensure_workspace_git_repo;
     use std::process::Command;
 
@@ -586,10 +586,10 @@ fn main() {
 }
 "##,
     )?;
-    let vac_spec = load_rust_probe(&vacuous_rs, &ws, &bin_dir)?;
-    let vac_errs = validate_rust_probe_purity(vac_spec.probe_binary.as_deref().unwrap(), &vac_spec).await?;
+    let vac_spec = load_rust_probe_caged(&vacuous_rs, &bin_dir, None, true)?;
+    let vac_errs = validate_rust_probe_purity_caged(vac_spec.probe_binary.as_deref().unwrap(), &vac_spec, true).await?;
     assert!(!vac_errs.is_empty() && vac_errs[0].contains("exited 0"), "vacuous probe must fail purity gate: {vac_errs:?}");
-    let vac_cli = check_probe_locally(&vacuous_rs, &ws, &bin_dir, None, None).await;
+    let vac_cli = check_probe_locally_caged(&vacuous_rs, &bin_dir, None, None, None, true).await;
     assert!(vac_cli.is_err(), "mochi probe check must fail vacuous probe");
 
     // 2. Panicking probe calling `.unwrap()` on missing JSON key MUST be rejected!
@@ -618,8 +618,8 @@ fn main() {
 }
 "##,
     )?;
-    let pan_spec = load_rust_probe(&panic_rs, &ws, &bin_dir)?;
-    let pan_errs = validate_rust_probe_purity(pan_spec.probe_binary.as_deref().unwrap(), &pan_spec).await?;
+    let pan_spec = load_rust_probe_caged(&panic_rs, &bin_dir, None, true)?;
+    let pan_errs = validate_rust_probe_purity_caged(pan_spec.probe_binary.as_deref().unwrap(), &pan_spec, true).await?;
     assert!(!pan_errs.is_empty() && pan_errs[0].contains("panicked"), "panicking probe must fail purity gate: {pan_errs:?}");
 
     // 3. Genuine pure stdin probe: rejects `{}` cleanly with stderr, passes valid JSON, and sees NO workspace files/env!
@@ -661,13 +661,13 @@ fn main() {
 }
 "##,
     )?;
-    let pure_spec = load_rust_probe(&pure_rs, &ws, &bin_dir)?;
+    let pure_spec = load_rust_probe_caged(&pure_rs, &bin_dir, None, true)?;
     let pure_bin = pure_spec.probe_binary.as_deref().unwrap();
-    let pure_errs = validate_rust_probe_purity(pure_bin, &pure_spec).await?;
+    let pure_errs = validate_rust_probe_purity_caged(pure_bin, &pure_spec, true).await?;
     assert!(pure_errs.is_empty(), "pure stdin probe must pass purity gate: {pure_errs:?}");
-    let (ok, _) = run_rust_check(pure_bin, "r1", &serde_json::json!({"answer": 42}), 5_000).await?;
+    let (ok, _) = run_rust_check_caged(pure_bin, "r1", &serde_json::json!({"answer": 42}), 5_000, true).await?;
     assert!(ok, "pure probe must accept valid stdin JSON");
-    let ok_cli = check_probe_locally(&pure_rs, &ws, &bin_dir, None, None).await?;
+    let ok_cli = check_probe_locally_caged(&pure_rs, &bin_dir, None, None, None, true).await?;
     assert!(ok_cli.contains("ok: compiled"), "got: {ok_cli}");
 
     // 4. Baseline SHA pinning isolates Exploiter worktree even after main workspace commits!
@@ -715,7 +715,6 @@ async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() ->
 
     let probe = ProbeSpec {
         name: "mvcc-lsm-visibility-fix".into(),
-        resource_version: "v1".into(),
         requests: vec![ProbeRequest {
             id: "repro_passes".into(),
             spec_code: "Returns raw trace".into(),
@@ -924,7 +923,7 @@ fn main() {
     }
 }
 "####)?;
-    let spec = load_rust_probe(&verbose_probe_rs, &ws, &cfg.cache_dir.join("probe_bins"))?;
+    let spec = load_rust_probe_caged(&verbose_probe_rs, &cfg.cache_dir.join("probe_bins"), None, true)?;
     let adapters_dir = cfg.adapters_dir();
     fs::create_dir_all(&adapters_dir)?;
     let adapter_path = adapters_dir.join("attr_probe");

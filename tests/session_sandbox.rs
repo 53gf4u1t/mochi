@@ -12,7 +12,8 @@ use mochi::sandbox::{
 };
 use mochi::session::SessionStore;
 use mochi::shell::run_bash_sandboxed;
-use mochi::tui_state::{AppState, ChatUiAction, PendingPermissionView, UiCommand, UiUpdate};
+use mochi::tui_modals::PendingPermissionView;
+use mochi::tui_state::{AppState, ChatUiAction, UiCommand, UiUpdate};
 use mochi::worktree::run_parallel_worktrees;
 use std::fs;
 use std::path::PathBuf;
@@ -108,8 +109,8 @@ async fn parallel_worktree_executors_persist_subconversations_inside_parent() ->
     let conv = store.create_conversation(&proj.id, Some("Parallel Probes"))?;
     let cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
     let probes = vec![
-        (None, ProbeSpec { name: "probe_alpha".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-        (None, ProbeSpec { name: "probe_beta".into(), resource_version: "v1".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_alpha".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
+        (None, ProbeSpec { name: "probe_beta".into(), summary: None, context: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
     let p1 = mochi::llm::ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
     let p2 = mochi::llm::ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
@@ -162,8 +163,10 @@ async fn procage_sandbox_restricts_bash_and_supports_user_allowance() -> Result<
     let d2 = run_bash_sandboxed(&ws, &format!("echo x > {}/hack.txt", outside.display()), 10, 30, &pol1, Some(&DenyAllApprover)).await?;
     assert_ne!(d2.exit_code, Some(0), "outside write must be blocked by sandbox");
 
-    // Obfuscated escape + secret env scrubbing when OS procage kernel sandbox is active
-    if detect_sandbox_backend() == SandboxBackend::Procage {
+    // Obfuscated escape + secret env scrubbing MUST run under procage on macOS/Linux (never silently skip)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        assert_eq!(detect_sandbox_backend(), SandboxBackend::Procage, "procage kernel sandbox is required on macOS/Linux");
         let rel_no_slash = outside.canonicalize()?.to_string_lossy().trim_start_matches('/').to_string();
         let obf = format!("python3 -c \"import sys; p=chr(47)+sys.argv[1]+'/secret.txt'; print(open(p).read())\" '{rel_no_slash}'");
         let r = run_bash_sandboxed(&ws, &obf, 10, 30, &pol1, None).await?;
@@ -369,8 +372,10 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     assert_eq!(write_probe.exit_code, Some(0));
     assert!(probe_path.is_file());
 
-    // When OS sandbox (procage) is active, writing a deliverable into workspace is kernel-denied
-    if detect_sandbox_backend() == SandboxBackend::Procage {
+    // Writing a deliverable into workspace MUST be kernel-denied on macOS/Linux (never silently skip)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        assert_eq!(detect_sandbox_backend(), SandboxBackend::Procage, "procage kernel sandbox is required on macOS/Linux");
         let write_ws = run_caged_command(&ws, "echo cheated > deliverable.txt", 5_000, &policy, &[]).await?;
         assert_ne!(write_ws.exit_code, Some(0), "workspace write must fail under Specifier read-only policy");
         assert!(!ws.join("deliverable.txt").exists(), "deliverable must not be created in read-only workspace");
@@ -447,8 +452,10 @@ async fn fact_agent_bash_reads_workspace_writes_only_scratchpads_blocks_workspac
     assert_eq!(fs::read_to_string(conv_scratch.join("calc.txt"))?, "42");
     assert_eq!(fs::read_to_string(proj_scratch.join("proj_note.txt"))?, "reusable");
 
-    // When OS kernel sandbox (procage) is active, writes to BOTH workspace AND probes_dir are blocked
-    if detect_sandbox_backend() == SandboxBackend::Procage {
+    // On macOS/Linux, writes to BOTH workspace AND probes_dir MUST be kernel-blocked (never silently skip)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        assert_eq!(detect_sandbox_backend(), SandboxBackend::Procage, "procage kernel sandbox is required on macOS/Linux");
         assert!(!bad_ws_file.exists(), "FactAgent must never be able to write to workspace");
         assert!(!bad_probe_file.exists(), "FactAgent must never be able to write to probes_dir");
     }
@@ -489,8 +496,10 @@ async fn per_probe_specifier_sandbox_locks_writes_to_single_assigned_probe_and_s
     let ok_s = run_caged_command(&ws, &format!("printf 'note' > '{}/n.txt'", cfg.conv_scratchpad_dir().display()), 5_000, &policy, &[]).await?;
     assert_eq!(ok_s.exit_code, Some(0));
 
-    // When OS kernel sandbox (procage) is active, sibling probe_b.rs, ledger.json, and workspace are ALL kernel-denied
-    if detect_sandbox_backend() == SandboxBackend::Procage {
+    // On macOS/Linux, sibling probe_b.rs, ledger.json, and workspace MUST all be kernel-denied (never silently skip)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        assert_eq!(detect_sandbox_backend(), SandboxBackend::Procage, "procage kernel sandbox is required on macOS/Linux");
         let bad_b = run_caged_command(&ws, &format!("printf 'tamper' > '{}'", probe_b.display()), 5_000, &policy, &[]).await?;
         assert_ne!(bad_b.exit_code, Some(0), "Specifier(a) must NOT be able to overwrite sibling probe b.rs");
         assert_eq!(fs::read_to_string(&probe_b)?, "// sibling probe b\n");

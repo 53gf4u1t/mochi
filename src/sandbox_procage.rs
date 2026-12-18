@@ -62,7 +62,7 @@ fn mochi_bin_dir() -> Option<PathBuf> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn abs_path(p: &Path) -> Result<procage::policy::AbsPath> { procage::policy::AbsPath::new(p.as_os_str().as_encoded_bytes()).map_err(|e| anyhow!("abs path {}: {e}", p.display())) }
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), any(test, feature = "test-support")))]
 pub fn build_procage_policy(policy: &SandboxPolicy, extra_once: &[PathBuf]) -> Result<procage::policy::Policy> { build_procage_policy_with_net(policy, extra_once, false) }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -179,6 +179,7 @@ async fn spawn_uncaged(
     Ok(make_output(st.code(), false, out, err, (Vec::new(), false, Vec::new())))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn run_caged_command(workspace: &Path, command: &str, timeout_ms: u64, policy: &SandboxPolicy, extra_once: &[PathBuf]) -> Result<CagedRunOutput> {
     run_caged_command_with_net(workspace, command, timeout_ms, policy, extra_once, false).await
 }

@@ -20,7 +20,6 @@ import argparse
 import hashlib
 import json
 import os
-import platform
 import re
 import shutil
 import subprocess
@@ -427,7 +426,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dataset", default=None, help="Custom Harbor dataset@version override")
     p.add_argument("--path", default=None, help="Local Harbor task or dataset directory (`harbor run -p`)")
     p.add_argument("--list", action="store_true", help="List available benchmarks and exit")
-    p.add_argument("--model", default="nvidia/nemotron-3.5-super-vl:free", help="Model spec (e.g. openrouter:<slug>, opencode:<slug>, freellmapi:auto)")
+    p.add_argument("--model", default="nvidia/nemotron-3-ultra-550b-a55b:free", help="Model spec (e.g. openrouter:<slug>, opencode:<slug>, freellmapi:auto)")
     p.add_argument("--limit", type=int, default=None, help="Maximum number of tasks to run")
     p.add_argument("--task", default=None, help="Run one specific task name")
     p.add_argument("--max-turns", type=int, default=512, help="Mochi per-agent turn budget (0 = unlimited)")

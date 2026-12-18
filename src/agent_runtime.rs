@@ -37,6 +37,7 @@ pub struct ContextGate { agent: GuardAgent, armed: bool, next_trigger_tokens: Op
 
 impl ContextGate {
     pub fn new(agent: GuardAgent) -> Self { Self { agent, armed: false, next_trigger_tokens: None } }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_armed(&self) -> bool { self.armed }
 
     pub fn before_llm_turn(&mut self, transcript: &mut Transcript, meter: &mut ResourceMeter) -> Result<()> {
@@ -195,7 +196,7 @@ pub struct LlmTurnResult { pub resp: ModelResponse, pub calls: Vec<(String, Stri
 pub async fn run_llm_turn(
     drv: &FreehandDriver<'_>, transcript: &mut Transcript, meter: &mut ResourceMeter,
     context_gate: Option<&mut ContextGate>, llm: &dyn LlmClient, model: &str, instructions: &str,
-    tools: &[ToolDefinition], session_id: &str, role: &str, call_prefix: &str, step: usize,
+    tools: &[ToolDefinition], session_id: &str, role: &str, step: usize,
     on_delta: Option<TextDeltaCallback>,
 ) -> Result<LlmTurnResult> {
     meter.turn = step;
@@ -207,7 +208,7 @@ pub async fn run_llm_turn(
     let resp = llm.respond(req).await?;
     meter.add_cost(resp.cost_usd); meter.add_cached_tokens(resp.cached_tokens);
     let eff_model = resp.effective_model(model);
-    let (out_items, calls) = normalize_tool_calls(&resp, call_prefix, step);
+    let (out_items, calls) = normalize_tool_calls(&resp);
     if !calls.is_empty() || resp.incomplete_reason.as_deref() != Some("max_output_tokens") {
         transcript.extend_assistant_output(out_items, role, &eff_model)?;
     }

@@ -12,7 +12,7 @@ use std::{cell::RefCell, rc::Rc};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelPickerAction {
     None, Assigned { role: ModelRole, model_ref: String, label: String },
-    ToggledDecider(DeciderKind), StepPrev, StepNext, Close,
+    ToggledDecider(DeciderKind), Close,
 }
 
 #[derive(Debug, Clone)]
@@ -108,14 +108,12 @@ impl ModelPickerState {
     pub fn decider_row_offset(&self) -> usize { usize::from(self.role == ModelRole::Decider && self.search.trim().is_empty()) }
     pub fn list_len(&self) -> usize { self.filtered_models().len() + self.decider_row_offset() }
 
-    pub fn handle_key(&mut self, code: KeyCode, allow_step_arrows: bool) -> ModelPickerAction {
+    pub fn handle_key(&mut self, code: KeyCode) -> ModelPickerAction {
         match code {
             KeyCode::Escape if !self.search.is_empty() => { self.search.clear(); self.cursor = 0; ModelPickerAction::None }
             KeyCode::Escape => ModelPickerAction::Close,
             KeyCode::Tab if self.locked_role.is_none() => { self.role = ModelRole::from_index((self.role.index() + 1) % ModelRole::ALL.len()); self.cursor = 0; ModelPickerAction::None }
             KeyCode::BackTab if self.locked_role.is_none() => { let n = ModelRole::ALL.len(); self.role = ModelRole::from_index((self.role.index() + n - 1) % n); self.cursor = 0; ModelPickerAction::None }
-            KeyCode::Left if allow_step_arrows && self.search.is_empty() => ModelPickerAction::StepPrev,
-            KeyCode::Right if allow_step_arrows && self.search.is_empty() => ModelPickerAction::StepNext,
             KeyCode::Up => { self.cursor = self.cursor.saturating_sub(1); ModelPickerAction::None }
             KeyCode::Down => { let len = self.list_len(); if len > 0 { self.cursor = (self.cursor + 1).min(len - 1); } ModelPickerAction::None }
             KeyCode::Backspace => { self.search.pop(); self.cursor = 0; ModelPickerAction::None }

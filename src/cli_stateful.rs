@@ -55,8 +55,8 @@ pub struct PendingCliState {
 
 impl PendingCliState {
     pub fn path(cfg: &MochiConfig) -> PathBuf { cfg.conversation_dir.join("pending_state.json") }
-    pub fn load(cfg: &MochiConfig) -> Self { fs::read_to_string(Self::path(cfg)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
-    pub fn save(&self, cfg: &MochiConfig) -> Result<()> { crate::fs_util::atomic_write(Self::path(cfg), serde_json::to_string_pretty(self)?) }
+    pub fn load(cfg: &MochiConfig) -> Self { crate::fs_util::load_json_or_default(&Self::path(cfg)) }
+    pub fn save(&self, cfg: &MochiConfig) -> Result<()> { crate::fs_util::save_json_atomic(&Self::path(cfg), self) }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -237,7 +237,7 @@ pub async fn run_resolve_cmd(cfg: &MochiConfig, settings: &UserSettings, resolut
 }
 
 fn build_live_clients(cfg: &MochiConfig, settings: &UserSettings) -> Result<LiveClients> {
-    let chain = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url))
+    let chain = ProviderChainClient::from_settings(settings, Some(&cfg.responses_url))
         .context("No enabled provider credentials found. Run `mochi auth login` or `mochi setup`.")?;
     let logged = SystemLogLlmClient::new(Arc::new(chain)).with_run_context(std::time::Instant::now(), cfg.companion_model.clone(), cfg.conversation_dir.clone(), cfg.project_id.clone(), cfg.conversation_id.clone());
     Ok((Arc::new(logged), Some(Arc::new(OptiqCloneClient::new(cfg.clone_url.clone(), cfg.clone_model.clone(), cfg.clone_adapter.clone())))))

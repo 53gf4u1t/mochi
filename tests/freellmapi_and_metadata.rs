@@ -233,8 +233,10 @@ async fn full_transcript_survives_prune_and_compaction_and_is_kernel_readonly() 
     assert!(full_raw.contains("UNIQUE_PRUNED_MARKER_9981"));
     assert!(full_raw.contains("turn 0 "));
 
-    // Kernel sandbox check: read/grep succeeds on full_path, write is DENIED!
-    if detect_sandbox_backend() == SandboxBackend::Procage {
+    // Kernel sandbox check: read/grep succeeds on full_path, write is DENIED! (never silently skip on macOS/Linux)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        assert_eq!(detect_sandbox_backend(), SandboxBackend::Procage, "procage kernel sandbox is required on macOS/Linux");
         let cfg = MochiConfig::for_workspace(&ws);
         let pol = SandboxPolicy::from_config(&cfg)
             .with_workspace_readonly(true)
@@ -779,7 +781,7 @@ async fn chat_completions_preserves_reasoning_roundtrip_and_freehand_keeps_reaso
     assert_eq!(assts3[0]["content"], "Running check");
     assert_eq!(assts3[0]["tool_calls"][0]["id"], "call_2");
 
-    let fake_reply = ModelResponse {
+    let text_json_reply = ModelResponse {
         output: vec![
             ResponseItem::Reasoning {
                 id: Some("rs_1".into()),
@@ -791,11 +793,27 @@ async fn chat_completions_preserves_reasoning_roundtrip_and_freehand_keeps_reaso
         ],
         ..Default::default()
     };
-    let (norm_items, norm_calls) = normalize_tool_calls(&fake_reply, "exec", 1);
+    let (plain_items, plain_calls) = normalize_tool_calls(&text_json_reply);
+    assert!(plain_calls.is_empty(), "legacy text-JSON scraping must stay deleted; plain text must not fabricate tool calls");
+    assert!(matches!(plain_items.first(), Some(ResponseItem::Reasoning { id: Some(id), .. }) if id == "rs_1"));
+
+    let native_reply = ModelResponse {
+        output: vec![
+            ResponseItem::Reasoning {
+                id: Some("rs_2".into()),
+                summary: vec![],
+                content: Some(vec![json!({"type": "reasoning_text", "text": "keep native"})]),
+                encrypted_content: None,
+            },
+            ResponseItem::function_call("fc_1", "bash", r#"{"command":"pwd"}"#),
+        ],
+        ..Default::default()
+    };
+    let (norm_items, norm_calls) = normalize_tool_calls(&native_reply);
     assert_eq!(norm_calls.len(), 1);
     assert!(
-        matches!(norm_items.first(), Some(ResponseItem::Reasoning { id: Some(id), .. }) if id == "rs_1"),
-        "normalize_tool_calls text-JSON fallback must preserve Reasoning items: {norm_items:?}"
+        matches!(norm_items.first(), Some(ResponseItem::Reasoning { id: Some(id), .. }) if id == "rs_2"),
+        "normalize_tool_calls must preserve Reasoning items alongside native tool calls: {norm_items:?}"
     );
 
     // Decisions API `x-routed-via` must propagate into `DecisionBatch.routed_model` AND `SystemEventKind::DeciderCall.model`.

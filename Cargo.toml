@@ -13,10 +13,9 @@ test-support = []
 aho-corasick = "1.1"
 anyhow = "1.0"
 async-trait = "0.1"
-base64 = "0.22"
+base64 = "0.23"
 blake3 = "1.8"
 bytemuck = "1.25"
-bytes = "1.12"
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "color"] }
 console = { version = "0.16", default-features = false }
 directories = "6"
@@ -27,7 +26,6 @@ fastrand = "2.5"
 flate2 = "1.1"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 hashlink = "0.12"
-hf-hub = { version = "0.5", default-features = false, features = ["ureq", "rustls-tls"] }
 html-escape = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 infer = { version = "0.22", default-features = false, features = ["alloc"] }
@@ -47,21 +45,17 @@ semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yml = "0.0.12"
-sha2 = "0.11"
 shlex = "2.0"
 strsim = "0.11"
 tar = "0.4"
 tempfile = "3.27"
-thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "process", "time", "io-util", "sync"] }
-tokio-util = "0.7"
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
-ureq = { version = "3.6", default-features = false, features = ["rustls", "json"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 url = "2.5"
 usearch = { version = "2.26", default-features = false }
 walkdir = "2.5"
 which = "7"
-zeroize = "1.9"
 zstd = "0.13"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]

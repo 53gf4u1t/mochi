@@ -106,7 +106,7 @@ impl ProbeRunner {
         let (resp, raw_stdout) = send_and_recv(stdin, reader, &AdapterRequest { op: "request", id: &req.id, action: &req.action, scope: "request", payload: &req.payload }, timeout_ms).await?;
         let (norm_code, canon_stdin) = (normalize_spec_code(&req.spec_code), format!("{}|{}", req.action, canonicalize_json(&req.payload)));
         let canon_stdout = format!("ok={}|out={}|err={}", resp.ok, canonicalize_json(&resp.output), resp.error.as_deref().unwrap_or(""));
-        let canon_meta = format!("rv={};src={};resp_meta={}", spec.resource_version, spec.probe_source_hash.as_deref().unwrap_or(""), canonicalize_json(&resp.metadata));
+        let canon_meta = format!("src={};resp_meta={}", spec.probe_source_hash.as_deref().unwrap_or(""), canonicalize_json(&resp.metadata));
         let key_hash = compute_hash(&CacheKeyInput { probe_code: &norm_code, stdin: &canon_stdin, stdout: &canon_stdout, metadata: &canon_meta });
         let is_rust = matches!(&req.check, CheckKind::RustCheck);
         if let Some(hit) = self.cache.get(&key_hash)? && (!is_rust || hit.passed) {

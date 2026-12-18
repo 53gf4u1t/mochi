@@ -51,6 +51,7 @@ impl AgentExtensions {
         instructions.push_str(&self.mcp.format_index_for(self.role).await);
         instructions
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn try_handle_call(&self, name: &str, args_str: &str) -> Option<String> {
         self.try_handle_call_typed(name, args_str).await.map(|(_, s)| s)
     }

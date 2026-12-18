@@ -67,6 +67,7 @@ impl Qwen3VlEmbedder {
         let me = Self { host_port: format!("127.0.0.1:{port}"), dim: output_dim, child: Mutex::new(Some(child)), cache: Mutex::new(LruCache::new(VL_CACHE_CAP)) };
         me.wait_ready(Duration::from_secs(60))?; Ok(me)
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn for_endpoint(host_port: impl Into<String>, output_dim: usize) -> Self { Self { host_port: host_port.into(), dim: output_dim, child: Mutex::new(None), cache: Mutex::new(LruCache::new(VL_CACHE_CAP)) } }
     fn wait_ready(&self, timeout: Duration) -> Result<()> {
         let (deadline, url) = (Instant::now() + timeout, format!("http://{}/health", self.host_port));
@@ -88,7 +89,8 @@ impl Qwen3VlEmbedder {
         let key = embed_cache_key(text, image_b64s);
         if let Some(hit) = self.cache.lock().get(&key).cloned() { return Ok(hit); }
         let url = format!("http://{}/embedding", self.host_port);
-        let resp = shared_blocking_http().post(&url).header("Content-Type", "application/json").send_json(build_embedding_payload(text, image_b64s)).with_context(|| format!("POST {url}"))?;
+        let payload = serde_json::to_string(&build_embedding_payload(text, image_b64s)).context("serialize llama-server /embedding payload")?;
+        let resp = shared_blocking_http().post(&url).header("Content-Type", "application/json").send(payload).with_context(|| format!("POST {url}"))?;
         let status = resp.status().as_u16();
         let mut buf = Vec::with_capacity(4096);
         let max_b = 4 * 1024 * 1024usize;

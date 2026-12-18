@@ -441,9 +441,7 @@ fn compact_snippet(raw: &str, max_chars: usize) -> String {
 }
 fn compact_tool_output_snippet(raw: &str, max_chars: usize) -> String {
     let mut s = raw.trim_start();
-    for pfx in ["[c", "[call_id="] {
-        if let Some(rest) = s.strip_prefix(pfx) && let Some(end) = rest.find(']') { s = rest[end + 1..].trim_start(); break; }
-    }
+    if let Some(rest) = s.strip_prefix("[c") && let Some(end) = rest.find(']') { s = rest[end + 1..].trim_start(); }
     if let Some(idx) = s.rfind("\n[Turn ") { s = &s[..idx]; }
     if let Some(out_idx) = s.find("OUT:") {
         let (header, body) = (s[..out_idx].trim(), s[out_idx + 4..].trim());

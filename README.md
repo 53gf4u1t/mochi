@@ -47,7 +47,7 @@ mochi setup
 ### First Run
 
 ```bash
-# Authenticate OpenCode (API key or OAuth), OpenRouter, and/or FreeLLMApi
+# Authenticate OpenCode, OpenRouter, and/or FreeLLMApi
 mochi auth login opencode
 mochi auth login openrouter
 mochi auth login freellmapi --server http://127.0.0.1:31415
@@ -61,8 +61,9 @@ mochi --new
 
 > [!TIP]
 > **Choosing models per role** (`mochi config set` / named Profiles):
+>
 > - **Companion:** Sharp, crisp, analytical, low-hallucination (multimodal if you attach screenshots/mockups).
-> - **Specifier (+ Exploiter):** Your **smartest** model — defining *"done"* and designing airtight Probes to enforce it is the hardest part (think CEO / technical PM).
+> - **Specifier (+ Exploiter):** Your **smartest** model — defining _"done"_ and designing airtight Probes to enforce it is the hardest part (think CEO / technical PM).
 > - **Executor:** Can be smaller and faster once Probes lock down acceptance, but strong instruction-following and a large context window are critical.
 > - **Decider (`ToolGuard`):** Any solid System One Decision model (e.g., `perplexity/pplx-decider-v1.3:free`, `clef`, `nimble`, or `tev1`).
 > - **Enhancer:** Medium-strong model for adapting skills, MCP servers, and plugins cleanly.
@@ -90,26 +91,26 @@ flowchart TD
     Merge -->|"Subjective checks"| Clone
 ```
 
-| Stage | Component | Responsibility |
-|---|---|---|
-| **Align & Partition** | **Companion** + **ProjectFactAgent** | • Aligns with you in plain language and inspects attached images/inputs directly (offline read-only `bash` strictly for user inputs and own transcript — never source code).<br>• Routes read-only project/codebase questions to persistent **ProjectFactAgent**.<br>• Owns the living Probe plan and dispatches parallel **Specifier-Exploiter** loops (`commit_probe_plan`) or the git-isolated **Fast Path** (`dispatch_direct_executor`). |
-| **Specify & Harden** | **Specifier-Exploiter Loop** | • Per-Probe **Specifier** investigates root causes empirically, writes single-file pure Rust 2024 Probes (`//! @deps:`), and validates them via `mochi probe check`.<br>• **Exploiter** attacks published Probes against the Deliverable Brief via defective outputs (`report_output_exploit`) and unfixed/shortcutting workspaces with honest Adapters (`report_shortcut_exploit`) in throwaway git worktrees.<br>• Publishes live contract updates to running Executors and locks hardened Probes via `finalize_probe`. |
-| **Build & Verify** | **Worktree Executors** + **Adapters** | • Work inside isolated `git worktree`s with `probes/` hidden by the OS sandbox, reading only public `--describe` Probe contracts.<br>• Build requested deliverables alongside 1-to-1 executable/`#!` `stdio` NDJSON Adapters (including single-file Rust builds via `mochi rust build`) and verify via `mochi probe run`.<br>• Trip the Circuit Breaker on repeated failures and send structured SBAR **Appeals** directly to the owning Probe's Specifier; merge cleanly once 100% of Probes pass together. |
-| **Evolve** | **SystemEnhancer** | • Owns Mochi's git-versioned extensions repo (`skills/`, `mcp.json`, `plugins/`).<br>• Adapts external skills/links into Mochi multi-agent role slices on request, promotes verified post-task workflows, and runs `git revert` if Probe telemetry detects a regression. |
-| **Judge** | **User Clone** + **Hybrid RAG** | • Predicts subjective verdicts from `PERSONA.md`, multimodal `USearch` + SQLite `FTS5` RAG precedents (shared `ragd` daemon), and continuous background QLoRA fine-tuning (`Qwen3.5-2B`).<br>• Escalates uncertain high-stake checks to you once and caches verified verdicts via `blake3`. |
+| Stage                 | Component                             | Responsibility                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| --------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Align & Partition** | **Companion** + **ProjectFactAgent**  | • Aligns with you in plain language and inspects attached images/inputs directly (offline read-only `bash` strictly for user inputs and own transcript — never source code).<br>• Routes read-only project/codebase questions to persistent **ProjectFactAgent**.<br>• Owns the living Probe plan and dispatches parallel **Specifier-Exploiter** loops (`commit_probe_plan`) or the git-isolated **Fast Path** (`dispatch_direct_executor`).                                                                             |
+| **Specify & Harden**  | **Specifier-Exploiter Loop**          | • Per-Probe **Specifier** investigates root causes empirically, writes single-file pure Rust 2024 Probes (`//! @deps:`), and validates them via `mochi probe check`.<br>• **Exploiter** attacks published Probes against the Deliverable Brief via defective outputs (`report_output_exploit`) and unfixed/shortcutting workspaces with honest Adapters (`report_shortcut_exploit`) in throwaway git worktrees.<br>• Publishes live contract updates to running Executors and locks hardened Probes via `finalize_probe`. |
+| **Build & Verify**    | **Worktree Executors** + **Adapters** | • Work inside isolated `git worktree`s with `probes/` hidden by the OS sandbox, reading only public `--describe` Probe contracts.<br>• Build requested deliverables alongside 1-to-1 executable/`#!` `stdio` NDJSON Adapters (including single-file Rust builds via `mochi rust build`) and verify via `mochi probe run`.<br>• Trip the Circuit Breaker on repeated failures and send structured SBAR **Appeals** directly to the owning Probe's Specifier; merge cleanly once 100% of Probes pass together.              |
+| **Evolve**            | **SystemEnhancer**                    | • Owns Mochi's git-versioned extensions repo (`skills/`, `mcp.json`, `plugins/`).<br>• Adapts external skills/links into Mochi multi-agent role slices on request, promotes verified post-task workflows, and runs `git revert` if Probe telemetry detects a regression.                                                                                                                                                                                                                                                  |
+| **Judge**             | **User Clone** + **Hybrid RAG**       | • Predicts subjective verdicts from `PERSONA.md`, multimodal `USearch` + SQLite `FTS5` RAG precedents (shared `ragd` daemon), and continuous background QLoRA fine-tuning (`Qwen3.5-2B`).<br>• Escalates uncertain high-stake checks to you once and caches verified verdicts via `blake3`.                                                                                                                                                                                                                               |
 
 ---
 
 ## Key Capabilities
 
-- **Peer-Addressed Envelopes, TOML Plans & Two-Stage `ToolGuard`:** Every agent turn arrives in an immutable `MochiEnvelope` naming its sender, event, and target channel. All tools use flat `strict: true` JSON schemas (`DelegationPacket`, `FollowUpPacket`, SBAR `EscalationPacket`, and mandatory Turn-1/Turn-2 grounded TOML `plan`s) gated by 0ms Stage-1 checks plus single-batch Stage-2 Decision Model audits (OpenRouter `/api/v1/decisions` or FreeLLMApi Decisions, fail-closed at `0.65`) with mechanical `//! @constraints:` propagation.
+- **Peer-Addressed Envelopes, TOML Plans & Lightweight Two-Stage `ToolGuard`:** Every agent turn arrives in an immutable `MochiEnvelope` naming its sender, event, and target channel. All tools use flat `strict: true` JSON schemas (`DelegationPacket`, `FollowUpPacket`, SBAR `EscalationPacket`, and mandatory Turn-1/Turn-2 grounded TOML `plan`s) gated by 0ms Stage-1 checks plus single-batch Stage-2 Decision Model milestone audits (OpenRouter `/api/v1/decisions` or FreeLLMApi Decisions, asymmetric `0.45` hard-block + `0.45..0.65` Amber advisory notes, working-agent `bash` governed structurally by `procage`) with mechanical `//! @constraints:` propagation.
 - **OS Kernel Sandboxing & Pure-Probe Isolation:** Commands run inside `procage` OS sandboxes with exact leaf-directory permissions. Compiled Probe `--describe`/`--check` binaries execute in a zero-workspace, `Network::None` cage, while Executors cannot read `probes/` (`Access::Hide`) and talk to host builds (`mochi probe check`, `mochi rust build`), `mochi probe run`, and MCP servers over a 256-bit token-authenticated `127.0.0.1` loopback bridge.
 - **KV-Cache Stability, Lazy Pruning & Bounded Spillover:** Append-only transcripts, compact count-only context meters, lazy KV-cache-safe `mark_prunable` (supporting inclusive ranges like `"c1-c10"`), a `min(80% auto-cut, 64k)` `ContextGate`, and reasoning-paired suffix-optimal GC keep working context crisp without busting prefix caches. `bash` stays inline with a fast-output filter guard; verbose Probe/MCP/subagent outputs spill to auto-expiring `tool_outputs/` logs (30m TTL), while un-compacted `*_full.jsonl` logs remain read-only searchable and cold conversations auto-archive to `.tar.zst`.
 - **Offline-First Local User Clone Trainer:** Background QLoRA fine-tuning (`Qwen3.5-2B` on Apple Silicon MLX or NVIDIA CUDA) resolves cached Hugging Face snapshots locally with zero network calls once downloaded, resumes interrupted downloads automatically, reports live loss/EMA telemetry, and throttles cleanly via Feather, Balanced, Fast, or Custom presets.
 - **Unified System Log (`system.jsonl`):** One append-only log (`<data_dir>/logs/system.jsonl` + `--log-out` mirror) records process startup timings, CLI/TUI events, settings/auth changes, LLM & Decision calls, `ToolGuard` verdicts, tool runs, probes, and shutdown RSS/CPU — inspectable via `mochi log`.
 - **Native Catppuccin Mocha TUI (`OpenTUI`) & CLI Parity:** Zig/Yoga 4-view workspace (`Chat`, `Probes`, `Clone`, `Settings`) with a live Project → Conversation → Thread tree, Probe progress rail, fuzzy pickers, `Ctrl+P` Command Palette, `Ctrl+T` tabs, `Ctrl+S` sessions, and full `--json` CLI parity.
 - **Scheduling, Async Web Research & Git-Versioned Extensions:** Built-in `schedule` timers/crons/daemons, parallel `WebResearchAgent` workers (TinyFish, **Firecrawl v2** search & JS/PDF/DOCX Markdown scraping, Exa, FreeLLMApi search, opt-in local `RustXNG`), and role-sliced Skills, `rmcp` MCP servers (with fail-closed `confirm_new_mcps`), and Plugins searchable via 3-tier SQLite `FTS5` + fuzzy matching.
-- **Simultaneous Multi-Provider Auth & Profiles:** Authenticate OpenCode Console (API key or OAuth), OpenRouter, and FreeLLMApi side by side, assign exact `(provider, model)` pairs per role, and switch via named Profiles with zero silent provider fallback.
+- **Simultaneous Multi-Provider Auth & Profiles:** Authenticate OpenCode Console, OpenRouter, and FreeLLMApi side by side, assign exact `(provider, model)` pairs per role, and switch via named Profiles with zero silent provider fallback.
 
 ---
 
@@ -117,16 +118,16 @@ flowchart TD
 
 Pure Rust host binary with a synchronous CLI fast path (zero Tokio threads on sync commands), lazy shared `ragd` embedding daemon, and 24-hour model catalog caching:
 
-| Metric | Measurement |
-|---|---|
-| **Release binary** | `12.3 MiB` (`12,865,200` bytes; macOS arm64, `opt-level = "z"`, LTO, stripped) |
-| **Core Rust codebase** | `24,994` LOC across `94` source modules (`src/*.rs`) |
-| **CLI startup (`--version` / `config show`)** | `11.7 ms` median (`10.0–11.7 MiB` peak RSS) |
-| **Stateful CLI (`status --json`)** | `16.3 ms` median (`11.6 MiB` peak RSS) |
-| **Active 4-agent host peak RSS** | `45.6 MB` observed during a full 118-call parallel benchmark run (`Companion` + `Specifier` + `Exploiter` + `Executor`) |
-| **Observed KV prompt cache hit** | `86.9%` overall (`88.2%` Specifier, `88.1%` Executor; `-63%` theoretical paid cost) via append-only prefixes + reasoning-paired suffix-optimal GC |
+| Metric                                        | Measurement                                                                                                                                       |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Release binary**                            | `12.3 MiB` (`12,865,200` bytes; macOS arm64, `opt-level = "z"`, LTO, stripped)                                                                    |
+| **Core Rust codebase**                        | `24,994` LOC across `94` source modules (`src/*.rs`)                                                                                              |
+| **CLI startup (`--version` / `config show`)** | `11.7 ms` median (`10.0–11.7 MiB` peak RSS)                                                                                                       |
+| **Stateful CLI (`status --json`)**            | `16.3 ms` median (`11.6 MiB` peak RSS)                                                                                                            |
+| **Active 4-agent host peak RSS**              | `45.6 MB` observed during a full 118-call parallel benchmark run (`Companion` + `Specifier` + `Exploiter` + `Executor`)                           |
+| **Observed KV prompt cache hit**              | `86.9%` overall (`88.2%` Specifier, `88.1%` Executor; `-63%` theoretical paid cost) via append-only prefixes + reasoning-paired suffix-optimal GC |
 
-*Last measured after commit `44e8745` (`2026-12-17`, macOS arm64; multi-agent RSS and cache hit from `mvcc-lsm-compaction` Harbor run on commit `24678c3`).*
+_Last measured after commit `44e8745` (`2026-12-17`, macOS arm64; multi-agent RSS and cache hit from `mvcc-lsm-compaction` Harbor run on commit `24678c3`)._
 
 ---
 
@@ -150,11 +151,12 @@ mochi run --spec probes/a.rs --spec probes/b.rs --parallel --log-out ./system.js
 mochi log [--tail 40] [--kind tool_guard] [--agent companion] [--summary] [--json] [--file ./system.jsonl]
 
 # Providers, Model Profiles, Config & Persona
-mochi auth status | login [opencode|openrouter|freellmapi] [--oauth] [--server <url>] | logout [opencode|openrouter|freellmapi|--all]
+mochi auth status | login [opencode|openrouter|freellmapi] [--server <url>] | logout [opencode|openrouter|freellmapi|--all]
 mochi profile list | use <name> | save <name> | delete <name>
 mochi config show | set [--companion-model <provider>:<model>] [--executor-model <provider>:<model>] [--enhancer-model <provider>:<model>]
-mochi persona show | guide | edit
+mochi persona show | guide | set --text "..."
 mochi theme [show | path | reset]
+mochi update [--check]
 mochi smoke
 
 # Projects, Conversations & Sandbox Permissions
@@ -192,9 +194,10 @@ Mochi ships a unified Harbor benchmark runner covering **Terminal-Bench 4.1**, *
 ## Roadmap
 
 - **Usage Statistics (`mochi stats` / `/stats`):** Interactive TUI & CLI breakdown of tokens, cost, KV prompt-cache hit rates, Probe pass/hardening rates, User Clone impact, and shareable summary cards.
-- **Additional Built-in Themes:** Presets beyond Catppuccin Mocha (Catppuccin Latte/Macchiato, Tokyo Night, Gruvbox, Rose Pine, Nord).
+- **Additional Built-in Themes:** Presets beyond the 4 built-in Catppuccin flavors (Tokyo Night, Gruvbox, Rose Pine, Nord).
 - **Prebuilt Release Binaries & Automated Upgrades:** GitHub Actions release binaries (macOS arm64/x86_64, Linux) wired into `mochi update`.
 - **MCP OAuth 2.0 & Elicitation:** Browser PKCE auth for remote Streamable HTTP MCP servers and server-initiated structured user prompts.
+- **Result Report / Walk-through**: Automatic creation of report and verifiable / visual proof of working & correct results based on Probes
 
 ---
 

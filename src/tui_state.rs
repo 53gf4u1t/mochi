@@ -7,19 +7,17 @@ use crate::executor::ExecutorEvent;
 use crate::ledger::LivingLedger;
 use crate::llm::ResourceMeter;
 use crate::model_picker::ModelPickerState;
+use crate::models_cache::ModelOption;
 use crate::probe::ProbeSpec;
 use crate::sandbox::PermissionDecision;
 use crate::setup::{SetupReadiness, check_readiness};
-use crate::setup_wizard::{ModelOption, ProfileSubView, ProviderSubView, WizardStep};
+use crate::setup_wizard::{ProfileSubView, ProviderSubView, SetupWizardState, WizardStep};
 use crate::theme::{Theme, ThemePalette};
-pub use crate::tui_modals::{
-    PaletteEntry, PendingPermissionView, SetupWizardState, handle_wizard_key, hydrate_chat_lines,
-    hydrate_companion_session, hydrate_companion_session_with_meta, palette_entries,
-};
-pub use crate::tui_sessions::SessionsModalState;
+use crate::tui_modals::{PendingPermissionView, hydrate_companion_session_with_meta};
+use crate::tui_sessions::SessionsModalState;
 use crate::tui_toast::ToastItem;
-pub use crate::tui_workspace_tree::{
-    ThreadDisplayEntry, ThreadTarget, TreeActivate, WorkspaceTreeState, load_thread_preview,
+use crate::tui_workspace_tree::{
+    ThreadDisplayEntry, ThreadTarget, WorkspaceTreeState, load_thread_preview,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -100,12 +98,12 @@ const fn se(cmd: &'static str, desc: &'static str, takes_arg: bool) -> SlashEntr
 
 pub const SLASH_COMMANDS: &[SlashEntry] = &[
     se("/models", "Assign per-role (provider, model) across connected providers", false),
-    se("/profile", "Switch all 5 role models at once with a Model Profile", false),
+    se("/profile", "Switch all 6 role models at once with a Model Profile", false),
     se("/settings", "Open Settings (Providers, Models, Clone, PERSONA, Extensions)", false),
     se("/probes", "Open Probes (LivingLedger, Hardening & Worktrees)", false),
     se("/clone", "Open Clone (Local QLoRA EMA Loss & Telemetry)", false),
     se("/chat", "Return to Chat stream", false),
-    se("/setup", "Open 6-step Setup Wizard", false),
+    se("/setup", "Open 7-step Setup Wizard", false),
     se("/sessions", "Browse & switch projects or conversations", false),
     se("/new", "Start a new conversation (optional title)", true),
     se("/rename", "Rename current conversation", true),
@@ -206,15 +204,15 @@ pub struct AppState {
     pub project_label: String, pub conv_label: String, pub project_id: Option<String>, pub conv_id: Option<String>,
     pub settings: UserSettings, pub config_path: PathBuf, pub data_dir: PathBuf, pub workspace_dir: PathBuf,
     pub persona_path: PathBuf, pub persona_text: String,
-    pub ledger: LivingLedger, pub probe_badges: BTreeMap<String, String>, pub probe_stages: BTreeMap<String, String>,
-    pub probes: Vec<ProbeSpec>, pub probe_cursor: usize, pub probes_focus_feed: bool,
+    pub ledger: LivingLedger, pub probe_stages: BTreeMap<String, String>,
+    pub probe_count: usize, pub probe_cursor: usize, pub probes_focus_feed: bool,
     pub pending_question: Option<ClarifyingQuestion>, pub pending_escalation: Option<PendingEscalation>,
     pub esc_verdict: String, pub esc_note: String, pub esc_focus_note: bool, pub esc_deferred: bool,
     pub pending_permission: Option<PendingPermissionView>, pub pending_permissions: VecDeque<PendingPermissionView>,
     pub pending_provider_error: Option<PendingProviderError>, pub error_cursor: usize,
     pub executor_feed: Vec<String>, pub feed_seq: u64, pub meter_line: String,
     pub busy: bool, pub companion_phase: CompanionPhase, pub pipeline_phase: PipelinePhase,
-    pub phase_started_at: Option<Instant>, pub spinner_tick: usize, pub status_whisper: String,
+    pub phase_started_at: Option<Instant>, pub spinner_tick: usize,
     pub active_error: Option<crate::http_retry::UiError>, pub pending_toasts: Vec<ToastItem>,
     pub wizard: SetupWizardState, pub quick_picker_open: bool, pub quick_picker: ModelPickerState,
     pub quick_picker_retry: Option<RetryableAction>, pub profile_modal_open: bool, pub profile_cursor: usize,
@@ -262,8 +260,8 @@ impl AppState {
             project_id: config.project_id.clone(), conv_id: config.conversation_id.clone(),
             settings: settings.clone(), config_path, data_dir, workspace_dir: config.workspace_dir.clone(),
             persona_path: config.persona_path.clone(), persona_text: load_persona(&config.persona_path),
-            ledger, probe_badges: BTreeMap::new(), probe_stages: BTreeMap::new(),
-            probes: Vec::new(), probe_cursor: 0, probes_focus_feed: false,
+            ledger, probe_stages: BTreeMap::new(),
+            probe_count: 0, probe_cursor: 0, probes_focus_feed: false,
             pending_question, pending_escalation: None,
             esc_verdict: String::new(), esc_note: String::new(), esc_focus_note: false, esc_deferred: false,
             pending_permission: None, pending_permissions: VecDeque::new(), pending_provider_error: None, error_cursor: 0,
@@ -271,7 +269,6 @@ impl AppState {
             meter_line: ResourceMeter::new(config.max_executor_turns, 200_000).format(),
             busy: false, companion_phase: CompanionPhase::Idle, pipeline_phase: PipelinePhase::Idle,
             phase_started_at: None, spinner_tick: 0,
-            status_whisper: "Ready — tell Mochi what you want to build or research.".into(),
             active_error: None, pending_toasts: Vec::new(), wizard,
             quick_picker_open: false, quick_picker, quick_picker_retry: None,
             profile_modal_open: false, profile_cursor: 0, profile_retry: None,
@@ -279,7 +276,7 @@ impl AppState {
             palette_open: false, palette_query: String::new(), palette_cursor: 0,
             sessions: SessionsModalState::default(), workspace_tree,
             active_thread: ThreadTarget::Companion, zoomed_entries: Vec::new(), zoomed_epoch: 0,
-            progress_cursor: 0, left_rail_open: settings.chat_left_rail, right_rail_open: settings.chat_right_rail,
+            progress_cursor: 0, left_rail_open: true, right_rail_open: true,
             last_term_w: 132, settings_section: 0, settings_focus: SettingsFocus::Sidebar,
             general_cursor: 0, ext_cursor: 0, ext_subview: 0, ext_rev: 0,
             ext_rows: Vec::new(), ext_git_commits: 0, cached_readiness: readiness,
@@ -422,22 +419,16 @@ impl AppState {
             }
             UiUpdate::TurnForwarded(s) => {
                 let first = s.lines().next().unwrap_or("turn forwarded");
-                self.status_whisper = format!("Specifier synced: {first}");
                 self.push_feed_line(format!("Specifier<-Comp: {first}"));
             }
             UiUpdate::LedgerUpdated(l) => self.ledger = l,
             UiUpdate::ProbesGenerated(ps) => {
-                for p in &ps {
-                    self.probe_badges.entry(p.name.clone()).or_insert_with(|| "PENDING".into());
-                    self.probe_stages.entry(p.name.clone()).or_insert_with(|| "COMPILED".into());
-                }
-                self.status_whisper = format!("{} Probe(s) compiled · parallel worktrees active", ps.len());
-                self.probes = ps; self.refresh_workspace_tree();
+                for p in &ps { self.probe_stages.entry(p.name.clone()).or_insert_with(|| "COMPILED".into()); }
+                self.probe_count = ps.len(); self.refresh_workspace_tree();
             }
             UiUpdate::ExecEvent(ev) => self.push_executor_event(&ev),
             UiUpdate::EscalationNeeded(esc) => {
                 self.esc_verdict.clear(); self.esc_note.clear(); self.esc_focus_note = false; self.esc_deferred = false;
-                self.status_whisper = format!("Escalation pending ({}/{})", esc.probe_name, esc.request_id);
                 self.pipeline_phase = PipelinePhase::WaitingEscalation { probe_name: esc.probe_name.clone() };
                 self.probe_stages.insert(esc.probe_name.clone(), "ESCALATED".into());
                 self.pending_escalation = Some(esc);
@@ -457,7 +448,6 @@ impl AppState {
                 self.clear_transient_work();
                 let prov_lbl = UserSettings::provider_label_for(&err.provider);
                 self.push_chat_line(format!("Sys: {} error ({} on {prov_lbl}): {}", err.role.label(), err.model, err.error), None);
-                self.status_whisper = format!("{} failed on {prov_lbl} — change model, switch profile, or stop", err.role.label());
                 self.active_error = None; self.error_cursor = 0; self.pending_provider_error = Some(err);
                 if self.pending_permission.is_none() { self.chat_focus = ChatFocus::ProviderError; }
                 self.sync_phase_clock();
@@ -468,7 +458,7 @@ impl AppState {
                 self.project_id = config.project_id; self.conv_id = config.conversation_id; self.workspace_dir = config.workspace_dir;
                 self.chat_history = chat_entries; self.chat_epoch = self.chat_epoch.wrapping_add(1);
                 self.ledger = ledger; self.view = ActiveView::Chat;
-                self.probes.clear(); self.probe_badges.clear(); self.probe_stages.clear();
+                self.probe_count = 0; self.probe_stages.clear();
                 self.executor_feed = vec![IDLE_FEED.into()]; self.feed_seq = self.feed_seq.wrapping_add(1);
                 self.reset_question_inputs();
                 self.chat_focus = if pending_question.is_some() { ChatFocus::QuestionOptions } else { ChatFocus::Composer };
@@ -481,7 +471,6 @@ impl AppState {
             UiUpdate::SetupFinished(r) => {
                 self.wizard.bootstrapping = false; self.cached_readiness = r.clone(); self.wizard.readiness = r; self.wizard.step = WizardStep::Summary;
                 self.push_toast(ToastItem::success("Runtime setup complete"));
-                if self.wizard.readiness.is_complete() { self.status_whisper = "Setup complete — ready.".into(); }
             }
             UiUpdate::SetupCatalogLoaded(models) => { self.wizard.apply_live_catalog(models.clone()); self.quick_picker.apply_live_catalog(models); }
             UiUpdate::ReadinessLoaded(r) => { self.cached_readiness = r.clone(); self.wizard.readiness = r; }
@@ -514,7 +503,7 @@ impl AppState {
                 }
             }
             UiUpdate::ExecFinished(msg) => {
-                self.pipeline_phase = PipelinePhase::Idle; self.status_whisper = msg.clone();
+                self.pipeline_phase = PipelinePhase::Idle;
                 self.push_feed_line(msg.clone()); self.push_chat_line(format!("Milestone: ✓ {msg}"), None);
                 self.refresh_workspace_tree();
                 if self.is_zoomed_thread() { self.zoom_thread(self.active_thread.clone()); }
@@ -536,9 +525,7 @@ impl AppState {
             }
             UiUpdate::WorkerError(err) => {
                 self.clear_transient_work();
-                let ui_err = crate::http_retry::UiError::from_raw(&err);
-                self.status_whisper = format!("{} — press Esc to dismiss", ui_err.title);
-                self.active_error = Some(ui_err); self.sync_phase_clock();
+                self.active_error = Some(crate::http_retry::UiError::from_raw(&err)); self.sync_phase_clock();
             }
         }
     }
@@ -558,11 +545,11 @@ impl AppState {
             }
             ExecutorEvent::ProbeFinished { probe_name, passed, cache_hits } => {
                 let b = if *passed { "PASS" } else { "FAIL" };
-                self.probe_badges.insert(probe_name.clone(), b.into()); self.probe_stages.insert(probe_name.clone(), b.into());
+                self.probe_stages.insert(probe_name.clone(), b.into());
                 format!("probe `{probe_name}` -> [{b}] (cache={cache_hits})")
             }
             ExecutorEvent::CircuitTripped { probe_name, request_id, streak } => {
-                self.probe_badges.insert(probe_name.clone(), "APPEAL".into()); self.probe_stages.insert(probe_name.clone(), "APPEAL".into());
+                self.probe_stages.insert(probe_name.clone(), "APPEAL".into());
                 format!("circuit tripped `{probe_name}/{request_id}` ({streak})")
             }
             ExecutorEvent::AppealResolved { summary } => format!("appeal: {summary}"),
@@ -570,6 +557,6 @@ impl AppState {
             ExecutorEvent::Compacted { count } => format!("emergency compacted (#{count})"),
             ExecutorEvent::ParseError { turn, error } => format!("turn {turn} retry: {error}"),
         };
-        self.status_whisper = line.clone(); self.push_feed_line(line);
+        self.push_feed_line(line);
     }
 }

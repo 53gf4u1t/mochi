@@ -9,7 +9,7 @@ use mochi::llm::{LlmClient, ProviderClient};
 use mochi::companion::{Companion, UserAnswer};
 use mochi::probe_hub::ProbeHub;
 use mochi::rag::RagStore;
-use mochi::rust_probe::load_rust_probe;
+use mochi::rust_probe::load_rust_probe_caged;
 use std::fs;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -58,7 +58,7 @@ fn main() {
         if !s.contains("hydrate") { std::process::exit(1); }
     }
 }"####)?;
-    let probe_b = load_rust_probe(&pf, dir_b.path(), &cfg_b.cache_dir.join("probe_bins"))?;
+    let probe_b = load_rust_probe_caged(&pf, &cfg_b.cache_dir.join("probe_bins"), None, true)?;
     let mut exec = ExecutorLoop::new(&cfg_b, llm.as_ref(), vec![probe_b], None, &specifier).with_readonly_probe_paths(vec![pf]);
     let out = exec.run("Build executable Adapter at adapters/habit_sqlite_probe handling add_habit, cleanup reset, finalize.", &mut |ev| {
         if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }

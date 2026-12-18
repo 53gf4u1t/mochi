@@ -1,6 +1,6 @@
 use crate::{session::SessionStore, theme::Theme, tui_state::{ChatUiAction, UiCommand}};
 use opentui::prelude::*;
-use std::{cell::RefCell, path::Path, rc::Rc, time::{SystemTime, UNIX_EPOCH}};
+use std::{cell::RefCell, path::Path, rc::Rc};
 
 const HINT_PAIRS: &[(&str, &str)] = &[("↑/↓", "move"), ("enter", "open"), ("n", "new"), ("/", "filter"), ("esc", "close")];
 const EMPTY_MSG: &str = "  No matching conversations — press n to start one.";
@@ -15,11 +15,6 @@ pub struct SessionItem {
 pub struct SessionsModalState { pub open: bool, pub items: Vec<SessionItem>, pub cursor: usize, pub filter: String, pub filtering: bool }
 
 impl SessionsModalState {
-    pub fn open_and_refresh(&mut self, data_dir: &Path, active_proj: Option<&str>, active_conv: Option<&str>) {
-        self.items = load_all_sessions(data_dir, active_proj, active_conv);
-        self.filter.clear(); self.filtering = false;
-        self.cursor = self.items.iter().position(|it| it.is_active).unwrap_or(0); self.open = true;
-    }
     pub fn filtered_items(&self) -> Vec<&SessionItem> {
         let q = self.filter.trim();
         if q.is_empty() { return self.items.iter().collect(); }
@@ -145,7 +140,7 @@ impl SessionsModal {
             }
         }
 
-        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let now_ms = crate::fs_util::now_unix_ms();
         let (proj_palette, mut proj_idx, mut prev_pid) = ([t.blue, t.lavender, t.peach, t.teal, t.accent], 0usize, "");
         for (idx, (row, it)) in pool.iter().zip(matches.iter()).enumerate() {
             if it.project_id != prev_pid { if !prev_pid.is_empty() { proj_idx += 1; } prev_pid = &it.project_id; }

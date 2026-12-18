@@ -42,7 +42,7 @@ pub fn project_id_for_root(root: &Path) -> (String, String, PathBuf) {
     let h = blake3::hash(canon.to_string_lossy().as_bytes()).to_hex();
     (format!("{}-{}", sanitize_slug(&name), &h[..8]), name, canon)
 }
-pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()> { crate::fs_util::atomic_write(path, serde_json::to_string_pretty(val)?) }
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()> { crate::fs_util::save_json_atomic(path, val) }
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T> {
     Ok(serde_json::from_str(&fs::read_to_string(path).with_context(|| format!("read {label} {}", path.display()))?)?)
 }

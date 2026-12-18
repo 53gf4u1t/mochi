@@ -1,7 +1,7 @@
-use crate::ext_router::{AgentRole, ExtensionKind, ExtensionsStore, RouteSubject};
+use crate::{ext_router::{AgentRole, ExtensionKind, ExtensionsStore, RouteSubject}, fs_util::{git_clone_temp, is_git_url}};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::{collections::{BTreeMap, HashSet}, fs, io::Read, path::{Component, Path, PathBuf}, process::Command};
+use std::{collections::{BTreeMap, HashSet}, fs, io::Read, path::{Component, Path, PathBuf}};
 use walkdir::WalkDir;
 
 const MAX_READ_SKILL_CHARS: usize = 12_000;
@@ -157,12 +157,9 @@ pub fn install_skill(source: &str, data_dir: &Path) -> Result<Vec<SkillEntry>> {
     let src_path = PathBuf::from(source);
     let (search_root, _tmp_guard) = if src_path.exists() {
         (src_path, None)
-    } else if source.starts_with("http://") || source.starts_with("https://") || source.starts_with("git@") {
-        let tmp = tempfile::tempdir().context("create temp dir for skill clone")?;
-        if !Command::new("git").args(["clone", "--depth", "1", source]).arg(tmp.path()).status().context("git clone skill")?.success() {
-            bail!("git clone failed for {source}");
-        }
-        (tmp.path().to_path_buf(), Some(tmp))
+    } else if is_git_url(source) {
+        let (path, tmp) = git_clone_temp(source, "skill")?;
+        (path, Some(tmp))
     } else { bail!("skill source not found: {source}"); };
     let found: Vec<PathBuf> = WalkDir::new(&search_root).max_depth(5).follow_links(false).into_iter()
         .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.')).flatten()
@@ -214,6 +211,7 @@ pub fn remove_skill(name: &str, data_dir: &Path) -> Result<bool> {
     Ok(removed)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn exec_read_skill(skills: &[SkillEntry], name: &str, file: Option<&str>) -> String {
     exec_read_skill_for_role(skills, None, name, file)
 }

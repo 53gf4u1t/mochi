@@ -1,10 +1,10 @@
 use crate::{
     clone_trainer::{CloneTuneConfig, CloneTunePreset}, companion::UserAnswer,
     config::{DeciderKind, ModelRole, UserSettings, save_persona}, model_picker::ModelPickerAction,
-    sandbox::PermissionDecision, setup_wizard::{ProfileSubView, ProviderSubView, WizardAction, handle_inline_pane_key},
-    tui_dock::MAX_Q_OPTS, tui_modals::{handle_wizard_key_mod, palette_entries}, tui_sessions::handle_sessions_key,
-    tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, CompanionPhase, PipelinePhase, RetryableAction, SettingsFocus, ThreadDisplayEntry, TreeActivate, UiCommand},
-    tui_toast::ToastItem,
+    sandbox::PermissionDecision, setup_wizard::{ProfileSubView, ProviderSubView, WizardAction, handle_inline_pane_key, handle_wizard_key},
+    tui_dock::MAX_Q_OPTS, tui_modals::palette_entries, tui_sessions::handle_sessions_key,
+    tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, CompanionPhase, PipelinePhase, RetryableAction, SettingsFocus, UiCommand},
+    tui_toast::ToastItem, tui_workspace_tree::{ThreadDisplayEntry, TreeActivate},
 };
 use opentui::input::{KeyCode, Modifiers};
 use std::path::PathBuf;
@@ -61,9 +61,8 @@ impl AppState {
     }
     fn commit_settings(&mut self, prev: UserSettings, err_title: &str, msg: String) -> bool {
         if let Err(e) = self.settings.save_to(&self.config_path) { self.settings = prev; self.push_toast(ToastItem::error(err_title, e.to_string())); return false; }
-        self.whisper_info(msg); true
+        self.push_toast(ToastItem::info(msg)); true
     }
-    fn whisper_info(&mut self, msg: String) { self.status_whisper = msg.clone(); self.push_toast(ToastItem::info(msg)); }
 
     pub fn handle_key(&mut self, code: KeyCode, modifiers: Modifiers) -> Option<UiCommand> {
         let ctrl = modifiers.contains(Modifiers::CTRL);
@@ -89,7 +88,7 @@ impl AppState {
             }
         }
         if self.wizard.active {
-            let act = handle_wizard_key_mod(&mut self.wizard, &mut self.chat_history, code, modifiers);
+            let act = handle_wizard_key(&mut self.wizard, &mut self.chat_history, code);
             let reloaded = matches!(act, WizardAction::Close | WizardAction::Launch) && self.reload_settings_from_disk();
             return self.wizard_action_cmd(&act).or_else(|| reloaded.then_some(UiCommand::ProviderSwitched));
         }
@@ -180,16 +179,15 @@ impl AppState {
         self.profile_cursor = self.settings.active_profile.as_deref().and_then(|ap| profiles.iter().position(|(n, _)| n.eq_ignore_ascii_case(ap) != want_alt)).unwrap_or(0);
         self.profile_retry = retry; self.profile_modal_open = true;
     }
-    pub fn handle_quick_picker_key(&mut self, code: KeyCode) -> Option<UiCommand> { let act = self.quick_picker.handle_key(code, false); self.finish_quick_picker_action(act) }
+    pub fn handle_quick_picker_key(&mut self, code: KeyCode) -> Option<UiCommand> { let act = self.quick_picker.handle_key(code); self.finish_quick_picker_action(act) }
     pub fn finish_quick_picker_action(&mut self, act: ModelPickerAction) -> Option<UiCommand> {
         let save_qp = |st: &mut Self, err: &str| { let qp = st.quick_picker.clone(); st.update_and_save_settings(err, err, |s| { qp.apply_to_settings(s); Ok(()) }) };
         match act {
-            ModelPickerAction::None | ModelPickerAction::StepPrev | ModelPickerAction::StepNext => None,
+            ModelPickerAction::None => None,
             ModelPickerAction::Close => { self.quick_picker_open = false; self.quick_picker_retry = None; None }
             ModelPickerAction::Assigned { role, label, .. } => {
                 if !save_qp(self, "Failed to save model") { return None; }
-                let msg = format!("{} -> {label}", role.label());
-                self.status_whisper = msg.clone(); self.push_toast(ToastItem::success(msg));
+                self.push_toast(ToastItem::success(format!("{} -> {label}", role.label())));
                 if self.quick_picker.locked_role.is_some() {
                     self.quick_picker_open = false;
                     let retry = self.quick_picker_retry.take();
@@ -216,14 +214,14 @@ impl AppState {
     }
     pub fn apply_profile_named(&mut self, name: &str) -> bool {
         if !self.update_and_save_settings("Unknown profile", "Failed to save profile", |s| { s.apply_profile(name)?; Ok(()) }) { return false; }
-        self.status_whisper = format!("Switched to profile '{name}'."); self.push_toast(ToastItem::success(format!("Profile: {name}"))); true
+        self.push_toast(ToastItem::success(format!("Profile: {name}"))); true
     }
     pub fn resolve_provider_error(&mut self, choice: usize) -> Option<UiCommand> {
         let err = self.pending_provider_error.take()?;
         self.error_cursor = 0; self.chat_focus = ChatFocus::Composer;
         match choice {
             0 => self.open_quick_picker(Some(err.role), err.retry_action), 1 => { self.open_profile_modal(err.retry_action); None }
-            2 => self.dispatch_retry_action(err.retry_action), _ => { self.status_whisper = "Stopped after model error.".into(); None }
+            2 => self.dispatch_retry_action(err.retry_action), _ => None,
         }
     }
     fn dispatch_retry_action(&mut self, action: Option<RetryableAction>) -> Option<UiCommand> {
@@ -248,7 +246,7 @@ impl AppState {
         } else {
             self.pending_permission = None;
             if matches!(self.pipeline_phase, PipelinePhase::WaitingPermission { .. }) {
-                self.pipeline_phase = PipelinePhase::ExecutingWorktrees { total: self.probes.len().max(1), completed: 0, active_detail: "resumed".into() };
+                self.pipeline_phase = PipelinePhase::ExecutingWorktrees { total: self.probe_count.max(1), completed: 0, active_detail: "resumed".into() };
             }
             self.chat_focus = if self.pending_escalation.is_some() && !self.esc_deferred { ChatFocus::EscalationVerdict }
                 else if self.active_question_expanded() && self.pre_perm_focus == ChatFocus::QuestionOptions { ChatFocus::QuestionOptions }
@@ -400,7 +398,7 @@ impl AppState {
         None
     }
     fn cancel_active_work(&mut self) -> UiCommand {
-        self.clear_transient_work(); self.busy = false; self.status_whisper = "Stopped active work.".into(); self.push_toast(ToastItem::info("Stopped active work")); UiCommand::CancelActiveWork
+        self.clear_transient_work(); self.busy = false; self.push_toast(ToastItem::info("Stopped active work")); UiCommand::CancelActiveWork
     }
     fn handle_settings_key(&mut self, code: KeyCode) -> Option<UiCommand> {
         use crate::tui_views_extra::{SEC_APPEARANCE, SEC_EXTENSIONS, SEC_GENERAL, SEC_PERSONA, SETTINGS_SECTIONS};
@@ -410,8 +408,8 @@ impl AppState {
                 else if code == KeyCode::Escape {
                     self.editing_persona = false; self.settings_focus = SettingsFocus::Sidebar;
                     match save_persona(&self.persona_path, &self.persona_text) {
-                        Ok(()) => { self.status_whisper = "Saved PERSONA.md.".into(); self.push_toast(ToastItem::success("Saved PERSONA.md")); }
-                        Err(e) => { self.status_whisper = format!("Failed to save PERSONA.md: {e}"); self.push_toast(ToastItem::error("Failed to save PERSONA.md", e.to_string())); }
+                        Ok(()) => self.push_toast(ToastItem::success("Saved PERSONA.md")),
+                        Err(e) => self.push_toast(ToastItem::error("Failed to save PERSONA.md", e.to_string())),
                     }
                 }
             }
@@ -425,7 +423,7 @@ impl AppState {
         if code == KeyCode::Tab && !self.settings_is_editing_text() && !self.settings_is_filtering_models() { self.settings_focus = SettingsFocus::Sidebar; return None; }
         if self.settings_section == SEC_EXTENSIONS && matches!(code, KeyCode::Left | KeyCode::Right) { self.ext_subview = usize::from(code == KeyCode::Right); return None; }
         if let Some(kind) = self.settings_inline_pane_kind() {
-            let act = handle_inline_pane_key(&mut self.wizard, kind, &mut self.chat_history, code, false, kind == crate::config_panes::ConfigPaneKind::Clone);
+            let act = handle_inline_pane_key(&mut self.wizard, kind, &mut self.chat_history, code, kind == crate::config_panes::ConfigPaneKind::Clone);
             return self.finish_inline_pane_action(act);
         }
         if code == KeyCode::Escape { self.settings_focus = SettingsFocus::Sidebar; return None; }
@@ -461,7 +459,6 @@ impl AppState {
         self.reload_settings_from_disk();
         match act {
             WizardAction::BackToSidebar => { self.settings_focus = SettingsFocus::Sidebar; None }
-            WizardAction::CycleTurnBudget => self.cycle_turn_budget().then_some(UiCommand::ProviderSwitched),
             WizardAction::ToggleClonePause => { self.toggle_clone_pause(); None }
             WizardAction::ExtensionsSynced => { self.pending_toasts.extend(self.wizard.drain_toasts()); self.ext_rev = self.ext_rev.wrapping_add(1); Some(UiCommand::RefreshExtData { rev: self.ext_rev }) }
             WizardAction::SyncExtensions(ok_prefix) => Some(UiCommand::SyncExtensions { ok_prefix, rev: self.ext_rev }),
@@ -527,7 +524,7 @@ impl AppState {
         if let Err(e) = self.settings.clone_tune.save_live_config(&CloneTuneConfig::live_config_path(&self.data_dir)) { self.settings.clone_tune = prev; let _ = self.settings.save_to(&self.config_path); self.push_toast(ToastItem::error("Failed to update live trainer config", e.to_string())); return; }
         self.clone_metrics.preset = self.settings.clone_tune.preset.label().into();
         self.clone_metrics.state = if self.settings.clone_tune.paused { "paused".into() } else { "idle".into() };
-        self.whisper_info(format!("Clone tune: {} ({})", self.clone_metrics.preset, self.clone_metrics.state));
+        self.push_toast(ToastItem::info(format!("Clone tune: {} ({})", self.clone_metrics.preset, self.clone_metrics.state)));
     }
     fn toggle_decider_kind(&mut self) -> bool {
         let prev = self.settings.clone();
@@ -574,7 +571,7 @@ impl AppState {
         } else {
             let m = &mcps[idx - plugins.len() - skills.len()]; let en = toggle(&mut store.mcps, &m.name, &m.source); store.save_to(&path).map(|()| format!("MCP '{}' {}", m.name, lbl(en)))
         };
-        match res { Ok(msg) => { self.ext_rev = self.ext_rev.wrapping_add(1); self.whisper_info(msg); } Err(e) => self.push_toast(ToastItem::error("Failed to save extension state", e.to_string())) }
+        match res { Ok(msg) => { self.ext_rev = self.ext_rev.wrapping_add(1); self.push_toast(ToastItem::info(msg)); } Err(e) => self.push_toast(ToastItem::error("Failed to save extension state", e.to_string())) }
     }
 }
 

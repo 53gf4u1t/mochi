@@ -565,7 +565,7 @@ use std::io::Read;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--describe") {
-        println!("{}", r#"{"name":"p","resource_version":"v2","requests":[{"id":"r1","spec_code":"output contains ok","action":"run","payload":{},"stake":6,"check":{"kind":"rust_check"}}]}"#);
+        println!("{}", r#"{"name":"p","requests":[{"id":"r1","spec_code":"output contains ok","action":"run","payload":{},"stake":6,"check":{"kind":"rust_check"}}]}"#);
     } else if args.get(1).map(String::as_str) == Some("--check") {
         let mut s = String::new();
         let _ = std::io::stdin().read_to_string(&mut s);
@@ -590,7 +590,9 @@ fn main() {
     match res {
         AppealResolution::ProbeFixed { explanation, updated_probe } => {
             assert_eq!(explanation, "fixed on disk");
-            assert_eq!(updated_probe.expect("compiled probe returned").resource_version, "v2");
+            let up = updated_probe.expect("compiled probe returned");
+            assert_eq!(up.name, "p");
+            assert!(up.probe_source_hash.is_some());
         }
         other => panic!("expected ProbeFixed, got {other:?}"),
     }

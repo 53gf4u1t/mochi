@@ -70,20 +70,15 @@ pub fn extensions_mcp_path(data_dir: &Path) -> PathBuf { extensions_root(data_di
 fn sync_manifest_path(ext_dir: &Path) -> PathBuf { ext_dir.join(".mochi-sync.json") }
 
 pub fn load_sync_manifest(data_dir: &Path) -> SyncManifest {
-    fs::read_to_string(sync_manifest_path(&extensions_root(data_dir))).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    crate::fs_util::load_json_or_default(&sync_manifest_path(&extensions_root(data_dir)))
 }
 
 fn save_sync_manifest(ext_dir: &Path, m: &SyncManifest) -> Result<()> {
-    atomic_write(sync_manifest_path(ext_dir), serde_json::to_string_pretty(m)?)
+    crate::fs_util::save_json_atomic(&sync_manifest_path(ext_dir), m)
 }
 
-fn lock_extensions_repo(data_dir: &Path) -> Result<fs::File> {
-    fs::create_dir_all(data_dir)?;
-    let lock_path = data_dir.join(".extensions.lock");
-    let f = fs::OpenOptions::new().create(true).read(true).write(true).truncate(false)
-        .open(&lock_path).with_context(|| format!("open {}", lock_path.display()))?;
-    f.lock().with_context(|| format!("lock {}", lock_path.display()))?;
-    Ok(f)
+fn lock_extensions_repo(data_dir: &Path) -> Result<crate::fs_util::FileLock> {
+    crate::fs_util::lock_file(&data_dir.join(".extensions.lock"))
 }
 
 pub fn ensure_extensions_repo(data_dir: &Path) -> Result<PathBuf> {
@@ -379,6 +374,7 @@ fn read_skill_index_body(skill: &SkillEntry) -> String {
     out
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn search_extensions_fts(workspace: &Path, data_dir: &Path, conv_ephemeral: Option<&Path>, store: &ExtensionsStore, role_filter: Option<AgentRole>, query: &str, limit: usize) -> Result<Vec<ExtSearchHit>> {
     Ok(search_extensions_fts_batch(workspace, data_dir, conv_ephemeral, store, role_filter, &[query.to_string()], limit)?.0)
 }

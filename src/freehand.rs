@@ -28,6 +28,7 @@ impl<'a> FreehandDriver<'a> {
             if !custom_compaction && caps.context_length > 0 { self.context_limit = config.effective_context_budget(Some(caps.context_length)); meter.context_limit = self.context_limit; }
         }
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn maybe_gc_or_compact(&self, transcript: &mut Transcript, meter: &ResourceMeter, llm: &dyn LlmClient) -> Result<(Option<SelfPruneStats>, Option<usize>)> {
         self.maybe_gc_or_compact_for(transcript, meter, llm, "freehand", "")
     }
@@ -105,7 +106,7 @@ pub fn apply_guarded_mark_prunable(agent: GuardAgent, llm: &dyn LlmClient, trans
 
 fn sanitize_tool_args(raw: &str) -> String { if serde_json::from_str::<Value>(raw).is_ok_and(|v| v.is_object()) { raw.to_string() } else { r#"{"_truncated_invalid_json":true}"#.into() } }
 
-pub fn normalize_tool_calls(reply: &ModelResponse, prefix: &str, step: usize) -> (Vec<ResponseItem>, Vec<(String, String, String)>) {
+pub fn normalize_tool_calls(reply: &ModelResponse) -> (Vec<ResponseItem>, Vec<(String, String, String)>) {
     let (mut calls, mut sanitized) = (Vec::new(), Vec::with_capacity(reply.output.len()));
     for item in &reply.output {
         match item {
@@ -117,13 +118,5 @@ pub fn normalize_tool_calls(reply: &ModelResponse, prefix: &str, step: usize) ->
             other => sanitized.push(other.clone()),
         }
     }
-    if !calls.is_empty() { return (sanitized, calls); }
-    let text = reply.output_text();
-    if let Ok(val) = extract_json_value(&text) && let Some(act) = val.get("action").and_then(Value::as_str) {
-        let (cid, args) = (format!("{prefix}_{step}"), val.to_string());
-        let mut out: Vec<ResponseItem> = sanitized.into_iter().filter(|it| matches!(it, ResponseItem::Reasoning { .. })).collect();
-        out.push(ResponseItem::function_call(&cid, act, &args));
-        return (out, vec![(cid, act.to_string(), args)]);
-    }
-    (sanitized, Vec::new())
+    (sanitized, calls)
 }
