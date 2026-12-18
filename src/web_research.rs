@@ -51,7 +51,7 @@ impl WebToolkit {
 #[derive(Debug, Clone)]
 pub struct ResearchNotification { pub research_id: String, pub ok: bool, pub report: String }
 #[derive(Default)]
-struct WorkerGuardState { contract_toml: String, queries_run: Vec<String>, urls_fetched: Vec<String> }
+struct WorkerGuardState { prohibitions: Vec<String>, queries_run: Vec<String>, urls_fetched: Vec<String> }
 struct WorkerSlot { handle: Option<JoinHandle<()>>, history: Arc<Mutex<Vec<ResponseItem>>>, guard_state: Arc<Mutex<WorkerGuardState>>, running: Arc<AtomicBool>, plan_norm: String }
 
 pub struct WebResearchManager {
@@ -119,7 +119,7 @@ impl WebResearchManager {
             &toml_text, &EnvelopeMeta::default(), now, now,
         );
         let history = Arc::new(Mutex::new(vec![ResponseItem::user(env)]));
-        let guard_state = Arc::new(Mutex::new(WorkerGuardState { contract_toml: toml_text, ..Default::default() }));
+        let guard_state = Arc::new(Mutex::new(WorkerGuardState { prohibitions: pkt.boundaries.prohibitions.clone(), ..Default::default() }));
         let running = Arc::new(AtomicBool::new(true));
         let ctx = self.build_worker_ctx(id.clone(), Arc::clone(&history), Arc::clone(&guard_state), Arc::clone(&running));
         let handle = tokio::spawn(async move { run_worker_task(ctx).await });
@@ -137,6 +137,7 @@ impl WebResearchManager {
         };
         let ctx = self.build_worker_ctx(research_id.to_string(), history, guard_state, running);
         ctx.running.store(true, Ordering::Relaxed);
+        let delta_prohibs = pkt.delta.prohibitions.clone();
         let handle = tokio::spawn(async move {
             let now = now_unix_ms();
             let env = render_envelope(
@@ -144,7 +145,15 @@ impl WebResearchManager {
                 &delta_toml, &EnvelopeMeta::default(), now, now,
             );
             ctx.history.lock().await.push(ResponseItem::user(env));
-            ctx.guard_state.lock().await.contract_toml.push_str(&format!("\n# Follow-up delta\n{delta_toml}"));
+            if !delta_prohibs.is_empty() {
+                let mut gs = ctx.guard_state.lock().await;
+                for p in delta_prohibs {
+                    let t = p.trim();
+                    if !t.is_empty() && !gs.prohibitions.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        gs.prohibitions.push(t.to_string());
+                    }
+                }
+            }
             run_worker_task(ctx).await;
         });
         if let Some(slot) = self.slots.get_mut(research_id) { slot.handle = Some(handle); }
@@ -248,11 +257,11 @@ async fn execute_worker_loop(ctx: &WorkerCtx) -> Result<String> {
             let txt = resp.output_text().trim().to_string();
             return Ok(if txt.is_empty() { "No facts extracted.".into() } else { txt });
         }
-        let (contract_toml, already_q, already_u) = {
+        let (prohibitions, already_q, already_u) = {
             let gs = ctx.guard_state.lock().await;
-            (gs.contract_toml.clone(), gs.queries_run.clone(), gs.urls_fetched.clone())
+            (gs.prohibitions.clone(), gs.queries_run.clone(), gs.urls_fetched.clone())
         };
-        let gctx = GuardContext { agent: GuardAgent::WebResearchAgent.as_str().into(), contract_toml, ..Default::default() };
+        let gctx = GuardContext { prohibitions, ..Default::default() };
         let results = join_all(calls.into_iter().map(|(cid, name, args)| {
             let (tk_c, cfg_c, llm_c, ctx_c, aq, au) = (ctx.tk.clone(), ctx.config.clone(), Arc::clone(&ctx.llm), gctx.clone(), already_q.clone(), already_u.clone());
             async move {
@@ -441,7 +450,7 @@ pub async fn handle_web_research_call_guarded(
             if !rid.is_empty() && !mgr.has_slot(rid) {
                 return Some((false, record_stage1_block(llm, agent, "web_research_kill", "unknown_research_id", format!("Blocked [unknown_research_id]: not found: {rid}"), reason).feedback));
             }
-            let verdict = guard_web_research_kill(agent, config, llm, gctx, rid, reason).await;
+            let verdict = guard_web_research_kill(agent, llm, rid, reason);
             if !verdict.passed { return Some((false, verdict.feedback)); }
             (false, mgr.kill(rid))
         }

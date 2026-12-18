@@ -208,7 +208,6 @@ impl ProjectFactAgent {
             let mut idx = 0usize;
             while idx < calls.len() {
                 let gctx = GuardContext {
-                    agent: GuardAgent::ProjectFactAgent.as_str().into(),
                     contract_toml: question.to_string(),
                     full_transcript_path: full_tx_str.clone(),
                     receipt: Some(receipt.clone()),
@@ -230,7 +229,7 @@ impl ProjectFactAgent {
                 idx += 1;
                 match dispatch_common_tool(
                     GuardAgent::ProjectFactAgent, &self.config, self.llm.as_ref(), &gctx, cid, name, args,
-                    None, Some(&mut self.context_gate), &mut breaker, &mut pending_redirect, Some(&mut receipt),
+                    None, Some(&mut self.context_gate), &mut breaker, &mut pending_redirect,
                     Some(&mut self.web), Some(&mut self.sched), &mut self.transcript, &mut self.meter,
                 ).await? {
                     CommonToolOutcome::Aborted(msg) => { close_skipped_calls(&calls[idx..], &msg, &mut self.transcript)?; return Ok(format!("ProjectFactAgent {msg}")); }

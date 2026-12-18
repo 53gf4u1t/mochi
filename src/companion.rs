@@ -317,7 +317,7 @@ impl Companion {
     fn build_guard_ctx(&self) -> GuardContext {
         let probes = snapshot_probes_compact(&self.config.probes_dir(), &self.config.ledger_path()).into_iter().map(|(k, v)| format!("{k}: {v}")).collect();
         GuardContext {
-            agent: GuardAgent::Companion.as_str().into(), latest_user_message: self.format_verbatim_human_turns(),
+            latest_user_message: self.format_verbatim_human_turns(),
             active_probes: probes, available_attachments: self.list_attachment_paths(),
             full_transcript_path: self.transcript.full_log_path().map(|p| p.display().to_string()).unwrap_or_default(),
             receipt: Some(self.receipt.clone()), ..Default::default()
@@ -502,7 +502,7 @@ impl Companion {
                 idx += 1;
                 match dispatch_common_tool(
                     GuardAgent::Companion, &self.config, self.llm.as_ref(), &gctx, cid, name, raw_args,
-                    None, Some(&mut self.context_gate), &mut breaker, &mut pending_redirect, Some(&mut self.receipt),
+                    None, Some(&mut self.context_gate), &mut breaker, &mut pending_redirect,
                     Some(&mut self.web), Some(&mut self.sched), &mut self.transcript, &mut self.meter,
                 ).await? {
                     CommonToolOutcome::Aborted(msg) => { close_skipped_calls(&non_ask[idx..], &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
@@ -646,6 +646,13 @@ impl Companion {
             flush_breaker_redirect(pending_redirect, &mut self.transcript, &mut self.meter)?;
 
             if let Some((ask_cid, _, ask_raw)) = ask_call {
+                let gctx = self.build_guard_ctx();
+                let gv = guard_ask_question(&self.config, self.llm.as_ref(), &gctx, &extract_json_value(&ask_raw).unwrap_or_else(|_| json!({}))).await;
+                if !gv.passed {
+                    self.transcript.sync_meter(&mut self.meter);
+                    self.transcript.push(ResponseItem::function_call_output(ask_cid, format!("{}\n{}", gv.feedback, self.meter.format())))?;
+                    continue;
+                }
                 if !self.ask_call_index.is_multiple_of(2) { self.ask_call_index += 1; }
                 let even_idx = self.ask_call_index;
                 outcome.question = Some(self.complete_ask_question_two_beat(ask_cid, parse_ask_args(&ask_raw), Vec::new(), even_idx, &instructions, &tools, self.context_limit, &sid).await);
@@ -749,7 +756,7 @@ impl Companion {
                     let gctx = self.build_guard_ctx();
                     let out = if is_schedule_tool(&name) {
                         let v = extract_json_value(&raw_args).unwrap_or_else(|_| json!({}));
-                        let gv = guard_schedule(GuardAgent::Companion, &self.config, self.llm.as_ref(), &gctx, &v).await;
+                        let gv = guard_schedule(GuardAgent::Companion, self.llm.as_ref(), &v);
                         if gv.passed { self.sched.handle_tool_call(&raw_args) } else { gv.feedback }
                     } else if name == "manage_extension" {
                         self.run_manage_extension(&gctx, &raw_args, &raw_args).await.1

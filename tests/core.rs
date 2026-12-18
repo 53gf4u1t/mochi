@@ -945,7 +945,7 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
         tk,
         Some(dir.path().join("research")),
     );
-    let gctx = GuardContext { agent: "specifier".into(), contract_toml: "test task".into(), ..Default::default() };
+    let gctx = GuardContext { contract_toml: "test task".into(), ..Default::default() };
 
     // 1. First spawn succeeds and signals dispatched_ok == true.
     let spawn1 = serde_json::json!({

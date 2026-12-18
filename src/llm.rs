@@ -25,7 +25,7 @@ use tokio::sync::OnceCell;
 
 const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DECISION_QUESTIONS_PER_REQ: usize = 4;
-const MAX_FREELLMAPI_DECISION_BYTES: usize = 7_600;
+const MAX_FREELLMAPI_DECISION_BYTES: usize = 6_800;
 
 // --- OpenAI Responses API & Chat Completions Wire Types ---
 // Note: `temperature` is intentionally omitted on both wire requests (reasoning models reject it).
@@ -667,37 +667,147 @@ pub fn compact_middle_str(s: &str, max_chars: usize) -> String {
     let tail: String = s.chars().skip(total.saturating_sub(tail_n)).collect();
     format!("{head}\n...[omitted {} chars]...\n{tail}", total.saturating_sub(head_n + tail_n))
 }
+fn json_str_bytes(s: &str) -> usize { serde_json::to_string(s).map_or(s.len() + 2, |j| j.len()) }
+fn compact_middle_to_json_bytes(s: &str, max_json_bytes: usize) -> String {
+    if json_str_bytes(s) <= max_json_bytes { return s.to_string(); }
+    let chars: Vec<char> = s.chars().collect();
+    if max_json_bytes <= 44 {
+        let mut out = String::new();
+        for ch in chars {
+            out.push(ch);
+            if json_str_bytes(&out) > max_json_bytes { out.pop(); break; }
+        }
+        return out;
+    }
+    let (mut lo, mut hi) = (40usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cand = compact_middle_str(s, mid);
+        if json_str_bytes(&cand) <= max_json_bytes { lo = mid; } else { hi = mid - 1; }
+    }
+    let cand = compact_middle_str(s, lo);
+    if json_str_bytes(&cand) <= max_json_bytes { return cand; }
+    let mut out = String::new();
+    for ch in chars {
+        out.push(ch);
+        if json_str_bytes(&out) > max_json_bytes { out.pop(); break; }
+    }
+    out
+}
+fn is_protected_key(k: &str) -> bool {
+    matches!(k, "user_messages" | "prohibitions" | "probe_constraints" | "reason")
+}
 fn find_longest_string_mut<'a>(
-    v: &'a mut Value, respect_protected: bool, in_protected: bool, min_bytes: usize, best: &mut Option<(usize, &'a mut String)>,
+    v: &'a mut Value, respect_protected: bool, in_protected: bool, min_json_bytes: usize, best: &mut Option<(usize, &'a mut String)>,
 ) {
     match v {
-        Value::String(s) => if (!respect_protected || !in_protected) && s.len() > min_bytes && best.as_ref().is_none_or(|(n, _)| s.len() > *n) {
-            *best = Some((s.len(), s));
-        },
-        Value::Array(arr) => for item in arr { find_longest_string_mut(item, respect_protected, in_protected, min_bytes, best); },
+        Value::String(s) => {
+            let jb = json_str_bytes(s);
+            if (!respect_protected || !in_protected) && jb > min_json_bytes && best.as_ref().is_none_or(|(n, _)| jb > *n) {
+                *best = Some((jb, s));
+            }
+        }
+        Value::Array(arr) => for item in arr { find_longest_string_mut(item, respect_protected, in_protected, min_json_bytes, best); },
         Value::Object(map) => for (k, val) in map.iter_mut() {
-            let prot = in_protected || matches!(k.as_str(), "user_messages" | "prohibitions" | "probe_constraints" | "reason");
-            find_longest_string_mut(val, respect_protected, prot, min_bytes, best);
+            find_longest_string_mut(val, respect_protected, in_protected || is_protected_key(k), min_json_bytes, best);
         },
         _ => {}
     }
 }
-/// Deterministically shrinks the longest non-protected string leaves in `state` until its serialized JSON fits `max_bytes`.
+fn trim_largest_array(v: &mut Value, respect_protected: bool, in_protected: bool) -> bool {
+    fn find<'a>(v: &'a mut Value, respect_protected: bool, in_protected: bool, best: &mut Option<(usize, &'a mut Vec<Value>)>) {
+        match v {
+            Value::Array(arr) => {
+                if (!respect_protected || !in_protected) && arr.len() > 3 {
+                    let sz = serde_json::to_vec(arr).map_or(0, |b| b.len());
+                    if best.as_ref().is_none_or(|(n, _)| sz > *n) { *best = Some((sz, arr)); }
+                } else {
+                    for it in arr { find(it, respect_protected, in_protected, best); }
+                }
+            }
+            Value::Object(map) => for (k, val) in map.iter_mut() { find(val, respect_protected, in_protected || is_protected_key(k), best); },
+            _ => {}
+        }
+    }
+    let mut best = None;
+    find(v, respect_protected, in_protected, &mut best);
+    let Some((_, arr)) = best else { return false };
+    let n = arr.len();
+    let keep = (n / 2).max(2);
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let omitted = n - head - tail;
+    let tail_items: Vec<Value> = arr.drain(n - tail..).collect();
+    arr.truncate(head);
+    arr.push(Value::String(format!("...[{omitted} items omitted]...")));
+    arr.extend(tail_items);
+    true
+}
+fn drop_largest_key(v: &mut Value, respect_protected: bool) -> bool {
+    let Some(map) = v.as_object_mut() else { return false };
+    if map.len() <= 1 { return false; }
+    if map.contains_key("context") { map.remove("context"); return true; }
+    let victim = map.iter().filter(|(k, _)| !respect_protected || !is_protected_key(k))
+        .max_by_key(|(_, val)| serde_json::to_vec(val).map_or(0, |b| b.len()))
+        .map(|(k, _)| k.clone());
+    if let Some(k) = victim { map.remove(&k); true } else { false }
+}
+/// Deterministically compacts `state` until its serialized JSON fits `max_bytes`, protecting
+/// `user_messages`/`prohibitions`/`probe_constraints`/`reason` until all non-protected content is compacted.
 pub fn compact_json_state_to_bytes(state: &Value, max_bytes: usize) -> Value {
-    if serde_json::to_vec(state).map_or(0, |b| b.len()) <= max_bytes { return state.clone(); }
+    let cur_len = |v: &Value| serde_json::to_vec(v).map_or(0, |b| b.len());
+    if cur_len(state) <= max_bytes { return state.clone(); }
     let mut out = state.clone();
-    for pass in 0..24 {
-        let len = serde_json::to_vec(&out).map_or(0, |b| b.len());
-        if len <= max_bytes { break; }
-        let respect_protected = pass < 16;
-        let mut best: Option<(usize, &mut String)> = None;
-        find_longest_string_mut(&mut out, respect_protected, false, if respect_protected { 240 } else { 160 }, &mut best);
-        let Some((s_bytes, target)) = best else { if respect_protected { continue; } else { break; } };
-        let chars = target.chars().count();
-        let cut = (len - max_bytes).max(s_bytes / 3);
-        let new_chars = chars.saturating_sub(cut.min(chars.saturating_sub(160))).max(160);
-        if new_chars >= chars { break; }
-        *target = compact_middle_str(target, new_chars);
+    // Phase 1: shrink non-protected string leaves (120B floor, then 64B floor) — zero wasted passes.
+    for floor in [120usize, 64] {
+        for _ in 0..256 {
+            let len = cur_len(&out);
+            if len <= max_bytes { return out; }
+            let mut best = None;
+            find_longest_string_mut(&mut out, true, false, floor, &mut best);
+            let Some((jb, target)) = best else { break };
+            let cut = (len - max_bytes).max(jb / 3);
+            let next_b = jb.saturating_sub(cut).max(floor);
+            let compacted = compact_middle_to_json_bytes(target, next_b);
+            if json_str_bytes(&compacted) >= jb { break; }
+            *target = compacted;
+        }
+    }
+    // Phase 2: trim large non-protected arrays (head+tail), then drop largest non-protected top-level keys (`context` first).
+    for _ in 0..32 {
+        if cur_len(&out) <= max_bytes { return out; }
+        if !trim_largest_array(&mut out, true, false) { break; }
+    }
+    for _ in 0..32 {
+        if cur_len(&out) <= max_bytes { return out; }
+        if !drop_largest_key(&mut out, true) { break; }
+    }
+    // Phase 3 (last resort): shrink protected strings, trim protected arrays, and drop keys until `<= max_bytes`.
+    for floor in [120usize, 44, 16] {
+        for _ in 0..256 {
+            let len = cur_len(&out);
+            if len <= max_bytes { return out; }
+            let mut best = None;
+            find_longest_string_mut(&mut out, false, false, floor, &mut best);
+            let Some((jb, target)) = best else { break };
+            let cut = (len - max_bytes).max(jb / 3);
+            let next_b = jb.saturating_sub(cut).max(floor);
+            let compacted = compact_middle_to_json_bytes(target, next_b);
+            if json_str_bytes(&compacted) >= jb { break; }
+            *target = compacted;
+        }
+    }
+    for _ in 0..32 {
+        if cur_len(&out) <= max_bytes { return out; }
+        if !trim_largest_array(&mut out, false, false) { break; }
+    }
+    for _ in 0..32 {
+        if cur_len(&out) <= max_bytes { return out; }
+        if !drop_largest_key(&mut out, false) { break; }
+    }
+    if cur_len(&out) > max_bytes && max_bytes >= 24 {
+        let raw = serde_json::to_string(&out).unwrap_or_default();
+        return json!({ "s": compact_middle_to_json_bytes(&raw, max_bytes - 10) });
     }
     out
 }
@@ -897,19 +1007,26 @@ mod mock {
 
     pub struct MockLlmClient {
         responses: Mutex<VecDeque<MockReply>>,
+        incomplete_reasons: Mutex<VecDeque<Option<String>>>,
         decisions: Mutex<VecDeque<(bool, f32)>>,
         guard_maps: Mutex<VecDeque<GuardMapResult>>,
         guard_maps_for: Mutex<HashMap<String, VecDeque<GuardMapResult>>>,
         default_guard_score: Mutex<Option<f32>>,
         calls: Mutex<Vec<RecordedCall>>,
+        decision_states: Mutex<Vec<(Option<String>, Value)>>,
     }
     impl MockLlmClient {
         pub fn new<I: IntoIterator<Item = R>, R: Into<MockReply>>(responses: I) -> Self {
             Self {
                 responses: Mutex::new(responses.into_iter().map(Into::into).collect()),
+                incomplete_reasons: Mutex::default(),
                 decisions: Mutex::default(), guard_maps: Mutex::default(),
-                guard_maps_for: Mutex::default(), default_guard_score: Mutex::new(Some(0.95)), calls: Mutex::default(),
+                guard_maps_for: Mutex::default(), default_guard_score: Mutex::new(Some(0.95)),
+                calls: Mutex::default(), decision_states: Mutex::default(),
             }
+        }
+        pub fn with_incomplete_reasons<I: IntoIterator<Item = Option<String>>>(self, items: I) -> Self {
+            *self.incomplete_reasons.lock() = items.into_iter().collect(); self
         }
         pub fn with_decisions<I: IntoIterator<Item = (bool, f32)>>(self, items: I) -> Self {
             *self.decisions.lock() = items.into_iter().collect(); self
@@ -926,6 +1043,7 @@ mod mock {
             *self.default_guard_score.lock() = score; self
         }
         pub fn recorded_calls(&self) -> Vec<RecordedCall> { self.calls.lock().clone() }
+        pub fn recorded_decision_states(&self) -> Vec<(Option<String>, Value)> { self.decision_states.lock().clone() }
     }
     #[async_trait]
     impl LlmClient for MockLlmClient {
@@ -937,13 +1055,15 @@ mod mock {
                 max_output_tokens: req.max_output_tokens, session_id: req.session_id.map(str::to_string),
             });
             let next = self.responses.lock().pop_front().ok_or_else(|| anyhow!("MockLlmClient queue exhausted"))?;
+            let incomplete_reason = self.incomplete_reasons.lock().pop_front().flatten();
             let input_tokens = req.input.iter().map(|m| m.estimated_tokens() as u32).sum();
             let output_tokens = next.0.iter().map(|m| m.estimated_tokens() as u32).sum();
-            Ok(ModelResponse { output: next.0, input_tokens, output_tokens, model: req.model.into(), ..Default::default() })
+            Ok(ModelResponse { output: next.0, input_tokens, output_tokens, model: req.model.into(), incomplete_reason, ..Default::default() })
         }
         async fn decide_batch(
-            &self, _model: &str, _state: Value, questions: &[DecisionChoice<'_>], session_id: Option<&str>,
+            &self, _model: &str, state: Value, questions: &[DecisionChoice<'_>], session_id: Option<&str>,
         ) -> Result<Option<DecisionBatch>> {
+            self.decision_states.lock().push((session_id.map(str::to_string), state));
             let uniform = |p: f32| DecisionBatch::from_scores(questions.iter().map(|q| (q.id.to_string(), p)).collect());
             if let Some(sid) = session_id && sid.contains(":tool_guard:") {
                 for (sub, q) in self.guard_maps_for.lock().iter_mut() {

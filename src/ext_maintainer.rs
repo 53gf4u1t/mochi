@@ -290,7 +290,7 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
         let budget = meter.format();
         while idx < calls.len() {
             let gctx = GuardContext {
-                agent: GuardAgent::SystemEnhancer.as_str().into(), contract_toml: prompt.to_string(),
+                contract_toml: prompt.to_string(),
                 full_transcript_path: full_tx_str.clone(), receipt: Some(receipt.clone()), ..Default::default()
             };
             if calls[idx].1 == "bash" {
@@ -309,7 +309,7 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
             idx += 1;
             match dispatch_common_tool(
                 GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, cid, name, raw_args,
-                Some(&mut plan_gate), Some(&mut context_gate), &mut breaker, &mut pending_redirect, Some(&mut receipt),
+                Some(&mut plan_gate), Some(&mut context_gate), &mut breaker, &mut pending_redirect,
                 web.as_mut(), None, &mut transcript, &mut meter,
             ).await? {
                 CommonToolOutcome::Aborted(msg) => { close_skipped_calls(&calls[idx..], &msg, &mut transcript)?; anyhow::bail!("SystemEnhancer {msg}"); }

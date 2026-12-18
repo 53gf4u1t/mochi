@@ -35,6 +35,7 @@ pub struct FastPathSession {
     exec_hist: Vec<ResponseItem>,
     last_exec_summary: String,
     contract_toml: String,
+    prohibitions: Vec<String>,
     receipt: AgentReceipt,
 }
 
@@ -89,7 +90,8 @@ impl FastPathSession {
         let mut sess = Self {
             base_config, llm, approver, guard: WorktreeGuard::new(repo_root, wt_path, Some(branch)),
             work_dir, before, updated_probes: HashSet::new(), exec_hist: Vec::new(),
-            last_exec_summary: String::new(), contract_toml: contract_toml.clone(), receipt: AgentReceipt::default(),
+            last_exec_summary: String::new(), contract_toml: contract_toml.clone(),
+            prohibitions: packet.boundaries.prohibitions.clone(), receipt: AgentReceipt::default(),
         };
         sess.run_executor_pass(&format!("Apply this localized change in `{}` and call `done(summary, reason)`:\n```toml\n{contract_toml}```", sess.work_dir.display())).await?;
         let outcome = sess.verify_suite().await?;
@@ -112,7 +114,10 @@ impl FastPathSession {
     }
 
     fn guard_ctx(&self) -> GuardContext {
-        GuardContext { agent: GuardAgent::FastPathExecutor.as_str().into(), contract_toml: self.contract_toml.clone(), receipt: Some(self.receipt.clone()), ..Default::default() }
+        GuardContext {
+            contract_toml: self.contract_toml.clone(), prohibitions: self.prohibitions.clone(),
+            receipt: Some(self.receipt.clone()), ..Default::default()
+        }
     }
 
     async fn run_executor_pass(&mut self, prompt: &str) -> Result<()> {
@@ -204,7 +209,7 @@ impl FastPathSession {
                                 Ok(r) => {
                                     consecutive_rejected_done = 0;
                                     let txt = r.format_compact();
-                                    self.receipt.record_bash(&r.command, r.exit_code, txt.len());
+                                    self.receipt.record_bash(&r.command, r.exit_code);
                                     system_log::emit(self.base_config.project_id.as_deref(), self.base_config.conversation_id.as_deref(), SystemEventKind::ToolExec {
                                         agent: GuardAgent::FastPathExecutor.as_str().into(), tool: "bash".into(), call_id: batch[orig_i].0.clone(),
                                         ok: r.exit_code == Some(0) && !r.timed_out, duration_ms: r.elapsed_ms as u64, out_chars: txt.len(), withheld_budget: r.withheld_budget,

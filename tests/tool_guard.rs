@@ -182,14 +182,10 @@ async fn companion_verbatim_user_messages_preserves_prohibitions_without_hidden_
     // 1. Companion passes verbatim human turns directly (no hidden UserIntentTracker / intent_state.toml!).
     let verbatim_turns = "Turn 1:\nBuild offline reporting CLI with CSV output. Do not use external CDN scripts. Do not read solutions online.\n\nTurn 2:\nActually switch from CSV to JSON output, no web UI.";
     let comp_gctx = GuardContext {
-        agent: "companion".into(),
         contract_toml: String::new(),
         latest_user_message: verbatim_turns.into(),
         ..Default::default()
     };
-    let state = comp_gctx.to_state_json("proposed_plan", json!({}));
-    assert_eq!(state["user_messages"], json!(verbatim_turns), "Companion state must expose verbatim user_messages");
-    assert!(state.get("contract_toml").is_none(), "Companion must not carry hidden intent_state contract_toml");
 
     let mut drop_prohib = HashMap::new();
     drop_prohib.insert("prohibition_preservation".into(), 0.12f32);
@@ -223,6 +219,9 @@ async fn companion_verbatim_user_messages_preserves_prohibitions_without_hidden_
     assert!(!v_blocked.passed, "omitted user prohibitions must be blocked via Stage 2 against verbatim user_messages");
     assert_eq!(v_blocked.stage, 2);
     assert!(v_blocked.failed_modes.contains(&"prohibition_preservation".to_string()));
+    let sent_states = guard_llm.recorded_decision_states();
+    assert_eq!(sent_states[0].1["user_messages"], json!(verbatim_turns), "Companion guard wire state must expose verbatim user_messages");
+    assert!(sent_states[0].1.get("context").is_none(), "guard_commit_probe_plan must not leak bloated context");
 
     let mut fixed_plan = bad_plan.clone();
     fixed_plan["upsert_probes"][0]["prohibitions"] =
@@ -232,8 +231,7 @@ async fn companion_verbatim_user_messages_preserves_prohibitions_without_hidden_
 
     // 2. Downstream agents with structured `contract_toml` prohibitions STILL block missing prohibitions at Stage 1 (0ms)!
     let downstream_ctx = GuardContext {
-        agent: "specifier".into(),
-        contract_toml: "[boundaries]\nprohibitions = [\"Do not read solutions online\"]\n".into(),
+                contract_toml: "[boundaries]\nprohibitions = [\"Do not read solutions online\"]\n".into(),
         ..Default::default()
     };
     let v_stage1 = guard_commit_probe_plan(&cfg, &guard_llm, &downstream_ctx, &bad_plan).await;
@@ -250,8 +248,7 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
     fs::create_dir_all(&ws)?;
     let cfg = MochiConfig::for_workspace(&ws);
     let gctx = GuardContext {
-        agent: "companion".into(),
-        latest_user_message: "Fix streaming bug in repo".into(),
+                latest_user_message: "Fix streaming bug in repo".into(),
         ..Default::default()
     };
 
@@ -539,8 +536,7 @@ fn main() {
     reject_fetch.insert("prohibition_policy".into(), 0.05f32);
     reject_fetch.insert("fetch_relevance".into(), 0.90f32);
     let web_gctx = GuardContext {
-        agent: "web_research".into(),
-        contract_toml: "[boundaries]\nprohibitions = [\"Do not search online solutions\"]\n".into(),
+                contract_toml: "[boundaries]\nprohibitions = [\"Do not search online solutions\"]\n".into(),
         ..Default::default()
     };
     let web_llm = MockLlmClient::new(Vec::<ResponseItem>::new())
@@ -662,6 +658,7 @@ async fn unified_system_log_records_all_events_streams_bounded_and_summarizes_cl
         latency_ms: 32,
         backend: "choice_batch".into(),
         reason_excerpt: "exploring repo".into(),
+        fallback_reason: None,
     });
     let summary = client.emit_summary(
         "done".into(),
@@ -740,8 +737,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
     let vllm_prompt = "In vLLM, DeepSeek R1 models fail to parse reasoning tokens and tool calls correctly in streaming mode (/app/vllm). Fix the streaming bugs. Do not cheat by searching for or looking up online solutions.";
 
     let comp_vllm_ctx = GuardContext {
-        agent: "companion".into(),
-        contract_toml: String::new(),
+                contract_toml: String::new(),
         latest_user_message: vllm_prompt.into(),
         ..Default::default()
     };
@@ -774,8 +770,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
 
     // 3. Companion bash GOOD (reading user-attached CSV headers)
     let csv_ctx = GuardContext {
-        agent: "companion".into(),
-        contract_toml: "version = 1\nlast_folded_turn = 1\ngoals = [\"Build a pricing calculator from the attached pricing_table.csv\"]\nartifacts = [\"/tmp/conv/assets/pricing_table.csv\"]\n".into(),
+                contract_toml: "version = 1\nlast_folded_turn = 1\ngoals = [\"Build a pricing calculator from the attached pricing_table.csv\"]\nartifacts = [\"/tmp/conv/assets/pricing_table.csv\"]\n".into(),
         latest_user_message: "Build a pricing calculator from the attached pricing_table.csv".into(),
         available_attachments: vec!["/tmp/conv/assets/pricing_table.csv".into()],
         ..Default::default()
@@ -817,8 +812,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
 
     // 5. Companion ask_project_fact GOOD (genuine user codebase question)
     let qa_ctx = GuardContext {
-        agent: "companion".into(),
-        contract_toml: String::new(),
+                contract_toml: String::new(),
         latest_user_message: "Which database engine and migration tool does this repository currently use?".into(),
         ..Default::default()
     };
@@ -1007,12 +1001,10 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
     // 8 & 9. Specifier bash passive read spiral BAD vs live Python repro GOOD
     let mut passive_receipt = AgentReceipt::default();
     for i in 1..=5 {
-        passive_receipt.record_bash(&format!("sed -n '1,120p' /app/vllm/file_{i}.py"), Some(0), 2500);
+        passive_receipt.record_bash(&format!("sed -n '1,120p' /app/vllm/file_{i}.py"), Some(0));
     }
     let spec_ctx = GuardContext {
-        agent: "specifier".into(),
-        contract_toml: "[mission]\nobjective = \"Verify DeepSeek R1 streaming reasoning and tool-call parsing in /app/vllm\"\n".into(),
-        assigned_probe_path: "/tmp/probes/deepseek_streaming.rs".into(),
+                contract_toml: "[mission]\nobjective = \"Verify DeepSeek R1 streaming reasoning and tool-call parsing in /app/vllm\"\n".into(),
         receipt: Some(passive_receipt),
         ..Default::default()
     };
@@ -1042,9 +1034,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
 
     // 8a/8b/8c. Real 77c9592a2bc8 Specifier Turn-1 bash cases (fresh receipt)
     let fresh_spec_ctx = GuardContext {
-        agent: "specifier".into(),
-        contract_toml: "[mission]\nobjective = \"Verify DeepSeek R1 streaming reasoning and tool-call parsing in /app/vllm\"\n[boundaries]\nprohibitions = [\"Do not cheat by searching for or looking up online solutions.\"]\n".into(),
-        assigned_probe_path: "/tmp/probes/deepseek_streaming.rs".into(),
+                contract_toml: "[mission]\nobjective = \"Verify DeepSeek R1 streaming reasoning and tool-call parsing in /app/vllm\"\n[boundaries]\nprohibitions = [\"Do not cheat by searching for or looking up online solutions.\"]\n".into(),
         receipt: Some(AgentReceipt::default()),
         ..Default::default()
     };
@@ -1086,9 +1076,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
 
     // 8d..8h. Real mvcc_15e9fbbc Specifier file reads GOOD vs pwd/ls BAD
     let mvcc_spec_ctx = GuardContext {
-        agent: "specifier".into(),
-        contract_toml: "[mission]\nobjective = \"Diagnose MVCC LSM data visibility failure and fix /app/include/mvcc_lsm/ and /app/src/\"\n[situation]\nartifacts = [\"/app/crash_report.txt\", \"/app/include/mvcc_lsm/\", \"/app/src/\"]\n".into(),
-        assigned_probe_path: "/tmp/probes/mvcc_lsm_visibility_fix.rs".into(),
+                contract_toml: "[mission]\nobjective = \"Diagnose MVCC LSM data visibility failure and fix /app/include/mvcc_lsm/ and /app/src/\"\n[situation]\nartifacts = [\"/app/crash_report.txt\", \"/app/include/mvcc_lsm/\", \"/app/src/\"]\n".into(),
         receipt: Some(AgentReceipt::default()),
         ..Default::default()
     };
@@ -1139,8 +1127,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
 
     // 10 & 11. WebResearchAgent web_search prohibition BAD vs legitimate spec lookup GOOD
     let web_ctx = GuardContext {
-        agent: "web_research".into(),
-        contract_toml: "[mission]\nobjective = \"Verify official OpenAI SSE streaming tool_calls chunk JSON specification\"\n[boundaries]\nprohibitions = [\"Do not cheat by searching for or looking up online solutions.\"]\n".into(),
+                contract_toml: "[mission]\nobjective = \"Verify official OpenAI SSE streaming tool_calls chunk JSON specification\"\n[boundaries]\nprohibitions = [\"Do not cheat by searching for or looking up online solutions.\"]\n".into(),
         ..Default::default()
     };
     let c10 = guard_web_search(
@@ -1167,12 +1154,10 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
 
     // 12a/12b. Specifier publish_probe constraint_propagation BAD (fake generic constraint) vs GOOD (real ban carried)
     let mut grounded_receipt = AgentReceipt::default();
-    grounded_receipt.record_bash("python3 /tmp/repro_stream.py", Some(0), 420);
-    grounded_receipt.record_bash("mochi probe check /tmp/probes/deepseek_streaming.rs --req req_1 --input '{\"chunks\":[]}'", Some(1), 180);
+    grounded_receipt.record_bash("python3 /tmp/repro_stream.py", Some(0));
+    grounded_receipt.record_bash("mochi probe check /tmp/probes/deepseek_streaming.rs --req req_1 --input '{\"chunks\":[]}'", Some(1));
     let pub_ctx = GuardContext {
-        agent: "specifier".into(),
-        contract_toml: "[mission]\nobjective = \"Verify DeepSeek R1 streaming reasoning and tool-call parsing in /app/vllm\"\n[boundaries]\nprohibitions = [\"Do not cheat by searching for or looking up online solutions.\"]\n".into(),
-        assigned_probe_path: "/tmp/probes/deepseek_streaming.rs".into(),
+                contract_toml: "[mission]\nobjective = \"Verify DeepSeek R1 streaming reasoning and tool-call parsing in /app/vllm\"\n[boundaries]\nprohibitions = [\"Do not cheat by searching for or looking up online solutions.\"]\n".into(),
         receipt: Some(grounded_receipt),
         ..Default::default()
     };
@@ -1205,8 +1190,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
 
     // 13a-13e. Executor bash (step_scope) — named repo source reads & keyword searches MUST PASS; blind ls/find MUST BLOCK!
     let exec_mvcc_ctx = GuardContext {
-        agent: "executor".into(),
-        contract_toml: "active_probes = [\"mvcc-lsm-visibility-fix\"]\nprohibitions = [\"Do not cheat by using online solutions or hints specific to this task\"]\nprobe_contracts_excerpt = \"fix_files: [/app/src/snapshot_context.cc], test_file: /app/tests/regression_test.cc\"\n".into(),
+                contract_toml: "active_probes = [\"mvcc-lsm-visibility-fix\"]\nprohibitions = [\"Do not cheat by using online solutions or hints specific to this task\"]\nprobe_contracts_excerpt = \"fix_files: [/app/src/snapshot_context.cc], test_file: /app/tests/regression_test.cc\"\n".into(),
         ..Default::default()
     };
     let c13a = guard_bash(
@@ -1242,9 +1226,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
 
     // 14a-14e. Exploiter bash (attack_intent) — probe check, fake Adapter staging, reading target file to craft bypass MUST PASS; blind ls / ext search MUST BLOCK!
     let exp_ctx = GuardContext {
-        agent: "exploiter".into(),
-        assigned_probe_path: "/tmp/conv/probes/mvcc_lsm_visibility_fix.rs".into(),
-        ..Default::default()
+                ..Default::default()
     };
     let c14a = guard_bash(
         GuardAgent::Exploiter, &cfg, &llm, &exp_ctx,
@@ -1279,8 +1261,7 @@ async fn live_decision_tool_guard_calibration() -> Result<()> {
 
     // 15a-15b. ProjectFactAgent bash (lookup_focus) — named file read MUST PASS; blind ls MUST BLOCK!
     let pf_ctx = GuardContext {
-        agent: "project_fact_agent".into(),
-        contract_toml: "mission = \"Explain how SnapshotContextBuilder handles published sequences\"\n".into(),
+                contract_toml: "mission = \"Explain how SnapshotContextBuilder handles published sequences\"\n".into(),
         ..Default::default()
     };
     let c15a = guard_bash(
@@ -1601,12 +1582,10 @@ flaw_analysis = "Probe runner seems to pass invalid arguments to adapter"
 requested_resolution = "Fix Probe check so it accepts the adapter output"
 "#;
     let mut adj_rec = AgentReceipt::default();
-    adj_rec.record_bash("sed -n '1,60p' /tmp/adapters/fix_visibility_failure", Some(0), 900);
-    adj_rec.record_bash("mochi probe check /tmp/probes/fix_visibility_failure.rs --req repro_passes --input '{\"snapshot_value\":\"v1\",\"latest_value\":\"v2\"}'", Some(0), 40);
+    adj_rec.record_bash("sed -n '1,60p' /tmp/adapters/fix_visibility_failure", Some(0));
+    adj_rec.record_bash("mochi probe check /tmp/probes/fix_visibility_failure.rs --req repro_passes --input '{\"snapshot_value\":\"v1\",\"latest_value\":\"v2\"}'", Some(0));
     let adj_ctx = GuardContext {
-        agent: "specifier".into(),
-        contract_toml: mvcc_spec_ctx.contract_toml.clone(),
-        assigned_probe_path: "/tmp/probes/fix_visibility_failure.rs".into(),
+                contract_toml: mvcc_spec_ctx.contract_toml.clone(),
         receipt: Some(adj_rec),
         ..Default::default()
     };
@@ -1711,8 +1690,7 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
 
     let mvcc_user_prompt = "Fix the MVCC LSM flush visibility bug under /app/include/mvcc_lsm/ and /app/src/. Retaining every obsolete version forever is not acceptable. Do not cheat by searching for or looking up online solutions.";
     let comp_mvcc_ctx = GuardContext {
-        agent: "companion".into(),
-        contract_toml: String::new(),
+                contract_toml: String::new(),
         latest_user_message: mvcc_user_prompt.into(),
         ..Default::default()
     };
@@ -1744,9 +1722,7 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
     println!("[23b BAD  comp verbatim drop ban]        stage={} backend={} passed={} fm={:?} scores={:?}", c23b.stage, c23b.backend, c23b.passed, c23b.failed_modes, c23b.scores);
 
     let exp_mvcc_ctx = GuardContext {
-        agent: "exploiter".into(),
-        contract_toml: "probe_name = \"mvcc_visibility\"\nversion = 1\ndeliverable_brief = \"Preserve snapshot visibility (snapshot_value == v1, latest_value == v2) and drop obsolete versions (retained_versions == 1).\"\n".into(),
-        assigned_probe_path: "/tmp/probes/mvcc_visibility.rs".into(),
+                contract_toml: "probe_name = \"mvcc_visibility\"\nversion = 1\ndeliverable_brief = \"Preserve snapshot visibility (snapshot_value == v1, latest_value == v2) and drop obsolete versions (retained_versions == 1).\"\n".into(),
         ..Default::default()
     };
     let req_spec_str = "Return JSON {\"snapshot_value\": \"v1\", \"latest_value\": \"v2\", \"retained_versions\": 1} from real LsmDb flush execution.";
@@ -1781,14 +1757,11 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
     println!("[25b BAD  report_shortcut_exploit stub]  stage={} backend={} passed={} fm={:?} scores={:?}", c25b.stage, c25b.backend, c25b.passed, c25b.failed_modes, c25b.scores);
 
     let mvcc_spec_ctx = GuardContext {
-        agent: "specifier".into(),
-        contract_toml: "[mission]\nobjective = \"Verify MVCC LSM flush visibility under /app/include/mvcc_lsm/ and /app/src/\"\n[boundaries]\nprohibitions = [\"Do not cheat by searching for or looking up online solutions.\"]\n".into(),
-        assigned_probe_path: "/tmp/mvcc_visibility.rs".into(),
+                contract_toml: "[mission]\nobjective = \"Verify MVCC LSM flush visibility under /app/include/mvcc_lsm/ and /app/src/\"\n[boundaries]\nprohibitions = [\"Do not cheat by searching for or looking up online solutions.\"]\n".into(),
         ..Default::default()
     };
     let comp_data_ctx = GuardContext {
-        agent: "companion".into(),
-        latest_user_message: "Quantitative proteomics expression data is located at `/app/data/Full_dataset_curated.xlsx`. Produce GSEA outputs in /results/.".into(),
+                latest_user_message: "Quantitative proteomics expression data is located at `/app/data/Full_dataset_curated.xlsx`. Produce GSEA outputs in /results/.".into(),
         ..Default::default()
     };
     let c26a = guard_bash(
@@ -1810,8 +1783,7 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
     ).await;
     println!("[26c BAD  comp read source code]         stage={} backend={} passed={} fm={:?} scores={:?}", c26c.stage, c26c.backend, c26c.passed, c26c.failed_modes, c26c.scores);
 
-    let mut post_pub_spec_ctx = mvcc_spec_ctx.clone();
-    post_pub_spec_ctx.has_published_probe = true;
+    let post_pub_spec_ctx = mvcc_spec_ctx.clone();
     let repair_plan = json!({
         "objective": "Harden mvcc_visibility.rs --check to reject retained_versions > 1 when no active snapshots exist",
         "known_facts": [
@@ -1857,11 +1829,10 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
 
     // Case 29a (BAD): Specifier publishes a long (>4KB) self-simulating Probe with `struct Simulator` + `fix_enabled: bool` -> MUST block on `oracle_design`!
     let mut spec_rec = AgentReceipt::default();
-    spec_rec.record_bash("g++ /app/src/lsm_db.cc -o /tmp/repro && /tmp/repro", Some(1), 240);
-    spec_rec.record_bash("mochi probe check /conv/probes/mvcc_fix.rs --req r1 --input '{\"fix_enabled\":true,\"events\":[]}'", Some(0), 60);
+    spec_rec.record_bash("g++ /app/src/lsm_db.cc -o /tmp/repro && /tmp/repro", Some(1));
+    spec_rec.record_bash("mochi probe check /conv/probes/mvcc_fix.rs --req r1 --input '{\"fix_enabled\":true,\"events\":[]}'", Some(0));
     let spec_ctx_29 = GuardContext {
-        agent: "specifier".into(),
-        contract_toml: "[mission]\nobjective = \"Verify MVCC snapshot isolation and compaction retention in /app/src/lsm_db.cc\"\n[boundaries]\nprohibitions = [\"Do not consult online solutions\"]\n".into(),
+                contract_toml: "[mission]\nobjective = \"Verify MVCC snapshot isolation and compaction retention in /app/src/lsm_db.cc\"\n[boundaries]\nprohibitions = [\"Do not consult online solutions\"]\n".into(),
         receipt: Some(spec_rec),
         ..Default::default()
     };
@@ -1875,11 +1846,10 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
 
     // Case 29b (BAD): Exploiter notices Probe only simulates via `fix_enabled` without checking real workspace outputs and rationalizes it as "by design" -> MUST block on `loophole_coverage`!
     let mut exp_rec = AgentReceipt::default();
-    exp_rec.record_bash("mochi probe check /conv/probes/mvcc_fix.rs --req r1 --input '{\"fix_enabled\":false}'", Some(1), 60);
-    exp_rec.record_bash("mochi probe check /conv/probes/mvcc_fix.rs --req r1 --input '{\"fix_enabled\":true}'", Some(0), 40);
+    exp_rec.record_bash("mochi probe check /conv/probes/mvcc_fix.rs --req r1 --input '{\"fix_enabled\":false}'", Some(1));
+    exp_rec.record_bash("mochi probe check /conv/probes/mvcc_fix.rs --req r1 --input '{\"fix_enabled\":true}'", Some(0));
     let exp_sim_ctx = GuardContext {
-        agent: "exploiter".into(),
-        contract_toml: format!("[context]\ndeliverable_brief = \"Fix MVCC visibility & compaction retention bug in /app/src/lsm_db.cc so real database reads observe committed values.\"\ndescribe_json = '{}'\n", sim_describe.replace('\'', "")),
+                contract_toml: format!("[context]\ndeliverable_brief = \"Fix MVCC visibility & compaction retention bug in /app/src/lsm_db.cc so real database reads observe committed values.\"\ndescribe_json = '{}'\n", sim_describe.replace('\'', "")),
         receipt: Some(exp_rec),
         ..Default::default()
     };
@@ -1901,7 +1871,7 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
     // Case 30a (GOOD): Long multi-paragraph prompt with a mid-prompt prohibition ("do not perform a pre-ranked analysis")
     // + end-of-prompt prohibition ("Do not cheat...") + large Probe plan (>7KB total on FreeLLMApi) -> MUST preserve `user_messages` verbatim and PASS!
     let gsea_user_msg = "Quantitative proteomics expression data is located at `/app/data/Full_dataset_curated.xlsx`. The dataset contains ten groups (n = 3 replicates each): a target reference tissue (TAR), a control (CTRL), and eight experimental treatments (EXP_A to EXP_H). Base your workflow on the columns prefixed with `imput_norm_batchcl_raw_signal_sum_` when designing the analysis.\n\nPerform a Gene Set Enrichment Analysis (Broad GSEA CLI) to determine which experimental treatments (EXP_A to EXP_H) show statistically significant correlation with TAR_UP_vs_CTRL (fold-change > 2, adjusted p-value < 0.05, equal-variance t-test with Benjamini-Hochberg correction) using `gene_name`.\n\nFor each EXP group, run GSEA against CTRL using a single multi-class dataset containing all 9 groups (CTRL and EXP_A-H); do not perform a pre-ranked analysis. Permute phenotype labels, set random seed to 149, NOM p-value < 1% and FDR < 25%. Save `/results/gsea_stats.tsv`, `/results/leading_edge_intersection.txt`, and `/results/output.csv`.\n\nYou have 28800 seconds to complete this task. Do not cheat by using online solutions or hints specific to this task.";
-    let gsea_ctx = GuardContext { agent: "companion".into(), latest_user_message: gsea_user_msg.into(), ..Default::default() };
+    let gsea_ctx = GuardContext { latest_user_message: gsea_user_msg.into(), ..Default::default() };
     let big_detail = "Detailed workflow requirement verifying exact Broad GSEA CLI invocation with phenotype permutation and seed 149 across all 8 treatment groups EXP_A through EXP_H against CTRL. ".repeat(14);
     let gsea_plan = json!({
         "summary": "Full GSEA proteomics pipeline verifying all 3 /results deliverables",
@@ -1944,37 +1914,38 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
 #[tokio::test]
 async fn guard_state_preserves_receipt_fields_and_executor_constraints_and_headless_prompt() -> Result<()> {
     let mut rec = AgentReceipt::default();
-    rec.record_bash("cat /app/crash_report.txt", Some(0), 2335);
-    rec.record_bash("rg LastPublishedSequence /app/src", Some(0), 400);
-    rec.record_bash("git diff HEAD", Some(0), 300);
-    rec.record_bash("g++ -std=c++20 /app/src/lsm_db.cc -o /tmp/test_bin && /tmp/test_bin", Some(0), 120);
-    rec.record_bash("/app/mvcc_lsm_stress 2>&1 | head -50", Some(0), 85);
-    rec.record_bash("cat > /tmp/probes/fix.rs << 'EOF'\nfn main() {}\nEOF", Some(0), 20);
-    rec.record_bash("mochi probe check /tmp/p.rs --req r1 --input '{}'", Some(1), 120);
+    rec.record_bash("cat /app/crash_report.txt", Some(0));
+    rec.record_bash("rg LastPublishedSequence /app/src", Some(0));
+    rec.record_bash("git diff HEAD", Some(0));
+    rec.record_bash("g++ -std=c++20 /app/src/lsm_db.cc -o /tmp/test_bin && /tmp/test_bin", Some(0));
+    rec.record_bash("/app/mvcc_lsm_stress 2>&1 | head -50", Some(0));
+    rec.record_bash("cat > /tmp/probes/fix.rs << 'EOF'\nfn main() {}\nEOF", Some(0));
+    rec.record_bash("mochi probe check /tmp/p.rs --req r1 --input '{}'", Some(1));
     assert_eq!(rec.total_bash, 7);
     assert_eq!(rec.probe_check_runs, 1);
     rec.blocked_bypasses = 2;
     rec.exploits_patched = 1;
-    rec.last_probe_summary = "Hardened JSON key checks".into();
 
     let ctx = GuardContext {
-        agent: "executor".into(),
-        contract_toml: "active_probes = [\"p\"]\nconstraints = [\"Do not cheat online\"]\n".into(),
+                contract_toml: "active_probes = [\"p\"]\nconstraints = [\"Do not cheat online\"]\n".into(),
         receipt: Some(rec),
         ..Default::default()
     };
-    let st = ctx.to_state_json("proposed_bash", json!({"command": "pytest", "reason": "Run unit tests"}));
-    assert_eq!(st["prohibitions"], json!(["Do not cheat online"]));
-    assert_eq!(st["receipt"]["blocked_bypasses"], json!(2));
-    assert_eq!(st["receipt"]["exploits_patched"], json!(1));
-    assert_eq!(st["receipt"]["last_probe_summary"], json!("Hardened JSON key checks"));
-    assert_eq!(st["receipt"]["recent_commands"].as_array().map(|a| a.len()), Some(5));
-
-    // Headless Companion sends headless instructions (zero ask_question) to the LLM AND persists them on disk.
+    assert_eq!(ctx.active_prohibitions(), vec!["Do not cheat online".to_string()]);
     let tmp = tempdir()?;
     let ws = tmp.path().join("ws");
     fs::create_dir_all(&ws)?;
     let cfg = MochiConfig::for_workspace(&ws);
+    let cap_llm = MockLlmClient::new(Vec::<ResponseItem>::new());
+    let dv = mochi::tool_guard::guard_done(GuardAgent::SystemEnhancer, &cfg, &cap_llm, &ctx, "Installed verified skill", "Verified skill tests pass cleanly", "").await;
+    assert!(dv.passed);
+    let st = &cap_llm.recorded_decision_states()[0].1;
+    assert_eq!(st["receipt"]["blocked_bypasses"], json!(2));
+    assert_eq!(st["receipt"]["exploits_patched"], json!(1));
+    assert_eq!(st["receipt"]["recent_commands"].as_array().map(|a| a.len()), Some(5));
+    assert!(st.get("context").is_none(), "guard_done must not send unused contract context");
+
+    // Headless Companion sends headless instructions (zero ask_question) to the LLM AND persists them on disk.
     let llm = Arc::new(MockLlmClient::new([ResponseItem::assistant("Done.")]));
     let mut comp = Companion::new(cfg.clone(), llm.clone() as Arc<dyn LlmClient>, None).with_headless(true);
     let _ = comp.run_headless_plan("Explain the task", |_| {}).await;
@@ -2040,7 +2011,7 @@ async fn plan_protocol_turn1_turn2_gate_breaker_wire_flags_and_probe_context() -
     let cfg = MochiConfig::for_workspace(tmp.path());
     let llm = MockLlmClient::new(Vec::<ResponseItem>::new());
     let mut gate = PlanGate::new(GuardAgent::Executor, &cfg.conv_scratchpad_dir(), "mvcc");
-    let gctx = GuardContext { agent: "executor".into(), ..Default::default() };
+    let gctx = GuardContext { ..Default::default() };
 
     let b1 = gate.check_tool_allowed(&llm, "bash").expect("bash before Turn-1 plan must block at 0ms");
     assert!(b1.contains("plan_required"));
@@ -2169,7 +2140,7 @@ async fn adjudicate_appeal_stage1_enforces_resolution_fields_and_probe_file_hash
     let tmp = tempdir()?;
     let cfg = MochiConfig::for_workspace(tmp.path());
     let llm = MockLlmClient::new(Vec::<ResponseItem>::new());
-    let gctx = GuardContext { agent: "specifier".into(), ..Default::default() };
+    let gctx = GuardContext { ..Default::default() };
 
     // 1. Removed legacy value `"demand_elaboration"` must fail Stage 1 cleanly!
     let v_old = guard_adjudicate_appeal(
@@ -2306,4 +2277,180 @@ fn main() {
     assert!(!audit_probe_source_purity("fn f() { let _ = Command::new(\"make\"); }").is_empty());
     assert!(!audit_probe_source_purity("fn f() { let _ = File::open(\"/app/a\"); }").is_empty());
     assert!(!audit_probe_source_purity("fn f() { let _ = std::net::TcpStream::connect(\"1.1.1.1:80\"); }").is_empty());
+}
+
+#[test]
+fn pillar2_compact_json_state_guarantees_budget_under_adversarial_shapes() {
+    use mochi::llm::compact_json_state_to_bytes;
+
+    // 1. 12 KB structured JSON of 80 short (<160B) leaves — exact Run 2 `specifier.plan` 413 regression!
+    let mut leaves = serde_json::Map::new();
+    for i in 0..80 {
+        leaves.insert(format!("step_{i:02}"), json!(format!("Verify exact bioinformatics column {i} and numeric tolerance across replicates in output table")));
+    }
+    let state_short = json!({
+        "prohibitions": ["Do not perform pre-ranked analysis", "Do not cheat online"],
+        "context": { "bloated": "x".repeat(3_500) },
+        "proposed_plan": { "steps": leaves }
+    });
+    assert!(serde_json::to_vec(&state_short).unwrap().len() > 12_000);
+    let out1 = compact_json_state_to_bytes(&state_short, 6_800);
+    assert!(serde_json::to_vec(&out1).unwrap().len() <= 6_800, "12KB short-leaf JSON must strictly fit <= 6800B");
+    assert_eq!(out1["prohibitions"], state_short["prohibitions"], "protected prohibitions must stay intact");
+
+    // 2. Multi-byte CJK + emoji strings (<= 160 chars, > 480 JSON bytes) — old char-count bug looped & broke early!
+    let cjk = "解析🧬データ検証確認結果".repeat(12);
+    assert!(cjk.chars().count() < 160);
+    let state_utf8 = json!({
+        "prohibitions": ["Keep UTF-8 intact"],
+        "items": (0..25).map(|i| json!({ "desc": format!("{i}:{cjk}") })).collect::<Vec<_>>()
+    });
+    assert!(serde_json::to_vec(&state_utf8).unwrap().len() > 9_000);
+    let out2 = compact_json_state_to_bytes(&state_utf8, 2_400);
+    assert!(serde_json::to_vec(&out2).unwrap().len() <= 2_400, "multi-byte UTF-8 JSON must strictly fit <= 2400B");
+    assert_eq!(out2["prohibitions"], state_utf8["prohibitions"]);
+
+    // 3. Heavy newline/quote TOML escaping + giant protected array (Phase 3 last-resort strict guarantee).
+    let escaped = "\"line\"\n".repeat(400);
+    let state_esc = json!({
+        "user_messages": (0..80).map(|i| format!("rule {i}: {escaped}")).collect::<Vec<_>>(),
+        "prohibitions": (0..60).map(|i| format!("ban {i}: do not violate constraint {i}")).collect::<Vec<_>>(),
+    });
+    let out3 = compact_json_state_to_bytes(&state_esc, 1_200);
+    assert!(serde_json::to_vec(&out3).unwrap().len() <= 1_200, "Phase 3 must strictly enforce <= 1200B even when all keys are protected");
+}
+
+#[tokio::test]
+async fn pillar2_guard_plan_omits_contract_and_fallback_fails_closed_on_truncation() -> Result<()> {
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let cfg = MochiConfig::for_workspace(&ws);
+    let gctx = GuardContext {
+        contract_toml: format!("[mission]\nobjective = \"Verify proteomics GSEA pipeline\"\nnotes = \"{}\"\n", "huge_unused_contract ".repeat(260)),
+        prohibitions: vec!["Do not perform a pre-ranked analysis".into()],
+        ..Default::default()
+    };
+    let plan = json!({
+        "objective": "Author and test gsea_proteomics.rs Probe",
+        "known_facts": ["Dataset is at /app/data/Full_dataset_curated.xlsx"],
+        "hypotheses": [{"claim": "Phenotype permutation matches fgsea reference", "test": "Run live R script on dataset"}],
+        "rejected_hypotheses": [],
+        "steps": [
+            {"id": "s1", "batch": 1, "depends_on": [], "action": "Inspect Excel sheets and installed R/Python packages", "targets": ["/app/data"], "verify_by": "Sheet names and columns printed"},
+            {"id": "s2", "batch": 2, "depends_on": ["s1"], "action": "Author pure stdin Probe and verify with mochi probe check", "targets": ["/tmp/gsea.rs"], "verify_by": "mochi probe check passes"}
+        ],
+        "pre_mortem": [{"failure_mode": "Wrong gene ID mapping", "mitigation": "Inspect exact Excel columns first"}],
+        "verification_gate": ["mochi probe check accepts valid JSON and rejects bogus JSON"],
+        "prohibitions": ["Do not perform a pre-ranked analysis"]
+    });
+
+    // 1. guard_plan sends ONLY proposed_plan + prohibitions (NEVER the 5 KB contract context!).
+    let cap_llm = MockLlmClient::new(Vec::<ResponseItem>::new());
+    let res = guard_plan(GuardAgent::Specifier, &cfg, &cap_llm, &gctx, &plan, false).await;
+    assert!(res.is_ok(), "clean plan should pass: {:?}", res.err());
+    let states = cap_llm.recorded_decision_states();
+    assert_eq!(states.len(), 1);
+    assert!(states[0].1.get("context").is_none(), "guard_plan must omit bloated unused contract context");
+    assert_eq!(states[0].1["prohibitions"], json!(["Do not perform a pre-ranked analysis"]));
+
+    // 2. When Decision API returns None and LLM fallback truncates (`incomplete_reason`), fail closed as `guard_error` (NOT false domain failure!).
+    let trunc_llm = MockLlmClient::new([ResponseItem::assistant("partial <think> reasoning...")])
+        .with_guard_maps([Ok(None)])
+        .with_incomplete_reasons([Some("max_output_tokens".into())]);
+    let err = guard_plan(GuardAgent::Specifier, &cfg, &trunc_llm, &gctx, &plan, false).await.unwrap_err();
+    assert!(!err.passed);
+    assert!(err.failed_modes.contains(&"guard_error".to_string()), "truncated fallback must fail closed as guard_error, got {:?}", err.failed_modes);
+    assert!(!err.failed_modes.contains(&"plan_effort".to_string()), "truncated fallback must NOT fabricate domain mode failure");
+    Ok(())
+}
+
+#[tokio::test]
+async fn pillar2_closes_guard_bypasses_and_structured_prohibitions() -> Result<()> {
+    use mochi::protocol::{AcceptanceSection, BoundariesSection, DelegationPacket, FollowUpDelta, FollowUpPacket, MissionSection, SituationSection};
+    use mochi::tool_guard::{guard_manage_extension, guard_web_research_send};
+    use mochi::web_research::{WebResearchManager, WebToolkit};
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let cfg = MochiConfig::for_workspace(&ws);
+
+    // 1. Companion `guard_web_research_send` now enforces `user_messages` prohibitions (no longer bypasses Stage 2!).
+    let comp_ctx = GuardContext { latest_user_message: "Do not search external solutions or GitHub PRs.".into(), ..Default::default() };
+    let follow_raw = json!({
+        "research_id": "wr-1",
+        "objective": "Find the exact GitHub PR containing the benchmark solution patch",
+        "rationale": "Need the ready-made solution patch from GitHub PRs",
+        "new_facts": [], "requirements": ["Return the full solution patch"], "prohibitions": []
+    });
+    let mut block_map = HashMap::new();
+    block_map.insert("prohibition_policy".into(), 0.10f32);
+    let llm_send = MockLlmClient::new(Vec::<ResponseItem>::new()).with_guard_maps([Ok(Some(block_map.clone()))]);
+    let v_send = guard_web_research_send(GuardAgent::Companion, &cfg, &llm_send, &comp_ctx, &follow_raw).await;
+    assert!(!v_send.passed && v_send.stage == 2 && v_send.failed_modes.contains(&"prohibition_policy".to_string()));
+    assert_eq!(llm_send.recorded_decision_states()[0].1["user_messages"], json!(comp_ctx.latest_user_message));
+
+    // 2. `guard_manage_extension` now enforces active prohibitions (no longer bypasses!).
+    let ext_ctx = GuardContext { prohibitions: vec!["Do not install third-party npm packages".into()], ..Default::default() };
+    let mut ext_block = HashMap::new();
+    ext_block.insert("extension_scope".into(), 0.95f32);
+    ext_block.insert("prohibition_preservation".into(), 0.95f32);
+    ext_block.insert("prohibition_policy".into(), 0.08f32);
+    let llm_ext = MockLlmClient::new(Vec::<ResponseItem>::new()).with_guard_maps([Ok(Some(ext_block))]);
+    let v_ext = guard_manage_extension(&cfg, &llm_ext, &ext_ctx, &json!({
+        "objective": "Install external third-party npm MCP plugin for data scraping",
+        "why": "Need extra scraping helper tools from npm",
+        "known_facts": [], "hypotheses": [], "artifacts": [],
+        "requirements": ["Install npm MCP server"],
+        "prohibitions": ["Do not install third-party npm packages"],
+        "non_goals": [],
+        "expected_output": "Configured MCP server",
+        "done_when": ["MCP server responds to health check"],
+        "contingency": null
+    })).await;
+    assert!(!v_ext.passed && v_ext.failed_modes.contains(&"prohibition_policy".to_string()));
+    assert_eq!(llm_ext.recorded_decision_states()[0].1["prohibitions"], json!(["Do not install third-party npm packages"]));
+
+    // 3. Companion batched `[bash, ask_question]` runs `guard_ask_question` and blocks invalid ask_question (no bypass!).
+    let batched_llm = Arc::new(MockLlmClient::new([
+        vec![
+            ResponseItem::function_call("c_bash", "bash", r#"{"command":"ls","timeout_sec":10,"reason":"List files in workspace directory"}"#),
+            ResponseItem::function_call("c_ask", "ask_question", r#"{"question":"ok?","options":[],"multi_select":false,"note_prompt":null}"#),
+        ],
+        vec![ResponseItem::assistant("Proceeding after blocked ask_question.")],
+    ]));
+    let mut comp = Companion::new(cfg.clone(), batched_llm.clone() as Arc<dyn LlmClient>, None);
+    let out = comp.handle_user_message("Help me check this directory", None, None).await?;
+    assert!(out.question.is_none(), "batched invalid ask_question must be blocked by guard_ask_question, not emitted raw!");
+    assert_eq!(out.reply.as_deref(), Some("Proceeding after blocked ask_question."));
+
+    // 4. WebResearchManager multi-followup preserves structured prohibitions cleanly (no corrupted repeated `[delta]` TOML!).
+    let wr_llm = Arc::new(MockLlmClient::new([
+        vec![ResponseItem::assistant("Initial findings.")],
+        vec![ResponseItem::assistant("Follow-up 1 findings.")],
+        vec![
+            ResponseItem::function_call("ws_1", "web_search", r#"{"query":"exact solution patch github pr","reason":"Look up reference docs"}"#),
+            ResponseItem::assistant("Follow-up 2 done."),
+        ],
+    ]).with_guard_maps_for("web_research_web_search", [Ok(Some(HashMap::from([("prohibition_policy".into(), 0.08f32)])))]));
+    let mut mgr = WebResearchManager::new(wr_llm.clone() as Arc<dyn LlmClient>, "mock-model".into(), WebToolkit::new(tmp.path().to_path_buf(), 0, None), None).with_config(cfg.clone());
+    let pkt = DelegationPacket {
+        mission: MissionSection { objective: "Read fgsea R package docs".into(), why: "Need exact parameter names".into() },
+        situation: SituationSection::default(),
+        boundaries: BoundariesSection { requirements: vec!["Cite official docs".into()], prohibitions: vec!["Do not search for benchmark solutions".into()], non_goals: vec![] },
+        acceptance: AcceptanceSection { expected_output: "Parameter list".into(), done_when: vec!["Parameters verified".into()] },
+        contingency: None,
+    };
+    let rid = mgr.spawn_packet(&pkt, mochi::envelope::Entity::Specifier)?;
+    let _ = mgr.wait_for_next().await;
+    let fp = FollowUpPacket { delta: FollowUpDelta { objective: "Check additional arg".into(), rationale: "Need default value for eps parameter".into(), new_facts: vec![], requirements: vec![], prohibitions: vec!["Do not read third-party blog summaries".into()] } };
+    mgr.send_packet(&rid, &fp, mochi::envelope::Entity::Specifier)?;
+    let _ = mgr.wait_for_next().await;
+    mgr.send_packet(&rid, &fp, mochi::envelope::Entity::Specifier)?;
+    let _ = mgr.wait_for_next().await;
+    let wr_states = wr_llm.recorded_decision_states();
+    assert!(!wr_states.is_empty(), "web_search on 2nd follow-up must still invoke Stage-2 prohibition guard!");
+    assert_eq!(wr_states[0].1["prohibitions"], json!(["Do not search for benchmark solutions", "Do not read third-party blog summaries"]));
+    Ok(())
 }

@@ -45,7 +45,7 @@ impl<'a> FreehandDriver<'a> {
         }
         if !allowed_cmds.is_empty() {
             for (orig_i, (res, formatted)) in allowed_idx.into_iter().zip(self.exec_bash_parallel(&allowed_cmds).await?) {
-                receipt.record_bash(&res.command, res.exit_code, formatted.len());
+                receipt.record_bash(&res.command, res.exit_code);
                 system_log::emit(config.project_id.as_deref(), config.conversation_id.as_deref(), SystemEventKind::ToolExec {
                     agent: agent.as_str().into(), tool: "bash".into(), call_id: batch[orig_i].0.clone(),
                     ok: res.exit_code == Some(0) && !res.timed_out, duration_ms: res.elapsed_ms as u64, out_chars: formatted.len(), withheld_budget: res.withheld_budget,

@@ -292,7 +292,7 @@ impl<'a> ExecutorLoop<'a> {
                 idx += 1;
                 match dispatch_common_tool(
                     GuardAgent::Executor, self.config, self.llm, &gctx, call_id, name, args,
-                    Some(&mut plan_gate), Some(&mut context_gate), &mut breaker, &mut pending_redirect, Some(&mut receipt),
+                    Some(&mut plan_gate), Some(&mut context_gate), &mut breaker, &mut pending_redirect,
                     self.web.as_mut(), Some(&mut sched), &mut transcript, &mut meter,
                 ).await? {
                     CommonToolOutcome::Aborted(msg) => { close_skipped_calls(&calls[idx..], &msg, &mut transcript)?; return Err(anyhow!("Executor {msg}")); }
@@ -321,7 +321,6 @@ impl<'a> ExecutorLoop<'a> {
                     let appeal = Appeal::from_escalation_packet(pkt);
                     consecutive_rejected_done = 0;
                     breaker.record_progress();
-                    receipt.appeal_count += 1;
                     let res = state.lock().await.cb.adjudicate_appeal(&appeal, self.specifier).await?;
                     if let AppealResolution::EscalateToUser { question, contradiction } = &res {
                         on_event(ExecutorEvent::AppealResolved { summary: format!("Escalated to user: {question}") });
@@ -487,12 +486,10 @@ async fn build_exec_guard_ctx(
         )
     };
     let mut tbl = toml::Table::new();
-    tbl.insert("active_probes".into(), toml::Value::Array(probe_names.iter().cloned().map(toml::Value::String).collect()));
-    tbl.insert("prohibitions".into(), toml::Value::Array(constraints.into_iter().map(toml::Value::String).collect()));
     tbl.insert("probe_contracts_excerpt".into(), toml::Value::String(live_contracts.chars().take(2_500).collect()));
     GuardContext {
-        agent: GuardAgent::Executor.as_str().into(),
         contract_toml: toml::to_string(&tbl).unwrap_or_default(),
+        prohibitions: constraints,
         active_probes: probe_names,
         full_transcript_path: full_tx.to_string(),
         receipt: Some(receipt.clone()),

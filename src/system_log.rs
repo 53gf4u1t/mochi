@@ -96,6 +96,7 @@ pub struct GuardEventRecord {
     pub latency_ms: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")] pub backend: String,
     #[serde(default, skip_serializing_if = "String::is_empty")] pub reason_excerpt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]

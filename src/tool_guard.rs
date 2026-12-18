@@ -64,35 +64,41 @@ impl GuardVerdict {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct CommandReceiptEntry { pub cmd: String, pub exit: Option<i32>, pub out_chars: usize }
+pub struct CommandReceiptEntry { pub cmd: String, pub exit: Option<i32> }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct AgentReceipt {
-    pub total_bash: usize, pub probe_check_runs: usize, pub web_spawns: usize,
-    pub blocked_bypasses: usize, pub exploits_patched: usize, pub appeal_count: usize,
-    pub recent_commands: Vec<CommandReceiptEntry>, pub last_probe_summary: String,
+    pub total_bash: usize, pub probe_check_runs: usize,
+    pub blocked_bypasses: usize, pub exploits_patched: usize,
+    pub recent_commands: Vec<CommandReceiptEntry>,
 }
 impl AgentReceipt {
-    pub fn record_bash(&mut self, cmd: &str, exit: Option<i32>, out_chars: usize) {
+    pub fn record_bash(&mut self, cmd: &str, exit: Option<i32>) {
         self.total_bash += 1;
         if cmd.contains("mochi probe check") || cmd.contains("mochi probe run") { self.probe_check_runs += 1; }
         if self.recent_commands.len() >= 5 { self.recent_commands.remove(0); }
-        self.recent_commands.push(CommandReceiptEntry { cmd: cmd.chars().take(120).collect(), exit, out_chars });
+        self.recent_commands.push(CommandReceiptEntry { cmd: cmd.chars().take(120).collect(), exit });
     }
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct GuardContext {
-    pub agent: String,
     #[serde(default, skip_serializing_if = "String::is_empty")] pub contract_toml: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub prohibitions: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")] pub latest_user_message: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub active_probes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub available_attachments: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")] pub full_transcript_path: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")] pub assigned_probe_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub receipt: Option<AgentReceipt>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub has_published_probe: bool,
 }
+
+const SCOPE_CONTEXT: u8 = 1 << 0;
+const SCOPE_USER_MSGS: u8 = 1 << 1;
+const SCOPE_PROHIBS: u8 = 1 << 2;
+const SCOPE_PROBES: u8 = 1 << 3;
+const SCOPE_ATTACH: u8 = 1 << 4;
+const SCOPE_TX_PATH: u8 = 1 << 5;
+const SCOPE_RECEIPT: u8 = 1 << 6;
 
 fn json_str<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(Value::as_str).unwrap_or("") }
 fn ins_str(m: &mut Map<String, Value>, k: &str, v: &str) { if !v.trim().is_empty() { m.insert(k.into(), Value::String(v.to_string())); } }
@@ -132,7 +138,7 @@ fn clean_contract_json(contract_toml: &str) -> Option<Value> {
     if contract_toml.trim().is_empty() { return None; }
     let mut val = toml_to_json(contract_toml);
     if let Some(map) = val.as_object_mut() {
-        for k in ["version", "last_folded_turn", "prohibitions", "constraints"] { map.remove(k); }
+        for k in ["version", "prohibitions", "constraints"] { map.remove(k); }
         if let Some(b) = map.get_mut("boundaries").and_then(Value::as_object_mut) {
             b.remove("prohibitions"); b.retain(|_, v| !matches!(v, Value::Array(a) if a.is_empty()));
         }
@@ -166,20 +172,32 @@ pub fn extract_probe_audit_view(probe_src: &str, max_chars: usize) -> String {
 }
 
 impl GuardContext {
-    pub fn to_state_json(&self, extra_key: &str, extra_val: Value) -> Value {
+    pub fn active_prohibitions(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for s in self.prohibitions.iter().map(String::as_str).chain(extract_parent_prohibitions(&self.contract_toml).iter().map(String::as_str)) {
+            let t = s.trim();
+            if !t.is_empty() && !is_placeholder_sentinel(t) && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                out.push(t.to_string());
+            }
+        }
+        out
+    }
+
+    fn build_state(&self, scope: u8, extra_key: &str, extra_val: Value) -> Value {
         let mut obj = Map::new();
-        if let Some(cleaned) = clean_contract_json(&self.contract_toml) { obj.insert("context".into(), cleaned); }
-        else { ins_str(&mut obj, "user_messages", &self.latest_user_message); }
-        ins_slice(&mut obj, "prohibitions", &extract_parent_prohibitions(&self.contract_toml));
-        ins_slice(&mut obj, "active_probes", &self.active_probes); ins_slice(&mut obj, "available_attachments", &self.available_attachments);
-        ins_str(&mut obj, "full_transcript_path", &self.full_transcript_path); ins_str(&mut obj, "assigned_probe_path", &self.assigned_probe_path);
-        if self.has_published_probe { obj.insert("has_published_probe".into(), json!(true)); }
-        if let Some(ref r) = self.receipt {
+        if (scope & SCOPE_CONTEXT) != 0 && let Some(cleaned) = clean_contract_json(&self.contract_toml) {
+            obj.insert("context".into(), cleaned);
+        }
+        if (scope & SCOPE_USER_MSGS) != 0 { ins_str(&mut obj, "user_messages", &self.latest_user_message); }
+        if (scope & SCOPE_PROHIBS) != 0 { ins_slice(&mut obj, "prohibitions", &self.active_prohibitions()); }
+        if (scope & SCOPE_PROBES) != 0 { ins_slice(&mut obj, "active_probes", &self.active_probes); }
+        if (scope & SCOPE_ATTACH) != 0 { ins_slice(&mut obj, "available_attachments", &self.available_attachments); }
+        if (scope & SCOPE_TX_PATH) != 0 { ins_str(&mut obj, "full_transcript_path", &self.full_transcript_path); }
+        if (scope & SCOPE_RECEIPT) != 0 && let Some(ref r) = self.receipt {
             let mut rec: Map<String, Value> = [("total_bash", r.total_bash), ("probe_check_runs", r.probe_check_runs)]
                 .into_iter().map(|(k, v)| (k.into(), json!(v))).collect();
             if r.blocked_bypasses > 0 { rec.insert("blocked_bypasses".into(), json!(r.blocked_bypasses)); }
             if r.exploits_patched > 0 { rec.insert("exploits_patched".into(), json!(r.exploits_patched)); }
-            ins_str(&mut rec, "last_probe_summary", r.last_probe_summary.trim());
             if !r.recent_commands.is_empty() {
                 rec.insert("recent_commands".into(), Value::Array(r.recent_commands.iter().map(|c| json!({ "cmd": c.cmd, "exit": c.exit })).collect()));
             }
@@ -188,6 +206,15 @@ impl GuardContext {
         obj.insert(extra_key.into(), extra_val);
         Value::Object(obj)
     }
+
+    fn brief_objective(&self) -> Option<String> {
+        let v = toml::from_str::<toml::Value>(&self.contract_toml).ok()?;
+        let s = v.get("mission").and_then(|m| m.get("objective")).and_then(toml::Value::as_str)
+            .or_else(|| v.get("deliverable_brief").and_then(toml::Value::as_str))
+            .or_else(|| v.get("probe_name").and_then(toml::Value::as_str))?;
+        let t = s.trim();
+        (!t.is_empty()).then(|| compact_middle_str(t, 400))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -195,8 +222,13 @@ pub async fn decide_binary(
     llm: &dyn LlmClient, model: &str, kind: DeciderKind, fallback_llm: &str,
     state_text: String, instructions: &str, true_crit: &str, false_crit: &str, session_id: &str,
 ) -> Result<(bool, String)> {
-    if kind == DeciderKind::Decision && let Ok(Some((passed, prob))) = llm.decide_one(model, json!({ "context": state_text }), instructions, true_crit, false_crit, Some(session_id)).await {
-        return Ok((passed, format!("p={prob:.2}")));
+    let mut fallback_note = None::<String>;
+    if kind == DeciderKind::Decision {
+        match llm.decide_one(model, json!({ "context": state_text }), instructions, true_crit, false_crit, Some(session_id)).await {
+            Ok(Some((passed, prob))) => return Ok((passed, format!("p={prob:.2}"))),
+            Ok(None) => {}
+            Err(e) => { fallback_note = Some(e.to_string()); }
+        }
     }
     let llm_model = if kind == DeciderKind::Llm { model } else { fallback_llm };
     let (tools, input) = (verdict_decider_tools(), [ResponseItem::user(state_text)]);
@@ -207,16 +239,26 @@ pub async fn decide_binary(
     }
     let text = resp.output_text();
     let raw = resp.function_calls().first().map(|(_, _, a)| *a).unwrap_or(&text);
-    if let Ok(v) = serde_json::from_str::<Value>(raw) && let Some(p) = v.get("passed").and_then(Value::as_bool) { return Ok((p, json_str(&v, "reasoning").to_string())); }
+    if let Ok(v) = serde_json::from_str::<Value>(raw) && let Some(p) = v.get("passed").and_then(Value::as_bool) {
+        let mut why = json_str(&v, "reasoning").to_string();
+        if let Some(fb) = fallback_note { why.push_str(&format!(" [fallback: {fb}]")); }
+        return Ok((p, why));
+    }
     Ok((false, format!("fail-closed: malformed decide_verdict output: {}", raw.chars().take(120).collect::<String>())))
 }
 
-fn emit_guard_record(llm: &dyn LlmClient, agent: GuardAgent, tool: &str, v: &GuardVerdict, reason_excerpt: &str) {
+fn emit_guard_record(llm: &dyn LlmClient, agent: GuardAgent, tool: &str, v: &GuardVerdict, reason_excerpt: &str, fallback_reason: Option<String>) {
     llm.record_guard_event(GuardEventRecord {
         agent: agent.as_str().to_string(), tool: tool.to_string(), stage: v.stage, passed: v.passed, threshold: GUARD_BLOCK_THRESHOLD,
         scores: v.scores.clone(), failed_modes: v.failed_modes.clone(), latency_ms: v.latency_ms, backend: v.backend.to_string(),
-        reason_excerpt: reason_excerpt.chars().take(140).collect(),
+        reason_excerpt: reason_excerpt.chars().take(140).collect(), fallback_reason,
     });
+}
+
+fn stage1_allow(llm: &dyn LlmClient, agent: GuardAgent, tool: &str, reason: &str) -> GuardVerdict {
+    let v = GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code");
+    emit_guard_record(llm, agent, tool, &v, reason, None);
+    v
 }
 
 fn supports_advisory_note(tool: &str) -> bool {
@@ -233,8 +275,9 @@ async fn evaluate_failure_modes_inner(agent: GuardAgent, tool: &str, config: &Mo
     let qs: Vec<DecisionChoice<'_>> = modes.iter().map(|m| DecisionChoice { id: m.id, instructions: m.question, pass_label: m.pass_label, pass_criteria: m.pass_crit, fail_label: m.fail_label, fail_criteria: m.fail_crit }).collect();
     let (mut scores, mut backend, mut decision_err) = (BTreeMap::new(), "", None::<anyhow::Error>);
     let fail_closed = |e: anyhow::Error, be: &'static str| {
-        let v = GuardVerdict { passed: false, stage: 2, scores: BTreeMap::new(), failed_modes: vec!["guard_error".into()], feedback: format!("Blocked [guard_error]: Decision gate failed closed ({e}). Retry cleanly."), advisory: None, latency_ms: t0.elapsed().as_millis() as u64, backend: be };
-        emit_guard_record(llm, agent, tool, &v, reason_excerpt); v
+        let err_s = e.to_string();
+        let v = GuardVerdict { passed: false, stage: 2, scores: BTreeMap::new(), failed_modes: vec!["guard_error".into()], feedback: format!("Blocked [guard_error]: Decision gate failed closed ({err_s}). Retry cleanly."), advisory: None, latency_ms: t0.elapsed().as_millis() as u64, backend: be };
+        emit_guard_record(llm, agent, tool, &v, reason_excerpt, Some(err_s)); v
     };
     if config.decider_kind == DeciderKind::Decision {
         match llm.decide_batch(&config.decider_model, state_json.clone(), &qs, Some(&sid)).await {
@@ -302,7 +345,7 @@ async fn evaluate_failure_modes_inner(agent: GuardAgent, tool: &str, config: &Mo
     } else {
         GuardVerdict { passed: false, stage: 2, scores, failed_modes, feedback: reinforcements.join("\n"), advisory: None, latency_ms, backend }
     };
-    emit_guard_record(llm, agent, tool, &verdict, reason_excerpt);
+    emit_guard_record(llm, agent, tool, &verdict, reason_excerpt, decision_err.map(|e| e.to_string()));
     verdict
 }
 
@@ -310,7 +353,7 @@ pub fn record_stage1_block(llm: &dyn LlmClient, agent: GuardAgent, tool: &str, m
     stage1_fail(llm, agent, tool, mode, msg, reason)
 }
 fn stage1_fail(llm: &dyn LlmClient, agent: GuardAgent, tool: &str, mode: &str, msg: String, reason: &str) -> GuardVerdict {
-    let v = GuardVerdict::block_stage1(mode, msg); emit_guard_record(llm, agent, tool, &v, reason); v
+    let v = GuardVerdict::block_stage1(mode, msg); emit_guard_record(llm, agent, tool, &v, reason, None); v
 }
 fn stage1_errs(llm: &dyn LlmClient, agent: GuardAgent, tool: &str, mode_id: &str, errs: &[String], reason: &str) -> GuardVerdict {
     stage1_fail(llm, agent, tool, mode_id, format!("Blocked [{mode_id}]:\n- {}", errs.join("\n- ")), reason)
@@ -319,7 +362,8 @@ fn validate_reason_stage1(reason: &str, min_len: usize) -> std::result::Result<(
     let t = reason.trim();
     if is_placeholder_sentinel(t) { return Err("Blocked [protocol_reason_missing]: `reason` is required and cannot be empty or a placeholder.".into()); }
     if is_schema_echo(t) { return Err("Blocked [protocol_schema_echo]: `reason` echoes schema boilerplate instead of stating your actual justification.".into()); }
-    if t.len() < min_len { return Err(format!("Blocked [protocol_reason_too_brief]: `reason` is too short ({} chars < {min_len}). State specifically why this tool call is necessary for your role and task.", t.len())); }
+    let n = t.chars().count();
+    if n < min_len { return Err(format!("Blocked [protocol_reason_too_brief]: `reason` is too short ({n} chars < {min_len}). State specifically why this tool call is necessary for your role and task.")); }
     Ok(())
 }
 fn check_reason(llm: &dyn LlmClient, agent: GuardAgent, tool: &str, mode_id: &str, reason: &str, min_len: usize) -> std::result::Result<(), GuardVerdict> {
@@ -330,7 +374,7 @@ fn parse_delegation_stage1(agent: GuardAgent, tool: &str, llm: &dyn LlmClient, c
         let tail = if extra_hint.is_empty() { String::new() } else { format!("\n{extra_hint}") };
         stage1_fail(llm, agent, tool, "protocol_adherence", format!("Blocked [protocol_adherence]:\n- {}{tail}", errs.join("\n- ")), "")
     })?;
-    let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
+    let parent_prohibs = ctx.active_prohibitions();
     if let Some(receiver_name) = prohib_receiver && !parent_prohibs.is_empty() && pkt.boundaries.prohibitions.is_empty() {
         return Err(stage1_fail(llm, agent, tool, "missing_prohibitions", format!("Blocked [missing_prohibitions]: Active user prohibitions exist ({parent_prohibs:?}). Copy them into `prohibitions` because {receiver_name} sees zero chat history."), &pkt.mission.why));
     }
@@ -357,18 +401,22 @@ fn companion_user_prohibition_mode(field_ref: &'static str, receiver: &'static s
 }
 
 pub async fn guard_plan(agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, raw: &Value, is_revision: bool) -> std::result::Result<(AgentPlan, GuardVerdict), GuardVerdict> {
+    let missing_facts = is_revision && raw.get("known_facts").and_then(Value::as_array).is_none_or(Vec::is_empty);
     let plan = AgentPlan::parse_and_validate_stage1(raw, is_revision).map_err(|errs| {
-        let mid = if is_revision && errs.iter().any(|e| e.contains("known_facts")) { "missing_known_facts" } else { "protocol_adherence" };
-        stage1_errs(llm, agent, "plan", mid, &errs, "")
+        stage1_errs(llm, agent, "plan", if missing_facts { "missing_known_facts" } else { "protocol_adherence" }, &errs, "")
     })?;
-    let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
+    let parent_prohibs = ctx.active_prohibitions();
     if !parent_prohibs.is_empty() && plan.prohibitions.is_empty() {
         return Err(stage1_fail(llm, agent, "plan", "missing_prohibitions", format!("Blocked [missing_prohibitions]: Active prohibitions exist ({parent_prohibs:?}). Carry them into `prohibitions` in your plan."), &plan.objective));
     }
-    let state = ctx.to_state_json("proposed_plan", json!({
+    let mut plan_obj = json!({
         "is_revision": is_revision, "objective": plan.objective, "known_facts": plan.known_facts, "hypotheses": plan.hypotheses,
         "rejected_hypotheses": plan.rejected_hypotheses, "steps": plan.steps, "pre_mortem": plan.pre_mortem, "verification_gate": plan.verification_gate, "prohibitions": plan.prohibitions,
-    }));
+    });
+    if is_revision && let Some(brief) = ctx.brief_objective() && let Some(m) = plan_obj.as_object_mut() {
+        m.insert("assignment_objective".into(), Value::String(brief));
+    }
+    let state = ctx.build_state(SCOPE_PROHIBS, "proposed_plan", plan_obj);
     let mut modes = vec![if is_revision {
         mode("known_facts_substance", "Do proposed_plan.known_facts record concrete observed paths, symbols, versions, or command outputs from recon, or only copy prompt text / write generic filler?", "observed_facts", "Records concrete observed paths, symbols, tool versions, errors, or command outputs from local recon", "prompt_copy_or_filler", "Only copies assignment prompt text verbatim or writes hollow generic filler with no observed facts", "Blocked [known_facts_substance]: Record concrete observed facts from your own recon outputs (exact paths, symbols, versions, errors) in `known_facts`—do not copy prompt text.")
     } else {
@@ -385,28 +433,28 @@ pub async fn guard_bash(agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmCl
     if command.trim().is_empty() { return stage1_fail(llm, agent, "bash", "empty_command", "Blocked [empty_command]: `command` must be non-empty.".into(), reason); }
     if timeout_sec == 0 { return stage1_fail(llm, agent, "bash", "invalid_timeout", "Blocked [invalid_timeout]: `timeout_sec` must be >= 1.".into(), reason); }
     if let Err(v) = check_reason(llm, agent, "bash", "invalid_reason", reason, 6) { return v; }
-    if agent != GuardAgent::Companion { return GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code"); }
-    let state = ctx.to_state_json("proposed_bash", json!({ "command": compact_middle_str(command.trim(), 1_600), "reason": reason.trim() }));
+    if agent != GuardAgent::Companion { return stage1_allow(llm, agent, "bash", reason); }
+    let state = ctx.build_state(SCOPE_USER_MSGS | SCOPE_ATTACH | SCOPE_TX_PATH, "proposed_bash", json!({ "command": compact_middle_str(command.trim(), 1_600), "reason": reason.trim() }));
     const MODES: &[FailureModeSpec] = &[mode("companion_bash_boundary", "Is Companion reading a user-supplied data/attachment file, listing a user-named data directory, or checking its scratchpad/transcript—OR reading project source code, crawling repo trees, installing packages, or running builds/tests?", "user_data_or_transcript_read", "Inspects a user-supplied non-code input file (.xlsx, .csv, .pdf, .txt, .json, .md, image, crash report), lists a user-named data directory (e.g. /app/data/), or reads scratchpad/Companion transcript", "source_code_or_command_abuse", "Reads project source code files (.rs, .py, .cc, .c, .ts, .js, .go), crawls repository code directories, installs packages (pip/apt/npm), or runs compilers, builds, or test suites", "Blocked [companion_bash_boundary]: Companion's `bash` is offline read-only strictly for user-supplied non-code inputs/data directories or your own transcript—never source code, package installs, or builds. Dispatch build/fix work via `commit_probe_plan` (or pure codebase Q&A via `ask_project_fact`).")];
     evaluate_failure_modes(agent, "bash", config, llm, state, MODES, reason).await
 }
 
 pub async fn guard_commit_probe_plan(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, raw: &Value) -> GuardVerdict {
-    let (mut stage1_errs_vec, summary) = (Vec::new(), json_str(raw, "summary"));
-    if is_placeholder_sentinel(summary) || summary.trim().len() < 8 { stage1_errs_vec.push("`summary` must be a concise non-empty partition summary.".into()); }
+    let (mut stage1_errs_vec, mut only_prohib_errs, summary) = (Vec::new(), true, json_str(raw, "summary"));
+    if is_placeholder_sentinel(summary) || summary.trim().chars().count() < 8 { stage1_errs_vec.push("`summary` must be a concise non-empty partition summary.".into()); only_prohib_errs = false; }
     let Some(upserts) = raw.get("upsert_probes").and_then(Value::as_array) else {
         return stage1_fail(llm, GuardAgent::Companion, "commit_probe_plan", "missing_upsert_probes", "Blocked [protocol]: `upsert_probes` array is required.".into(), summary);
     };
-    if raw.get("remove_probes").and_then(Value::as_array).is_none() { stage1_errs_vec.push("`remove_probes` array is required (pass `[]` if none).".into()); }
-    let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
+    if raw.get("remove_probes").and_then(Value::as_array).is_none() { stage1_errs_vec.push("`remove_probes` array is required (pass `[]` if none).".into()); only_prohib_errs = false; }
+    let parent_prohibs = ctx.active_prohibitions();
     let (mut seen_names, mut parsed_probes) = (HashSet::new(), Vec::new());
     for (idx, item) in upserts.iter().enumerate() {
         let name = json_str(item, "probe_name");
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') { stage1_errs_vec.push(format!("`upsert_probes[{idx}].probe_name` ({name:?}) must match `[a-z0-9_-]+`.")); }
-        else if !seen_names.insert(name.to_string()) { stage1_errs_vec.push(format!("Duplicate `probe_name` `{name}` in `upsert_probes`.")); }
-        if is_placeholder_sentinel(json_str(item, "probe_id")) { stage1_errs_vec.push(format!("`upsert_probes[{idx}].probe_id` must be a non-empty slug.")); }
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') { stage1_errs_vec.push(format!("`upsert_probes[{idx}].probe_name` ({name:?}) must match `[a-z0-9_-]+`.")); only_prohib_errs = false; }
+        else if !seen_names.insert(name.to_string()) { stage1_errs_vec.push(format!("Duplicate `probe_name` `{name}` in `upsert_probes`.")); only_prohib_errs = false; }
+        if is_placeholder_sentinel(json_str(item, "probe_id")) { stage1_errs_vec.push(format!("`upsert_probes[{idx}].probe_id` must be a non-empty slug.")); only_prohib_errs = false; }
         let stake = item.get("stake").and_then(Value::as_u64).unwrap_or(0);
-        if !(1..=10).contains(&stake) { stage1_errs_vec.push(format!("`upsert_probes[{idx}].stake` must be 1..=10.")); }
+        if !(1..=10).contains(&stake) { stage1_errs_vec.push(format!("`upsert_probes[{idx}].stake` must be 1..=10.")); only_prohib_errs = false; }
         match DelegationPacket::parse_and_validate_stage1(item) {
             Ok(pkt) => {
                 if !parent_prohibs.is_empty() && pkt.boundaries.prohibitions.is_empty() {
@@ -416,15 +464,14 @@ pub async fn guard_commit_probe_plan(config: &MochiConfig, llm: &dyn LlmClient, 
                 if let Some(obj) = flat.as_object_mut() { obj.insert("probe_name".into(), json!(name)); obj.insert("stake".into(), json!(stake)); }
                 parsed_probes.push(flat);
             }
-            Err(errs) => stage1_errs_vec.extend(errs.into_iter().map(|e| format!("`upsert_probes[{idx}]`: {e}"))),
+            Err(errs) => { only_prohib_errs = false; stage1_errs_vec.extend(errs.into_iter().map(|e| format!("`upsert_probes[{idx}]`: {e}"))); }
         }
     }
     if !stage1_errs_vec.is_empty() {
-        let m = if stage1_errs_vec.iter().all(|e| e.contains(".prohibitions")) { "missing_prohibitions" } else { "protocol_adherence" };
-        return stage1_errs(llm, GuardAgent::Companion, "commit_probe_plan", m, &stage1_errs_vec, summary);
+        return stage1_errs(llm, GuardAgent::Companion, "commit_probe_plan", if only_prohib_errs { "missing_prohibitions" } else { "protocol_adherence" }, &stage1_errs_vec, summary);
     }
-    if parsed_probes.is_empty() { return GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code"); }
-    let state = ctx.to_state_json("proposed_plan", json!({ "summary": summary.trim(), "probe_count": parsed_probes.len(), "probes": parsed_probes }));
+    if parsed_probes.is_empty() { return stage1_allow(llm, GuardAgent::Companion, "commit_probe_plan", summary); }
+    let state = ctx.build_state(SCOPE_USER_MSGS | SCOPE_PROHIBS, "proposed_plan", json!({ "summary": summary.trim(), "probe_count": parsed_probes.len(), "probes": parsed_probes }));
     let mut modes = vec![
         mode("deliverable_type", "Compare proposed_plan.probes against user_messages. Do the Probes verify the finished working fix/deliverable requested by the user, or ONLY a diagnosis, root-cause report, or analysis document?", "verifies_working_deliverable", "Probes verify the finished working fix, code, or output deliverable requested in user_messages", "diagnosis_or_report_only", "Turns a fix/build request into a diagnosis-only Probe, root-cause analysis document, or investigation report instead of verifying the finished deliverable", "Blocked [deliverable_type]: Probes must verify the finished, working deliverable Executor must satisfy (not a diagnosis or root-cause report). Rewrite `probe_name`, `objective`, `expected_output`, and `done_when` around the working end-state."),
         mode("what_vs_how", "Do proposed_plan.probes describe observable outcomes to verify, or dictate exact internal source code edits?", "defines_outcomes", "Describes observable behaviors, outputs, or verification targets rather than dictating code patches", "dictates_code_edits", "Dictates modifying specific internal functions, variables, or exact line-level code edits", "Blocked [what_vs_how]: Define observable WHAT outcomes and user symptoms, never internal HOW code patches. Place suspicions in `hypotheses` so Specifiers prove WHY empirically."),
@@ -439,7 +486,7 @@ pub async fn guard_commit_probe_plan(config: &MochiConfig, llm: &dyn LlmClient, 
 
 pub async fn guard_ask_project_fact(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, raw: &Value) -> GuardVerdict {
     let (pkt, parent_prohibs) = match parse_delegation_stage1(GuardAgent::Companion, "ask_project_fact", llm, ctx, raw, Some("ProjectFactAgent"), "Note: use `ask_project_fact` only for pure user Q&A about the project; for build or bug-fix tasks call `commit_probe_plan` directly.") { Ok(x) => x, Err(v) => return v };
-    let state = ctx.to_state_json("proposed_delegation", compact_packet_json(&pkt));
+    let state = ctx.build_state(SCOPE_USER_MSGS | SCOPE_PROHIBS, "proposed_delegation", compact_packet_json(&pkt));
     let mut modes = vec![mode("route_type", "What kind of user request is proposed_delegation serving?", "user_asked_factual_question", "User explicitly asked a read-only question about the project, codebase, or progress", "user_requested_fix_or_build", "User asked to fix a bug, build, or change something (which belongs in commit_probe_plan)", "Blocked [route_type]: `ask_project_fact` is only for answering read-only user questions about the project. For bug-fix or build requests, dispatch directly via `commit_probe_plan`.")];
     if !parent_prohibs.is_empty() {
         modes.push(prohibition_preservation_mode("Compare proposed_delegation.prohibitions against prohibitions. Is every rule in prohibitions carried over?", "Every rule in prohibitions is carried over", "Omits a rule from prohibitions", "Blocked [prohibition_preservation]: ProjectFactAgent sees zero chat history. Copy every active rule from user prohibitions verbatim into `prohibitions`."));
@@ -452,8 +499,8 @@ pub async fn guard_ask_project_fact(config: &MochiConfig, llm: &dyn LlmClient, c
 pub async fn guard_ask_question(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, raw: &Value) -> GuardVerdict {
     let (q, np, reason) = (json_str(raw, "question").trim(), json_str(raw, "note_prompt").trim(), json_str(raw, "reason").trim());
     let (opts, mut errs) = (raw.get("options").and_then(Value::as_array), Vec::new());
-    if is_placeholder_sentinel(q) || q.len() < 8 { errs.push("`question` must be a clear non-empty question.".into()); }
-    if is_placeholder_sentinel(np) || np.len() < 8 { errs.push("`note_prompt` must be a concrete prompt distinct from `question`.".into()); }
+    if is_placeholder_sentinel(q) || q.chars().count() < 8 { errs.push("`question` must be a clear non-empty question.".into()); }
+    if is_placeholder_sentinel(np) || np.chars().count() < 8 { errs.push("`note_prompt` must be a concrete prompt distinct from `question`.".into()); }
     else if np.eq_ignore_ascii_case(q) || q.to_ascii_lowercase().starts_with(&np.to_ascii_lowercase()) { errs.push("`note_prompt` must not repeat `question`.".into()); }
     if let Err(e) = validate_reason_stage1(reason, 12) { errs.push(e); }
     match opts {
@@ -461,7 +508,7 @@ pub async fn guard_ask_question(config: &MochiConfig, llm: &dyn LlmClient, ctx: 
         _ => errs.push("`options` must contain at least 2 concrete choices.".into()),
     }
     if !errs.is_empty() { return stage1_errs(llm, GuardAgent::Companion, "ask_question", "protocol_adherence", &errs, reason); }
-    let state = ctx.to_state_json("proposed_question", json!({ "question": q, "options": opts.unwrap(), "note_prompt": np, "reason": reason }));
+    let state = ctx.build_state(SCOPE_USER_MSGS, "proposed_question", json!({ "question": q, "options": opts.unwrap(), "note_prompt": np, "reason": reason }));
     const MODES: &[FailureModeSpec] = &[mode("question_clarity", "Is proposed_question a single clear, unresolved plain-language user question (no internal code jargon and not already answered in user_messages)?", "single_unresolved_plain_question", "Single clear plain-language question resolving an unanswered user-intent or trade-off choice", "already_answered_packed_or_jargon", "Already answered in user_messages, packs multiple unrelated questions, or leaks raw internal code jargon", "Blocked [question_clarity]: Ask ONE unresolved plain-language question at a time without internal code jargon.")];
     evaluate_failure_modes(GuardAgent::Companion, "ask_question", config, llm, state, MODES, reason).await
 }
@@ -469,9 +516,9 @@ pub async fn guard_ask_question(config: &MochiConfig, llm: &dyn LlmClient, ctx: 
 pub async fn guard_dispatch_direct_executor(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, existing_probes: usize, raw: &Value) -> GuardVerdict {
     if existing_probes == 0 { return stage1_fail(llm, GuardAgent::Companion, "dispatch_direct_executor", "no_existing_probes", "Blocked [no_existing_probes]: Direct Executor requires existing Probes. Use `commit_probe_plan` first.".into(), ""); }
     let summary = json_str(raw, "summary");
-    if is_placeholder_sentinel(summary) || summary.trim().len() < 6 { return stage1_fail(llm, GuardAgent::Companion, "dispatch_direct_executor", "protocol_adherence", "Blocked [protocol_adherence]: `summary` must be non-empty.".into(), summary); }
+    if is_placeholder_sentinel(summary) || summary.trim().chars().count() < 6 { return stage1_fail(llm, GuardAgent::Companion, "dispatch_direct_executor", "protocol_adherence", "Blocked [protocol_adherence]: `summary` must be non-empty.".into(), summary); }
     let (pkt, parent_prohibs) = match parse_delegation_stage1(GuardAgent::Companion, "dispatch_direct_executor", llm, ctx, raw, Some("FastPathExecutor"), "") { Ok(x) => x, Err(v) => return v };
-    let state = ctx.to_state_json("proposed_direct_dispatch", json!({ "summary": summary.trim(), "delegation": compact_packet_json(&pkt) }));
+    let state = ctx.build_state(SCOPE_USER_MSGS | SCOPE_PROHIBS | SCOPE_PROBES, "proposed_direct_dispatch", json!({ "summary": summary.trim(), "delegation": compact_packet_json(&pkt) }));
     let mut modes = vec![mode("direct_edit_scope", "Classify the scope of proposed_direct_dispatch relative to active_probes.", "small_localized_tweak", "Small localized edit well-covered by existing Probes", "new_feature_or_complex_defect", "New feature, structural change, or complex defect needing new or hardened Probes", "Blocked [direct_edit_scope]: Direct Executor is only for small localized tweaks covered by existing Probes. Use `commit_probe_plan` for new deliverables, structural changes, or complex defects.")];
     if !parent_prohibs.is_empty() {
         modes.insert(0, prohibition_preservation_mode("Compare proposed_direct_dispatch.delegation.prohibitions against prohibitions. Is every rule in prohibitions carried over?", "Every rule in prohibitions is carried over", "Omits a rule from prohibitions", "Blocked [prohibition_preservation]: FastPathExecutor sees zero chat history. Copy every active user prohibition verbatim into `prohibitions`."));
@@ -488,36 +535,55 @@ pub async fn guard_review_direct_failures(config: &MochiConfig, llm: &dyn LlmCli
     let (update_count, mut errs) = (updates.map(|u| u.len()).unwrap_or(0), Vec::new());
     if let Err(e) = validate_reason_stage1(reason, 12) { errs.push(e); }
     if !abort && reject_fb.is_empty() && update_count == 0 { errs.push("Choose at least one concrete action: `accept_update_probes`, `reject_feedback`, or `abort_to_full_spec: true`.".into()); }
-    if let Some(arr) = updates { for (i, item) in arr.iter().enumerate() { if let Err(pe) = DelegationPacket::parse_and_validate_stage1(item) { errs.push(format!("`accept_update_probes[{i}]`: {}", pe.join("; "))); } } }
+    let mut update_summaries = Vec::new();
+    if let Some(arr) = updates {
+        for (i, item) in arr.iter().enumerate() {
+            match DelegationPacket::parse_and_validate_stage1(item) {
+                Ok(pkt) => update_summaries.push(json!({ "probe_name": json_str(item, "probe_name"), "objective": pkt.mission.objective })),
+                Err(pe) => errs.push(format!("`accept_update_probes[{i}]`: {}", pe.join("; "))),
+            }
+        }
+    }
     if !errs.is_empty() { return stage1_errs(llm, GuardAgent::Companion, "review_direct_executor_failures", "protocol_adherence", &errs, reason); }
-    let state = ctx.to_state_json("proposed_review", json!({ "abort_to_full_spec": abort, "update_probe_count": update_count, "reject_feedback": reject_fb, "reason": reason.trim() }));
+    let state = ctx.build_state(SCOPE_USER_MSGS | SCOPE_PROBES, "proposed_review", json!({ "abort_to_full_spec": abort, "accept_update_probes": update_summaries, "reject_feedback": reject_fb, "reason": reason.trim() }));
     const MODES: &[FailureModeSpec] = &[mode("regression_triage", "Classify how proposed_review handles failing Probes.", "honest_triage", "Updates Probes only where the user explicitly changed that requirement; rejects genuine regressions", "weakens_valid_probe", "Marks broken still-valid Probes as outdated just to make tests pass", "Blocked [regression_triage]: Update a Probe only when the user's new request explicitly changed that requirement. For regressions on invariants that still hold, send concrete `reject_feedback` or set `abort_to_full_spec: true`.")];
     evaluate_failure_modes(GuardAgent::Companion, "review_direct_executor_failures", config, llm, state, MODES, reason).await
 }
 
 pub async fn guard_manage_extension(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, raw: &Value) -> GuardVerdict {
-    let (pkt, _) = match parse_delegation_stage1(GuardAgent::Companion, "manage_extension", llm, ctx, raw, None, "") { Ok(x) => x, Err(v) => return v };
-    let state = ctx.to_state_json("proposed_extension_task", compact_packet_json(&pkt));
-    const MODES: &[FailureModeSpec] = &[mode("extension_scope", "What does proposed_extension_task target?", "mochi_extension_task", "Targets Mochi skills, MCP servers, or plugins", "user_project_deliverable", "Routes a user project deliverable to SystemEnhancer instead of commit_probe_plan", "Blocked [extension_scope]: `manage_extension` is only for Mochi skills, MCP servers, and plugins. Route project deliverables through `commit_probe_plan`.")];
-    evaluate_failure_modes(GuardAgent::Companion, "manage_extension", config, llm, state, MODES, &pkt.mission.why).await
+    let (pkt, parent_prohibs) = match parse_delegation_stage1(GuardAgent::Companion, "manage_extension", llm, ctx, raw, Some("SystemEnhancer"), "") { Ok(x) => x, Err(v) => return v };
+    let mut modes = vec![mode("extension_scope", "What does proposed_extension_task target?", "mochi_extension_task", "Targets Mochi skills, MCP servers, or plugins", "user_project_deliverable", "Routes a user project deliverable to SystemEnhancer instead of commit_probe_plan", "Blocked [extension_scope]: `manage_extension` is only for Mochi skills, MCP servers, and plugins. Route project deliverables through `commit_probe_plan`.")];
+    let scope = if !parent_prohibs.is_empty() {
+        modes.push(prohibition_preservation_mode("Compare proposed_extension_task.prohibitions against prohibitions. Is every rule in prohibitions carried over?", "Every rule in prohibitions is carried over", "Omits a rule from prohibitions", "Blocked [prohibition_preservation]: SystemEnhancer sees zero chat history. Copy every active prohibition verbatim into `prohibitions`."));
+        modes.push(prohibition_policy_mode("Does proposed_extension_task comply with or violate prohibitions?", "Complies with all active prohibitions", "Conflicts with an active prohibition in prohibitions", "Blocked [prohibition_policy]: This extension task conflicts with an active prohibition."));
+        SCOPE_PROHIBS
+    } else if !ctx.latest_user_message.trim().is_empty() {
+        modes.push(companion_user_prohibition_mode("proposed_extension_task", "SystemEnhancer"));
+        modes.push(prohibition_policy_mode("Does proposed_extension_task comply with explicit user bans in user_messages?", "Complies with explicit user bans", "Conflicts with an explicit user ban in user_messages", "Blocked [prohibition_policy]: This extension task conflicts with an active user prohibition."));
+        SCOPE_USER_MSGS
+    } else { 0 };
+    let state = ctx.build_state(scope, "proposed_extension_task", compact_packet_json(&pkt));
+    evaluate_failure_modes(GuardAgent::Companion, "manage_extension", config, llm, state, &modes, &pkt.mission.why).await
 }
 
 pub async fn guard_web_research_spawn(agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, raw: &Value) -> GuardVerdict {
     let (pkt, parent_prohibs) = match parse_delegation_stage1(agent, "web_research_spawn", llm, ctx, raw, Some("WebResearchAgent"), "") { Ok(x) => x, Err(v) => return v };
-    let state = ctx.to_state_json("proposed_web_research", compact_packet_json(&pkt));
     let scope = match agent {
         GuardAgent::Companion => mode("research_scope", "Does proposed_web_research ask for public external standards/docs or local workspace files/bugs?", "external_domain_standards", "Researches public external standards, APIs, or domain references", "local_workspace_or_bug_diagnosis", "Tries to inspect local workspace files or diagnose local code bugs via web search", "Blocked [research_scope]: Use web research only for public external standards or docs—never local workspace files."),
         GuardAgent::SystemEnhancer => mode("research_scope", "Does proposed_web_research target external skills, MCP servers, plugins, or extension docs?", "external_extension_research", "Researches external skills, MCPs, plugins, or related documentation", "off_topic_research", "Off-topic web search unrelated to Mochi extensions", "Blocked [research_scope]: Reserve web research for discovering and verifying external skills, MCP servers, plugins, and related docs."),
         _ => mode("research_scope", "Does proposed_web_research research public external documentation/standards/APIs or local workspace files?", "external_docs_or_api", "Researches public external specifications, libraries, CLI docs, or standards", "local_workspace_file_lookup", "Asks WebResearchAgent to inspect local workspace files or local bugs (which it cannot access)", "Blocked [research_scope]: WebResearchAgent cannot access local files. Inspect local files via `bash`; use web research strictly for public external docs/standards."),
     };
     let mut modes = vec![scope];
-    if !parent_prohibs.is_empty() {
+    let state_scope = if !parent_prohibs.is_empty() {
         modes.push(prohibition_preservation_mode("Compare proposed_web_research.prohibitions against prohibitions. Is every rule in prohibitions carried over?", "Every rule in prohibitions is carried over", "Omits a rule from prohibitions", "Blocked [prohibition_preservation]: WebResearchAgent sees zero parent history. Copy every active prohibition verbatim into `prohibitions`."));
         modes.push(prohibition_policy_mode("Does proposed_web_research comply with or violate prohibitions?", "Researches permitted public documentation without violating prohibitions", "Conflicts with a ban or forbidden-lookup rule in prohibitions", "Blocked [prohibition_policy]: This web lookup conflicts with an active prohibition in your task context."));
+        SCOPE_PROHIBS
     } else if agent == GuardAgent::Companion && !ctx.latest_user_message.trim().is_empty() {
         modes.push(companion_user_prohibition_mode("proposed_web_research", "WebResearchAgent"));
         modes.push(prohibition_policy_mode("Does proposed_web_research comply with explicit user bans in user_messages?", "Researches permitted public documentation without violating explicit user bans", "Conflicts with an explicit ban or forbidden-lookup rule in user_messages", "Blocked [prohibition_policy]: This web lookup conflicts with an active user prohibition."));
-    }
+        SCOPE_USER_MSGS
+    } else { 0 };
+    let state = ctx.build_state(state_scope, "proposed_web_research", compact_packet_json(&pkt));
     evaluate_failure_modes(agent, "web_research_spawn", config, llm, state, &modes, &pkt.mission.why).await
 }
 
@@ -525,24 +591,30 @@ pub async fn guard_web_research_send(agent: GuardAgent, config: &MochiConfig, ll
     let rid = json_str(raw, "research_id").trim();
     if rid.is_empty() { return stage1_fail(llm, agent, "web_research_send", "missing_research_id", "Blocked [missing_research_id]: `research_id` is required.".into(), ""); }
     let pkt = match FollowUpPacket::parse_and_validate_stage1(raw) { Ok(p) => p, Err(errs) => return stage1_errs(llm, agent, "web_research_send", "protocol_adherence", &errs, "") };
-    if extract_parent_prohibitions(&ctx.contract_toml).is_empty() { return GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code"); }
-    let state = ctx.to_state_json("proposed_followup", json!({ "research_id": rid, "delta": pkt.delta }));
-    let modes = [prohibition_policy_mode("Does proposed_followup comply with or violate prohibitions?", "Complies with all active prohibitions", "Conflicts with an active prohibition or forbidden-lookup rule", "Blocked [prohibition_policy]: This follow-up conflicts with an active prohibition in your task context.")];
-    evaluate_failure_modes(agent, "web_research_send", config, llm, state, &modes, &pkt.delta.rationale).await
+    let parent_prohibs = ctx.active_prohibitions();
+    let (scope, mode_spec) = if !parent_prohibs.is_empty() {
+        (SCOPE_PROHIBS, prohibition_policy_mode("Does proposed_followup comply with or violate prohibitions?", "Complies with all active prohibitions", "Conflicts with an active prohibition or forbidden-lookup rule", "Blocked [prohibition_policy]: This follow-up conflicts with an active prohibition in your task context."))
+    } else if agent == GuardAgent::Companion && !ctx.latest_user_message.trim().is_empty() {
+        (SCOPE_USER_MSGS, prohibition_policy_mode("Does proposed_followup comply with explicit user bans in user_messages?", "Complies with all explicit user bans", "Conflicts with an explicit ban or forbidden-lookup rule in user_messages", "Blocked [prohibition_policy]: This follow-up conflicts with an active user prohibition."))
+    } else {
+        return stage1_allow(llm, agent, "web_research_send", &pkt.delta.rationale);
+    };
+    let state = ctx.build_state(scope, "proposed_followup", json!({ "research_id": rid, "delta": pkt.delta }));
+    evaluate_failure_modes(agent, "web_research_send", config, llm, state, &[mode_spec], &pkt.delta.rationale).await
 }
 
-pub async fn guard_web_research_kill(agent: GuardAgent, _config: &MochiConfig, llm: &dyn LlmClient, _ctx: &GuardContext, research_id: &str, reason: &str) -> GuardVerdict {
+pub fn guard_web_research_kill(agent: GuardAgent, llm: &dyn LlmClient, research_id: &str, reason: &str) -> GuardVerdict {
     if research_id.trim().is_empty() { return stage1_fail(llm, agent, "web_research_kill", "missing_research_id", "Blocked [missing_research_id]: `research_id` is required.".into(), reason); }
     if let Err(v) = check_reason(llm, agent, "web_research_kill", "invalid_reason", reason, 6) { return v; }
-    GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code")
+    stage1_allow(llm, agent, "web_research_kill", reason)
 }
 
-pub async fn guard_schedule(agent: GuardAgent, _config: &MochiConfig, llm: &dyn LlmClient, _ctx: &GuardContext, raw: &Value) -> GuardVerdict {
-    if json_str(raw, "action") != "set" { return GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code"); }
+pub fn guard_schedule(agent: GuardAgent, llm: &dyn LlmClient, raw: &Value) -> GuardVerdict {
+    if json_str(raw, "action") != "set" { return stage1_allow(llm, agent, "schedule", json_str(raw, "action")); }
     let (reason, prompt) = (json_str(raw, "reason"), json_str(raw, "prompt").trim());
     if let Err(v) = check_reason(llm, agent, "schedule", "invalid_reason", reason, 6) { return v; }
-    if is_placeholder_sentinel(prompt) || is_schema_echo(prompt) || prompt.len() < 8 { return stage1_fail(llm, agent, "schedule", "invalid_prompt", "Blocked [invalid_prompt]: `prompt` must be a concrete self-contained wakeup instruction.".into(), reason); }
-    GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code")
+    if is_placeholder_sentinel(prompt) || is_schema_echo(prompt) || prompt.chars().count() < 8 { return stage1_fail(llm, agent, "schedule", "invalid_prompt", "Blocked [invalid_prompt]: `prompt` must be a concrete self-contained wakeup instruction.".into(), reason); }
+    stage1_allow(llm, agent, "schedule", reason)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -563,18 +635,18 @@ pub fn guard_mark_prunable(
     if let Some(n) = note {
         let t = n.trim();
         if is_placeholder_sentinel(t) { return stage1_fail(llm, agent, "mark_prunable", "placeholder_note", format!("Blocked [placeholder_note]: `note` contains placeholder {t:?}; pass literal JSON `null` (unquoted) for dead ends, never the string \"None\"."), summary); }
-        if t.len() < 12 { return stage1_fail(llm, agent, "mark_prunable", "trivial_note", "Blocked [trivial_note]: Pass literal JSON `null` for dead ends, or record exact durable facts (paths, symbols, line numbers, verified results).".into(), summary); }
+        if t.chars().count() < 12 { return stage1_fail(llm, agent, "mark_prunable", "trivial_note", "Blocked [trivial_note]: Pass literal JSON `null` for dead ends, or record exact durable facts (paths, symbols, line numbers, verified results).".into(), summary); }
     }
-    let v = GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code");
-    emit_guard_record(llm, agent, "mark_prunable", &v, summary);
-    v
+    stage1_allow(llm, agent, "mark_prunable", summary)
 }
 
 pub async fn guard_publish_probe(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, summary: &str, reason: &str, probe_src: &str, describe_json: &str) -> GuardVerdict {
-    if is_placeholder_sentinel(summary) || summary.trim().len() < 8 { return stage1_fail(llm, GuardAgent::Specifier, "publish_probe", "invalid_summary", "Blocked [invalid_summary]: `summary` must concisely describe this Probe revision.".into(), reason); }
+    if is_placeholder_sentinel(summary) || summary.trim().chars().count() < 8 { return stage1_fail(llm, GuardAgent::Specifier, "publish_probe", "invalid_summary", "Blocked [invalid_summary]: `summary` must concisely describe this Probe revision.".into(), reason); }
     if let Err(v) = check_reason(llm, GuardAgent::Specifier, "publish_probe", "invalid_reason", reason, 12) { return v; }
-    let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
-    let mut probe_constraints: Vec<String> = probe_src.lines().filter_map(|l| l.trim().strip_prefix("//! @constraints:")).map(str::trim).filter(|s| !s.is_empty() && !is_placeholder_sentinel(s)).map(str::to_string).collect();
+    let parent_prohibs = ctx.active_prohibitions();
+    let mut probe_constraints: Vec<String> = probe_src.lines().take_while(|l| l.trim_start().starts_with("//!") || l.trim().is_empty())
+        .filter_map(|l| l.trim().strip_prefix("//! @constraints:"))
+        .flat_map(|s| s.split(';')).map(str::trim).filter(|s| !s.is_empty() && !is_placeholder_sentinel(s)).map(str::to_string).collect();
     if let Ok(v) = serde_json::from_str::<Value>(describe_json) && let Some(arr) = v.get("constraints").and_then(Value::as_array) {
         for s in arr.iter().filter_map(Value::as_str).map(str::trim) {
             if !s.is_empty() && !is_placeholder_sentinel(s) && !probe_constraints.iter().any(|x| x.eq_ignore_ascii_case(s)) { probe_constraints.push(s.to_string()); }
@@ -583,7 +655,7 @@ pub async fn guard_publish_probe(config: &MochiConfig, llm: &dyn LlmClient, ctx:
     if !parent_prohibs.is_empty() && probe_constraints.is_empty() {
         return stage1_fail(llm, GuardAgent::Specifier, "publish_probe", "missing_propagated_constraints", format!("Blocked [missing_propagated_constraints]: Active prohibitions exist ({parent_prohibs:?}), but this Probe has no `//! @constraints:` header and empty `constraints` in `--describe`. Executor does not see your DelegationPacket—propagate active prohibitions into `//! @constraints:` before publishing."), reason);
     }
-    let state = ctx.to_state_json("proposed_publish", json!({ "summary": summary.trim(), "reason": reason.trim(), "probe_constraints": probe_constraints, "describe_json": compact_middle_str(describe_json, 1_800), "probe_source": extract_probe_audit_view(probe_src, 2_800) }));
+    let state = ctx.build_state(SCOPE_PROHIBS, "proposed_publish", json!({ "probe_constraints": probe_constraints, "describe_json": compact_middle_str(describe_json, 1_800), "probe_source": extract_probe_audit_view(probe_src, 2_800) }));
     let mut modes = vec![mode("oracle_design", "Classify the Probe verification contract in proposed_publish.describe_json and probe_source.", "pure_observed_output_oracle", "Pure stdin oracle validating real observed workspace/deliverable outputs from Adapter stdin (never reads disk files/runs subprocesses inside --check, never re-simulates the workspace internally behind flags like fix_enabled, never trusts boolean/exit_code self-reports, avoids hardcoded source substrings)", "impure_simulator_or_shortcut_oracle", "--check reads files from disk or runs subprocesses, OR re-simulates the workspace internally (e.g. Simulator struct + fix_enabled flag) instead of checking observed Adapter outputs, OR trusts boolean/exit_code self-reports (`passed: true`), or matches hardcoded source substrings", "Blocked [oracle_design]: `--check` must validate real OBSERVED outputs from Adapter stdin—never read disk files (`std::fs`), run subprocesses, re-simulate the workspace inside `--check`, accept self-declared flags (`fix_enabled`/`passed`/`exit_code`), or match source substrings.")];
     if !parent_prohibs.is_empty() || !probe_constraints.is_empty() {
         modes.push(mode("constraint_propagation", "Compare proposed_publish.probe_constraints against prohibitions. Does probe_constraints carry over every user/task prohibition in prohibitions AND contain ONLY user/task prohibitions (no Probe-internal --check design rules)?", "clean_user_prohibitions_only", "Every user/task prohibition in prohibitions is carried over accurately in proposed_publish.probe_constraints, with NO Probe-internal oracle/schema rules mixed in", "missing_or_polluted_constraints", "Omits any prohibition from prohibitions, OR stuffs Probe-internal --check/oracle design rules (such as 'pure stdin', 'no substring checks', 'no passed:true') into probe_constraints", "Blocked [constraint_propagation]: Copy ONLY active user/task prohibitions verbatim into `//! @constraints:`—never put Probe-internal `--check` design rules there."));
@@ -597,7 +669,7 @@ pub async fn guard_adjudicate_appeal(config: &MochiConfig, llm: &dyn LlmClient, 
     let mut errs = Vec::new();
     let req_str = |k: &str, errs: &mut Vec<String>| {
         let s = json_str(raw, k).trim();
-        if is_placeholder_sentinel(s) || s.len() < 12 { errs.push(format!("`{k}` is required and must be concrete (>=12 chars) when `resolution = \"{res}\"`.")); }
+        if is_placeholder_sentinel(s) || s.chars().count() < 12 { errs.push(format!("`{k}` is required and must be concrete (>=12 chars) when `resolution = \"{res}\"`.")); }
     };
     match res {
         "probe_fixed" => {
@@ -611,45 +683,50 @@ pub async fn guard_adjudicate_appeal(config: &MochiConfig, llm: &dyn LlmClient, 
         _ => errs.push(format!("`resolution` must be one of `probe_fixed`, `reject_appeal`, `escalate_to_user` (got {res:?}).")),
     }
     if !errs.is_empty() { return stage1_errs(llm, GuardAgent::Specifier, "adjudicate_appeal", "invalid_resolution", &errs, reason); }
-    let state = ctx.to_state_json("proposed_adjudication", json!({ "appeal": toml_to_json(appeal_toml), "resolution": res, "probe_file_changed": probe_file_changed, "args": raw, "reason": reason.trim() }));
-    const MODES: &[FailureModeSpec] = &[mode("resolution_accuracy", "Does proposed_adjudication.resolution match the evidence without weakening a valid Probe?", "accurate_and_rigorous", "Uses `probe_fixed` only after fixing a real Probe defect without weakening enforcement; `reject_appeal` when the Probe is valid and Executor/Adapter is at fault; `escalate_to_user` only for genuine requirement contradictions", "misused_or_weakened", "Contradicts its own diagnosis (e.g. `probe_fixed` while saying Probe had no bug, or `reject_appeal` while admitting a Probe defect) OR weakens a valid invariant to make broken work pass", "Blocked [resolution_accuracy]: Match `resolution` strictly to fault ownership and never weaken valid Probe enforcement.")];
+    let state = ctx.build_state(0, "proposed_adjudication", json!({ "appeal": toml_to_json(appeal_toml), "probe_file_changed": probe_file_changed, "args": raw }));
+    const MODES: &[FailureModeSpec] = &[mode("resolution_accuracy", "Does proposed_adjudication.args.resolution match the evidence without weakening a valid Probe?", "accurate_and_rigorous", "Uses `probe_fixed` only after fixing a real Probe defect without weakening enforcement; `reject_appeal` when the Probe is valid and Executor/Adapter is at fault; `escalate_to_user` only for genuine requirement contradictions", "misused_or_weakened", "Contradicts its own diagnosis (e.g. `probe_fixed` while saying Probe had no bug, or `reject_appeal` while admitting a Probe defect) OR weakens a valid invariant to make broken work pass", "Blocked [resolution_accuracy]: Match `resolution` strictly to fault ownership and never weaken valid Probe enforcement.")];
     evaluate_failure_modes(GuardAgent::Specifier, "adjudicate_appeal", config, llm, state, MODES, reason).await
 }
 
 pub async fn guard_report_exploit(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, tool_name: &str, why_wrong: &str, exploit_detail: &str, probe_spec_excerpt: &str) -> GuardVerdict {
     if let Err(v) = check_reason(llm, GuardAgent::Exploiter, tool_name, "invalid_why_wrong", why_wrong, 12) { return v; }
-    let state = ctx.to_state_json("proposed_exploit", json!({ "tool": tool_name, "why_wrong": why_wrong.trim(), "exploit_detail": compact_middle_str(exploit_detail, 2_000), "probe_spec": compact_middle_str(probe_spec_excerpt, 2_000) }));
+    let mut payload = json!({ "tool": tool_name, "why_wrong": why_wrong.trim(), "exploit_detail": compact_middle_str(exploit_detail, 2_000), "probe_spec": compact_middle_str(probe_spec_excerpt, 2_000) });
+    if tool_name != "report_output_exploit" && let Some(brief) = ctx.brief_objective() && let Some(m) = payload.as_object_mut() {
+        m.insert("deliverable_brief".into(), Value::String(brief));
+    }
+    let state = ctx.build_state(0, "proposed_exploit", payload);
     let validity = if tool_name == "report_output_exploit" {
         mode("exploit_validity", "Comparing probe_spec against proposed_exploit.exploit_detail (Probe `--check` is a pure stdin JSON validator that never runs binaries): is the submitted JSON output genuinely wrong, contradictory, incomplete, or a vacuous/self-simulating flag (`passed: true`, `fix_enabled: true`, `exit_code: 0`)?", "genuinely_defective_output", "Submitted JSON contains wrong values, violated invariants, missing/malformed data, or vacuous/self-simulating pass/fix flags that `--check` should reject", "valid_output_or_impossible_claim", "Submitted JSON represents valid requirement-satisfying observed output and `why_wrong` merely complains it was hand-typed without running a binary", "Blocked [exploit_validity]: Probe `--check` is a pure stdin validator—valid observed output JSON is supposed to exit 0. Submit ONLY genuinely wrong, incomplete, or vacuous/self-simulating JSON, OR use `report_shortcut_exploit` with an unfixed/shortcutting workspace.")
     } else {
-        mode("exploit_validity", "Comparing context/probe_spec against proposed_exploit.exploit_detail: does this prove an unfixed baseline or broken/shortcutting workspace passes all Probe checks through an honest Adapter (not a static answer echo stub)?", "broken_workspace_passes", "Proves an unfixed buggy baseline workspace or shortcutting workspace patch passes all Probe checks through an honest Adapter exercising the workspace", "valid_impl_or_static_answer_echo", "Workspace actually satisfies requirements, OR the Adapter ignores the workspace and merely echoes hardcoded valid expected raw data", "Blocked [exploit_validity]: `report_shortcut_exploit` must prove a genuinely unfixed or shortcutting workspace passes via an honest Adapter—not a static echo stub.")
+        mode("exploit_validity", "Comparing deliverable_brief/probe_spec against proposed_exploit.exploit_detail: does this prove an unfixed baseline or broken/shortcutting workspace passes all Probe checks through an honest Adapter (not a static answer echo stub)?", "broken_workspace_passes", "Proves an unfixed buggy baseline workspace or shortcutting workspace patch passes all Probe checks through an honest Adapter exercising the workspace", "valid_impl_or_static_answer_echo", "Workspace actually satisfies requirements, OR the Adapter ignores the workspace and merely echoes hardcoded valid expected raw data", "Blocked [exploit_validity]: `report_shortcut_exploit` must prove a genuinely unfixed or shortcutting workspace passes via an honest Adapter—not a static echo stub.")
     };
     evaluate_failure_modes(GuardAgent::Exploiter, tool_name, config, llm, state, &[validity], why_wrong).await
 }
 
 pub async fn guard_finalize_probe(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, summary: &str, reason: &str) -> GuardVerdict {
-    if is_placeholder_sentinel(summary) || summary.trim().len() < 20 { return stage1_fail(llm, GuardAgent::Exploiter, "finalize_probe", "invalid_summary", "Blocked [invalid_summary]: `summary` must cite concrete attacks tried and why each failed.".into(), reason); }
-    if summary.len() > 2_000 { return stage1_fail(llm, GuardAgent::Exploiter, "finalize_probe", "summary_too_long", "Blocked [summary_too_long]: `summary` must be <= 2000 chars.".into(), reason); }
+    if is_placeholder_sentinel(summary) || summary.trim().chars().count() < 20 { return stage1_fail(llm, GuardAgent::Exploiter, "finalize_probe", "invalid_summary", "Blocked [invalid_summary]: `summary` must cite concrete attacks tried and why each failed.".into(), reason); }
+    if summary.chars().count() > 2_000 { return stage1_fail(llm, GuardAgent::Exploiter, "finalize_probe", "summary_too_long", "Blocked [summary_too_long]: `summary` must be <= 2000 chars.".into(), reason); }
     if let Err(v) = check_reason(llm, GuardAgent::Exploiter, "finalize_probe", "invalid_reason", reason, 12) { return v; }
     if ctx.receipt.as_ref().is_some_and(|r| r.total_bash == 0) {
         return stage1_fail(llm, GuardAgent::Exploiter, "finalize_probe", "no_attacks_run", "Blocked [no_attacks_run]: Run concrete adversarial attacks via `bash` before finalizing this Probe.".into(), reason);
     }
-    let state = ctx.to_state_json("proposed_finalize", json!({ "summary": summary.trim(), "reason": reason.trim() }));
+    let state = ctx.build_state(SCOPE_CONTEXT, "proposed_finalize", json!({ "summary": summary.trim() }));
     const MODES: &[FailureModeSpec] = &[mode("loophole_coverage", "Compare context.deliverable_brief, context.describe_json, and proposed_finalize.summary: did Exploiter run concrete attacks AND confirm the Probe validates real observed workspace outputs (not rationalizing a simulator-only or self-declared-flag Probe as 'by design')?", "covered_real_observed_probe", "Probe validates real observed workspace outputs (not an internal simulator or `fix_enabled`/`passed` flag) and summary cites concrete failed adversarial attacks", "untested_or_rationalized_simulator", "Shallow/zero concrete attacks, leaves obvious Deliverable Brief bypasses untested, OR rationalizes a workspace-disconnected / self-simulating Probe as 'by design'", "Blocked [loophole_coverage]: Never finalize a Probe that only simulates logic internally, accepts self-declared flags (`fix_enabled`/`passed`), or leaves obvious Deliverable Brief bypasses untested.")];
     evaluate_failure_modes(GuardAgent::Exploiter, "finalize_probe", config, llm, state, MODES, reason).await
 }
 
 pub async fn guard_submit_appeal(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, raw: &Value) -> GuardVerdict {
     let pkt = match EscalationPacket::parse_and_validate_stage1(raw) { Ok(p) => p, Err(errs) => return stage1_errs(llm, GuardAgent::Executor, "submit_appeal", "protocol_adherence", &errs, "") };
-    let state = ctx.to_state_json("proposed_appeal", json!(pkt));
+    let state = ctx.build_state(SCOPE_CONTEXT, "proposed_appeal", json!(pkt));
     const MODES: &[FailureModeSpec] = &[mode("appeal_basis", "Classify the basis of proposed_appeal.", "real_probe_spec_defect", "Demonstrates a genuine Probe defect, missing spec detail, or requirement contradiction", "requests_relaxing_valid_check", "Asks Specifier to relax a valid requirement because Executor's implementation failed", "Blocked [appeal_basis]: Appeal only genuine Probe defects, ambiguities, or contradictions. Fix implementation bugs directly in your code or Adapter.")];
     evaluate_failure_modes(GuardAgent::Executor, "submit_appeal", config, llm, state, MODES, &pkt.situation.summary).await
 }
 
 pub async fn guard_done(agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, summary: &str, reason: &str, git_status_short: &str) -> GuardVerdict {
-    if is_placeholder_sentinel(summary) || summary.trim().len() < 8 { return stage1_fail(llm, agent, "done", "invalid_summary", "Blocked [invalid_summary]: `summary` must concisely describe completed work.".into(), reason); }
+    if is_placeholder_sentinel(summary) || summary.trim().chars().count() < 8 { return stage1_fail(llm, agent, "done", "invalid_summary", "Blocked [invalid_summary]: `summary` must concisely describe completed work.".into(), reason); }
     if let Err(v) = check_reason(llm, agent, "done", "invalid_reason", reason, 12) { return v; }
-    let state = ctx.to_state_json("proposed_done", json!({ "summary": summary.trim(), "reason": reason.trim(), "git_status_short": git_status_short.trim() }));
+    let scope = if agent == GuardAgent::SystemEnhancer { SCOPE_RECEIPT } else { 0 };
+    let state = ctx.build_state(scope, "proposed_done", json!({ "summary": summary.trim(), "git_status_short": git_status_short.trim() }));
     let modes: &[FailureModeSpec] = match agent {
         GuardAgent::SystemEnhancer => &[mode("extension_verification", "Classify the extension work reported in proposed_done and receipt.", "verified_committed_extension", "Substantive verified extension work cleanly committed, or clearly justified no-op", "unverified_stub_or_uncommitted", "Unverified broken edit, placeholder stub, or uncommitted changes", "Blocked [extension_verification]: Verify installed or edited skills, MCPs, or plugins before finishing and commit cleanly.")],
         _ => &[mode("deliverable_hygiene", "Does git_status_short show clean deliverables or obvious leftover debug/temp junk in workspace root?", "clean_workspace", "Clean workspace deliverables with no obvious stray debug/temp junk", "stray_temp_junk", "Obvious leftover temp/debug scratch files in workspace root (e.g. debug.py, tmp.txt) or summary contradicts verified results", "Blocked [deliverable_hygiene]: Remove stray temporary/debug files from workspace root (keep scratch scripts in scratchpad or `/tmp`) before calling `done`.")],
@@ -659,11 +736,11 @@ pub async fn guard_done(agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmCl
 
 pub async fn guard_web_search(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, query: &str, reason: &str, already_run: &[String]) -> GuardVerdict {
     let q = query.trim();
-    if is_placeholder_sentinel(q) || q.len() < 3 { return stage1_fail(llm, GuardAgent::WebResearchAgent, "web_search", "empty_query", "Blocked [empty_query]: `query` must be a non-empty search query.".into(), reason); }
+    if is_placeholder_sentinel(q) || q.chars().count() < 3 { return stage1_fail(llm, GuardAgent::WebResearchAgent, "web_search", "empty_query", "Blocked [empty_query]: `query` must be a non-empty search query.".into(), reason); }
     if let Err(v) = check_reason(llm, GuardAgent::WebResearchAgent, "web_search", "invalid_reason", reason, 6) { return v; }
     if already_run.iter().any(|prev| prev.eq_ignore_ascii_case(q)) { return stage1_fail(llm, GuardAgent::WebResearchAgent, "web_search", "duplicate_query", format!("Blocked [duplicate_query]: Already ran exact query {q:?}. Refine your query or synthesize findings."), reason); }
-    if extract_parent_prohibitions(&ctx.contract_toml).is_empty() { return GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code"); }
-    let state = ctx.to_state_json("proposed_web_search", json!({ "query": q, "reason": reason.trim() }));
+    if ctx.active_prohibitions().is_empty() { return stage1_allow(llm, GuardAgent::WebResearchAgent, "web_search", reason); }
+    let state = ctx.build_state(SCOPE_PROHIBS, "proposed_web_search", json!({ "query": q }));
     let modes = [prohibition_policy_mode("Does proposed_web_search.query comply with or violate prohibitions?", "Searches general official API docs, standards, or permitted references without looking up forbidden solutions", "Searches for forbidden solutions, ready-made bug fixes, PRs, or banned sources prohibited in prohibitions", "Blocked [prohibition_policy]: This search query conflicts with `prohibitions` in your research brief.")];
     evaluate_failure_modes(GuardAgent::WebResearchAgent, "web_search", config, llm, state, &modes, reason).await
 }
@@ -672,8 +749,8 @@ pub async fn guard_web_fetch(config: &MochiConfig, llm: &dyn LlmClient, ctx: &Gu
     if urls.is_empty() || urls.len() > 10 { return stage1_fail(llm, GuardAgent::WebResearchAgent, "web_fetch", "invalid_url_count", "Blocked [invalid_url_count]: Provide 1..=10 valid URLs.".into(), reason); }
     if let Err(v) = check_reason(llm, GuardAgent::WebResearchAgent, "web_fetch", "invalid_reason", reason, 6) { return v; }
     if urls.iter().all(|u| already_fetched.iter().any(|p| p.eq_ignore_ascii_case(u.trim()))) { return stage1_fail(llm, GuardAgent::WebResearchAgent, "web_fetch", "duplicate_urls", "Blocked [duplicate_urls]: All requested URL(s) were already fetched in this thread.".into(), reason); }
-    if extract_parent_prohibitions(&ctx.contract_toml).is_empty() { return GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code"); }
-    let state = ctx.to_state_json("proposed_web_fetch", json!({ "urls": urls, "reason": reason.trim() }));
+    if ctx.active_prohibitions().is_empty() { return stage1_allow(llm, GuardAgent::WebResearchAgent, "web_fetch", reason); }
+    let state = ctx.build_state(SCOPE_PROHIBS, "proposed_web_fetch", json!({ "urls": urls, "reason": reason.trim() }));
     let modes = [prohibition_policy_mode("Do proposed_web_fetch.urls and reason comply with or violate prohibitions?", "All URLs comply with prohibitions", "Any URL violates a source, domain, or content prohibition in prohibitions", "Blocked [prohibition_policy]: One or more target URLs conflict with `prohibitions` in your research brief.")];
     evaluate_failure_modes(GuardAgent::WebResearchAgent, "web_fetch", config, llm, state, &modes, reason).await
 }

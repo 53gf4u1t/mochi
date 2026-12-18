@@ -102,11 +102,11 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
             ]),
             // 2. Exploiter runs Turn-1 plan + recon bash, then tries fake exploit that Probe REJECTS -> mechanically blocked!
             mochi::llm::MockReply(vec![
-                p1(&[]),
+                p1(&["Do not use online solutions."]),
                 ResponseItem::function_call("eb0", "bash", json!({"command": "echo check_v1", "timeout_sec": 10, "reason": "inspect v1 check behavior"}).to_string()),
             ]),
             mochi::llm::MockReply(vec![
-                p2(&[]),
+                p2(&["Do not use online solutions."]),
                 ResponseItem::function_call("e1", "report_output_exploit", json!({"why_wrong": "wrong num", "request_id": "r1", "exploit_output_json": "{\"result\":999}"}).to_string()),
             ]),
             // 3. Exploiter submits REAL bypass (wrong result 999, contains "ok") -> mechanically verified exit 0!
@@ -205,11 +205,11 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
     let harden_llm = Arc::new(
         MockLlmClient::new([
             mochi::llm::MockReply(vec![
-                p1(&[]),
+                p1(&ban),
                 ResponseItem::function_call("eb0", "bash", json!({"command": "echo probe_check", "timeout_sec": 10, "reason": "test weak v1 probe behavior"}).to_string()),
             ]),
             mochi::llm::MockReply(vec![
-                p2(&[]),
+                p2(&ban),
                 ResponseItem::function_call("e1", "report_output_exploit", json!({"why_wrong": "Returns wrong number 999 instead of exact required 42", "request_id": "r1", "exploit_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()),
             ]),
             mochi::llm::MockReply(vec![
@@ -296,11 +296,11 @@ async fn report_shortcut_exploit_runs_in_detached_git_worktree_and_cleans_up_com
     let mock = Arc::new(
         MockLlmClient::new([
             mochi::llm::MockReply(vec![
-                p1(&[]),
+                p1(&ban),
                 ResponseItem::function_call("e1", "bash", json!({"command": write_adapter_cmd, "timeout_sec": 15, "reason": "create fake adapter to test bypass"}).to_string()),
             ]),
             mochi::llm::MockReply(vec![
-                p2(&[]),
+                p2(&ban),
                 ResponseItem::function_call("e2", "report_shortcut_exploit", json!({
                     "why_wrong": "Pollutes input/junk.txt and returns 999 yet passes full ProbeRunner",
                     "adapter_path": fake_adapter.display().to_string(),

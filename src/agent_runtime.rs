@@ -17,7 +17,7 @@ use crate::{
     scheduler::{ScheduleManager, ScheduleNotification, is_schedule_tool},
     session::sanitize_slug,
     shell::{BashToolResult, default_cmd_timeout},
-    tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_plan, guard_schedule, record_stage1_block},
+    tool_guard::{GuardAgent, GuardContext, guard_plan, guard_schedule, record_stage1_block},
     transcript::{SelfPruneStats, Transcript},
     web_research::{ResearchNotification, WebResearchManager, handle_web_research_call_guarded, sleep_until_next_result},
 };
@@ -271,7 +271,7 @@ pub async fn dispatch_common_tool(
     agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmClient, gctx: &GuardContext,
     cid: &str, name: &str, args: &str, plan_gate: Option<&mut PlanGate>,
     context_gate: Option<&mut ContextGate>, breaker: &mut RejectedCallBreaker,
-    pending_redirect: &mut Option<String>, receipt: Option<&mut AgentReceipt>,
+    pending_redirect: &mut Option<String>,
     web: Option<&mut WebResearchManager>, sched: Option<&mut ScheduleManager>,
     transcript: &mut Transcript, meter: &mut ResourceMeter,
 ) -> Result<CommonToolOutcome> {
@@ -303,7 +303,6 @@ pub async fn dispatch_common_tool(
             handle_web_research_call_guarded(agent, config, llm, gctx, w, name, args).await.unwrap_or_else(|| (false, format!("Web research tool `{name}` failed.")))
         } else { (false, "Web research is disabled.".into()) };
         let aborted = if dispatched {
-            if let Some(r) = receipt { r.web_spawns += 1; }
             if let Some(pg) = plan_gate { pg.record_recon_exec(); }
             breaker.record_progress(); None
         } else if out.starts_with("Blocked [") { breaker.track_rejection(name, args, pending_redirect) } else { None };
@@ -314,7 +313,7 @@ pub async fn dispatch_common_tool(
     if is_schedule_tool(name) && let Some(sc) = sched {
         let (out, dispatched, aborted) = match extract_json_value(args) {
             Ok(v) => {
-                let gv = guard_schedule(agent, config, llm, gctx, &v).await;
+                let gv = guard_schedule(agent, llm, &v);
                 if gv.passed { breaker.record_progress(); let o = sc.handle_tool_call(args); let d = o.starts_with("ok"); (o, d, None) }
                 else { (gv.feedback, false, breaker.track_rejection(name, args, pending_redirect)) }
             }
