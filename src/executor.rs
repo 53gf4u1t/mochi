@@ -1,12 +1,12 @@
 use crate::{
-    agent_bridge::{AgentBridge, ProbeRunHandler},
+    agent_bridge::{AgentBridge, BridgeRole, ProbeRunHandler},
     agent_runtime::{CommonToolOutcome, ContextGate, PlanGate, RejectedCallBreaker, close_skipped_calls, collect_bash_batch, dispatch_common_tool, flush_breaker_redirect, push_async_wake_event, push_web_notification, record_bash_batch_results, run_llm_turn, sleep_until_async_event},
     cache::SpecCache, circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator},
     config::{MochiConfig, UserSettings, load_persona}, envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel},
     ext_router::AgentRole, ext_runtime::AgentExtensions, freehand::FreehandDriver,
     llm::{LlmClient, ResourceMeter, ResponseItem, now_unix_ms},
     probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator}, probe_hub::ProbeHub, probe_runner::ProbeRunner,
-    prompts::{executor_system_prompt, extract_json_value}, protocol::EscalationPacket, rust_probe::discover_adapter_in,
+    prompts::{executor_system_prompt, extract_json_value}, protocol::EscalationPacket,
     sandbox::{PermissionApprover, SandboxPolicy}, scheduler::{ScheduleManager, is_schedule_tool}, session::SessionStore,
     shell::{MAX_BATCH_CONCURRENCY, snapshot_probe_hashes}, system_log::{self, SystemEventKind},
     tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_done, guard_submit_appeal}, tools::executor_tools,
@@ -81,13 +81,11 @@ impl<'a> ExecutorLoop<'a> {
                 let _ = store.register_subconversation(pid, cid, "executor:default", "executor", "subconversations/executors/default.jsonl");
             }
         }
-        let adapters_dir = self.config.adapters_dir();
-        let _ = std::fs::create_dir_all(&adapters_dir);
         let full_log_str = Transcript::full_log_path_for(&exec_tpath).to_string_lossy().into_owned();
         let sys = executor_system_prompt(
             &persona, &contracts, &self.config.project_scratchpad_dir().display().to_string(),
             &self.config.conv_scratchpad_dir().display().to_string(), &self.config.conv_assets_dir().display().to_string(),
-            &adapters_dir.display().to_string(), &self.config.extensions_dir().display().to_string(),
+            &self.config.extensions_dir().display().to_string(),
             &self.config.ephemeral_extensions_dir().display().to_string(), self.config.web_research_enabled,
             self.config.circuit_breaker_threshold, Some(&full_log_str),
         );
@@ -95,7 +93,7 @@ impl<'a> ExecutorLoop<'a> {
             .with_reply_channel(ReplyChannel::RuntimeToolsOnly { recipient: Entity::Executor });
         let spec_cache = SpecCache::open(&self.config.cache_dir)?;
         let runner = ProbeRunner::new(spec_cache.clone(), &self.config.workspace_dir)
-            .with_adapters_dir(&adapters_dir)
+            .with_probes_dir(self.config.probes_dir())
             .with_tool_outputs_dir(self.config.tool_outputs_dir())
             .with_sandbox_enabled(self.config.sandbox_enabled);
         let probe_names: Vec<String> = self.probes.iter().map(|p| p.name.clone()).collect();
@@ -110,7 +108,7 @@ impl<'a> ExecutorLoop<'a> {
         }));
 
         let mut precheck_note = String::new();
-        if !transcript.input_items().is_empty() && !self.probes.is_empty() && self.missing_adapters(&self.probes).is_empty()
+        if !transcript.input_items().is_empty() && !self.probes.is_empty()
             && let Ok((summary, all_ok, esc)) = run_probes_into_state(
                 &state, &runner, self.evaluator.clone(), self.probe_hub.as_ref(), &probe_names,
                 &self.config.ledger_path(), &self.config.probes_dir(), None, false,
@@ -126,10 +124,10 @@ impl<'a> ExecutorLoop<'a> {
 
         let ext = AgentExtensions::load_for_config_with_approver(self.config, AgentRole::Executor, self.approver.clone());
         let bridge_handler = make_probe_run_handler(
-            Arc::clone(&state), spec_cache, self.config.workspace_dir.clone(), adapters_dir.clone(), self.config.tool_outputs_dir(),
+            Arc::clone(&state), spec_cache, self.config.workspace_dir.clone(), self.config.tool_outputs_dir(),
             self.config.sandbox_enabled, self.evaluator.clone(), self.probe_hub.clone(), probe_names.clone(), self.config.ledger_path(), self.config.probes_dir(),
         );
-        let _bridge = AgentBridge::start(self.config, Some(ext.clone()), Some(bridge_handler)).await.ok();
+        let _bridge = AgentBridge::start(self.config, BridgeRole::Executor, Some(ext.clone()), Some(bridge_handler)).await.ok();
         let ro_paths: Vec<PathBuf> = transcript.full_log_path().into_iter().map(Path::to_path_buf).collect();
         let mut policy = SandboxPolicy::from_config(self.config)
             .with_extensions_from_config(self.config, true)
@@ -152,7 +150,7 @@ impl<'a> ExecutorLoop<'a> {
         transcript.sync_meter(&mut meter);
         let pre_exec_cue = "Before building, inspect the workspace and extensions, calibrate unaided limits, and stand on specialist tools. Own the underlying problem—aim far above a passable first draft.";
         let prefix = if initial_prompt.trim().is_empty() {
-            format!("Workspace: {}\nImplement deliverable + stdio Adapter(s) to pass all read-only Probes.", self.config.workspace_dir.display())
+            format!("Workspace: {}\nImplement deliverable in workspace to pass all read-only Probes (`mochi probe run`).", self.config.workspace_dir.display())
         } else {
             format!("{initial_prompt}\nWorkspace: {}", self.config.workspace_dir.display())
         };
@@ -387,14 +385,6 @@ impl<'a> ExecutorLoop<'a> {
         Ok(ExecutorOutcome::MaxTurnsReached { turns: self.config.max_executor_turns })
     }
 
-    fn missing_adapters(&self, probes: &[ProbeSpec]) -> Vec<(String, PathBuf, Vec<String>)> {
-        let ad = self.config.adapters_dir();
-        probes.iter()
-            .filter(|p| !p.requests.is_empty() && discover_adapter_in(Some(&ad), &self.config.workspace_dir, &p.name).is_err())
-            .map(|p| (p.name.clone(), ad.join(&p.name), p.requests.iter().map(|r| r.id.clone()).collect()))
-            .collect()
-    }
-
     async fn try_finalize_done(
         &self,
         runner: &ProbeRunner,
@@ -417,14 +407,6 @@ impl<'a> ExecutorLoop<'a> {
             n
         };
         if need {
-            let probes_snap = state.lock().await.probes.clone();
-            let missing = self.missing_adapters(&probes_snap);
-            if !missing.is_empty() {
-                let details: Vec<String> = missing.iter().map(|(name, path, reqs)| {
-                    format!("- Probe `{name}`: create executable Adapter at `{}` handling request(s) [{}] (compile via `mochi rust build <src.rs> -o {}` or write an executable `#!` script).", path.display(), reqs.join(", "), path.display())
-                }).collect();
-                return Ok(DoneGate::Rejected(format!("DONE REJECTED — missing executable Adapter(s):\n{}\nUse `bash` to create the Adapter(s) and verify via `mochi probe run` before calling `done`.", details.join("\n"))));
-            }
             let (p_sum, ok, esc) = run_probes_into_state(state, runner, self.evaluator.clone(), self.probe_hub.as_ref(), probe_names, &self.config.ledger_path(), &self.config.probes_dir(), None, false).await?;
             drain_state_events(state, on_event).await;
             if let Some(e) = esc { return Ok(DoneGate::Escalated(e, p_sum)); }
@@ -485,7 +467,6 @@ fn make_probe_run_handler(
     state: Arc<AsyncMutex<ExecutorProbeState>>,
     cache: SpecCache,
     workspace_dir: PathBuf,
-    adapters_dir: PathBuf,
     tool_outputs_dir: PathBuf,
     sandbox_enabled: bool,
     evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
@@ -495,13 +476,13 @@ fn make_probe_run_handler(
     probes_dir: PathBuf,
 ) -> ProbeRunHandler {
     Arc::new(move |probe_filter: Option<String>, json: bool| {
-        let (state, cache, ws, ad, tod, eval, hub, pnames, lpath, pdir) = (
-            Arc::clone(&state), cache.clone(), workspace_dir.clone(), adapters_dir.clone(), tool_outputs_dir.clone(),
+        let (state, cache, ws, tod, eval, hub, pnames, lpath, pdir) = (
+            Arc::clone(&state), cache.clone(), workspace_dir.clone(), tool_outputs_dir.clone(),
             evaluator.clone(), probe_hub.clone(), probe_names.clone(), ledger_path.clone(), probes_dir.clone(),
         );
         Box::pin(async move {
             let runner = ProbeRunner::new(cache, &ws)
-                .with_adapters_dir(&ad)
+                .with_probes_dir(&pdir)
                 .with_tool_outputs_dir(&tod)
                 .with_sandbox_enabled(sandbox_enabled);
             let (summary, all_ok, esc) = run_probes_into_state(&state, &runner, eval, hub.as_ref(), &pnames, &lpath, &pdir, probe_filter.as_deref(), json).await?;

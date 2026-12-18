@@ -66,18 +66,49 @@ fn abs_path(p: &Path) -> Result<procage::policy::AbsPath> { procage::policy::Abs
 pub fn build_procage_policy(policy: &SandboxPolicy, extra_once: &[PathBuf]) -> Result<procage::policy::Policy> { build_procage_policy_with_net(policy, extra_once, false) }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn standard_toolchain_ro_dirs() -> Vec<PathBuf> {
+    let mut ro_dirs = vec![
+        PathBuf::from("/Library/Developer/CommandLineTools"),
+        PathBuf::from("/Applications/Xcode.app/Contents/Developer"),
+        PathBuf::from("/opt/homebrew"),
+        PathBuf::from("/usr/local"),
+        PathBuf::from("/Library/Frameworks"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        ro_dirs.extend([".rustup", ".cargo", ".local/bin", ".pyenv", ".nvm", ".volta", ".asdf", ".bun", ".deno", ".uv"].map(|s| Path::new(&home).join(s)));
+    }
+    for env_key in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Ok(v) = std::env::var(env_key) && !v.trim().is_empty() {
+            ro_dirs.push(PathBuf::from(v));
+        }
+    }
+    if let Some(dir) = mochi_bin_dir() { ro_dirs.push(dir); }
+    ro_dirs
+}
+
+fn is_secret_or_bridge_env(key: &str) -> bool {
+    let up = key.to_ascii_uppercase();
+    up.starts_with("MOCHI_BRIDGE_")
+        || up.ends_with("_API_KEY")
+        || up.ends_with("_SECRET")
+        || up.ends_with("_SECRET_KEY")
+        || matches!(
+            up.as_str(),
+            "AWS_SESSION_TOKEN" | "GH_TOKEN" | "GITHUB_TOKEN" | "NPM_TOKEN" | "CARGO_REGISTRY_TOKEN" | "PYPI_API_TOKEN" | "HF_TOKEN"
+        )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn build_procage_policy_with_net(policy: &SandboxPolicy, extra_once: &[PathBuf], allow_network_once: bool) -> Result<procage::policy::Policy> {
     use procage::policy::{Access, EnvPolicy, FsRule, FsTarget, Network, Port, Ports, presets};
     use std::{collections::BTreeSet, fs};
     fn push_fs(rules: &mut Vec<FsRule>, tgt: FsTarget, accs: impl IntoIterator<Item = Access>) { for acc in accs { rules.push(FsRule::new(acc, tgt.clone())); } }
     for d in [&policy.project_root, &policy.project_scratchpad, &policy.conv_scratchpad, &policy.conv_assets] { let _ = fs::create_dir_all(d); }
-    if !policy.scratchpad_only_writes { let _ = fs::create_dir_all(&policy.adapters_dir); }
     let root_ap = abs_path(&policy.project_root)?;
     let mut p = if policy.workspace_readonly { presets::agent_readonly::v3(&root_ap) } else { presets::build::v3(&root_ap) };
     if policy.is_network_allowed() || allow_network_once { p.net = Network::Ip; }
     else if let Some((_, port, _)) = &policy.bridge && let Ok(bp) = Port::new(*port) { p.net = Network::Loopback(Ports::List(BTreeSet::from([bp]))); }
     let mut rw_roots = vec![policy.project_scratchpad.clone(), policy.conv_scratchpad.clone(), policy.conv_assets.clone(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp")];
-    if !policy.scratchpad_only_writes { rw_roots.push(policy.adapters_dir.clone()); }
     if policy.extensions_writable { for d in [&policy.extensions_dir, &policy.ephemeral_extensions_dir].into_iter().flatten() { let _ = fs::create_dir_all(d); rw_roots.push(d.clone()); } }
     if let Ok(g) = policy.extra_allowed.read() { rw_roots.extend(g.iter().cloned()); }
     rw_roots.extend(extra_once.iter().cloned());
@@ -86,10 +117,7 @@ pub fn build_procage_policy_with_net(policy: &SandboxPolicy, extra_once: &[PathB
         let c = canonicalize_best_effort(&root);
         if let Ok(ap) = abs_path(&c) { push_fs(&mut p.fs, if c.is_dir() { FsTarget::Subpath(ap) } else { FsTarget::Literal(ap) }, [Access::Read, Access::Write, Access::Exec]); }
     }
-    let mut ro_dirs = vec![PathBuf::from("/Library/Developer/CommandLineTools"), PathBuf::from("/Applications/Xcode.app/Contents/Developer")];
-    if let Ok(home) = std::env::var("HOME") { ro_dirs.extend([".rustup", ".cargo", ".local/bin", ".pyenv", ".nvm", ".volta", ".asdf", ".bun", ".deno", ".uv"].map(|s| Path::new(&home).join(s))); }
-    if let Some(dir) = mochi_bin_dir() { ro_dirs.push(dir); }
-    for d in ro_dirs.into_iter().filter(|d| d.exists()) { if let Ok(ap) = abs_path(&canonicalize_best_effort(&d)) { push_fs(&mut p.fs, FsTarget::Subpath(ap), [Access::Read, Access::Exec]); } }
+    for d in standard_toolchain_ro_dirs().into_iter().filter(|d| d.exists()) { if let Ok(ap) = abs_path(&canonicalize_best_effort(&d)) { push_fs(&mut p.fs, FsTarget::Subpath(ap), [Access::Read, Access::Exec]); } }
     for ro in [&policy.tool_outputs_dir, &policy.attachments_dir] {
         if ro.exists() && let Ok(ap) = abs_path(&canonicalize_best_effort(ro)) { p.fs.push(FsRule::new(Access::Read, FsTarget::Subpath(ap))); }
     }
@@ -280,4 +308,153 @@ pub fn run_pure_probe_binary_sync(binary: &Path, args: &[&str], stdin_bytes: Opt
     if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::scope(|s| s.spawn(run_once).join().map_err(|_| anyhow!("pure probe sync runner thread panicked"))?)
     } else { run_once() }
+}
+
+/// Interactive streaming child handle for a Specifier-owned `probes/<slug>/adapter` process.
+pub enum AdapterChild {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Caged(Box<procage::native::AsyncChild>),
+    Uncaged(Box<dyn process_wrap::tokio::ChildWrapper>),
+}
+
+impl AdapterChild {
+    pub fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        match self {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::Caged(c) => c.stdin.take(),
+            Self::Uncaged(c) => c.stdin().take(),
+        }
+    }
+    pub fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        match self {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::Caged(c) => c.stdout.take(),
+            Self::Uncaged(c) => c.stdout().take(),
+        }
+    }
+    pub fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+        match self {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::Caged(c) => c.stderr.take(),
+            Self::Uncaged(c) => c.stderr().take(),
+        }
+    }
+    pub async fn wait_brief(&mut self, timeout: Duration) {
+        match self {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::Caged(c) => { let _ = tokio::time::timeout(timeout, c.wait()).await; }
+            Self::Uncaged(c) => { let _ = tokio::time::timeout(timeout, c.wait()).await; }
+        }
+    }
+    pub async fn kill_all(&mut self) {
+        match self {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::Caged(c) => { let _ = c.kill_all().await; }
+            Self::Uncaged(c) => { let _ = Box::into_pin(c.kill()).await; }
+        }
+    }
+}
+
+/// Spawns a Specifier-owned `probes/<slug>/adapter` process. When `sandbox_enabled` is true, cages the
+/// Adapter (and any untrusted Executor workspace code it invokes) under `procage` with `workspace` RW+Exec,
+/// `Network::Ip`, `probe_dir` RO+Exec+Protect, **`probes/*/private/` kernel-hidden (`Access::Hide`)**, and
+/// API secrets + bridge tokens stripped from env.
+pub async fn spawn_adapter_process(
+    program: &str,
+    args: &[String],
+    workspace: &Path,
+    probe_dir: &Path,
+    probes_dir: Option<&Path>,
+    sandbox_enabled: bool,
+) -> Result<AdapterChild> {
+    let strip_secrets = |cmd: &mut Command| {
+        for (k, _) in std::env::vars_os() {
+            if let Some(s) = k.to_str() && is_secret_or_bridge_env(s) { cmd.env_remove(k); }
+        }
+    };
+    if !sandbox_enabled {
+        use process_wrap::tokio::{CommandWrap, KillOnDrop};
+        #[cfg(unix)]
+        use process_wrap::tokio::ProcessGroup;
+        let mut wrap = CommandWrap::with_new(program, |cmd| {
+            cmd.args(args).current_dir(workspace).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            strip_secrets(cmd);
+        });
+        #[cfg(unix)]
+        wrap.wrap(ProcessGroup::leader());
+        wrap.wrap(KillOnDrop);
+        let child = wrap.spawn().map_err(|e| anyhow!("spawn adapter `{program}`: {e}"))?;
+        return Ok(AdapterChild::Uncaged(child));
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        if detect_sandbox_backend() != SandboxBackend::Procage {
+            return Err(anyhow!("OS kernel sandbox (procage) is unavailable for adapter execution. Pass `--no-sandbox` explicitly to run uncaged."));
+        }
+        use procage::{native::{Cage, CageOptions, Grants}, policy::{Access, EnvPolicy, FsRule, FsTarget, Network, Relax, presets}};
+        use std::fs;
+        let canon_ws = canonicalize_best_effort(workspace);
+        let canon_probe_dir = canonicalize_best_effort(probe_dir);
+        let root_ap = abs_path(&canon_ws)?;
+        let mut p = presets::build::v3(&root_ap);
+        p.net = Network::Ip;
+        for tmp_dir in [PathBuf::from("/tmp"), PathBuf::from("/private/tmp")] {
+            let c = canonicalize_best_effort(&tmp_dir);
+            if let Ok(ap) = abs_path(&c) {
+                for acc in [Access::Read, Access::Write, Access::Exec] {
+                    p.fs.push(FsRule::new(acc, FsTarget::Subpath(ap.clone())));
+                }
+            }
+        }
+        for d in standard_toolchain_ro_dirs().into_iter().filter(|d| d.exists()) {
+            if let Ok(ap) = abs_path(&canonicalize_best_effort(&d)) {
+                p.fs.push(FsRule::new(Access::Read, FsTarget::Subpath(ap.clone())));
+                p.fs.push(FsRule::new(Access::Exec, FsTarget::Subpath(ap)));
+            }
+        }
+        if let Ok(ap) = abs_path(&canon_probe_dir) {
+            for acc in [Access::Read, Access::Exec, Access::Protect] {
+                p.fs.push(FsRule::new(acc, FsTarget::Subpath(ap.clone())));
+            }
+        }
+        let mut hidden_dirs: Vec<PathBuf> = Vec::new();
+        let own_priv = canon_probe_dir.join("private");
+        let _ = fs::create_dir_all(&own_priv);
+        if own_priv.is_dir() { hidden_dirs.push(canonicalize_best_effort(&own_priv)); }
+        if let Some(pdir) = probes_dir && pdir.is_dir() && let Ok(rd) = fs::read_dir(pdir) {
+            for ent in rd.flatten() {
+                let sub = ent.path();
+                if !sub.is_dir() { continue; }
+                let priv_d = sub.join("private");
+                if priv_d.is_dir() {
+                    let c = canonicalize_best_effort(&priv_d);
+                    if !hidden_dirs.contains(&c) { hidden_dirs.push(c); }
+                }
+            }
+        }
+        for hd in &hidden_dirs {
+            let ap = abs_path(hd)?;
+            p.fs.push(FsRule::new(Access::Hide, FsTarget::Subpath(ap)));
+        }
+        let mut allow_env: Vec<String> = std::env::vars()
+            .map(|(k, _)| k)
+            .filter(|k| !is_secret_or_bridge_env(k))
+            .collect();
+        allow_env.sort();
+        allow_env.dedup();
+        p.env = EnvPolicy::Allowlist(allow_env);
+
+        let mut cmd = Command::new(program);
+        cmd.args(args).current_dir(&canon_ws).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        strip_secrets(&mut cmd);
+        let mut opts = CageOptions::default();
+        opts.lower = opts.lower.accept_spawn_snapshot();
+        let mut relax = Relax::new().signals_same_user();
+        if hidden_dirs.is_empty() { relax = relax.leave_out_hide(); }
+        let (cage, _) = Cage::fit(&p, &opts, &relax).map_err(|e| anyhow!("adapter sandbox refused to initialize ({e})"))?;
+        let child = cage.spawn_async(&mut cmd, &Grants::new()).map_err(|e| anyhow!("adapter sandbox failed to spawn `{program}` ({e})"))?;
+        Ok(AdapterChild::Caged(Box::new(child)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    { Err(anyhow!("OS kernel sandboxing is not supported on this platform; pass `--no-sandbox` explicitly to run uncaged.")) }
 }

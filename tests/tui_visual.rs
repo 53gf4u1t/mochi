@@ -481,7 +481,7 @@ fn agent_prompts_enforce_pragmatic_asd_ste100_without_constraining_think() {
     let comp = mochi::prompts::companion_system_prompt("concise", "/w", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/t/comp_full.jsonl"));
     let spec = mochi::prompts::specifier_system_prompt("p", "/w", "demo", "/p/demo", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/t/spec_full.jsonl"));
     let exp = mochi::prompts::exploiter_system_prompt("/w", "demo", "/p/demo", "/cs", "/ps", "/ext", "/eph", Some("/t/exp_full.jsonl"));
-    let exec = mochi::prompts::executor_system_prompt("p", "[]", "/ps", "/cs", "/ca", "/a", "/ext", "/eph", true, 5, Some("/t/exec_full.jsonl"));
+    let exec = mochi::prompts::executor_system_prompt("p", "[]", "/ps", "/cs", "/ca", "/ext", "/eph", true, 5, Some("/t/exec_full.jsonl"));
 
     assert!(comp.contains("ASD-STE100") && comp.contains("`<think>` unconstrained"));
     for (name, p) in [("spec", spec), ("exp", exp), ("exec", exec)] {

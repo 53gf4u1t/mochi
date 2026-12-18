@@ -141,7 +141,7 @@ impl ProjectFactAgent {
     }
 
     pub async fn ask_at(&mut self, question: &str, from: Entity, sent_ms: u64) -> Result<String> {
-        let bridge = crate::agent_bridge::AgentBridge::start(&self.config, Some(self.ext.clone()), None).await.ok();
+        let bridge = crate::agent_bridge::AgentBridge::start(&self.config, crate::agent_bridge::BridgeRole::Helper { workspace_writable: false }, Some(self.ext.clone()), None).await.ok();
         let mut policy = self.policy.clone();
         if let Some(b) = &bridge { policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
         let mut drv = FreehandDriver::new(&self.workspace, self.max_timeout_sec, self.context_limit, self.compaction_ratio, policy, self.approver.clone(), None);

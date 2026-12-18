@@ -236,7 +236,7 @@ fn prompts_and_tool_schemas_are_jargon_free_and_complete() {
         companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, true, Some("/full.jsonl")),
         specifier_system_prompt("", "/ws", "p", "/probes/p", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/full.jsonl")),
         exploiter_system_prompt("/ws", "p", "/probes/p", "/cs", "/ps", "/ext", "/eph", Some("/full.jsonl")),
-        executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/ad", "/ext", "/eph", true, 5, Some("/full.jsonl")),
+        executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/ext", "/eph", true, 5, Some("/full.jsonl")),
         format_skills_index_cli().to_string(),
     ];
     let banned_jargon = ["KV-cache GC", "SpecCache", "B-work", "Decision Gate", "Decision Model", "ProbeRunner", "Available Skills", "FTS5"];
@@ -324,7 +324,7 @@ fn prompts_strip_think_and_format_contracts() -> Result<()> {
     assert_eq!(v.as_array().map(|a| a.len()), Some(2));
     let orch_p = companion_system_prompt("Linear", ".", ".mochi/cs", ".mochi/ps", ".mochi/ca", ".mochi/ext", ".mochi/eph", true, false, Some(".mochi/comp_full.jsonl"));
     assert!(orch_p.contains("trade-offs") && orch_p.contains("Funnel") && orch_p.contains("Laddering") && orch_p.contains("Saturation"));
-    let exec_p = executor_system_prompt("Linear", "[]", ".mochi/sp", ".mochi/csp", ".mochi/a", ".mochi/adapters", ".mochi/ext", ".mochi/eph", true, 5, Some(".mochi/exec_full.jsonl"));
+    let exec_p = executor_system_prompt("Linear", "[]", ".mochi/sp", ".mochi/csp", ".mochi/a", ".mochi/ext", ".mochi/eph", true, 5, Some(".mochi/exec_full.jsonl"));
     assert!(exec_p.contains(".mochi/exec_full.jsonl") && exec_p.contains("Read-only Probe contracts") && exec_p.contains("mochi probe run") && exec_p.contains("5 consecutive failures"));
     Ok(())
 }
@@ -580,8 +580,8 @@ fn main() {
 "####;
     let p_dir = probes_dir.join("p");
     let edit_cmd = format!(
-        "mkdir -p {}/public && cat <<'EOF' > {}/probe.rs\n{fixed_src}EOF\nprintf '%s' '{{\"action\":\"run\",\"payload\":{{}},\"expected\":{{\"ok\":true}}}}' > {}/public/r1.json",
-        p_dir.display(), p_dir.display(), p_dir.display()
+        "mkdir -p {d}/public && cat <<'EOF' > {d}/probe.rs\n{fixed_src}EOF\ncat <<'EOF' > {d}/adapter\n#!/usr/bin/env python3\nimport json,sys,pathlib\nfor l in sys.stdin:\n r=json.loads(l)\n if r.get('op')=='finalize': print(json.dumps({{'id':r['id'],'ok':True,'output':{{}}}}),flush=True); break\n print(json.dumps({{'id':r['id'],'ok':True,'output':{{'ok':pathlib.Path('ready.txt').is_file()}}}}),flush=True)\nEOF\nchmod +x {d}/adapter\nprintf '%s' '{{\"action\":\"run\",\"payload\":{{}},\"expected\":{{\"ok\":true}}}}' > {d}/public/r1.json",
+        d = p_dir.display()
     );
     let llm = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("sp_1", "bash", serde_json::json!({"command": edit_cmd, "timeout_sec": 10, "reason": "update probe on disk after valid appeal"}).to_string()),

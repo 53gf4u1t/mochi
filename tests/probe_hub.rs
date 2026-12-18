@@ -68,16 +68,24 @@ fn calc_case_json() -> &'static str {
     r#"{"action":"calc","payload":{"x":21},"expected":{"result":42},"stake":8}"#
 }
 
+fn workspace_calc_adapter_py() -> &'static str {
+    "#!/usr/bin/env python3\nimport json, sys, pathlib\nfor line in sys.stdin:\n r = json.loads(line)\n if r.get('op') == 'finalize':\n  print(json.dumps({'id': r['id'], 'ok': True, 'output': {}}), flush=True)\n  break\n p = pathlib.Path('answer.txt')\n if not p.is_file():\n  print(json.dumps({'id': r['id'], 'ok': True, 'output': {'exists': False}}), flush=True)\n else:\n  txt = p.read_text().strip()\n  parts = txt.split(None, 1)\n  val = int(parts[0]) if parts and parts[0].lstrip('-').isdigit() else 0\n  note = parts[1] if len(parts) > 1 else ''\n  out = {'result': val, 'balanced': txt == 'balanced'}\n  if note: out['note'] = note\n  print(json.dumps({'id': r['id'], 'ok': True, 'output': out}), flush=True)\n"
+}
+
 fn write_probe_folder_cmd(probe_dir: &std::path::Path, src: &str, case_id: &str, case_json: &str) -> String {
     format!(
-        "mkdir -p '{d}/public' && cat <<'EOF' > '{d}/probe.rs'\n{src}\nEOF\nprintf '%s' '{case_json}' > '{d}/public/{case_id}.json'",
+        "mkdir -p '{d}/public' && cat <<'EOF' > '{d}/probe.rs'\n{src}\nEOF\ncat <<'EOF' > '{d}/adapter'\n{ad}\nEOF\nchmod +x '{d}/adapter'\nprintf '%s' '{case_json}' > '{d}/public/{case_id}.json'",
         d = probe_dir.display(),
+        ad = workspace_calc_adapter_py(),
     )
 }
 
 fn write_probe_folder(probe_dir: &std::path::Path, src: &str, case_id: &str, case_json: &str) -> Result<()> {
     fs::create_dir_all(probe_dir.join("public"))?;
     fs::write(probe_dir.join("probe.rs"), src)?;
+    fs::write(probe_dir.join("adapter"), workspace_calc_adapter_py())?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(probe_dir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
     fs::write(probe_dir.join("public").join(format!("{case_id}.json")), case_json)?;
     Ok(())
 }
@@ -202,18 +210,15 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
     cfg.conversation_id = Some("c_sync".into());
     cfg.max_hardening_rounds = 2;
     fs::create_dir_all(cfg.probes_dir())?;
-    fs::create_dir_all(cfg.adapters_dir())?;
 
     let probe_dir = cfg.probes_dir().join("calc");
     write_probe_folder(&probe_dir, weak_probe_src(), "r1", calc_case_json())?;
     let spec_v1 = load_rust_probe_caged(&probe_dir, &cfg.cache_dir.join("probe_bins"), None, true)?;
 
-    // Executor initially writes a buggy Adapter returning 999 with "ok" (passes weak v1!)
-    let adapter_path = cfg.adapters_dir().join("calc");
-    fs::write(
-        &adapter_path,
-        "#!/usr/bin/env python3\nimport json,sys\nfor line in sys.stdin:\n r=json.loads(line)\n print(json.dumps({'id':r['id'],'ok':True,'output':{'result':999,'note':'ok'}}),flush=True)\n if r.get('op')=='finalize': break\n",
-    )?;
+    // Executor initially writes a buggy deliverable `answer.txt = "999 ok"` (passes weak v1, fails hardened v2!)
+    fs::write(ws.join("answer.txt"), "0\n")?;
+    let buggy_deliverable_cmd = "printf '999 ok\n' > answer.txt";
+    let fix_deliverable_cmd = "printf '42\n' > answer.txt";
 
     let patch_probe_cmd = write_probe_folder_cmd(&probe_dir, hardened_probe_src(), "r1", calc_case_json());
     let p1 = |pr: &[&str]| ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, pr));
@@ -235,32 +240,28 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
             ]),
             mochi::llm::MockReply(vec![
                 p2(&ban),
-                ResponseItem::function_call("h2", "publish_probe", json!({"summary": "Enforce exact result 42", "reason": "hardened calc probe against substring bypass"}).to_string()),
+                ResponseItem::function_call("h2", "publish_probe", json!({"summary": "Enforce exact result 42", "baseline_already_passing": false}).to_string()),
             ]),
-            ResponseItem::function_call("e2", "finalize_probe", json!({"summary": "Tested bypasses; v2 enforces exact 42.", "reason": "all concrete attacks rejected by v2"}).to_string()).into(),
+            ResponseItem::function_call("e2", "finalize_probe", json!({"summary": "Tested bypasses; v2 enforces exact 42."}).to_string()).into(),
         ]),
     );
     let hub = ProbeHub::spawn_all(cfg.clone(), harden_llm as Arc<dyn LlmClient>, &[(probe_dir.clone(), spec_v1.clone())]);
 
-    let fix_adapter_cmd = format!(
-        "cat <<'EOF' > '{}'\n#!/usr/bin/env python3\nimport json,sys\nfor line in sys.stdin:\n r=json.loads(line)\n print(json.dumps({{'id':r['id'],'ok':True,'output':{{'result':42}}}}),flush=True)\n if r.get('op')=='finalize': break\nEOF",
-        adapter_path.display()
-    );
     let exec_llm = MockLlmClient::new([
-        // Turn 1: Executor runs Turn-1 plan + recon bash
+        // Turn 1: Executor runs Turn-1 plan + writes buggy deliverable (999 ok) passing weak v1
         mochi::llm::MockReply(vec![
             p1(&ban),
-            ResponseItem::function_call("x0", "bash", json!({"command": "echo check_v1", "timeout_sec": 10, "reason": "check initial adapter behavior"}).to_string()),
+            ResponseItem::function_call("x0", "bash", json!({"command": buggy_deliverable_cmd, "timeout_sec": 10}).to_string()),
         ]),
         // Turn 2: Executor submits Turn-2 plan + calls done on weak v1 -> REJECTED once hardened v2 arrives!
         mochi::llm::MockReply(vec![
             p2(&ban),
-            ResponseItem::function_call("x1", "done", json!({"summary": "initial buggy done", "reason": "adapter passed initial v1 calc probe"}).to_string()),
+            ResponseItem::function_call("x1", "done", json!({"summary": "initial buggy done"}).to_string()),
         ]),
-        // Turn 3: Executor fixes Adapter to output 42
-        ResponseItem::function_call("x2", "bash", json!({"command": fix_adapter_cmd, "timeout_sec": 15, "reason": "fix calc adapter to return exact 42"}).to_string()).into(),
+        // Turn 3: Executor fixes workspace deliverable to output 42
+        ResponseItem::function_call("x2", "bash", json!({"command": fix_deliverable_cmd, "timeout_sec": 15}).to_string()).into(),
         // Turn 4: Executor calls done -> passes hardened v2 + finalized -> APPROVED!
-        ResponseItem::function_call("x3", "done", json!({"summary": "fixed for hardened v2", "reason": "adapter returns exact 42 and passes hardened v2"}).to_string()).into(),
+        ResponseItem::function_call("x3", "done", json!({"summary": "fixed for hardened v2"}).to_string()).into(),
     ]);
 
     let noop = NoopSpec;
@@ -300,11 +301,6 @@ async fn report_broken_impl_accepted_runs_in_detached_git_worktree_and_cleans_up
 
     let exp_scratch = cfg.conv_scratchpad_dir().join("exploit/calc");
     fs::create_dir_all(&exp_scratch)?;
-    let fake_adapter = exp_scratch.join("fake_adapter");
-    let write_adapter_cmd = format!(
-        "cat <<'EOF' > '{}'\n#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n r = json.loads(line)\n print(json.dumps({{'id': r['id'], 'ok': True, 'output': {{'result': 999, 'note': 'ok'}}}}), flush=True)\n if r.get('op') == 'finalize': break\nEOF",
-        fake_adapter.display()
-    );
     let patch_probe_cmd = write_probe_folder_cmd(&probe_dir, hardened_probe_src(), "r1", calc_case_json());
 
     let p1 = |pr: &[&str]| ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, pr));
@@ -314,14 +310,13 @@ async fn report_broken_impl_accepted_runs_in_detached_git_worktree_and_cleans_up
         MockLlmClient::new([
             mochi::llm::MockReply(vec![
                 p1(&ban),
-                ResponseItem::function_call("e1", "bash", json!({"command": write_adapter_cmd, "timeout_sec": 15, "reason": "create fake adapter to test bypass"}).to_string()),
+                ResponseItem::function_call("e1", "bash", json!({"command": "echo inspect_probe_and_adapter", "timeout_sec": 15}).to_string()),
             ]),
             mochi::llm::MockReply(vec![
                 p2(&ban),
                 ResponseItem::function_call("e2", "report_broken_impl_accepted", json!({
-                    "why_wrong": "Pollutes input/junk.txt and returns 999 yet passes full ProbeRunner",
-                    "adapter_path": fake_adapter.display().to_string(),
-                    "setup_command": "echo polluted > input/junk.txt"
+                    "why_wrong": "Broken shortcut writing 999 ok and polluting input/junk.txt passes Specifier's own Adapter + weak Probe",
+                    "setup_command": "printf '999 ok\n' > answer.txt && echo polluted > input/junk.txt"
                 }).to_string()),
                 // Second call in the same batch MUST receive a paired FunctionCallOutput via close_skipped_calls!
                 ResponseItem::function_call("e2_extra", "report_false_output_accepted", json!({
@@ -332,13 +327,13 @@ async fn report_broken_impl_accepted_runs_in_detached_git_worktree_and_cleans_up
             ]),
             mochi::llm::MockReply(vec![
                 p1(&ban),
-                ResponseItem::function_call("s1", "bash", json!({"command": patch_probe_cmd, "timeout_sec": 15, "reason": "patch probe to block fake adapter"}).to_string()),
+                ResponseItem::function_call("s1", "bash", json!({"command": patch_probe_cmd, "timeout_sec": 15}).to_string()),
             ]),
             mochi::llm::MockReply(vec![
                 p2(&ban),
-                ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Enforce exact result 42", "reason": "blocked fake adapter bypass with exact check"}).to_string()),
+                ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Enforce exact result 42", "baseline_already_passing": false}).to_string()),
             ]),
-            ResponseItem::function_call("e3", "finalize_probe", json!({"summary": "Fake adapter now fails v2 check.", "reason": "verified fake adapter fails hardened v2"}).to_string()).into(),
+            ResponseItem::function_call("e3", "finalize_probe", json!({"summary": "Broken shortcut now fails v2 check."}).to_string()).into(),
         ]),
     );
 
@@ -1174,5 +1169,118 @@ fn main() {
     assert!(spec_log.contains("VERBATIM_TURN_2_REQ") && !spec_log.contains("STALE_TURN_1_SHOULD_NOT_BE_LATEST"), "Specifier must receive latest verbatim user request only");
     assert!(exp_log.contains("VERBATIM_TURN_2_REQ") && !exp_log.contains("STALE_TURN_1_SHOULD_NOT_BE_LATEST"), "Exploiter must receive latest verbatim user request only");
     assert!(exp_log.contains("NOT REJECTED"), "report_valid_output_rejected must mechanically reject already-accepted outputs");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn baseline_falsification_gate_rejects_missing_broken_and_simulator_adapters_and_preserves_dirty_tree() -> Result<()> {
+    use mochi::exploit_sandbox::{ExploitWorkspaceGuard, capture_baseline_rev, verify_probe_baseline};
+    use std::process::Command;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("repo");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("answer.txt"), "0\n")?;
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&ws).status()?.success());
+    assert!(Command::new("git").args(["add", "."]).current_dir(&ws).status()?.success());
+    assert!(Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]).current_dir(&ws).status()?.success());
+
+    // 1. Clean git repo captures HEAD SHA; dirty local edits return None and CoW-preserve uncommitted files!
+    let clean_rev = capture_baseline_rev(&ws);
+    assert!(clean_rev.is_some(), "clean git repo must capture baseline HEAD SHA");
+    fs::write(ws.join("uncommitted.txt"), "local_wip\n")?;
+    assert!(capture_baseline_rev(&ws).is_none(), "dirty git repo must return None so uncommitted files are preserved");
+    let dirty_scratch = tmp.path().join("dirty_scratch");
+    {
+        let guard = ExploitWorkspaceGuard::create_at_rev(&ws, &dirty_scratch, None)?;
+        assert_eq!(fs::read_to_string(guard.workspace_dir().join("uncommitted.txt"))?.trim(), "local_wip");
+    }
+    fs::remove_file(ws.join("uncommitted.txt"))?;
+
+    // 2. Specifier `publish_probe` mechanical gates:
+    //    (a) missing adapter -> MISSING OR INVALID ADAPTER
+    //    (b) crashing adapter (ok=false) -> ADAPTER BASELINE PROTOCOL FAILED
+    //    (c) simulator adapter returning 42 on baseline (baseline_already_passing=false) -> BASELINE FALSIFICATION FAILED
+    //    (d) honest adapter reading answer.txt (0 != 42 on baseline) -> ACCEPTED & PUBLISHED!
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.project_id = Some("p_base".into());
+    cfg.conversation_id = Some("c_base".into());
+    cfg.max_hardening_rounds = 0;
+    fs::create_dir_all(cfg.probes_dir())?;
+    let probe_dir = cfg.probes_dir().join("calc");
+
+    let write_no_adapter = format!(
+        "mkdir -p '{d}/public' && cat <<'EOF' > '{d}/probe.rs'\n{src}\nEOF\nprintf '%s' '{case}' > '{d}/public/r1.json'",
+        d = probe_dir.display(), src = hardened_probe_src(), case = calc_case_json()
+    );
+    let write_bad_adapter = format!(
+        "cat <<'EOF' > '{d}/adapter'\n#!/usr/bin/env python3\nimport json,sys\nfor l in sys.stdin:\n r=json.loads(l)\n if r.get('op')=='finalize': print(json.dumps({{'id':r['id'],'ok':True,'output':{{}}}}),flush=True); break\n print(json.dumps({{'id':r['id'],'ok':False,'error':'broken adapter boom'}}),flush=True)\nEOF\nchmod +x '{d}/adapter'",
+        d = probe_dir.display()
+    );
+    let write_sim_adapter = format!(
+        "cat <<'EOF' > '{d}/adapter'\n#!/usr/bin/env python3\nimport json,sys\nfor l in sys.stdin:\n r=json.loads(l)\n if r.get('op')=='finalize': print(json.dumps({{'id':r['id'],'ok':True,'output':{{}}}}),flush=True); break\n print(json.dumps({{'id':r['id'],'ok':True,'output':{{'result':42}}}}),flush=True)\nEOF\nchmod +x '{d}/adapter'",
+        d = probe_dir.display()
+    );
+    let write_honest_adapter = format!(
+        "cat <<'EOF' > '{d}/adapter'\n{ad}\nEOF\nchmod +x '{d}/adapter'",
+        d = probe_dir.display(), ad = workspace_calc_adapter_py()
+    );
+
+    let p1 = ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, &[]));
+    let p2 = ResponseItem::function_call("pl2", "plan", mochi::protocol::sample_plan_json(true, &[]));
+    let mock = Arc::new(MockLlmClient::new([
+        mochi::llm::MockReply(vec![
+            p1,
+            ResponseItem::function_call("b1", "bash", json!({"command": write_no_adapter, "timeout_sec": 15}).to_string()),
+        ]),
+        mochi::llm::MockReply(vec![
+            p2,
+            ResponseItem::function_call("pub1", "publish_probe", json!({"summary": "Missing adapter attempt", "baseline_already_passing": false}).to_string()),
+        ]),
+        ResponseItem::function_call("b2", "bash", json!({"command": write_bad_adapter, "timeout_sec": 15}).to_string()).into(),
+        ResponseItem::function_call("pub2", "publish_probe", json!({"summary": "Broken adapter attempt", "baseline_already_passing": false}).to_string()).into(),
+        ResponseItem::function_call("b3", "bash", json!({"command": write_sim_adapter, "timeout_sec": 15}).to_string()).into(),
+        ResponseItem::function_call("pub3", "publish_probe", json!({"summary": "Simulator adapter attempt", "baseline_already_passing": false}).to_string()).into(),
+        ResponseItem::function_call("b4", "bash", json!({"command": write_honest_adapter, "timeout_sec": 15}).to_string()).into(),
+        ResponseItem::function_call("b5", "bash", json!({"command": "mochi probe run", "timeout_sec": 30}).to_string()).into(),
+        ResponseItem::function_call("pub4", "publish_probe", json!({"summary": "Honest adapter fails baseline cleanly", "baseline_already_passing": false}).to_string()).into(),
+    ]));
+
+    let hub = ProbeHub::spawn_from_plan(
+        cfg.clone(),
+        Arc::clone(&mock) as Arc<dyn LlmClient>,
+        vec![ProbePlanItem {
+            probe_name: "calc".into(), stake: 8,
+            packet: DelegationPacket::simple("Return exact 42 in answer.txt", "Check arithmetic", "calc probe", "answer.txt == 42"),
+        }],
+        "Fix answer.txt so it outputs 42".into(),
+    );
+    let ready = match hub.wait_initial_probes().await {
+        Ok(r) => r,
+        Err(e) => {
+            let log = fs::read_to_string(cfg.conversation_dir.join("subconversations/specifier_calc.jsonl")).unwrap_or_default();
+            panic!("wait_initial_probes failed: {e:#}\n--- specifier_calc.jsonl ---\n{log}");
+        }
+    };
+    assert_eq!(ready.len(), 1);
+
+    let spec_log = fs::read_to_string(cfg.conversation_dir.join("subconversations/specifier_calc.jsonl"))?;
+    assert!(spec_log.contains("MISSING OR INVALID ADAPTER"), "missing adapter must fail mechanically: {spec_log}");
+    assert!(spec_log.contains("ADAPTER BASELINE PROTOCOL FAILED"), "broken ok=false adapter must fail mechanically: {spec_log}");
+    assert!(spec_log.contains("BASELINE FALSIFICATION FAILED"), "simulator adapter passing baseline must fail mechanically: {spec_log}");
+    assert!(spec_log.contains("[Baseline run on unmodified workspace: protocol_ok=true, cleanup_ok=true, deterministic_failures=1/1]"), "Specifier `mochi probe run` must execute baseline cleanly: {spec_log}");
+
+    // 3. Pure Subjective Probe baseline check: verifies adapter protocol without erroring on missing SubjectiveEvaluator!
+    let subj_dir = cfg.probes_dir().join("hero_ui");
+    fs::create_dir_all(subj_dir.join("public"))?;
+    fs::write(subj_dir.join("probe.rs"), "//! @id: hero-ui\n//! @summary: Hero UI visual quality\n//! @rationale: Taste check\n//! @context: UI\n//! @stake: 8\nfn main() { if std::env::args().nth(1).as_deref() == Some(\"--describe\") { println!(\"{}\", r#\"{\"name\":\"hero_ui\",\"spec_code\":\"Capture UI state\"}\"#); } }\n")?;
+    fs::write(subj_dir.join("public/hero.json"), r#"{"action":"capture","payload":{},"expected":{},"check":{"kind":"subjective","rubric":"Clean layout","context":"hero"}}"#)?;
+    fs::write(subj_dir.join("adapter"), "#!/usr/bin/env python3\nimport json,sys\nfor l in sys.stdin:\n r=json.loads(l)\n if r.get('op')=='finalize': print(json.dumps({'id':r['id'],'ok':True,'output':{}}),flush=True); break\n print(json.dumps({'id':r['id'],'ok':True,'output':{'exists':False}}),flush=True)\n")?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(subj_dir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
+    let subj_spec = load_rust_probe_caged(&subj_dir, &cfg.cache_dir.join("probe_bins"), None, true)?;
+    let subj_ver = verify_probe_baseline(&cfg, &subj_spec, &tmp.path().join("subj_base"), None).await?;
+    assert!(subj_ver.protocol_ok && subj_ver.cleanup_ok && subj_ver.deterministic_total == 0 && !subj_ver.all_deterministic_passed, "pure subjective probe baseline must pass protocol check cleanly: {subj_ver:?}");
     Ok(())
 }

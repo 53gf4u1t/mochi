@@ -52,6 +52,8 @@ fn pure_violation_message(out: &CagedRunOutput) -> Option<String> {
 
 pub fn probe_dir_for(probes_dir: &Path, slug: &str) -> PathBuf { probes_dir.join(slug) }
 pub fn probe_source_path_in(probe_dir: &Path) -> PathBuf { probe_dir.join("probe.rs") }
+pub fn probe_adapter_path_in(probe_dir: &Path) -> PathBuf { probe_dir.join("adapter") }
+pub fn probe_adapter_source_path_in(probe_dir: &Path) -> PathBuf { probe_dir.join("adapter.rs") }
 
 /// Resolves either `probes/<slug>` or `probes/<slug>/probe.rs` to `(probe_dir, probe_rs_path)`.
 pub fn resolve_probe_dir_and_rs(path: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -66,8 +68,8 @@ pub fn resolve_probe_dir_and_rs(path: &Path) -> Result<(PathBuf, PathBuf)> {
     Err(anyhow!("Probes must be folder-based (`probes/<slug>/probe.rs` with `public/` and `private/` case JSONs), got {}", path.display()))
 }
 
-/// Deterministically hashes a Probe folder (`probe.rs` + sorted `public/*.json` + sorted `private/*.json`)
-/// or a single file if `path` is a regular file.
+/// Deterministically hashes a Probe folder (`probe.rs`, `adapter` + exec mode, optional `adapter.rs`,
+/// `meta.json`, sorted `public/*.json`, sorted `private/*.json`) or a single file if `path` is a regular file.
 pub fn hash_probe_tree(path: &Path) -> Result<String> {
     if path.is_file() {
         let bytes = fs::read(path).with_context(|| format!("read probe file {}", path.display()))?;
@@ -79,6 +81,22 @@ pub fn hash_probe_tree(path: &Path) -> Result<String> {
     h.update(b"probe.rs\0");
     h.update(&(rs_bytes.len() as u64).to_le_bytes());
     h.update(&rs_bytes);
+    let adapter_path = probe_adapter_path_in(&probe_dir);
+    if let Ok(meta) = fs::symlink_metadata(&adapter_path) && meta.file_type().is_file() {
+        let bytes = fs::read(&adapter_path).with_context(|| format!("read probe adapter {}", adapter_path.display()))?;
+        h.update(b"adapter\0");
+        h.update(&[u8::from(is_executable(&adapter_path))]);
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(&bytes);
+    }
+    let adapter_rs_path = probe_adapter_source_path_in(&probe_dir);
+    if let Ok(meta) = fs::symlink_metadata(&adapter_rs_path) && meta.file_type().is_file()
+        && let Ok(bytes) = fs::read(&adapter_rs_path)
+    {
+        h.update(b"adapter.rs\0");
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(&bytes);
+    }
     let meta_path = probe_dir.join(PROBE_META_FILE);
     if meta_path.is_file() && let Ok(meta_bytes) = fs::read(&meta_path) {
         h.update(PROBE_META_FILE.as_bytes()); h.update(b"\0");
@@ -194,9 +212,22 @@ fn validate_probe_folder_clean(probe_dir: &Path) -> Result<()> {
     for ent in fs::read_dir(probe_dir).with_context(|| format!("read probe folder {}", probe_dir.display()))?.flatten() {
         let name = ent.file_name();
         let Some(s) = name.to_str() else { continue };
-        if s.starts_with('.') || matches!(s, "probe.rs" | "public" | "private" | "meta.json") { continue; }
+        if s.starts_with('.') { continue; }
+        if matches!(s, "probe.rs" | "adapter" | "adapter.rs") {
+            if ent.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                return Err(anyhow!("Probe folder `{}` contains symlink `{s}`; `{s}` must be a regular file inside the Probe folder.", probe_dir.display()));
+            }
+            continue;
+        }
+        if matches!(s, "public" | "private" | "meta.json") { continue; }
+        if s.starts_with("adapter.") {
+            return Err(anyhow!(
+                "Probe folder `{}` contains unexpected entry `{s}`. Name the executable Adapter file strictly `adapter` (with `#!` shebang + `chmod +x`, or compile optional `adapter.rs` via `mochi rust build {}/adapter.rs -o {}/adapter`).",
+                probe_dir.display(), probe_dir.display(), probe_dir.display()
+            ));
+        }
         return Err(anyhow!(
-            "Probe folder `{}` contains unexpected entry `{s}`. A Probe folder is NOT a Cargo crate—only `probe.rs`, `public/`, `private/` (and runtime `meta.json`) belong here. Delete `{s}` and compile single-file `probe.rs` (with `//! @deps:`) solely via `mochi probe check {}`.",
+            "Probe folder `{}` contains unexpected entry `{s}`. A Probe folder is NOT a Cargo crate—only `probe.rs`, `adapter` (plus optional `adapter.rs`), `public/`, `private/`, and runtime `meta.json` belong here. Delete `{s}` and compile single-file Rust via `mochi probe check {}` or `mochi rust build`.",
             probe_dir.display(), probe_dir.display()
         ));
     }
@@ -256,29 +287,45 @@ pub fn discover_probes_in_dir_caged(probes_dir: &Path, cache_bin_dir: &Path, san
     dirs.into_iter().map(|d| Ok((d.clone(), load_rust_probe_caged(&d, cache_bin_dir, None, sandbox_enabled)?))).collect()
 }
 
-pub fn discover_adapter_path(adapters_dir: Option<&Path>, workspace: &Path, probe_name: &str) -> Option<PathBuf> {
-    let ws_adapters = workspace.join("adapters");
-    let dir = adapters_dir.unwrap_or(&ws_adapters);
-    let exact = dir.join(probe_name);
-    if exact.is_file() { return Some(exact); }
-    let mut matches: Vec<PathBuf> = fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| {
-        p.is_file()
-            && !p.file_name().and_then(|s| s.to_str()).unwrap_or("").starts_with('.')
-            && p.file_stem().and_then(|s| s.to_str()) == Some(probe_name)
-            && (is_executable(p) || parse_shebang(p).is_some())
-    }).collect();
-    matches.sort();
-    if let Some(pos) = matches.iter().position(|p| is_executable(p)) { return Some(matches.swap_remove(pos)); }
-    matches.into_iter().next()
+/// Resolves the Specifier-owned executable Adapter at `probes/<slug>/adapter` (failing closed on symlinks or missing files).
+pub fn resolve_probe_adapter_cmd(spec: &ProbeSpec) -> Result<(PathBuf, Vec<String>)> {
+    let probe_dir = spec.probe_dir.as_deref()
+        .ok_or_else(|| anyhow!("Probe '{}' has no probe_dir (Probes must be folder-based with `probes/<slug>/adapter`)", spec.name))?;
+    let path = probe_adapter_path_in(probe_dir);
+    let meta = fs::symlink_metadata(&path).map_err(|_| anyhow!(
+        "Probe '{}' is missing executable Adapter at `{}`. Author an executable `#!` script there or compile optional `adapter.rs` via `mochi rust build {}/adapter.rs -o {}`.",
+        spec.name, path.display(), probe_dir.display(), path.display()
+    ))?;
+    if meta.file_type().is_symlink() {
+        return Err(anyhow!("Refusing symlink Adapter at `{}`; `adapter` must be a regular file inside `{}`.", path.display(), probe_dir.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(anyhow!("Adapter path `{}` is not a regular file (must be a single executable binary or `#!` script, never a directory).", path.display()));
+    }
+    Ok((path.clone(), adapter_launch_cmd(&path)?))
 }
 
-pub fn discover_adapter_in(adapters_dir: Option<&Path>, workspace: &Path, probe_name: &str) -> Result<Vec<String>> {
-    let ws_adapters = workspace.join("adapters");
-    let expected = adapters_dir.unwrap_or(&ws_adapters).join(probe_name);
-    let path = discover_adapter_path(adapters_dir, workspace, probe_name).ok_or_else(|| {
-        anyhow!("Probe '{probe_name}' has no executable Adapter at '{}'. Place a compiled binary (`mochi rust build <src.rs> -o {}`) or `#!` script there.", expected.display(), expected.display())
-    })?;
-    adapter_launch_cmd(&path)
+/// Reads a bounded human-readable excerpt of `probes/<slug>/adapter.rs` (if present) or `probes/<slug>/adapter`
+/// without loading multi-megabyte compiled binaries into RAM.
+pub fn read_adapter_source_excerpt(probe_dir: &Path, max_chars: usize) -> String {
+    const READ_CAP: u64 = 64 * 1024;
+    let try_text = |p: &Path| -> Option<String> {
+        let meta = fs::symlink_metadata(p).ok()?;
+        if !meta.file_type().is_file() { return None; }
+        let mut buf = Vec::new();
+        File::open(p).ok()?.take(READ_CAP).read_to_end(&mut buf).ok()?;
+        if buf.contains(&0) { return None; }
+        let text = String::from_utf8(buf).ok()?;
+        Some(if text.chars().count() <= max_chars { text } else { crate::llm::compact_middle_str(&text, max_chars) })
+    };
+    let rs = probe_adapter_source_path_in(probe_dir);
+    if let Some(src) = try_text(&rs) { return src; }
+    let ad = probe_adapter_path_in(probe_dir);
+    if let Some(src) = try_text(&ad) { return src; }
+    match fs::symlink_metadata(&ad) {
+        Ok(m) if m.file_type().is_file() => format!("[compiled binary adapter: {} bytes]", m.len()),
+        _ => "[missing adapter]".into(),
+    }
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -300,10 +347,6 @@ pub fn adapter_launch_cmd(path: &Path) -> Result<Vec<String>> {
     if is_executable(path) { return Ok(vec![s]); }
     if let Some(mut cmd) = parse_shebang(path) { cmd.push(s); return Ok(cmd); }
     Err(anyhow!("Adapter '{}' is not executable and has no `#!` shebang. Either `chmod +x` a compiled binary (`mochi rust build <src.rs> -o {}`) or start line 1 with `#!<interpreter>`.", path.display(), path.display()))
-}
-
-pub fn readonly_adapter_paths_in(adapters_dir: Option<&Path>, workspace: &Path) -> Vec<PathBuf> {
-    vec![adapters_dir.map(Path::to_path_buf).unwrap_or_else(|| workspace.join("adapters"))]
 }
 
 /// Reject double-wrapped Probe stdin envelopes passed where raw `observed` Adapter output JSON is expected.

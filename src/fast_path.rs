@@ -1,5 +1,5 @@
 use crate::{
-    agent_bridge::AgentBridge,
+    agent_bridge::{AgentBridge, BridgeRole},
     agent_runtime::{
         CommonToolOutcome, ContextGate, RejectedCallBreaker, close_skipped_calls, collect_bash_batch,
         dispatch_common_tool, flush_breaker_redirect, reconcile_ledger_locked, record_bash_batch_results, run_llm_turn,
@@ -75,7 +75,7 @@ impl FastPathSession {
         let missing: Vec<ProbeSpec> = existing.iter().map(|(_, s)| s.clone()).filter(|s| !ledger.probe_results.contains_key(&s.name)).collect();
         if !missing.is_empty() {
             let runner = ProbeRunner::new(SpecCache::open(&base_config.cache_dir)?, &base_config.workspace_dir)
-                .with_adapters_dir(base_config.adapters_dir())
+                .with_probes_dir(base_config.probes_dir())
                 .with_tool_outputs_dir(base_config.tool_outputs_dir())
                 .with_sandbox_enabled(base_config.sandbox_enabled);
             let base_reports = runner.run_many(&missing, None, MAX_BATCH_CONCURRENCY).await?;
@@ -133,7 +133,7 @@ impl FastPathSession {
             reconcile_ledger_locked(&self.base_config);
         }
         if let Some(fb) = reject_feedback.map(str::trim).filter(|s| !s.is_empty()) {
-            self.run_executor_pass(&format!("Your change broke existing Probe requirement(s) that STILL HOLD. Fix your implementation (and Adapter if needed), then call `done(summary)`:\n{fb}")).await?;
+            self.run_executor_pass(&format!("Your change broke existing Probe requirement(s) that STILL HOLD. Fix your workspace implementation, then call `done(summary)`:\n{fb}")).await?;
         }
         self.verify_suite().await
     }
@@ -149,7 +149,7 @@ impl FastPathSession {
         let mut wt_cfg = self.base_config.clone();
         wt_cfg.workspace_dir = self.work_dir.clone();
         let ext = AgentExtensions::load_for_config(&wt_cfg, AgentRole::Executor);
-        let bridge = AgentBridge::start(&wt_cfg, Some(ext.clone()), None).await.ok();
+        let bridge = AgentBridge::start(&wt_cfg, BridgeRole::Helper { workspace_writable: true }, Some(ext.clone()), None).await.ok();
         let mut policy = SandboxPolicy::from_config(&wt_cfg)
             .with_extensions_from_config(&wt_cfg, true)
             .with_probes_public_only(self.base_config.probes_dir());
@@ -251,7 +251,7 @@ impl FastPathSession {
         let loaded = tokio::task::spawn_blocking(move || discover_probes_in_dir_caged(&pdir, &cdir, sandbox)).await.context("discover probes panicked")??;
         let specs: Vec<ProbeSpec> = loaded.iter().map(|(_, s)| s.clone()).collect();
         let runner = ProbeRunner::new(SpecCache::open(&self.base_config.cache_dir)?, &self.work_dir)
-            .with_adapters_dir(self.base_config.adapters_dir())
+            .with_probes_dir(self.base_config.probes_dir())
             .with_tool_outputs_dir(self.base_config.tool_outputs_dir())
             .with_sandbox_enabled(self.base_config.sandbox_enabled);
         let after_reports = runner.run_many(&specs, None, MAX_BATCH_CONCURRENCY).await?;

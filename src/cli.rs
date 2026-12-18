@@ -420,7 +420,7 @@ pub async fn run_probe_check_cmd(cfg: &MochiConfig, probe_path: &Path, case_id: 
 pub async fn run_probe_report(cfg: &MochiConfig, settings: &UserSettings, spec_path: &Path) -> Result<crate::probe::ProbeReport> {
     let spec = load_rust_probe_async_caged(spec_path.to_path_buf(), cfg.cache_dir.join("probe_bins"), Some(cfg.tool_outputs_dir()), cfg.sandbox_enabled).await?;
     let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &cfg.workspace_dir)
-        .with_adapters_dir(cfg.adapters_dir())
+        .with_probes_dir(cfg.probes_dir())
         .with_tool_outputs_dir(cfg.tool_outputs_dir())
         .with_sandbox_enabled(cfg.sandbox_enabled)
         .with_redact_private(false);

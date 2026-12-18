@@ -439,7 +439,7 @@ impl MochiConfig {
     pub fn conv_assets_dir(&self) -> PathBuf { self.conversation_dir.join("assets") } pub fn tool_outputs_dir(&self) -> PathBuf { crate::tool_output::tool_outputs_dir(&self.conversation_dir) } pub fn ephemeral_extensions_dir(&self) -> PathBuf { self.conv_scratchpad_dir().join("extensions") }
     pub fn resolved_data_dir(&self) -> PathBuf { SessionStore::from_project_data_dir(&self.project_data_dir).map(|s| s.data_dir).unwrap_or_else(UserSettings::data_dir) }
     pub fn extensions_dir(&self) -> PathBuf { self.resolved_data_dir().join("extensions") }
-    pub fn probes_dir(&self) -> PathBuf { self.state_dir.join("probes") } pub fn adapters_dir(&self) -> PathBuf { self.state_dir.join("adapters") } pub fn worktrees_dir(&self) -> PathBuf { self.state_dir.join("worktrees") }
+    pub fn probes_dir(&self) -> PathBuf { self.state_dir.join("probes") } pub fn worktrees_dir(&self) -> PathBuf { self.state_dir.join("worktrees") }
     pub fn session_id(&self, role: &str, instance: &str) -> String { format!("mochi:{}:{}:{role}:{instance}", self.project_id.as_deref().unwrap_or(&self.project_name), self.conversation_id.as_deref().unwrap_or("default")) }
     pub fn transcript_path(&self) -> PathBuf {
         if let Some(p) = &self.executor_transcript_override { return p.clone(); }

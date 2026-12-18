@@ -85,8 +85,8 @@ fn done_tool(description: &str) -> ToolDefinition {
 
 pub(crate) fn plan_tool_for(role: Entity) -> ToolDefinition {
     let before = match role {
-        Entity::Specifier => "before authoring Probe or `publish_probe` (RO recon + Probe only—never workspace edits)",
-        Entity::Exploiter => "before reporting loopholes or `finalize_probe` (RO attacks + scratchpad Adapters only)",
+        Entity::Specifier => "before authoring Probe/Adapter or `publish_probe` (RO recon + Probe folder only—never workspace edits)",
+        Entity::Exploiter => "before reporting loopholes or `finalize_probe` (RO attacks only—never workspace or Probe edits)",
         Entity::SystemEnhancer => "before editing extensions or `done`",
         _ => "before editing workspace or `done`",
     };
@@ -122,9 +122,10 @@ pub fn specifier_tools() -> Vec<ToolDefinition> {
             plan_tool_for(Entity::Specifier),
             bash_tool_desc("Run RO-workspace bash (ONLY Probe folder, scratchpads, `/tmp` writable—never workspace)."),
             mark_prunable_tool(),
-            td("publish_probe", "Compile, validate `public/`/`private/` cases + purity, and publish Probe revision (metadata/prohibitions auto-propagated).", json!({
-                "summary": s("Concise Probe revision summary and verified `mochi probe check` result.")
-            }), &["summary"]),
+            td("publish_probe", "Compile `probe.rs`, verify `adapter` + `public/`/`private/` + baseline falsification on unmodified workspace, and publish Probe revision (metadata/prohibitions auto-propagated).", json!({
+                "summary": s("Concise Probe + Adapter revision summary and verified `mochi probe run` baseline result."),
+                "baseline_already_passing": {"type": "boolean", "description": "Must be false for bugfixes/features/optimizations (unmodified baseline MUST fail). True ONLY if the user explicitly asked for a regression Probe locking in already-working behavior."}
+            }), &["summary", "baseline_already_passing"]),
         ];
         t.extend(parent_web_research_tools(false));
         t
@@ -144,12 +145,12 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
     CACHE.get_or_init(|| vec![
         bash_tool(),
         mark_prunable_tool(),
-        td("adjudicate_appeal", "Send final Appeal adjudication back to Executor (or escalate irreconcilable requirement conflicts to User); verify any Probe edit via `mochi probe check` first.", json!({
-            "resolution": {"type": "string", "enum": ["probe_fixed", "reject_appeal", "escalate_to_user"], "description": "`probe_fixed`: ONLY after fixing a verified defect in the Probe `.rs` file; `reject_appeal`: Probe is valid and fault is in Executor's code, Adapter, or proof; `escalate_to_user`: irreconcilable user-requirement contradiction."},
-            "explanation": s_opt("Required when resolution=probe_fixed — exact defect fixed in the Probe `.rs` file. Pass literal JSON null otherwise."),
+        td("adjudicate_appeal", "Send final Appeal adjudication back to Executor (or escalate irreconcilable requirement conflicts to User); verify any Probe/Adapter edit via `mochi probe check` + `mochi probe run` first.", json!({
+            "resolution": {"type": "string", "enum": ["probe_fixed", "reject_appeal", "escalate_to_user"], "description": "`probe_fixed`: ONLY after fixing a verified defect in `probe.rs`, `adapter`, or case JSONs; `reject_appeal`: Probe + Adapter are valid and fault is in Executor's workspace implementation or proof; `escalate_to_user`: irreconcilable user-requirement contradiction."},
+            "explanation": s_opt("Required when resolution=probe_fixed — exact defect fixed in the Probe folder. Pass literal JSON null otherwise."),
             "question": s_opt("Required when resolution=escalate_to_user — plain-language user question. Pass literal JSON null otherwise."),
             "contradiction": s_opt("Required when resolution=escalate_to_user — exact requirement contradiction. Pass literal JSON null otherwise."),
-            "guidance": s_opt("Required when resolution=reject_appeal — concrete diagnosis of why the Probe is valid and what Executor must fix in its code or Adapter. Pass literal JSON null otherwise.")
+            "guidance": s_opt("Required when resolution=reject_appeal — concrete diagnosis of why the Probe + Adapter are valid and what Executor must fix in workspace code. Pass literal JSON null otherwise.")
         }), &["resolution", "explanation", "question", "contradiction", "guidance"]),
     ]).clone()
 }
@@ -174,18 +175,17 @@ pub fn exploiter_tools() -> Vec<ToolDefinition> {
     static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
     CACHE.get_or_init(|| vec![
         plan_tool_for(Entity::Exploiter),
-        bash_tool_desc("Run RO bash to test checks or stage an honest Adapter in scratchpad (workspace + Probe folder are RO)."),
+        bash_tool_desc("Run RO bash to test `mochi probe check`/`mochi probe run` or scratch experiments (workspace + Probe folder are RO)."),
         mark_prunable_tool(),
         td("report_false_output_accepted", "Report a detrimental loophole where `--check <case_id>` exits 0 on wrong, incomplete, or vacuous observed JSON (`Probe pass` while `Task fails`). Never submit valid output.", json!({
             "why_wrong": s("Exact user/brief violation and loophole class."),
             "case_id": s("Case ID from `public/` or `private/`."),
             "false_output_json": s("Raw wrong `observed` JSON string ONLY (do NOT wrap in `{case_id,payload,expected,observed}`).")
         }), &["why_wrong", "case_id", "false_output_json"]),
-        td("report_broken_impl_accepted", "Report a detrimental loophole proving an unfixed baseline (`setup_command: null`) or broken/shortcutting patch passes 100% of public + private cases via an honest NDJSON Adapter (`Probe pass` while `Task fails`).", json!({
-            "why_wrong": s("Requirement violated by unfixed/shortcutting workspace."),
-            "adapter_path": s("Honest executable/#! NDJSON Adapter path in scratchpad or `/tmp`."),
-            "setup_command": s_opt("Broken/shortcutting patch shell command, or JSON null for unfixed baseline.")
-        }), &["why_wrong", "adapter_path", "setup_command"]),
+        td("report_broken_impl_accepted", "Report a detrimental loophole proving an unfixed baseline (`setup_command: null`) or broken/shortcutting/public-hardcoded workspace patch passes 100% of deterministic cases via Specifier's own `probes/<slug>/adapter` + `probe.rs` (`Probe pass` while `Task fails`).", json!({
+            "why_wrong": s("Requirement violated by unfixed/shortcutting workspace or simulator Adapter."),
+            "setup_command": s_opt("Broken/shortcutting patch shell command in throwaway workspace, or JSON null for unfixed baseline.")
+        }), &["why_wrong", "setup_command"]),
         td("report_valid_output_rejected", "Report an over-constraint defect where `--check <case_id>` wrongly rejects genuinely valid observed JSON satisfying the Authoritative User Request (`Task passes` while `Probe fails`).", json!({
             "why_valid": s("Why this output satisfies the user request and why rejection is an invented constraint."),
             "case_id": s("Case ID from `public/` or `private/`."),

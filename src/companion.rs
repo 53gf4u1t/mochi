@@ -9,7 +9,7 @@ use crate::{
     media::{ingest_image_ref, resolve_media_to_base64}, openai_types::ToolDefinition,
     probe_hub::{LoadedProbes, PlanEvent, ProbeHub, ProbePlanItem, ProbeReadyWaiter, snapshot_probes_compact, validate_probes_dir},
     prompts::{companion_system_prompt, extract_json_value, strip_think_tags}, protocol::DelegationPacket, rag::RagStore,
-    research::{FACT_TOOL_PREFIX, ProjectFactAgent}, rust_probe::{discover_probes_in_dir_caged, readonly_adapter_paths_in},
+    research::{FACT_TOOL_PREFIX, ProjectFactAgent}, rust_probe::discover_probes_in_dir_caged,
     sandbox::{PermissionApprover, SandboxPolicy}, scheduler::{ScheduleManager, is_schedule_tool},
     system_log::{self, SystemEventKind},
     tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_ask_project_fact, guard_ask_question, guard_commit_probe_plan, guard_dispatch_direct_executor, guard_manage_extension, guard_review_direct_failures, guard_schedule},
@@ -22,6 +22,88 @@ use serde_json::json;
 use std::{collections::{BTreeMap, HashSet}, fs, path::{Path, PathBuf}, sync::Arc};
 
 const MAX_PROBE_AUTHOR_RETRIES: usize = 3;
+
+const WORKSPACE_LAYOUT_SKIP_DIRS: [&str; 17] = [
+    ".git", ".mochi", ".spec_cache", "target", "node_modules", ".venv", "venv",
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build",
+    "worktrees", ".next", ".cache", "vendor",
+];
+const WORKSPACE_LAYOUT_MAX_SCAN: usize = 500;
+const WORKSPACE_LAYOUT_MAX_DISPLAY: usize = 40;
+
+/// Deterministic, zero-content-read workspace path map injected ONCE on Companion's Turn-1 envelope.
+pub fn format_workspace_layout(workspace_dir: &Path) -> String {
+    let mut files = Vec::new();
+    let mut visited = 0usize;
+    let mut truncated = false;
+    for ent in walkdir::WalkDir::new(workspace_dir)
+        .follow_links(false)
+        .max_depth(4)
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !e.file_type().is_dir()
+                || !WORKSPACE_LAYOUT_SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref())
+        })
+        .flatten()
+    {
+        if ent.depth() == 0 { continue; }
+        visited += 1;
+        if visited > WORKSPACE_LAYOUT_MAX_SCAN { truncated = true; break; }
+        if !ent.file_type().is_file() { continue; }
+        if let Ok(rel) = ent.path().strip_prefix(workspace_dir) {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            if !s.is_empty() { files.push(s); }
+        }
+    }
+    if files.is_empty() {
+        return "[Workspace layout: empty directory (0 files)]".into();
+    }
+    files.sort();
+    let total = files.len();
+    let count_lbl = if truncated { format!("{total}+ files") } else if total == 1 { "1 file".into() } else { format!("{total} files") };
+    if !truncated && total <= WORKSPACE_LAYOUT_MAX_DISPLAY {
+        return format!("[Workspace layout ({count_lbl}): {}]", files.join(", "));
+    }
+    let mut top_files: Vec<String> = Vec::new();
+    let mut top_dirs: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for f in &files {
+        match f.split_once('/') {
+            None => top_files.push(f.clone()),
+            Some((dir, rest)) => top_dirs.entry(dir.to_string()).or_default().push(rest),
+        }
+    }
+    let dominant: Option<String> = top_dirs.iter()
+        .find(|(_, v)| v.len() * 10 > total * 7)
+        .map(|(k, _)| k.clone());
+    let mut items: Vec<String> = top_files;
+    for (dir, subs) in &top_dirs {
+        let mut expanded = false;
+        if dominant.as_deref() == Some(dir.as_str()) {
+            let mut sub_files: Vec<String> = Vec::new();
+            let mut sub_dirs: BTreeMap<String, usize> = BTreeMap::new();
+            for r in subs {
+                match r.split_once('/') {
+                    None => sub_files.push(format!("{dir}/{r}")),
+                    Some((sd, _)) => *sub_dirs.entry(format!("{dir}/{sd}/")).or_default() += 1,
+                }
+            }
+            if sub_files.len() + sub_dirs.len() <= 20 {
+                items.extend(sub_files);
+                for (sd, cnt) in sub_dirs { items.push(format!("{sd} ({cnt})")); }
+                expanded = true;
+            }
+        }
+        if !expanded {
+            items.push(format!("{dir}/ ({})", subs.len()));
+        }
+    }
+    items.sort();
+    let extra = items.len().saturating_sub(WORKSPACE_LAYOUT_MAX_DISPLAY);
+    items.truncate(WORKSPACE_LAYOUT_MAX_DISPLAY);
+    if extra > 0 { items.push(format!("+{extra} more")); }
+    format!("[Workspace layout ({count_lbl}): {}]", items.join(", "))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClarifyingQuestion { pub question: String, pub options: Vec<String>, pub multi_select: bool, pub note_prompt: String, pub clone_prediction: Option<String> }
@@ -311,18 +393,18 @@ impl Companion {
             None => {
                 self.last_probe_snapshot = Some(current.clone());
                 if current.is_empty() { String::new() }
-                else { format!("[Existing Probes ({}):\n{}]", current.len(), current.iter().map(|(k, v)| format!("- {k}.rs: {v}")).collect::<Vec<_>>().join("\n")) }
+                else { format!("[Existing Probes ({}):\n{}]", current.len(), current.iter().map(|(k, v)| format!("- {k}: {v}")).collect::<Vec<_>>().join("\n")) }
             }
             Some(prev) => {
                 let mut changes = Vec::new();
                 for (name, desc) in &current {
                     match prev.get(name) {
-                        None => changes.push(format!("+ {name}.rs: {desc}")),
-                        Some(old) if old != desc => changes.push(format!("~ {name}.rs: {desc}")),
+                        None => changes.push(format!("+ {name}: {desc}")),
+                        Some(old) if old != desc => changes.push(format!("~ {name}: {desc}")),
                         _ => {}
                     }
                 }
-                for name in prev.keys() { if !current.contains_key(name) { changes.push(format!("- {name}.rs (removed)")); } }
+                for name in prev.keys() { if !current.contains_key(name) { changes.push(format!("- {name} (removed)")); } }
                 self.last_probe_snapshot = Some(current);
                 if changes.is_empty() { String::new() } else { format!("[Probe changes since last turn:\n{}]", changes.join("\n")) }
             }
@@ -375,7 +457,6 @@ impl Companion {
     }
 
     async fn prepare_runtime<'a>(&mut self, ws: &'a Path) -> (String, Vec<ToolDefinition>, FreehandDriver<'a>) {
-        self.policy.readonly_paths = readonly_adapter_paths_in(Some(&self.config.adapters_dir()), ws);
         let mut drv = FreehandDriver::new(ws, self.config.max_timeout_sec, self.context_limit, self.compaction_ratio, self.policy.clone(), self.approver.clone(), None);
         let model = self.config.companion_model.clone();
         drv.resolve_dynamic_context(&self.config, self.llm.as_ref(), &model, self.custom_compaction, &mut self.meter).await;
@@ -443,11 +524,18 @@ impl Companion {
         for fired in self.sched.drain_fired() { self.transcript.push_runtime_notice(EnvelopeEvent::ScheduleFired, &fired.format_message(), None)?; }
 
         let probe_delta = self.format_probe_inventory_delta();
-        let ext_hints = if self.transcript.items.len() <= 2 { self.ext.task_hints(user_message) } else { String::new() };
+        let is_first_turn = self.transcript.items.len() <= 2;
+        let ws_layout = if is_first_turn {
+            let ws_for_scan = self.config.workspace_dir.clone();
+            tokio::task::spawn_blocking(move || format_workspace_layout(&ws_for_scan)).await.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let ext_hints = if is_first_turn { self.ext.task_hints(user_message) } else { String::new() };
         let new_attachments = self.take_new_attachment_paths();
         let mut msg_body = user_message.to_string();
         if !new_attachments.is_empty() { msg_body.push_str(&format!("\n[Attached with this message: {}]", new_attachments.join(", "))); }
-        let delta_parts: Vec<&str> = [probe_delta.as_str(), ext_hints.as_str()].into_iter().filter(|s| !s.trim().is_empty()).collect();
+        let delta_parts: Vec<&str> = [ws_layout.as_str(), probe_delta.as_str(), ext_hints.as_str()].into_iter().filter(|s| !s.trim().is_empty()).collect();
         let delta_note = (!delta_parts.is_empty()).then(|| delta_parts.join("\n"));
         if !user_message.trim().is_empty() { self.human_turns.push(user_message.trim().to_string()); }
         let attachments_snap = self.list_attachment_paths();

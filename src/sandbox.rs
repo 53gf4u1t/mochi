@@ -3,8 +3,8 @@ use async_trait::async_trait;
 use std::{fs, io::{self, BufRead, Write}, path::{Component, Path, PathBuf}, sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}}};
 
 pub use crate::sandbox_procage::{
-    CagedRunOutput, detect_sandbox_backend, run_caged_command_with_net,
-    run_pure_probe_binary, run_pure_probe_binary_sync,
+    AdapterChild, CagedRunOutput, detect_sandbox_backend, run_caged_command_with_net,
+    run_pure_probe_binary, run_pure_probe_binary_sync, spawn_adapter_process,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::sandbox_procage::run_caged_command;
@@ -59,7 +59,7 @@ impl PermissionApprover for TerminalApprover {
 #[derive(Debug, Clone)]
 pub struct SandboxPolicy {
     pub enabled: bool, pub project_root: PathBuf, pub project_data_dir: PathBuf, pub conv_dir: PathBuf,
-    pub adapters_dir: PathBuf, pub tool_outputs_dir: PathBuf, pub attachments_dir: PathBuf,
+    pub tool_outputs_dir: PathBuf, pub attachments_dir: PathBuf,
     pub project_scratchpad: PathBuf, pub conv_scratchpad: PathBuf, pub conv_assets: PathBuf,
     pub readonly_paths: Vec<PathBuf>, pub hidden_paths: Vec<PathBuf>,
     pub probes_public_only_dir: Option<PathBuf>,
@@ -74,7 +74,7 @@ impl SandboxPolicy {
         Self {
             enabled: cfg.sandbox_enabled,
             project_root: canonicalize_best_effort(&cfg.workspace_dir), project_data_dir: canonicalize_best_effort(&cfg.project_data_dir),
-            conv_dir: canonicalize_best_effort(&cfg.conversation_dir), adapters_dir: canonicalize_best_effort(&cfg.adapters_dir()),
+            conv_dir: canonicalize_best_effort(&cfg.conversation_dir),
             tool_outputs_dir: canonicalize_best_effort(&cfg.tool_outputs_dir()), attachments_dir: canonicalize_best_effort(&cfg.conversation_dir.join("attachments")),
             project_scratchpad: canonicalize_best_effort(&cfg.project_scratchpad_dir()),
             conv_scratchpad: canonicalize_best_effort(&cfg.conv_scratchpad_dir()), conv_assets: canonicalize_best_effort(&cfg.conv_assets_dir()),
@@ -120,7 +120,6 @@ impl SandboxPolicy {
             self.project_root.clone(), self.project_scratchpad.clone(), self.conv_scratchpad.clone(),
             self.conv_assets.clone(), canonicalize_best_effort(Path::new("/tmp")), PathBuf::from("/tmp"),
         ];
-        if !self.scratchpad_only_writes { roots.push(self.adapters_dir.clone()); }
         if self.extensions_writable { roots.extend([&self.extensions_dir, &self.ephemeral_extensions_dir].into_iter().flatten().cloned()); }
         if let Ok(g) = self.extra_allowed.read() { roots.extend(g.iter().cloned()); }
         roots.extend(extra_once.iter().map(|p| canonicalize_best_effort(p)));

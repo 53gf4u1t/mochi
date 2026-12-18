@@ -421,6 +421,10 @@ pub async fn compile_and_validate_probe(config: &MochiConfig, probe_path: &Path,
                     return Err((purity_errs.join("; "), format!("PROBE PURITY CHECK FAILED:\n- {}\n{purity_remedy}", purity_errs.join("\n- "))));
                 }
             }
+            if let Err(e) = crate::rust_probe::resolve_probe_adapter_cmd(&new_spec) {
+                let msg = format!("{e:#}");
+                return Err((msg.chars().take(240).collect(), format!("MISSING OR INVALID ADAPTER:\n- {msg}\nVerify your Adapter + Probe end-to-end via `mochi probe run` before publishing.")));
+            }
             Ok((new_spec, src_read.unwrap_or_default()))
         }
         Ok(_) => Err((errs.join("; "), format!("LEDGER VALIDATION FAILED:\n- {}\nProvide `meta.json` or `//! @id:` + `//! @summary:` (5-1000 chars) header.", errs.join("\n- ")))),

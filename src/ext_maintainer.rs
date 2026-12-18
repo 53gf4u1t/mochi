@@ -214,7 +214,7 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
     let log_path = data_dir.join("extensions_enhancer.jsonl");
     let full_log_str = Transcript::full_log_path_for(&log_path).to_string_lossy().into_owned();
     let ext_rt = AgentExtensions::load_for_config(cfg, AgentRole::Specifier);
-    let bridge = AgentBridge::start(cfg, Some(ext_rt.clone()), None).await.ok();
+    let bridge = AgentBridge::start(cfg, crate::agent_bridge::BridgeRole::Helper { workspace_writable: false }, Some(ext_rt.clone()), None).await.ok();
     let sys = ext_rt.augment_for_bash(system_enhancer_prompt(
         &load_persona(&cfg.persona_path), &cfg.workspace_dir.display().to_string(),
         &ext_dir.display().to_string(), &eph_dir.display().to_string(), web_enabled, Some(&full_log_str),

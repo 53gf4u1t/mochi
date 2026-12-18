@@ -14,7 +14,7 @@ use mochi::llm::{MockLlmClient, ResponseItem};
 use mochi::probe::{CheckKind, ProbeRequest, ProbeSpec};
 use mochi::probe_runner::ProbeRunner;
 use mochi::rag::RagStore;
-use mochi::rust_probe::{load_rust_probe_caged, readonly_adapter_paths_in};
+use mochi::rust_probe::load_rust_probe_caged;
 use mochi::tui_state::PendingEscalation;
 use serde_json::Value;
 use std::fs;
@@ -114,12 +114,9 @@ impl SpecifierAdjudicator for NoopSpec {
 async fn workflow_probe_state_cleanup_blake3_cache_and_rag_judge() -> Result<()> {
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
-    let adapters_dir = dir.path().join("adapters");
-    fs::create_dir_all(&adapters_dir)?;
-    write_habit_adapter(&adapters_dir.join("habit_e2e"))?;
-
     let probe_dir = cfg.probes_dir().join("habit_e2e");
     fs::create_dir_all(probe_dir.join("public"))?;
+    write_habit_adapter(&probe_dir.join("adapter"))?;
     fs::write(probe_dir.join("probe.rs"), r####"//! @id: habit-e2e
 //! @summary: Stateful habit add, intermediate reset, and high-stake subjective layout judge
 //! @rationale: Verify full Rust probe + Adapter + blake3 cache + RAG judge pipeline
@@ -190,18 +187,18 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
     let probe_dir = cfg.probes_dir().join("habit_buggy_probe");
     let bin_dir = cfg.cache_dir.join("probe_bins");
     write_count_probe_folder(&probe_dir, 0)?;
+    fs::write(
+        probe_dir.join("adapter"),
+        "#!/usr/bin/env python3\nimport json, sys\ncount = 0\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get('op') == 'finalize':\n        print(json.dumps({'id': req['id'], 'ok': True, 'output': {'reset': True}, 'metadata': {}}), flush=True)\n        break\n    if req.get('action') == 'add': count += 1\n    print(json.dumps({'id': req['id'], 'ok': True, 'output': {'count': count}, 'metadata': {}}), flush=True)\n",
+    )?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(probe_dir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
     let probe = load_rust_probe_caged(&probe_dir, &bin_dir, None, true)?;
 
-    let write_adapter = format!(
-        "mkdir -p '{}' && cat <<'EOF' > '{}/habit_buggy_probe'\n#!/usr/bin/env python3\nimport json, sys\ncount = 0\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get('op') == 'finalize':\n        print(json.dumps({{'id': req['id'], 'ok': True, 'output': {{'reset': True}}, 'metadata': {{}}}}), flush=True)\n        break\n    if req.get('action') == 'add': count += 1\n    print(json.dumps({{'id': req['id'], 'ok': True, 'output': {{'count': count}}, 'metadata': {{}}}}), flush=True)\nEOF\nchmod +x '{}/habit_buggy_probe'",
-        cfg.adapters_dir().display(),
-        cfg.adapters_dir().display(),
-        cfg.adapters_dir().display(),
-    );
     let llm = MockLlmClient::new([
         mochi::llm::MockReply(vec![
             ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
-            ResponseItem::function_call("b0", "bash", serde_json::json!({"command":write_adapter,"timeout_sec":10,"reason":"write habit adapter script"}).to_string()),
+            ResponseItem::function_call("b0", "bash", r#"{"command":"echo inspect_probe_ok","timeout_sec":10,"reason":"inspect read-only probe and adapter"}"#),
         ]),
         mochi::llm::MockReply(vec![ResponseItem::function_call("b1", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 1"}"#)]),
         mochi::llm::MockReply(vec![ResponseItem::function_call("b2", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 2"}"#)]),
@@ -251,17 +248,16 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
 
     let mut cfg = MochiConfig::for_workspace(ws);
     cfg.conversation_id = Some("conv-wip-1".into());
-    let adapters_dir = cfg.adapters_dir();
-    fs::create_dir_all(&adapters_dir)?;
-    write_habit_adapter(&adapters_dir.join("taste_probe"))?;
-    assert!(readonly_adapter_paths_in(Some(&adapters_dir), ws).iter().any(|p| p == &adapters_dir));
+    let taste_dir = cfg.probes_dir().join("taste_probe");
+    fs::create_dir_all(&taste_dir)?;
+    write_habit_adapter(&taste_dir.join("adapter"))?;
 
     let emb = BasisEmbedder;
     let store = RagStore::open(cfg.rag_db_path(), emb.dim())?;
     let judge: Arc<dyn mochi::probe::SubjectiveEvaluator> = Arc::new(CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Minimal", 0.75));
     let probe = ProbeSpec {
         name: "taste_probe".into(),
-        summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![],
+        summary: None, context: None, spec_code: String::new(), probe_dir: Some(taste_dir), probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![],
         requests: vec![ProbeRequest {
             id: "hero_vibe".into(), spec_code: "judge hero vibe".into(), action: "add".into(),
             payload: serde_json::json!({"name": "hero"}), expected: Value::Null, visibility: mochi::probe::CaseVisibility::Public, intermediate_cleanup: None,
@@ -338,8 +334,8 @@ fn main() {
 }
 "####;
     let bad_cmd = format!(
-        "mkdir -p {}/public && cat <<'EOF' > {}\n{good_rust_src}EOF\nprintf '%s' '[package]\nname = \"bad\"\n' > {}/Cargo.toml\nprintf '%s' '{{\"action\":\"run\",\"payload\":{{}},\"expected\":{{\"ok\":true}},\"stake\":9}}' > {}/public/r1.json",
-        probe_dir.display(), probe_src.display(), probe_dir.display(), probe_dir.display()
+        "mkdir -p {d}/public && cat <<'EOF' > {rs}\n{good_rust_src}EOF\ncat <<'EOF' > {d}/adapter\n#!/usr/bin/env python3\nimport json,sys,pathlib\nfor l in sys.stdin:\n r=json.loads(l)\n if r.get('op')=='finalize': print(json.dumps({{'id':r['id'],'ok':True,'output':{{}}}}),flush=True); break\n ok=pathlib.Path('ready.txt').is_file()\n print(json.dumps({{'id':r['id'],'ok':True,'output':{{'ok':ok}}}}),flush=True)\nEOF\nchmod +x {d}/adapter\nprintf '%s' '[package]\nname = \"bad\"\n' > {d}/Cargo.toml\nprintf '%s' '{{\"action\":\"run\",\"payload\":{{}},\"expected\":{{\"ok\":true}},\"stake\":9}}' > {d}/public/r1.json",
+        d = probe_dir.display(), rs = probe_src.display()
     );
     let fix_cmd = format!("rm -f {}/Cargo.toml", probe_dir.display());
     let plan_args = serde_json::json!({

@@ -183,7 +183,6 @@ async fn verify_and_release_ro_lease(mut lease: RoActiveLease) -> Result<Vec<Str
 
 fn ro_writable_exempt_paths(policy: &SandboxPolicy) -> Vec<PathBuf> {
     let mut out = vec![policy.project_scratchpad.clone(), policy.conv_scratchpad.clone(), policy.conv_assets.clone()];
-    if !policy.scratchpad_only_writes { out.push(policy.adapters_dir.clone()); }
     if policy.extensions_writable { out.extend([&policy.extensions_dir, &policy.ephemeral_extensions_dir].into_iter().flatten().cloned()); }
     if let Ok(g) = policy.extra_allowed.read() { out.extend(g.iter().cloned()); }
     out.into_iter().map(|p| canonicalize_best_effort(&p)).collect()

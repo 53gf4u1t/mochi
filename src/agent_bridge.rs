@@ -47,12 +47,26 @@ impl BridgeResponse {
     fn from_res(res: Result<String>) -> Self { match res { Ok(o) => Self::ok(o), Err(e) => Self::err(format!("{e:#}")) } }
 }
 
+/// Explicit, fail-closed capability boundary for each agent's loopback `AgentBridge`.
+#[derive(Debug, Clone)]
+pub enum BridgeRole {
+    /// Owns one Probe folder: can `mochi probe check` + `mochi probe run` (baseline) + `mochi rust build -o` into ONLY its own `probe_dir` (+ scratchpads/tmp).
+    Specifier { probe_dir: PathBuf },
+    /// Read-only auditor of one Probe folder: can `mochi probe check` + `mochi probe run` (baseline); `mochi rust build -o` restricted to scratchpads/tmp.
+    Exploiter { probe_dir: PathBuf },
+    /// Workspace implementer: `mochi probe check` DENIED; can `mochi probe run` (live workspace) + `mochi rust build -o` into workspace/scratchpads/tmp.
+    Executor,
+    /// Non-probe helpers (`FastPathExecutor`, `SystemEnhancer`, `ProjectFactAgent`): extensions + optional workspace `rust build`, zero `probes_dir` access.
+    Helper { workspace_writable: bool },
+}
+
 struct BridgeState {
     token: String,
     workspace_dir: PathBuf,
     cache_bin_dir: PathBuf,
     tool_outputs_dir: PathBuf,
     sandbox_enabled: bool,
+    allow_probe_check: bool,
     allowed_probe_roots: Vec<PathBuf>,
     allowed_build_write_roots: Vec<PathBuf>,
     ext: Option<AgentExtensions>,
@@ -62,27 +76,42 @@ struct BridgeState {
 pub struct AgentBridge { addr: SocketAddr, token: String, task: JoinHandle<()> }
 
 impl AgentBridge {
-    pub async fn start(config: &MochiConfig, ext: Option<AgentExtensions>, probe_run_handler: Option<ProbeRunHandler>) -> Result<Self> {
+    pub async fn start(config: &MochiConfig, role: BridgeRole, ext: Option<AgentExtensions>, probe_run_handler: Option<ProbeRunHandler>) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await.context("bind loopback agent bridge")?;
         let (addr, token) = (listener.local_addr()?, generate_session_token()?);
-        // Executor bridges (`probe_run_handler.is_some()`) MUST NOT expose `probes_dir` via `mochi probe check` or `mochi rust build`.
         let mut allowed_probe_roots: Vec<PathBuf> = [
-            config.adapters_dir(), config.workspace_dir.clone(),
+            config.workspace_dir.clone(),
             config.conv_scratchpad_dir(), config.project_scratchpad_dir(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp"),
         ].iter().map(|p| canonicalize_best_effort(p)).collect();
-        if probe_run_handler.is_none() {
-            allowed_probe_roots.insert(0, canonicalize_best_effort(&config.probes_dir()));
-        }
         let mut allowed_build_write_roots: Vec<PathBuf> = [
             config.conv_scratchpad_dir(), config.project_scratchpad_dir(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp"),
         ].iter().map(|p| canonicalize_best_effort(p)).collect();
-        if probe_run_handler.is_some() {
-            allowed_build_write_roots.extend([canonicalize_best_effort(&config.adapters_dir()), canonicalize_best_effort(&config.workspace_dir)]);
-        }
+        let allow_probe_check = match &role {
+            BridgeRole::Specifier { probe_dir } => {
+                let c = canonicalize_best_effort(probe_dir);
+                allowed_probe_roots.insert(0, c.clone());
+                allowed_build_write_roots.insert(0, c);
+                true
+            }
+            BridgeRole::Exploiter { probe_dir } => {
+                allowed_probe_roots.insert(0, canonicalize_best_effort(probe_dir));
+                true
+            }
+            BridgeRole::Executor => {
+                allowed_build_write_roots.push(canonicalize_best_effort(&config.workspace_dir));
+                false
+            }
+            BridgeRole::Helper { workspace_writable } => {
+                if *workspace_writable {
+                    allowed_build_write_roots.push(canonicalize_best_effort(&config.workspace_dir));
+                }
+                false
+            }
+        };
         let state = Arc::new(BridgeState {
             token: token.clone(), workspace_dir: config.workspace_dir.clone(), cache_bin_dir: config.cache_dir.join("probe_bins"),
             tool_outputs_dir: config.tool_outputs_dir(), sandbox_enabled: config.sandbox_enabled,
-            allowed_probe_roots, allowed_build_write_roots, ext, probe_run_handler,
+            allow_probe_check, allowed_probe_roots, allowed_build_write_roots, ext, probe_run_handler,
         });
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -152,8 +181,8 @@ fn resolve_abs(ws: &Path, p: PathBuf) -> PathBuf { if p.is_absolute() { p } else
 async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
     match op {
         BridgeOp::ProbeCheck { probe_path, case_id, check_input_json } => {
-            if state.probe_run_handler.is_some() {
-                return BridgeResponse::err("`mochi probe check` is only available to Specifier/Exploiter; use `mochi probe run` to verify your Adapter.");
+            if !state.allow_probe_check {
+                return BridgeResponse::err("`mochi probe check` is only available to Specifier/Exploiter; use `mochi probe run` to verify your implementation.");
             }
             let resolved = resolve_abs(&state.workspace_dir, probe_path);
             let canon = match std::fs::canonicalize(&resolved) {
@@ -161,13 +190,13 @@ async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
                 Err(e) => return BridgeResponse::err(format!("probe path not found ({}): {e}", resolved.display())),
             };
             if !state.allowed_probe_roots.iter().any(|r| canon.starts_with(r)) {
-                return BridgeResponse::err(format!("probe path {} is outside allowed workspace/probes/scratchpad roots", canon.display()));
+                return BridgeResponse::err(format!("probe path {} is outside allowed workspace/probe/scratchpad roots", canon.display()));
             }
             BridgeResponse::from_res(check_probe_locally_caged(&canon, &state.cache_bin_dir, case_id.as_deref(), check_input_json.as_deref(), Some(&state.tool_outputs_dir), state.sandbox_enabled).await)
         }
         BridgeOp::ProbeRun { probe_filter, json } => match &state.probe_run_handler {
             Some(handler) => BridgeResponse::from_res(handler(probe_filter, json).await),
-            None => BridgeResponse::err("`mochi probe run` is only available to Executor sessions."),
+            None => BridgeResponse::err("`mochi probe run` is not configured for this agent."),
         },
         BridgeOp::RustBuild { src_path, out_path } => {
             let res_src = resolve_abs(&state.workspace_dir, src_path);

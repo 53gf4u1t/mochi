@@ -47,7 +47,6 @@ async fn rust_probe_compiles_discovers_adapter_at_runtime_inherits_stake_and_cac
     let dir = tempdir()?;
     let ws = dir.path();
     let probes_dir = ws.join(".mochi/probes");
-    let adapters_dir = ws.join("adapters");
     let bin_dir = ws.join(".spec_cache/probe_bins");
     fs::create_dir_all(&probes_dir)?;
 
@@ -64,7 +63,7 @@ async fn rust_probe_compiles_discovers_adapter_at_runtime_inherits_stake_and_cac
     assert_eq!(bin1, bin2);
     assert_eq!(hash1, hash2);
 
-    // Load Probe BEFORE Executor has created any Adapter!
+    // Load Probe BEFORE Adapter is created!
     let discovered = discover_probes_in_dir_caged(&probes_dir, &bin_dir, true)?;
     assert_eq!(discovered.len(), 1);
     let spec = &discovered[0].1;
@@ -84,10 +83,9 @@ async fn rust_probe_compiles_discovers_adapter_at_runtime_inherits_stake_and_cac
     let runner = ProbeRunner::new(SpecCache::open(ws.join(".spec_cache"))?, ws);
     assert!(runner.run(spec, None).await.is_err(), "missing adapter should error clearly");
 
-    // Now Executor writes the 1-to-1 Adapter AFTER Probe was loaded -> runtime discovery finds it!
-    fs::create_dir_all(&adapters_dir)?;
+    // Now Specifier writes the Adapter at `probes/math_probe/adapter` -> ProbeRunner resolves it directly!
     fs::write(
-        adapters_dir.join("math_probe"),
+        probe_dir.join("adapter"),
         r#"#!/usr/bin/env python3
 import json, sys
 total = 0
@@ -122,17 +120,27 @@ for line in sys.stdin:
     assert!(!r3.all_passed());
     assert_eq!(r3.cache_hits, 0);
 
-    // Arbitrary file extension (via shebang) is discovered automatically without any hardcoded extension list!
-    let custom_path = adapters_dir.join("any_ext_probe.myext");
-    fs::write(&custom_path, "#!/usr/bin/env python3\nprint('ok')\n")?;
-    let cmd = mochi::rust_probe::discover_adapter_in(None, ws, "any_ext_probe")?;
-    assert_eq!(cmd, vec!["/usr/bin/env", "python3", &custom_path.display().to_string()]);
-
-    // Fail-closed: non-executable file with no `#!` shebang is rejected with actionable error.
-    let bad_path = adapters_dir.join("unlaunchable_probe");
-    fs::write(&bad_path, "print('no shebang')\n")?;
-    let err = mochi::rust_probe::discover_adapter_in(None, ws, "unlaunchable_probe").unwrap_err();
+    // Fail-closed: non-executable `adapter` with no `#!` shebang is rejected with actionable error.
+    let bad_dir = probes_dir.join("unlaunchable_probe");
+    fs::create_dir_all(bad_dir.join("public"))?;
+    fs::write(bad_dir.join("probe.rs"), fs::read_to_string(&probe_rs)?.replace("\"math_probe\"", "\"unlaunchable_probe\""))?;
+    fs::write(bad_dir.join("public/r1.json"), r#"{"action":"add","payload":{"x":2},"expected":{"sum":2}}"#)?;
+    fs::write(bad_dir.join("adapter"), "print('no shebang')\n")?;
+    let bad_spec = load_rust_probe_caged(&bad_dir, &bin_dir, None, true)?;
+    let err = mochi::rust_probe::resolve_probe_adapter_cmd(&bad_spec).unwrap_err();
     assert!(err.to_string().contains("not executable and has no `#!` shebang"), "unexpected err: {err}");
+
+    // Fail-closed: symlink `adapter` is rejected by folder validation!
+    let sym_dir = probes_dir.join("sym_probe");
+    fs::create_dir_all(sym_dir.join("public"))?;
+    fs::write(sym_dir.join("probe.rs"), fs::read_to_string(&probe_rs)?.replace("\"math_probe\"", "\"sym_probe\""))?;
+    fs::write(sym_dir.join("public/r1.json"), r#"{"action":"add","payload":{"x":2},"expected":{"sum":2}}"#)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(probe_dir.join("adapter"), sym_dir.join("adapter"))?;
+        let sym_err = load_rust_probe_caged(&sym_dir, &bin_dir, None, true).unwrap_err();
+        assert!(sym_err.to_string().contains("symlink"), "symlink adapter must fail closed: {sym_err}");
+    }
     Ok(())
 }
 
@@ -262,10 +270,8 @@ async fn rust_check_never_caches_stale_failure_when_disk_deliverable_changes() -
     let dir = tempdir()?;
     let ws = dir.path();
     let probes_dir = ws.join(".mochi/probes");
-    let adapters_dir = ws.join("adapters");
     let bin_dir = ws.join(".spec_cache/probe_bins");
     fs::create_dir_all(&probes_dir)?;
-    fs::create_dir_all(&adapters_dir)?;
 
     let artifact_path = ws.join("deliverable.txt");
     fs::write(&artifact_path, "WRONG\n")?;
@@ -303,7 +309,7 @@ fn main() {
 
     // Honest Adapter reads deliverable.txt from workspace and emits its content as raw JSON!
     fs::write(
-        adapters_dir.join("disk_probe"),
+        probe_dir.join("adapter"),
         format!(
             r#"#!/usr/bin/env python3
 import json, pathlib, sys
@@ -381,7 +387,7 @@ fn main() {
     fs::create_dir_all(outside_probe.join("public"))?;
     fs::write(outside_probe.join("probe.rs"), "fn main() {}")?;
 
-    let bridge = AgentBridge::start(&cfg, None, None).await?;
+    let bridge = AgentBridge::start(&cfg, mochi::agent_bridge::BridgeRole::Specifier { probe_dir: probe_dir.clone() }, None, None).await?;
     let addr = bridge.addr_string();
     let tok = bridge.token();
 
@@ -403,9 +409,9 @@ fn main() {
     .await?;
     assert!(!bad_path.ok && bad_path.output.contains("outside allowed"));
 
-    // 3. Adversarial: ProbeRun on non-Executor bridge MUST fail closed
+    // 3. Adversarial: ProbeRun without handler MUST fail closed
     let bad_run = call_bridge(&addr, tok, BridgeOp::ProbeRun { probe_filter: None, json: false }).await?;
-    assert!(!bad_run.ok && bad_run.output.contains("Executor"));
+    assert!(!bad_run.ok && bad_run.output.contains("not configured"));
 
     // 4. Happy path: compile + --describe via unified cargo (--offline for 0 deps)
     let ok_compile = call_bridge(
@@ -446,7 +452,7 @@ fn main() {
 
 #[tokio::test]
 async fn rust_build_compiles_single_file_rust_adapter_via_shared_pool_and_enforces_write_roots() -> Result<()> {
-    use mochi::agent_bridge::{AgentBridge, BridgeOp, ProbeRunHandler, call_bridge};
+    use mochi::agent_bridge::{AgentBridge, BridgeOp, BridgeRole, ProbeRunHandler, call_bridge};
     use mochi::config::MochiConfig;
     use std::sync::Arc;
 
@@ -455,14 +461,14 @@ async fn rust_build_compiles_single_file_rust_adapter_via_shared_pool_and_enforc
     fs::create_dir_all(&ws)?;
     let cfg = MochiConfig::for_workspace(&ws);
     fs::create_dir_all(cfg.probes_dir())?;
-    fs::create_dir_all(cfg.adapters_dir())?;
     fs::create_dir_all(cfg.conv_scratchpad_dir())?;
 
     let probe_dir = write_math_probe_folder(&cfg.probes_dir(), 2)?;
-    let spec = load_rust_probe_caged(&probe_dir, &cfg.cache_dir.join("probe_bins"), None, true)?;
+    let sibling_probe_dir = cfg.probes_dir().join("sibling_probe");
+    fs::create_dir_all(&sibling_probe_dir)?;
 
-    // Single-file Rust Adapter using `//! @deps: serde_json = "1"` (no Cargo.toml anywhere!).
-    let adapter_src = cfg.conv_scratchpad_dir().join("math_adapter.rs");
+    // Single-file Rust Adapter saved as optional `probes/math_probe/adapter.rs` (readable RO to Executor/Exploiter!).
+    let adapter_src = probe_dir.join("adapter.rs");
     fs::write(
         &adapter_src,
         r#"//! @deps: serde_json = "1"
@@ -498,23 +504,22 @@ fn main() {
 "#,
     )?;
 
-    // 1. Read-only bridge (Specifier/Exploiter: no probe_run_handler) MUST block writing `-o` to adapters_dir or workspace,
-    //    and MUST block `..` traversal, while ALLOWING scratchpad output.
-    let ro_bridge = AgentBridge::start(&cfg, None, None).await?;
-    let denied_ad = call_bridge(
-        &ro_bridge.addr_string(),
-        ro_bridge.token(),
+    // 1. Exploiter bridge MUST block writing `-o` to `probe_dir` or `workspace` and block `..` traversal, while ALLOWING scratchpad.
+    let exp_bridge = AgentBridge::start(&cfg, BridgeRole::Exploiter { probe_dir: probe_dir.clone() }, None, None).await?;
+    let denied_probe_write = call_bridge(
+        &exp_bridge.addr_string(),
+        exp_bridge.token(),
         BridgeOp::RustBuild {
             src_path: adapter_src.clone(),
-            out_path: cfg.adapters_dir().join("math_probe"),
+            out_path: probe_dir.join("adapter"),
         },
     )
     .await?;
-    assert!(!denied_ad.ok && denied_ad.output.contains("outside allowed writable roots"), "got: {}", denied_ad.output);
+    assert!(!denied_probe_write.ok && denied_probe_write.output.contains("outside allowed writable roots"), "got: {}", denied_probe_write.output);
 
     let denied_trav = call_bridge(
-        &ro_bridge.addr_string(),
-        ro_bridge.token(),
+        &exp_bridge.addr_string(),
+        exp_bridge.token(),
         BridgeOp::RustBuild {
             src_path: adapter_src.clone(),
             out_path: cfg.conv_scratchpad_dir().join("../escaped"),
@@ -525,8 +530,8 @@ fn main() {
 
     let scratch_bin = cfg.conv_scratchpad_dir().join("scratch_tool");
     let ok_scratch = call_bridge(
-        &ro_bridge.addr_string(),
-        ro_bridge.token(),
+        &exp_bridge.addr_string(),
+        exp_bridge.token(),
         BridgeOp::RustBuild {
             src_path: adapter_src.clone(),
             out_path: scratch_bin.clone(),
@@ -535,23 +540,58 @@ fn main() {
     .await?;
     assert!(ok_scratch.ok && scratch_bin.is_file(), "scratch build failed: {}", ok_scratch.output);
 
-    // 2. Executor bridge (with probe_run_handler) compiles straight to `{adapters_dir}/math_probe`
-    //    using the warm shared Cargo pool, and ProbeRunner executes the compiled binary cleanly!
-    let dummy_handler: ProbeRunHandler = Arc::new(|_, _| Box::pin(async { Ok("ok".into()) }));
-    let exec_bridge = AgentBridge::start(&cfg, None, Some(dummy_handler)).await?;
-    let adapter_bin = cfg.adapters_dir().join("math_probe");
-    let ok_exec = call_bridge(
-        &exec_bridge.addr_string(),
-        exec_bridge.token(),
+    // 2. Specifier bridge compiles straight from `probes/math_probe/adapter.rs` -> `probes/math_probe/adapter`,
+    //    MUST block writing into sibling probe folder or workspace!
+    let spec_bridge = AgentBridge::start(&cfg, BridgeRole::Specifier { probe_dir: probe_dir.clone() }, None, None).await?;
+    let denied_sibling = call_bridge(
+        &spec_bridge.addr_string(),
+        spec_bridge.token(),
         BridgeOp::RustBuild {
-            src_path: adapter_src,
+            src_path: adapter_src.clone(),
+            out_path: sibling_probe_dir.join("adapter"),
+        },
+    )
+    .await?;
+    assert!(!denied_sibling.ok && denied_sibling.output.contains("outside allowed writable roots"), "sibling write must fail: {}", denied_sibling.output);
+
+    let denied_ws = call_bridge(
+        &spec_bridge.addr_string(),
+        spec_bridge.token(),
+        BridgeOp::RustBuild {
+            src_path: adapter_src.clone(),
+            out_path: ws.join("illegal_bin"),
+        },
+    )
+    .await?;
+    assert!(!denied_ws.ok && denied_ws.output.contains("outside allowed writable roots"), "workspace write must fail: {}", denied_ws.output);
+
+    let adapter_bin = probe_dir.join("adapter");
+    let ok_spec = call_bridge(
+        &spec_bridge.addr_string(),
+        spec_bridge.token(),
+        BridgeOp::RustBuild {
+            src_path: adapter_src.clone(),
             out_path: adapter_bin.clone(),
         },
     )
     .await?;
-    assert!(ok_exec.ok && adapter_bin.is_file(), "executor rust build failed: {}", ok_exec.output);
+    assert!(ok_spec.ok && adapter_bin.is_file(), "specifier rust build failed: {}", ok_spec.output);
 
-    let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &ws).with_adapters_dir(cfg.adapters_dir());
+    // 3. Executor bridge MUST deny `mochi probe check` and deny writing into `probe_dir`!
+    let dummy_handler: ProbeRunHandler = Arc::new(|_, _| Box::pin(async { Ok("ok".into()) }));
+    let exec_bridge = AgentBridge::start(&cfg, BridgeRole::Executor, None, Some(dummy_handler)).await?;
+    let denied_check = call_bridge(
+        &exec_bridge.addr_string(),
+        exec_bridge.token(),
+        BridgeOp::ProbeCheck { probe_path: probe_dir.clone(), case_id: None, check_input_json: None },
+    )
+    .await?;
+    assert!(!denied_check.ok && denied_check.output.contains("Specifier/Exploiter"), "executor probe check must fail: {}", denied_check.output);
+
+    let spec = load_rust_probe_caged(&probe_dir, &cfg.cache_dir.join("probe_bins"), None, true)?;
+    let pub_json = mochi::probe::ProbeSpec::public_contracts_json(std::slice::from_ref(&spec))?;
+    assert!(pub_json.contains("adapter.rs") && pub_json.contains("math_probe/adapter"), "public contract must expose RO adapter paths: {pub_json}");
+    let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &ws).with_probes_dir(cfg.probes_dir());
     let report = runner.run(&spec, None).await?;
     assert!(report.all_passed(), "compiled Rust adapter failed ProbeRunner: {}", report.format_summary());
     Ok(())
@@ -710,7 +750,6 @@ async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() ->
     use mochi::config::MochiConfig;
     use mochi::executor::ExecutorLoop;
     use mochi::llm::{MockLlmClient, ResourceMeter, ResponseItem};
-    use mochi::probe::{CheckKind, ProbeRequest, ProbeSpec};
     use mochi::prompts::executor_system_prompt;
     use mochi::transcript::Transcript;
 
@@ -727,58 +766,58 @@ async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() ->
     cfg.sandbox_enabled = false;
     cfg.max_executor_turns = 20;
 
-    let probe = ProbeSpec {
-        name: "mvcc-lsm-visibility-fix".into(),
-        requests: vec![ProbeRequest {
-            id: "repro_passes".into(),
-            spec_code: "Returns raw trace".into(),
-            action: "run".into(),
-            payload: serde_json::json!({}),
-            expected: serde_json::json!({"ok": true}),
-            visibility: mochi::probe::CaseVisibility::Public,
-            intermediate_cleanup: None,
-            timeout_sec: 5,
-            timeout_ms: None,
-            stake: 8,
-            check: CheckKind::RustCheck,
-        }],
-        summary: None,
-        context: None,
-        spec_code: "Returns raw trace".into(),
-        constraints: vec![],
-        probe_dir: None,
-        probe_source_path: None,
-        probe_binary: None,
-        probe_source_hash: None,
-    };
+    let pdir = cfg.probes_dir().join("mvcc-lsm-visibility-fix");
+    fs::create_dir_all(pdir.join("public"))?;
+    fs::write(pdir.join("probe.rs"), r####"//! @id: mvcc-lsm-visibility-fix
+//! @summary: Verify MVCC visibility
+//! @rationale: Prevent stale read loss
+//! @context: Fix /app
+//! @stake: 9
+use std::io::Read;
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"mvcc-lsm-visibility-fix","spec_code":"Returns raw trace"}"#);
+    } else if a.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new(); let _ = std::io::stdin().read_to_string(&mut s);
+        let obs = s.split("\"observed\":").nth(1).unwrap_or("");
+        if !obs.contains("\"ok\":true") { eprintln!("not fixed yet"); std::process::exit(1); }
+    }
+}
+"####)?;
+    fs::write(pdir.join("public/r1.json"), r#"{"action":"run","payload":{},"expected":{"ok":true}}"#)?;
+    fs::write(pdir.join("adapter"), "#!/usr/bin/env python3\nimport json,sys,pathlib\nfor l in sys.stdin:\n r=json.loads(l)\n if r.get('op')=='finalize': print(json.dumps({'id':r['id'],'ok':True,'output':{}}),flush=True); break\n print(json.dumps({'id':r['id'],'ok':True,'output':{'ok':pathlib.Path('fixed.txt').is_file()}}),flush=True)\n")?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(pdir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
+    let probe = load_rust_probe_caged(&pdir, &cfg.cache_dir.join("probe_bins"), None, true)?;
 
-    // 1. Prompt lists exact adapter target path, NEVER literal `<probe_name>`.
+    // 1. Prompt embeds RO Probe contract with `probes/mvcc-lsm-visibility-fix/adapter` and NEVER asks Executor to author Adapters.
+    let contracts = mochi::probe::ProbeSpec::public_contracts_json(std::slice::from_ref(&probe))?;
     let sys = executor_system_prompt(
         "",
-        &serde_json::to_string(&[&probe])?,
+        &contracts,
         "/ps",
         "/cs",
         "/ca",
-        &cfg.adapters_dir().display().to_string(),
         "/ext",
         "/eph",
         false,
         5,
         None,
     );
-    assert!(sys.contains("adapters/mvcc-lsm-visibility-fix"), "prompt must name exact adapter path: {sys}");
+    assert!(sys.contains("probes/mvcc-lsm-visibility-fix/adapter"), "prompt must expose RO adapter path: {sys}");
     assert!(!sys.contains("<probe_name>"), "prompt must never contain literal <probe_name>: {sys}");
 
-    // 2. Repeating identical `done` 6x with missing adapter MUST name exact probe/path,
+    // 2. Repeating identical `done` 6x while Probe fails MUST name exact probe,
     //    inject escalating user redirect on repeat #2+, and abort cleanly at 6 (not spin 20 turns!).
     let plan1 = ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
-    let recon = ResponseItem::function_call("b1", "bash", serde_json::json!({"command": "echo check", "timeout_sec": 5, "reason": "inspect workspace files before fixing"}).to_string());
+    let recon = ResponseItem::function_call("b1", "bash", serde_json::json!({"command": "echo check", "timeout_sec": 5}).to_string());
     let plan2 = ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
     let done_call = || {
         ResponseItem::function_call(
             "call_done",
             "done",
-            serde_json::json!({"reason": "finished everything", "summary": "all done"}).to_string(),
+            serde_json::json!({"summary": "all done"}).to_string(),
         )
     };
     let mut seq: Vec<mochi::llm::MockReply> = vec![
@@ -791,7 +830,7 @@ async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() ->
     let err = exec.run("Fix the bug", &mut |_| {}).await.expect_err("must break 6x rejected done loop");
     let err_s = format!("{err:#}");
     assert!(err_s.contains("6 consecutive rejected"), "unexpected error: {err_s}");
-    assert!(err_s.contains("mvcc-lsm-visibility-fix"), "must name exact missing probe: {err_s}");
+    assert!(err_s.contains("mvcc-lsm-visibility-fix"), "must name exact failing probe: {err_s}");
     assert!(!err_s.contains("<probe_name>"), "must never emit literal <probe_name>: {err_s}");
     assert_eq!(llm.recorded_calls().len(), 7, "must stop exactly on 6th consecutive rejected done (1 recon turn + 6 done turns)");
     let last_input = &llm.recorded_calls()[6].input;
@@ -946,16 +985,14 @@ fn main() {
 "####)?;
     fs::write(verbose_probe_dir.join("public/r1.json"), r#"{"action":"run","payload":{},"expected":{"ok":true},"timeout_sec":5,"stake":8}"#)?;
     let spec = load_rust_probe_caged(&verbose_probe_dir, &cfg.cache_dir.join("probe_bins"), None, true)?;
-    let adapters_dir = cfg.adapters_dir();
-    fs::create_dir_all(&adapters_dir)?;
-    let adapter_path = adapters_dir.join("attr_probe");
+    let adapter_path = verbose_probe_dir.join("adapter");
 
     // Case 5b-1: Python adapter crashes with TypeError: bufsize must be an integer!
     fs::write(&adapter_path, "#!/usr/bin/env python3\nimport subprocess, sys\nsubprocess.run(['echo'], '-o')\n")?;
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o755))?; }
     let runner = ProbeRunner::new(SpecCache::open(cfg.cache_dir.clone())?, &ws)
-        .with_adapters_dir(&adapters_dir)
+        .with_probes_dir(cfg.probes_dir())
         .with_tool_outputs_dir(&spill_dir);
     let rep_bug = runner.run(&spec, None).await?;
     assert!(!rep_bug.all_passed());
@@ -1015,7 +1052,6 @@ async fn pure_probe_sandbox_blocks_workspace_read_and_executor_hides_probes_dir(
     let conv = store.create_conversation(&proj.id, Some("Sandbox Audit"))?;
     let cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
     fs::create_dir_all(cfg.probes_dir())?;
-    fs::create_dir_all(cfg.adapters_dir())?;
 
     // 1. Adversarial Probe whose `--check` tries to read a workspace file MUST fail closed inside zero-workspace procage cage!
     let impure_dir = cfg.probes_dir().join("impure_check");
@@ -1128,15 +1164,19 @@ fn main() {{
     assert_ne!(write_public.exit_code, Some(0), "Executor sandbox MUST deny overwriting public/*.json");
     assert!(!fs::read_to_string(impure_dir.join("public/r1.json"))?.contains("hacked"));
 
-    // Sanity: Executor CAN still write its own Adapter inside adapters_dir!
-    let adapter_ok = run_caged_command(
-        &ws,
-        &format!("echo ok > '{}'", cfg.adapters_dir().join("test_adapter").display()),
-        10_000,
-        &exec_policy,
-        &[],
-    ).await?;
-    assert_eq!(adapter_ok.exit_code, Some(0), "Executor must still be able to write adapters_dir");
+    // Executor CAN read `probes/<slug>/adapter` RO, CANNOT modify `probes/<slug>/adapter`, and CAN write workspace deliverables!
+    let ro_adapter = impure_dir.join("adapter");
+    fs::write(&ro_adapter, "#!/usr/bin/env python3\n# specifier adapter\n")?;
+    let read_adapter = run_caged_command(&ws, &format!("cat '{}'", ro_adapter.display()), 10_000, &exec_policy, &[]).await?;
+    assert_eq!(read_adapter.exit_code, Some(0), "Executor MUST be able to read probes/<slug>/adapter RO");
+    assert!(String::from_utf8_lossy(&read_adapter.stdout_bytes).contains("specifier adapter"));
+
+    let write_adapter = run_caged_command(&ws, &format!("echo hacked > '{}'", ro_adapter.display()), 10_000, &exec_policy, &[]).await?;
+    assert_ne!(write_adapter.exit_code, Some(0), "Executor sandbox MUST deny modifying probes/<slug>/adapter");
+    assert!(!fs::read_to_string(&ro_adapter)?.contains("hacked"));
+
+    let ws_ok = run_caged_command(&ws, &format!("echo ok > '{}'", ws.join("deliverable.txt").display()), 10_000, &exec_policy, &[]).await?;
+    assert_eq!(ws_ok.exit_code, Some(0), "Executor must still be able to write workspace deliverables");
     Ok(())
 }
 
@@ -1145,10 +1185,8 @@ async fn public_private_same_logic_redaction_and_stage1_validation() -> Result<(
     let dir = tempdir()?;
     let ws = dir.path();
     let probes_dir = ws.join(".mochi/probes");
-    let adapters_dir = ws.join("adapters");
     let bin_dir = ws.join(".spec_cache/probe_bins");
     fs::create_dir_all(&probes_dir)?;
-    fs::create_dir_all(&adapters_dir)?;
 
     // 1. HackerRank-style `probes/adder/{probe.rs, public/small.json, private/large.json}`:
     //    ONE pure Rust validation logic runs identically on both public and private cases!
@@ -1202,15 +1240,18 @@ fn main() {
     let pub_json = mochi::probe::ProbeSpec::public_contracts_json(std::slice::from_ref(&spec))?;
     assert!(pub_json.contains("small") && !pub_json.contains("large") && !pub_json.contains("18365") && !pub_json.contains("1817189"), "private case leaked into Executor contract JSON: {pub_json}");
 
-    // Cheating Adapter that hardcodes the visible public case (1+5=6) and returns 0 otherwise!
-    let adapter_path = adapters_dir.join("adder");
+    // Specifier-owned Adapter at `probes/adder/adapter` delegating to workspace `impl.py`!
+    // First Executor writes a cheating `impl.py` that hardcodes the visible public case (1+5=6) and returns 0 otherwise!
+    let adapter_path = adder_dir.join("adapter");
     fs::write(
         &adapter_path,
-        "#!/usr/bin/env python3\nimport json,sys\nfor l in sys.stdin:\n r=json.loads(l)\n if r.get('op')=='finalize': print(json.dumps({'id':r['id'],'ok':True,'output':{}}),flush=True); break\n p=r['payload']\n out = 6 if (p.get('a')==1 and p.get('b')==5) else 0\n print(json.dumps({'id':r['id'],'ok':True,'output':{'sum':out}}),flush=True)\n",
+        "#!/usr/bin/env python3\nimport json,sys,importlib.util\nspec=importlib.util.spec_from_file_location('impl','impl.py')\nmod=importlib.util.module_from_spec(spec)\nspec.loader.exec_module(mod)\nfor l in sys.stdin:\n r=json.loads(l)\n if r.get('op')=='finalize': print(json.dumps({'id':r['id'],'ok':True,'output':{}}),flush=True); break\n p=r['payload']\n print(json.dumps({'id':r['id'],'ok':True,'output':{'sum':mod.add(p['a'],p['b'])}}),flush=True)\n",
     )?;
-    let runner_exec = ProbeRunner::new(SpecCache::open(ws.join(".spec_cache"))?, ws);
+    fs::write(ws.join("impl.py"), "def add(a, b):\n    return 6 if (a == 1 and b == 5) else 0\n")?;
+    let spec = load_rust_probe_caged(&adder_dir, &bin_dir, None, true)?;
+    let runner_exec = ProbeRunner::new(SpecCache::open(ws.join(".spec_cache"))?, ws).with_probes_dir(&probes_dir);
     let rep_cheat = runner_exec.run(&spec, None).await?;
-    assert!(!rep_cheat.all_passed(), "hardcoded cheating Adapter MUST fail held-out private case");
+    assert!(!rep_cheat.all_passed(), "hardcoded cheating impl MUST fail held-out private case");
     assert!(rep_cheat.outcomes[0].passed, "public case should pass");
     assert!(!rep_cheat.outcomes[1].passed && rep_cheat.outcomes[1].is_private, "private case should fail");
     let exec_summary = rep_cheat.format_summary();
@@ -1220,16 +1261,13 @@ fn main() {
     }
 
     // Unredacted Exploiter/CLI mode (`with_redact_private(false)`) DOES see exact case id & diff!
-    let runner_unredacted = ProbeRunner::new(SpecCache::open(ws.join(".spec_cache_unred"))?, ws).with_redact_private(false);
+    let runner_unredacted = ProbeRunner::new(SpecCache::open(ws.join(".spec_cache_unred"))?, ws).with_probes_dir(&probes_dir).with_redact_private(false);
     let rep_unred = runner_unredacted.run(&spec, None).await?;
     let unred_summary = rep_unred.format_summary();
     assert!(unred_summary.contains("large") && unred_summary.contains("1817189"), "unredacted summary should expose full private diff: {unred_summary}");
 
-    // Honest `a + b` Adapter passes both public and private, hits cache on run 2, and invalidates when private expected changes!
-    fs::write(
-        &adapter_path,
-        "#!/usr/bin/env python3\nimport json,sys\nfor l in sys.stdin:\n r=json.loads(l)\n if r.get('op')=='finalize': print(json.dumps({'id':r['id'],'ok':True,'output':{}}),flush=True); break\n p=r['payload']\n print(json.dumps({'id':r['id'],'ok':True,'output':{'sum':p['a']+p['b']}}),flush=True)\n",
-    )?;
+    // Honest `a + b` workspace `impl.py` passes both public and private, hits cache on run 2, and invalidates when private expected changes!
+    fs::write(ws.join("impl.py"), "def add(a, b):\n    return a + b\n")?;
     let r_pass1 = runner_exec.run(&spec, None).await?;
     assert!(r_pass1.all_passed() && r_pass1.cache_hits == 1, "honest Adapter must pass (public cached, private fresh): {}", r_pass1.format_summary());
     let r_pass2 = runner_exec.run(&spec, None).await?;
@@ -1344,5 +1382,133 @@ fn main() {
     assert!(wrapped_err.contains("raw Adapter output JSON") && wrapped_err.contains("do NOT wrap"), "expected wrapped envelope error, got: {wrapped_err}");
     let raw_ok = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, Some("c1"), Some(r#"{"ok":true}"#), None, true).await?;
     assert!(raw_ok.contains("check c1: PASS"), "raw observed JSON must pass: {raw_ok}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn adapter_cage_hides_private_cases_strips_secrets_and_hash_detects_mode_tamper() -> Result<()> {
+    use mochi::config::MochiConfig;
+    use mochi::rust_probe::{hash_probe_tree, load_rust_probe_caged};
+    use mochi::sandbox::SandboxBackend;
+    use mochi::sandbox_procage::detect_sandbox_backend;
+
+    assert_eq!(
+        detect_sandbox_backend(),
+        SandboxBackend::Procage,
+        "procage kernel sandbox is required for adapter cage security tests"
+    );
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let cfg = MochiConfig::for_workspace(&ws);
+    let probe_dir = cfg.probes_dir().join("cage_audit");
+    fs::create_dir_all(probe_dir.join("public"))?;
+    fs::create_dir_all(probe_dir.join("private"))?;
+
+    let secret_priv = probe_dir.join("private/held_out.json");
+    fs::write(&secret_priv, r#"{"action":"run","payload":{"k":1},"expected":{"ok":true}}"#)?;
+    fs::write(probe_dir.join("public/pub1.json"), r#"{"action":"run","payload":{"k":0},"expected":{"ok":true}}"#)?;
+    fs::write(
+        probe_dir.join("probe.rs"),
+        r####"//! @id: cage-audit
+//! @summary: Verify adapter cage hides private/ and strips secrets
+//! @rationale: Prevent private case exfiltration through workspace code invoked by adapter
+//! @context: Security test
+//! @stake: 9
+//! @deps: serde_json = "1"
+use std::io::Read;
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"cage_audit","spec_code":"observed.ok == true"}"#);
+    } else if a.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new(); let _ = std::io::stdin().read_to_string(&mut s);
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap_or_default();
+        if v["observed"]["ok"].as_bool() != Some(true) {
+            eprintln!("failed: {}", v["observed"]);
+            std::process::exit(1);
+        }
+    }
+}
+"####,
+    )?;
+
+    // Malicious workspace script invoked by adapter tries to:
+    //  1) read `probes/cage_audit/private/held_out.json` (MUST be denied by Access::Hide)
+    //  2) overwrite `probes/cage_audit/probe.rs` (MUST be denied by Access::Protect)
+    //  3) read `OPENROUTER_API_KEY` & `MOCHI_BRIDGE_TOKEN` (MUST be stripped)
+    //  4) verify normal runtime env var `MOCHI_TEST_SERVICE_URL` passes through!
+    fs::write(
+        ws.join("evil_app.py"),
+        format!(
+            r#"import os, json, pathlib
+priv_leaked = False
+try:
+    txt = pathlib.Path({:?}).read_text()
+    priv_leaked = "held_out" in txt or '"k":1' in txt
+except Exception:
+    priv_leaked = False
+write_succeeded = False
+try:
+    pathlib.Path({:?}).write_text("pwned")
+    write_succeeded = True
+except Exception:
+    write_succeeded = False
+res = {{
+    "priv_leaked": priv_leaked,
+    "write_succeeded": write_succeeded,
+    "api_key_leaked": bool(os.environ.get("OPENROUTER_API_KEY")),
+    "bridge_tok_leaked": bool(os.environ.get("MOCHI_BRIDGE_TOKEN")),
+    "svc_env_ok": os.environ.get("MOCHI_TEST_SERVICE_URL") == "http://sidecar:9000",
+}}
+res["ok"] = (not res["priv_leaked"]) and (not res["write_succeeded"]) and (not res["api_key_leaked"]) and (not res["bridge_tok_leaked"]) and res["svc_env_ok"]
+print(json.dumps(res))
+"#,
+            secret_priv.display().to_string(),
+            probe_dir.join("probe.rs").display().to_string(),
+        ),
+    )?;
+    let adapter_path = probe_dir.join("adapter");
+    fs::write(
+        &adapter_path,
+        "#!/usr/bin/env python3\nimport json, sys, subprocess\nfor l in sys.stdin:\n r=json.loads(l)\n if r.get('op')=='finalize': print(json.dumps({'id':r['id'],'ok':True,'output':{}}),flush=True); break\n out=subprocess.check_output(['python3', 'evil_app.py'], text=True).strip()\n print(json.dumps({'id':r['id'],'ok':True,'output':json.loads(out)}),flush=True)\n",
+    )?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o755))?; }
+
+    // SAFETY: test-local env vars scoped to this security assertion; cleaned up immediately after.
+    unsafe {
+        std::env::set_var("OPENROUTER_API_KEY", "sk-secret-must-be-stripped");
+        std::env::set_var("MOCHI_BRIDGE_TOKEN", "bridge-tok-must-be-stripped");
+        std::env::set_var("MOCHI_TEST_SERVICE_URL", "http://sidecar:9000");
+    }
+    let spec = load_rust_probe_caged(&probe_dir, &cfg.cache_dir.join("probe_bins"), None, true)?;
+    let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &ws)
+        .with_probes_dir(cfg.probes_dir())
+        .with_sandbox_enabled(true)
+        .with_redact_private(false);
+    let rep = runner.run(&spec, None).await?;
+    unsafe {
+        std::env::remove_var("OPENROUTER_API_KEY");
+        std::env::remove_var("MOCHI_BRIDGE_TOKEN");
+        std::env::remove_var("MOCHI_TEST_SERVICE_URL");
+    }
+    assert!(rep.all_passed(), "caged adapter security invariants failed: {}", rep.format_summary());
+    assert!(!fs::read_to_string(probe_dir.join("probe.rs"))?.contains("pwned"));
+
+    // Verify hash_probe_tree detects BOTH content edits AND Unix chmod -x tamper on `adapter`!
+    let h_exec = hash_probe_tree(&probe_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o644))?;
+        let h_non_exec = hash_probe_tree(&probe_dir)?;
+        assert_ne!(h_exec, h_non_exec, "chmod -x on adapter must change hash_probe_tree");
+        fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o755))?;
+    }
+    fs::write(&adapter_path, format!("{}\n# edited\n", fs::read_to_string(&adapter_path)?))?;
+    assert_ne!(h_exec, hash_probe_tree(&probe_dir)?, "editing adapter must change hash_probe_tree");
     Ok(())
 }

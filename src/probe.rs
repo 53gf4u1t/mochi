@@ -80,6 +80,11 @@ impl ProbeSpec {
         if let Some(dir) = &self.probe_dir {
             obj.insert("probe_dir".into(), serde_json::json!(dir.display().to_string()));
             obj.insert("probe_source".into(), serde_json::json!(dir.join("probe.rs").display().to_string()));
+            obj.insert("adapter".into(), serde_json::json!(dir.join("adapter").display().to_string()));
+            let adapter_rs = dir.join("adapter.rs");
+            if adapter_rs.is_file() {
+                obj.insert("adapter_source".into(), serde_json::json!(adapter_rs.display().to_string()));
+            }
             obj.insert("public_cases_dir".into(), serde_json::json!(dir.join("public").display().to_string()));
         } else if let Some(src) = &self.probe_source_path {
             obj.insert("probe_source".into(), serde_json::json!(src.display().to_string()));
@@ -105,6 +110,8 @@ pub trait SubjectiveEvaluator: Send + Sync { async fn evaluate(&self, rubric: &s
 pub struct RequestOutcome {
     pub request_id: String, pub passed: bool, pub from_cache: bool, pub escalated: bool, pub confidence: Option<f32>, pub summary: String, pub raw_stdout: String,
     #[serde(default)] pub is_private: bool,
+    #[serde(default)] pub adapter_error: bool,
+    #[serde(default)] pub skipped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub cache_key: Option<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub media_paths: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,7 +122,7 @@ impl ProbeReport {
     pub fn format_summary(&self) -> String {
         let mut out = format!("Probe '{}' | all_passed={} | cleanup_ok={} | cache_hits={}/{}\n", self.probe_name, self.all_passed(), self.cleanup_ok, self.cache_hits, self.outcomes.len());
         for o in &self.outcomes {
-            let tag = if o.escalated { "ESCALATED" } else if o.passed { "PASS" } else { "FAIL" };
+            let tag = if o.skipped { "SKIP" } else if o.escalated { "ESCALATED" } else if o.passed { "PASS" } else { "FAIL" };
             let _ = writeln!(out, "  - [{tag}]{} {}: {}", if o.from_cache { " [CACHED]" } else { "" }, o.request_id, o.summary);
         }
         if let Some(err) = &self.cleanup_error { let _ = writeln!(out, "  - [CLEANUP ERROR] {err}"); }

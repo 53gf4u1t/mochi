@@ -47,29 +47,28 @@ fn main() {
 "##
 }
 
+fn calc_adapter_py() -> &'static str {
+    "#!/usr/bin/env python3\nimport json,sys,pathlib\nfor line in sys.stdin:\n r=json.loads(line)\n if r.get('op')=='finalize': print(json.dumps({'id':r['id'],'ok':True,'output':{}}),flush=True); break\n p=pathlib.Path('value.txt')\n v=p.read_text().strip() if p.is_file() else ''\n print(json.dumps({'id':r['id'],'ok':True,'output':{'val':v}}),flush=True)\n"
+}
+
 fn write_val_probe_folder(probes_dir: &Path, expected: &str) {
     let dir = probes_dir.join("calc");
     fs::create_dir_all(dir.join("public")).unwrap();
     fs::write(dir.join("probe.rs"), val_probe_src()).unwrap();
+    fs::write(dir.join("adapter"), calc_adapter_py()).unwrap();
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(dir.join("adapter"), fs::Permissions::from_mode(0o755)).unwrap(); }
     fs::write(dir.join("public/r1.json"), format!(r#"{{"action":"read","payload":{{}},"expected":{{"val":"{expected}"}}}}"#)).unwrap();
 }
 
 fn write_val_probe_cmd(probes_dir: &Path, expected: &str) -> String {
     let dir = probes_dir.join("calc");
     format!(
-        "mkdir -p '{d}/public' && cat <<'EOF' > '{d}/probe.rs'\n{src}\nEOF\nprintf '%s' '{{\"action\":\"read\",\"payload\":{{}},\"expected\":{{\"val\":\"{expected}\"}}}}' > '{d}/public/r1.json'",
+        "mkdir -p '{d}/public' && cat <<'EOF' > '{d}/probe.rs'\n{src}\nEOF\ncat <<'EOF' > '{d}/adapter'\n{ad}\nEOF\nchmod +x '{d}/adapter'\nprintf '%s' '{{\"action\":\"read\",\"payload\":{{}},\"expected\":{{\"val\":\"{expected}\"}}}}' > '{d}/public/r1.json'",
         d = dir.display(),
         src = val_probe_src(),
+        ad = calc_adapter_py(),
     )
-}
-
-fn write_calc_adapter(cfg: &MochiConfig) {
-    fs::create_dir_all(cfg.adapters_dir()).unwrap();
-    let py = cfg.adapters_dir().join("calc");
-    fs::write(
-        &py,
-        "#!/usr/bin/env python3\nimport json,sys,pathlib\nfor line in sys.stdin:\n r=json.loads(line)\n if r.get('op')=='finalize': print(json.dumps({'id':r['id'],'ok':True,'output':{}}),flush=True); break\n v=pathlib.Path('value.txt').read_text().strip()\n print(json.dumps({'id':r['id'],'ok':True,'output':{'val':v}}),flush=True)\n",
-    ).unwrap();
 }
 
 #[test]
@@ -83,6 +82,7 @@ fn living_ledger_records_probe_reports_and_preserves_across_reconcile() -> Resul
         probe_name: "calc".into(),
         outcomes: vec![RequestOutcome {
             request_id: "r1".into(), passed: true, from_cache: false, escalated: false, is_private: false,
+            adapter_error: false, skipped: false,
             confidence: None, summary: "ok".into(), raw_stdout: "{}".into(), cache_key: None, media_paths: vec![],
         }],
         cleanup_ok: true, cleanup_error: None, cache_hits: 0,
@@ -133,7 +133,7 @@ fn probe_item_json(name: &str, _id: &str, stake: u8, objective: &str) -> serde_j
 async fn fast_path_is_forbidden_when_no_probes_exist_yet() -> Result<()> {
     let tmp = tempdir()?;
     let ws = tmp.path().join("ws"); fs::create_dir_all(&ws)?;
-    init_git_repo_with_val(&ws, "42");
+    init_git_repo_with_val(&ws, "0");
     let mut cfg = MochiConfig::for_workspace(&ws);
     cfg.max_hardening_rounds = 0;
 
@@ -170,7 +170,6 @@ async fn fast_path_clean_pass_merges_isolated_branch_and_skips_specifier() -> Re
     let mut cfg = MochiConfig::for_workspace(&ws);
     cfg.project_id = Some("p_fp".into()); cfg.conversation_id = Some("c_clean".into());
     write_val_probe_folder(&cfg.probes_dir(), "42");
-    write_calc_adapter(&cfg);
 
     let mut fp_ok = mdp_json("Create note.txt with hello", "Add note without breaking calc", "note.txt", "note.txt contains hello and calc passes");
     fp_ok.as_object_mut().unwrap().insert("summary".into(), json!("Add note.txt"));
@@ -192,7 +191,8 @@ async fn fast_path_clean_pass_merges_isolated_branch_and_skips_specifier() -> Re
     // Zero Specifier or Exploiter calls were made; LivingLedger recorded latest PASS
     let traces = counting.traces();
     assert!(!traces.iter().any(|t| t.session == "specifier" || t.session == "exploiter"));
-    assert!(LivingLedger::load(cfg.ledger_path())?.probe_results["calc"].passed);
+    let ledger_after = LivingLedger::load(cfg.ledger_path())?;
+    assert!(ledger_after.probe_results["calc"].passed, "expected calc passed in ledger, got: {:?}", ledger_after.probe_results["calc"]);
     // Worktree & temp branch cleaned up completely
     let wt_list = String::from_utf8_lossy(&Command::new("git").arg("-C").arg(&ws).args(["worktree", "list"]).output()?.stdout).to_string();
     assert_eq!(wt_list.lines().count(), 1);
@@ -208,7 +208,6 @@ async fn fast_path_reject_resumes_warm_executor_and_accept_launches_pure_specifi
     cfg.project_id = Some("p_fp".into()); cfg.conversation_id = Some("c_rev".into());
     fs::create_dir_all(cfg.probes_dir())?;
     write_val_probe_folder(&cfg.probes_dir(), "42");
-    write_calc_adapter(&cfg);
 
     let update_probe_cmd = write_val_probe_cmd(&cfg.probes_dir(), "100");
     let mut fp_req = mdp_json("Update value.txt from 42 to 100", "User requested new value 100", "value.txt == 100", "value.txt contains 100");
@@ -524,5 +523,70 @@ async fn companion_keeps_pending_question_alive_when_user_chats_and_fact_agent_i
     assert!(summary.response.contains("Dark"));
     assert_eq!(&reloaded.history()[..prefix_before.len()], &prefix_before[..], "must append chronologically without mid-history edits");
     assert!(reloaded.history().iter().any(|it| matches!(it, ResponseItem::Message { content, .. } if content.contains("[On \"Pick a theme?\"]"))));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn companion_workspace_layout_map_and_turn1_only_injection() -> Result<()> {
+    use mochi::companion::format_workspace_layout;
+
+    // 1. Empty directory
+    let empty_tmp = tempdir()?;
+    assert_eq!(format_workspace_layout(empty_tmp.path()), "[Workspace layout: empty directory (0 files)]");
+
+    // 2. Small 4-file repo skipping noisy dirs (.git, target, node_modules, __pycache__)
+    let small_tmp = tempdir()?;
+    let ws = small_tmp.path();
+    fs::create_dir_all(ws.join("src/worker"))?;
+    fs::create_dir_all(ws.join(".git/objects"))?;
+    fs::create_dir_all(ws.join("target/debug"))?;
+    fs::create_dir_all(ws.join("node_modules/pkg"))?;
+    fs::create_dir_all(ws.join("src/worker/__pycache__"))?;
+    fs::write(ws.join("src/worker/__init__.py"), "")?;
+    fs::write(ws.join("src/worker/config.py"), "SECRET_SOURCE_CODE_NEVER_READ")?;
+    fs::write(ws.join("src/worker/requirements.txt"), "kafka-python\n")?;
+    fs::write(ws.join("src/worker/worker.py"), "def run(): pass\n")?;
+    fs::write(ws.join(".git/objects/abc"), "git")?;
+    fs::write(ws.join("target/debug/bin"), "bin")?;
+    fs::write(ws.join("node_modules/pkg/index.js"), "js")?;
+    fs::write(ws.join("src/worker/__pycache__/w.pyc"), "pyc")?;
+
+    let small_map = format_workspace_layout(ws);
+    assert_eq!(
+        small_map,
+        "[Workspace layout (4 files): src/worker/__init__.py, src/worker/config.py, src/worker/requirements.txt, src/worker/worker.py]"
+    );
+    assert!(!small_map.contains("SECRET_SOURCE_CODE_NEVER_READ"));
+
+    // 3. Large 60-file repo rolls up cleanly and stays compact (< 600 bytes)
+    let large_tmp = tempdir()?;
+    let lws = large_tmp.path();
+    fs::write(lws.join("Cargo.toml"), "[package]\n")?;
+    for mod_name in ["api", "auth", "billing"] {
+        fs::create_dir_all(lws.join("src").join(mod_name))?;
+        for i in 0..20 {
+            fs::write(lws.join("src").join(mod_name).join(format!("f{i}.rs")), "")?;
+        }
+    }
+    let large_map = format_workspace_layout(lws);
+    assert!(large_map.contains("61 files") && large_map.contains("Cargo.toml") && large_map.contains("src/api/ (20)") && large_map.contains("src/auth/ (20)") && large_map.contains("src/billing/ (20)"), "unexpected rollup: {large_map}");
+    assert!(large_map.len() < 600, "large layout map must stay compact: {} bytes", large_map.len());
+
+    // 4. Live Companion Turn-1 envelope injects `[Workspace layout` ONCE and does NOT repeat it on Turn 2!
+    let cfg = MochiConfig::for_workspace(ws);
+    let llm = Arc::new(MockLlmClient::new([
+        ResponseItem::assistant("Got it — single worker file noted."),
+        ResponseItem::assistant("Second turn reply."),
+    ]));
+    let mut comp = Companion::new(cfg, Arc::clone(&llm) as Arc<dyn LlmClient>, None);
+    let _ = comp.handle_user_message("Fix the worker startup bug", None, None).await?;
+    let _ = comp.handle_user_message("Also check edge cases", None, None).await?;
+    let calls = llm.recorded_calls();
+    assert_eq!(calls.len(), 2);
+    let turn1_msg = calls[0].input.last().unwrap().text();
+    let turn2_msg = calls[1].input.last().unwrap().text();
+    assert!(turn1_msg.contains("[Workspace layout (4 files): src/worker/__init__.py"), "Turn 1 must include workspace layout: {turn1_msg}");
+    assert!(!turn2_msg.contains("[Workspace layout"), "Turn 2 must NOT repeat workspace layout: {turn2_msg}");
     Ok(())
 }

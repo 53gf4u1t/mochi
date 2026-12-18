@@ -1,36 +1,34 @@
 use crate::{
     cache::{CacheEntry, CacheKeyInput, SpecCache, canonicalize_json, compute_hash, normalize_spec_code, now_unix_secs},
     probe::{AdapterRequest, CheckKind, CleanupCommand, ProbeReport, ProbeRequest, ProbeSpec, RequestOutcome, SubjectiveEvaluator, send_and_recv},
-    rust_probe::{adapter_launch_cmd, discover_adapter_in, run_rust_check_caged},
+    rust_probe::{resolve_probe_adapter_cmd, run_rust_check_caged},
+    sandbox::spawn_adapter_process,
     tool_output::format_file_error,
 };
 use anyhow::{Context, Result, anyhow};
 use parking_lot::Mutex;
-#[cfg(unix)]
-use process_wrap::tokio::ProcessGroup;
-use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use serde_json::Value;
-use std::{path::{Path, PathBuf}, process::Stdio, sync::Arc, time::Duration};
+use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio::{io::{AsyncReadExt, BufReader}, process::{ChildStdin, ChildStdout}, sync::Semaphore, task::JoinSet};
 
 const STDERR_CAP_BYTES: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub struct ProbeRunner {
-    cache: SpecCache, workspace: PathBuf, adapters_dir: Option<PathBuf>,
-    tool_outputs_dir: Option<PathBuf>, adapter_override: Option<Vec<String>>,
-    sandbox_enabled: bool, redact_private: bool,
+    cache: SpecCache, workspace: PathBuf, probes_dir: Option<PathBuf>,
+    tool_outputs_dir: Option<PathBuf>,
+    sandbox_enabled: bool, redact_private: bool, skip_subjective: bool,
 }
 
 impl ProbeRunner {
     pub fn new(cache: SpecCache, workspace: impl Into<PathBuf>) -> Self {
-        Self { cache, workspace: workspace.into(), adapters_dir: None, tool_outputs_dir: None, adapter_override: None, sandbox_enabled: true, redact_private: true }
+        Self { cache, workspace: workspace.into(), probes_dir: None, tool_outputs_dir: None, sandbox_enabled: true, redact_private: true, skip_subjective: false }
     }
-    pub fn with_adapters_dir(mut self, dir: impl Into<PathBuf>) -> Self { self.adapters_dir = Some(dir.into()); self }
+    pub fn with_probes_dir(mut self, dir: impl Into<PathBuf>) -> Self { self.probes_dir = Some(dir.into()); self }
     pub fn with_tool_outputs_dir(mut self, dir: impl Into<PathBuf>) -> Self { self.tool_outputs_dir = Some(dir.into()); self }
     pub fn with_sandbox_enabled(mut self, enabled: bool) -> Self { self.sandbox_enabled = enabled; self }
     pub fn with_redact_private(mut self, redact: bool) -> Self { self.redact_private = redact; self }
-    pub fn with_adapter_override_path(mut self, path: &Path) -> Result<Self> { self.adapter_override = Some(adapter_launch_cmd(path)?); Ok(self) }
+    pub fn with_skip_subjective(mut self, skip: bool) -> Self { self.skip_subjective = skip; self }
 
     pub async fn run_many(&self, specs: &[ProbeSpec], evaluator: Option<Arc<dyn SubjectiveEvaluator>>, max_concurrency: usize) -> Result<Vec<ProbeReport>> {
         if specs.len() <= 1 {
@@ -49,21 +47,16 @@ impl ProbeRunner {
     }
 
     pub async fn run(&self, spec: &ProbeSpec, evaluator: Option<&dyn SubjectiveEvaluator>) -> Result<ProbeReport> {
-        let adapter_cmd = match &self.adapter_override {
-            Some(cmd) if !cmd.is_empty() => cmd.clone(),
-            _ => discover_adapter_in(self.adapters_dir.as_deref(), &self.workspace, &spec.name)?,
-        };
+        let (adapter_file, adapter_cmd) = resolve_probe_adapter_cmd(spec)?;
         let (program, args) = adapter_cmd.split_first().ok_or_else(|| anyhow!("Probe '{}' has no Adapter command", spec.name))?;
-        let adapter_file = PathBuf::from(adapter_cmd.last().map(String::as_str).unwrap_or(program.as_str()));
-        let mut wrap = CommandWrap::with_new(program, |cmd| { cmd.args(args).current_dir(&self.workspace).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()); });
-        #[cfg(unix)]
-        wrap.wrap(ProcessGroup::leader());
-        wrap.wrap(KillOnDrop);
-        let mut child = wrap.spawn().with_context(|| format!("spawn adapter '{}' for probe '{}'", adapter_file.display(), spec.name))?;
-        let mut stdin = child.stdin().take().ok_or_else(|| anyhow!("adapter stdin unavailable"))?;
-        let stdout = child.stdout().take().ok_or_else(|| anyhow!("adapter stdout unavailable"))?;
+        let probe_dir = spec.probe_dir.as_deref().or_else(|| adapter_file.parent()).unwrap_or_else(|| Path::new("."));
+        let probes_dir = self.probes_dir.as_deref().or_else(|| probe_dir.parent());
+        let mut child = spawn_adapter_process(program, args, &self.workspace, probe_dir, probes_dir, self.sandbox_enabled)
+            .await.with_context(|| format!("spawn adapter '{}' for probe '{}'", adapter_file.display(), spec.name))?;
+        let mut stdin = child.take_stdin().ok_or_else(|| anyhow!("adapter stdin unavailable"))?;
+        let stdout = child.take_stdout().ok_or_else(|| anyhow!("adapter stdout unavailable"))?;
         let stderr_buf = Arc::new(Mutex::new(String::new()));
-        let stderr_task = child.stderr().take().map(|mut stderr| {
+        let stderr_task = child.take_stderr().map(|mut stderr| {
             let buf = Arc::clone(&stderr_buf);
             tokio::spawn(async move {
                 let mut chunk = [0u8; 2048];
@@ -98,8 +91,8 @@ impl ProbeRunner {
         }
         let (cleanup_ok, cleanup_error) = run_finalize(alive, &adapter_file, &mut stdin, &mut reader, &stderr_buf, spill).await;
         drop(stdin);
-        if alive { let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await; }
-        let _ = Box::into_pin(child.kill()).await;
+        if alive { child.wait_brief(Duration::from_millis(200)).await; }
+        child.kill_all().await;
         if let Some(t) = stderr_task { let _ = tokio::time::timeout(Duration::from_millis(100), t).await; }
         Ok(ProbeReport { probe_name: spec.name.clone(), outcomes, cleanup_ok, cleanup_error, cache_hits })
     }
@@ -126,43 +119,46 @@ impl ProbeRunner {
         let canon_meta = format!("src={};resp_meta={}", spec.probe_source_hash.as_deref().unwrap_or(""), canonicalize_json(&resp.metadata));
         let key_hash = compute_hash(&CacheKeyInput { probe_code: &norm_code, stdin: &canon_stdin, stdout: &canon_stdout, metadata: &canon_meta });
         let is_rust = matches!(&req.check, CheckKind::RustCheck);
-        if let Some(hit) = self.cache.get(&key_hash)? && (!is_rust || hit.passed) {
+        if !self.skip_subjective && let Some(hit) = self.cache.get(&key_hash)? && (!is_rust || hit.passed) {
             return Ok(RequestOutcome {
                 request_id: display_id, passed: hit.passed, from_cache: true, escalated: false, confidence: hit.judge_confidence,
                 summary: redact_summary(hit.passed, hit.summary, !resp.ok), raw_stdout: if redact { String::new() } else { raw_stdout },
-                is_private: is_priv, cache_key: Some(key_hash), media_paths: vec![],
+                is_private: is_priv, adapter_error: !resp.ok, skipped: false, cache_key: Some(key_hash), media_paths: vec![],
             });
         }
         let spill = self.tool_outputs_dir.as_deref();
-        let (passed, escalated, confidence, raw_summary, media_paths) = if !resp.ok {
+        let (passed, escalated, skipped, confidence, raw_summary, media_paths) = if !resp.ok {
             let err_txt = resp.error.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("adapter returned ok=false");
-            (false, false, None, format_file_error(adapter_file, err_txt, spill, "adapter_err"), vec![])
+            (false, false, false, None, format_file_error(adapter_file, err_txt, spill, "adapter_err"), vec![])
         } else {
             match &req.check {
+                CheckKind::Subjective { .. } if self.skip_subjective => {
+                    (true, false, true, None, "subjective check deferred during baseline adapter check (adapter returned ok=true)".into(), vec![])
+                }
                 CheckKind::Subjective { rubric, context } => {
                     let j = evaluator.ok_or_else(|| anyhow!("Subjective check on '{}' requires a SubjectiveEvaluator", req.id))?.evaluate(rubric, context, &resp.output, req.is_high_stake()).await?;
-                    (j.passed, j.escalated, j.confidence, j.summary, j.media_paths)
+                    (j.passed, j.escalated, false, j.confidence, j.summary, j.media_paths)
                 }
                 CheckKind::RustCheck => {
                     let bin = spec.probe_binary.as_deref().ok_or_else(|| anyhow!("RustCheck on '{}' requires a compiled probe_binary", req.id))?;
                     let (ok, msg) = run_rust_check_caged(bin, req, &resp.output, timeout_ms, self.sandbox_enabled).await?;
                     let summary = if ok { msg } else { format_file_error(probe_file, &msg, spill, "probe_check") };
-                    (ok, false, None, summary, vec![])
+                    (ok, false, false, None, summary, vec![])
                 }
             }
         };
-        if !escalated && (!is_rust || passed) {
+        if !escalated && !skipped && (!is_rust || passed) {
             self.cache.put(&CacheEntry { key_hash: key_hash.clone(), passed, summary: raw_summary.clone(), judge_confidence: confidence, cached_at_unix: now_unix_secs() })?;
         }
         Ok(RequestOutcome {
             request_id: display_id, passed, from_cache: false, escalated, confidence,
             summary: redact_summary(passed, raw_summary, !resp.ok), raw_stdout: if redact { String::new() } else { raw_stdout },
-            is_private: is_priv, cache_key: Some(key_hash), media_paths,
+            is_private: is_priv, adapter_error: !resp.ok, skipped, cache_key: Some(key_hash), media_paths,
         })
     }
 }
 
-fn failed_outcome(id: impl Into<String>, is_private: bool, summary: String) -> RequestOutcome { RequestOutcome { request_id: id.into(), passed: false, from_cache: false, escalated: false, confidence: None, summary, raw_stdout: String::new(), is_private, cache_key: None, media_paths: vec![] } }
+fn failed_outcome(id: impl Into<String>, is_private: bool, summary: String) -> RequestOutcome { RequestOutcome { request_id: id.into(), passed: false, from_cache: false, escalated: false, confidence: None, summary, raw_stdout: String::new(), is_private, adapter_error: true, skipped: false, cache_key: None, media_paths: vec![] } }
 fn with_stderr(prefix: &str, err: impl std::fmt::Display, stderr_buf: &Mutex<String>) -> String {
     let tail = stderr_buf.lock().trim().to_string();
     if tail.is_empty() { format!("{prefix}: {err}") } else { format!("{prefix}: {err} | stderr: {tail}") }

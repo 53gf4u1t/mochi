@@ -272,7 +272,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
             self.populate_context_post_run(context)
 
     async def archive_artifacts(self, environment: BaseEnvironment) -> None:
-        """Snapshot Mochi probes, adapters, ledger & subconversations into `/logs/agent/mochi_artifacts/`."""
+        """Snapshot Mochi probes (with Specifier-owned adapters), ledger & subconversations into `/logs/agent/mochi_artifacts/`."""
         archive_cmd = (
             "mkdir -p /logs/agent/mochi_artifacts; "
             "CONV_DIR=$(find /var/lib/mochi-bench/data -maxdepth 6 -name 'ledger.json' -exec dirname {} \\; 2>/dev/null | sort -u | head -n 1 || true); "
@@ -282,7 +282,6 @@ class MochiHarborAdapter(BaseInstalledAgent):
             "if [ -n \"$CONV_DIR\" ] && [ -d \"$CONV_DIR\" ]; then "
             "  cp -a \"$CONV_DIR/ledger.json\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/probes\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
-            "  cp -a \"$CONV_DIR/adapters\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/subconversations\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/scratchpad/plans\" /logs/agent/mochi_artifacts/plans 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/scratchpad/extensions\" /logs/agent/mochi_artifacts/ephemeral_extensions 2>/dev/null || true; "

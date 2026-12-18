@@ -19,7 +19,7 @@ pub async fn reconcile_merged_worktrees(
     if conflicted.is_empty() {
         if results.iter().filter(|r| r.merged).count() <= 1 || all_specs.len() <= 1 || all_specs.iter().all(|s| s.requests.is_empty()) { return Ok(()); }
         let cache = SpecCache::open(&base_config.cache_dir)?;
-        match ProbeRunner::new(cache, &base_config.workspace_dir).with_adapters_dir(base_config.adapters_dir()).with_tool_outputs_dir(base_config.tool_outputs_dir()).with_sandbox_enabled(base_config.sandbox_enabled).run_many(&all_specs, evaluator.clone(), 4).await {
+        match ProbeRunner::new(cache, &base_config.workspace_dir).with_probes_dir(base_config.probes_dir()).with_tool_outputs_dir(base_config.tool_outputs_dir()).with_sandbox_enabled(base_config.sandbox_enabled).run_many(&all_specs, evaluator.clone(), 4).await {
             Ok(reps) => post_merge_failures.extend(reps.into_iter().filter(|r| !r.all_passed()).map(|r| r.format_summary())),
             Err(e) => post_merge_failures.push(format!("post-merge probe check error: {e:#}")),
         }
@@ -34,7 +34,7 @@ pub async fn reconcile_merged_worktrees(
     }
     let mut prompt = format!("You are Mochi's Merger Executor reconciling parallel Probe worktree outputs on `{}`.\nOriginal goal: {goal}\n", base_config.workspace_dir.display());
     if !conflicted.is_empty() {
-        prompt.push_str("Unmerged branches with git conflicts (merge each into the current branch, resolve conflicts preserving all features and Adapters, then verify):\n");
+        prompt.push_str("Unmerged branches with git conflicts (merge each into the current branch, resolve conflicts preserving all features, then verify):\n");
         for (_, br, detail) in &conflicted { let _ = writeln!(prompt, "- branch `{br}`: {detail}"); }
     }
     if !post_merge_failures.is_empty() {

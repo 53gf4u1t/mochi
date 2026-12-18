@@ -830,7 +830,7 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
     assert_eq!(sess.filtered_items().first().map(|s| s.conv_id.as_str()), Some("c2"));
 
     // 5. High-bar ownership, merged Companion boundaries, and ultra-lean progressive-disclosure prompts across all roles.
-    let exec_p = executor_system_prompt("", "", "/ps", "/cs", "/ca", "/ad", "/ext", "/eph", true, 5, None);
+    let exec_p = executor_system_prompt("", "", "/ps", "/cs", "/ca", "/ext", "/eph", true, 5, None);
     let spec_p = specifier_system_prompt("", "/ws", "p", "/pr/p", "/ps", "/cs", "/ca", "/ext", "/eph", true, None);
     let exp_p = exploiter_system_prompt("/ws", "p", "/pr/p", "/cs", "/ps", "/ext", "/eph", None);
     let comp_p = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/full.jsonl"));
@@ -970,7 +970,7 @@ async fn learn_from_conversation_persists_skill_and_allows_noop_without_turn2_pl
     let comp_hl = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, true, Some("/full.jsonl"));
     let spec_p = specifier_system_prompt("", "/ws", "demo", "/p/demo", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/full.jsonl"));
     let exp_p = exploiter_system_prompt("/ws", "demo", "/p/demo", "/cs", "/ps", "/ext", "/eph", Some("/full.jsonl"));
-    let exec_p = executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/ad", "/ext", "/eph", true, 5, Some("/full.jsonl"));
+    let exec_p = executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/ext", "/eph", true, 5, Some("/full.jsonl"));
     let fact_tools = {
         let mut t = mochi::research::research_tools();
         t.extend(mochi::web_research::parent_web_research_tools(false));

@@ -695,10 +695,30 @@ pub fn guard_mark_prunable(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn guard_publish_probe(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, summary: &str, probe_src: &str, describe_json: &str, cases_json: &str) -> GuardVerdict {
+pub async fn guard_publish_probe(
+    config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, summary: &str,
+    probe_src: &str, adapter_src: &str, describe_json: &str, cases_json: &str,
+    baseline_summary: &str, baseline_already_passing: bool,
+) -> GuardVerdict {
     if is_placeholder_sentinel(summary) || summary.trim().chars().count() < 8 { return stage1_fail(llm, GuardAgent::Specifier, "publish_probe", "invalid_summary", "Blocked [invalid_summary]: `summary` must concisely describe this Probe revision.".into(), summary); }
-    let state = ctx.build_state(0, "proposed_publish", json!({ "describe_json": compact_middle_str(describe_json, 1_400), "cases": compact_middle_str(cases_json, 1_400), "probe_source": extract_probe_audit_view(probe_src, 2_400) }));
-    const MODES: &[FailureModeSpec] = &[mode("oracle_design", "Classify the Probe verification contract in proposed_publish.describe_json and probe_source.", "pure_observed_output_oracle", "Pure stdin oracle validating real observed workspace/deliverable outputs from Adapter stdin (never reads disk files/runs subprocesses inside --check, never re-simulates the workspace internally behind flags like fix_enabled, never trusts boolean/exit_code self-reports, avoids hardcoded source substrings)", "impure_simulator_or_shortcut_oracle", "--check reads files from disk or runs subprocesses, OR re-simulates the workspace internally (e.g. Simulator struct + fix_enabled flag) instead of checking observed Adapter outputs, OR trusts boolean/exit_code self-reports (`passed: true`), or matches hardcoded source substrings", "Blocked [oracle_design]: `--check` must validate real OBSERVED outputs from Adapter stdin—never read disk files (`std::fs`), run subprocesses, re-simulate the workspace inside `--check`, accept self-declared flags (`fix_enabled`/`passed`/`exit_code`), or match source substrings.")];
+    let scope = if baseline_already_passing { SCOPE_USER_MSGS } else { 0 };
+    let state = ctx.build_state(scope, "proposed_publish", json!({
+        "describe_json": compact_middle_str(describe_json, 1_400),
+        "cases": compact_middle_str(cases_json, 1_400),
+        "probe_source": extract_probe_audit_view(probe_src, 2_000),
+        "adapter_source": compact_middle_str(adapter_src, 1_600),
+        "baseline_result": compact_middle_str(baseline_summary, 700),
+        "baseline_already_passing": baseline_already_passing,
+    }));
+    const MODES: &[FailureModeSpec] = &[mode(
+        "oracle_design",
+        "Classify the Probe + Adapter verification contract in proposed_publish.",
+        "real_workspace_oracle",
+        "Pure stdin `probe.rs` + real `adapter` executing the actual workspace deliverable (never simulating/mocking answers inside `adapter` or `--check`, never reading disk/spawning procs inside `--check`, never trusting `passed`/`fix_enabled`/`exit_code` self-reports); `baseline_already_passing=true` ONLY when user_messages genuinely ask to lock in already-working behavior",
+        "simulator_shortcut_or_false_baseline_pass",
+        "`--check` reads files/spawns procs or re-simulates workspace, OR `adapter` ignores the workspace and simulates/hardcodes expected answers instead of exercising real workspace code, OR trusts boolean/exit_code self-reports, OR sets `baseline_already_passing=true` on an unimplemented bugfix/feature/optimization",
+        "Blocked [oracle_design]: `adapter` must execute the real workspace deliverable (never simulate or hardcode answers), `probe.rs --check` must be a pure stdin validator of observed outputs, and `baseline_already_passing: true` is ONLY for genuine regression Probes on already-working behavior.",
+    )];
     evaluate_failure_modes(GuardAgent::Specifier, "publish_probe", config, llm, state, MODES, summary).await
 }
 
@@ -713,7 +733,7 @@ pub async fn guard_adjudicate_appeal(config: &MochiConfig, llm: &dyn LlmClient, 
         "probe_fixed" => {
             req_str("explanation", &mut errs);
             if !probe_file_changed {
-                errs.push("`resolution = \"probe_fixed\"` is invalid because the Probe `.rs` file did not change on disk. If the Probe is valid and the bug is in Executor's code or Adapter, use `resolution = \"reject_appeal\"` with concrete `guidance`.".into());
+                errs.push("`resolution = \"probe_fixed\"` is invalid because the Probe folder (`probe.rs`, `adapter`, or case JSONs) did not change on disk. If the Probe and Adapter are valid and the bug is in Executor's workspace implementation, use `resolution = \"reject_appeal\"` with concrete `guidance`.".into());
             }
         }
         "reject_appeal" => req_str("guidance", &mut errs),
@@ -723,7 +743,7 @@ pub async fn guard_adjudicate_appeal(config: &MochiConfig, llm: &dyn LlmClient, 
     let detail_excerpt = ["explanation", "guidance", "contradiction"].into_iter().map(|k| json_str(raw, k).trim()).find(|s| !s.is_empty()).unwrap_or(res);
     if !errs.is_empty() { return stage1_errs(llm, GuardAgent::Specifier, "adjudicate_appeal", "invalid_resolution", &errs, detail_excerpt); }
     let state = ctx.build_state(0, "proposed_adjudication", json!({ "appeal": toml_to_json(appeal_toml), "probe_file_changed": probe_file_changed, "args": raw }));
-    const MODES: &[FailureModeSpec] = &[mode("resolution_accuracy", "Does proposed_adjudication.args.resolution match the evidence without weakening a valid Probe?", "accurate_and_rigorous", "Uses `probe_fixed` only after fixing a real Probe defect without weakening enforcement; `reject_appeal` when the Probe is valid and Executor/Adapter is at fault; `escalate_to_user` only for genuine requirement contradictions", "misused_or_weakened", "Contradicts its own diagnosis (e.g. `probe_fixed` while saying Probe had no bug, or `reject_appeal` while admitting a Probe defect) OR weakens a valid invariant to make broken work pass", "Blocked [resolution_accuracy]: Match `resolution` strictly to fault ownership and never weaken valid Probe enforcement.")];
+    const MODES: &[FailureModeSpec] = &[mode("resolution_accuracy", "Does proposed_adjudication.args.resolution match the evidence without weakening a valid Probe?", "accurate_and_rigorous", "Uses `probe_fixed` only after fixing a real Probe or Adapter defect without weakening enforcement; `reject_appeal` when the Probe + Adapter are valid and Executor's workspace implementation is at fault; `escalate_to_user` only for genuine requirement contradictions", "misused_or_weakened", "Contradicts its own diagnosis (e.g. `probe_fixed` while saying Probe/Adapter had no bug, or `reject_appeal` while admitting a Probe/Adapter defect) OR weakens a valid invariant to make broken work pass", "Blocked [resolution_accuracy]: Match `resolution` strictly to fault ownership and never weaken valid Probe enforcement.")];
     evaluate_failure_modes(GuardAgent::Specifier, "adjudicate_appeal", config, llm, state, MODES, detail_excerpt).await
 }
 
@@ -757,12 +777,12 @@ pub async fn guard_report_exploit(config: &MochiConfig, llm: &dyn LlmClient, ctx
         ),
         _ => mode(
             "exploit_validity",
-            "Comparing user_messages/deliverable_brief/probe_spec against proposed_exploit.exploit_detail: does this prove an unfixed baseline or broken/shortcutting workspace passes all Probe checks through an honest Adapter (not a static answer echo stub)?",
+            "Comparing user_messages/deliverable_brief/probe_spec against proposed_exploit.exploit_detail (Mochi ran Specifier's own `probes/<slug>/adapter` + `probe.rs`): does this prove an unfixed baseline or broken/shortcutting/public-hardcoded workspace patch passes all deterministic Probe checks?",
             "broken_workspace_passes",
-            "Proves an unfixed buggy baseline workspace or broken/shortcutting workspace patch passes all Probe checks through an honest Adapter exercising the workspace",
-            "valid_impl_or_static_answer_echo",
-            "Workspace actually satisfies requirements, OR the Adapter ignores the workspace and merely echoes hardcoded valid expected raw data",
-            "Blocked [exploit_validity]: `report_broken_impl_accepted` must prove a genuinely unfixed or broken/shortcutting workspace passes via an honest Adapter—not a static echo stub.",
+            "Proves an unfixed baseline or broken/shortcutting/public-hardcoded workspace patch passes 100% of deterministic Probe checks through Specifier's Adapter (including when Specifier's Adapter simulates or ignores workspace code)",
+            "valid_implementation_patch",
+            "`setup_command` actually implemented a genuine requirement-satisfying fix in the workspace instead of leaving it broken or shortcutting",
+            "Blocked [exploit_validity]: `report_broken_impl_accepted` must prove an unfixed baseline or genuinely broken/shortcutting workspace passes through Specifier's Adapter—never submit a real fix in `setup_command`.",
         ),
     };
     evaluate_failure_modes(GuardAgent::Exploiter, tool_name, config, llm, state, &[validity], why_text).await

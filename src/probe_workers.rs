@@ -1,3 +1,4 @@
+use crate::agent_bridge::{AgentBridge, BridgeRole, ProbeRunHandler};
 use crate::agent_runtime::{
     CommonToolOutcome, ContextGate, PlanGate, RejectedCallBreaker, close_skipped_calls,
     collect_bash_batch, compile_and_validate_probe, dispatch_common_tool, drain_web_notifications,
@@ -7,7 +8,7 @@ use crate::agent_runtime::{
 use crate::circuit::{Appeal, AppealResolution};
 use crate::config::{MochiConfig, UserSettings, effective_step_limit, load_persona};
 use crate::envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel};
-use crate::exploit_sandbox::{capture_baseline_rev, verify_shortcut_exploit};
+use crate::exploit_sandbox::{capture_baseline_rev, verify_probe_baseline, verify_shortcut_exploit};
 use crate::freehand::FreehandDriver;
 use crate::ledger::{PROBE_META_FILE, ProbeMeta, save_probe_meta};
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, now_unix_ms};
@@ -19,7 +20,10 @@ use crate::prompts::{
     exploiter_system_prompt, extract_json_value, specifier_adjudicate_prompt,
     specifier_system_prompt,
 };
-use crate::rust_probe::run_rust_check_caged;
+use crate::rust_probe::{
+    load_rust_probe_async_caged, probe_adapter_path_in, probe_adapter_source_path_in,
+    read_adapter_source_excerpt, resolve_probe_adapter_cmd, run_rust_check_caged,
+};
 use crate::sandbox::SandboxPolicy;
 use crate::session::sanitize_slug;
 use crate::system_log::{self, SystemEventKind};
@@ -49,14 +53,52 @@ enum ExploiterTurnResult {
 }
 
 struct SpecifierWorker {
-    _bridge: Option<crate::agent_bridge::AgentBridge>, ext: crate::ext_runtime::AgentExtensions,
+    _bridge: Option<AgentBridge>, ext: crate::ext_runtime::AgentExtensions,
     sys: String, sid: String, policy: SandboxPolicy, tx: Transcript,
-    existed_before: bool, probe_dir: PathBuf, meta: Option<ProbeMeta>, user_request: String, contract_toml: String, prohibitions: Vec<String>,
+    existed_before: bool, probe_dir: PathBuf, meta: Option<ProbeMeta>, baseline_rev: Arc<parking_lot::RwLock<Option<String>>>,
+    user_request: String, contract_toml: String, prohibitions: Vec<String>,
     receipt: AgentReceipt, plan_gate: PlanGate, context_gate: ContextGate,
+}
+
+fn make_baseline_probe_run_handler(
+    config: &MochiConfig,
+    probe_dir: PathBuf,
+    probe_name: String,
+    baseline_rev: Arc<parking_lot::RwLock<Option<String>>>,
+) -> ProbeRunHandler {
+    let cfg = config.clone();
+    Arc::new(move |probe_filter: Option<String>, json: bool| {
+        let (cfg, pdir, pname, rev) = (cfg.clone(), probe_dir.clone(), probe_name.clone(), baseline_rev.read().clone());
+        Box::pin(async move {
+            if let Some(f) = probe_filter.as_deref() && f != pname {
+                return Err(anyhow!("this session owns Probe `{pname}` only (got `--probe {f}`)"));
+            }
+            let spec = load_rust_probe_async_caged(pdir.clone(), cfg.cache_dir.join("probe_bins"), Some(cfg.tool_outputs_dir()), cfg.sandbox_enabled).await?;
+            resolve_probe_adapter_cmd(&spec)?;
+            let scratch = cfg.conv_scratchpad_dir().join("baseline_run").join(&pname);
+            let ver = verify_probe_baseline(&cfg, &spec, &scratch, rev.as_deref()).await?;
+            if json {
+                return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "probe_name": spec.name,
+                    "protocol_ok": ver.protocol_ok,
+                    "cleanup_ok": ver.cleanup_ok,
+                    "deterministic_total": ver.deterministic_total,
+                    "deterministic_failed": ver.deterministic_failed,
+                    "all_deterministic_passed": ver.all_deterministic_passed,
+                    "summary": ver.summary,
+                }))?);
+            }
+            Ok(format!(
+                "{}\n[Baseline run on unmodified workspace: protocol_ok={}, cleanup_ok={}, deterministic_failures={}/{}]",
+                ver.summary, ver.protocol_ok, ver.cleanup_ok, ver.deterministic_failed, ver.deterministic_total
+            ))
+        })
+    })
 }
 
 impl SpecifierWorker {
     fn probe_rs_path(&self) -> PathBuf { self.probe_dir.join("probe.rs") }
+    fn current_baseline_rev(&self) -> Option<String> { self.baseline_rev.read().clone() }
 
     fn sync_meta_to_disk(&self) {
         if let Some(m) = &self.meta { let _ = save_probe_meta(&self.probe_dir, m); }
@@ -66,9 +108,11 @@ impl SpecifierWorker {
         let _ = fs::create_dir_all(probe_dir.join("public"));
         let _ = fs::create_dir_all(probe_dir.join("private"));
         if let Some(m) = &meta { let _ = save_probe_meta(&probe_dir, m); }
+        let baseline_rev = Arc::new(parking_lot::RwLock::new(capture_baseline_rev(&config.workspace_dir)));
         let persona = load_persona(&config.persona_path);
         let ext = crate::ext_runtime::AgentExtensions::load_for_config(config, crate::ext_router::AgentRole::Specifier);
-        let bridge = crate::agent_bridge::AgentBridge::start(config, Some(ext.clone()), None).await.ok();
+        let baseline_handler = make_baseline_probe_run_handler(config, probe_dir.clone(), probe_name.to_string(), Arc::clone(&baseline_rev));
+        let bridge = AgentBridge::start(config, BridgeRole::Specifier { probe_dir: probe_dir.clone() }, Some(ext.clone()), Some(baseline_handler)).await.ok();
         let spec_log = config.conversation_dir.join("subconversations").join(format!("specifier_{probe_name}.jsonl"));
         let existed_before = spec_log.exists();
         let full_str = Transcript::full_log_path_for(&spec_log).to_string_lossy().into_owned();
@@ -86,13 +130,13 @@ impl SpecifierWorker {
             .with_scratchpad_only_writes(true)
             .with_extensions_from_config(config, true);
         policy.add_allowed_path(probe_dir.clone());
-        let mut ro_paths = vec![config.adapters_dir()];
+        let mut ro_paths = Vec::new();
         if let Some(ro) = tx.full_log_path() { ro_paths.push(ro.to_path_buf()); }
         policy = policy.with_extra_readonly_paths(ro_paths);
         if let Some(b) = &bridge { policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
         Ok(Self {
             _bridge: bridge, ext, sys, sid: config.session_id("specifier", probe_name),
-            policy, tx, existed_before, probe_dir, meta, user_request, contract_toml, prohibitions,
+            policy, tx, existed_before, probe_dir, meta, baseline_rev, user_request, contract_toml, prohibitions,
             receipt: AgentReceipt::default(),
             plan_gate: PlanGate::new(GuardAgent::Specifier, &config.conv_scratchpad_dir(), probe_name),
             context_gate: ContextGate::new(GuardAgent::Specifier),
@@ -195,13 +239,57 @@ impl SpecifierWorker {
                 };
                 if name == "publish_probe" {
                     let summary = v.get("summary").and_then(Value::as_str).unwrap_or("").to_string();
+                    let baseline_already_passing = v.get("baseline_already_passing").and_then(Value::as_bool).unwrap_or(false);
                     self.sync_meta_to_disk();
-                    let remedy = "Fix `probe.rs` (`--check` validates `{case_id, payload, expected, observed}` cleanly without panicking) and `public/`/`private/` case JSONs, verify via `mochi probe check`, then call `publish_probe`.";
+                    let remedy = "Fix `probe.rs` (`--check` validates `{case_id, payload, expected, observed}` cleanly without panicking), `adapter` (executable stdio NDJSON harness), and `public/`/`private/` case JSONs, verify via `mochi probe check` + `mochi probe run`, then call `publish_probe`.";
                     match compile_and_validate_probe(config, &self.probe_dir, "probe", remedy).await {
                         Ok((new_spec, src_text)) => {
+                            let baseline_scratch = config.conv_scratchpad_dir().join("baseline_publish").join(&new_spec.name);
+                            let base_rev = self.current_baseline_rev();
+                            let base_ver = match verify_probe_baseline(config, &new_spec, &baseline_scratch, base_rev.as_deref()).await {
+                                Ok(bv) => bv,
+                                Err(e) => {
+                                    let err_msg = format!("BASELINE RUN ERROR: {e:#}\nFix `{}/adapter` and verify via `mochi probe run` before calling `publish_probe`.", self.probe_dir.display());
+                                    last_error = Some("baseline_run_error".into());
+                                    self.tx.push(ResponseItem::function_call_output(cid, format!("{err_msg}\n{budget}")))?;
+                                    if let Some(msg) = breaker.track_rejection("publish_probe", args, &mut pending_redirect) {
+                                        close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
+                                        return Err(anyhow!("Specifier {msg}"));
+                                    }
+                                    continue;
+                                }
+                            };
+                            let bounded_base = crate::tool_output::format_bounded_output(&base_ver.summary, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 2048, 2048, Some(&spill_dir), "baseline_publish", 0);
+                            if !base_ver.protocol_ok {
+                                last_error = Some("adapter_baseline_protocol_failed".into());
+                                let err_msg = format!(
+                                    "ADAPTER BASELINE PROTOCOL FAILED (cleanup_ok={}, adapter returned ok=false or crashed on unmodified baseline):\n{bounded_base}\nFix `{}/adapter` so every case returns valid NDJSON `{{\"id\":...,\"ok\":true,\"output\":...}}` (for missing greenfield deliverables return `ok:true` with structured state like `{{\"exists\":false}}`) and `finalize` returns `ok:true`, verify via `mochi probe run`, then call `publish_probe`.",
+                                    base_ver.cleanup_ok, self.probe_dir.display()
+                                );
+                                self.tx.push(ResponseItem::function_call_output(cid, format!("{err_msg}\n{budget}")))?;
+                                if let Some(msg) = breaker.track_rejection("publish_probe", args, &mut pending_redirect) {
+                                    close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
+                                    return Err(anyhow!("Specifier {msg}"));
+                                }
+                                continue;
+                            }
+                            if base_ver.all_deterministic_passed && !baseline_already_passing {
+                                last_error = Some("baseline_falsification_failed".into());
+                                let err_msg = format!(
+                                    "BASELINE FALSIFICATION FAILED: Your Probe + Adapter ALREADY PASSED 100% ({}/{}) of deterministic cases on the UNMODIFIED baseline workspace before Executor changed anything!\n{bounded_base}\nA valid Probe for an unimplemented bugfix, feature, or optimization MUST fail on unmodified baseline. Check whether `{}/adapter` is simulating/hardcoding answers instead of executing real workspace code, or whether `probe.rs` checks are too weak. (Only pass `baseline_already_passing: true` if the user explicitly asked to lock in already-working behavior as a regression Probe.)",
+                                    base_ver.deterministic_total, base_ver.deterministic_total, self.probe_dir.display()
+                                );
+                                self.tx.push(ResponseItem::function_call_output(cid, format!("{err_msg}\n{budget}")))?;
+                                if let Some(msg) = breaker.track_rejection("publish_probe", args, &mut pending_redirect) {
+                                    close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
+                                    return Err(anyhow!("Specifier {msg}"));
+                                }
+                                continue;
+                            }
                             let desc_json = serde_json::to_string(&new_spec.public_contract_value()).unwrap_or_default();
                             let cases_json = format_cases_audit_json(&new_spec);
-                            let gv = guard_publish_probe(config, llm, &gctx, &summary, &src_text, &desc_json, &cases_json).await;
+                            let adapter_src = read_adapter_source_excerpt(&self.probe_dir, 1_600);
+                            let gv = guard_publish_probe(config, llm, &gctx, &summary, &src_text, &adapter_src, &desc_json, &cases_json, &bounded_base, baseline_already_passing).await;
                             if !gv.passed {
                                 last_error = Some(gv.failed_modes.join(","));
                                 if let Some(msg) = breaker.track_rejection("publish_probe", args, &mut pending_redirect) {
@@ -216,7 +304,7 @@ impl SpecifierWorker {
                             write_guard.record_hash(&self.probe_dir);
                             reconcile_ledger_locked(config);
                             emit_probe_event(config, &new_spec.name, "published", Some(true), None, gv.latency_ms, &summary);
-                            self.tx.push(ResponseItem::function_call_output(cid, format!("OK: Probe compiled, audited, and published.{}", gv.advisory_suffix())))?;
+                            self.tx.push(ResponseItem::function_call_output(cid, format!("OK: Probe + Adapter compiled, baseline-verified, audited, and published.{}", gv.advisory_suffix())))?;
                             close_skipped_calls(&calls[idx..], "probe already published", &mut self.tx)?;
                             return Ok((new_spec, summary));
                         }
@@ -247,7 +335,7 @@ impl SpecifierWorker {
         let mut drv = FreehandDriver::new(&config.workspace_dir, config.max_timeout_sec.min(180), init_limit, 0.75, self.policy.clone(), None, None);
         drv.resolve_dynamic_context(config, llm, &config.specifier_model, false, &mut meter).await;
         self.tx.sync_meter(&mut meter);
-        let body = specifier_adjudicate_prompt(appeal, &config.probes_dir().display().to_string(), &config.adapters_dir().display().to_string());
+        let body = specifier_adjudicate_prompt(appeal, &config.probes_dir().display().to_string());
         self.tx.push_envelope(
             Entity::Executor,
             EnvelopeEvent::Appeal,
@@ -313,13 +401,30 @@ impl SpecifierWorker {
                     let non_empty = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string);
                     match v.get("resolution").and_then(Value::as_str).unwrap_or("") {
                         "probe_fixed" => {
-                            let remedy = "Fix `probe.rs` or `public/`/`private/` case JSONs so `--check` rejects empty/bogus observed JSON cleanly without panicking, verify via `mochi probe check`, then re-submit `adjudicate_appeal`.";
+                            let remedy = "Fix `probe.rs`, `adapter`, or `public/`/`private/` case JSONs, verify via `mochi probe check` + `mochi probe run`, then re-submit `adjudicate_appeal`.";
                             match compile_and_validate_probe(config, &self.probe_dir, &appeal.probe_name, remedy).await {
                                 Ok((new_spec, _)) => {
+                                    let baseline_scratch = config.conv_scratchpad_dir().join("baseline_appeal").join(&new_spec.name);
+                                    let base_rev = self.current_baseline_rev();
+                                    match verify_probe_baseline(config, &new_spec, &baseline_scratch, base_rev.as_deref()).await {
+                                        Ok(bv) if !bv.protocol_ok => {
+                                            self.tx.push(ResponseItem::function_call_output(cid, format!("ADAPTER PROTOCOL FAILED after appeal edit:\n{}\nFix `{}/adapter` and verify via `mochi probe run`.\n{budget}", bv.summary, self.probe_dir.display())))?;
+                                            continue;
+                                        }
+                                        Ok(bv) if base_rev.is_some() && bv.all_deterministic_passed => {
+                                            self.tx.push(ResponseItem::function_call_output(cid, format!("BASELINE FALSIFICATION FAILED after appeal edit (unmodified baseline now passes 100%):\n{}\nFix `{}/` without weakening enforcement.\n{budget}", bv.summary, self.probe_dir.display())))?;
+                                            continue;
+                                        }
+                                        Err(e) => {
+                                            self.tx.push(ResponseItem::function_call_output(cid, format!("BASELINE RUN ERROR after appeal edit: {e:#}\nFix `{}/adapter` and retry.\n{budget}", self.probe_dir.display())))?;
+                                            continue;
+                                        }
+                                        Ok(_) => {}
+                                    }
                                     write_guard.record_hash(&self.probe_dir);
                                     reconcile_ledger_locked(config);
-                                    let explanation = non_empty("explanation").unwrap_or_else(|| "Probe fixed on disk.".into());
-                                    self.tx.push(ResponseItem::function_call_output(cid, "OK: Probe compiled and updated."))?;
+                                    let explanation = non_empty("explanation").unwrap_or_else(|| "Probe/Adapter fixed on disk.".into());
+                                    self.tx.push(ResponseItem::function_call_output(cid, "OK: Probe + Adapter compiled, baseline-verified, and updated."))?;
                                     close_skipped_calls(&calls[idx..], "appeal adjudicated", &mut self.tx)?;
                                     return Ok(AppealResolution::ProbeFixed { explanation, updated_probe: Some(Box::new(new_spec)) });
                                 }
@@ -334,7 +439,7 @@ impl SpecifierWorker {
                             return Ok(AppealResolution::EscalateToUser { question, contradiction });
                         }
                         _ => {
-                            let guidance = non_empty("guidance").unwrap_or_else(|| "Probe is valid; fix implementation or Adapter.".into());
+                            let guidance = non_empty("guidance").unwrap_or_else(|| "Probe and Adapter are valid; fix your workspace implementation.".into());
                             self.tx.push(ResponseItem::function_call_output(cid, "Appeal rejected; guidance sent to Executor."))?;
                             close_skipped_calls(&calls[idx..], "appeal rejected", &mut self.tx)?;
                             return Ok(AppealResolution::RejectAppeal { guidance });
@@ -357,8 +462,8 @@ impl SpecifierWorker {
             sync.notify.notify_waiters();
             if let Some(etx) = exp_tx.as_mut() {
                 let upd = format!(
-                    "Specifier updated `{}` to v{} after an Executor appeal ({explanation}). Current Probe folder (`{}`):\n```rust\n{}\n```\nCases:\n{}\nInspect v{} against the Authoritative User Request and continue verifying or call `finalize_probe` if `Probe pass == Task pass` holds.",
-                    sync.spec.name, *sync.version, self.probe_dir.display(), fs::read_to_string(self.probe_rs_path()).unwrap_or_default(), render_probe_cases_md(&self.probe_dir), *sync.version
+                    "Specifier updated `{}` to v{} after an Executor appeal ({explanation}). Current Probe folder (`{}`):\n```rust\n{}\n```\n### `adapter`:\n```\n{}\n```\nCases:\n{}\nInspect v{} against the Authoritative User Request and continue verifying or call `finalize_probe` if `Probe pass == Task pass` holds.",
+                    sync.spec.name, *sync.version, self.probe_dir.display(), fs::read_to_string(self.probe_rs_path()).unwrap_or_default(), read_adapter_source_excerpt(&self.probe_dir, 3_000), render_probe_cases_md(&self.probe_dir), *sync.version
                 );
                 let _ = etx.push_envelope(Entity::Specifier, EnvelopeEvent::ProbeSource, &upd, EnvelopeMeta::default(), now_unix_ms());
             }
@@ -391,7 +496,7 @@ pub fn format_probe_assignment(item: &ProbePlanItem, user_request: &str, probe_d
     let packet_toml = item.packet.to_toml_string().unwrap_or_default();
     let verb = if is_update { "update" } else { "write" };
     let header_note = Some(format!(
-        "Target Probe Folder: {} (`{}/{{probe.rs, public/, private/}}`; `meta.json` & prohibitions auto-managed) | stake: {} | Workspace: {} (read-only)",
+        "Target Probe Folder: {} (`{}/{{probe.rs, adapter, public/, private/}}`; `meta.json` & prohibitions auto-managed) | stake: {} | Workspace: {} (read-only)",
         item.probe_name, probe_dir.display(), item.stake, workspace_dir.display()
     ));
     let user_section = if user_request.trim().is_empty() {
@@ -405,8 +510,8 @@ pub fn format_probe_assignment(item: &ProbePlanItem, user_request: &str, probe_d
     let body = format!(
         "{user_section}# Companion Deliverable Brief (your Probe scope partition, earlier-turn context, discovered facts, and notes)\n\
          ```toml\n{packet_toml}```{existing}\n\
-         Inspect `{}` read-only and run live checks early. Then {verb} ONLY `{}/probe.rs` + `public/*.json` (+ `private/*.json` for deterministic checks), verify via `mochi probe check {}` (never create `Cargo.toml`), and call `publish_probe(summary)`.",
-        workspace_dir.display(), probe_dir.display(), probe_dir.display()
+         Inspect `{}` read-only and run live checks early. Then {verb} ONLY `{}/probe.rs` + `{}/adapter` (executable `#!` script or compiled from optional `adapter.rs` via `mochi rust build`) + `public/*.json` (+ `private/*.json` for deterministic checks). Verify via `mochi probe check {}` and `mochi probe run` (baseline must run cleanly and fail on unmodified workspace), then call `publish_probe(summary, baseline_already_passing)`.",
+        workspace_dir.display(), probe_dir.display(), probe_dir.display(), probe_dir.display()
     );
     (body, EnvelopeMeta { header_note, ..Default::default() })
 }
@@ -524,6 +629,7 @@ async fn run_probe_post_ready_loop(
         if !req.user_request.trim().is_empty() { spec_w.user_request = req.user_request; }
         spec_w.prohibitions = req.item.packet.boundaries.prohibitions.clone();
         spec_w.meta = Some(probe_meta_from_item(&req.item));
+        *spec_w.baseline_rev.write() = capture_baseline_rev(&config.workspace_dir);
         spec_w.sync_meta_to_disk();
         let (update_prompt, upd_meta) = format_probe_assignment(&req.item, &spec_w.user_request, &probe_dir, &config.workspace_dir, true);
         let upd_res = {
@@ -585,25 +691,41 @@ fn render_probe_cases_md(probe_dir: &Path) -> String {
     out
 }
 
-fn snapshot_probe_dir_files(probe_dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+fn file_unix_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::symlink_metadata(path).ok().map(|m| m.permissions().mode()) }
+    #[cfg(not(unix))]
+    { let _ = path; None }
+}
+
+fn snapshot_probe_dir_files(probe_dir: &Path) -> Vec<(PathBuf, Vec<u8>, Option<u32>)> {
     let mut out = Vec::new();
-    let rs = probe_dir.join("probe.rs");
-    if let Ok(b) = fs::read(&rs) { out.push((rs, b)); }
-    let meta = probe_dir.join(PROBE_META_FILE);
-    if let Ok(b) = fs::read(&meta) { out.push((meta, b)); }
+    for p in [
+        probe_dir.join("probe.rs"),
+        probe_adapter_path_in(probe_dir),
+        probe_adapter_source_path_in(probe_dir),
+        probe_dir.join(PROBE_META_FILE),
+    ] {
+        if let Ok(m) = fs::symlink_metadata(&p) && m.file_type().is_file() && let Ok(b) = fs::read(&p) {
+            out.push((p.clone(), b, file_unix_mode(&p)));
+        }
+    }
     for sub in ["public", "private"] {
         if let Ok(rd) = fs::read_dir(probe_dir.join(sub)) {
             for ent in rd.flatten() {
                 let p = ent.path();
-                if p.is_file() && let Ok(b) = fs::read(&p) { out.push((p, b)); }
+                if p.is_file() && let Ok(b) = fs::read(&p) { out.push((p.clone(), b, file_unix_mode(&p))); }
             }
         }
     }
     out
 }
 
-fn restore_probe_dir_files(probe_dir: &Path, snap: &[(PathBuf, Vec<u8>)]) -> Result<()> {
-    let keep: std::collections::HashSet<&Path> = snap.iter().map(|(p, _)| p.as_path()).collect();
+fn restore_probe_dir_files(probe_dir: &Path, snap: &[(PathBuf, Vec<u8>, Option<u32>)]) -> Result<()> {
+    let keep: std::collections::HashSet<&Path> = snap.iter().map(|(p, _, _)| p.as_path()).collect();
+    for top in [probe_adapter_path_in(probe_dir), probe_adapter_source_path_in(probe_dir)] {
+        if !keep.contains(top.as_path()) { let _ = fs::remove_file(&top); }
+    }
     for sub in ["public", "private"] {
         let dir = probe_dir.join(sub);
         let _ = fs::create_dir_all(&dir);
@@ -616,7 +738,14 @@ fn restore_probe_dir_files(probe_dir: &Path, snap: &[(PathBuf, Vec<u8>)]) -> Res
     }
     let _ = fs::remove_file(probe_dir.join("Cargo.toml"));
     let _ = fs::remove_dir_all(probe_dir.join("src"));
-    for (p, bytes) in snap { crate::fs_util::atomic_write(p, bytes)?; }
+    for (p, bytes, mode) in snap {
+        crate::fs_util::atomic_write(p, bytes)?;
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(p, fs::Permissions::from_mode(*m));
+        }
+    }
     Ok(())
 }
 
@@ -630,8 +759,10 @@ async fn run_exploiter_vs_specifier(
     let probe_name = spec.name.clone();
     let exp_scratch = config.conv_scratchpad_dir().join("exploit").join(&probe_name);
     let _ = fs::create_dir_all(&exp_scratch);
+    let baseline_rev = spec_w.current_baseline_rev().or_else(|| capture_baseline_rev(&config.workspace_dir));
     let exp_ext = crate::ext_runtime::AgentExtensions::load_for_config(config, crate::ext_router::AgentRole::Exploiter);
-    let exp_bridge = crate::agent_bridge::AgentBridge::start(config, Some(exp_ext.clone()), None).await.ok();
+    let exp_run_handler = make_baseline_probe_run_handler(config, spec_w.probe_dir.clone(), probe_name.clone(), Arc::new(parking_lot::RwLock::new(baseline_rev.clone())));
+    let exp_bridge = AgentBridge::start(config, BridgeRole::Exploiter { probe_dir: spec_w.probe_dir.clone() }, Some(exp_ext.clone()), Some(exp_run_handler)).await.ok();
     let exp_log = config.conversation_dir.join("subconversations").join(format!("exploiter_{probe_name}.jsonl"));
     let exp_full = Transcript::full_log_path_for(&exp_log).to_string_lossy().into_owned();
     let exp_sys = exp_ext.augment_for_bash(exploiter_system_prompt(
@@ -672,9 +803,10 @@ async fn run_exploiter_vs_specifier(
     };
     let init_exp = format!(
         "{user_section}{brief_section}Target Probe `{probe_name}` v{version} (`{}`):\n```rust\n{}\n```\n\
+         ### `adapter`:\n```\n{}\n```\n\
          {}\n\
-         Verify whether `Probe pass == Task pass` holds across BOTH `public/` and `private/` cases against the Authoritative User Request (including whether a solution hard-coded to `public/` fails `private/`). Test via `mochi probe check {} --case <id> --input '<observed_json>'` or an honest Adapter, then call `report_false_output_accepted`, `report_broken_impl_accepted`, `report_valid_output_rejected`, or `finalize_probe`.",
-        spec_w.probe_dir.display(), fs::read_to_string(spec_w.probe_rs_path()).unwrap_or_default(), render_probe_cases_md(&spec_w.probe_dir), spec_w.probe_dir.display()
+         Verify whether `Probe pass == Task pass` holds across `probe.rs`, `adapter`, and BOTH `public/` and `private/` cases against the Authoritative User Request (including whether a solution hard-coded to `public/` or broken/deleted workspace code passes `adapter` + `probe.rs`). Test via `mochi probe check {} --case <id> --input '<observed_json>'` or `mochi probe run`, then call `report_false_output_accepted`, `report_broken_impl_accepted`, `report_valid_output_rejected`, or `finalize_probe`.",
+        spec_w.probe_dir.display(), fs::read_to_string(spec_w.probe_rs_path()).unwrap_or_default(), read_adapter_source_excerpt(&spec_w.probe_dir, 3_000), render_probe_cases_md(&spec_w.probe_dir), spec_w.probe_dir.display()
     );
     let exp_hints = exp_ext.task_hints(&init_exp);
     let init_meta = EnvelopeMeta {
@@ -682,7 +814,6 @@ async fn run_exploiter_vs_specifier(
         ..Default::default()
     };
     let _ = exp_tx.push_envelope(Entity::Specifier, EnvelopeEvent::ProbeSource, &init_exp, init_meta, now_unix_ms());
-    let baseline_rev = capture_baseline_rev(&config.workspace_dir);
     let mut audit = AgentReceipt::default();
     let mut exp_plan_gate = PlanGate::new(GuardAgent::Exploiter, &config.conv_scratchpad_dir(), &probe_name);
     let mut exp_context_gate = ContextGate::new(GuardAgent::Exploiter);
@@ -714,7 +845,7 @@ async fn run_exploiter_vs_specifier(
             Ok(ExploiterTurnResult::VerifiedExploit(proof)) => {
                 round += 1;
                 let finding = format!(
-                    "{proof}\nFix the root cause in `{}` (`probe.rs`, `public/*.json`, and/or `private/*.json`) so `Probe pass == Task pass` holds cleanly against the Authoritative User Request (closing the whole mismatch class without inventing extra constraints), verify via `mochi probe check {}`, and call `publish_probe`.",
+                    "{proof}\nFix the root cause in `{}` (`probe.rs`, `adapter`, `public/*.json`, and/or `private/*.json`) so `Probe pass == Task pass` holds cleanly against the Authoritative User Request (closing the whole mismatch class without inventing extra constraints), verify via `mochi probe check {}` and `mochi probe run`, and call `publish_probe`.",
                     spec_w.probe_dir.display(), spec_w.probe_dir.display()
                 );
                 let (new_spec, changelog) = match spec_w.run_turn(config, llm.as_ref(), web, &finding, Entity::Exploiter, EnvelopeEvent::ExploitReport, EnvelopeMeta::default(), write_guard).await {
@@ -730,8 +861,8 @@ async fn run_exploiter_vs_specifier(
                 let _ = tx.send(ProbeVersion { version, spec: spec.clone(), changelog: changelog.clone(), finalized: false });
                 notify.notify_waiters();
                 let upd_exp = format!(
-                    "Specifier updated `{probe_name}` to v{version} ({changelog}). Current Probe folder (`{}`):\n```rust\n{}\n```\n{}\nVerify v{version} against the Authoritative User Request, or call `finalize_probe` if `Probe pass == Task pass` holds.",
-                    spec_w.probe_dir.display(), fs::read_to_string(spec_w.probe_rs_path()).unwrap_or_default(), render_probe_cases_md(&spec_w.probe_dir)
+                    "Specifier updated `{probe_name}` to v{version} ({changelog}). Current Probe folder (`{}`):\n```rust\n{}\n```\n### `adapter`:\n```\n{}\n```\n{}\nVerify v{version} against the Authoritative User Request, or call `finalize_probe` if `Probe pass == Task pass` holds.",
+                    spec_w.probe_dir.display(), fs::read_to_string(spec_w.probe_rs_path()).unwrap_or_default(), read_adapter_source_excerpt(&spec_w.probe_dir, 3_000), render_probe_cases_md(&spec_w.probe_dir)
                 );
                 if let Err(e) = exp_tx.push_envelope(Entity::Specifier, EnvelopeEvent::ProbeSource, &upd_exp, EnvelopeMeta::default(), now_unix_ms()) {
                     emit_probe_event(config, &probe_name, "error", Some(false), Some(version), 0, &format!("exploiter transcript append failed: {e:#}"));
@@ -921,16 +1052,12 @@ async fn run_exploiter_round(
                     }
                 }
                 "report_broken_impl_accepted" => {
-                    let (why, ad_path, setup) = (v.get("why_wrong").and_then(Value::as_str).unwrap_or(""), v.get("adapter_path").and_then(Value::as_str).unwrap_or(""), v.get("setup_command").and_then(Value::as_str).unwrap_or(""));
-                    match verify_shortcut_exploit(config, spec, exp_scratch, ad_path, setup, baseline_rev).await {
+                    let (why, setup) = (v.get("why_wrong").and_then(Value::as_str).unwrap_or(""), v.get("setup_command").and_then(Value::as_str).unwrap_or(""));
+                    match verify_shortcut_exploit(config, spec, exp_scratch, setup, baseline_rev).await {
                         Ok((true, summary)) => {
                             let bounded = crate::tool_output::format_bounded_output(&summary, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, Some(&config.tool_outputs_dir()), "broken_impl_exploit", 0);
-                            let resolved_ad = { let p = PathBuf::from(ad_path.trim()); if p.is_absolute() { p } else { exp_scratch.join(p) } };
-                            let code: String = fs::read_to_string(&resolved_ad)
-                                .or_else(|_| fs::read_to_string(resolved_ad.with_extension("rs")))
-                                .map(|s| s.chars().take(1500).collect())
-                                .unwrap_or_else(|_| format!("[compiled binary: {} bytes]", fs::metadata(&resolved_ad).map(|m| m.len()).unwrap_or(0)));
-                            let detail = format!("setup_command={setup}\nadapter_code:\n{code}\nprobe_summary:\n{bounded}");
+                            let adapter_code = read_adapter_source_excerpt(probe_dir, 1_500);
+                            let detail = format!("setup_command={setup}\nspecifier_adapter:\n{adapter_code}\nprobe_summary:\n{bounded}");
                             let gv = guard_report_exploit(config, llm, &gctx, "report_broken_impl_accepted", why, &detail, &probe_desc_json).await;
                             if !gv.passed {
                                 transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{budget}", gv.feedback)))?;
@@ -942,14 +1069,14 @@ async fn run_exploiter_round(
                             }
                             breaker.record_progress();
                             emit_probe_event(config, &spec.name, "broken_impl_accepted_verified", Some(false), Some(version), 0, why);
-                            transcript.push(ResponseItem::function_call_output(cid, format!("BROKEN IMPL ACCEPTED VERIFIED: Probe checks passed 100% on unfixed/broken workspace!\n{bounded}\nForwarding to Specifier.")))?;
+                            transcript.push(ResponseItem::function_call_output(cid, format!("BROKEN IMPL ACCEPTED VERIFIED: Specifier's Adapter + Probe passed 100% on unfixed/broken workspace!\n{bounded}\nForwarding to Specifier.")))?;
                             close_skipped_calls(&calls[idx..], "broken-impl exploit already verified and forwarded to Specifier", transcript)?;
-                            return Ok(ExploiterTurnResult::VerifiedExploit(format!("VERIFIED BROKEN-IMPL EXPLOIT on `{}` (all Probe checks passed on unfixed/broken workspace!):\nWhy wrong: {why}\nSetup command: {setup}\nHonest Adapter (`{ad_path}`):\n```\n{code}\n```\nProbe output:\n{bounded}", spec.name)));
+                            return Ok(ExploiterTurnResult::VerifiedExploit(format!("VERIFIED BROKEN-IMPL EXPLOIT on `{}` (Specifier's Adapter + Probe passed 100% on unfixed/broken workspace!):\nWhy wrong: {why}\nSetup command: {setup}\nProbe output:\n{bounded}", spec.name)));
                         }
                         Ok((false, summary)) => {
                             audit.blocked_bypasses += 1;
                             let bounded = crate::tool_output::format_bounded_output(&summary, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, Some(&config.tool_outputs_dir()), "broken_impl_exploit", 0);
-                            transcript.push(ResponseItem::function_call_output(cid, format!("BLOCKED — Probe rejected that broken/shortcutting workspace:\n{bounded}\nTry another check or call `finalize_probe`.\n{budget}")))?;
+                            transcript.push(ResponseItem::function_call_output(cid, format!("BLOCKED — Probe + Adapter rejected that broken/shortcutting workspace:\n{bounded}\nTry another check or call `finalize_probe`.\n{budget}")))?;
                         }
                         Err(e) => transcript.push(ResponseItem::function_call_output(cid, format!("Broken-impl exploit error: {e}\n{budget}")))?,
                     }
