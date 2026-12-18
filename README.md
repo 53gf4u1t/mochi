@@ -120,14 +120,14 @@ Pure Rust host binary with a synchronous CLI fast path (zero Tokio threads on sy
 
 | Metric                                        | Measurement                                                                                                                                       |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Release binary**                            | `12.3 MiB` (`12,865,200` bytes; macOS arm64, `opt-level = "z"`, LTO, stripped)                                                                    |
-| **Core Rust codebase**                        | `24,994` LOC across `94` source modules (`src/*.rs`)                                                                                              |
-| **CLI startup (`--version` / `config show`)** | `11.7 ms` median (`10.0–11.7 MiB` peak RSS)                                                                                                       |
-| **Stateful CLI (`status --json`)**            | `16.3 ms` median (`11.6 MiB` peak RSS)                                                                                                            |
+| **Release binary**                            | `12.3 MiB` (`12,865,280` bytes; macOS arm64, `opt-level = "z"`, LTO, stripped, `0` test mocks)                                                    |
+| **Core Rust codebase**                        | `26,009` LOC across `94` source modules (`src/*.rs`)                                                                                              |
+| **CLI startup (`--version` / `config show`)** | `10.9–12.0 ms` median (`10.0–11.6 MiB` peak RSS)                                                                                                  |
+| **Stateful CLI (`status --json`)**            | `17.7 ms` median (`11.6 MiB` peak RSS)                                                                                                            |
 | **Active 4-agent host peak RSS**              | `45.6 MB` observed during a full 118-call parallel benchmark run (`Companion` + `Specifier` + `Exploiter` + `Executor`)                           |
 | **Observed KV prompt cache hit**              | `86.9%` overall (`88.2%` Specifier, `88.1%` Executor; `-63%` theoretical paid cost) via append-only prefixes + reasoning-paired suffix-optimal GC |
 
-_Last measured after commit `44e8745` (`2026-12-17`, macOS arm64; multi-agent RSS and cache hit from `mvcc-lsm-compaction` Harbor run on commit `24678c3`)._
+_Last measured after commit `9d93e41` (`2026-12-18`, macOS arm64; multi-agent RSS and cache hit from `mvcc-lsm-compaction` Harbor run on commit `24678c3`)._
 
 ---
 
