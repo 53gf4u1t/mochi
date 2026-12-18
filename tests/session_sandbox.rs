@@ -630,3 +630,59 @@ async fn pillar3_sandbox_procage_large_stdin_completes_without_deadlock() -> Res
     assert!(t1.elapsed() < Duration::from_secs(5));
     Ok(())
 }
+
+#[tokio::test]
+async fn workspace_readonly_reverts_mutations_under_no_sandbox_and_keeps_probe_dir_writable() -> Result<()> {
+    use mochi::config::MochiConfig;
+    use mochi::sandbox::SandboxPolicy;
+    use mochi::shell::run_bash_sandboxed;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("wal.py"), "def recover():\n    return 'original'\n")?;
+    fs::write(ws.join("keep.py"), "KEEP = 1\n")?;
+    fs::write(ws.join("dirty_existing.txt"), "pre-existing dirty content\n")?;
+
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.sandbox_enabled = false; // Simulate Harbor Docker `--no-sandbox` where Landlock is unavailable!
+    let probe_dir = cfg.probes_dir().join("wal_recovery");
+    fs::create_dir_all(&probe_dir)?;
+    fs::create_dir_all(cfg.conv_scratchpad_dir())?;
+
+    let policy = SandboxPolicy::from_config(&cfg)
+        .with_workspace_readonly(true)
+        .with_scratchpad_only_writes(true);
+    policy.add_allowed_path(probe_dir.clone());
+
+    // 1. Modifying existing file, creating new file, and deleting existing file inside ws MUST fail + byte-for-byte revert!
+    let res_mut = run_bash_sandboxed(
+        &ws,
+        "printf 'MUTATED' > wal.py && printf 'NEW' > hack.py && rm -f keep.py",
+        10, 30, &policy, None,
+    ).await?;
+    assert!(res_mut.sandbox_denied, "expected sandbox_denied under --no-sandbox workspace_readonly: {res_mut:?}");
+    assert_eq!(res_mut.exit_code, Some(1));
+    assert!(res_mut.stderr.contains("SANDBOX DENIED [workspace_readonly]"), "stderr={}", res_mut.stderr);
+    assert_eq!(fs::read_to_string(ws.join("wal.py"))?, "def recover():\n    return 'original'\n", "modified file must be reverted byte-for-byte");
+    assert!(!ws.join("hack.py").exists(), "newly created file in read-only workspace must be deleted");
+    assert_eq!(fs::read_to_string(ws.join("keep.py"))?, "KEEP = 1\n", "deleted file in read-only workspace must be restored");
+    assert_eq!(fs::read_to_string(ws.join("dirty_existing.txt"))?, "pre-existing dirty content\n", "pre-existing file must stay intact");
+
+    // 2. Writing inside exempt `probe_dir` and `conv_scratchpad` MUST succeed cleanly!
+    let ok_cmd = format!(
+        "printf 'probe_ok' > '{}/probe.rs' && printf 'scratch_ok' > '{}/note.txt'",
+        probe_dir.display(), cfg.conv_scratchpad_dir().display()
+    );
+    let res_ok = run_bash_sandboxed(&ws, &ok_cmd, 10, 30, &policy, None).await?;
+    assert!(!res_ok.sandbox_denied && res_ok.exit_code == Some(0), "exempt dirs must stay writable: {res_ok:?}");
+    assert_eq!(fs::read_to_string(probe_dir.join("probe.rs"))?, "probe_ok");
+    assert_eq!(fs::read_to_string(cfg.conv_scratchpad_dir().join("note.txt"))?, "scratch_ok");
+
+    // 3. Importing a Python module in read-only workspace creates ZERO `__pycache__` (`PYTHONDONTWRITEBYTECODE=1`)!
+    let res_py = run_bash_sandboxed(&ws, "python3 -c 'import wal; print(wal.recover())'", 10, 30, &policy, None).await?;
+    assert!(!res_py.sandbox_denied && res_py.exit_code == Some(0), "python read-only import must pass: {res_py:?}");
+    assert!(res_py.stdout.contains("original"));
+    assert!(!ws.join("__pycache__").exists(), "PYTHONDONTWRITEBYTECODE=1 must prevent __pycache__ writes");
+    Ok(())
+}

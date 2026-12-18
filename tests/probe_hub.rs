@@ -27,7 +27,6 @@ fn weak_probe_src() -> &'static str {
 //! @rationale: Core arithmetic accuracy
 //! @context: Must return {"result": 42}
 //! @stake: 8
-//! @constraints: Do not use online solutions.
 use std::io::Read;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -49,7 +48,6 @@ fn hardened_probe_src() -> &'static str {
 //! @rationale: Core arithmetic accuracy
 //! @context: Must return {"result": 42}
 //! @stake: 8
-//! @constraints: Do not use online solutions.
 use std::io::Read;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -151,7 +149,7 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
     );
     pkt.boundaries.prohibitions.push("Do not use online solutions.".into());
     let plan = vec![ProbePlanItem {
-        probe_name: "calc".into(), probe_id: "calc-probe".into(), stake: 8,
+        probe_name: "calc".into(), stake: 8,
         packet: pkt,
     }];
     let hub = ProbeHub::spawn_from_plan(cfg.clone(), Arc::clone(&counting) as Arc<dyn LlmClient>, plan, "Return exact 42".into());
@@ -423,7 +421,6 @@ async fn phase2_specifier_honors_configured_turn_limit_past_old_32_step_cap() ->
     let mock = Arc::new(MockLlmClient::new(replies));
     let plan = vec![ProbePlanItem {
         probe_name: "calc".into(),
-        probe_id: "calc-exact".into(),
         stake: 8,
         packet: DelegationPacket::simple("Return exact 42", "Verify exact match", "calc probe", "calc passes"),
     }];
@@ -518,7 +515,6 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
         Arc::clone(&counting1) as Arc<dyn LlmClient>,
         vec![ProbePlanItem {
             probe_name: "alpha".into(),
-            probe_id: "alpha-probe".into(),
             stake: 8,
             packet: DelegationPacket::simple("Verify Q3 revenue rollup matches ledger", "Financial check", "alpha probe", "alpha passes"),
         }],
@@ -547,13 +543,11 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
         vec![
             ProbePlanItem {
                 probe_name: "alpha".into(),
-                probe_id: "alpha-probe".into(),
                 stake: 9,
                 packet: DelegationPacket::simple("Also reject non-exact totals (must equal 42)", "Strict rollup check", "alpha probe", "alpha enforces 42"),
             },
             ProbePlanItem {
                 probe_name: "beta".into(),
-                probe_id: "beta-probe".into(),
                 stake: 9,
                 packet: DelegationPacket::simple("Verify balance sheet reconciliation equals zero", "Balance check", "beta probe", "beta enforces zero"),
             },
@@ -608,14 +602,12 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
 async fn probe_plan_item_serde_and_wait_ready_fails_closed_on_unpublished_probe() -> Result<()> {
     let item = ProbePlanItem::from_wire_value(&json!({
         "probe_name": "budget_check",
-        "probe_id": "budget-01",
         "stake": 7,
         "objective": "Total departmental spend must not exceed cap",
         "why": "Prevent budget overrun",
         "known_facts": [], "hypotheses": [], "artifacts": [],
-        "requirements": ["Verify spend <= cap"], "prohibitions": [], "non_goals": [],
-        "expected_output": "budget_check.rs probe", "done_when": ["Probe rejects over-budget spend"],
-        "contingency": null
+        "requirements": ["Verify spend <= cap"], "non_goals": [],
+        "expected_output": "budget_check.rs probe", "done_when": ["Probe rejects over-budget spend"]
     })).map_err(|es| anyhow::anyhow!("{}", es.join("; ")))?;
     assert_eq!(item.probe_name, "budget_check");
 
@@ -667,14 +659,14 @@ async fn companion_toolset_and_web_research_enabled_gates_web_tools() -> Result<
     let write_cmd = write_probe_folder_cmd(&probe_dir, weak_probe_src(), "r1", calc_case_json());
     let plan_args = json!({
         "upsert_probes": [{
-            "probe_name": "calc", "probe_id": "calc-probe", "stake": 7,
+            "probe_name": "calc", "stake": 7,
             "objective": "Verify calc returns exact result", "why": "Ensure arithmetic correctness",
             "known_facts": [], "hypotheses": [], "artifacts": [],
-            "requirements": ["Verify calc output"], "prohibitions": [], "non_goals": [],
-            "expected_output": "calc.rs probe", "done_when": ["calc.rs compiles and checks output"],
-            "contingency": null
+            "requirements": ["Verify calc output"], "non_goals": [],
+            "expected_output": "calc.rs probe", "done_when": ["calc.rs compiles and checks output"]
         }],
         "remove_probes": [],
+        "prohibitions": [],
         "summary": "Planned calc"
     }).to_string();
     let mock = Arc::new(MockLlmClient::new([
@@ -735,7 +727,6 @@ async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_
         llm as Arc<dyn LlmClient>,
         vec![ProbePlanItem {
             probe_name: "calc".into(),
-            probe_id: "calc-probe".into(),
             stake: 7,
             packet: DelegationPacket::simple("Verify calc", "Check arithmetic", "calc probe", "calc passes"),
         }],
@@ -863,7 +854,6 @@ async fn pillar3_wait_ready_fail_fast_aborts_slow_sibling_immediately() -> Resul
     let hub = ProbeHub::new();
     let mk_item = |name: &str, obj: &str| ProbePlanItem {
         probe_name: name.into(),
-        probe_id: format!("req_{name}"),
         stake: 5,
         packet: mochi::protocol::DelegationPacket::simple(obj, "test fail-fast", "probe", "compiled"),
     };
@@ -1016,7 +1006,6 @@ async fn pillar3_exploiter_interrupted_by_update_leaves_zero_unclosed_function_c
         Arc::clone(&llm),
         vec![ProbePlanItem {
             probe_name: "calc".into(),
-            probe_id: "req_calc".into(),
             stake: 5,
             packet: mochi::protocol::DelegationPacket::simple("v1 calc", "test interrupt", "sum", "compiled"),
         }],
@@ -1033,7 +1022,6 @@ async fn pillar3_exploiter_interrupted_by_update_leaves_zero_unclosed_function_c
         Arc::clone(&llm),
         vec![ProbePlanItem {
             probe_name: "calc".into(),
-            probe_id: "req_calc".into(),
             stake: 5,
             packet: mochi::protocol::DelegationPacket::simple("v2 calc updated", "test interrupt v2", "sum v2", "compiled"),
         }],
@@ -1115,14 +1103,14 @@ fn main() {
     let p2 = || ResponseItem::function_call("pl2", "plan", mochi::protocol::sample_plan_json(true, &[]));
     let plan_args = json!({
         "upsert_probes": [{
-            "probe_name": "gsea_stats", "probe_id": "gsea-stats", "stake": 9,
+            "probe_name": "gsea_stats", "stake": 9,
             "objective": "Verify gsea_stats.tsv outputs", "why": "Validate GSEA pipeline",
             "known_facts": ["Earlier turn decided TSV delimiter"], "hypotheses": [], "artifacts": [],
-            "requirements": ["Validate gsea_stats.tsv"], "prohibitions": [], "non_goals": [],
-            "expected_output": "Verified gsea_stats.tsv", "done_when": ["gsea_stats probe passes"],
-            "contingency": null
+            "requirements": ["Validate gsea_stats.tsv"], "non_goals": [],
+            "expected_output": "Verified gsea_stats.tsv", "done_when": ["gsea_stats probe passes"]
         }],
         "remove_probes": [],
+        "prohibitions": [],
         "summary": "Planned gsea_stats"
     }).to_string();
 

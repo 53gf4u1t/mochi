@@ -8,7 +8,7 @@ use crate::{
     envelope::{Entity, EnvelopeEvent, EnvelopeMeta},
     freehand::{FreehandDriver, apply_guarded_mark_prunable, normalize_tool_calls},
     fs_util::atomic_write,
-    ledger::{LivingLedger, parse_probe_metadata_comments},
+    ledger::{LivingLedger, load_probe_meta, parse_probe_metadata_comments},
     llm::{LlmClient, ModelResponse, ResourceMeter, ResponseItem, ResponseRequest, TextDeltaCallback, ToolChoice, now_unix_ms},
     openai_types::ToolDefinition,
     probe::ProbeSpec,
@@ -17,7 +17,7 @@ use crate::{
     scheduler::{ScheduleManager, ScheduleNotification, is_schedule_tool},
     session::sanitize_slug,
     shell::{BashToolResult, default_cmd_timeout},
-    tool_guard::{GuardAgent, GuardContext, guard_plan, guard_schedule, record_stage1_block},
+    tool_guard::{GuardAgent, GuardContext, guard_plan_with_prior, guard_schedule, record_stage1_block},
     transcript::{SelfPruneStats, Transcript},
     web_research::{ResearchNotification, WebResearchManager, handle_web_research_call_guarded, sleep_until_next_result},
 };
@@ -88,13 +88,13 @@ pub fn close_skipped_calls(remaining: &[(String, String, String)], reason: &str,
 }
 
 #[derive(Debug, Clone)]
-pub struct PlanGate { agent: GuardAgent, plan_path: PathBuf, version: u32, recon_calls: usize, verified_revision: bool }
+pub struct PlanGate { agent: GuardAgent, plan_path: PathBuf, version: u32, recon_calls: usize, verified_revision: bool, prior_step_ids: std::collections::HashSet<String> }
 
 impl PlanGate {
     pub fn new(agent: GuardAgent, scratchpad_dir: &Path, slug: &str) -> Self {
         let safe = sanitize_slug(slug);
         let stem = if safe.is_empty() { agent.as_str().to_string() } else { format!("{}_{}", agent.as_str(), safe) };
-        Self { agent, plan_path: scratchpad_dir.join("plans").join(format!("{stem}.toml")), version: 0, recon_calls: 0, verified_revision: false }
+        Self { agent, plan_path: scratchpad_dir.join("plans").join(format!("{stem}.toml")), version: 0, recon_calls: 0, verified_revision: false, prior_step_ids: std::collections::HashSet::new() }
     }
     pub fn plan_path(&self) -> &Path { &self.plan_path }
     pub fn version(&self) -> u32 { self.version }
@@ -120,18 +120,26 @@ impl PlanGate {
         if is_revision && self.recon_calls == 0 {
             return (false, record_stage1_block(llm, self.agent, "plan", "no_recon_before_revision", "Blocked [no_recon_before_revision]: Execute your Batch-1 recon/repro via `bash` (or `web_research_spawn`) first so your Turn-2 plan revision is grounded in observed facts.".into(), "").feedback);
         }
-        match guard_plan(self.agent, config, llm, ctx, &parsed, is_revision).await {
+        match guard_plan_with_prior(self.agent, config, llm, ctx, &parsed, is_revision, &self.prior_step_ids).await {
             Ok((mut plan, gv)) => {
                 self.version += 1; plan.version = self.version;
+                plan.prohibitions = ctx.active_prohibitions();
+                for st in &plan.steps { self.prior_step_ids.insert(st.id.trim().to_string()); }
                 if is_revision && !plan.known_facts.is_empty() { self.verified_revision = true; }
                 let toml_text = plan.to_toml_string().unwrap_or_default();
                 if let Err(e) = atomic_write(&self.plan_path, &toml_text) {
                     return (false, format!("Blocked [plan_write_error]: failed to save plan to `{}`: {e}", self.plan_path.display()));
                 }
+                let next_milestone = match self.agent {
+                    GuardAgent::Specifier => "before writing your Probe folder or calling `publish_probe`",
+                    GuardAgent::Exploiter => "before reporting loopholes or calling `finalize_probe`",
+                    GuardAgent::SystemEnhancer => "before editing extensions or calling `done`",
+                    _ => "before editing workspace files or calling `done`",
+                };
                 let note = if self.needs_turn2_revision() {
-                    "Turn-1 plan approved. Execute Batch 1 recon/repro in parallel, then call `plan` again with observed `known_facts` before editing, publishing, or finalizing."
+                    format!("Turn-1 plan approved. Execute Batch 1 recon/repro in parallel, then call `plan` again with observed `known_facts` {next_milestone}.")
                 } else {
-                    "Plan revision approved (all tools unlocked). Execute parallel batches and revise `plan` if new evidence disproves a hypothesis."
+                    "Plan revision approved (all tools unlocked). Execute parallel batches and revise `plan` if new evidence disproves a hypothesis.".into()
                 };
                 let adv = gv.advisory_suffix();
                 (true, format!("PLAN APPROVED (v{}, saved to `{}`)\nBatches: {}\n{note}{adv}\n\n```toml\n{toml_text}```", self.version, self.plan_path.display(), plan.batch_summary()))
@@ -399,7 +407,9 @@ pub async fn compile_and_validate_probe(config: &MochiConfig, probe_path: &Path,
     };
     let stem = probe_dir.file_name().and_then(|s| s.to_str()).unwrap_or(default_stem);
     let src_read = fs::read_to_string(&rs_path);
+    let has_meta = load_probe_meta(&probe_dir).ok().flatten().is_some();
     let mut errs = match &src_read {
+        Ok(_) if has_meta => Vec::new(),
         Ok(src) => parse_probe_metadata_comments(src, stem).1,
         Err(e) => vec![format!("probe source '{}' not readable: {e}", rs_path.display())],
     };
@@ -413,7 +423,7 @@ pub async fn compile_and_validate_probe(config: &MochiConfig, probe_path: &Path,
             }
             Ok((new_spec, src_read.unwrap_or_default()))
         }
-        Ok(_) => Err((errs.join("; "), format!("LEDGER VALIDATION FAILED:\n- {}\nRequired header: `@id`, `@summary` (5-1000), `@rationale` (3-1000), `@context` (3-1000), `@stake` (1-10).", errs.join("\n- ")))),
+        Ok(_) => Err((errs.join("; "), format!("LEDGER VALIDATION FAILED:\n- {}\nProvide `meta.json` or `//! @id:` + `//! @summary:` (5-1000 chars) header.", errs.join("\n- ")))),
         Err(e) => {
             let err_s = format!("{e:#}"); errs.push(format!("compile/describe error: {err_s}"));
             Err((err_s.chars().take(400).collect(), format!("BUILD FAILED:\n- {}", errs.join("\n- "))))

@@ -1,6 +1,6 @@
 use crate::config::MochiConfig;
 use crate::ext_runtime::AgentExtensions;
-use crate::ledger::parse_probe_metadata_comments;
+use crate::ledger::{load_probe_meta, parse_probe_metadata_comments};
 use crate::rust_probe::{compile_rust_probe_with_spill, load_rust_probe_from_src, run_rust_check_caged, validate_rust_probe_purity_with_src};
 use crate::sandbox::canonicalize_best_effort;
 use crate::tool_output::format_file_error;
@@ -232,8 +232,15 @@ pub async fn check_probe_locally_caged(probe_path: &Path, cache_bin_dir: &Path, 
     let (probe_dir, rs_path) = crate::rust_probe::resolve_probe_dir_and_rs(probe_path)?;
     let src = std::fs::read_to_string(&rs_path).with_context(|| format!("read {}", rs_path.display()))?;
     let stem = probe_dir.file_name().and_then(|s| s.to_str()).unwrap_or("probe");
-    let (reqs, meta_errs) = parse_probe_metadata_comments(&src, stem);
-    if !meta_errs.is_empty() { bail!("Metadata header errors in {}:\n- {}", rs_path.display(), meta_errs.join("\n- ")); }
+    let req_count = match load_probe_meta(&probe_dir) {
+        Ok(Some(_)) => 1usize,
+        Ok(None) => {
+            let (reqs, meta_errs) = parse_probe_metadata_comments(&src, stem);
+            if !meta_errs.is_empty() { bail!("Metadata header errors in {}:\n- {}", rs_path.display(), meta_errs.join("\n- ")); }
+            reqs.len()
+        }
+        Err(e) => bail!("Invalid meta.json in {}: {e}", probe_dir.display()),
+    };
     let (p_c, src_c, cache_c, spill_c) = (probe_dir.clone(), src.clone(), cache_bin_dir.to_path_buf(), spill_dir.map(Path::to_path_buf));
     let spec = tokio::task::spawn_blocking(move || load_rust_probe_from_src(&p_c, &src_c, &cache_c, spill_c.as_deref(), sandbox_enabled)).await.context("probe check panicked")??;
     let bin_path = spec.probe_binary.clone().ok_or_else(|| anyhow!("missing compiled binary for {}", rs_path.display()))?;
@@ -259,7 +266,7 @@ pub async fn check_probe_locally_caged(probe_path: &Path, cache_bin_dir: &Path, 
     let bounded_desc = crate::tool_output::format_bounded_output(&desc_json, crate::tool_output::PROBE_INLINE_ERR_BYTES, 1200, 600, spill_dir, "probe_describe", 0);
     Ok(format!(
         "ok: compiled {} (hash {short_hash}, {} metadata req(s), {} public: [{}], {} private: [{}])\n{bounded_desc}",
-        probe_dir.display(), reqs.len(), pub_ids.len(), pub_ids.join(", "), priv_ids.len(), priv_ids.join(", ")
+        probe_dir.display(), req_count, pub_ids.len(), pub_ids.join(", "), priv_ids.len(), priv_ids.join(", ")
     ))
 }
 

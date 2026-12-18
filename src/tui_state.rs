@@ -109,6 +109,7 @@ pub const SLASH_COMMANDS: &[SlashEntry] = &[
     se("/rename", "Rename current conversation", true),
     se("/attach", "Attach a file or image to this conversation", true),
     se("/allow", "Allow an external directory for this conversation", true),
+    se("/learn", "Distill session corrections & setup lessons into persistent skills", true),
     se("/help", "Show Keyboard Guide", false),
     se("/quit", "Exit Mochi cleanly", false),
 ];
@@ -191,6 +192,7 @@ pub enum UiCommand {
     RunSetupBootstrap, RunOAuthLogin { cancel: Arc<AtomicBool> }, FetchCatalog(Vec<String>),
     RefreshReadiness, RefreshExtData { rev: u64 }, RefreshSessions,
     SyncExtensions { ok_prefix: Option<String>, rev: u64 },
+    RunLearn { focus: Option<String>, rev: u64 },
 }
 
 #[derive(Debug, Clone)]

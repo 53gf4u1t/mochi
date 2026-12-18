@@ -847,7 +847,7 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
         assert!(!p.contains("Never `cat`"), "must not hardcode cat command bans");
         assert!(!p.contains("Phase 1") && !p.contains("Phase 2") && !p.contains("Phase 3"), "Phase 1/2/3 must be eradicated");
     }
-    assert!(spec_p.contains("//! @constraints:"));
+    assert!(spec_p.contains("`meta.json` and prohibitions are auto-managed"));
     assert!(spec_p.contains("end your turn with zero tool calls to wait"));
     assert_eq!(spec_p.matches("mochi ext search").count(), 1);
     let aug_spec = mochi::ext_runtime::AgentExtensions::load_for_config(
@@ -867,5 +867,133 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
         .find(|t| t.name == "web_research_spawn")
         .unwrap();
     assert!(web_spawn.description.contains("sees ONLY what you pass"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn learn_from_conversation_persists_skill_and_allows_noop_without_turn2_plan() -> Result<()> {
+    use mochi::ext_maintainer::run_learn_from_conversation;
+    use mochi::llm::{MockLlmClient, MockReply, ResponseItem};
+    use mochi::prompts::{companion_system_prompt, executor_system_prompt, exploiter_system_prompt, specifier_system_prompt};
+    use mochi::tui_state::{AppState, UiCommand};
+    use opentui::prelude::{KeyCode, Modifiers};
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&ws)?;
+    let store = SessionStore::new(data_dir.clone());
+    let proj = store.ensure_project(&ws)?;
+    let conv = store.create_conversation(&proj.id, Some("Learn Test"))?;
+    let mut cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
+    cfg.sandbox_enabled = false;
+    fs::create_dir_all(&cfg.conversation_dir)?;
+    fs::write(
+        cfg.companion_transcript_path(),
+        "{\"type\":\"message\",\"role\":\"user\",\"content\":\"Always run pytest inside /opt/venv/bin/pytest in this repo\"}\n",
+    )?;
+    let ext_dir = ensure_extensions_repo(&data_dir)?;
+
+    // 1. `/learn` no-op after Batch-1 recon succeeds cleanly WITHOUT being blocked for missing Turn-2 plan!
+    let noop_llm = Arc::new(MockLlmClient::new([
+        MockReply(vec![
+            ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, &[])),
+            ResponseItem::function_call("b1", "bash", serde_json::json!({"command": "echo inspected_logs", "timeout_sec": 10}).to_string()),
+        ]),
+        MockReply::from(ResponseItem::function_call(
+            "d1", "done",
+            serde_json::json!({"summary": "no-op: conversation contains only one-off task trivia"}).to_string(),
+        )),
+    ]));
+    let noop_out = run_learn_from_conversation(&cfg, noop_llm.clone() as Arc<dyn mochi::llm::LlmClient>, None).await?;
+    assert!(noop_out.contains("No skill changes") && noop_out.contains("no-op"), "got: {noop_out}");
+    assert_eq!(noop_llm.recorded_calls().len(), 2, "no-op /learn must complete in 2 turns without forced Turn-2 plan");
+
+    // 2. `/learn <focus>` distills a verified skill with YAML frontmatter + mochi_agents and commits cleanly!
+    let skill_dir = ext_dir.join("skills/uv-pytest-runner");
+    let write_skill_cmd = format!(
+        "mkdir -p '{}' && cat <<'EOF' > '{}/SKILL.md'\n---\nname: uv-pytest-runner\ndescription: Run pytest via /opt/venv/bin/pytest when system pytest lacks project deps.\nmetadata:\n  mochi_agents: [specifier, executor]\n---\nUse `/opt/venv/bin/pytest` instead of bare `pytest`.\nEOF\ngit -C '{}' add -A && git -C '{}' -c user.name=Mochi -c user.email=mochi@local commit -m 'feat(skill/uv-pytest-runner): document venv pytest entrypoint'",
+        skill_dir.display(), skill_dir.display(), ext_dir.display(), ext_dir.display()
+    );
+    let learn_llm = Arc::new(MockLlmClient::new([
+        MockReply(vec![
+            ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, &[])),
+            ResponseItem::function_call("b1", "bash", serde_json::json!({"command": "ls -la", "timeout_sec": 10}).to_string()),
+        ]),
+        MockReply(vec![
+            ResponseItem::function_call("pl2", "plan", mochi::protocol::sample_plan_json(true, &[])),
+            ResponseItem::function_call("b2", "bash", serde_json::json!({"command": write_skill_cmd, "timeout_sec": 15}).to_string()),
+        ]),
+        MockReply::from(ResponseItem::function_call(
+            "d2", "done",
+            serde_json::json!({"summary": "Created and committed uv-pytest-runner skill routed to specifier and executor"}).to_string(),
+        )),
+    ]));
+    let learned = run_learn_from_conversation(&cfg, learn_llm.clone() as Arc<dyn mochi::llm::LlmClient>, Some("always use /opt/venv/bin/pytest")).await?;
+    assert!(learned.starts_with("Learned (") && learned.contains("uv-pytest-runner"), "got: {learned}");
+    let parsed = mochi::skills::parse_skill_md(&skill_dir, "mochi")?;
+    assert_eq!(parsed.name, "uv-pytest-runner");
+    assert_eq!(parsed.mochi_agents, Some(vec![mochi::ext_router::AgentRole::Specifier, mochi::ext_router::AgentRole::Executor]));
+    let sys_inst = learn_llm.recorded_calls()[0].instructions.clone().unwrap_or_default();
+    assert!(sys_inst.len() < 4_200, "SystemEnhancer prompt should be lean (<4.2 KB), got {} B", sys_inst.len());
+    assert!(learn_llm.recorded_calls()[0].input.last().unwrap().text().contains("always use /opt/venv/bin/pytest"));
+
+    // 3. TUI `/learn` slash command dispatches UiCommand::RunLearn cleanly (both bare and with focus)!
+    let mut ui = AppState::from_config_with_data_dir(&cfg, &mochi::config::UserSettings::default(), tmp.path().join("cfg.json"), data_dir);
+    ui.wizard.active = false;
+    ui.input = "/learn".into();
+    assert!(ui.handle_key(KeyCode::Enter, Modifiers::NONE).is_none(), "first Enter on popover completes `/learn ` for optional focus");
+    assert_eq!(ui.input, "/learn ");
+    let cmd_bare = ui.handle_key(KeyCode::Enter, Modifiers::NONE);
+    assert!(matches!(cmd_bare, Some(UiCommand::RunLearn { focus: None, .. })), "second Enter with empty focus must dispatch RunLearn(None)");
+    ui.input = "/learn always use uv venv".into();
+    ui.slash_dismissed = true;
+    let cmd_focus = ui.handle_key(KeyCode::Enter, Modifiers::NONE);
+    assert!(matches!(cmd_focus, Some(UiCommand::RunLearn { focus: Some(ref f), .. }) if f == "always use uv venv"), "got: {cmd_focus:?}");
+
+    // 4. Measure EXACT static prompt + tool-schema harness overhead across ALL 8 agents and assert lean bounds.
+    let fact_mock = Arc::new(MockLlmClient::new([ResponseItem::assistant("Done.")]));
+    let mut fact_agent = mochi::research::ProjectFactAgent::new(&cfg, fact_mock.clone() as Arc<dyn mochi::llm::LlmClient>);
+    let _ = fact_agent.ask("What stack?").await?;
+    let fact_prompt_b = fact_mock.recorded_calls()[0].instructions.as_deref().map(str::len).unwrap_or(0);
+
+    let wr_mock = Arc::new(MockLlmClient::new([ResponseItem::assistant("Done.")]));
+    let mut wr_mgr = mochi::web_research::WebResearchManager::new(
+        wr_mock.clone() as Arc<dyn mochi::llm::LlmClient>, "mock".into(),
+        mochi::web_research::WebToolkit::new(tmp.path().to_path_buf(), 0, None), None,
+    ).with_config(cfg.clone());
+    let _ = wr_mgr.spawn_packet(&mochi::protocol::DelegationPacket::simple("Read docs", "Verify API", "Summary", "Cited"), mochi::envelope::Entity::Companion)?;
+    let _ = wr_mgr.wait_for_next().await;
+    let wr_prompt_b = wr_mock.recorded_calls()[0].instructions.as_deref().map(str::len).unwrap_or(0);
+
+    let comp_int = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/full.jsonl"));
+    let comp_hl = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, true, Some("/full.jsonl"));
+    let spec_p = specifier_system_prompt("", "/ws", "demo", "/p/demo", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/full.jsonl"));
+    let exp_p = exploiter_system_prompt("/ws", "demo", "/p/demo", "/cs", "/ps", "/ext", "/eph", Some("/full.jsonl"));
+    let exec_p = executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/ad", "/ext", "/eph", true, 5, Some("/full.jsonl"));
+    let fact_tools = {
+        let mut t = mochi::research::research_tools();
+        t.extend(mochi::web_research::parent_web_research_tools());
+        t
+    };
+    let rows: Vec<(&str, usize, usize, usize)> = vec![
+        ("Companion (interactive)", comp_int.len(), serde_json::to_string(&mochi::tools::companion_tools(false, true))?.len(), mochi::tools::companion_tools(false, true).len()),
+        ("Companion (headless)", comp_hl.len(), serde_json::to_string(&mochi::tools::companion_tools(true, true))?.len(), mochi::tools::companion_tools(true, true).len()),
+        ("Specifier", spec_p.len(), serde_json::to_string(&mochi::tools::specifier_tools())?.len(), mochi::tools::specifier_tools().len()),
+        ("Exploiter", exp_p.len(), serde_json::to_string(&mochi::tools::exploiter_tools())?.len(), mochi::tools::exploiter_tools().len()),
+        ("Executor", exec_p.len(), serde_json::to_string(&mochi::tools::executor_tools())?.len(), mochi::tools::executor_tools().len()),
+        ("ProjectFactAgent", fact_prompt_b, serde_json::to_string(&fact_tools)?.len(), fact_tools.len()),
+        ("WebResearchAgent", wr_prompt_b, serde_json::to_string(&mochi::web_research::worker_web_tools())?.len(), mochi::web_research::worker_web_tools().len()),
+        ("SystemEnhancer", sys_inst.len(), serde_json::to_string(&mochi::tools::system_enhancer_tools(true))?.len(), mochi::tools::system_enhancer_tools(true).len()),
+    ];
+    for (role, p_b, t_b, n_tools) in &rows {
+        let tot_b = p_b + t_b;
+        let tot_tok = tot_b.div_ceil(4);
+        println!("OVERHEAD | {role:<24} | prompt={p_b:>5}B (~{:>4} tok) | tools({n_tools:>2})={t_b:>5}B (~{:>4} tok) | total={tot_b:>6}B (~{tot_tok:>4} tok, {:.2}% of 128k)", p_b.div_ceil(4), t_b.div_ceil(4), (tot_tok as f64) * 100.0 / 128_000.0);
+    }
+    for (role, p_b, t_b, _) in &rows {
+        let tot_tok = (p_b + t_b).div_ceil(4);
+        assert!(tot_tok < 6_000, "{role} total static harness overhead exceeded 6000 tok: {tot_tok}");
+    }
     Ok(())
 }

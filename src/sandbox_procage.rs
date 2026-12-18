@@ -123,7 +123,7 @@ pub fn build_procage_policy_with_net(policy: &SandboxPolicy, extra_once: &[PathB
         p.fs.push(FsRule::new(Access::Hide, if hidden.is_file() { FsTarget::Literal(ap) } else { FsTarget::Subpath(ap) }));
     }
     if let EnvPolicy::Allowlist(vars) = &mut p.env {
-        for k in ["HOME", "RUSTUP_HOME", "CARGO_HOME", "DEVELOPER_DIR", "SDKROOT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "MOCHI_PROJECT_DIR", "MOCHI_PROJECT_SCRATCHPAD", "MOCHI_CONV_DIR", "MOCHI_CONV_SCRATCHPAD", "MOCHI_CONV_ASSETS", "MOCHI_EXTENSIONS_DIR", "MOCHI_EPHEMERAL_EXTENSIONS_DIR", crate::agent_bridge::BRIDGE_ADDR_ENV, crate::agent_bridge::BRIDGE_TOKEN_ENV] { if !vars.iter().any(|v| v == k) { vars.push(k.into()); } }
+        for k in ["HOME", "RUSTUP_HOME", "CARGO_HOME", "DEVELOPER_DIR", "SDKROOT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "PYTHONDONTWRITEBYTECODE", "MOCHI_PROJECT_DIR", "MOCHI_PROJECT_SCRATCHPAD", "MOCHI_CONV_DIR", "MOCHI_CONV_SCRATCHPAD", "MOCHI_CONV_ASSETS", "MOCHI_EXTENSIONS_DIR", "MOCHI_EPHEMERAL_EXTENSIONS_DIR", crate::agent_bridge::BRIDGE_ADDR_ENV, crate::agent_bridge::BRIDGE_TOKEN_ENV] { if !vars.iter().any(|v| v == k) { vars.push(k.into()); } }
     }
     Ok(p)
 }
@@ -133,6 +133,7 @@ fn configure_bash_cmd(cmd: &mut Command, workspace: &Path, command: &str, policy
         .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env("MOCHI_PROJECT_DIR", &policy.project_root)
         .env("MOCHI_PROJECT_SCRATCHPAD", &policy.project_scratchpad).env("MOCHI_CONV_DIR", &policy.conv_dir)
         .env("MOCHI_CONV_SCRATCHPAD", &policy.conv_scratchpad).env("MOCHI_CONV_ASSETS", &policy.conv_assets);
+    if policy.workspace_readonly { cmd.env("PYTHONDONTWRITEBYTECODE", "1"); }
     if let Some(d) = &policy.extensions_dir { cmd.env("MOCHI_EXTENSIONS_DIR", d); }
     if let Some(d) = &policy.ephemeral_extensions_dir { cmd.env("MOCHI_EPHEMERAL_EXTENSIONS_DIR", d); }
     if let Some(dir) = mochi_bin_dir() {

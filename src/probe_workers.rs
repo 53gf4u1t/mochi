@@ -9,6 +9,7 @@ use crate::config::{MochiConfig, UserSettings, effective_step_limit, load_person
 use crate::envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel};
 use crate::exploit_sandbox::{capture_baseline_rev, verify_shortcut_exploit};
 use crate::freehand::FreehandDriver;
+use crate::ledger::{PROBE_META_FILE, ProbeMeta, save_probe_meta};
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, now_unix_ms};
 use crate::probe::ProbeSpec;
 use crate::probe_hub::{
@@ -50,16 +51,21 @@ enum ExploiterTurnResult {
 struct SpecifierWorker {
     _bridge: Option<crate::agent_bridge::AgentBridge>, ext: crate::ext_runtime::AgentExtensions,
     sys: String, sid: String, policy: SandboxPolicy, tx: Transcript,
-    existed_before: bool, probe_dir: PathBuf, user_request: String, contract_toml: String, prohibitions: Vec<String>,
+    existed_before: bool, probe_dir: PathBuf, meta: Option<ProbeMeta>, user_request: String, contract_toml: String, prohibitions: Vec<String>,
     receipt: AgentReceipt, plan_gate: PlanGate, context_gate: ContextGate,
 }
 
 impl SpecifierWorker {
     fn probe_rs_path(&self) -> PathBuf { self.probe_dir.join("probe.rs") }
 
-    async fn prepare(config: &MochiConfig, probe_name: &str, probe_dir: PathBuf, user_request: String, contract_toml: String, prohibitions: Vec<String>) -> Result<Self> {
+    fn sync_meta_to_disk(&self) {
+        if let Some(m) = &self.meta { let _ = save_probe_meta(&self.probe_dir, m); }
+    }
+
+    async fn prepare(config: &MochiConfig, probe_name: &str, probe_dir: PathBuf, meta: Option<ProbeMeta>, user_request: String, contract_toml: String, prohibitions: Vec<String>) -> Result<Self> {
         let _ = fs::create_dir_all(probe_dir.join("public"));
         let _ = fs::create_dir_all(probe_dir.join("private"));
+        if let Some(m) = &meta { let _ = save_probe_meta(&probe_dir, m); }
         let persona = load_persona(&config.persona_path);
         let ext = crate::ext_runtime::AgentExtensions::load_for_config(config, crate::ext_router::AgentRole::Specifier);
         let bridge = crate::agent_bridge::AgentBridge::start(config, Some(ext.clone()), None).await.ok();
@@ -86,7 +92,7 @@ impl SpecifierWorker {
         if let Some(b) = &bridge { policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
         Ok(Self {
             _bridge: bridge, ext, sys, sid: config.session_id("specifier", probe_name),
-            policy, tx, existed_before, probe_dir, user_request, contract_toml, prohibitions,
+            policy, tx, existed_before, probe_dir, meta, user_request, contract_toml, prohibitions,
             receipt: AgentReceipt::default(),
             plan_gate: PlanGate::new(GuardAgent::Specifier, &config.conv_scratchpad_dir(), probe_name),
             context_gate: ContextGate::new(GuardAgent::Specifier),
@@ -189,13 +195,13 @@ impl SpecifierWorker {
                 };
                 if name == "publish_probe" {
                     let summary = v.get("summary").and_then(Value::as_str).unwrap_or("").to_string();
-                    let reason = v.get("reason").and_then(Value::as_str).unwrap_or("");
+                    self.sync_meta_to_disk();
                     let remedy = "Fix `probe.rs` (`--check` validates `{case_id, payload, expected, observed}` cleanly without panicking) and `public/`/`private/` case JSONs, verify via `mochi probe check`, then call `publish_probe`.";
                     match compile_and_validate_probe(config, &self.probe_dir, "probe", remedy).await {
                         Ok((new_spec, src_text)) => {
                             let desc_json = serde_json::to_string(&new_spec.public_contract_value()).unwrap_or_default();
                             let cases_json = format_cases_audit_json(&new_spec);
-                            let gv = guard_publish_probe(config, llm, &gctx, &summary, reason, &src_text, &desc_json, &cases_json).await;
+                            let gv = guard_publish_probe(config, llm, &gctx, &summary, &src_text, &desc_json, &cases_json).await;
                             if !gv.passed {
                                 last_error = Some(gv.failed_modes.join(","));
                                 if let Some(msg) = breaker.track_rejection("publish_probe", args, &mut pending_redirect) {
@@ -385,24 +391,35 @@ pub fn format_probe_assignment(item: &ProbePlanItem, user_request: &str, probe_d
     let packet_toml = item.packet.to_toml_string().unwrap_or_default();
     let verb = if is_update { "update" } else { "write" };
     let header_note = Some(format!(
-        "Target Probe Folder: {} (`{}/{{probe.rs, public/, private/}}`) | @id: {} | @stake: {} | Workspace: {} (read-only)",
-        item.probe_name, probe_dir.display(), item.probe_id, item.stake, workspace_dir.display()
+        "Target Probe Folder: {} (`{}/{{probe.rs, public/, private/}}`; `meta.json` & prohibitions auto-managed) | stake: {} | Workspace: {} (read-only)",
+        item.probe_name, probe_dir.display(), item.stake, workspace_dir.display()
     ));
     let user_section = if user_request.trim().is_empty() {
         String::new()
     } else {
         format!(
-            "# Authoritative User Request (verbatim — enforce EVERY requirement here; never invent stricter constraints than what User asked)\n{}\n\n",
-            user_request.trim()
+            "# Reference: Verbatim User Request (what Executor's finished deliverable must satisfy — NEVER edit `{}`; verify these requirements via `{}`)\n{}\n\n",
+            workspace_dir.display(), probe_dir.display(), user_request.trim()
         )
     };
     let body = format!(
-        "{user_section}# Companion Deliverable Brief (scope partition, earlier-turn context, discovered facts, and interpretation notes — do NOT patch workspace files)\n\
+        "{user_section}# Companion Deliverable Brief (your Probe scope partition, earlier-turn context, discovered facts, and notes)\n\
          ```toml\n{packet_toml}```{existing}\n\
-         Prove the exact behavior empirically by running live workspace code/inputs early, {verb} `{}/probe.rs` + `public/*.json` (+ `private/*.json` edge cases when deterministic), verify via `mochi probe check {}`, and call `publish_probe(summary, reason)`.",
-        probe_dir.display(), probe_dir.display()
+         Inspect `{}` read-only and run live checks early. Then {verb} ONLY `{}/probe.rs` + `public/*.json` (+ `private/*.json` for deterministic checks), verify via `mochi probe check {}` (never create `Cargo.toml`), and call `publish_probe(summary)`.",
+        workspace_dir.display(), probe_dir.display(), probe_dir.display()
     );
     (body, EnvelopeMeta { header_note, ..Default::default() })
+}
+
+fn probe_meta_from_item(item: &ProbePlanItem) -> ProbeMeta {
+    ProbeMeta {
+        id: item.probe_name.clone(),
+        summary: item.packet.mission.objective.clone(),
+        rationale: item.packet.mission.why.clone(),
+        context: String::new(),
+        stake: item.stake,
+        constraints: item.packet.boundaries.prohibitions.clone(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -413,7 +430,8 @@ pub async fn run_planned_probe_lifecycle(
     appeal_rx: mpsc::UnboundedReceiver<ProbeAppealRequest>, notify: Arc<Notify>, write_guard: Arc<ProbeWriteGuard>,
 ) {
     let contract_toml = item.packet.to_toml_string().unwrap_or_default();
-    let mut spec_w = match SpecifierWorker::prepare(&config, &item.probe_name, probe_dir.clone(), user_request, contract_toml, item.packet.boundaries.prohibitions.clone()).await {
+    let meta = Some(probe_meta_from_item(&item));
+    let mut spec_w = match SpecifierWorker::prepare(&config, &item.probe_name, probe_dir.clone(), meta, user_request, contract_toml, item.packet.boundaries.prohibitions.clone()).await {
         Ok(w) => w,
         Err(e) => {
             emit_probe_event(&config, &item.probe_name, "error", Some(false), None, 0, &format!("specifier prepare failed: {e:#}"));
@@ -455,7 +473,8 @@ pub async fn run_probe_hardening_loop(
     appeal_rx: mpsc::UnboundedReceiver<ProbeAppealRequest>, notify: Arc<Notify>, write_guard: Arc<ProbeWriteGuard>,
 ) {
     let contract_toml = format!("probe_name = {:?}\nconstraints = {:?}\n", spec.name, spec.constraints);
-    let spec_w = match SpecifierWorker::prepare(&config, &spec.name, probe_dir.clone(), String::new(), contract_toml, spec.constraints.clone()).await {
+    let existing_meta = crate::ledger::load_probe_meta(&probe_dir).ok().flatten();
+    let spec_w = match SpecifierWorker::prepare(&config, &spec.name, probe_dir.clone(), existing_meta, String::new(), contract_toml, spec.constraints.clone()).await {
         Ok(w) => w,
         Err(e) => {
             emit_probe_event(&config, &spec.name, "error", Some(false), Some(1), 0, &format!("hardening specifier prepare failed: {e:#}"));
@@ -504,6 +523,8 @@ async fn run_probe_post_ready_loop(
         if let Ok(t) = req.item.packet.to_toml_string() { spec_w.contract_toml = t; }
         if !req.user_request.trim().is_empty() { spec_w.user_request = req.user_request; }
         spec_w.prohibitions = req.item.packet.boundaries.prohibitions.clone();
+        spec_w.meta = Some(probe_meta_from_item(&req.item));
+        spec_w.sync_meta_to_disk();
         let (update_prompt, upd_meta) = format_probe_assignment(&req.item, &spec_w.user_request, &probe_dir, &config.workspace_dir, true);
         let upd_res = {
             let _permit = author_sem.acquire().await;
@@ -531,7 +552,9 @@ async fn run_probe_post_ready_loop(
 
 pub async fn adjudicate_probe_appeal_standalone(config: &MochiConfig, llm: &dyn LlmClient, appeal: &Appeal, write_guard: &ProbeWriteGuard) -> Result<AppealResolution> {
     let slug = sanitize_slug(&appeal.probe_name);
-    let mut spec_w = SpecifierWorker::prepare(config, &slug, config.probes_dir().join(&slug), String::new(), format!("probe_name = {:?}\n", appeal.probe_name), Vec::new()).await?;
+    let pdir = config.probes_dir().join(&slug);
+    let existing_meta = crate::ledger::load_probe_meta(&pdir).ok().flatten();
+    let mut spec_w = SpecifierWorker::prepare(config, &slug, pdir, existing_meta, String::new(), format!("probe_name = {:?}\n", appeal.probe_name), Vec::new()).await?;
     spec_w.run_appeal(config, llm, appeal, write_guard).await
 }
 
@@ -566,6 +589,8 @@ fn snapshot_probe_dir_files(probe_dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut out = Vec::new();
     let rs = probe_dir.join("probe.rs");
     if let Ok(b) = fs::read(&rs) { out.push((rs, b)); }
+    let meta = probe_dir.join(PROBE_META_FILE);
+    if let Ok(b) = fs::read(&meta) { out.push((meta, b)); }
     for sub in ["public", "private"] {
         if let Ok(rd) = fs::read_dir(probe_dir.join(sub)) {
             for ent in rd.flatten() {
@@ -968,8 +993,8 @@ async fn run_exploiter_round(
                     }
                 }
                 "finalize_probe" => {
-                    let (summary, reason) = (v.get("summary").and_then(Value::as_str).unwrap_or(""), v.get("reason").and_then(Value::as_str).unwrap_or(""));
-                    let gv = guard_finalize_probe(config, llm, &gctx, summary, reason).await;
+                    let summary = v.get("summary").and_then(Value::as_str).unwrap_or("");
+                    let gv = guard_finalize_probe(config, llm, &gctx, summary).await;
                     if gv.passed {
                         breaker.record_progress();
                         emit_probe_event(config, &spec.name, "finalized", Some(true), Some(version), gv.latency_ms, summary);

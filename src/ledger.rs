@@ -1,8 +1,39 @@
 pub use crate::probe::HIGH_STAKE_THRESHOLD;
-use crate::{fs_util::{lock_file, save_json_atomic}, probe::ProbeReport};
+use crate::{fs_util::{lock_file, save_json_atomic}, probe::{DEFAULT_STAKE, ProbeReport}};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, HashMap, HashSet}, fs, path::Path};
+use std::{collections::{BTreeMap, HashMap, HashSet}, fs, path::{Path, PathBuf}};
+
+pub const PROBE_META_FILE: &str = "meta.json";
+
+fn default_meta_stake() -> u8 { DEFAULT_STAKE }
+
+/// Runtime-managed Probe folder metadata (`probes/<slug>/meta.json`), auto-populated from
+/// Companion's plan so Specifier never copy-pastes `@id`/`@stake`/`@constraints` comments.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProbeMeta {
+    pub id: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub rationale: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub context: String,
+    #[serde(default = "default_meta_stake")] pub stake: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub constraints: Vec<String>,
+}
+
+pub fn probe_meta_path(probe_dir: &Path) -> PathBuf { probe_dir.join(PROBE_META_FILE) }
+
+pub fn load_probe_meta(probe_dir: &Path) -> Result<Option<ProbeMeta>> {
+    let p = probe_meta_path(probe_dir);
+    if !p.is_file() { return Ok(None); }
+    let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+    let meta: ProbeMeta = serde_json::from_str(&raw).with_context(|| format!("parse {}", p.display()))?;
+    Ok(Some(meta))
+}
+
+pub fn save_probe_meta(probe_dir: &Path, meta: &ProbeMeta) -> Result<()> {
+    fs::create_dir_all(probe_dir)?;
+    save_json_atomic(&probe_meta_path(probe_dir), meta)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,7 +92,15 @@ impl LivingLedger {
             let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("probe");
             active_probes.insert(stem.to_string());
             let file_label = format!("{stem}/probe.rs");
-            let (parsed, file_errs) = parse_probe_metadata_comments(&fs::read_to_string(&rs_path).with_context(|| format!("read probe {}", rs_path.display()))?, stem);
+            let (parsed, file_errs) = match load_probe_meta(&path) {
+                Ok(Some(meta)) => {
+                    let id = if meta.id.trim().is_empty() { stem.to_string() } else { meta.id.trim().to_string() };
+                    let stake = if (1..=10).contains(&meta.stake) { meta.stake } else { DEFAULT_STAKE };
+                    (vec![Requirement { id, summary: meta.summary, rationale: meta.rationale, context: meta.context, stake, status: RequirementStatus::Pending, probe_name: Some(stem.into()) }], Vec::new())
+                }
+                Ok(None) => parse_probe_metadata_comments(&fs::read_to_string(&rs_path).with_context(|| format!("read probe {}", rs_path.display()))?, stem),
+                Err(e) => (Vec::new(), vec![format!("probe '{stem}/meta.json': {e}")]),
+            };
             errors.extend(file_errs);
             for mut req in parsed {
                 if let Some(prev_file) = seen_ids.insert(req.id.clone(), file_label.clone()) { errors.push(format!("probe '{file_label}': duplicate @id '{}' (already defined in '{prev_file}')", req.id)); continue; }
@@ -87,15 +126,6 @@ pub fn probe_header_summary_and_context(src: &str) -> (Option<String>, Option<St
     };
     (join_unique(reqs.iter().map(|r| r.summary.clone()).collect()), join_unique(reqs.iter().map(|r| r.context.clone()).collect()))
 }
-pub fn probe_header_constraints(src: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for (_, body) in doc_header_lines(src) {
-        if let Some((k, v)) = body.strip_prefix('@').and_then(|s| s.split_once(':')) && k.trim().eq_ignore_ascii_case("constraints") {
-            for t in v.split(';').map(str::trim).filter(|t| !t.is_empty()) { if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) { out.push(t.to_string()); } }
-        }
-    }
-    out
-}
 
 #[derive(Default)]
 struct DraftBlock { start_line: usize, id: Option<String>, summary: Option<String>, rationale: Option<String>, context: Option<String>, stake_raw: Option<String>, seen_keys: HashSet<String> }
@@ -108,18 +138,18 @@ pub fn parse_probe_metadata_comments(source: &str, probe_name: &str) -> (Vec<Req
         let Some(after_at) = body.strip_prefix('@') else { continue; };
         let Some((raw_key, raw_val)) = after_at.split_once(':') else { errors.push(format!("probe '{probe_name}.rs' line {line_no}: malformed metadata tag '{body}' (expected `//! @key: value`)")); continue; };
         let (key, val) = (raw_key.trim().to_ascii_lowercase(), raw_val.trim());
-        if matches!(key.as_str(), "deps" | "constraints") { continue; }
+        if key == "deps" { continue; }
         if key == "id" {
             if let Some(prev) = current.take() { blocks.push(prev); }
             let mut b = DraftBlock { start_line: line_no, id: Some(val.to_string()), ..Default::default() }; b.seen_keys.insert("id".into()); current = Some(b); continue;
         }
-        if !matches!(key.as_str(), "summary" | "rationale" | "context" | "stake") { errors.push(format!("probe '{probe_name}.rs' line {line_no}: unknown metadata key '@{key}' (allowed: @id, @summary, @rationale, @context, @stake, @deps, @constraints)")); continue; }
+        if !matches!(key.as_str(), "summary" | "rationale" | "context" | "stake") { errors.push(format!("probe '{probe_name}.rs' line {line_no}: unknown metadata key '@{key}' (allowed: @id, @summary, @rationale, @context, @stake, @deps)")); continue; }
         let slot = current.get_or_insert_with(|| DraftBlock { start_line: line_no, ..Default::default() });
         if !slot.seen_keys.insert(key.clone()) { errors.push(format!("probe '{probe_name}.rs' line {line_no}: duplicate '@{key}' in same block")); continue; }
         match key.as_str() { "summary" => slot.summary = Some(val.into()), "rationale" => slot.rationale = Some(val.into()), "context" => slot.context = Some(val.into()), "stake" => slot.stake_raw = Some(val.into()), _ => {} }
     }
     if let Some(last) = current { blocks.push(last); }
-    if blocks.is_empty() { errors.push(format!("probe '{probe_name}.rs': missing required //! metadata header (@id, @summary, @rationale, @context, @stake 1-10)")); return (Vec::new(), errors); }
+    if blocks.is_empty() { errors.push(format!("probe '{probe_name}.rs': missing meta.json or //! metadata header (@id, @summary)")); return (Vec::new(), errors); }
     let mut reqs = Vec::new();
     for b in blocks {
         let mut ok = true;
@@ -129,15 +159,20 @@ pub fn parse_probe_metadata_comments(source: &str, probe_name: &str) -> (Vec<Req
             None => { errors.push(format!("probe '{probe_name}.rs' line {}: missing required '@id'", b.start_line)); ok = false; String::new() }
         };
         let label = if id.is_empty() { format!("line {}", b.start_line) } else { format!("@id '{id}'") };
-        let mut check = |val: &Option<String>, key: &str, min: usize| match val.as_deref() {
-            Some(s) if (min..=1000).contains(&s.chars().count()) => s.to_string(),
-            Some(s) => { errors.push(format!("probe '{probe_name}.rs' ({label}): @{key} length must be {min}..=1000 chars (got {})", s.chars().count())); ok = false; String::new() }
-            None => { errors.push(format!("probe '{probe_name}.rs' ({label}): missing required '@{key}'")); ok = false; String::new() }
+        let summary = match b.summary.as_deref() {
+            Some(s) if (5..=1000).contains(&s.chars().count()) => s.to_string(),
+            Some(s) => { errors.push(format!("probe '{probe_name}.rs' ({label}): @summary length must be 5..=1000 chars (got {})", s.chars().count())); ok = false; String::new() }
+            None => { errors.push(format!("probe '{probe_name}.rs' ({label}): missing required '@summary'")); ok = false; String::new() }
         };
-        let (summary, rationale, context) = (check(&b.summary, "summary", 5), check(&b.rationale, "rationale", 3), check(&b.context, "context", 3));
+        let mut check_opt = |val: &Option<String>, key: &str| match val.as_deref() {
+            Some(s) if s.chars().count() <= 1000 => s.to_string(),
+            Some(s) => { errors.push(format!("probe '{probe_name}.rs' ({label}): @{key} length must be <= 1000 chars (got {})", s.chars().count())); ok = false; String::new() }
+            None => String::new(),
+        };
+        let (rationale, context) = (check_opt(&b.rationale, "rationale"), check_opt(&b.context, "context"));
         let stake = match b.stake_raw.as_deref() {
             Some(raw) => match raw.parse::<u8>() { Ok(n) if (1..=10).contains(&n) => n, _ => { errors.push(format!("probe '{probe_name}.rs' ({label}): @stake must be an integer 1..=10, got '{raw}'")); ok = false; 0 } }
-            None => { errors.push(format!("probe '{probe_name}.rs' ({label}): missing required '@stake' (integer 1..=10)")); ok = false; 0 }
+            None => DEFAULT_STAKE,
         };
         if ok { reqs.push(Requirement { id, summary, rationale, context, stake, status: RequirementStatus::Pending, probe_name: Some(probe_name.into()) }); }
     }

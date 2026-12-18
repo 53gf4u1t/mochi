@@ -221,7 +221,7 @@ impl<'a> ExecutorLoop<'a> {
                 let hint = if reply.incomplete_reason.as_deref() == Some("max_output_tokens") {
                     "Previous response hit max_output_tokens mid-reasoning; keep reasoning concise and emit a tool call now."
                 } else if passed_now {
-                    "All Probes already passed — call `done(summary, reason)` now."
+                    "All Probes already passed — call `done(summary)` now."
                 } else if plan_gate.version() == 0 {
                     "Submit your structured execution plan via `plan` first — do not emit plain text without a tool call."
                 } else {
@@ -351,12 +351,11 @@ impl<'a> ExecutorLoop<'a> {
                     }
                 };
                 let summary = v.get("summary").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
-                let reason = v.get("reason").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
                 let feedback = match self.try_finalize_done(&runner, &state, &probe_names, &mut drv, on_event).await {
                     Ok(DoneGate::Approved) => {
                         let git_st = tokio::process::Command::new("git").arg("-C").arg(&self.config.workspace_dir).args(["status", "--short"])
                             .output().await.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-                        let gv = guard_done(GuardAgent::Executor, self.config, self.llm, &gctx, &summary, &reason, &git_st).await;
+                        let gv = guard_done(GuardAgent::Executor, self.config, self.llm, &gctx, &summary, &git_st).await;
                         if !gv.passed { gv.feedback } else {
                             transcript.push(ResponseItem::function_call_output(call_id, format!("ok{}", gv.advisory_suffix())))?;
                             close_skipped_calls(&calls[idx..], "task completed via done", &mut transcript)?;

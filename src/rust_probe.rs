@@ -1,6 +1,6 @@
 use crate::cache::canonicalize_json;
 use crate::config::UserSettings;
-use crate::ledger::{probe_header_constraints, probe_header_stake, probe_header_summary_and_context};
+use crate::ledger::{PROBE_META_FILE, load_probe_meta, probe_header_stake, probe_header_summary_and_context};
 use crate::probe::{CaseVisibility, CheckKind, CleanupCommand, DEFAULT_STAKE, ProbeRequest, ProbeSpec};
 use crate::probe_crates::{compile_probe_with_deps_from_src, parse_probe_deps, probe_crates_dir};
 use crate::sandbox::{CagedRunOutput, run_pure_probe_binary, run_pure_probe_binary_sync};
@@ -79,6 +79,12 @@ pub fn hash_probe_tree(path: &Path) -> Result<String> {
     h.update(b"probe.rs\0");
     h.update(&(rs_bytes.len() as u64).to_le_bytes());
     h.update(&rs_bytes);
+    let meta_path = probe_dir.join(PROBE_META_FILE);
+    if meta_path.is_file() && let Ok(meta_bytes) = fs::read(&meta_path) {
+        h.update(PROBE_META_FILE.as_bytes()); h.update(b"\0");
+        h.update(&(meta_bytes.len() as u64).to_le_bytes());
+        h.update(&meta_bytes);
+    }
     for sub in ["public", "private"] {
         let dir = probe_dir.join(sub);
         if !dir.is_dir() { continue; }
@@ -184,11 +190,26 @@ pub fn load_rust_probe_caged(path: &Path, cache_bin_dir: &Path, spill_dir: Optio
     let src = fs::read_to_string(&rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
     load_rust_probe_from_src(&probe_dir, &src, cache_bin_dir, spill_dir, sandbox_enabled)
 }
+fn validate_probe_folder_clean(probe_dir: &Path) -> Result<()> {
+    for ent in fs::read_dir(probe_dir).with_context(|| format!("read probe folder {}", probe_dir.display()))?.flatten() {
+        let name = ent.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if s.starts_with('.') || matches!(s, "probe.rs" | "public" | "private" | "meta.json") { continue; }
+        return Err(anyhow!(
+            "Probe folder `{}` contains unexpected entry `{s}`. A Probe folder is NOT a Cargo crate—only `probe.rs`, `public/`, `private/` (and runtime `meta.json`) belong here. Delete `{s}` and compile single-file `probe.rs` (with `//! @deps:`) solely via `mochi probe check {}`.",
+            probe_dir.display(), probe_dir.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn load_rust_probe_from_src(path: &Path, src: &str, cache_bin_dir: &Path, spill_dir: Option<&Path>, sandbox_enabled: bool) -> Result<ProbeSpec> {
     let (probe_dir, rs_path) = resolve_probe_dir_and_rs(path)?;
-    let default_stake = probe_header_stake(src).unwrap_or(DEFAULT_STAKE);
+    validate_probe_folder_clean(&probe_dir)?;
+    let meta = load_probe_meta(&probe_dir)?;
+    let default_stake = meta.as_ref().map(|m| m.stake).filter(|&s| (1..=10).contains(&s))
+        .or_else(|| probe_header_stake(src)).unwrap_or(DEFAULT_STAKE);
     let (header_summary, header_context) = probe_header_summary_and_context(src);
-    let header_constraints = probe_header_constraints(src);
     let (bin_path, _) = compile_rust_probe_from_src(&rs_path, src, cache_bin_dir, spill_dir)?;
     let out = run_pure_probe_binary_sync(&bin_path, &["--describe"], None, DESCRIBE_TIMEOUT_MS, sandbox_enabled)?;
     if out.timed_out { return Err(anyhow!("probe `--describe` timed out after {}s for {}", DESCRIBE_TIMEOUT_MS / 1000, bin_path.display())); }
@@ -203,10 +224,16 @@ pub fn load_rust_probe_from_src(path: &Path, src: &str, cache_bin_dir: &Path, sp
     if !spec.requests.is_empty() {
         return Err(anyhow!("`--describe` in {} must not embed inline `requests`; place test cases as JSON files in `public/` and `private/` inside `{}`.", rs_path.display(), probe_dir.display()));
     }
-    if spec.summary.is_none() { spec.summary = header_summary; }
-    if spec.context.is_none() { spec.context = header_context; }
-    for c in header_constraints {
-        if !spec.constraints.iter().any(|x| x.eq_ignore_ascii_case(&c)) { spec.constraints.push(c); }
+    if spec.summary.is_none() {
+        spec.summary = meta.as_ref().map(|m| m.summary.clone()).filter(|s| !s.trim().is_empty()).or(header_summary);
+    }
+    if spec.context.is_none() {
+        spec.context = meta.as_ref().map(|m| m.context.clone()).filter(|s| !s.trim().is_empty()).or(header_context);
+    }
+    if let Some(m) = &meta {
+        for c in &m.constraints {
+            if !c.trim().is_empty() && !spec.constraints.iter().any(|x| x.eq_ignore_ascii_case(c)) { spec.constraints.push(c.clone()); }
+        }
     }
     spec.requests = load_probe_cases(&probe_dir, &spec.spec_code, default_stake)?;
     let tree_hash = hash_probe_tree(&probe_dir)?;

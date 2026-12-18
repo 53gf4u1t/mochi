@@ -282,6 +282,18 @@ pub(crate) fn spawn_ui_command(
                         let msg = resolve_user_escalation(&config, &settings, llm.as_ref(), &shared_rag, &conv_id, &escalation, &resolution, &reasoning, bg_spec_tx.as_ref()).await;
                         send_scoped(&proxy, conv, UiUpdate::PhaseMilestone(format!("⚠ {msg}")));
                     }
+                    UiCommand::RunLearn { focus, rev } => {
+                        match crate::ext_maintainer::run_learn_from_conversation(&config, llm, focus.as_deref()).await {
+                            Ok(summary) => {
+                                send_scoped(&proxy, conv, UiUpdate::PhaseMilestone(format!("✦ /learn: {summary}")));
+                                let (ws, data_dir, cp2) = (config.workspace_dir.clone(), UserSettings::data_dir(), config_path.clone());
+                                if let Ok((rows, git_commits)) = tokio::task::spawn_blocking(move || crate::tui_views_extra::load_ext_snapshot(&ws, &cp2, &data_dir)).await {
+                                    let _ = proxy.send(UiUpdate::ExtDataLoaded { rev: rev.wrapping_add(1), rows, git_commits });
+                                }
+                            }
+                            Err(e) => send_scoped(&proxy, conv, UiUpdate::WorkerError(format!("/learn failed: {e:#}"))),
+                        }
+                    }
                     _ => {}
                 }
             }

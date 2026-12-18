@@ -111,22 +111,29 @@ impl FastPathSession {
             last_exec_summary: String::new(), contract_toml: contract_toml.clone(), user_request,
             prohibitions: packet.boundaries.prohibitions.clone(), receipt: AgentReceipt::default(),
         };
-        sess.run_executor_pass(&format!("Apply this localized change in `{}` and call `done(summary, reason)`:\n```toml\n{contract_toml}```", sess.work_dir.display())).await?;
+        sess.run_executor_pass(&format!("Apply this localized change in `{}` and call `done(summary)`:\n```toml\n{contract_toml}```", sess.work_dir.display())).await?;
         let outcome = sess.verify_suite().await?;
         Ok((sess, outcome))
     }
 
-    pub async fn apply_review(&mut self, accept_update_probes: Vec<ProbePlanItem>, reject_feedback: Option<&str>) -> Result<FastPathOutcome> {
+    pub async fn apply_review(&mut self, mut accept_update_probes: Vec<ProbePlanItem>, reject_feedback: Option<&str>) -> Result<FastPathOutcome> {
         if !accept_update_probes.is_empty() {
             let mut pure_cfg = self.base_config.clone();
             pure_cfg.max_hardening_rounds = 0;
-            for item in &accept_update_probes { self.updated_probes.insert(item.probe_name.clone()); }
+            for item in &mut accept_update_probes {
+                for p in &self.prohibitions {
+                    if !item.packet.boundaries.prohibitions.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                        item.packet.boundaries.prohibitions.push(p.clone());
+                    }
+                }
+                self.updated_probes.insert(item.probe_name.clone());
+            }
             let hub = ProbeHub::spawn_from_plan(pure_cfg, Arc::clone(&self.llm), accept_update_probes, self.user_request.clone());
             hub.wait_initial_probes().await?;
             reconcile_ledger_locked(&self.base_config);
         }
         if let Some(fb) = reject_feedback.map(str::trim).filter(|s| !s.is_empty()) {
-            self.run_executor_pass(&format!("Your change broke existing Probe requirement(s) that STILL HOLD. Fix your implementation (and Adapter if needed), then call `done(summary, reason)`:\n{fb}")).await?;
+            self.run_executor_pass(&format!("Your change broke existing Probe requirement(s) that STILL HOLD. Fix your implementation (and Adapter if needed), then call `done(summary)`:\n{fb}")).await?;
         }
         self.verify_suite().await
     }
@@ -209,10 +216,10 @@ impl FastPathSession {
                         }
                         continue;
                     };
-                    let (summary, reason) = (v.get("summary").and_then(Value::as_str).unwrap_or(""), v.get("reason").and_then(Value::as_str).unwrap_or(""));
+                    let summary = v.get("summary").and_then(Value::as_str).unwrap_or("");
                     let git_st = tokio::process::Command::new("git").arg("-C").arg(&self.work_dir).args(["status", "--short"]).output().await
                         .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-                    let gv = guard_done(GuardAgent::FastPathExecutor, &self.base_config, self.llm.as_ref(), &gctx, summary, reason, &git_st).await;
+                    let gv = guard_done(GuardAgent::FastPathExecutor, &self.base_config, self.llm.as_ref(), &gctx, summary, &git_st).await;
                     if !gv.passed {
                         self.transcript.sync_meter(&mut self.meter);
                         self.transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{}", gv.feedback, self.meter.format())))?;
@@ -278,15 +285,12 @@ impl FastPathSession {
 }
 
 pub fn direct_executor_tools() -> Vec<ToolDefinition> {
-    let mut dispatch_props = delegation_schema_properties_for(Entity::FastPathExecutor);
-    dispatch_props.insert("summary".into(), json!({ "type": "string", "description": "Concise 1-line summary of the localized edit." }));
-    let mut dispatch_req = vec!["summary"];
-    dispatch_req.extend_from_slice(DELEGATION_REQUIRED_KEYS);
+    let dispatch_props = delegation_schema_properties_for(Entity::FastPathExecutor);
     vec![
         ToolDefinition::function(
             "dispatch_direct_executor",
             "Send a localized edit brief directly to FastPathExecutor ONLY when existing Probes already cover invariants.",
-            json!({ "type": "object", "properties": Value::Object(dispatch_props), "required": dispatch_req, "additionalProperties": false }),
+            json!({ "type": "object", "properties": Value::Object(dispatch_props), "required": DELEGATION_REQUIRED_KEYS, "additionalProperties": false }),
         ),
         ToolDefinition::function(
             "review_direct_executor_failures",
@@ -316,10 +320,9 @@ fn fast_executor_tools() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "summary": { "type": "string", "description": "Concise summary of the localized change." },
-                    "reason": { "type": "string", "description": "Why the change is verified and workspace is clean." }
+                    "summary": { "type": "string", "description": "Concise summary of the localized change and verification." }
                 },
-                "required": ["summary", "reason"],
+                "required": ["summary"],
                 "additionalProperties": false
             }),
         ),

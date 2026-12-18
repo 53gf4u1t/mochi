@@ -1,10 +1,11 @@
-use crate::sandbox::{PermissionApprover, PermissionDecision, PermissionRequest, SandboxPolicy, run_caged_command_with_net};
+use crate::sandbox::{PermissionApprover, PermissionDecision, PermissionRequest, SandboxPolicy, canonicalize_best_effort, run_caged_command_with_net};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -94,13 +95,192 @@ async fn resolve_sandbox_escalation(
     }
 }
 
+const MAX_RO_SNAPSHOT_ENTRIES: usize = 20_000;
+const MAX_RO_BACKUP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_RO_BACKUP_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const RO_SKIP_DIRS: &[&str] = &[".git", ".mochi", "target", "node_modules", ".venv", "__pycache__", ".pytest_cache"];
+
+#[derive(Clone)]
+struct RoFileEntry {
+    len: u64,
+    mtime_ns: u128,
+    hash: Option<[u8; 32]>,
+    backup: Option<Vec<u8>>,
+    symlink_target: Option<PathBuf>,
+}
+
+struct WorkspaceRoSnapshot {
+    root: PathBuf,
+    writable_exempt: Vec<PathBuf>,
+    is_git: bool,
+    entries: HashMap<PathBuf, RoFileEntry>,
+    dirs: BTreeSet<PathBuf>,
+}
+
+fn ws_ro_lock(root: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = canonicalize_best_effort(root);
+    Arc::clone(map.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))))
+}
+
+fn ro_writable_exempt_paths(policy: &SandboxPolicy) -> Vec<PathBuf> {
+    let mut out = vec![policy.project_scratchpad.clone(), policy.conv_scratchpad.clone(), policy.conv_assets.clone()];
+    if !policy.scratchpad_only_writes { out.push(policy.adapters_dir.clone()); }
+    if policy.extensions_writable { out.extend([&policy.extensions_dir, &policy.ephemeral_extensions_dir].into_iter().flatten().cloned()); }
+    if let Ok(g) = policy.extra_allowed.read() { out.extend(g.iter().cloned()); }
+    out.into_iter().map(|p| canonicalize_best_effort(&p)).collect()
+}
+
+fn ro_is_skipped(path: &Path, exempt: &[PathBuf]) -> bool {
+    if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| RO_SKIP_DIRS.contains(&n)) { return true; }
+    exempt.iter().any(|ex| path == ex || path.starts_with(ex))
+}
+
+fn capture_ro_snapshot(root: PathBuf, exempt: Vec<PathBuf>) -> WorkspaceRoSnapshot {
+    let root = canonicalize_best_effort(&root);
+    let is_git = root.join(".git").exists();
+    let (mut entries, mut dirs, mut stack, mut backup_used) = (HashMap::new(), BTreeSet::new(), vec![root.clone()], 0usize);
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            if entries.len() >= MAX_RO_SNAPSHOT_ENTRIES { break; }
+            let p = ent.path();
+            if ro_is_skipped(&p, &exempt) { continue; }
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            if meta.file_type().is_symlink() {
+                entries.insert(p.clone(), RoFileEntry { len: 0, mtime_ns: 0, hash: None, backup: None, symlink_target: fs::read_link(&p).ok() });
+            } else if meta.is_dir() {
+                dirs.insert(p.clone());
+                stack.push(p);
+            } else if meta.is_file() {
+                let len = meta.len();
+                let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+                let (hash, backup) = if len <= MAX_RO_BACKUP_FILE_BYTES && backup_used + (len as usize) <= MAX_RO_BACKUP_TOTAL_BYTES {
+                    match fs::read(&p) {
+                        Ok(bytes) => {
+                            let h = *blake3::hash(&bytes).as_bytes();
+                            backup_used += bytes.len();
+                            (Some(h), Some(bytes))
+                        }
+                        Err(_) => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                entries.insert(p, RoFileEntry { len, mtime_ns, hash, backup, symlink_target: None });
+            }
+        }
+    }
+    WorkspaceRoSnapshot { root, writable_exempt: exempt, is_git, entries, dirs }
+}
+
+fn verify_and_revert_ro_snapshot(snap: WorkspaceRoSnapshot) -> Vec<String> {
+    let (mut cur_files, mut cur_dirs, mut stack) = (HashMap::new(), BTreeSet::new(), vec![snap.root.clone()]);
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            if cur_files.len() >= MAX_RO_SNAPSHOT_ENTRIES { break; }
+            let p = ent.path();
+            if ro_is_skipped(&p, &snap.writable_exempt) { continue; }
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            if meta.file_type().is_symlink() {
+                cur_files.insert(p.clone(), (0u64, 0u128, fs::read_link(&p).ok()));
+            } else if meta.is_dir() {
+                cur_dirs.insert(p.clone());
+                stack.push(p);
+            } else if meta.is_file() {
+                let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+                cur_files.insert(p, (meta.len(), mtime_ns, None));
+            }
+        }
+    }
+    let mut touched: BTreeSet<String> = BTreeSet::new();
+    let mut git_restore: Vec<PathBuf> = Vec::new();
+    let rel_str = |p: &Path| p.strip_prefix(&snap.root).unwrap_or(p).display().to_string();
+
+    // 1. Delete newly created files.
+    for p in cur_files.keys() {
+        if !snap.entries.contains_key(p) {
+            touched.insert(format!("created {}", rel_str(p)));
+            let _ = fs::remove_file(p);
+        }
+    }
+    // 2. Restore modified or deleted files.
+    for (p, old) in &snap.entries {
+        let changed = match cur_files.get(p) {
+            None => true,
+            Some((len, mtime_ns, sym)) => {
+                if old.symlink_target.is_some() || sym.is_some() {
+                    old.symlink_target != *sym
+                } else if *len != old.len || *mtime_ns != old.mtime_ns {
+                    true
+                } else if let Some(old_h) = old.hash {
+                    fs::read(p).map(|b| *blake3::hash(&b).as_bytes() != old_h).unwrap_or(true)
+                } else {
+                    false
+                }
+            }
+        };
+        if !changed { continue; }
+        let kind = if cur_files.contains_key(p) { "modified" } else { "deleted" };
+        touched.insert(format!("{kind} {}", rel_str(p)));
+        if let Some(target) = &old.symlink_target {
+            let _ = fs::remove_file(p);
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(target, p);
+        } else if let Some(bytes) = &old.backup {
+            if let Some(par) = p.parent() { let _ = fs::create_dir_all(par); }
+            let _ = fs::write(p, bytes);
+        } else if snap.is_git && let Ok(rel) = p.strip_prefix(&snap.root) {
+            git_restore.push(rel.to_path_buf());
+        }
+    }
+    if !git_restore.is_empty() {
+        let _ = std::process::Command::new("git").arg("-C").arg(&snap.root).args(["checkout", "HEAD", "--"]).args(&git_restore).output();
+    }
+    // 3. Remove newly created directories (deepest first).
+    let mut new_dirs: Vec<PathBuf> = cur_dirs.difference(&snap.dirs).cloned().collect();
+    new_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    for d in new_dirs {
+        touched.insert(format!("created {}/", rel_str(&d)));
+        let _ = fs::remove_dir_all(&d);
+    }
+    touched.into_iter().collect()
+}
+
 pub async fn run_bash_sandboxed_ms(
     workspace: impl AsRef<Path>, command: &str, timeout_ms: u64, max_timeout_sec: u64,
     policy: &SandboxPolicy, approver: Option<&dyn PermissionApprover>,
 ) -> Result<BashToolResult> {
     let clamped_ms = timeout_ms.clamp(50, max_timeout_sec.max(1).saturating_mul(1000));
     let (started, mut extra_once, mut allow_net) = (Instant::now(), Vec::new(), false);
+    let ro_lock = (!policy.enabled && policy.workspace_readonly).then(|| ws_ro_lock(&policy.project_root));
+    let _ro_guard = match &ro_lock { Some(m) => Some(m.lock().await), None => None };
+    let ro_snap = if ro_lock.is_some() {
+        let (root, exempt) = (policy.project_root.clone(), ro_writable_exempt_paths(policy));
+        Some(tokio::task::spawn_blocking(move || capture_ro_snapshot(root, exempt)).await.context("workspace readonly snapshot panicked")?)
+    } else {
+        None
+    };
     let mut out = run_caged_command_with_net(workspace.as_ref(), command, clamped_ms, policy, &extra_once, allow_net).await?;
+    if let Some(snap) = ro_snap {
+        let touched = tokio::task::spawn_blocking(move || verify_and_revert_ro_snapshot(snap)).await.context("workspace readonly verify panicked")?;
+        if !touched.is_empty() {
+            let elapsed_ms = started.elapsed().as_millis();
+            crate::system_log::emit(None, None, crate::system_log::SystemEventKind::SandboxEvent {
+                agent: "workspace_readonly_guard".into(), command: command.chars().take(160).collect(),
+                denied_paths: touched.len(), denied_network: false, decision: "reverted_denied".into(),
+            });
+            let list: String = touched.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
+            let extra = if touched.len() > 12 { format!(" (+{} more)", touched.len() - 12) } else { String::new() };
+            let msg = format!(
+                "SANDBOX DENIED [workspace_readonly]: This agent has read-only access to workspace '{}' and cannot modify files ({list}{extra}). All workspace edits were reverted. Executor implements workspace changes later; write ONLY to your assigned Probe folder, scratchpad, or `/tmp`.",
+                policy.project_root.display()
+            );
+            return Ok(BashToolResult { command: command.into(), timeout_ms: clamped_ms, exit_code: Some(1), timed_out: false, stdout: String::new(), stderr: msg, elapsed_ms, withheld_budget: false, sandbox_denied: true });
+        }
+    }
     let mut denied_banner: Option<String> = None;
     let can_esc_net = out.denied_network && !policy.is_network_allowed();
     if policy.enabled && !out.timed_out && out.exit_code != Some(0) && (!out.denied_paths.is_empty() || can_esc_net) {

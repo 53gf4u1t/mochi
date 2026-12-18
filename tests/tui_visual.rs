@@ -479,8 +479,8 @@ fn opentui_setup_wizard_renders_all_steps_with_intuitive_shortcuts_and_zero_alt(
 #[test]
 fn agent_prompts_enforce_pragmatic_asd_ste100_without_constraining_think() {
     let comp = mochi::prompts::companion_system_prompt("concise", "/w", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/t/comp_full.jsonl"));
-    let spec = mochi::prompts::specifier_system_prompt("p", "/w", "demo", "/p/demo.rs", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/t/spec_full.jsonl"));
-    let exp = mochi::prompts::exploiter_system_prompt("/w", "demo", "/p/demo.rs", "/cs", "/ps", "/ext", "/eph", Some("/t/exp_full.jsonl"));
+    let spec = mochi::prompts::specifier_system_prompt("p", "/w", "demo", "/p/demo", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/t/spec_full.jsonl"));
+    let exp = mochi::prompts::exploiter_system_prompt("/w", "demo", "/p/demo", "/cs", "/ps", "/ext", "/eph", Some("/t/exp_full.jsonl"));
     let exec = mochi::prompts::executor_system_prompt("p", "[]", "/ps", "/cs", "/ca", "/a", "/ext", "/eph", true, 5, Some("/t/exec_full.jsonl"));
 
     assert!(comp.contains("ASD-STE100") && comp.contains("`<think>` unconstrained"));
@@ -981,15 +981,13 @@ async fn companion_ask_project_fact_back_and_forth_jargon_stripping() -> Result<
         "objective": "What database are we using?", "why": "Answer user question accurately",
         "known_facts": [], "hypotheses": [], "artifacts": [],
         "requirements": ["Identify database technology"], "prohibitions": [], "non_goals": [],
-        "expected_output": "Short factual answer", "done_when": ["Database identified from codebase"],
-        "contingency": null
+        "expected_output": "Short factual answer", "done_when": ["Database identified from codebase"]
     }).to_string();
     let q2 = serde_json::json!({
         "objective": "Explain SQLite WAL mode in plain non-technical language", "why": "User needs jargon-free explanation",
         "known_facts": ["Codebase uses SQLite WAL mode"], "hypotheses": [], "artifacts": [],
         "requirements": ["Translate to plain user impact"], "prohibitions": [], "non_goals": [],
-        "expected_output": "Plain language summary", "done_when": ["No technical jargon remains"],
-        "contingency": null
+        "expected_output": "Plain language summary", "done_when": ["No technical jargon remains"]
     }).to_string();
     let llm = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("f1", "ask_project_fact", q1),

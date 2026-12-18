@@ -509,7 +509,12 @@ impl AppState {
             "/setup" | "/providers" => { self.wizard.active = true; None } "/models" => self.open_quick_picker(None, None),
             "/profile" | "/profiles" => { self.open_profile_modal(None); None } "/sessions" => Some(self.open_sessions_modal()),
             "/help" => { self.help_open = true; None } "/quit" | "/exit" => { self.should_quit = true; None }
+            "/learn" => { self.push_toast(ToastItem::info("Running /learn via SystemEnhancer...")); Some(UiCommand::RunLearn { focus: None, rev: self.ext_rev }) }
             _ => if let Some(name) = trimmed.strip_prefix("/profile ").map(str::trim).filter(|s| !s.is_empty()) { self.apply_profile_named(name).then_some(UiCommand::ProviderSwitched) }
+                else if let Some(focus) = trimmed.strip_prefix("/learn ").map(str::trim).filter(|s| !s.is_empty()) {
+                    self.push_toast(ToastItem::info("Running /learn via SystemEnhancer..."));
+                    Some(UiCommand::RunLearn { focus: Some(focus.to_string()), rev: self.ext_rev })
+                }
                 else if let Some(cmd) = parse_palette_slash(trimmed) { Some(cmd) }
                 else { self.push_toast(ToastItem::info(format!("Unknown command: {trimmed}"))); None },
         }

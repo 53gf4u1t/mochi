@@ -91,7 +91,7 @@ pub enum CloneCommands {
 
 #[derive(Subcommand)]
 pub enum ProbeCommands {
-    #[command(about = "Compile a Rust Probe folder (`probes/<slug>/`), validate `//!` metadata + `--describe` + `public/`/`private/` cases, and optionally run `--check <case>`")]
+    #[command(about = "Compile a Rust Probe folder (`probes/<slug>/`), validate `meta.json`/`//!` metadata + `--describe` + `public/`/`private/` cases, and optionally run `--check <case>`")]
     Check {
         #[arg(help = "Path to the Probe folder (`probes/<slug>`) or `probe.rs`")] path: PathBuf,
         #[arg(long = "case", help = "Optional case ID from `public/` or `private/` to test via `--check <case>`")] case_id: Option<String>,
@@ -650,6 +650,20 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
         println!();
         return Ok(());
     }
+}
+
+pub async fn run_learn_cmd(cfg: &MochiConfig, settings: &UserSettings, focus: Option<&str>) -> Result<()> {
+    let f = CliFmt::auto();
+    let chain = ProviderChainClient::from_settings(settings, Some(&cfg.responses_url))
+        .context("No provider credentials configured. Run `mochi auth login` or `mochi setup`.")?;
+    let llm: Arc<dyn LlmClient> = Arc::new(
+        SystemLogLlmClient::with_shared_and_log(Arc::new(chain), Arc::new(Mutex::new(TokenUsageTotals::default())), global_log())
+            .with_run_context(Instant::now(), cfg.enhancer_model.clone(), cfg.conversation_dir.clone(), cfg.project_id.clone(), cfg.conversation_id.clone()),
+    );
+    f.info("Running SystemEnhancer `/learn` review on active conversation...");
+    let outcome = crate::ext_maintainer::run_learn_from_conversation(cfg, llm, focus).await?;
+    f.ok(outcome);
+    Ok(())
 }
 
 pub fn run_log_cmd(tail: usize, kind: Option<&str>, agent: Option<&str>, summary: bool, json_out: bool, file: Option<&Path>) -> Result<()> {

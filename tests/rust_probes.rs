@@ -1288,5 +1288,53 @@ fn main() {
     fs::write(bad_ext_dir.join("probe.rs"), fs::read_to_string(adder_dir.join("probe.rs"))?.replace("\"adder\"", "\"bad_ext\""))?;
     fs::write(bad_ext_dir.join("public/readme.txt"), "not json")?;
     assert!(load_rust_probe_caged(&bad_ext_dir, &bin_dir, None, true).unwrap_err().to_string().contains("non-JSON"));
+
+    //    (f) stray Cargo.toml / src/ / target/ inside Probe folder rejected cleanly!
+    for stray in ["Cargo.toml", "Cargo.lock"] {
+        let stray_dir = probes_dir.join(format!("stray_{}", stray.replace('.', "_")));
+        fs::create_dir_all(stray_dir.join("public"))?;
+        fs::write(stray_dir.join("probe.rs"), fs::read_to_string(adder_dir.join("probe.rs"))?)?;
+        fs::write(stray_dir.join("public/c1.json"), r#"{"action":"add","payload":{"a":1,"b":2},"expected":{"sum":3}}"#)?;
+        fs::write(stray_dir.join(stray), "[package]\nname = \"bad\"\n")?;
+        let err = load_rust_probe_caged(&stray_dir, &bin_dir, None, true).unwrap_err().to_string();
+        assert!(err.contains("NOT a Cargo crate") && err.contains("mochi probe check"), "got: {err}");
+    }
+    let stray_src_dir = probes_dir.join("stray_src");
+    fs::create_dir_all(stray_src_dir.join("public"))?;
+    fs::create_dir_all(stray_src_dir.join("src"))?;
+    fs::write(stray_src_dir.join("probe.rs"), fs::read_to_string(adder_dir.join("probe.rs"))?)?;
+    fs::write(stray_src_dir.join("public/c1.json"), r#"{"action":"add","payload":{"a":1,"b":2},"expected":{"sum":3}}"#)?;
+    assert!(load_rust_probe_caged(&stray_src_dir, &bin_dir, None, true).unwrap_err().to_string().contains("NOT a Cargo crate"));
+
+    //    (g) Runtime-managed `meta.json` loads cleanly WITHOUT any `//! @id`/`@summary`/`@constraints` header comments!
+    let meta_dir = probes_dir.join("meta_only");
+    fs::create_dir_all(meta_dir.join("public"))?;
+    fs::write(meta_dir.join("probe.rs"), r####"use std::io::Read;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"meta_only","spec_code":"observed.ok == true"}"#);
+    } else if args.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new(); let _ = std::io::stdin().read_to_string(&mut s);
+        let obs = s.split("\"observed\":").nth(1).unwrap_or("");
+        if !obs.contains("\"ok\":true") { std::process::exit(1); }
+    }
+}
+"####)?;
+    fs::write(meta_dir.join("public/c1.json"), r#"{"action":"run","payload":{},"expected":{"ok":true}}"#)?;
+    mochi::ledger::save_probe_meta(&meta_dir, &mochi::ledger::ProbeMeta {
+        id: "meta_only".into(),
+        summary: "Runtime-managed metadata test".into(),
+        rationale: "Zero header boilerplate".into(),
+        context: String::new(),
+        stake: 9,
+        constraints: vec!["No online solutions".into()],
+    })?;
+    let meta_spec = load_rust_probe_caged(&meta_dir, &bin_dir, None, true)?;
+    assert_eq!(meta_spec.summary.as_deref(), Some("Runtime-managed metadata test"));
+    assert_eq!(meta_spec.constraints, vec!["No online solutions".to_string()]);
+    assert_eq!(meta_spec.requests[0].effective_stake(), 9);
+    let check_ok = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, None, None, None, true).await?;
+    assert!(check_ok.contains("ok: compiled"), "mochi probe check must accept meta.json without //! @id: {check_ok}");
     Ok(())
 }

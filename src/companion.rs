@@ -74,8 +74,12 @@ impl CommitProbePlanArgs {
     fn from_wire_value(v: &serde_json::Value) -> Result<Self> {
         let obj = v.as_object().ok_or_else(|| anyhow!("commit_probe_plan args must be an object"))?;
         let summary = obj.get("summary").and_then(|x| x.as_str()).ok_or_else(|| anyhow!("missing summary"))?.to_string();
+        let prohibitions: Vec<String> = obj.get("prohibitions").and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let raw_upserts = obj.get("upsert_probes").and_then(|x| x.as_array()).ok_or_else(|| anyhow!("missing upsert_probes"))?;
-        let upsert_probes = raw_upserts.iter().map(|it| ProbePlanItem::from_wire_value(it).map_err(|es| anyhow!("{}", es.join("; ")))).collect::<Result<Vec<_>>>()?;
+        let upsert_probes = raw_upserts.iter()
+            .map(|it| ProbePlanItem::from_wire_value(it).map(|p| p.with_prohibitions(&prohibitions)).map_err(|es| anyhow!("{}", es.join("; "))))
+            .collect::<Result<Vec<_>>>()?;
         let remove_probes = obj.get("remove_probes").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
         Ok(Self { upsert_probes, remove_probes, summary })
     }
@@ -84,8 +88,8 @@ impl CommitProbePlanArgs {
 struct DispatchDirectArgs { summary: String, packet: DelegationPacket }
 impl DispatchDirectArgs {
     fn from_wire_value(v: &serde_json::Value) -> Result<Self> {
-        let summary = v.get("summary").and_then(|x| x.as_str()).ok_or_else(|| anyhow!("missing summary"))?.to_string();
         let packet = DelegationPacket::parse_and_validate_stage1(v).map_err(|es| anyhow!("{}", es.join("; ")))?;
+        let summary = packet.mission.objective.clone();
         Ok(Self { summary, packet })
     }
 }

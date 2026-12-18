@@ -23,22 +23,29 @@ const MAX_CONCURRENT_PROBE_AUTHORS: usize = 4;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbePlanItem {
     pub probe_name: String,
-    pub probe_id: String,
     pub stake: u8,
     pub packet: DelegationPacket,
 }
 
 impl ProbePlanItem {
-    /// Parses a flat wire JSON item (`probe_name`, `probe_id`, `stake`, plus 11 flat delegation fields).
+    /// Parses a flat wire JSON item (`probe_name`, `stake`, plus 9 flat delegation fields; `prohibitions` stamped from plan top level).
     pub fn from_wire_value(v: &serde_json::Value) -> std::result::Result<Self, Vec<String>> {
-        let packet = DelegationPacket::parse_and_validate_stage1(v)?;
+        let packet = DelegationPacket::parse_and_validate_stage1_probe_item(v)?;
         let probe_name = v.get("probe_name").and_then(serde_json::Value::as_str).unwrap_or("").trim().to_string();
-        let probe_id = v.get("probe_id").and_then(serde_json::Value::as_str).unwrap_or("").trim().to_string();
         let stake = v.get("stake").and_then(serde_json::Value::as_u64).unwrap_or(0) as u8;
-        if probe_name.is_empty() || probe_id.is_empty() || !(1..=10).contains(&stake) {
-            return Err(vec!["Invalid `probe_name`, `probe_id`, or `stake` (1..=10).".into()]);
+        if probe_name.is_empty() || !(1..=10).contains(&stake) {
+            return Err(vec!["Invalid `probe_name` or `stake` (1..=10).".into()]);
         }
-        Ok(Self { probe_name, probe_id, stake, packet })
+        Ok(Self { probe_name, stake, packet })
+    }
+    pub fn with_prohibitions(mut self, prohibitions: &[String]) -> Self {
+        for p in prohibitions {
+            let t = p.trim();
+            if !t.is_empty() && !self.packet.boundaries.prohibitions.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                self.packet.boundaries.prohibitions.push(t.to_string());
+            }
+        }
+        self
     }
 }
 

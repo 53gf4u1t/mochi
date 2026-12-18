@@ -23,7 +23,7 @@ const SCHEMA_ECHO_MARKERS: &[&str] = &[
     "unverified candidate leads to test", "exact file, attachment, or url references",
     "mandatory requirements, invariants, or facts needed", "exact user-stated bans, process rules, or hard limits",
     "additional user-stated bans or source restrictions", "concrete out-of-scope exclusions",
-    "non-obvious fallback if blocked or assumption fails", "specific new question or unanswered gap",
+    "specific new question or unanswered gap",
     "why the prior report did not resolve this gap", "falsifiable hypothesis to test empirically",
     "exact command or check that proves or falsifies this claim", "specific failure vector, shortcut, or edge case",
     "concrete step or check preventing that failure", "observable check proving the entire objective is complete",
@@ -31,7 +31,7 @@ const SCHEMA_ECHO_MARKERS: &[&str] = &[
 fn default_plan_version() -> u32 { 1 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DelegationPacket { pub mission: MissionSection, pub situation: SituationSection, pub boundaries: BoundariesSection, pub acceptance: AcceptanceSection, #[serde(default, skip_serializing_if = "Option::is_none")] pub contingency: Option<String> }
+pub struct DelegationPacket { pub mission: MissionSection, pub situation: SituationSection, pub boundaries: BoundariesSection, pub acceptance: AcceptanceSection }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MissionSection { pub objective: String, pub why: String }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -75,8 +75,8 @@ pub struct PreMortemItem { pub failure_mode: String, pub mitigation: String }
 #[derive(Deserialize)]
 struct FlatDelegationWire {
     objective: String, why: String, known_facts: Vec<String>, hypotheses: Vec<String>, artifacts: Vec<String>,
-    requirements: Vec<String>, prohibitions: Vec<String>, non_goals: Vec<String>,
-    expected_output: String, done_when: Vec<String>, contingency: Option<String>,
+    requirements: Vec<String>, #[serde(default)] prohibitions: Vec<String>, non_goals: Vec<String>,
+    expected_output: String, done_when: Vec<String>,
 }
 #[derive(Deserialize)]
 struct FlatEscalationWire {
@@ -147,9 +147,12 @@ fn require_object_keys(obj: &Map<String, Value>, keys: &[&str], errs: &mut Vec<S
 
 impl AgentPlan {
     pub fn parse_and_validate_stage1(v: &Value, require_known_facts: bool) -> std::result::Result<Self, Vec<String>> {
+        Self::parse_and_validate_stage1_with_prior(v, require_known_facts, &HashSet::new())
+    }
+    pub fn parse_and_validate_stage1_with_prior(v: &Value, require_known_facts: bool, prior_step_ids: &HashSet<String>) -> std::result::Result<Self, Vec<String>> {
         let mut errs = Vec::new();
         let Some(obj) = v.as_object() else { return Err(vec!["Plan must be a JSON object.".into()]); };
-        require_object_keys(obj, &["objective", "known_facts", "hypotheses", "rejected_hypotheses", "steps", "pre_mortem", "verification_gate", "prohibitions"], &mut errs);
+        require_object_keys(obj, &["objective", "known_facts", "hypotheses", "rejected_hypotheses", "steps", "pre_mortem", "verification_gate"], &mut errs);
         if !errs.is_empty() { return Err(errs); }
         let plan: Self = serde_json::from_value(v.clone()).map_err(|e| vec![format!("Invalid AgentPlan field types: {e}")])?;
         let mut s1 = Stage1Errors::default();
@@ -157,7 +160,6 @@ impl AgentPlan {
         validate_string_list("known_facts", &plan.known_facts, require_known_facts, &mut s1);
         validate_string_list("rejected_hypotheses", &plan.rejected_hypotheses, false, &mut s1);
         validate_string_list("verification_gate", &plan.verification_gate, true, &mut s1);
-        validate_string_list("prohibitions", &plan.prohibitions, false, &mut s1);
         if !require_known_facts && plan.known_facts.is_empty() && plan.hypotheses.is_empty() { s1.push("`hypotheses` requires at least one falsifiable claim + test when `known_facts` is empty.".into()); }
         for (i, h) in plan.hypotheses.iter().enumerate() { validate_core_text(&format!("hypotheses[{i}].claim"), &h.claim, 8, &mut s1); validate_core_text(&format!("hypotheses[{i}].test"), &h.test, 8, &mut s1); }
         if plan.steps.len() < 2 { s1.push("`steps` must break work into at least 2 concrete steps (group independent steps under the same `batch` to run in parallel).".into()); }
@@ -173,8 +175,10 @@ impl AgentPlan {
         }
         for (i, st) in plan.steps.iter().enumerate() {
             for dep in &st.depends_on {
-                match id_batch.get(dep.trim()) {
-                    None => s1.push(format!("`steps[{i}].depends_on` references unknown step id `{dep}`.")),
+                let d = dep.trim();
+                match id_batch.get(d) {
+                    None if prior_step_ids.contains(d) => {}
+                    None => s1.push(format!("`steps[{i}].depends_on` references unknown step id `{dep}` (only cite earlier-batch IDs from this plan or completed Turn-1 step IDs).")),
                     Some(&db) if db >= st.batch => s1.push(format!("`steps[{i}]` (batch {}) depends on `{dep}` (batch {db}); dependencies must sit in an earlier batch.", st.batch)),
                     Some(_) => {}
                 }
@@ -195,14 +199,20 @@ impl DelegationPacket {
     #[cfg(any(test, feature = "test-support"))]
     pub fn simple(objective: impl Into<String>, why: impl Into<String>, expected_output: impl Into<String>, done_when: impl Into<String>) -> Self {
         let obj = objective.into();
-        Self { mission: MissionSection { objective: obj.clone(), why: why.into() }, situation: SituationSection::default(), boundaries: BoundariesSection { requirements: vec![obj], prohibitions: vec![], non_goals: vec![] }, acceptance: AcceptanceSection { expected_output: expected_output.into(), done_when: vec![done_when.into()] }, contingency: None }
+        Self { mission: MissionSection { objective: obj.clone(), why: why.into() }, situation: SituationSection::default(), boundaries: BoundariesSection { requirements: vec![obj], prohibitions: vec![], non_goals: vec![] }, acceptance: AcceptanceSection { expected_output: expected_output.into(), done_when: vec![done_when.into()] } }
     }
     /// Parses a flat wire JSON object into a canonical sectioned `DelegationPacket`.
     pub fn parse_and_validate_stage1(v: &Value) -> std::result::Result<Self, Vec<String>> {
+        Self::parse_and_validate_stage1_with_keys(v, DELEGATION_REQUIRED_KEYS)
+    }
+    /// Parses a Probe plan item where `prohibitions` is hoisted to the top-level plan object.
+    pub fn parse_and_validate_stage1_probe_item(v: &Value) -> std::result::Result<Self, Vec<String>> {
+        Self::parse_and_validate_stage1_with_keys(v, DELEGATION_PROBE_REQUIRED_KEYS)
+    }
+    fn parse_and_validate_stage1_with_keys(v: &Value, required_keys: &[&str]) -> std::result::Result<Self, Vec<String>> {
         let mut errs = Vec::new();
         let Some(obj) = v.as_object() else { return Err(vec!["Delegation packet must be a JSON object.".into()]); };
-        require_object_keys(obj, DELEGATION_REQUIRED_KEYS, &mut errs);
-        if let Some(c) = obj.get("contingency") && !c.is_null() && !c.is_string() { errs.push("`contingency` must be a string or literal JSON null.".into()); }
+        require_object_keys(obj, required_keys, &mut errs);
         if !errs.is_empty() { return Err(errs); }
         let w: FlatDelegationWire = serde_json::from_value(v.clone()).map_err(|e| vec![format!("Invalid DelegationPacket field types: {e}")])?;
         let packet = Self {
@@ -210,7 +220,6 @@ impl DelegationPacket {
             situation: SituationSection { known_facts: w.known_facts, hypotheses: w.hypotheses, artifacts: w.artifacts },
             boundaries: BoundariesSection { requirements: w.requirements, prohibitions: w.prohibitions, non_goals: w.non_goals },
             acceptance: AcceptanceSection { expected_output: w.expected_output, done_when: w.done_when },
-            contingency: w.contingency,
         };
         let mut s1 = Stage1Errors::default(); packet.validate_stage1_struct(&mut s1); s1.finish(packet)
     }
@@ -226,12 +235,6 @@ impl DelegationPacket {
         validate_string_list("non_goals", &self.boundaries.non_goals, false, errs);
         validate_core_text("expected_output", &self.acceptance.expected_output, 8, errs);
         validate_string_list("done_when", &self.acceptance.done_when, true, errs);
-        if let Some(fb) = &self.contingency {
-            let t = fb.trim();
-            if is_placeholder_sentinel(t) { errs.push(format!("`contingency` contains placeholder {t:?}; pass literal JSON `null` (unquoted) when unused, never the string \"None\".")); }
-            else if is_schema_echo(t) { errs.push_echo("contingency".into()); }
-            else if t.len() < 8 { errs.push("`contingency` is too brief; pass JSON `null` or state a concrete fallback.".into()); }
-        }
     }
     pub fn to_wire_json(&self) -> Value {
         json!({
@@ -239,7 +242,6 @@ impl DelegationPacket {
             "known_facts": self.situation.known_facts, "hypotheses": self.situation.hypotheses, "artifacts": self.situation.artifacts,
             "requirements": self.boundaries.requirements, "prohibitions": self.boundaries.prohibitions, "non_goals": self.boundaries.non_goals,
             "expected_output": self.acceptance.expected_output, "done_when": self.acceptance.done_when,
-            "contingency": self.contingency,
         })
     }
 }
@@ -307,69 +309,73 @@ fn obj_schema<const N: usize>(desc: Option<&str>, props: [(&str, Value); N], req
 
 pub fn agent_plan_schema() -> Value {
     obj_schema(None, [
-        ("objective", str_prop("Concrete goal and verified end-state for this session.")),
-        ("known_facts", str_arr_prop(None, "Direct observations from your own tool outputs (exact paths, symbols, versions, errors, command results). Pass [] on Turn 1; MUST be populated on Turn-2 revision—never copy prompt text.")),
-        ("hypotheses", arr_prop(obj_schema(None, [("claim", str_prop("Falsifiable hypothesis to test empirically.")), ("test", str_prop("Exact command or check that proves or falsifies this claim."))], &["claim", "test"]), None, "Array of {claim, test} objects (NOT plain strings) for falsifiable leads to test empirically ([] if all facts are already confirmed).")),
-        ("rejected_hypotheses", str_arr_prop(None, "Disproved leads from earlier batches so you never retry dead ends ([] on Turn 1).")),
+        ("objective", str_prop("Role-scoped goal and verified end-state.")),
+        ("known_facts", str_arr_prop(None, "Observed tool facts (paths, symbols, versions, errors); [] on Turn 1, populated on Turn 2.")),
+        ("hypotheses", arr_prop(obj_schema(None, [("claim", str_prop("Falsifiable claim.")), ("test", str_prop("Check proving/falsifying claim."))], &["claim", "test"]), None, "{claim, test} list ([] if confirmed).")),
+        ("rejected_hypotheses", str_arr_prop(None, "Disproved leads ([] on Turn 1).")),
         ("steps", arr_prop(obj_schema(None, [
-            ("id", str_prop("Short unique step ID (e.g. s1, s2).")), ("batch", int_prop(1, "Parallel execution wave (1 = first batch of parallel tool calls, 2 = next wave, ...).")),
-            ("depends_on", str_arr_prop(None, "Step IDs from THIS plan's steps array with a strictly smaller batch number ([] for batch 1 or already-completed steps).")),
-            ("action", str_prop("Specific command, inspection, edit, attack, or check to perform.")),
-            ("targets", str_arr_prop(Some(1), "Exact files, symbols, commands, or URLs this step touches.")),
-            ("verify_by", str_prop("Observable output or exit condition proving this step succeeded.")),
-        ], &["id", "batch", "depends_on", "action", "targets", "verify_by"]), Some(2), "Array of {id, batch, depends_on, action, targets, verify_by} DAG step objects (min 2). Share one `batch` integer across independent parallel calls.")),
-        ("pre_mortem", arr_prop(obj_schema(None, [("failure_mode", str_prop("Specific failure vector, shortcut, or edge case that could break this plan.")), ("mitigation", str_prop("Concrete step or check preventing that failure."))], &["failure_mode", "mitigation"]), Some(1), "Array of {failure_mode, mitigation} objects (min 1): concrete ways your first attempt could fail or get bypassed and how you prevent each.")),
-        ("verification_gate", str_arr_prop(Some(1), "Observable checks proving the entire objective is complete.")),
-        ("prohibitions", str_arr_prop(None, "Active user bans/constraints from your contract ([] if none; never invent generic cautions).")),
-    ], &["objective", "known_facts", "hypotheses", "rejected_hypotheses", "steps", "pre_mortem", "verification_gate", "prohibitions"])
+            ("id", str_prop("Step ID (s1, s2).")), ("batch", int_prop(1, "Parallel wave (>=1).")),
+            ("depends_on", str_arr_prop(None, "Prior-batch or Turn-1 step IDs ([] for batch 1).")),
+            ("action", str_prop("Role-allowed command, read, write, or check.")),
+            ("targets", str_arr_prop(Some(1), "Files, symbols, commands, or URLs touched.")),
+            ("verify_by", str_prop("Observable success condition.")),
+        ], &["id", "batch", "depends_on", "action", "targets", "verify_by"]), Some(2), "DAG steps (min 2; share `batch` for parallel calls).")),
+        ("pre_mortem", arr_prop(obj_schema(None, [("failure_mode", str_prop("Specific failure or edge case.")), ("mitigation", str_prop("Step or check preventing it."))], &["failure_mode", "mitigation"]), Some(1), "{failure_mode, mitigation} list (min 1).")),
+        ("verification_gate", str_arr_prop(Some(1), "Observable completion checks.")),
+    ], &["objective", "known_facts", "hypotheses", "rejected_hypotheses", "steps", "pre_mortem", "verification_gate"])
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn sample_plan_json(with_facts: bool, prohibs: &[&str]) -> String {
+pub fn sample_plan_json(with_facts: bool, _prohibs: &[&str]) -> String {
     let facts: Vec<&str> = if with_facts { vec!["Observed workspace target files and runtime behavior via initial recon batch"] } else { vec![] };
     json!({
         "objective": "Execute assigned verification and implementation workflow cleanly", "known_facts": facts,
         "hypotheses": [{"claim": "Target behavior reproduces locally", "test": "Run targeted local check in batch 1"}], "rejected_hypotheses": [],
         "steps": [
             {"id": "s1", "batch": 1, "depends_on": [], "action": "Run targeted recon and reproduction check", "targets": ["workspace"], "verify_by": "Observed command output"},
-            {"id": "s2", "batch": 2, "depends_on": ["s1"], "action": "Apply verified change and run probe verification", "targets": ["workspace", "probe"], "verify_by": "Exit 0 from verification"}
+            {"id": "s2", "batch": 2, "depends_on": ["s1"], "action": "Execute verified deliverable or probe authoring step", "targets": ["target"], "verify_by": "Exit 0 from verification"}
         ],
         "pre_mortem": [{"failure_mode": "Missing edge case or contract key mismatch", "mitigation": "Verify exact schema and failure paths via local run"}],
-        "verification_gate": ["All probe requests pass with exit 0 and clean workspace"], "prohibitions": prohibs
+        "verification_gate": ["All checks pass with exit 0"]
     }).to_string()
 }
 
-pub const DELEGATION_REQUIRED_KEYS: &[&str] = &["objective", "why", "known_facts", "hypotheses", "artifacts", "requirements", "prohibitions", "non_goals", "expected_output", "done_when", "contingency"];
+pub const DELEGATION_REQUIRED_KEYS: &[&str] = &["objective", "why", "known_facts", "hypotheses", "artifacts", "requirements", "prohibitions", "non_goals", "expected_output", "done_when"];
+pub const DELEGATION_PROBE_REQUIRED_KEYS: &[&str] = &["objective", "why", "known_facts", "hypotheses", "artifacts", "requirements", "non_goals", "expected_output", "done_when"];
 pub fn delegation_schema_properties_for(recipient: Entity) -> Map<String, Value> {
-    let (obj_d, out_d, done_d) = match recipient {
-        Entity::Specifier => ("Finished, working deliverable or fixed system end-state for Specifier to verify via a Probe (WHAT works when done, NOT diagnosis or HOW).", "Working artifact, fixed runtime behavior, or verified deliverable state Executor must produce to pass this Probe.", "Observable pass criteria satisfied ONLY after Executor fixes the bug or builds the working deliverable."),
-        Entity::FastPathExecutor => ("Exact localized behavior change for FastPathExecutor to implement in the workspace.", "Updated workspace files and observable behavior expected after the localized edit.", "Observable checks proving the localized edit works without regressing existing Probes."),
-        Entity::ProjectFactAgent => ("Self-contained read-only factual question for ProjectFactAgent to answer from the codebase or workspace.", "Exact facts, symbols, file citations, or concise report structure to return to Companion.", "Evidence-backed answers resolving every part of the factual question."),
-        Entity::SystemEnhancer => ("Exact Mochi skill, MCP server, or plugin installation, adaptation, or fix for SystemEnhancer.", "Installed/updated extension files, verification result, and git commit summary.", "Observable checks confirming the extension is valid, audited, tested, and committed."),
-        _ => ("Self-contained public-web research question for WebResearchAgent (never local source files).", "Exact external facts, docs, citations, or report structure to return to the caller.", "Source-cited facts answering every part of the research question."),
+    let (obj_d, out_d, done_d, prohib_d) = match recipient {
+        Entity::Specifier => ("Finished working deliverable end-state for Specifier to verify (WHAT, not diagnosis or HOW).", "Working deliverable or fixed behavior Executor must produce.", "Pass criteria satisfied ONLY after Executor builds/fixes deliverable.", "Explicit user bans only ([] if none)."),
+        Entity::FastPathExecutor => ("Localized behavior change for FastPathExecutor.", "Updated files and behavior expected.", "Checks proving localized edit works cleanly.", "Explicit user bans only ([] if none)."),
+        Entity::ProjectFactAgent => ("Read-only factual codebase question for ProjectFactAgent.", "Facts, citations, or report format for Companion.", "Evidence-backed answers to every part.", "Explicit user bans only ([] if none)."),
+        Entity::SystemEnhancer => ("Mochi skill, MCP, or plugin task for SystemEnhancer.", "Installed/updated extension files and git commit.", "Checks confirming extension is valid and committed.", "Explicit user bans only ([] if none)."),
+        _ => ("Public-web research question (never local files).", "External facts, docs, and source URLs.", "Source-cited answers to every part.", "Explicit user/source bans ([] inherits active task bans for workers)."),
     };
     [
-        ("objective", str_prop(obj_d)), ("why", str_prop("Higher-level purpose guiding judgment on surprises.")),
-        ("known_facts", str_arr_prop(None, "Verified facts or symptoms already confirmed (pass [] if none).")),
-        ("hypotheses", str_arr_prop(None, "Unverified candidate leads to test (pass [] if none; never invent).")),
-        ("artifacts", str_arr_prop(None, "Exact file, attachment, or URL references (pass [] if none).")),
-        ("requirements", str_arr_prop(Some(1), "Mandatory requirements, invariants, or facts needed.")),
-        ("prohibitions", str_arr_prop(None, "Exact user-stated bans, process rules, or hard limits (for example offline-only, no online solutions, forbidden sources). Downstream agents do not see chat history, so copy every user ban verbatim. Pass [] if the user stated none; never invent generic coding cautions.")),
-        ("non_goals", str_arr_prop(None, "Concrete out-of-scope exclusions (pass [] if none).")),
+        ("objective", str_prop(obj_d)), ("why", str_prop("Purpose guiding judgment.")),
+        ("known_facts", str_arr_prop(None, "Verified facts ([] if none).")),
+        ("hypotheses", str_arr_prop(None, "Unverified leads ([] if none).")),
+        ("artifacts", str_arr_prop(None, "Exact file/URL refs ([] if none).")),
+        ("requirements", str_arr_prop(Some(1), "Mandatory invariants or facts.")),
+        ("prohibitions", str_arr_prop(None, prohib_d)),
+        ("non_goals", str_arr_prop(None, "Out-of-scope exclusions ([] if none).")),
         ("expected_output", str_prop(out_d)), ("done_when", str_arr_prop(Some(1), done_d)),
-        ("contingency", json!({ "type": ["string", "null"], "description": "Non-obvious fallback if blocked or assumption fails; pass literal JSON null when unused (never \"None\")." })),
     ].into_iter().map(|(k, v)| (k.into(), v)).collect()
+}
+pub fn delegation_probe_schema_properties() -> Map<String, Value> {
+    let mut m = delegation_schema_properties_for(Entity::Specifier);
+    m.remove("prohibitions");
+    m
 }
 pub fn delegation_packet_schema_for(recipient: Entity) -> Value { json!({ "type": "object", "properties": Value::Object(delegation_schema_properties_for(recipient)), "required": DELEGATION_REQUIRED_KEYS, "additionalProperties": false }) }
 
 pub const FOLLOWUP_REQUIRED_KEYS: &[&str] = &["objective", "rationale", "new_facts", "requirements", "prohibitions"];
 pub fn followup_schema_properties() -> Map<String, Value> {
     [
-        ("objective", str_prop("Specific new question or unanswered gap.")),
-        ("rationale", str_prop("Why the prior report did not resolve this gap.")),
-        ("new_facts", str_arr_prop(None, "New verified facts learned since the prior exchange (pass [] if none).")),
-        ("requirements", str_arr_prop(Some(1), "Exact additional facts or format needed.")),
-        ("prohibitions", str_arr_prop(None, "Additional user-stated bans or source restrictions (pass [] if none; never invent generic cautions).")),
+        ("objective", str_prop("New question or gap.")),
+        ("rationale", str_prop("Why prior report missed it.")),
+        ("new_facts", str_arr_prop(None, "New facts ([] if none).")),
+        ("requirements", str_arr_prop(Some(1), "Additional facts or format.")),
+        ("prohibitions", str_arr_prop(None, "Extra bans ([] if none).")),
     ].into_iter().map(|(k, v)| (k.into(), v)).collect()
 }
 

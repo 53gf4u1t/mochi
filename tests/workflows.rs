@@ -319,16 +319,6 @@ async fn workflow_freehand_specifier_creates_rust_probe_and_self_prunes() -> Res
     cfg.max_hardening_rounds = 0; // focus this test on Companion -> Specifier v1 authoring & self-pruning
     let probe_dir = dir.path().join(".mochi/probes/smoke_rs_probe");
     let probe_src = probe_dir.join("probe.rs");
-    let bad_rust_src = r####"//! @id: smoke-rust-probe
-//! @sumary: typo key
-//! @context: Core harness verification
-//! @stake: 99
-fn main() {
-  if std::env::args().nth(1).as_deref() == Some("--describe") {
-    println!("{}", r#"{"name":"smoke_rs_probe","spec_code":"check ok"}"#);
-  }
-}
-"####;
     let good_rust_src = r####"//! @id: smoke-rust-probe
 //! @summary: Zero-dependency compiled Rust probe check
 //! @rationale: Fast compile and standalone binary execution
@@ -348,20 +338,20 @@ fn main() {
 }
 "####;
     let bad_cmd = format!(
-        "mkdir -p {}/public && cat <<'EOF' > {}\n{bad_rust_src}EOF\nprintf '%s' '{{\"action\":\"run\",\"payload\":{{}},\"expected\":{{\"ok\":true}},\"stake\":9}}' > {}/public/r1.json",
-        probe_dir.display(), probe_src.display(), probe_dir.display()
+        "mkdir -p {}/public && cat <<'EOF' > {}\n{good_rust_src}EOF\nprintf '%s' '[package]\nname = \"bad\"\n' > {}/Cargo.toml\nprintf '%s' '{{\"action\":\"run\",\"payload\":{{}},\"expected\":{{\"ok\":true}},\"stake\":9}}' > {}/public/r1.json",
+        probe_dir.display(), probe_src.display(), probe_dir.display(), probe_dir.display()
     );
-    let fix_cmd = format!("cat <<'EOF' > {}\n{good_rust_src}EOF", probe_src.display());
+    let fix_cmd = format!("rm -f {}/Cargo.toml", probe_dir.display());
     let plan_args = serde_json::json!({
         "upsert_probes": [{
-            "probe_name": "smoke_rs_probe", "probe_id": "smoke-rust-probe", "stake": 9,
+            "probe_name": "smoke_rs_probe", "stake": 9,
             "objective": "Verify zero-dependency Rust probe check", "why": "Fast compile and deterministic check",
             "known_facts": [], "hypotheses": [], "artifacts": [],
-            "requirements": ["Compile zero-dependency Rust probe"], "prohibitions": [], "non_goals": [],
-            "expected_output": "Compiled probe binary", "done_when": ["smoke_rs_probe.rs compiles and passes --describe"],
-            "contingency": null
+            "requirements": ["Compile zero-dependency Rust probe"], "non_goals": [],
+            "expected_output": "Compiled probe binary", "done_when": ["smoke_rs_probe.rs compiles and passes --describe"]
         }],
         "remove_probes": [],
+        "prohibitions": [],
         "summary": "Planned smoke_rs_probe covering all requirements"
     }).to_string();
     let mock = Arc::new(MockLlmClient::new([
@@ -405,11 +395,11 @@ fn main() {
     let p2_turn2_in = &calls[2].input;
     assert!(p2_turn2_in.iter().any(|it| matches!(it, mochi::llm::ResponseItem::FunctionCallOutput { call_id, .. } if call_id == "s_ls1")));
     assert!(p2_turn2_in.iter().any(|it| matches!(it, mochi::llm::ResponseItem::FunctionCallOutput { call_id, output } if call_id == "s_ls2" && output.contains("parallel_ok"))));
-    assert!(calls[5].input.last().unwrap().text().contains("LEDGER VALIDATION FAILED"));
-    // Programmatic LivingLedger reconciliation from smoke_rs_probe.rs metadata comments
+    assert!(calls[5].input.last().unwrap().text().contains("NOT a Cargo crate"));
+    // Programmatic LivingLedger reconciliation from runtime-managed meta.json
     let ledger = mochi::ledger::LivingLedger::load(cfg.ledger_path())?;
     assert_eq!(ledger.requirements.len(), 1);
-    assert_eq!(ledger.requirements[0].id, "smoke-rust-probe");
+    assert_eq!(ledger.requirements[0].id, "smoke_rs_probe");
     assert_eq!(ledger.requirements[0].probe_name.as_deref(), Some("smoke_rs_probe"));
     assert_eq!(ledger.requirements[0].stake, 9);
     assert!(ledger.requirements[0].is_high_stake());

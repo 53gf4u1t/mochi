@@ -114,18 +114,17 @@ fn mdp_json(objective: &str, why: &str, expected: &str, done_when: &str) -> serd
         "prohibitions": [],
         "non_goals": [],
         "expected_output": expected,
-        "done_when": [done_when],
-        "contingency": null
+        "done_when": [done_when]
     })
 }
 
-fn probe_item_json(name: &str, id: &str, stake: u8, objective: &str) -> serde_json::Value {
+fn probe_item_json(name: &str, _id: &str, stake: u8, objective: &str) -> serde_json::Value {
     let expected = format!("{name}.rs probe");
     let done = format!("{name} passes");
     let mut obj = mdp_json(objective, "Match user specification", &expected, &done);
     let map = obj.as_object_mut().unwrap();
+    map.remove("prohibitions");
     map.insert("probe_name".into(), json!(name));
-    map.insert("probe_id".into(), json!(id));
     map.insert("stake".into(), json!(stake));
     obj
 }
@@ -145,7 +144,7 @@ async fn fast_path_is_forbidden_when_no_probes_exist_yet() -> Result<()> {
         // Companion attempts fast path with 0 Probes -> MUST be rejected!
         mochi::llm::MockReply::from(ResponseItem::function_call("fp0", "dispatch_direct_executor", fp_bad.to_string())),
         // Falls back cleanly to commit_probe_plan
-        mochi::llm::MockReply::from(ResponseItem::function_call("cp1", "commit_probe_plan", json!({"upsert_probes": [probe_item_json("calc", "calc-val", 8, "Verify value.txt == 42")], "remove_probes": [], "summary": "plan calc"}).to_string())),
+        mochi::llm::MockReply::from(ResponseItem::function_call("cp1", "commit_probe_plan", json!({"upsert_probes": [probe_item_json("calc", "calc-val", 8, "Verify value.txt == 42")], "remove_probes": [], "prohibitions": [], "summary": "plan calc"}).to_string())),
         // Specifier authors calc.rs
         vec![
             ResponseItem::function_call("sp0", "plan", mochi::protocol::sample_plan_json(false, &[])),
@@ -265,8 +264,8 @@ async fn fast_path_reject_resumes_warm_executor_and_accept_launches_pure_specifi
 async fn companion_plan_dispatch_and_qa_pair_keep_clean_history() -> Result<()> {
     let tmp = tempdir()?;
     let cfg = MochiConfig::for_workspace(tmp.path());
-    let plan1 = json!({"upsert_probes": [probe_item_json("dash", "dash", 7, "Build a minimal dashboard")], "remove_probes": [], "summary": "Dashboard"}).to_string();
-    let plan2 = json!({"upsert_probes": [probe_item_json("dash", "dash", 7, "Build a minimal dashboard with CSV export")], "remove_probes": [], "summary": "CSV export"}).to_string();
+    let plan1 = json!({"upsert_probes": [probe_item_json("dash", "dash", 7, "Build a minimal dashboard")], "remove_probes": [], "prohibitions": [], "summary": "Dashboard"}).to_string();
+    let plan2 = json!({"upsert_probes": [probe_item_json("dash", "dash", 7, "Build a minimal dashboard with CSV export")], "remove_probes": [], "prohibitions": [], "summary": "CSV export"}).to_string();
     let mock = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("p1", "commit_probe_plan", plan1),
         ResponseItem::assistant("Got it — builders are on it."),
@@ -380,6 +379,7 @@ async fn companion_routes_simple_chat_questions_and_requirements_with_project_pe
     let plan_args = json!({
         "upsert_probes": [probe_item_json("habit_ui", "habit-ui", 8, "Build a clean habit tracker matching style_ref.png")],
         "remove_probes": [],
+        "prohibitions": [],
         "summary": "Habit tracker UI"
     }).to_string();
     let mock3 = Arc::new(MockLlmClient::new([

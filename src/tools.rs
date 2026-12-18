@@ -1,6 +1,6 @@
 use crate::envelope::Entity;
 use crate::openai_types::ToolDefinition;
-use crate::protocol::{DELEGATION_REQUIRED_KEYS, agent_plan_schema, delegation_packet_schema_for, delegation_schema_properties_for, escalation_packet_schema};
+use crate::protocol::{DELEGATION_PROBE_REQUIRED_KEYS, agent_plan_schema, delegation_packet_schema_for, delegation_probe_schema_properties, escalation_packet_schema};
 use crate::scheduler::schedule_tool_def;
 use crate::web_research::parent_web_research_tools;
 use serde_json::{Value, json};
@@ -13,12 +13,11 @@ fn td(name: &str, desc: &str, props: Value, req: &[&str]) -> ToolDefinition {
 }
 
 pub fn probe_plan_item_schema() -> Value {
-    let mut props = delegation_schema_properties_for(Entity::Specifier);
-    props.insert("probe_name".into(), s("Folder slug [a-z0-9_-] naming the verified deliverable/invariant (`probes/<probe_name>/`)."));
-    props.insert("probe_id".into(), s("Stable @id slug (keep unchanged on edits)."));
-    props.insert("stake".into(), json!({"type": "integer", "minimum": 1, "maximum": 10, "description": "Importance stake (1-10)."}));
-    let mut req: Vec<&str> = vec!["probe_name", "probe_id", "stake"];
-    req.extend_from_slice(DELEGATION_REQUIRED_KEYS);
+    let mut props = delegation_probe_schema_properties();
+    props.insert("probe_name".into(), s("Folder & requirement slug [a-z0-9_-]."));
+    props.insert("stake".into(), json!({"type": "integer", "minimum": 1, "maximum": 10, "description": "Importance 1-10."}));
+    let mut req: Vec<&str> = vec!["probe_name", "stake"];
+    req.extend_from_slice(DELEGATION_PROBE_REQUIRED_KEYS);
     json!({"type": "object", "properties": Value::Object(props), "required": req, "additionalProperties": false})
 }
 
@@ -40,11 +39,12 @@ pub fn companion_tools(headless: bool, web_enabled: bool) -> Vec<ToolDefinition>
     }
     t.extend([
         ToolDefinition::function("ask_project_fact", "Send a self-contained read-only factual question directly to ProjectFactAgent (returns evidence to Companion for User Q&A).", delegation_packet_schema_for(Entity::ProjectFactAgent)),
-        td("commit_probe_plan", "Dispatch Probe Deliverable Briefs directly to isolated Specifier agents (who also receive the latest verbatim user request automatically—never read by User). Use the brief to contribute earlier-turn decisions, scope partition, workspace facts, interpretation notes, and prohibitions.", json!({
+        td("commit_probe_plan", "Dispatch Probe Deliverable Briefs directly to isolated Specifier agents (who also receive the latest verbatim user request automatically—never read by User). Use the brief to contribute earlier-turn decisions, scope partition, workspace facts, interpretation notes, and task-wide user prohibitions.", json!({
             "upsert_probes": {"type": "array", "description": "JSON array (not a string) of Probe Deliverable Brief objects defining the finished, working end-state to verify.", "items": probe_plan_item_schema()},
             "remove_probes": {"type": "array", "items": {"type": "string"}, "description": "Retracted Probe stems to delete ([] if none)."},
+            "prohibitions": {"type": "array", "items": {"type": "string"}, "description": "Task-wide explicit user-stated bans, do-not rules, or forbidden-source limits (auto-propagated to every Probe, Specifier, Exploiter, and Executor; pass [] if User stated no bans). Put positive functional invariants in each Probe's `requirements`, NOT here."},
             "summary": s("Concise summary of this Probe partition.")
-        }), &["upsert_probes", "remove_probes", "summary"]),
+        }), &["upsert_probes", "remove_probes", "prohibitions", "summary"]),
         ToolDefinition::function("manage_extension", "Send a self-contained extension task directly to SystemEnhancer to install, adapt, or fix Mochi skills, MCP servers, or plugins.", delegation_packet_schema_for(Entity::SystemEnhancer)),
         bash_tool_with_reason(
             "Run an offline read-only shell command strictly to read your own transcript or mandatory user-supplied input artifacts (never project source code).",
@@ -60,30 +60,39 @@ pub fn companion_tools(headless: bool, web_enabled: bool) -> Vec<ToolDefinition>
 
 pub(crate) fn bash_tool_with_reason(desc: &str, reason_desc: &str) -> ToolDefinition {
     td("bash", desc, json!({
-        "command": s("Token-efficient shell command to execute."),
-        "timeout_sec": {"type": "integer", "minimum": 1, "description": "Timeout in seconds."},
+        "command": s("Token-efficient shell command."),
+        "timeout_sec": {"type": ["integer", "null"], "minimum": 1, "description": "Timeout sec (null = 120s)."},
         "reason": s(reason_desc)
     }), &["command", "timeout_sec", "reason"])
 }
 
+pub(crate) fn bash_tool_desc(desc: &str) -> ToolDefinition {
+    td("bash", desc, json!({
+        "command": s("Token-efficient shell command."),
+        "timeout_sec": {"type": ["integer", "null"], "minimum": 1, "description": "Timeout sec (null = 120s)."}
+    }), &["command", "timeout_sec"])
+}
+
 pub(crate) fn bash_tool() -> ToolDefinition {
-    bash_tool_with_reason(
-        "Run a sandboxed, token-efficient bash command (print only needed slices/derived facts; keep temp files in scratchpad or /tmp).",
-        "Concise step, check, edit, or test justifying this command.",
-    )
+    bash_tool_desc("Run a sandboxed, token-efficient bash command (print only needed slices/derived facts; keep temp files in scratchpad or /tmp).")
 }
 
 fn done_tool(description: &str) -> ToolDefinition {
     td("done", description, json!({
-        "summary": s("Concise summary of verified completed work."),
-        "reason": s("Why all completion criteria and hygiene checks are satisfied.")
-    }), &["summary", "reason"])
+        "summary": s("Concise summary of verified completed work and completion evidence.")
+    }), &["summary"])
 }
 
-pub(crate) fn plan_tool() -> ToolDefinition {
+pub(crate) fn plan_tool_for(role: Entity) -> ToolDefinition {
+    let before = match role {
+        Entity::Specifier => "before authoring your Probe folder or calling `publish_probe` (plan ONLY read-only recon/repro and Probe authoring—never workspace edits)",
+        Entity::Exploiter => "before reporting loopholes or calling `finalize_probe` (plan ONLY read-only attacks and scratchpad Adapters—never workspace or Probe edits)",
+        Entity::SystemEnhancer => "before editing extensions or calling `done`",
+        _ => "before editing workspace files or calling `done`",
+    };
     ToolDefinition::function(
         "plan",
-        "Submit or revise your structured TOML execution plan (parallel batch DAG, hypotheses, pre-mortem, verification gate). Required on Turn 1 before other tools, and again after recon with observed `known_facts` before editing, publishing, or finalizing.",
+        format!("Submit or revise your structured TOML execution plan (parallel batch DAG, hypotheses, pre-mortem, verification gate). Required on Turn 1 before other tools, and again after recon with observed `known_facts` {before}. Active prohibitions are stamped into your saved plan automatically."),
         agent_plan_schema(),
     )
 }
@@ -97,10 +106,10 @@ pub(crate) fn mark_prunable_tool() -> ToolDefinition {
 
 pub fn system_enhancer_tools(web_enabled: bool) -> Vec<ToolDefinition> {
     let mut t = vec![
-        plan_tool(),
-        bash_tool_with_reason("Run a sandboxed bash command strictly inside Mochi's extensions repo or scratchpads.", "Specific extension inspection, adaptation, test, or git step."),
+        plan_tool_for(Entity::SystemEnhancer),
+        bash_tool_desc("Run a sandboxed bash command strictly inside Mochi's extensions repo or scratchpads."),
         mark_prunable_tool(),
-        done_tool("Finish the extension task after verifying and committing changes (or justifying no-op)."),
+        done_tool("Finish the extension task after verifying and committing changes (or `no-op: <why>` when no reusable change is warranted)."),
     ];
     if web_enabled { t.extend(parent_web_research_tools()); }
     t
@@ -110,13 +119,12 @@ pub fn specifier_tools() -> Vec<ToolDefinition> {
     static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
     CACHE.get_or_init(|| {
         let mut t = vec![
-            plan_tool(),
-            bash_tool_with_reason("Run a sandboxed bash command (workspace read-only; assigned Probe folder & scratchpads writable).", "Specific empirical repro, targeted lookup, Probe/case write, or `mochi probe check` step."),
+            plan_tool_for(Entity::Specifier),
+            bash_tool_desc("Run a read-only-workspace bash command (ONLY your assigned Probe folder, scratchpads, and /tmp are writable—never modify workspace files)."),
             mark_prunable_tool(),
-            td("publish_probe", "Compile, validate metadata, `public/`/`private/` cases, and constraints, then publish this Probe folder revision.", json!({
-                "summary": s("Concise 1-line summary of this Probe revision."),
-                "reason": s("Empirical proof and `mochi probe check` evidence showing this Probe is ready.")
-            }), &["summary", "reason"]),
+            td("publish_probe", "Compile, validate `public/`/`private/` cases and purity, then publish this Probe folder revision (metadata and prohibitions are propagated automatically).", json!({
+                "summary": s("Concise summary of this Probe revision and verified `mochi probe check` result.")
+            }), &["summary"]),
         ];
         t.extend(parent_web_research_tools());
         t
@@ -141,9 +149,8 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
             "explanation": s_opt("Required when resolution=probe_fixed — exact defect fixed in the Probe `.rs` file. Pass literal JSON null otherwise."),
             "question": s_opt("Required when resolution=escalate_to_user — plain-language user question. Pass literal JSON null otherwise."),
             "contradiction": s_opt("Required when resolution=escalate_to_user — exact requirement contradiction. Pass literal JSON null otherwise."),
-            "guidance": s_opt("Required when resolution=reject_appeal — concrete diagnosis of why the Probe is valid and what Executor must fix in its code or Adapter. Pass literal JSON null otherwise."),
-            "reason": s("Why this resolution matches the observed Probe and Adapter evidence without weakening the Probe bar.")
-        }), &["resolution", "explanation", "question", "contradiction", "guidance", "reason"]),
+            "guidance": s_opt("Required when resolution=reject_appeal — concrete diagnosis of why the Probe is valid and what Executor must fix in its code or Adapter. Pass literal JSON null otherwise.")
+        }), &["resolution", "explanation", "question", "contradiction", "guidance"]),
     ]).clone()
 }
 
@@ -151,7 +158,7 @@ pub fn executor_tools() -> Vec<ToolDefinition> {
     static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
     CACHE.get_or_init(|| {
         let mut t = vec![
-            plan_tool(),
+            plan_tool_for(Entity::Executor),
             bash_tool(),
             mark_prunable_tool(),
             schedule_tool_def(false),
@@ -166,8 +173,8 @@ pub fn executor_tools() -> Vec<ToolDefinition> {
 pub fn exploiter_tools() -> Vec<ToolDefinition> {
     static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
     CACHE.get_or_init(|| vec![
-        plan_tool(),
-        bash_tool_with_reason("Run a sandboxed bash command to test weak checks or stage an honest Adapter in scratchpad.", "Concrete loophole test, stress input check, honest Adapter build, or `mochi probe check` step."),
+        plan_tool_for(Entity::Exploiter),
+        bash_tool_desc("Run a sandboxed bash command to test weak checks or stage an honest Adapter in scratchpad (workspace and Probe folder are read-only)."),
         mark_prunable_tool(),
         td("report_false_output_accepted", "Report a detrimental loophole where Probe `--check <case_id>` mistakenly exits 0 on genuinely wrong, incomplete, contradictory, or vacuous observed output JSON (`Probe pass` while `Task fails`). Never submit valid output.", json!({
             "why_wrong": s("Exact Authoritative User Request or Deliverable Brief violation and loophole class in the false output."),
@@ -185,8 +192,7 @@ pub fn exploiter_tools() -> Vec<ToolDefinition> {
             "valid_output_json": s("Raw JSON string of a genuinely valid observed output satisfying the Authoritative User Request that `--check` wrongly rejects.")
         }), &["why_valid", "case_id", "valid_output_json"]),
         td("finalize_probe", "Lock this Probe ONLY after concrete checks confirm `Probe pass == Task pass` with no detrimental loopholes or false rejections remaining.", json!({
-            "summary": s("Concrete attacks and valid-output checks tried, why each behaved correctly, and requirement classes covered (<=2000 chars)."),
-            "reason": s("Why no untested detrimental loophole or over-constraint remains.")
-        }), &["summary", "reason"]),
+            "summary": s("Concrete attacks and valid-output checks tried, why each behaved correctly, and requirement classes covered (<=2000 chars).")
+        }), &["summary"]),
     ]).clone()
 }

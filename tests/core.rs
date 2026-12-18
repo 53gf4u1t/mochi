@@ -462,7 +462,7 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
     let (_, bad_errs) = mochi::ledger::LivingLedger::reconcile_from_probes_dir(&probes_dir, &ledger2)?;
     assert!(bad_errs.iter().any(|e| e.contains("unknown metadata key '@sumary'")));
     assert!(bad_errs.iter().any(|e| e.contains("@stake must be an integer 1..=10")));
-    assert!(bad_errs.iter().any(|e| e.contains("missing required '@rationale'")));
+    assert!(bad_errs.iter().any(|e| e.contains("missing required '@summary'")));
 
     // TUI Inline Question Card Tab Note Box focus & typing (Codex pattern: Note lives inside Question Card)
     let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));
@@ -962,8 +962,7 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
         "objective": "Check DeepSeek R1 streaming spec", "why": "Need exact tool-call streaming format",
         "known_facts": [], "hypotheses": [], "artifacts": [],
         "requirements": ["Cite official docs"], "prohibitions": [], "non_goals": [],
-        "expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"],
-        "contingency": null
+        "expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"]
     }).to_string();
     let res1 = handle_web_research_call_guarded(
         GuardAgent::Specifier,
@@ -987,8 +986,7 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
         "objective": "  check  deepseek r1   streaming spec ", "why": "Same query repeated",
         "known_facts": [], "hypotheses": [], "artifacts": [],
         "requirements": ["Cite official docs"], "prohibitions": [], "non_goals": [],
-        "expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"],
-        "contingency": null
+        "expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"]
     }).to_string();
     let calls_before_dup = mock_llm.recorded_calls().len();
     let res_dup = handle_web_research_call_guarded(

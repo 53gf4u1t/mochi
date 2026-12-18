@@ -27,20 +27,19 @@ pub fn schedule_tool_def(allow_daemon: bool) -> ToolDefinition {
         " Schedules are scoped to this run and auto-cancel when the task ends."
     };
     let mut props = json!({
-        "action": { "type": "string", "enum": ["set", "list", "cancel"], "description": "'set' creates a timer/wake/cron, 'list' shows active schedules, 'cancel' stops one by schedule_id." },
-        "duration_sec": { "type": ["integer", "null"], "minimum": 1, "maximum": 31536000, "description": "One-shot delay in seconds (mutually exclusive with wake_at and cron; pass literal JSON null when unused)." },
-        "wake_at": { "type": ["string", "null"], "description": "One-shot RFC3339 timestamp in the future, e.g. '2026-12-15T14:30:00Z' (pass literal JSON null when unused)." },
-        "cron": { "type": ["string", "null"], "description": "5-field UTC cron expression ('min hour dom month dow', e.g. '*/5 * * * *'; pass literal JSON null when unused)." },
-        "prompt": { "type": ["string", "null"], "description": "Self-contained wakeup prompt delivered when this schedule fires (required for action='set'; pass literal JSON null otherwise)." },
-        "timer_condition": { "type": ["string", "null"], "description": "One-shot only — cancels early on matching event ('never' default, 'any', or sender ID like 'web_research', 'probe_hub', 'user'; pass literal JSON null when unused)." },
-        "max_iterations": { "type": ["integer", "null"], "minimum": 1, "description": "Cron only — maximum firings before stopping (pass literal JSON null for unlimited)." },
-        "exact_timing": { "type": ["boolean", "null"], "description": "Cron only — true fires on exact wall-clock boundary; pass literal JSON null or false for small jitter." },
-        "schedule_id": { "type": ["string", "null"], "description": "Schedule ID to cancel (required for action='cancel'; pass literal JSON null otherwise)." },
-        "reason": { "type": ["string", "null"], "description": "Why this timer, wake, or cron is needed (required for action='set'; pass literal JSON null otherwise)." }
+        "action": { "type": "string", "enum": ["set", "list", "cancel"], "description": "set|list|cancel." },
+        "duration_sec": { "type": ["integer", "null"], "minimum": 1, "maximum": 31536000, "description": "One-shot delay seconds (null if unused)." },
+        "wake_at": { "type": ["string", "null"], "description": "Future RFC3339 timestamp (null if unused)." },
+        "cron": { "type": ["string", "null"], "description": "5-field UTC cron (null if unused)." },
+        "prompt": { "type": ["string", "null"], "description": "Wakeup prompt (required for set; null otherwise)." },
+        "timer_condition": { "type": ["string", "null"], "description": "Cancel-early event: never|any|web_research|probe_hub|user (null if unused)." },
+        "max_iterations": { "type": ["integer", "null"], "minimum": 1, "description": "Cron max firings (null = unlimited)." },
+        "exact_timing": { "type": ["boolean", "null"], "description": "Cron exact wall-clock (null/false = jitter)." },
+        "schedule_id": { "type": ["string", "null"], "description": "ID to cancel (null otherwise)." }
     });
-    let mut req: Vec<&str> = vec!["action", "duration_sec", "wake_at", "cron", "prompt", "timer_condition", "max_iterations", "exact_timing", "schedule_id", "reason"];
+    let mut req: Vec<&str> = vec!["action", "duration_sec", "wake_at", "cron", "prompt", "timer_condition", "max_iterations", "exact_timing", "schedule_id"];
     if allow_daemon && let Some(obj) = props.as_object_mut() {
-        obj.insert("is_daemon".into(), json!({ "type": ["boolean", "null"], "description": "Cron/wake_at only — true persists as a standing background job across task end and restarts (pass literal JSON null or false otherwise)." }));
+        obj.insert("is_daemon".into(), json!({ "type": ["boolean", "null"], "description": "Persist across task end (null/false otherwise)." }));
         req.push("is_daemon");
     }
     ToolDefinition::function(

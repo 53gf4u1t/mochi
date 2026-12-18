@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mochi::{
     agent_bridge::{BridgeOp, bridge_env, call_bridge},
-    cli::{AuthCommands, CloneCommands, ConfigCommands, PersonaCommands, ProbeCommands, ProfileCommands, RagCommands, run_auth_cmd, run_clone_cmd, run_config_cmd, run_headless_cmd, run_log_cmd, run_persona_cmd, run_probe_check_cmd, run_probe_cmd, run_profile_cmd, run_rag_cmd, run_rust_build_cmd, run_smoke_cmd, run_update_cmd},
+    cli::{AuthCommands, CloneCommands, ConfigCommands, PersonaCommands, ProbeCommands, ProfileCommands, RagCommands, run_auth_cmd, run_clone_cmd, run_config_cmd, run_headless_cmd, run_learn_cmd, run_log_cmd, run_persona_cmd, run_probe_check_cmd, run_probe_cmd, run_profile_cmd, run_rag_cmd, run_rust_build_cmd, run_smoke_cmd, run_update_cmd},
     cli_stateful::{ThemeCommands, run_answer_cmd, run_ask_cmd, run_probes_cmd, run_resolve_cmd, run_status_cmd, run_theme_cmd},
     config::{MochiConfig, UserSettings},
     embedder_policy::prompt_hardware_embedder_mismatch,
@@ -66,6 +66,7 @@ enum Commands {
         #[arg(long, help = "Inspect an explicit system.jsonl file path instead of the default system log")] file: Option<PathBuf>,
     },
     #[command(about = "Send 1 small connectivity ping each to configured Companion and Executor models")] Smoke,
+    #[command(about = "Distill corrections and setup lessons from the active conversation into persistent skills via SystemEnhancer")] Learn { #[arg(help = "Optional focus hint (e.g. specific correction or tooling discovery to persist)")] focus: Option<String> },
     #[command(visible_alias = "extensions", about = "Unified git-versioned Extensions manager (Skills, MCPs, Plugins, shared sources & self-evolution)")] Ext { #[command(subcommand)] action: Option<ExtCommands> },
     #[command(about = "Manage agentskills.io / openskills Skills")] Skill { #[command(subcommand)] action: Option<SkillCommands> },
     #[command(about = "Manage MCP servers")] Mcp { #[command(subcommand)] action: Option<McpCommands> },
@@ -134,7 +135,7 @@ fn cmd_mode_label(cmd: &Commands) -> &'static str {
         Commands::Config { .. } => "config", Commands::Auth { .. } => "auth", Commands::Profile { .. } => "profile", Commands::Persona { .. } => "persona",
         Commands::Clone { .. } => "clone", Commands::Chat { .. } => "chat", Commands::Project { .. } => "project", Commands::Update { .. } => "update",
         Commands::Uninstall { .. } => "uninstall", Commands::Probe { .. } => "probe", Commands::Rust { .. } => "rust", Commands::Rag { .. } => "rag",
-        Commands::Run { .. } => "run", Commands::Log { .. } => "log", Commands::Smoke => "smoke", Commands::Ext { .. } => "ext",
+        Commands::Run { .. } => "run", Commands::Log { .. } => "log", Commands::Smoke => "smoke", Commands::Learn { .. } => "learn", Commands::Ext { .. } => "ext",
         Commands::Skill { .. } => "skill", Commands::Mcp { .. } => "mcp", Commands::Plugin { .. } => "plugin", Commands::Web { .. } => "web",
         Commands::Schedule { .. } => "schedule", Commands::Ragd { .. } => "ragd",
     }
@@ -232,6 +233,7 @@ fn run_main() -> Result<()> {
         }),
         Commands::Log { tail, kind, agent, summary, json, file } => run_log_cmd(tail, kind.as_deref(), agent.as_deref(), summary, json, file.as_deref()),
         Commands::Smoke => block_on_lean(run_smoke_cmd(&cfg, &settings)),
+        Commands::Learn { focus } => block_on_lean(async { run_learn_cmd(&attach(cfg)?, &settings, focus.as_deref()).await }),
         Commands::Ext { action } => block_on_lean(async { run_ext_cli(action, &cli.workspace, &cfg_dir, &data_dir).await }),
         Commands::Skill { action } => block_on_lean(async { run_skill_cli(action, &cli.workspace, &cfg_dir, &data_dir).await }),
         Commands::Mcp { action } => block_on_lean(async { run_mcp_cli(action, &cli.workspace, &cfg_dir, &data_dir).await }),

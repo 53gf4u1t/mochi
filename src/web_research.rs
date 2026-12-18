@@ -316,8 +316,8 @@ async fn run_worker_tool_guarded(
     let t0 = Instant::now();
     match name {
         "web_search" => {
-            let (q, reason) = (v.get("query").and_then(Value::as_str).unwrap_or(""), v.get("reason").and_then(Value::as_str).unwrap_or(""));
-            let verdict = guard_web_search(config, llm, gctx, q, reason, already_q).await;
+            let q = v.get("query").and_then(Value::as_str).unwrap_or("");
+            let verdict = guard_web_search(config, llm, gctx, q, already_q).await;
             if !verdict.passed { return WorkerToolOutcome { output: verdict.feedback, blocked: true, ran_query: None, ran_urls: Vec::new() }; }
             let opts = SearchOptions {
                 category: v.get("category").and_then(Value::as_str),
@@ -335,10 +335,9 @@ async fn run_worker_tool_guarded(
             WorkerToolOutcome { output: out, blocked: false, ran_query: ok.then(|| q.trim().to_string()), ran_urls: Vec::new() }
         }
         "web_fetch" => {
-            let reason = v.get("reason").and_then(Value::as_str).unwrap_or("");
             let urls: Vec<String> = v.get("urls").and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).take(10).collect()).unwrap_or_default();
-            let verdict = guard_web_fetch(config, llm, gctx, &urls, reason, already_u).await;
+            let verdict = guard_web_fetch(config, llm, gctx, &urls, already_u).await;
             if !verdict.passed { return WorkerToolOutcome { output: verdict.feedback, blocked: true, ran_query: None, ran_urls: Vec::new() }; }
             let opts = FetchOptions {
                 format: TinyFetchFormat::parse(v.get("format").and_then(Value::as_str)),
@@ -388,16 +387,15 @@ pub fn worker_web_tools() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Focused public search query." },
-                    "reason": { "type": "string", "description": "Why this query advances objective." },
-                    "category": { "type": ["string", "null"], "enum": cat_enum, "description": "Search category (pass literal JSON null when unused)." },
-                    "fresh": { "type": ["boolean", "null"], "description": "True only for breaking/live info or after stale miss (pass null/false otherwise)." },
-                    "location": { "type": ["string", "null"], "description": "Country/region hint e.g. US, GB, JP (pass literal JSON null when unused)." },
-                    "language": { "type": ["string", "null"], "description": "Language code e.g. en, de, ja (pass literal JSON null when unused)." },
-                    "page": { "type": ["integer", "null"], "minimum": 0, "maximum": 10, "description": "Pagination offset 0-10 (pass literal JSON null for page 0)." },
-                    "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 10, "description": "Max results 1-10 (pass literal JSON null for default 8)." }
+                    "query": { "type": "string", "description": "Public search query." },
+                    "category": { "type": ["string", "null"], "enum": cat_enum, "description": "Category (null if unused)." },
+                    "fresh": { "type": ["boolean", "null"], "description": "Live/fresh results (null/false default)." },
+                    "location": { "type": ["string", "null"], "description": "Region e.g. US, JP (null if unused)." },
+                    "language": { "type": ["string", "null"], "description": "Lang e.g. en, ja (null if unused)." },
+                    "page": { "type": ["integer", "null"], "minimum": 0, "maximum": 10, "description": "Page 0-10 (null = 0)." },
+                    "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 10, "description": "Max 1-10 (null = 8)." }
                 },
-                "required": ["query", "reason", "category", "fresh", "location", "language", "page", "limit"],
+                "required": ["query", "category", "fresh", "location", "language", "page", "limit"],
                 "additionalProperties": false
             }),
         ),
@@ -407,12 +405,11 @@ pub fn worker_web_tools() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "urls": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 10, "description": "1 to 10 primary source URLs to fetch." },
-                    "reason": { "type": "string", "description": "Why these primary source URLs answer objective." },
-                    "format": { "type": ["string", "null"], "enum": ["markdown", "html", "json", null], "description": "Output format (pass literal JSON null for default markdown)." },
-                    "render": { "type": ["boolean", "null"], "description": "Force browser rendering (pass literal JSON null or false by default)." }
+                    "urls": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 10, "description": "1..=10 source URLs." },
+                    "format": { "type": ["string", "null"], "enum": ["markdown", "html", "json", null], "description": "Format (null = markdown)." },
+                    "render": { "type": ["boolean", "null"], "description": "JS render (null/false default)." }
                 },
-                "required": ["urls", "reason", "format", "render"],
+                "required": ["urls", "format", "render"],
                 "additionalProperties": false
             }),
         ),
@@ -441,9 +438,15 @@ pub async fn handle_web_research_call_guarded(
             }
             let verdict = guard_web_research_spawn(agent, config, llm, gctx, &v).await;
             if !verdict.passed { return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: verdict.feedback }); }
-            let Ok(pkt) = DelegationPacket::parse_and_validate_stage1(&v) else {
+            let Ok(mut pkt) = DelegationPacket::parse_and_validate_stage1(&v) else {
                 return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: "Invalid DelegationPacket".into() });
             };
+            // Deterministically inherit active task prohibitions so downstream workers never need to copy-paste them.
+            for p in gctx.active_prohibitions() {
+                if !pkt.boundaries.prohibitions.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                    pkt.boundaries.prohibitions.push(p);
+                }
+            }
             match mgr.spawn_packet(&pkt, caller) {
                 Ok(id) => WebResearchCallOutcome { dispatched: true, blocked: false, output: format!("ok ({id})") },
                 Err(e) => WebResearchCallOutcome { dispatched: false, blocked: false, output: format!("web_research_spawn error: {e}") },
@@ -466,11 +469,11 @@ pub async fn handle_web_research_call_guarded(
             }
         }
         _ => {
-            let (rid, reason) = (v.get("research_id").and_then(Value::as_str).unwrap_or("").trim(), v.get("reason").and_then(Value::as_str).unwrap_or(""));
+            let rid = v.get("research_id").and_then(Value::as_str).unwrap_or("").trim();
             if !rid.is_empty() && !mgr.has_slot(rid) {
-                return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: record_stage1_block(llm, agent, "web_research_kill", "unknown_research_id", format!("Blocked [unknown_research_id]: not found: {rid}"), reason).feedback });
+                return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: record_stage1_block(llm, agent, "web_research_kill", "unknown_research_id", format!("Blocked [unknown_research_id]: not found: {rid}"), rid).feedback });
             }
-            let verdict = guard_web_research_kill(agent, llm, rid, reason);
+            let verdict = guard_web_research_kill(agent, llm, rid);
             if !verdict.passed { return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: verdict.feedback }); }
             WebResearchCallOutcome { dispatched: false, blocked: false, output: mgr.kill(rid) }
         }
@@ -492,8 +495,8 @@ pub fn parent_web_research_tools() -> Vec<ToolDefinition> {
         })),
         ToolDefinition::function("web_research_kill", "Cancel a running research worker that is superseded or off-track.", json!({
             "type": "object",
-            "properties": { "research_id": { "type": "string", "description": "Running research worker ID (e.g. wr-1)." }, "reason": { "type": "string", "description": "Why this worker is superseded or no longer needed." } },
-            "required": ["research_id", "reason"], "additionalProperties": false
+            "properties": { "research_id": { "type": "string", "description": "Running research worker ID (e.g. wr-1)." } },
+            "required": ["research_id"], "additionalProperties": false
         })),
     ]
 }

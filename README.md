@@ -96,14 +96,14 @@ flowchart TD
 | **Align & Partition** | **Companion** + **ProjectFactAgent**  | • Aligns with you in plain language and inspects attached images/inputs directly (offline read-only `bash` strictly for user inputs and own transcript — never source code).<br>• Routes read-only project/codebase questions to persistent **ProjectFactAgent**.<br>• Owns the living Probe plan and dispatches parallel **Specifier-Exploiter** loops (`commit_probe_plan`) or the git-isolated **Fast Path** (`dispatch_direct_executor`).                                                                             |
 | **Specify & Harden**  | **Specifier-Exploiter Loop**          | • Per-Probe **Specifier** receives the latest verbatim user request alongside Companion's `DelegationPacket`, investigates root causes empirically, writes a data-driven Probe folder (`probes/<slug>/{probe.rs, public/*.json, private/*.json}`) with ONE pure Rust 2024 logic (`//! @deps:`), and validates via `mochi probe check`.<br>• **Exploiter** reads the full Probe folder (including `private/`) to verify `Probe pass == Task pass` using `report_false_output_accepted`, `report_broken_impl_accepted` (in throwaway git worktrees), and `report_valid_output_rejected` (catching invented over-constraints; default `3` rounds).<br>• Publishes live public contract updates to running Executors and locks hardened Probes via `finalize_probe`. |
 | **Build & Verify**    | **Worktree Executors** + **Adapters** | • Work inside isolated `git worktree`s with read-only access to `probes/<slug>/probe.rs` and `public/*.json` while `probes/<slug>/private/` stays kernel-hidden (`Access::Hide`) and redacted on failure (`private#N`), preventing hardcoded solutions while giving full clarity on public cases.<br>• Build requested deliverables alongside 1-to-1 executable/`#!` `stdio` NDJSON Adapters (including single-file Rust builds via `mochi rust build`) and verify all public + private cases via `mochi probe run`.<br>• Trip the Circuit Breaker on repeated failures and send structured SBAR **Appeals** directly to the owning Probe's Specifier; merge cleanly once 100% of Probes pass together.              |
-| **Evolve**            | **SystemEnhancer**                    | • Owns Mochi's git-versioned extensions repo (`skills/`, `mcp.json`, `plugins/`).<br>• Adapts external skills/links into Mochi multi-agent role slices on request, promotes verified post-task workflows, and runs `git revert` if Probe telemetry detects a regression.                                                                                                                                                                                                                                                  |
+| **Evolve**            | **SystemEnhancer**                    | • Owns Mochi's git-versioned extensions repo (`skills/`, `mcp.json`, `plugins/`).<br>• Extracts verified corrections and workflows on demand (`mochi learn [focus]` / `/learn [focus]`), adapts external skills/links into Mochi multi-agent role slices, promotes verified post-task workflows, and runs `git revert` if Probe telemetry detects a regression.                                                                                                                                               |
 | **Judge**             | **User Clone** + **Hybrid RAG**       | • Predicts subjective verdicts from `PERSONA.md`, multimodal `USearch` + SQLite `FTS5` RAG precedents (shared `ragd` daemon), and continuous background QLoRA fine-tuning (`Qwen3.5-2B`).<br>• Escalates uncertain high-stake checks to you once and caches verified verdicts via `blake3`.                                                                                                                                                                                                                               |
 
 ---
 
 ## Key Capabilities
 
-- **Peer-Addressed Envelopes, TOML Plans & Lightweight Two-Stage `ToolGuard`:** Every agent turn arrives in an immutable `MochiEnvelope` naming its sender, event, and target channel. All tools use flat `strict: true` JSON schemas (`DelegationPacket`, `FollowUpPacket`, SBAR `EscalationPacket`, and mandatory Turn-1/Turn-2 grounded TOML `plan`s) gated by 0ms Stage-1 checks plus single-batch Stage-2 Decision Model milestone audits (OpenRouter `/api/v1/decisions` or FreeLLMApi Decisions, asymmetric `0.45` hard-block + `0.45..0.65` Amber advisory notes, working-agent `bash` governed structurally by `procage`) with mechanical `//! @constraints:` propagation.
+- **Peer-Addressed Envelopes, TOML Plans & Lightweight Two-Stage `ToolGuard`:** Every agent turn arrives in an immutable `MochiEnvelope` naming its sender, event, and target channel. All tools use lean flat `strict: true` JSON schemas (`DelegationPacket`, `FollowUpPacket`, SBAR `EscalationPacket`, and mandatory Turn-1/Turn-2 role-aware TOML `plan`s) gated by 0ms Stage-1 checks plus single-batch Stage-2 Decision Model milestone audits (OpenRouter `/api/v1/decisions` or FreeLLMApi Decisions, asymmetric `0.45` hard-block + `0.45..0.65` Amber advisory notes, working-agent `bash` governed structurally by `procage` + mechanical `workspace_readonly` guard) with runtime-managed `probes/<slug>/meta.json` and automatic prohibition propagation.
 - **OS Kernel Sandboxing & Public/Private Probe Isolation:** Commands run inside `procage` OS sandboxes with exact leaf-directory permissions. Compiled Probe `--describe`/`--check` binaries execute in a zero-workspace, `Network::None` cage running the exact same Rust logic over `public/*.json` and `private/*.json` data cases; Executors read `probe.rs` + `public/` read-only while `probes/<slug>/private/` is kernel-hidden (`Access::Hide`) and redacted in failure summaries (`private#N`), and talk to host builds (`mochi probe check`, `mochi rust build`), `mochi probe run`, and MCP servers over a 256-bit token-authenticated `127.0.0.1` loopback bridge.
 - **KV-Cache Stability, Lazy Pruning & Bounded Spillover:** Append-only transcripts, compact count-only context meters, lazy KV-cache-safe `mark_prunable` (supporting inclusive ranges like `"c1-c10"`), a `min(80% auto-cut, 64k)` `ContextGate`, and reasoning-paired suffix-optimal GC keep working context crisp without busting prefix caches. `bash` stays inline with a fast-output filter guard; verbose Probe/MCP/subagent outputs spill to auto-expiring `tool_outputs/` logs (30m TTL), while un-compacted `*_full.jsonl` logs remain read-only searchable and cold conversations auto-archive to `.tar.zst`.
 - **Offline-First Local User Clone Trainer:** Background QLoRA fine-tuning (`Qwen3.5-2B` on Apple Silicon MLX or NVIDIA CUDA) resolves cached Hugging Face snapshots locally with zero network calls once downloaded, resumes interrupted downloads automatically, reports live loss/EMA telemetry, and throttles cleanly via Feather, Balanced, Fast, or Custom presets.
@@ -120,14 +120,14 @@ Pure Rust host binary with a synchronous CLI fast path (zero Tokio threads on sy
 
 | Metric                                        | Measurement                                                                                                                                       |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Release binary**                            | `12.3 MiB` (`12,865,280` bytes; macOS arm64, `opt-level = "z"`, LTO, stripped, `0` test mocks)                                                    |
-| **Core Rust codebase**                        | `26,009` LOC across `94` source modules (`src/*.rs`)                                                                                              |
-| **CLI startup (`--version` / `config show`)** | `10.9–12.0 ms` median (`10.0–11.6 MiB` peak RSS)                                                                                                  |
-| **Stateful CLI (`status --json`)**            | `17.7 ms` median (`11.6 MiB` peak RSS)                                                                                                            |
+| **Release binary**                            | `12.3 MiB` (`12,931,920` bytes; macOS arm64, `opt-level = "z"`, LTO, stripped, `0` test mocks)                                                    |
+| **Core Rust codebase**                        | `27,048` LOC across `94` source modules (`src/*.rs`)                                                                                              |
+| **CLI startup (`--version` / `config show`)** | `9.0–9.9 ms` median (`10.0–11.6 MiB` peak RSS)                                                                                                    |
+| **Stateful CLI (`status --json`)**            | `15.8 ms` median (`11.6 MiB` peak RSS)                                                                                                            |
 | **Active 4-agent host peak RSS**              | `45.6 MB` observed during a full 118-call parallel benchmark run (`Companion` + `Specifier` + `Exploiter` + `Executor`)                           |
 | **Observed KV prompt cache hit**              | `86.9%` overall (`88.2%` Specifier, `88.1%` Executor; `-63%` theoretical paid cost) via append-only prefixes + reasoning-paired suffix-optimal GC |
 
-_Last measured after commit `9d93e41` (`2026-12-18`, macOS arm64; multi-agent RSS and cache hit from `mvcc-lsm-compaction` Harbor run on commit `24678c3`)._
+_Last measured `2026-12-18` (macOS arm64; multi-agent RSS and cache hit from `mvcc-lsm-compaction` Harbor run on commit `24678c3`)._
 
 ---
 
@@ -144,10 +144,10 @@ mochi probes [--json]
 mochi resolve "PASS — clean rhythm" --note "Spacing breathes well" [--wait]
 
 # Compile, validate, and run Rust Probes & Adapters (shared by humans and sandboxed agents)
-mochi probe check probes/habit.rs [--req req_1 --input '{"count":1}']
+mochi probe check probes/habit [--case r1 --input '{"count":1}']
 mochi probe run [--probe habit] [--json]
 mochi rust build adapters/habit.rs -o adapters/habit
-mochi run --spec probes/a.rs --spec probes/b.rs --parallel --log-out ./system.jsonl --task "Pass all probes"
+mochi run --spec probes/a --spec probes/b --parallel --log-out ./system.jsonl --task "Pass all probes"
 mochi log [--tail 40] [--kind tool_guard] [--agent companion] [--summary] [--json] [--file ./system.jsonl]
 
 # Providers, Model Profiles, Config & Persona
@@ -174,6 +174,7 @@ mochi rag stats | compact
 mochi schedule list | cancel <id>
 mochi web search "rust 2024 edition" --category it --limit 6
 mochi web fetch https://doc.rust-lang.org/edition-guide
+mochi learn [focus]
 mochi ext status | sources [list|enable|disable|add-dir|rm-dir] | sync | history | search "<query>" | adapt <url...> | policy
 mochi skill list | add <path|git-url> | read <name> [--file <rel>] | route <name> --agents <csv|auto>
 mochi mcp list | add <name> (--cmd <bin> | --url <url>) | call <srv> <tool> '<json>' | read <srv> <uri> | trust [name]

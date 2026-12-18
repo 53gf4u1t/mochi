@@ -20,7 +20,7 @@ use crate::sandbox::{PermissionApprover, SandboxPolicy};
 use crate::scheduler::{ScheduleManager, is_schedule_tool, schedule_tool_def};
 use crate::system_log::{self, SystemEventKind};
 use crate::tool_guard::{AgentReceipt, GuardAgent, GuardContext};
-use crate::tools::{bash_tool_with_reason, mark_prunable_tool};
+use crate::tools::{bash_tool_desc, mark_prunable_tool};
 use crate::transcript::Transcript;
 use crate::web_research::{
     WebResearchManager, WebToolkit, is_web_research_tool, parent_web_research_tools,
@@ -32,10 +32,7 @@ pub const FACT_TOOL_PREFIX: &str = "[ProjectFact]: ";
 
 pub fn research_tools() -> Vec<ToolDefinition> {
     vec![
-        bash_tool_with_reason(
-            "Run a sandboxed read-only bash command to verify facts for the delegated question.",
-            "Exact fact, file, symbol, or hypothesis this read verifies for mission.objective.",
-        ),
+        bash_tool_desc("Run a sandboxed read-only bash command to verify facts for the delegated question."),
         mark_prunable_tool(),
         schedule_tool_def(false),
     ]
