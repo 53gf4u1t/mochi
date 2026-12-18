@@ -193,7 +193,7 @@ Mochi ships a unified Harbor benchmark runner covering **Terminal-Bench 4.1**, *
 
 ## Roadmap
 
-- **Usage Statistics (`mochi stats` / `/stats`):** Interactive TUI & CLI breakdown of tokens, cost, KV prompt-cache hit rates, Probe pass/hardening rates, User Clone impact, and shareable summary cards.
+- **Usage Statistics (`mochi stats` / `/stats`):** Interactive TUI & CLI breakdown of tokens, cost, lifetime tokens, peak tokens, longest chat, current streak, longest streak, most used models; token activity with Github-like activity heatmap, and shareable summary cards.
 - **Additional Built-in Themes:** Presets beyond the 4 built-in Catppuccin flavors (Tokyo Night, Gruvbox, Rose Pine, Nord).
 - **Prebuilt Release Binaries & Automated Upgrades:** GitHub Actions release binaries (macOS arm64/x86_64, Linux) wired into `mochi update`.
 - **MCP OAuth 2.0 & Elicitation:** Browser PKCE auth for remote Streamable HTTP MCP servers and server-initiated structured user prompts.
