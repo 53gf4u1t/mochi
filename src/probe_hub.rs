@@ -19,6 +19,11 @@ use tokio::task::JoinHandle;
 
 const MAX_CONCURRENT_PROBE_AUTHORS: usize = 4;
 
+pub fn probe_author_concurrency(specifier_model: &str) -> usize {
+    let lo = specifier_model.trim().to_ascii_lowercase();
+    if lo.starts_with("freellmapi:") || lo == "auto" || lo.ends_with(":free") || lo.ends_with("-free") { 2 } else { MAX_CONCURRENT_PROBE_AUTHORS }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbePlanItem {
     pub probe_name: String,
@@ -107,19 +112,16 @@ pub struct ProbeHub {
 }
 
 impl ProbeHub {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            workers: Mutex::new(HashMap::new()), notify: Arc::new(Notify::new()),
-            sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBE_AUTHORS)),
-            initial_waiters: Mutex::new(Vec::new()), write_guard: Arc::new(ProbeWriteGuard::default()),
-        })
+    pub fn new() -> Arc<Self> { Self::with_concurrency(MAX_CONCURRENT_PROBE_AUTHORS) }
+    pub fn with_concurrency(max_authors: usize) -> Arc<Self> {
+        Arc::new(Self { workers: Mutex::new(HashMap::new()), notify: Arc::new(Notify::new()), sem: Arc::new(Semaphore::new(max_authors.max(1))), initial_waiters: Mutex::new(Vec::new()), write_guard: Arc::new(ProbeWriteGuard::default()) })
     }
 
     pub fn write_guard(&self) -> Arc<ProbeWriteGuard> { Arc::clone(&self.write_guard) }
     pub fn has_workers(&self) -> bool { !self.workers.lock().is_empty() }
 
     pub fn spawn_from_plan(config: MochiConfig, llm: Arc<dyn LlmClient>, plan: Vec<ProbePlanItem>) -> Arc<Self> {
-        let hub = Self::new();
+        let hub = Self::with_concurrency(probe_author_concurrency(&config.specifier_model));
         let waiters = hub.apply_plan(config, llm, plan, &[]);
         hub.initial_waiters.lock().extend(waiters);
         hub

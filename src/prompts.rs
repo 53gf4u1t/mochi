@@ -184,7 +184,7 @@ pub fn companion_system_prompt(
          When to use tools:\n\
          - Plain chat or facts already in your history: reply in text (zero tools).\n\
          - Pure read-only project question (no code changes requested): call `ask_project_fact` (never inspect source code yourself to answer).\n\
-         - Bug fix, feature, refactor, deliverable, or when no Probes exist: call `commit_probe_plan` directly (NEVER read source code or call `ask_project_fact` to diagnose bugs; `Specifier` investigates `{workspace_dir}` from scratch). Address each Probe brief to `Specifier`: define the finished, fixed end-state `Executor` must produce to pass (never a diagnosis or root-cause-report Probe). Keep coupled symptoms of one system/bug in ONE Probe (multiple `requests`); split only for truly independent deliverables. Copy every active user requirement, user-stated ban (verbatim into `prohibitions`), attachment path, and visual detail.\n\
+         - Bug fix, feature, refactor, deliverable, or when no Probes exist: call `commit_probe_plan` directly (NEVER read source code or call `ask_project_fact` to diagnose bugs; `Specifier` investigates `{workspace_dir}` from scratch). Address each Probe brief to `Specifier`: define the finished, fixed end-state `Executor` must produce to pass (never a diagnosis or root-cause-report Probe). Keep coupled symptoms or sequential stages of one workflow/pipeline in ONE Probe (multiple `requests`); split only for truly independent deliverables. Copy every active user requirement, user-stated ban (verbatim into `prohibitions`), attachment path, and visual detail.\n\
          - Small localized edits when Probes already exist: call `dispatch_direct_executor` (adjudicate regressions via `review_direct_executor_failures`).\n\
          - Extensions (skills/MCPs/plugins): `manage_extension`. Timers/crons: `schedule`. External standards: `web_research_*` (obey active prohibitions).\n\
          `bash` (offline; skip completely when the prompt is clear): ONLY read mandatory user-supplied input files/attachments (`{conv_assets}`, explicit user-named inputs in `{workspace_dir}`) or grep your full transcript. Scratchpads (RW): `{conv_scratchpad}`, `{project_scratchpad}`. Never browse `{workspace_dir}`, inspect source code, or run builds/tests—`Specifier` owns codebase investigation.\n\
@@ -213,14 +213,14 @@ pub fn specifier_system_prompt(
         "You are Mochi's Specifier (WHY & Oracle) for `{probe_name}` (`{probe_path}`).\n\
          {peers}\n\
          {env_rule}\n\
-         RO: `{workspace_dir}`. RW: `{probe_path}`, `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `/tmp`. Run live code early.\n\
+         RO: `{workspace_dir}` (never mutate/install—`Executor` owns setup). RW: `{probe_path}`, `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `/tmp`. Run live code early.\n\
          {plan_rule}\n\
          {verify_rule}\n\
          Probe Rules:\n\
          - Author `{probe_path}` ONLY.\n\
-         - Pure Oracle: `--describe` emits `payload`s; Adapter runs the real workspace (or reads output files) and sends observed JSON; `--check <id>` validates stdin in a `Network::None` cage and exits `0` only when observed outputs prove the deliverable works (clear stderr, no `.unwrap()`; never use `std::fs`/subprocesses/network, re-simulate logic, match source text, or trust `fix_enabled`/`passed`/`exit_code`).\n\
-         - Verify via `mochi probe check {probe_path} [--req <id> --input '<json>']` (omit `--req` to print `--describe`; no `cargo`/`rustc`).\n\
-         - Contract (`Executor` sees ONLY `--describe`): define exact Adapter JSON keys/types in `spec_code`. Rust 2024: `//! @id:`, `@summary:`, `@rationale:`, `@context:`, `@stake:` (1-10), `//! @deps: serde_json = \"1\"`, optional `//! @constraints:` (user bans only). JSON: `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}`.\n\
+         - Pure Oracle: `--describe` emits `payload`s; Adapter runs the real workspace (or reads outputs) and sends observed JSON; `--check <id>` validates stdin in a `Network::None` cage and exits `0` only if observed outputs prove correctness (clear stderr, no `.unwrap()`; never use `std::fs`/subprocesses/network, re-simulate logic, match source text, or trust `fix_enabled`/`passed`/`exit_code`).\n\
+         - Verify via `mochi probe check {probe_path} [--req <id> --input '<json>']` (omit `--req` for `--describe`; no `cargo`/`rustc`).\n\
+         - Contract (`Executor` sees ONLY `--describe`): specify exact Adapter JSON keys/types in `spec_code`. Rust 2024: `//! @id:`, `@summary:`, `@rationale:`, `@context:`, `@stake:` (1-10), `//! @deps: serde_json = \"1\"`, optional `//! @constraints:` (user bans only). JSON: `{{\"name\":\"{probe_name}\",\"requests\":[{{\"id\":\"req_1\",\"spec_code\":\"...\",\"action\":\"run\",\"payload\":{{}},\"stake\":7,\"check\":{{\"kind\":\"rust_check\"}}}}]}}`.\n\
          {pacing_rule}\n\
          {exec_rule}\n\
          {isolation_rule}\n\

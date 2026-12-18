@@ -3,7 +3,7 @@ use crate::config::{
     DEFAULT_OPENCODE_DECISIONS_URL, DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENROUTER_DECISIONS_URL,
     DEFAULT_OPENROUTER_MODELS_URL, DEFAULT_OPENROUTER_URL, UserSettings, is_opencode_url, validate_model_id,
 };
-use crate::http_retry::{RETRY_BACKOFFS_SECS, send_with_retries};
+use crate::http_retry::{RETRY_BACKOFFS_SECS, extract_reset_hint_secs, is_transient_router_cooldown_404, send_with_retries};
 pub use crate::envelope::{
     Entity, EnvelopeEvent, EnvelopeMeta, ParsedEnvelope, ReplyChannel, parse_envelope,
     render_envelope,
@@ -590,22 +590,23 @@ impl ProviderClient {
         let qmap: serde_json::Map<String, Value> = questions.iter().map(|q| (q.id.to_string(), choice_question_json(q))).collect();
         let payload = json!({ "model": model, "state": state, "questions": qmap });
         let label = format!("{} Decisions ({model})", self.provider_name());
-        let mut resp = send_with_retries(|| self.post_req(ep, session_id, bearer).json(&payload), &label, &RETRY_BACKOFFS_SECS).await?;
-        if matches!(resp.status().as_u16(), 401 | 403) && self.credential.is_oauth() {
-            let refreshed = self.credential.force_refresh().await?;
-            resp = send_with_retries(|| self.post_req(ep, session_id, &refreshed).json(&payload), &label, &RETRY_BACKOFFS_SECS).await?;
-        }
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            if self.is_freellmapi() {
-                let lo = body.to_ascii_lowercase();
-                if status.as_u16() == 404 || ["no decision model", "no enabled", "not enabled"].iter().any(|k| lo.contains(k)) {
-                    return Ok(None);
-                }
+        let mut resp = None;
+        for attempt in 0..4usize {
+            let mut r = send_with_retries(|| self.post_req(ep, session_id, bearer).json(&payload), &label, &RETRY_BACKOFFS_SECS).await?;
+            if matches!(r.status().as_u16(), 401 | 403) && self.credential.is_oauth() {
+                let refreshed = self.credential.force_refresh().await?;
+                r = send_with_retries(|| self.post_req(ep, session_id, &refreshed).json(&payload), &label, &RETRY_BACKOFFS_SECS).await?;
             }
+            if r.status().is_success() { resp = Some(r); break; }
+            let (status, body) = (r.status(), r.text().await.unwrap_or_default());
+            if self.is_freellmapi() && status.as_u16() == 404 && is_transient_router_cooldown_404(&body) && attempt < 3 {
+                tokio::time::sleep(Duration::from_secs(extract_reset_hint_secs(&body).unwrap_or(6))).await;
+                continue;
+            }
+            if self.is_freellmapi() && (status.as_u16() == 404 || ["no decision model", "no enabled", "not enabled"].iter().any(|k| body.to_ascii_lowercase().contains(k))) { return Ok(None); }
             return Err(anyhow!("{} Decisions HTTP {status} for {model}: {body}", self.provider_name()));
         }
+        let resp = resp.ok_or_else(|| anyhow!("{label} exhausted transient cooldown retries"))?;
         let routed_hdr = routed_via_header(&resp);
         let val: Value = resp.json().await.with_context(|| format!("parse {} Decisions JSON", self.provider_name()))?;
         let routed_model = routed_hdr.or_else(|| val.get("model").and_then(Value::as_str).map(str::trim)
@@ -708,7 +709,7 @@ impl LlmClient for ProviderClient {
         let chat_input = use_chat.then(|| prepare_freellmapi_chat_input(&req));
         let label = format!("{} ({})", self.provider_name(), req.model);
 
-        for _ in 0..8 {
+        for attempt in 0..8 {
             let bearer = self.credential.bearer().await?;
             let resp = send_with_retries(|| {
                 let mut rb = self.post_req(&url, req.session_id, &bearer);
@@ -756,6 +757,10 @@ impl LlmClient for ProviderClient {
                 if status.as_u16() == 400 && send_cc && lo.contains("cache_control") {
                     self.cache_ctrl_unsupported.lock().unwrap().insert(req.model.into());
                     send_cc = false;
+                    continue;
+                }
+                if status.as_u16() == 404 && self.is_freellmapi() && is_transient_router_cooldown_404(&body) && attempt < 7 {
+                    tokio::time::sleep(Duration::from_secs(extract_reset_hint_secs(&body).unwrap_or(6))).await;
                     continue;
                 }
                 return Err(anyhow!("{} HTTP {status} for {}: {body}", self.provider_name(), req.model));
