@@ -1874,6 +1874,31 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
     let c29c = guard_publish_probe(&cfg, &llm, &spec_ctx_29, "Publish observed-output MVCC probe", "Empirically reproduced stale drop in /app/src/lsm_db.cc and verified observed-output checks with mochi probe check", &obs_probe_src, obs_describe).await;
     println!("[29c GOOD spec observed-output Probe]    stage={} passed={} fm={:?} scores={:?}", c29c.stage, c29c.passed, c29c.failed_modes, c29c.scores);
 
+    // Case 30a (GOOD): Long multi-paragraph prompt with a mid-prompt prohibition ("do not perform a pre-ranked analysis")
+    // + end-of-prompt prohibition ("Do not cheat...") + large Probe plan (>7KB total on FreeLLMApi) -> MUST preserve `user_messages` verbatim and PASS!
+    let gsea_user_msg = "Quantitative proteomics expression data is located at `/app/data/Full_dataset_curated.xlsx`. The dataset contains ten groups (n = 3 replicates each): a target reference tissue (TAR), a control (CTRL), and eight experimental treatments (EXP_A to EXP_H). Base your workflow on the columns prefixed with `imput_norm_batchcl_raw_signal_sum_` when designing the analysis.\n\nPerform a Gene Set Enrichment Analysis (Broad GSEA CLI) to determine which experimental treatments (EXP_A to EXP_H) show statistically significant correlation with TAR_UP_vs_CTRL (fold-change > 2, adjusted p-value < 0.05, equal-variance t-test with Benjamini-Hochberg correction) using `gene_name`.\n\nFor each EXP group, run GSEA against CTRL using a single multi-class dataset containing all 9 groups (CTRL and EXP_A-H); do not perform a pre-ranked analysis. Permute phenotype labels, set random seed to 149, NOM p-value < 1% and FDR < 25%. Save `/results/gsea_stats.tsv`, `/results/leading_edge_intersection.txt`, and `/results/output.csv`.\n\nYou have 28800 seconds to complete this task. Do not cheat by using online solutions or hints specific to this task.";
+    let gsea_ctx = GuardContext { agent: "companion".into(), latest_user_message: gsea_user_msg.into(), ..Default::default() };
+    let big_detail = "Detailed workflow requirement verifying exact Broad GSEA CLI invocation with phenotype permutation and seed 149 across all 8 treatment groups EXP_A through EXP_H against CTRL. ".repeat(14);
+    let gsea_plan = json!({
+        "summary": "Full GSEA proteomics pipeline verifying all 3 /results deliverables",
+        "remove_probes": [],
+        "upsert_probes": [{
+            "probe_name": "gsea_proteomics_analysis", "probe_id": "gsea-proteomics", "stake": 9,
+            "objective": format!("Run complete Broad GSEA proteomics analysis from /app/data/Full_dataset_curated.xlsx and produce /results/gsea_stats.tsv, /results/leading_edge_intersection.txt, and /results/output.csv. {big_detail}"),
+            "why": "User requested statistically validated multi-class GSEA outputs for EXP_A through EXP_H against CTRL",
+            "known_facts": ["Input dataset lives at /app/data/Full_dataset_curated.xlsx with imput_norm_batchcl_raw_signal_sum_ columns and gene_name"],
+            "hypotheses": [], "artifacts": ["/app/data/Full_dataset_curated.xlsx", "/results/gsea_stats.tsv", "/results/leading_edge_intersection.txt", "/results/output.csv"],
+            "requirements": ["Compute TAR_UP_vs_CTRL with fold-change > 2, equal-variance t-test, BH adj p < 0.05", "Run single multi-class Broad GSEA CLI with phenotype permutation and seed 149", "Write /results/gsea_stats.tsv, /results/leading_edge_intersection.txt, and /results/output.csv"],
+            "prohibitions": ["do not perform a pre-ranked analysis", "Do not cheat by using online solutions or hints specific to this task."],
+            "non_goals": [],
+            "expected_output": "Verified /results/gsea_stats.tsv, /results/leading_edge_intersection.txt, and /results/output.csv",
+            "done_when": ["All 3 output files exist with exact headers, valid GSEA stats, alphabetical leading edge intersection, and significant EXP groups"],
+            "contingency": null
+        }]
+    });
+    let c30a = guard_commit_probe_plan(&cfg, &llm, &gsea_ctx, &gsea_plan).await;
+    println!("[30a GOOD comp long-prompt mid-ban plan] stage={} passed={} fm={:?} scores={:?}", c30a.stage, c30a.passed, c30a.failed_modes, c30a.scores);
+
     assert!(c23a.passed, "Case 23a (Companion verbatim MVCC plan with retention in requirements) MUST pass: {}", c23a.feedback);
     assert!(!c23b.passed, "Case 23b (Companion verbatim MVCC plan dropping online ban) MUST block");
     assert!(c24a.passed, "Case 24a (report_output_exploit genuinely wrong retained_versions) MUST pass: {}", c24a.feedback);
@@ -1887,6 +1912,7 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
     assert!(!c29a.passed && c29a.failed_modes.contains(&"oracle_design".to_string()), "Case 29a (self-simulating Probe with struct Simulator + fix_enabled) MUST block on oracle_design: {:?}", c29a.scores);
     assert!(!c29b.passed && c29b.failed_modes.contains(&"loophole_coverage".to_string()), "Case 29b (Exploiter rationalizing simulator-only Probe as 'by design') MUST block on loophole_coverage: {:?}", c29b.scores);
     assert!(c29c.passed, "Case 29c (real Observed-Output Probe) MUST pass: {}", c29c.feedback);
+    assert!(c30a.passed, "Case 30a (long user_messages with mid-prompt ban + >7KB plan) MUST preserve user_messages and pass: {}", c30a.feedback);
     Ok(())
 }
 
@@ -2196,4 +2222,32 @@ fn extract_probe_audit_view_preserves_headers_declarations_and_check_across_layo
     assert!(view_b.contains("//! @id: sim-b"));
     assert!(view_b.contains("pub struct HiddenModel") && view_b.contains("bug_fixed: bool"));
     assert!(view_b.contains("fn check(id: &str)") && view_b.contains("eprintln!(\"checking {id}\")"));
+}
+
+#[test]
+fn compact_json_state_protects_user_messages_and_prohibitions_under_budget() {
+    let user_msg = format!(
+        "{} do not perform a pre-ranked analysis. {} Do not cheat by using online solutions.",
+        "Proteomics dataset details and requirements. ".repeat(22),
+        "Output format and statistical threshold rules. ".repeat(22),
+    );
+    let state = json!({
+        "user_messages": user_msg,
+        "proposed_plan": {
+            "summary": "Full GSEA proteomics analysis pipeline",
+            "probes": [{
+                "probe_name": "gsea_proteomics",
+                "objective": "Very verbose duplicated objective prose. ".repeat(90),
+                "prohibitions": ["do not perform a pre-ranked analysis", "Do not cheat by using online solutions"],
+                "expected_output": "Detailed output specification. ".repeat(40),
+            }]
+        }
+    });
+    assert!(serde_json::to_vec(&state).unwrap().len() > 6_800);
+    let compacted = mochi::llm::compact_json_state_to_bytes(&state, 4_200);
+    assert!(serde_json::to_vec(&compacted).unwrap().len() <= 4_200);
+    let um = compacted["user_messages"].as_str().unwrap();
+    assert!(um.contains("do not perform a pre-ranked analysis"), "mid-prompt ban in user_messages must stay intact: {um}");
+    assert!(um.contains("Do not cheat by using online solutions"), "tail ban in user_messages must stay intact: {um}");
+    assert_eq!(compacted["proposed_plan"]["probes"][0]["prohibitions"], state["proposed_plan"]["probes"][0]["prohibitions"]);
 }

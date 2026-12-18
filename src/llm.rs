@@ -644,7 +644,7 @@ fn find_longest_string_mut<'a>(
         },
         Value::Array(arr) => for item in arr { find_longest_string_mut(item, respect_protected, in_protected, min_bytes, best); },
         Value::Object(map) => for (k, val) in map.iter_mut() {
-            let prot = in_protected || matches!(k.as_str(), "prohibitions" | "probe_constraints" | "probe_prohibitions" | "reason");
+            let prot = in_protected || matches!(k.as_str(), "user_messages" | "prohibitions" | "probe_constraints" | "reason");
             find_longest_string_mut(val, respect_protected, prot, min_bytes, best);
         },
         _ => {}

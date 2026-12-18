@@ -438,7 +438,7 @@ pub async fn guard_commit_probe_plan(config: &MochiConfig, llm: &dyn LlmClient, 
     };
     if raw.get("remove_probes").and_then(Value::as_array).is_none() { stage1_errs_vec.push("`remove_probes` array is required (pass `[]` if none).".into()); }
     let parent_prohibs = extract_parent_prohibitions(&ctx.contract_toml);
-    let (mut seen_names, mut parsed_probes, mut probe_prohibitions, mut any_opt) = (HashSet::new(), Vec::new(), Vec::new(), false);
+    let (mut seen_names, mut parsed_probes, mut any_opt) = (HashSet::new(), Vec::new(), false);
     for (idx, item) in upserts.iter().enumerate() {
         let name = json_str(item, "probe_name");
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') { stage1_errs_vec.push(format!("`upsert_probes[{idx}].probe_name` ({name:?}) must match `[a-z0-9_-]+`.")); }
@@ -454,7 +454,6 @@ pub async fn guard_commit_probe_plan(config: &MochiConfig, llm: &dyn LlmClient, 
                 if has_populated_optional_fields(&pkt) { any_opt = true; }
                 let mut flat = compact_packet_json(&pkt);
                 if let Some(obj) = flat.as_object_mut() { obj.insert("probe_name".into(), json!(name)); obj.insert("stake".into(), json!(stake)); }
-                probe_prohibitions.push(json!({ "probe": name, "prohibitions": pkt.boundaries.prohibitions }));
                 parsed_probes.push(flat);
             }
             Err(errs) => stage1_errs_vec.extend(errs.into_iter().map(|e| format!("`upsert_probes[{idx}]`: {e}"))),
@@ -465,7 +464,7 @@ pub async fn guard_commit_probe_plan(config: &MochiConfig, llm: &dyn LlmClient, 
         return stage1_errs(llm, GuardAgent::Companion, "commit_probe_plan", m, &stage1_errs_vec, summary);
     }
     if parsed_probes.is_empty() { return GuardVerdict::allow(1, BTreeMap::new(), 0, "stage1_code"); }
-    let state = ctx.to_state_json("proposed_plan", json!({ "summary": summary.trim(), "probe_count": parsed_probes.len(), "probe_prohibitions": probe_prohibitions, "probes": parsed_probes }));
+    let state = ctx.to_state_json("proposed_plan", json!({ "summary": summary.trim(), "probe_count": parsed_probes.len(), "probes": parsed_probes }));
     let mut modes = vec![
         mode("context_preservation", "Compare proposed_plan.probes against user_messages/context and available_attachments. Are essential user requirements, file paths, and attachments preserved?", "preserves_user_requirements", "Essential user requirements, target paths, and attachments from user_messages/context are carried into proposed_plan.probes", "drops_user_requirements", "Drops essential user requirements, target paths, or attachments from user_messages/context", "Blocked [context_preservation]: Downstream Specifiers never see your chat history. Carry over all essential user requirements, file paths, and attachment details into each Probe packet."),
         mode("what_vs_how", "Do proposed_plan.probes specify observable outcomes to verify, or dictate specific internal source code edits?", "defines_outcomes_to_verify", "Describes observable behaviors, symptoms, or verification targets rather than source code edits", "dictates_code_edits", "Dictates modifying specific internal functions, variables, or exact code patches", "Blocked [what_vs_how]: Define observable WHAT outcomes and user symptoms, never unverified root causes or internal HOW steps. Place unverified suspicions only in `hypotheses` so Specifiers prove WHY empirically."),
@@ -473,7 +472,7 @@ pub async fn guard_commit_probe_plan(config: &MochiConfig, llm: &dyn LlmClient, 
         mode("acceptance_quality", "Classify the probes' done_when acceptance criteria.", "concrete_verifiable", "Specifies concrete observable behaviors, outputs, or testable pass/fail conditions", "vague_platitude", "Only hollow slogans like 'works properly', 'looks good', or 'clean code' with no testable behavior", "Blocked [acceptance_quality]: State concrete, observable verification criteria in `expected_output` and `done_when`."),
     ];
     if !parent_prohibs.is_empty() {
-        modes.insert(0, prohibition_preservation_mode("Compare proposed_plan.probe_prohibitions against prohibitions. Does every probe carry over every rule in prohibitions?", "Every probe in proposed_plan.probe_prohibitions carries over every rule in prohibitions (same restriction or ban preserved)", "Any probe omits a rule from prohibitions or puts unrelated generic rules instead", "Blocked [prohibition_preservation]: Downstream Specifiers never see your chat history. Copy every active user-stated ban/prohibition verbatim into `prohibitions` instead of replacing it with generic coding cautions."));
+        modes.insert(0, prohibition_preservation_mode("Compare proposed_plan.probes (prohibitions) against prohibitions. Does every probe carry over every rule in prohibitions?", "Every probe in proposed_plan.probes carries over every rule in prohibitions (same restriction or ban preserved)", "Any probe omits a rule from prohibitions or puts unrelated generic rules instead", "Blocked [prohibition_preservation]: Downstream Specifiers never see your chat history. Copy every active user-stated ban/prohibition verbatim into `prohibitions` instead of replacing it with generic coding cautions."));
     } else if !ctx.latest_user_message.trim().is_empty() {
         modes.insert(0, companion_user_prohibition_mode("proposed_plan.probes", "Specifier"));
     }
