@@ -44,7 +44,7 @@ pub struct AcceptanceSection { pub expected_output: String, #[serde(default)] pu
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FollowUpPacket { pub delta: FollowUpDelta }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FollowUpDelta { pub objective: String, pub rationale: String, #[serde(default)] pub new_facts: Vec<String>, #[serde(default)] pub requirements: Vec<String>, #[serde(default)] pub prohibitions: Vec<String> }
+pub struct FollowUpDelta { pub objective: String, #[serde(default)] pub new_facts: Vec<String> }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EscalationPacket { pub situation: EscalationSituation, pub background: EscalationBackground, pub assessment: EscalationAssessment, pub recommendation: EscalationRecommendation }
@@ -77,6 +77,10 @@ struct FlatDelegationWire {
     objective: String, why: String, known_facts: Vec<String>, hypotheses: Vec<String>, artifacts: Vec<String>,
     requirements: Vec<String>, #[serde(default)] prohibitions: Vec<String>, non_goals: Vec<String>,
     expected_output: String, done_when: Vec<String>,
+}
+#[derive(Deserialize)]
+struct FlatLookupWire {
+    objective: String, known_facts: Vec<String>, expected_output: String, #[serde(default)] prohibitions: Vec<String>,
 }
 #[derive(Deserialize)]
 struct FlatEscalationWire {
@@ -223,6 +227,28 @@ impl DelegationPacket {
         };
         let mut s1 = Stage1Errors::default(); packet.validate_stage1_struct(&mut s1); s1.finish(packet)
     }
+    /// Parses a lean lookup wire JSON object (`ask_project_fact`, `web_research_spawn`, `manage_extension`)
+    /// into a canonical `DelegationPacket` without forcing redundant fields.
+    pub fn parse_and_validate_stage1_lookup(v: &Value, include_prohibitions: bool) -> std::result::Result<Self, Vec<String>> {
+        let mut errs = Vec::new();
+        let Some(obj) = v.as_object() else { return Err(vec!["Delegation packet must be a JSON object.".into()]); };
+        let req_keys = if include_prohibitions { DELEGATION_LOOKUP_KEYS } else { DELEGATION_LOOKUP_NO_PROHIB_KEYS };
+        require_object_keys(obj, req_keys, &mut errs);
+        if !errs.is_empty() { return Err(errs); }
+        let w: FlatLookupWire = serde_json::from_value(v.clone()).map_err(|e| vec![format!("Invalid lookup packet field types: {e}")])?;
+        let mut s1 = Stage1Errors::default();
+        validate_core_text("objective", &w.objective, 8, &mut s1);
+        validate_string_list("known_facts", &w.known_facts, false, &mut s1);
+        validate_core_text("expected_output", &w.expected_output, 6, &mut s1);
+        if include_prohibitions { validate_string_list("prohibitions", &w.prohibitions, false, &mut s1); }
+        let packet = Self {
+            mission: MissionSection { objective: w.objective, why: String::new() },
+            situation: SituationSection { known_facts: w.known_facts, hypotheses: Vec::new(), artifacts: Vec::new() },
+            boundaries: BoundariesSection { requirements: Vec::new(), prohibitions: w.prohibitions, non_goals: Vec::new() },
+            acceptance: AcceptanceSection { expected_output: w.expected_output, done_when: Vec::new() },
+        };
+        s1.finish(packet)
+    }
     pub fn validate_stage1(&self) -> std::result::Result<(), Vec<String>> { let mut s1 = Stage1Errors::default(); self.validate_stage1_struct(&mut s1); s1.finish(()) }
     fn validate_stage1_struct(&self, errs: &mut Stage1Errors) {
         validate_core_text("objective", &self.mission.objective, 8, errs);
@@ -255,10 +281,7 @@ impl FollowUpPacket {
         let delta: FollowUpDelta = serde_json::from_value(v.clone()).map_err(|e| vec![format!("Invalid FollowUpPacket field types: {e}")])?;
         let mut s1 = Stage1Errors::default();
         validate_core_text("objective", &delta.objective, 8, &mut s1);
-        validate_core_text("rationale", &delta.rationale, 8, &mut s1);
         validate_string_list("new_facts", &delta.new_facts, false, &mut s1);
-        validate_string_list("requirements", &delta.requirements, true, &mut s1);
-        validate_string_list("prohibitions", &delta.prohibitions, false, &mut s1);
         s1.finish(Self { delta })
     }
 }
@@ -309,19 +332,19 @@ fn obj_schema<const N: usize>(desc: Option<&str>, props: [(&str, Value); N], req
 
 pub fn agent_plan_schema() -> Value {
     obj_schema(None, [
-        ("objective", str_prop("Role-scoped goal and verified end-state.")),
-        ("known_facts", str_arr_prop(None, "Observed tool facts (paths, symbols, versions, errors); [] on Turn 1, populated on Turn 2.")),
-        ("hypotheses", arr_prop(obj_schema(None, [("claim", str_prop("Falsifiable claim.")), ("test", str_prop("Check proving/falsifying claim."))], &["claim", "test"]), None, "{claim, test} list ([] if confirmed).")),
-        ("rejected_hypotheses", str_arr_prop(None, "Disproved leads ([] on Turn 1).")),
+        ("objective", str_prop("Role-scoped goal.")),
+        ("known_facts", str_arr_prop(None, "Observed tool facts ([] Turn 1; populated Turn 2).")),
+        ("hypotheses", arr_prop(obj_schema(None, [("claim", str_prop("Claim.")), ("test", str_prop("Test."))], &["claim", "test"]), None, "Hypotheses ([] if confirmed).")),
+        ("rejected_hypotheses", str_arr_prop(None, "Disproved leads ([] Turn 1).")),
         ("steps", arr_prop(obj_schema(None, [
-            ("id", str_prop("Step ID (s1, s2).")), ("batch", int_prop(1, "Parallel wave (>=1).")),
-            ("depends_on", str_arr_prop(None, "Prior-batch or Turn-1 step IDs ([] for batch 1).")),
-            ("action", str_prop("Role-allowed command, read, write, or check.")),
-            ("targets", str_arr_prop(Some(1), "Files, symbols, commands, or URLs touched.")),
-            ("verify_by", str_prop("Observable success condition.")),
+            ("id", str_prop("ID (s1, s2).")), ("batch", int_prop(1, "Parallel wave >=1.")),
+            ("depends_on", str_arr_prop(None, "Prior-batch/Turn-1 IDs.")),
+            ("action", str_prop("Role-allowed step.")),
+            ("targets", str_arr_prop(Some(1), "Files/symbols/cmds.")),
+            ("verify_by", str_prop("Success check.")),
         ], &["id", "batch", "depends_on", "action", "targets", "verify_by"]), Some(2), "DAG steps (min 2; share `batch` for parallel calls).")),
-        ("pre_mortem", arr_prop(obj_schema(None, [("failure_mode", str_prop("Specific failure or edge case.")), ("mitigation", str_prop("Step or check preventing it."))], &["failure_mode", "mitigation"]), Some(1), "{failure_mode, mitigation} list (min 1).")),
-        ("verification_gate", str_arr_prop(Some(1), "Observable completion checks.")),
+        ("pre_mortem", arr_prop(obj_schema(None, [("failure_mode", str_prop("Failure/edge case.")), ("mitigation", str_prop("Prevention."))], &["failure_mode", "mitigation"]), Some(1), "Pre-mortem (min 1).")),
+        ("verification_gate", str_arr_prop(Some(1), "Completion checks.")),
     ], &["objective", "known_facts", "hypotheses", "rejected_hypotheses", "steps", "pre_mortem", "verification_gate"])
 }
 
@@ -368,28 +391,44 @@ pub fn delegation_probe_schema_properties() -> Map<String, Value> {
 }
 pub fn delegation_packet_schema_for(recipient: Entity) -> Value { json!({ "type": "object", "properties": Value::Object(delegation_schema_properties_for(recipient)), "required": DELEGATION_REQUIRED_KEYS, "additionalProperties": false }) }
 
-pub const FOLLOWUP_REQUIRED_KEYS: &[&str] = &["objective", "rationale", "new_facts", "requirements", "prohibitions"];
+pub const DELEGATION_LOOKUP_KEYS: &[&str] = &["objective", "known_facts", "expected_output", "prohibitions"];
+pub const DELEGATION_LOOKUP_NO_PROHIB_KEYS: &[&str] = &["objective", "known_facts", "expected_output"];
+pub fn delegation_lookup_schema_for(recipient: Entity, include_prohibitions: bool) -> Value {
+    let (obj_d, out_d) = match recipient {
+        Entity::ProjectFactAgent => ("Read-only factual codebase question.", "Facts, citations, or report format."),
+        Entity::SystemEnhancer => ("Mochi skill, MCP, or plugin task.", "Installed/updated extension files and commit."),
+        _ => ("Public-web research question (never local files).", "External facts, docs, and source URLs."),
+    };
+    let mut props = Map::new();
+    props.insert("objective".into(), str_prop(obj_d));
+    props.insert("known_facts".into(), str_arr_prop(None, "Context facts, paths, or URLs ([] if none)."));
+    props.insert("expected_output".into(), str_prop(out_d));
+    if include_prohibitions {
+        props.insert("prohibitions".into(), str_arr_prop(None, "Explicit user bans only ([] if none)."));
+    }
+    let req = if include_prohibitions { DELEGATION_LOOKUP_KEYS } else { DELEGATION_LOOKUP_NO_PROHIB_KEYS };
+    json!({ "type": "object", "properties": Value::Object(props), "required": req, "additionalProperties": false })
+}
+
+pub const FOLLOWUP_REQUIRED_KEYS: &[&str] = &["objective", "new_facts"];
 pub fn followup_schema_properties() -> Map<String, Value> {
     [
-        ("objective", str_prop("New question or gap.")),
-        ("rationale", str_prop("Why prior report missed it.")),
-        ("new_facts", str_arr_prop(None, "New facts ([] if none).")),
-        ("requirements", str_arr_prop(Some(1), "Additional facts or format.")),
-        ("prohibitions", str_arr_prop(None, "Extra bans ([] if none).")),
+        ("objective", str_prop("New question or unanswered gap.")),
+        ("new_facts", str_arr_prop(None, "New context facts ([] if none).")),
     ].into_iter().map(|(k, v)| (k.into(), v)).collect()
 }
 
 pub const ESCALATION_REQUIRED_KEYS: &[&str] = &["probe_name", "request_id", "is_executor_fault", "summary", "commands_run", "tried_and_failed", "observed_evidence", "flaw_analysis", "requested_resolution"];
 pub fn escalation_packet_schema() -> Value {
     obj_schema(None, [
-        ("probe_name", str_prop("Stem of the Probe with the defect.")),
-        ("request_id", str_prop("Failing request ID inside that Probe.")),
-        ("is_executor_fault", bool_prop("Must be false; fix own implementation bugs directly.")),
-        ("summary", str_prop("One-line statement of the Probe defect or contradiction.")),
-        ("commands_run", str_arr_prop(Some(1), "Exact verification commands executed.")),
-        ("tried_and_failed", str_arr_prop(Some(1), "Concrete fixes attempted before appealing.")),
-        ("observed_evidence", str_prop("Verbatim Probe stderr and Adapter output JSON.")),
-        ("flaw_analysis", str_prop("Logical proof showing why valid behavior fails or requirements conflict.")),
-        ("requested_resolution", str_prop("Exact spec clarification, check fix, or user escalation needed.")),
+        ("probe_name", str_prop("Probe stem.")),
+        ("request_id", str_prop("Failing case ID.")),
+        ("is_executor_fault", bool_prop("Must be false.")),
+        ("summary", str_prop("One-line Probe defect.")),
+        ("commands_run", str_arr_prop(Some(1), "Commands run.")),
+        ("tried_and_failed", str_arr_prop(Some(1), "Fixes tried.")),
+        ("observed_evidence", str_prop("Probe stderr + Adapter JSON.")),
+        ("flaw_analysis", str_prop("Proof why valid behavior fails.")),
+        ("requested_resolution", str_prop("Needed spec/check fix.")),
     ], ESCALATION_REQUIRED_KEYS)
 }

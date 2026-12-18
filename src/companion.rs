@@ -98,12 +98,30 @@ struct ReviewDirectArgs { accept_update_probes: Vec<ProbePlanItem>, reject_feedb
 impl ReviewDirectArgs {
     fn from_wire_value(v: &serde_json::Value) -> Result<Self> {
         let obj = v.as_object().ok_or_else(|| anyhow!("review_direct_executor_failures args must be an object"))?;
+        let reason = obj.get("reason").and_then(|x| x.as_str()).map(str::trim).unwrap_or("").to_string();
         let accept_update_probes = obj.get("accept_update_probes").and_then(|x| x.as_array())
-            .map(|a| a.iter().map(|it| ProbePlanItem::from_wire_value(it).map_err(|es| anyhow!("{}", es.join("; ")))).collect::<Result<Vec<_>>>()).transpose()?.unwrap_or_default();
+            .map(|a| a.iter().map(|it| probe_update_item_from_wire(it, &reason)).collect::<Result<Vec<_>>>()).transpose()?.unwrap_or_default();
         let reject_feedback = obj.get("reject_feedback").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let abort_to_full_spec = obj.get("abort_to_full_spec").and_then(|x| x.as_bool()).unwrap_or(false);
         Ok(Self { accept_update_probes, reject_feedback, abort_to_full_spec })
     }
+}
+
+fn probe_update_item_from_wire(it: &serde_json::Value, reason: &str) -> Result<ProbePlanItem> {
+    let probe_name = it.get("probe_name").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("missing probe_name"))?.to_string();
+    let stake = it.get("stake").and_then(|x| x.as_u64()).filter(|&n| (1..=10).contains(&n)).map(|n| n as u8).ok_or_else(|| anyhow!("invalid stake"))?;
+    let objective = it.get("objective").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("missing objective"))?.to_string();
+    let requirements: Vec<String> = it.get("requirements").and_then(|x| x.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)).collect())
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .ok_or_else(|| anyhow!("missing requirements"))?;
+    let packet = DelegationPacket {
+        mission: crate::protocol::MissionSection { objective: objective.clone(), why: if reason.is_empty() { objective.clone() } else { reason.to_string() } },
+        situation: Default::default(),
+        boundaries: crate::protocol::BoundariesSection { requirements: requirements.clone(), prohibitions: Vec::new(), non_goals: Vec::new() },
+        acceptance: crate::protocol::AcceptanceSection { expected_output: objective, done_when: requirements },
+    };
+    Ok(ProbePlanItem { probe_name, stake, packet })
 }
 
 fn unwrap_answer_body(raw: &str) -> String { parse_envelope(raw).map(|e| e.body).unwrap_or_else(|| raw.to_string()) }
@@ -370,7 +388,7 @@ impl Companion {
         let v = extract_json_value(raw_args).unwrap_or_else(|_| json!({}));
         let gv = guard_ask_project_fact(&self.config, self.llm.as_ref(), gctx, &v).await;
         if !gv.passed { return (false, gv.feedback); }
-        let Ok(pkt) = DelegationPacket::parse_and_validate_stage1(&v) else { return (false, "Invalid DelegationPacket for ask_project_fact.".into()); };
+        let Ok(pkt) = DelegationPacket::parse_and_validate_stage1_lookup(&v, true) else { return (false, "Invalid ask_project_fact packet.".into()); };
         let agent = self.fact_agent.get_or_insert_with(|| ProjectFactAgent::new(&self.config, Arc::clone(&self.llm)));
         let ans = Box::pin(agent.ask_packet(&pkt, Entity::Companion, now_unix_ms())).await.unwrap_or_else(|e| format!("Fact check unavailable: {e}"));
         let bounded = crate::tool_output::format_bounded_output(
@@ -383,7 +401,7 @@ impl Companion {
         let v = extract_json_value(raw_args).unwrap_or_else(|_| json!({}));
         let gv = guard_manage_extension(&self.config, self.llm.as_ref(), gctx, &v).await;
         if !gv.passed { return (false, gv.feedback); }
-        let Ok(pkt) = DelegationPacket::parse_and_validate_stage1(&v) else { return (false, "Invalid DelegationPacket for manage_extension.".into()); };
+        let Ok(pkt) = DelegationPacket::parse_and_validate_stage1_lookup(&v, true) else { return (false, "Invalid manage_extension packet.".into()); };
         let req_toml = pkt.to_toml_string().unwrap_or_else(|_| fallback_msg.trim().to_string());
         let out = Box::pin(crate::ext_maintainer::run_extension_request(&self.config, Arc::clone(&self.llm), &req_toml))
             .await.unwrap_or_else(|e| format!("Extension update failed: {e}"));

@@ -7,7 +7,7 @@ use crate::{
     openai_types::ToolDefinition,
     prompts::{envelope_protocol_rule, extract_json_value, peers_legend, reactive_tool_execution_rule, ste100_style_rule},
     protocol::{
-        DelegationPacket, FOLLOWUP_REQUIRED_KEYS, FollowUpPacket, delegation_packet_schema_for,
+        DelegationPacket, FOLLOWUP_REQUIRED_KEYS, FollowUpPacket, delegation_lookup_schema_for,
         followup_schema_properties, is_placeholder_sentinel, is_schema_echo,
     },
     system_log::{self, SystemEventKind},
@@ -137,7 +137,6 @@ impl WebResearchManager {
         };
         let ctx = self.build_worker_ctx(research_id.to_string(), history, guard_state, running);
         ctx.running.store(true, Ordering::Relaxed);
-        let delta_prohibs = pkt.delta.prohibitions.clone();
         let handle = tokio::spawn(async move {
             let now = now_unix_ms();
             let env = render_envelope(
@@ -145,15 +144,6 @@ impl WebResearchManager {
                 &delta_toml, &EnvelopeMeta::default(), now, now,
             );
             ctx.history.lock().await.push(ResponseItem::user(env));
-            if !delta_prohibs.is_empty() {
-                let mut gs = ctx.guard_state.lock().await;
-                for p in delta_prohibs {
-                    let t = p.trim();
-                    if !t.is_empty() && !gs.prohibitions.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                        gs.prohibitions.push(t.to_string());
-                    }
-                }
-            }
             run_worker_task(ctx).await;
         });
         if let Some(slot) = self.slots.get_mut(research_id) { slot.handle = Some(handle); }
@@ -429,17 +419,17 @@ pub async fn handle_web_research_call_guarded(
     let caller = agent.entity();
     Some(match name {
         "web_research_spawn" => {
+            let include_prohibs = agent == GuardAgent::Companion;
             if let Some(obj) = v.get("objective").and_then(Value::as_str)
                 && !is_placeholder_sentinel(obj) && !is_schema_echo(obj)
                 && let Some(dup) = mgr.check_duplicate_objective(obj)
             {
-                let why = v.get("why").and_then(Value::as_str).unwrap_or("");
-                return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: record_stage1_block(llm, agent, "web_research_spawn", "duplicate_objective", format!("Blocked [duplicate_objective]: {dup}"), why).feedback });
+                return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: record_stage1_block(llm, agent, "web_research_spawn", "duplicate_objective", format!("Blocked [duplicate_objective]: {dup}"), obj).feedback });
             }
             let verdict = guard_web_research_spawn(agent, config, llm, gctx, &v).await;
             if !verdict.passed { return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: verdict.feedback }); }
-            let Ok(mut pkt) = DelegationPacket::parse_and_validate_stage1(&v) else {
-                return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: "Invalid DelegationPacket".into() });
+            let Ok(mut pkt) = DelegationPacket::parse_and_validate_stage1_lookup(&v, include_prohibs) else {
+                return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: "Invalid web_research_spawn packet".into() });
             };
             // Deterministically inherit active task prohibitions so downstream workers never need to copy-paste them.
             for p in gctx.active_prohibitions() {
@@ -455,8 +445,8 @@ pub async fn handle_web_research_call_guarded(
         "web_research_send" => {
             let rid = v.get("research_id").and_then(Value::as_str).unwrap_or("").trim();
             if !rid.is_empty() && let Err(e) = mgr.check_send_target(rid) {
-                let why = v.get("rationale").and_then(Value::as_str).unwrap_or("");
-                return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: record_stage1_block(llm, agent, "web_research_send", "invalid_research_target", format!("Blocked [invalid_research_target]: {e}"), why).feedback });
+                let obj = v.get("objective").and_then(Value::as_str).unwrap_or("");
+                return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: record_stage1_block(llm, agent, "web_research_send", "invalid_research_target", format!("Blocked [invalid_research_target]: {e}"), obj).feedback });
             }
             let verdict = guard_web_research_send(agent, config, llm, gctx, &v).await;
             if !verdict.passed { return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: verdict.feedback }); }
@@ -480,22 +470,22 @@ pub async fn handle_web_research_call_guarded(
     })
 }
 
-pub fn parent_web_research_tools() -> Vec<ToolDefinition> {
+pub fn parent_web_research_tools(include_prohibitions: bool) -> Vec<ToolDefinition> {
     let mut send_props = followup_schema_properties();
-    send_props.insert("research_id".into(), json!({ "type": "string", "description": "Completed research worker ID (e.g. wr-1)." }));
+    send_props.insert("research_id".into(), json!({ "type": "string", "description": "Completed research ID (e.g. wr-1)." }));
     let mut send_req = vec!["research_id"];
     send_req.extend_from_slice(FOLLOWUP_REQUIRED_KEYS);
     vec![
-        ToolDefinition::function("web_research_spawn", "Spawn an async WebResearchAgent worker with a self-contained DelegationPacket for public-web lookup. Worker sees ONLY what you pass.", delegation_packet_schema_for(Entity::WebResearchAgent)),
-        ToolDefinition::function("web_research_send", "Send a FollowUpPacket delta to a completed research thread for a concrete new gap.", json!({
+        ToolDefinition::function("web_research_spawn", "Spawn async WebResearchAgent for public-web lookup (sees ONLY what you pass; workers inherit active task bans).", delegation_lookup_schema_for(Entity::WebResearchAgent, include_prohibitions)),
+        ToolDefinition::function("web_research_send", "Send a follow-up question to a completed research thread.", json!({
             "type": "object",
             "properties": Value::Object(send_props),
             "required": send_req,
             "additionalProperties": false
         })),
-        ToolDefinition::function("web_research_kill", "Cancel a running research worker that is superseded or off-track.", json!({
+        ToolDefinition::function("web_research_kill", "Cancel a running research worker.", json!({
             "type": "object",
-            "properties": { "research_id": { "type": "string", "description": "Running research worker ID (e.g. wr-1)." } },
+            "properties": { "research_id": { "type": "string", "description": "Running research ID (e.g. wr-1)." } },
             "required": ["research_id"], "additionalProperties": false
         })),
     ]

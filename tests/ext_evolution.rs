@@ -548,7 +548,7 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     assert!(spec.len() < 3_800, "Specifier system prompt must stay ultra-lean (<3.8 KB), got {} bytes", spec.len());
 
     let expl = exploiter_system_prompt("/ws", "api", "/p/api", "/cs", "/ps", "/e", "/ep", None);
-    assert!(expl.contains("report_false_output_accepted") && expl.contains("report_broken_impl_accepted") && expl.contains("report_valid_output_rejected"));
+    assert!(expl.contains("mochi probe check") && expl.contains("Probe pass == Task pass"));
 
     // 2. PostTaskEvolutionTrigger::from_conversation parses real TranscriptRecord logs accurately
     //    (no false positives from system prompts or prefix-matching skill names).
@@ -837,12 +837,12 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
     assert!(exec_p.contains("High-bar ownership") && exec_p.contains("bold gains"));
     assert!(comp_p.contains("Challenge weak or contradictory framing") && comp_p.contains("ONE Probe"));
     assert!(spec_p.contains("Probe pass == Task pass") && spec_p.contains("live code early"));
-    assert!(exp_p.contains("report_valid_output_rejected") && !exp_p.contains("fake Adapter") && !exp_p.contains("spoofed"));
+    assert!(exp_p.contains("mochi probe check") && !exp_p.contains("fake Adapter") && !exp_p.contains("spoofed"));
 
-    // 6. Universal isolation, 80% pre-compaction pruning gate, token-efficiency reasoning (NO `cat` command bans!), and zero Phase 1/2 leftovers.
+    // 6. Universal pruning pointer, token-efficiency reasoning (NO `cat` command bans!), and zero Phase 1/2 leftovers.
+    assert!(comp_p.contains("Isolation: downstream agents do not see your chat history"), "Companion prompt must teach delegation isolation");
     for p in [&comp_p, &spec_p, &exp_p, &exec_p] {
-        assert!(p.contains("Isolation: downstream agents do not see your chat history"), "every agent prompt must teach isolation");
-        assert!(p.contains("mark_prunable") && p.contains("KV-cache-safe") && p.contains("null"));
+        assert!(p.contains("mark_prunable"));
         assert!(p.contains("Save tokens on every tool call"), "must reason about token efficiency");
         assert!(!p.contains("Never `cat`"), "must not hardcode cat command bans");
         assert!(!p.contains("Phase 1") && !p.contains("Phase 2") && !p.contains("Phase 3"), "Phase 1/2/3 must be eradicated");
@@ -857,12 +857,12 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
     .augment_for_bash(spec_p.clone())
     .await;
     assert_eq!(aug_spec.matches("mochi ext search").count(), 1, "augment_for_bash must NOT duplicate Extensions footer");
-    assert!(comp_p.contains("call `ask_project_fact`") && comp_p.contains("offline"));
+    assert!(comp_p.contains("`ask_project_fact`") && comp_p.contains("offline"));
     let comp_tools = mochi::tools::companion_tools(false, true);
     assert!(!comp_tools.iter().any(|t| t.name == "forward_to_specifier"));
     assert!(comp_tools.iter().any(|t| t.name == "commit_probe_plan"));
     assert!(comp_tools.iter().any(|t| t.name == "bash"));
-    let web_spawn = mochi::web_research::parent_web_research_tools()
+    let web_spawn = mochi::web_research::parent_web_research_tools(false)
         .into_iter()
         .find(|t| t.name == "web_research_spawn")
         .unwrap();
@@ -973,7 +973,7 @@ async fn learn_from_conversation_persists_skill_and_allows_noop_without_turn2_pl
     let exec_p = executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/ad", "/ext", "/eph", true, 5, Some("/full.jsonl"));
     let fact_tools = {
         let mut t = mochi::research::research_tools();
-        t.extend(mochi::web_research::parent_web_research_tools());
+        t.extend(mochi::web_research::parent_web_research_tools(false));
         t
     };
     let rows: Vec<(&str, usize, usize, usize)> = vec![

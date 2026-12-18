@@ -306,6 +306,41 @@ pub fn readonly_adapter_paths_in(adapters_dir: Option<&Path>, workspace: &Path) 
     vec![adapters_dir.map(Path::to_path_buf).unwrap_or_else(|| workspace.join("adapters"))]
 }
 
+/// Reject double-wrapped Probe stdin envelopes passed where raw `observed` Adapter output JSON is expected.
+pub fn reject_wrapped_probe_envelope(val: &Value, param_name: &str) -> Result<()> {
+    let Some(obj) = val.as_object() else { return Ok(()); };
+    let has_observed = obj.contains_key("observed");
+    let has_envelope_key = obj.contains_key("case_id") || obj.contains_key("payload") || obj.contains_key("expected");
+    if has_observed && has_envelope_key {
+        return Err(anyhow!(
+            "`{param_name}` must be ONLY the raw Adapter output JSON for `observed` — do NOT wrap it in `{{\"case_id\",\"payload\",\"expected\",\"observed\"}}` (Mochi injects `case_id`, `payload`, and `expected` from the case file automatically)."
+        ));
+    }
+    Ok(())
+}
+
+/// Collect bounded Adapter source excerpts for `guard_done` so Stage-2 `deliverable_hygiene`
+/// can detect standalone simulator/hardcoded Adapters that bypass the real workspace.
+pub fn collect_adapter_audit_excerpts(adapters_dir: &Path, workspace: &Path, probe_names: &[String]) -> String {
+    let mut parts = Vec::new();
+    for name in probe_names {
+        let Some(path) = discover_adapter_path(Some(adapters_dir), workspace, name) else { continue; };
+        let excerpt = match fs::read(&path) {
+            Ok(bytes) => match std::str::from_utf8(&bytes) {
+                Ok(text) => {
+                    let trimmed = text.trim();
+                    let head: String = trimmed.chars().take(1_000).collect();
+                    if trimmed.chars().count() > 1_000 { format!("{head}\n...[truncated]") } else { head }
+                }
+                Err(_) => format!("[compiled binary, {} bytes]", bytes.len()),
+            },
+            Err(_) => continue,
+        };
+        parts.push(format!("=== adapter:{name} ===\n{excerpt}"));
+    }
+    parts.join("\n")
+}
+
 pub enum RustCheckOutcome {
     Pass(String),
     Fail(String),

@@ -120,8 +120,8 @@ Pure Rust host binary with a synchronous CLI fast path (zero Tokio threads on sy
 
 | Metric                                        | Measurement                                                                                                                                       |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Release binary**                            | `12.3 MiB` (`12,931,920` bytes; macOS arm64, `opt-level = "z"`, LTO, stripped, `0` test mocks)                                                    |
-| **Core Rust codebase**                        | `27,048` LOC across `94` source modules (`src/*.rs`)                                                                                              |
+| **Release binary**                            | `12.3 MiB` (`12,932,032` bytes; macOS arm64, `opt-level = "z"`, LTO, stripped, `0` test mocks)                                                    |
+| **Core Rust codebase**                        | `27,234` LOC across `94` source modules (`src/*.rs`)                                                                                              |
 | **CLI startup (`--version` / `config show`)** | `9.0–9.9 ms` median (`10.0–11.6 MiB` peak RSS)                                                                                                    |
 | **Stateful CLI (`status --json`)**            | `15.8 ms` median (`11.6 MiB` peak RSS)                                                                                                            |
 | **Active 4-agent host peak RSS**              | `45.6 MB` observed during a full 118-call parallel benchmark run (`Companion` + `Specifier` + `Exploiter` + `Executor`)                           |

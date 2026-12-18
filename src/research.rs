@@ -151,7 +151,7 @@ impl ProjectFactAgent {
         self.meter.turn = 0;
 
         let mut tools = research_tools();
-        if self.config.web_research_enabled { tools.extend(parent_web_research_tools()); }
+        if self.config.web_research_enabled { tools.extend(parent_web_research_tools(false)); }
         let instructions = self.ext.augment_for_bash(self.transcript.instructions().to_string()).await;
         let ledger_prefix = LivingLedger::load(&self.ledger_path).ok().filter(|l| !l.requirements.is_empty()).map(|l| {
             l.requirements.iter().map(|r| format!("- [{}] {} (stake={}): {}", r.status.badge(), r.id, r.stake, r.summary)).collect::<Vec<_>>().join("\n")

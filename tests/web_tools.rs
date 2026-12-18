@@ -181,10 +181,7 @@ async fn web_research_manager_spawn_push_delivery_send_and_kill() -> Result<()> 
     let fup = FollowUpPacket {
         delta: mochi::protocol::FollowUpDelta {
             objective: "Also confirm Cargo.toml edition syntax".into(),
-            rationale: "Need exact manifest value".into(),
             new_facts: vec![],
-            requirements: vec![],
-            prohibitions: vec![],
         },
     };
     let ack = mgr.send_packet(&rid, &fup, mochi::envelope::Entity::Companion)?;

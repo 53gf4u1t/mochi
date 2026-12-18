@@ -254,6 +254,7 @@ pub async fn check_probe_locally_caged(probe_path: &Path, cache_bin_dir: &Path, 
             bail!("case id `{cid}` not found (public: [{}], private: [{}])", pub_ids.join(", "), priv_ids.join(", "));
         };
         let parsed: Value = serde_json::from_str(check_input_json.unwrap_or("{}")).with_context(|| format!("invalid JSON for `--check {cid}` observed input"))?;
+        crate::rust_probe::reject_wrapped_probe_envelope(&parsed, "--input")?;
         let (passed, detail) = run_rust_check_caged(&bin_path, case_req, &parsed, 30_000, sandbox_enabled).await?;
         if !passed { bail!("{}", format_file_error(&rs_path, &format!("check {cid} FAIL (hash {short_hash}): {}", detail.trim()), spill_dir, "probe_check")); }
         let mut msg = format!("check {cid}: PASS (hash {short_hash})");

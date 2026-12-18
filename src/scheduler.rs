@@ -21,32 +21,28 @@ const MAX_ACTIVE_SCHEDULES: usize = 32;
 pub fn is_schedule_tool(name: &str) -> bool { name == "schedule" }
 
 pub fn schedule_tool_def(allow_daemon: bool) -> ToolDefinition {
-    let daemon_note = if allow_daemon {
-        " Set `is_daemon: true` only for standing recurring jobs that should persist across task completion and restarts."
-    } else {
-        " Schedules are scoped to this run and auto-cancel when the task ends."
-    };
     let mut props = json!({
         "action": { "type": "string", "enum": ["set", "list", "cancel"], "description": "set|list|cancel." },
-        "duration_sec": { "type": ["integer", "null"], "minimum": 1, "maximum": 31536000, "description": "One-shot delay seconds (null if unused)." },
-        "wake_at": { "type": ["string", "null"], "description": "Future RFC3339 timestamp (null if unused)." },
-        "cron": { "type": ["string", "null"], "description": "5-field UTC cron (null if unused)." },
-        "prompt": { "type": ["string", "null"], "description": "Wakeup prompt (required for set; null otherwise)." },
-        "timer_condition": { "type": ["string", "null"], "description": "Cancel-early event: never|any|web_research|probe_hub|user (null if unused)." },
-        "max_iterations": { "type": ["integer", "null"], "minimum": 1, "description": "Cron max firings (null = unlimited)." },
-        "exact_timing": { "type": ["boolean", "null"], "description": "Cron exact wall-clock (null/false = jitter)." },
-        "schedule_id": { "type": ["string", "null"], "description": "ID to cancel (null otherwise)." }
+        "duration_sec": { "type": ["integer", "null"], "minimum": 1, "maximum": 31536000, "description": "Delay sec or null." },
+        "cron": { "type": ["string", "null"], "description": "5-field UTC cron or null." },
+        "prompt": { "type": ["string", "null"], "description": "Wakeup prompt (for set) or null." },
+        "timer_condition": { "type": ["string", "null"], "description": "Early cancel: never|any|web_research|probe_hub|user, or null." },
+        "schedule_id": { "type": ["string", "null"], "description": "Cancel ID or null." }
     });
-    let mut req: Vec<&str> = vec!["action", "duration_sec", "wake_at", "cron", "prompt", "timer_condition", "max_iterations", "exact_timing", "schedule_id"];
+    let mut req: Vec<&str> = vec!["action", "duration_sec", "cron", "prompt", "timer_condition", "schedule_id"];
     if allow_daemon && let Some(obj) = props.as_object_mut() {
-        obj.insert("is_daemon".into(), json!({ "type": ["boolean", "null"], "description": "Persist across task end (null/false otherwise)." }));
-        req.push("is_daemon");
+        obj.insert("wake_at".into(), json!({ "type": ["string", "null"], "description": "RFC3339 UTC time or null." }));
+        obj.insert("max_iterations".into(), json!({ "type": ["integer", "null"], "minimum": 1, "description": "Max cron runs or null." }));
+        obj.insert("exact_timing".into(), json!({ "type": ["boolean", "null"], "description": "Exact cron time (null=jitter)." }));
+        obj.insert("is_daemon".into(), json!({ "type": ["boolean", "null"], "description": "Persist across tasks or null." }));
+        req.extend(["wake_at", "max_iterations", "exact_timing", "is_daemon"]);
     }
-    ToolDefinition::function(
-        "schedule",
-        format!("Schedule an async one-shot timer (`duration_sec`), wall-clock wake (`wake_at`), or recurring 5-field UTC `cron` that wakes you with `prompt`, or `list`/`cancel` active schedules. Never use `bash` `sleep` as a timer.{daemon_note}"),
-        json!({ "type": "object", "properties": props, "required": req, "additionalProperties": false }),
-    )
+    let desc = if allow_daemon {
+        "Schedule async timer (`duration_sec`), `wake_at`, or UTC `cron` (set `is_daemon: true` only for standing jobs), or `list`/`cancel`. Never use `bash` `sleep`."
+    } else {
+        "Schedule session-scoped async timer (`duration_sec`) or UTC `cron`, or `list`/`cancel`. Never use `bash` `sleep`."
+    };
+    ToolDefinition::function("schedule", desc, json!({ "type": "object", "properties": props, "required": req, "additionalProperties": false }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

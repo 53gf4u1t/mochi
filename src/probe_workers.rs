@@ -879,6 +879,10 @@ async fn run_exploiter_round(
                         transcript.push(ResponseItem::function_call_output(cid, format!("Invalid false_output_json.\n{budget}")))?;
                         continue;
                     };
+                    if let Err(e) = crate::rust_probe::reject_wrapped_probe_envelope(&parsed, "false_output_json") {
+                        transcript.push(ResponseItem::function_call_output(cid, format!("Blocked [wrapped_envelope]: {e}\n{budget}")))?;
+                        continue;
+                    }
                     let Some(case_req) = spec.requests.iter().find(|r| r.id == case_id) else {
                         let avail: Vec<&str> = spec.requests.iter().map(|r| r.id.as_str()).collect();
                         transcript.push(ResponseItem::function_call_output(cid, format!("Unknown case_id `{case_id}` (available: [{}]).\n{budget}", avail.join(", "))))?;
@@ -956,6 +960,10 @@ async fn run_exploiter_round(
                         transcript.push(ResponseItem::function_call_output(cid, format!("Invalid valid_output_json.\n{budget}")))?;
                         continue;
                     };
+                    if let Err(e) = crate::rust_probe::reject_wrapped_probe_envelope(&parsed, "valid_output_json") {
+                        transcript.push(ResponseItem::function_call_output(cid, format!("Blocked [wrapped_envelope]: {e}\n{budget}")))?;
+                        continue;
+                    }
                     let Some(case_req) = spec.requests.iter().find(|r| r.id == case_id) else {
                         let avail: Vec<&str> = spec.requests.iter().map(|r| r.id.as_str()).collect();
                         transcript.push(ResponseItem::function_call_output(cid, format!("Unknown case_id `{case_id}` (available: [{}]).\n{budget}", avail.join(", "))))?;

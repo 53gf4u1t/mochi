@@ -1,6 +1,6 @@
 use crate::envelope::Entity;
 use crate::openai_types::ToolDefinition;
-use crate::protocol::{DELEGATION_PROBE_REQUIRED_KEYS, agent_plan_schema, delegation_packet_schema_for, delegation_probe_schema_properties, escalation_packet_schema};
+use crate::protocol::{DELEGATION_PROBE_REQUIRED_KEYS, agent_plan_schema, delegation_lookup_schema_for, delegation_probe_schema_properties, escalation_packet_schema};
 use crate::scheduler::schedule_tool_def;
 use crate::web_research::parent_web_research_tools;
 use serde_json::{Value, json};
@@ -38,23 +38,23 @@ pub fn companion_tools(headless: bool, web_enabled: bool) -> Vec<ToolDefinition>
         ));
     }
     t.extend([
-        ToolDefinition::function("ask_project_fact", "Send a self-contained read-only factual question directly to ProjectFactAgent (returns evidence to Companion for User Q&A).", delegation_packet_schema_for(Entity::ProjectFactAgent)),
-        td("commit_probe_plan", "Dispatch Probe Deliverable Briefs directly to isolated Specifier agents (who also receive the latest verbatim user request automatically—never read by User). Use the brief to contribute earlier-turn decisions, scope partition, workspace facts, interpretation notes, and task-wide user prohibitions.", json!({
-            "upsert_probes": {"type": "array", "description": "JSON array (not a string) of Probe Deliverable Brief objects defining the finished, working end-state to verify.", "items": probe_plan_item_schema()},
-            "remove_probes": {"type": "array", "items": {"type": "string"}, "description": "Retracted Probe stems to delete ([] if none)."},
-            "prohibitions": {"type": "array", "items": {"type": "string"}, "description": "Task-wide explicit user-stated bans, do-not rules, or forbidden-source limits (auto-propagated to every Probe, Specifier, Exploiter, and Executor; pass [] if User stated no bans). Put positive functional invariants in each Probe's `requirements`, NOT here."},
-            "summary": s("Concise summary of this Probe partition.")
+        ToolDefinition::function("ask_project_fact", "Send a read-only factual codebase question directly to ProjectFactAgent (for User Q&A only).", delegation_lookup_schema_for(Entity::ProjectFactAgent, true)),
+        td("commit_probe_plan", "Dispatch Probe Deliverable Briefs to isolated Specifiers (they also receive the latest verbatim user request automatically; never read by User). Add earlier-turn context, scope partitions, and task-wide user bans.", json!({
+            "upsert_probes": {"type": "array", "description": "Probe Deliverable Briefs defining finished working end-states (never recon/diagnosis Probes).", "items": probe_plan_item_schema()},
+            "remove_probes": {"type": "array", "items": {"type": "string"}, "description": "Probe stems to delete ([] if none)."},
+            "prohibitions": {"type": "array", "items": {"type": "string"}, "description": "Task-wide explicit user bans (auto-propagated to every Probe/Specifier/Exploiter/Executor; [] if none). Put positive invariants in `requirements`."},
+            "summary": s("Concise partition summary.")
         }), &["upsert_probes", "remove_probes", "prohibitions", "summary"]),
-        ToolDefinition::function("manage_extension", "Send a self-contained extension task directly to SystemEnhancer to install, adapt, or fix Mochi skills, MCP servers, or plugins.", delegation_packet_schema_for(Entity::SystemEnhancer)),
+        ToolDefinition::function("manage_extension", "Send a Mochi skill, MCP, or plugin task directly to SystemEnhancer.", delegation_lookup_schema_for(Entity::SystemEnhancer, true)),
         bash_tool_with_reason(
-            "Run an offline read-only shell command strictly to read your own transcript or mandatory user-supplied input artifacts (never project source code).",
-            "Exact user-supplied input artifact or transcript entry needed and why WHAT cannot be partitioned without it.",
+            "Run offline RO bash strictly for user-supplied input files or your own transcript (never source code).",
+            "Exact user input file or transcript entry needed to define WHAT.",
         ),
         mark_prunable_tool(),
         schedule_tool_def(true),
     ]);
     t.extend(crate::fast_path::direct_executor_tools());
-    if web_enabled { t.extend(parent_web_research_tools()); }
+    if web_enabled { t.extend(parent_web_research_tools(true)); }
     t
 }
 
@@ -85,33 +85,33 @@ fn done_tool(description: &str) -> ToolDefinition {
 
 pub(crate) fn plan_tool_for(role: Entity) -> ToolDefinition {
     let before = match role {
-        Entity::Specifier => "before authoring your Probe folder or calling `publish_probe` (plan ONLY read-only recon/repro and Probe authoring—never workspace edits)",
-        Entity::Exploiter => "before reporting loopholes or calling `finalize_probe` (plan ONLY read-only attacks and scratchpad Adapters—never workspace or Probe edits)",
-        Entity::SystemEnhancer => "before editing extensions or calling `done`",
-        _ => "before editing workspace files or calling `done`",
+        Entity::Specifier => "before authoring Probe or `publish_probe` (RO recon + Probe only—never workspace edits)",
+        Entity::Exploiter => "before reporting loopholes or `finalize_probe` (RO attacks + scratchpad Adapters only)",
+        Entity::SystemEnhancer => "before editing extensions or `done`",
+        _ => "before editing workspace or `done`",
     };
     ToolDefinition::function(
         "plan",
-        format!("Submit or revise your structured TOML execution plan (parallel batch DAG, hypotheses, pre-mortem, verification gate). Required on Turn 1 before other tools, and again after recon with observed `known_facts` {before}. Active prohibitions are stamped into your saved plan automatically."),
+        format!("Submit/revise TOML execution plan (parallel batch DAG, hypotheses, pre-mortem, verification gate). Required Turn 1, and revised with observed `known_facts` {before}. Prohibitions auto-stamped."),
         agent_plan_schema(),
     )
 }
 
 pub(crate) fn mark_prunable_tool() -> ToolDefinition {
-    td("mark_prunable", "Lazily tag finished, failed, or superseded `[cN]` outputs as prunable (KV-cache-safe—Mochi sweeps only when cache-optimal; batch with your next tool call right away for zero extra turns).", json!({
-        "call_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Finished, failed, or superseded `[cN]` IDs or inclusive ranges (e.g. `[\"c1-c10\", \"c14\"]`)."},
-        "note": s_opt("Exact durable facts to retain (paths, symbols, lines, values). Pass literal JSON null for dead ends (never \"None\").")
+    td("mark_prunable", "Lazily tag finished/failed/superseded `[cN]` outputs as prunable (KV-cache-safe; batch with next call for zero extra turns).", json!({
+        "call_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "`[cN]` IDs or ranges (e.g. `[\"c1-c10\", \"c14\"]`)."},
+        "note": s_opt("Exact durable facts/paths to keep, or JSON null for dead ends.")
     }), &["call_ids", "note"])
 }
 
 pub fn system_enhancer_tools(web_enabled: bool) -> Vec<ToolDefinition> {
     let mut t = vec![
         plan_tool_for(Entity::SystemEnhancer),
-        bash_tool_desc("Run a sandboxed bash command strictly inside Mochi's extensions repo or scratchpads."),
+        bash_tool_desc("Run sandboxed bash strictly inside Mochi's extensions repo or scratchpads."),
         mark_prunable_tool(),
-        done_tool("Finish the extension task after verifying and committing changes (or `no-op: <why>` when no reusable change is warranted)."),
+        done_tool("Finish after verifying and committing changes (or `no-op: <why>`)."),
     ];
-    if web_enabled { t.extend(parent_web_research_tools()); }
+    if web_enabled { t.extend(parent_web_research_tools(false)); }
     t
 }
 
@@ -120,13 +120,13 @@ pub fn specifier_tools() -> Vec<ToolDefinition> {
     CACHE.get_or_init(|| {
         let mut t = vec![
             plan_tool_for(Entity::Specifier),
-            bash_tool_desc("Run a read-only-workspace bash command (ONLY your assigned Probe folder, scratchpads, and /tmp are writable—never modify workspace files)."),
+            bash_tool_desc("Run RO-workspace bash (ONLY Probe folder, scratchpads, `/tmp` writable—never workspace)."),
             mark_prunable_tool(),
-            td("publish_probe", "Compile, validate `public/`/`private/` cases and purity, then publish this Probe folder revision (metadata and prohibitions are propagated automatically).", json!({
-                "summary": s("Concise summary of this Probe revision and verified `mochi probe check` result.")
+            td("publish_probe", "Compile, validate `public/`/`private/` cases + purity, and publish Probe revision (metadata/prohibitions auto-propagated).", json!({
+                "summary": s("Concise Probe revision summary and verified `mochi probe check` result.")
             }), &["summary"]),
         ];
-        t.extend(parent_web_research_tools());
+        t.extend(parent_web_research_tools(false));
         t
     }).clone()
 }
@@ -165,7 +165,7 @@ pub fn executor_tools() -> Vec<ToolDefinition> {
             ToolDefinition::function("submit_appeal", "Send an SBAR Escalation Appeal directly to the owning Probe's Specifier ONLY for genuine Probe defects or contradictions.", escalation_packet_schema()),
             done_tool("Finish execution after all Probes pass cleanly."),
         ];
-        t.extend(parent_web_research_tools());
+        t.extend(parent_web_research_tools(false));
         t
     }).clone()
 }
@@ -174,25 +174,25 @@ pub fn exploiter_tools() -> Vec<ToolDefinition> {
     static CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
     CACHE.get_or_init(|| vec![
         plan_tool_for(Entity::Exploiter),
-        bash_tool_desc("Run a sandboxed bash command to test weak checks or stage an honest Adapter in scratchpad (workspace and Probe folder are read-only)."),
+        bash_tool_desc("Run RO bash to test checks or stage an honest Adapter in scratchpad (workspace + Probe folder are RO)."),
         mark_prunable_tool(),
-        td("report_false_output_accepted", "Report a detrimental loophole where Probe `--check <case_id>` mistakenly exits 0 on genuinely wrong, incomplete, contradictory, or vacuous observed output JSON (`Probe pass` while `Task fails`). Never submit valid output.", json!({
-            "why_wrong": s("Exact Authoritative User Request or Deliverable Brief violation and loophole class in the false output."),
-            "case_id": s("Case ID from `public/` or `private/` to test."),
-            "false_output_json": s("Raw JSON string of the genuinely wrong, incomplete, or vacuous observed output that mistakenly passes `--check`.")
+        td("report_false_output_accepted", "Report a detrimental loophole where `--check <case_id>` exits 0 on wrong, incomplete, or vacuous observed JSON (`Probe pass` while `Task fails`). Never submit valid output.", json!({
+            "why_wrong": s("Exact user/brief violation and loophole class."),
+            "case_id": s("Case ID from `public/` or `private/`."),
+            "false_output_json": s("Raw wrong `observed` JSON string ONLY (do NOT wrap in `{case_id,payload,expected,observed}`).")
         }), &["why_wrong", "case_id", "false_output_json"]),
-        td("report_broken_impl_accepted", "Report a detrimental loophole proving an unfixed baseline or broken/shortcutting workspace implementation (tested through an honest NDJSON Adapter) still passes all Probe checks (`Probe pass` while `Task fails`).", json!({
-            "why_wrong": s("Exact requirement violated by the unfixed or shortcutting workspace implementation."),
-            "adapter_path": s("Path to an honest executable/#! NDJSON Adapter in scratchpad or /tmp exercising the real workspace."),
-            "setup_command": s_opt("Shell command applying a broken/shortcutting patch to the isolated workspace copy, or literal JSON null to test the unfixed baseline workspace.")
+        td("report_broken_impl_accepted", "Report a detrimental loophole proving an unfixed baseline (`setup_command: null`) or broken/shortcutting patch passes 100% of public + private cases via an honest NDJSON Adapter (`Probe pass` while `Task fails`).", json!({
+            "why_wrong": s("Requirement violated by unfixed/shortcutting workspace."),
+            "adapter_path": s("Honest executable/#! NDJSON Adapter path in scratchpad or `/tmp`."),
+            "setup_command": s_opt("Broken/shortcutting patch shell command, or JSON null for unfixed baseline.")
         }), &["why_wrong", "adapter_path", "setup_command"]),
-        td("report_valid_output_rejected", "Report an over-constraint defect where Probe `--check <case_id>` wrongly rejects a genuinely valid observed output JSON that satisfies the Authoritative User Request (`Task passes` while `Probe fails`).", json!({
-            "why_valid": s("Why this observed output satisfies the Authoritative User Request and why the Probe's rejection is an invented or contradictory constraint."),
-            "case_id": s("Case ID from `public/` or `private/` that wrongly rejects this valid output."),
-            "valid_output_json": s("Raw JSON string of a genuinely valid observed output satisfying the Authoritative User Request that `--check` wrongly rejects.")
+        td("report_valid_output_rejected", "Report an over-constraint defect where `--check <case_id>` wrongly rejects genuinely valid observed JSON satisfying the Authoritative User Request (`Task passes` while `Probe fails`).", json!({
+            "why_valid": s("Why this output satisfies the user request and why rejection is an invented constraint."),
+            "case_id": s("Case ID from `public/` or `private/`."),
+            "valid_output_json": s("Raw valid `observed` JSON string ONLY (do NOT wrap in `{case_id,payload,expected,observed}`).")
         }), &["why_valid", "case_id", "valid_output_json"]),
-        td("finalize_probe", "Lock this Probe ONLY after concrete checks confirm `Probe pass == Task pass` with no detrimental loopholes or false rejections remaining.", json!({
-            "summary": s("Concrete attacks and valid-output checks tried, why each behaved correctly, and requirement classes covered (<=2000 chars).")
+        td("finalize_probe", "Lock Probe ONLY after concrete checks confirm `Probe pass == Task pass` across `public/` and `private/`.", json!({
+            "summary": s("Concrete attacks/valid-output checks tried and requirements covered (<=2000 chars).")
         }), &["summary"]),
     ]).clone()
 }

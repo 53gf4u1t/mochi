@@ -13,9 +13,9 @@ use crate::{
     freehand::FreehandDriver,
     llm::{LlmClient, MessageRole, ResourceMeter, ResponseItem, TranscriptRecord, now_unix_ms},
     prompts::{
-        agent_isolation_rule, envelope_protocol_rule, extensions_workspace_rule,
-        extract_json_value, freehand_pruning_rule, iterative_pacing_rule, peers_legend,
-        persona_block, planning_protocol_rule, reactive_tool_execution_rule, ste100_style_rule,
+        envelope_protocol_rule, extensions_workspace_rule, extract_json_value,
+        freehand_pruning_rule, iterative_pacing_rule, peers_legend, persona_block,
+        planning_protocol_rule, reactive_tool_execution_rule, ste100_style_rule,
     },
     sandbox::SandboxPolicy,
     system_log::{self, SystemEventKind},
@@ -187,7 +187,7 @@ fn system_enhancer_prompt(persona: &str, workspace_dir: &str, ext_dir: &str, eph
     format!(
         "You are Mochi's SystemEnhancer. Own Mochi's git-versioned extensions repo (`{ext_dir}`) and review ephemeral extensions (`{eph_dir}`). Workspace (`{workspace_dir}`) and shared skill folders are read-only.\n\
          {}\n{}\n\
-         {}\n{}\n{}\n{}\n{}\n\
+         {}\n{}\n{}\n{}\n\
          Role slices (`roles/<role>.md`): `companion` (alignment/Q&A only, no code), `specifier` (invariants/Probes), `exploiter` (adversarial checks), `executor` (workflows/tooling), `fact_agent` (RO lookup).\n\
          Curation & `/learn` workflow:\n\
          1. Triage: keep ONLY repeatable, evidence-backed lessons (user corrections, setup/tooling gotchas, recurring root causes). Skip one-off details and hollow rules ('be careful').\n\
@@ -200,7 +200,7 @@ fn system_enhancer_prompt(persona: &str, workspace_dir: &str, ext_dir: &str, eph
          {}\n{}{}",
         peers_legend(Entity::SystemEnhancer), envelope_protocol_rule(ch),
         planning_protocol_rule(Entity::SystemEnhancer), freehand_pruning_rule(full_tx), reactive_tool_execution_rule(true, web_enabled),
-        agent_isolation_rule(), iterative_pacing_rule(),
+        iterative_pacing_rule(),
         extensions_workspace_rule(ext_dir, eph_dir, true), ste100_style_rule(80, None), persona_block(persona),
     )
 }
@@ -322,7 +322,7 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
                 let summary = v.get("summary").and_then(|s| s.as_str()).unwrap_or("").trim();
                 let git_st = Command::new("git").arg("-C").arg(&ext_dir).args(["status", "--short"]).output()
                     .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-                let gv = guard_done(GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, summary, &git_st).await;
+                let gv = guard_done(GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, summary, &git_st, "", "").await;
                 if !gv.passed {
                     if let Some(msg) = breaker.track_rejection("done", raw_args, &mut pending_redirect) {
                         transcript.push(ResponseItem::function_call_output(cid.clone(), format!("{}\n{}", gv.feedback, meter.format())))?;

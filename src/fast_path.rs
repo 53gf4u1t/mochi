@@ -13,7 +13,7 @@ use crate::{
     protocol::{DELEGATION_REQUIRED_KEYS, DelegationPacket, delegation_schema_properties_for}, rust_probe::discover_probes_in_dir_caged,
     sandbox::{PermissionApprover, SandboxPolicy}, session::sanitize_slug, shell::MAX_BATCH_CONCURRENCY,
     tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_done},
-    tools::{bash_tool, mark_prunable_tool, probe_plan_item_schema}, transcript::Transcript,
+    tools::{bash_tool, mark_prunable_tool}, transcript::Transcript,
     worktree::{WorktreeGuard, ensure_workspace_git_repo, is_git_workspace, resolve_repo_root, run_git, stage_and_commit_if_dirty},
 };
 use anyhow::{Context, Result, anyhow};
@@ -219,7 +219,9 @@ impl FastPathSession {
                     let summary = v.get("summary").and_then(Value::as_str).unwrap_or("");
                     let git_st = tokio::process::Command::new("git").arg("-C").arg(&self.work_dir).args(["status", "--short"]).output().await
                         .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-                    let gv = guard_done(GuardAgent::FastPathExecutor, &self.base_config, self.llm.as_ref(), &gctx, summary, &git_st).await;
+                    let diff_stat = tokio::process::Command::new("git").arg("-C").arg(&self.work_dir).args(["diff", "--stat", "HEAD"]).output().await
+                        .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+                    let gv = guard_done(GuardAgent::FastPathExecutor, &self.base_config, self.llm.as_ref(), &gctx, summary, &git_st, &diff_stat, "").await;
                     if !gv.passed {
                         self.transcript.sync_meter(&mut self.meter);
                         self.transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{}", gv.feedback, self.meter.format())))?;
@@ -298,10 +300,24 @@ pub fn direct_executor_tools() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "accept_update_probes": { "type": "array", "description": "Probes genuinely superseded by the new user request (pass [] if none).", "items": probe_plan_item_schema() },
-                    "reject_feedback": { "type": ["string", "null"], "description": "Failing behavioral requirements that still hold (pass literal JSON null if none)." },
-                    "abort_to_full_spec": { "type": "boolean", "description": "True to discard fast-path branch and use `commit_probe_plan`, false otherwise." },
-                    "reason": { "type": "string", "description": "Why each failing Probe is superseded vs a genuine regression." }
+                    "accept_update_probes": {
+                        "type": "array",
+                        "description": "Probes superseded by the new user request ([] if none).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "probe_name": { "type": "string", "description": "Existing Probe slug [a-z0-9_-]." },
+                                "stake": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Importance 1-10." },
+                                "objective": { "type": "string", "description": "Updated working deliverable end-state." },
+                                "requirements": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Updated mandatory invariants." }
+                            },
+                            "required": ["probe_name", "stake", "objective", "requirements"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "reject_feedback": { "type": ["string", "null"], "description": "Failing invariants that still hold, or JSON null." },
+                    "abort_to_full_spec": { "type": "boolean", "description": "True to discard branch and use `commit_probe_plan`." },
+                    "reason": { "type": "string", "description": "Why each failing Probe is superseded vs a regression." }
                 },
                 "required": ["accept_update_probes", "reject_feedback", "abort_to_full_spec", "reason"],
                 "additionalProperties": false

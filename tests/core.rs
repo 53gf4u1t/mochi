@@ -254,7 +254,8 @@ fn prompts_and_tool_schemas_are_jargon_free_and_complete() {
     all_tools.extend(exploiter_tools());
     all_tools.extend(system_enhancer_tools(true));
     all_tools.extend(research_tools());
-    all_tools.extend(parent_web_research_tools());
+    all_tools.extend(parent_web_research_tools(true));
+    all_tools.extend(parent_web_research_tools(false));
     all_tools.extend(worker_web_tools());
 
     for tool in &all_tools {
@@ -1073,7 +1074,8 @@ fn all_agent_tools_satisfy_openai_strict_schema_invariant() {
         ("executor", executor_tools()),
         ("system_enhancer", system_enhancer_tools(true)),
         ("project_fact", research_tools()),
-        ("web_research_parent", parent_web_research_tools()),
+        ("web_research_parent_companion", parent_web_research_tools(true)),
+        ("web_research_parent_worker", parent_web_research_tools(false)),
         ("web_research_worker", worker_web_tools()),
         ("direct_executor", direct_executor_tools()),
         ("schedule_parent", vec![schedule_tool_def(true)]),

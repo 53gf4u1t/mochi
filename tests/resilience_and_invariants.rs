@@ -312,7 +312,8 @@ fn freehand_sanitizes_truncated_tool_json_and_all_tool_schemas_are_openai_strict
         ("executor", executor_tools()),
         ("exploiter", exploiter_tools()),
         ("research", research_tools()),
-        ("web_parent", parent_web_research_tools()),
+        ("web_parent_companion", parent_web_research_tools(true)),
+        ("web_parent_worker", parent_web_research_tools(false)),
     ];
     for (suite_name, tools) in suites {
         let mut names = HashSet::new();

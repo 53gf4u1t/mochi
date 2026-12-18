@@ -1336,5 +1336,13 @@ fn main() {
     assert_eq!(meta_spec.requests[0].effective_stake(), 9);
     let check_ok = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, None, None, None, true).await?;
     assert!(check_ok.contains("ok: compiled"), "mochi probe check must accept meta.json without //! @id: {check_ok}");
+
+    //    (h) Double-wrapped stdin envelope passed to `--input` MUST be rejected at Stage 1 cleanly!
+    let wrapped = r#"{"case_id":"c1","payload":{},"expected":{"ok":true},"observed":{"ok":true}}"#;
+    let wrapped_err = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, Some("c1"), Some(wrapped), None, true)
+        .await.unwrap_err().to_string();
+    assert!(wrapped_err.contains("raw Adapter output JSON") && wrapped_err.contains("do NOT wrap"), "expected wrapped envelope error, got: {wrapped_err}");
+    let raw_ok = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, Some("c1"), Some(r#"{"ok":true}"#), None, true).await?;
+    assert!(raw_ok.contains("check c1: PASS"), "raw observed JSON must pass: {raw_ok}");
     Ok(())
 }

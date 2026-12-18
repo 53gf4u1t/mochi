@@ -335,7 +335,7 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     assert!(comp_prompt.contains(&ws.display().to_string()));
     assert!(comp_prompt.contains("Never implement deliverables or author `.rs` Probes yourself"));
     assert!(comp_prompt.contains("offline"));
-    assert!(comp_prompt.contains("call `ask_project_fact`"));
+    assert!(comp_prompt.contains("`ask_project_fact`"));
     assert!(comp_prompt.contains("/tmp/comp_full.jsonl"));
 
     let probe_prompt = specifier_system_prompt(
@@ -636,6 +636,7 @@ async fn workspace_readonly_reverts_mutations_under_no_sandbox_and_keeps_probe_d
     use mochi::config::MochiConfig;
     use mochi::sandbox::SandboxPolicy;
     use mochi::shell::run_bash_sandboxed;
+    use std::time::{Duration, Instant};
 
     let tmp = tempdir()?;
     let ws = tmp.path().join("ws");
@@ -684,5 +685,24 @@ async fn workspace_readonly_reverts_mutations_under_no_sandbox_and_keeps_probe_d
     assert!(!res_py.sandbox_denied && res_py.exit_code == Some(0), "python read-only import must pass: {res_py:?}");
     assert!(res_py.stdout.contains("original"));
     assert!(!ws.join("__pycache__").exists(), "PYTHONDONTWRITEBYTECODE=1 must prevent __pycache__ writes");
+
+    // 4. Parallel RO commands under `--no-sandbox` MUST run concurrently (not serialized behind one slow command)!
+    let t0 = Instant::now();
+    let slow = tokio::spawn({
+        let (ws_c, pol_c) = (ws.clone(), policy.clone());
+        async move { run_bash_sandboxed(&ws_c, "sleep 0.6 && echo slow", 10, 30, &pol_c, None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let fast_t0 = Instant::now();
+    let (f1, f2, f3) = tokio::join!(
+        run_bash_sandboxed(&ws, "echo f1", 10, 30, &policy, None),
+        run_bash_sandboxed(&ws, "echo f2", 10, 30, &policy, None),
+        run_bash_sandboxed(&ws, "echo f3", 10, 30, &policy, None),
+    );
+    let fast_elapsed = fast_t0.elapsed();
+    let slow_res = slow.await??;
+    assert!(!slow_res.sandbox_denied && slow_res.exit_code == Some(0));
+    for r in [f1?, f2?, f3?] { assert!(!r.sandbox_denied && r.exit_code == Some(0)); }
+    assert!(fast_elapsed < Duration::from_millis(450), "fast parallel RO commands must not block behind slow 600ms RO command (took {fast_elapsed:?}, total {:?})", t0.elapsed());
     Ok(())
 }
