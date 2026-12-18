@@ -115,9 +115,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 async fn handle_conn(mut stream: TcpStream, state: Arc<BridgeState>) -> Result<()> {
+    let io_timeout = std::time::Duration::from_secs(30);
     let (read_half, mut write_half) = stream.split();
     let mut line = String::new();
-    if BufReader::new(read_half.take(MAX_BRIDGE_LINE_BYTES)).read_line(&mut line).await? == 0 { return Ok(()); }
+    let n = tokio::time::timeout(io_timeout, BufReader::new(read_half.take(MAX_BRIDGE_LINE_BYTES)).read_line(&mut line))
+        .await.map_err(|_| anyhow!("bridge read timed out"))??;
+    if n == 0 { return Ok(()); }
     let resp = match serde_json::from_str::<BridgeEnvelope>(line.trim()) {
         Err(e) => BridgeResponse::err(format!("invalid bridge request: {e}")),
         Ok(env) if !constant_time_eq(env.token.as_bytes(), state.token.as_bytes()) => BridgeResponse::err("unauthorized bridge token"),
@@ -125,8 +128,8 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<BridgeState>) -> Result<(
     };
     let mut out = serde_json::to_string(&resp)?;
     out.push('\n');
-    write_half.write_all(out.as_bytes()).await?;
-    write_half.shutdown().await?;
+    tokio::time::timeout(io_timeout, write_half.write_all(out.as_bytes())).await.map_err(|_| anyhow!("bridge write timed out"))??;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), write_half.shutdown()).await;
     Ok(())
 }
 
@@ -260,13 +263,18 @@ pub fn bridge_env() -> Option<(String, String)> {
 }
 
 pub async fn call_bridge(addr: &str, token: &str, op: BridgeOp) -> Result<BridgeResponse> {
-    let mut stream = TcpStream::connect(addr).await.with_context(|| format!("connect to Mochi session bridge at {addr}"))?;
+    let mut stream = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(addr))
+        .await.map_err(|_| anyhow!("connect to Mochi session bridge at {addr} timed out"))?
+        .with_context(|| format!("connect to Mochi session bridge at {addr}"))?;
     let mut payload = serde_json::to_string(&BridgeEnvelope { token: token.into(), op })?;
     payload.push('\n');
-    stream.write_all(payload.as_bytes()).await?;
-    stream.shutdown().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(15), stream.write_all(payload.as_bytes()))
+        .await.map_err(|_| anyhow!("write to Mochi session bridge timed out"))??;
+    let _ = stream.shutdown().await;
     let mut line = String::new();
-    if BufReader::new(stream.take(MAX_BRIDGE_LINE_BYTES)).read_line(&mut line).await? == 0 {
+    let n = tokio::time::timeout(std::time::Duration::from_secs(600), BufReader::new(stream.take(MAX_BRIDGE_LINE_BYTES)).read_line(&mut line))
+        .await.map_err(|_| anyhow!("Mochi session bridge response timed out"))??;
+    if n == 0 {
         return Err(anyhow!("Mochi session bridge closed connection without response"));
     }
     serde_json::from_str::<BridgeResponse>(line.trim()).context("decode bridge response")

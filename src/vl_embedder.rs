@@ -34,7 +34,7 @@ impl Qwen3VlEmbedder {
         fs::create_dir_all(res_dir)?;
         let (llama_dir, staging) = (res_dir.join("llama"), TempBuilder::new().prefix(".llama-staging-").tempdir_in(res_dir)?);
         let (tgz, extract_dir) = (staging.path().join(&asset), staging.path().join("out"));
-        download_to_file_sync(&format!("https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_RELEASE_TAG}/{asset}"), &tgz, None).with_context(|| format!("download {asset}"))?;
+        download_to_file_sync(&format!("https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_RELEASE_TAG}/{asset}"), &tgz, None, 256 * 1024 * 1024).with_context(|| format!("download {asset}"))?;
         fs::create_dir_all(&extract_dir)?;
         extract_tgz_safely(&tgz, &extract_dir, 1024 * 1024 * 1024, keep_llama_runtime_entry).with_context(|| format!("extract {asset}"))?;
         let staged_bin = find_llama_server_in_dir(&extract_dir).ok_or_else(|| anyhow!("{asset} did not contain llama-server"))?;
@@ -65,19 +65,26 @@ impl Qwen3VlEmbedder {
     pub fn for_endpoint(host_port: impl Into<String>, output_dim: usize) -> Self { Self { host_port: host_port.into(), dim: output_dim, child: Mutex::new(None), cache: Mutex::new(LruCache::new(VL_CACHE_CAP)) } }
     fn wait_ready(&self, timeout: Duration) -> Result<()> {
         let (deadline, url) = (Instant::now() + timeout, format!("http://{}/health", self.host_port));
+        let health_http: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(2))).timeout_recv_body(Some(Duration::from_secs(3))).build().into();
         while Instant::now() < deadline {
             if let Some(c) = self.child.lock().as_mut() && let Ok(Some(st)) = c.try_wait() { anyhow::bail!("llama-server exited early ({st})"); }
-            if shared_blocking_http().get(&url).call().is_ok_and(|r| r.status().as_u16() == 200) { return Ok(()); }
+            if health_http.get(&url).call().is_ok_and(|r| r.status().as_u16() == 200) { return Ok(()); }
             std::thread::sleep(Duration::from_millis(120));
         }
         anyhow::bail!("timed out waiting for Qwen3-VL llama-server on {}", self.host_port)
     }
     fn embed_one(&self, text: &str, image_b64s: &[String]) -> Result<Vec<f32>> {
+        use std::io::Read;
         let key = embed_cache_key(text, image_b64s);
         if let Some(hit) = self.cache.lock().get(&key).cloned() { return Ok(hit); }
         let url = format!("http://{}/embedding", self.host_port);
-        let mut resp = shared_blocking_http().post(&url).header("Content-Type", "application/json").send_json(build_embedding_payload(text, image_b64s)).with_context(|| format!("POST {url}"))?;
-        let (status, raw) = (resp.status().as_u16(), resp.body_mut().read_to_string().context("read llama-server /embedding body")?);
+        let resp = shared_blocking_http().post(&url).header("Content-Type", "application/json").send_json(build_embedding_payload(text, image_b64s)).with_context(|| format!("POST {url}"))?;
+        let status = resp.status().as_u16();
+        let mut buf = Vec::with_capacity(4096);
+        let max_b = 4 * 1024 * 1024usize;
+        resp.into_body().into_reader().take((max_b + 1) as u64).read_to_end(&mut buf).context("read llama-server /embedding body")?;
+        if buf.len() > max_b { anyhow::bail!("llama-server /embedding response exceeded {max_b} byte limit"); }
+        let raw = String::from_utf8_lossy(&buf);
         if !(200..300).contains(&status) { anyhow::bail!("llama-server /embedding HTTP {status}: {}", raw.chars().take(400).collect::<String>()); }
         let mut vec = parse_embedding_response(&serde_json::from_str::<Value>(&raw).context("parse llama-server /embedding JSON")?)?;
         vec.truncate(self.dim); l2_normalize(&mut vec); self.cache.lock().insert(key, vec.clone()); Ok(vec)
@@ -104,7 +111,7 @@ pub fn ensure_vl_gguf_files(cache_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let fetch = |file: &str| -> Result<PathBuf> {
         let dest = cache_dir.join(file);
         if dest.exists() && fs::metadata(&dest).is_ok_and(|m| m.len() > 0) { return Ok(dest); }
-        download_to_file_sync(&format!("https://huggingface.co/{QWEN3_VL_GGUF_REPO}/resolve/main/{file}"), &dest, tok.as_deref())?; Ok(dest)
+        download_to_file_sync(&format!("https://huggingface.co/{QWEN3_VL_GGUF_REPO}/resolve/main/{file}"), &dest, tok.as_deref(), 8 * 1024 * 1024 * 1024)?; Ok(dest)
     };
     Ok((fetch(QWEN3_VL_GGUF_FILE)?, fetch(QWEN3_VL_MMPROJ_FILE)?))
 }

@@ -699,7 +699,7 @@ impl Companion {
             let odd_idx = self.ask_call_index;
             let input2 = self.build_input_window(instructions, budget);
             let refined = match self.llm.respond(
-                ResponseRequest::new(&self.config.companion_model, &input2).with_instructions(instructions).with_tools(tools, ToolChoice::Named("ask_question".into())).with_session_id(sid),
+                ResponseRequest::new(&self.config.companion_model, &input2).with_instructions(instructions).with_tools(tools, ToolChoice::Auto).with_session_id(sid),
             ).await {
                 Ok(r2) => {
                     let eff2 = r2.effective_model(&comp_model);
@@ -737,8 +737,7 @@ impl Companion {
         let max_rounds = effective_step_limit(self.config.max_specifier_turns);
         for round in 0..max_rounds {
             let input = self.build_input_window(&instructions, self.context_limit);
-            let choice = if round + 1 == max_rounds { ToolChoice::Named("ask_question".into()) } else { ToolChoice::Auto };
-            let resp = self.llm.respond(ResponseRequest::new(&self.config.companion_model, &input).with_instructions(&instructions).with_tools(&tools, choice).with_session_id(&sid)).await?;
+            let resp = self.llm.respond(ResponseRequest::new(&self.config.companion_model, &input).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto).with_session_id(&sid)).await?;
             let side_calls: Vec<(String, String, String)> = resp.function_calls().into_iter()
                 .filter(|(_, n, _)| matches!(*n, "ask_project_fact" | "manage_extension" | "schedule"))
                 .map(|(id, n, a)| (id.to_string(), n.to_string(), a.to_string())).collect();

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
 use reqwest::Client;
-use std::{fs::{self, File, OpenOptions}, io::Write, path::{Component, Path, PathBuf}, sync::OnceLock, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Component, Path, PathBuf}, sync::OnceLock, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 
@@ -9,7 +9,7 @@ static SHARED_HTTP: OnceLock<Client> = OnceLock::new();
 static SHARED_UREQ: OnceLock<ureq::Agent> = OnceLock::new();
 
 pub fn shared_http() -> &'static Client {
-    SHARED_HTTP.get_or_init(|| Client::builder().connect_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(120)).user_agent("mochi/0.1.0").build().unwrap_or_default())
+    SHARED_HTTP.get_or_init(|| Client::builder().connect_timeout(Duration::from_secs(20)).read_timeout(Duration::from_secs(120)).user_agent("mochi/0.1.0").build().expect("initialize TLS HTTP client"))
 }
 pub fn shared_blocking_http() -> &'static ureq::Agent {
     SHARED_UREQ.get_or_init(|| ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(20))).timeout_recv_body(Some(Duration::from_secs(300))).user_agent("mochi/0.1.0").build().into())
@@ -52,7 +52,7 @@ fn emit_download(target: String, url: &str, status: &str, bytes: u64, t0: Instan
     crate::system_log::emit(None, None, crate::system_log::SystemEventKind::DownloadEvent { target, url: url.into(), status: status.into(), bytes, duration_ms: t0.elapsed().as_millis() as u64, detail });
 }
 
-pub fn download_to_file_sync(url: &str, dest: &Path, bearer: Option<&str>) -> Result<()> {
+pub fn download_to_file_sync(url: &str, dest: &Path, bearer: Option<&str>, max_bytes: u64) -> Result<()> {
     let t0 = Instant::now();
     let target = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dest.display().to_string());
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
@@ -64,7 +64,12 @@ pub fn download_to_file_sync(url: &str, dest: &Path, bearer: Option<&str>) -> Re
         Err(e) => { emit_download(target, url, "error", 0, t0, e.to_string()); return Err(anyhow::Error::new(e).context(format!("fetch {url}"))); }
     };
     let mut tmp = NamedTempFile::new_in(parent).with_context(|| format!("create part file in {}", parent.display()))?;
-    let bytes = std::io::copy(&mut resp.into_body().into_reader(), &mut tmp).with_context(|| format!("stream {url} to {}", dest.display()))?;
+    let mut reader = resp.into_body().into_reader().take(max_bytes.saturating_add(1));
+    let bytes = std::io::copy(&mut reader, &mut tmp).with_context(|| format!("stream {url} to {}", dest.display()))?;
+    if bytes > max_bytes {
+        emit_download(target, url, "error", bytes, t0, format!("exceeded {max_bytes} byte limit"));
+        anyhow::bail!("download {url} exceeded {max_bytes} byte limit");
+    }
     tmp.as_file().sync_all()?; tmp.persist(dest).map_err(|e| anyhow::anyhow!("commit {}: {}", dest.display(), e.error))?;
     emit_download(target, url, "ok", bytes, t0, dest.display().to_string()); Ok(())
 }

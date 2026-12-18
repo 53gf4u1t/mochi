@@ -201,7 +201,10 @@ pub async fn decide_binary(
     let llm_model = if kind == DeciderKind::Llm { model } else { fallback_llm };
     let (tools, input) = (verdict_decider_tools(), [ResponseItem::user(state_text)]);
     let resp = llm.respond(ResponseRequest::new(llm_model, &input).with_instructions(&format!("{instructions} Call `decide_verdict`."))
-        .with_tools(&tools, ToolChoice::Named("decide_verdict".into())).with_max_output_tokens(256).with_session_id(session_id)).await?;
+        .with_tools(&tools, ToolChoice::Auto).with_session_id(session_id)).await?;
+    if resp.incomplete_reason.is_some() {
+        return Ok((false, format!("fail-closed: decide_verdict truncated ({})", resp.incomplete_reason.as_deref().unwrap_or("incomplete"))));
+    }
     let text = resp.output_text();
     let raw = resp.function_calls().first().map(|(_, _, a)| *a).unwrap_or(&text);
     if let Ok(v) = serde_json::from_str::<Value>(raw) && let Some(p) = v.get("passed").and_then(Value::as_bool) { return Ok((p, json_str(&v, "reasoning").to_string())); }
@@ -257,13 +260,24 @@ async fn evaluate_failure_modes_inner(agent: GuardAgent, tool: &str, config: &Mo
         props.insert("note".into(), json!({ "type": "string", "description": "Brief 1-sentence justification." }));
         req_keys.push(Value::String("note".into()));
         let tools = [ToolDefinition::function("record_guard_verdict", "Record strict boolean PASS (true) or FAIL (false) for every listed audit criterion.", json!({ "type": "object", "properties": Value::Object(props), "required": req_keys, "additionalProperties": false }))];
-        let state_pretty = serde_json::to_string_pretty(&state_json).unwrap_or_else(|_| state_json.to_string());
-        let input = [ResponseItem::user(format!("Audit this tool call strictly against every criterion below. {MOCHI_CLI_LEGEND}\n\nCriteria:\n{rubric}\nState (JSON):\n```json\n{state_pretty}\n```"))];
+        let state_compact = serde_json::to_string(&state_json).unwrap_or_else(|_| state_json.to_string());
+        let input = [ResponseItem::user(format!("Audit this tool call strictly against every criterion below and call `record_guard_verdict`. {MOCHI_CLI_LEGEND}\n\nCriteria:\n{rubric}\nState (JSON):\n```json\n{state_compact}\n```"))];
         match llm.respond(ResponseRequest::new(fallback_model, &input).with_instructions("You are Mochi's ToolGuard auditor. Evaluate every criterion independently and call `record_guard_verdict`.")
-            .with_tools(&tools, ToolChoice::Named("record_guard_verdict".into())).with_max_output_tokens(1_024).with_session_id(&sid)).await {
-            Ok(resp) => if let Some(val) = resp.function_calls().first().and_then(|(_, _, a)| serde_json::from_str::<Value>(a).ok()).or_else(|| serde_json::from_str::<Value>(&resp.output_text()).ok()) {
-                for m in modes { if let Some(b) = val.get(m.id).and_then(Value::as_bool) { scores.insert(m.id.to_string(), if b { 1.0 } else { 0.0 }); } }
-            },
+            .with_tools(&tools, ToolChoice::Auto).with_session_id(&sid)).await {
+            Ok(resp) => {
+                if let Some(reason) = &resp.incomplete_reason {
+                    return fail_closed(anyhow::anyhow!("verdict response truncated ({reason})"), "llm_truncated");
+                }
+                let parsed = resp.function_calls().first().and_then(|(_, _, a)| serde_json::from_str::<Value>(a).ok())
+                    .or_else(|| serde_json::from_str::<Value>(&resp.output_text()).ok());
+                let Some(val) = parsed else {
+                    return fail_closed(anyhow::anyhow!("verdict model did not emit valid record_guard_verdict JSON"), "llm_malformed");
+                };
+                for m in modes {
+                    if let Some(b) = val.get(m.id).and_then(Value::as_bool) { scores.insert(m.id.to_string(), if b { 1.0 } else { 0.0 }); }
+                    else { return fail_closed(anyhow::anyhow!("verdict output missing boolean criterion `{}`", m.id), "llm_malformed"); }
+                }
+            }
             Err(e) => return fail_closed(decision_err.unwrap_or(e), "llm_error"),
         }
     }

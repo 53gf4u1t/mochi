@@ -142,10 +142,11 @@ impl ProviderCredential {
         }
     }
     pub async fn bearer(&self) -> Result<String> {
-        match self { Self::ApiKey(k) => Ok(k.clone()), Self::OAuth(s) => s.bearer(false).await }
+        match self { Self::ApiKey(k) => Ok(k.clone()), Self::OAuth(s) => s.bearer(None).await }
     }
-    pub async fn force_refresh(&self) -> Result<String> {
-        match self { Self::ApiKey(k) => Ok(k.clone()), Self::OAuth(s) => s.bearer(true).await }
+    pub async fn force_refresh(&self) -> Result<String> { self.force_refresh_if_unchanged("").await }
+    pub async fn force_refresh_if_unchanged(&self, stale_bearer: &str) -> Result<String> {
+        match self { Self::ApiKey(k) => Ok(k.clone()), Self::OAuth(s) => s.bearer(Some(stale_bearer)).await }
     }
 }
 
@@ -156,9 +157,10 @@ impl OAuthSession {
             .map_or_else(|| "OAuth (OpenCode account)".into(), |s| format!("OAuth ({s})"));
         Self { tokens: Mutex::new(tokens), store_path, http: shared_http().clone(), summary }
     }
-    async fn bearer(&self, force: bool) -> Result<String> {
+    async fn bearer(&self, force_if_eq: Option<&str>) -> Result<String> {
         let mut tokens = self.tokens.lock().await;
-        if force || tokens.expires_at <= now_ms().saturating_add(REFRESH_MARGIN_MS) {
+        let must_force = force_if_eq.is_some_and(|stale| stale.is_empty() || tokens.access == stale);
+        if must_force || tokens.expires_at <= now_ms().saturating_add(REFRESH_MARGIN_MS) {
             self.refresh_locked(&mut tokens).await?;
         }
         Ok(tokens.access.clone())
@@ -166,11 +168,12 @@ impl OAuthSession {
     async fn refresh_locked(&self, tokens: &mut OauthTokens) -> Result<()> {
         let req = json!({ "grant_type": "refresh_token", "refresh_token": tokens.refresh, "client_id": OPENCODE_OAUTH_CLIENT_ID });
         let (status, body) = post_json(&self.http, &token_endpoint(&tokens.server), &req, "refresh OpenCode Console token").await?;
-        if status == reqwest::StatusCode::BAD_REQUEST && body.contains("invalid_grant") {
+        let parsed = serde_json::from_str::<TokenResponse>(&body).ok();
+        if status == reqwest::StatusCode::BAD_REQUEST && parsed.as_ref().and_then(|t| t.error.as_deref()) == Some("invalid_grant") {
             bail!("OpenCode Console session expired. Run `mochi auth login opencode --oauth` to sign in again.");
         }
         if !status.is_success() { bail!("OpenCode Console token refresh failed (HTTP {}): {}", status.as_u16(), body.trim()); }
-        let refreshed: TokenResponse = serde_json::from_str(&body).context("parse OpenCode token refresh response")?;
+        let refreshed = parsed.ok_or_else(|| anyhow::anyhow!("parse OpenCode token refresh response"))?;
         let Some(access) = refreshed.access_token.filter(|s| !s.is_empty()) else {
             bail!("OpenCode Console token refresh returned no access token");
         };
@@ -218,9 +221,12 @@ impl fmt::Debug for DeviceLogin {
 impl DeviceLogin { pub fn token_url(&self) -> String { token_endpoint(&self.server) } }
 
 async fn post_json(http: &reqwest::Client, url: &str, payload: &Value, ctx: &str) -> Result<(reqwest::StatusCode, String)> {
-    let resp = http.post(url).json(payload).send().await.with_context(|| ctx.to_string())?;
+    let resp = crate::http_retry::send_with_retries(
+        || http.post(url).timeout(Duration::from_secs(20)).json(payload), ctx, &[1, 2],
+    ).await.with_context(|| ctx.to_string())?;
     let status = resp.status();
-    Ok((status, resp.text().await.unwrap_or_default()))
+    let bytes = crate::http_retry::read_bounded_bytes(resp, 256 * 1024, ctx).await?;
+    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// Start the OpenCode Console device authorization flow.

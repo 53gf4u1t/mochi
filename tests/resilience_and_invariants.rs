@@ -838,3 +838,57 @@ fn single_embedder_hardware_mismatch_policy_nomic_fusion_and_rag_reindex() -> Re
     assert_eq!(after[0].example.media_paths, vec![media_key]);
     Ok(())
 }
+
+#[tokio::test]
+async fn pillar1_http_retry_sse_truncation_and_upstream_400_invariants() -> Result<()> {
+    use mochi::http_retry::{is_json_payload_too_large, parse_retry_after_secs};
+
+    // 1) Structured 413 detection vs numeric false-positive ("request 41392 bytes").
+    assert!(is_json_payload_too_large(r#"{"error":{"code":413,"message":"too large"}}"#));
+    assert!(is_json_payload_too_large(r#"{"error":{"message":"All failed (last: aisense 413: {\"error\":\"Model request exceeds 8192 bytes.\"})"}}"#));
+    assert!(!is_json_payload_too_large(r#"{"error":{"message":"request 41392 exceeded 500 bytes retry later"}}"#));
+    assert_eq!(parse_retry_after_secs("45"), Some(45));
+    assert_eq!(parse_retry_after_secs("120"), Some(65));
+    // UiError must not false-match "500 tokens" or "404 items".
+    assert_eq!(UiError::from_raw("Prompt exceeded 500 tokens budget").badge, "ERROR");
+    assert_eq!(UiError::from_raw("OpenRouter HTTP 502 Bad Gateway").badge, "UPSTREAM");
+    assert_eq!(UiError::from_raw("OpenRouter HTTP 408 Request Timeout").badge, "TIMEOUT");
+
+    // 2) HTTP 400 mentioning "upstream" must NOT disable streaming or retry!
+    let (base400, _, hits400) = spawn_scripted_http(vec![
+        ("400 Bad Request", "", r#"{"error":{"message":"upstream provider rejected prompt"}}"#.into()),
+        ("200 OK", "", r#"{"output":[]}"#.into()),
+    ]).await;
+    let client = ProviderClient::with_endpoint("sk-test", format!("{base400}/v1/responses"));
+    let input = [ResponseItem::user("hi")];
+    let err = client.respond(ResponseRequest::new("test/model", &input)).await.unwrap_err();
+    assert_eq!(hits400.load(Ordering::SeqCst), 1, "'upstream' must NEVER trigger stream fallback retry");
+    assert!(err.to_string().contains("upstream"), "err={err}");
+
+    // 3) Truncated SSE stream without [DONE] or finish_reason must fail (not fabricate "stop") AND must NOT retry after emitting deltas!
+    let sse_trunc = "data: {\"choices\":[{\"delta\":{\"content\":\"half \"}}]}\n\n".to_string();
+    let (base_sse, _, hits_sse) = spawn_scripted_http(vec![
+        ("200 OK", "Content-Type: text/event-stream\r\n", sse_trunc),
+        ("200 OK", "Content-Type: text/event-stream\r\n", "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()),
+    ]).await;
+    let chat_client = ProviderClient::with_endpoint("sk-free", format!("{base_sse}/v1/chat/completions")).with_provider_label("FreeLLMApi");
+    let streamed = Arc::new(std::sync::Mutex::new(String::new()));
+    let s_clone = Arc::clone(&streamed);
+    let err_sse = chat_client.respond(
+        ResponseRequest::new("auto", &input).with_on_text_delta(Arc::new(move |d| s_clone.lock().unwrap().push_str(d))),
+    ).await.unwrap_err();
+    assert_eq!(hits_sse.load(Ordering::SeqCst), 1, "must NOT retry once text deltas were already streamed");
+    assert_eq!(streamed.lock().unwrap().as_str(), "half ");
+    assert!(err_sse.to_string().contains("without a completed response"), "err={err_sse}");
+
+    // 4) FreeLLMApi Decisions 401/500 must fail closed (NEVER downgrade to Ok(None) via prose!).
+    let (base_dec, _, _) = spawn_scripted_http(vec![
+        ("401 Unauthorized", "", r#"{"error":{"message":"no enabled key"}}"#.into()),
+    ]).await;
+    let dec_client = ProviderClient::with_endpoint("sk-free", format!("{base_dec}/v1/chat/completions"))
+        .with_provider_label("FreeLLMApi")
+        .with_decisions_endpoint(format!("{base_dec}/v1/decisions"));
+    let q = [mochi::llm::DecisionChoice { id: "q1", instructions: "ok?", pass_label: "pass", pass_criteria: "yes", fail_label: "fail", fail_criteria: "no" }];
+    assert!(dec_client.decide_batch("auto", json!({"x": 1}), &q, None).await.is_err(), "HTTP 401 must NEVER downgrade to Ok(None)");
+    Ok(())
+}

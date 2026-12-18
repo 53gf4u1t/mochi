@@ -68,18 +68,27 @@ impl McpManager {
             let mut cmd = tokio::process::Command::new(expand_env(cmd_bin));
             cmd.args(srv.spec.args.iter().map(|a| expand_env(a))).current_dir(&self.workspace);
             for (k, v) in &srv.spec.env { cmd.env(k, expand_env(v)); }
-            handler.serve(TokioChildProcess::new(cmd).with_context(|| format!("spawning MCP '{name}'"))?).await.map_err(|e| anyhow::anyhow!("MCP handshake failed for '{name}': {e}"))
+            tokio::time::timeout(MCP_RPC_TIMEOUT, handler.serve(TokioChildProcess::new(cmd).with_context(|| format!("spawning MCP '{name}'"))?))
+                .await.map_err(|_| anyhow::anyhow!("MCP handshake timed out after {}s for '{name}'", MCP_RPC_TIMEOUT.as_secs()))?
+                .map_err(|e| anyhow::anyhow!("MCP handshake failed for '{name}': {e}"))
         } else if let Some(url) = &srv.spec.url {
+            let expanded = expand_env(url);
+            crate::web_fetch::validate_safe_url(&expanded, false).await.with_context(|| format!("validate MCP HTTP URL for '{name}'"))?;
             let mut hm = HeaderMap::new();
             for (k, v) in &srv.spec.headers { if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&expand_env(v))) { hm.insert(hn, hv); } }
             let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).timeout(MCP_RPC_TIMEOUT).default_headers(hm).build()?;
-            handler.serve(StreamableHttpClientTransport::with_client(client, StreamableHttpClientTransportConfig::with_uri(expand_env(url)))).await.map_err(|e| anyhow::anyhow!("MCP HTTP handshake failed for '{name}': {e}"))
+            tokio::time::timeout(MCP_RPC_TIMEOUT, handler.serve(StreamableHttpClientTransport::with_client(client, StreamableHttpClientTransportConfig::with_uri(expanded))))
+                .await.map_err(|_| anyhow::anyhow!("MCP HTTP handshake timed out after {}s for '{name}'", MCP_RPC_TIMEOUT.as_secs()))?
+                .map_err(|e| anyhow::anyhow!("MCP HTTP handshake failed for '{name}': {e}"))
         } else { bail!("MCP server '{name}' must define either 'command' (stdio) or 'url' (HTTP)") }
     }
     pub async fn probe_server(&self, name: &str) -> Result<CachedMcpServer> {
         let svc = self.connect(name).await?;
-        let tools = svc.peer().list_all_tools().await.map_err(|e| anyhow::anyhow!("list_tools failed: {e}"))?;
-        let resources = svc.peer().list_all_resources().await.unwrap_or_default();
+        let tools = tokio::time::timeout(MCP_RPC_TIMEOUT, svc.peer().list_all_tools())
+            .await.map_err(|_| anyhow::anyhow!("list_tools timed out after {}s", MCP_RPC_TIMEOUT.as_secs()))?
+            .map_err(|e| anyhow::anyhow!("list_tools failed: {e}"))?;
+        let resources = tokio::time::timeout(MCP_RPC_TIMEOUT, svc.peer().list_all_resources())
+            .await.ok().and_then(Result::ok).unwrap_or_default();
         let cached = CachedMcpServer {
             tools: tools.into_iter().map(|t| CachedMcpTool { name: t.name.into_owned(), description: t.description.map(|d| d.into_owned()).unwrap_or_default(), input_schema: Value::Object((*t.input_schema).clone()), read_only_hint: t.annotations.as_ref().and_then(|a| a.read_only_hint), destructive_hint: t.annotations.as_ref().and_then(|a| a.destructive_hint) }).collect(),
             resources: resources.into_iter().map(|r| CachedMcpResource { uri: r.uri.clone(), name: r.name.clone(), description: r.description.clone().unwrap_or_default(), mime_type: r.mime_type.clone() }).collect(),

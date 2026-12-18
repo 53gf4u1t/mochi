@@ -1,4 +1,4 @@
-use crate::{tinyfish::{TinyFetchFormat, non_empty_str, push_search_hits}, web_search::SearchHit};
+use crate::{tinyfish::{TinyFetchFormat, check_http_json, non_empty_str, push_search_hits}, web_search::SearchHit};
 use anyhow::{Context, Result, anyhow};
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -6,7 +6,6 @@ use std::{collections::HashSet, time::Duration};
 
 pub const FIRECRAWL_SEARCH_URL: &str = "https://api.firecrawl.dev/v2/search";
 pub const FIRECRAWL_SCRAPE_URL: &str = "https://api.firecrawl.dev/v2/scrape";
-const MAX_FIRECRAWL_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct FirecrawlSearchOptions<'a> { pub sources: Option<&'a [&'a str]>, pub tbs: Option<&'a str>, pub location: Option<&'a str>, pub country: Option<&'a str>, pub limit: usize }
@@ -18,20 +17,14 @@ pub struct FirecrawlScrapeItem {
 
 async fn post_firecrawl(http: &Client, endpoint: &str, api_key: Option<&str>, payload: &Value, kind: &str, timeout_secs: u64) -> Result<Value> {
     let key = api_key.map(str::trim).filter(|s| !s.is_empty());
-    let mut resp = crate::http_retry::send_with_retries(
+    let resp = crate::http_retry::send_with_retries(
         || {
             let rb = http.post(endpoint).header("Accept", "application/json").timeout(Duration::from_secs(timeout_secs));
             match key { Some(k) => rb.header("Authorization", format!("Bearer {k}")), None => rb }.json(payload)
         },
         &format!("Firecrawl {kind}"), &[1, 2],
     ).await.with_context(|| format!("Firecrawl {kind} request to {endpoint}"))?;
-    let (status, mut raw) = (resp.status(), Vec::with_capacity(16 * 1024));
-    while let Some(chunk) = resp.chunk().await.context("read Firecrawl response chunk")? {
-        if raw.len().saturating_add(chunk.len()) > MAX_FIRECRAWL_BODY_BYTES { return Err(anyhow!("Firecrawl response exceeded {MAX_FIRECRAWL_BODY_BYTES} byte safety limit")); }
-        raw.extend_from_slice(&chunk);
-    }
-    if !status.is_success() { return Err(anyhow!("Firecrawl {kind} HTTP {status}: {}", String::from_utf8_lossy(&raw).chars().take(240).collect::<String>())); }
-    serde_json::from_slice(&raw).with_context(|| format!("parse Firecrawl {kind} JSON"))
+    check_http_json(resp, &format!("Firecrawl {kind}")).await
 }
 
 pub async fn search_firecrawl(http: &Client, endpoint: &str, api_key: Option<&str>, query: &str, opts: &FirecrawlSearchOptions<'_>) -> Result<Vec<SearchHit>> {

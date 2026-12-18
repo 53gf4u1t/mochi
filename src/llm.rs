@@ -3,7 +3,7 @@ use crate::config::{
     DEFAULT_OPENCODE_DECISIONS_URL, DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENROUTER_DECISIONS_URL,
     DEFAULT_OPENROUTER_MODELS_URL, DEFAULT_OPENROUTER_URL, UserSettings, is_opencode_url, validate_model_id,
 };
-use crate::http_retry::{RETRY_BACKOFFS_SECS, send_with_retries};
+use crate::http_retry::{MAX_API_JSON_BYTES, RETRY_BACKOFFS_SECS, read_bounded_error_text, read_bounded_json, send_with_retries};
 pub use crate::envelope::{
     Entity, EnvelopeEvent, EnvelopeMeta, ParsedEnvelope, ReplyChannel, parse_envelope,
     render_envelope,
@@ -13,13 +13,14 @@ pub use crate::openai_types::{
     TextDeltaCallback, ToolChoice, ToolDefinition, TranscriptRecord, format_bubble_timestamp,
     format_utc_datetime, now_unix_ms,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use futures::future::join_all;
+use parking_lot::Mutex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::{HashMap, HashSet}, sync::{Mutex, OnceLock}, time::Duration};
+use std::{collections::{HashMap, HashSet}, sync::OnceLock, time::Duration};
 use tokio::sync::OnceCell;
 
 const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -111,11 +112,7 @@ fn chat_tool_json(t: &ToolDefinition) -> Value {
     json!({ "type": t.kind, "function": f })
 }
 fn chat_tool_choice_json(tc: &ToolChoice) -> Value {
-    match tc {
-        ToolChoice::Auto => Value::String("auto".into()),
-        ToolChoice::None => Value::String("none".into()),
-        ToolChoice::Named(name) => json!({ "type": "function", "function": { "name": name } }),
-    }
+    match tc { ToolChoice::Auto => Value::String("auto".into()), ToolChoice::None => Value::String("none".into()) }
 }
 fn extract_reasoning_text(summary: &[Value], content: Option<&[Value]>) -> Option<String> {
     let join = |items: &[Value]| -> String {
@@ -285,40 +282,48 @@ fn parse_output_items(raw_items: Vec<Value>) -> Vec<ResponseItem> {
 }
 
 type ModelOutcome = std::result::Result<ModelResponse, Value>;
-type PayloadParse = std::result::Result<(ModelOutcome, bool), (String, String)>;
+enum StreamParse {
+    Ok(ModelOutcome, bool),
+    Err { msg: String, preview: String, retryable: bool, emitted_deltas: bool },
+}
+
+enum SseLine<'a> { Ignore, Done, Data(&'a str) }
+fn parse_sse_data_line<'a>(raw_line: &'a str, saw_sse_data: &mut bool) -> SseLine<'a> {
+    let line = raw_line.trim();
+    if line.is_empty() || line.starts_with(':') || line.starts_with("event:") { return SseLine::Ignore; }
+    let Some(data) = line.strip_prefix("data:").map(str::trim) else { return SseLine::Ignore; };
+    *saw_sse_data = true;
+    if data == "[DONE]" { SseLine::Done } else if data.is_empty() { SseLine::Ignore } else { SseLine::Data(data) }
+}
 
 trait SseAccumulator: Default {
     type Output: serde::de::DeserializeOwned;
     fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>);
-    fn finish(self, raw_fallback: &str) -> std::result::Result<(Self::Output, bool), String>;
+    fn finish(self, raw_fallback: &str) -> std::result::Result<(Self::Output, bool), (String, bool, bool)>;
     fn to_response(parsed: Self::Output, req_model: &str) -> ModelOutcome;
 }
 
-fn parse_sse_data_line<'a>(raw_line: &'a str, saw_sse_data: &mut bool) -> Option<&'a str> {
-    let line = raw_line.trim();
-    if line.is_empty() || line.starts_with(':') || line.starts_with("event:") { return None; }
-    let data = line.strip_prefix("data:").map(str::trim)?;
-    *saw_sse_data = true;
-    (!data.is_empty() && data != "[DONE]").then_some(data)
-}
-
-fn fallback_json_or_err<T: serde::de::DeserializeOwned>(saw_sse: bool, raw: &str) -> std::result::Result<(T, bool), String> {
+fn fallback_json_or_err<T: serde::de::DeserializeOwned>(saw_sse: bool, emitted_delta: bool, raw: &str) -> std::result::Result<(T, bool), (String, bool, bool)> {
     let trimmed = raw.trim();
     if !saw_sse && trimmed.starts_with('{') {
-        return serde_json::from_str::<T>(trimmed).map(|r| (r, false)).map_err(|e| e.to_string());
+        return serde_json::from_str::<T>(trimmed).map(|r| (r, false)).map_err(|e| (e.to_string(), e.is_eof(), emitted_delta));
     }
-    Err("SSE stream ended without a completed response event".into())
+    Err(("SSE stream ended without a completed response event".into(), !emitted_delta, emitted_delta))
 }
 
 #[derive(Default)]
 struct SseResponsesState {
     final_resp: Option<ResponsesApiResp>, done_items: Vec<Value>, text_deltas: String,
-    sse_error: Option<Value>, saw_sse_data: bool, emitted_delta: bool,
+    sse_error: Option<Value>, saw_sse_data: bool, saw_done: bool, emitted_delta: bool,
 }
 impl SseAccumulator for SseResponsesState {
     type Output = ResponsesApiResp;
     fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>) {
-        let Some(data) = parse_sse_data_line(raw_line, &mut self.saw_sse_data) else { return; };
+        let data = match parse_sse_data_line(raw_line, &mut self.saw_sse_data) {
+            SseLine::Ignore => return,
+            SseLine::Done => { self.saw_done = true; return; }
+            SseLine::Data(d) => d,
+        };
         let Ok(v) = serde_json::from_str::<Value>(data) else { return; };
         match v.get("type").and_then(Value::as_str).unwrap_or("") {
             "response.completed" | "response.incomplete" | "response.failed" => {
@@ -338,7 +343,7 @@ impl SseAccumulator for SseResponsesState {
             },
         }
     }
-    fn finish(self, raw_fallback: &str) -> std::result::Result<(ResponsesApiResp, bool), String> {
+    fn finish(self, raw_fallback: &str) -> std::result::Result<(ResponsesApiResp, bool), (String, bool, bool)> {
         let em = self.emitted_delta;
         if let Some(mut resp) = self.final_resp {
             if resp.output.is_empty() && !self.done_items.is_empty() { resp.output = self.done_items; }
@@ -348,12 +353,12 @@ impl SseAccumulator for SseResponsesState {
         if let Some(err) = self.sse_error {
             return Ok((ResponsesApiResp { status: Some("failed".into()), error: Some(err), ..Default::default() }, em));
         }
-        if !self.done_items.is_empty() || !self.text_deltas.is_empty() {
+        if self.saw_done && (!self.done_items.is_empty() || !self.text_deltas.is_empty()) {
             let output = if !self.done_items.is_empty() { self.done_items }
                 else { vec![json!({ "type": "message", "role": "assistant", "content": self.text_deltas })] };
             return Ok((ResponsesApiResp { output, status: Some("completed".into()), ..Default::default() }, em));
         }
-        fallback_json_or_err(self.saw_sse_data, raw_fallback)
+        fallback_json_or_err(self.saw_sse_data, em, raw_fallback)
     }
     fn to_response(parsed: ResponsesApiResp, req_model: &str) -> ModelOutcome {
         if let Some(err) = parsed.error { return Err(err); }
@@ -367,12 +372,16 @@ impl SseAccumulator for SseResponsesState {
 struct SseChatState {
     text_deltas: String, reasoning_deltas: String, tool_calls: Vec<ChatRespToolCall>,
     usage: Option<WireUsage>, model: Option<String>, finish_reason: Option<String>,
-    sse_error: Option<Value>, saw_sse_data: bool, emitted_delta: bool,
+    sse_error: Option<Value>, saw_sse_data: bool, saw_done: bool, emitted_delta: bool,
 }
 impl SseAccumulator for SseChatState {
     type Output = ChatCompletionsResp;
     fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>) {
-        let Some(data) = parse_sse_data_line(raw_line, &mut self.saw_sse_data) else { return; };
+        let data = match parse_sse_data_line(raw_line, &mut self.saw_sse_data) {
+            SseLine::Ignore => return,
+            SseLine::Done => { self.saw_done = true; return; }
+            SseLine::Data(d) => d,
+        };
         let Ok(v) = serde_json::from_str::<Value>(data) else { return; };
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) { self.sse_error = Some(err.clone()); return; }
         if let Some(m) = v.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) { self.model = Some(m.into()); }
@@ -403,12 +412,12 @@ impl SseAccumulator for SseChatState {
             }
         }
     }
-    fn finish(self, raw_fallback: &str) -> std::result::Result<(ChatCompletionsResp, bool), String> {
+    fn finish(self, raw_fallback: &str) -> std::result::Result<(ChatCompletionsResp, bool), (String, bool, bool)> {
         let em = self.emitted_delta;
         if let Some(err) = self.sse_error {
             return Ok((ChatCompletionsResp { usage: self.usage, model: self.model, error: Some(err), ..Default::default() }, em));
         }
-        if self.saw_sse_data {
+        if self.saw_sse_data && (self.saw_done || self.finish_reason.is_some()) {
             let msg = ChatMessageResp {
                 content: (!self.text_deltas.is_empty()).then_some(self.text_deltas),
                 reasoning_content: (!self.reasoning_deltas.is_empty()).then_some(self.reasoning_deltas),
@@ -417,7 +426,7 @@ impl SseAccumulator for SseChatState {
             let choice = ChatChoice { message: Some(msg), delta: None, finish_reason: self.finish_reason.or_else(|| Some("stop".into())) };
             return Ok((ChatCompletionsResp { choices: vec![choice], usage: self.usage, model: self.model, error: None }, em));
         }
-        fallback_json_or_err(false, raw_fallback)
+        fallback_json_or_err(self.saw_sse_data, em, raw_fallback)
     }
     fn to_response(parsed: ChatCompletionsResp, req_model: &str) -> ModelOutcome {
         if let Some(err) = parsed.error { return Err(err); }
@@ -452,7 +461,7 @@ impl SseAccumulator for SseChatState {
 
 async fn read_streaming_payload<S: SseAccumulator>(
     mut resp: reqwest::Response, req_model: &str, on_delta: Option<&TextDeltaCallback>,
-) -> Result<PayloadParse> {
+) -> Result<StreamParse> {
     let is_sse = resp.headers().get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok()).is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
     let mut total_bytes = 0usize;
@@ -465,11 +474,11 @@ async fn read_streaming_payload<S: SseAccumulator>(
         }
         let raw = String::from_utf8_lossy(&buf).into_owned();
         if raw.trim().starts_with('{') {
-            serde_json::from_str::<S::Output>(raw.trim()).map(|r| (r, false)).map_err(|e| (e.to_string(), raw))
+            serde_json::from_str::<S::Output>(raw.trim()).map(|r| (r, false)).map_err(|e| (e.to_string(), e.is_eof(), false, raw))
         } else {
             let mut acc = S::default();
             for line in raw.lines() { acc.ingest_line(line, on_delta); }
-            acc.finish(&raw).map_err(|e| (e, raw))
+            acc.finish(&raw).map_err(|(m, retry, em)| (m, retry, em, raw))
         }
     } else {
         let (mut acc, mut line_buf, mut preview) = (S::default(), Vec::with_capacity(4096), String::new());
@@ -486,9 +495,35 @@ async fn read_streaming_payload<S: SseAccumulator>(
             }
         }
         if !line_buf.is_empty() { acc.ingest_line(&String::from_utf8_lossy(&line_buf), on_delta); }
-        acc.finish(&preview).map_err(|e| (e, preview))
+        acc.finish(&preview).map_err(|(m, retry, em)| (m, retry, em, preview))
     };
-    Ok(parsed.map(|(out, em)| (S::to_response(out, req_model), em)))
+    Ok(match parsed {
+        Ok((out, em)) => StreamParse::Ok(S::to_response(out, req_model), em),
+        Err((msg, retryable, emitted_deltas, preview)) => StreamParse::Err { msg, preview, retryable, emitted_deltas },
+    })
+}
+
+fn json_error_rejects_param(body: &str, param: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return false };
+    if v.pointer("/error/param").and_then(Value::as_str).is_some_and(|p| p.eq_ignore_ascii_case(param)) { return true; }
+    let Some(msg) = v.pointer("/error/message").and_then(Value::as_str).or_else(|| v.get("message").and_then(Value::as_str)) else { return false };
+    let lo = msg.to_ascii_lowercase();
+    if param == "cache_control" { return lo.contains("cache_control"); }
+    let bytes = lo.as_bytes();
+    lo.match_indices(param).any(|(s, _)| {
+        let e = s + param.len();
+        (s == 0 || !bytes[s - 1].is_ascii_alphanumeric()) && (e == bytes.len() || !bytes[e].is_ascii_alphanumeric())
+    })
+}
+
+fn is_retryable_embedded_error(err_val: &Value) -> bool {
+    let code = err_val.get("code").or_else(|| err_val.get("status"));
+    match code {
+        Some(Value::Number(n)) => n.as_u64().is_some_and(|c| c == 408 || c == 429 || c >= 500),
+        Some(Value::String(s)) => s.parse::<u16>().ok().is_some_and(|c| c == 408 || c == 429 || c >= 500)
+            || matches!(s.to_ascii_lowercase().as_str(), "rate_limit_exceeded" | "server_error" | "overloaded" | "timeout"),
+        _ => true,
+    }
 }
 
 fn routed_via_header(resp: &reqwest::Response) -> Option<String> {
@@ -577,7 +612,7 @@ impl ProviderClient {
     /// models and OpenCode OAuth subscriptions, relying on HTTP 400 auto-downgrade if rejected.
     pub fn should_send_cache_control(&self, model: &str, caps: Option<ModelCaps>) -> bool {
         if self.is_freellmapi() || (self.is_opencode() && !self.credential.is_oauth())
-            || self.cache_ctrl_unsupported.lock().unwrap().contains(model)
+            || self.cache_ctrl_unsupported.lock().contains(model)
         {
             return false;
         }
@@ -592,22 +627,19 @@ impl ProviderClient {
         let label = format!("{} Decisions ({model})", self.provider_name());
         let mut resp = send_with_retries(|| self.post_req(ep, session_id, bearer).json(&payload), &label, &RETRY_BACKOFFS_SECS).await?;
         if matches!(resp.status().as_u16(), 401 | 403) && self.credential.is_oauth() {
-            let refreshed = self.credential.force_refresh().await?;
+            let refreshed = self.credential.force_refresh_if_unchanged(bearer).await?;
             resp = send_with_retries(|| self.post_req(ep, session_id, &refreshed).json(&payload), &label, &RETRY_BACKOFFS_SECS).await?;
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            if self.is_freellmapi() {
-                let lo = body.to_ascii_lowercase();
-                if status.as_u16() == 404 || ["no decision model", "no enabled", "not enabled"].iter().any(|k| lo.contains(k)) {
-                    return Ok(None);
-                }
+            let body = read_bounded_error_text(resp).await;
+            if self.is_freellmapi() && matches!(status.as_u16(), 404 | 422) {
+                return Ok(None);
             }
             return Err(anyhow!("{} Decisions HTTP {status} for {model}: {body}", self.provider_name()));
         }
         let routed_hdr = routed_via_header(&resp);
-        let val: Value = resp.json().await.with_context(|| format!("parse {} Decisions JSON", self.provider_name()))?;
+        let val: Value = read_bounded_json(resp, MAX_API_JSON_BYTES, &format!("{} Decisions", self.provider_name())).await?;
         let routed_model = routed_hdr.or_else(|| val.get("model").and_then(Value::as_str).map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")).map(str::to_string));
         let mut out = HashMap::with_capacity(questions.len());
@@ -702,11 +734,12 @@ impl LlmClient for ProviderClient {
         if self.credential_is_empty() { return Err(self.empty_key_error()); }
         let caps = self.model_caps(req.model).await;
         let mut send_cc = self.should_send_cache_control(req.model, caps);
-        let mut use_stream = !self.stream_unsupported.lock().unwrap().contains(req.model);
+        let mut use_stream = !self.stream_unsupported.lock().contains(req.model);
         let (mut body_retries, mut oauth_refreshed) = (0usize, false);
         let (cache_key, use_chat, url) = (req.session_id.map(compact_cache_key), self.is_freellmapi(), self.inference_endpoint());
         let chat_input = use_chat.then(|| prepare_freellmapi_chat_input(&req));
         let label = format!("{} ({})", self.provider_name(), req.model);
+        let mut last_err: Option<anyhow::Error> = None;
 
         for _ in 0..8 {
             let bearer = self.credential.bearer().await?;
@@ -741,21 +774,22 @@ impl LlmClient for ProviderClient {
 
             let status = resp.status();
             if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                let lo = body.to_ascii_lowercase();
+                let body = read_bounded_error_text(resp).await;
                 if matches!(status.as_u16(), 401 | 403) && self.credential.is_oauth() && !oauth_refreshed {
                     oauth_refreshed = true;
-                    self.credential.force_refresh().await?;
+                    self.credential.force_refresh_if_unchanged(&bearer).await?;
                     continue;
                 }
-                if status.as_u16() == 400 && use_stream && lo.contains("stream") {
-                    self.stream_unsupported.lock().unwrap().insert(req.model.into());
+                if status.as_u16() == 400 && use_stream && json_error_rejects_param(&body, "stream") {
+                    self.stream_unsupported.lock().insert(req.model.into());
                     use_stream = false;
+                    last_err = Some(anyhow!("{} HTTP {status} for {}: {body}", self.provider_name(), req.model));
                     continue;
                 }
-                if status.as_u16() == 400 && send_cc && lo.contains("cache_control") {
-                    self.cache_ctrl_unsupported.lock().unwrap().insert(req.model.into());
+                if status.as_u16() == 400 && send_cc && json_error_rejects_param(&body, "cache_control") {
+                    self.cache_ctrl_unsupported.lock().insert(req.model.into());
                     send_cc = false;
+                    last_err = Some(anyhow!("{} HTTP {status} for {}: {body}", self.provider_name(), req.model));
                     continue;
                 }
                 return Err(anyhow!("{} HTTP {status} for {}: {body}", self.provider_name(), req.model));
@@ -768,25 +802,28 @@ impl LlmClient for ProviderClient {
                 read_streaming_payload::<SseResponsesState>(resp, req.model, req.on_text_delta.as_ref()).await
             };
             let (model_res, emitted_deltas) = match parsed {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(_)) | Err(_) if body_retries < 5 => {
-                    const BODY_BACKOFFS: [u64; 5] = [2, 4, 8, 12, 16];
-                    let delay = BODY_BACKOFFS[body_retries.min(BODY_BACKOFFS.len() - 1)];
-                    body_retries += 1;
-                    tokio::time::sleep(Duration::from_secs(delay)).await;
-                    continue;
-                }
-                Ok(Err((e, raw_preview))) => {
+                Ok(StreamParse::Ok(res, em)) => (res, em),
+                Ok(StreamParse::Err { msg, preview, retryable, emitted_deltas }) => {
                     let kind = if use_chat { "Chat" } else { "Responses" };
-                    let preview: String = raw_preview.chars().take(200).collect();
-                    return Err(anyhow!("parse {} {kind} payload: {e} (body: {preview})", self.provider_name()));
+                    let short: String = preview.chars().take(200).collect();
+                    let err = anyhow!("parse {} {kind} payload: {msg} (body: {short})", self.provider_name());
+                    if retryable && !emitted_deltas && body_retries < 5 {
+                        const BODY_BACKOFFS: [u64; 5] = [2, 4, 8, 12, 16];
+                        let delay = BODY_BACKOFFS[body_retries.min(BODY_BACKOFFS.len() - 1)];
+                        body_retries += 1;
+                        last_err = Some(err);
+                        tokio::time::sleep(Duration::from_secs(delay)).await;
+                        continue;
+                    }
+                    return Err(err);
                 }
                 Err(e) => return Err(anyhow!("read {} response body: {e}", self.provider_name())),
             };
             let mut model_resp = match model_res {
                 Ok(r) => r,
-                Err(_) if body_retries < 3 => {
+                Err(err_val) if is_retryable_embedded_error(&err_val) && !emitted_deltas && body_retries < 3 => {
                     body_retries += 1;
+                    last_err = Some(anyhow!("{} 200 error body for {}: {err_val}", self.provider_name(), req.model));
                     tokio::time::sleep(Duration::from_secs(body_retries as u64 * 2)).await;
                     continue;
                 }
@@ -799,7 +836,7 @@ impl LlmClient for ProviderClient {
             }
             return Ok(model_resp);
         }
-        Err(anyhow!("{} request to {} failed after schema fallback", self.provider_name(), req.model))
+        Err(last_err.unwrap_or_else(|| anyhow!("{} request to {} exhausted retries", self.provider_name(), req.model)))
     }
 
     async fn model_caps(&self, model: &str) -> Option<ModelCaps> { self.load_catalog().await.get(model).copied() }
@@ -875,31 +912,31 @@ mod mock {
             }
         }
         pub fn with_decisions<I: IntoIterator<Item = (bool, f32)>>(self, items: I) -> Self {
-            *self.decisions.lock().unwrap() = items.into_iter().collect(); self
+            *self.decisions.lock() = items.into_iter().collect(); self
         }
         pub fn with_guard_maps<I: IntoIterator<Item = std::result::Result<Option<HashMap<String, f32>>, String>>>(self, items: I) -> Self {
-            *self.guard_maps.lock().unwrap() = items.into_iter().collect(); self
+            *self.guard_maps.lock() = items.into_iter().collect(); self
         }
         pub fn with_guard_maps_for<I: IntoIterator<Item = std::result::Result<Option<HashMap<String, f32>>, String>>>(
             self, session_substr: impl Into<String>, items: I,
         ) -> Self {
-            self.guard_maps_for.lock().unwrap().insert(session_substr.into(), items.into_iter().collect()); self
+            self.guard_maps_for.lock().insert(session_substr.into(), items.into_iter().collect()); self
         }
         pub fn with_default_guard_score(self, score: Option<f32>) -> Self {
-            *self.default_guard_score.lock().unwrap() = score; self
+            *self.default_guard_score.lock() = score; self
         }
-        pub fn recorded_calls(&self) -> Vec<RecordedCall> { self.calls.lock().unwrap().clone() }
+        pub fn recorded_calls(&self) -> Vec<RecordedCall> { self.calls.lock().clone() }
     }
     #[async_trait]
     impl LlmClient for MockLlmClient {
         async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
             validate_model_id(req.model)?;
-            self.calls.lock().unwrap().push(RecordedCall {
+            self.calls.lock().push(RecordedCall {
                 model: req.model.into(), instructions: req.instructions.map(str::to_string),
                 input: req.input.to_vec(), tools: req.tools.to_vec(), tool_choice: req.tool_choice.clone(),
                 max_output_tokens: req.max_output_tokens, session_id: req.session_id.map(str::to_string),
             });
-            let next = self.responses.lock().unwrap().pop_front().ok_or_else(|| anyhow!("MockLlmClient queue exhausted"))?;
+            let next = self.responses.lock().pop_front().ok_or_else(|| anyhow!("MockLlmClient queue exhausted"))?;
             let input_tokens = req.input.iter().map(|m| m.estimated_tokens() as u32).sum();
             let output_tokens = next.0.iter().map(|m| m.estimated_tokens() as u32).sum();
             Ok(ModelResponse { output: next.0, input_tokens, output_tokens, model: req.model.into(), ..Default::default() })
@@ -909,17 +946,17 @@ mod mock {
         ) -> Result<Option<DecisionBatch>> {
             let uniform = |p: f32| DecisionBatch::from_scores(questions.iter().map(|q| (q.id.to_string(), p)).collect());
             if let Some(sid) = session_id && sid.contains(":tool_guard:") {
-                for (sub, q) in self.guard_maps_for.lock().unwrap().iter_mut() {
+                for (sub, q) in self.guard_maps_for.lock().iter_mut() {
                     if sid.contains(sub.as_str()) && let Some(next) = q.pop_front() {
                         return next.map(|o| o.map(DecisionBatch::from_scores)).map_err(|e| anyhow!(e));
                     }
                 }
-                if let Some(next) = self.guard_maps.lock().unwrap().pop_front() {
+                if let Some(next) = self.guard_maps.lock().pop_front() {
                     return next.map(|o| o.map(DecisionBatch::from_scores)).map_err(|e| anyhow!(e));
                 }
-                return Ok((*self.default_guard_score.lock().unwrap()).map(uniform));
+                return Ok((*self.default_guard_score.lock()).map(uniform));
             }
-            Ok(self.decisions.lock().unwrap().pop_front().map(|(_, p)| uniform(p)))
+            Ok(self.decisions.lock().pop_front().map(|(_, p)| uniform(p)))
         }
     }
 }

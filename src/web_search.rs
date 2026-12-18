@@ -6,8 +6,9 @@ use crate::{
     tinyfish::{TINYFISH_SEARCH_URL, TinySearchOptions, search_tinyfish},
 };
 use anyhow::{Context, Result, anyhow};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::{Duration, Instant}};
+use std::{collections::HashSet, fs, path::{Path, PathBuf}, process::Stdio, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::{Duration, Instant}};
 use tokio::{net::TcpStream, process::{Child, Command}, sync::Semaphore};
 
 pub const VALID_CATEGORIES: [&str; 10] = ["general", "it", "science", "news", "images", "videos", "music", "files", "social media", "maps"];
@@ -131,7 +132,7 @@ impl RustXngClient {
     pub fn with_freellmapi(mut self, api_key: Option<String>, endpoint: Option<String>) -> Self { self.freellmapi_api_key = api_key.filter(|s| !s.trim().is_empty()); if let Some(ep) = endpoint { self.freellmapi_search_url = ep; } self }
     pub fn with_rustxng_enabled(mut self, enabled: bool) -> Self { self.rustxng_enabled = enabled; self }
     pub fn base_url(&self) -> String { self.external_url.clone().unwrap_or_else(|| format!("http://127.0.0.1:{}", self.port)).trim_end_matches('/').to_string() }
-    pub fn stats(&self) -> (usize, usize, usize) { (self.total_queries.load(Ordering::Relaxed), self.cache_hits.load(Ordering::Relaxed), self.cache.lock().map(|c| c.len()).unwrap_or(0)) }
+    pub fn stats(&self) -> (usize, usize, usize) { (self.total_queries.load(Ordering::Relaxed), self.cache_hits.load(Ordering::Relaxed), self.cache.lock().len()) }
 
     async fn ensure_daemon(&self) -> Result<()> {
         if self.external_url.is_some() { return Ok(()); }
@@ -171,7 +172,7 @@ impl RustXngClient {
     }
 
     fn finish_search(&self, fresh: bool, key: (String, String), q: &str, category: &str, hits: Vec<SearchHit>, knowledge_graph: Option<String>) -> SearchResponse {
-        if !fresh { self.cache.lock().unwrap().put(key, (hits.clone(), knowledge_graph.clone())); }
+        if !fresh { self.cache.lock().put(key, (hits.clone(), knowledge_graph.clone())); }
         SearchResponse { query: q.into(), category: category.into(), hits, knowledge_graph, cached: false }
     }
 
@@ -192,7 +193,7 @@ impl RustXngClient {
         let label = exa_cat.filter(|_| is_exa_only || fresh).unwrap_or(rustxng_cat);
         self.total_queries.fetch_add(1, Ordering::Relaxed);
         let key = (q.to_ascii_lowercase(), format!("{label}:{fresh}:{}:{}:{}", location.unwrap_or(""), language.unwrap_or(""), opts.page.unwrap_or(0)));
-        if !fresh && let Some((hits, kg)) = self.cache.lock().unwrap().get(&key) {
+        if !fresh && let Some((hits, kg)) = self.cache.lock().get(&key) {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(SearchResponse { query: q.into(), category: label.into(), hits: hits.into_iter().take(limit).collect(), knowledge_graph: kg, cached: true });
         }
@@ -237,11 +238,14 @@ impl RustXngClient {
             self.acquire_rate_slot().await;
             let max_s = limit.min(8).to_string();
             let req_url = reqwest::Url::parse_with_params(&format!("{}/search", self.base_url()), &[("q", q), ("format", "json"), ("categories", rustxng_cat), ("max_results", max_s.as_str())])?;
-            let resp = self.http.get(req_url.clone()).send().await.with_context(|| format!("RustXNG request to {req_url}"))?;
+            let resp = crate::http_retry::send_with_retries(
+                || self.http.get(req_url.clone()).timeout(Duration::from_secs(15)), "RustXNG", &[1, 2],
+            ).await.with_context(|| format!("RustXNG request to {req_url}"))?;
             if !resp.status().is_success() { return Err(anyhow!("RustXNG HTTP {}", resp.status())); }
-            let hits = parse_and_dedupe_hits(&resp.json::<serde_json::Value>().await.context("parse RustXNG JSON")?, 8);
+            let raw: serde_json::Value = crate::http_retry::read_bounded_json(resp, crate::http_retry::MAX_API_JSON_BYTES, "RustXNG").await?;
+            let hits = parse_and_dedupe_hits(&raw, 8);
             let taken: Vec<_> = hits.iter().take(limit.min(8)).cloned().collect();
-            if !fresh { self.cache.lock().unwrap().put(key, (hits, None)); }
+            if !fresh { self.cache.lock().put(key, (hits, None)); }
             return Ok(SearchResponse { query: q.into(), category: rustxng_cat.into(), hits: taken, knowledge_graph: None, cached: false });
         }
         if let Some(exa_key) = &self.exa_api_key {
@@ -255,12 +259,16 @@ impl RustXngClient {
 }
 
 async fn search_freellmapi(http: &reqwest::Client, endpoint: &str, api_key: &str, query: &str, max_results: usize) -> Result<Vec<SearchHit>> {
-    let resp = http.post(endpoint).header("Authorization", format!("Bearer {api_key}")).json(&serde_json::json!({ "query": query, "max_results": max_results })).send().await.with_context(|| format!("FreeLLMApi search request to {endpoint}"))?;
+    let payload = serde_json::json!({ "query": query, "max_results": max_results });
+    let resp = crate::http_retry::send_with_retries(
+        || http.post(endpoint).header("Authorization", format!("Bearer {api_key}")).timeout(Duration::from_secs(20)).json(&payload),
+        "FreeLLMApi search", &[1, 2],
+    ).await.with_context(|| format!("FreeLLMApi search request to {endpoint}"))?;
     if !resp.status().is_success() {
-        let status = resp.status();
-        return Err(anyhow!("FreeLLMApi search HTTP {status}: {}", resp.text().await.unwrap_or_default().chars().take(200).collect::<String>()));
+        let (status, body) = (resp.status(), crate::http_retry::read_bounded_error_text(resp).await);
+        return Err(anyhow!("FreeLLMApi search HTTP {status}: {}", body.chars().take(200).collect::<String>()));
     }
-    let raw: serde_json::Value = resp.json().await.context("parse FreeLLMApi search JSON")?;
+    let raw: serde_json::Value = crate::http_retry::read_bounded_json(resp, crate::http_retry::MAX_API_JSON_BYTES, "FreeLLMApi search").await?;
     let def_eng = raw.get("engine").or_else(|| raw.get("provider")).and_then(|v| v.as_str()).unwrap_or("freellmapi");
     let mut hits = parse_and_dedupe_hits(&raw, max_results);
     for h in &mut hits { if h.engine == "web" { h.engine = format!("freellmapi:{def_eng}"); } }

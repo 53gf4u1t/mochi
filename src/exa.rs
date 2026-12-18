@@ -36,7 +36,7 @@ pub async fn search_exa(http: &Client, endpoint: &str, api_key: &str, query: &st
     let mut body = json!({ "query": query, "type": if fresh { "auto" } else { "lite" }, "numResults": limit.clamp(1, MAX_EXA_RESULTS), "contents": contents });
     if let Some(cat) = normalize_exa_category(exa_category) { body["category"] = json!(cat); }
     let resp = crate::http_retry::send_with_retries(
-        || http.post(endpoint).header("x-api-key", api_key).header("Accept", "application/json").json(&body),
+        || http.post(endpoint).header("x-api-key", api_key).header("Accept", "application/json").timeout(std::time::Duration::from_secs(20)).json(&body),
         "Exa search", &[1, 2],
     ).await.with_context(|| format!("Exa search request to {endpoint}"))?;
     let val = check_http_json(resp, "Exa").await?;

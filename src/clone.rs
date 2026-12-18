@@ -32,10 +32,13 @@ impl CloneBackend for OptiqCloneClient {
             parts.extend(image_urls.iter().map(|url| json!({"type": "image_url", "image_url": {"url": url}})));
             Value::Array(parts)
         };
-        let req = CloneChatReq { model: &self.model, temperature: 0.1, max_tokens: 1024, adapter: self.adapter.as_deref(), messages: vec![json!({"role": "system", "content": system_prompt}), json!({"role": "user", "content": user_content})] };
-        let resp = self.http.post(&self.endpoint).json(&req).send().await.with_context(|| format!("connect to clone server at {}", self.endpoint))?;
-        if !resp.status().is_success() { return Err(anyhow!("clone server returned {}: {}", resp.status(), resp.text().await.unwrap_or_default())); }
-        resp.json::<CloneChatResp>().await?.choices.into_iter().next().map(|c| c.message.content).ok_or_else(|| anyhow!("clone server returned no choices"))
+        let req = CloneChatReq { model: &self.model, temperature: 0.1, max_tokens: 4096, adapter: self.adapter.as_deref(), messages: vec![json!({"role": "system", "content": system_prompt}), json!({"role": "user", "content": user_content})] };
+        let resp = crate::http_retry::send_with_retries(
+            || self.http.post(&self.endpoint).timeout(std::time::Duration::from_secs(60)).json(&req),
+            "clone server", &[1, 2],
+        ).await.with_context(|| format!("connect to clone server at {}", self.endpoint))?;
+        if !resp.status().is_success() { return Err(anyhow!("clone server returned {}: {}", resp.status(), crate::http_retry::read_bounded_error_text(resp).await)); }
+        crate::http_retry::read_bounded_json::<CloneChatResp>(resp, crate::http_retry::MAX_API_JSON_BYTES, "clone server").await?.choices.into_iter().next().map(|c| c.message.content).ok_or_else(|| anyhow!("clone server returned no choices"))
     }
 }
 #[derive(Debug, Clone)]

@@ -57,7 +57,10 @@ fn parse_raw_model(item: &Value) -> Option<(String, String, ModelCaps, bool)> {
     Some((id.into(), clean_display_name(item.get("name").and_then(Value::as_str), id), caps, free))
 }
 async fn fetch_raw_models(http: &Client, endpoint: &str) -> anyhow::Result<Vec<(String, String, ModelCaps, bool)>> {
-    let root: Value = http.get(endpoint).timeout(Duration::from_secs(10)).send().await?.error_for_status()?.json().await?;
+    let resp = crate::http_retry::send_with_retries(
+        || http.get(endpoint).timeout(Duration::from_secs(10)), "models catalog", &[1, 2],
+    ).await?.error_for_status()?;
+    let root: Value = crate::http_retry::read_bounded_json(resp, 8 * 1024 * 1024, "models catalog").await?;
     let arr = root.get("data").and_then(Value::as_array).or_else(|| root.as_array())
         .ok_or_else(|| anyhow::anyhow!("unexpected models payload from {endpoint}"))?;
     Ok(arr.iter().filter_map(parse_raw_model).collect())

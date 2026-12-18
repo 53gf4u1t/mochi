@@ -105,7 +105,8 @@ async fn classify_remote(s: &RouteSubject, allowed: &[AgentRole], settings: &Use
     }
     let role_list = allowed.iter().map(|r| r.key()).collect::<Vec<_>>().join(", ");
     let input = [ResponseItem::user(format!("Pick Mochi agent roles for this extension. Allowed: [{role_list}]. Return ONLY JSON {{\"agents\":[...],\"rationale\":\"...\"}}.\n{state}"))];
-    let txt = chain.respond(ResponseRequest::new(&settings.decider_model, &input).with_max_output_tokens(180).with_session_id(&sid)).await.ok()?.output_text();
+    let llm_model = if settings.decider_kind == DeciderKind::Llm { &settings.decider_model } else { &settings.specifier_model };
+    let txt = chain.respond(ResponseRequest::new(llm_model, &input).with_session_id(&sid)).await.ok()?.output_text();
     let (s_idx, e_idx) = (txt.find('{')?, txt.rfind('}')?);
     if s_idx >= e_idx { return None; }
     let parsed: Value = serde_json::from_str(&txt[s_idx..=e_idx]).ok()?;

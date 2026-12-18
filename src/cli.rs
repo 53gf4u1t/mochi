@@ -597,7 +597,7 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
             let streamed_any = Arc::new(AtomicBool::new(false));
             let sa = Arc::clone(&streamed_any);
             let on_delta: crate::llm::TextDeltaCallback = Arc::new(move |delta: &str| { sa.store(true, Ordering::Relaxed); print!("{}", delta.replace('\n', " ")); let _ = io::stdout().flush(); });
-            match client.respond(ResponseRequest::new(model, &[ResponseItem::user("Reply with OK")]).with_max_output_tokens(128).with_session_id(&sid).with_on_text_delta(on_delta)).await {
+            match client.respond(ResponseRequest::new(model, &[ResponseItem::user("Reply with OK")]).with_session_id(&sid).with_on_text_delta(on_delta)).await {
                 Ok(resp) => {
                     if !streamed_any.load(Ordering::Relaxed) { print!("{}", resp.output_text().trim()); }
                     println!("  {}({} · tok={}/{} cached={} ${:.5}){}", f.dim, resp.model, resp.input_tokens, resp.output_tokens, resp.cached_tokens, resp.cost_usd, f.reset);

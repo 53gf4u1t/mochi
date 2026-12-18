@@ -30,8 +30,11 @@ pub(crate) fn non_empty_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str
     keys.iter().find_map(|k| val.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
 }
 pub(crate) async fn check_http_json(resp: reqwest::Response, label: &str) -> Result<Value> {
-    if !resp.status().is_success() { let (code, body) = (resp.status(), resp.text().await.unwrap_or_default()); return Err(anyhow!("{label} HTTP {code}: {}", body.chars().take(240).collect::<String>())); }
-    resp.json().await.with_context(|| format!("parse {label} JSON"))
+    if !resp.status().is_success() {
+        let (code, body) = (resp.status(), crate::http_retry::read_bounded_error_text(resp).await);
+        return Err(anyhow!("{label} HTTP {code}: {}", body.chars().take(240).collect::<String>()));
+    }
+    crate::http_retry::read_bounded_json(resp, crate::http_retry::MAX_API_JSON_BYTES, label).await
 }
 pub(crate) fn push_search_hits(arr: Option<&[Value]>, engine: &str, cap: usize, keys: (&[&str], &[&str]), seen: &mut HashSet<String>, hits: &mut Vec<SearchHit>) {
     for item in arr.into_iter().flatten() {
@@ -56,7 +59,10 @@ pub async fn search_tinyfish(http: &Client, endpoint: &str, api_key: &str, query
     for (k, v) in [("domain_type", opts.domain_type), ("location", opts.location), ("language", opts.language)] { if let Some(val) = v.filter(|s| !s.trim().is_empty()) { params.push((k, val)); } }
     if let Some(ref p) = page_s { params.push(("page", p.as_str())); }
     let url = reqwest::Url::parse_with_params(endpoint, &params).with_context(|| format!("build TinyFish search URL from {endpoint}"))?;
-    let resp = http.get(url).header("X-API-Key", api_key).header("Accept", "application/json").timeout(Duration::from_secs(12)).send().await.with_context(|| format!("TinyFish search request to {endpoint}"))?;
+    let resp = crate::http_retry::send_with_retries(
+        || http.get(url.clone()).header("X-API-Key", api_key).header("Accept", "application/json").timeout(Duration::from_secs(12)),
+        "TinyFish search", &[1, 2],
+    ).await.with_context(|| format!("TinyFish search request to {endpoint}"))?;
     let val = check_http_json(resp, "TinyFish search").await?;
     let (mut seen, mut hits) = (HashSet::new(), Vec::new());
     let (primary, news) = (val.get("results").or_else(|| val.get("data")).or_else(|| val.get("items")).and_then(Value::as_array).map(Vec::as_slice), val.get("news").and_then(Value::as_array).map(Vec::as_slice));

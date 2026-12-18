@@ -105,9 +105,19 @@ pub struct CappedCmdOutput {
     pub stderr_dropped: usize,
 }
 
-/// Runs a blocking `Command` with stream-capped stdout/stderr (never unbounded `cmd.output()`).
+/// Runs a blocking `Command` in an owned process group with stream-capped stdout/stderr and optional timeout.
 pub fn run_cmd_capped(cmd: &mut Command, cap_bytes: usize) -> Result<CappedCmdOutput> {
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    run_cmd_capped_timeout(cmd, cap_bytes, Some(std::time::Duration::from_secs(300)))
+}
+
+pub fn run_cmd_capped_timeout(cmd: &mut Command, cap_bytes: usize, timeout: Option<std::time::Duration>) -> Result<CappedCmdOutput> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn()?;
     let read_stream = |mut r: Box<dyn Read + Send>| std::thread::spawn(move || {
         let (mut out, mut dropped, mut buf) = (Vec::new(), 0usize, [0u8; 8192]);
         while let Ok(n) = r.read(&mut buf) {
@@ -120,7 +130,24 @@ pub fn run_cmd_capped(cmd: &mut Command, cap_bytes: usize) -> Result<CappedCmdOu
     });
     let out_h = read_stream(Box::new(child.stdout.take().expect("piped stdout")));
     let err_h = read_stream(Box::new(child.stderr.take().expect("piped stderr")));
-    let status = child.wait()?;
+    let status = if let Some(limit) = timeout {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            if let Some(st) = child.try_wait()? { break st; }
+            if std::time::Instant::now() >= deadline {
+                #[cfg(unix)]
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL); }
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_h.join();
+                let _ = err_h.join();
+                anyhow::bail!("subprocess timed out after {}s", limit.as_secs());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    } else {
+        child.wait()?
+    };
     let (stdout, stdout_dropped) = out_h.join().unwrap_or_default();
     let (stderr, stderr_dropped) = err_h.join().unwrap_or_default();
     Ok(CappedCmdOutput { status, stdout, stdout_dropped, stderr, stderr_dropped })

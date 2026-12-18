@@ -80,14 +80,10 @@ pub fn schema_is_openai_strict(v: &Value) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolChoice { Auto, None, Named(String) }
+pub enum ToolChoice { Auto, None }
 impl Serialize for ToolChoice {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Auto => s.serialize_str("auto"),
-            Self::None => s.serialize_str("none"),
-            Self::Named(name) => serde_json::json!({"type": "function", "name": name}).serialize(s),
-        }
+        match self { Self::Auto => s.serialize_str("auto"), Self::None => s.serialize_str("none") }
     }
 }
 
