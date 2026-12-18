@@ -250,7 +250,7 @@ impl<'a> ExecutorLoop<'a> {
             let budget = meter.format();
             let mut idx = 0usize;
             while idx < calls.len() {
-                let gctx = build_exec_guard_ctx(&state, &contracts, &exec_full_tx, &receipt, plan_gate.needs_turn2_revision()).await;
+                let gctx = build_exec_guard_ctx(&state, &contracts, &exec_full_tx, &receipt).await;
                 if calls[idx].1 == "bash" {
                     let col = collect_bash_batch(&calls, &mut idx, self.llm, Some(&plan_gate), Some(&context_gate), &mut breaker, &mut pending_redirect, &mut transcript, &mut meter, &budget)?;
                     if let Some(msg) = col.aborted { close_skipped_calls(&calls[idx..], &msg, &mut transcript)?; return Err(anyhow!("Executor {msg}")); }
@@ -358,7 +358,7 @@ impl<'a> ExecutorLoop<'a> {
                                 .output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
                             let gv = guard_done(GuardAgent::Executor, self.config, self.llm, &gctx, &summary, &reason, &git_st).await;
                             if !gv.passed { (gv.feedback, true) } else {
-                                transcript.push(ResponseItem::function_call_output(call_id, "ok"))?;
+                                transcript.push(ResponseItem::function_call_output(call_id, format!("ok{}", gv.advisory_suffix())))?;
                                 close_skipped_calls(&calls[idx..], "task completed via done", &mut transcript)?;
                                 return Ok(done_outcome(summary, turn, &transcript));
                             }
@@ -477,7 +477,6 @@ async fn build_exec_guard_ctx(
     contracts: &str,
     full_tx: &str,
     receipt: &AgentReceipt,
-    plan_needs_revision: bool,
 ) -> GuardContext {
     let (probe_names, constraints, live_contracts) = {
         let st = state.lock().await;
@@ -497,7 +496,6 @@ async fn build_exec_guard_ctx(
         active_probes: probe_names,
         full_transcript_path: full_tx.to_string(),
         receipt: Some(receipt.clone()),
-        plan_needs_revision,
         ..Default::default()
     }
 }

@@ -120,7 +120,7 @@ impl PlanGate {
             return (false, record_stage1_block(llm, self.agent, "plan", "no_recon_before_revision", "Blocked [no_recon_before_revision]: Execute your Batch-1 recon/repro via `bash` (or `web_research_spawn`) first so your Turn-2 plan revision is grounded in observed facts.".into(), "").feedback);
         }
         match guard_plan(self.agent, config, llm, ctx, &parsed, is_revision).await {
-            Ok((mut plan, _)) => {
+            Ok((mut plan, gv)) => {
                 self.version += 1; plan.version = self.version;
                 if is_revision && !plan.known_facts.is_empty() { self.verified_revision = true; }
                 let toml_text = plan.to_toml_string().unwrap_or_default();
@@ -130,7 +130,8 @@ impl PlanGate {
                 } else {
                     "Plan revision approved (all tools unlocked). Execute parallel batches and revise `plan` if new evidence disproves a hypothesis."
                 };
-                (true, format!("PLAN APPROVED (v{}, saved to `{}`)\nBatches: {}\n{note}\n\n```toml\n{toml_text}```", self.version, self.plan_path.display(), plan.batch_summary()))
+                let adv = gv.advisory_suffix();
+                (true, format!("PLAN APPROVED (v{}, saved to `{}`)\nBatches: {}\n{note}{adv}\n\n```toml\n{toml_text}```", self.version, self.plan_path.display(), plan.batch_summary()))
             }
             Err(verdict) => (false, verdict.feedback),
         }

@@ -610,7 +610,7 @@ impl Companion {
                             let n = planned_names.len();
                             cb(DispatchedPlan { summary: args.summary.clone(), probe_names: planned_names, waiters, hub: Arc::clone(&self.active_hub) });
                             outcome.dispatched_plan_summary = Some(args.summary);
-                            self.transcript.push(ResponseItem::function_call_output(cid, format!("{PLAN_TOOL_PREFIX} ok ({n} Specifier-Exploiter loop(s) dispatched)")))?;
+                            self.transcript.push(ResponseItem::function_call_output(cid, format!("{PLAN_TOOL_PREFIX} ok ({n} Specifier-Exploiter loop(s) dispatched){}", gv.advisory_suffix())))?;
                             continue;
                         }
                         match ProbeHub::wait_ready(waiters).await {

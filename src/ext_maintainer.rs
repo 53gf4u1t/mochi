@@ -291,8 +291,7 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
         while idx < calls.len() {
             let gctx = GuardContext {
                 agent: GuardAgent::SystemEnhancer.as_str().into(), contract_toml: prompt.to_string(),
-                full_transcript_path: full_tx_str.clone(), receipt: Some(receipt.clone()),
-                plan_needs_revision: plan_gate.needs_turn2_revision(), ..Default::default()
+                full_transcript_path: full_tx_str.clone(), receipt: Some(receipt.clone()), ..Default::default()
             };
             if calls[idx].1 == "bash" {
                 let col = collect_bash_batch(&calls, &mut idx, llm.as_ref(), Some(&plan_gate), Some(&context_gate), &mut breaker, &mut pending_redirect, &mut transcript, &mut meter, &budget)?;

@@ -82,12 +82,11 @@ impl SpecifierWorker {
         })
     }
 
-    fn guard_ctx(&self, include_plan_rev: bool) -> GuardContext {
+    fn guard_ctx(&self) -> GuardContext {
         GuardContext {
             agent: GuardAgent::Specifier.as_str().into(), contract_toml: self.contract_toml.clone(),
             full_transcript_path: self.tx.full_log_path().map(|p| p.display().to_string()).unwrap_or_default(),
             assigned_probe_path: self.probe_path.display().to_string(), receipt: Some(self.receipt.clone()),
-            plan_needs_revision: include_plan_rev && self.plan_gate.needs_turn2_revision(),
             has_published_probe: self.has_published_probe, ..Default::default()
         }
     }
@@ -135,7 +134,7 @@ impl SpecifierWorker {
             let mut pending_redirect: Option<String> = None;
             let mut idx = 0usize;
             while idx < calls.len() {
-                let gctx = self.guard_ctx(true);
+                let gctx = self.guard_ctx();
                 if calls[idx].1 == "bash" {
                     let col = collect_bash_batch(&calls, &mut idx, llm, Some(&self.plan_gate), Some(&self.context_gate), &mut breaker, &mut pending_redirect, &mut self.tx, &mut meter, &budget)?;
                     if let Some(msg) = col.aborted { close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?; return Err(anyhow!("Specifier {msg}")); }
@@ -195,7 +194,7 @@ impl SpecifierWorker {
                             write_guard.record_hash(&self.probe_path);
                             reconcile_ledger_locked(config);
                             emit_probe_event(config, &new_spec.name, "published", Some(true), None, gv.latency_ms, &summary);
-                            self.tx.push(ResponseItem::function_call_output(cid, "OK: Probe compiled, audited, and published."))?;
+                            self.tx.push(ResponseItem::function_call_output(cid, format!("OK: Probe compiled, audited, and published.{}", gv.advisory_suffix())))?;
                             close_skipped_calls(&calls[idx..], "probe already published", &mut self.tx)?;
                             return Ok((new_spec, summary));
                         }
@@ -249,7 +248,7 @@ impl SpecifierWorker {
             let mut pending_redirect: Option<String> = None;
             let mut idx = 0usize;
             while idx < calls.len() {
-                let gctx = self.guard_ctx(false);
+                let gctx = self.guard_ctx();
                 if calls[idx].1 == "bash" {
                     let col = collect_bash_batch(&calls, &mut idx, llm, None, Some(&self.context_gate), &mut breaker, &mut pending_redirect, &mut self.tx, &mut meter, &budget)?;
                     if !col.batch.is_empty() {
@@ -629,7 +628,6 @@ async fn run_exploiter_round(
                 full_transcript_path: exp_full_tx.clone(),
                 assigned_probe_path: probe_path.display().to_string(),
                 receipt: Some(audit.clone()),
-                plan_needs_revision: plan_gate.needs_turn2_revision(),
                 ..Default::default()
             };
             if calls[idx].1 == "bash" {

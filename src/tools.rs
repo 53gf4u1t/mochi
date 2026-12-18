@@ -68,8 +68,8 @@ pub(crate) fn bash_tool_with_reason(desc: &str, reason_desc: &str) -> ToolDefini
 
 pub(crate) fn bash_tool() -> ToolDefinition {
     bash_tool_with_reason(
-        "Run a sandboxed, token-efficient bash command with a concrete `reason` tied to your role.",
-        "Specific task step, hypothesis, test, or check justifying this exact command.",
+        "Run a sandboxed, token-efficient bash command (print only needed slices/derived facts; keep temp files in scratchpad or /tmp).",
+        "Concise step, check, edit, or test justifying this command.",
     )
 }
 

@@ -177,12 +177,111 @@ fn is_cli_argv_mismatch(msg: &str) -> bool {
     lo.contains("usage:") || lo.contains("unknown command") || lo.contains("--req") || lo.contains("--input")
 }
 
+fn strip_rust_comments_and_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let (n, mut i, mut out) = (bytes.len(), 0usize, String::with_capacity(src.len()));
+    while i < n {
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2; while i < n && bytes[i] != b'\n' { i += 1; } out.push(' ');
+        } else if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2; let mut depth = 1usize;
+            while i + 1 < n && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' { depth += 1; i += 2; }
+                else if bytes[i] == b'*' && bytes[i + 1] == b'/' { depth -= 1; i += 2; }
+                else { i += 1; }
+            }
+            out.push(' ');
+        } else if (bytes[i] == b'r' || (i + 1 < n && matches!(bytes[i], b'b' | b'c') && bytes[i + 1] == b'r'))
+            && !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let r_pos = if bytes[i] == b'r' { i } else { i + 1 };
+            let mut j = r_pos + 1;
+            while j < n && bytes[j] == b'#' { j += 1; }
+            if j < n && bytes[j] == b'"' {
+                let hashes = j - (r_pos + 1);
+                i = j + 1;
+                while i < n {
+                    if bytes[i] == b'"' && i + hashes < n && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#') {
+                        i += 1 + hashes; break;
+                    }
+                    i += 1;
+                }
+                out.push(' '); continue;
+            }
+            out.push(bytes[i] as char); i += 1;
+        } else if bytes[i] == b'"' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' { i = (i + 2).min(n); }
+                else if bytes[i] == b'"' { i += 1; break; }
+                else { i += 1; }
+            }
+            out.push(' ');
+        } else if bytes[i] == b'\'' {
+            if i + 1 < n && bytes[i + 1] == b'\\' {
+                let mut j = i + 2;
+                while j < n && bytes[j] != b'\'' && bytes[j] != b'\n' && j - i < 16 { j += 1; }
+                if j < n && bytes[j] == b'\'' { i = j + 1; out.push(' '); continue; }
+            } else if i + 2 < n && bytes[i + 1] != b'\'' && bytes[i + 2] == b'\'' {
+                i += 3; out.push(' '); continue;
+            }
+            out.push('\''); i += 1;
+        } else {
+            let ch = src[i..].chars().next().unwrap_or(' ');
+            out.push(ch); i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn contains_ident_token(hay: &str, needle: &str) -> bool {
+    let (hb, nb) = (hay.as_bytes(), needle.as_bytes());
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0;
+    while let Some(pos) = hay[start..].find(needle) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !is_id(hb[abs - 1]) || !is_id(nb[0]);
+        let end = abs + nb.len();
+        let right_ok = end == hb.len() || !is_id(hb[end]) || !is_id(nb[nb.len() - 1]);
+        if left_ok && right_ok { return true; }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Deterministic Stage-1 static audit rejecting forbidden OS filesystem/subprocess/network APIs in pure stdin Probes
+/// (ensures `--no-sandbox` enforces the same pure-oracle contract as kernel-caged runs).
+pub fn audit_probe_source_purity(src: &str) -> Vec<String> {
+    let stripped = strip_rust_comments_and_strings(src);
+    let norm = stripped.replace(" :: ", "::").replace(":: ", "::").replace(" ::", "::");
+    const FORBIDDEN: &[(&str, &str)] = &[
+        ("std::fs", "filesystem (`std::fs`)"), ("::fs::", "filesystem (`::fs::`)"),
+        ("fs::read", "filesystem (`fs::read*`)"), ("fs::write", "filesystem (`fs::write`)"),
+        ("fs::File", "filesystem (`fs::File`)"), ("fs::metadata", "filesystem (`fs::metadata`)"),
+        ("fs::read_dir", "filesystem (`fs::read_dir`)"), ("File::open", "filesystem (`File::open`)"),
+        ("File::create", "filesystem (`File::create`)"), ("OpenOptions", "filesystem (`OpenOptions`)"),
+        ("std::process::Command", "subprocess (`std::process::Command`)"), ("Command::new", "subprocess (`Command::new`)"),
+        ("std::net", "network (`std::net`)"), ("TcpStream", "network (`TcpStream`)"),
+        ("TcpListener", "network (`TcpListener`)"), ("UdpSocket", "network (`UdpSocket`)"),
+    ];
+    let mut hits: Vec<&str> = FORBIDDEN.iter().filter(|(tok, _)| contains_ident_token(&norm, tok)).map(|(_, lbl)| *lbl).collect();
+    hits.dedup();
+    if hits.is_empty() { return Vec::new(); }
+    vec![format!(
+        "PURE ORACLE VIOLATION: Probe source uses forbidden OS I/O ({}). Probes run in a zero-workspace, zero-network cage and must validate Adapter stdin JSON only—have the Adapter read produced files or run commands and emit observed contents/rows in JSON instead of passing file paths or calling OS APIs inside `--check`.",
+        hits.join(", ")
+    )]
+}
+
 pub async fn validate_rust_probe_purity(binary: &Path, spec: &ProbeSpec) -> Result<Vec<String>> {
     validate_rust_probe_purity_caged(binary, spec, true).await
 }
 
 pub async fn validate_rust_probe_purity_caged(binary: &Path, spec: &ProbeSpec, sandbox_enabled: bool) -> Result<Vec<String>> {
     let mut errs = Vec::new();
+    if let Some(src_path) = &spec.probe_source_path && let Ok(src) = fs::read_to_string(src_path) {
+        errs.extend(audit_probe_source_purity(&src));
+    }
     if spec.name.trim().is_empty() { errs.push("`--describe` returned an empty `name`.".into()); }
     if spec.requests.is_empty() { errs.push("`--describe` returned zero `requests`.".into()); return Ok(errs); }
     let sentinels = [("empty `{}`", serde_json::json!({})), ("bogus `{\"__mochi_invalid_probe_input__\":true}`", serde_json::json!({"__mochi_invalid_probe_input__": true}))];

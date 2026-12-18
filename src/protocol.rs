@@ -307,7 +307,7 @@ fn obj_schema<const N: usize>(desc: Option<&str>, props: [(&str, Value); N], req
 pub fn agent_plan_schema() -> Value {
     obj_schema(None, [
         ("objective", str_prop("Concrete goal and verified end-state for this session.")),
-        ("known_facts", str_arr_prop(None, "Directly observed facts (paths, symbols, runtime results). Pass [] on Turn 1 before recon; MUST be populated on Turn-2 revision before editing or publishing.")),
+        ("known_facts", str_arr_prop(None, "Direct observations from your own tool outputs (exact paths, symbols, versions, errors, command results). Pass [] on Turn 1; MUST be populated on Turn-2 revision—never copy prompt text.")),
         ("hypotheses", arr_prop(obj_schema(None, [("claim", str_prop("Falsifiable hypothesis to test empirically.")), ("test", str_prop("Exact command or check that proves or falsifies this claim."))], &["claim", "test"]), None, "Array of {claim, test} objects (NOT plain strings) for falsifiable leads to test empirically ([] if all facts are already confirmed).")),
         ("rejected_hypotheses", str_arr_prop(None, "Disproved leads from earlier batches so you never retry dead ends ([] on Turn 1).")),
         ("steps", arr_prop(obj_schema(None, [
