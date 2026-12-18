@@ -40,7 +40,7 @@ pub fn companion_tools(headless: bool, web_enabled: bool) -> Vec<ToolDefinition>
     t.extend([
         ToolDefinition::function("ask_project_fact", "Send a read-only factual codebase question directly to ProjectFactAgent (for User Q&A only).", delegation_lookup_schema_for(Entity::ProjectFactAgent, true)),
         td("commit_probe_plan", "Dispatch Probe Deliverable Briefs to isolated Specifiers (they also receive the latest verbatim user request automatically; never read by User). Add earlier-turn context, scope partitions, and task-wide user bans.", json!({
-            "upsert_probes": {"type": "array", "description": "Probe Deliverable Briefs defining finished working end-states (never recon/diagnosis Probes).", "items": probe_plan_item_schema()},
+            "upsert_probes": {"type": "array", "description": "Probe Deliverable Briefs defining finished working end-states to verify.", "items": probe_plan_item_schema()},
             "remove_probes": {"type": "array", "items": {"type": "string"}, "description": "Probe stems to delete ([] if none)."},
             "prohibitions": {"type": "array", "items": {"type": "string"}, "description": "Task-wide explicit user bans (auto-propagated to every Probe/Specifier/Exploiter/Executor; [] if none). Put positive invariants in `requirements`."},
             "summary": s("Concise partition summary.")

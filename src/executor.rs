@@ -355,11 +355,7 @@ impl<'a> ExecutorLoop<'a> {
                     Ok(DoneGate::Approved) => {
                         let git_st = tokio::process::Command::new("git").arg("-C").arg(&self.config.workspace_dir).args(["status", "--short"])
                             .output().await.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-                        let diff_stat = tokio::process::Command::new("git").arg("-C").arg(&self.config.workspace_dir).args(["diff", "--stat", "HEAD"])
-                            .output().await.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-                        let (ad_dir, ws_dir, p_names) = (self.config.adapters_dir(), self.config.workspace_dir.clone(), probe_names.clone());
-                        let adapter_excerpts = tokio::task::spawn_blocking(move || crate::rust_probe::collect_adapter_audit_excerpts(&ad_dir, &ws_dir, &p_names)).await.unwrap_or_default();
-                        let gv = guard_done(GuardAgent::Executor, self.config, self.llm, &gctx, &summary, &git_st, &diff_stat, &adapter_excerpts).await;
+                        let gv = guard_done(GuardAgent::Executor, self.config, self.llm, &gctx, &summary, &git_st).await;
                         if !gv.passed { gv.feedback } else {
                             transcript.push(ResponseItem::function_call_output(call_id, format!("ok{}", gv.advisory_suffix())))?;
                             close_skipped_calls(&calls[idx..], "task completed via done", &mut transcript)?;

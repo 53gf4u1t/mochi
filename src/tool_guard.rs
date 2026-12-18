@@ -507,7 +507,7 @@ pub async fn guard_commit_probe_plan(config: &MochiConfig, llm: &dyn LlmClient, 
     if parsed_probes.is_empty() { return stage1_allow(llm, GuardAgent::Companion, "commit_probe_plan", summary); }
     let state = ctx.build_state(SCOPE_USER_MSGS | SCOPE_PROHIBS, "proposed_plan", json!({ "summary": summary.trim(), "prohibitions": top_prohibs, "probe_count": parsed_probes.len(), "probes": parsed_probes }));
     let mut modes = vec![
-        mode("deliverable_type", "Compare EVERY Probe in proposed_plan.probes against user_messages. Does EVERY Probe verify a finished working fix/deliverable requested by the user, or is ANY Probe an exploration, architecture-mapping, diagnosis, or root-cause analysis step?", "every_probe_verifies_deliverable", "Every Probe in proposed_plan.probes verifies a finished working fix, code, or output deliverable requested in user_messages", "contains_recon_or_diagnosis_probe", "Any Probe in proposed_plan.probes is a codebase exploration, architecture-mapping, diagnosis, or analysis-only step rather than a finished deliverable", "Blocked [deliverable_type]: EVERY Probe in `upsert_probes` must verify a finished, working deliverable Executor must produce—never include exploration, architecture-mapping, or diagnosis Probes (Specifiers already investigate the codebase automatically). Remove recon Probes and define only finished end-state deliverables."),
+        mode("deliverable_type", "Compare proposed_plan.probes against user_messages. Do the Probes verify the finished working fix/deliverable requested by the user, or ONLY a diagnosis, root-cause report, or analysis document?", "verifies_working_deliverable", "Probes verify the finished working fix, code, or output deliverable requested in user_messages", "diagnosis_or_report_only", "Turns a fix/build request into a diagnosis-only Probe, root-cause analysis document, or investigation report instead of verifying the finished deliverable", "Blocked [deliverable_type]: Probes must verify the finished, working deliverable Executor must satisfy (not a diagnosis or root-cause report). Rewrite `probe_name`, `objective`, `expected_output`, and `done_when` around the working end-state."),
         mode("what_vs_how", "Do proposed_plan.probes describe observable outcomes to verify, or dictate exact internal source code edits?", "defines_outcomes", "Describes observable behaviors, outputs, or verification targets rather than dictating code patches", "dictates_code_edits", "Dictates modifying specific internal functions, variables, or exact line-level code edits", "Blocked [what_vs_how]: Define observable WHAT outcomes and user symptoms, never internal HOW code patches. Place suspicions in `hypotheses` so Specifiers prove WHY empirically."),
     ];
     if !parent_prohibs.is_empty() {
@@ -786,22 +786,13 @@ pub async fn guard_submit_appeal(config: &MochiConfig, llm: &dyn LlmClient, ctx:
     evaluate_failure_modes(GuardAgent::Executor, "submit_appeal", config, llm, state, MODES, &pkt.situation.summary).await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn guard_done(
-    agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext,
-    summary: &str, git_status_short: &str, workspace_diff_stat: &str, adapter_excerpts: &str,
-) -> GuardVerdict {
+pub async fn guard_done(agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, summary: &str, git_status_short: &str) -> GuardVerdict {
     if is_placeholder_sentinel(summary) || summary.trim().chars().count() < 8 { return stage1_fail(llm, agent, "done", "invalid_summary", "Blocked [invalid_summary]: `summary` must concisely describe completed work.".into(), summary); }
     let scope = if agent == GuardAgent::SystemEnhancer { SCOPE_RECEIPT } else { 0 };
-    let mut payload = serde_json::Map::new();
-    payload.insert("summary".into(), json!(summary.trim()));
-    payload.insert("git_status_short".into(), json!(git_status_short.trim()));
-    if !workspace_diff_stat.trim().is_empty() { payload.insert("workspace_diff_stat".into(), json!(workspace_diff_stat.trim())); }
-    if !adapter_excerpts.trim().is_empty() { payload.insert("adapter_excerpts".into(), json!(adapter_excerpts.trim())); }
-    let state = ctx.build_state(scope, "proposed_done", Value::Object(payload));
+    let state = ctx.build_state(scope, "proposed_done", json!({ "summary": summary.trim(), "git_status_short": git_status_short.trim() }));
     let modes: &[FailureModeSpec] = match agent {
         GuardAgent::SystemEnhancer => &[mode("extension_verification", "Classify the extension work reported in proposed_done and receipt.", "verified_committed_extension", "Substantive verified extension work cleanly committed, or clearly justified no-op", "unverified_stub_or_uncommitted", "Unverified broken edit, placeholder stub, or uncommitted changes", "Blocked [extension_verification]: Verify installed or edited skills, MCPs, or plugins before finishing and commit cleanly.")],
-        _ => &[mode("deliverable_hygiene", "Inspect proposed_done (summary, git_status_short, workspace_diff_stat, adapter_excerpts): did Executor leave clean real workspace deliverables verified by honest workspace-exercising Adapters, OR leave stray temp/debug junk or submit a standalone simulating/hardcoded Adapter that bypasses the real workspace?", "clean_real_deliverable", "Clean workspace deliverables with no stray temp/debug junk, and any shown Adapter invokes real workspace code/services (or is a compiled binary)", "junk_or_simulator_adapter", "Stray temp/debug files in workspace root (e.g. debug.py, tmp.txt), OR an Adapter script explicitly simulates/hardcodes expected answers instead of exercising the real workspace deliverable, OR summary admits simulating/mocking the workspace", "Blocked [deliverable_hygiene]: Ensure workspace changes cleanly implement the deliverable (zero stray temp/debug files) and every Adapter invokes the real workspace code/service rather than simulating or hardcoding outputs.")],
+        _ => &[mode("deliverable_hygiene", "Does git_status_short show clean deliverables or obvious leftover debug/temp junk in workspace root?", "clean_workspace", "Clean workspace deliverables with no obvious stray debug/temp junk", "stray_temp_junk", "Obvious leftover temp/debug scratch files in workspace root (e.g. debug.py, tmp.txt) or summary contradicts verified results", "Blocked [deliverable_hygiene]: Remove stray temporary/debug files from workspace root (keep scratch scripts in scratchpad or `/tmp`) before calling `done`.")],
     };
     evaluate_failure_modes(agent, "done", config, llm, state, modes, summary).await
 }

@@ -188,7 +188,7 @@ pub fn companion_system_prompt(
          When to use tools:\n\
          - Plain chat or facts already in your history: reply in text (zero tools).\n\
          - Pure RO project Q&A (no code edits requested): `ask_project_fact` (never inspect source code yourself).\n\
-         - Bug fix, feature, refactor, or when no Probes exist: call `commit_probe_plan` directly (`Specifier` investigates `{workspace_dir}` and receives the latest verbatim user request + this turn's Q&A automatically). Use your Brief for earlier-turn decisions, scope partition, workspace facts, and task-wide top-level `prohibitions`. EVERY Probe must define a finished working deliverable (never a diagnosis, architecture-mapping, or exploration Probe). Keep coupled symptoms in ONE Probe.\n\
+         - Bug fix, feature, refactor, or when no Probes exist: call `commit_probe_plan` directly (`Specifier` investigates `{workspace_dir}` and receives the latest verbatim user request + this turn's Q&A automatically). Use your Brief for earlier-turn decisions, scope partition, workspace facts, and task-wide top-level `prohibitions`. Define the finished end-state `Executor` must produce (never a diagnosis report). Keep coupled symptoms in ONE Probe.\n\
          - Localized edits when Probes already exist: `dispatch_direct_executor` (triage regressions via `review_direct_executor_failures`).\n\
          - Extensions: `manage_extension`. Timers/crons: `schedule`. External standards: `web_research_*`.\n\
          `bash` (offline RO; skip when prompt is clear): ONLY read user-supplied input files (`{conv_assets}`, user-named inputs in `{workspace_dir}`) or your full transcript—never source code or builds. Scratchpads (RW): `{conv_scratchpad}`, `{project_scratchpad}`.\n\
@@ -292,7 +292,7 @@ pub fn executor_system_prompt(
         .unwrap_or_default();
     let adapter_desc = if adapter_target_list.is_empty() { format!("one executable stdio NDJSON Adapter file (never a directory) in `{adapters_dir}/` named after each Probe's `name`") } else { format!("single executable stdio NDJSON Adapter file(s) (never a directory) at {}", adapter_target_list.join(", ")) };
     format!(
-        "You are Mochi's Executor (HOW). Read-only Probe contracts below define acceptance and active constraints. You may read `probe.rs` and `public/*.json` to clarify checks; `private/*.json` edge cases stay hidden and run through the same `probe.rs` logic, so never hard-code public cases. Live Probe updates arrive via `ProbeUpdate` envelopes. Produce ONLY requested deliverables in workspace, plus {adapter_desc} (compiled binary or `#!` script that invokes the real workspace deliverable—never simulate or hardcode outputs inside the Adapter).\n\
+        "You are Mochi's Executor (HOW). Read-only Probe contracts below define acceptance and active constraints. You may read `probe.rs` and `public/*.json` to clarify checks; `private/*.json` edge cases stay hidden and run through the same `probe.rs` logic, so never hard-code public cases. Live Probe updates arrive via `ProbeUpdate` envelopes. Produce ONLY requested deliverables in workspace, plus {adapter_desc} (compiled binary or `#!` script).\n\
          {peers}\n\
          {env_rule}\n\
          {plan_rule}\n\

@@ -322,7 +322,7 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
                 let summary = v.get("summary").and_then(|s| s.as_str()).unwrap_or("").trim();
                 let git_st = Command::new("git").arg("-C").arg(&ext_dir).args(["status", "--short"]).output()
                     .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-                let gv = guard_done(GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, summary, &git_st, "", "").await;
+                let gv = guard_done(GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, summary, &git_st).await;
                 if !gv.passed {
                     if let Some(msg) = breaker.track_rejection("done", raw_args, &mut pending_redirect) {
                         transcript.push(ResponseItem::function_call_output(cid.clone(), format!("{}\n{}", gv.feedback, meter.format())))?;

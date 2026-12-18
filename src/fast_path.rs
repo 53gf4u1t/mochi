@@ -219,9 +219,7 @@ impl FastPathSession {
                     let summary = v.get("summary").and_then(Value::as_str).unwrap_or("");
                     let git_st = tokio::process::Command::new("git").arg("-C").arg(&self.work_dir).args(["status", "--short"]).output().await
                         .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-                    let diff_stat = tokio::process::Command::new("git").arg("-C").arg(&self.work_dir).args(["diff", "--stat", "HEAD"]).output().await
-                        .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-                    let gv = guard_done(GuardAgent::FastPathExecutor, &self.base_config, self.llm.as_ref(), &gctx, summary, &git_st, &diff_stat, "").await;
+                    let gv = guard_done(GuardAgent::FastPathExecutor, &self.base_config, self.llm.as_ref(), &gctx, summary, &git_st).await;
                     if !gv.passed {
                         self.transcript.sync_meter(&mut self.meter);
                         self.transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{}", gv.feedback, self.meter.format())))?;

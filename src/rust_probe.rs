@@ -319,28 +319,6 @@ pub fn reject_wrapped_probe_envelope(val: &Value, param_name: &str) -> Result<()
     Ok(())
 }
 
-/// Collect bounded Adapter source excerpts for `guard_done` so Stage-2 `deliverable_hygiene`
-/// can detect standalone simulator/hardcoded Adapters that bypass the real workspace.
-pub fn collect_adapter_audit_excerpts(adapters_dir: &Path, workspace: &Path, probe_names: &[String]) -> String {
-    let mut parts = Vec::new();
-    for name in probe_names {
-        let Some(path) = discover_adapter_path(Some(adapters_dir), workspace, name) else { continue; };
-        let excerpt = match fs::read(&path) {
-            Ok(bytes) => match std::str::from_utf8(&bytes) {
-                Ok(text) => {
-                    let trimmed = text.trim();
-                    let head: String = trimmed.chars().take(1_000).collect();
-                    if trimmed.chars().count() > 1_000 { format!("{head}\n...[truncated]") } else { head }
-                }
-                Err(_) => format!("[compiled binary, {} bytes]", bytes.len()),
-            },
-            Err(_) => continue,
-        };
-        parts.push(format!("=== adapter:{name} ===\n{excerpt}"));
-    }
-    parts.join("\n")
-}
-
 pub enum RustCheckOutcome {
     Pass(String),
     Fail(String),
