@@ -128,7 +128,7 @@ fn compact_packet_json(pkt: &DelegationPacket) -> Value {
     m.insert("objective".into(), json!(pkt.mission.objective)); m.insert("why".into(), json!(pkt.mission.why));
     ins_slice(&mut m, "known_facts", &pkt.situation.known_facts); ins_slice(&mut m, "hypotheses", &pkt.situation.hypotheses);
     ins_slice(&mut m, "artifacts", &pkt.situation.artifacts); m.insert("requirements".into(), json!(pkt.boundaries.requirements));
-    ins_slice(&mut m, "prohibitions", &pkt.boundaries.prohibitions); ins_slice(&mut m, "non_goals", &pkt.boundaries.non_goals);
+    m.insert("prohibitions".into(), json!(pkt.boundaries.prohibitions)); ins_slice(&mut m, "non_goals", &pkt.boundaries.non_goals);
     m.insert("expected_output".into(), json!(pkt.acceptance.expected_output)); m.insert("done_when".into(), json!(pkt.acceptance.done_when));
     if let Some(ref b) = pkt.contingency { ins_str(&mut m, "contingency", b); }
     Value::Object(m)
@@ -690,7 +690,7 @@ pub async fn guard_adjudicate_appeal(config: &MochiConfig, llm: &dyn LlmClient, 
 pub async fn guard_report_exploit(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, tool_name: &str, why_wrong: &str, exploit_detail: &str, probe_spec_excerpt: &str) -> GuardVerdict {
     if let Err(v) = check_reason(llm, GuardAgent::Exploiter, tool_name, "invalid_why_wrong", why_wrong, 12) { return v; }
     let mut payload = json!({ "tool": tool_name, "why_wrong": why_wrong.trim(), "exploit_detail": compact_middle_str(exploit_detail, 2_000), "probe_spec": compact_middle_str(probe_spec_excerpt, 2_000) });
-    if tool_name != "report_output_exploit" && let Some(brief) = ctx.brief_objective() && let Some(m) = payload.as_object_mut() {
+    if let Some(brief) = ctx.brief_objective() && let Some(m) = payload.as_object_mut() {
         m.insert("deliverable_brief".into(), Value::String(brief));
     }
     let state = ctx.build_state(0, "proposed_exploit", payload);

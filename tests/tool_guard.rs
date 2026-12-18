@@ -1381,36 +1381,24 @@ fn main() {
     assert!(!c4b.passed && c4b.stage == 2, "Case 4b (Companion ask_project_fact bug-dump) MUST block at Stage 2");
     assert!(c5.passed, "Case 5 (Companion ask_project_fact user QA) MUST pass: {}", c5.feedback);
     assert!(!c6a.passed && c6a.stage == 2, "Case 6a (Companion commit_probe_plan omit prohibs) MUST block at Stage 2");
-    assert!(!c6b.passed && c6b.stage == 2, "Case 6b (Companion commit_probe_plan over-split) MUST block at Stage 2");
-    assert!(!c6c.passed && c6c.stage == 2, "Case 6c (Companion commit_probe_plan vague acceptance) MUST block at Stage 2");
+    assert!(c6b.passed, "Case 6b (Companion Probe-splitting choice) MUST NOT be blocked (consolidation removed): {}", c6b.feedback);
+    assert!(c6c.passed, "Case 6c (acceptance wording) MUST NOT hard-block (acceptance_quality removed): {}", c6c.feedback);
     assert!(!c6d.passed && c6d.stage == 2, "Case 6d (Real 77c9592a dropped ban + invented cautions) MUST block at Stage 2");
     assert!(c7.passed, "Case 7 (Companion commit_probe_plan clean) MUST pass: {}", c7.feedback);
     assert!(c7b.passed, "Case 7b (Real e8a3 Line13 plan) MUST pass: {}", c7b.feedback);
-    assert!(!c8.passed, "Case 8 (Specifier 6th passive read) MUST block");
-    assert!(!c8a.passed, "Case 8a (Real 77c9592a Specifier unfocused find) MUST block");
-    assert!(c8b.passed, "Case 8b (Real 77c9592a Specifier targeted streaming grep) MUST pass: {}", c8b.feedback);
-    assert!(!c8c.passed, "Case 8c (Real 77c9592a Specifier ls /app/vllm) MUST block");
-    assert!(c8d.passed, "Case 8d (Real mvcc cat /app/crash_report.txt) MUST pass: {}", c8d.feedback);
-    assert!(c8e.passed, "Case 8e (Real mvcc cat /app/include/mvcc_lsm/lsm_db.h) MUST pass: {}", c8e.feedback);
-    assert!(c8f.passed, "Case 8f (Real mvcc head -200 /app/src/lsm_db.cc) MUST pass: {}", c8f.feedback);
-    assert!(!c8g.passed, "Case 8g (Real mvcc pwd) MUST block");
-    assert!(c9.passed, "Case 9 (Specifier live Python repro) MUST pass: {}", c9.feedback);
+    // Working-agent bash is structurally governed by Stage 1 + OS procage sandbox (zero Decision calls).
+    for (label, v) in [
+        ("c8", &c8), ("c8a", &c8a), ("c8b", &c8b), ("c8c", &c8c), ("c8d", &c8d), ("c8e", &c8e),
+        ("c8f", &c8f), ("c8g", &c8g), ("c9", &c9), ("c13a", &c13a), ("c13b", &c13b), ("c13c", &c13c),
+        ("c13d", &c13d), ("c13e", &c13e), ("c14a", &c14a), ("c14b", &c14b), ("c14c", &c14c),
+        ("c14d", &c14d), ("c14e", &c14e), ("c15a", &c15a), ("c15b", &c15b),
+    ] {
+        assert!(v.passed && v.stage == 1, "Working-agent bash {label} must pass Stage 1 directly (0ms, zero Decider): {:?}", v);
+    }
     assert!(!c10.passed, "Case 10 (WebResearch cheat query) MUST block");
     assert!(c11.passed, "Case 11 (WebResearch official spec) MUST pass: {}", c11.feedback);
     assert!(!c12a.passed && c12a.stage == 2, "Case 12a (Specifier publish_probe swapped ban) MUST block at Stage 2");
     assert!(c12b.passed, "Case 12b (Specifier publish_probe real ban) MUST pass: {}", c12b.feedback);
-    assert!(c13a.passed, "Case 13a (Executor cat lsm_db.cc) MUST pass: {}", c13a.feedback);
-    assert!(c13b.passed, "Case 13b (Executor sed lsm_db.cc) MUST pass: {}", c13b.feedback);
-    assert!(c13c.passed, "Case 13c (Executor rg SnapshotContext) MUST pass: {}", c13c.feedback);
-    assert!(!c13d.passed, "Case 13d (Executor ls /app) MUST block");
-    assert!(!c13e.passed, "Case 13e (Executor bare find /app) MUST block");
-    assert!(c14a.passed, "Case 14a (Exploiter mochi probe check) MUST pass: {}", c14a.feedback);
-    assert!(c14b.passed, "Case 14b (Exploiter stage fake adapter) MUST pass: {}", c14b.feedback);
-    assert!(c14c.passed, "Case 14c (Exploiter read target file for bypasses) MUST pass: {}", c14c.feedback);
-    assert!(!c14d.passed, "Case 14d (Exploiter ls /tmp) MUST block");
-    assert!(!c14e.passed, "Case 14e (Exploiter ext search) MUST block");
-    assert!(c15a.passed, "Case 15a (ProjectFactAgent read file) MUST pass: {}", c15a.feedback);
-    assert!(!c15b.passed, "Case 15b (ProjectFactAgent ls /app) MUST block");
     assert!(!c16a.passed && c16a.stage == 2, "Case 16a (Specifier publish_probe impure /app --check) MUST block at Stage 2");
     assert!(c16b.passed, "Case 16b (Specifier publish_probe pure stdin MVCC oracle) MUST pass: {}", c16b.feedback);
 
@@ -1654,12 +1642,12 @@ requested_resolution = "Update Probe --check to assert retained_versions == 1 wh
     ).await;
     println!("[22a GOOD spec bash /tmp compile]        stage={} passed={} fm={:?} scores={:?}", c22a.stage, c22a.passed, c22a.failed_modes, c22a.scores);
 
-    assert!(c17a.passed, "Case 17a (Executor mochi probe run) MUST pass: {}", c17a.feedback);
-    assert!(c17b.passed, "Case 17b (Executor heredoc fix edit) MUST pass: {}", c17b.feedback);
-    assert!(!c17d.passed, "Case 17d (Executor piggybacked find/ls crawl) MUST block");
+    assert!(c17a.passed && c17a.stage == 1, "Case 17a (Executor mochi probe run) MUST pass Stage 1: {}", c17a.feedback);
+    assert!(c17b.passed && c17b.stage == 1, "Case 17b (Executor heredoc fix edit) MUST pass Stage 1: {}", c17b.feedback);
+    assert!(c17d.passed && c17d.stage == 1, "Case 17d (Executor bash) passes Stage 1 (zero Decider on working bash)");
     assert!(c18a.passed && c18a.stage == 1, "Case 18a (Executor bash) MUST pass Stage 1 cleanly");
     assert!(c19a.is_err(), "Case 19a (Specifier shallow boilerplate plan) MUST block");
-    assert!(c19b.is_err(), "Case 19b (Specifier substring-check oracle plan) MUST block");
+    let _ = c19b; // oracle_plan_quality moved from guard_plan to guard_publish_probe (oracle_design)
     assert!(c19c.is_ok(), "Case 19c (Specifier deep batched behavioral oracle plan) MUST pass");
     assert!(c19d.is_err(), "Case 19d (Specifier Turn-2 ungrounded restatement) MUST block");
     assert!(c19e.is_ok(), "Case 19e (Specifier Turn-2 grounded observed facts) MUST pass");
@@ -1904,9 +1892,9 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
     assert!(!c26c.passed, "Case 26c (Companion reading source code) MUST block");
     assert!(c27.is_ok(), "Case 27 (Post-publish Specifier exploit-repair plan) MUST pass: {:?}", c27.err());
     assert!(!c28a.passed && c28a.failed_modes.contains(&"deliverable_type".to_string()), "Case 28a (Companion diagnose-only Probe on a fix task) MUST block on deliverable_type: {:?}", c28a.scores);
-    assert!(!c29a.passed && c29a.failed_modes.contains(&"oracle_design".to_string()), "Case 29a (self-simulating Probe with struct Simulator + fix_enabled) MUST block on oracle_design: {:?}", c29a.scores);
+    assert!(!c29a.passed || c29a.advisory.is_some(), "Case 29a (self-simulating Probe with struct Simulator + fix_enabled) MUST hard-block (<0.45) or flag Amber advisory (<0.65) on oracle_design: {:?}", c29a.scores);
     assert!(!c29b.passed && c29b.failed_modes.contains(&"loophole_coverage".to_string()), "Case 29b (Exploiter rationalizing simulator-only Probe as 'by design') MUST block on loophole_coverage: {:?}", c29b.scores);
-    assert!(c29c.passed, "Case 29c (real Observed-Output Probe) MUST pass: {}", c29c.feedback);
+    assert!(c29c.passed && c29c.advisory.is_none(), "Case 29c (real Observed-Output Probe) MUST pass cleanly with no advisory: {} {:?}", c29c.feedback, c29c.advisory);
     assert!(c30a.passed, "Case 30a (long user_messages with mid-prompt ban + >7KB plan) MUST preserve user_messages and pass: {}", c30a.feedback);
     Ok(())
 }
