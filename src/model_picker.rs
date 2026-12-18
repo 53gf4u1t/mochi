@@ -148,7 +148,8 @@ const ROLE_LABELS: [&str; 6] = ["Companion", "Specifier", "Executor", "Decider",
 /// Reusable OpenTUI Model Picker widget (Segmented Pill Role Tabs + Padded Search `Input` + Pill Model List).
 pub struct ModelPickerWidget {
     app: App, pub root: View, role_tabs_row: View, pub role_tabs: [Text; 6], pub search_box: View,
-    pub search_input: Input, list_scroll: ScrollBox, rows: RefCell<Vec<ModelRowWidget>>, empty_hint: Text, on_click: ModelClickCb,
+    pub search_input: Input, list_scroll: ScrollBox, rows: RefCell<Vec<ModelRowWidget>>, empty_hint: Text,
+    on_click: ModelClickCb, win_start: Rc<std::cell::Cell<usize>>,
 }
 
 impl ModelPickerWidget {
@@ -161,7 +162,7 @@ impl ModelPickerWidget {
         let list_scroll = ScrollBox::new(app).scroll_acceleration(MacOsScroll::default()).scrollbars(true).scrollbar_colors(t.surface2, t.base).content_gap(0).height(9);
         let empty_hint = Text::new(app, "  No models match — type or press Esc to clear filter").fg(t.overlay1).visible(false);
         let root = View::new(app).gap(1).child(&role_tabs_row).child(&search_box).child(&list_scroll).child(&empty_hint);
-        Self { app: app.clone(), root, role_tabs_row, role_tabs, search_box, search_input, list_scroll, rows: RefCell::new(Vec::new()), empty_hint, on_click: Rc::new(RefCell::new(None)) }
+        Self { app: app.clone(), root, role_tabs_row, role_tabs, search_box, search_input, list_scroll, rows: RefCell::new(Vec::new()), empty_hint, on_click: Rc::new(RefCell::new(None)), win_start: Rc::new(std::cell::Cell::new(0)) }
     }
 
     pub fn on_role_click(&self, f: impl Fn(usize) + Clone + 'static) {
@@ -198,13 +199,16 @@ impl ModelPickerWidget {
         let (max_pool, sel) = (64usize, st.cursor.min(total - 1));
         let win_start = if total <= max_pool { 0 } else { sel.saturating_sub(max_pool / 2).min(total - max_pool) };
         let win_len = (total - win_start).min(max_pool);
+        self.win_start.set(win_start);
         let mut pool = self.rows.borrow_mut();
         if pool.len() != win_len {
             self.list_scroll.clear(); pool.clear();
-            for _ in 0..win_len {
+            for slot in 0..win_len {
                 let (left, right) = (Text::new(&self.app, "").wrap(WrapMode::None).shrink(0.0), Text::new(&self.app, "").wrap(WrapMode::None).shrink(0.0));
                 let row = View::new(&self.app).row().justify(Justify::SpaceBetween).align_items(Align::Center).gap(2)
                     .border(BorderStyle::Single).border_sides(Sides::LEFT).border_color(t.base).bg(t.base).padding_x(2).height(1).shrink(0.0).child(&left).child(&right);
+                let (cb, ws_cell) = (Rc::clone(&self.on_click), Rc::clone(&self.win_start));
+                row.on_mouse(move |_, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) && let Some(f) = cb.borrow().as_ref() { f(ws_cell.get() + slot); });
                 self.list_scroll.add(&row);
                 pool.push(ModelRowWidget { row, left, right });
             }
@@ -215,8 +219,6 @@ impl ModelPickerWidget {
             let (abs_idx, is_sel) = (win_start + slot, win_start + slot == sel);
             let fill = if is_sel { t.surface0 } else { t.base };
             w.row.bg(fill).border_color(if is_sel { t.accent } else { t.base });
-            let cb = Rc::clone(&self.on_click);
-            w.row.on_mouse(move |_, ev| if matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) && let Some(f) = cb.borrow().as_ref() { f(abs_idx); });
             if has_decider && abs_idx == 0 {
                 let (d_mode, d_col) = if st.decider_kind == DeciderKind::Decision { ("Decision API", t.accent) } else { ("LLM", t.blue) };
                 let mut lsp = t.pill_spans("Decider", t.crust, d_col, fill);

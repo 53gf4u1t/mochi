@@ -5,18 +5,17 @@ use crate::config_panes::{ConfigPaneKind, ConfigPaneWidget, InlineExtras};
 use crate::ext_router::{AgentRole, ExtensionsStore};
 use crate::mcp_config::discover_mcp_servers;
 use crate::session::SessionStore;
-use crate::setup::{SetupReadiness, check_readiness};
 use crate::skills::discover_skills;
 use crate::theme::{Theme, ThemePalette, render_braille_chart};
 use crate::tui_components::{
     ClickRow, KpiCard, OptionRow, RowBadge, RowClickCb, SwatchCard, cap_first, ensure_click_rows,
     left_card, mac_scroll, space_row,
 };
-use crate::tui_state::{AppState, SettingsFocus};
+use crate::tui_state::{AppState, ExtRowData, SettingsFocus};
 use opentui::prelude::*;
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 pub const SEC_GENERAL: usize = 0; pub const SEC_PROVIDERS: usize = 1; pub const SEC_PROFILES: usize = 2;
 pub const SEC_SEARCH: usize = 3; pub const SEC_CLONE: usize = 4; pub const SEC_APPEARANCE: usize = 5;
@@ -37,7 +36,6 @@ pub struct CloneView {
     chart_panel: View, chart_title: Text, chart_stats: Text, chart_text: Text,
     cfg_card: View, cfg_title: Text, cfg_text: Text,
     health_card: View, health_title: Text, health_text: Text,
-    readiness_cache: RefCell<Option<(Instant, SetupReadiness)>>,
 }
 
 impl CloneView {
@@ -57,7 +55,7 @@ impl CloneView {
         let root = View::new(app).gap(1).padding_x(2).grow(1.0).visible(false).child(&kpi_row).child(&chart_panel).child(&bottom);
         Self {
             app: app.clone(), root, kpis, chart_panel, chart_title, chart_stats, chart_text,
-            cfg_card, cfg_title, cfg_text, health_card, health_title, health_text, readiness_cache: RefCell::new(None),
+            cfg_card, cfg_title, cfg_text, health_card, health_title, health_text,
         }
     }
 
@@ -118,13 +116,7 @@ impl CloneView {
             "Endpoint  ".fg(t.overlay1), ep.to_string().fg(t.overlay0),
         ]);
 
-        let rd = {
-            let mut cache = self.readiness_cache.borrow_mut();
-            match cache.as_ref() {
-                Some((ts, r)) if ts.elapsed() < Duration::from_secs(5) => r.clone(),
-                _ => { let r = check_readiness(&s.config_path, &s.data_dir, &s.settings); *cache = Some((Instant::now(), r.clone())); r }
-            }
-        };
+        let rd = &s.cached_readiness;
         let dec = s.settings.decider_model.rsplit('/').next().unwrap_or(&s.settings.decider_model);
         let ready = |ok: bool| (if ok { "● Ready\n" } else { "○ Missing\n" }).fg(if ok { t.green } else { t.yellow });
         self.health_text.set_text(vec![
@@ -134,13 +126,6 @@ impl CloneView {
         ]);
     }
 }
-
-#[derive(Clone)]
-struct ExtRowData {
-    kind: &'static str, enabled: bool, untrusted: bool, name: String,
-    agents: Vec<AgentRole>, plugin_counts: Option<(usize, usize)>, source: String, description: String,
-}
-type ExtRowsCache = RefCell<Option<(Instant, u64, Vec<ExtRowData>)>>;
 
 fn sec_hdr(app: &App, t: &Theme, title: &str, sub: &str) -> (View, Text, Text) {
     let (tt, st) = (Text::new(app, title).fg(t.text).bold().shrink(0.0), Text::new(app, sub).fg(t.subtext0).wrap(WrapMode::Word).shrink(0.0));
@@ -157,12 +142,13 @@ fn ext_kind_col(kind: &str, t: &Theme) -> Color {
     match kind { "PLUGIN" => t.peach, "MCP" => t.blue, _ => t.accent }
 }
 
-fn load_ext_rows(s: &AppState) -> Vec<ExtRowData> {
-    let cfg_dir = s.config_path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+/// Loads installed extension rows + git commit count off-thread (`spawn_blocking`) so the TUI render tick stays pure.
+pub fn load_ext_snapshot(workspace_dir: &Path, config_path: &Path, data_dir: &Path) -> (Vec<ExtRowData>, usize) {
+    let cfg_dir = config_path.parent().map(Path::to_path_buf).unwrap_or_default();
     let store = ExtensionsStore::load_from(&ExtensionsStore::path_in(&cfg_dir));
-    let trusted = SessionStore::new(s.data_dir.clone()).ensure_project(&s.workspace_dir).map(|p| p.trusted_mcp_servers).unwrap_or_default();
-    let skills = discover_skills(&s.workspace_dir, &s.data_dir, &store);
-    let mcps = discover_mcp_servers(&s.workspace_dir, &s.data_dir, &store, &trusted);
+    let trusted = SessionStore::new(data_dir.to_path_buf()).ensure_project(workspace_dir).map(|p| p.trusted_mcp_servers).unwrap_or_default();
+    let skills = discover_skills(workspace_dir, data_dir, &store);
+    let mcps = discover_mcp_servers(workspace_dir, data_dir, &store, &trusted);
     let def_agents = || vec![AgentRole::Specifier, AgentRole::Executor];
     let mut rows: Vec<ExtRowData> = store.plugins.values().map(|p| ExtRowData {
         kind: "PLUGIN", enabled: p.enabled, untrusted: false, name: p.name.clone(), agents: Vec::new(),
@@ -188,7 +174,8 @@ fn load_ext_rows(s: &AppState) -> Vec<ExtRowData> {
                 else { "Untrusted MCP server — run `mochi mcp trust <name>` to enable.".into() },
         });
     }
-    rows
+    let commits = crate::ext_store::git_commit_count(data_dir);
+    (rows, commits)
 }
 
 /// Spacious Settings view: pure typographic left sidebar (`mantle`) + inline interactive detail canvas (`base`).
@@ -203,8 +190,7 @@ pub struct SettingsView {
     persona_editor_box: View, pub persona_editor: Textarea,
     ext_wrap: View, ext_hdr: Text, pub ext_tab_installed: Text, pub ext_tab_sources: Text,
     ext_sub: Text, ext_card: View, ext_scroll: ScrollBox, ext_row_widgets: RefCell<Vec<ClickRow>>,
-    ext_detail_box: View, ext_detail_text: Text, ext_empty: Text,
-    ext_rows_cache: ExtRowsCache, ext_on_click: RowClickCb,
+    ext_detail_box: View, ext_detail_text: Text, ext_empty: Text, ext_on_click: RowClickCb,
 }
 
 impl SettingsView {
@@ -261,7 +247,7 @@ impl SettingsView {
             persona_wrap, persona_hdr, persona_guide_box, persona_guide_text, persona_editor_box, persona_editor,
             ext_wrap, ext_hdr, ext_tab_installed, ext_tab_sources, ext_sub, ext_card, ext_scroll,
             ext_row_widgets: RefCell::new(Vec::new()), ext_detail_box, ext_detail_text, ext_empty,
-            ext_rows_cache: RefCell::new(None), ext_on_click: Rc::new(RefCell::new(None)),
+            ext_on_click: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -348,19 +334,13 @@ impl SettingsView {
     }
 
     fn sync_extensions(&self, s: &AppState, t: &Theme, focused: bool, avail_w: usize, avail_h: u16) {
-        let rows = {
-            let mut cache = self.ext_rows_cache.borrow_mut();
-            match cache.as_ref() {
-                Some((ts, rev, cached)) if *rev == s.ext_rev && ts.elapsed() < Duration::from_secs(3) => cached.clone(),
-                _ => { let loaded = load_ext_rows(s); *cache = Some((Instant::now(), s.ext_rev, loaded.clone())); loaded }
-            }
-        };
+        let rows = &s.ext_rows;
         let (total, active_n) = (rows.len(), rows.iter().filter(|r| r.enabled).count());
         let (skills_n, mcps_n, plugins_n) = (
             rows.iter().filter(|r| r.kind == "SKILL").count(), rows.iter().filter(|r| r.kind == "MCP").count(),
             rows.iter().filter(|r| r.kind == "PLUGIN").count(),
         );
-        let commits = crate::ext_store::git_commit_count(&s.data_dir);
+        let commits = s.ext_git_commits;
         let mut hdr = vec!["Extensions  ".fg(t.text).bold()];
         hdr.extend(t.pill_spans(format!("{total} installed"), t.crust, t.teal, t.base));
         hdr.push(" ".into());

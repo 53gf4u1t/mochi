@@ -180,18 +180,27 @@ def find_completed_tasks(job_dir: Path, required_trials: int = 1) -> set[str]:
     return {t for t, c in counts.items() if c >= max(1, required_trials)}
 
 
+def _strip_provider_prefix(model: str) -> str:
+    for pfx in ("openrouter:", "opencode:", "freellmapi:"):
+        if model.startswith(pfx):
+            return model[len(pfx):]
+    return model
+
+
 def fetch_paid_pricing(models: set[str]) -> dict[str, dict[str, float]]:
-    """Fetch live OpenRouter pricing for models (mapping `:free` to paid counterpart)."""
+    """Fetch live OpenRouter pricing for models (stripping provider prefixes and `:free`)."""
     out: dict[str, dict[str, float]] = {}
     try:
         req = urllib.request.Request("https://openrouter.ai/api/v1/models", headers={"User-Agent": "mochi-bench"})
         with urllib.request.urlopen(req, timeout=15) as r:
-            catalog = {m["id"]: m.get("pricing") or {} for m in json.loads(r.read().decode("utf-8")).get("data", []) if "id" in m}
+            raw_bytes = r.read(16 * 1024 * 1024)
+            catalog = {m["id"]: m.get("pricing") or {} for m in json.loads(raw_bytes.decode("utf-8")).get("data", []) if "id" in m}
     except Exception:
         return out
     for m in models:
-        paid = m[:-5] if m.endswith(":free") else m
-        p = catalog.get(paid) or catalog.get(m)
+        bare = _strip_provider_prefix(m)
+        paid = bare[:-5] if bare.endswith(":free") else bare
+        p = catalog.get(paid) or catalog.get(bare) or catalog.get(m)
         if not p:
             continue
         inp = float(p.get("prompt") or 0.0)
@@ -202,10 +211,11 @@ def fetch_paid_pricing(models: set[str]) -> dict[str, dict[str, float]]:
 
 
 def summarize_job(bench: str, dataset: str, job_dir: Path, code_hash: str) -> dict[str, Any]:
-    """Aggregate Harbor trial `result.json` + `agent/system.jsonl` into summary JSON/MD."""
+    """Aggregate Harbor trial `result.json` + `agent/system.jsonl` into summary JSON/MD (streaming, O(1) call memory)."""
     trials: list[dict[str, Any]] = []
     models_seen: set[str] = set()
     by_role: dict[str, dict[str, Any]] = {}
+    by_model_tokens: dict[str, list[int]] = {}  # model -> [input, cached, output]
 
     for res_file in sorted(job_dir.rglob("result.json")):
         if res_file.parent == job_dir:
@@ -221,7 +231,6 @@ def summarize_job(bench: str, dataset: str, job_dir: Path, code_hash: str) -> di
         )
         log_path = res_file.parent / "agent" / "system.jsonl"
         m: dict[str, Any] = {}
-        calls: list[dict[str, Any]] = []
         if log_path.is_file():
             try:
                 with log_path.open("r", encoding="utf-8") as fh:
@@ -239,28 +248,35 @@ def summarize_job(bench: str, dataset: str, job_dir: Path, code_hash: str) -> di
                         if kind == "run_summary":
                             m = ev
                         elif kind == "llm_call":
-                            calls.append(ev)
+                            model_id = str(ev.get("model") or "")
+                            if model_id:
+                                models_seen.add(model_id)
+                            role = str(ev.get("session") or "unknown")
+                            e = by_role.setdefault(role, {"calls": 0, "failed": 0, "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "latency_ms": 0})
+                            e["calls"] += 1
+                            if ev.get("error"):
+                                e["failed"] += 1
+                            inp = int(ev.get("input_tokens") or 0)
+                            cac = int(ev.get("cached_tokens") or 0)
+                            out_t = int(ev.get("output_tokens") or 0)
+                            e["input_tokens"] += inp
+                            e["cached_tokens"] += cac
+                            e["output_tokens"] += out_t
+                            e["reasoning_tokens"] += int(ev.get("reasoning_tokens") or 0)
+                            e["latency_ms"] += int(ev.get("latency_ms") or 0)
+                            if model_id:
+                                acc = by_model_tokens.setdefault(model_id, [0, 0, 0])
+                                acc[0] += inp
+                                acc[1] += cac
+                                acc[2] += out_t
             except OSError:
                 pass
         timings = m.get("timings") or {}
         if m.get("model"):
             models_seen.add(str(m["model"]))
-        for tr in calls:
-            if tr.get("model"):
-                models_seen.add(str(tr["model"]))
-            role = str(tr.get("session") or "unknown")
-            e = by_role.setdefault(role, {"calls": 0, "failed": 0, "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "latency_ms": 0})
-            e["calls"] += 1
-            if tr.get("ok") is False or tr.get("error"):
-                e["failed"] += 1
-            e["input_tokens"] += int(tr.get("input_tokens") or 0)
-            e["cached_tokens"] += int(tr.get("cached_tokens") or 0)
-            e["output_tokens"] += int(tr.get("output_tokens") or 0)
-            e["reasoning_tokens"] += int(tr.get("reasoning_tokens") or 0)
-            e["latency_ms"] += int(tr.get("latency_ms") or 0)
-        wall_ms = int(timings.get("wall_ms") or m.get("wall_ms") or round(float(m.get("wall_sec") or 0.0) * 1000))
-        llm_wait_ms = int(timings.get("llm_wait_ms") or m.get("llm_wait_ms") or 0)
-        local_overhead_ms = int(timings.get("local_overhead_ms") or m.get("local_overhead_ms") or 0)
+        wall_ms = int(timings.get("wall_ms") or round(float(m.get("wall_sec") or 0.0) * 1000))
+        llm_wait_ms = int(timings.get("llm_wait_ms") or 0)
+        local_overhead_ms = int(timings.get("local_overhead_ms") or 0)
         trials.append({
             "task": d.get("task_name", res_file.parent.name),
             "passed": reward >= 1.0 and not d.get("exception_info"),
@@ -276,22 +292,17 @@ def summarize_job(bench: str, dataset: str, job_dir: Path, code_hash: str) -> di
             "llm_wait_ms": llm_wait_ms,
             "local_overhead_ms": local_overhead_ms,
             "peak_rss_mb": float((m.get("resources") or {}).get("self_peak_rss_mb") or 0.0),
-            "calls": calls,
         })
 
     pricing = fetch_paid_pricing(models_seen)
     theo_cost = 0.0
     nocache_cost = 0.0
-    for t in trials:
-        for tr in t["calls"]:
-            p = pricing.get(str(tr.get("model") or ""))
-            if not p:
-                continue
-            inp = int(tr.get("input_tokens") or 0)
-            cac = int(tr.get("cached_tokens") or 0)
-            out_t = int(tr.get("output_tokens") or 0)
-            theo_cost += max(0, inp - cac) * p["input"] + cac * p["cache_read"] + out_t * p["output"]
-            nocache_cost += inp * p["input"] + out_t * p["output"]
+    for model_id, (inp, cac, out_t) in by_model_tokens.items():
+        p = pricing.get(model_id)
+        if not p:
+            continue
+        theo_cost += max(0, inp - cac) * p["input"] + cac * p["cache_read"] + out_t * p["output"]
+        nocache_cost += inp * p["input"] + out_t * p["output"]
 
     n = len(trials)
     passed = sum(1 for t in trials if t["passed"])
@@ -314,7 +325,7 @@ def summarize_job(bench: str, dataset: str, job_dir: Path, code_hash: str) -> di
         "avg_wall_s": round(avg_wall_s, 2), "avg_local_overhead_s": round(avg_local_s, 2),
         "peak_mochi_rss_mb": round(peak_rss, 1),
         "by_role": by_role,
-        "trials": [{k: v for k, v in t.items() if k != "calls"} for t in trials],
+        "trials": trials,
     }
     (job_dir / "mochi_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     md = [

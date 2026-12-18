@@ -148,18 +148,20 @@ pub fn mount_mochi_ui(
     });
 
     // Top bar & footer mouse interactions
-    on_click!(ui.brand, |s| { s.switch_view(ActiveView::Chat); s.chat_focus = ChatFocus::Composer; });
+    on_click_cmd!(ui.brand, |s| { let cmd = s.switch_view(ActiveView::Chat); s.chat_focus = ChatFocus::Composer; cmd });
     for (idx, tab) in ui.nav_tabs.iter().enumerate() {
-        on_click!(tab, |s| s.switch_view(ActiveView::ALL[idx]));
+        on_click_cmd!(tab, |s| s.switch_view(ActiveView::ALL[idx]));
     }
     on_click!(ui.perm_chip, |s| { if s.pending_permission.is_none() { return; } s.chat_focus = ChatFocus::Permission; });
-    on_click!(ui.esc_chip, |s| {
-        if s.pending_escalation.is_none() { return; }
-        s.esc_deferred = false;
-        s.switch_view(ActiveView::Chat);
-        s.chat_focus = ChatFocus::EscalationVerdict;
+    on_click_cmd!(ui.esc_chip, |s| {
+        if s.pending_escalation.is_some() {
+            s.esc_deferred = false;
+            let cmd = s.switch_view(ActiveView::Chat);
+            s.chat_focus = ChatFocus::EscalationVerdict;
+            cmd
+        } else { None }
     });
-    on_click!(ui.header_folder, |s| s.open_sessions_modal());
+    on_click_cmd!(ui.header_folder, |s| Some(s.open_sessions_modal()));
     on_click!(ui.composer_profile_pill, |s| s.open_profile_modal(None));
     on_click!(ui.footer_help, |s| s.help_open = !s.help_open);
 
@@ -291,7 +293,7 @@ pub fn mount_mochi_ui(
         on_click_cmd!(row, |s| { s.settings_section = idx; s.reset_inline_subview(); s.enter_settings_detail() });
     }
     for (idx, row) in ui.settings_view.general_row_views().into_iter().enumerate() {
-        on_click_cmd!(row, |s| { s.settings_focus = SettingsFocus::Detail; s.activate_general_setting(idx); None });
+        on_click_cmd!(row, |s| { s.settings_focus = SettingsFocus::Detail; s.activate_general_setting(idx) });
     }
     ui.settings_view.config_pane.picker.on_item_click({
         let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
@@ -329,8 +331,8 @@ pub fn mount_mochi_ui(
     ui.settings_view.on_ext_click({
         let (st, ui2, cb) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&on_cmd));
         move |idx| {
-            { let mut s = st.borrow_mut(); s.settings_focus = SettingsFocus::Detail; s.ext_cursor = idx; s.toggle_selected_extension(); }
-            dispatch_and_sync(&st, &ui2, &cb, None);
+            let rev = { let mut s = st.borrow_mut(); s.settings_focus = SettingsFocus::Detail; s.ext_cursor = idx; s.toggle_selected_extension(); s.ext_rev };
+            dispatch_and_sync(&st, &ui2, &cb, Some(UiCommand::RefreshExtData { rev }));
         }
     });
     for (tab_idx, tab_node) in [(0usize, &ui.settings_view.ext_tab_installed), (1usize, &ui.settings_view.ext_tab_sources)] {
@@ -587,11 +589,21 @@ fn run_tui_sync(
         while let Some(ev) = tune_rx.recv().await { if proxy_tune.send(UiUpdate::CloneTuneUpdate(ev)).is_err() { break; } }
     });
 
+    let approver_scope = Arc::new(parking_lot::RwLock::new(crate::tui_runtime::ActiveConvScope {
+        store: SessionStore::from_project_data_dir(&config.project_data_dir),
+        project_id: config.project_id.clone(),
+        conversation_id: config.conversation_id.clone(),
+    }));
+    let shared_approver: Arc<dyn PermissionApprover> = Arc::new(TuiPermissionApprover {
+        proxy: proxy.clone(), prompt_tx: perm_tx.clone(), scope: Arc::clone(&approver_scope),
+    });
+
     let on_cmd: Rc<RefCell<dyn FnMut(UiCommand)>> = Rc::new(RefCell::new({
-        let (cfg_rc, st_cmd, cp, ui_tx2, prx, ptx, srag, btx_rc, usage, rt2, preplies, comp_lock, bg_can, handles) = (
+        let (cfg_rc, st_cmd, cp, ui_tx2, prx, srag, btx_rc, usage, rt2, preplies, comp_lock, bg_can, handles, appr) = (
             Rc::clone(&cur_cfg), Rc::clone(&state), config_path.clone(), ui_tx.clone(), proxy.clone(),
-            perm_tx.clone(), Arc::clone(&shared_rag), Rc::clone(&bg_spec_tx), Arc::clone(&session_usage),
+            Arc::clone(&shared_rag), Rc::clone(&bg_spec_tx), Arc::clone(&session_usage),
             rt.clone(), Rc::clone(&pending_replies), Arc::clone(&companion_lock), Arc::clone(&bg_cancel), Rc::clone(&active_handles),
+            Arc::clone(&shared_approver),
         );
         move |cmd: UiCommand| {
             if let UiCommand::ReplyPermission(dec) = cmd {
@@ -620,31 +632,30 @@ fn run_tui_sync(
                         cfg_now.project_id.clone(), cfg_now.conversation_id.clone(),
                     ),
                 );
-                let approver: Arc<dyn PermissionApprover> = Arc::new(TuiPermissionApprover {
-                    proxy: prx.clone(), prompt_tx: ptx.clone(),
-                    store: SessionStore::from_project_data_dir(&cfg_now.project_data_dir),
-                    project_id: cfg_now.project_id.clone(), conversation_id: cfg_now.conversation_id.clone(),
-                });
                 let _e = rt2.enter();
-                spawn_background_pipeline_worker(brx, llm, s, cp.clone(), Arc::clone(&usage), approver, ui_tx2.clone(), Arc::clone(&bg_can));
+                spawn_background_pipeline_worker(brx, llm, s, cp.clone(), Arc::clone(&usage), Arc::clone(&appr), ui_tx2.clone(), Arc::clone(&bg_can));
                 *btx_rc.borrow_mut() = Some(btx);
             }
             let mut hs = handles.borrow_mut();
             hs.retain(|h| !h.is_finished());
             hs.push(spawn_ui_command(
                 &rt2, cmd, cfg_now, cp.clone(), prx.clone(), Arc::clone(&srag),
-                btx_rc.borrow().clone(), Arc::clone(&usage), Arc::clone(&comp_lock),
+                btx_rc.borrow().clone(), Arc::clone(&usage), Arc::clone(&comp_lock), Arc::clone(&appr),
             ));
         }
     }));
 
     let ui = mount_mochi_ui(&app, Rc::clone(&state), on_cmd);
     app.on_message({
-        let (st, ui2, cfg_rc, preplies) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&cur_cfg), Rc::clone(&pending_replies));
+        let (st, ui2, cfg_rc, preplies, appr_scope) = (Rc::clone(&state), Rc::clone(&ui), Rc::clone(&cur_cfg), Rc::clone(&pending_replies), Arc::clone(&approver_scope));
         move |_cx, upd: &UiUpdate| {
             if let UiUpdate::ConversationLoaded { config: new_cfg, .. } = upd {
                 emit_tui_event(new_cfg.project_id.as_deref(), new_cfg.conversation_id.as_deref(), "conversation_loaded", st.borrow().view, new_cfg.conversation_title.clone());
                 *cfg_rc.borrow_mut() = (**new_cfg).clone();
+                let mut sc = appr_scope.write();
+                sc.store = SessionStore::from_project_data_dir(&new_cfg.project_data_dir);
+                sc.project_id = new_cfg.project_id.clone();
+                sc.conversation_id = new_cfg.conversation_id.clone();
             }
             while let Ok(tx) = perm_rx.try_recv() { preplies.borrow_mut().push_back(tx); }
             let mut s = st.borrow_mut();
@@ -674,7 +685,7 @@ fn run_tui_sync(
     app.run().map_err(|e| anyhow::anyhow!("OpenTUI error: {e}"))?;
     let usage = session_usage.lock().map(|u| u.clone()).unwrap_or_default();
     let cfg_end = cur_cfg.borrow();
-    let turns = state.borrow().chat_history.iter().filter(|l| l.starts_with("User:")).count();
+    let turns = state.borrow().chat_history.iter().filter(|e| e.line.starts_with("User:")).count();
     emit_tui_event(
         cfg_end.project_id.as_deref(), cfg_end.conversation_id.as_deref(), "tui_exit", state.borrow().view,
         format!("turns={turns} llm_calls={} cost=${:.4}", usage.llm_calls, usage.cost_usd),

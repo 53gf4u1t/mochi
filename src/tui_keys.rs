@@ -23,7 +23,12 @@ fn edit_text_key(buf: &mut String, code: KeyCode) -> bool {
 impl AppState {
     fn clear_composer(&mut self) { self.input.clear(); self.slash_dismissed = false; self.slash_cursor = 0; }
     fn open_palette(&mut self) { self.palette_open = true; self.palette_query.clear(); self.palette_cursor = 0; }
-    pub(crate) fn open_sessions_modal(&mut self) { self.sessions.open_and_refresh(&self.data_dir, self.project_id.as_deref(), self.conv_id.as_deref()); }
+    pub(crate) fn open_sessions_modal(&mut self) -> UiCommand {
+        self.sessions.filter.clear();
+        self.sessions.filtering = false;
+        self.sessions.open = true;
+        UiCommand::RefreshSessions
+    }
     pub(crate) fn new_chat_in_selected_project(&self) -> UiCommand {
         let pid = self.workspace_tree.selected_project_id().or_else(|| self.project_id.clone());
         UiCommand::ManageChat(pid.map_or(ChatUiAction::New(None), |project_id| ChatUiAction::NewInProject { project_id }))
@@ -33,6 +38,7 @@ impl AppState {
             WizardAction::StartBootstrap => Some(UiCommand::RunSetupBootstrap),
             WizardAction::StartOAuthLogin => Some(UiCommand::RunOAuthLogin { cancel: self.wizard.oauth_cancel.clone().unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))) }),
             WizardAction::FetchCatalog => Some(UiCommand::FetchCatalog(self.wizard.catalog_providers())),
+            WizardAction::SyncExtensions(ok_prefix) => Some(UiCommand::SyncExtensions { ok_prefix: ok_prefix.clone(), rev: self.ext_rev }),
             _ => None,
         }
     }
@@ -40,7 +46,9 @@ impl AppState {
         let Ok(s) = UserSettings::load_from(&self.config_path) else { return false; };
         self.quick_picker.sync_from_settings(&s); self.settings = s;
         if self.settings.has_any_credential() {
-            self.chat_history.retain(|l| !["No active provider credentials", "No enabled provider credentials", "No provider credentials"].iter().any(|p| l.starts_with(p)));
+            let before = self.chat_history.len();
+            self.chat_history.retain(|e| !e.line.starts_with("No provider credentials"));
+            if self.chat_history.len() != before { self.chat_epoch = self.chat_epoch.wrapping_add(1); }
         }
         true
     }
@@ -73,10 +81,10 @@ impl AppState {
         if !self.wizard.active && self.pending_permission.is_none() {
             match (ctrl, code) {
                 (true, KeyCode::Char('p')) => { let next = !self.palette_open; self.open_palette(); self.palette_open = next; return None; }
-                (true, KeyCode::Char('s')) => { if self.sessions.open { self.sessions.open = false; } else { self.open_sessions_modal(); } return None; }
+                (true, KeyCode::Char('s')) => { if self.sessions.open { self.sessions.open = false; return None; } return Some(self.open_sessions_modal()); }
                 (true, KeyCode::Char('/' | '_')) | (_, KeyCode::F(1)) => { self.help_open = !self.help_open; return None; }
-                (true, KeyCode::Char('t')) => { self.close_non_wizard_modals(); self.switch_view(ActiveView::ALL[(self.view as usize + 1) % 4]); return None; }
-                (_, KeyCode::Char(d @ '1'..='4')) if ctrl || modifiers.contains(Modifiers::ALT) => { self.close_non_wizard_modals(); self.switch_view(ActiveView::ALL[(d as u8 - b'1') as usize]); return None; }
+                (true, KeyCode::Char('t')) => { self.close_non_wizard_modals(); return self.switch_view(ActiveView::ALL[(self.view as usize + 1) % 4]); }
+                (_, KeyCode::Char(d @ '1'..='4')) if ctrl || modifiers.contains(Modifiers::ALT) => { self.close_non_wizard_modals(); return self.switch_view(ActiveView::ALL[(d as u8 - b'1') as usize]); }
                 _ => {}
             }
         }
@@ -146,11 +154,20 @@ impl AppState {
 
     pub fn close_non_wizard_modals(&mut self) { self.quick_picker_open = false; self.profile_modal_open = false; self.palette_open = false; self.sessions.open = false; self.help_open = false; }
     pub fn has_blocking_modal(&self) -> bool { self.wizard.active || self.quick_picker_open || self.profile_modal_open || self.help_open || self.palette_open || self.sessions.open }
-    pub fn switch_view(&mut self, next: ActiveView) {
+    pub fn switch_view(&mut self, next: ActiveView) -> Option<UiCommand> {
         if self.view != next { crate::system_log::emit(None, None, crate::system_log::SystemEventKind::TuiEvent { action: "switch_view".into(), tab: format!("{next:?}"), detail: format!("{:?}->{next:?}", self.view) }); }
-        if self.view == ActiveView::Settings && self.editing_persona && next != ActiveView::Settings { let _ = save_persona(&self.persona_path, &self.persona_text); self.editing_persona = false; }
+        if self.view == ActiveView::Settings && self.editing_persona && next != ActiveView::Settings {
+            if let Err(e) = save_persona(&self.persona_path, &self.persona_text) {
+                self.push_toast(ToastItem::error("Failed to save PERSONA.md", e.to_string()));
+            }
+            self.editing_persona = false;
+        }
         self.view = next;
-        if next == ActiveView::Settings { self.settings_focus = SettingsFocus::Sidebar; self.reset_inline_subview(); }
+        match next {
+            ActiveView::Settings => { self.settings_focus = SettingsFocus::Sidebar; self.reset_inline_subview(); Some(UiCommand::RefreshExtData { rev: self.ext_rev }) }
+            ActiveView::Clone => Some(UiCommand::RefreshReadiness),
+            _ => None,
+        }
     }
     pub fn open_quick_picker(&mut self, locked_role: Option<ModelRole>, retry: Option<RetryableAction>) -> Option<UiCommand> {
         self.quick_picker.sync_from_settings(&self.settings);
@@ -280,7 +297,10 @@ impl AppState {
         else { self.pending_question = Some(pending); return None; };
         self.reset_question_inputs(); self.chat_focus = ChatFocus::Composer;
         self.companion_phase = CompanionPhase::DraftingQuestion; self.busy = true;
-        self.chat_history.push(note.as_ref().map_or_else(|| format!("User: {}", selected.join("; ")), |n| format!("User: {} [Note: {n}]", selected.join("; "))));
+        self.push_chat_line(
+            note.as_ref().map_or_else(|| format!("User: {}", selected.join("; ")), |n| format!("User: {} [Note: {n}]", selected.join("; "))),
+            Some(crate::openai_types::format_utc_hm(crate::llm::now_unix_ms())),
+        );
         Some(UiCommand::AnswerPendingQuestion { question: pending, answer: UserAnswer { selected, custom, note } })
     }
     pub fn submit_escalation(&mut self) -> Option<UiCommand> {
@@ -366,15 +386,15 @@ impl AppState {
     }
     fn run_palette_action(&mut self, id: &str) -> Option<UiCommand> {
         use crate::tui_views_extra::{SEC_EXTENSIONS, SEC_PERSONA, SEC_SEARCH};
-        let go_sec = |st: &mut Self, sec, edit| { st.switch_view(ActiveView::Settings); st.settings_section = sec; st.settings_focus = SettingsFocus::Detail; st.editing_persona = edit; };
+        let go_sec = |st: &mut Self, sec, edit| -> Option<UiCommand> { let cmd = st.switch_view(ActiveView::Settings); st.settings_section = sec; st.settings_focus = SettingsFocus::Detail; st.editing_persona = edit; cmd };
         match id {
-            "view_chat" => self.switch_view(ActiveView::Chat), "view_probes" => self.switch_view(ActiveView::Probes),
-            "view_clone" => self.switch_view(ActiveView::Clone), "view_settings" => self.switch_view(ActiveView::Settings),
+            "view_chat" => return self.switch_view(ActiveView::Chat), "view_probes" => return self.switch_view(ActiveView::Probes),
+            "view_clone" => return self.switch_view(ActiveView::Clone), "view_settings" => return self.switch_view(ActiveView::Settings),
             "models" => return self.open_quick_picker(None, None), "profile" => self.open_profile_modal(None), "setup" => self.wizard.active = true,
-            "persona" => go_sec(self, SEC_PERSONA, true), "web_search" => go_sec(self, SEC_SEARCH, false), "extensions" => go_sec(self, SEC_EXTENSIONS, false),
-            "toggle_pause" => self.toggle_clone_pause(), "toggle_decider" => self.toggle_decider_kind(),
+            "persona" => return go_sec(self, SEC_PERSONA, true), "web_search" => return go_sec(self, SEC_SEARCH, false), "extensions" => return go_sec(self, SEC_EXTENSIONS, false),
+            "toggle_pause" => self.toggle_clone_pause(), "toggle_decider" => return self.toggle_decider_kind().then_some(UiCommand::ProviderSwitched),
             "preset_feather" => self.set_clone_preset(CloneTunePreset::Feather), "preset_balanced" => self.set_clone_preset(CloneTunePreset::Balanced), "preset_fast" => self.set_clone_preset(CloneTunePreset::Fast),
-            "chat_new" => return Some(UiCommand::ManageChat(ChatUiAction::New(None))), "sessions" => self.open_sessions_modal(),
+            "chat_new" => return Some(UiCommand::ManageChat(ChatUiAction::New(None))), "sessions" => return Some(self.open_sessions_modal()),
             "escalation" => { self.esc_deferred = false; self.view = ActiveView::Chat; self.chat_focus = ChatFocus::EscalationVerdict; } _ => {}
         }
         None
@@ -410,21 +430,22 @@ impl AppState {
         }
         if code == KeyCode::Escape { self.settings_focus = SettingsFocus::Sidebar; return None; }
         match self.settings_section {
-            SEC_GENERAL => if !step_cursor(&mut self.general_cursor, code, 2) && code == KeyCode::Enter { self.activate_general_setting(self.general_cursor); },
+            SEC_GENERAL => if !step_cursor(&mut self.general_cursor, code, 2) && code == KeyCode::Enter { return self.activate_general_setting(self.general_cursor); },
             SEC_APPEARANCE => if !step_cursor(&mut self.theme_cursor, code, 3) && code == KeyCode::Enter { self.apply_theme_preset(self.theme_cursor); },
             SEC_PERSONA => if code == KeyCode::Enter { self.editing_persona = true; },
-            SEC_EXTENSIONS if !step_cursor(&mut self.ext_cursor, code, usize::MAX) => {
-                if code == KeyCode::Char('s') { crate::setup_wizard::run_ext_sync_with_toast(&mut self.wizard); self.pending_toasts.extend(self.wizard.drain_toasts()); self.ext_rev = self.ext_rev.wrapping_add(1); }
-                else if code == KeyCode::Enter { self.toggle_selected_extension(); }
+            SEC_EXTENSIONS if !step_cursor(&mut self.ext_cursor, code, self.ext_rows.len().saturating_sub(1)) => {
+                if code == KeyCode::Char('s') { return Some(UiCommand::SyncExtensions { ok_prefix: None, rev: self.ext_rev }); }
+                else if code == KeyCode::Enter { self.toggle_selected_extension(); return Some(UiCommand::RefreshExtData { rev: self.ext_rev }); }
             }
             _ => {}
         }
         None
     }
 
-    pub fn activate_general_setting(&mut self, idx: usize) {
+    pub fn activate_general_setting(&mut self, idx: usize) -> Option<UiCommand> {
         self.general_cursor = idx.min(2);
-        match self.general_cursor { 0 => self.cycle_turn_budget(), 1 => self.toggle_decider_kind(), _ => self.cycle_circuit_breaker() }
+        let saved = match self.general_cursor { 0 => self.cycle_turn_budget(), 1 => self.toggle_decider_kind(), _ => self.cycle_circuit_breaker() };
+        saved.then_some(UiCommand::ProviderSwitched)
     }
     pub fn reset_inline_subview(&mut self) {
         self.editing_persona = false; self.wizard.provider_view = ProviderSubView::List;
@@ -433,15 +454,17 @@ impl AppState {
     pub fn enter_settings_detail(&mut self) -> Option<UiCommand> {
         self.settings_focus = SettingsFocus::Detail;
         if self.settings_section == crate::tui_views_extra::SEC_PERSONA { self.editing_persona = true; return None; }
+        if self.settings_section == crate::tui_views_extra::SEC_EXTENSIONS { return Some(UiCommand::RefreshExtData { rev: self.ext_rev }); }
         (self.settings_section == crate::tui_views_extra::SEC_PROFILES && !self.wizard.picker.catalog_live).then(|| UiCommand::FetchCatalog(self.wizard.catalog_providers()))
     }
     pub fn finish_inline_pane_action(&mut self, act: WizardAction) -> Option<UiCommand> {
         self.reload_settings_from_disk();
         match act {
             WizardAction::BackToSidebar => { self.settings_focus = SettingsFocus::Sidebar; None }
-            WizardAction::CycleTurnBudget => { self.cycle_turn_budget(); None }
+            WizardAction::CycleTurnBudget => self.cycle_turn_budget().then_some(UiCommand::ProviderSwitched),
             WizardAction::ToggleClonePause => { self.toggle_clone_pause(); None }
-            WizardAction::ExtensionsSynced => { self.pending_toasts.extend(self.wizard.drain_toasts()); self.ext_rev = self.ext_rev.wrapping_add(1); Some(UiCommand::ProviderSwitched) }
+            WizardAction::ExtensionsSynced => { self.pending_toasts.extend(self.wizard.drain_toasts()); self.ext_rev = self.ext_rev.wrapping_add(1); Some(UiCommand::RefreshExtData { rev: self.ext_rev }) }
+            WizardAction::SyncExtensions(ok_prefix) => Some(UiCommand::SyncExtensions { ok_prefix, rev: self.ext_rev }),
             other => self.wizard_action_cmd(&other).or(Some(UiCommand::ProviderSwitched)),
         }
     }
@@ -484,45 +507,48 @@ impl AppState {
     fn run_slash_command(&mut self, raw: &str) -> Option<UiCommand> {
         let trimmed = raw.trim();
         match trimmed.to_ascii_lowercase().as_str() {
-            "/settings" | "/config" => { self.switch_view(ActiveView::Settings); None } "/probes" | "/ledger" => { self.switch_view(ActiveView::Probes); None }
-            "/clone" => { self.switch_view(ActiveView::Clone); None } "/chat" => { self.switch_view(ActiveView::Chat); self.chat_focus = ChatFocus::Composer; None }
+            "/settings" | "/config" => self.switch_view(ActiveView::Settings), "/probes" | "/ledger" => self.switch_view(ActiveView::Probes),
+            "/clone" => self.switch_view(ActiveView::Clone), "/chat" => { let c = self.switch_view(ActiveView::Chat); self.chat_focus = ChatFocus::Composer; c }
             "/setup" | "/providers" => { self.wizard.active = true; None } "/models" => self.open_quick_picker(None, None),
-            "/profile" | "/profiles" => { self.open_profile_modal(None); None } "/sessions" => { self.open_sessions_modal(); None }
+            "/profile" | "/profiles" => { self.open_profile_modal(None); None } "/sessions" => Some(self.open_sessions_modal()),
             "/help" => { self.help_open = true; None } "/quit" | "/exit" => { self.should_quit = true; None }
             _ => if let Some(name) = trimmed.strip_prefix("/profile ").map(str::trim).filter(|s| !s.is_empty()) { self.apply_profile_named(name).then_some(UiCommand::ProviderSwitched) }
                 else if let Some(cmd) = parse_palette_slash(trimmed) { Some(cmd) }
                 else { self.push_toast(ToastItem::info(format!("Unknown command: {trimmed}"))); None },
         }
     }
-    fn toggle_clone_pause(&mut self) { self.settings.clone_tune.paused = !self.settings.clone_tune.paused; self.persist_clone_tune(); }
-    fn set_clone_preset(&mut self, p: CloneTunePreset) { self.settings.clone_tune.apply_preset(p); self.persist_clone_tune(); }
+    fn toggle_clone_pause(&mut self) { let prev = self.settings.clone_tune.clone(); self.settings.clone_tune.paused = !prev.paused; self.persist_clone_tune(prev); }
+    fn set_clone_preset(&mut self, p: CloneTunePreset) { let prev = self.settings.clone_tune.clone(); self.settings.clone_tune.apply_preset(p); self.persist_clone_tune(prev); }
     fn cycle_clone_preset(&mut self) {
         self.set_clone_preset(match self.settings.clone_tune.preset { CloneTunePreset::Feather => CloneTunePreset::Balanced, CloneTunePreset::Balanced => CloneTunePreset::Fast, _ => CloneTunePreset::Feather });
     }
-    fn persist_clone_tune(&mut self) {
-        if let Err(e) = self.settings.save_to(&self.config_path) { self.push_toast(ToastItem::error("Failed to save clone settings", e.to_string())); return; }
-        if let Err(e) = self.settings.clone_tune.save_live_config(&CloneTuneConfig::live_config_path(&self.data_dir)) { self.push_toast(ToastItem::error("Failed to update live trainer config", e.to_string())); return; }
+    fn persist_clone_tune(&mut self, prev: CloneTuneConfig) {
+        if let Err(e) = self.settings.save_to(&self.config_path) { self.settings.clone_tune = prev; self.push_toast(ToastItem::error("Failed to save clone settings", e.to_string())); return; }
+        if let Err(e) = self.settings.clone_tune.save_live_config(&CloneTuneConfig::live_config_path(&self.data_dir)) { self.settings.clone_tune = prev; let _ = self.settings.save_to(&self.config_path); self.push_toast(ToastItem::error("Failed to update live trainer config", e.to_string())); return; }
         self.clone_metrics.preset = self.settings.clone_tune.preset.label().into();
         self.clone_metrics.state = if self.settings.clone_tune.paused { "paused".into() } else { "idle".into() };
         self.whisper_info(format!("Clone tune: {} ({})", self.clone_metrics.preset, self.clone_metrics.state));
     }
-    fn toggle_decider_kind(&mut self) {
+    fn toggle_decider_kind(&mut self) -> bool {
         let prev = self.settings.clone();
         self.settings.decider_kind = if prev.decider_kind == DeciderKind::Decision { DeciderKind::Llm } else { DeciderKind::Decision };
+        self.settings.sync_active_profile_from_current();
         let msg = format!("Decider: {}", if self.settings.decider_kind == DeciderKind::Decision { "Decision API" } else { "LLM" });
-        if self.commit_settings(prev, "Failed to save decider setting", msg) { self.quick_picker.sync_from_settings(&self.settings); }
+        let ok = self.commit_settings(prev, "Failed to save decider setting", msg);
+        if ok { self.quick_picker.sync_from_settings(&self.settings); }
+        ok
     }
-    fn cycle_turn_budget(&mut self) {
+    fn cycle_turn_budget(&mut self) -> bool {
         let prev = self.settings.clone();
         let next = match prev.max_executor_turns { 512 => 0, 0 => 128, 128 => 256, _ => 512 };
         (self.settings.max_specifier_turns, self.settings.max_executor_turns) = (next, next);
-        self.commit_settings(prev, "Failed to save turn budget", format!("Turn budget: {}", if next == 0 { "Unlimited".into() } else { next.to_string() }));
+        self.commit_settings(prev, "Failed to save turn budget", format!("Turn budget: {}", if next == 0 { "Unlimited".into() } else { next.to_string() }))
     }
-    fn cycle_circuit_breaker(&mut self) {
+    fn cycle_circuit_breaker(&mut self) -> bool {
         let prev = self.settings.clone();
         let next = match prev.circuit_breaker_threshold { 3 => 5, 5 => 8, 8 => 10, _ => 3 };
         self.settings.circuit_breaker_threshold = next;
-        self.commit_settings(prev, "Failed to save circuit breaker", format!("Circuit breaker: {next} consecutive failures"));
+        self.commit_settings(prev, "Failed to save circuit breaker", format!("Circuit breaker: {next} consecutive failures"))
     }
     pub fn toggle_selected_extension(&mut self) {
         use crate::ext_router::{AgentRole, ExtensionRoute, ExtensionsStore};

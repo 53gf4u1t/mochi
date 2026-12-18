@@ -28,7 +28,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
 
     let mut state = AppState::from_config_with_data_dir(&cfg, &settings, cfg_path, dir.path().join("data"));
     state.wizard.active = false;
-    state.chat_history.push("User: Make a super clean habit tracker like Linear".into());
+    state.push_chat_line("User: Make a super clean habit tracker like Linear".into(), None);
     state.apply_update(UiUpdate::QuestionReady(ClarifyingQuestion {
         question: "Which daily layout feels clearest to you?".into(),
         options: vec!["Single-screen daily grid".into(), "Split list + weekly analytics".into()],
@@ -230,11 +230,16 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     ext_store.save_to(&mochi::ext_router::ExtensionsStore::path_in(dir.path()))?;
     state.settings_section = mochi::tui_views_extra::SEC_EXTENSIONS;
     state.settings_focus = mochi::tui_state::SettingsFocus::Detail;
+    let (rows, commits) = mochi::tui_views_extra::load_ext_snapshot(&state.workspace_dir, &state.config_path, &state.data_dir);
+    state.apply_update(UiUpdate::ExtDataLoaded { rev: state.ext_rev, rows, git_commits: commits });
     ui.sync(&state);
     let ext_txt = app.render().text();
     assert!(ext_txt.contains("Extensions") && ext_txt.contains("installed"), "missing header:\n{ext_txt}");
     assert!(ext_txt.contains("00-ux-review") && ext_txt.contains("Comp·Spec"), "missing skill row:\n{ext_txt}");
-    state.handle_key(KeyCode::Enter, Modifiers::NONE);
+    let refresh_cmd = state.handle_key(KeyCode::Enter, Modifiers::NONE);
+    assert!(matches!(refresh_cmd, Some(UiCommand::RefreshExtData { .. })), "Enter toggle must request off-thread ext refresh");
+    let (rows2, commits2) = mochi::tui_views_extra::load_ext_snapshot(&state.workspace_dir, &state.config_path, &state.data_dir);
+    state.apply_update(UiUpdate::ExtDataLoaded { rev: state.ext_rev, rows: rows2, git_commits: commits2 });
     ui.sync(&state);
     let ext_off = app.render().text();
     assert!(ext_off.contains("OFF"), "expected OFF badge after Enter toggle:\n{ext_off}");
@@ -278,7 +283,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
         r#"OpenRouter (test) failed after 6 attempts (HTTP 429: {"error":{"message":"Provider rate-limited upstream"}})"#.into()
     ));
     assert!(state.active_error.is_some());
-    assert!(!state.chat_history.last().unwrap_or(&String::new()).contains("{\"error\""));
+    assert!(!state.chat_history.last().map(|e| e.line.as_str()).unwrap_or("").contains("{\"error\""));
     ui.sync(&state);
     let err_buf = app.render().text();
     assert!(err_buf.contains("RATE LIMIT") && err_buf.contains("Provider rate limit reached") && err_buf.contains("┃"), "flush error toast missing:\n{err_buf}");
@@ -517,8 +522,8 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     settings.save_to(&cfg_path)?;
 
     let mut st = AppState::from_config_with_data_dir(&cfg, &settings, cfg_path, dir.path().join("data"));
-    st.chat_history.push("User: Make a super clean habit tracker like Linear".into());
-    st.chat_history.push("Comp: Builders are already scaffolding the project. Let's align on your daily view.".into());
+    st.push_chat_line("User: Make a super clean habit tracker like Linear".into(), None);
+    st.push_chat_line("Companion: Builders are already scaffolding the project. Let's align on your daily view.".into(), None);
     st.apply_update(UiUpdate::QuestionReady(ClarifyingQuestion {
         question: "Which daily layout feels clearest to you?".into(),
         options: vec!["Single-screen daily grid".into(), "Split list + weekly analytics".into()],
@@ -724,7 +729,7 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     let mut live = st.clone();
     live.wizard.active = false;
     live.view = ActiveView::Chat;
-    live.chat_history.push("Milestone: ✓ 2 probe(s) compiled (layout_probe, storage_probe)".into());
+    live.push_chat_line("Milestone: ✓ 2 probe(s) compiled (layout_probe, storage_probe)".into(), None);
     live.apply_update(UiUpdate::PipelinePhase(mochi::tui_state::PipelinePhase::ExecutingWorktrees {
         total: 2, completed: 1, active_detail: "Turn 4 · bash `cargo test`".into(),
     }));
@@ -1025,8 +1030,11 @@ fn tui_sessions_switcher_renders_cleanly_and_switches_archived() -> Result<()> {
     let mut state = AppState::from_config_with_data_dir(&cfg, &settings, dir.path().join("config.json"), data_dir.clone());
     state.wizard.active = false;
 
-    state.handle_key(KeyCode::Char('s'), Modifiers::CTRL);
+    let sess_cmd = state.handle_key(KeyCode::Char('s'), Modifiers::CTRL);
+    assert!(matches!(sess_cmd, Some(UiCommand::RefreshSessions)), "Ctrl+S must offload session/archive scanning via RefreshSessions");
     assert!(state.sessions.open);
+    let items = mochi::tui_sessions::load_all_sessions(&data_dir, state.project_id.as_deref(), state.conv_id.as_deref());
+    state.apply_update(UiUpdate::SessionsLoaded(items));
     let app = TestApp::with_options(110, 26, AppOptions::default().with_theme(state.theme.to_opentui_theme()));
     let ui = MochiUi::build(&app, &state.theme);
     ui.sync(&state);
@@ -1091,11 +1099,11 @@ fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_
     let mut st = AppState::from_config_with_data_dir(&cfg, &settings, tmp.path().join("cfg.json"), tmp.path().join("data"));
     st.wizard.active = false;
     assert!(
-        !st.chat_history.iter().any(|l| l.contains("[System:") || l.contains("SpecifierOrchestrator") || l.contains("Which daily layout feels clearest?")),
-        "system notes, internal forward tool calls, and pending unanswered questions must NOT leak into plain chat history: {:?}",
+        !st.chat_history.iter().any(|e| e.line.contains("[System:") || e.line.contains("commit_probe_plan") || e.line.contains("Which daily layout feels clearest?")),
+        "system notes, internal plan tool calls, and pending unanswered questions must NOT leak into plain chat history: {:?}",
         st.chat_history
     );
-    assert!(st.chat_history.iter().any(|l| l == "User: Build a habit tracker"));
+    assert!(st.chat_history.iter().any(|e| e.line == "User: Build a habit tracker"));
     let restored_q = st.pending_question.as_ref().expect("unanswered question must restore as interactive QuestionCard");
     assert_eq!(restored_q.question, "Which daily layout feels clearest?");
     assert_eq!(restored_q.options, vec!["Single-screen daily grid", "Split list + analytics"]);
@@ -1134,9 +1142,12 @@ fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_
         skills_dir.join("SKILL.md"),
         "---\nname: 00-demo-skill\ndescription: Playful Catppuccin extension check.\n---\nBody",
     )?;
-    st.switch_view(ActiveView::Settings);
+    let sw_cmd = st.switch_view(ActiveView::Settings);
+    assert!(matches!(sw_cmd, Some(UiCommand::RefreshExtData { .. })), "switching to Settings must trigger off-thread ext refresh");
     st.settings_section = mochi::tui_views_extra::SEC_EXTENSIONS;
     st.ext_rev = st.ext_rev.wrapping_add(1);
+    let (rows, commits) = mochi::tui_views_extra::load_ext_snapshot(&st.workspace_dir, &st.config_path, &st.data_dir);
+    st.apply_update(UiUpdate::ExtDataLoaded { rev: st.ext_rev, rows, git_commits: commits });
     let app = TestApp::with_options(132, 38, AppOptions::default().with_theme(st.theme.to_opentui_theme()));
     let ui = MochiUi::build(app.app(), &st.theme);
     ui.sync(&st);
@@ -1194,7 +1205,7 @@ fn chat_workspace_3pane_tree_zoom_direct_steer_and_responsive_rails() -> Result<
     assert!(!st.should_show_right_rail(160), "empty home screen must keep right rail hidden");
 
     // 2. Once chat + Probes exist: wide=3-pane, medium=2-pane (right only), compact=1-pane
-    st.chat_history.push("User: Build the layout".into());
+    st.push_chat_line("User: Build the layout".into(), None);
     st.ledger.requirements.push(mochi::ledger::Requirement {
         id: "core".into(),
         summary: "Core layout check".into(),

@@ -15,7 +15,7 @@ use crate::{
     provider_chain::{ProviderChainClient, format_provider_chain},
     rag::RagStore,
     ragd::SharedEmbedder,
-    rust_probe::load_rust_probe,
+    rust_probe::{load_rust_probe_async_caged, load_rust_probe_caged},
     setup::{check_readiness, ensure_clone_runtime_dir},
     system_log::{SystemEventKind, SystemLogLlmClient, TokenUsageTotals, default_log_path, global_log, read_system_log_filtered, summarize_system_log_file},
     worktree::{is_git_workspace, run_parallel_worktrees},
@@ -260,7 +260,6 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             for (dst, src) in [(&mut next.companion_model, companion_model), (&mut next.specifier_model, specifier_model), (&mut next.executor_model, executor_model), (&mut next.decider_model, decider_model), (&mut next.research_model, research_model), (&mut next.enhancer_model, enhancer_model)] {
                 if let Some(m) = src { *dst = m; customized_role = true; }
             }
-            if customized_role { next.sync_active_profile_from_current(); }
             if let Some(m) = clone_model { next.clone_model = m; }
             if let Some(u) = web_search_url { next.web_search_url = (!u.trim().is_empty()).then_some(u); }
             for (k_dst, k_src, flg, en, dis) in [(&mut next.tinyfish_api_key, tinyfish_api_key, &mut next.tinyfish_enabled, enable_tinyfish, disable_tinyfish), (&mut next.exa_api_key, exa_api_key, &mut next.exa_enabled, enable_exa, disable_exa)] {
@@ -279,7 +278,9 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
                     "llm" | "chat" | "responses" => DeciderKind::Llm,
                     _ => anyhow::bail!("invalid --decider-kind '{k}' (expected 'decision' or 'llm')"),
                 };
+                customized_role = true;
             }
+            if customized_role { next.sync_active_profile_from_current(); }
             if let Some(t) = confidence_threshold { next.confidence_threshold = t; }
             if let Some(r) = context_ratio { next.context_budget_ratio = r.clamp(0.1, 1.0); }
             if let Some(l) = context_limit { next.context_limit_override = (l > 0).then_some(l); }
@@ -333,11 +334,32 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
     Ok(())
 }
 
-pub fn run_update_cmd(_check_only: bool) -> Result<()> {
+pub fn run_update_cmd(check_only: bool) -> Result<()> {
     let f = CliFmt::auto();
-    f.heading("Mochi"); f.kv("Version", format!("v{}", env!("CARGO_PKG_VERSION")));
+    let cur = env!("CARGO_PKG_VERSION");
+    f.heading("Mochi"); f.kv("Version", format!("v{cur}"));
     f.kv("Repository", "https://github.com/53gf4u1t/mochi");
-    f.kv("Upgrade", "curl -fsSL https://raw.githubusercontent.com/53gf4u1t/mochi/main/install.sh | sh");
+    let latest_url = "https://api.github.com/repos/53gf4u1t/mochi/releases/latest";
+    match crate::fs_util::shared_blocking_http().get(latest_url).header("User-Agent", format!("mochi/{cur}")).header("Accept", "application/vnd.github+json").call() {
+        Ok(resp) => {
+            let mut body = Vec::new();
+            let _ = resp.into_body().into_reader().take(256 * 1024).read_to_end(&mut body);
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) && let Some(tag) = v.get("tag_name").and_then(|t| t.as_str()) {
+                let latest_s = tag.trim_start_matches('v');
+                match (semver::Version::parse(cur), semver::Version::parse(latest_s)) {
+                    (Ok(cv), Ok(lv)) if lv > cv => f.warn(format!("Update available: v{cur} → v{latest_s}")),
+                    (Ok(_), Ok(_)) => f.ok(format!("Up to date (latest release: v{latest_s})")),
+                    _ => f.info(format!("Latest release tag: {tag}")),
+                }
+            }
+        }
+        Err(ureq::Error::StatusCode(404)) => f.info("No GitHub release published yet (track `main` branch)."),
+        Err(e) if check_only => anyhow::bail!("failed to check latest release at {latest_url}: {e}"),
+        Err(e) => f.warn(format!("Could not check latest release: {e}")),
+    }
+    if !check_only {
+        f.kv("Upgrade", "curl -fsSL https://raw.githubusercontent.com/53gf4u1t/mochi/main/install.sh | sh");
+    }
     println!(); Ok(())
 }
 
@@ -389,21 +411,34 @@ pub async fn run_rust_build_cmd(cfg: &MochiConfig, src_path: &Path, out_path: &P
 
 pub async fn run_probe_check_cmd(cfg: &MochiConfig, probe_path: &Path, req: Option<&str>, input: Option<&str>) -> Result<()> {
     let owned_stdin = if req.is_some() && input.is_none() && !io::stdin().is_terminal() {
-        let mut s = String::new(); let _ = io::stdin().take(256 * 1024).read_to_string(&mut s);
-        let t = s.trim().to_string(); (!t.is_empty()).then_some(t)
+        tokio::task::spawn_blocking(|| {
+            let mut s = String::new();
+            let _ = io::stdin().take(256 * 1024).read_to_string(&mut s);
+            let t = s.trim().to_string();
+            (!t.is_empty()).then_some(t)
+        }).await.context("read stdin panicked")?
     } else { None };
     println!("{}", crate::agent_bridge::check_probe_locally_with_spill(probe_path, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"), req, input.or(owned_stdin.as_deref()), Some(&cfg.tool_outputs_dir())).await?);
     Ok(())
 }
 
-pub async fn run_probe_cmd(cfg: &MochiConfig, settings: &UserSettings, spec_path: &Path) -> Result<()> {
-    let spec = crate::rust_probe::load_rust_probe_with_spill(spec_path, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"), Some(&cfg.tool_outputs_dir()))?;
-    let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &cfg.workspace_dir).with_adapters_dir(cfg.adapters_dir()).with_tool_outputs_dir(cfg.tool_outputs_dir());
-    let report = if spec.requests.iter().any(|r| matches!(r.check, CheckKind::Subjective { .. })) {
+pub async fn run_probe_report(cfg: &MochiConfig, settings: &UserSettings, spec_path: &Path) -> Result<crate::probe::ProbeReport> {
+    let spec = load_rust_probe_async_caged(spec_path.to_path_buf(), cfg.cache_dir.join("probe_bins"), Some(cfg.tool_outputs_dir()), cfg.sandbox_enabled).await?;
+    let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &cfg.workspace_dir)
+        .with_adapters_dir(cfg.adapters_dir())
+        .with_tool_outputs_dir(cfg.tool_outputs_dir())
+        .with_sandbox_enabled(cfg.sandbox_enabled);
+    if spec.requests.iter().any(|r| matches!(r.check, CheckKind::Subjective { .. })) {
         let decider = ProviderChainClient::from_settings(settings, Some(&cfg.openrouter_url)).map(|c| Arc::new(c) as Arc<dyn LlmClient>);
         let judge = build_clone_judge(cfg, settings, decider, "probe_cli")?;
-        runner.run(&spec, Some(&judge as &dyn SubjectiveEvaluator)).await?
-    } else { runner.run(&spec, None).await? };
+        runner.run(&spec, Some(&judge as &dyn SubjectiveEvaluator)).await
+    } else {
+        runner.run(&spec, None).await
+    }
+}
+
+pub async fn run_probe_cmd(cfg: &MochiConfig, settings: &UserSettings, spec_path: &Path) -> Result<()> {
+    let report = run_probe_report(cfg, settings, spec_path).await?;
     print!("{}", report.format_summary());
     if !report.all_passed() { anyhow::bail!("One or more probes failed"); }
     Ok(())
@@ -475,7 +510,10 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
                 let _ = io::stdout().flush();
             }).await.map(|(_, ps)| ps.into_iter().map(|(p, s)| (Some(p), s)).collect())
         } else {
-            specs_in.iter().map(|p| load_rust_probe(p, &cur_cfg.workspace_dir, &cur_cfg.cache_dir.join("probe_bins")).map(|s| (Some(p.clone()), s))).collect()
+            let (specs_owned, cache_bins, sandbox) = (specs_in.to_vec(), cur_cfg.cache_dir.join("probe_bins"), cur_cfg.sandbox_enabled);
+            tokio::task::spawn_blocking(move || {
+                specs_owned.into_iter().map(|p| load_rust_probe_caged(&p, &cache_bins, None, sandbox).map(|s| (Some(p), s))).collect()
+            }).await.context("load probes panicked")?
         };
         let spec_ms = spec_t0.elapsed().as_millis() as u64;
         let loaded = match loaded_res {
@@ -505,9 +543,9 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
             let hub = resolve_probe_hub(&cur_cfg, &llm, active_hub, &loaded, specs_in.is_empty());
             let mut executor = build_executor(&cur_cfg, &llm, &specifier, judge, approver, &loaded, hub);
             let conv_id = cur_cfg.conversation_id.as_deref().unwrap_or("default");
-            executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await.and_then(|outcome| match outcome {
-                ExecutorOutcome::Done { summary, turns, self_prunes, .. } => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); Ok(("done".into(), turns, self_prunes, probes_total)) }
-                out @ ExecutorOutcome::EscalatedToUser { .. } => {
+            match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await {
+                Ok(ExecutorOutcome::Done { summary, turns, self_prunes, .. }) => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); Ok(("done".into(), turns, self_prunes, probes_total)) }
+                Ok(out @ ExecutorOutcome::EscalatedToUser { .. }) => {
                     let (esc, turns) = escalation_from_outcome(&out).expect("escalated");
                     let mut st = PendingCliState::load(&cur_cfg);
                     st.pending_escalation = Some(SavedEscalation::from_pending(esc.clone()));
@@ -515,13 +553,18 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
                     println!("ESCALATED ({} {}/{}) at turn {turns}: {}\nDetail: {}", esc.kind, esc.probe_name, esc.request_id, esc.question, esc.contradiction);
                     if !auto_spec && io::stdin().is_terminal() {
                         print!("Resolution/Verdict + reasoning (Enter to skip): "); io::stdout().flush()?;
-                        let mut line = String::new(); io::stdin().read_line(&mut line)?;
+                        let line = tokio::task::spawn_blocking(|| -> Result<String> {
+                            let mut s = String::new();
+                            io::stdin().read_line(&mut s)?;
+                            Ok(s)
+                        }).await.context("read resolution panicked")??;
                         if !line.trim().is_empty() { record_contradiction_resolution(None, &cur_cfg.training_jsonl_path(), &cur_cfg.project_name, conv_id, &esc.question, &esc.contradiction, line.trim(), line.trim())?; }
                     }
                     Ok(("escalated".into(), turns, 0, 0))
                 }
-                ExecutorOutcome::MaxTurnsReached { turns } => { println!("Stopped at max_turns={turns}"); Ok(("max_turns".into(), turns, 0, 0)) }
-            })
+                Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { println!("Stopped at max_turns={turns}"); Ok(("max_turns".into(), turns, 0, 0)) }
+                Err(e) => Err(e),
+            }
         };
         let exec_ms = exec_t0.elapsed().as_millis() as u64;
         match exec_res {
@@ -584,8 +627,7 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
     loop {
         let cur_cfg = cfg.clone().with_settings(&cur_settings);
         let Some(raw_client) = ProviderChainClient::from_settings(&cur_settings, Some(&cur_cfg.openrouter_url)) else {
-            f.warn("No provider credentials configured. Run `mochi setup` or `mochi auth login`.");
-            return Ok(());
+            anyhow::bail!("No provider credentials configured. Run `mochi setup` or `mochi auth login`.");
         };
         let client = SystemLogLlmClient::new(Arc::new(raw_client));
         f.heading(&format!("Provider Smoke Test · {}", cur_settings.active_profile_name()));

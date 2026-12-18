@@ -36,33 +36,42 @@ async fn draft_next_question(orch: &mut Companion, proxy: &AppProxy, conv_id: Op
     }
 }
 
-pub(crate) struct TuiPermissionApprover {
-    pub proxy: AppProxy,
-    pub prompt_tx: mpsc::UnboundedSender<oneshot::Sender<PermissionDecision>>,
+pub(crate) struct ActiveConvScope {
     pub store: Option<SessionStore>,
     pub project_id: Option<String>,
     pub conversation_id: Option<String>,
+}
+
+pub(crate) struct TuiPermissionApprover {
+    pub proxy: AppProxy,
+    pub prompt_tx: mpsc::UnboundedSender<oneshot::Sender<PermissionDecision>>,
+    pub scope: Arc<parking_lot::RwLock<ActiveConvScope>>,
 }
 
 #[async_trait]
 impl PermissionApprover for TuiPermissionApprover {
     async fn approve(&self, req: &PermissionRequest) -> PermissionDecision {
         let (tx, rx) = oneshot::channel();
-        let _ = self.proxy.send(UiUpdate::PermissionNeeded(PendingPermissionView {
+        let (store, pid, cid) = {
+            let s = self.scope.read();
+            (s.store.clone(), s.project_id.clone(), s.conversation_id.clone())
+        };
+        send_scoped(&self.proxy, cid.as_deref(), UiUpdate::PermissionNeeded(PendingPermissionView {
             paths: req.outside_paths.clone(), command: req.command.clone(), reason: req.reason.clone(),
         }));
         if self.prompt_tx.send(tx).is_err() { return PermissionDecision::Deny; }
         let dec = rx.await.unwrap_or(PermissionDecision::Deny);
-        if let Some(store) = &self.store && let Some(pid) = &self.project_id {
-            match dec {
+        if let Some(store) = store && let Some(pid) = pid {
+            let paths = req.outside_paths.clone();
+            let _ = tokio::task::spawn_blocking(move || match dec {
                 PermissionDecision::AllowForProject => {
-                    for p in &req.outside_paths { let _ = store.add_project_allowed_path(pid, p.clone()); }
+                    for p in paths { let _ = store.add_project_allowed_path(&pid, p); }
                 }
-                PermissionDecision::AllowForConversation => if let Some(cid) = &self.conversation_id {
-                    for p in &req.outside_paths { let _ = store.add_conversation_allowed_path(pid, cid, p.clone()); }
+                PermissionDecision::AllowForConversation => if let Some(cid) = cid {
+                    for p in paths { let _ = store.add_conversation_allowed_path(&pid, &cid, p); }
                 },
                 _ => {}
-            }
+            }).await;
         }
         dec
     }
@@ -73,10 +82,19 @@ pub(crate) fn spawn_ui_command(
     rt: &tokio::runtime::Handle, cmd: UiCommand, config: MochiConfig, config_path: PathBuf,
     proxy: AppProxy, shared_rag: SharedRag, bg_spec_tx: Option<mpsc::UnboundedSender<BgMsg>>,
     session_usage: Arc<Mutex<TokenUsageTotals>>, companion_lock: Arc<AsyncMutex<()>>,
+    approver: Arc<dyn PermissionApprover>,
 ) -> tokio::task::JoinHandle<()> {
     rt.spawn(async move {
-        let settings = UserSettings::load_from(&config_path).unwrap_or_default();
         let scoped_conv = config.conversation_id.clone();
+        let settings = if config_path.exists() {
+            match UserSettings::load_from(&config_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::WorkerError(format!("Failed to load config ({}): {e}", config_path.display())));
+                    return;
+                }
+            }
+        } else { UserSettings::default() };
         match cmd {
             UiCommand::RunSetupBootstrap => {
                 let (data_dir, px) = (UserSettings::data_dir(), proxy.clone());
@@ -88,6 +106,39 @@ pub(crate) fn spawn_ui_command(
                     Err(e) => UiUpdate::SetupProgress(format!("Bootstrap panicked: {e}")),
                 };
                 let _ = proxy.send(upd);
+            }
+            UiCommand::RefreshReadiness => {
+                let data_dir = UserSettings::data_dir();
+                if let Ok(r) = tokio::task::spawn_blocking(move || crate::setup::check_readiness(&config_path, &data_dir, &settings)).await {
+                    let _ = proxy.send(UiUpdate::ReadinessLoaded(r));
+                }
+            }
+            UiCommand::RefreshExtData { rev } => {
+                let (ws, data_dir) = (config.workspace_dir.clone(), UserSettings::data_dir());
+                if let Ok((rows, git_commits)) = tokio::task::spawn_blocking(move || crate::tui_views_extra::load_ext_snapshot(&ws, &config_path, &data_dir)).await {
+                    let _ = proxy.send(UiUpdate::ExtDataLoaded { rev, rows, git_commits });
+                }
+            }
+            UiCommand::SyncExtensions { ok_prefix, rev } => {
+                let (ws, data_dir, cp2) = (config.workspace_dir.clone(), UserSettings::data_dir(), config_path.clone());
+                let res = tokio::task::spawn_blocking(move || {
+                    let summary = crate::ext_store::sync_from_settings(&ws, &data_dir, &settings).map(|rep| match ok_prefix {
+                        Some(m) => format!("{m} · {}", rep.summary()),
+                        None => format!("Extensions sync: {}", rep.summary()),
+                    }).map_err(|e| e.to_string());
+                    let (rows, git_commits) = crate::tui_views_extra::load_ext_snapshot(&ws, &cp2, &data_dir);
+                    (summary, rows, git_commits)
+                }).await;
+                if let Ok((summary, rows, git_commits)) = res {
+                    let _ = proxy.send(UiUpdate::ExtSynced { rev, summary });
+                    let _ = proxy.send(UiUpdate::ExtDataLoaded { rev: rev.wrapping_add(1), rows, git_commits });
+                }
+            }
+            UiCommand::RefreshSessions => {
+                let (data_dir, pid, cid) = (UserSettings::data_dir(), config.project_id.clone(), config.conversation_id.clone());
+                if let Ok(items) = tokio::task::spawn_blocking(move || crate::tui_sessions::load_all_sessions(&data_dir, pid.as_deref(), cid.as_deref())).await {
+                    let _ = proxy.send(UiUpdate::SessionsLoaded(items));
+                }
             }
             UiCommand::RunOAuthLogin { cancel } => {
                 let px = proxy.clone();
@@ -102,10 +153,17 @@ pub(crate) fn spawn_ui_command(
                 if !models.is_empty() { let _ = proxy.send(UiUpdate::SetupCatalogLoaded(models)); }
             }
             UiCommand::ManageChat(act) => {
-                let _ = proxy.send(handle_tui_chat_action(act, &config, &settings).unwrap_or_else(|e| UiUpdate::WorkerError(e.to_string())));
+                let upd = match tokio::task::spawn_blocking(move || handle_tui_chat_action(act, &config, &settings)).await {
+                    Ok(Ok(u)) => u,
+                    Ok(Err(e)) => UiUpdate::WorkerError(e.to_string()),
+                    Err(e) => UiUpdate::WorkerError(format!("Conversation action panicked: {e}")),
+                };
+                let _ = proxy.send(upd);
             }
             UiCommand::ProviderSwitched => {
-                if let Some(btx) = bg_spec_tx { let _ = btx.send(BgMsg::ReloadSettings); }
+                if let Some(btx) = bg_spec_tx && btx.send(BgMsg::ReloadSettings).is_err() {
+                    send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::WorkerError("Background pipeline worker stopped unexpectedly.".into()));
+                }
             }
             UiCommand::SendThreadMessage { target, text, sent_ms } => {
                 let conv = scoped_conv.as_deref();
@@ -113,8 +171,11 @@ pub(crate) fn spawn_ui_command(
                     ThreadTarget::Executor { slug } => {
                         let slug_s = slug.clone();
                         let upd = if let Some(btx) = bg_spec_tx {
-                            let _ = btx.send(BgMsg::ResumeExecutor { config: config.with_settings(&settings), probe_name: slug_s.clone(), note: format!("[Direct User Steering]: {text}") });
-                            UiUpdate::ThreadMessageDone { target, reply: format!("Delivered direct steering note to Executor ({slug_s}).") }
+                            if btx.send(BgMsg::ResumeExecutor { config: config.with_settings(&settings), probe_name: slug_s.clone(), note: format!("[Direct User Steering]: {text}") }).is_ok() {
+                                UiUpdate::ThreadMessageDone { target, reply: format!("Delivered direct steering note to Executor ({slug_s}).") }
+                            } else {
+                                UiUpdate::WorkerError("Executor background worker channel closed.".into())
+                            }
                         } else { UiUpdate::WorkerError("Executor worker unavailable.".into()) };
                         send_scoped(&proxy, conv, upd);
                     }
@@ -124,8 +185,11 @@ pub(crate) fn spawn_ui_command(
                             send_scoped(&proxy, conv, UiUpdate::WorkerError(format!("No credentials configured for {} (Project Fact Agent).", UserSettings::provider_label_for(res_prov))));
                             return;
                         };
-                        let counting = Arc::new(SystemLogLlmClient::new(Arc::new(llm_client)));
                         let run_cfg = config.with_settings(&settings);
+                        let counting = Arc::new(SystemLogLlmClient::with_shared(Arc::new(llm_client), session_usage).with_run_context(
+                            std::time::Instant::now(), run_cfg.research_model.clone(), run_cfg.conversation_dir.clone(),
+                            run_cfg.project_id.clone(), run_cfg.conversation_id.clone(),
+                        ));
                         crate::system_log::emit(run_cfg.project_id.as_deref(), run_cfg.conversation_id.as_deref(),
                             SystemEventKind::UserMessage { channel: "tui_project_fact".into(), chars: text.len(), attachments: 0 });
                         let mut agent = crate::research::ProjectFactAgent::new(&run_cfg, counting);
@@ -150,7 +214,7 @@ pub(crate) fn spawn_ui_command(
                         _ => None,
                     };
                     let err = format!("No credentials configured for {}. Sign in or switch model/profile.", UserSettings::provider_label_for(&comp_prov));
-                    send_comp_err(&proxy, None, comp_prov, comp_bare, err, retry);
+                    send_comp_err(&proxy, scoped_conv.as_deref(), comp_prov, comp_bare, err, retry);
                     return;
                 };
                 let config = config.with_settings(&settings);
@@ -162,7 +226,7 @@ pub(crate) fn spawn_ui_command(
                 match llm_cmd {
                     UiCommand::SendUserMessage { text, sent_ms } => {
                         let _turn_guard = companion_lock.lock().await;
-                        let mut orch = Companion::new(config.clone(), llm, clone_opt);
+                        let mut orch = Companion::new(config.clone(), llm, clone_opt).with_approver(Arc::clone(&approver));
                         send_scoped(&proxy, conv, UiUpdate::CompanionPhase(CompanionPhase::Acknowledging));
                         let (spx, sconv) = (proxy.clone(), scoped_conv.clone());
                         let on_delta = Arc::new(move |delta: &str| send_scoped(&spx, sconv.as_deref(), UiUpdate::ChatStreamDelta(delta.to_string())));
@@ -170,7 +234,9 @@ pub(crate) fn spawn_ui_command(
                             let (fpx, fconv, fcfg) = (proxy.clone(), scoped_conv.clone(), config.clone());
                             Arc::new(move |plan: crate::companion::DispatchedPlan| {
                                 send_scoped(&fpx, fconv.as_deref(), UiUpdate::TurnForwarded(plan.summary.clone()));
-                                let _ = btx.send(BgMsg::ExecutePlan { config: fcfg.clone(), plan });
+                                if btx.send(BgMsg::ExecutePlan { config: fcfg.clone(), plan }).is_err() {
+                                    send_scoped(&fpx, fconv.as_deref(), UiUpdate::WorkerError("Background pipeline worker channel closed while dispatching plan.".into()));
+                                }
                             }) as crate::companion::PlanDispatchCallback
                         });
                         match orch.handle_user_message_at(&text, sent_ms, Some(on_delta), on_plan).await {
@@ -188,7 +254,7 @@ pub(crate) fn spawn_ui_command(
                     }
                     UiCommand::AnswerPendingQuestion { question, answer } => {
                         let _turn_guard = companion_lock.lock().await;
-                        let mut orch = Companion::new(config.clone(), llm, clone_opt);
+                        let mut orch = Companion::new(config.clone(), llm, clone_opt).with_approver(Arc::clone(&approver));
                         send_scoped(&proxy, conv, UiUpdate::CompanionPhase(CompanionPhase::DraftingQuestion));
                         match orch.ingest_user_answer(&question, &answer, None, Some(&config.training_jsonl_path()), &config.project_name, &conv_id).await {
                             Ok(ts) => {
@@ -202,7 +268,9 @@ pub(crate) fn spawn_ui_command(
                                 if orch.has_active_requirement() && let Some(btx) = bg_spec_tx {
                                     let prompt = format!("User answered \"{}\": {} (note: {}). Update Probes via `commit_probe_plan` if this changes requirements.",
                                         ts.question, ts.response, ts.note.as_deref().unwrap_or("(none)"));
-                                    let _ = btx.send(BgMsg::ResolveContradiction { config: config.clone(), prompt });
+                                    if btx.send(BgMsg::ResolveContradiction { config: config.clone(), prompt }).is_err() {
+                                        send_scoped(&proxy, conv, UiUpdate::WorkerError("Background pipeline worker channel closed while updating probes.".into()));
+                                    }
                                 }
                                 draft_next_question(&mut orch, &proxy, conv, comp_prov, comp_bare).await;
                             }

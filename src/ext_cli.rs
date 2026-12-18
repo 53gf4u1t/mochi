@@ -1,14 +1,14 @@
 use crate::{
-    agent_bridge::{BridgeOp, bridge_env, call_bridge}, banner::CliFmt, config::{MochiConfig, UserSettings},
+    banner::CliFmt, config::{MochiConfig, UserSettings},
     ext_router::{AgentRole, ExtensionRoute, ExtensionsStore, RouteSubject, auto_route},
     ext_store::{ensure_extensions_repo, extensions_mcp_path, git_commit_count, git_commit_if_dirty, git_history, search_extensions_fts_batch, sync_from_settings},
     mcp_client::McpManager,
     mcp_config::{McpSchemaCache, McpServerSpec, discover_mcp_servers, is_tool_read_only, load_mcp_file, mcp_route_subject, save_mcp_file},
     plugins::{add_marketplace, install_plugin, remove_marketplace, remove_plugin, set_plugin_enabled},
-    provider_chain::ProviderChainClient, session::SessionStore, skills::{discover_skills, exec_read_skill, install_skill, remove_skill},
+    provider_chain::ProviderChainClient, session::SessionStore, skills::{discover_skills, exec_read_skill_for_role_typed, install_skill, remove_skill},
     web_fetch::{DEFAULT_MAX_CHARS, WebFetcher}, web_search::RustXngClient,
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
@@ -62,15 +62,10 @@ pub enum WebCommands {
 pub fn format_badges(agents: &[AgentRole]) -> String {
     if agents.is_empty() { "(none)".into() } else { agents.iter().map(|a| format!("[{}]", a.badge())).collect::<Vec<_>>().join("") }
 }
-async fn try_bridge(op: BridgeOp, err_msg: &str) -> Result<bool> {
-    let Some((addr, token)) = bridge_env() else { return Ok(false) };
-    let resp = call_bridge(&addr, &token, op).await?;
-    println!("{}", resp.output);
-    if !resp.ok { bail!("{err_msg}"); }
-    Ok(true)
+fn load_settings(cfg_dir: &Path) -> Result<UserSettings> {
+    let p = cfg_dir.join("config.json");
+    if p.exists() { UserSettings::load_from(&p) } else { Ok(UserSettings::default()) }
 }
-fn load_settings(cfg_dir: &Path) -> UserSettings { UserSettings::load_from(cfg_dir.join("config.json")).unwrap_or_default() }
-fn print_and_check(out: &str, err_prefix: &str, err_msg: &str) -> Result<()> { println!("{out}"); if out.starts_with(err_prefix) { bail!("{err_msg}"); } Ok(()) }
 async fn resolve_route(agents: &str, existing: Option<&ExtensionRoute>, source: &str, subj: &RouteSubject, settings: &UserSettings) -> Result<ExtensionRoute> {
     if agents == "auto" { Ok(auto_route(subj, None, source, settings, None).await) }
     else { Ok(ExtensionRoute { enabled: existing.map(|p| p.enabled).unwrap_or(true), agents: AgentRole::parse_csv(agents)?, rationale: "user override".into(), locked: true, source: source.into() }) }
@@ -82,7 +77,7 @@ fn edit_ext_mcp(data_dir: &Path, commit_msg: &str, edit: impl FnOnce(&mut BTreeM
 }
 
 pub async fn run_skill_cli(action: Option<SkillCommands>, ws: &Path, cfg_dir: &Path, data_dir: &Path) -> Result<()> {
-    let (store_path, settings, f) = (ExtensionsStore::path_in(cfg_dir), load_settings(cfg_dir), CliFmt::auto());
+    let (store_path, settings, f) = (ExtensionsStore::path_in(cfg_dir), load_settings(cfg_dir)?, CliFmt::auto());
     let mut store = ExtensionsStore::load_from(&store_path);
     match action.unwrap_or(SkillCommands::List) {
         SkillCommands::List => {
@@ -117,9 +112,11 @@ pub async fn run_skill_cli(action: Option<SkillCommands>, ws: &Path, cfg_dir: &P
             f.ok(format!("Routed skill '{name}' -> {} ({})", format_badges(&route.agents), route.rationale));
             store.skills.insert(name, route); store.save_to(&store_path)?;
         }
-        SkillCommands::Read { name, file } => if !try_bridge(BridgeOp::SkillRead { name: name.clone(), file: file.clone() }, "skill read failed").await? {
-            print_and_check(&exec_read_skill(&discover_skills(ws, data_dir, &store), &name, file.as_deref()), "Error:", "skill read failed")?;
-        },
+        SkillCommands::Read { name, file } => {
+            let (ok, out) = exec_read_skill_for_role_typed(&discover_skills(ws, data_dir, &store), None, &name, file.as_deref());
+            println!("{out}");
+            if !ok { bail!("skill read failed"); }
+        }
     }
     Ok(())
 }
@@ -135,7 +132,7 @@ async fn set_skill_enabled(store: &mut ExtensionsStore, store_path: &Path, ws: &
 }
 
 pub async fn run_mcp_cli(action: Option<McpCommands>, ws: &Path, cfg_dir: &Path, data_dir: &Path) -> Result<()> {
-    let (store_path, settings, sess, f) = (ExtensionsStore::path_in(cfg_dir), load_settings(cfg_dir), SessionStore::new(data_dir.to_path_buf()), CliFmt::auto());
+    let (store_path, settings, sess, f) = (ExtensionsStore::path_in(cfg_dir), load_settings(cfg_dir)?, SessionStore::new(data_dir.to_path_buf()), CliFmt::auto());
     let (mut store, proj) = (ExtensionsStore::load_from(&store_path), sess.ensure_project(ws)?);
     let make_mgr = |st: &ExtensionsStore| McpManager::new(ws.to_path_buf(), cfg_dir.to_path_buf(), data_dir.to_path_buf(), st.clone(), &proj.trusted_mcp_servers);
     let set_en = |st: &mut ExtensionsStore, name: &str, en: bool| -> Result<()> {
@@ -156,13 +153,32 @@ pub async fn run_mcp_cli(action: Option<McpCommands>, ws: &Path, cfg_dir: &Path,
         }
         McpCommands::Add { name, cmd, args, url, envs, headers } => {
             if cmd.is_none() && url.is_none() { bail!("provide --cmd <bin> or --url <url>"); }
-            let spec = McpServerSpec { command: cmd, args, env: envs.into_iter().filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect(), url, headers: headers.into_iter().filter_map(|kv| kv.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect() };
+            let mut env_map = BTreeMap::new();
+            for kv in envs {
+                let Some((k, v)) = kv.split_once('=') else { bail!("invalid --env '{kv}' (expected KEY=VALUE)"); };
+                if k.trim().is_empty() { bail!("invalid --env '{kv}' (empty variable name)"); }
+                env_map.insert(k.to_string(), v.to_string());
+            }
+            let mut header_map = BTreeMap::new();
+            for kv in headers {
+                let Some((k, v)) = kv.split_once(':') else { bail!("invalid --header '{kv}' (expected Name: Value)"); };
+                if k.trim().is_empty() { bail!("invalid --header '{kv}' (empty header name)"); }
+                header_map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+            let spec = McpServerSpec { command: cmd, args, env: env_map, url, headers: header_map };
             let fp = spec.fingerprint();
             edit_ext_mcp(data_dir, &format!("feat(mcp/{name}): add MCP server"), |m| { m.insert(name.clone(), spec); })?;
             store.approve_mcp_hash(&name, fp);
-            let cached = make_mgr(&store).probe_server(&name).await.ok();
-            let route = auto_route(&mcp_route_subject(&name, cached.as_ref()), store.mcps.get(&name), "user", &settings, None).await;
-            f.ok(format!("Added MCP '{name}' ({} tools) -> {} ({})", cached.as_ref().map(|c| c.tools.len()).unwrap_or(0), format_badges(&route.agents), route.rationale));
+            let cached = match make_mgr(&store).probe_server(&name).await {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = edit_ext_mcp(data_dir, &format!("chore(mcp/{name}): rollback failed MCP server"), |m| { m.remove(&name); });
+                    store.approved_mcp_hashes.remove(&name);
+                    return Err(e).with_context(|| format!("probe MCP server '{name}' failed (changes rolled back)"));
+                }
+            };
+            let route = auto_route(&mcp_route_subject(&name, Some(&cached)), store.mcps.get(&name), "user", &settings, None).await;
+            f.ok(format!("Added MCP '{name}' ({} tools) -> {} ({})", cached.tools.len(), format_badges(&route.agents), route.rationale));
             store.mcps.insert(name, route); store.save_to(&store_path)?;
         }
         McpCommands::Remove { name } => {
@@ -200,16 +216,22 @@ pub async fn run_mcp_cli(action: Option<McpCommands>, ws: &Path, cfg_dir: &Path,
             store.mcps.insert(name, route); store.save_to(&store_path)?;
         }
         McpCommands::Call { server, tool, args } => {
-            let parsed: serde_json::Value = serde_json::from_str(&args).unwrap_or_else(|_| serde_json::json!({}));
-            if !try_bridge(BridgeOp::McpCall { server: server.clone(), tool: tool.clone(), arguments: parsed.clone() }, "mcp call failed").await? { print_and_check(&make_mgr(&store).call_tool(&server, &tool, parsed, AgentRole::Executor).await, "Error", "mcp call failed")?; }
+            let parsed: serde_json::Value = serde_json::from_str(&args).with_context(|| format!("invalid JSON for `mochi mcp call --args`: {args}"))?;
+            let (ok, out) = make_mgr(&store).call_tool_typed(&server, &tool, parsed, AgentRole::Executor).await;
+            println!("{out}");
+            if !ok { bail!("mcp call failed"); }
         }
-        McpCommands::Read { server, uri } => if !try_bridge(BridgeOp::McpReadResource { server: server.clone(), uri: uri.clone() }, "mcp read failed").await? { print_and_check(&make_mgr(&store).read_resource(&server, &uri, AgentRole::Executor).await, "Error", "mcp read failed")?; },
+        McpCommands::Read { server, uri } => {
+            let (ok, out) = make_mgr(&store).read_resource_typed(&server, &uri, AgentRole::Executor).await;
+            println!("{out}");
+            if !ok { bail!("mcp read failed"); }
+        }
     }
     Ok(())
 }
 
 pub async fn run_plugin_cli(action: Option<PluginCommands>, ws: &Path, cfg_dir: &Path, data_dir: &Path) -> Result<()> {
-    let (store, settings, f) = (ExtensionsStore::load_from(&ExtensionsStore::path_in(cfg_dir)), load_settings(cfg_dir), CliFmt::auto());
+    let (store, settings, f) = (ExtensionsStore::load_from(&ExtensionsStore::path_in(cfg_dir)), load_settings(cfg_dir)?, CliFmt::auto());
     let set_en = |name: &str, en: bool| -> Result<()> { set_plugin_enabled(name, en, cfg_dir)?; f.ok(format!("Plugin '{name}' {} (along with bundled skills & MCPs).", if en { "enabled" } else { "disabled" })); Ok(()) };
     match action.unwrap_or(PluginCommands::List) {
         PluginCommands::List => {
@@ -232,7 +254,7 @@ pub async fn run_plugin_cli(action: Option<PluginCommands>, ws: &Path, cfg_dir: 
 }
 
 pub async fn run_web_cli(action: WebCommands, cfg_dir: &Path, data_dir: &Path) -> Result<()> {
-    let s = load_settings(cfg_dir);
+    let s = load_settings(cfg_dir)?;
     match action {
         WebCommands::Search { query, category, location, language, page, fresh, limit } => {
             let opts = crate::web_search::SearchOptions { category: category.as_deref(), limit, fresh, location: location.as_deref(), language: language.as_deref(), page };
@@ -247,7 +269,15 @@ pub async fn run_web_cli(action: WebCommands, cfg_dir: &Path, data_dir: &Path) -
         WebCommands::Fetch { urls, format, render } => {
             let fetcher = WebFetcher::new(DEFAULT_MAX_CHARS, false).with_tinyfish(s.is_tinyfish_active().then(|| s.resolve_tinyfish_api_key()).flatten(), None).with_firecrawl(s.is_firecrawl_active(), s.resolve_firecrawl_api_key(), None);
             let opts = crate::web_fetch::FetchOptions { format: crate::tinyfish::TinyFetchFormat::parse(format.as_deref()), render };
-            for (i, res) in fetcher.fetch_batch(&urls, opts).await.into_iter().enumerate() { if i > 0 { println!("\n---\n"); } match res { Ok(p) => println!("{}", p.format_compact()), Err(e) => CliFmt::stderr().err(format!("Error fetching {}: {e}", urls[i])) } }
+            let mut ok_count = 0usize;
+            for (i, res) in fetcher.fetch_batch(&urls, opts).await.into_iter().enumerate() {
+                if i > 0 { println!("\n---\n"); }
+                match res {
+                    Ok(p) => { ok_count += 1; println!("{}", p.format_compact()); }
+                    Err(e) => CliFmt::stderr().err(format!("Error fetching {}: {e}", urls[i])),
+                }
+            }
+            if ok_count == 0 { bail!("all {} URL fetch(es) failed", urls.len()); }
         }
     }
     Ok(())
@@ -255,7 +285,7 @@ pub async fn run_web_cli(action: WebCommands, cfg_dir: &Path, data_dir: &Path) -
 
 pub async fn run_ext_cli(action: Option<ExtCommands>, ws: &Path, cfg_dir: &Path, data_dir: &Path) -> Result<()> {
     let (cfg_path, store, f) = (cfg_dir.join("config.json"), ExtensionsStore::load_from(&ExtensionsStore::path_in(cfg_dir)), CliFmt::auto());
-    let mut settings = UserSettings::load_from(&cfg_path).unwrap_or_default();
+    let mut settings = load_settings(cfg_dir)?;
     let trusted: Vec<String> = SessionStore::new(data_dir.to_path_buf()).ensure_project(ws).ok().map(|p| p.trusted_mcp_servers).unwrap_or_default();
     match action.unwrap_or(ExtCommands::Status) {
         ExtCommands::Status => {
@@ -290,10 +320,10 @@ pub async fn run_ext_cli(action: Option<ExtCommands>, ws: &Path, cfg_dir: &Path,
             f.heading("Extensions Git History");
             for c in commits { println!("  {}{}{}  {:<56} {}{}{}", f.accent, c.sha, f.reset, c.subject, f.dim, c.date, f.reset); } println!();
         }
-        ExtCommands::Search { queries, limit } => if !try_bridge(BridgeOp::ExtSearch { queries: queries.clone() }, "extension search failed").await? {
+        ExtCommands::Search { queries, limit } => {
             let (hits, total) = search_extensions_fts_batch(ws, data_dir, None, &store, None, &queries, limit)?;
             if total == 0 { f.info("0 extensions installed."); } else if hits.is_empty() { f.info(format!("0/{total} extensions matched.")); } else { for h in hits { println!("  [{} · {}] {:<24} {}", h.kind, h.scope, h.name, h.description); } }
-        },
+        }
         ExtCommands::Adapt { sources, goal } => {
             let chain = ProviderChainClient::from_settings(&settings, None).ok_or_else(|| anyhow::anyhow!("No LLM provider configured. Run `mochi setup` first."))?;
             let (llm, cfg) = (Arc::new(chain) as Arc<dyn crate::llm::LlmClient>, MochiConfig::for_workspace(ws).with_settings(&settings));

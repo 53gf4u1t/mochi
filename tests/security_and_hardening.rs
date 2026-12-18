@@ -255,13 +255,10 @@ fn tui_queues_permissions_fifo_renders_over_200_feed_events_and_scopes_conversat
     cfg2.conversation_id = Some("conv-2".into());
     st.apply_update(UiUpdate::ConversationLoaded {
         config: Box::new(cfg2),
-        chat_lines: vec![
-            "User: a".into(),
-            "Comp: b".into(),
-            "User: c".into(),
-            "Comp: d".into(),
-        ],
-        chat_timestamps: vec![None; 4],
+        chat_entries: ["User: a", "Companion: b", "User: c", "Companion: d"]
+            .into_iter()
+            .map(|l| mochi::tui_state::ChatEntry::new(l, None))
+            .collect(),
         pending_question: None,
         ledger: LivingLedger::default(),
     });

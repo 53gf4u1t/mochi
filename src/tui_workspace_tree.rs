@@ -265,7 +265,14 @@ pub fn load_thread_preview(path: &Path, role_label: &str) -> Vec<ThreadDisplayEn
             ResponseItem::FunctionCallOutput { call_id, output } => {
                 let (tool, brief) = pending_calls.remove(&call_id).unwrap_or_else(|| ("tool".into(), String::new()));
                 let first = output.lines().next().unwrap_or("").trim();
-                let ok = !output.contains("exit=") || output.contains("exit=0") || first.starts_with("OK:");
+                let exit_code = first.split_once("exit=").and_then(|(_, rest)| {
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+                    digits.parse::<i32>().ok()
+                });
+                let ok = match exit_code {
+                    Some(code) => code == 0,
+                    None => !first.starts_with("Blocked [") && !first.starts_with("Error:") && !first.starts_with("rejected:"),
+                };
                 let summary = if brief.is_empty() { truncate_chars(first, 64) }
                     else if first.is_empty() { brief } else { format!("{brief}  ·  {}", truncate_chars(first, 36)) };
                 entries.push(ThreadDisplayEntry::ToolChip { tool, summary, ok });

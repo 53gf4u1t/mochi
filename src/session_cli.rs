@@ -95,8 +95,8 @@ pub fn handle_tui_chat_action(act: ChatUiAction, config: &MochiConfig, settings:
     let (proj, cid) = (store.ensure_project(&config.workspace_dir)?, config.conversation_id.clone().unwrap_or_else(|| "default".into()));
     let reload = |p: &ProjectMeta, id: &str| -> Result<UiUpdate> {
         let next_cfg = MochiConfig::for_workspace(&p.root_path).with_settings(settings).with_global_user_store().with_conversation(&store, p, &store.load_conversation(&p.id, id)?);
-        let (chat_lines, chat_timestamps, pending_question) = hydrate_companion_session_with_meta(&next_cfg, settings);
-        Ok(UiUpdate::ConversationLoaded { ledger: LivingLedger::load(next_cfg.ledger_path()).unwrap_or_default(), config: Box::new(next_cfg), chat_lines, chat_timestamps, pending_question })
+        let (chat_entries, pending_question) = hydrate_companion_session_with_meta(&next_cfg, settings);
+        Ok(UiUpdate::ConversationLoaded { ledger: LivingLedger::load(next_cfg.ledger_path()).unwrap_or_default(), config: Box::new(next_cfg), chat_entries, pending_question })
     };
     match act {
         ChatUiAction::List => Ok(UiUpdate::ChatLine(format!("Conversations:\n{}", store.list_conversations(&proj.id)?.into_iter().map(|c| format!(" {} {} | {} (sub={}){}", if proj.active_conversation_id.as_deref() == Some(&c.id) { "*" } else { " " }, c.id, c.title, c.subconversations.len(), if is_conversation_archived(&store, &proj.id, &c.id) { " [archived]" } else { "" })).collect::<Vec<_>>().join("\n")))),

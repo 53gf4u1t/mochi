@@ -126,6 +126,35 @@ class TestBenchmarkRunner(unittest.TestCase):
                 self.assertEqual(got, expected)
                 run_mock.assert_not_called()
 
+    def test_strip_provider_prefix_and_streaming_summarize_job(self) -> None:
+        import json
+
+        self.assertEqual(bench_run._strip_provider_prefix("openrouter:z-ai/glm-5.1"), "z-ai/glm-5.1")
+        self.assertEqual(bench_run._strip_provider_prefix("opencode:muse-ember-1.1"), "muse-ember-1.1")
+        self.assertEqual(bench_run._strip_provider_prefix("freellmapi:auto"), "auto")
+        self.assertEqual(bench_run._strip_provider_prefix("anthropic/claude-sonnet-4"), "anthropic/claude-sonnet-4")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp)
+            trial_dir = job_dir / "t1"
+            (trial_dir / "agent").mkdir(parents=True)
+            (trial_dir / "result.json").write_text(json.dumps({
+                "task_name": "demo-task",
+                "verifier_result": {"rewards": {"reward": 1.0}},
+            }), encoding="utf-8")
+            (trial_dir / "agent" / "system.jsonl").write_text(
+                json.dumps({"event": "llm_call", "session": "specifier", "model": "openrouter:z-ai/glm-5.1:free", "input_tokens": 1000, "cached_tokens": 500, "output_tokens": 200, "latency_ms": 400}) + "\n"
+                + json.dumps({"event": "run_summary", "outcome": "done", "model": "openrouter:z-ai/glm-5.1:free", "input_tokens": 1000, "cached_tokens": 500, "output_tokens": 200, "timings": {"wall_ms": 1200, "llm_wait_ms": 400, "local_overhead_ms": 800}, "resources": {"self_peak_rss_mb": 42.5}}) + "\n",
+                encoding="utf-8",
+            )
+            fake_pricing = {"openrouter:z-ai/glm-5.1:free": {"paid_model": "z-ai/glm-5.1", "input": 1e-6, "cache_read": 2.5e-7, "output": 4e-6}}
+            with mock.patch.object(bench_run, "fetch_paid_pricing", return_value=fake_pricing):
+                summary = bench_run.summarize_job("tbench-cpu", "ds", job_dir, "abc123456789")
+            self.assertEqual(summary["passed"], 1)
+            self.assertEqual(summary["by_role"]["specifier"]["calls"], 1)
+            self.assertNotIn("calls", summary["trials"][0])
+            self.assertGreater(summary["theoretical_paid_cost_usd"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

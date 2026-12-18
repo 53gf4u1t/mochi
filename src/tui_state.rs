@@ -144,6 +144,22 @@ pub struct PendingProviderError {
     pub role: ModelRole, pub provider: String, pub model: String, pub error: String, pub retry_action: Option<RetryableAction>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatEntry { pub line: String, pub timestamp: Option<String> }
+
+impl ChatEntry {
+    pub fn new(line: impl Into<String>, timestamp: Option<String>) -> Self { Self { line: line.into(), timestamp } }
+}
+
+pub const MAX_CHAT_HISTORY: usize = 500;
+
+#[derive(Debug, Clone)]
+pub struct ExtRowData {
+    pub kind: &'static str, pub enabled: bool, pub untrusted: bool, pub name: String,
+    pub agents: Vec<crate::ext_router::AgentRole>, pub plugin_counts: Option<(usize, usize)>,
+    pub source: String, pub description: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum UiUpdate {
     Scoped { conv_id: String, inner: Box<UiUpdate> },
@@ -154,10 +170,14 @@ pub enum UiUpdate {
     ProbesGenerated(Vec<ProbeSpec>), ExecEvent(ExecutorEvent), EscalationNeeded(PendingEscalation),
     PermissionNeeded(PendingPermissionView), ProviderError(PendingProviderError),
     ConversationLoaded {
-        config: Box<MochiConfig>, chat_lines: Vec<String>, chat_timestamps: Vec<Option<String>>,
+        config: Box<MochiConfig>, chat_entries: Vec<ChatEntry>,
         pending_question: Option<ClarifyingQuestion>, ledger: LivingLedger,
     },
     SetupProgress(String), SetupFinished(SetupReadiness), SetupCatalogLoaded(Vec<ModelOption>),
+    ReadinessLoaded(SetupReadiness),
+    ExtDataLoaded { rev: u64, rows: Vec<ExtRowData>, git_commits: usize },
+    ExtSynced { rev: u64, summary: std::result::Result<String, String> },
+    SessionsLoaded(Vec<crate::tui_sessions::SessionItem>),
     OAuthCode(String, String), OAuthDone(std::result::Result<OauthTokens, String>),
     CloneTuneUpdate(TrainerTelemetry), ExecFinished(String),
     ThreadMessageDone { target: ThreadTarget, reply: String }, WorkerError(String),
@@ -171,13 +191,15 @@ pub enum UiCommand {
     ResolveEscalation { escalation: PendingEscalation, resolution: String, reasoning: String },
     CancelActiveWork, ProviderSwitched, ManageChat(ChatUiAction), ReplyPermission(PermissionDecision),
     RunSetupBootstrap, RunOAuthLogin { cancel: Arc<AtomicBool> }, FetchCatalog(Vec<String>),
+    RefreshReadiness, RefreshExtData { rev: u64 }, RefreshSessions,
+    SyncExtensions { ok_prefix: Option<String>, rev: u64 },
 }
 
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub view: ActiveView, pub chat_focus: ChatFocus, pub pre_perm_focus: ChatFocus,
     pub theme: Theme, pub theme_palette: ThemePalette, pub theme_path: PathBuf, pub theme_cursor: usize,
-    pub chat_history: Vec<String>, pub chat_timestamps: Vec<Option<String>>, pub chat_epoch: u64,
+    pub chat_history: Vec<ChatEntry>, pub chat_epoch: u64,
     pub streaming_reply: String, pub input: String, pub note_input: String, pub question_custom: String,
     pub option_cursor: usize, pub question_selected: BTreeSet<usize>, pub question_minimized: bool,
     pub perm_cursor: usize, pub slash_cursor: usize, pub slash_dismissed: bool,
@@ -203,6 +225,7 @@ pub struct AppState {
     pub progress_cursor: usize, pub left_rail_open: bool, pub right_rail_open: bool, pub last_term_w: u16,
     pub settings_section: usize, pub settings_focus: SettingsFocus, pub general_cursor: usize,
     pub ext_cursor: usize, pub ext_subview: usize, pub ext_rev: u64,
+    pub ext_rows: Vec<ExtRowData>, pub ext_git_commits: usize, pub cached_readiness: SetupReadiness,
     pub editing_persona: bool, pub help_open: bool, pub should_quit: bool,
 }
 
@@ -217,7 +240,7 @@ impl AppState {
     }
     pub fn from_config_with_data_dir(config: &MochiConfig, settings: &UserSettings, config_path: PathBuf, data_dir: PathBuf) -> Self {
         let ledger = LivingLedger::load(config.ledger_path()).unwrap_or_default();
-        let (chat_history, chat_timestamps, pending_question) = hydrate_companion_session_with_meta(config, settings);
+        let (chat_history, pending_question) = hydrate_companion_session_with_meta(config, settings);
         let init_focus = if pending_question.is_some() { ChatFocus::QuestionOptions } else { ChatFocus::Composer };
         let readiness = check_readiness(&config_path, &data_dir, settings);
         let quick_picker = ModelPickerState::from_settings(settings, None);
@@ -231,7 +254,7 @@ impl AppState {
         wizard.workspace_dir = config.workspace_dir.clone();
         Self {
             view: ActiveView::Chat, chat_focus: init_focus, pre_perm_focus: init_focus,
-            theme, theme_palette, theme_path, theme_cursor, chat_history, chat_timestamps, chat_epoch: 0,
+            theme, theme_palette, theme_path, theme_cursor, chat_history, chat_epoch: 0,
             streaming_reply: String::new(), input: String::new(), note_input: String::new(), question_custom: String::new(),
             option_cursor: 0, question_selected: BTreeSet::new(), question_minimized: false,
             perm_cursor: 0, slash_cursor: 0, slash_dismissed: false,
@@ -259,6 +282,7 @@ impl AppState {
             progress_cursor: 0, left_rail_open: settings.chat_left_rail, right_rail_open: settings.chat_right_rail,
             last_term_w: 132, settings_section: 0, settings_focus: SettingsFocus::Sidebar,
             general_cursor: 0, ext_cursor: 0, ext_subview: 0, ext_rev: 0,
+            ext_rows: Vec::new(), ext_git_commits: 0, cached_readiness: readiness,
             editing_persona: false, help_open: false, should_quit: false,
         }
     }
@@ -364,8 +388,12 @@ impl AppState {
         self.busy = active;
     }
     pub fn push_chat_line(&mut self, line: String, timestamp: Option<String>) {
-        while self.chat_timestamps.len() < self.chat_history.len() { self.chat_timestamps.push(None); }
-        self.chat_history.push(line); self.chat_timestamps.push(timestamp);
+        self.chat_history.push(ChatEntry::new(line, timestamp));
+        if self.chat_history.len() > MAX_CHAT_HISTORY {
+            let excess = self.chat_history.len() - MAX_CHAT_HISTORY;
+            self.chat_history.drain(..excess);
+            self.chat_epoch = self.chat_epoch.wrapping_add(1);
+        }
     }
     pub fn push_feed_line(&mut self, line: String) {
         if !line.starts_with("Idle ") && !line.starts_with("Idle —") {
@@ -381,7 +409,7 @@ impl AppState {
             UiUpdate::Scoped { conv_id, inner } => if self.conv_id.as_deref().is_none_or(|cur| cur == conv_id.as_str()) { self.apply_update(*inner); },
             UiUpdate::ChatLine(line) => { self.streaming_reply.clear(); self.push_chat_line(line, Some(crate::openai_types::format_utc_hm(crate::llm::now_unix_ms()))); }
             UiUpdate::ChatStreamDelta(delta) => self.streaming_reply.push_str(&delta),
-            UiUpdate::PhaseMilestone(msg) => self.chat_history.push(format!("Milestone: {msg}")),
+            UiUpdate::PhaseMilestone(msg) => self.push_chat_line(format!("Milestone: {msg}"), None),
             UiUpdate::CompanionPhase(ph) => { self.companion_phase = ph; self.sync_phase_clock(); }
             UiUpdate::PipelinePhase(ph) => { self.pipeline_phase = ph; self.sync_phase_clock(); }
             UiUpdate::ProbeStageUpdated { probe_name, stage } => { self.probe_stages.insert(probe_name, stage); }
@@ -428,17 +456,17 @@ impl AppState {
             UiUpdate::ProviderError(err) => {
                 self.clear_transient_work();
                 let prov_lbl = UserSettings::provider_label_for(&err.provider);
-                self.chat_history.push(format!("Sys: {} error ({} on {prov_lbl}): {}", err.role.label(), err.model, err.error));
+                self.push_chat_line(format!("Sys: {} error ({} on {prov_lbl}): {}", err.role.label(), err.model, err.error), None);
                 self.status_whisper = format!("{} failed on {prov_lbl} — change model, switch profile, or stop", err.role.label());
                 self.active_error = None; self.error_cursor = 0; self.pending_provider_error = Some(err);
                 if self.pending_permission.is_none() { self.chat_focus = ChatFocus::ProviderError; }
                 self.sync_phase_clock();
             }
-            UiUpdate::ConversationLoaded { config, chat_lines, chat_timestamps, pending_question, ledger } => {
+            UiUpdate::ConversationLoaded { config, chat_entries, pending_question, ledger } => {
                 self.clear_transient_work();
                 self.conv_label = conv_label_for(&config); self.project_label = config.project_name;
                 self.project_id = config.project_id; self.conv_id = config.conversation_id; self.workspace_dir = config.workspace_dir;
-                self.chat_history = chat_lines; self.chat_timestamps = chat_timestamps; self.chat_epoch = self.chat_epoch.wrapping_add(1);
+                self.chat_history = chat_entries; self.chat_epoch = self.chat_epoch.wrapping_add(1);
                 self.ledger = ledger; self.view = ActiveView::Chat;
                 self.probes.clear(); self.probe_badges.clear(); self.probe_stages.clear();
                 self.executor_feed = vec![IDLE_FEED.into()]; self.feed_seq = self.feed_seq.wrapping_add(1);
@@ -451,11 +479,31 @@ impl AppState {
             }
             UiUpdate::SetupProgress(msg) => self.wizard.push_log(msg),
             UiUpdate::SetupFinished(r) => {
-                self.wizard.bootstrapping = false; self.wizard.readiness = r; self.wizard.step = WizardStep::Summary;
+                self.wizard.bootstrapping = false; self.cached_readiness = r.clone(); self.wizard.readiness = r; self.wizard.step = WizardStep::Summary;
                 self.push_toast(ToastItem::success("Runtime setup complete"));
                 if self.wizard.readiness.is_complete() { self.status_whisper = "Setup complete — ready.".into(); }
             }
             UiUpdate::SetupCatalogLoaded(models) => { self.wizard.apply_live_catalog(models.clone()); self.quick_picker.apply_live_catalog(models); }
+            UiUpdate::ReadinessLoaded(r) => { self.cached_readiness = r.clone(); self.wizard.readiness = r; }
+            UiUpdate::ExtDataLoaded { rev, rows, git_commits } => {
+                if rev >= self.ext_rev {
+                    self.ext_rows = rows;
+                    self.ext_git_commits = git_commits;
+                    if !self.ext_rows.is_empty() { self.ext_cursor = self.ext_cursor.min(self.ext_rows.len() - 1); } else { self.ext_cursor = 0; }
+                }
+            }
+            UiUpdate::ExtSynced { rev, summary } => {
+                if rev >= self.ext_rev { self.ext_rev = rev.wrapping_add(1); }
+                match summary {
+                    Ok(msg) => self.push_toast(ToastItem::success(msg)),
+                    Err(e) => self.push_toast(ToastItem::error("Sync failed", e)),
+                }
+            }
+            UiUpdate::SessionsLoaded(items) => {
+                self.sessions.items = items;
+                let active = self.sessions.items.iter().position(|it| it.is_active).unwrap_or(0);
+                self.sessions.cursor = if self.sessions.items.is_empty() { 0 } else { active.min(self.sessions.items.len() - 1) };
+            }
             UiUpdate::OAuthCode(url, code) => self.wizard.apply_oauth_code(&url, &code),
             UiUpdate::OAuthDone(r) => if let Ok(s) = self.wizard.apply_oauth_done(r) { self.quick_picker.sync_from_settings(&s); self.settings = s; },
             UiUpdate::CloneTuneUpdate(ev) => {
@@ -467,7 +515,7 @@ impl AppState {
             }
             UiUpdate::ExecFinished(msg) => {
                 self.pipeline_phase = PipelinePhase::Idle; self.status_whisper = msg.clone();
-                self.push_feed_line(msg.clone()); self.chat_history.push(format!("Milestone: ✓ {msg}"));
+                self.push_feed_line(msg.clone()); self.push_chat_line(format!("Milestone: ✓ {msg}"), None);
                 self.refresh_workspace_tree();
                 if self.is_zoomed_thread() { self.zoom_thread(self.active_thread.clone()); }
                 if self.view != ActiveView::Chat { self.push_toast(ToastItem::success(msg)); }

@@ -125,7 +125,8 @@ class MochiHarborAdapter(BaseInstalledAgent):
                     "  elif command -v dnf >/dev/null 2>&1; then "
                     "    dnf install -y -q $MISSING; "
                     "  elif command -v apk >/dev/null 2>&1; then "
-                    "    apk add --no-cache git gcc musl-dev curl; "
+                    "    APK_MISSING=$(echo \"$MISSING\" | sed 's/libc6-dev/musl-dev/g'); "
+                    "    apk add --no-cache $APK_MISSING; "
                     "  fi; "
                     "  if ! command -v cc >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1; then "
                     "    ln -sf \"$(command -v gcc)\" /usr/local/bin/cc; "
@@ -241,9 +242,12 @@ class MochiHarborAdapter(BaseInstalledAgent):
         profile_setup = ""
         if use_profile:
             prof_cfg = _load_active_profile_config()
-            if prof_cfg:
-                prof_json = json.dumps(prof_cfg)
-                profile_setup = f"printf '%s' {shlex.quote(prof_json)} > /var/lib/mochi-bench/cfg/config.json; "
+            if not prof_cfg:
+                raise ValueError(
+                    f"Requested `{clean_model}`, but no active Mochi profile configuration was found in host config.json."
+                )
+            prof_json = json.dumps(prof_cfg)
+            profile_setup = f"printf '%s' {shlex.quote(prof_json)} > /var/lib/mochi-bench/cfg/config.json; "
         model_flag = "" if use_profile else f"--model {shlex.quote(clean_model)} "
 
         cmd = (
@@ -270,9 +274,9 @@ class MochiHarborAdapter(BaseInstalledAgent):
         """Snapshot Mochi probes, adapters, ledger & subconversations into `/logs/agent/mochi_artifacts/`."""
         archive_cmd = (
             "mkdir -p /logs/agent/mochi_artifacts; "
-            "CONV_DIR=$(find /var/lib/mochi-bench/data -maxdepth 6 -name 'ledger.json' -printf '%h\\n' 2>/dev/null | head -n 1 || true); "
+            "CONV_DIR=$(find /var/lib/mochi-bench/data -maxdepth 6 -name 'ledger.json' -exec dirname {} \\; 2>/dev/null | sort -u | head -n 1 || true); "
             "if [ -z \"$CONV_DIR\" ]; then "
-            "  CONV_DIR=$(find /var/lib/mochi-bench/data -maxdepth 6 -type d -name 'subconversations' -printf '%h\\n' 2>/dev/null | head -n 1 || true); "
+            "  CONV_DIR=$(find /var/lib/mochi-bench/data -maxdepth 6 -type d -name 'subconversations' -exec dirname {} \\; 2>/dev/null | sort -u | head -n 1 || true); "
             "fi; "
             "if [ -n \"$CONV_DIR\" ] && [ -d \"$CONV_DIR\" ]; then "
             "  cp -a \"$CONV_DIR/ledger.json\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
@@ -286,8 +290,8 @@ class MochiHarborAdapter(BaseInstalledAgent):
         )
         try:
             await self.exec_as_agent(environment, command=archive_cmd)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[mochi] archive_artifacts warning: {e}", file=sys.stderr)
 
     def populate_context_post_run(self, context: AgentContext) -> None:
         log_path = Path(self.logs_dir) / "system.jsonl"

@@ -137,13 +137,14 @@ pub(crate) fn read_secret_line() -> Result<String> { if io::stdin().is_terminal(
 
 pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, non_interactive: bool) -> Result<bool> {
     if !non_interactive && io::stdin().is_terminal() && io::stdout().is_terminal() { return run_interactive_setup_wizard(cfg_path, data_dir, skip_downloads); }
-    let (f, mut settings) = (CliFmt::auto(), UserSettings::load_from(cfg_path).unwrap_or_default());
+    let mut settings = if cfg_path.exists() { UserSettings::load_from(cfg_path)? } else { UserSettings::default() };
+    let f = CliFmt::auto();
     let show = |r: &SetupReadiness| for l in r.checklist_lines() { if let Some(rest) = l.strip_prefix("[x] ") { f.ok(rest); } else { f.warn(l.trim_start_matches("[ ] ")); } };
     f.heading("Mochi Setup"); f.kv("Defaults", format!("Comp/Spec {DEFAULT_COMPANION_MODEL} · Exec {DEFAULT_EXECUTOR_MODEL} · Decider {DEFAULT_DECIDER_MODEL}")); println!();
     show(&check_readiness(cfg_path, data_dir, &settings));
     if io::stdin().is_terminal() {
-        let p = prompt_line(&format!("\nProvider (openrouter / opencode) [current: {}] (Enter to keep): ", settings.provider))?.trim().to_ascii_lowercase();
-        if matches!(p.as_str(), "openrouter" | "opencode") && p != settings.provider { settings.apply_provider_defaults(&p); }
+        let p = prompt_line(&format!("\nProvider (openrouter / opencode / freellmapi) [current: {}] (Enter to keep): ", settings.provider))?.trim().to_ascii_lowercase();
+        if matches!(p.as_str(), "openrouter" | "opencode" | "freellmapi") && p != settings.provider { settings.apply_provider_defaults(&p); }
         let cur = settings.credential_for(&settings.provider).map(|c| c.summary()).unwrap_or_else(|| "(unset)".into());
         let mut did_oauth = false;
         if settings.provider == "opencode" && crate::auth::opencode_oauth_enabled() && matches!(prompt_line(&format!("OpenCode auth method (api-key / oauth) [current: {cur}] (Enter for api-key): "))?.trim().to_ascii_lowercase().as_str(), "oauth" | "browser" | "login") {
@@ -191,6 +192,13 @@ pub fn run_uninstall_cmd(yes: bool, all: bool, delete_models: bool, delete_data:
     let custom_env = std::env::var("MOCHI_CONFIG_DIR").is_ok() || std::env::var("MOCHI_DATA_DIR").is_ok();
     if !yes && !matches!(prompt_line(&format!("Uninstall Mochi binary & caches (delete_models={del_m}, delete_data={del_d})? [y/N]: "))?.trim().to_ascii_lowercase().as_str(), "y" | "yes") { println!("Aborted."); return Ok(()); }
     for p in uninstall_dirs(&cfg_dir, &data_dir, !custom_env, del_m, del_d)? { println!("Removed {}", p.display()); }
-    if !custom_env && let Ok(home) = std::env::var("HOME") { for bin in [PathBuf::from(&home).join(".cargo/bin/mochi"), PathBuf::from(&home).join(".local/bin/mochi")] { if bin.symlink_metadata().is_ok() { let _ = fs::remove_file(&bin); println!("Removed {}", bin.display()); } } }
+    if !custom_env && let Ok(home) = std::env::var("HOME") {
+        for bin in [PathBuf::from(&home).join(".cargo/bin/mochi"), PathBuf::from(&home).join(".local/bin/mochi")] {
+            if bin.symlink_metadata().is_ok() {
+                fs::remove_file(&bin).with_context(|| format!("remove installed binary {}", bin.display()))?;
+                println!("Removed {}", bin.display());
+            }
+        }
+    }
     println!("Mochi uninstall complete."); Ok(())
 }

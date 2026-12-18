@@ -24,8 +24,8 @@ impl WizardStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ProfileSubView { List, Configure, EditModels, Create, Rename }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ProfileAction { SetActive, EditModels, Rename, Delete }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ProviderAction { OAuthLogin, EditKey, EditEndpoint, ToggleEnabled, SignOut }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WizardAction { None, StartBootstrap, Close, Launch, FetchCatalog, StartOAuthLogin, BackToSidebar, CycleTurnBudget, ToggleClonePause, ExtensionsSynced }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WizardAction { None, StartBootstrap, Close, Launch, FetchCatalog, StartOAuthLogin, BackToSidebar, CycleTurnBudget, ToggleClonePause, ExtensionsSynced, SyncExtensions(Option<String>) }
 
 #[derive(Clone)]
 pub struct SetupWizardState {
@@ -231,7 +231,7 @@ fn sync_ext_store(w: &mut SetupWizardState, ok_prefix: Option<&str>) {
 }
 pub fn run_ext_sync_with_toast(w: &mut SetupWizardState) { sync_ext_store(w, None); }
 
-fn handle_step_key(w: &mut SetupWizardState, chat_history: &mut Vec<String>, code: KeyCode, standalone: bool, has_turn_budget: bool, has_clone_pause: bool) -> WizardAction {
+fn handle_step_key(w: &mut SetupWizardState, chat_history: &mut Vec<crate::tui_state::ChatEntry>, code: KeyCode, standalone: bool, has_turn_budget: bool, has_clone_pause: bool) -> WizardAction {
     if w.bootstrapping { return if code != KeyCode::Escape { WizardAction::None } else if standalone { w.active = false; WizardAction::Close } else { WizardAction::BackToSidebar }; }
     if w.oauth_in_progress { if code == KeyCode::Escape { w.cancel_oauth_login(); } return WizardAction::None; }
     if w.is_editing_key() { return handle_key_edit(w, chat_history, code); }
@@ -280,25 +280,29 @@ fn handle_step_key(w: &mut SetupWizardState, chat_history: &mut Vec<String>, cod
             KeyCode::Enter if !w.readiness.is_complete() => { w.bootstrapping = true; w.push_log(if standalone { "Starting local runtime & RAG model bootstrap…" } else { "Preparing local runtime & memory model — this may take a minute…" }.into()); WizardAction::StartBootstrap }
             _ => WizardAction::None,
         },
-        WizardStep::Summary if code == KeyCode::Enter => { let _ = w.persist_settings(); w.active = false; WizardAction::Launch }
+        WizardStep::Summary if code == KeyCode::Enter => { persist_if_err_toast(w); w.active = false; WizardAction::Launch }
         _ => WizardAction::None,
     }
 }
 
-pub fn handle_inline_pane_key(w: &mut SetupWizardState, kind: ConfigPaneKind, chat_history: &mut Vec<String>, code: KeyCode, has_turn_budget: bool, has_clone_pause: bool) -> WizardAction {
+pub fn handle_inline_pane_key(w: &mut SetupWizardState, kind: ConfigPaneKind, chat_history: &mut Vec<crate::tui_state::ChatEntry>, code: KeyCode, has_turn_budget: bool, has_clone_pause: bool) -> WizardAction {
     w.step = match kind {
         ConfigPaneKind::Providers => WizardStep::ProviderKey, ConfigPaneKind::Profiles => WizardStep::Profiles, ConfigPaneKind::Search => WizardStep::Search,
         ConfigPaneKind::Extensions => WizardStep::Extensions, ConfigPaneKind::Clone => WizardStep::CloneTune, ConfigPaneKind::Runtime => WizardStep::Install,
     };
     handle_step_key(w, chat_history, code, false, has_turn_budget, has_clone_pause)
 }
-pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<String>, code: KeyCode) -> WizardAction { handle_wizard_key_mod(w, chat_history, code, Modifiers::NONE) }
-pub fn handle_wizard_key_mod(w: &mut SetupWizardState, chat_history: &mut Vec<String>, code: KeyCode, _mods: Modifiers) -> WizardAction { handle_step_key(w, chat_history, code, true, false, false) }
+pub fn handle_wizard_key(w: &mut SetupWizardState, chat_history: &mut Vec<crate::tui_state::ChatEntry>, code: KeyCode) -> WizardAction { handle_wizard_key_mod(w, chat_history, code, Modifiers::NONE) }
+pub fn handle_wizard_key_mod(w: &mut SetupWizardState, chat_history: &mut Vec<crate::tui_state::ChatEntry>, code: KeyCode, _mods: Modifiers) -> WizardAction { handle_step_key(w, chat_history, code, true, false, false) }
+
+fn persist_if_err_toast(w: &mut SetupWizardState) {
+    if let Err(e) = w.persist_settings() { w.push_toast(ToastItem::error("Failed to save settings", e.to_string())); }
+}
 
 fn handle_provider_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
     match w.provider_view {
         ProviderSubView::List if !step_cursor(code, UserSettings::ALL_PROVIDERS.len(), &mut w.provider_cursor) => match code {
-            KeyCode::Right => { let _ = w.persist_settings(); w.step = WizardStep::Profiles; w.profile_view = ProfileSubView::List; WizardAction::FetchCatalog }
+            KeyCode::Right => { persist_if_err_toast(w); w.step = WizardStep::Profiles; w.profile_view = ProfileSubView::List; WizardAction::FetchCatalog }
             KeyCode::Enter => { if let Some(p) = w.provider_at(w.provider_cursor) { w.open_provider_config(p); } WizardAction::None }
             _ => WizardAction::None,
         },
@@ -320,7 +324,7 @@ fn handle_provider_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction
 fn handle_search_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction {
     match w.search_view {
         ProviderSubView::List if !step_cursor(code, 5, &mut w.search_cursor) => match code {
-            KeyCode::Right => { let _ = w.persist_settings(); w.step = WizardStep::Extensions; }
+            KeyCode::Right => { persist_if_err_toast(w); w.step = WizardStep::Extensions; }
             KeyCode::Enter => match w.search_cursor {
                 3 => { w.freellmapi_search_enabled = !w.freellmapi_search_enabled; persist_toast(w, if w.freellmapi_search_enabled { "FreeLLMApi search enabled" } else { "FreeLLMApi search disabled" }); }
                 4 => { w.rustxng_enabled = !w.rustxng_enabled; persist_toast(w, if w.rustxng_enabled { "RustXNG enabled (installs lazily on first use or in Runtime)" } else { "RustXNG disabled" }); }
@@ -349,8 +353,11 @@ fn handle_extensions_step(w: &mut SetupWizardState, code: KeyCode, allow_next_st
     match code {
         KeyCode::Up | KeyCode::Char('k') => { w.ext_pane_cursor = w.ext_pane_cursor.saturating_sub(1); WizardAction::None }
         KeyCode::Down | KeyCode::Char('j') => { w.ext_pane_cursor = (w.ext_pane_cursor + 1).min(5); WizardAction::None }
-        KeyCode::Right if allow_next_step => { let _ = w.persist_settings(); w.step = WizardStep::CloneTune; WizardAction::None }
-        KeyCode::Char('s') => { run_ext_sync_with_toast(w); WizardAction::ExtensionsSynced }
+        KeyCode::Right if allow_next_step => { persist_if_err_toast(w); w.step = WizardStep::CloneTune; WizardAction::None }
+        KeyCode::Char('s') => {
+            if let Err(e) = w.persist_settings() { w.push_toast(ToastItem::error("Failed to save settings", e.to_string())); return WizardAction::None; }
+            WizardAction::SyncExtensions(None)
+        }
         KeyCode::Enter => {
             let (sync, msg) = match w.ext_pane_cursor {
                 0 => (true, flip(&mut w.extensions.sync_user_agents_skills, "Mirrored ~/.agents/skills (read-only)", "Disabled ~/.agents/skills mirror")),
@@ -360,14 +367,19 @@ fn handle_extensions_step(w: &mut SetupWizardState, code: KeyCode, allow_next_st
                 4 => (false, flip(&mut w.extensions.auto_evolve, "Self-improving extensions: Auto", "Self-improving extensions: Manual")),
                 _ => (false, flip(&mut w.extensions.confirm_new_mcps, "Confirm new host MCPs: Ask", "Confirm new host MCPs: Auto-trust")),
             };
-            if sync { sync_ext_store(w, Some(msg)); } else { persist_toast(w, msg); }
-            WizardAction::ExtensionsSynced
+            if sync {
+                if let Err(e) = w.persist_settings() { w.push_toast(ToastItem::error("Failed to save settings", e.to_string())); return WizardAction::None; }
+                WizardAction::SyncExtensions(Some(msg.to_string()))
+            } else {
+                persist_toast(w, msg);
+                WizardAction::ExtensionsSynced
+            }
         }
         _ => WizardAction::None,
     }
 }
 
-fn handle_key_edit(w: &mut SetupWizardState, chat_history: &mut Vec<String>, code: KeyCode) -> WizardAction {
+fn handle_key_edit(w: &mut SetupWizardState, chat_history: &mut Vec<crate::tui_state::ChatEntry>, code: KeyCode) -> WizardAction {
     let is_search = w.step == WizardStep::Search;
     let back = |w: &mut SetupWizardState| if is_search { w.search_view = ProviderSubView::Configure; } else { w.provider_view = ProviderSubView::Configure; };
     match code {
@@ -383,7 +395,7 @@ fn handle_key_edit(w: &mut SetupWizardState, chat_history: &mut Vec<String>, cod
                 Ok(s) => {
                     let p = w.editing_provider.clone();
                     if let Some(c) = s.credential_for(&p) {
-                        chat_history.push(format!("Saved {} credential ({}) 0600.", UserSettings::provider_label_for(&p), c.summary()));
+                        chat_history.push(crate::tui_state::ChatEntry::new(format!("Saved {} credential ({}) 0600.", UserSettings::provider_label_for(&p), c.summary()), None));
                         w.push_toast(ToastItem::success(format!("Saved {} API key", UserSettings::provider_label_for(&p))));
                     }
                     w.provider_view = ProviderSubView::List; return WizardAction::FetchCatalog;
@@ -399,7 +411,7 @@ fn handle_key_edit(w: &mut SetupWizardState, chat_history: &mut Vec<String>, cod
 fn handle_profiles_step(w: &mut SetupWizardState, code: KeyCode, has_turn_budget: bool) -> WizardAction {
     match w.profile_view {
         ProfileSubView::List if !step_cursor(code, w.profile_list_len() + usize::from(has_turn_budget), &mut w.profile_cursor) => match code {
-            KeyCode::Right => { let _ = w.persist_settings(); w.step = WizardStep::Search; w.search_view = ProviderSubView::List; WizardAction::None }
+            KeyCode::Right => { persist_if_err_toast(w); w.step = WizardStep::Search; w.search_view = ProviderSubView::List; WizardAction::None }
             KeyCode::Enter if has_turn_budget && w.profile_cursor == w.profile_list_len() => WizardAction::CycleTurnBudget,
             KeyCode::Enter => { if let Some((n, _)) = w.picker.profiles.get(w.profile_cursor).cloned() { w.open_profile_config(&n); } else { w.profile_name_input.clear(); w.profile_view = ProfileSubView::Create; } WizardAction::None }
             _ => WizardAction::None,
@@ -419,11 +431,11 @@ fn handle_profiles_step(w: &mut SetupWizardState, code: KeyCode, has_turn_budget
     }
 }
 
-enum WizardEv { Catalog(Vec<ModelOption>), Log(String), OAuthCode(String, String), OAuthDone(std::result::Result<OauthTokens, String>), Done(std::result::Result<SetupReadiness, String>) }
+enum WizardEv { Catalog(Vec<ModelOption>), Log(String), OAuthCode(String, String), OAuthDone(std::result::Result<OauthTokens, String>), Done(std::result::Result<SetupReadiness, String>), Toast(ToastItem) }
 
 #[derive(Clone)]
 struct WizardCtx {
-    state: Rc<RefCell<SetupWizardState>>, chat_log: Rc<RefCell<Vec<String>>>, panel: Rc<WizardPanel>,
+    state: Rc<RefCell<SetupWizardState>>, chat_log: Rc<RefCell<Vec<crate::tui_state::ChatEntry>>>, panel: Rc<WizardPanel>,
     theme: Theme, toasts: ToastHost, proxy: AppProxy, cp: PathBuf, dd: PathBuf, skip_downloads: bool, launch_flag: Rc<Cell<bool>>,
 }
 impl WizardCtx {
@@ -431,6 +443,19 @@ impl WizardCtx {
         match act {
             WizardAction::Close => return true,
             WizardAction::Launch => { self.launch_flag.set(true); return true; }
+            WizardAction::SyncExtensions(ok_prefix) => {
+                let (ws, dd, cur_s, prx) = (w.workspace_dir.clone(), self.dd.clone(), w.load_settings(), self.proxy.clone());
+                std::thread::spawn(move || {
+                    let toast = match crate::ext_store::sync_from_settings(&ws, &dd, &cur_s) {
+                        Ok(rep) => match ok_prefix {
+                            Some(m) => ToastItem::success(format!("{m} · {}", rep.summary())),
+                            None => ToastItem::info(format!("Extensions sync: {}", rep.summary())),
+                        },
+                        Err(e) => ToastItem::error("Sync failed", e.to_string()),
+                    };
+                    let _ = prx.send(WizardEv::Toast(toast));
+                });
+            }
             WizardAction::FetchCatalog => {
                 let (provs, prx) = (w.catalog_providers(), self.proxy.clone());
                 std::thread::spawn(move || if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -470,7 +495,8 @@ impl WizardCtx {
 
 /// Runs the standalone full-screen interactive OpenTUI setup wizard (`mochi setup`).
 pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool) -> Result<bool> {
-    let (theme, settings) = (Theme::load_global(), UserSettings::load_from(cfg_path).unwrap_or_default());
+    let settings = if cfg_path.exists() { UserSettings::load_from(cfg_path)? } else { UserSettings::default() };
+    let theme = Theme::load_global();
     let app = App::new(AppOptions::default().with_title("Mochi Setup").with_theme(theme.to_opentui_theme())).map_err(|e| anyhow::anyhow!("OpenTUI init failed: {e}"))?;
     let (panel, toasts) = (Rc::new(WizardPanel::new(&app, &theme, true)), ToastHost::new(&app, &theme));
     app.root().bg(theme.crust).justify(Justify::Center).align_items(Align::Center).add(&panel.root).add(&toasts.container);
@@ -502,6 +528,7 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
                 WizardStep::Profiles if w.profile_view == ProfileSubView::Configure => w.profile_action_cursor = idx,
                 WizardStep::Search if w.search_view == ProviderSubView::List => w.search_cursor = idx,
                 WizardStep::Search if w.search_view == ProviderSubView::Configure => w.search_action_cursor = idx,
+                WizardStep::Extensions => w.ext_pane_cursor = idx.min(5),
                 WizardStep::CloneTune => w.clone_cursor = idx, _ => {}
             }
             if c.press(&mut w, KeyCode::Enter, Modifiers::NONE, true) { cx.quit(); }
@@ -514,6 +541,7 @@ pub fn run_interactive_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downl
             WizardEv::OAuthDone(r) => if w.apply_oauth_done(r.clone()).is_ok() { c.dispatch(WizardAction::FetchCatalog, &w); },
             WizardEv::Done(Ok(r)) => { w.bootstrapping = false; w.readiness = r.clone(); w.step = WizardStep::Summary; w.push_toast(ToastItem::success("Runtime setup complete")); }
             WizardEv::Done(Err(e)) => { w.bootstrapping = false; w.push_log(format!("Error: {e}")); w.push_toast(ToastItem::error("Setup failed", e.clone())); }
+            WizardEv::Toast(t) => w.push_toast(t.clone()),
         }
         for item in w.drain_toasts() { c.toasts.show(item); } c.panel.sync(&w, &c.theme);
     }});

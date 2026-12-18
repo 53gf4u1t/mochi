@@ -324,11 +324,12 @@ fn tui_hydration_and_workspace_tree_strip_footers_and_skip_full_archives() -> Re
     );
     std::fs::write(cfg.companion_transcript_path(), jsonl)?;
 
-    let (lines, timestamps, pending) = hydrate_companion_session_with_meta(&cfg, &settings);
+    let (entries, pending) = hydrate_companion_session_with_meta(&cfg, &settings);
     assert!(pending.is_none());
-    assert_eq!(lines, vec!["User: Fix login bug", "Comp: On it!"]);
-    assert_eq!(timestamps[0].as_deref(), Some("13:20:05Z → 13:20:42Z"));
-    let asst_ts = timestamps[1].as_deref().expect("assistant timestamp");
+    let lines: Vec<&str> = entries.iter().map(|e| e.line.as_str()).collect();
+    assert_eq!(lines, vec!["User: Fix login bug", "Companion: On it!"]);
+    assert_eq!(entries[0].timestamp.as_deref(), Some("13:20:05Z → 13:20:42Z"));
+    let asst_ts = entries[1].timestamp.as_deref().expect("assistant timestamp");
     assert!(!asst_ts.contains("test-secret-model") && asst_ts.ends_with('Z'));
 
     // Write both active and `_full.jsonl` files for executors and probe workers;

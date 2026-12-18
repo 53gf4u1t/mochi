@@ -264,8 +264,8 @@ impl MochiUi {
                 self.rendered_chat.set(0);
                 self.rendered_chat_epoch.set(s.chat_epoch);
             }
-            for idx in self.rendered_chat.get()..target_len {
-                self.push_chat_message(&s.chat_history[idx], s.chat_timestamps.get(idx).and_then(|o| o.as_deref()), t);
+            for entry in &s.chat_history[self.rendered_chat.get()..target_len] {
+                self.push_chat_message(&entry.line, entry.timestamp.as_deref(), t);
             }
             self.rendered_chat.set(target_len);
         }

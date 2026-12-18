@@ -14,7 +14,7 @@ use crate::{
     probe::ProbeSpec,
     probe_hub::ProbeHub,
     provider_chain::ProviderChainClient,
-    rust_probe::load_rust_probe,
+    rust_probe::load_rust_probe_async_caged,
     system_log::SystemLogLlmClient,
     theme::ThemePalette,
     tui_state::PendingEscalation,
@@ -147,7 +147,7 @@ pub async fn stateful_resolve(cfg: &MochiConfig, settings: &UserSettings, llm: A
         let (sum, next_esc) = if esc.kind == "judge" {
             let ppath = cfg.probes_dir().join(format!("{}.rs", esc.probe_name));
             if ppath.exists() {
-                let loaded = load_rust_probe(&ppath, &cfg.workspace_dir, &cfg.cache_dir.join("probe_bins"))?;
+                let loaded = load_rust_probe_async_caged(ppath.clone(), cfg.cache_dir.join("probe_bins"), Some(cfg.tool_outputs_dir()), cfg.sandbox_enabled).await?;
                 let msg = format!("User Judge reply: {resolution} ({why}). The verdict is already cached — run `mochi probe run` in `bash` first before editing files; if all probes pass, call `done` immediately.");
                 run_loaded_probes(cfg, settings, llm, vec![(ppath, loaded)], &msg, None).await?
             } else { ("Probe file not found to resume.".into(), None) }
@@ -288,12 +288,28 @@ async fn run_loaded_probes(
     let (specifier, judge) = prepare_probe_exec(cfg, settings, &llm, active_hub.as_ref());
     let wrapped: Vec<_> = specs.into_iter().map(|(p, s)| (Some(p), s)).collect();
     if is_git_workspace(&cfg.workspace_dir) && wrapped.len() > 1 {
-        let (mut lines, mut esc) = (Vec::new(), None);
-        for r in run_parallel_worktrees(cfg, llm, wrapped, judge, specifier, task, 4, Some(approver), active_hub).await? {
+        let (mut lines, mut escalations) = (Vec::new(), Vec::new());
+        let results = run_parallel_worktrees(cfg, llm, wrapped, judge, specifier, task, 4, Some(approver), active_hub).await?;
+        let _ = LivingLedger::update_locked(&cfg.ledger_path(), |mut prev| {
+            for r in &results {
+                let st = match &r.outcome {
+                    ExecutorOutcome::Done { .. } if r.merged => RequirementStatus::Pass,
+                    ExecutorOutcome::EscalatedToUser { .. } => RequirementStatus::Escalated,
+                    _ => RequirementStatus::Fail,
+                };
+                prev.set_probe_status(&r.probe_name, st);
+            }
+            Ok(prev)
+        });
+        for r in results {
             lines.push(format!("[{}] merged={} outcome={:?}", r.probe_name, r.merged, r.outcome));
-            if let Some((e, _)) = escalation_from_outcome(&r.outcome) { esc = Some(SavedEscalation::from_pending(e)); }
+            if let Some((e, _)) = escalation_from_outcome(&r.outcome) { escalations.push(SavedEscalation::from_pending(e)); }
         }
-        return Ok((lines.join("\n"), esc));
+        if escalations.len() > 1 {
+            let names: Vec<&str> = escalations.iter().map(|e| e.probe_name.as_str()).collect();
+            lines.push(format!("Multiple escalations ({}): {} — resolve primary first via `mochi resolve`.", escalations.len(), names.join(", ")));
+        }
+        return Ok((lines.join("\n"), escalations.into_iter().next()));
     }
     let hub = resolve_probe_hub(cfg, &llm, active_hub, &wrapped, true);
     let mut exec = build_executor(cfg, &llm, &specifier, judge, approver, &wrapped, hub);

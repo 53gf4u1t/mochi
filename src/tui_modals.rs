@@ -52,8 +52,8 @@ pub fn palette_entries(query: &str) -> Vec<PaletteEntry> {
 }
 
 pub fn hydrate_companion_session(config: &MochiConfig, settings: &UserSettings) -> (Vec<String>, Option<ClarifyingQuestion>) {
-    let (lines, _, pending) = hydrate_companion_session_with_meta(config, settings);
-    (lines, pending)
+    let (entries, pending) = hydrate_companion_session_with_meta(config, settings);
+    (entries.into_iter().map(|e| e.line).collect(), pending)
 }
 pub fn hydrate_chat_lines(config: &MochiConfig, settings: &UserSettings) -> Vec<String> { hydrate_companion_session(config, settings).0 }
 
@@ -63,21 +63,20 @@ const IGNORED_TOOLS: &[&str] = &[
     "manage_extension", "search_extensions", "read_skill", "mcp_call", "mcp_read_resource",
 ];
 
-fn push_user_line(lines: &mut Vec<String>, timestamps: &mut Vec<Option<String>>, raw: &str, ts: Option<String>) {
+fn push_user_line(entries: &mut Vec<crate::tui_state::ChatEntry>, raw: &str, ts: Option<String>) {
     let display = raw.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(raw);
-    lines.push(display.split_once("\n[User Reasoning (<think>)]: ").map_or_else(
+    let line = display.split_once("\n[User Reasoning (<think>)]: ").map_or_else(
         || format!("User: {display}"), |(ans, note)| format!("User: {ans} [Note: {note}]"),
-    ));
-    timestamps.push(ts);
+    );
+    entries.push(crate::tui_state::ChatEntry::new(line, ts));
 }
 
 pub fn hydrate_companion_session_with_meta(
     config: &MochiConfig, settings: &UserSettings,
-) -> (Vec<String>, Vec<Option<String>>, Option<ClarifyingQuestion>) {
-    let (mut lines, mut timestamps) = (Vec::new(), Vec::new());
+) -> (Vec<crate::tui_state::ChatEntry>, Option<ClarifyingQuestion>) {
+    let mut entries = Vec::new();
     if !settings.has_any_credential() {
-        lines.push("No provider credentials — press Ctrl+T to open Settings or type /setup to sign in to OpenCode, OpenRouter, or FreeLLMApi.".into());
-        timestamps.push(None);
+        entries.push(crate::tui_state::ChatEntry::new("No provider credentials — press Ctrl+T to open Settings or type /setup to sign in to OpenCode, OpenRouter, or FreeLLMApi.", None));
     }
     let records = load_history_records(&config.companion_transcript_path());
     let items: Vec<ResponseItem> = records.iter().map(|r| r.item.clone()).collect();
@@ -109,18 +108,17 @@ pub fn hydrate_companion_session_with_meta(
                     None => (content.trim().to_string(), None),
                 };
                 if !cleaned.is_empty() {
-                    push_user_line(&mut lines, &mut timestamps, &cleaned, crate::llm::format_bubble_timestamp(rec.meta.as_ref(), env.as_ref()));
+                    push_user_line(&mut entries, &cleaned, crate::llm::format_bubble_timestamp(rec.meta.as_ref(), env.as_ref()));
                 }
             }
             ResponseItem::Message { role: MessageRole::Assistant, content } => {
-                lines.push(format!("Comp: {content}"));
-                timestamps.push(crate::llm::format_bubble_timestamp(rec.meta.as_ref(), None));
+                entries.push(crate::tui_state::ChatEntry::new(format!("Companion: {content}"), crate::llm::format_bubble_timestamp(rec.meta.as_ref(), None)));
             }
             ResponseItem::FunctionCallOutput { output, .. } => {
                 last_clone_pred = None;
                 let env = crate::envelope::parse_envelope(output);
                 let body = env.as_ref().map(|e| e.body.as_str()).unwrap_or(output.as_str());
-                push_user_line(&mut lines, &mut timestamps, body, crate::llm::format_bubble_timestamp(rec.meta.as_ref(), env.as_ref()));
+                push_user_line(&mut entries, body, crate::llm::format_bubble_timestamp(rec.meta.as_ref(), env.as_ref()));
             }
             ResponseItem::FunctionCall { call_id, name, arguments }
                 if name == "ask_question" && pending_call_id.as_deref() == Some(call_id.as_str()) =>
@@ -129,12 +127,14 @@ pub fn hydrate_companion_session_with_meta(
             }
             ResponseItem::FunctionCall { arguments, .. } => {
                 let q = extract_json_value(arguments).ok().and_then(|v| v.get("question")?.as_str().map(str::to_string)).unwrap_or_else(|| arguments.clone());
-                lines.push(format!("Comp: {q}"));
-                timestamps.push(crate::llm::format_bubble_timestamp(rec.meta.as_ref(), None));
+                entries.push(crate::tui_state::ChatEntry::new(format!("Companion: {q}"), crate::llm::format_bubble_timestamp(rec.meta.as_ref(), None)));
             }
         }
     }
-    (lines, timestamps, pending_question)
+    if entries.len() > crate::tui_state::MAX_CHAT_HISTORY {
+        entries.drain(..(entries.len() - crate::tui_state::MAX_CHAT_HISTORY));
+    }
+    (entries, pending_question)
 }
 
 fn overlay(app: &App, t: &Theme, z: i32, card: &View) -> View {

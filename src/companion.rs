@@ -899,8 +899,32 @@ fn decode_ask_response(resp: &ModelResponse) -> Option<(String, AskQuestionArgs,
     Some((cid.to_string(), parse_ask_args(args_str), preserved))
 }
 
+pub const MAX_HISTORY_RECORDS: usize = 500;
+
 pub fn load_history_records(path: &Path) -> Vec<TranscriptRecord> {
-    fs::read_to_string(path).map(|raw| raw.lines().filter_map(|l| serde_json::from_str::<TranscriptRecord>(l.trim()).ok()).collect()).unwrap_or_default()
+    use std::io::{BufRead, BufReader, Read};
+    let Ok(file) = fs::File::open(path) else { return Vec::new(); };
+    let mut reader = BufReader::new(file);
+    let mut ring = std::collections::VecDeque::with_capacity(MAX_HISTORY_RECORDS + 1);
+    let mut buf = Vec::with_capacity(4096);
+    loop {
+        buf.clear();
+        let Ok(n) = (&mut reader).take(256 * 1024).read_until(b'\n', &mut buf) else { break; };
+        if n == 0 { break; }
+        let hit_cap = n == 256 * 1024 && !buf.ends_with(b"\n");
+        if hit_cap {
+            let mut discard = Vec::new();
+            let _ = reader.read_until(b'\n', &mut discard);
+            continue;
+        }
+        if let Ok(line) = std::str::from_utf8(&buf)
+            && let Ok(rec) = serde_json::from_str::<TranscriptRecord>(line.trim())
+        {
+            if ring.len() >= MAX_HISTORY_RECORDS { ring.pop_front(); }
+            ring.push_back(rec);
+        }
+    }
+    ring.into_iter().collect()
 }
 
 pub fn compact_companion_items(history: &[ResponseItem], budget: usize) -> Vec<ResponseItem> {
