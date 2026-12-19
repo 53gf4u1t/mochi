@@ -1,7 +1,7 @@
 use crate::config::MochiConfig;
 use crate::ext_runtime::AgentExtensions;
 use crate::ledger::{load_probe_meta, parse_probe_metadata_comments};
-use crate::rust_probe::{compile_rust_probe_with_spill, load_rust_probe_from_src, run_rust_check_caged, validate_rust_probe_purity_with_src};
+use crate::rust_probe::{RustCheckOutcome, compile_rust_probe_with_spill, load_rust_probe_from_src, run_rust_check_caged, run_rust_check_typed, validate_rust_probe_purity_with_src};
 use crate::sandbox::canonicalize_best_effort;
 use crate::tool_output::format_file_error;
 use anyhow::{Context, Result, anyhow, bail};
@@ -29,7 +29,7 @@ pub struct BridgeEnvelope { pub token: String, pub op: BridgeOp }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum BridgeOp {
-    ProbeCheck { probe_path: PathBuf, case_id: Option<String>, check_input_json: Option<String> },
+    ProbeCheck { probe_path: PathBuf, case_id: Option<String>, check_input_json: Option<String>, #[serde(default)] batch: bool },
     ProbeRun { probe_filter: Option<String>, json: bool },
     RustBuild { src_path: PathBuf, out_path: PathBuf },
     SkillRead { name: String, file: Option<String> },
@@ -183,7 +183,7 @@ fn resolve_abs(ws: &Path, p: PathBuf) -> PathBuf { if p.is_absolute() { p } else
 
 async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
     match op {
-        BridgeOp::ProbeCheck { probe_path, case_id, check_input_json } => {
+        BridgeOp::ProbeCheck { probe_path, case_id, check_input_json, batch } => {
             if !state.allow_probe_check {
                 return BridgeResponse::err("`mochi probe check` is only available to Specifier/Exploiter; use `mochi probe run` to verify your implementation.");
             }
@@ -195,7 +195,7 @@ async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
             if !state.allowed_probe_roots.iter().any(|r| canon.starts_with(r)) {
                 return BridgeResponse::err(format!("probe path {} is outside allowed workspace/probe/scratchpad roots", canon.display()));
             }
-            BridgeResponse::from_res(check_probe_locally_caged(&canon, &state.cache_bin_dir, case_id.as_deref(), check_input_json.as_deref(), Some(&state.tool_outputs_dir), Some(&state.workspace_dir), state.sandbox_enabled).await)
+            BridgeResponse::from_res(check_probe_locally_caged(&canon, &state.cache_bin_dir, case_id.as_deref(), check_input_json.as_deref(), batch, Some(&state.tool_outputs_dir), Some(&state.workspace_dir), state.sandbox_enabled).await)
         }
         BridgeOp::ProbeRun { probe_filter, json } => match &state.probe_run_handler {
             Some(handler) => BridgeResponse::from_res(handler(probe_filter, json).await),
@@ -271,7 +271,48 @@ pub async fn build_rust_binary_locally_with_spill(src_path: &Path, out_path: &Pa
     Ok(format!("ok: compiled {} (hash {})", out_path.display(), &hash[..hash.len().min(12)]))
 }
 
-pub async fn check_probe_locally_caged(probe_path: &Path, cache_bin_dir: &Path, case_id: Option<&str>, check_input_json: Option<&str>, spill_dir: Option<&Path>, workspace_dir: Option<&Path>, sandbox_enabled: bool) -> Result<String> {
+const MAX_PROBE_CHECK_BATCH: usize = 128;
+
+#[derive(Deserialize)]
+struct BatchCheckItem {
+    case_id: String,
+    observed: Value,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+fn parse_batch_check_items(raw: &str) -> Result<Vec<BatchCheckItem>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("`--batch` requires NDJSON lines or a JSON array of `{{\"case_id\": \"...\", \"observed\": <json>}}` on stdin (or `--input`).");
+    }
+    let items: Vec<BatchCheckItem> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed).context("parse `--batch` JSON array")?
+    } else {
+        let mut out = Vec::new();
+        for (idx, line) in trimmed.lines().enumerate() {
+            let l = line.trim();
+            if l.is_empty() { continue; }
+            let item: BatchCheckItem = serde_json::from_str(l)
+                .with_context(|| format!("parse `--batch` NDJSON line {} (expected `{{\"case_id\":\"...\",\"observed\":...}}`)", idx + 1))?;
+            out.push(item);
+        }
+        out
+    };
+    if items.is_empty() {
+        bail!("`--batch` input contained zero check entries.");
+    }
+    if items.len() > MAX_PROBE_CHECK_BATCH {
+        bail!("`--batch` received {} entries (max {MAX_PROBE_CHECK_BATCH} per call); split into smaller batches.", items.len());
+    }
+    Ok(items)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn check_probe_locally_caged(probe_path: &Path, cache_bin_dir: &Path, case_id: Option<&str>, check_input_json: Option<&str>, batch: bool, spill_dir: Option<&Path>, workspace_dir: Option<&Path>, sandbox_enabled: bool) -> Result<String> {
+    if batch && case_id.is_some() {
+        bail!("do not pass both `--batch` and `--case`; `--batch` reads `case_id` + `observed` entries from stdin/input.");
+    }
     let (probe_dir, rs_path) = crate::rust_probe::resolve_probe_dir_and_rs(probe_path)?;
     let src = std::fs::read_to_string(&rs_path).with_context(|| format!("read {}", rs_path.display()))?;
     let stem = probe_dir.file_name().and_then(|s| s.to_str()).unwrap_or("probe");
@@ -295,6 +336,65 @@ pub async fn check_probe_locally_caged(probe_path: &Path, cache_bin_dir: &Path, 
 
     let pub_ids: Vec<&str> = spec.requests.iter().filter(|r| !r.is_private()).map(|r| r.id.as_str()).collect();
     let priv_ids: Vec<&str> = spec.requests.iter().filter(|r| r.is_private()).map(|r| r.id.as_str()).collect();
+    if batch {
+        use futures::stream::{self, StreamExt};
+        let items = parse_batch_check_items(check_input_json.unwrap_or(""))?;
+        let mut jobs = Vec::with_capacity(items.len());
+        for (idx, item) in items.into_iter().enumerate() {
+            let Some(case_req) = spec.requests.iter().find(|r| r.id == item.case_id) else {
+                bail!("batch item #{} case id `{}` not found (public: [{}], private: [{}])", idx + 1, item.case_id, pub_ids.join(", "), priv_ids.join(", "));
+            };
+            if matches!(case_req.check, crate::probe::CheckKind::Subjective { .. }) {
+                bail!("batch item #{} case id `{}` is a `subjective` check (evaluated by Subjective Judge, not `probe.rs --check`).", idx + 1, item.case_id);
+            }
+            crate::rust_probe::reject_wrapped_probe_envelope(&item.observed, &format!("batch#{} ({})", idx + 1, item.case_id))?;
+            jobs.push((idx, item.label, case_req.clone(), item.observed));
+        }
+        let total = jobs.len();
+        let bin_owned = bin_path.clone();
+        let mut results: Vec<(usize, Option<String>, String, Result<RustCheckOutcome>)> = stream::iter(jobs.into_iter().map(move |(idx, label, req, obs)| {
+            let bin_c = bin_owned.clone();
+            async move {
+                let cid = req.id.clone();
+                let res = run_rust_check_typed(&bin_c, &req, &obs, 30_000, sandbox_enabled).await;
+                (idx, label, cid, res)
+            }
+        }))
+        .buffer_unordered(8)
+        .collect()
+        .await;
+        results.sort_by_key(|(idx, _, _, _)| *idx);
+        let (mut passed, mut failed, mut lines) = (0usize, 0usize, Vec::with_capacity(total + 1));
+        for (idx, label, cid, res) in results {
+            let tag = match label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(l) => format!("#{} [{cid}] ({l})", idx + 1),
+                None => format!("#{} [{cid}]", idx + 1),
+            };
+            match res? {
+                RustCheckOutcome::Pass(detail) => {
+                    passed += 1;
+                    let d = detail.trim();
+                    if d.is_empty() { lines.push(format!("{tag} PASS")); }
+                    else { lines.push(format!("{tag} PASS: {}", d.chars().take(180).collect::<String>())); }
+                }
+                RustCheckOutcome::Fail { summary, exit_code, .. } => {
+                    failed += 1;
+                    let prefix = if summary.contains("panicked at") || exit_code == Some(101) {
+                        format!("PANIC (exit {})", exit_code.unwrap_or(101))
+                    } else {
+                        "FAIL".into()
+                    };
+                    let one_line: String = summary.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
+                    lines.push(format!("{tag} {prefix}: {}", one_line.chars().take(240).collect::<String>()));
+                }
+                RustCheckOutcome::PureViolation(msg) => {
+                    bail!("PURE ORACLE VIOLATION on {tag}: {msg}");
+                }
+            }
+        }
+        lines.push(format!("Batch: {passed}/{total} passed, {failed} failed (hash {short_hash})"));
+        return Ok(lines.join("\n"));
+    }
     if let Some(cid) = case_id {
         let Some(case_req) = spec.requests.iter().find(|r| r.id == cid) else {
             bail!("case id `{cid}` not found (public: [{}], private: [{}])", pub_ids.join(", "), priv_ids.join(", "));

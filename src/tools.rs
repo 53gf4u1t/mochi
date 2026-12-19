@@ -122,10 +122,11 @@ pub fn specifier_tools() -> Vec<ToolDefinition> {
             plan_tool_for(Entity::Specifier),
             bash_tool_desc("Run RO-workspace bash (ONLY Probe folder, scratchpads, `/tmp` writable—never workspace)."),
             mark_prunable_tool(),
-            td("publish_probe", "Compile `probe.rs`, verify `adapter` + `public/`/`private/` + baseline falsification on unmodified workspace, and publish Probe revision (metadata/prohibitions auto-propagated).", json!({
+            td("publish_probe", "Compile `probe.rs`, verify `smoke_observed` positive pass + `adapter` + `public/`/`private/` + baseline falsification on unmodified workspace, and publish Probe revision (metadata/prohibitions auto-propagated).", json!({
                 "summary": s("Concise Probe + Adapter revision summary and verified `mochi probe run` baseline result."),
-                "baseline_already_passing": {"type": "boolean", "description": "Must be false for bugfixes/features/optimizations (unmodified baseline MUST fail). True ONLY if the user explicitly asked for a regression Probe locking in already-working behavior."}
-            }), &["summary", "baseline_already_passing"]),
+                "baseline_already_passing": {"type": "boolean", "description": "Must be false for bugfixes/features/optimizations (unmodified baseline MUST fail). True ONLY if the user explicitly asked for a regression Probe locking in already-working behavior."},
+                "smoke_observed": {"type": ["object", "null"], "description": "Map of `<case_id>` -> raw valid Adapter `output` JSON (`observed`) covering >=1 deterministic case per distinct `action` (or literal JSON null ONLY if Probe has 0 deterministic cases). Verified in-memory to exit 0 cleanly without panicking (never written to `public/`)."}
+            }), &["summary", "baseline_already_passing", "smoke_observed"]),
         ];
         t.extend(parent_web_research_tools(false));
         t
@@ -150,8 +151,9 @@ pub fn specifier_adjudicate_tools() -> Vec<ToolDefinition> {
             "explanation": s_opt("Required when resolution=probe_fixed — exact defect fixed in the Probe folder. Pass literal JSON null otherwise."),
             "question": s_opt("Required when resolution=escalate_to_user — plain-language user question. Pass literal JSON null otherwise."),
             "contradiction": s_opt("Required when resolution=escalate_to_user — exact requirement contradiction. Pass literal JSON null otherwise."),
-            "guidance": s_opt("Required when resolution=reject_appeal — concrete diagnosis of why the Probe + Adapter are valid and what Executor must fix in workspace code. Pass literal JSON null otherwise.")
-        }), &["resolution", "explanation", "question", "contradiction", "guidance"]),
+            "guidance": s_opt("Required when resolution=reject_appeal — concrete diagnosis of why the Probe + Adapter are valid and what Executor must fix in workspace code. Pass literal JSON null otherwise."),
+            "smoke_observed": {"type": ["object", "null"], "description": "Required when resolution=probe_fixed (for Probes with deterministic cases): map of `<case_id>` -> raw valid `observed` JSON covering >=1 deterministic case per distinct `action`. Pass literal JSON null otherwise."}
+        }), &["resolution", "explanation", "question", "contradiction", "guidance", "smoke_observed"]),
     ]).clone()
 }
 

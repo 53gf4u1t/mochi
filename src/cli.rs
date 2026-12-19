@@ -95,7 +95,8 @@ pub enum ProbeCommands {
     Check {
         #[arg(default_value = ".", help = "Path to the Probe folder (`probes/<slug>`) or `probe.rs` (defaults to `.`)")] path: PathBuf,
         #[arg(long = "case", help = "Optional case ID from `public/` or `private/` to test via `--check <case>`")] case_id: Option<String>,
-        #[arg(long, help = "Optional observed JSON string for `--check <case>` (defaults to reading stdin if piped, else `{}`)")] input: Option<String>,
+        #[arg(long, help = "Optional observed JSON string for `--check <case>` (or batch JSON/NDJSON when `--batch` is set)")] input: Option<String>,
+        #[arg(long, help = "Read NDJSON lines or a JSON array of `{\"case_id\",\"observed\"}` from stdin (or `--input`), compile once, and run all checks in parallel")] batch: bool,
     },
     #[command(about = "Execute Probe(s) against their stdio Adapter(s) and report pass/fail diagnostics")]
     Run {
@@ -429,11 +430,12 @@ pub async fn run_rust_build_cmd(cfg: &MochiConfig, src_path: &Path, out_path: &P
     Ok(())
 }
 
-pub async fn run_probe_check_cmd(cfg: &MochiConfig, probe_path: &Path, case_id: Option<&str>, input: Option<&str>) -> Result<()> {
-    let owned_stdin = if case_id.is_some() && input.is_none() && !io::stdin().is_terminal() {
-        tokio::task::spawn_blocking(|| crate::fs_util::read_bounded_stdin(256 * 1024)).await.context("read stdin panicked")?
+pub async fn run_probe_check_cmd(cfg: &MochiConfig, probe_path: &Path, case_id: Option<&str>, input: Option<&str>, batch: bool) -> Result<()> {
+    let owned_stdin = if (case_id.is_some() || batch) && input.is_none() && !io::stdin().is_terminal() {
+        let cap = if batch { 1024 * 1024 } else { 256 * 1024 };
+        tokio::task::spawn_blocking(move || crate::fs_util::read_bounded_stdin(cap)).await.context("read stdin panicked")?
     } else { None };
-    println!("{}", crate::agent_bridge::check_probe_locally_caged(probe_path, &cfg.cache_dir.join("probe_bins"), case_id, input.or(owned_stdin.as_deref()), Some(&cfg.tool_outputs_dir()), Some(&cfg.workspace_dir), cfg.sandbox_enabled).await?);
+    println!("{}", crate::agent_bridge::check_probe_locally_caged(probe_path, &cfg.cache_dir.join("probe_bins"), case_id, input.or(owned_stdin.as_deref()), batch, Some(&cfg.tool_outputs_dir()), Some(&cfg.workspace_dir), cfg.sandbox_enabled).await?);
     Ok(())
 }
 

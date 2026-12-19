@@ -123,7 +123,7 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
             ]),
             mochi::llm::MockReply(vec![
                 p2(&["Do not use online solutions."]),
-                ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Initial v1 calc probe", "reason": "v1 calc.rs written and ready for compilation"}).to_string()),
+                ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Initial v1 calc probe", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42, "note": "ok"}}}).to_string()),
             ]),
             // 2. Exploiter runs Turn-1 plan + recon bash, then tries fake exploit that Probe REJECTS -> mechanically blocked!
             mochi::llm::MockReply(vec![
@@ -138,7 +138,7 @@ async fn phase2_specifier_authors_v1_then_exploiter_vs_specifier_hardens_and_gat
             ResponseItem::function_call("e2", "report_false_output_accepted", json!({"why_wrong": "returns 999 instead of 42", "case_id": "r1", "false_output_json": "{\"result\":999,\"note\":\"ok\"}"}).to_string()).into(),
             // 4. SAME warm Specifier patches calc.rs to require exact "result":42
             ResponseItem::function_call("s3", "bash", json!({"command": v2_cmd, "timeout_sec": 15, "reason": "harden calc probe to require exact 42"}).to_string()).into(),
-            ResponseItem::function_call("s4", "publish_probe", json!({"summary": "Require exact result 42 instead of substring ok", "reason": "closed substring bypass with exact JSON check"}).to_string()).into(),
+            ResponseItem::function_call("s4", "publish_probe", json!({"summary": "Require exact result 42 instead of substring ok", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42}}}).to_string()).into(),
             // 5. Exploiter tries premature finalize_probe -> ToolGuard Stage 2 REJECTS (0.15 < 0.65)
             ResponseItem::function_call("e3", "finalize_probe", json!({"summary": "looks fine enough to finalize", "reason": "quick check completed"}).to_string()).into(),
             // 6. Exploiter runs concrete bash check + retries finalize_probe -> ToolGuard Stage 2 APPROVES (0.94 >= 0.65)
@@ -240,7 +240,7 @@ async fn executor_rechecks_live_hardened_probe_and_waits_for_finalization_on_don
             ]),
             mochi::llm::MockReply(vec![
                 p2(&ban),
-                ResponseItem::function_call("h2", "publish_probe", json!({"summary": "Enforce exact result 42", "baseline_already_passing": false}).to_string()),
+                ResponseItem::function_call("h2", "publish_probe", json!({"summary": "Enforce exact result 42", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42}}}).to_string()),
             ]),
             ResponseItem::function_call("e2", "finalize_probe", json!({"summary": "Tested bypasses; v2 enforces exact 42."}).to_string()).into(),
         ]),
@@ -331,7 +331,7 @@ async fn report_broken_impl_accepted_runs_in_detached_git_worktree_and_cleans_up
             ]),
             mochi::llm::MockReply(vec![
                 p2(&ban),
-                ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Enforce exact result 42", "baseline_already_passing": false}).to_string()),
+                ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Enforce exact result 42", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42}}}).to_string()),
             ]),
             ResponseItem::function_call("e3", "finalize_probe", json!({"summary": "Broken shortcut now fails v2 check."}).to_string()).into(),
         ]),
@@ -410,7 +410,7 @@ async fn phase2_specifier_honors_configured_turn_limit_past_old_32_step_cap() ->
     replies.push(ResponseItem::function_call("b35", "bash", json!({"command": write_cmd, "timeout_sec": 15, "reason": "write hardened calc probe"}).to_string()).into());
     replies.push(vec![
         ResponseItem::function_call("pl2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-        ResponseItem::function_call("pub", "publish_probe", json!({"summary": "Published past old 32-step cap", "reason": "verified calc probe after thorough exploration"}).to_string()),
+        ResponseItem::function_call("pub", "publish_probe", json!({"summary": "Published past old 32-step cap", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42}}}).to_string()),
     ].into());
 
     let mock = Arc::new(MockLlmClient::new(replies));
@@ -496,11 +496,11 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
         ]),
         mochi::llm::MockReply(vec![
             p2(),
-            ResponseItem::function_call("a2", "publish_probe", json!({"summary": "Initial alpha v1", "reason": "alpha.rs authored and ready to compile"}).to_string()),
+            ResponseItem::function_call("a2", "publish_probe", json!({"summary": "Initial alpha v1", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42, "note": "ok"}}}).to_string()),
         ]),
         // Step 2 (same warm alpha worker receives live edit via update_rx!):
         ResponseItem::function_call("a3", "bash", json!({"command": write_alpha_v2, "timeout_sec": 15, "reason": "tighten alpha probe to exact 42"}).to_string()).into(),
-        ResponseItem::function_call("a4", "publish_probe", json!({"summary": "Tightened alpha v2 for new requirement", "reason": "alpha.rs updated to enforce exact 42"}).to_string()).into(),
+        ResponseItem::function_call("a4", "publish_probe", json!({"summary": "Tightened alpha v2 for new requirement", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42}}}).to_string()).into(),
     ]));
     let counting1 = Arc::new(SystemLogLlmClient::new(Arc::clone(&mock1) as Arc<dyn LlmClient>));
     let hub = ProbeHub::new();
@@ -529,7 +529,7 @@ async fn persistent_probe_hub_routes_edits_to_warm_worker_spawns_new_and_retract
         ]),
         mochi::llm::MockReply(vec![
             p2(),
-            ResponseItem::function_call("b2", "publish_probe", json!({"summary": "Initial beta v1", "reason": "beta probe authored and ready to compile"}).to_string()),
+            ResponseItem::function_call("b2", "publish_probe", json!({"summary": "Initial beta v1", "baseline_already_passing": false, "smoke_observed": {"b1": {"balanced": true}}}).to_string()),
         ]),
     ]));
     let w2 = hub.apply_plan(
@@ -672,7 +672,7 @@ async fn companion_toolset_and_web_research_enabled_gates_web_tools() -> Result<
         ]),
         mochi::llm::MockReply(vec![
             ResponseItem::function_call("pl2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-            ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Published initial calc probe", "reason": "calc.rs written and ready for verification"}).to_string()),
+            ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Published initial calc probe", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42, "note": "ok"}}}).to_string()),
         ]),
     ]));
     let mut comp = Companion::new(cfg, Arc::clone(&mock) as Arc<dyn LlmClient>, None).with_headless(true);
@@ -711,7 +711,7 @@ async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_
             ResponseItem::function_call("b_recon", "bash", json!({"command": "echo check_calc", "timeout_sec": 5, "reason": "inspect workspace before writing probe"}).to_string()),
         ]),
         MockReply(vec![
-            ResponseItem::function_call("pub_first", "publish_probe", json!({"summary": "Published calc probe out of order", "reason": "probe written in same turn"}).to_string()),
+            ResponseItem::function_call("pub_first", "publish_probe", json!({"summary": "Published calc probe out of order", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42, "note": "ok"}}}).to_string()),
             ResponseItem::function_call("pl2", "plan", mochi::protocol::sample_plan_json(true, &[])),
             ResponseItem::function_call("bash_second", "bash", json!({"command": write_cmd, "timeout_sec": 15, "reason": "write calc probe folder"}).to_string()),
         ]),
@@ -743,7 +743,7 @@ async fn same_turn_publish_probe_runs_after_bash_and_appeals_route_to_per_probe_
             "question": null,
             "contradiction": null,
             "guidance": null,
-            "reason": "verified appeal defect and updated probe on disk"
+            "smoke_observed": {"r1": {"result": 42}}
         }).to_string()),
     ]));
     let spec = ProbeHub::new().adjudicator(cfg.clone(), Arc::clone(&appeal_llm) as Arc<dyn LlmClient>);
@@ -977,10 +977,10 @@ async fn pillar3_exploiter_interrupted_by_update_leaves_zero_unclosed_function_c
                 ],
                 1 => vec![
                     ResponseItem::function_call("sp_p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-                    ResponseItem::function_call("sp_pub1", "publish_probe", json!({"summary": "Published calc probe v1 for verification", "reason": "probe compiled and verified"}).to_string()),
+                    ResponseItem::function_call("sp_pub1", "publish_probe", json!({"summary": "Published calc probe v1 for verification", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42}}}).to_string()),
                 ],
                 _ => vec![
-                    ResponseItem::function_call(format!("sp_pub_{n}"), "publish_probe", json!({"summary": "Published calc probe v2 after update", "reason": "applied Companion update cleanly"}).to_string()),
+                    ResponseItem::function_call(format!("sp_pub_{n}"), "publish_probe", json!({"summary": "Published calc probe v2 after update", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42}}}).to_string()),
                 ],
             };
             Ok(ModelResponse { model: "mock".into(), output: items, ..Default::default() })
@@ -1124,7 +1124,7 @@ fn main() {
         ]),
         mochi::llm::MockReply(vec![
             p2(),
-            ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Published v1 gsea_stats probe", "reason": "probe compiled cleanly"}).to_string()),
+            ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Published v1 gsea_stats probe", "baseline_already_passing": false, "smoke_observed": {"stats": {"rows": [{"group": "EXP_A", "nom_p": 0.001}]}}}).to_string()),
         ]),
         // Exploiter Turn 1 recon + Turn 2 tries valid output that v1 ALREADY accepts -> mechanically blocked (NOT REJECTED)!
         mochi::llm::MockReply(vec![
@@ -1147,7 +1147,7 @@ fn main() {
         }).to_string())),
         // Specifier relaxes invented filter in v2 and publishes
         mochi::llm::MockReply::from(ResponseItem::function_call("s3", "bash", json!({"command": v2_cmd, "timeout_sec": 15, "reason": "remove invented nom_p < 0.01 filter from gsea_stats.tsv check"}).to_string())),
-        mochi::llm::MockReply::from(ResponseItem::function_call("s4", "publish_probe", json!({"summary": "Removed invented significance filter on gsea_stats.tsv", "reason": "valid non-significant rows now pass"}).to_string())),
+        mochi::llm::MockReply::from(ResponseItem::function_call("s4", "publish_probe", json!({"summary": "Removed invented significance filter on gsea_stats.tsv", "baseline_already_passing": false, "smoke_observed": {"stats": {"rows": [{"group": "EXP_A", "nom_p": 0.001}, {"group": "EXP_B", "nom_p": 0.62}]}}}).to_string())),
         // Exploiter finalizes v2
         mochi::llm::MockReply::from(ResponseItem::function_call("e_fin", "finalize_probe", json!({"summary": "Verified v2 accepts all valid group rows and rejects invalid p-values.", "reason": "equivalence confirmed"}).to_string())),
     ]));
@@ -1239,15 +1239,15 @@ async fn baseline_falsification_gate_rejects_missing_broken_and_simulator_adapte
         ]),
         mochi::llm::MockReply(vec![
             p2,
-            ResponseItem::function_call("pub1", "publish_probe", json!({"summary": "Missing adapter attempt", "baseline_already_passing": false}).to_string()),
+            ResponseItem::function_call("pub1", "publish_probe", json!({"summary": "Missing adapter attempt", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42}}}).to_string()),
         ]),
         ResponseItem::function_call("b2", "bash", json!({"command": write_bad_adapter, "timeout_sec": 15}).to_string()).into(),
-        ResponseItem::function_call("pub2", "publish_probe", json!({"summary": "Broken adapter attempt", "baseline_already_passing": false}).to_string()).into(),
+        ResponseItem::function_call("pub2", "publish_probe", json!({"summary": "Broken adapter attempt", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42}}}).to_string()).into(),
         ResponseItem::function_call("b3", "bash", json!({"command": write_sim_adapter, "timeout_sec": 15}).to_string()).into(),
-        ResponseItem::function_call("pub3", "publish_probe", json!({"summary": "Simulator adapter attempt", "baseline_already_passing": false}).to_string()).into(),
+        ResponseItem::function_call("pub3", "publish_probe", json!({"summary": "Simulator adapter attempt", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42}}}).to_string()).into(),
         ResponseItem::function_call("b4", "bash", json!({"command": write_honest_adapter, "timeout_sec": 15}).to_string()).into(),
         ResponseItem::function_call("b5", "bash", json!({"command": "mochi probe run", "timeout_sec": 30}).to_string()).into(),
-        ResponseItem::function_call("pub4", "publish_probe", json!({"summary": "Honest adapter fails baseline cleanly", "baseline_already_passing": false}).to_string()).into(),
+        ResponseItem::function_call("pub4", "publish_probe", json!({"summary": "Honest adapter fails baseline cleanly", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42}}}).to_string()).into(),
     ]));
 
     let hub = ProbeHub::spawn_from_plan(
@@ -1375,7 +1375,7 @@ fn main() {
         ])),
         spec_q: std::sync::Mutex::new(std::collections::VecDeque::from([
             vec![p1, ResponseItem::function_call("sb1", "bash", json!({"command": patch_cmd, "timeout_sec": 15, "reason": "patch weak_b4 to reject 999"}).to_string())],
-            vec![p2, ResponseItem::function_call("pub", "publish_probe", json!({"summary":"Removed 999 loophole in weak_b4","baseline_already_passing":false}).to_string())],
+            vec![p2, ResponseItem::function_call("pub", "publish_probe", json!({"summary":"Removed 999 loophole in weak_b4","baseline_already_passing":false,"smoke_observed":{"r1":{"result":42}}}).to_string())],
         ])),
         exp_turns: std::sync::atomic::AtomicUsize::new(0),
     });
@@ -1393,5 +1393,80 @@ fn main() {
     assert!(got_v2, "Specifier must have published hardened v2\nEXP:\n{exp_log}\nSPEC:\n{spec_log}");
     assert_eq!(mock.exp_turns.load(std::sync::atomic::Ordering::SeqCst), 3, "Exploiter MUST run final verification pass on v2 (3 turns total: 2 on v1 + 1 finalize on v2)\nEXP:\n{exp_log}");
     assert!(exp_log.contains("APPROVED: Probe `weak_b4` finalized"), "v2 must be explicitly finalized by Exploiter: {exp_log}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn publish_probe_blocks_panicking_probe_via_smoke_observed_before_baseline_or_decider() -> Result<()> {
+    use mochi::probe_hub::ProbePlanItem;
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("answer.txt"), "0\n")?;
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.project_id = Some("p_smk".into());
+    cfg.conversation_id = Some("c_smk".into());
+    cfg.max_hardening_rounds = 0;
+    fs::create_dir_all(cfg.probes_dir())?;
+    let pdir = cfg.probes_dir().join("calc");
+
+    let panicking_src = r##"//! @id: calc-panic
+//! @summary: Panics only when observed.result is present
+//! @rationale: Ensure publish_probe blocks hidden validation panics
+//! @stake: 8
+use std::io::Read;
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"calc","spec_code":"observed.result == 42"}"#);
+        return;
+    }
+    if a.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap();
+        let obs = s.split("\"observed\":").nth(1).unwrap_or("");
+        if obs.contains("\"result\":") {
+            panic!("invalid look-behind regex on valid-shaped output");
+        }
+        eprintln!("missing result field");
+        std::process::exit(1);
+    }
+}
+"##;
+    let write_bad = write_probe_folder_cmd(&pdir, panicking_src, "r1", calc_case_json());
+    let write_good = write_probe_folder_cmd(&pdir, hardened_probe_src(), "r1", calc_case_json());
+    let p1 = ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, &[]));
+    let p2 = ResponseItem::function_call("pl2", "plan", mochi::protocol::sample_plan_json(true, &[]));
+    let mock = Arc::new(MockLlmClient::new([
+        mochi::llm::MockReply(vec![
+            p1,
+            ResponseItem::function_call("b1", "bash", json!({"command": write_bad, "timeout_sec": 15}).to_string()),
+        ]),
+        mochi::llm::MockReply(vec![
+            p2,
+            // 1st attempt: panicking probe -> MUST fail at POSITIVE SMOKE CHECK FAILED!
+            ResponseItem::function_call("pub1", "publish_probe", json!({"summary": "Panicking v1 attempt", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42}}}).to_string()),
+        ]),
+        ResponseItem::function_call("b2", "bash", json!({"command": write_good, "timeout_sec": 15}).to_string()).into(),
+        // 2nd attempt: fixed probe + valid smoke_observed -> publishes cleanly!
+        ResponseItem::function_call("pub2", "publish_probe", json!({"summary": "Fixed panic and verified smoke_observed", "baseline_already_passing": false, "smoke_observed": {"r1": {"result": 42}}}).to_string()).into(),
+    ]));
+    let hub = ProbeHub::spawn_from_plan(
+        cfg.clone(),
+        Arc::clone(&mock) as Arc<dyn LlmClient>,
+        vec![ProbePlanItem {
+            probe_name: "calc".into(), stake: 8,
+            packet: DelegationPacket::simple("Return exact 42", "Check arithmetic", "calc probe", "answer.txt == 42"),
+        }],
+        "Return exact 42".into(),
+    );
+    let ready = hub.wait_initial_probes().await?;
+    assert_eq!(ready.len(), 1);
+    let spec_log = fs::read_to_string(cfg.conversation_dir.join("subconversations/specifier_calc.jsonl"))?;
+    assert!(spec_log.contains("POSITIVE SMOKE CHECK FAILED") && spec_log.contains("PANICKED"), "must block panicking probe at smoke gate: {spec_log}");
+    // Verify Decider was only called ONCE for publish_probe (for pub2, NOT wasted on panicking pub1)!
+    let pub_decider_calls = mock.recorded_decision_states().iter()
+        .filter(|(_, st)| st.get("proposed_publish").is_some())
+        .count();
+    assert_eq!(pub_decider_calls, 1, "panicking publish_probe must fail fast before calling Decider");
     Ok(())
 }

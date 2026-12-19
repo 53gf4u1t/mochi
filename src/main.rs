@@ -99,13 +99,14 @@ fn main() {
 fn try_run_via_bridge(cmd: &Commands) -> Option<Result<()>> {
     let (addr, token) = bridge_env()?;
     let op = match cmd {
-        Commands::Probe { action: Some(ProbeCommands::Check { path, case_id, input }), .. } => {
+        Commands::Probe { action: Some(ProbeCommands::Check { path, case_id, input, batch }), .. } => {
             let cwd = std::env::current_dir().unwrap_or_default();
             let abs_path = if path.is_absolute() { path.clone() } else { cwd.join(path) };
-            let owned_stdin = if case_id.is_some() && input.is_none() && !io::stdin().is_terminal() {
-                mochi::fs_util::read_bounded_stdin(256 * 1024)
+            let owned_stdin = if (case_id.is_some() || *batch) && input.is_none() && !io::stdin().is_terminal() {
+                let cap = if *batch { 1024 * 1024 } else { 256 * 1024 };
+                mochi::fs_util::read_bounded_stdin(cap)
             } else { None };
-            BridgeOp::ProbeCheck { probe_path: abs_path, case_id: case_id.clone(), check_input_json: input.clone().or(owned_stdin) }
+            BridgeOp::ProbeCheck { probe_path: abs_path, case_id: case_id.clone(), check_input_json: input.clone().or(owned_stdin), batch: *batch }
         }
         Commands::Probe { action: Some(ProbeCommands::Run { target, probe, spec, json }), .. } => {
             let filter = mochi::cli::probe_filter_from_run_args(target.as_deref(), probe.as_deref(), spec.as_deref());
@@ -152,7 +153,7 @@ fn cmd_mode_label(cmd: &Commands) -> &'static str {
 
 async fn run_probe_action(c: &MochiConfig, settings: &UserSettings, action: Option<ProbeCommands>, spec: Option<PathBuf>) -> Result<()> {
     match (action, spec) {
-        (Some(ProbeCommands::Check { path, case_id, input }), _) => run_probe_check_cmd(c, &path, case_id.as_deref(), input.as_deref()).await,
+        (Some(ProbeCommands::Check { path, case_id, input, batch }), _) => run_probe_check_cmd(c, &path, case_id.as_deref(), input.as_deref(), batch).await,
         (Some(ProbeCommands::Run { spec: Some(sp), json, .. }), _) => {
             if json {
                 let rep = mochi::cli::run_probe_report(c, settings, &sp).await?;

@@ -363,10 +363,10 @@ fn main() {
         mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_bad", "bash", serde_json::json!({"command": bad_cmd, "timeout_sec": 10, "reason": "write initial probe source"}).to_string())),
         mochi::llm::MockReply(vec![
             mochi::llm::ResponseItem::function_call("sp2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-            mochi::llm::ResponseItem::function_call("s_pub1", "publish_probe", r#"{"summary":"Premature v1 with bad metadata","reason":"testing ledger validation failure handling"}"#),
+            mochi::llm::ResponseItem::function_call("s_pub1", "publish_probe", r#"{"summary":"Premature v1 with bad metadata","baseline_already_passing":false,"smoke_observed":{"r1":{"ok":true}}}"#),
         ]),
         mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_fix", "bash", serde_json::json!({"command": fix_cmd, "timeout_sec": 10, "reason": "fix probe metadata headers"}).to_string())),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_pub2", "publish_probe", r#"{"summary":"Fixed metadata and compiled smoke_rs_probe.rs","reason":"metadata headers corrected and probe compiles cleanly"}"#)),
+        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_pub2", "publish_probe", r#"{"summary":"Fixed metadata and compiled smoke_rs_probe.rs","baseline_already_passing":false,"smoke_observed":{"r1":{"ok":true}}}"#)),
     ]));
 
     let mut comp = Companion::new(cfg.clone(), Arc::clone(&mock) as Arc<dyn mochi::llm::LlmClient>, None)

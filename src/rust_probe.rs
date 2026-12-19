@@ -884,3 +884,104 @@ pub async fn validate_rust_probe_purity_with_src(binary: &Path, spec: &ProbeSpec
     }
     Ok(errs)
 }
+
+/// Positive-path mechanical verification before publishing or updating a Probe:
+/// verifies `smoke_observed` covers >=1 deterministic case per distinct `action` and that
+/// `probe.rs --check <case_id>` exits 0 cleanly (catching runtime panics, regex compile errors,
+/// and impossible `probe.rs` vs `expected` contradictions before shipping to Executor).
+/// Evaluated purely in memory—never written to `public/`.
+pub async fn validate_probe_smoke_observed(
+    binary: &Path,
+    spec: &ProbeSpec,
+    smoke_observed: Option<&Value>,
+    sandbox_enabled: bool,
+) -> Result<Vec<String>> {
+    use futures::stream::{self, StreamExt};
+    let det_reqs: Vec<&ProbeRequest> = spec.requests.iter().filter(|r| matches!(r.check, CheckKind::RustCheck)).collect();
+    if det_reqs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut actions_order: Vec<&str> = Vec::new();
+    let mut action_example_id: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for r in &det_reqs {
+        if !action_example_id.contains_key(r.action.as_str()) {
+            actions_order.push(r.action.as_str());
+            action_example_id.insert(r.action.as_str(), r.id.as_str());
+        }
+    }
+    let Some(map) = smoke_observed.and_then(Value::as_object).filter(|m| !m.is_empty()) else {
+        let examples: Vec<String> = actions_order.iter().map(|a| format!("\"{}\" (action `{a}`)", action_example_id[a])).collect();
+        return Ok(vec![format!(
+            "`smoke_observed` is required for Probes with deterministic cases: pass a JSON object mapping `<case_id>` -> raw valid Adapter `output` JSON covering >=1 case per action (e.g. {}).",
+            examples.join(", ")
+        )]);
+    };
+    let mut errs = Vec::new();
+    let mut covered_actions: HashSet<&str> = HashSet::new();
+    let mut jobs: Vec<(ProbeRequest, Value)> = Vec::new();
+    let pub_ids: Vec<&str> = det_reqs.iter().filter(|r| !r.is_private()).map(|r| r.id.as_str()).collect();
+    let priv_ids: Vec<&str> = det_reqs.iter().filter(|r| r.is_private()).map(|r| r.id.as_str()).collect();
+    for (cid, obs_val) in map {
+        let Some(req) = spec.requests.iter().find(|r| r.id == *cid) else {
+            errs.push(format!("`smoke_observed` key `{cid}` does not match any case ID (public: [{}], private: [{}]).", pub_ids.join(", "), priv_ids.join(", ")));
+            continue;
+        };
+        if !matches!(req.check, CheckKind::RustCheck) {
+            errs.push(format!("`smoke_observed` key `{cid}` is a `subjective` case; provide deterministic `RustCheck` case IDs only."));
+            continue;
+        }
+        if let Err(e) = reject_wrapped_probe_envelope(obs_val, &format!("smoke_observed.{cid}")) {
+            errs.push(format!("{e:#}"));
+            continue;
+        }
+        covered_actions.insert(req.action.as_str());
+        jobs.push((req.clone(), obs_val.clone()));
+    }
+    for action in &actions_order {
+        if !covered_actions.contains(action) {
+            errs.push(format!(
+                "`smoke_observed` is missing coverage for deterministic action `{action}` (e.g. include case `{}`).",
+                action_example_id[action]
+            ));
+        }
+    }
+    if !errs.is_empty() {
+        return Ok(errs);
+    }
+    let bin_owned = binary.to_path_buf();
+    let results: Vec<(String, Result<RustCheckOutcome>)> = stream::iter(jobs.into_iter().map(move |(req, obs)| {
+        let bin_c = bin_owned.clone();
+        async move {
+            let cid = req.id.clone();
+            let res = run_rust_check_typed(&bin_c, &req, &obs, 5_000, sandbox_enabled).await;
+            (cid, res)
+        }
+    }))
+    .buffer_unordered(8)
+    .collect()
+    .await;
+    for (cid, res) in results {
+        match res {
+            Ok(RustCheckOutcome::Pass(_)) => {}
+            Ok(RustCheckOutcome::PureViolation(msg)) => {
+                errs.push(format!("`smoke_observed[{cid}]` triggered a pure-oracle violation: {msg}"));
+            }
+            Ok(RustCheckOutcome::Fail { summary, exit_code, .. }) => {
+                let code_str = exit_code.map_or_else(|| "signal/unknown".into(), |c| c.to_string());
+                let panic_hint = if summary.contains("panicked at") || exit_code == Some(101) {
+                    " — `probe.rs` PANICKED on a valid-shaped input; fix the panic (e.g. invalid regex syntax or `.unwrap()`) before publishing"
+                } else {
+                    " — either `probe.rs` over-constrains valid output or your `smoke_observed` sample does not satisfy the case contract"
+                };
+                errs.push(format!(
+                    "`smoke_observed[{cid}]` failed `--check {cid}` (exit {code_str}): {}{panic_hint}",
+                    summary.chars().take(320).collect::<String>()
+                ));
+            }
+            Err(e) => {
+                errs.push(format!("`smoke_observed[{cid}]` failed to execute: {e:#}"));
+            }
+        }
+    }
+    Ok(errs)
+}

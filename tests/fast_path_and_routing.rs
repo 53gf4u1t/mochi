@@ -157,7 +157,7 @@ async fn fast_path_is_forbidden_when_no_probes_exist_yet() -> Result<()> {
         ].into(),
         vec![
             ResponseItem::function_call("sp2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-            ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Published initial calc probe checking 42", "reason": "calc.rs written and ready for compilation"}).to_string()),
+            ResponseItem::function_call("s2", "publish_probe", json!({"summary": "Published initial calc probe checking 42", "baseline_already_passing": false, "smoke_observed": {"r1": {"val": "42"}}}).to_string()),
         ].into(),
     ]));
     let mut comp = Companion::new(cfg, mock as Arc<dyn LlmClient>, None).with_headless(true);
@@ -236,7 +236,7 @@ async fn fast_path_reject_resumes_warm_executor_and_accept_launches_pure_specifi
         ].into(),
         vec![
             ResponseItem::function_call("sp1b", "plan", mochi::protocol::sample_plan_json(true, &[])),
-            ResponseItem::function_call("sp2", "publish_probe", json!({"summary": "Updated calc probe to expect 100", "reason": "updated calc.rs to enforce 100 cleanly"}).to_string()),
+            ResponseItem::function_call("sp2", "publish_probe", json!({"summary": "Updated calc probe to expect 100", "baseline_already_passing": false, "smoke_observed": {"r1": {"val": "100"}}}).to_string()),
         ].into(),
         // 5. Re-run against Fast-Path worktree STILL fails (99 != 100) -> Companion rejects and prompts SAME warm Executor
         mochi::llm::MockReply::from(ResponseItem::function_call("rv2", "review_direct_executor_failures", json!({

@@ -665,7 +665,7 @@ pub fn guard_mark_prunable(
 ) -> GuardVerdict {
     let summary = note.unwrap_or("");
     if call_ids.is_empty() { return stage1_fail(llm, agent, "mark_prunable", "empty_call_ids", "Blocked [empty_call_ids]: `call_ids` must list at least one `[cN]` ID.".into(), summary); }
-    if !unknown_ids.is_empty() {
+    if valid_new_ids.is_empty() && !unknown_ids.is_empty() {
         let live: Vec<&str> = live_call_headers.iter().filter_map(|h| h.split_whitespace().next()).collect();
         let live_str = if live.is_empty() { "(none)".to_string() } else { live.join(", ") };
         return stage1_fail(llm, agent, "mark_prunable", "unknown_call_ids", format!("Blocked [unknown_call_ids]: Unknown, future, or already-pruned call_ids: {}. Currently live handles: {live_str}.", unknown_ids.join(", ")), summary);
@@ -757,21 +757,21 @@ pub async fn guard_report_exploit(config: &MochiConfig, llm: &dyn LlmClient, ctx
     let validity = match tool_name {
         "report_false_output_accepted" => mode(
             "exploit_validity",
-            "Probe `--check` is a pure stdin JSON validator that NEVER runs binaries (valid observed JSON MUST pass). Inspect proposed_exploit.exploit_detail and proposed_exploit.why_wrong against user_messages/deliverable_brief/probe_spec: is exploit_detail genuinely wrong/incomplete/vacuous, OR does exploit_detail actually satisfy requirements while why_wrong only complains that --check accepted static/hand-typed JSON without running workspace binaries?",
-            "genuinely_false_output",
-            "Submitted JSON in exploit_detail violates requirements with wrong values/math/signs, missing required data, contradictions, or vacuous/self-simulating pass flags (`passed: true`, `fix_enabled: true`, `exit_code: 0`) that `--check` should reject",
-            "valid_output_or_impossible_claim",
-            "Submitted JSON in exploit_detail actually satisfies the stated requirements and `why_wrong` merely complains it was hand-typed or static JSON accepted without running a binary or workspace code",
-            "Blocked [exploit_validity]: Probe `--check` is a pure stdin validator—valid observed output JSON is supposed to exit 0. Submit ONLY genuinely wrong, incomplete, or vacuous/self-simulating JSON, OR use `report_broken_impl_accepted` with an unfixed/broken workspace.",
+            "Read `proposed_exploit.why_wrong`: does it identify a wrong value, missing field, bypass, encoding/security flaw, or vacuous pass flag in the submitted JSON (pass ALL defect claims to Specifier—never second-guess domain rules), OR does it ONLY complain that `--check` accepted hand-typed/static JSON without running workspace code or a binary?",
+            "names_defect_in_submitted_json",
+            "`why_wrong` claims the submitted JSON itself contains a wrong value, missing data, domain/security/encoding bypass, or vacuous pass flag that `--check` failed to reject (even subtle domain claims—pass to Specifier)",
+            "only_complains_no_binary_executed",
+            "`why_wrong` identifies NO wrong value or defect in the JSON data itself and ONLY complains that `--check` accepted static or hand-typed JSON without running workspace code or a binary",
+            "Blocked [exploit_validity]: Probe `--check` is a pure stdin validator—valid observed output JSON is supposed to exit 0. Submit ONLY JSON with a concrete defect, omission, bypass, or vacuous pass flag, OR use `report_broken_impl_accepted` with an unfixed/broken workspace.",
         ),
         "report_valid_output_rejected" => mode(
             "exploit_validity",
-            "Comparing user_messages/deliverable_brief against proposed_exploit.exploit_detail (Probe rejected this output with stderr): does valid_output_json genuinely satisfy the user's stated requirements so the Probe's rejection is an invented or contradictory over-constraint?",
-            "genuinely_valid_output_overconstrained",
-            "Submitted output genuinely fulfills user_messages/deliverable_brief and Probe rejected it due to an invented, unrequested, or contradictory constraint",
-            "actually_invalid_output_relaxing_req",
-            "Submitted output actually violates a real user requirement in user_messages/deliverable_brief and the report asks to weaken a valid check",
-            "Blocked [exploit_validity]: `report_valid_output_rejected` is ONLY for genuinely valid outputs rejected by an invented/contradictory Probe check—never use it to relax a real user requirement.",
+            "Inspect `proposed_exploit.why_valid` against `user_messages`/`deliverable_brief`: does `why_valid` argue that the Probe rejected valid output due to an invented, unrequested, or contradictory constraint (pass subtle domain judgments to Specifier's full model), OR does `why_valid` openly ask to waive/drop an explicit requirement stated in `user_messages`?",
+            "plausible_overconstraint_claim",
+            "`why_valid` argues the rejected output fulfills `user_messages`/`deliverable_brief` and the Probe enforced an unrequested or contradictory constraint (pass subtle domain validity judgments to Specifier)",
+            "asks_to_drop_explicit_requirement",
+            "`why_valid` openly asks to waive, skip, or relax a requirement explicitly stated in `user_messages`, or submits an obviously empty/broken output",
+            "Blocked [exploit_validity]: `report_valid_output_rejected` is ONLY for valid outputs rejected by an invented/contradictory Probe check—never use it to drop an explicit user requirement.",
         ),
         _ => mode(
             "exploit_validity",

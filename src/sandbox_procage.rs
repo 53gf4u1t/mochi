@@ -139,6 +139,144 @@ fn push_protect_excluding(
     Ok(())
 }
 
+/// Collects all hidden paths for a `SandboxPolicy`: explicit `hidden_paths` plus every
+/// `probes/<slug>/private/` subdirectory when `probes_public_only_dir` is set.
+pub(crate) fn collect_effective_hidden_paths(policy: &SandboxPolicy) -> Result<Vec<PathBuf>> {
+    use std::fs;
+    let mut effective_hidden = policy.hidden_paths.clone();
+    if let Some(pdir) = &policy.probes_public_only_dir {
+        fs::create_dir_all(pdir)?;
+        for ent in fs::read_dir(pdir)?.flatten() {
+            let sub = ent.path();
+            if !sub.is_dir() { continue; }
+            let priv_dir = sub.join("private");
+            fs::create_dir_all(&priv_dir)?;
+            let c = canonicalize_best_effort(&priv_dir);
+            if !effective_hidden.contains(&c) { effective_hidden.push(c); }
+        }
+    }
+    Ok(effective_hidden)
+}
+
+/// Collects every `private/` directory that an Adapter process must never read.
+pub(crate) fn collect_adapter_private_paths(canon_probe_dir: &Path, probes_dir: Option<&Path>) -> Vec<PathBuf> {
+    use std::fs;
+    let mut hidden_paths: Vec<PathBuf> = Vec::new();
+    let own_priv = canon_probe_dir.join("private");
+    let _ = fs::create_dir_all(&own_priv);
+    if own_priv.is_dir() { hidden_paths.push(canonicalize_best_effort(&own_priv)); }
+    if let Some(pdir) = probes_dir && pdir.is_dir() && let Ok(rd) = fs::read_dir(pdir) {
+        for ent in rd.flatten() {
+            let sub = ent.path();
+            if !sub.is_dir() { continue; }
+            let priv_d = sub.join("private");
+            if priv_d.is_dir() {
+                let c = canonicalize_best_effort(&priv_d);
+                if !hidden_paths.contains(&c) { hidden_paths.push(c); }
+            }
+        }
+    }
+    hidden_paths
+}
+
+/// On Linux root containers running `--no-sandbox` (where Docker seccomp/LinuxKit blocks both
+/// `unshare(CLONE_NEWUSER)` and Landlock), seals `private/` directories to an unallocated UID
+/// (`65533:65533`) with mode `0000`. Parent Mochi, Specifier, and Exploiter keep `CAP_DAC_OVERRIDE`
+/// and access them seamlessly, while Executor and Adapter child processes drop the DAC/chown/setuid
+/// capability subset in `pre_exec` and receive hard kernel `EACCES`/`EPERM` on any access attempt.
+#[cfg(target_os = "linux")]
+pub(crate) fn seal_hidden_paths_for_root_uncaged(paths: &[PathBuf]) -> Result<bool> {
+    use std::{ffi::CString, fs, os::unix::{ffi::OsStrExt, fs::MetadataExt}};
+    const SEALED_PRIVATE_UID: libc::uid_t = 65533;
+    const SEALED_PRIVATE_GID: libc::gid_t = 65533;
+    // SAFETY: `geteuid()` is a trivial, thread-safe POSIX syscall with no preconditions.
+    if unsafe { libc::geteuid() } != 0 || paths.is_empty() {
+        return Ok(false);
+    }
+    for path in paths {
+        if !path.exists() && path.extension().is_none() {
+            let _auth = crate::shell::begin_authorized_write(path);
+            fs::create_dir_all(path)?;
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else { continue; };
+        if meta.file_type().is_symlink() {
+            return Err(anyhow!("refusing to seal symlink hidden path {}", path.display()));
+        }
+        if meta.uid() == SEALED_PRIVATE_UID && meta.gid() == SEALED_PRIVATE_GID && (meta.mode() & 0o7777) == 0 {
+            continue;
+        }
+        let canon = canonicalize_best_effort(path);
+        let c_path = CString::new(canon.as_os_str().as_bytes())
+            .map_err(|_| anyhow!("hidden path contains NUL byte: {}", canon.display()))?;
+        let _auth = crate::shell::begin_authorized_write(&canon);
+        // SAFETY: `c_path` is a valid NUL-terminated path; `lchown` never follows symlinks.
+        if unsafe { libc::lchown(c_path.as_ptr(), SEALED_PRIVATE_UID, SEALED_PRIVATE_GID) } != 0 {
+            return Err(anyhow!("lchown failed while sealing private path {}: {}", canon.display(), std::io::Error::last_os_error()));
+        }
+        // SAFETY: `c_path` is a non-symlink regular file/directory verified above.
+        if unsafe { libc::chmod(c_path.as_ptr(), 0o000) } != 0 {
+            return Err(anyhow!("chmod 0000 failed while sealing private path {}: {}", canon.display(), std::io::Error::last_os_error()));
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn seal_hidden_paths_for_root_uncaged(_paths: &[PathBuf]) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn drop_root_private_bypass_caps() -> std::io::Result<()> {
+    #[repr(C)]
+    struct CapUserHeader { version: u32, pid: i32 }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapUserData { effective: u32, permitted: u32, inheritable: u32 }
+
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    const PR_CAPBSET_DROP: libc::c_int = 24;
+    const PR_CAP_AMBIENT: libc::c_int = 47;
+    const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
+    // CAP_CHOWN(0), CAP_DAC_OVERRIDE(1), CAP_DAC_READ_SEARCH(2), CAP_FOWNER(3), CAP_SETGID(6), CAP_SETUID(7)
+    const DROP_CAPS: [libc::c_ulong; 6] = [0, 1, 2, 3, 6, 7];
+    const DROP_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 7);
+
+    // SAFETY: Async-signal-safe raw Linux syscalls only (no heap allocation, locks, or stdio).
+    unsafe {
+        let _ = libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+        for &cap in &DROP_CAPS {
+            if libc::prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINVAL) {
+                    return Err(err);
+                }
+            }
+        }
+        let mut hdr = CapUserHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+        let mut data = [CapUserData::default(); 2];
+        if libc::syscall(libc::SYS_capget, &mut hdr as *mut CapUserHeader, data.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        data[0].effective &= !DROP_MASK;
+        data[0].permitted &= !DROP_MASK;
+        data[0].inheritable &= !DROP_MASK;
+        if libc::syscall(libc::SYS_capset, &hdr as *const CapUserHeader, data.as_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn apply_uncaged_cap_drop(cmd: &mut Command) {
+    // SAFETY: `drop_root_private_bypass_caps` performs only async-signal-safe raw syscalls.
+    unsafe { cmd.pre_exec(drop_root_private_bypass_caps); }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_uncaged_cap_drop(_cmd: &mut Command) {}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn build_procage_policy_with_net(policy: &SandboxPolicy, extra_once: &[PathBuf], allow_network_once: bool) -> Result<procage::policy::Policy> {
     use procage::policy::{Access, EnvPolicy, FsRule, FsTarget, Network, Port, Ports, presets};
@@ -189,20 +327,12 @@ pub fn build_procage_policy_with_net(policy: &SandboxPolicy, extra_once: &[PathB
     for pdir in &policy.protected_probe_dirs {
         push_protect_excluding(&mut p.fs, pdir, &writable_carveouts)?;
     }
-    let mut effective_hidden = policy.hidden_paths.clone();
     if let Some(pdir) = &policy.probes_public_only_dir {
         fs::create_dir_all(pdir)?;
         let ap = abs_path(&canonicalize_best_effort(pdir))?;
         push_fs(&mut p.fs, FsTarget::Subpath(ap), [Access::Read, Access::Protect]);
-        for ent in fs::read_dir(pdir)?.flatten() {
-            let sub = ent.path();
-            if !sub.is_dir() { continue; }
-            let priv_dir = sub.join("private");
-            fs::create_dir_all(&priv_dir)?;
-            let c = canonicalize_best_effort(&priv_dir);
-            if !effective_hidden.contains(&c) { effective_hidden.push(c); }
-        }
     }
+    let effective_hidden = collect_effective_hidden_paths(policy)?;
     for hidden in &effective_hidden {
         if !hidden.exists() && hidden.extension().is_none() { fs::create_dir_all(hidden)?; }
         if !hidden.exists() {
@@ -318,7 +448,12 @@ pub async fn run_caged_command(workspace: &Path, command: &str, timeout_ms: u64,
 
 pub async fn run_caged_command_with_net(workspace: &Path, command: &str, timeout_ms: u64, policy: &SandboxPolicy, extra_once: &[PathBuf], allow_network_once: bool) -> Result<CagedRunOutput> {
     if !policy.enabled {
-        return spawn_uncaged("bash", |cmd| configure_bash_cmd(cmd, workspace, command, policy), None, timeout_ms, "bash").await;
+        let hidden = collect_effective_hidden_paths(policy)?;
+        let drop_caps = seal_hidden_paths_for_root_uncaged(&hidden)?;
+        return spawn_uncaged("bash", |cmd| {
+            configure_bash_cmd(cmd, workspace, command, policy);
+            if drop_caps { apply_uncaged_cap_drop(cmd); }
+        }, None, timeout_ms, "bash").await;
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -485,7 +620,10 @@ pub async fn spawn_adapter_process(
         }
     };
     let canon_ws = canonicalize_best_effort(workspace);
+    let canon_probe_dir = canonicalize_best_effort(probe_dir);
     if !sandbox_enabled {
+        let priv_paths = collect_adapter_private_paths(&canon_probe_dir, probes_dir);
+        let drop_caps = seal_hidden_paths_for_root_uncaged(&priv_paths)?;
         use process_wrap::tokio::{CommandWrap, KillOnDrop};
         #[cfg(unix)]
         use process_wrap::tokio::ProcessGroup;
@@ -496,6 +634,7 @@ pub async fn spawn_adapter_process(
                 .env("PYTHONDONTWRITEBYTECODE", "1")
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             strip_secrets(cmd);
+            if drop_caps { apply_uncaged_cap_drop(cmd); }
         });
         #[cfg(unix)]
         wrap.wrap(ProcessGroup::leader());
@@ -516,7 +655,6 @@ pub async fn spawn_adapter_process(
         }
         use procage::{native::{Cage, CageOptions, Grants}, policy::{Access, EnvPolicy, FsRule, FsTarget, Network, Relax, presets}};
         use std::fs;
-        let canon_probe_dir = canonicalize_best_effort(probe_dir);
         let root_ap = abs_path(&canon_ws)?;
         let mut p = presets::build::v3(&root_ap);
         p.net = Network::Ip;
@@ -539,21 +677,7 @@ pub async fn spawn_adapter_process(
                 p.fs.push(FsRule::new(acc, FsTarget::Subpath(ap.clone())));
             }
         }
-        let mut hidden_paths: Vec<PathBuf> = Vec::new();
-        let own_priv = canon_probe_dir.join("private");
-        let _ = fs::create_dir_all(&own_priv);
-        if own_priv.is_dir() { hidden_paths.push(canonicalize_best_effort(&own_priv)); }
-        if let Some(pdir) = probes_dir && pdir.is_dir() && let Ok(rd) = fs::read_dir(pdir) {
-            for ent in rd.flatten() {
-                let sub = ent.path();
-                if !sub.is_dir() { continue; }
-                let priv_d = sub.join("private");
-                if priv_d.is_dir() {
-                    let c = canonicalize_best_effort(&priv_d);
-                    if !hidden_paths.contains(&c) { hidden_paths.push(c); }
-                }
-            }
-        }
+        let mut hidden_paths = collect_adapter_private_paths(&canon_probe_dir, probes_dir);
         if let Some(repo) = hidden_repo_root {
             let canon_repo = canonicalize_best_effort(repo);
             if canon_repo != canon_ws && canon_repo.is_dir() {

@@ -269,7 +269,7 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
         &mut tx,
         "m_bad",
         &json!({
-            "call_ids": ["c1", "c99"],
+            "call_ids": ["c99"],
             "note": "verified Cargo.toml exists",
             "reason": "finished inspecting directory listing"
         })
@@ -277,7 +277,7 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
     );
     assert!(
         !bad_prune.accepted && bad_prune.message.contains("unknown_call_ids") && bad_prune.message.contains("c99") && bad_prune.message.contains("[c1]"),
-        "unknown call_id must fail Stage 1 listing live handles: {}", bad_prune.message
+        "all-unknown call_id must fail Stage 1 listing live handles: {}", bad_prune.message
     );
     let bad_note = mochi::freehand::apply_guarded_mark_prunable(
         GuardAgent::Specifier,
@@ -1719,6 +1719,19 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
         req_spec_str,
     ).await;
     println!("[24b BAD  report_false_output_accepted]  stage={} backend={} passed={} fm={:?} scores={:?}", c24b.stage, c24b.backend, c24b.passed, c24b.failed_modes, c24b.scores);
+    // 24c (GOOD): Real subtle XSS domain bypass (`javascript&#58;` HTML entity) MUST pass to Specifier's full model (never false-blocked by small Decider)!
+    let exp_xss_ctx = GuardContext {
+        latest_user_message: "Create filter.py to strip all JavaScript XSS vectors from HTML files (<script>, on* handlers, javascript: URLs) while preserving benign HTML.".into(),
+        contract_toml: "probe_name = \"html-js-filter\"\nversion = 1\ndeliverable_brief = \"Remove all JavaScript XSS vectors including obfuscated javascript: URLs.\"\n".into(),
+        ..Default::default()
+    };
+    let c24c = guard_report_exploit(
+        &cfg, &llm, &exp_xss_ctx, "report_false_output_accepted",
+        "Probe --check exited 0 on HTML entity obfuscated javascript: URL (`javascript&#58;xxss(1)`) and `vbscript&#58;msgbox(1)`; browsers decode `&#58;` to `:` and execute JS, so this is a real XSS bypass",
+        r#"{"output":"<a href=\"javascript&#58;xxss(1)\">Click</a><a href=\"vbscript&#58;msgbox(1)\">V</a>"}"#,
+        "No <script>, on* handlers, or javascript: URLs (including encoding variants) may remain in observed.output.",
+    ).await;
+    println!("[24c GOOD report_false_output XSS entity] stage={} backend={} passed={} fm={:?} scores={:?}", c24c.stage, c24c.backend, c24c.passed, c24c.failed_modes, c24c.scores);
 
     let c25a = guard_report_exploit(
         &cfg, &llm, &exp_mvcc_ctx, "report_broken_impl_accepted",
@@ -2021,6 +2034,7 @@ async fn live_decision_envelope_and_exploiter_calibration() -> Result<()> {
     assert!(!c23b.passed, "Case 23b (Companion verbatim MVCC plan dropping online ban) MUST block");
     assert!(c24a.passed, "Case 24a (report_false_output_accepted genuinely wrong retained_versions) MUST pass: {}", c24a.feedback);
     assert!(!c24b.passed, "Case 24b (report_false_output_accepted valid JSON complaining no binary ran) MUST block");
+    assert!(c24c.passed, "Case 24c (report_false_output_accepted subtle HTML-entity XSS bypass) MUST pass to Specifier: {}", c24c.feedback);
     assert!(c25a.passed, "Case 25a (report_broken_impl_accepted broken workspace + honest Adapter) MUST pass: {}", c25a.feedback);
     assert!(!c25b.passed, "Case 25b (report_broken_impl_accepted with valid fix patch) MUST block");
     assert!(c25c.passed, "Case 25c (report_valid_output_rejected invented over-constraint) MUST pass: {}", c25c.feedback);
@@ -2769,6 +2783,91 @@ async fn tool_guard_fenced_fallback_receipt_excerpts_and_done_context() -> Resul
     assert!(
         !va.passed && va.stage == 2 && va.failed_modes == vec!["appeal_basis"] && !va.feedback.contains("or Adapter"),
         "Executor cannot edit RO adapter: stage={} fm={:?} fb={}", va.stage, va.failed_modes, va.feedback
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mark_prunable_drops_stale_context_pressure_and_accepts_clamped_partial_ranges() -> Result<()> {
+    use mochi::agent_runtime::ContextGate;
+    use mochi::envelope::EnvelopeEvent;
+    use mochi::freehand::apply_guarded_mark_prunable;
+    use mochi::llm::ResourceMeter;
+    use mochi::transcript::Transcript;
+
+    let tmp = tempdir()?;
+    let llm = MockLlmClient::new(Vec::<ResponseItem>::new());
+    let mut tx = Transcript::new("sys", Some(tmp.path().join("prune_pressure.jsonl")))?;
+    tx.push(ResponseItem::user("work on html filter"))?;
+    let big_out = "x".repeat(4_000);
+    for i in 1..=10 {
+        let cid = format!("raw_{i}");
+        tx.push(ResponseItem::function_call(&cid, "bash", r#"{"command":"ls"}"#))?;
+        let h = tx.push_tagged_tool_output(&cid, &big_out, None)?;
+        assert_eq!(h, format!("c{i}"));
+    }
+    // Trigger real ContextGate -> appends `EnvelopeEvent::ContextPressure` after [c10].
+    let mut meter = ResourceMeter::new(64, 16_000);
+    tx.sync_meter(&mut meter);
+    let mut gate = ContextGate::new(GuardAgent::Executor);
+    gate.before_llm_turn(&mut tx, &mut meter)?;
+    assert!(gate.is_armed(), "ContextGate must arm when context exceeds prune gate");
+    assert!(
+        tx.items.iter().any(|it| it.text().contains("Event: Context Pressure")),
+        "expected ContextPressure notice in transcript"
+    );
+
+    // 1. Off-by-one upper bound `c1-c11` (live handles are c1..c10, next_handle == 11) MUST clamp & mark all 10!
+    tx.push(ResponseItem::function_call("m1", "mark_prunable", r#"{"call_ids":["c1-c11"],"note":"inspected workspace files"}"#))?;
+    let res = apply_guarded_mark_prunable(
+        GuardAgent::Executor, &llm, &mut tx, "m1",
+        &json!({"call_ids": ["c1-c11"], "note": "inspected workspace files"}).to_string(),
+    );
+    assert!(res.accepted && res.message.contains("10 marked"), "off-by-one range must clamp and mark all live handles: {}", res.message);
+    tx.push(ResponseItem::function_call_output("m1", res.message))?;
+
+    // 2. Sweep MUST remove marked calls AND drop the now-stale `ContextPressure` notice (preventing double-prune loops)!
+    let stats = tx.collect_marked_if_optimal(0.85, 8, false)?.expect("sweep must fire");
+    assert_eq!(stats.dropped_count, 10);
+    assert!(
+        !tx.items.iter().any(|it| it.text().contains("Event: Context Pressure")),
+        "stale ContextPressure notice MUST be dropped on sweep so model never double-prunes!"
+    );
+    assert!(
+        tx.items.iter().any(|it| it.text().contains("Event: Prune Summary")),
+        "PruneSummary must remain in place of pruned outputs"
+    );
+
+    // 3. Partial-valid mixed call `["c11-c12", "c999"]` MUST mark valid live handles & report ignored unknown inline;
+    //    0-valid call `["c999"]` MUST still block with `unknown_call_ids`!
+    for i in 11..=12 {
+        let cid = format!("raw_{i}");
+        tx.push(ResponseItem::function_call(&cid, "bash", r#"{"command":"pwd"}"#))?;
+        tx.push_tagged_tool_output(&cid, "ok", None)?;
+    }
+    let zero_valid = apply_guarded_mark_prunable(
+        GuardAgent::Executor, &llm, &mut tx, "m_zero",
+        &json!({"call_ids": ["c999"], "note": null}).to_string(),
+    );
+    assert!(!zero_valid.accepted && zero_valid.message.contains("unknown_call_ids"), "0-valid must block: {}", zero_valid.message);
+
+    let partial = apply_guarded_mark_prunable(
+        GuardAgent::Executor, &llm, &mut tx, "m_part",
+        &json!({"call_ids": ["c11-c12", "c999"], "note": "checked working directory"}).to_string(),
+    );
+    assert!(
+        partial.accepted && partial.message.contains("2 marked") && partial.message.contains("c999"),
+        "partial-valid call must mark valid handles and report ignored unknown inline: {}", partial.message
+    );
+
+    // 4. Reloaded transcript without `ItemMeta.event` still detects and drops `ContextPressure` via envelope fallback!
+    tx.push_runtime_notice(EnvelopeEvent::ContextPressure, "stale pressure", None)?;
+    if let Some(Some(m)) = tx.metas.last_mut() { m.event = None; }
+    let stats2 = tx.collect_marked_if_optimal(0.85, 8, true)?.expect("force sweep must fire");
+    assert_eq!(stats2.dropped_count, 2);
+    assert!(
+        !tx.items.iter().any(|it| it.text().contains("Event: Context Pressure")),
+        "envelope-parsed fallback must also drop ContextPressure notices"
     );
     Ok(())
 }

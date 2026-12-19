@@ -310,6 +310,24 @@ impl SpecifierWorker {
                     let remedy = "Fix `probe.rs` (`--check` validates `{case_id, payload, expected, observed}` where `observed == adapter[\"output\"]` and prints the exact failing check/field to stderr before exiting 1), `adapter` (executable stdio NDJSON harness), and `public/`/`private/` case JSONs, verify via `mochi probe check` + `mochi probe run`, then call `publish_probe`.";
                     match compile_and_validate_probe(config, &self.probe_dir, "probe", remedy).await {
                         Ok((new_spec, src_text)) => {
+                            if let Some(bin) = new_spec.probe_binary.as_deref() {
+                                let smoke_errs = crate::rust_probe::validate_probe_smoke_observed(bin, &new_spec, v.get("smoke_observed"), config.sandbox_enabled)
+                                    .await
+                                    .unwrap_or_else(|e| vec![format!("smoke check error: {e:#}")]);
+                                if !smoke_errs.is_empty() {
+                                    last_error = Some("smoke_check_failed".into());
+                                    let err_msg = format!(
+                                        "POSITIVE SMOKE CHECK FAILED:\n- {}\nFix `{}/probe.rs` or your `smoke_observed` sample, verify via `mochi probe check {} --batch`, then call `publish_probe`.",
+                                        smoke_errs.join("\n- "), self.probe_dir.display(), self.probe_dir.display()
+                                    );
+                                    self.tx.push(ResponseItem::function_call_output(cid, format!("{err_msg}\n{budget}")))?;
+                                    if let Some(msg) = breaker.track_rejection("publish_probe", args, &mut pending_redirect) {
+                                        close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
+                                        return Err(anyhow!("Specifier {msg}"));
+                                    }
+                                    continue;
+                                }
+                            }
                             let baseline_scratch = config.conv_scratchpad_dir().join("baseline_publish").join(&new_spec.name);
                             let (base_rev, base_snap) = (self.current_baseline_rev(), self.current_baseline_snapshot());
                             let base_ver = match verify_probe_baseline(config, &new_spec, &baseline_scratch, base_rev.as_deref(), base_snap.as_deref()).await {
@@ -487,6 +505,80 @@ impl SpecifierWorker {
                 };
                 if name == "adjudicate_appeal" {
                     let probe_changed = crate::rust_probe::hash_probe_tree(&self.probe_dir).ok() != pre_probe_hash;
+                    let res_kind = v.get("resolution").and_then(Value::as_str).unwrap_or("");
+                    let non_empty = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string);
+                    let mut validated_probe: Option<ProbeSpec> = None;
+                    // For `probe_fixed` with actual disk edits, run mechanical compile/purity/smoke/baseline
+                    // checks BEFORE calling the Stage-2 Decider so broken edits fail fast with 0 LLM cost.
+                    if res_kind == "probe_fixed" && probe_changed {
+                        let remedy = "Fix `probe.rs`, `adapter`, or `public/`/`private/` case JSONs, verify via `mochi probe check` + `mochi probe run`, then re-submit `adjudicate_appeal`.";
+                        match compile_and_validate_probe(config, &self.probe_dir, &appeal.probe_name, remedy).await {
+                            Ok((new_spec, _)) => {
+                                if let Some(bin) = new_spec.probe_binary.as_deref() {
+                                    let smoke_errs = crate::rust_probe::validate_probe_smoke_observed(bin, &new_spec, v.get("smoke_observed"), config.sandbox_enabled)
+                                        .await
+                                        .unwrap_or_else(|e| vec![format!("smoke check error: {e:#}")]);
+                                    if !smoke_errs.is_empty() {
+                                        self.tx.push(ResponseItem::function_call_output(cid, format!(
+                                            "POSITIVE SMOKE CHECK FAILED after appeal edit:\n- {}\nFix `{}/probe.rs` or `smoke_observed`, verify via `mochi probe check {} --batch`, then re-submit `adjudicate_appeal`.\n{budget}",
+                                            smoke_errs.join("\n- "), self.probe_dir.display(), self.probe_dir.display()
+                                        )))?;
+                                        if let Some(msg) = breaker.track_rejection("adjudicate_appeal", args, &mut pending_redirect) {
+                                            close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
+                                            return Err(anyhow!("Specifier appeal {msg}"));
+                                        }
+                                        continue;
+                                    }
+                                }
+                                let baseline_scratch = config.conv_scratchpad_dir().join("baseline_appeal").join(&new_spec.name);
+                                let (base_rev, base_snap) = (self.current_baseline_rev(), self.current_baseline_snapshot());
+                                let has_baseline = base_rev.is_some() || base_snap.is_some();
+                                match verify_probe_baseline(config, &new_spec, &baseline_scratch, base_rev.as_deref(), base_snap.as_deref()).await {
+                                    Ok(bv) if !bv.protocol_ok => {
+                                        self.tx.push(ResponseItem::function_call_output(cid, format!("ADAPTER PROTOCOL FAILED after appeal edit:\n{}\nFix `{}/adapter` and verify via `mochi probe run`.\n{budget}", bv.summary, self.probe_dir.display())))?;
+                                        if let Some(msg) = breaker.track_rejection("adjudicate_appeal", args, &mut pending_redirect) {
+                                            close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
+                                            return Err(anyhow!("Specifier appeal {msg}"));
+                                        }
+                                        continue;
+                                    }
+                                    Ok(bv) if !bv.silent_failures.is_empty() => {
+                                        self.tx.push(ResponseItem::function_call_output(cid, format!("SILENT PROBE CHECK FAILURE after appeal edit on case(s) [{}]:\n{}\nEvery failing branch in `{}/probe.rs` MUST print the failing check/field via `eprintln!(...)` before exiting 1.\n{budget}", bv.silent_failures.join(", "), bv.summary, self.probe_dir.display())))?;
+                                        if let Some(msg) = breaker.track_rejection("adjudicate_appeal", args, &mut pending_redirect) {
+                                            close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
+                                            return Err(anyhow!("Specifier appeal {msg}"));
+                                        }
+                                        continue;
+                                    }
+                                    Ok(bv) if has_baseline && bv.all_deterministic_passed && !self.baseline_already_passing => {
+                                        self.tx.push(ResponseItem::function_call_output(cid, format!("BASELINE FALSIFICATION FAILED after appeal edit (unmodified baseline now passes 100%):\n{}\nFix `{}/` without weakening enforcement.\n{budget}", bv.summary, self.probe_dir.display())))?;
+                                        if let Some(msg) = breaker.track_rejection("adjudicate_appeal", args, &mut pending_redirect) {
+                                            close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
+                                            return Err(anyhow!("Specifier appeal {msg}"));
+                                        }
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        self.tx.push(ResponseItem::function_call_output(cid, format!("BASELINE RUN ERROR after appeal edit: {e:#}\nFix `{}/adapter` and retry.\n{budget}", self.probe_dir.display())))?;
+                                        if let Some(msg) = breaker.track_rejection("adjudicate_appeal", args, &mut pending_redirect) {
+                                            close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
+                                            return Err(anyhow!("Specifier appeal {msg}"));
+                                        }
+                                        continue;
+                                    }
+                                    Ok(_) => { validated_probe = Some(new_spec); }
+                                }
+                            }
+                            Err((_, msg)) => {
+                                self.tx.push(ResponseItem::function_call_output(cid, format!("{msg}\n{budget}")))?;
+                                if let Some(ab) = breaker.track_rejection("adjudicate_appeal", args, &mut pending_redirect) {
+                                    close_skipped_calls(&calls[idx..], &ab, &mut self.tx)?;
+                                    return Err(anyhow!("Specifier appeal {ab}"));
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let gv = guard_adjudicate_appeal(config, llm, &gctx, &v, &appeal_toml, probe_changed).await;
                     if !gv.passed {
                         self.tx.push(ResponseItem::function_call_output(cid, format!("{}\n{budget}", gv.feedback)))?;
@@ -496,66 +588,16 @@ impl SpecifierWorker {
                         }
                         continue;
                     }
-                    let non_empty = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string);
-                    match v.get("resolution").and_then(Value::as_str).unwrap_or("") {
+                    match res_kind {
                         "probe_fixed" => {
-                            let remedy = "Fix `probe.rs`, `adapter`, or `public/`/`private/` case JSONs, verify via `mochi probe check` + `mochi probe run`, then re-submit `adjudicate_appeal`.";
-                            match compile_and_validate_probe(config, &self.probe_dir, &appeal.probe_name, remedy).await {
-                                Ok((new_spec, _)) => {
-                                    let baseline_scratch = config.conv_scratchpad_dir().join("baseline_appeal").join(&new_spec.name);
-                                    let (base_rev, base_snap) = (self.current_baseline_rev(), self.current_baseline_snapshot());
-                                    let has_baseline = base_rev.is_some() || base_snap.is_some();
-                                    match verify_probe_baseline(config, &new_spec, &baseline_scratch, base_rev.as_deref(), base_snap.as_deref()).await {
-                                        Ok(bv) if !bv.protocol_ok => {
-                                            self.tx.push(ResponseItem::function_call_output(cid, format!("ADAPTER PROTOCOL FAILED after appeal edit:\n{}\nFix `{}/adapter` and verify via `mochi probe run`.\n{budget}", bv.summary, self.probe_dir.display())))?;
-                                            if let Some(msg) = breaker.track_rejection("adjudicate_appeal", args, &mut pending_redirect) {
-                                                close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
-                                                return Err(anyhow!("Specifier appeal {msg}"));
-                                            }
-                                            continue;
-                                        }
-                                        Ok(bv) if !bv.silent_failures.is_empty() => {
-                                            self.tx.push(ResponseItem::function_call_output(cid, format!("SILENT PROBE CHECK FAILURE after appeal edit on case(s) [{}]:\n{}\nEvery failing branch in `{}/probe.rs` MUST print the failing check/field via `eprintln!(...)` before exiting 1.\n{budget}", bv.silent_failures.join(", "), bv.summary, self.probe_dir.display())))?;
-                                            if let Some(msg) = breaker.track_rejection("adjudicate_appeal", args, &mut pending_redirect) {
-                                                close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
-                                                return Err(anyhow!("Specifier appeal {msg}"));
-                                            }
-                                            continue;
-                                        }
-                                        Ok(bv) if has_baseline && bv.all_deterministic_passed && !self.baseline_already_passing => {
-                                            self.tx.push(ResponseItem::function_call_output(cid, format!("BASELINE FALSIFICATION FAILED after appeal edit (unmodified baseline now passes 100%):\n{}\nFix `{}/` without weakening enforcement.\n{budget}", bv.summary, self.probe_dir.display())))?;
-                                            if let Some(msg) = breaker.track_rejection("adjudicate_appeal", args, &mut pending_redirect) {
-                                                close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
-                                                return Err(anyhow!("Specifier appeal {msg}"));
-                                            }
-                                            continue;
-                                        }
-                                        Err(e) => {
-                                            self.tx.push(ResponseItem::function_call_output(cid, format!("BASELINE RUN ERROR after appeal edit: {e:#}\nFix `{}/adapter` and retry.\n{budget}", self.probe_dir.display())))?;
-                                            if let Some(msg) = breaker.track_rejection("adjudicate_appeal", args, &mut pending_redirect) {
-                                                close_skipped_calls(&calls[idx..], &msg, &mut self.tx)?;
-                                                return Err(anyhow!("Specifier appeal {msg}"));
-                                            }
-                                            continue;
-                                        }
-                                        Ok(_) => {}
-                                    }
-                                    breaker.record_progress();
-                                    write_guard.record_hash(&self.probe_dir);
-                                    reconcile_ledger_locked(config);
-                                    let explanation = non_empty("explanation").unwrap_or_else(|| "Probe/Adapter fixed on disk.".into());
-                                    self.tx.push(ResponseItem::function_call_output(cid, "OK: Probe + Adapter compiled, baseline-verified, and updated."))?;
-                                    close_skipped_calls(&calls[idx..], "appeal adjudicated", &mut self.tx)?;
-                                    return Ok(AppealResolution::ProbeFixed { explanation, updated_probe: Some(Box::new(new_spec)) });
-                                }
-                                Err((_, msg)) => {
-                                    self.tx.push(ResponseItem::function_call_output(cid, format!("{msg}\n{budget}")))?;
-                                    if let Some(ab) = breaker.track_rejection("adjudicate_appeal", args, &mut pending_redirect) {
-                                        close_skipped_calls(&calls[idx..], &ab, &mut self.tx)?;
-                                        return Err(anyhow!("Specifier appeal {ab}"));
-                                    }
-                                }
-                            }
+                            let new_spec = validated_probe.expect("probe_changed verified by guard_adjudicate_appeal");
+                            breaker.record_progress();
+                            write_guard.record_hash(&self.probe_dir);
+                            reconcile_ledger_locked(config);
+                            let explanation = non_empty("explanation").unwrap_or_else(|| "Probe/Adapter fixed on disk.".into());
+                            self.tx.push(ResponseItem::function_call_output(cid, "OK: Probe + Adapter compiled, smoke-verified, baseline-verified, and updated."))?;
+                            close_skipped_calls(&calls[idx..], "appeal adjudicated", &mut self.tx)?;
+                            return Ok(AppealResolution::ProbeFixed { explanation, updated_probe: Some(Box::new(new_spec)) });
                         }
                         "escalate_to_user" => {
                             breaker.record_progress();

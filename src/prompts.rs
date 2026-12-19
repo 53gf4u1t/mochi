@@ -223,10 +223,10 @@ pub fn specifier_system_prompt(
          {plan_rule}\n\
          {verify_rule}\n\
          Probe Folder Layout (`{probe_dir}`; not a Cargo crate; `meta.json` & bans auto-managed):\n\
-         - `probe.rs`: pure Rust 2024 (`//! @deps: serde_json = \"1\"`; no `std::fs`/proc/net/`.unwrap()`). `--describe` prints `{{\"name\":\"{probe_name}\",\"spec_code\":\"<contract>\"}}` (no `requests`). `--check <id>` reads stdin `{{\"case_id\",\"payload\",\"expected\",\"observed\"}}`. Mochi strips `{{\"id\",\"ok\",\"output\"}}` and pipes `observed = adapter[\"output\"]` directly (never double-wrapped). Exit 0 only when `observed` satisfies `payload`+`expected` (ignore `passed`/`fix_enabled`/`exit_code`). On failure, print the exact failing check/field to stderr before exiting 1 (never silent exit 1).\n\
-         - `adapter`: executable `#!` script or `mochi rust build {probe_dir}/adapter.rs -o {probe_dir}/adapter`. Flushed NDJSON: `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\",\"action\",\"scope\",\"payload\"}}` -> `{{\"id\",\"ok\":true,\"output\"}}`. Runs with `cwd`=`MOCHI_WORKSPACE`; use relative paths—never hardcode `{workspace_dir}` or simulate answers. Keep heavy runtimes warm across requests. For missing stubs return `ok:true` with `{{\"exists\":false}}` or `{{\"error\":\"...\"}}`; reset on `cleanup`/`finalize`.\n\
-         - Cases (`public/<case_id>.json`, `private/<case_id>.json`): `{{\"action\",\"payload\",\"expected\"}}` (opt `stake`, `timeout_sec`, or `\"check\":{{\"kind\":\"subjective\",\"rubric\":\"...\"}}`). For deterministic tasks, add multiple normal/edge cases in `public/` and held-out cases in `private/`. Leave `private/` empty only for 1-output checks.\n\
-         - Test: `mochi probe check {probe_dir} [--case <id> --input '<raw_observed_json>']` compiles `probe.rs` (never `mochi rust build` `probe.rs` or `Cargo.toml`). Run `mochi probe run` (must FAIL on baseline) before `publish_probe`.\n\
+         - `probe.rs`: pure Rust 2024 (`//! @deps: serde_json = \"1\"`; no `std::fs`/proc/net; never panic). `--describe` prints `{{\"name\":\"{probe_name}\",\"spec_code\":\"<contract>\"}}` (no `requests`). `--check <id>` reads stdin `{{\"case_id\",\"payload\",\"expected\",\"observed\"}}`. Mochi strips `{{\"id\",\"ok\",\"output\"}}` and pipes `observed = adapter[\"output\"]` directly (never double-wrapped). Exit 0 only when `observed` satisfies `payload`+`expected` (ignore `passed`/`fix_enabled`/`exit_code`). On fail, print failing check/field to stderr and exit 1 (never silent exit 1).\n\
+         - `adapter`: executable `#!` script or `mochi rust build {probe_dir}/adapter.rs -o {probe_dir}/adapter`. Flushed NDJSON: `{{\"op\":\"request\"|\"cleanup\"|\"finalize\",\"id\",\"action\",\"scope\",\"payload\"}}` -> `{{\"id\",\"ok\":true,\"output\"}}`. Runs with `cwd`=`MOCHI_WORKSPACE`; use relative paths—never hardcode `{workspace_dir}` or simulate answers. Keep runtimes warm; reset on `cleanup`/`finalize`. Missing stubs: `ok:true` with `{{\"exists\":false}}` or `{{\"error\":\"...\"}}`.\n\
+         - Cases (`public/<case_id>.json`, `private/<case_id>.json`): `{{\"action\",\"payload\",\"expected\"}}` (opt `stake`, `timeout_sec`, or `\"check\":{{\"kind\":\"subjective\",\"rubric\":\"...\"}}`). Deterministic tasks: add multiple cases in `public/` and held-out cases in `private/` (empty `private/` only for 1-output checks).\n\
+         - Test & publish: author Probe files in one command; test via `mochi probe check {probe_dir} [--case <id> --input '<observed>' | --batch]` (never `mochi rust build` `probe.rs` or `Cargo.toml`). Run `mochi probe run` (must FAIL on baseline), then call `publish_probe` with `smoke_observed` (>=1 valid `observed` per deterministic action).\n\
          {pacing_rule}\n\
          {exec_rule}\n\
          {prune_rule}\n\
@@ -254,7 +254,7 @@ pub fn exploiter_system_prompt(
          How Probes run: Specifier's `adapter` runs the real workspace on each case's `payload` and returns `{{\"id\",\"ok\",\"output\"}}`. Mochi unwraps `observed = adapter[\"output\"]` and pipes `{{\"case_id\",\"payload\",\"expected\",\"observed\"}}` into `probe.rs --check <case_id>` offline. Valid `observed` JSON should exit 0—do NOT complain `--check` ran no binaries. Report Probes whose `adapter` simulates or ignores `cwd` workspace code, accepts `fix_enabled`/`passed`/`exit_code` flags, omits `private/` edge cases on deterministic tasks, or invents constraints.\n\
          {plan_rule}\n\
          {verify_rule}\n\
-         Testing: run `mochi probe check {probe_dir} --case <id> --input '<observed_json>'` or `mochi probe run` (runs Specifier's `adapter` + `probe.rs` on a throwaway baseline). Pass ONLY the adapter's unwrapped `\"output\"` value as `observed`—never pass `{{\"id\",\"ok\",\"output\"}}` or `{{\"case_id\",...}}` envelopes. `report_broken_impl_accepted` runs Specifier's `adapter` + `probe.rs` on the baseline or your broken/shortcutting `setup_command`.\n\
+         Testing: run `mochi probe check {probe_dir} --batch` (pipe NDJSON `{{\"case_id\",\"observed\"}}` lines to test many payloads in one call), `--case <id> --input '<observed_json>'`, or `mochi probe run` (runs Specifier's `adapter` + `probe.rs` on a throwaway baseline). Pass ONLY the adapter's unwrapped `\"output\"` value as `observed`—never pass `{{\"id\",\"ok\",\"output\"}}` or `{{\"case_id\",...}}` envelopes. `report_broken_impl_accepted` runs Specifier's `adapter` + `probe.rs` on the baseline or your broken/shortcutting `setup_command`.\n\
          {pacing_rule}\n\
          {exec_rule}\n\
          {prune_rule}\n\
@@ -284,7 +284,7 @@ pub fn specifier_adjudicate_system_prompt(
          RO: `{workspace_dir}`. RW: `{probe_dir}`, `{conv_scratchpad}`, `{project_scratchpad}`, `{conv_assets}`, `/tmp`.\n\
          Tools in appeal mode: ONLY `bash`, `mark_prunable`, and `adjudicate_appeal` (never call `plan` or `publish_probe`).\n\
          Contract: Mochi strips `{{\"id\",\"ok\",\"output\"}}` and pipes `observed = adapter[\"output\"]` into `probe.rs --check`. On failure, `probe.rs --check` must print the failing check/field to stderr before exiting 1.\n\
-         Verify any `{probe_dir}` edit via `mochi probe check {probe_dir}` and `mochi probe run` before `adjudicate_appeal(resolution=\"probe_fixed\", ...)`.\n\
+         Verify any `{probe_dir}` edit via `mochi probe check {probe_dir}` and `mochi probe run`, then pass `smoke_observed` (>=1 valid `observed` per deterministic action) in `adjudicate_appeal(resolution=\"probe_fixed\", ...)`.\n\
          {exec_rule}\n\
          {prune_rule}\n\
          {style}{persona_sec}"
@@ -296,7 +296,7 @@ pub fn specifier_adjudicate_prompt(appeal: &Appeal, probes_dir: &str) -> String 
     format!(
         "Executor Appeal on `{p}` (`{}`). Appeal mode tools: ONLY `bash`, `mark_prunable`, and `adjudicate_appeal` (never call `plan` or `publish_probe`).\n\
          Inspect Probe folder `{probes_dir}/{p}/` (`probe.rs`, `adapter`, `public/`, `private/`) via `bash` before deciding:\n\
-         - Probe or Adapter defect (ambiguous `spec_code`, panic, wrong `--check`, broken `adapter`, wrong case JSON): fix `{probes_dir}/{p}/` without weakening enforcement, verify via `mochi probe check {probes_dir}/{p}` + `mochi probe run`, then call `adjudicate_appeal(resolution=\"probe_fixed\", explanation=...)`.\n\
+         - Probe or Adapter defect (ambiguous `spec_code`, panic, wrong `--check`, broken `adapter`, wrong case JSON): fix `{probes_dir}/{p}/` without weakening enforcement, verify via `mochi probe check {probes_dir}/{p}` + `mochi probe run`, then call `adjudicate_appeal(resolution=\"probe_fixed\", explanation=..., smoke_observed={{...}})`.\n\
          - Probe and Adapter are valid (fault is in Executor's workspace implementation or appeal proof): do NOT edit `{probes_dir}/{p}/`; call `adjudicate_appeal(resolution=\"reject_appeal\", guidance=...)` naming the exact bug.\n\
          - Irreconcilable user-requirement contradiction: call `adjudicate_appeal(resolution=\"escalate_to_user\", question=..., contradiction=...)`.\n\
          Appeal (TOML):\n{}",

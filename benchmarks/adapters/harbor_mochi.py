@@ -338,6 +338,7 @@ class MochiHarborAdapter(BaseInstalledAgent):
             "if [ -n \"$CONV_DIR\" ] && [ -d \"$CONV_DIR\" ]; then "
             "  cp -a \"$CONV_DIR/ledger.json\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/probes\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
+            "  chmod -R u+rwX /logs/agent/mochi_artifacts/probes 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/subconversations\" /logs/agent/mochi_artifacts/ 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/scratchpad/plans\" /logs/agent/mochi_artifacts/plans 2>/dev/null || true; "
             "  cp -a \"$CONV_DIR/scratchpad/extensions\" /logs/agent/mochi_artifacts/ephemeral_extensions 2>/dev/null || true; "

@@ -332,6 +332,8 @@ pub async fn acquire_uncaged_probe_guards(
         if canon_ws.starts_with(orig) { ex.push(canon_ws.clone()); }
         targets.push((orig.clone(), true, RoGuardKind::WorktreeIsolation, ex));
     }
+    let priv_paths = crate::sandbox_procage::collect_adapter_private_paths(&canon_probe, canon_probe.parent());
+    let _ = crate::sandbox_procage::seal_hidden_paths_for_root_uncaged(&priv_paths)?;
     let ro_leases = acquire_ro_leases_for_targets(targets).await?;
     let distinct_ws = canon_hidden.as_ref().is_none_or(|h| h != &canon_ws);
     let writable_lease = if distinct_ws && canon_ws.is_dir() {
@@ -979,6 +981,10 @@ pub async fn run_bash_sandboxed_ms(
 ) -> Result<BashToolResult> {
     let clamped_ms = timeout_ms.clamp(50, max_timeout_sec.max(1).saturating_mul(1000));
     let (started, mut extra_once, mut allow_net) = (Instant::now(), Vec::new(), false);
+    if !policy.enabled {
+        let hidden = crate::sandbox_procage::collect_effective_hidden_paths(policy)?;
+        let _ = crate::sandbox_procage::seal_hidden_paths_for_root_uncaged(&hidden)?;
+    }
     let ro_leases = acquire_ro_leases(policy).await?;
     let writable_lease = acquire_writable_lease(policy);
     let mut out = run_caged_command_with_net(workspace.as_ref(), command, clamped_ms, policy, &extra_once, allow_net).await?;

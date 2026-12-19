@@ -154,16 +154,22 @@ pub struct ItemMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub delivered_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub event: Option<String>,
 }
 impl ItemMeta {
     pub fn now() -> Self { Self { sent_ms: now_unix_ms(), ..Default::default() } }
     pub fn message(from: impl Into<String>, sent_ms: u64, delivered_ms: u64) -> Self {
         let sent = if sent_ms == 0 { delivered_ms } else { sent_ms };
-        Self { sent_ms: sent, delivered_ms: Some(delivered_ms.max(sent)), from: Some(from.into()), model: None }
+        Self { sent_ms: sent, delivered_ms: Some(delivered_ms.max(sent)), from: Some(from.into()), model: None, event: None }
+    }
+    pub fn with_event(mut self, event: impl Into<String>) -> Self {
+        let e = event.into();
+        self.event = (!e.trim().is_empty()).then_some(e);
+        self
     }
     pub fn assistant(from: impl Into<String>, model: impl Into<String>) -> Self {
         let m = model.into();
-        Self { sent_ms: now_unix_ms(), delivered_ms: None, from: Some(from.into()), model: (!m.trim().is_empty()).then_some(m) }
+        Self { sent_ms: now_unix_ms(), delivered_ms: None, from: Some(from.into()), model: (!m.trim().is_empty()).then_some(m), event: None }
     }
 }
 

@@ -587,8 +587,8 @@ fn main() {
     );
     let llm = Arc::new(MockLlmClient::new([
         ResponseItem::function_call("sp_1", "bash", serde_json::json!({"command": edit_cmd, "timeout_sec": 10, "reason": "update probe on disk after valid appeal"}).to_string()),
-        ResponseItem::function_call("sp_2", "adjudicate_appeal", r#"{"resolution":"probe_fixed","explanation":"fixed on disk","question":null,"contradiction":null,"guidance":null,"reason":"probe check verified and updated on disk"}"#),
-        ResponseItem::function_call("sp_3", "adjudicate_appeal", r#"{"resolution":"reject_appeal","explanation":null,"question":null,"contradiction":null,"guidance":"Prove why count cannot be 1","reason":"appeal lacked logical proof of contradiction"}"#),
+        ResponseItem::function_call("sp_2", "adjudicate_appeal", r#"{"resolution":"probe_fixed","explanation":"fixed on disk","question":null,"contradiction":null,"guidance":null,"smoke_observed":{"r1":{"ok":true}}}"#),
+        ResponseItem::function_call("sp_3", "adjudicate_appeal", r#"{"resolution":"reject_appeal","explanation":null,"question":null,"contradiction":null,"guidance":"Prove why count cannot be 1","smoke_observed":null}"#),
     ]));
     let spec = ProbeHub::new().adjudicator(cfg, llm);
     let appeal = Appeal {

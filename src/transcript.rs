@@ -1,4 +1,4 @@
-use crate::{envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel, render_envelope}, llm::{ItemMeta, MessageRole, ResponseItem, TranscriptRecord, now_unix_ms}};
+use crate::{envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel, parse_envelope, render_envelope}, llm::{ItemMeta, MessageRole, ResponseItem, TranscriptRecord, now_unix_ms}};
 use anyhow::Result;
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}};
 
@@ -97,7 +97,9 @@ impl Transcript {
         let eff_sent = if sent_ms == 0 { delivered_ms } else { sent_ms };
         let eff_deliv = delivered_ms.max(eff_sent);
         let rendered = render_envelope(from, event, self.reply_channel, body, &meta, eff_sent, eff_deliv);
-        self.push_with_meta(ResponseItem::user(rendered), Some(ItemMeta::message(from.meta_key(), eff_sent, eff_deliv)))
+        let mut im = ItemMeta::message(from.meta_key(), eff_sent, eff_deliv);
+        if let Some(ev) = event.label() { im = im.with_event(ev); }
+        self.push_with_meta(ResponseItem::user(rendered), Some(im))
     }
     pub fn push_runtime_notice(&mut self, event: EnvelopeEvent, body: &str, meter: Option<String>) -> Result<()> {
         self.push_envelope(Entity::MochiRuntime, event, body, EnvelopeMeta { meter, ..Default::default() }, now_unix_ms())
@@ -235,10 +237,13 @@ impl Transcript {
         };
         for raw_id in call_ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
             if let Some((lo, hi)) = parse_handle_range(raw_id) {
-                if lo == 0 || lo > hi || hi >= self.next_handle || hi - lo > 512 { rejected.push(raw_id.to_string()); continue; }
+                if lo == 0 || lo > hi || hi - lo > 512 { rejected.push(raw_id.to_string()); continue; }
+                let hi_clamped = hi.min(self.next_handle.saturating_sub(1));
                 let mut matched = false;
-                for n in lo..=hi {
-                    if let Some(res) = self.call_handles.get(&format!("c{n}")).map(String::as_str) && existing.contains(res) && res != mark_call_id { matched = true; record(format!("c{n}"), res); }
+                if lo <= hi_clamped {
+                    for n in lo..=hi_clamped {
+                        if let Some(res) = self.call_handles.get(&format!("c{n}")).map(String::as_str) && existing.contains(res) && res != mark_call_id { matched = true; record(format!("c{n}"), res); }
+                    }
                 }
                 if !matched { rejected.push(raw_id.to_string()); }
                 continue;
@@ -289,7 +294,7 @@ impl Transcript {
             .collect();
         let boundaries = safe_turn_boundaries(&self.items);
         let (alpha, horizon) = (cache_read_ratio.clamp(0.05, 0.95), remaining_turns.clamp(1, 12) as f32);
-        let (mut best, mut waste, mut kept_suffix, mut note_tokens) = (None::<(usize, f32)>, 0usize, 0usize, 0usize);
+        let (mut best, mut waste, mut kept_suffix, mut note_tokens, mut pending_pressure_tok) = (None::<(usize, f32)>, 0usize, 0usize, 0usize, 0usize);
         let (mut seen_marked, mut seen_notes, mut active_hk) = (HashSet::<&str>::new(), HashSet::<&str>::new(), HashSet::<&str>::new());
         let mut pending_hk: Vec<(&str, usize)> = Vec::new();
         let mut pending_reasoning: Vec<(usize, usize)> = Vec::new();
@@ -311,6 +316,8 @@ impl Transcript {
                     slot.0 += tok;
                     if matches!(item, ResponseItem::FunctionCall { .. }) { slot.1 = true; }
                     kept_suffix += tok;
+                } else if is_context_pressure_item(item, self.metas[k].as_ref()) {
+                    pending_pressure_tok += tok;
                 } else if let Some(cids) = r_groups.get(&k)
                     && !cids.is_empty()
                     && cids.iter().all(|c| self.marked_prunable.contains_key(*c) || self.mark_housekeeping.contains_key(*c))
@@ -325,6 +332,10 @@ impl Transcript {
                 if has_fc { pending_hk.push((hk_id, tok)); }
             }
             if !seen_marked.is_empty() {
+                if pending_pressure_tok > 0 {
+                    waste += pending_pressure_tok;
+                    pending_pressure_tok = 0;
+                }
                 pending_hk.retain(|&(hk_id, tok)| {
                     let ready = hk_live_targets.get(hk_id).is_some_and(|ts| ts.iter().all(|t| seen_marked.contains(t)));
                     if ready {
@@ -387,17 +398,20 @@ impl Transcript {
         let now = now_unix_ms();
         if !notes.is_empty() {
             let env = render_envelope(Entity::MochiRuntime, EnvelopeEvent::PruneSummary, self.reply_channel, &format!("Pruned {} marked outputs: {}", pruned_ids.len(), notes.join("; ")), &EnvelopeMeta::default(), now, now);
-            next.push(ResponseItem::user(env)); next_metas.push(Some(ItemMeta::message(Entity::MochiRuntime.meta_key(), now, now)));
+            let im = ItemMeta::message(Entity::MochiRuntime.meta_key(), now, now).with_event("Prune Summary");
+            next.push(ResponseItem::user(env)); next_metas.push(Some(im));
         }
         let mut kept_after_cut = 0usize;
         for (rel_i, (item, meta)) in self.items[cut_k..].iter().zip(self.metas[cut_k..].iter()).enumerate() {
             if drop_reasoning.contains(&(cut_k + rel_i)) { continue; }
+            if is_context_pressure_item(item, meta.as_ref()) { continue; }
             if let Some(id) = item_call_id(item) && (pruned_ids.contains(id) || hk_ids.contains(id)) { continue; }
             kept_after_cut += 1; next.push(item.clone()); next_metas.push(meta.clone());
         }
-        if tail_was_hk && (kept_after_cut > 0 || notes.is_empty()) {
+        if (tail_was_hk || kept_after_cut == 0) && (kept_after_cut > 0 || notes.is_empty()) {
             let env = render_envelope(Entity::MochiRuntime, EnvelopeEvent::PruneSummary, self.reply_channel, &format!("Pruned {} marked outputs; continue with next step.", pruned_ids.len()), &EnvelopeMeta::default(), now, now);
-            next.push(ResponseItem::user(env)); next_metas.push(Some(ItemMeta::message(Entity::MochiRuntime.meta_key(), now, now)));
+            let im = ItemMeta::message(Entity::MochiRuntime.meta_key(), now, now).with_event("Prune Summary");
+            next.push(ResponseItem::user(env)); next_metas.push(Some(im));
         }
         (self.items, self.metas) = (next, next_metas);
         let after_tokens = self.estimated_tokens();
@@ -588,4 +602,12 @@ fn compact_tool_output_snippet(raw: &str, max_chars: usize) -> String {
 }
 fn item_call_id(item: &ResponseItem) -> Option<&str> {
     match item { ResponseItem::FunctionCall { call_id, .. } | ResponseItem::FunctionCallOutput { call_id, .. } => Some(call_id.as_str()), _ => None }
+}
+fn is_context_pressure_item(item: &ResponseItem, meta: Option<&ItemMeta>) -> bool {
+    let Some(label) = EnvelopeEvent::ContextPressure.label() else { return false; };
+    if meta.and_then(|m| m.event.as_deref()) == Some(label) {
+        return true;
+    }
+    matches!(item, ResponseItem::Message { role: MessageRole::User, .. })
+        && parse_envelope(item.text()).is_some_and(|p| p.from == Entity::MochiRuntime.as_str() && p.event.as_deref() == Some(label))
 }

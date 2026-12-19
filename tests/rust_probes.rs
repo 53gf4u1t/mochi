@@ -395,7 +395,7 @@ fn main() {
     let bad_auth = call_bridge(
         &addr,
         "wrong-token",
-        BridgeOp::ProbeCheck { probe_path: probe_dir.clone(), case_id: None, check_input_json: None },
+        BridgeOp::ProbeCheck { probe_path: probe_dir.clone(), case_id: None, check_input_json: None, batch: false },
     )
     .await?;
     assert!(!bad_auth.ok && bad_auth.output.contains("unauthorized"));
@@ -404,7 +404,7 @@ fn main() {
     let bad_path = call_bridge(
         &addr,
         tok,
-        BridgeOp::ProbeCheck { probe_path: outside_probe, case_id: None, check_input_json: None },
+        BridgeOp::ProbeCheck { probe_path: outside_probe, case_id: None, check_input_json: None, batch: false },
     )
     .await?;
     assert!(!bad_path.ok && bad_path.output.contains("outside allowed"));
@@ -417,7 +417,7 @@ fn main() {
     let ok_compile = call_bridge(
         &addr,
         tok,
-        BridgeOp::ProbeCheck { probe_path: probe_dir.clone(), case_id: None, check_input_json: None },
+        BridgeOp::ProbeCheck { probe_path: probe_dir.clone(), case_id: None, check_input_json: None, batch: false },
     )
     .await?;
     assert!(ok_compile.ok, "bridge compile failed: {}", ok_compile.output);
@@ -431,6 +431,7 @@ fn main() {
             probe_path: probe_dir.clone(),
             case_id: Some("r1".into()),
             check_input_json: Some(r#"{"val":42}"#.into()),
+            batch: false,
         },
     )
     .await?;
@@ -443,6 +444,7 @@ fn main() {
             probe_path: probe_dir,
             case_id: Some("r1".into()),
             check_input_json: Some(r#"{"val":0}"#.into()),
+            batch: false,
         },
     )
     .await?;
@@ -583,7 +585,7 @@ fn main() {
     let denied_check = call_bridge(
         &exec_bridge.addr_string(),
         exec_bridge.token(),
-        BridgeOp::ProbeCheck { probe_path: probe_dir.clone(), case_id: None, check_input_json: None },
+        BridgeOp::ProbeCheck { probe_path: probe_dir.clone(), case_id: None, check_input_json: None, batch: false },
     )
     .await?;
     assert!(!denied_check.ok && denied_check.output.contains("Specifier/Exploiter"), "executor probe check must fail: {}", denied_check.output);
@@ -638,7 +640,7 @@ fn main() {
     let vac_spec = load_rust_probe_caged(&vacuous_dir, &bin_dir, None, true)?;
     let vac_errs = validate_rust_probe_purity_caged(vac_spec.probe_binary.as_deref().unwrap(), &vac_spec, true).await?;
     assert!(!vac_errs.is_empty() && vac_errs[0].contains("exited 0"), "vacuous probe must fail purity gate: {vac_errs:?}");
-    let vac_cli = check_probe_locally_caged(&vacuous_dir, &bin_dir, None, None, None, None, true).await;
+    let vac_cli = check_probe_locally_caged(&vacuous_dir, &bin_dir, None, None, false, None, None, true).await;
     assert!(vac_cli.is_err(), "mochi probe check must fail vacuous probe");
 
     // 2. Panicking probe calling `.unwrap()` on missing JSON key MUST be rejected!
@@ -721,7 +723,7 @@ fn main() {
     assert!(pure_errs.is_empty(), "pure stdin probe must pass purity gate: {pure_errs:?}");
     let (ok, _) = run_rust_check_caged(pure_bin, &pure_spec.requests[0], &serde_json::json!({"answer": 42}), 5_000, true).await?;
     assert!(ok, "pure probe must accept valid stdin JSON");
-    let ok_cli = check_probe_locally_caged(&pure_dir, &bin_dir, None, None, None, None, true).await?;
+    let ok_cli = check_probe_locally_caged(&pure_dir, &bin_dir, None, None, false, None, None, true).await?;
     assert!(ok_cli.contains("ok: compiled"), "got: {ok_cli}");
 
     // 4. Baseline SHA pinning isolates Exploiter worktree even after main workspace commits!
@@ -1375,15 +1377,15 @@ fn main() {
     assert_eq!(meta_spec.summary.as_deref(), Some("Runtime-managed metadata test"));
     assert_eq!(meta_spec.constraints, vec!["No online solutions".to_string()]);
     assert_eq!(meta_spec.requests[0].effective_stake(), 9);
-    let check_ok = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, None, None, None, None, true).await?;
+    let check_ok = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, None, None, false, None, None, true).await?;
     assert!(check_ok.contains("ok: compiled"), "mochi probe check must accept meta.json without //! @id: {check_ok}");
 
     //    (h) Double-wrapped stdin envelope passed to `--input` MUST be rejected at Stage 1 cleanly!
     let wrapped = r#"{"case_id":"c1","payload":{},"expected":{"ok":true},"observed":{"ok":true}}"#;
-    let wrapped_err = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, Some("c1"), Some(wrapped), None, None, true)
+    let wrapped_err = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, Some("c1"), Some(wrapped), false, None, None, true)
         .await.unwrap_err().to_string();
     assert!(wrapped_err.contains("raw Adapter output JSON") && wrapped_err.contains("do NOT wrap"), "expected wrapped envelope error, got: {wrapped_err}");
-    let raw_ok = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, Some("c1"), Some(r#"{"ok":true}"#), None, None, true).await?;
+    let raw_ok = mochi::agent_bridge::check_probe_locally_caged(&meta_dir, &bin_dir, Some("c1"), Some(r#"{"ok":true}"#), false, None, None, true).await?;
     assert!(raw_ok.contains("check c1: PASS"), "raw observed JSON must pass: {raw_ok}");
     Ok(())
 }
@@ -1613,7 +1615,7 @@ fn main() {
     fs::write(pdir.join("public/c2.json"), r#"{"action":"run","payload":{"tag":"b"},"expected":{"tag":"b"}}"#)?;
     let (_, priv_fb) = compile_and_validate_probe(&cfg, &pdir, "portable-check", "fix").await.unwrap_err();
     assert!(priv_fb.contains("MISSING PRIVATE COVERAGE"), "2+ deterministic cases with 0 private must fail publish: {priv_fb}");
-    let check_msg = check_probe_locally_caged(&pdir, &bin_dir, None, None, None, Some(&ws), true).await?;
+    let check_msg = check_probe_locally_caged(&pdir, &bin_dir, None, None, false, None, Some(&ws), true).await?;
     assert!(check_msg.contains("Note:") && check_msg.contains("0 in `private/`"), "mochi probe check must warn on missing private/: {check_msg}");
 
     // Move c2 into private/ -> passes!
@@ -1787,7 +1789,7 @@ async fn seam_hardening_envelope_purity_slug_symlinks_source_audit_and_bridge() 
     fs::create_dir_all(subj_dir.join("private"))?;
     fs::write(subj_dir.join("probe.rs"), "//! @id: bridge-subj\n//! @summary: Subjective bridge test\n//! @rationale: Verify bridge rejects subjective case checks\n//! @stake: 5\nfn main() { if std::env::args().nth(1).as_deref() == Some(\"--describe\") { println!(\"{}\", r#\"{\"name\":\"bridge_subj\",\"spec_code\":\"x\"}\"#); } }\n")?;
     fs::write(subj_dir.join("public/s1.json"), r#"{"action":"render","payload":{},"expected":{},"check":{"kind":"subjective","rubric":"looks good"}}"#)?;
-    let subj_err = check_probe_locally_caged(&subj_dir, &bin_dir, Some("s1"), Some("{}"), None, None, true).await.unwrap_err().to_string();
+    let subj_err = check_probe_locally_caged(&subj_dir, &bin_dir, Some("s1"), Some("{}"), false, None, None, true).await.unwrap_err().to_string();
     assert!(subj_err.contains("`subjective` check"), "must reject subjective case in --case: {subj_err}");
 
     let bridge = AgentBridge::start(&cfg, BridgeRole::Specifier { probe_dir: subj_dir.clone() }, None, None).await?;
@@ -2035,5 +2037,230 @@ fn main() {
     let bv = verify_probe_baseline(&cfg, &sil_spec, &tmp.path().join("bv_scratch"), None, None).await?;
     assert!(bv.protocol_ok && bv.deterministic_failed == 1);
     assert_eq!(bv.silent_failures, vec!["c1".to_string()], "baseline verification must detect silent exit(1)");
+    Ok(())
+}
+
+#[tokio::test]
+async fn probe_smoke_observed_and_batch_check_catch_panics_and_run_in_parallel() -> Result<()> {
+    use mochi::agent_bridge::{AgentBridge, BridgeOp, BridgeRole, call_bridge, check_probe_locally_caged};
+    use mochi::config::MochiConfig;
+    use mochi::rust_probe::{validate_probe_smoke_observed, validate_rust_probe_purity_caged};
+    use serde_json::json;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let cfg = MochiConfig::for_workspace(&ws);
+    let probes_dir = cfg.probes_dir();
+    let bin_dir = cfg.cache_dir.join("probe_bins");
+    fs::create_dir_all(&probes_dir)?;
+
+    // 1. Reproduce html-js-filter v4 bug: panic guarded behind `observed.get("output")` slips past `{}`/`null` purity,
+    //    but `validate_probe_smoke_observed` catches exit 101 panic immediately BEFORE publish!
+    let panic_dir = probes_dir.join("hidden_panic");
+    fs::create_dir_all(panic_dir.join("public"))?;
+    fs::create_dir_all(panic_dir.join("private"))?;
+    fs::write(
+        panic_dir.join("probe.rs"),
+        r##"//! @id: hidden-panic
+//! @summary: Probe with panic behind output field check
+//! @rationale: Verify positive smoke check catches hidden validation panics
+//! @stake: 8
+//! @deps: serde_json = "1"
+use std::io::Read;
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"hidden_panic","spec_code":"observed.output must be sanitized"}"#);
+        return;
+    }
+    if a.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new();
+        let _ = std::io::stdin().read_to_string(&mut s);
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else { eprintln!("bad json"); std::process::exit(1); };
+        let Some(out) = v["observed"].get("output").and_then(|x| x.as_str()) else {
+            eprintln!("missing output field");
+            std::process::exit(1);
+        };
+        // Simulates Regex::new("(?<!...)").unwrap() panic only reached on valid-shaped observed JSON!
+        if !out.is_empty() {
+            panic!("regex parse error: look-around is not supported");
+        }
+    }
+}
+"##,
+    )?;
+    fs::write(panic_dir.join("public/p1.json"), r#"{"action":"filter","payload":{"html":"<b>ok</b>"},"expected":{"clean":true}}"#)?;
+    fs::write(panic_dir.join("private/p2.json"), r#"{"action":"filter","payload":{"html":"<i>ok</i>"},"expected":{"clean":true}}"#)?;
+    let pan_spec = load_rust_probe_caged(&panic_dir, &bin_dir, None, true)?;
+    let pan_bin = pan_spec.probe_binary.as_deref().unwrap();
+    // Purity on `{}`/`null` misses it (early return on missing `output` field):
+    assert!(validate_rust_probe_purity_caged(pan_bin, &pan_spec, true).await?.is_empty());
+    // Positive smoke check catches the hidden exit-101 panic immediately!
+    let pan_smoke = validate_probe_smoke_observed(pan_bin, &pan_spec, Some(&json!({"p1": {"output": "<b>ok</b>"}})), true).await?;
+    assert!(!pan_smoke.is_empty() && pan_smoke[0].contains("PANICKED"), "must catch hidden validation panic: {pan_smoke:?}");
+
+    // Batch check surfaces `PANIC (exit 101)` explicitly!
+    let pan_batch = check_probe_locally_caged(
+        &panic_dir, &bin_dir, None,
+        Some(r#"{"case_id":"p1","label":"lookbehind_trigger","observed":{"output":"<b>ok</b>"}}"#),
+        true, None, Some(&ws), true,
+    ).await?;
+    assert!(pan_batch.contains("PANIC (exit 101)") && pan_batch.contains("lookbehind_trigger"), "batch must surface panic: {pan_batch}");
+
+    // 2. Clean multi-action Probe verifying `validate_probe_smoke_observed` + `mochi probe check --batch` (NDJSON & JSON array)!
+    let multi_dir = probes_dir.join("multi_action");
+    fs::create_dir_all(multi_dir.join("public"))?;
+    fs::create_dir_all(multi_dir.join("private"))?;
+    fs::write(
+        multi_dir.join("probe.rs"),
+        r##"//! @id: multi-action
+//! @summary: Two-action deterministic probe
+//! @rationale: Test smoke action coverage and parallel --batch checking
+//! @stake: 8
+//! @deps: serde_json = "1"
+use std::io::Read;
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"multi_action","spec_code":"check filter & count actions"}"#);
+        return;
+    }
+    if a.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new();
+        let _ = std::io::stdin().read_to_string(&mut s);
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else { eprintln!("bad json"); std::process::exit(1); };
+        let cid = a.get(2).map(String::as_str).unwrap_or("");
+        match cid {
+            "f1" | "f2" => {
+                let Some(out) = v["observed"].get("output").and_then(|x| x.as_str()) else { eprintln!("missing output"); std::process::exit(1); };
+                if out.contains("<script") { eprintln!("script tag found"); std::process::exit(1); }
+                println!("clean");
+            }
+            "cnt1" => {
+                let Some(n) = v["observed"].get("count").and_then(|x| x.as_i64()) else { eprintln!("missing count"); std::process::exit(1); };
+                if n != 3 { eprintln!("expected count=3, got {n}"); std::process::exit(1); }
+                println!("count_ok");
+            }
+            _ => { eprintln!("unknown case {cid}"); std::process::exit(1); }
+        }
+    }
+}
+"##,
+    )?;
+    fs::write(multi_dir.join("public/f1.json"), r#"{"action":"filter","payload":{},"expected":{}}"#)?;
+    fs::write(multi_dir.join("public/cnt1.json"), r#"{"action":"count","payload":{},"expected":{"count":3}}"#)?;
+    fs::write(multi_dir.join("public/subj1.json"), r#"{"action":"review","payload":{},"expected":{},"check":{"kind":"subjective","rubric":"looks clean"}}"#)?;
+    fs::write(multi_dir.join("private/f2.json"), r#"{"action":"filter","payload":{"x":1},"expected":{}}"#)?;
+    let spec = load_rust_probe_caged(&multi_dir, &bin_dir, None, true)?;
+    let bin = spec.probe_binary.as_deref().unwrap();
+
+    // Missing smoke_observed -> rejected
+    assert!(!validate_probe_smoke_observed(bin, &spec, None, true).await?.is_empty());
+    // Missing second action (`count`) -> rejected
+    let partial = validate_probe_smoke_observed(bin, &spec, Some(&json!({"f1": {"output": "<p>ok</p>"}})), true).await?;
+    assert!(!partial.is_empty() && partial[0].contains("missing coverage for deterministic action `count`"), "got: {partial:?}");
+    // Subjective case ID -> rejected
+    let subj = validate_probe_smoke_observed(bin, &spec, Some(&json!({"subj1": {}})), true).await?;
+    assert!(!subj.is_empty() && subj[0].contains("`subjective`"), "got: {subj:?}");
+    // Double-wrapped envelope -> rejected
+    let wrapped = validate_probe_smoke_observed(bin, &spec, Some(&json!({"f1": {"id":"f1","ok":true,"output":{"output":"<p>ok</p>"}},"cnt1": {"count": 3}})), true).await?;
+    assert!(!wrapped.is_empty() && wrapped[0].contains("Adapter NDJSON response envelope"), "got: {wrapped:?}");
+    // Wrong value (contradiction/false reject) -> rejected
+    let bad_val = validate_probe_smoke_observed(bin, &spec, Some(&json!({"f1": {"output": "<script>x()</script>"}, "cnt1": {"count": 3}})), true).await?;
+    assert!(!bad_val.is_empty() && bad_val[0].contains("script tag found"), "got: {bad_val:?}");
+    // Valid coverage of both deterministic actions -> PASS!
+    let ok_smoke = validate_probe_smoke_observed(bin, &spec, Some(&json!({"f1": {"output": "<p>safe</p>"}, "cnt1": {"count": 3}})), true).await?;
+    assert!(ok_smoke.is_empty(), "valid smoke_observed must pass: {ok_smoke:?}");
+
+    // 3. Batch mode over AgentBridge: NDJSON mixed PASS/FAIL + labels + JSON array + conflict/envelope guards!
+    let bridge = AgentBridge::start(&cfg, BridgeRole::Exploiter { probe_dir: multi_dir.clone() }, None, None).await?;
+    let ndjson = concat!(
+        r#"{"case_id":"f1","label":"safe_html","observed":{"output":"<p>hi</p>"}}"#, "\n",
+        r#"{"case_id":"f1","label":"xss_script","observed":{"output":"<script>alert(1)</script>"}}"#, "\n",
+        r#"{"case_id":"cnt1","observed":{"count":3}}"#, "\n",
+        r#"{"case_id":"f2","label":"priv_safe","observed":{"output":"<div>ok</div>"}}"#, "\n",
+    );
+    let batch_resp = call_bridge(&bridge.addr_string(), bridge.token(), BridgeOp::ProbeCheck {
+        probe_path: multi_dir.clone(), case_id: None, check_input_json: Some(ndjson.into()), batch: true,
+    }).await?;
+    assert!(batch_resp.ok, "NDJSON batch with mixed pass/fail must exit ok: {}", batch_resp.output);
+    assert!(batch_resp.output.contains("#1 [f1] (safe_html) PASS"), "got:\n{}", batch_resp.output);
+    assert!(batch_resp.output.contains("#2 [f1] (xss_script) FAIL: script tag found"), "got:\n{}", batch_resp.output);
+    assert!(batch_resp.output.contains("#3 [cnt1] PASS"), "got:\n{}", batch_resp.output);
+    assert!(batch_resp.output.contains("#4 [f2] (priv_safe) PASS"), "got:\n{}", batch_resp.output);
+    assert!(batch_resp.output.contains("Batch: 3/4 passed, 1 failed"), "got:\n{}", batch_resp.output);
+
+    // JSON array input works identically
+    let arr_out = check_probe_locally_caged(
+        &multi_dir, &bin_dir, None,
+        Some(r#"[{"case_id":"cnt1","observed":{"count":3}},{"case_id":"cnt1","observed":{"count":9}}]"#),
+        true, None, Some(&ws), true,
+    ).await?;
+    assert!(arr_out.contains("Batch: 1/2 passed, 1 failed"), "got:\n{arr_out}");
+
+    // Conflicting --batch + --case rejected
+    let conflict = check_probe_locally_caged(&multi_dir, &bin_dir, Some("f1"), Some(ndjson), true, None, Some(&ws), true).await;
+    assert!(conflict.unwrap_err().to_string().contains("do not pass both `--batch` and `--case`"));
+
+    // Wrapped envelope inside batch item rejected
+    let wrap_batch = check_probe_locally_caged(
+        &multi_dir, &bin_dir, None,
+        Some(r#"{"case_id":"f1","observed":{"id":"f1","ok":true,"output":{"output":"hi"}}}"#),
+        true, None, Some(&ws), true,
+    ).await;
+    assert!(wrap_batch.unwrap_err().to_string().contains("Adapter NDJSON response envelope"));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_root_uncaged_cap_drop_blocks_private_cases_without_ro_false_positives() -> Result<()> {
+    use mochi::sandbox::SandboxPolicy;
+    use mochi::shell::run_bash_sandboxed_ms;
+    // Only enforceable when running as root (uid 0, e.g. inside Harbor Docker containers).
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    let data = tmp.path().join("data");
+    let probes = data.join("probes");
+    let pdir = probes.join("demo");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(pdir.join("public"))?;
+    fs::create_dir_all(pdir.join("private"))?;
+    fs::write(pdir.join("public/pub.json"), r#"{"action":"a","payload":{},"expected":{"v":1}}"#)?;
+    fs::write(pdir.join("private/secret.json"), r#"{"action":"a","payload":{"k":9},"expected":{"v":9}}"#)?;
+
+    let exec_pol = SandboxPolicy::disabled(&ws)
+        .with_probes_public_only(probes);
+    // 1. Executor (--no-sandbox) CAN read public/ and write workspace, with ZERO false RO violations!
+    let ok_pub = run_bash_sandboxed_ms(&ws, &format!("cat '{}/public/pub.json' && echo hi > out.txt", pdir.display()), 5_000, 10, &exec_pol, None).await?;
+    assert_eq!(ok_pub.exit_code, Some(0), "Executor must read public/ and write ws: {:?}", ok_pub);
+    assert!(!ok_pub.sandbox_denied && ok_pub.stdout.contains("\"v\":1"));
+
+    // 2. Executor (--no-sandbox) gets kernel EACCES on private/ ls, cat, and chmod!
+    let ls_priv = run_bash_sandboxed_ms(&ws, &format!("ls '{}/private'", pdir.display()), 5_000, 10, &exec_pol, None).await?;
+    assert_ne!(ls_priv.exit_code, Some(0), "ls private/ must fail with EACCES: {:?}", ls_priv);
+    assert!(ls_priv.stderr.contains("Permission denied"), "got: {:?}", ls_priv);
+
+    let cat_priv = run_bash_sandboxed_ms(&ws, &format!("cat '{}/private/secret.json'", pdir.display()), 5_000, 10, &exec_pol, None).await?;
+    assert_ne!(cat_priv.exit_code, Some(0), "cat private/secret.json must fail: {:?}", cat_priv);
+    assert!(!cat_priv.stdout.contains("\"k\":9"));
+
+    let chmod_priv = run_bash_sandboxed_ms(&ws, &format!("chmod 755 '{}/private'", pdir.display()), 5_000, 10, &exec_pol, None).await?;
+    assert_ne!(chmod_priv.exit_code, Some(0), "chmod private/ must fail with EPERM: {:?}", chmod_priv);
+
+    // 3. Specifier/Exploiter (no probes_public_only) KEEP CAP_DAC_OVERRIDE and can read & write private/ freely!
+    let spec_pol = SandboxPolicy::disabled(&ws);
+    let spec_rw = run_bash_sandboxed_ms(&ws, &format!("cat '{}/private/secret.json' && echo '{{\"action\":\"a\",\"payload\":{{\"k\":2}},\"expected\":{{\"v\":2}}}}' > '{}/private/new.json'", pdir.display(), pdir.display()), 5_000, 10, &spec_pol, None).await?;
+    assert_eq!(spec_rw.exit_code, Some(0), "Specifier must read/write sealed private/: {:?}", spec_rw);
+    assert!(spec_rw.stdout.contains("\"k\":9"));
+
+    // 4. Newly created root-owned 0644 file inside sealed private/ is STILL unreadable by Executor!
+    let cat_new = run_bash_sandboxed_ms(&ws, &format!("cat '{}/private/new.json'", pdir.display()), 5_000, 10, &exec_pol, None).await?;
+    assert_ne!(cat_new.exit_code, Some(0), "newly created file inside private/ must stay unreadable to Executor: {:?}", cat_new);
+    assert!(!cat_new.stdout.contains("\"k\":2"));
     Ok(())
 }
