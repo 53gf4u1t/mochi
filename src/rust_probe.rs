@@ -117,6 +117,24 @@ pub fn hash_probe_tree(path: &Path) -> Result<String> {
             h.update(&bytes);
         }
     }
+    // Include any unexpected top-level entries (e.g. stray Cargo.toml/src/target dropped under --no-sandbox).
+    if let Ok(rd) = fs::read_dir(&probe_dir) {
+        let mut extras: Vec<(String, u8, u64)> = rd.flatten().filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if matches!(name.as_str(), "probe.rs" | "adapter" | "adapter.rs" | "public" | "private") || name == PROBE_META_FILE {
+                return None;
+            }
+            let meta = fs::symlink_metadata(e.path()).ok();
+            let kind = meta.as_ref().map_or(0u8, |m| if m.file_type().is_symlink() { 3 } else if m.is_dir() { 2 } else { 1 });
+            let len = meta.as_ref().map_or(0u64, |m| m.len());
+            Some((name, kind, len))
+        }).collect();
+        extras.sort();
+        for (name, kind, len) in extras {
+            h.update(b"extra/"); h.update(name.as_bytes()); h.update(b"\0");
+            h.update(&[kind]); h.update(&len.to_le_bytes());
+        }
+    }
     Ok(h.finalize().to_hex().to_string())
 }
 
@@ -375,9 +393,9 @@ pub fn resolve_probe_adapter_cmd(spec: &ProbeSpec) -> Result<(PathBuf, Vec<Strin
     Ok((path.clone(), adapter_launch_cmd(&path)?))
 }
 
-/// Reads a bounded human-readable excerpt of `probes/<slug>/adapter.rs` (if present) or `probes/<slug>/adapter`
-/// without loading multi-megabyte compiled binaries into RAM.
-pub fn read_adapter_source_excerpt(probe_dir: &Path, max_chars: usize) -> String {
+/// Reads `probes/<slug>/adapter.rs` (if present) or `probes/<slug>/adapter` as UTF-8 text
+/// (bounded by a 64 KiB read cap so compiled binaries are never loaded into RAM).
+pub fn read_adapter_source_text(probe_dir: &Path) -> String {
     const READ_CAP: u64 = 64 * 1024;
     let try_text = |p: &Path| -> Option<String> {
         let meta = fs::symlink_metadata(p).ok()?;
@@ -385,8 +403,7 @@ pub fn read_adapter_source_excerpt(probe_dir: &Path, max_chars: usize) -> String
         let mut buf = Vec::new();
         File::open(p).ok()?.take(READ_CAP).read_to_end(&mut buf).ok()?;
         if buf.contains(&0) { return None; }
-        let text = String::from_utf8(buf).ok()?;
-        Some(if text.chars().count() <= max_chars { text } else { crate::llm::compact_middle_str(&text, max_chars) })
+        String::from_utf8(buf).ok()
     };
     let rs = probe_adapter_source_path_in(probe_dir);
     if let Some(src) = try_text(&rs) { return src; }

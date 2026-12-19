@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use parking_lot::Mutex;
 use serde_json::Value;
-use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant}};
 use tokio::{io::{AsyncReadExt, BufReader}, process::{ChildStdin, ChildStdout}, sync::Semaphore, task::JoinSet};
 
 const STDERR_CAP_BYTES: usize = 16 * 1024;
@@ -48,6 +48,7 @@ impl ProbeRunner {
     }
 
     pub async fn run(&self, spec: &ProbeSpec, evaluator: Option<&dyn SubjectiveEvaluator>) -> Result<ProbeReport> {
+        let started = Instant::now();
         let (adapter_file, adapter_cmd) = resolve_probe_adapter_cmd(spec)?;
         let (program, args) = adapter_cmd.split_first().ok_or_else(|| anyhow!("Probe '{}' has no Adapter command", spec.name))?;
         let probe_dir = spec.probe_dir.as_deref().or_else(|| adapter_file.parent()).unwrap_or_else(|| Path::new("."));
@@ -95,7 +96,8 @@ impl ProbeRunner {
         if alive { child.wait_brief(Duration::from_millis(200)).await; }
         child.kill_all().await;
         if let Some(t) = stderr_task { let _ = tokio::time::timeout(Duration::from_millis(100), t).await; }
-        Ok(ProbeReport { probe_name: spec.name.clone(), outcomes, cleanup_ok, cleanup_error, cache_hits })
+        let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        Ok(ProbeReport { probe_name: spec.name.clone(), outcomes, cleanup_ok, cleanup_error, cache_hits, elapsed_ms })
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -85,8 +85,12 @@ fn living_ledger_records_probe_reports_and_preserves_across_reconcile() -> Resul
             adapter_error: false, skipped: false,
             confidence: None, summary: "ok".into(), raw_stdout: "{}".into(), cache_key: None, media_paths: vec![],
         }],
-        cleanup_ok: true, cleanup_error: None, cache_hits: 0,
+        cleanup_ok: true, cleanup_error: None, cache_hits: 0, elapsed_ms: 1_250,
     };
+    assert!(rep.format_summary().contains("elapsed=1.2s") || rep.format_summary().contains("elapsed=1.3s"), "summary={}", rep.format_summary());
+    assert!(mochi::probe::slow_probe_warning(45_000, 5).is_none());
+    let slow_w = mochi::probe::slow_probe_warning(62_300, 11).expect("expected >45s slow probe warning");
+    assert!(slow_w.contains("62.3s") && slow_w.contains("11 case(s)") && slow_w.contains("persistent process"));
     LivingLedger::record_reports_to_file(&cfg.ledger_path(), &cfg.probes_dir(), &[rep])?;
     let loaded = LivingLedger::load(cfg.ledger_path())?;
     assert_eq!(loaded.requirements[0].status, RequirementStatus::Pass);
@@ -572,6 +576,22 @@ async fn companion_workspace_layout_map_and_turn1_only_injection() -> Result<()>
     let large_map = format_workspace_layout(lws);
     assert!(large_map.contains("61 files") && large_map.contains("Cargo.toml") && large_map.contains("src/api/ (20)") && large_map.contains("src/auth/ (20)") && large_map.contains("src/billing/ (20)"), "unexpected rollup: {large_map}");
     assert!(large_map.len() < 600, "large layout map must stay compact: {} bytes", large_map.len());
+
+    // 3b. Deep depth-7 Scala/JVM tree shows deep source file while still skipping nested `target/`!
+    let scala_tmp = tempdir()?;
+    let sws = scala_tmp.path();
+    fs::create_dir_all(sws.join("project/target/streams"))?;
+    fs::create_dir_all(sws.join("submission/src/main/scala/tb/dedup/submission"))?;
+    fs::write(sws.join("build.sbt"), "name := \"dedup\"\n")?;
+    fs::write(sws.join("project/build.properties"), "sbt.version=1.9.9\n")?;
+    fs::write(sws.join("project/target/streams/junk.class"), "bytecode")?;
+    fs::write(sws.join("submission/src/main/scala/tb/dedup/submission/SubmissionDedup.scala"), "object SubmissionDedup {}\n")?;
+    let scala_map = format_workspace_layout(sws);
+    assert!(
+        scala_map.contains("submission/src/main/scala/tb/dedup/submission/SubmissionDedup.scala"),
+        "deep depth-7 source file must be visible in workspace layout: {scala_map}"
+    );
+    assert!(!scala_map.contains("junk.class"), "nested target/ must stay skipped: {scala_map}");
 
     // 4. Live Companion Turn-1 envelope injects `[Workspace layout` ONCE and does NOT repeat it on Turn 2!
     let cfg = MochiConfig::for_workspace(ws);

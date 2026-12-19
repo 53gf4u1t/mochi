@@ -8,6 +8,16 @@ use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, process::{ChildStdi
 const MAX_ADAPTER_LINE_BYTES: usize = 1024 * 1024;
 pub const HIGH_STAKE_THRESHOLD: u8 = 7;
 pub const DEFAULT_STAKE: u8 = 5;
+pub const SLOW_PROBE_WARN_MS: u64 = 45_000;
+
+/// Non-blocking warning emitted when a Probe run exceeds 45s, guiding Specifier to keep heavy runtimes warm.
+pub fn slow_probe_warning(elapsed_ms: u64, case_count: usize) -> Option<String> {
+    if elapsed_ms <= SLOW_PROBE_WARN_MS { return None; }
+    let secs = elapsed_ms as f64 / 1000.0;
+    Some(format!(
+        "[Warning: Probe run took {secs:.1}s across {case_count} case(s) (>45s). Heavy runtimes (JVM/Spark/browsers/compilers) should stay warm in one persistent process/session across NDJSON requests in `adapter` instead of cold-booting per case so Executor `mochi probe run` stays fast and avoids timeouts.]"
+    ))
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,12 +125,21 @@ pub struct RequestOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub cache_key: Option<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub media_paths: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProbeReport { pub probe_name: String, pub outcomes: Vec<RequestOutcome>, pub cleanup_ok: bool, pub cleanup_error: Option<String>, pub cache_hits: usize }
+pub struct ProbeReport {
+    pub probe_name: String,
+    pub outcomes: Vec<RequestOutcome>,
+    pub cleanup_ok: bool,
+    pub cleanup_error: Option<String>,
+    pub cache_hits: usize,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
 
 impl ProbeReport {
     pub fn all_passed(&self) -> bool { self.cleanup_ok && self.outcomes.iter().all(|o| o.passed && !o.escalated) }
     pub fn format_summary(&self) -> String {
-        let mut out = format!("Probe '{}' | all_passed={} | cleanup_ok={} | cache_hits={}/{}\n", self.probe_name, self.all_passed(), self.cleanup_ok, self.cache_hits, self.outcomes.len());
+        let elapsed = format!("{:.1}s", self.elapsed_ms as f64 / 1000.0);
+        let mut out = format!("Probe '{}' | all_passed={} | cleanup_ok={} | cache_hits={}/{} | elapsed={elapsed}\n", self.probe_name, self.all_passed(), self.cleanup_ok, self.cache_hits, self.outcomes.len());
         for o in &self.outcomes {
             let tag = if o.skipped { "SKIP" } else if o.escalated { "ESCALATED" } else if o.passed { "PASS" } else { "FAIL" };
             let _ = writeln!(out, "  - [{tag}]{} {}: {}", if o.from_cache { " [CACHED]" } else { "" }, o.request_id, o.summary);

@@ -1,7 +1,7 @@
 use crate::sandbox::{PermissionApprover, PermissionDecision, PermissionRequest, SandboxPolicy, canonicalize_best_effort, run_caged_command_with_net};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -100,10 +100,18 @@ const MAX_RO_BACKUP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RO_BACKUP_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const RO_SKIP_DIRS: &[&str] = &[".git", ".mochi", "target", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox"];
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RoGuardKind {
+    WorkspaceReadonly,
+    ReadonlyProbe,
+    WorktreeIsolation,
+}
+
 #[derive(Clone)]
 struct RoFileEntry {
     len: u64,
     mtime_ns: u128,
+    mode: Option<u32>,
     hash: Option<[u8; 32]>,
     backup: Option<Vec<u8>>,
     symlink_target: Option<PathBuf>,
@@ -111,6 +119,7 @@ struct RoFileEntry {
 
 struct WorkspaceRoSnapshot {
     root: PathBuf,
+    skip_build_dirs: bool,
     writable_exempt: Vec<PathBuf>,
     is_git: bool,
     entries: HashMap<PathBuf, RoFileEntry>,
@@ -124,6 +133,8 @@ struct SharedRoSlot {
 }
 
 struct RoActiveLease {
+    kind: RoGuardKind,
+    root: PathBuf,
     slot: Option<Arc<tokio::sync::Mutex<SharedRoSlot>>>,
     snap: Arc<WorkspaceRoSnapshot>,
     exempt: Vec<PathBuf>,
@@ -146,39 +157,95 @@ impl Drop for RoActiveLease {
     }
 }
 
-fn ws_ro_slot(root: &Path) -> Arc<tokio::sync::Mutex<SharedRoSlot>> {
-    static SLOTS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<SharedRoSlot>>>>> = OnceLock::new();
+type RoSlot = Arc<tokio::sync::Mutex<SharedRoSlot>>;
+type RoSlotMap = HashMap<(PathBuf, bool), RoSlot>;
+
+fn ws_ro_slot(root: &Path, skip_build_dirs: bool) -> RoSlot {
+    static SLOTS: OnceLock<Mutex<RoSlotMap>> = OnceLock::new();
     let map = SLOTS.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = canonicalize_best_effort(root);
+    let key = (canonicalize_best_effort(root), skip_build_dirs);
     Arc::clone(map.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(SharedRoSlot::default()))))
 }
 
-async fn acquire_ro_lease(policy: &SandboxPolicy) -> Result<RoActiveLease> {
-    let slot = ws_ro_slot(&policy.project_root);
-    let exempt = ro_writable_exempt_paths(policy);
-    let mut g = slot.lock().await;
-    let snap = match &g.baseline {
-        Some(existing) => Arc::clone(existing),
-        None => {
-            let (root, ex) = (policy.project_root.clone(), exempt.clone());
-            let captured = Arc::new(tokio::task::spawn_blocking(move || capture_ro_snapshot(root, ex)).await.context("workspace readonly snapshot panicked")?);
-            g.baseline = Some(Arc::clone(&captured));
-            captured
+fn collect_ro_guard_targets(policy: &SandboxPolicy) -> Vec<(PathBuf, bool, RoGuardKind, Vec<PathBuf>)> {
+    if policy.enabled { return Vec::new(); }
+    let mut targets = Vec::new();
+    if policy.workspace_readonly && policy.project_root.is_dir() {
+        targets.push((canonicalize_best_effort(&policy.project_root), true, RoGuardKind::WorkspaceReadonly, ro_writable_exempt_paths(policy)));
+    }
+    for pdir in &policy.protected_probe_dirs {
+        let canon = canonicalize_best_effort(pdir);
+        if canon.is_dir() {
+            targets.push((canon, false, RoGuardKind::ReadonlyProbe, Vec::new()));
         }
-    };
-    g.active += 1;
-    drop(g);
-    Ok(RoActiveLease { slot: Some(slot), snap, exempt })
+    }
+    if let Some(ref orig) = policy.protected_repo_root {
+        let canon_orig = canonicalize_best_effort(orig);
+        let canon_ws = canonicalize_best_effort(&policy.project_root);
+        if canon_orig != canon_ws && canon_orig.is_dir() {
+            let mut ex = ro_writable_exempt_paths(policy);
+            if canon_ws.starts_with(&canon_orig) && !ex.contains(&canon_ws) { ex.push(canon_ws); }
+            targets.push((canon_orig, true, RoGuardKind::WorktreeIsolation, ex));
+        }
+    }
+    // Sort deterministically by (root, skip_build_dirs) so multi-root lock acquisition never deadlocks.
+    targets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut deduped: Vec<(PathBuf, bool, RoGuardKind, Vec<PathBuf>)> = Vec::with_capacity(targets.len());
+    for t in targets {
+        if !deduped.iter().any(|d| d.0 == t.0 && d.1 == t.1) { deduped.push(t); }
+    }
+    deduped
 }
 
-async fn verify_and_release_ro_lease(mut lease: RoActiveLease) -> Result<Vec<String>> {
-    let Some(slot) = lease.slot.take() else { return Ok(Vec::new()); };
-    let mut g = slot.lock().await;
-    let (snap, exempt) = (Arc::clone(&lease.snap), lease.exempt.clone());
-    let touched = tokio::task::spawn_blocking(move || verify_and_revert_ro_snapshot(&snap, &exempt)).await.context("workspace readonly verify panicked")?;
-    g.active = g.active.saturating_sub(1);
-    if g.active == 0 { g.baseline = None; }
-    Ok(touched)
+async fn acquire_ro_leases(policy: &SandboxPolicy) -> Result<Vec<RoActiveLease>> {
+    let targets = collect_ro_guard_targets(policy);
+    let mut leases = Vec::with_capacity(targets.len());
+    for (root, skip_build_dirs, kind, exempt) in targets {
+        let slot = ws_ro_slot(&root, skip_build_dirs);
+        let mut g = slot.lock().await;
+        let snap = match &g.baseline {
+            Some(existing) => Arc::clone(existing),
+            None => {
+                let (r, ex) = (root.clone(), exempt.clone());
+                let captured = Arc::new(
+                    tokio::task::spawn_blocking(move || capture_ro_snapshot(r, skip_build_dirs, ex))
+                        .await
+                        .context("readonly snapshot panicked")?,
+                );
+                g.baseline = Some(Arc::clone(&captured));
+                captured
+            }
+        };
+        g.active += 1;
+        drop(g);
+        leases.push(RoActiveLease { kind, root, slot: Some(slot), snap, exempt });
+    }
+    Ok(leases)
+}
+
+async fn verify_and_release_ro_leases(leases: Vec<RoActiveLease>) -> Result<Vec<(RoGuardKind, PathBuf, Vec<String>)>> {
+    let mut violations = Vec::new();
+    for mut lease in leases {
+        let Some(slot) = lease.slot.take() else { continue; };
+        let mut g = slot.lock().await;
+        let (snap, exempt) = (Arc::clone(&lease.snap), lease.exempt.clone());
+        let touched = tokio::task::spawn_blocking(move || verify_and_revert_ro_snapshot(&snap, &exempt))
+            .await
+            .context("readonly verify panicked")?;
+        g.active = g.active.saturating_sub(1);
+        if g.active == 0 { g.baseline = None; }
+        drop(g);
+        if !touched.is_empty() {
+            violations.push((lease.kind, lease.root.clone(), touched));
+        }
+    }
+    // Prefer specific boundary violations (`readonly_probe`, `worktree_isolation`) ahead of broad `workspace_readonly`.
+    violations.sort_by_key(|(k, _, _)| match k {
+        RoGuardKind::ReadonlyProbe => 0u8,
+        RoGuardKind::WorktreeIsolation => 1u8,
+        RoGuardKind::WorkspaceReadonly => 2u8,
+    });
+    Ok(violations)
 }
 
 fn ro_writable_exempt_paths(policy: &SandboxPolicy) -> Vec<PathBuf> {
@@ -188,30 +255,48 @@ fn ro_writable_exempt_paths(policy: &SandboxPolicy) -> Vec<PathBuf> {
     out.into_iter().map(|p| canonicalize_best_effort(&p)).collect()
 }
 
-fn ro_is_skipped(path: &Path, exempt: &[PathBuf]) -> bool {
-    if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| RO_SKIP_DIRS.contains(&n)) { return true; }
+fn ro_is_skipped(path: &Path, skip_build_dirs: bool, exempt: &[PathBuf]) -> bool {
+    if skip_build_dirs && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| RO_SKIP_DIRS.contains(&n)) { return true; }
     exempt.iter().any(|ex| path == ex || path.starts_with(ex))
 }
 
-fn capture_ro_snapshot(root: PathBuf, exempt: Vec<PathBuf>) -> WorkspaceRoSnapshot {
+fn unix_file_mode(meta: &fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; Some(meta.permissions().mode() & 0o7777) }
+    #[cfg(not(unix))]
+    { let _ = meta; None }
+}
+
+fn restore_unix_mode(path: &Path, mode: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(m));
+    }
+    #[cfg(not(unix))]
+    { let _ = (path, mode); }
+}
+
+fn capture_ro_snapshot(root: PathBuf, skip_build_dirs: bool, exempt: Vec<PathBuf>) -> WorkspaceRoSnapshot {
     let root = canonicalize_best_effort(&root);
-    let is_git = root.join(".git").exists();
-    let (mut entries, mut dirs, mut stack, mut backup_used) = (HashMap::new(), BTreeSet::new(), vec![root.clone()], 0usize);
-    while let Some(dir) = stack.pop() {
+    let is_git = skip_build_dirs && root.join(".git").exists();
+    let (mut entries, mut dirs, mut queue, mut backup_used) = (HashMap::new(), BTreeSet::new(), VecDeque::from([root.clone()]), 0usize);
+    while let Some(dir) = queue.pop_front() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for ent in rd.flatten() {
             if entries.len() >= MAX_RO_SNAPSHOT_ENTRIES { break; }
             let p = ent.path();
-            if ro_is_skipped(&p, &exempt) { continue; }
+            if ro_is_skipped(&p, skip_build_dirs, &exempt) { continue; }
             let Ok(meta) = fs::symlink_metadata(&p) else { continue };
             if meta.file_type().is_symlink() {
-                entries.insert(p.clone(), RoFileEntry { len: 0, mtime_ns: 0, hash: None, backup: None, symlink_target: fs::read_link(&p).ok() });
+                entries.insert(p.clone(), RoFileEntry { len: 0, mtime_ns: 0, mode: None, hash: None, backup: None, symlink_target: fs::read_link(&p).ok() });
             } else if meta.is_dir() {
                 dirs.insert(p.clone());
-                stack.push(p);
+                queue.push_back(p);
             } else if meta.is_file() {
                 let len = meta.len();
                 let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+                let mode = unix_file_mode(&meta);
                 let (hash, backup) = if len <= MAX_RO_BACKUP_FILE_BYTES && backup_used + (len as usize) <= MAX_RO_BACKUP_TOTAL_BYTES {
                     match fs::read(&p) {
                         Ok(bytes) => {
@@ -224,17 +309,17 @@ fn capture_ro_snapshot(root: PathBuf, exempt: Vec<PathBuf>) -> WorkspaceRoSnapsh
                 } else {
                     (None, None)
                 };
-                entries.insert(p, RoFileEntry { len, mtime_ns, hash, backup, symlink_target: None });
+                entries.insert(p, RoFileEntry { len, mtime_ns, mode, hash, backup, symlink_target: None });
             }
         }
     }
-    WorkspaceRoSnapshot { root, writable_exempt: exempt, is_git, entries, dirs }
+    WorkspaceRoSnapshot { root, skip_build_dirs, writable_exempt: exempt, is_git, entries, dirs }
 }
 
 fn verify_and_revert_ro_snapshot(snap: &WorkspaceRoSnapshot, caller_exempt: &[PathBuf]) -> Vec<String> {
-    let is_exempt = |p: &Path| ro_is_skipped(p, &snap.writable_exempt) || caller_exempt.iter().any(|ex| p == ex || p.starts_with(ex));
-    let (mut cur_files, mut cur_dirs, mut stack) = (HashMap::new(), BTreeSet::new(), vec![snap.root.clone()]);
-    while let Some(dir) = stack.pop() {
+    let is_exempt = |p: &Path| ro_is_skipped(p, snap.skip_build_dirs, &snap.writable_exempt) || caller_exempt.iter().any(|ex| p == ex || p.starts_with(ex));
+    let (mut cur_files, mut cur_dirs, mut queue) = (HashMap::new(), BTreeSet::new(), VecDeque::from([snap.root.clone()]));
+    while let Some(dir) = queue.pop_front() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for ent in rd.flatten() {
             if cur_files.len() >= MAX_RO_SNAPSHOT_ENTRIES { break; }
@@ -242,13 +327,13 @@ fn verify_and_revert_ro_snapshot(snap: &WorkspaceRoSnapshot, caller_exempt: &[Pa
             if is_exempt(&p) { continue; }
             let Ok(meta) = fs::symlink_metadata(&p) else { continue };
             if meta.file_type().is_symlink() {
-                cur_files.insert(p.clone(), (0u64, 0u128, fs::read_link(&p).ok()));
+                cur_files.insert(p.clone(), (0u64, 0u128, None, fs::read_link(&p).ok()));
             } else if meta.is_dir() {
                 cur_dirs.insert(p.clone());
-                stack.push(p);
+                queue.push_back(p);
             } else if meta.is_file() {
                 let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-                cur_files.insert(p, (meta.len(), mtime_ns, None));
+                cur_files.insert(p, (meta.len(), mtime_ns, unix_file_mode(&meta), None));
             }
         }
     }
@@ -263,41 +348,49 @@ fn verify_and_revert_ro_snapshot(snap: &WorkspaceRoSnapshot, caller_exempt: &[Pa
             let _ = fs::remove_file(p);
         }
     }
-    // 2. Restore modified or deleted files.
+    // 2. Restore modified or deleted files (including Unix permission bits).
     for (p, old) in &snap.entries {
         if is_exempt(p) { continue; }
-        let changed = match cur_files.get(p) {
-            None => true,
-            Some((len, mtime_ns, sym)) => {
+        let (content_changed, mode_changed) = match cur_files.get(p) {
+            None => (true, false),
+            Some((len, mtime_ns, mode, sym)) => {
                 if old.symlink_target.is_some() || sym.is_some() {
-                    old.symlink_target != *sym
-                } else if *len != old.len || *mtime_ns != old.mtime_ns {
-                    true
-                } else if let Some(old_h) = old.hash {
-                    fs::read(p).map(|b| *blake3::hash(&b).as_bytes() != old_h).unwrap_or(true)
+                    (old.symlink_target != *sym, false)
                 } else {
-                    false
+                    let c_changed = if *len != old.len || *mtime_ns != old.mtime_ns {
+                        true
+                    } else if let Some(old_h) = old.hash {
+                        fs::read(p).map(|b| *blake3::hash(&b).as_bytes() != old_h).unwrap_or(true)
+                    } else {
+                        false
+                    };
+                    (c_changed, old.mode != *mode)
                 }
             }
         };
-        if !changed { continue; }
-        let kind = if cur_files.contains_key(p) { "modified" } else { "deleted" };
+        if !content_changed && !mode_changed { continue; }
+        let kind = if !cur_files.contains_key(p) { "deleted" } else if content_changed { "modified" } else { "chmod" };
         touched.insert(format!("{kind} {}", rel_str(p)));
         if let Some(target) = &old.symlink_target {
             let _ = fs::remove_file(p);
             #[cfg(unix)]
             let _ = std::os::unix::fs::symlink(target, p);
-        } else if let Some(bytes) = &old.backup {
-            if let Some(par) = p.parent() { let _ = fs::create_dir_all(par); }
-            let _ = fs::write(p, bytes);
-        } else if snap.is_git && let Ok(rel) = p.strip_prefix(&snap.root) {
-            git_restore.push(rel.to_path_buf());
+        } else if content_changed {
+            if let Some(bytes) = &old.backup {
+                if let Some(par) = p.parent() { let _ = fs::create_dir_all(par); }
+                let _ = fs::write(p, bytes);
+                restore_unix_mode(p, old.mode);
+            } else if snap.is_git && let Ok(rel) = p.strip_prefix(&snap.root) {
+                git_restore.push(rel.to_path_buf());
+            }
+        } else if mode_changed {
+            restore_unix_mode(p, old.mode);
         }
     }
     if !git_restore.is_empty() {
         let _ = std::process::Command::new("git").arg("-C").arg(&snap.root).args(["checkout", "HEAD", "--"]).args(&git_restore).output();
     }
-    // 3. Remove newly created directories (deepest first).
+    // 3. Remove newly created directories (deepest first; remove_dir_all cleans any nested build files even past MAX_RO_SNAPSHOT_ENTRIES).
     let mut new_dirs: Vec<PathBuf> = cur_dirs.difference(&snap.dirs).cloned().collect();
     new_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
     for d in new_dirs {
@@ -313,26 +406,45 @@ pub async fn run_bash_sandboxed_ms(
 ) -> Result<BashToolResult> {
     let clamped_ms = timeout_ms.clamp(50, max_timeout_sec.max(1).saturating_mul(1000));
     let (started, mut extra_once, mut allow_net) = (Instant::now(), Vec::new(), false);
-    let ro_lease = if !policy.enabled && policy.workspace_readonly {
-        Some(acquire_ro_lease(policy).await?)
-    } else {
-        None
-    };
+    let ro_leases = acquire_ro_leases(policy).await?;
     let mut out = run_caged_command_with_net(workspace.as_ref(), command, clamped_ms, policy, &extra_once, allow_net).await?;
-    if let Some(lease) = ro_lease {
-        let touched = verify_and_release_ro_lease(lease).await?;
-        if !touched.is_empty() {
+    if !ro_leases.is_empty() {
+        let violations = verify_and_release_ro_leases(ro_leases).await?;
+        if let Some((kind, root, touched)) = violations.into_iter().next() {
             let elapsed_ms = started.elapsed().as_millis();
+            let (tag, agent_label, msg_body) = match kind {
+                RoGuardKind::ReadonlyProbe => (
+                    "readonly_probe",
+                    "readonly_probe_guard",
+                    format!(
+                        "Probe folder '{}' is read-only for this agent and cannot be modified ({{list}}). All changes were reverted. Run `mochi probe check {} --case <id> --input '<observed_json>'` or `mochi probe run` instead, and place scratch builds in your scratchpad or `/tmp`.",
+                        root.display(), root.display()
+                    ),
+                ),
+                RoGuardKind::WorktreeIsolation => (
+                    "worktree_isolation",
+                    "worktree_isolation_guard",
+                    format!(
+                        "Original repo '{}' is read-only while working in isolated worktree '{}' ({{list}}). All edits to '{}' were reverted. Edit ONLY files inside your active worktree '{}' (map paths under '{}/...' to '{}/...').",
+                        root.display(), policy.project_root.display(), root.display(), policy.project_root.display(), root.display(), policy.project_root.display()
+                    ),
+                ),
+                RoGuardKind::WorkspaceReadonly => (
+                    "workspace_readonly",
+                    "workspace_readonly_guard",
+                    format!(
+                        "This agent has read-only access to workspace '{}' and cannot modify files ({{list}}). All workspace edits were reverted. Executor implements workspace changes later; write ONLY to your assigned Probe folder, scratchpad, or `/tmp`.",
+                        root.display()
+                    ),
+                ),
+            };
             crate::system_log::emit(None, None, crate::system_log::SystemEventKind::SandboxEvent {
-                agent: "workspace_readonly_guard".into(), command: command.chars().take(160).collect(),
+                agent: agent_label.into(), command: command.chars().take(160).collect(),
                 denied_paths: touched.len(), denied_network: false, decision: "reverted_denied".into(),
             });
             let list: String = touched.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
             let extra = if touched.len() > 12 { format!(" (+{} more)", touched.len() - 12) } else { String::new() };
-            let msg = format!(
-                "SANDBOX DENIED [workspace_readonly]: This agent has read-only access to workspace '{}' and cannot modify files ({list}{extra}). All workspace edits were reverted. Executor implements workspace changes later; write ONLY to your assigned Probe folder, scratchpad, or `/tmp`.",
-                policy.project_root.display()
-            );
+            let msg = format!("SANDBOX DENIED [{tag}]: {}", msg_body.replace("{list}", &format!("{list}{extra}")));
             return Ok(BashToolResult { command: command.into(), timeout_ms: clamped_ms, exit_code: Some(1), timed_out: false, stdout: String::new(), stderr: msg, elapsed_ms, withheld_budget: false, sandbox_denied: true });
         }
     }

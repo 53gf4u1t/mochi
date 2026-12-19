@@ -136,6 +136,7 @@ impl<'a> ExecutorLoop<'a> {
             .with_extensions_from_config(self.config, true)
             .with_extra_readonly_paths(ro_paths)
             .with_probes_public_only(self.config.probes_dir());
+        if let Some(ref root) = self.hidden_repo_root { policy = policy.with_protected_repo_root(root.clone()); }
         if let Some(b) = &_bridge { policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
         let mut meter = ResourceMeter::new(self.config.max_executor_turns, self.context_limit).with_compaction_ratio(self.compaction_ratio);
         let mut drv = FreehandDriver::new(
@@ -152,10 +153,16 @@ impl<'a> ExecutorLoop<'a> {
         let instructions = ext.augment_for_bash(transcript.instructions().to_string()).await;
         transcript.sync_meter(&mut meter);
         let pre_exec_cue = "Before building, inspect the workspace and extensions, calibrate unaided limits, and stand on specialist tools. Own the underlying problem—aim far above a passable first draft.";
+        let wt_note = self.hidden_repo_root.as_ref().map(|orig| {
+            format!(
+                "\nIsolated git worktree: `{}` is a dedicated branch copy of `{}`. Map any repo path under `{}/...` to `{}/...` (or use relative paths from `cwd`); never edit `{}` directly.",
+                self.config.workspace_dir.display(), orig.display(), orig.display(), self.config.workspace_dir.display(), orig.display()
+            )
+        }).unwrap_or_default();
         let prefix = if initial_prompt.trim().is_empty() {
-            format!("Workspace: {}\nImplement deliverable in workspace to pass all read-only Probes (`mochi probe run`).", self.config.workspace_dir.display())
+            format!("Workspace: {}{wt_note}\nImplement deliverable in workspace to pass all read-only Probes (`mochi probe run`).", self.config.workspace_dir.display())
         } else {
-            format!("{initial_prompt}\nWorkspace: {}", self.config.workspace_dir.display())
+            format!("{initial_prompt}\nWorkspace: {}{wt_note}", self.config.workspace_dir.display())
         };
         let kickoff = format!("{prefix}\n{pre_exec_cue}{precheck_note}");
         let ext_hints = ext.task_hints(&format!("{initial_prompt} {contracts}"));

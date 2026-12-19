@@ -38,7 +38,6 @@ pub fn format_workspace_layout(workspace_dir: &Path) -> String {
     let mut truncated = false;
     for ent in walkdir::WalkDir::new(workspace_dir)
         .follow_links(false)
-        .max_depth(4)
         .into_iter()
         .filter_entry(|e| {
             e.depth() == 0

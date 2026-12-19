@@ -63,6 +63,8 @@ pub struct SandboxPolicy {
     pub project_scratchpad: PathBuf, pub conv_scratchpad: PathBuf, pub conv_assets: PathBuf,
     pub readonly_paths: Vec<PathBuf>, pub hidden_paths: Vec<PathBuf>,
     pub probes_public_only_dir: Option<PathBuf>,
+    pub protected_probe_dirs: Vec<PathBuf>,
+    pub protected_repo_root: Option<PathBuf>,
     pub extensions_dir: Option<PathBuf>, pub ephemeral_extensions_dir: Option<PathBuf>,
     pub extensions_writable: bool, pub workspace_readonly: bool, pub scratchpad_only_writes: bool,
     pub bridge: Option<(String, u16, String)>,
@@ -78,7 +80,9 @@ impl SandboxPolicy {
             tool_outputs_dir: canonicalize_best_effort(&cfg.tool_outputs_dir()), attachments_dir: canonicalize_best_effort(&cfg.conversation_dir.join("attachments")),
             project_scratchpad: canonicalize_best_effort(&cfg.project_scratchpad_dir()),
             conv_scratchpad: canonicalize_best_effort(&cfg.conv_scratchpad_dir()), conv_assets: canonicalize_best_effort(&cfg.conv_assets_dir()),
-            readonly_paths: Vec::new(), hidden_paths: Vec::new(), probes_public_only_dir: None, extensions_dir: None, ephemeral_extensions_dir: None,
+            readonly_paths: Vec::new(), hidden_paths: Vec::new(), probes_public_only_dir: None,
+            protected_probe_dirs: Vec::new(), protected_repo_root: None,
+            extensions_dir: None, ephemeral_extensions_dir: None,
             extensions_writable: false, workspace_readonly: false, scratchpad_only_writes: false, bridge: None,
             extra_allowed: Arc::new(RwLock::new(cfg.extra_allowed_paths.iter().map(|p| canonicalize_best_effort(p)).collect())),
             allow_network: Arc::new(AtomicBool::new(false)),
@@ -99,6 +103,17 @@ impl SandboxPolicy {
     /// Grants read-only visibility on `probes/<slug>/probe.rs` + `public/` while hiding every `probes/<slug>/private/`.
     pub fn with_probes_public_only(mut self, probes_dir: PathBuf) -> Self {
         self.probes_public_only_dir = Some(canonicalize_best_effort(&probes_dir));
+        self
+    }
+    /// Marks a Probe folder (or probes root) as strictly read-only even under `--no-sandbox` (never skipping `target/`).
+    pub fn with_protected_probe_dir(mut self, dir: PathBuf) -> Self {
+        let c = canonicalize_best_effort(&dir);
+        if !self.protected_probe_dirs.contains(&c) { self.protected_probe_dirs.push(c); }
+        self
+    }
+    /// Marks an original repository root read-only while running inside an isolated worktree under `--no-sandbox`.
+    pub fn with_protected_repo_root(mut self, root: PathBuf) -> Self {
+        self.protected_repo_root = Some(canonicalize_best_effort(&root));
         self
     }
     pub fn with_extensions_from_config(mut self, cfg: &MochiConfig, writable: bool) -> Self {

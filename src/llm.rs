@@ -823,7 +823,7 @@ pub fn compact_json_state_to_bytes(state: &Value, max_bytes: usize) -> Value {
             let mut best = None;
             find_longest_string_mut(&mut out, true, false, floor, &mut best);
             let Some((jb, target)) = best else { break };
-            let cut = (len - max_bytes).max(jb / 3);
+            let cut = (len - max_bytes).min((jb / 3).max(64));
             let next_b = jb.saturating_sub(cut).max(floor);
             let compacted = compact_middle_to_json_bytes(target, next_b);
             if json_str_bytes(&compacted) >= jb { break; }
@@ -847,7 +847,7 @@ pub fn compact_json_state_to_bytes(state: &Value, max_bytes: usize) -> Value {
             let mut best = None;
             find_longest_string_mut(&mut out, false, false, floor, &mut best);
             let Some((jb, target)) = best else { break };
-            let cut = (len - max_bytes).max(jb / 3);
+            let cut = (len - max_bytes).min((jb / 3).max(64));
             let next_b = jb.saturating_sub(cut).max(floor);
             let compacted = compact_middle_to_json_bytes(target, next_b);
             if json_str_bytes(&compacted) >= jb { break; }

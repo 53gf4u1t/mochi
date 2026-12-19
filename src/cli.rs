@@ -456,6 +456,9 @@ pub async fn run_probe_report(cfg: &MochiConfig, settings: &UserSettings, spec_p
 pub async fn run_probe_cmd(cfg: &MochiConfig, settings: &UserSettings, spec_path: &Path) -> Result<()> {
     let report = run_probe_report(cfg, settings, spec_path).await?;
     print!("{}", report.format_summary());
+    if let Some(warn) = crate::probe::slow_probe_warning(report.elapsed_ms, report.outcomes.len()) {
+        println!("{warn}");
+    }
     if !report.all_passed() { anyhow::bail!("One or more probes failed"); }
     Ok(())
 }

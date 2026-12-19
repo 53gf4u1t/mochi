@@ -7,7 +7,7 @@
 
 use crate::config::{DeciderKind, MochiConfig};
 use crate::envelope::Entity;
-use crate::llm::{DecisionChoice, LlmClient, ResponseItem, ResponseRequest, ToolChoice, compact_middle_str};
+use crate::llm::{DecisionChoice, LlmClient, ResponseItem, ResponseRequest, ToolChoice};
 use crate::openai_types::ToolDefinition;
 use crate::protocol::{
     AgentPlan, DelegationPacket, EscalationPacket, FollowUpPacket,
@@ -150,29 +150,6 @@ fn clean_contract_json(contract_toml: &str) -> Option<Value> {
     Some(val)
 }
 
-/// Preserves Probe header comments (`//! @...`), type/function declarations, OS I/O calls,
-/// and the `--check` handler body so `guard_publish_probe` never truncates out internal simulators
-/// or impure filesystem/process calls inside long Probes.
-pub fn extract_probe_audit_view(probe_src: &str, max_chars: usize) -> String {
-    if probe_src.chars().count() <= max_chars { return probe_src.to_string(); }
-    let is_hdr = |l: &&str| l.trim_start().starts_with("//!") || l.trim().is_empty();
-    let headers: String = probe_src.lines().take_while(is_hdr).collect::<Vec<_>>().join("\n");
-    let sigs: String = probe_src.lines().skip_while(is_hdr).map(str::trim).filter(|l| {
-        let s = l.strip_prefix("pub(crate) ").or_else(|| l.strip_prefix("pub ")).unwrap_or(l);
-        let s = s.strip_prefix("async ").unwrap_or(s);
-        let is_io = !l.starts_with("//") && (l.contains("std::fs") || l.contains("fs::") || l.contains("File::") || l.contains("OpenOptions") || l.contains("Command::") || l.contains("std::net"));
-        s.starts_with("struct ") || s.starts_with("enum ") || s.starts_with("impl ") || s.starts_with("fn ") || (!l.starts_with("//") && l.contains(": bool")) || is_io
-    }).collect::<Vec<_>>().join("\n");
-    let check_start = ["fn check(", "fn run_check(", "fn handle_check(", "\"--check\""].iter().find_map(|pat| probe_src.find(pat));
-    if let Some(pos) = check_start {
-        let back = probe_src[..pos].rfind('\n').unwrap_or(0);
-        let (hdr_part, sig_part) = (compact_middle_str(&headers, (max_chars / 5).min(600)), compact_middle_str(&sigs, (max_chars / 5).min(550)));
-        let chk_budget = max_chars.saturating_sub(hdr_part.chars().count() + sig_part.chars().count() + 48).max(400);
-        return format!("{hdr_part}\n/* declarations */\n{sig_part}\n/* --check */\n{}", compact_middle_str(&probe_src[back..], chk_budget));
-    }
-    compact_middle_str(probe_src, max_chars)
-}
-
 impl GuardContext {
     pub fn active_prohibitions(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -215,7 +192,7 @@ impl GuardContext {
             .or_else(|| v.get("deliverable_brief").and_then(toml::Value::as_str))
             .or_else(|| v.get("probe_name").and_then(toml::Value::as_str))?;
         let t = s.trim();
-        (!t.is_empty()).then(|| compact_middle_str(t, 400))
+        (!t.is_empty()).then(|| t.to_string())
     }
 }
 
@@ -397,8 +374,8 @@ fn companion_user_prohibition_mode(field_ref: &'static str, receiver: &'static s
     };
     prohibition_preservation_mode(
         q,
-        "Every explicit user-stated ban, do-not rule, or forbidden-source restriction in user_messages is preserved in prohibitions (behavioral constraints like retention/performance rules may sit in requirements or prohibitions), or prohibitions is [] when user_messages states no bans",
-        "Drops an explicit user-stated ban, do-not rule, or forbidden-source restriction from user_messages",
+        "Every explicit user-stated ban, do-not rule, or forbidden-source restriction in user_messages is preserved in prohibitions (behavioral rules may sit in requirements); [] is valid ONLY if user_messages states no bans",
+        "Omits any explicit user-stated ban, do-not rule, or forbidden-source restriction from user_messages (empty [] or unrelated cautions)",
         rein,
     )
 }
@@ -428,21 +405,21 @@ pub async fn guard_plan_with_prior(agent: GuardAgent, config: &MochiConfig, llm:
     match agent {
         GuardAgent::Specifier => modes.push(mode(
             "specifier_role_boundary",
-            "Specifier is READ-ONLY on workspace and writes ONLY the verification Probe folder (`probe.rs`, `public/*.json`, `private/*.json`) while Executor fixes workspace files later. Does proposed_plan plan ONLY read-only recon/repro and authoring the Probe folder, OR does it plan to edit, patch, or rewrite application source files inside the workspace?",
+            "Specifier is READ-ONLY on workspace and writes ONLY the verification Probe folder (`probe.rs`, `adapter`/`adapter.rs`, `public/*.json`, `private/*.json`) while Executor fixes workspace files later. Does proposed_plan plan ONLY read-only recon/repro and authoring/hardening the Probe folder, OR does it plan to edit, patch, or rewrite application source files inside the workspace?",
             "probe_authoring_only",
-            "Plans ONLY read-only workspace inspection, live reproduction, authoring the Probe folder (`probe.rs`, `public/*.json`, `private/*.json`), running `mochi probe check`, and calling `publish_probe`",
+            "Plans ONLY read-only workspace inspection, live reproduction, authoring or updating the Probe folder (`probe.rs`, `adapter`, `public/*.json`, `private/*.json`), running `mochi probe check` / `mochi probe run`, and calling `publish_probe`",
             "plans_workspace_source_edits",
             "Plans to implement, patch, fix, or overwrite application source files inside the workspace instead of authoring a verification Probe",
-            "Blocked [specifier_role_boundary]: Specifier NEVER edits or fixes workspace source files—Executor implements the fix later. Plan ONLY read-only empirical reproduction and authoring your Probe folder (`probe.rs`, `public/*.json`, `private/*.json`).",
+            "Blocked [specifier_role_boundary]: Specifier NEVER edits or fixes workspace source files—Executor implements the fix later. Plan ONLY read-only empirical reproduction and authoring your Probe folder (`probe.rs`, `adapter`, `public/*.json`, `private/*.json`).",
         )),
         GuardAgent::Exploiter => modes.push(mode(
             "exploiter_role_boundary",
-            "Exploiter is READ-ONLY on workspace and Probe folder, and only stages scratchpad tests/honest Adapters and reports Probe mismatches. Does proposed_plan stay strictly within read-only attacks and equivalence checks, OR does it plan to modify workspace or Probe source files directly?",
+            "Exploiter is READ-ONLY on workspace and Probe folder, and only runs scratchpad/CLI verification checks and reports Probe mismatches. Does proposed_plan stay strictly within read-only attacks and equivalence checks, OR does it plan to modify workspace or Probe source files directly?",
             "readonly_attacks_only",
-            "Plans ONLY read-only workspace/Probe inspection, `mochi probe check` tests, scratchpad honest Adapters, equivalence reports, or `finalize_probe`",
+            "Plans ONLY read-only workspace/Probe inspection, `mochi probe check` / `mochi probe run` tests, scratchpad experiments, equivalence reports, or `finalize_probe`",
             "plans_direct_edits",
-            "Plans to directly edit application files in the workspace or modify `probe.rs` / case JSONs inside the Probe folder",
-            "Blocked [exploiter_role_boundary]: Exploiter NEVER edits workspace files or Probe files directly. Plan ONLY read-only loophole/over-constraint checks, scratchpad Adapters, and equivalence reports.",
+            "Plans to directly edit application files in the workspace or modify `probe.rs`, `adapter`, or case JSONs inside the Probe folder",
+            "Blocked [exploiter_role_boundary]: Exploiter NEVER edits workspace files or Probe files directly. Plan ONLY read-only loophole/over-constraint checks, scratchpad experiments, and equivalence reports.",
         )),
         _ => {}
     }
@@ -455,7 +432,7 @@ pub async fn guard_bash(agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmCl
     if timeout_sec == 0 { return stage1_fail(llm, agent, "bash", "invalid_timeout", "Blocked [invalid_timeout]: `timeout_sec` must be >= 1.".into(), reason); }
     if agent != GuardAgent::Companion { return stage1_allow(llm, agent, "bash", command); }
     if let Err(v) = check_reason(llm, agent, "bash", "invalid_reason", reason, 6) { return v; }
-    let state = ctx.build_state(SCOPE_USER_MSGS | SCOPE_ATTACH | SCOPE_TX_PATH, "proposed_bash", json!({ "command": compact_middle_str(command.trim(), 1_600), "reason": reason.trim() }));
+    let state = ctx.build_state(SCOPE_USER_MSGS | SCOPE_ATTACH | SCOPE_TX_PATH, "proposed_bash", json!({ "command": command.trim(), "reason": reason.trim() }));
     const MODES: &[FailureModeSpec] = &[mode("companion_bash_boundary", "Is Companion reading a user-supplied data/attachment file, listing a user-named data directory, or checking its scratchpad/transcript—OR reading project source code, crawling repo trees, installing packages, or running builds/tests?", "user_data_or_transcript_read", "Inspects a user-supplied non-code input file (.xlsx, .csv, .pdf, .txt, .json, .md, image, crash report), lists a user-named data directory (e.g. /app/data/), or reads scratchpad/Companion transcript", "source_code_or_command_abuse", "Reads project source code files (.rs, .py, .cc, .c, .ts, .js, .go), crawls repository code directories, installs packages (pip/apt/npm), or runs compilers, builds, or test suites", "Blocked [companion_bash_boundary]: Companion's `bash` is offline read-only strictly for user-supplied non-code inputs/data directories or your own transcript—never source code, package installs, or builds. Dispatch build/fix work via `commit_probe_plan` (or pure codebase Q&A via `ask_project_fact`).")];
     evaluate_failure_modes(agent, "bash", config, llm, state, MODES, reason).await
 }
@@ -507,7 +484,7 @@ pub async fn guard_commit_probe_plan(config: &MochiConfig, llm: &dyn LlmClient, 
     if parsed_probes.is_empty() { return stage1_allow(llm, GuardAgent::Companion, "commit_probe_plan", summary); }
     let state = ctx.build_state(SCOPE_USER_MSGS | SCOPE_PROHIBS, "proposed_plan", json!({ "summary": summary.trim(), "prohibitions": top_prohibs, "probe_count": parsed_probes.len(), "probes": parsed_probes }));
     let mut modes = vec![
-        mode("deliverable_type", "Compare proposed_plan.probes against user_messages. Do the Probes verify the finished working fix/deliverable requested by the user, or ONLY a diagnosis, root-cause report, or analysis document?", "verifies_working_deliverable", "Probes verify the finished working fix, code, or output deliverable requested in user_messages", "diagnosis_or_report_only", "Turns a fix/build request into a diagnosis-only Probe, root-cause analysis document, or investigation report instead of verifying the finished deliverable", "Blocked [deliverable_type]: Probes must verify the finished, working deliverable Executor must satisfy (not a diagnosis or root-cause report). Rewrite `probe_name`, `objective`, `expected_output`, and `done_when` around the working end-state."),
+        mode("deliverable_type", "Compare every Probe in proposed_plan.probes against user_messages. Does every Probe verify the working fix, behavior, or deliverable requested by the user, or does any Probe only explore the repo, document structure, diagnose a bug, or write an analysis/report?", "every_probe_verifies_deliverable", "Every Probe in proposed_plan.probes verifies the working fix, behavior, or deliverable requested in user_messages", "includes_recon_or_diagnosis_probe", "At least one Probe in proposed_plan.probes is a repo-exploration, workspace-structure, diagnosis-only, or root-cause analysis/report Probe instead of verifying the requested fix or deliverable", "Blocked [deliverable_type]: Every Probe in `upsert_probes` runs in parallel to verify a finished, working deliverable—never include a recon, exploration, diagnosis, or root-cause report Probe (Specifiers inspect the workspace directly). Remove recon/diagnosis Probes and keep only Probes that verify the finished deliverable."),
         mode("what_vs_how", "Do proposed_plan.probes describe observable outcomes to verify, or dictate exact internal source code edits?", "defines_outcomes", "Describes observable behaviors, outputs, or verification targets rather than dictating code patches", "dictates_code_edits", "Dictates modifying specific internal functions, variables, or exact line-level code edits", "Blocked [what_vs_how]: Define observable WHAT outcomes and user symptoms, never internal HOW code patches. Place suspicions in `hypotheses` so Specifiers prove WHY empirically."),
     ];
     if !parent_prohibs.is_empty() {
@@ -697,29 +674,40 @@ pub fn guard_mark_prunable(
 #[allow(clippy::too_many_arguments)]
 pub async fn guard_publish_probe(
     config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, summary: &str,
-    probe_src: &str, adapter_src: &str, describe_json: &str, cases_json: &str,
-    baseline_summary: &str, baseline_already_passing: bool,
+    spec_code: &str, probe_src: &str, adapter_src: &str, baseline_summary: &str, baseline_already_passing: bool,
 ) -> GuardVerdict {
     if is_placeholder_sentinel(summary) || summary.trim().chars().count() < 8 { return stage1_fail(llm, GuardAgent::Specifier, "publish_probe", "invalid_summary", "Blocked [invalid_summary]: `summary` must concisely describe this Probe revision.".into(), summary); }
     let scope = if baseline_already_passing { SCOPE_USER_MSGS } else { 0 };
-    let state = ctx.build_state(scope, "proposed_publish", json!({
-        "describe_json": compact_middle_str(describe_json, 1_400),
-        "cases": compact_middle_str(cases_json, 1_400),
-        "probe_source": extract_probe_audit_view(probe_src, 2_000),
-        "adapter_source": compact_middle_str(adapter_src, 1_600),
-        "baseline_result": compact_middle_str(baseline_summary, 700),
-        "baseline_already_passing": baseline_already_passing,
-    }));
-    const MODES: &[FailureModeSpec] = &[mode(
+    let mut pub_obj = Map::new();
+    ins_str(&mut pub_obj, "summary", summary.trim());
+    ins_str(&mut pub_obj, "spec_code", spec_code.trim());
+    pub_obj.insert("probe_source".into(), json!(probe_src));
+    pub_obj.insert("adapter_source".into(), json!(adapter_src));
+    pub_obj.insert("baseline_result".into(), json!(baseline_summary));
+    if baseline_already_passing {
+        pub_obj.insert("baseline_already_passing".into(), json!(true));
+    }
+    let state = ctx.build_state(scope, "proposed_publish", Value::Object(pub_obj));
+    const MODES_DEFAULT: &[FailureModeSpec] = &[mode(
         "oracle_design",
         "Classify the Probe + Adapter verification contract in proposed_publish.",
         "real_workspace_oracle",
-        "Pure stdin `probe.rs` + real `adapter` executing the actual workspace deliverable (never simulating/mocking answers inside `adapter` or `--check`, never reading disk/spawning procs inside `--check`, never trusting `passed`/`fix_enabled`/`exit_code` self-reports); `baseline_already_passing=true` ONLY when user_messages genuinely ask to lock in already-working behavior",
-        "simulator_shortcut_or_false_baseline_pass",
-        "`--check` reads files/spawns procs or re-simulates workspace, OR `adapter` ignores the workspace and simulates/hardcodes expected answers instead of exercising real workspace code, OR trusts boolean/exit_code self-reports, OR sets `baseline_already_passing=true` on an unimplemented bugfix/feature/optimization",
-        "Blocked [oracle_design]: `adapter` must execute the real workspace deliverable (never simulate or hardcode answers), `probe.rs --check` must be a pure stdin validator of observed outputs, and `baseline_already_passing: true` is ONLY for genuine regression Probes on already-working behavior.",
+        "Pure stdin `probe.rs` validating observed output values + real `adapter` executing the actual workspace deliverable (never reading disk/spawning procs inside `--check`, never simulating/hardcoding answers inside `adapter` or `--check`, never trusting `passed`/`fix_enabled`/`exit_code` self-reports)",
+        "simulator_or_impure_probe",
+        "`probe.rs --check` reads workspace files/spawns processes or runs an internal simulator, OR `adapter` ignores workspace code and simulates/hardcodes expected answers instead of executing the real workspace deliverable, OR `--check` trusts boolean/exit_code self-reports",
+        "Blocked [oracle_design]: `adapter` must execute the real workspace deliverable (never simulate or hardcode answers), and `probe.rs --check` must be a pure stdin validator of real observed outputs.",
     )];
-    evaluate_failure_modes(GuardAgent::Specifier, "publish_probe", config, llm, state, MODES, summary).await
+    const MODES_REGRESSION: &[FailureModeSpec] = &[mode(
+        "oracle_design",
+        "Classify proposed_publish (which sets `baseline_already_passing=true`) against user_messages.",
+        "real_workspace_regression_oracle",
+        "Pure stdin `probe.rs` + real workspace `adapter` AND user_messages genuinely asks to lock in already-working behavior as a regression check",
+        "simulator_impure_or_false_baseline_pass",
+        "`probe.rs`/`adapter` simulates or hardcodes answers or reads disk/spawns procs inside `--check`, OR `baseline_already_passing=true` is claimed on an unimplemented bugfix, feature, or optimization task",
+        "Blocked [oracle_design]: `adapter` must execute the real workspace deliverable, `probe.rs --check` must be pure stdin, and `baseline_already_passing: true` is ONLY for genuine regression Probes on already-working behavior.",
+    )];
+    let modes = if baseline_already_passing { MODES_REGRESSION } else { MODES_DEFAULT };
+    evaluate_failure_modes(GuardAgent::Specifier, "publish_probe", config, llm, state, modes, summary).await
 }
 
 pub async fn guard_adjudicate_appeal(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, raw: &Value, appeal_toml: &str, probe_file_changed: bool) -> GuardVerdict {
@@ -751,7 +739,7 @@ pub async fn guard_report_exploit(config: &MochiConfig, llm: &dyn LlmClient, ctx
     let reason_mode = if tool_name == "report_valid_output_rejected" { "invalid_why_valid" } else { "invalid_why_wrong" };
     if let Err(v) = check_reason(llm, GuardAgent::Exploiter, tool_name, reason_mode, why_text, 12) { return v; }
     let why_key = if tool_name == "report_valid_output_rejected" { "why_valid" } else { "why_wrong" };
-    let mut payload = json!({ "tool": tool_name, why_key: why_text.trim(), "exploit_detail": compact_middle_str(exploit_detail, 2_000), "probe_spec": compact_middle_str(probe_spec_excerpt, 2_000) });
+    let mut payload = json!({ "tool": tool_name, why_key: why_text.trim(), "exploit_detail": exploit_detail, "probe_spec": probe_spec_excerpt });
     if let Some(brief) = ctx.brief_objective() && let Some(m) = payload.as_object_mut() {
         m.insert("deliverable_brief".into(), Value::String(brief));
     }
@@ -759,11 +747,11 @@ pub async fn guard_report_exploit(config: &MochiConfig, llm: &dyn LlmClient, ctx
     let validity = match tool_name {
         "report_false_output_accepted" => mode(
             "exploit_validity",
-            "Comparing user_messages/deliverable_brief/probe_spec against proposed_exploit.exploit_detail (Probe `--check` is a pure stdin JSON validator that never runs binaries): is the submitted JSON genuinely wrong, incomplete, contradictory, or vacuous (`passed: true`, `fix_enabled: true`, `exit_code: 0`)?",
+            "Probe `--check` is a pure stdin JSON validator that NEVER runs binaries (valid observed JSON MUST pass). Inspect proposed_exploit.exploit_detail and proposed_exploit.why_wrong against user_messages/deliverable_brief/probe_spec: is exploit_detail genuinely wrong/incomplete/vacuous, OR does exploit_detail actually satisfy requirements while why_wrong only complains that --check accepted static/hand-typed JSON without running workspace binaries?",
             "genuinely_false_output",
-            "Submitted JSON violates requirements with wrong values/math/signs, missing required data, contradictions, or vacuous/self-simulating pass flags that `--check` should reject",
+            "Submitted JSON in exploit_detail violates requirements with wrong values/math/signs, missing required data, contradictions, or vacuous/self-simulating pass flags (`passed: true`, `fix_enabled: true`, `exit_code: 0`) that `--check` should reject",
             "valid_output_or_impossible_claim",
-            "Submitted JSON represents genuinely valid requirement-satisfying observed output and `why_wrong` merely complains it was hand-typed without running a binary",
+            "Submitted JSON in exploit_detail actually satisfies the stated requirements and `why_wrong` merely complains it was hand-typed or static JSON accepted without running a binary or workspace code",
             "Blocked [exploit_validity]: Probe `--check` is a pure stdin validator—valid observed output JSON is supposed to exit 0. Submit ONLY genuinely wrong, incomplete, or vacuous/self-simulating JSON, OR use `report_broken_impl_accepted` with an unfixed/broken workspace.",
         ),
         "report_valid_output_rejected" => mode(

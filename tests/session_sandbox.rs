@@ -706,3 +706,91 @@ async fn workspace_readonly_reverts_mutations_under_no_sandbox_and_keeps_probe_d
     assert!(fast_elapsed < Duration::from_millis(450), "fast parallel RO commands must not block behind slow 600ms RO command (took {fast_elapsed:?}, total {:?})", t0.elapsed());
     Ok(())
 }
+
+#[tokio::test]
+async fn no_sandbox_guards_readonly_probe_folder_and_worktree_orig_repo() -> Result<()> {
+    use mochi::config::MochiConfig;
+    use mochi::rust_probe::hash_probe_tree;
+    use mochi::sandbox::SandboxPolicy;
+    use mochi::shell::run_bash_sandboxed;
+
+    let tmp = tempdir()?;
+    let orig = tmp.path().join("orig_repo");
+    let wt = tmp.path().join("wt_branch");
+    fs::create_dir_all(orig.join("submission"))?;
+    fs::create_dir_all(wt.join("submission"))?;
+    fs::write(orig.join("submission/Dedup.scala"), "object Dedup { def run() = ??? }\n")?;
+    fs::write(wt.join("submission/Dedup.scala"), "object Dedup { def run() = ??? }\n")?;
+
+    let mut exp_cfg = MochiConfig::for_workspace(&orig);
+    exp_cfg.sandbox_enabled = false;
+    let probe_dir = exp_cfg.probes_dir().join("implement-dedup");
+    fs::create_dir_all(probe_dir.join("public"))?;
+    fs::create_dir_all(probe_dir.join("private"))?;
+    fs::create_dir_all(exp_cfg.conv_scratchpad_dir())?;
+    fs::write(probe_dir.join("probe.rs"), "fn main() {}\n")?;
+    fs::write(probe_dir.join("adapter"), "#!/bin/sh\necho ok\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(probe_dir.join("adapter"), fs::Permissions::from_mode(0o755))?;
+    }
+    fs::write(probe_dir.join("public/c1.json"), r#"{"payload":{},"expected":{}}"#)?;
+    let orig_probe_hash = hash_probe_tree(&probe_dir)?;
+
+    // 1. Exploiter `--no-sandbox` guard MUST catch & remove Cargo.toml/Cargo.lock/src/target/ and restore chmod -x on adapter!
+    let exp_pol = SandboxPolicy::from_config(&exp_cfg)
+        .with_workspace_readonly(true)
+        .with_scratchpad_only_writes(true)
+        .with_protected_probe_dir(probe_dir.clone());
+    let corrupt_cmd = format!(
+        "cd '{}' && mkdir -p src target/release && cp probe.rs src/main.rs && printf '[package]\\nname=\"x\"\\n' > Cargo.toml && printf 'lock' > Cargo.lock && printf 'bin' > target/release/bin && chmod -x adapter",
+        probe_dir.display()
+    );
+    let res_probe = run_bash_sandboxed(&orig, &corrupt_cmd, 10, 30, &exp_pol, None).await?;
+    assert!(res_probe.sandbox_denied && res_probe.exit_code == Some(1), "probe tamper must be denied: {res_probe:?}");
+    assert!(res_probe.stderr.contains("SANDBOX DENIED [readonly_probe]"), "stderr={}", res_probe.stderr);
+    assert!(!probe_dir.join("Cargo.toml").exists(), "Cargo.toml must be removed");
+    assert!(!probe_dir.join("Cargo.lock").exists(), "Cargo.lock must be removed");
+    assert!(!probe_dir.join("src").exists(), "src/ must be removed");
+    assert!(!probe_dir.join("target").exists(), "target/ must NOT be skipped and must be removed");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(probe_dir.join("adapter"))?.permissions().mode() & 0o111;
+        assert_ne!(mode, 0, "adapter executable bit must be restored");
+    }
+    assert_eq!(hash_probe_tree(&probe_dir)?, orig_probe_hash, "probe folder must match original hash after revert");
+
+    // 1b. Exploiter scratchpad writes MUST still succeed cleanly.
+    let exp_ok = run_bash_sandboxed(
+        &orig,
+        &format!("printf 'scratch' > '{}/exp.txt'", exp_cfg.conv_scratchpad_dir().display()),
+        10, 30, &exp_pol, None,
+    ).await?;
+    assert!(!exp_ok.sandbox_denied && exp_ok.exit_code == Some(0), "scratchpad write must pass: {exp_ok:?}");
+
+    // 2. Worktree Executor `--no-sandbox` guard MUST block writes to orig repo while allowing writes inside active worktree!
+    let mut wt_cfg = MochiConfig::for_workspace(&wt);
+    wt_cfg.sandbox_enabled = false;
+    let wt_pol = SandboxPolicy::from_config(&wt_cfg)
+        .with_protected_repo_root(orig.clone());
+    let leak_cmd = format!("printf 'LEAKED' > '{}/submission/Dedup.scala' && printf 'STRAY' > '{}/stray.txt'", orig.display(), orig.display());
+    let res_leak = run_bash_sandboxed(&wt, &leak_cmd, 10, 30, &wt_pol, None).await?;
+    assert!(res_leak.sandbox_denied && res_leak.exit_code == Some(1), "orig repo leak must be denied: {res_leak:?}");
+    assert!(res_leak.stderr.contains("SANDBOX DENIED [worktree_isolation]"), "stderr={}", res_leak.stderr);
+    assert_eq!(fs::read_to_string(orig.join("submission/Dedup.scala"))?, "object Dedup { def run() = ??? }\n");
+    assert!(!orig.join("stray.txt").exists());
+
+    let wt_ok = run_bash_sandboxed(&wt, "printf 'object Dedup { def run() = 42 }\\n' > submission/Dedup.scala", 10, 30, &wt_pol, None).await?;
+    assert!(!wt_ok.sandbox_denied && wt_ok.exit_code == Some(0), "worktree edit must succeed: {wt_ok:?}");
+    assert!(fs::read_to_string(wt.join("submission/Dedup.scala"))?.contains("42"));
+    assert!(fs::read_to_string(orig.join("submission/Dedup.scala"))?.contains("???"));
+
+    // 3. `hash_probe_tree` detects unexpected stray entries (e.g. Cargo.toml/target) for concurrent Executor tamper checks.
+    fs::create_dir_all(probe_dir.join("target"))?;
+    assert_ne!(hash_probe_tree(&probe_dir)?, orig_probe_hash, "stray target/ in probe_dir must change hash_probe_tree");
+    fs::remove_dir_all(probe_dir.join("target"))?;
+    assert_eq!(hash_probe_tree(&probe_dir)?, orig_probe_hash);
+    Ok(())
+}

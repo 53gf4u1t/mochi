@@ -111,7 +111,11 @@ impl FastPathSession {
             last_exec_summary: String::new(), contract_toml: contract_toml.clone(), user_request,
             prohibitions: packet.boundaries.prohibitions.clone(), receipt: AgentReceipt::default(),
         };
-        sess.run_executor_pass(&format!("Apply this localized change in `{}` and call `done(summary)`:\n```toml\n{contract_toml}```", sess.work_dir.display())).await?;
+        let orig_ws = sess.base_config.workspace_dir.display().to_string();
+        let wt_ws = sess.work_dir.display().to_string();
+        sess.run_executor_pass(&format!(
+            "Apply this localized change in `{wt_ws}` (isolated git worktree branch of `{orig_ws}` — map any `{orig_ws}/...` path to `{wt_ws}/...` and never edit `{orig_ws}` directly) and call `done(summary)`:\n```toml\n{contract_toml}```"
+        )).await?;
         let outcome = sess.verify_suite().await?;
         Ok((sess, outcome))
     }
@@ -152,7 +156,9 @@ impl FastPathSession {
         let bridge = AgentBridge::start(&wt_cfg, BridgeRole::Helper { workspace_writable: true }, Some(ext.clone()), None).await.ok();
         let mut policy = SandboxPolicy::from_config(&wt_cfg)
             .with_extensions_from_config(&wt_cfg, true)
-            .with_probes_public_only(self.base_config.probes_dir());
+            .with_probes_public_only(self.base_config.probes_dir())
+            .with_protected_probe_dir(self.base_config.probes_dir())
+            .with_protected_repo_root(self.base_config.workspace_dir.clone());
         if let Some(b) = &bridge { policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
         let instructions = ext.augment_for_bash(self.transcript.instructions().to_string()).await;
         let tools = fast_executor_tools();

@@ -10,7 +10,7 @@ use crate::config::{MochiConfig, UserSettings, effective_step_limit, load_person
 use crate::envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel};
 use crate::exploit_sandbox::{capture_baseline_rev, verify_probe_baseline, verify_shortcut_exploit};
 use crate::freehand::FreehandDriver;
-use crate::ledger::{PROBE_META_FILE, ProbeMeta, save_probe_meta};
+use crate::ledger::{ProbeMeta, save_probe_meta};
 use crate::llm::{LlmClient, ResourceMeter, ResponseItem, now_unix_ms};
 use crate::probe::ProbeSpec;
 use crate::probe_hub::{
@@ -21,8 +21,8 @@ use crate::prompts::{
     specifier_system_prompt,
 };
 use crate::rust_probe::{
-    load_rust_probe_async_caged, probe_adapter_path_in, probe_adapter_source_path_in,
-    read_adapter_source_excerpt, resolve_probe_adapter_cmd, run_rust_check_caged,
+    load_rust_probe_async_caged, read_adapter_source_text, resolve_probe_adapter_cmd,
+    run_rust_check_caged,
 };
 use crate::sandbox::SandboxPolicy;
 use crate::session::sanitize_slug;
@@ -85,6 +85,7 @@ fn make_baseline_probe_run_handler(
                     "deterministic_total": ver.deterministic_total,
                     "deterministic_failed": ver.deterministic_failed,
                     "all_deterministic_passed": ver.all_deterministic_passed,
+                    "elapsed_ms": ver.elapsed_ms,
                     "summary": ver.summary,
                 }))?);
             }
@@ -263,7 +264,7 @@ impl SpecifierWorker {
                             if !base_ver.protocol_ok {
                                 last_error = Some("adapter_baseline_protocol_failed".into());
                                 let err_msg = format!(
-                                    "ADAPTER BASELINE PROTOCOL FAILED (cleanup_ok={}, adapter returned ok=false or crashed on unmodified baseline):\n{bounded_base}\nFix `{}/adapter` so every case returns valid NDJSON `{{\"id\":...,\"ok\":true,\"output\":...}}` (for missing greenfield deliverables return `ok:true` with structured state like `{{\"exists\":false}}`) and `finalize` returns `ok:true`, verify via `mochi probe run`, then call `publish_probe`.",
+                                    "ADAPTER BASELINE PROTOCOL FAILED (cleanup_ok={}, adapter returned ok=false or crashed on unmodified baseline):\n{bounded_base}\nFix `{}/adapter` so every case returns valid NDJSON `{{\"id\":...,\"ok\":true,\"output\":...}}` (for missing greenfield deliverables or unimplemented baseline stubs/exceptions return `ok:true` with structured state like `{{\"exists\":false}}` or `{{\"error\":\"...\"}}`) and `finalize` returns `ok:true`, verify via `mochi probe run`, then call `publish_probe`.",
                                     base_ver.cleanup_ok, self.probe_dir.display()
                                 );
                                 self.tx.push(ResponseItem::function_call_output(cid, format!("{err_msg}\n{budget}")))?;
@@ -286,10 +287,8 @@ impl SpecifierWorker {
                                 }
                                 continue;
                             }
-                            let desc_json = serde_json::to_string(&new_spec.public_contract_value()).unwrap_or_default();
-                            let cases_json = format_cases_audit_json(&new_spec);
-                            let adapter_src = read_adapter_source_excerpt(&self.probe_dir, 1_600);
-                            let gv = guard_publish_probe(config, llm, &gctx, &summary, &src_text, &adapter_src, &desc_json, &cases_json, &bounded_base, baseline_already_passing).await;
+                            let adapter_src = read_adapter_source_text(&self.probe_dir);
+                            let gv = guard_publish_probe(config, llm, &gctx, &summary, &new_spec.spec_code, &src_text, &adapter_src, &bounded_base, baseline_already_passing).await;
                             if !gv.passed {
                                 last_error = Some(gv.failed_modes.join(","));
                                 if let Some(msg) = breaker.track_rejection("publish_probe", args, &mut pending_redirect) {
@@ -463,7 +462,7 @@ impl SpecifierWorker {
             if let Some(etx) = exp_tx.as_mut() {
                 let upd = format!(
                     "Specifier updated `{}` to v{} after an Executor appeal ({explanation}). Current Probe folder (`{}`):\n```rust\n{}\n```\n### `adapter`:\n```\n{}\n```\nCases:\n{}\nInspect v{} against the Authoritative User Request and continue verifying or call `finalize_probe` if `Probe pass == Task pass` holds.",
-                    sync.spec.name, *sync.version, self.probe_dir.display(), fs::read_to_string(self.probe_rs_path()).unwrap_or_default(), read_adapter_source_excerpt(&self.probe_dir, 3_000), render_probe_cases_md(&self.probe_dir), *sync.version
+                    sync.spec.name, *sync.version, self.probe_dir.display(), fs::read_to_string(self.probe_rs_path()).unwrap_or_default(), read_adapter_source_text(&self.probe_dir), render_probe_cases_md(&self.probe_dir), *sync.version
                 );
                 let _ = etx.push_envelope(Entity::Specifier, EnvelopeEvent::ProbeSource, &upd, EnvelopeMeta::default(), now_unix_ms());
             }
@@ -664,15 +663,6 @@ pub async fn adjudicate_probe_appeal_standalone(config: &MochiConfig, llm: &dyn 
     spec_w.run_appeal(config, llm, appeal, write_guard).await
 }
 
-fn format_cases_audit_json(spec: &ProbeSpec) -> String {
-    let fmt_case = |r: &crate::probe::ProbeRequest| serde_json::json!({
-        "id": r.id, "action": r.action, "payload": r.payload, "expected": r.expected, "check": r.check
-    });
-    let pub_c: Vec<Value> = spec.requests.iter().filter(|r| !r.is_private()).map(fmt_case).collect();
-    let priv_c: Vec<Value> = spec.requests.iter().filter(|r| r.is_private()).map(fmt_case).collect();
-    serde_json::to_string(&serde_json::json!({ "public": pub_c, "private": priv_c })).unwrap_or_default()
-}
-
 fn render_probe_cases_md(probe_dir: &Path) -> String {
     let mut out = String::new();
     for sub in ["public", "private"] {
@@ -689,64 +679,6 @@ fn render_probe_cases_md(probe_dir: &Path) -> String {
         }
     }
     out
-}
-
-fn file_unix_mode(path: &Path) -> Option<u32> {
-    #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; fs::symlink_metadata(path).ok().map(|m| m.permissions().mode()) }
-    #[cfg(not(unix))]
-    { let _ = path; None }
-}
-
-fn snapshot_probe_dir_files(probe_dir: &Path) -> Vec<(PathBuf, Vec<u8>, Option<u32>)> {
-    let mut out = Vec::new();
-    for p in [
-        probe_dir.join("probe.rs"),
-        probe_adapter_path_in(probe_dir),
-        probe_adapter_source_path_in(probe_dir),
-        probe_dir.join(PROBE_META_FILE),
-    ] {
-        if let Ok(m) = fs::symlink_metadata(&p) && m.file_type().is_file() && let Ok(b) = fs::read(&p) {
-            out.push((p.clone(), b, file_unix_mode(&p)));
-        }
-    }
-    for sub in ["public", "private"] {
-        if let Ok(rd) = fs::read_dir(probe_dir.join(sub)) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file() && let Ok(b) = fs::read(&p) { out.push((p.clone(), b, file_unix_mode(&p))); }
-            }
-        }
-    }
-    out
-}
-
-fn restore_probe_dir_files(probe_dir: &Path, snap: &[(PathBuf, Vec<u8>, Option<u32>)]) -> Result<()> {
-    let keep: std::collections::HashSet<&Path> = snap.iter().map(|(p, _, _)| p.as_path()).collect();
-    for top in [probe_adapter_path_in(probe_dir), probe_adapter_source_path_in(probe_dir)] {
-        if !keep.contains(top.as_path()) { let _ = fs::remove_file(&top); }
-    }
-    for sub in ["public", "private"] {
-        let dir = probe_dir.join(sub);
-        let _ = fs::create_dir_all(&dir);
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if !keep.contains(p.as_path()) { let _ = fs::remove_file(&p); }
-            }
-        }
-    }
-    let _ = fs::remove_file(probe_dir.join("Cargo.toml"));
-    let _ = fs::remove_dir_all(probe_dir.join("src"));
-    for (p, bytes, mode) in snap {
-        crate::fs_util::atomic_write(p, bytes)?;
-        #[cfg(unix)]
-        if let Some(m) = mode {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(p, fs::Permissions::from_mode(*m));
-        }
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -787,7 +719,7 @@ async fn run_exploiter_vs_specifier(
         .with_extensions_from_config(config, false);
     let mut exp_ro = vec![spec_w.probe_dir.clone()];
     if let Some(ro) = exp_tx.full_log_path() { exp_ro.push(ro.to_path_buf()); }
-    exp_policy = exp_policy.with_extra_readonly_paths(exp_ro);
+    exp_policy = exp_policy.with_extra_readonly_paths(exp_ro).with_protected_probe_dir(spec_w.probe_dir.clone());
     if let Some(b) = &exp_bridge { exp_policy = exp_policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
     else { exp_policy.bridge = spec_w.policy.bridge.clone(); }
 
@@ -806,7 +738,7 @@ async fn run_exploiter_vs_specifier(
          ### `adapter`:\n```\n{}\n```\n\
          {}\n\
          Verify whether `Probe pass == Task pass` holds across `probe.rs`, `adapter`, and BOTH `public/` and `private/` cases against the Authoritative User Request (including whether a solution hard-coded to `public/` or broken/deleted workspace code passes `adapter` + `probe.rs`). Test via `mochi probe check {} --case <id> --input '<observed_json>'` or `mochi probe run`, then call `report_false_output_accepted`, `report_broken_impl_accepted`, `report_valid_output_rejected`, or `finalize_probe`.",
-        spec_w.probe_dir.display(), fs::read_to_string(spec_w.probe_rs_path()).unwrap_or_default(), read_adapter_source_excerpt(&spec_w.probe_dir, 3_000), render_probe_cases_md(&spec_w.probe_dir), spec_w.probe_dir.display()
+        spec_w.probe_dir.display(), fs::read_to_string(spec_w.probe_rs_path()).unwrap_or_default(), read_adapter_source_text(&spec_w.probe_dir), render_probe_cases_md(&spec_w.probe_dir), spec_w.probe_dir.display()
     );
     let exp_hints = exp_ext.task_hints(&init_exp);
     let init_meta = EnvelopeMeta {
@@ -862,7 +794,7 @@ async fn run_exploiter_vs_specifier(
                 notify.notify_waiters();
                 let upd_exp = format!(
                     "Specifier updated `{probe_name}` to v{version} ({changelog}). Current Probe folder (`{}`):\n```rust\n{}\n```\n### `adapter`:\n```\n{}\n```\n{}\nVerify v{version} against the Authoritative User Request, or call `finalize_probe` if `Probe pass == Task pass` holds.",
-                    spec_w.probe_dir.display(), fs::read_to_string(spec_w.probe_rs_path()).unwrap_or_default(), read_adapter_source_excerpt(&spec_w.probe_dir, 3_000), render_probe_cases_md(&spec_w.probe_dir)
+                    spec_w.probe_dir.display(), fs::read_to_string(spec_w.probe_rs_path()).unwrap_or_default(), read_adapter_source_text(&spec_w.probe_dir), render_probe_cases_md(&spec_w.probe_dir)
                 );
                 if let Err(e) = exp_tx.push_envelope(Entity::Specifier, EnvelopeEvent::ProbeSource, &upd_exp, EnvelopeMeta::default(), now_unix_ms()) {
                     emit_probe_event(config, &probe_name, "error", Some(false), Some(version), 0, &format!("exploiter transcript append failed: {e:#}"));
@@ -965,23 +897,11 @@ async fn run_exploiter_round(
                 let col = collect_bash_batch(&calls, &mut idx, llm, Some(plan_gate), Some(context_gate), &mut breaker, &mut pending_redirect, transcript, &mut meter, &budget)?;
                 if let Some(msg) = col.aborted { close_skipped_calls(&calls[idx..], &msg, transcript)?; return Ok(ExploiterTurnResult::Exhausted); }
                 if !col.batch.is_empty() {
-                    let pre_hash = crate::rust_probe::hash_probe_tree(probe_dir).ok();
-                    let dir_backup = snapshot_probe_dir_files(probe_dir);
                     let bash_res = drv.exec_guarded_bash_batch(GuardAgent::Exploiter, config, llm, &gctx, audit, &col.batch).await;
-                    let mut tampered = false;
-                    if pre_hash.is_some() && crate::rust_probe::hash_probe_tree(probe_dir).ok() != pre_hash {
-                        tampered = true;
-                        if let Err(e) = restore_probe_dir_files(probe_dir, &dir_backup) {
-                            close_skipped_calls(&calls[idx..], "probe restore failed", transcript)?;
-                            return Err(anyhow!("Exploiter modified read-only probe folder `{}` and restore failed: {e}", probe_dir.display()));
-                        }
-                    }
                     let ab = record_bash_batch_results(
                         col.batch, col.raw_args, bash_res, Some(plan_gate), &mut breaker,
                         &mut pending_redirect, transcript, &mut meter, &budget,
-                        |_, _, out| if tampered {
-                            format!("SANDBOX DENIED: `{}` is read-only and was restored. Run `mochi probe check {} --case <id> --input '<observed_json>'` instead of editing or compiling it directly.\n{out}", probe_dir.display(), probe_dir.display())
-                        } else { out },
+                        |_, _, out| out,
                     )?;
                     if let Some(msg) = ab { close_skipped_calls(&calls[idx..], &msg, transcript)?; return Ok(ExploiterTurnResult::Exhausted); }
                 }
@@ -1056,7 +976,7 @@ async fn run_exploiter_round(
                     match verify_shortcut_exploit(config, spec, exp_scratch, setup, baseline_rev).await {
                         Ok((true, summary)) => {
                             let bounded = crate::tool_output::format_bounded_output(&summary, crate::tool_output::EXTERNAL_INLINE_LIMIT_BYTES, 4096, 4096, Some(&config.tool_outputs_dir()), "broken_impl_exploit", 0);
-                            let adapter_code = read_adapter_source_excerpt(probe_dir, 1_500);
+                            let adapter_code = read_adapter_source_text(probe_dir);
                             let detail = format!("setup_command={setup}\nspecifier_adapter:\n{adapter_code}\nprobe_summary:\n{bounded}");
                             let gv = guard_report_exploit(config, llm, &gctx, "report_broken_impl_accepted", why, &detail, &probe_desc_json).await;
                             if !gv.passed {
