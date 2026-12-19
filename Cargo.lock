@@ -2083,6 +2083,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rmcp",
  "rusqlite",
+ "rustls",
  "semver",
  "serde",
  "serde_json",
@@ -2097,6 +2098,7 @@ dependencies = [
  "url",
  "usearch",
  "walkdir",
+ "webpki-roots",
  "which",
  "zstd",
 ]

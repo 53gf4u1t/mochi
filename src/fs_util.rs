@@ -1,15 +1,47 @@
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
-use reqwest::Client;
-use std::{fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Component, Path, PathBuf}, sync::OnceLock, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use reqwest::{Client, ClientBuilder};
+use std::{fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Component, Path, PathBuf}, sync::{Arc, OnceLock}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 
 static SHARED_HTTP: OnceLock<Client> = OnceLock::new();
 static SHARED_UREQ: OnceLock<ureq::Agent> = OnceLock::new();
 
+fn webpki_rustls_client_config() -> rustls::ClientConfig {
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("safe default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    tls
+}
+
+/// Builds a `reqwest::Client` using OS platform CA certs first, falling back to bundled Mozilla
+/// `webpki-roots` when running inside minimal containers that ship without `/etc/ssl/certs`.
+pub fn build_http_client(configure: impl Fn(ClientBuilder) -> ClientBuilder) -> Result<Client> {
+    match configure(Client::builder()).build() {
+        Ok(c) => Ok(c),
+        Err(native_err) => configure(Client::builder().tls_backend_preconfigured(webpki_rustls_client_config()))
+            .build()
+            .with_context(|| format!("initialize TLS HTTP client (system certs failed: {native_err})")),
+    }
+}
+
 pub fn shared_http() -> &'static Client {
-    SHARED_HTTP.get_or_init(|| Client::builder().connect_timeout(Duration::from_secs(20)).read_timeout(Duration::from_secs(120)).user_agent("mochi/0.1.0").build().expect("initialize TLS HTTP client"))
+    SHARED_HTTP.get_or_init(|| {
+        build_http_client(|b| {
+            b.connect_timeout(Duration::from_secs(20))
+                .read_timeout(Duration::from_secs(120))
+                .user_agent("mochi/0.1.0")
+        })
+        .expect("initialize TLS HTTP client")
+    })
 }
 pub fn shared_blocking_http() -> &'static ureq::Agent {
     SHARED_UREQ.get_or_init(|| ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(20))).timeout_recv_body(Some(Duration::from_secs(300))).user_agent("mochi/0.1.0").build().into())
@@ -130,4 +162,18 @@ pub(crate) fn git_clone_temp(src: &str, kind: &str) -> Result<(PathBuf, tempfile
         anyhow::bail!("git clone failed for {kind} {src}");
     }
     Ok((tmp.path().to_path_buf(), tmp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webpki_fallback_tls_client_builds_with_strict_roots_and_alpn() {
+        let cfg = webpki_rustls_client_config();
+        assert_eq!(cfg.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        let client = Client::builder().tls_backend_preconfigured(cfg).build().expect("webpki preconfigured client must build");
+        let _ = client;
+        assert!(build_http_client(|b| b.user_agent("mochi-test")).is_ok());
+    }
 }

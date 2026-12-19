@@ -125,13 +125,14 @@ fn decode_text_or_binary(raw: &[u8], capped: bool) -> std::result::Result<String
 
 impl WebFetcher {
     pub fn new(max_chars: usize, allow_loopback: bool) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(SafeDnsResolver { allow_loopback }))
-            .user_agent("Mozilla/5.0 (compatible; MochiHarness/0.1; +https://github.com/53gf4u1t/mochi)")
-            .build().expect("TLS HTTP client with SafeDnsResolver init");
+        let resolver = Arc::new(SafeDnsResolver { allow_loopback });
+        let http = crate::fs_util::build_http_client(|b| {
+            b.connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::clone(&resolver))
+                .user_agent("Mozilla/5.0 (compatible; MochiHarness/0.1; +https://github.com/53gf4u1t/mochi)")
+        }).expect("TLS HTTP client with SafeDnsResolver init");
         Self {
             http, cache: Mutex::new(BoundedLru::new(MAX_FETCH_CACHE, FETCH_CACHE_TTL)),
             host_slots: tokio::sync::Mutex::new(HashMap::new()), inflight: Arc::new(Semaphore::new(4)),

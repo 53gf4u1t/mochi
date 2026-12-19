@@ -89,7 +89,9 @@ impl McpManager {
             crate::web_fetch::validate_safe_url(&expanded, false).await.with_context(|| format!("validate MCP HTTP URL for '{name}'"))?;
             let mut hm = HeaderMap::new();
             for (k, v) in &srv.spec.headers { if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&expand_env(v))) { hm.insert(hn, hv); } }
-            let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).timeout(MCP_RPC_TIMEOUT).default_headers(hm).build()?;
+            let client = crate::fs_util::build_http_client(|b| {
+                b.connect_timeout(Duration::from_secs(15)).timeout(MCP_RPC_TIMEOUT).default_headers(hm.clone())
+            })?;
             tokio::time::timeout(MCP_RPC_TIMEOUT, handler.serve(StreamableHttpClientTransport::with_client(client, StreamableHttpClientTransportConfig::with_uri(expanded))))
                 .await.map_err(|_| anyhow::anyhow!("MCP HTTP handshake timed out after {}s for '{name}'", MCP_RPC_TIMEOUT.as_secs()))?
                 .map_err(|e| anyhow::anyhow!("MCP HTTP handshake failed for '{name}': {e}"))
