@@ -422,40 +422,19 @@ async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<
     ];
 
     // Per-session deterministic mock queues so both parallel worktree Executors run concurrently with zero FIFO race!
-    struct KeyedParallelMock {
-        queues: std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<Vec<ResponseItem>>>>,
-    }
-    #[async_trait]
-    impl mochi::llm::LlmClient for KeyedParallelMock {
-        async fn respond(&self, req: mochi::llm::ResponseRequest<'_>) -> Result<mochi::llm::ModelResponse> {
-            let sid = req.session_id.unwrap_or("");
-            let key = if sid.contains("probe_alpha") { "alpha" } else { "beta" };
-            let mut g = self.queues.lock().unwrap();
-            let output = g.get_mut(key).and_then(|q| q.pop_front()).unwrap_or_default();
-            Ok(mochi::llm::ModelResponse {
-                output,
-                input_tokens: 100, output_tokens: 20, cached_tokens: 0, reasoning_tokens: 0,
-                cost_usd: 0.0, incomplete_reason: None, model: String::new(), routed_model: None,
-            })
-        }
-        async fn decide_batch(
-            &self, _model: &str, _state: serde_json::Value, questions: &[mochi::llm::DecisionChoice<'_>], _session_id: Option<&str>,
-        ) -> Result<Option<mochi::llm::DecisionBatch>> {
-            Ok(Some(mochi::llm::DecisionBatch::from_scores(questions.iter().map(|q| (q.id.to_string(), 0.99)).collect())))
-        }
-    }
     let p1 = ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
     let p2 = ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
-    let mut qs = std::collections::HashMap::new();
-    qs.insert("alpha".to_string(), std::collections::VecDeque::from([
-        vec![p1.clone(), ResponseItem::function_call("b1", "bash", r#"{"command":"echo alpha > alpha.txt","timeout_sec":5,"reason":"create alpha deliverable"}"#)],
-        vec![p2.clone(), ResponseItem::function_call("d1", "done", r#"{"summary":"alpha done cleanly","reason":"alpha.txt created and verified in worktree"}"#)],
-    ]));
-    qs.insert("beta".to_string(), std::collections::VecDeque::from([
-        vec![p1, ResponseItem::function_call("b2", "bash", r#"{"command":"echo beta > beta.txt","timeout_sec":5,"reason":"create beta deliverable"}"#)],
-        vec![p2, ResponseItem::function_call("d2", "done", r#"{"summary":"beta done cleanly","reason":"beta.txt created and verified in worktree"}"#)],
-    ]));
-    let llm: Arc<dyn mochi::llm::LlmClient> = Arc::new(KeyedParallelMock { queues: std::sync::Mutex::new(qs) });
+    let llm: Arc<dyn mochi::llm::LlmClient> = Arc::new(
+        MockLlmClient::new(Vec::<Vec<ResponseItem>>::new())
+            .with_responses_for("probe_alpha", [
+                vec![p1.clone(), ResponseItem::function_call("b1", "bash", r#"{"command":"echo alpha > alpha.txt","timeout_sec":5,"reason":"create alpha deliverable"}"#)],
+                vec![p2.clone(), ResponseItem::function_call("d1", "done", r#"{"summary":"alpha done cleanly","reason":"alpha.txt created and verified in worktree"}"#)],
+            ])
+            .with_responses_for("probe_beta", [
+                vec![p1, ResponseItem::function_call("b2", "bash", r#"{"command":"echo beta > beta.txt","timeout_sec":5,"reason":"create beta deliverable"}"#)],
+                vec![p2, ResponseItem::function_call("d2", "done", r#"{"summary":"beta done cleanly","reason":"beta.txt created and verified in worktree"}"#)],
+            ]),
+    );
 
     let results = run_parallel_worktrees(
         &cfg, llm, probes, None, Arc::new(NoopSpec), "Create independent files in parallel worktrees", 2, None, None, None,

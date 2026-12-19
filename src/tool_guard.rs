@@ -269,9 +269,9 @@ async fn evaluate_failure_modes_inner(agent: GuardAgent, tool: &str, config: &Mo
             Ok(Some(batch)) => { backend = "choice_batch"; for m in modes { if let Some(&p) = batch.scores.get(m.id) { scores.insert(m.id.to_string(), p); } } }
             Ok(None) => {}
             Err(e) => {
-                // Fall back to structured chat LLM verdict on transient Decision API errors (e.g. 429 cooldown)
-                // on non-security quality gates; if fallback also fails, fail closed cleanly.
-                if agent == GuardAgent::Companion && tool == "bash" { return fail_closed(e, "choice_error"); }
+                // Fall back to structured chat LLM verdict (`record_guard_verdict`) on transient Decision API
+                // errors (e.g. 502/503/429 cooldown); if fallback also fails, truncates, or returns malformed
+                // output, fail closed with `guard_error`.
                 decision_err = Some(e);
             }
         }

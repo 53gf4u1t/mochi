@@ -114,12 +114,17 @@ async fn parallel_worktree_executors_persist_subconversations_inside_parent() ->
     ];
     let p1 = mochi::llm::ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
     let p2 = mochi::llm::ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
-    let llm = Arc::new(MockLlmClient::new([
-        vec![p1.clone(), mochi::llm::ResponseItem::function_call("b1", "bash", r#"{"command":"echo alpha > alpha.txt","timeout_sec":5,"reason":"create alpha.txt deliverable in worktree"}"#)],
-        vec![p1, mochi::llm::ResponseItem::function_call("b2", "bash", r#"{"command":"echo beta > beta.txt","timeout_sec":5,"reason":"create beta.txt deliverable in worktree"}"#)],
-        vec![p2.clone(), mochi::llm::ResponseItem::function_call("d1", "done", r#"{"summary":"alpha deliverable written","reason":"alpha.txt created and verified in isolated worktree"}"#)],
-        vec![p2, mochi::llm::ResponseItem::function_call("d2", "done", r#"{"summary":"beta deliverable written","reason":"beta.txt created and verified in isolated worktree"}"#)],
-    ]));
+    let llm = Arc::new(
+        MockLlmClient::new(Vec::<Vec<mochi::llm::ResponseItem>>::new())
+            .with_responses_for("probe_alpha", [
+                vec![p1.clone(), mochi::llm::ResponseItem::function_call("b1", "bash", r#"{"command":"echo alpha > alpha.txt","timeout_sec":5,"reason":"create alpha.txt deliverable in worktree"}"#)],
+                vec![p2.clone(), mochi::llm::ResponseItem::function_call("d1", "done", r#"{"summary":"alpha deliverable written","reason":"alpha.txt created and verified in isolated worktree"}"#)],
+            ])
+            .with_responses_for("probe_beta", [
+                vec![p1, mochi::llm::ResponseItem::function_call("b2", "bash", r#"{"command":"echo beta > beta.txt","timeout_sec":5,"reason":"create beta.txt deliverable in worktree"}"#)],
+                vec![p2, mochi::llm::ResponseItem::function_call("d2", "done", r#"{"summary":"beta deliverable written","reason":"beta.txt created and verified in isolated worktree"}"#)],
+            ]),
+    );
     let res = run_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "parallel files", 2, None, None, None).await?;
     assert_eq!(res.len(), 2);
     assert!(res.iter().all(|r| r.merged));

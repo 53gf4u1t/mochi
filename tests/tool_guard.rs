@@ -348,7 +348,8 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
         assert!(v_work.passed && v_work.stage == 1 && v_work.backend == "stage1_code", "{ag:?} bash must not call Stage-2 Decider");
     }
 
-    // 3. Companion bash fails closed on Decision API error AND on missing mode score!
+    // 3. Companion bash falls back to structured chat LLM (`llm_fallback_verdict`) on Decision API 503,
+    //    AND fails closed (`guard_error`) if fallback ALSO fails/malforms OR on missing mode score!
     let err_llm = MockLlmClient::new(Vec::<ResponseItem>::new())
         .with_guard_maps([Err("simulated 503 upstream outage".into())]);
     let v_err = guard_bash(
@@ -362,6 +363,16 @@ async fn tool_guard_enforces_companion_bash_scope_fail_closed_and_llm_fallback()
     )
     .await;
     assert!(!v_err.passed && v_err.stage == 2 && v_err.failed_modes.contains(&"guard_error".to_string()));
+
+    let fb_bash_llm = MockLlmClient::new([
+        ResponseItem::function_call("gv_allow", "record_guard_verdict", r#"{"companion_bash_boundary":true,"note":"reads user data file"}"#),
+        ResponseItem::function_call("gv_block", "record_guard_verdict", r#"{"companion_bash_boundary":false,"note":"inspects source code"}"#),
+    ])
+    .with_guard_maps([Err("simulated 502 burst".into()), Err("simulated 502 burst".into())]);
+    let v_fb_allow = guard_bash(GuardAgent::Companion, &cfg, &fb_bash_llm, &gctx, "cat /app/data/in.csv", 10, "read user-supplied input data").await;
+    assert!(v_fb_allow.passed && v_fb_allow.backend == "llm_fallback_verdict", "Companion bash should fall back cleanly on transient 502: {:?}", v_fb_allow);
+    let v_fb_block = guard_bash(GuardAgent::Companion, &cfg, &fb_bash_llm, &gctx, "cat /app/src/main.rs", 10, "inspect repo source code").await;
+    assert!(!v_fb_block.passed && v_fb_block.backend == "llm_fallback_verdict" && v_fb_block.failed_modes == vec!["companion_bash_boundary"], "fallback must still block source inspection: {:?}", v_fb_block);
 
     let incomplete_map: HashMap<String, f32> = HashMap::new(); // omits companion_bash_boundary!
     let inc_llm = MockLlmClient::new(Vec::<ResponseItem>::new()).with_guard_maps([Ok(Some(incomplete_map))]);

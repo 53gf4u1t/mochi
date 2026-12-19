@@ -1006,3 +1006,71 @@ fn apply_run_model_override_preserves_decision_models_and_profiles() {
     let oc = ProviderClient::new("test-key");
     assert_eq!(oc.decisions_endpoint(), "https://openrouter.ai/api/v1/decisions");
 }
+
+#[tokio::test]
+async fn decision_api_bounds_cross_caller_concurrency_and_short_circuits_queued_callers_on_outage() -> Result<()> {
+    use futures::future::join_all;
+    use mochi::llm::{DecisionChoice, LlmClient, ProviderClient};
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let fail_502 = Arc::new(AtomicBool::new(false));
+    let (a_bg, p_bg, h_bg, f_bg) = (Arc::clone(&active), Arc::clone(&peak), Arc::clone(&hits), Arc::clone(&fail_502));
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (a, p, h, f) = (Arc::clone(&a_bg), Arc::clone(&p_bg), Arc::clone(&h_bg), Arc::clone(&f_bg));
+            tokio::spawn(async move {
+                let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                p.fetch_max(cur, Ordering::SeqCst);
+                h.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                let resp = if f.load(Ordering::SeqCst) {
+                    let body = r#"{"error":"temporary 503 outage"}"#;
+                    format!("HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                } else {
+                    let body = r#"{"model":"aisense/clef","answers":{"m1":{"probabilities":{"pass":0.95,"fail":0.05}}}}"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                a.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+
+    let client = ProviderClient::with_endpoint("fl-key", format!("http://{addr}/v1/responses"))
+        .with_provider_label("FreeLLMApi");
+    let q = [DecisionChoice {
+        id: "m1", instructions: "Check scope.", pass_label: "pass", pass_criteria: "valid", fail_label: "fail", fail_criteria: "invalid",
+    }];
+
+    // 1. 8 parallel callers firing simultaneously MUST stay bounded to <=2 in-flight Decisions requests!
+    let ok_results = join_all((0..8).map(|i| client.decide_batch("auto", json!({"i": i}), &q, None))).await;
+    for r in ok_results {
+        let batch = r?.expect("batch ok");
+        assert!(batch.scores["m1"] > 0.9);
+    }
+    let observed_peak = peak.load(Ordering::SeqCst);
+    assert!(observed_peak <= 2, "FreeLLMApi Decisions concurrency MUST stay <= 2 across parallel callers, got peak={observed_peak}");
+
+    // 2. When upstream returns 502, 2-strike cooldown engages after 2 failing callers (at most 3 callers = <=9 attempts
+    //    if slot 1 hands off during slot 2's final jittered backoff); all remaining queued callers out of 8 MUST
+    //    immediately short-circuit on cooldown without firing a 24-attempt retry storm!
+    hits.store(0, Ordering::SeqCst);
+    fail_502.store(true, Ordering::SeqCst);
+    let err_results = join_all((0..8).map(|i| client.decide_batch("auto", json!({"i": i}), &q, None))).await;
+    assert!(err_results.iter().all(Result::is_err), "all 8 calls must error during outage");
+    let total_hits = hits.load(Ordering::SeqCst);
+    assert!(total_hits <= 9, "queued callers must short-circuit on cooldown (<= 9 HTTP attempts instead of 24, got {total_hits})");
+    let cooldown_fast_fails = err_results.iter().filter(|r| r.as_ref().unwrap_err().to_string().contains("cooldown")).count();
+    assert!(cooldown_fast_fails >= 5, "at least 5/8 queued callers should short-circuit on cooldown, got {cooldown_fast_fails}: {err_results:?}");
+    srv.abort();
+    Ok(())
+}

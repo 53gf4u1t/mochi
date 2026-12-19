@@ -113,6 +113,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Build Profile:** Configured `[profile.dev] debug = "line-tables-only"` to keep local `target/debug` artifacts compact.
 
 ### Fixed
+- **Bounded Cross-Caller Decisions API Concurrency & Unified `Companion.bash` LLM Fallback (`src/llm.rs`, `src/tool_guard.rs`):**
+  - Replaced the per-call local semaphore in `ProviderClient::decide_batch` with a shared per-client `decision_inflight` semaphore (`2` concurrent requests for FreeLLMApi, `4` for other providers) paired with a post-permit `check_decision_cooldown()` re-check — preventing parallel `bash` batches or concurrent workers from burst-503ing Decision endpoints or triggering queued retry storms during outages.
+  - Removed the `Companion.bash` early `choice_error` special case in `evaluate_failure_modes_inner` so `Companion.bash` uses the same fail-closed `llm_fallback_verdict` (`record_guard_verdict`) path on transient Decision API errors (still failing closed with `guard_error` if fallback fails, truncates, or emits malformed output).
 - **Prevented False-Blocking Valid Domain Exploits in `guard_report_exploit` (`src/tool_guard.rs`):**
   - Narrowed `report_false_output_accepted` and `report_valid_output_rejected` Stage-2 Decider choices strictly to obvious wording-reliant defects (e.g., complaining `--check` didn't execute workspace binaries, or openly asking to drop an explicit user requirement) so subtle domain bypasses (such as HTML-entity `javascript&#58;` XSS) always reach Specifier's full model instead of being false-blocked by a small Decision model.
 - **Eliminated `mark_prunable` Double-Prune Loops & Off-by-One Range Rejections (`src/openai_types.rs`, `src/transcript.rs`, `src/tool_guard.rs`):**

@@ -766,6 +766,7 @@ pub struct ProviderClient {
     stream_unsupported: Mutex<HashSet<String>>,
     stream_options_unsupported: Mutex<HashSet<String>>,
     decision_cooldown: Mutex<Option<(u8, Instant)>>,
+    decision_inflight: OnceCell<tokio::sync::Semaphore>,
 }
 impl ProviderClient {
     pub fn new(api_key: impl Into<String>) -> Self { Self::with_endpoint(api_key, DEFAULT_OPENROUTER_URL) }
@@ -778,6 +779,7 @@ impl ProviderClient {
             provider_label: None, decisions_override: None, caps_cache: OnceCell::new(),
             cache_ctrl_unsupported: Mutex::default(), stream_unsupported: Mutex::default(),
             stream_options_unsupported: Mutex::default(), decision_cooldown: Mutex::default(),
+            decision_inflight: OnceCell::new(),
         }
     }
     pub fn with_provider_label(mut self, label: &'static str) -> Self { self.provider_label = Some(label); self }
@@ -884,6 +886,10 @@ impl ProviderClient {
         self.is_opencode_oauth()
             || caps.is_none_or(|c| c.supports_cache_write || c.supports_cache_read || model.ends_with(":free"))
     }
+    async fn decision_semaphore(&self) -> &tokio::sync::Semaphore {
+        let cap = if self.is_freellmapi() { 2 } else { 4 };
+        self.decision_inflight.get_or_init(|| async move { tokio::sync::Semaphore::new(cap) }).await
+    }
     async fn send_decision_post(&self, ep: &str, session_id: Option<&str>, bearer: &str, payload: &Value, label: &str) -> Result<reqwest::Response> {
         send_with_retries(
             || self.post_req(ep, session_id, bearer).json(payload).timeout(DECISION_REQ_TIMEOUT),
@@ -896,6 +902,10 @@ impl ProviderClient {
     async fn decide_batch_chunk(
         &self, model: &str, state: &Value, questions: &[DecisionChoice<'_>], session_id: Option<&str>, ep: &str, bearer: &str,
     ) -> Result<Option<DecisionBatch>> {
+        // Bound in-flight Decisions requests across all concurrent callers/batches (prevents burst 503s
+        // on upstream Decision endpoints) and re-check cooldown once permitted so queued callers fail fast.
+        let _permit = self.decision_semaphore().await.acquire().await.map_err(|_| anyhow!("decision concurrency semaphore closed"))?;
+        self.check_decision_cooldown()?;
         let qmap: serde_json::Map<String, Value> = questions.iter().map(|q| (q.id.to_string(), choice_question_json(q))).collect();
         let payload = json!({ "model": model, "state": state, "questions": qmap });
         let label = format!("{} Decisions ({model})", self.provider_name());
@@ -1383,11 +1393,7 @@ impl LlmClient for ProviderClient {
         if chunks.len() == 1 {
             return self.decide_batch_chunk(model, &state, chunks[0], session_id, &ep, &bearer).await;
         }
-        let sem = tokio::sync::Semaphore::new(if self.is_freellmapi() { 4 } else { 8 });
-        let futs = chunks.into_iter().map(|chunk| async {
-            let _permit = sem.acquire().await;
-            self.decide_batch_chunk(model, &state, chunk, session_id, &ep, &bearer).await
-        });
+        let futs = chunks.into_iter().map(|chunk| self.decide_batch_chunk(model, &state, chunk, session_id, &ep, &bearer));
         let (mut merged, mut routed_model) = (HashMap::with_capacity(questions.len()), None);
         for part_opt in try_join_all(futs).await? {
             let Some(part) = part_opt else { return Ok(None); };
@@ -1422,6 +1428,7 @@ mod mock {
 
     pub struct MockLlmClient {
         responses: Mutex<VecDeque<MockReply>>,
+        responses_for: Mutex<HashMap<String, VecDeque<MockReply>>>,
         incomplete_reasons: Mutex<VecDeque<Option<String>>>,
         decisions: Mutex<VecDeque<(bool, f32)>>,
         guard_maps: Mutex<VecDeque<GuardMapResult>>,
@@ -1434,11 +1441,17 @@ mod mock {
         pub fn new<I: IntoIterator<Item = R>, R: Into<MockReply>>(responses: I) -> Self {
             Self {
                 responses: Mutex::new(responses.into_iter().map(Into::into).collect()),
+                responses_for: Mutex::default(),
                 incomplete_reasons: Mutex::default(),
                 decisions: Mutex::default(), guard_maps: Mutex::default(),
                 guard_maps_for: Mutex::default(), default_guard_score: Mutex::new(Some(0.95)),
                 calls: Mutex::default(), decision_states: Mutex::default(),
             }
+        }
+        pub fn with_responses_for<I: IntoIterator<Item = R>, R: Into<MockReply>>(
+            self, session_substr: impl Into<String>, responses: I,
+        ) -> Self {
+            self.responses_for.lock().insert(session_substr.into(), responses.into_iter().map(Into::into).collect()); self
         }
         pub fn with_incomplete_reasons<I: IntoIterator<Item = Option<String>>>(self, items: I) -> Self {
             *self.incomplete_reasons.lock() = items.into_iter().collect(); self
@@ -1469,7 +1482,17 @@ mod mock {
                 input: req.input.to_vec(), tools: req.tools.to_vec(), tool_choice: req.tool_choice.clone(),
                 max_output_tokens: req.max_output_tokens, session_id: req.session_id.map(str::to_string),
             });
-            let next = self.responses.lock().pop_front().ok_or_else(|| anyhow!("MockLlmClient queue exhausted"))?;
+            let next = if let Some(sid) = req.session_id {
+                let mut by_session = self.responses_for.lock();
+                if let Some((sub, q)) = by_session.iter_mut().find(|(sub, _)| sid.contains(sub.as_str())) {
+                    q.pop_front().ok_or_else(|| anyhow!("MockLlmClient queue exhausted for session '{sub}'"))?
+                } else {
+                    drop(by_session);
+                    self.responses.lock().pop_front().ok_or_else(|| anyhow!("MockLlmClient queue exhausted"))?
+                }
+            } else {
+                self.responses.lock().pop_front().ok_or_else(|| anyhow!("MockLlmClient queue exhausted"))?
+            };
             let incomplete_reason = self.incomplete_reasons.lock().pop_front().flatten();
             let input_tokens = req.input.iter().map(|m| m.estimated_tokens() as u32).sum();
             let output_tokens = next.0.iter().map(|m| m.estimated_tokens() as u32).sum();
