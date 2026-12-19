@@ -111,6 +111,8 @@ class MochiHarborAdapter(BaseInstalledAgent):
                 command=(
                     "set -euo pipefail; "
                     "chmod +x /usr/local/bin/mochi; "
+                    "mkdir -p /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /var/lib/mochi-bench/tmp /logs/agent; "
+                    "chmod 1777 /var/lib/mochi-bench /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /var/lib/mochi-bench/tmp /logs/agent; "
                     "if ! command -v cc >/dev/null 2>&1; then "
                     "  if command -v gcc >/dev/null 2>&1; then ln -sf \"$(command -v gcc)\" /usr/local/bin/cc; "
                     "  elif command -v clang >/dev/null 2>&1; then ln -sf \"$(command -v clang)\" /usr/local/bin/cc; fi; "
@@ -168,6 +170,14 @@ class MochiHarborAdapter(BaseInstalledAgent):
 
         # Cloud/standalone fallback: build from git inside the sandbox.
         await self.ensure_system_dependencies(environment, ("curl", "git"))
+        await self.exec_as_root(
+            environment,
+            command=(
+                "set -euo pipefail; "
+                "mkdir -p /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /var/lib/mochi-bench/tmp /logs/agent; "
+                "chmod 1777 /var/lib/mochi-bench /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /var/lib/mochi-bench/tmp /logs/agent"
+            ),
+        )
         repo = os.environ.get("MOCHI_REPO_URL", "https://github.com/53gf4u1t/mochi.git")
         await self.exec_as_agent(
             environment,
@@ -203,12 +213,12 @@ class MochiHarborAdapter(BaseInstalledAgent):
         log_remote = "/logs/agent/system.jsonl"
 
         saved_keys = _load_mochi_config_keys()
-        # Keep Mochi config & data outside `/tmp` so benchmark cleanup/scratch scripts cannot touch
-        # Mochi's state, probes, or transcripts.
+        # Keep Mochi config, data, and compiler scratch outside `/tmp` so benchmark cleanup/verifier checks
+        # on `/app`, `/tmp`, `/var/tmp`, and `/dev/shm` never collide with Mochi's state or Probe binaries.
         env: dict[str, str] = {
             "MOCHI_CONFIG_DIR": "/var/lib/mochi-bench/cfg",
             "MOCHI_DATA_DIR": "/var/lib/mochi-bench/data",
-            "TMPDIR": "/tmp/mochi-bench-tmp",
+            "TMPDIR": "/var/lib/mochi-bench/tmp",
         }
         for key in (
             "OPENROUTER_API_KEY",
@@ -256,8 +266,8 @@ class MochiHarborAdapter(BaseInstalledAgent):
         cmd = (
             "set -euo pipefail; "
             "export PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\"; "
-            "rm -rf /var/lib/mochi-bench /tmp/mochi-bench-tmp; "
-            "mkdir -p /logs/agent /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /tmp/mochi-bench-tmp; "
+            "find /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /var/lib/mochi-bench/tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; "
+            "mkdir -p /logs/agent /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /var/lib/mochi-bench/tmp; "
             f"{profile_setup}"
             f"{skills_setup}"
             f"mochi --workspace . --new run --auto-spec --no-sandbox {no_web_flag}"
